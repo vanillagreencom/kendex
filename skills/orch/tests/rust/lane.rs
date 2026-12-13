@@ -3197,7 +3197,9 @@ type CloseCase<'a> = (
 /// provider's own word that no sandbox stands, and a row its `list` would
 /// still name `started` while its teardown runs holds nothing; a refusal, a
 /// failure or no answer of the close itself leaves the lane running and the
-/// close unconfirmed with what it read, the item's files already gone.
+/// close unconfirmed with what it read, the item's files already gone. A
+/// confirmed stop followed by `close-unpushed` allows an explicit keep
+/// to retire the stopped attempt and preserve the sandbox for relaunch.
 #[test]
 fn a_hosted_close_stops_through_its_provider_and_closes_its_sandbox_after_the_items_files() {
     let cause_prefix = "lane-host-ssh: close-unpushed unpushed=stash:644c8259";
@@ -3277,6 +3279,12 @@ fn a_hosted_close_stops_through_its_provider_and_closes_its_sandbox_after_the_it
         for (name, value) in answers {
             fleet.answer(name, value);
         }
+        if case == "refused" {
+            let harness_state = fleet.state_dir().join("harness-state");
+            std::fs::write(&harness_state, "running\n").unwrap();
+            fleet.answer("HARNESS_STATE_FILE", harness_state.to_str().unwrap());
+            fleet.answer("STOP_ENDS", "1");
+        }
         fleet.write_lanes(vec![hosted_lane("KEN-1")]);
         fleet.plant_tracker("KEN-1", "completed");
         let item_state = plant(fleet.state_dir(), "items/KEN-1/workflow-state-KEN-1.json");
@@ -3320,6 +3328,34 @@ fn a_hosted_close_stops_through_its_provider_and_closes_its_sandbox_after_the_it
                 .any(|line| line.contains(&format!("{REMOTE_ROOT}/tmp/lane-mail/KEN-1/"))),
             "{case}: the mailbox was read on the record's host: {mail:?}"
         );
+        if case == "refused" {
+            let keep = fleet.close(json!({
+                "op": "close-lane", "item": "KEN-1", "mode": "keep-sandbox"
+            }));
+            assert_eq!(keep["result"]["word"], "stopped", "{keep}");
+            let lane = fleet.lane("KEN-1");
+            assert_eq!(lane["status"], "stopped", "{lane}");
+            assert_eq!(lane["sandbox"], "standing", "{lane}");
+            let saved = fleet.fleet();
+            let prior = &saved["intents"][0];
+            assert_eq!(prior["outcome"], "failed", "{saved}");
+            assert_eq!(saved["intents"][1]["outcome"], "confirmed", "{saved}");
+            assert_eq!(
+                prior["observation"]["superseded_by"], saved["intents"][1]["id"],
+                "{saved}"
+            );
+            assert_eq!(fleet.provider_calls(), RUNNING_CLOSE, "{keep}");
+
+            // The provider fixture has no launch account. The launch still
+            // reaches admission and replaces the stopped attempt.
+            let mut relaunch = launch("KEN-1", fleet.state_dir());
+            relaunch["host"] = json!(provider());
+            relaunch["repo"] = json!("o/r");
+            let answer = reply(&fleet.op(&relaunch));
+            let admitted = &answer["result"]["persisted"]["report"];
+            assert_eq!(admitted["op"], "launch-lane", "{answer}");
+            assert_eq!(admitted["lane"]["status"], "preparing", "{answer}");
+        }
     }
 }
 

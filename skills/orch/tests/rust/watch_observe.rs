@@ -7082,8 +7082,8 @@ impl HostedWorld {
         std::fs::write(self.bin.join("gh.json"), answers.to_string()).unwrap();
     }
 
-    /// The real close's default tracker path, with the Linear CLI's
-    /// Verifying read and the comment reply for a row that needs one.
+    /// The real close's default tracker path, with a completed Linear
+    /// item and the comment reply for a row that needs one.
     fn plant_linear(&self, items: &[&str], description: &str, comment: Option<Value>) -> PathBuf {
         let dir = self
             .scripts
@@ -7096,7 +7096,7 @@ impl HostedWorld {
             dir.join("linear.sh"),
         )
         .unwrap();
-        let state = json!({"type": "started", "name": "Verifying"});
+        let state = json!({"type": "completed", "name": "Done"});
         let nodes: Vec<_> = items
             .iter()
             .map(|item| json!({"identifier": item, "description": description, "state": state}))
@@ -8068,6 +8068,18 @@ fn dated_close_merge(pull: &str) -> String {
     format!("{pull}@{at}")
 }
 
+fn github_close_issue(number: u64, completed: bool) -> Value {
+    let (state, reason) = if completed {
+        ("closed", json!("completed"))
+    } else {
+        ("open", Value::Null)
+    };
+    json!({"body": {
+        "number": number, "state": state, "state_reason": reason,
+        "user": null, "author_association": "NONE",
+    }})
+}
+
 fn merged_close_answers() -> Value {
     let pull = json!({
         "number": 7, "state": "closed", "title": "work", "merged_at": MERGED_CLOSE_AT,
@@ -8078,6 +8090,7 @@ fn merged_close_answers() -> Value {
     });
     json!({
         "repos/o/r/actions/workflows?per_page=100&page=1": {"body": {"total_count": 0, "workflows": []}},
+        "repos/o/r/issues/1": github_close_issue(1, true),
         MERGED_CLOSE_LIST: {"body": [pull.clone()]},
         "repos/o/r/pulls/7": {"body": pull},
         "graphql number=7 cursor=": pull_seven_timeline(),
@@ -8353,8 +8366,14 @@ fn a_merged_hosted_lane_whose_work_left_nothing_on_its_host_is_closed_at_lane_ex
     world.plant_gh(Value::Object(
         [7, 9, 10].into_iter().map(timeline).collect(),
     ));
-    world.plant_linear(&items, "", None);
-    lane_driver!(server, fleet, readers, driver);
+    let tracker = world.plant_linear(&items, "", None).join("linear.sh");
+    lane_driver!(
+        server,
+        fleet,
+        readers,
+        driver,
+        &[("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap())]
+    );
     driver.scripts = world.scripts.clone();
     for (item, key) in [
         ("KEN-1", "o/r#7"),
@@ -8474,7 +8493,14 @@ fn a_finished_hosted_close_reports_evidence_when_its_tracker_comment_is_unknown(
         description,
         Some(json!({"exit": 1, "stderr": "linear-http: write=unconfirmed"})),
     );
-    lane_driver!(server, fleet, readers, driver);
+    let tracker = tracker_dir.join("linear.sh");
+    lane_driver!(
+        server,
+        fleet,
+        readers,
+        driver,
+        &[("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap())]
+    );
     driver.scripts = world.scripts.clone();
     driver.baseline.apply(Change::Set {
         kind: "merged".into(),
@@ -8501,15 +8527,10 @@ fn a_finished_hosted_close_reports_evidence_when_its_tracker_comment_is_unknown(
     assert_eq!(comments.lines().count(), 1);
 }
 
-/// A merged hosted lane read at work is closed once its work left its host:
-/// a GitHub issue's lane, its pane on the fleet server drawn at the
-/// harness's working hint and its provider's status verb reading it
-/// running, the GitHub duty's merged row standing and the worktree absent.
-/// The watch keeps the lane open until the exact receipt is readable.
-/// The close takes that delivery, stops its harness through the provider and
-/// records the merge as the lane's cycle: `lane-closed` with its archive
-/// line, `kept=none` where no archive root is set; the next pass, the same
-/// screen, asks nothing again.
+/// A working hosted lane stays running after its first landing merges
+/// and leaves an exact receipt while its GitHub issue is open. Once the
+/// tracker reports completion, the same screen can close the lane,
+/// recording the merge and stopping the harness through the provider.
 #[test]
 fn a_merged_hosted_lane_read_working_is_closed_once_its_work_left_its_host() {
     let dir = tempfile::tempdir().unwrap();
@@ -8518,26 +8539,35 @@ fn a_merged_hosted_lane_read_working_is_closed_once_its_work_left_its_host() {
     let pane = server.open_window(
         "gh-1",
         dir.path(),
-        "printf '✻ Working… (esc to interrupt)\\n'; exec sleep 600",
+        "printf 'Second landing\\n✻ Working… (esc to interrupt)\\n'; exec sleep 600",
     );
+    await_drawn(&server, &pane, "esc to interrupt");
     let (world, host) = HostedWorld::ssh(dir.path(), &server, &fleet, &["issue-1"]);
     // The pass's read and the close's judge read it running until the
     // close's stop ends its group; its worktree left the host.
-    let _lane = host.lead("issue-1", "claude");
+    let group = host.lead("issue-1", "claude");
     let gitfile = host.lane_root("issue-1").join(".git");
     let gitbytes = std::fs::read(&gitfile).unwrap();
     std::fs::write(&gitfile, "unreadable worktree link\n").unwrap();
     let root = host.lane_root("issue-1").display().to_string();
     let mut lane = hosted_lane(dir.path(), "issue-1", "gh-1", &root);
     lane["repo"] = json!("o/r");
+    lane["tracker"] = json!("github");
     lane["launch"] = json!({"pane": pane, "server": server.pid});
     lane["session_since"] = json!(MERGED_CLOSE_SESSION);
     lane["launch_attempt"] = json!(close_out_attempt("issue-1"));
     fleet.set_lanes(vec![lane]);
     let state = fleet.read();
-    world.plant_gh(json!({"graphql number=7 cursor=": pull_seven_timeline()}));
+    let plant_issue = |completed| {
+        world.plant_gh(json!({
+            "graphql number=7 cursor=": pull_seven_timeline(),
+            "repos/o/r/issues/1": github_close_issue(1, completed),
+        }));
+    };
+    plant_issue(true);
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = world.scripts.clone();
+    driver.gh = world.gh();
     driver.baseline.apply(Change::Set {
         kind: "merged".into(),
         identity: "issue-1".into(),
@@ -8566,6 +8596,26 @@ fn a_merged_hosted_lane_read_working_is_closed_once_its_work_left_its_host() {
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::write(support::item_record(&state_dir, "issue-1"), "{}").unwrap();
     remove_close_out_state(&fleet, &state_dir, "issue-1", "o/r#7");
+    plant_issue(false);
+    let working = driver.pass(&state);
+    let calls = world.host_log();
+    assert_eq!(
+        fleet.read().lanes[0].status,
+        state::LaneStatus::Running,
+        "the open item is still on its second landing: {:?} {calls:?}",
+        lines(&working)
+    );
+    assert_eq!(working.failed, None, "{:?}", lines(&working));
+    assert_eq!(closes(&fleet, "issue-1"), 0);
+    assert!(live(group.pid()), "the provider's harness is still running");
+    assert!(
+        calls.iter().all(|line| {
+            !line.contains(" stop --item issue-1") && !line.contains(" close --item issue-1")
+        }),
+        "{calls:?}"
+    );
+
+    plant_issue(true);
     let first = driver.pass(&state);
     assert_eq!(
         lines(&first),
@@ -8617,10 +8667,14 @@ fn a_hosted_handoff_read_is_skipped_after_a_same_pass_close() {
         let root = host.lane_root("issue-1");
         let mut lane = hosted_lane(dir.path(), "issue-1", "gh-1", root.to_str().unwrap());
         lane["repo"] = json!("o/r");
+        lane["tracker"] = json!("github");
         lane["harness"] = json!("codex");
         lane["session_since"] = json!("2026-09-20T11:00:00Z");
         fleet.set_lanes(vec![lane]);
-        world.plant_gh(json!({"graphql number=7 cursor=": pull_seven_timeline()}));
+        world.plant_gh(json!({
+            "graphql number=7 cursor=": pull_seven_timeline(),
+            "repos/o/r/issues/1": github_close_issue(1, true)
+        }));
 
         let provider = world.scripts.join("provider");
         let ssh = world.scripts.join("ssh-provider");
@@ -8651,6 +8705,7 @@ exec '{ssh}' "$@"
 
         lane_driver!(server, fleet, readers, driver);
         driver.scripts = world.scripts.clone();
+        driver.gh = world.gh();
         if close {
             let first = driver.pass(&fleet.read());
             assert!(event_lines(&first).is_empty() && first.failed.is_none(), "{first:?}");
@@ -9235,6 +9290,7 @@ fn hosted_idle_close_out(first: FirstCloseOut) {
     let mut lane = hosted_lane(dir.path(), "issue-1", "gh-1", root.to_str().unwrap());
     lane["harness"] = json!("codex");
     lane["repo"] = json!("o/r");
+    lane["tracker"] = json!("github");
     lane["launch"] = json!({"pane": pane, "server": server.pid});
     lane["session_since"] = json!("2026-09-20T11:00:00Z");
     lane["launch_attempt"] = json!(close_out_attempt("issue-1"));
@@ -9264,9 +9320,13 @@ exec '{ssh}' "$@"
             ),
         );
     }
-    world.plant_gh(json!({"graphql number=7 cursor=": pull_seven_timeline()}));
+    world.plant_gh(json!({
+        "graphql number=7 cursor=": pull_seven_timeline(),
+        "repos/o/r/issues/1": github_close_issue(1, true)
+    }));
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = world.scripts.clone();
+    driver.gh = world.gh();
     let merged = clock::epoch_secs("2026-09-20T11:20:00Z").unwrap();
     let merge_row = |value: String| Change::Set {
         kind: "merged".into(),
@@ -9386,8 +9446,14 @@ fn a_finished_hosted_close_uses_the_latest_eligible_merge() {
         "graphql number=7 cursor=": pull_seven_timeline(),
         "graphql number=8 cursor=": earlier,
     }));
-    world.plant_linear(&["KEN-1"], "", None);
-    lane_driver!(server, fleet, readers, driver);
+    let tracker = world.plant_linear(&["KEN-1"], "", None).join("linear.sh");
+    lane_driver!(
+        server,
+        fleet,
+        readers,
+        driver,
+        &[("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap())]
+    );
     driver.scripts = world.scripts.clone();
     let latest = clock::epoch_secs("2026-09-20T11:20:00Z").unwrap();
     let older = clock::epoch_secs("2026-09-20T11:19:00Z").unwrap();
@@ -9423,6 +9489,7 @@ fn a_merge_before_the_launch_leaves_a_working_hosted_lane_open() {
     let root = host.lane_root("issue-1").display().to_string();
     let mut lane = hosted_lane(dir.path(), "issue-1", "gh-1", &root);
     lane["repo"] = json!("o/r");
+    lane["tracker"] = json!("github");
     lane["launch"] = json!({"pane": pane, "server": server.pid});
     lane["launched_at"] = json!("2026-09-20T11:20:01Z");
     lane["launch_attempt"] = json!(close_out_attempt("issue-1"));
@@ -9431,6 +9498,7 @@ fn a_merge_before_the_launch_leaves_a_working_hosted_lane_open() {
     world.plant_gh(merged_close_answers());
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = world.scripts.clone();
+    driver.gh = world.gh();
     assert!(read_close_merges(&fleet, &mut driver, world.gh()).is_empty());
     assert_eq!(driver.baseline.get("merged", "issue-1"), None);
 
@@ -9505,6 +9573,7 @@ fn hosted_exit_after_an_earlier_merge(
     let root = host.lane_root(item).display().to_string();
     let mut lane = hosted_lane(dir.path(), item, "gh-1", &root);
     lane["repo"] = json!("o/r");
+    lane["tracker"] = json!("github");
     lane["launched_at"] = json!(MERGED_CLOSE_SESSION);
     lane["session_since"] = json!("2026-09-20T11:30:00Z");
     let mut answers = merged_close_answers();
@@ -9534,6 +9603,7 @@ fn hosted_exit_after_an_earlier_merge(
     world.plant_gh(answers);
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = world.scripts.clone();
+    driver.gh = world.gh();
     let mut events = read_close_merges(&fleet, &mut driver, world.gh());
     let delivery = dated_close_merge("o/r#7");
     if let Some(repo) = competing_repo {
@@ -9754,6 +9824,7 @@ fn a_local_merge_delivers_only_the_lane_launched_by_its_merge_time() {
         &worktree,
     );
     lane["repo"] = json!("o/r");
+    lane["tracker"] = json!("github");
     lane["launched_at"] = json!("2026-09-20T11:20:01Z");
     lane["launch_attempt"] = json!(close_out_attempt("issue-1"));
     fleet.set_lanes(vec![lane.clone()]);
@@ -9778,6 +9849,7 @@ fn a_local_merge_delivers_only_the_lane_launched_by_its_merge_time() {
     std::fs::write(support::item_record(state_dir, "issue-1"), "{}").unwrap();
     remove_close_out_state(&fleet, state_dir, "issue-1", "o/r#7");
     let gh = dir.path().join("bin/gh");
+    driver.gh = gh.clone();
     assert!(read_close_merges(&fleet, &mut driver, gh.clone()).is_empty());
     assert_eq!(driver.baseline.get("merged", "issue-1"), None);
 
@@ -9874,8 +9946,8 @@ fn a_local_merge_delivers_only_the_lane_launched_by_its_merge_time() {
         .rev()
         .find(|row| row["kind"] == "close" && row["item"] == "issue-1")
         .unwrap();
-    assert_eq!(close["disposition"], "ended", "{close}");
-    assert_eq!(close["source"], "merged", "{close}");
+    assert_eq!(close["verdict"], "completed", "{close}");
+    assert_eq!(close["source"], "close-lane", "{close}");
     assert!(!live(identity.pid), "the harness was ended");
     let after = charges(&fleet);
     assert_eq!(
@@ -10038,6 +10110,7 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
         &idle_worktree,
     );
     one["repo"] = json!("o/r");
+    one["tracker"] = json!("github");
     one["session_since"] = json!(MERGED_CLOSE_SESSION);
     one["launch_attempt"] = json!(close_out_attempt("issue-1"));
     let mut two = lane_record(
@@ -10050,6 +10123,7 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
         &exited_worktree,
     );
     two["repo"] = json!("o/r");
+    two["tracker"] = json!("github");
     two["session_since"] = json!(MERGED_CLOSE_SESSION);
     two["launch_attempt"] = json!(close_out_attempt("issue-2"));
     two["account"] = json!("/home/me/.fclaude");
@@ -10079,6 +10153,8 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
         json!({
             "graphql number=7 cursor=": pull_seven_timeline(),
             "graphql number=8 cursor=": eight,
+            "repos/o/r/issues/1": github_close_issue(1, true),
+            "repos/o/r/issues/2": github_close_issue(2, true)
         })
         .to_string(),
     )
@@ -10094,6 +10170,7 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
     );
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = scripts;
+    driver.gh = dir.path().join("bin/gh");
     let merge = |driver: &mut LaneDriver<'_>, item: &str, merged: &str| {
         driver.baseline.apply(Change::Set {
             kind: "merged".into(),
@@ -10259,8 +10336,14 @@ fn a_finished_hosted_close_the_tracker_hold_deferred_is_retried_while_its_line_s
     fleet.set_lanes(vec![one]);
     let state = fleet.read();
     world.plant_gh(json!({"graphql number=7 cursor=": pull_seven_timeline()}));
-    world.plant_linear(&["KEN-1"], "", None);
-    lane_driver!(server, fleet, readers, driver);
+    let tracker = world.plant_linear(&["KEN-1"], "", None).join("linear.sh");
+    lane_driver!(
+        server,
+        fleet,
+        readers,
+        driver,
+        &[("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap())]
+    );
     driver.now = clock::epoch_secs("2026-09-20T11:30:00Z").unwrap();
     driver.scripts = world.scripts.clone();
     driver.baseline.apply(Change::Set {
@@ -10328,7 +10411,14 @@ fn a_failed_finished_hosted_close_is_retried_without_repeating_the_exit_event() 
     lane["mail_root"] = json!(host.lane_root("KEN-1").display().to_string());
     fleet.set_lanes(vec![lane]);
     let state = fleet.read();
-    lane_driver!(server, fleet, readers, driver);
+    let tracker = world.plant_linear(&["KEN-1"], "", None).join("linear.sh");
+    lane_driver!(
+        server,
+        fleet,
+        readers,
+        driver,
+        &[("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap())]
+    );
     driver.scripts = world.scripts.clone();
     driver.baseline.apply(Change::Set {
         kind: "merged".into(),

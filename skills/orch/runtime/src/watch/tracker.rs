@@ -46,7 +46,7 @@ use crate::ops::{
     self, CloseIdentity, CloseLane, CloseMode, CloseOwnedResources, Request, Terminal, admission,
     boxes,
 };
-use crate::settings::Settings;
+use crate::settings::{ReadSettings, Settings};
 use crate::state::{self, CycleRow, FleetState, Lane, LaneStatus, TerminalVerdict};
 use crate::verify::wire::Nullable;
 use crate::watch::{Body, Change, Event, Produced, Tick};
@@ -827,7 +827,7 @@ pub(crate) struct CloseRead<'a> {
 
 impl<'a> CloseRead<'a> {
     pub(crate) fn new(
-        settings: &'a Settings,
+        reads: &'a ReadSettings,
         lane: &'a Lane,
         primary: bool,
         mode: &CloseMode,
@@ -843,7 +843,7 @@ impl<'a> CloseRead<'a> {
         };
         Self {
             linear: Linear {
-                cli: &settings.reads.tracker_cli,
+                cli: &reads.tracker_cli,
             },
             item: &lane.item,
             settlement,
@@ -965,6 +965,63 @@ pub(crate) enum VerdictUnread {
     Linear(Error),
 }
 
+pub(super) fn running_verdict(
+    reads: &ReadSettings,
+    gh: &Path,
+    lane: &Lane,
+) -> std::result::Result<TerminalState, VerdictUnread> {
+    let tracker = tracker_of(
+        lane.tracker.as_deref().filter(|word| !word.is_empty()),
+        &lane.item,
+    );
+    let read = CloseRead::new(reads, lane, tracker == "linear", &CloseMode::Close);
+    assignment_verdict(&read, gh, lane, tracker, lane.repo.as_deref())
+}
+
+pub(crate) fn assignment_verdict(
+    read: &CloseRead<'_>,
+    gh: &Path,
+    lane: &Lane,
+    tracker: &str,
+    repo: Option<&str>,
+) -> std::result::Result<TerminalState, VerdictUnread> {
+    let primary = lane_verdict(read, gh, lane, tracker, repo, false)?;
+    if primary == TerminalState::Open {
+        return Ok(primary);
+    }
+    for carried in &lane.carried {
+        let ended = match tracker_of(carried.tracker.as_deref(), &carried.item) {
+            "linear" => {
+                let node = read
+                    .read()
+                    .map_err(VerdictUnread::Linear)?
+                    .node(&carried.item)
+                    .ok_or(VerdictUnread::Cause("carried-item-unread"))?;
+                if node.state.kind.is_empty() {
+                    return Err(VerdictUnread::Cause("no-state-type"));
+                }
+                finished(&node.state.kind)
+            }
+            "github" => github::terminal_of(
+                &github::handle(gh),
+                &Lane {
+                    item: carried.item.clone(),
+                    repo: carried.repo.clone(),
+                    ..lane.clone()
+                },
+            )
+            .map_err(|_| VerdictUnread::Cause("carried-item-unread"))?
+            .verdict()
+            .is_some(),
+            _ => return Err(VerdictUnread::Cause("carried-tracker-unknown")),
+        };
+        if !ended {
+            return Ok(TerminalState::Open);
+        }
+    }
+    Ok(primary)
+}
+
 /// One lane's item judged for the close (`close-lane`): its retained pull
 /// request waits first where `waits` (a parked record, a `pending_pr`, a
 /// parked status naming none), an open one holding the item open; then its
@@ -974,12 +1031,13 @@ pub(crate) enum VerdictUnread {
 /// refusal names it.
 pub(crate) fn lane_verdict(
     read: &CloseRead<'_>,
+    gh: &Path,
     lane: &Lane,
     tracker: &str,
     repo: Option<&str>,
     waits: bool,
 ) -> std::result::Result<TerminalState, VerdictUnread> {
-    let gh = github::handle(Path::new("gh"));
+    let gh = github::handle(gh);
     let mut boxes = false;
     if waits {
         let record = lane

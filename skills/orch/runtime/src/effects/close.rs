@@ -11,7 +11,7 @@
 //! sandbox with its disk kept and records the park. Retries use the held
 //! disposition and effects already recorded.
 
-use agent_runtime::record::Locking;
+use agent_runtime::record::{Document, Locking};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 
@@ -247,8 +247,27 @@ fn verdict(
     lane: &Lane,
     who: &Identity,
     waits: bool,
+    assignment: bool,
 ) -> Result<TerminalState> {
-    tracker::lane_verdict(read, lane, &who.tracker, who.repo.as_deref(), waits).map_err(|error| {
+    let state = if assignment {
+        tracker::assignment_verdict(
+            read,
+            Path::new("gh"),
+            lane,
+            &who.tracker,
+            who.repo.as_deref(),
+        )
+    } else {
+        tracker::lane_verdict(
+            read,
+            Path::new("gh"),
+            lane,
+            &who.tracker,
+            who.repo.as_deref(),
+            waits,
+        )
+    };
+    state.map_err(|error| {
         let (cause, detail) = match error {
             VerdictUnread::Cause(cause) => (cause, None),
             VerdictUnread::Linear(error) => {
@@ -282,6 +301,7 @@ fn terminal(state: TerminalState) -> Option<Terminal> {
 }
 
 struct LaneSnapshot {
+    doc: Document,
     lane: Lane,
     socket: Option<PathBuf>,
     intents: Vec<Intent>,
@@ -346,6 +366,7 @@ fn read_lane(path: &Path, item: &str, watch: Option<PathBuf>) -> Result<LaneSnap
                 sockets.fallback().first().cloned()
             };
             Ok(LaneSnapshot {
+                doc: snapshot.doc,
                 lane: (*lane).clone(),
                 socket,
                 intents: fleet.intents,
@@ -371,6 +392,7 @@ pub fn close_lane(
     clock: &dyn Clock,
 ) -> Result<Closed> {
     let LaneSnapshot {
+        doc,
         lane,
         socket,
         intents,
@@ -378,7 +400,8 @@ pub fn close_lane(
         phase,
     } = read_lane(path, &r.item, super::fleet_reach(settings)?.socket)?;
     let who = Identity::of(&lane, &r.identity)?;
-    if (r.require_merge || r.recover_close_out) && r.mode != CloseMode::Close {
+    let requires_merge = r.require_merge || r.recover_close_out;
+    if requires_merge && !matches!(r.mode, CloseMode::Close | CloseMode::IfTerminal) {
         return Err(refused(
             "request-invalid",
             &[("item", &r.item), ("requires", "full-close")],
@@ -410,20 +433,24 @@ pub fn close_lane(
     }
     let mut prechecked = None;
     let read = CloseRead::new(
-        settings,
+        &settings.reads,
         &lane,
         who.may_have_linear_primary(&r.item),
-        &r.mode,
+        if requires_merge {
+            &CloseMode::Close
+        } else {
+            &r.mode
+        },
     );
     let asked = match &r.mode {
         CloseMode::TerminalState => {
-            let state = verdict(&read, &lane, &who, true)?;
+            let state = verdict(&read, &lane, &who, true, false)?;
             let mut closed = answer(Word::State, Some(lane.status));
             closed.state = Some(state.word());
             return Ok(closed);
         }
         CloseMode::IfTerminal => {
-            let state = verdict(&read, &lane, &who, true)?;
+            let state = verdict(&read, &lane, &who, true, requires_merge)?;
             if state == TerminalState::Open {
                 return Err(refused("item-open", &[("item", &r.item)]));
             }
@@ -495,9 +522,8 @@ pub fn close_lane(
             }
         }
     }
-    // Before any provider read or stop: the close transition refuses the
-    // same, but only after the running lane's provider stop.
-    crate::ops::lane::refuse_other_close(path, &intents, &r.item, asked)?;
+    let replace_preservation =
+        ops::lane::preservation_keep_handoff(path, &doc, &intents, &lane, asked, env)?;
     let scripts = crate::watch::overseer::scripts_dir(&settings.roots.project);
     let host = hosted::host_of(&lane).to_owned();
     let caps = if host == "local" {
@@ -512,14 +538,17 @@ pub fn close_lane(
     };
     let open = intents
         .iter()
-        .find(|i| i.open() && i.op == agent_runtime::intent::EffectOp::CloseResources)
+        .find(|i| {
+            replace_preservation.is_none()
+                && i.open()
+                && i.op == agent_runtime::intent::EffectOp::CloseResources
+        })
         .map(|intent| Ok::<_, Error>((intent, state::LaneMembers::of(path, intent)?)))
         .transpose()?;
     let retry_mail_guard = open
         .as_ref()
         .map(|(_, members)| members)
         .is_some_and(|members| members.mail_guard == Some(true));
-    let requires_merge = r.require_merge || r.recover_close_out;
     let legacy_exit = r.require_merge
         && !r.recover_close_out
         && matches!(caps.stop, Some(StopKind::Window | StopKind::Verb))
@@ -553,6 +582,7 @@ pub fn close_lane(
         close_attempt: RefCell::new(None),
         legacy_exit,
         retry_close,
+        replace_preservation,
         phase,
         admitted_intent: RefCell::new(None),
         carried_merge: None,
@@ -560,6 +590,14 @@ pub fn close_lane(
         legacy_recovery: RefCell::new(None),
         admits: true,
     };
+    if replace_preservation.is_some() {
+        // Preservation follows the full close's harness-end proof. Bind
+        // the keep to that attempt before replacing its intent.
+        close
+            .close_attempt
+            .replace(Some(state::CloseAttempt::independent(&lane)));
+        return close.persist(Ground::Keep(None), Landing::default());
+    }
     if let Some((intent, members)) = open
         && (members.close_attempt.is_some()
             || matches!(r.mode, CloseMode::Close | CloseMode::IfTerminal) && !legacy_exit)
@@ -785,7 +823,7 @@ pub(crate) fn owned_landing_with_github(
     // the host's own line and holds the close on its failure.
     let caps = Capabilities::local();
     let read = CloseRead::new(
-        settings,
+        &settings.reads,
         &lane,
         who.may_have_linear_primary(&r.item),
         &asked.mode,
@@ -814,6 +852,7 @@ pub(crate) fn owned_landing_with_github(
         close_attempt: RefCell::new(None),
         legacy_exit: false,
         retry_close: None,
+        replace_preservation: None,
         phase,
         admitted_intent: RefCell::new(None),
         carried_merge: carried.as_ref().map(|proof| proof.key.clone()),
@@ -969,6 +1008,7 @@ struct Close<'a> {
     close_attempt: RefCell<Option<state::CloseAttempt>>,
     legacy_exit: bool,
     retry_close: Option<&'a str>,
+    replace_preservation: Option<&'a str>,
     phase: Option<ops::cycle::PhaseWindow>,
     admitted_intent: RefCell<Option<String>>,
     /// The merge of this phase a direct `close-owned-resources` request
@@ -1134,8 +1174,10 @@ impl Close<'_> {
     }
 
     fn close_verdict(&self) -> Result<TerminalState> {
-        self.prechecked
-            .map_or_else(|| verdict(&self.read, self.lane, &self.who, false), Ok)
+        self.prechecked.map_or_else(
+            || verdict(&self.read, self.lane, &self.who, false, false),
+            Ok,
+        )
     }
 
     /// A Claude cloud session, which nothing here stops: the item's files
@@ -2594,6 +2636,7 @@ impl Close<'_> {
         identity.mail_guard = self.mail_guard.get();
         identity.close_attempt = self.close_attempt.borrow().clone();
         identity.retry_close = retry_close;
+        identity.replace_preservation = self.replace_preservation.map(str::to_owned);
         identity.checklist_pending = checklist_pending;
         identity.box_gap_comment = landing.comment.clone();
         identity.delivery_proof = self.delivery_proof.borrow().clone();
