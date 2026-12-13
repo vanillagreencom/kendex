@@ -1356,7 +1356,15 @@ fn nested_hosted_claude_cannot_record_the_leads_turn_or_handoff() {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HostedCall {
+    Lead,
+    Nested,
+    ImmediateChild,
+}
+
 fn nested_hosted_turn(harness: &str, usage: &Value, retained_shell: bool) {
+    use HostedCall::{ImmediateChild, Lead, Nested};
     let world = World::launched();
     let identity = world.root.join("identity");
     let launches = world.common().join("lane-launch");
@@ -1369,7 +1377,7 @@ fn nested_hosted_turn(harness: &str, usage: &Value, retained_shell: bool) {
     let harness_program = world.root.join(harness);
     copy_executable(Path::new("/bin/sh"), &harness_program);
     let shell = r#""$@"; result=$?; exit "$result""#;
-    let run = |nested: bool, args: &[&str], payload: &str| {
+    let run = |caller: HostedCall, args: &[&str], payload: &str| {
         let mut lead = program(agent_runtime());
         lead.args(["process", "lead", "--file"])
             .arg(&identity)
@@ -1379,10 +1387,11 @@ fn nested_hosted_turn(harness: &str, usage: &Value, retained_shell: bool) {
             lead.args(["/bin/bash", "-c", shell, "launch"]);
         }
         lead.arg(&harness_program).args(["-c", shell, "lead"]);
-        if nested {
-            lead.args(["/bin/sh", "-c", shell, "shell-tool"])
-                .arg(&harness_program)
-                .args(["-c", shell, "nested"]);
+        if matches!(caller, Nested) {
+            lead.args(["/bin/sh", "-c", shell, "shell-tool"]);
+        }
+        if matches!(caller, Nested | ImmediateChild) {
+            lead.arg(&harness_program).args(["-c", shell, "nested"]);
         }
         lead.arg(binary()).arg("--no-private-env");
         world.run_in(
@@ -1413,8 +1422,8 @@ fn nested_hosted_turn(harness: &str, usage: &Value, retained_shell: bool) {
     std::os::unix::fs::symlink(binary(), &runtime).unwrap();
     world.report("reported", "notice");
 
-    let nested_stop = run(true, &[], &of_session("nested", json!({})));
-    let nested_mark = run(true, &[], &stop("nested"));
+    let nested_stop = run(Nested, &[], &of_session("nested", json!({})));
+    let nested_mark = run(Nested, &[], &stop("nested"));
     assert!(
         lane_turn_rows(&world).is_empty(),
         "nested Stop wrote lane rows: {:?}",
@@ -1424,8 +1433,8 @@ fn nested_hosted_turn(harness: &str, usage: &Value, retained_shell: bool) {
     for out in [
         nested_stop,
         nested_mark,
-        run(true, &["prompt"], &prompt("nested")),
-        run(true, &["halt"], &tool("nested")),
+        run(Nested, &["prompt"], &prompt("nested")),
+        run(Nested, &["halt"], &tool("nested")),
         world.turn(harness, &[], &stop("unrelated")),
     ] {
         assert_eq!(
@@ -1434,19 +1443,27 @@ fn nested_hosted_turn(harness: &str, usage: &Value, retained_shell: bool) {
         );
     }
     assert!(lane_turn_rows(&world).is_empty());
+    let nested = run(ImmediateChild, &[], &stop("immediate-child"));
+    assert_eq!(
+        (nested.code, nested.stdout.as_str(), nested.stderr.as_str()),
+        (0, "", ""),
+        "immediate child of {harness}, retained_shell={retained_shell}",
+    );
+    assert!(lane_turn_rows(&world).is_empty());
+    assert!(!world.lane_box().join("handoff-told").exists());
 
     let settings = world.lane.join("kendex.settings.toml");
     fs::create_dir(&settings).unwrap();
-    let unread = run(true, &[], &stop("nested"));
+    let unread = run(Nested, &[], &stop("nested"));
     fs::remove_dir(&settings).unwrap();
     assert_eq!(unread.code, 0, "{}", unread.stderr);
     assert_eq!(unread.first(), "lane-mail-check: lane-lead=unread");
     assert!(lane_turn_rows(&world).is_empty());
     assert!(!world.lane_box().join("handoff-told").exists());
 
-    assert_eq!(run(false, &["halt"], &tool("lead")).code, 0);
-    assert_eq!(run(false, &["prompt"], &prompt("lead")).code, 0);
-    let lead_mark = run(false, &[], &stop("lead"));
+    assert_eq!(run(Lead, &["halt"], &tool("lead")).code, 0);
+    assert_eq!(run(Lead, &["prompt"], &prompt("lead")).code, 0);
+    let lead_mark = run(Lead, &[], &stop("lead"));
     assert_eq!(
         lead_mark.code, 2,
         "{harness} retained_shell={retained_shell}: {}",
@@ -1479,7 +1496,7 @@ fn nested_hosted_turn(harness: &str, usage: &Value, retained_shell: bool) {
     let record: Value =
         serde_json::from_str(&fs::read_to_string(item_record(&state_dir, ITEM)).unwrap()).unwrap();
     assert_eq!(record["handoff"]["context"]["source"]["session_id"], "lead");
-    assert_eq!(run(false, &[], &stop("lead")).code, 0);
+    assert_eq!(run(Lead, &[], &stop("lead")).code, 0);
     let rows = lane_turn_rows(&world);
     assert_eq!(
         rows.iter()
@@ -1734,6 +1751,22 @@ fn a_new_session_in_the_lanes_own_harness_is_handed_its_mail_and_kept_on_its_ite
     let out = world.mail("claude", &[], &of_session("s4", json!({})));
     assert_eq!(out.first(), "lane-mail-check: unread=1", "{}", out.stderr);
     assert_eq!(world.cursor(), "2");
+}
+
+#[test]
+fn an_unbound_local_lane_with_an_unreadable_start_leaves_its_mail_and_rows_untouched() {
+    let world = World::launched();
+    world.bind_here(None, "unreadable-start");
+    world.direct("d1", "rebase", false);
+    let cursor = world.cursor();
+
+    let out = world.mail("claude", &[], &of_session("s1", json!({})));
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.first(), "lane-mail-check: lane-lead=unread");
+    assert!(out.stderr.lines().any(|line| line == "start-form"));
+    assert_eq!(world.cursor(), cursor);
+    assert!(lane_turn_rows(&world).is_empty());
+    assert!(!world.lane_box().join("handoff-told").exists());
 }
 
 #[test]

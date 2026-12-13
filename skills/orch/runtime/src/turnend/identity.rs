@@ -278,6 +278,10 @@ impl Lane {
         let launch = match served {
             Reading::Live(launch) => launch,
             Reading::Gone => return Ok(Seat::Elsewhere),
+            Reading::Unreadable { cause } if bound.is_none() => {
+                turn.note(&Said::LaneLeadUnjudged, cause);
+                return Ok(Seat::Elsewhere);
+            }
             Reading::Unreadable { cause } => {
                 turn.note(&Said::LaneProcess(cause), "");
                 return Ok(Seat::Lead);

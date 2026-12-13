@@ -1293,18 +1293,35 @@ impl Drop for Group {
 }
 
 /// The verb run as [`TurnWorld::turn`] runs it on `payload`, inside a group
-/// a lead made and recorded at `file`, as a harness runs its hook in its own
-/// group: the leader is `bash`, with a member beside the verb, which writes
-/// its answer under the root and marks it done, then waits on the member.
-fn turn_in_group(world: &TurnWorld, lane: &Path, file: &Path, payload: &str) -> Group {
+/// a lead made and recorded at `file`. The launch leads a member beside the
+/// verb and waits on it after the hook returns. A second harness can serve
+/// the hook instead of the lead.
+fn turn_in_group(
+    world: &TurnWorld,
+    lane: &Path,
+    file: &Path,
+    payload: &str,
+    nested: bool,
+) -> Group {
     let input = world.root.join("payload.json");
     fs::write(&input, payload).unwrap();
     let line = r#"sleep 600 >/dev/null 2>&1 & printf '%s\n' "$!" > "$1/member"; shift; "$@" < "$TURN_PAYLOAD" > "$TURN_OUT" 2> "$TURN_ERR"; printf 'done\n' > "$TURN_DONE"; wait"#;
-    let leader = program(agent_runtime())
+    let harness = world.root.join("claude");
+    copy_executable(Path::new("/bin/bash"), &harness);
+    let mut launch = program(agent_runtime());
+    launch
         .args(["process", "lead", "--file"])
         .arg(file)
-        .args(["--", "bash", "-c", line, "lane"])
-        .arg(&world.root)
+        .arg("--")
+        .arg(&harness)
+        .args(["-c", line, "lane"])
+        .arg(&world.root);
+    if nested {
+        launch
+            .arg(&harness)
+            .args(["-c", r#""$@"; exit $?"#, "nested"]);
+    }
+    let leader = launch
         .arg(binary())
         .args(["--no-private-env", "turn-end", "--hook-dir"])
         .arg(world.hooks("claude"))
@@ -1330,10 +1347,14 @@ fn turn_in_group(world: &TurnWorld, lane: &Path, file: &Path, payload: &str) -> 
 }
 
 /// What the verb inside the group answered, once it marked itself done.
-fn group_answer(world: &TurnWorld) -> TurnOut {
+fn group_answer(world: &TurnWorld, group: &mut Group) -> TurnOut {
     let done = world.root.join("turn.done");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !done.exists() {
+        assert!(
+            group.leader.try_wait().unwrap().is_none(),
+            "the group ended before the hook answered"
+        );
         assert!(
             std::time::Instant::now() < deadline,
             "the turn end inside the group never finished"
@@ -1389,7 +1410,7 @@ fn a_hosted_lanes_switch_stops_only_a_predecessor_whose_group_holds_this_turn_en
             .spawn()
             .unwrap(),
     );
-    let mut group = turn_in_group(&world, &lane, &file, &payload);
+    let mut group = turn_in_group(&world, &lane, &file, &payload, false);
     let member = group_member(&world);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while group.leader.try_wait().unwrap().is_none() {
@@ -1469,6 +1490,28 @@ fn a_hosted_lanes_switch_stops_only_a_predecessor_whose_group_holds_this_turn_en
     assert!(read(&item_path(&lane))["handoff"].is_null());
 }
 
+#[test]
+fn a_nested_hosted_model_switch_leaves_the_leads_record_and_process_alone() {
+    let world = TurnWorld::new();
+    let file = world.root.join("lane-host-pid");
+    let lane = hosted_lane(&world, &file);
+    let mut payload: Value =
+        serde_json::from_str(&switched("nested", Some("claude-sonnet-4-5"))).unwrap();
+    payload["source"] = json!("resume");
+    let mut group = turn_in_group(&world, &lane, &file, &payload.to_string(), true);
+    let out = group_answer(&world, &mut group);
+    assert_eq!((out.stdout.as_str(), out.stderr.as_str()), ("", ""));
+    assert!(
+        !item_path(&lane).exists(),
+        "the nested switch wrote the item record"
+    );
+    assert!(
+        !stop_log(&lane).exists(),
+        "the nested switch started a stop"
+    );
+    assert!(group.leader.try_wait().unwrap().is_none());
+}
+
 /// A hosted lane's switch inside its group whose handoff cannot be written,
 /// or whose stop's job cannot start, is handed to the session with the
 /// step's words, and the group stands.
@@ -1509,9 +1552,9 @@ fn a_hosted_lanes_switch_whose_handoff_or_stop_cannot_start_stops_nothing() {
         assert!(init.status.success(), "{case}: init: {}", stderr(&init));
         plant(&lane);
         let payload = switched(SESSION, Some("claude-sonnet-4-5"));
-        let _group = turn_in_group(&world, &lane, &file, &payload);
+        let mut group = turn_in_group(&world, &lane, &file, &payload, false);
         let member = group_member(&world);
-        let out = group_answer(&world);
+        let out = group_answer(&world, &mut group);
         assert_eq!(
             handed(&out),
             format!("lane-mail-check: model-unavailable={cause}"),
