@@ -2265,6 +2265,7 @@ pub struct LaneMembers {
     pub lane_since: Option<String>,
     /// What a launch intent writes on the lane when its outcome confirms.
     pub selection: Option<Selection>,
+    pub(crate) launch_checkout: Option<LaunchCheckout>,
     /// The account a wall relaunch must not run on, canonical, recorded on
     /// the launch intent that refused it. Absent elsewhere.
     pub exclude_account: Option<String>,
@@ -2297,6 +2298,96 @@ pub struct LaneMembers {
     /// The lane status an outcome read when the lane had moved under its
     /// intent.
     pub observed_status: Option<LaneStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LaunchCheckout {
+    pub root: PathBuf,
+    pub common: Option<PathBuf>,
+}
+
+impl LaunchCheckout {
+    pub(crate) fn legacy(
+        lane: &Lane,
+        overseer: &Path,
+        intent: &Intent,
+        view: &Path,
+    ) -> Option<Self> {
+        use crate::archive::resolve;
+
+        let overseer_common = overseer.join(".git");
+        let matches = |root: &Path| crate::effects::seat_view_path(root, &lane.item) == view;
+        let common = lane
+            .extra
+            .get(crate::ops::lane::CHECKOUT_COMMON)
+            .and_then(Value::as_str)
+            .map(Path::new);
+        let current = lane
+            .mail_root
+            .as_deref()
+            .filter(|_| lane.host.is_none())
+            .map(Path::new)
+            .map(resolve);
+        let same_attempt = match lane.launch_attempt() {
+            Some(id) => id == intent.id,
+            None => lane.session_since.as_deref().is_some_and(|since| {
+                intent.extra.get("lane_since").and_then(Value::as_str) == Some(since)
+            }),
+        };
+        let bound_current = current
+            .as_ref()
+            .filter(|root| matches(root) || (same_attempt && view.starts_with(root)))
+            .map(|root| Self {
+                root: root.clone(),
+                common: common.map(Path::to_path_buf),
+            });
+        if let Some(checkout) = bound_current.as_ref().filter(|c| c.common.is_some()) {
+            return Some(checkout.clone());
+        }
+        // A launch replaces this marker in the common Git directory.
+        for common in [common, Some(overseer_common.as_path())]
+            .into_iter()
+            .flatten()
+        {
+            if let agent_runtime::reading::Reading::Live(root) =
+                crate::marker::read_in(common, &lane.item)
+            {
+                let root = resolve(Path::new(&root));
+                // A marker still naming a predecessor proves its root after
+                // release removes the tmp link. The current marker needs the
+                // launch's lineage or its exact proposed view path.
+                if matches(&root)
+                    || (view.starts_with(&root)
+                        && (same_attempt || current.as_ref() != Some(&root))
+                        && root != common.parent().unwrap_or(common))
+                {
+                    return Some(Self {
+                        root,
+                        common: Some(common.to_path_buf()),
+                    });
+                }
+            }
+        }
+        bound_current
+    }
+}
+
+pub(crate) const LAUNCH_CHECKOUT: &str = "launch_checkout";
+pub(crate) const CLEANED_SEAT_VIEWS: &str = "cleaned_seat_views";
+pub(crate) const SEAT_VIEW_CLEANED: &str = "seat_view_cleaned";
+
+pub(crate) fn pending_seat_view(intent: &Intent) -> Option<&Path> {
+    let cleaned_by_close = intent.extra.get(SEAT_VIEW_CLEANED) == Some(&Value::Bool(true));
+    let cleaned_by_rollback = intent.outcome == agent_runtime::protocol::Outcome::Failed
+        && intent
+            .observation
+            .as_ref()
+            .and_then(|o| o.get(SEAT_VIEW_CLEANED))
+            == Some(&Value::Bool(true));
+    intent
+        .seat_view
+        .as_deref()
+        .filter(|_| !cleaned_by_close && !cleaned_by_rollback)
 }
 
 impl LaneMembers {
@@ -2357,6 +2448,7 @@ impl LaneMembers {
         Ok(LaneMembers {
             lane_since: field(path, row, "lane_since")?,
             selection: field(path, row, "selection")?,
+            launch_checkout: field(path, row, LAUNCH_CHECKOUT)?,
             exclude_account: field(path, row, "exclude_account")?,
             close: field(path, row, "close")?,
             close_attempt: field(path, row, "close_attempt")?,
@@ -2384,6 +2476,7 @@ impl LaneMembers {
     pub fn write(&self, row: &mut Document) -> Result<()> {
         put(row, "lane_since", self.lane_since.as_ref())?;
         put(row, "selection", self.selection.as_ref())?;
+        put(row, LAUNCH_CHECKOUT, self.launch_checkout.as_ref())?;
         put(row, "exclude_account", self.exclude_account.as_ref())?;
         put(row, "close", self.close.as_ref())?;
         put(row, "close_attempt", self.close_attempt.as_ref())?;
