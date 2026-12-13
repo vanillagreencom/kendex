@@ -98,7 +98,12 @@ fn an_unread_close_out_holds_its_item_and_the_pass_judges_the_others() {
     crate::write_executable(
         &parser,
         format!(
-            "#!/bin/sh\ncase \"$4\" in\n\
+            "#!/bin/sh\n\
+             if [ \"$*\" = 'comments bulk-list {JUDGED} --format=safe' ]; then\n\
+                 printf '%s' '{{\"{JUDGED}\":[]}}'\n\
+                 exit 0\n\
+             fi\n\
+             case \"$4\" in\n\
              unmet) printf '%s' '{UNMET_BRANCH_BOX}' ;;\n\
              *) printf '%s' '{no_boxes}' ;;\nesac\n"
         ),
