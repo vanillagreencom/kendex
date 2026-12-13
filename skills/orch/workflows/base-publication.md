@@ -61,6 +61,7 @@ Keep the tier's local validation.
 
    The request runs the worktree skill's preparation, its normal commit hooks and SHA reconciliation. It returns before validation and transport.
    A `selector-worker-unproved cause=publisher-is-candidate` refusal sends preparation to the trusted publisher checkout. Give the publisher the same request, then use its prepared receipt for § 4.
+   A `selector-worker-unproved cause=declaration-conflict` refusal stops preparation. Hand back the refusal.
 
 3. Route exit 75 with a recorded attempt through [Held publication](#held-publication). On exit 0, bind `[BASE]`, `[PREPARED_BASE]` and `[PREPARED_HEAD]` from the reply's `prepared` receipt: its `base`, `before` and `commit`. Hand back any other failure without binding those values.
 4. Apply **Rules reload after a rebase** ([SKILL.md § The Cycle](../SKILL.md#the-cycle)) at once, against `[BOUND_HEAD]`.
@@ -75,19 +76,22 @@ Write `[WORKTREE_PATH]/tmp/base-publish-[ISSUE_ID].json` with the harness file t
 .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/base-publish-[ISSUE_ID].json
 ```
 
-The request validates the prepared head locally over the range from the prepared base. It then publishes that head through the worktree skill's pinned base transport, without rebasing.
+The request publishes the exact prepared head through the worktree skill's pinned base transport, without rebasing.
 
 - It refuses a head that moved from `[PREPARED_HEAD]`, before validation and again after it.
 - It checks the prepared branch and tip against the publisher's current base before validation. Transport confirms the named base and tip with origin before sending.
 - A micro item takes the tier check first, which refuses any range that is not micro.
-- Where the consumer's committed policy runs the `git-hooks` stage, the armed commit chain stands in for a micro item's range validation. Otherwise the range validation runs too.
+- Where the selector gate applies, the trusted publisher requires an admitted local selector pass bound to the prepared head and base.
+- With the selector gate open, the request runs local range validation. Where the consumer's committed policy runs the `git-hooks` stage, the armed commit chain stands in for a micro item's range validation.
 
 Route the reply:
 
 - On exit 0, require the `delivery` receipt to name `[BASE]`, `[PREPARED_BASE]` and `[PREPARED_HEAD]`. Bind its `commit` as `[PUSHED_SHA]` and its publication time `at` as `[PUSHED_AT]`.
 - On exit 75 with a recorded attempt, follow [Held publication](#held-publication).
 - A refusal exits 1 with its key. A failed push exits with its status.
-- A `selector-worker-unproved cause=publisher-is-candidate` refusal sends the request and prepared receipt to the trusted publisher checkout. A `delivery-base-changed` refusal restarts at § 3 with the publisher's current base.
+- A `selector-worker-unproved cause=publisher-is-candidate` refusal sends the request and prepared receipt to the trusted publisher checkout.
+- On `selector-worker-unproved cause=unproved`, a micro item hands back the refusal and requires a wider tier. A tier that delegates takes the [validation-only publication round](submit-pr.md#validation-only-publication-round) with the refused Publish request and its `binding=` path. Use the bound retry's exit status and reply here.
+- On `selector-worker-unproved cause=declaration-conflict`, hand back the refusal. A `delivery-base-changed` refusal restarts at § 3 with the publisher's current base.
 - A `delivery-validate cause=confined route=overseer-run-validation` refusal means the base checkout's slot queue exists and the lane cannot write it. Hand the prepared receipt to the overseer to run publication outside confinement with access to the queue.
 - A `delivery-validate` refusal with `cause=wait-expired` ends the publication attempt. Use `orch-runtime validate entry --wait --run-dir [RUN_DIR]` to read the existing run's verdict, or `orch-runtime validate entry --stop --worktree [WORKTREE_PATH]` to end the run if abandoning it. Stop this workflow without a delivery receipt. A later attempt goes through the publication request's validation entry and needs a successful publish to obtain its delivery receipt.
 - A `worktree-push-base-conflict`, `worktree-push-base-rejected` or `worktree-push-rebase-failed` refusal in the reply's `push` output returns to [merge-pr-restack.md](merge-pr-restack.md). After its guarded restack and rules reload, that route returns to base publication from its entry.

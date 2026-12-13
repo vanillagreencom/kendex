@@ -568,7 +568,12 @@ pub(crate) fn start_bound_publication(
     req.item = Some(item.to_owned());
     req.round = Some(round.to_owned());
     req.run_dir = Some(run_dir.display().to_string());
-    req.mode = Some(ValidateMode::Ci);
+    req.mode = Some(if comparison.direct {
+        ValidateMode::Range
+    } else {
+        ValidateMode::Ci
+    });
+    req.fresh = true;
     let started = super::start_on(
         settings,
         &req,
@@ -582,6 +587,20 @@ pub(crate) fn start_bound_publication(
         error @ (Error::RunLive { .. } | Error::RunEnded { .. } | Error::RunUnadmitted { .. }) => {
             error
         }
+        error @ Error::ValidateValue {
+            read: "publication-snapshot",
+            field: "cause",
+            ..
+        } => error,
+        Error::ValidateUnreadable { read, .. } => agent_runtime::Error::refused(
+            "publication-validation-start",
+            &[
+                ("cause", "validate-unreadable"),
+                ("read", read),
+                ("run-dir", &run_dir.to_string_lossy()),
+            ],
+        )
+        .into(),
         error => agent_runtime::Error::refused(
             "publication-validation-start",
             &[

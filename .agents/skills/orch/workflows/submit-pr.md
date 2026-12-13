@@ -299,7 +299,9 @@ Record whether `autoMergeRequest` is set.
    - Use `args` for worktree branch options. The publication owner supplies the base and candidate checks.
    - The publisher judges the candidate against one named base and tip. Transport confirms that tip with origin before rebasing or sending. Where the candidate's judged declaration, its commit's tracked settings, the base's tracked settings or the publisher's settings declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`, the push instead sends its exact head as a candidate, which never rebases, or refuses `selector-worker-unproved` ([merge-pr-restack.md](merge-pr-restack.md) step 3). The request reconciles every SHA workflow state records.
    - A merge-queue base takes the rule of `worktree push --help` § Merge-queue base.
-   - Route the exit and match the confirmed publication as [merge-pr-restack.md](merge-pr-restack.md) step 3 does. The reply's `push` carries the worktree skill's own exit and output. Advance PR order, refresh proof and use the published head only after `result.attempt` confirms the commit, branch ref and destination this submit needs.
+   - On `selector-worker-unproved cause=unproved`, a micro caller takes its [§ Escape](micro.md#escape). A tier that delegates takes the [validation-only publication round](#validation-only-publication-round) with the refused request and its `binding=` path. Use the bound retry's exit status and reply below.
+   - Keep the `cause=base-behind` route below. Hand back other selector refusals with their causes.
+   - Use [merge-pr-restack.md](merge-pr-restack.md) step 3's confirmation and hold handling. The reply's `push` carries the worktree skill's own exit and output. Advance PR order, refresh proof and use the published head only after `result.attempt` confirms the commit, branch ref and destination this submit needs.
 
    A `worktree-push-base-conflict` or `worktree-push-candidate-base-conflict` refusal in that output, or a `selector-worker-unproved` refusal with `cause=base-behind`, pushed and rebased nothing; the guarded restack is its one rebase. Run [merge-pr-restack.md](merge-pr-restack.md) steps 1-3, then continue here. Where the pull request read before the push answered `no_pr`, start at step 2: no pull request exists for step 1 to read or unarm. A red validation run there hands back instead.
 
@@ -423,7 +425,7 @@ Once the pull request exists, this run is a continuing action. Before you enter 
 
 ### Validation-only publication round
 
-A branch publication refused `selector-worker-unproved` with `cause=unproved` has no admitted worker's result for its exact tree over the base it lands on. Keep the refused request and the `binding=` path as `[BINDING_FILE]`. The trusted publisher writes that file when it judges the candidate. Where the refusal gives no binding, hand it back to the publisher.
+A branch or prepared base publication refused `selector-worker-unproved` with `cause=unproved` needs worker validation of its exact tree over the base it lands on. Keep the refused request and the `binding=` path as `[BINDING_FILE]`. The trusted publisher writes that file when it judges the candidate. Where the refusal gives no binding, hand it back to the publisher.
 
 The round delegates a dev round, so only a tier that delegates enters it; micro takes [micro.md § Escape](micro.md#escape) instead. Its worker's admission reads the worktree the item's record names.
 
@@ -441,10 +443,12 @@ The round delegates a dev round, so only a tier that delegates enters it; micro 
    {"op":"record-push","mode":"validate-publication","worktree":"[WORKTREE_PATH]","binding":"[BINDING_FILE]","round":"[ROUND_ID]","run_id":"[RUN_ID]"}
    ```
 
-3. Follow `result.validation.run_dir` with `orch-runtime validate entry --wait --run-dir [RUN_DIR]`. A `run-live` refusal names the live run to follow before retrying the start under the same admission. The worker runs the publisher's selector on the pinned tree and comparison, reuses an earlier admitted pass of the same selector inputs, or leaves the selected suites to required merge-group CI when its rules and queue policy apply to the pinned target.
+3. Follow `result.validation.run_dir` with `orch-runtime validate entry --wait --run-dir [RUN_DIR]`. A `run-live` refusal names the live run to follow before retrying the start under the same admission. The worker uses the publisher's classifier, path reader and selector on the pinned comparison.
+   - For a prepared base publication, the worker runs the selector locally.
+   - For a branch publication, required merge-group CI can cover the selected suites when its rules and queue policy apply to the pinned target. A local fallback can run the range or full check. The selector preview and scoped selector execution keep the pinned comparison through that fallback. An unscoped full check receives an empty `DEV_VALIDATE_BASE`.
 4. Close the round through [Round Closure](../references/skill-rules.md#round-closure) and act on its step 6 check's `verdict` through [dev-start.md § 3](dev-start.md#3-accept-the-round). The round begins after a restack's landing, so the landing stands until its push confirms.
-5. Add `"binding":"[BINDING_FILE]"` to the refused branch request and send it from the same publisher checkout. The publisher checks the current head, base ref, base tip and declaration against the binding before reading the worker's proof. A failed run, changed binding or second `cause=unproved` refusal holds publication. Hand back the run's failure or the refusal.
-6. The trusted publisher removes the private binding file after the retry settles or is abandoned. Keep it while an attempt remains unresolved.
+5. On an accepted round, add `"binding":"[BINDING_FILE]"` to the refused request and send it once from the same publisher checkout. Preserve the original request fields, including `branch`, `base` and `head` for a prepared base publication. The publisher checks the current head, base ref, base tip and declaration against the binding before reading the worker's bound proof. On a failed run, hand back its failure before sending.
+6. Return the bound retry's exit status and reply to the caller for confirmation or hold handling. A changed binding or second `cause=unproved` refusal hands back with that refusal. The publisher keeps the private binding file while an attempt remains unresolved and removes it when the retry settles or is abandoned.
 
 ---
 

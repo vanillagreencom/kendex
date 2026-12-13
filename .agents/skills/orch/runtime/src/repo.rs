@@ -52,7 +52,13 @@ pub fn resolver(project: &Path) -> PathBuf {
 /// The repository of the checkout at `dir`, read by the resolver at
 /// `resolver` (`kendex_github_resolve_gh_repo`).
 pub fn of(resolver: &Path, dir: &Path) -> Result<String, Unread> {
-    resolve(resolver, Some(dir), "kendex_github_resolve_gh_repo", None)
+    resolve(
+        resolver,
+        Some(dir),
+        "kendex_github_resolve_gh_repo",
+        None,
+        None,
+    )
 }
 
 /// The remote-tracking ref of the branch a publication from the checkout
@@ -65,6 +71,7 @@ pub(crate) fn publication_base(project: &Path, dir: &Path) -> Result<String, Unr
         Some(dir),
         "kendex_github_default_branch",
         None,
+        Some(project),
     )
 }
 
@@ -82,7 +89,7 @@ pub fn of_lane(recorded: Option<&str>, project: &Path) -> Result<String, Unread>
 /// github.com (`kendex_github_origin_slug`): read offline, and not judged
 /// by the classes, as the resolver prints it.
 pub fn origin(resolver: &Path, dir: &Path) -> Result<String, Unread> {
-    resolve(resolver, Some(dir), "kendex_github_origin_slug", None)
+    resolve(resolver, Some(dir), "kendex_github_origin_slug", None, None)
 }
 
 #[derive(Clone, Copy)]
@@ -106,6 +113,7 @@ pub(crate) fn public_endpoint(
         None,
         "kendex_github_origin_slug",
         Some((endpoint, host)),
+        None,
     )
 }
 
@@ -118,9 +126,11 @@ fn resolve(
     dir: Option<&Path>,
     function: &'static str,
     endpoint: Option<(&str, EndpointHost)>,
+    policy: Option<&Path>,
 ) -> Result<String, Unread> {
     let library = resolver.display().to_string();
     let place = dir.map(|dir| dir.display().to_string()).unwrap_or_default();
+    let policy = policy.map(|dir| dir.display().to_string());
     // gh reads GitHub under the watch's renewed sign-in where one stands.
     let credential = if endpoint.is_some() {
         Vec::new()
@@ -136,8 +146,11 @@ fn resolve(
         crate::ready::on_path("bash").ok_or_else(|| Unread::Failed("bash unavailable".into()))?;
     let mut args = vec![
         "-c",
-        r#"source "$1" || exit 3
-                if [ "$#" -ge 4 ]; then
+        r#"if ! source "$1"; then
+                    printf 'default-branch: resolver-library-unreadable\n' >&2
+                    exit 3
+                fi
+                if [ "$2" != kendex_github_default_branch ] && [ "$#" -ge 4 ]; then
                     endpoint=$4
                     git() { printf '%s\n' "$endpoint"; }
                 fi
@@ -153,11 +166,17 @@ fn resolve(
                 fi
                 if [ "$2" = kendex_github_default_branch ]; then
                     lib=${1%/*}
-                    source "$lib/repo-settings.sh" && source "$lib/kendex-env.sh" && source "$lib/gh-auth.sh" && source "$lib/settings-names.sh" || exit 3
+                    if ! { source "$lib/repo-settings.sh" && source "$lib/kendex-env.sh" && source "$lib/gh-auth.sh" && source "$lib/settings-names.sh"; }; then
+                        printf 'default-branch: settings-library-unreadable\n' >&2
+                        exit 3
+                    fi
                     # The credential `worktree push` publishes under: the
                     # github settings, a token the checkout configures among
                     # them, then the user ladder's pick, sanitized.
-                    kendex_load_project_env "$3" -- "${github_settings_names[@]}" || exit 3
+                    if ! kendex_load_project_env "$4" -- "${github_settings_names[@]}"; then
+                        printf 'default-branch: publisher-settings-unreadable\n' >&2
+                        exit 3
+                    fi
                     if [ -z "${WORKTREE_DEFAULT_BRANCH:-}" ]; then
                         kendex_github_apply_selected_auth_token user >/dev/null 2>&1 || true
                         kendex_github_sanitize_gh_env
@@ -166,7 +185,10 @@ fn resolve(
                     branch=$("$2" "$3") || rc=$?
                     case "$rc" in
                         0) ;;
-                        3) exec git symbolic-ref refs/remotes/origin/HEAD ;;
+                        3)
+                            git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null && exit 0
+                            printf 'default-branch: origin-head-unreadable ref=refs/remotes/origin/HEAD\n' >&2
+                            exit 3 ;;
                         *) exit 3 ;;
                     esac
                     printf 'refs/remotes/origin/%s\n' "$branch"
@@ -178,6 +200,9 @@ fn resolve(
         function,
         &place,
     ];
+    if let Some(policy) = &policy {
+        args.push(policy);
+    }
     if let Some((endpoint, host)) = endpoint {
         args.push(endpoint);
         match host {

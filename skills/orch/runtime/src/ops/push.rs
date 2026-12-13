@@ -90,6 +90,8 @@ pub enum RecordPush {
         head: String,
         #[serde(default)]
         branch: Option<String>,
+        #[serde(default)]
+        binding: Option<PathBuf>,
     },
     ValidatePublication {
         worktree: PathBuf,
@@ -2509,9 +2511,13 @@ fn prepare_once(
     worktree: &Path,
     item: &str,
     file: &Path,
-    branch: &str,
+    base: &PublicationBase,
 ) -> Result<PushRun> {
-    let mut args = vec!["--prepare-base".to_owned()];
+    let mut args = vec![
+        "--prepare-base".to_owned(),
+        "--expect-base".to_owned(),
+        base.tip.clone(),
+    ];
     if let Some(message) = fold_message(worktree, item)? {
         fs::write(file, message).map_err(|e| {
             refuse(
@@ -2531,7 +2537,7 @@ fn prepare_once(
         worktree,
         &args,
         false,
-        Some(branch),
+        Some(base.branch()),
     );
     // Every fold that reads the file has it written whole first, so one left
     // behind is never read.
@@ -3127,14 +3133,14 @@ impl PublicationValidation {
         }
     }
 
-    fn apply(self, settings: &mut settings::ValidateSettings) {
+    fn apply(self, settings: &mut settings::ValidateSettings, direct: bool) {
         settings.cmd = self.cmd;
         settings.range_cmd = self.range_cmd;
         settings.ci_context = self.ci_context;
         settings.selection_cmd = self.selection_cmd;
         settings.text_cmd = self.text_cmd;
         settings.finding_prefix = self.finding_prefix;
-        settings.delivery = Some("pr".into());
+        settings.delivery = Some(if direct { "push-base" } else { "pr" }.into());
         settings.order_unread.clear();
     }
 }
@@ -3147,7 +3153,23 @@ struct ValidationBinding {
     publisher: PathBuf,
     head: String,
     base: PublicationBase,
+    direct: bool,
     declaration: PublicationValidation,
+    tools: crate::validate::PublicationTools,
+}
+
+impl ValidationBinding {
+    fn identity(&self, file: &Path) -> Result<state::PublicationBindingId> {
+        let name = file.file_name().and_then(|name| name.to_str());
+        let bytes = serde_json::to_vec(&(name, self))?;
+        Ok(state::PublicationBindingId::of(&bytes))
+    }
+}
+
+struct WorkerBinding<'a> {
+    handoff: bool,
+    expected: Option<&'a state::PublicationBindingId>,
+    direct: bool,
 }
 
 const BINDING_PREFIX: &str = "publication-binding-";
@@ -3223,18 +3245,15 @@ fn worker_candidate(
     judgement: &crate::validate::Judgement,
     worktree: &Path,
     record: Option<&Document>,
-    args: &[String],
     (target, gate): &(PublicationBase, crate::validate::Gate),
-    handoff: bool,
-) -> Result<Vec<String>> {
+    binding: WorkerBinding<'_>,
+) -> Result<()> {
     use crate::validate::Gate;
     let item = state::item_of(path).expect("the publication item was validated");
     let unproved = |fields: &[(&str, &str)]| selector_refusal(item, fields);
     let unread = |cause: String| unproved(&[("cause", "unread"), ("read", &cause)]);
     if *gate == Gate::Open {
-        let mut publication = vec!["--expect-base".to_owned(), target.tip.clone()];
-        publication.extend_from_slice(args);
-        return Ok(publication);
+        return Ok(());
     }
     let candidate = judgement.commit.clone();
     let Some(doc) = record else {
@@ -3281,21 +3300,35 @@ fn worker_candidate(
                 && stage.outcome == Some(state::StageOutcome::PassExcused)
         })
         .and_then(|stage| stage.exception);
-    let read = crate::proof::run_at(
-        &judgement.declaration,
-        item,
-        &proof::ReadProof {
-            need,
-            tree: tree.clone(),
-            head: Some(candidate.clone()),
-            base: Some(base.clone()),
-            round: None,
-            exception,
-        },
-        worktree,
-    )?;
-    if !read.authorizes_publication() {
-        let verdict = serde_json::to_value(read.proof)?;
+    let bound = binding.expected.map(|identity| proof::BoundWorker {
+        identity,
+        head: &candidate,
+        direct: binding.direct,
+    });
+    let read = (!binding.direct || bound.is_some())
+        .then(|| {
+            crate::proof::run_at(
+                &judgement.declaration,
+                item,
+                &proof::ReadProof {
+                    need,
+                    tree: tree.clone(),
+                    head: Some(candidate.clone()),
+                    base: Some(base.clone()),
+                    round: None,
+                    exception,
+                },
+                worktree,
+                bound,
+            )
+        })
+        .transpose()?;
+    if !read
+        .as_ref()
+        .is_some_and(proof::ProofRead::authorizes_publication)
+    {
+        let verdict =
+            serde_json::to_value(read.map_or(proof::Verdict::Missing, |read| read.proof))?;
         let mut fields = vec![
             ("cause", "unproved"),
             ("need", need.word()),
@@ -3305,8 +3338,11 @@ fn worker_candidate(
             ("base-ref", &target.reference),
             ("base", &base),
         ];
-        let binding = handoff
+        let binding = binding
+            .handoff
             .then(|| {
+                let tools =
+                    crate::validate::PublicationTools::read(&judgement.declaration, worktree)?;
                 write_binding(
                     &judgement.declaration.roots.common,
                     &ValidationBinding {
@@ -3315,26 +3351,27 @@ fn worker_candidate(
                         publisher: judgement.declaration.roots.project.clone(),
                         head: candidate.clone(),
                         base: target.clone(),
+                        direct: binding.direct,
                         declaration: PublicationValidation::of(&judgement.declaration.validate),
+                        tools,
                     },
                 )
             })
-            .transpose()?;
-        let binding = binding.as_ref().map(|path| path.to_string_lossy());
-        if let Some(path) = &binding {
-            fields.push(("binding", path));
+            .transpose();
+        let field;
+        match &binding {
+            Ok(Some(path)) => {
+                field = path.to_string_lossy();
+                fields.push(("binding", &field));
+            }
+            Err(error) => {
+                fields.push(("binding-error", error.key()));
+            }
+            Ok(None) => {}
         }
         return Err(unproved(&fields));
     }
-    let mut publication = vec![
-        "--publish-candidate".to_owned(),
-        candidate,
-        base.clone(),
-        "--expect-base".to_owned(),
-        base,
-    ];
-    publication.extend(args.iter().filter(|arg| *arg != "--no-rebase").cloned());
-    Ok(publication)
+    Ok(())
 }
 
 /// The publication can read managed rounds and the same standalone run
@@ -3360,6 +3397,13 @@ fn standing_validation(
         let id = stage.run_dir.as_deref().map(super::run_id_of);
         id.is_some_and(|id| !run_ids.contains(&id))
     }));
+    stages.retain(|stage| {
+        stage.outcome != Some(state::StageOutcome::Pass)
+            || stage
+                .proof
+                .as_ref()
+                .is_none_or(|proof| proof.publication_binding.is_none())
+    });
     let mut tree_of = |commit: &str| {
         let spec = format!("{commit}^{{tree}}");
         let args = ["rev-parse", "--verify", "--end-of-options", &spec];
@@ -3586,18 +3630,31 @@ fn run_resolved(
                 .reads
                 .lane_origin
                 .as_ref()
-                .and_then(|path| fs::canonicalize(path).ok())
-                .is_none_or(|origin| origin != worktree)
+                .map_or(confined, |origin| {
+                    fs::canonicalize(origin).ok().as_ref() != Some(&worktree)
+                })
         {
             return Err(binding_refusal(&item, "validation-worker-required"));
         }
-        let binding = read_binding(&worktree_roots.common, &item, &worktree, binding)?;
+        let expected = read_binding(&worktree_roots.common, &item, &worktree, binding)?;
+        let id = expected.identity(binding)?;
         let mut worker = settings.clone();
-        binding.declaration.apply(&mut worker.validate);
+        expected
+            .declaration
+            .apply(&mut worker.validate, expected.direct);
+        worker
+            .scope_paths_cli
+            .clone_from(&expected.tools.scope_paths_cli);
+        if !expected.tools.still_matches(&worktree)? {
+            return Err(binding_refusal(&item, "binding-tools-changed"));
+        }
         let comparison = crate::validate::PinnedComparison {
-            head: &binding.head,
-            base_ref: &binding.base.reference,
-            base: &binding.base.tip,
+            head: &expected.head,
+            base_ref: &expected.base.reference,
+            base: &expected.base.tip,
+            binding: &id,
+            direct: expected.direct,
+            tools: &expected.tools,
         };
         reply.validation = Some(crate::validate::entry::start_bound_publication(
             &worker,
@@ -3896,6 +3953,15 @@ fn run_resolved(
         },
     )?;
     let delivery = judgement.delivery == crate::settings::Delivery::PushBase;
+    match r {
+        RecordPush::Branch { .. } if delivery && !preserve => {
+            return Err(refuse("delivery-phase", &[("phase", "missing")]));
+        }
+        RecordPush::Prepare { .. } | RecordPush::Publish { .. } if !delivery => {
+            return Err(refuse("delivery-phase", &[("delivery", "pr")]));
+        }
+        _ => {}
+    }
     let selected = if matches!(
         r,
         RecordPush::Branch {
@@ -3908,33 +3974,26 @@ fn run_resolved(
     } else {
         None
     };
-    if let RecordPush::Branch {
-        binding: Some(binding),
-        preserve,
-        ..
-    } = r
-    {
-        let expected = read_binding(&worktree_roots.common, &item, &worktree, binding)?;
-        if *preserve
-            || delivery
-            || selected.as_ref().is_none_or(|(base, gate)| {
-                *gate != crate::validate::Gate::Held || *base != expected.base
-            })
-            || judgement.commit != expected.head
-            || settings.roots.project != expected.publisher
-            || PublicationValidation::of(&judgement.declaration.validate) != expected.declaration
-        {
-            return Err(binding_refusal(&item, "binding-changed"));
-        }
-    }
     match r {
-        RecordPush::Branch { .. } if delivery && !preserve => {
-            return Err(refuse("delivery-phase", &[("phase", "missing")]));
+        RecordPush::Prepare { .. } | RecordPush::Publish { .. }
+            if selected
+                .as_ref()
+                .is_some_and(|(_, gate)| *gate == crate::validate::Gate::Conflict) =>
+        {
+            return Err(selector_refusal(
+                &item,
+                &[
+                    ("cause", "declaration-conflict"),
+                    ("head", &judgement.commit),
+                ],
+            ));
         }
-        RecordPush::Prepare { .. } | RecordPush::Publish { .. } if !delivery => {
-            return Err(refuse("delivery-phase", &[("delivery", "pr")]));
-        }
-        RecordPush::Publish { base, branch, .. } => {
+        RecordPush::Publish {
+            base,
+            branch,
+            head: prepared,
+            ..
+        } => {
             let (target, gate) = selected.as_ref().expect("publication selects a base");
             if branch
                 .as_deref()
@@ -3948,9 +4007,44 @@ fn run_resolved(
                     &[("base-ref", &target.reference), ("base", &target.tip)],
                 ));
             }
+            let current = head(&worktree)?;
+            if current != *prepared {
+                return Err(refuse(
+                    "delivery-validate",
+                    &[("commit", prepared), ("head", &current)],
+                ));
+            }
         }
         _ => {}
     }
+    let binding_file = match r {
+        RecordPush::Branch { binding, .. } | RecordPush::Publish { binding, .. } => {
+            binding.as_deref()
+        }
+        _ => None,
+    };
+    let expected = if let Some(file) = binding_file {
+        let expected = read_binding(&worktree_roots.common, &item, &worktree, file)?;
+        if preserve
+            || expected.direct != delivery
+            || selected.as_ref().is_none_or(|(base, gate)| {
+                *gate != crate::validate::Gate::Held || *base != expected.base
+            })
+            || judgement.commit != expected.head
+            || settings.roots.project != expected.publisher
+            || PublicationValidation::of(&judgement.declaration.validate) != expected.declaration
+        {
+            return Err(binding_refusal(&item, "binding-changed"));
+        }
+        if crate::validate::PublicationTools::read(&judgement.declaration, &worktree)?
+            != expected.tools
+        {
+            return Err(binding_refusal(&item, "binding-tools-changed"));
+        }
+        Some(expected.identity(file)?)
+    } else {
+        None
+    };
     let map = map_file(&worktree)?;
     let pending = map.with_file_name(PENDING);
     let conflict = match r {
@@ -4011,36 +4105,30 @@ fn run_resolved(
     };
     // Judged before the landing and the map are touched: a refusal leaves
     // the restack owing its head.
-    let worker_args = match r {
-        RecordPush::Branch {
-            args,
-            preserve: false,
-            binding,
-            ..
-        } if conflict.is_none() => Some(worker_candidate(
+    if conflict.is_none()
+        && matches!(
+            r,
+            RecordPush::Branch {
+                preserve: false,
+                ..
+            } | RecordPush::Publish { .. }
+        )
+    {
+        worker_candidate(
             path,
             &judgement,
             &worktree,
             record.as_ref(),
-            args,
-            selected.as_ref().expect("branch selects a base"),
-            binding.is_none() && !confined && settings.roots.common == worktree_roots.common,
-        )?),
-        RecordPush::Branch { args, .. } if conflict.is_some() => {
-            let mut transport = args.clone();
-            transport.extend([
-                "--expect-base".to_owned(),
-                selected
-                    .as_ref()
-                    .expect("branch selects a base")
-                    .0
-                    .tip
-                    .clone(),
-            ]);
-            Some(transport)
-        }
-        _ => None,
-    };
+            selected.as_ref().expect("publication selects a base"),
+            WorkerBinding {
+                handoff: binding_file.is_none()
+                    && !confined
+                    && settings.roots.common == worktree_roots.common,
+                expected: expected.as_ref(),
+                direct: delivery,
+            },
+        )?;
+    }
     // The hops a restack left are reconciled before the push, where nothing
     // new is stale yet; the run that validated the restacked head is kept
     // for the stage the push records once it lands.
@@ -4095,7 +4183,7 @@ fn run_resolved(
             &worktree,
             &item,
             &map.with_file_name(FOLD_MESSAGE),
-            branch.expect("preparation selects a base"),
+            &selected.as_ref().expect("preparation selects a base").0,
         )?;
         let integrated = push.status == PushStatus::Failed
             && push
@@ -4121,7 +4209,11 @@ fn run_resolved(
             PushStatus::Confirmed => {
                 reply.prepared = Some(
                     receipt(&stdout, "prepared-base: ")
-                        .filter(|prepared| Some(prepared.base.as_str()) == branch)
+                        .filter(|prepared| {
+                            Some(prepared.base.as_str()) == branch
+                                && prepared.before
+                                    == selected.as_ref().expect("preparation selects a base").0.tip
+                        })
                         .ok_or_else(|| {
                             refuse(
                                 "delivery-prepare",
@@ -4144,9 +4236,23 @@ fn run_resolved(
                 round.head.clone(),
             ]
         }
-        RecordPush::Branch { args, .. } | RecordPush::Checkpoint { args, .. } => {
-            worker_args.clone().unwrap_or_else(|| args.clone())
+        RecordPush::Branch { args, .. } => {
+            let (target, gate) = selected.as_ref().expect("branch selects a base");
+            let mut transport = if *gate == crate::validate::Gate::Held && !manual_conflict {
+                let mut pinned = vec![
+                    "--publish-candidate".to_owned(),
+                    judgement.commit.clone(),
+                    target.tip.clone(),
+                ];
+                pinned.extend(args.iter().filter(|arg| *arg != "--no-rebase").cloned());
+                pinned
+            } else {
+                args.clone()
+            };
+            transport.extend(["--expect-base".to_owned(), target.tip.clone()]);
+            transport
         }
+        RecordPush::Checkpoint { args, .. } => args.clone(),
         RecordPush::Publish {
             base,
             head: prepared,
@@ -4173,7 +4279,9 @@ fn run_resolved(
             let common = &worktree_roots.common;
             let chain_proves =
                 tier == "micro" && Stages::read(common, flags.private_env)?.runs(Stage::GitHooks);
-            if !chain_proves
+            if selected.as_ref().expect("publication selects a base").1
+                == crate::validate::Gate::Open
+                && !chain_proves
                 && !standing_validation(
                     path,
                     record.as_ref(),
@@ -4205,7 +4313,12 @@ fn run_resolved(
                     &[("commit", prepared), ("head", &after)],
                 ));
             }
-            vec!["--to-base".to_owned(), base.clone()]
+            vec![
+                "--to-base".to_owned(),
+                base.clone(),
+                "--expect-base".to_owned(),
+                base.clone(),
+            ]
         }
         _ => unreachable!("the read-only modes answered above"),
     };

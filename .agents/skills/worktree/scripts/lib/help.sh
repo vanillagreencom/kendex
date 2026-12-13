@@ -728,8 +728,8 @@ Usage: worktree push [ID|/path] [--set-upstream|-u] [--no-rebase] [--expect-base
        worktree push [ID|/path] --preserve-head
        worktree push [ID|/path] --publish-candidate HEAD_OID BASE_OID [-u] [--expect-base BASE_OID]
        worktree push [ID|/path] --checkpoint-ref REF HEAD_OID --record-attempt FILE
-       worktree push [ID|/path] --prepare-base [--message-file FILE]
-       worktree push [ID|/path] --to-base BASE_OID
+       worktree push [ID|/path] --prepare-base [--message-file FILE] [--expect-base BASE_OID]
+       worktree push [ID|/path] --to-base BASE_OID [--expect-base BASE_OID]
 
 Branch preservation: --preserve-head publishes the exact checked-out item
 commit to the same branch on origin without rebasing or changing tracking.
@@ -812,10 +812,10 @@ reading the branch against a stale base. A push of <default> itself reads no
 base unless --expect-base is given.
 
 With --expect-base, export WORKTREE_DEFAULT_BRANCH to name the base branch.
-This option requires Git 2.41 or later. Worktree requires a successful fetch
-of the named branch from origin and a match with the full BASE_OID before
-any rebase or push. This check also runs with --no-rebase and in a remote-work
-claim. With --publish-candidate, pass the same base commit to both options.
+Worktree fetches that branch from origin and checks the full BASE_OID before
+any rebase, fold or push. This check also runs with --no-rebase and in a
+remote-work claim. With --publish-candidate or --to-base, pass the same base
+commit to both options.
 
 Remote-work claim: a worktree created with --no-checkout keeps that mode
 until 'create --reuse' or 'create --restack' checks out its files for local
