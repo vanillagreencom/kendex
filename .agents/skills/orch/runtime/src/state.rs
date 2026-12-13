@@ -1365,23 +1365,26 @@ impl<'de> Deserialize<'de> for Lane {
 // The one reading of a lane's channel the runtime makes.
 impl Lane {
     pub(crate) fn account_spend_start(&self) -> Option<&str> {
-        self.account_spend_since
+        self.account_spend_since.as_deref().or(self.session_start())
+    }
+
+    pub(crate) fn session_start(&self) -> Option<&str> {
+        self.session_since
             .as_deref()
-            .or(self.session_since.as_deref())
             .or(self.running_at.as_deref())
             .or(self.launched_at.as_deref())
     }
 
-    /// Spend charged to an open launch. A fresh phase or an account switch
-    /// starts with this attempt. Until confirmation the record still holds
-    /// the preceding account and its date.
-    pub(crate) fn account_spend_start_for_attempt(&self, canon: &str) -> Option<&str> {
+    /// The spend date to record once a launch confirms. The preparing row
+    /// still holds the previous account and its confirmed date.
+    pub(crate) fn confirmed_account_spend_start(&self, canon: &str) -> Option<&str> {
         let attempt = self.session_since.as_deref();
         let phase = self.extra.get(PHASE_SINCE).and_then(Value::as_str);
         if phase.is_some() && phase == attempt {
             return attempt;
         }
-        self.account_spend_start()
+        self.account_spend_since
+            .as_deref()
             .filter(|start| phase.is_none_or(|phase| *start >= phase))
             .filter(|_| {
                 self.account

@@ -1725,11 +1725,10 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 /// model window's rate is one lane's, since no lane on another model spends
 /// it). It is a lane's rate only where a lane was live at the sample; where
 /// none was, it is some other spender's, so a lane is charged no less than
-/// the setting. The sample's occupancy includes charged lanes that began
-/// spending on the account at or before the sample, recorded workers and
-/// lanes with no start, and the provider's lanes beyond the local count.
-/// Lanes that began spending on the account after the sample do not share
-/// its rate.
+/// the setting. A dated reading counts local lanes and recorded workers
+/// known to have started by the sample, plus the provider's lanes beyond
+/// the local count. A recorded gap excludes a lane from that sample.
+/// For a model window the lane uses its current session start.
 /// For one usage sample after another repository's burst of launches, the
 /// repositories that did not launch read more room than the account has.
 ///
@@ -1742,9 +1741,11 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 /// lane's running mark on a refused read charges against the kept figure:
 /// the measured rate once for the spenders live at the sample, plus `burn`,
 /// at least the setting, for each charged lane or seat that began spending
-/// after it and each seat with no known start. A model window charges each
-/// additional spender at that model's whole rate. With no rate measured
-/// on the window, every live lane and seat is charged `burn`.
+/// after it, each lane whose confirmed pause spans the sample, and each
+/// accounted worker or seat with no known start. A model window charges
+/// each additional spender at that model's whole rate, with the setting
+/// as a floor. With no rate measured on the window, every live lane and
+/// seat is charged `burn`.
 ///
 /// The selection score (`with_lane_selection_score`, `agent-runtime
 /// accounts pick`) is no charge: it is the least, over the projected
@@ -2443,6 +2444,15 @@ impl PickAnswer {
     }
 }
 
+/// A fleet lane's account and current session starts, with the intervals
+/// it was known stopped between launches on the account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneSpend {
+    pub account_since: u64,
+    pub session_since: u64,
+    pub gaps: Vec<std::ops::Range<u64>>,
+}
+
 /// The seats from this machine's records and the provider's `seat=1`
 /// rows, and local lane charges from the fleet and recorded workers.
 /// Each launch charges the seats that will remain, the larger of the local
@@ -2465,6 +2475,11 @@ pub struct FleetFacts {
     /// The instant, as epoch seconds, each charged lane began spending on
     /// its account, per canonical config dir, where its record names one.
     pub started: BTreeMap<String, Vec<u64>>,
+    /// The full timing of dated fleet lanes, where available. Direct
+    /// callers can provide just the flat `started` dates.
+    pub lane_timing: BTreeMap<String, Vec<LaneSpend>>,
+    /// Accounted workers, including workers with no usable start.
+    pub workers: BTreeMap<String, Vec<Option<u64>>>,
     /// On a `cloud-session` host, the config dirs the caller's repository rule
     /// gives this checkout's repository; `None` for every other launch.
     pub cloud_repo: Option<Vec<String>>,
@@ -2476,6 +2491,39 @@ pub struct FleetFacts {
 }
 
 impl FleetFacts {
+    fn lanes_at_sample(&self, account: &str, sample: f64, model: bool) -> (u32, u32) {
+        let at_sample = |start: u64| start as f64 <= sample;
+        let (sampled_lanes, lane_count) = if let Some(lanes) = self.lane_timing.get(account) {
+            let sampled = lanes
+                .iter()
+                .filter(|lane| {
+                    at_sample(if model {
+                        lane.session_since
+                    } else {
+                        lane.account_since
+                    }) && !lane
+                        .gaps
+                        .iter()
+                        .any(|gap| at_sample(gap.start) && !at_sample(gap.end))
+                })
+                .count() as u32;
+            (sampled, lanes.len() as u32)
+        } else {
+            let starts = self.started.get(account).map_or(&[][..], Vec::as_slice);
+            let sampled = starts.iter().filter(|start| at_sample(**start)).count() as u32;
+            (sampled, starts.len() as u32)
+        };
+        let workers = self.workers.get(account).map_or(&[][..], Vec::as_slice);
+        let sampled_workers = workers
+            .iter()
+            .filter(|start| start.is_some_and(at_sample))
+            .count() as u32;
+        (
+            sampled_lanes + sampled_workers,
+            (lane_count - sampled_lanes) + (workers.len() as u32 - sampled_workers),
+        )
+    }
+
     /// The seats from this machine's seat records, `local`, and the
     /// provider's `seat=1` rows among `rows`. An account counts each
     /// controller whose recorded harness holds it, and one where none is
@@ -2540,16 +2588,6 @@ fn judge(
         .saturating_sub(u32::from(replaced));
     let claims = local_claims.max(provider_claims);
     let sample = row.usage_age_s.map(|age| now as f64 - age);
-    let (sampled, after_lanes) = match sample {
-        None => (u32::from(claims > 0), 0),
-        Some(sample_at) => {
-            let starts = facts.started.get(&row.canon).map_or(&[][..], Vec::as_slice);
-            let after = starts.iter().filter(|s| **s as f64 > sample_at).count() as u32;
-            // Undated lanes, including recorded workers and the provider's
-            // additional lanes, also share the sample's rate.
-            (claims.saturating_sub(after), after)
-        }
-    };
     let bind_session = own_question(req)
         || (!launch && row.harness == Harness::Claude && row.measured_through == batch::SUPPLIED);
     let plan = lane_binding(row, req.model.as_deref(), req.binding_floor);
@@ -2594,6 +2632,13 @@ fn judge(
     };
     let seat = seats > 0;
     let spending = u64::from(claims) + if launch { u64::from(seats) + 1 } else { 0 };
+    // Only the measured window uses the sample's occupancy. The other
+    // projections use the configured burn and current spender count.
+    let (sampled, after_lanes) = sample.map_or((u32::from(claims > 0), 0), |sample| {
+        let model = row.binding_bucket.as_deref() == Some(MODEL);
+        let (local, after) = facts.lanes_at_sample(&row.canon, sample, model);
+        (local + provider_claims.saturating_sub(local_claims), after)
+    });
     let spenders = Spenders {
         spending,
         lanes: claims,

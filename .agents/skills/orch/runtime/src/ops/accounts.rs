@@ -19,8 +19,8 @@ use std::time::Duration;
 use agent_runtime::accounts::listing::{Ctx, Provider, alias};
 use agent_runtime::accounts::walk::{self, Ground, Hosted, Scope, WalkRequest, Walked};
 use agent_runtime::accounts::{
-    self, AccountRow, Env, FleetFacts, LOCAL, LocalUsage, Naming, PickAnswer, PickRequest,
-    ProviderDiagnostic, ReadTime, Roster, TAG, names, wall,
+    self, AccountRow, Env, FleetFacts, LOCAL, LaneSpend, LocalUsage, Naming, PickAnswer,
+    PickRequest, ProviderDiagnostic, ReadTime, Roster, TAG, names, wall,
 };
 use agent_runtime::accounts::{batch, cache};
 use agent_runtime::clock;
@@ -788,13 +788,15 @@ pub fn fleet_facts(
 /// names none), and
 /// names the instant it began spending on that account. A relaunch on
 /// the same account keeps that instant. A preparing switch spends on its
-/// selected account from the attempt's start. The lane `replaces`
+/// selected account from the attempt's start, and a resumed lane's pauses
+/// and current session timing bound the windows it could have spent in.
+/// The lane `replaces`
 /// names is left out. The provider's `seat=1` rows are the listing's, read
 /// before the readings are resolved, so a seat the provider holds is a seat
 /// whichever reading is judged. A worker
 /// outside the fleet that a lead recorded on an account under
-/// `account_state` charges it while it runs, fleet record or none, with no
-/// instant: it shares the measured rate at the sample.
+/// `account_state` charges it while it runs, with its recorded start where
+/// one is available.
 #[allow(
     clippy::disallowed_methods,
     reason = "the accounts judge's one read of the fleet state, a snapshot it judges room on; it acts on nothing"
@@ -814,11 +816,16 @@ fn fleet_ground(
     let seats = agent_runtime::group::seats(account_state, Some(path), host.still_runs)
         .map_err(|e| e.to_string())?;
     facts.seat(rows, &seats);
-    facts.charges = agent_runtime::group::charges(
+    facts.workers = agent_runtime::group::worker_spend(
         &agent_runtime::group::workers_dir(account_state),
         host.still_runs,
     )
     .map_err(|e| e.to_string())?;
+    facts.charges = facts
+        .workers
+        .iter()
+        .map(|(account, workers)| (account.clone(), workers.len() as u32))
+        .collect();
     let Some(snapshot) = crate::state::load(path).map_err(|e| e.to_string())? else {
         return Ok((facts, None));
     };
@@ -853,18 +860,118 @@ fn fleet_ground(
         };
         let canon = wall::canon(account);
         *facts.charges.entry(canon.clone()).or_insert(0) += 1;
-        let start = if charge.reason == ChargeReason::Preparing {
-            lane.account_spend_start_for_attempt(&canon)
-        } else {
-            lane.account_spend_start()
+        let Some(session_since) = lane.session_start().and_then(clock::epoch_secs) else {
+            continue;
         };
-        if let Some(start) = start.and_then(clock::epoch_secs) {
-            facts.started.entry(canon).or_default().push(start);
-        }
+        let account_since = if matches!(
+            charge.reason,
+            ChargeReason::Live | ChargeReason::Wake | ChargeReason::Session
+        ) {
+            lane.account_spend_start()
+                .and_then(clock::epoch_secs)
+                .unwrap_or(session_since)
+        } else {
+            session_since
+        };
+        // The flat `lane charges` reply carries no account gap or window
+        // information. Its independent callers use current session dates.
+        facts
+            .started
+            .entry(canon.clone())
+            .or_default()
+            .push(session_since);
+        let gaps = if account_since < session_since {
+            spend_gaps(&fleet, lane, account_since, session_since)
+        } else {
+            Vec::new()
+        };
+        facts.lane_timing.entry(canon).or_default().push(LaneSpend {
+            account_since,
+            session_since,
+            gaps,
+        });
     }
     let predecessor =
         replaces.and_then(|item| fleet.lanes.into_iter().find(|lane| lane.item == item));
     Ok((facts, predecessor))
+}
+
+/// A confirmed park or recovery close ends spending until the next
+/// launch. A park records both ends. For a recovery close, the next
+/// confirmed launch's intent or the current attempt bounds the gap.
+fn spend_gaps(
+    fleet: &FleetState,
+    lane: &Lane,
+    account_since: u64,
+    session_since: u64,
+) -> Vec<std::ops::Range<u64>> {
+    let parked = lane
+        .extra
+        .get("pauses")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|pause| pause["cause"] == "parked")
+        .map(|pause| {
+            let from = pause["from"].as_str().and_then(clock::epoch_secs);
+            let to = pause["to"].as_str().and_then(clock::epoch_secs);
+            from.unwrap_or(account_since)..to.unwrap_or(session_since)
+        });
+    let log = fleet
+        .fleet_log
+        .iter()
+        .filter(|row| {
+            row["kind"] == "close"
+                && row["disposition"] == "no-landing"
+                && row["item"].as_str() == Some(lane.item.as_str())
+        })
+        .map(|row| {
+            row["at"]
+                .as_str()
+                .and_then(clock::epoch_secs)
+                .unwrap_or(account_since)
+        });
+    // The log's older close notes can be retired while the live lane's
+    // intents remain. Read the confirmed close from either source.
+    let close_intents = fleet
+        .intents
+        .iter()
+        .filter(|intent| {
+            intent.target == lane.item
+                && intent.op == EffectOp::CloseResources
+                && intent.outcome == Outcome::Confirmed
+        })
+        .map(|intent| {
+            intent
+                .completed_at
+                .as_deref()
+                .and_then(clock::epoch_secs)
+                .or_else(|| clock::epoch_secs(&intent.created_at))
+                .unwrap_or(account_since)
+        });
+    let closed = log
+        .chain(close_intents)
+        .filter(|closed| account_since <= *closed && *closed < session_since)
+        .map(|closed| {
+            let restart = fleet
+                .intents
+                .iter()
+                .filter(|intent| {
+                    intent.target == lane.item
+                        && intent.op == EffectOp::LaunchSession
+                        && intent.outcome == Outcome::Confirmed
+                })
+                .filter_map(|intent| clock::epoch_secs(&intent.created_at))
+                .filter(|start| closed <= *start && *start < session_since)
+                .min()
+                .unwrap_or(session_since);
+            closed..restart
+        });
+    parked
+        .chain(closed)
+        .map(|gap| gap.start.max(account_since)..gap.end.min(session_since))
+        .filter(|gap| !gap.is_empty())
+        .collect()
 }
 
 /// A hosted predecessor can reduce the provider total only when a fresh
