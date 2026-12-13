@@ -169,6 +169,7 @@ pub struct LaunchIntent {
 pub fn configure_pi_worker(
     intent: &mut LaunchIntent,
     session_dir: &Path,
+    fresh_session_id: Option<&str>,
     extension: Option<&Path>,
 ) -> Result<()> {
     let path_word = |path: &Path| {
@@ -185,6 +186,11 @@ pub fn configure_pi_worker(
     intent
         .extra_args
         .extend(["--session-dir".to_owned(), directory]);
+    if let Some(id) = fresh_session_id {
+        intent
+            .extra_args
+            .extend(["--session-id".to_owned(), id.to_owned()]);
+    }
     if let Some(extension) = extension {
         intent
             .extra_args

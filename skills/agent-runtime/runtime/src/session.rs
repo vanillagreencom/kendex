@@ -1987,19 +1987,7 @@ fn candidate_jsonl_files(dir: &Path) -> Reading<Vec<Candidate>> {
 /// an empty baseline read; `Unreadable` is a baseline not read, which binds
 /// nothing by appearance later.
 pub fn lead_ids(harness: Harness, home: &Path, cwd: &Path) -> Reading<Vec<String>> {
-    lead_ids_from(harness, cwd, candidates(harness, home, cwd))
-}
-
-pub(crate) fn pi_lead_ids(dir: &Path, cwd: &Path) -> Reading<Vec<String>> {
-    lead_ids_from(Harness::Pi, cwd, candidate_jsonl_files(dir))
-}
-
-fn lead_ids_from(
-    harness: Harness,
-    cwd: &Path,
-    read: Reading<Vec<Candidate>>,
-) -> Reading<Vec<String>> {
-    let found = match read {
+    let found = match candidates(harness, home, cwd) {
         Reading::Live(found) => found,
         Reading::Gone => return Reading::Gone,
         Reading::Unreadable { cause } => return Reading::Unreadable { cause },
@@ -2153,10 +2141,6 @@ mod tests {
         let file = store.join("stamp_native-id.jsonl");
         let header = serde_json::json!({"type": "session", "id": "native-id", "cwd": checkout});
         fs::write(&file, format!("{header}\n")).unwrap();
-        assert_eq!(
-            pi_lead_ids(&store, &checkout),
-            Reading::Live(vec!["native-id".into()])
-        );
         let Reading::Live(appeared) = pi_new_leads(&store, &checkout, std::time::UNIX_EPOCH, &[])
         else {
             panic!("the custom store did not yield its transcript");

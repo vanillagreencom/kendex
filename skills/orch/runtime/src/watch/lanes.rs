@@ -64,7 +64,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use agent_runtime::clock;
 use agent_runtime::controller::model::{Check, Place, launch_of, record_model_check};
-use agent_runtime::effects::FleetSockets;
+use agent_runtime::effects::{FleetSockets, Operation};
 use agent_runtime::harness::Harness;
 use agent_runtime::host::{self, PANE_DEAD, Pane, PaneFields, PaneState};
 use agent_runtime::observe::{self, IdleTurn, ProcessReading, State, WallAge, WallKind};
@@ -90,7 +90,7 @@ use crate::effects::start_brief;
 use crate::mailbox::Refusal;
 use crate::marker;
 use crate::ops::admission::bind_relaunch_brief;
-use crate::ops::lane::{PRIVATE_SETTINGS_BINDS, RecoveryReason, SettingsBind};
+use crate::ops::lane::{PI_SESSION_DIR, PRIVATE_SETTINGS_BINDS, RecoveryReason, SettingsBind};
 use crate::ops::wall::{self, RecordWallPauses, WallObservation, WallReading};
 use crate::ops::{CLOUD_KIND, admit_launch_key};
 use crate::settings::{self, Settings, WallRelaunch, WatchSettings};
@@ -3695,10 +3695,9 @@ fn relaunch_request(
 
 /// The handoff sentence a lane moved to another harness or provider starts
 /// on (`workflows/handoff.md` § 2), naming the prior session's transcript:
-/// the file the record's bound session id names under the home its last
-/// launch ran in, read on this machine. A session with no file here, or a
-/// store that cannot be read, names no transcript, so the move is refused
-/// with the cause.
+/// the file the record's bound session id names in its last launch's store,
+/// read on this machine. An absent transcript or unreadable store refuses
+/// the move with its cause.
 fn moved_start_brief(lane: &Lane, harness: Harness) -> Result<String, String> {
     let from = lane
         .harness
@@ -3710,18 +3709,31 @@ fn moved_start_brief(lane: &Lane, harness: Harness) -> Result<String, String> {
         .as_deref()
         .filter(|id| !id.is_empty())
         .ok_or_else(|| "session-unrecorded".to_owned())?;
-    let home = lane
-        .home
-        .as_deref()
-        .or(lane.account.as_deref())
-        .map(PathBuf::from)
-        .or_else(|| agent_runtime::effects::default_home(from))
-        .ok_or_else(|| "home-unrecorded".to_owned())?;
     let cwd = lane
         .mail_root
         .as_deref()
+        .map(Path::new)
         .ok_or_else(|| "checkout-unrecorded".to_owned())?;
-    let transcript = match agent_runtime::effects::fixed_id_file(from, &home, Path::new(cwd), id) {
+    let file = if from == Harness::Pi
+        && let Some(dir) = lane.extra.get(PI_SESSION_DIR)
+    {
+        let dir = dir
+            .as_str()
+            .map(Path::new)
+            .filter(|dir| dir.is_absolute())
+            .ok_or_else(|| "pi-session-dir-invalid".to_owned())?;
+        Operation::pi_resume_file(dir, cwd, id).map(|record| record.path)
+    } else {
+        let home = lane
+            .home
+            .as_deref()
+            .or(lane.account.as_deref())
+            .map(PathBuf::from)
+            .or_else(|| agent_runtime::effects::default_home(from))
+            .ok_or_else(|| "home-unrecorded".to_owned())?;
+        agent_runtime::effects::fixed_id_file(from, &home, cwd, id)
+    };
+    let transcript = match file {
         Reading::Live(file) => file,
         Reading::Gone => return Err(format!("transcript-absent session={id}")),
         Reading::Unreadable { cause } => {
@@ -5269,6 +5281,52 @@ mod tests {
             panic!("a state object: {text}")
         };
         doc
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the recovery fixture constructs both launch stores and their transcripts"
+    )]
+    fn provider_recovery_names_the_transcript_in_the_launchs_pi_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let cwd = root.join("checkout");
+        let home = root.join("home");
+        let store = root.join("custom-store");
+        let default_store = session::pi_default_session_dir(&home, &cwd);
+        for dir in [&cwd, &store, &default_store] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let header = json!({"type": "session", "id": "native-id", "cwd": cwd});
+        let custom_file = store.join("custom_native-id.jsonl");
+        let default_file = default_store.join("default_native-id.jsonl");
+        for file in [&custom_file, &default_file] {
+            std::fs::write(file, format!("{header}\n")).unwrap();
+        }
+        let mut lane: Lane = serde_json::from_value(json!({
+            "item": "KEN-6009",
+            "status": "running",
+            "harness": "pi",
+            "home": home,
+            "mail_root": cwd,
+            "session_id": "native-id"
+        }))
+        .unwrap();
+        let legacy = moved_start_brief(&lane, Harness::Codex).unwrap();
+        assert!(legacy.contains(default_file.to_str().unwrap()));
+
+        lane.extra.insert(PI_SESSION_DIR.to_owned(), json!(store));
+        let brief = moved_start_brief(&lane, Harness::Codex).unwrap();
+        assert!(brief.contains(custom_file.to_str().unwrap()));
+        assert!(!brief.contains(default_file.to_str().unwrap()));
+
+        lane.extra
+            .insert(PI_SESSION_DIR.to_owned(), json!("relative"));
+        assert_eq!(
+            moved_start_brief(&lane, Harness::Codex).unwrap_err(),
+            "pi-session-dir-invalid"
+        );
     }
 
     #[test]

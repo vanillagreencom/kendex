@@ -18805,6 +18805,88 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn a_confined_launch_refuses_before_opening_a_pane_when_the_user_namespace_is_denied() {
+    let world = Confined::new();
+    let tools = world.runner.tools.as_deref().unwrap();
+    write_executable(
+        &tools.join("bwrap"),
+        r#"#!/bin/sh
+for arg; do
+  [ "$arg" != --unshare-user ] || exit 1
+done
+exit 0
+"#,
+    );
+    let original = world.runner.fleet();
+    let request = launch_request("KEN-6011", world.runner.state_dir());
+    let out = world.runner.op_fleet(&request);
+    assert_eq!(refused_by(&out), "unready");
+    let answer = reply(&out);
+    let fields = answer["refusal"]["fields"].as_array().unwrap();
+    assert!(fields.contains(&json!(["program", "bwrap"])), "{answer}");
+    assert!(fields.contains(&json!(["cause", "userns-off"])), "{answer}");
+    assert_eq!(world.runner.fleet(), original);
+    assert_eq!(world.server.panes().len(), 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn confined_pi_refuses_an_unsupported_subscription_before_opening_a_pane() {
+    let mut world = Confined::new();
+    let (_host, host) = outside_tmp();
+    let seat = host.join("pi-root");
+    pi_root_ready(&seat);
+    std::fs::write(
+        seat.join("auth.json"),
+        r#"{"openai":{"type":"oauth","access":"fixture-access","refresh":"fixture-refresh","expires":0}}"#,
+    )
+    .unwrap();
+    let binary = host.join("pi");
+    write_executable(
+        &binary,
+        r#"#!/bin/bash
+set -eu
+[[ $1 == --print && $KENDEX_PI_SIGN_IN_OTHER_OAUTH == '["openai"]' ]]
+umask 077
+printf '%s' '{"status":"unsupported-oauth","provider":"openai"}' > "$KENDEX_PI_SIGN_IN_REPLY"
+"#,
+    );
+    world.runner.env.extend([
+        ("HOME".into(), host.display().to_string()),
+        ("PI_CODING_AGENT_DIR".into(), seat.display().to_string()),
+        (
+            "AGENT_RUNTIME_HARNESS_BINARIES".into(),
+            format!("pi={}", binary.display()),
+        ),
+    ]);
+    world.runner.env.extend(
+        [
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+        ]
+        .map(|name| (name.into(), host.join("xdg").display().to_string())),
+    );
+    for (item, model) in [("KEN-6012", "openai/fixture"), ("KEN-6013", "fixture")] {
+        let mut request = launch_request(item, world.runner.state_dir());
+        request["harness"] = json!("pi");
+        request["model"] = json!(model);
+        request.as_object_mut().unwrap().remove("account");
+        let report = effect_report(&world.runner.op_fleet(&request));
+        assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+        let observation = &report["intent"]["observation"];
+        assert_eq!(
+            observation["cause"], "pi-host-oauth-provider-unsupported",
+            "{report}"
+        );
+        assert_eq!(observation["provider"], "openai", "{report}");
+    }
+    assert_eq!(world.server.panes().len(), 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn confined_pi_projects_only_the_selected_account_and_keeps_its_transcript() {
     let mut world = Confined::new();
     let worktree = world.runner.state_dir().to_path_buf();
@@ -18843,18 +18925,27 @@ if [[ ${PROBE_PI_FAIL:-} == 1 ]]; then exit 1; fi
 while (( $# )); do
   case $1 in
     --session-dir) session_dir=$2; shift;;
+    --session-id) native_id=$2; shift;;
     --session) transcript=$2; shift;;
   esac
   shift
 done
 [[ -d $session_dir ]]
+[[ ! -v transcript || ! -v native_id ]]
 if [[ ! -v transcript ]]; then
-  transcript=$session_dir/start_fixture-id.jsonl
-  printf '{"type":"session","id":"fixture-id","cwd":"%s"}\n' "$PWD" > "$transcript"
+  native_id=${native_id:-fixture-id}
+  transcript=$session_dir/start_${native_id}.jsonl
+else
+  [[ -s $transcript ]]
 fi
-printf '%s\n' '{"type":"message","message":{"role":"user","content":"fixture turn"}}' >> "$transcript"
 printf '%s\n' '────────────────────────────────' '────────────────────────────────' '~/work (main)' '0.4%/1.0M'
-while IFS= read -r _line; do :; done
+while IFS= read -r input; do
+  [[ $input == persist-fixture ]] || continue
+  if [[ ! -e $transcript ]]; then
+    printf '{"type":"session","id":"%s","cwd":"%s"}\n' "$native_id" "$PWD" > "$transcript"
+  fi
+  printf '%s\n' '{"type":"message","message":{"role":"user","content":"fixture turn"}}' >> "$transcript"
+done
 "#,
     );
     let program_dir = host.join("probe");
@@ -18935,7 +19026,9 @@ if ! (: >> "$projected/access") 2>/dev/null; then echo projection=read-only; fi
         json!(session_dir),
         "{launch}"
     );
-    assert_eq!(launch["lane"]["session_id"], "fixture-id", "{launch}");
+    let session_id = launch["lane"]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the ready Pi lane has no session ID: {launch}"));
     let probe = world.probe("KEN-6009", 1);
     for fact in [
         "api-key=present",
@@ -18947,8 +19040,29 @@ if ! (: >> "$projected/access") 2>/dev/null; then echo projection=read-only; fi
         assert!(probe.contains(fact), "missing {fact}: {probe}");
     }
     assert!(!probe.contains("standing-auth=exposed"), "{probe}");
-    let transcript = session_dir.join("start_fixture-id.jsonl");
-    assert!(transcript.is_file());
+    let transcript = session_dir.join(format!("start_{session_id}.jsonl"));
+    // Pi may draw its composer before there is a transcript to discover.
+    assert_eq!(std::fs::read_dir(&session_dir).unwrap().count(), 0);
+    let persist = |pane: &str, rows: usize| {
+        let sent = tmux(
+            &world.server.socket,
+            &["send-keys", "-t", pane, "persist-fixture", "Enter"],
+        );
+        assert!(sent.status.success(), "{}", stderr(&sent));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&transcript)
+                && text.ends_with('\n')
+                && text.lines().count() == rows
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Pi did not persist turn {rows}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let pane = launch["lane"]["launch"]["pane"].as_str().unwrap();
+    persist(pane, 2);
     assert_eq!(
         serde_json::from_slice::<Value>(&std::fs::read(seat.join("auth.json")).unwrap()).unwrap(),
         auth
@@ -18995,7 +19109,6 @@ done
         );
     }
 
-    let pane = launch["lane"]["launch"]["pane"].as_str().unwrap();
     let stopped = tmux(&world.server.socket, &["kill-pane", "-t", pane]);
     assert!(stopped.status.success(), "{}", stderr(&stopped));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -19014,23 +19127,16 @@ done
         "{line}"
     );
     world.probe("KEN-6009", 2);
+    let fleet = world.runner.fleet();
+    let resumed_lane = fleet["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|lane| lane["item"] == "KEN-6009")
+        .unwrap();
+    assert_eq!(resumed_lane["session_id"], session_id);
+    persist(resumed_lane["launch"]["pane"].as_str().unwrap(), 3);
     assert_eq!(std::fs::read_dir(&session_dir).unwrap().count(), 1);
-    assert_eq!(
-        std::fs::read_to_string(&transcript)
-            .unwrap()
-            .lines()
-            .count(),
-        3
-    );
-    assert_eq!(
-        world.runner.fleet()["lanes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|lane| lane["item"] == "KEN-6009")
-            .unwrap()["session_id"],
-        "fixture-id"
-    );
     effect_report(&world.runner.op_fleet(&terminal_close("KEN-6009")));
     assert!(!backing.exists(), "normal close left the Pi backing");
     assert!(

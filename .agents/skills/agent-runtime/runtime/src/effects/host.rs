@@ -2750,12 +2750,13 @@ impl Operation<'_> {
             .ok_or_else(|| Error::refused("pi-sign-in-store-missing", &[]))
     }
 
-    pub fn pi_resume_file(&self, dir: &Path, cwd: &Path, id: &str) -> Reading<session::ResumeFile> {
+    pub fn pi_resume_file(dir: &Path, cwd: &Path, id: &str) -> Reading<session::ResumeFile> {
         session::pi_resume_file(dir, cwd, id)
     }
 
-    pub fn pi_session_floor(&self, dir: &Path, cwd: &Path) -> Result<SessionFloor> {
-        session_baseline(session::pi_lead_ids(dir, cwd))
+    /// Pi can draw its composer before persisting a transcript.
+    pub fn pi_session_floor(&self) -> Result<SessionFloor> {
+        Ok(SessionFloor::Fixed(session::fresh_session_id()?))
     }
 
     pub fn pi_session_dir(&self, home: &Path, cwd: &Path) -> Result<PathBuf> {

@@ -191,6 +191,10 @@ impl PiRefusal {
 #[serde(tag = "status", rename_all = "kebab-case")]
 enum PiHostReply {
     None,
+    #[serde(rename = "unsupported-oauth")]
+    UnsupportedOAuth {
+        provider: String,
+    },
     Refused {
         cause: PiRefusal,
     },
@@ -236,12 +240,18 @@ pub fn export_pi_sign_in(
 ) -> crate::Result<PiSignIn> {
     let mut auth = pi_auth(home)?;
     let explicit_provider = model.and_then(|model| model.split_once('/').map(|(name, _)| name));
-    let candidates: Vec<_> = PI_OAUTH_PROVIDERS
-        .into_iter()
+    let (candidates, unsupported): (Vec<_>, Vec<_>) = auth
+        .keys()
+        .map(String::as_str)
         .filter(|name| pi_auth_type(&auth, name) == Some("oauth"))
         .filter(|name| explicit_provider.is_none_or(|provider| name.eq_ignore_ascii_case(provider)))
-        .collect();
-    let provider = if candidates.is_empty() {
+        .partition(|name| PI_OAUTH_PROVIDERS.contains(name));
+    if explicit_provider.is_some()
+        && let Some(provider) = unsupported.first()
+    {
+        return Err(pi_unsupported_oauth(home, provider));
+    }
+    let provider = if candidates.is_empty() && unsupported.is_empty() {
         None
     } else {
         let required = explicit_provider.and_then(|_| candidates.first().copied());
@@ -252,20 +262,28 @@ pub fn export_pi_sign_in(
             scratch,
             &candidates.join(","),
             required,
+            &unsupported,
         )?;
         match reply {
             PiHostReply::None if required.is_none() => None,
             PiHostReply::None => return Err(pi_export_refused(home, "pi-host-model-unavailable")),
+            PiHostReply::UnsupportedOAuth { provider } => {
+                return Err(if unsupported.contains(&provider.as_str()) {
+                    pi_unsupported_oauth(home, &provider)
+                } else {
+                    pi_export_refused(home, "pi-host-reply-mismatch")
+                });
+            }
             PiHostReply::Refused { cause } => return Err(pi_export_refused(home, cause.key())),
             PiHostReply::Projected { access, config } => {
-                auth = pi_auth(home)?;
+                let standing = pi_auth(home)?;
                 let provider = config.provider.as_str();
-                let stored = auth
+                let stored = standing
                     .get(provider)
                     .and_then(|entry| entry.get("access")?.as_str());
                 if !candidates.contains(&provider)
                     || required.is_some_and(|required| required != provider)
-                    || pi_auth_type(&auth, provider) != Some("oauth")
+                    || pi_auth_type(&standing, provider) != Some("oauth")
                     || stored != Some(&access)
                     || access.is_empty()
                     || !access.bytes().all(|byte| byte.is_ascii_graphic())
@@ -273,6 +291,7 @@ pub fn export_pi_sign_in(
                 {
                     return Err(pi_export_refused(home, "pi-host-reply-mismatch"));
                 }
+                auth = standing;
                 let model_config = serde_json::to_vec(&config)
                     .map_err(|_| pi_export_refused(home, "pi-host-reply-unreadable"))?;
                 Some(PiSignInProvider {
@@ -294,6 +313,16 @@ fn pi_export_refused(home: &Path, key: &'static str) -> crate::Error {
     crate::Error::refused(key, &[("path", &home.display().to_string())])
 }
 
+fn pi_unsupported_oauth(home: &Path, provider: &str) -> crate::Error {
+    crate::Error::refused(
+        "pi-host-oauth-provider-unsupported",
+        &[
+            ("provider", provider),
+            ("path", &home.display().to_string()),
+        ],
+    )
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the host stages one trusted explicit extension, waits for Pi's native credential resolution, and removes the private reply"
@@ -305,7 +334,9 @@ fn pi_host_probe(
     scratch: &Path,
     candidates: &str,
     required: Option<&str>,
+    unsupported: &[&str],
 ) -> crate::Result<PiHostReply> {
+    let unsupported = serde_json::to_string(unsupported).expect("provider names serialize");
     let parent = scratch
         .parent()
         .ok_or_else(|| pi_export_refused(home, "pi-host-storage"))?;
@@ -361,6 +392,7 @@ fn pi_host_probe(
                 (Harness::Pi.home_var(), home.as_os_str()),
                 ("KENDEX_PI_SIGN_IN_REPLY", reply.as_os_str()),
                 ("KENDEX_PI_SIGN_IN_PROVIDERS", OsStr::new(candidates)),
+                ("KENDEX_PI_SIGN_IN_OTHER_OAUTH", OsStr::new(&unsupported)),
                 (
                     "KENDEX_PI_SIGN_IN_REQUIRED_PROVIDER",
                     OsStr::new(required.unwrap_or("")),

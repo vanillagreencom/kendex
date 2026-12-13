@@ -4,12 +4,14 @@ import { writeFileSync } from "node:fs";
 type Failure = "project-trusted" | "model-unavailable" | "credential-unavailable" | "endpoint-unusable";
 type Reply =
   | { status: "none" }
+  | { status: "unsupported-oauth"; provider: string }
   | { status: "refused"; cause: Failure }
   | { status: "projected"; provider: string; access: string; endpoint: string; models: ProviderModelConfig[] };
 
 export default function (pi: ExtensionAPI) {
   const reply = process.env.KENDEX_PI_SIGN_IN_REPLY;
   const candidates = process.env.KENDEX_PI_SIGN_IN_PROVIDERS?.split(",") ?? [];
+  const unsupported: string[] = JSON.parse(process.env.KENDEX_PI_SIGN_IN_OTHER_OAUTH ?? "[]");
   const required = process.env.KENDEX_PI_SIGN_IN_REQUIRED_PROVIDER;
   if (!reply) throw new Error("Pi sign-in reply path is missing");
   const publish = (result: Reply) => writeFileSync(reply, JSON.stringify(result), { flag: "wx", mode: 0o600 });
@@ -22,6 +24,10 @@ export default function (pi: ExtensionAPI) {
     const selected = ctx.model;
     if (required && selected?.provider !== required) {
       publish({ status: "refused", cause: "model-unavailable" });
+      return;
+    }
+    if (selected && unsupported.includes(selected.provider)) {
+      publish({ status: "unsupported-oauth", provider: selected.provider });
       return;
     }
     if (!selected || !candidates.includes(selected.provider)) {

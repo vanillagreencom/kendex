@@ -345,7 +345,7 @@ fn relaunch_route(
         handoff,
         destination.as_ref().map(|kept| kept.home.as_path()),
         &|harness, home, cwd, id| match harness {
-            Harness::Pi => operation.pi_resume_file(home, cwd, id),
+            Harness::Pi => Operation::pi_resume_file(home, cwd, id),
             Harness::Claude | Harness::Codex | Harness::Copilot => {
                 operation.resume_file(harness, home, cwd, id)
             }
@@ -793,7 +793,7 @@ fn prepare_launch(
     };
     let floor = match (route, pi_session_dir.as_deref(), &homes.sessions) {
         (Route::Resume { session_id, .. }, _, _) => SessionFloor::Fixed(session_id.clone()),
-        (Route::Fresh { .. }, Some(dir), _) => operation.pi_session_floor(dir, &cwd)?,
+        (Route::Fresh { .. }, Some(_), _) => operation.pi_session_floor()?,
         (Route::Fresh { .. }, None, Some(home)) => {
             operation.session_floor(harness, home, &cwd, copilot)?
         }
@@ -801,6 +801,10 @@ fn prepare_launch(
         (Route::Refuse { .. }, _, _) => {
             unreachable!("a refuse route fails before prepare_launch")
         }
+    };
+    let fresh_session_id = match route {
+        Route::Fresh { .. } => floor.session_id(),
+        Route::Resume { .. } | Route::Refuse { .. } => None,
     };
     let (mut intent, _) = build_launch(
         &settings.launch,
@@ -817,10 +821,7 @@ fn prepare_launch(
             permission: None,
             question_tool: QuestionTool::Off,
             compaction: lane_compaction(harness),
-            session_id: match route {
-                Route::Fresh { .. } => floor.session_id(),
-                Route::Resume { .. } | Route::Refuse { .. } => None,
-            },
+            session_id: fresh_session_id.filter(|_| !pi_worker),
             extra_args: &permission,
             opener: &super::opener_env(harness, r.model.as_deref()),
             claude_sign_in: lane_sign_in(settings, harness, r, operation.wall_secs())?,
@@ -872,7 +873,7 @@ fn prepare_launch(
         },
     )?;
     if let Some(dir) = &pi_session_dir {
-        configure_pi_worker(&mut intent, dir, granted.pi_extension())?;
+        configure_pi_worker(&mut intent, dir, fresh_session_id, granted.pi_extension())?;
     }
     for (name, value) in granted.env() {
         intent.env.insert(name, value);
