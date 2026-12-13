@@ -2489,6 +2489,46 @@ PATH="$ORIGINAL_PATH" exec git "$@"
         assert_eq!(repo.remote("ken-1"), fixed);
     }
 
+    #[test]
+    fn a_failed_comparison_does_not_hide_another_ancestor_with_the_same_tree() {
+        let repo = Repo::new(
+            "KEN-1",
+            "ORCH_DELIVERY = \"pr\"\nDEV_VALIDATE_CI_CONTEXT = \"CI\"\nDEV_VALIDATE_SELECTION_CMD = \"sh selector.sh\"\nDEV_VALIDATE_RANGE_CMD = \"true\"\n",
+        );
+        repo.link_agents();
+        let landing = repo.remote("main");
+        let first = repo.head();
+        let edited = commit(&repo.wt, "feature", "intermediate\n", "edit feature");
+        let restored = commit(&repo.wt, "feature", "feature\n", "restore feature");
+        let candidate = commit(&repo.wt, "feature", "candidate\n", "finish feature");
+        let tree = |head: &str| git(&repo.wt, &["rev-parse", &format!("{head}^{{tree}}")]);
+        assert_eq!(tree(&first), tree(&restored));
+
+        let range_pass = |start, head: &str, base: &str| {
+            json!({
+                "kind": "validate", "round_id": format!("r{start}"),
+                "start": start, "end": start + 1, "outcome": "pass",
+                "run_dir": repo.wt.join(format!("tmp/dev-validate-{start}")),
+                "proof": {
+                    "tree": tree(head), "head": head, "base": base, "class_base": base,
+                    "mode": "range", "caller": "dev", "cmd": "true", "class": "standard",
+                    "docs_only": false, "scoped": false, "ci_fallback": "class-uncovered",
+                    "paths_hash": "", "selection": "subset", "finding_prefix": "", "poll_secs": 1,
+                },
+            })
+        };
+        repo.record(json!({"stages": [
+            range_pass(10, &edited, &landing),
+            range_pass(20, &restored, &edited),
+            range_pass(30, &candidate, &restored),
+            range_pass(40, &candidate, &first),
+        ]}));
+        let sent = result(&repo.push("branch"));
+        assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
+        assert_eq!(sent["attempt"]["commit"], candidate, "{sent}");
+        assert_eq!(repo.remote("ken-1"), candidate);
+    }
+
     /// Under a declaration naming a selector and a CI context, a branch
     /// publication sends only the exact head the admitted worker's result
     /// authorizes over the base it lands on. The publisher's runtime, run

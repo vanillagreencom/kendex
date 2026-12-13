@@ -899,9 +899,9 @@ impl Reader<'_, '_> {
     /// The rows that prove `tree`, committed at `commit`, for a need judged
     /// from `base`: a whole row at the tree, a docs row while the tree is
     /// still docs-only against that base, a partial row over the need's
-    /// base, or a partial row whose base's committed tree is itself proven
-    /// (`visited` holds the trees on the chain, so a base whose tree is
-    /// already being read ends it). `None` where nothing does.
+    /// base, or a partial row whose base's committed tree is itself proven.
+    /// Legacy tree reads use `visited` to stop cycles. `None` where nothing
+    /// proves the tree.
     fn covers(
         &mut self,
         tree: &str,
@@ -913,6 +913,10 @@ impl Reader<'_, '_> {
         if tree.is_empty() {
             return None;
         }
+        // Strict ancestry prevents cycles while allowing equal trees at
+        // distinct comparison commits.
+        let checks_ancestry =
+            matches!(coverage, Coverage::Direct(_)) && self.comparison_tree.is_some();
         let reach = match coverage {
             Coverage::Direct(_) => Reach::Own,
             Coverage::OrdinarySkip => Reach::Carried,
@@ -955,7 +959,7 @@ impl Reader<'_, '_> {
                 return Some(vec![row]);
             }
             let (next, coverage) = match coverage {
-                Coverage::Direct(before) if self.comparison_tree.is_some() => (
+                Coverage::Direct(before) if checks_ancestry => (
                     self.compared_tree(from, commit),
                     Coverage::Direct(before.map(|_| (row.start, row.index))),
                 ),
@@ -965,9 +969,11 @@ impl Reader<'_, '_> {
             };
             if let Some(next) = next
                 && !next.is_empty()
-                && !visited.contains(&next)
+                && (checks_ancestry || !visited.contains(&next))
             {
-                visited.push(next.clone());
+                if !checks_ancestry {
+                    visited.push(next.clone());
+                }
                 if let Some(mut chain) = self.covers(&next, Some(from), base, coverage, visited) {
                     chain.insert(0, row);
                     return Some(chain);
