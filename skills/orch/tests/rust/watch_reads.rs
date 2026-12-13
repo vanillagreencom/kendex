@@ -3358,6 +3358,7 @@ fn approved_terminal_recovery() {
         ("watch-done", json!("Done"), "completed", true, None),
         ("watch-synced", json!("Done"), "completed", true, None),
         ("watch-null", Value::Null, "completed", false, None),
+        ("watch-quota", Value::Null, "completed", false, None),
         (
             "watch-unread",
             Value::Null,
@@ -3376,9 +3377,18 @@ fn approved_terminal_recovery() {
         ("carried", Value::Null, "completed", false, None),
         ("explicit-fleet", json!("Done"), "completed", true, None),
         ("moved-delivery", json!("Done"), "completed", true, None),
+        (
+            "moved-conflict",
+            json!("Done"),
+            "completed",
+            false,
+            Some("triage-decision-ambiguous"),
+        ),
     ] {
         let mut world = World::new();
-        let moved = case == "moved-delivery";
+        let moved = case.starts_with("moved-");
+        let delivery = case == "moved-delivery";
+        let wall = SINCE_EPOCH + 1000;
         let carried = case == "carried";
         let primary = if carried { "KEN-2" } else { "KEN-1" };
         let live = if moved { "NEW-1" } else { "KEN-1" };
@@ -3391,7 +3401,7 @@ fn approved_terminal_recovery() {
             json!({"item": item, "tracker": "linear", "status": "stopped",
                 "mail_root": world.dir.path(), "unstarted": true})
         };
-        let mut lane = if moved {
+        let mut lane = if delivery {
             cycle_lane(&world, true)
         } else {
             simple_lane(primary)
@@ -3411,7 +3421,13 @@ fn approved_terminal_recovery() {
         };
         fleet["triage_decisions"] =
             json!({"KEN-1": {"phase": "verified", "uuid": uuid, "launch": launch}});
-        let fleet_path = if case == "explicit-fleet" {
+        if moved {
+            fleet["triage_decisions"][live] = fleet["triage_decisions"]["KEN-1"].clone();
+            if case == "moved-conflict" {
+                fleet["triage_decisions"]["KEN-1"]["launch"] = json!({"kind": "location"});
+            }
+        }
+        let fleet_path = if moved || case == "explicit-fleet" {
             let selected = world.dir.path().join("selected");
             std::fs::create_dir(&selected).unwrap();
             let path = selected.join(FLEET_FILE_NAME);
@@ -3423,6 +3439,9 @@ fn approved_terminal_recovery() {
         };
         let synced = match case {
             "location" => Value::Null,
+            "watch-null" | "carried" => {
+                json!("## Done when\n\n- [x] synced check\n  Evidence: proof\n")
+            }
             "watch-synced" => json!(
                 "## Done when\n\n- [x] synced check\n  Evidence: proof\n\n**Supersedes**:\n- KEN-4 (at-completion): Synced text"
             ),
@@ -3449,23 +3468,24 @@ fn approved_terminal_recovery() {
             json!({"body": {"refs": refs, "issues": {"nodes": nodes}}}),
         );
         world.linear("approved target", json!({"item": live, "uuid": uuid}));
-        let read = if case == "watch-unread" {
+        let read = if case == "watch-quota" {
+            let reset = wall + 5000;
+            let receipt = json!({"code": "RATELIMITED", "quota": {"limit": "requests", "status": "future",
+                "reset": agent_runtime::clock::iso_utc(reset), "reset_epoch": reset}});
+            json!({"stderr": receipt.to_string(), "exit": 1})
+        } else if case == "watch-unread" {
             json!({"stderr": r#"{"error":"approved-triage-binding-unverified"}"#, "exit": 1})
         } else {
             json!({"body": {"completion_state": proof,
                 "description": "## Done when\n\n- [x] approved check\n  Evidence: verified\n"}})
         };
         world.linear("issues get", read);
-        if moved {
+        if delivery {
             world.linear(
                 "graphql BoxItem",
                 json!({"body": {"issue": {
                     "description": synced, "state": {"name": state_name, "type": state}
                 }}}),
-            );
-            world.linear(
-                "issues complete",
-                json!({"body": {"success": true, "identifier": live, "state": "Done"}}),
             );
             quiet_github(&mut world);
             world.gh(
@@ -3506,9 +3526,11 @@ case "$1 ${2-}" in
     printf 'issues bulk-get %s\n' "$*" >> "$dir/linear.log"
     printf '%s\n' "$reply"
     exit 0 ;;
-  'issues get'|'issues complete')
-    if [ "$2" = get ]; then [ "$#" -eq 5 ] || exit 64; fi
-    [ "$#" -ge 5 ] && [ "$4" = --approved-triage-file ] && [ -s "$5" ] || exit 64
+  'issues complete'|'comments create')
+    printf '%s %s\n' "$1" "$2" >> "$dir/linear.log"
+    exit 64 ;;
+  'issues get')
+    [ "$#" -eq 5 ] && [ "$4" = --approved-triage-file ] && [ -s "$5" ] || exit 64
     jq -e --arg item "$3" --slurpfile approval "$5" '
       .["approved target"] | .item == $item and .uuid == $approval[0].uuid
     ' "$dir/linear.json" >/dev/null || exit 64 ;;
@@ -3520,8 +3542,7 @@ exec "$dir/linear" "$@"
         let mut ctx = world.context(settings, None);
         ctx.fleet = fleet_path.clone();
         let clock = FakeClock::new();
-        let wall = SINCE_EPOCH + 1000;
-        if case == "explicit-fleet" {
+        if matches!(case, "explicit-fleet" | "watch-null") {
             let result = close_lane(
                 &ctx.fleet,
                 &CloseLane {
@@ -3545,15 +3566,35 @@ exec "$dir/linear" "$@"
             )
             .unwrap();
             assert_eq!(result.word, CloseWord::State, "{case}");
-            assert_eq!(result.state, Some("completed"), "{case}");
+            let expected = if case == "watch-null" {
+                "open"
+            } else {
+                "completed"
+            };
+            assert_eq!(result.state, Some(expected), "{case}");
         }
-        let produced = pass(
-            &mut tracker::body(ctx),
-            &mut Baseline::default(),
-            &clock,
-            wall,
-        )
-        .unwrap();
+        let shared = ctx.shared.clone();
+        let mut body = tracker::body(ctx);
+        let mut baseline = Baseline::default();
+        let produced = pass(&mut body, &mut baseline, &clock, wall).unwrap();
+        if case == "watch-quota" {
+            assert!(
+                produced
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::TrackerQuota { .. }))
+            );
+            let calls = world.linear_calls();
+            pass(&mut body, &mut baseline, &clock, wall + 240).unwrap();
+            assert_eq!(world.linear_calls(), calls);
+            continue;
+        }
+        if case == "watch-mismatch" {
+            assert_eq!(
+                shared.lock().unwrap().terminal.get(primary),
+                Some(&TerminalState::Open)
+            );
+        }
         let closed = |key| {
             produced
                 .events
@@ -3577,19 +3618,14 @@ exec "$dir/linear" "$@"
         let approved_read = format!("issues get {live} --approved-triage-file ");
         assert_eq!(
             calls.iter().any(|call| call.starts_with(&approved_read)),
-            case != "location",
-            "{case}: {calls:?}"
-        );
-        let completion = format!("issues complete {live} --approved-triage-file ");
-        assert_eq!(
-            calls.iter().any(|call| call.starts_with(&completion)),
-            moved,
+            !matches!(case, "location" | "moved-conflict"),
             "{case}: {calls:?}"
         );
         assert!(
             !calls
                 .iter()
-                .any(|call| call.contains("--retry-supersession")),
+                .any(|call| call.starts_with("issues complete")
+                    || call.starts_with("comments create")),
             "{case}: {calls:?}"
         );
     }

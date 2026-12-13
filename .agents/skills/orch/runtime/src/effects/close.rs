@@ -1091,6 +1091,10 @@ impl Close<'_> {
         &self.r.item
     }
 
+    fn terminal_recovery(&self) -> bool {
+        self.prechecked.is_some() || self.merge_repositories.is_some()
+    }
+
     fn hosted(&self) -> bool {
         self.host != "local" && self.lane.kind.as_deref() != Some(crate::ops::CLOUD_KIND)
     }
@@ -1531,7 +1535,11 @@ impl Close<'_> {
             let item = self.item();
             let unread =
                 |cause: String| refused("boxes-unsettled", &[("item", item), ("cause", &cause)]);
-            if let Some(scope) =
+            if self.who.may_have_linear_primary(item)
+                && !linear_cli_absent(&self.settings.reads.tracker_cli)
+            {
+                self.read.approved_settlement()?;
+            } else if let Some(scope) =
                 boxes::approved_checklist_at(self.path, item, None).map_err(unread)?
             {
                 scope
@@ -1759,8 +1767,8 @@ impl Close<'_> {
             }
             None => return Ok(None),
         };
-        let (item, uuid) = match self.read.primary_identity() {
-            Ok(identity) => identity,
+        let item = match self.read.primary_key() {
+            Ok(item) => item,
             Err(_) if !self.who.may_have_linear_primary(self.item()) => {
                 return Ok(None);
             }
@@ -1799,13 +1807,20 @@ impl Close<'_> {
             pr,
             explicit: self.named_delivery() == Some(true),
         };
-        let target = boxes::Target {
-            fleet: self.path,
-            lane: self.item(),
-            item,
-            uuid,
+        let recovery = self.terminal_recovery();
+        let result = if recovery && self.read.approved_settlement()? {
+            boxes::Completion::Settled(None)
+        } else {
+            boxes::complete_for(
+                self.settings,
+                self.gh,
+                item,
+                &merged,
+                cause,
+                done,
+                !recovery,
+            )
         };
-        let result = boxes::complete_at(self.settings, self.gh, target, &merged, cause, done);
         let bound = merged.explicit || self.delivery_proof.borrow().is_some();
         Ok(Some(BoxCompletion {
             item: Some(item),

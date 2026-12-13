@@ -792,36 +792,34 @@ fn terminal_items(lane: &Lane) -> impl Iterator<Item = &str> {
 
 fn approved_scope(
     fleet: &Path,
-    item: &str,
     node: &BulkNode,
-) -> Result<Option<boxes::ApprovedChecklist>> {
-    boxes::approved_checklist_at(fleet, item, node.id.as_deref())
-        .map_err(|cause| approved_unread(item, &cause))
+) -> std::result::Result<Option<boxes::ApprovedChecklist>, String> {
+    boxes::approved_checklist_at(fleet, &node.identifier, node.id.as_deref())
 }
+
+const APPROVED_TRACKER_NOT_DONE: &str = "approved-triage-tracker-not-done";
+
+type ApprovedVerdict = (TerminalState, Option<&'static str>);
 
 fn approved_verdict(
     settings: &Settings,
     fleet: &Path,
-    item: &str,
     node: &BulkNode,
-) -> Result<Option<TerminalState>> {
-    if dropped(&node.state.kind) {
+) -> std::result::Result<Option<ApprovedVerdict>, String> {
+    if node.state.kind.is_empty() || dropped(&node.state.kind) {
         return Ok(None);
     }
-    let Some(scope) = approved_scope(fleet, item, node)? else {
+    let Some(scope) = approved_scope(fleet, node)? else {
         return Ok(None);
     };
-    if !scope
-        .is_complete(settings, &node.identifier)
-        .map_err(|cause| approved_unread(item, &cause))?
-    {
-        return Ok(Some(TerminalState::Open));
-    }
-    if node.state.kind == "completed" {
-        Ok(Some(TerminalState::Completed))
+    let verdict = if !scope.is_complete(settings, &node.identifier)? {
+        (TerminalState::Open, Some("approved-triage-checklist-open"))
+    } else if node.state.kind == "completed" {
+        (TerminalState::Completed, None)
     } else {
-        Err(approved_unread(item, "approved-triage-tracker-not-done"))
-    }
+        (TerminalState::Open, Some(APPROVED_TRACKER_NOT_DONE))
+    };
+    Ok(Some(verdict))
 }
 
 fn approved_unread(item: &str, cause: &str) -> Error {
@@ -865,6 +863,7 @@ pub(crate) struct CloseRead<'a> {
     settlement: Vec<&'a str>,
     precheck_primary: bool,
     reply: OnceCell<Result<BulkReply>>,
+    approval: OnceCell<std::result::Result<Option<ApprovedVerdict>, String>>,
 }
 
 impl<'a> CloseRead<'a> {
@@ -894,6 +893,7 @@ impl<'a> CloseRead<'a> {
             settlement,
             precheck_primary: primary && *mode == CloseMode::IfTerminal,
             reply: OnceCell::new(),
+            approval: OnceCell::new(),
         }
     }
 
@@ -935,9 +935,25 @@ impl<'a> CloseRead<'a> {
             .ok_or_else(|| refused("tracker-item-unread", &[("item", self.item)]))
     }
 
-    pub(crate) fn primary_identity(&self) -> Result<(&str, Option<&str>)> {
-        let node = self.primary_node()?;
-        Ok((&node.identifier, node.id.as_deref()))
+    pub(crate) fn primary_key(&self) -> Result<&str> {
+        Ok(&self.primary_node()?.identifier)
+    }
+
+    fn approved_primary(&self, node: &BulkNode) -> Result<Option<ApprovedVerdict>> {
+        self.approval
+            .get_or_init(|| approved_verdict(self.settings, self.fleet, node))
+            .as_ref()
+            .copied()
+            .map_err(|cause| approved_unread(self.item, cause))
+    }
+
+    /// Whether the mirror's approved verification already settles the boxes.
+    pub(crate) fn approved_settlement(&self) -> Result<bool> {
+        match self.approved_primary(self.primary_node()?)? {
+            None => Ok(false),
+            Some((_, None)) => Ok(true),
+            Some((_, Some(cause))) => Err(approved_unread(self.item, cause)),
+        }
     }
 
     /// The primary item reads canceled or Duplicate ([`dropped`]).
@@ -986,7 +1002,9 @@ impl<'a> CloseRead<'a> {
                 return Err(invalid("terminal-supersessions", "state_type", key));
             }
             if node.may_owe_supersession()
-                && approved_scope(self.fleet, item, node)?.is_none()
+                && approved_scope(self.fleet, node)
+                    .map_err(|cause| approved_unread(item, &cause))?
+                    .is_none()
                 && let Nullable::Present(description) = &node.description
             {
                 candidates.push((
@@ -1059,9 +1077,7 @@ pub(crate) fn lane_verdict(
     match tracker {
         "linear" => {
             let node = read.primary_node().map_err(VerdictUnread::Linear)?;
-            if let Some(state) = approved_verdict(read.settings, read.fleet, read.item, node)
-                .map_err(VerdictUnread::Linear)?
-            {
+            if let Some((state, _)) = read.approved_primary(node).map_err(VerdictUnread::Linear)? {
                 return Ok(state);
             }
             match node.state.kind.as_str() {
@@ -1580,14 +1596,22 @@ fn read_tracker(
             let Some(node) = reply.node(item) else {
                 return Err(refused("tracker-item-unread", &[("item", item)]));
             };
-            match approved_verdict(&ctx.settings, &ctx.fleet, item, node) {
-                Ok(Some(state)) => {
+            match approved_verdict(&ctx.settings, &ctx.fleet, node) {
+                Ok(Some((state, cause))) => {
+                    if cause == Some(APPROVED_TRACKER_NOT_DONE) {
+                        owner
+                            .failed
+                            .push(approved_unread(item, APPROVED_TRACKER_NOT_DONE).to_string());
+                    }
                     terminal.insert((*item).to_owned(), state);
                     continue;
                 }
                 Ok(None) => {}
                 Err(cause) => {
-                    owner.failed.push(cause.to_string());
+                    if let Some(quota) = Quota::of_stderr(&cause) {
+                        return Ok(Answered::Quota(quota));
+                    }
+                    owner.failed.push(approved_unread(item, &cause).to_string());
                     continue;
                 }
             }

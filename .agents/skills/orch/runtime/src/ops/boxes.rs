@@ -82,36 +82,17 @@ pub(crate) fn automatic_checklist(
     item: &str,
     delivery: Option<&state::DeliveryKey>,
 ) -> std::result::Result<Option<ApprovedChecklist>, String> {
-    automatic_checklist_at(
+    checklist(
         &state::item_path(&settings.state_dir, state::FLEET_KEY),
         item,
-        item,
         None,
-        delivery,
-    )
-}
-
-fn automatic_checklist_at(
-    fleet: &Path,
-    lane: &str,
-    item: &str,
-    uuid: Option<&str>,
-    delivery: Option<&state::DeliveryKey>,
-) -> Result<Option<ApprovedChecklist>, String> {
-    checklist(
-        fleet,
-        item,
-        uuid,
-        ChecklistCompletion::Automatic { lane, delivery },
+        ChecklistCompletion::Automatic(delivery),
     )
 }
 
 enum ChecklistCompletion<'a> {
     Manual,
-    Automatic {
-        lane: &'a str,
-        delivery: Option<&'a state::DeliveryKey>,
-    },
+    Automatic(Option<&'a state::DeliveryKey>),
 }
 
 #[allow(
@@ -138,13 +119,22 @@ fn checklist(
     let decisions = decisions
         .as_object()
         .ok_or_else(|| "triage-decisions-not-an-object".to_owned())?;
-    let row = decisions
-        .get(item)
-        .filter(|row| !row.is_null())
-        .or_else(|| uuid.and_then(|uuid| decisions.values().find(|row| row["uuid"] == uuid)));
-    let Some(row) = row else {
+    let live = decisions.get(item).filter(|row| !row.is_null());
+    let mut aliases = decisions
+        .values()
+        .filter(|row| uuid.is_some_and(|id| row["uuid"] == id));
+    let Some(row) = live.or_else(|| aliases.next()) else {
         return Ok(None);
     };
+    if uuid.is_some_and(|id| row["uuid"] != id)
+        || aliases.any(|alias| {
+            ["phase", "action", "launch"]
+                .iter()
+                .any(|key| alias[*key] != row[*key])
+        })
+    {
+        return Err("triage-decision-ambiguous".to_owned());
+    }
     if row["phase"] != "verified" {
         return Err("triage-decision-pending".to_owned());
     }
@@ -178,12 +168,12 @@ fn checklist(
     {
         return Err("approved-triage-checklist-unverified".to_owned());
     }
-    if let ChecklistCompletion::Automatic { lane, delivery } = completion {
+    if let ChecklistCompletion::Automatic(delivery) = completion {
         let delivery = delivery.ok_or(SHARED_MIRROR)?;
         let fleet = snapshot
             .into_fleet(path)
             .map_err(|error| error.to_string())?;
-        if !sole_delivery_item(path, &fleet, delivery, lane)? {
+        if !sole_delivery_item(path, &fleet, delivery, item)? {
             return Err(SHARED_MIRROR.to_owned());
         }
     }
@@ -600,31 +590,19 @@ pub fn complete(
     cause: Cause,
     done: bool,
 ) -> Completion {
-    let fleet = state::item_path(&settings.state_dir, state::FLEET_KEY);
-    complete_at(
-        settings,
-        gh,
-        Target {
-            fleet: &fleet,
-            lane: item,
-            item,
-            uuid: None,
-        },
-        merged,
-        cause,
-        done,
-    )
+    complete_for(settings, gh, item, merged, cause, done, true)
 }
 
-pub(crate) fn complete_at(
+pub(crate) fn complete_for(
     settings: &Settings,
     gh: &Path,
-    target: Target<'_>,
+    item: &str,
     merged: &Merged<'_>,
     cause: Cause,
     done: bool,
+    automatic_approval: bool,
 ) -> Completion {
-    match settle(settings, gh, target, merged, cause) {
+    match settle(settings, gh, item, merged, cause, automatic_approval) {
         None => Completion::Settled(None),
         Some(Outcome::Ticked(note)) => Completion::Settled(Some(note)),
         Some(Outcome::Supersession(retry)) => Completion::Supersession(retry),
@@ -798,25 +776,13 @@ fn manual_matching(
     }
 }
 
-pub(crate) struct Target<'a> {
-    pub fleet: &'a Path,
-    // Delivery ownership stays with the lane's recorded key after a move.
-    pub lane: &'a str,
-    pub item: &'a str,
-    pub uuid: Option<&'a str>,
-}
-
 fn settle(
     settings: &Settings,
     gh: &Path,
-    Target {
-        fleet,
-        lane,
-        item,
-        uuid,
-    }: Target<'_>,
+    item: &str,
     merged: &Merged<'_>,
     cause: Cause,
+    automatic_approval: bool,
 ) -> Option<Outcome> {
     let unsettled = |note: &str| {
         Some(Outcome::Unsettled {
@@ -840,11 +806,14 @@ fn settle(
         return unsettled("boxes-unticked cause=item-unread");
     };
     let delivery = state::DeliveryKey::pull(merged.repo, merged.pr);
-    let approval = match automatic_checklist_at(fleet, lane, item, uuid, Some(&delivery)) {
-        Ok(approval) => approval,
+    let approval = match automatic_approval
+        .then(|| automatic_checklist(settings, item, Some(&delivery)))
+        .transpose()
+    {
+        Ok(approval) => approval.flatten(),
         Err(mut cause) => {
             if cause == SHARED_MIRROR {
-                let manual = approved_checklist_at(fleet, item, uuid).and_then(|scope| {
+                let manual = approved_checklist(settings, item).and_then(|scope| {
                     scope
                         .map(|scope| scope.require_complete(settings, item))
                         .transpose()
