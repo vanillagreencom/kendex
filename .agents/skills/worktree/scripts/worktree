@@ -1009,6 +1009,8 @@ park_content_carried() ( # WT PARK LOCAL_HEAD
   scratch="$(mktemp -d "${TMPDIR:-/tmp}/worktree-park.XXXXXX")" || return 1
   trap 'rm -rf -- "${scratch:?}"' EXIT
   export GIT_INDEX_FILE="$scratch/index"
+  # GIT_DIFF_OPTS can override -U and merge unchanged lines into the hunks.
+  unset GIT_DIFF_OPTS
   "${history[@]}" diff "${delta[@]}" -U3 "$parent" "$park" -- >"$scratch/patch" || return 1
   [[ -s "$scratch/patch" ]] || return 1
   "${history[@]}" diff --name-only -z --no-renames --ignore-submodules=none "$parent" "$park" -- >"$scratch/paths" || return 1

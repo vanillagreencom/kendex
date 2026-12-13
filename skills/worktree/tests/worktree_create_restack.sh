@@ -8,7 +8,8 @@
 # own stderr, and the worktree's state afterwards: the engine, the branch,
 # the head, the commits ahead of origin/main, the index, every tracked file
 # with its first line, the restack record, the remote ref and the rebase map
-# the restack left in the worktree for orch's `record-push`.
+# the restack left in the worktree for orch's `record-push`. An optional
+# final column sets GIT_DIFF_OPTS for the command under test.
 set -euo pipefail
 # The fixture sets its default branch without a GitHub settings read.
 export WORKTREE_DEFAULT_BRANCH=main
@@ -676,7 +677,7 @@ run() {
       @park) argv[i]="$PRE" ;;
     esac
   done
-  (cd "$MAIN" && "$WORKTREE_SCRIPT" "${argv[@]}" >"$ROOT/out" 2>"$ROOT/err") || rc=$?
+  (cd "$MAIN" && GIT_DIFF_OPTS="${2:-}" "$WORKTREE_SCRIPT" "${argv[@]}" >"$ROOT/out" 2>"$ROOT/err") || rc=$?
   printf 'rc=%s out=%s err=%s ' "$rc" "$(alias_text <"$ROOT/out")" "$(alias_text <"$ROOT/err")"
   if [[ -n "$attempt" ]]; then
     lease="$(jq -r '.lease // empty' "$attempt")" || return 1
@@ -850,6 +851,7 @@ a neighboring edit cannot prove a dropped park insertion|park-insert park-adjace
 a park with only its added file rebuilt is refused|park park-missing|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=2 dirty=- tree=feature.txt:feature,file.txt:before,other.txt:orig restack=- remote=pre map=-
 a rebuilt park without its predecessor is refused|park park-predecessor-missing|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=1 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
 a later commit that restores one park hunk is refused|park park-restored|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
+a wider Git diff context cannot hide a restored park hunk|park park-restored|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-|--unified=20
 a rebuilt park with an open PR is refused|park park-open|recover-park topic @park|1|-|park-open|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
 a rebuilt park is kept when GitHub cannot read PRs|park gh-fail|recover-park topic @park|1|-|park-unread|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
 a rebuilt park refuses a tip already advanced on origin|park cloud-push|recover-park topic @park|1|-|park-moved|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=external map=-
@@ -878,7 +880,7 @@ a second rewrite refuses while the first one is still unresolved|twins restack a
 
 echo "=== worktree create reuse rebase-conflict recovery ==="
 n=0
-while IFS='|' read -r label fixture command rc out err want_state; do
+while IFS='|' read -r label fixture command rc out err want_state diff_opts; do
   [[ -n "$label$fixture$command$rc$out$err$want_state" ]] || continue
   n=$((n + 1))
   # shellcheck disable=SC2086
@@ -886,7 +888,7 @@ while IFS='|' read -r label fixture command rc out err want_state; do
   # The state column's trailing map= carries a hop-shape list, expanded here
   # from the same renderer the err column's map: spec draws its lines from.
   want_state="${want_state% map=*} map=$(map_file_text "${want_state##* map=}")"
-  assert_eq "$(run "$command")" "rc=$rc out=$(out_text "$out") err=$(err_text "$err") $want_state" "$label"
+  assert_eq "$(run "$command" "$diff_opts")" "rc=$rc out=$(out_text "$out") err=$(err_text "$err") $want_state" "$label"
   if [[ "${command%% *}" == recover-park ]]; then
     backup_ref="refs/heads/recovery/topic-park-${PRE:0:12}"
     backup_oid="$(git --git-dir="$PARK_ORIGIN" rev-parse -q --verify "$backup_ref" || true)"
