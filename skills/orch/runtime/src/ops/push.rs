@@ -1604,6 +1604,8 @@ struct ConflictNeed<'a> {
     /// Exact candidates can use deferral while admission stands. A source
     /// or a clean retry needs an actual worker pass.
     queue_deferred: Option<bool>,
+    /// Only a publication of this exact candidate can use required PR CI.
+    pending_pr_admitted: bool,
     /// The heads whose narrowed runs cite this one: a source among them
     /// closes a cycle, which proves nothing.
     citing: &'a [&'a str],
@@ -1739,6 +1741,12 @@ fn conflict_start(run: &RunFile) -> u64 {
     run.get("start").parse().unwrap_or(u64::MAX)
 }
 
+fn pending_pr_run(run: &RunFile) -> bool {
+    run.get("ci-event") == "pull_request"
+        && run.get("validate-mode") == "ci"
+        && run.get("scoped").is_empty()
+}
+
 /// Only the newest conflict attempts count. Directory order can choose a
 /// record once every attempt in that recorded second proves the candidate.
 fn latest_conflict_attempts<'a>(
@@ -1794,6 +1802,26 @@ fn conflict_validation<'a>(
             declared &= admitted;
             // The queue covers the whole candidate. A prior worker pass
             // can supply the comparison without supplying validation.
+            continue;
+        }
+        if pending_pr_run(run) {
+            if !need.pending_pr_admitted {
+                return Ok(Some(ConflictValidation::Owed));
+            }
+            if !stage.proof.as_ref().is_some_and(|proof| {
+                stage.end.is_some()
+                    && stage.outcome == Some(state::StageOutcome::Pass)
+                    && proof.cmd.is_empty()
+                    && proof.reused.is_none()
+                    && proof.ci_fallback.is_none()
+                    && proof.tree == tree
+                    && proof.base == required_base
+                    && proof.class_base.as_deref() == Some(required_base)
+                    && run.get("restack-conflict-source").is_empty()
+            }) || !no_contrary_conflict_run(all_runs, &tree, latest_start)?
+            {
+                return Ok(Some(ConflictValidation::Unproved));
+            }
             continue;
         }
         let Some(pass) = proof::conflict_pass(&stage).filter(|pass| pass.tree == tree) else {
@@ -1864,23 +1892,32 @@ fn conflict_candidate<'a>(
                 && run.get("validate-mode") == "ci"
                 && run.get("ci-fallback") == crate::validate::RANGE_WORKER
         }) && crate::validate::conflict_range_admitted(settings, worktree, candidate, base, env)?;
-    let queue_deferred = if latest_conflict_attempts(runs, candidate).any(|run| {
+    let queue_pending = latest_conflict_attempts(runs, candidate).any(|run| {
         run.get("restack-conflict-base") == base && !run.get("queue-deferred").is_empty()
-    }) {
+    });
+    let pr_pending = settings.validate.selection_cmd.is_none()
+        && latest_conflict_attempts(runs, candidate)
+            .any(|run| run.get("restack-conflict-base") == base && pending_pr_run(run));
+    let mut queue_deferred = false;
+    let mut pending_pr_admitted = false;
+    if queue_pending || pr_pending {
         let judgement = crate::validate::publication_judgement(publisher, worktree, candidate)?;
         if judgement.gate(publisher, worktree, base)? == crate::validate::Gate::Conflict {
             return Ok(ConflictValidation::Unproved);
         }
-        crate::validate::conflict_deferral_admitted(
-            &judgement.declaration,
-            worktree,
-            candidate,
-            base,
-            env,
-        )?
-    } else {
-        false
-    };
+        let admitted = |event| {
+            crate::validate::conflict_deferral_admitted(
+                &judgement.declaration,
+                worktree,
+                candidate,
+                base,
+                event,
+                env,
+            )
+        };
+        queue_deferred = queue_pending && admitted("merge_group")?;
+        pending_pr_admitted = pr_pending && admitted("pull_request")?;
+    }
     // Any exact attempt has priority, including a pass whose declaration
     // now owes a new run.
     let exact = ConflictNeed {
@@ -1888,6 +1925,7 @@ fn conflict_candidate<'a>(
         admission: ConflictAdmission::Exact(&declaration),
         queued_range,
         queue_deferred: Some(queue_deferred),
+        pending_pr_admitted,
         ..ConflictNeed::default()
     };
     if let Some(exact) = conflict_validation(worktree, runs, candidate, exact)? {

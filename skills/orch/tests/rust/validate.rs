@@ -4669,6 +4669,8 @@ const INVENTORY: &str = ".kendex-generated.json";
 const QUEUE_ONLY_SETTINGS: &str = "[env]\nHARNESS_CI_QUEUE_PATHS = \"queue.rs\"\n";
 const PER_PUSH_SETTINGS: &str =
     "[env]\nHARNESS_CI_QUEUE_PATHS = \"queue.rs\"\nHARNESS_CI_PER_PUSH_REASON = \"fixture\"\n";
+const SHARED_QUEUE_SETTINGS: &str =
+    "[env]\nHARNESS_CI_QUEUE_PATHS = \"shared.rs\"\nHARNESS_CI_PER_PUSH_REASON = \"fixture\"\n";
 
 fn change_scope_only(w: &World) -> String {
     let alone = w.root.join("alone/change-scope");
@@ -5965,7 +5967,7 @@ fn assert_incomplete_ci_cannot_write_a_fix_pass(
 }
 
 #[test]
-fn ci_restacks_run_worker_checks_only_after_a_conflict() {
+fn a_pr_conflict_previews_the_same_worker_checks_as_an_ordinary_branch() {
     let w = World::new();
     let (path, replies, log) = ci_world(&w, "required");
     let base = w.restack_onto(
@@ -5980,6 +5982,10 @@ fn ci_restacks_run_worker_checks_only_after_a_conflict() {
     let invocation = w.worktree.join("tmp/selector-invoked");
     let selector = r#"
         set -e
+        if [ "$DEV_VALIDATE_SCOPED" != true ]; then
+            echo selection=subset
+            exit 0
+        fi
         printf '%s\n' "$DEV_VALIDATE_SCOPED" > tmp/selector-invoked
         test "$DEV_VALIDATE_SCOPED" = true
         test "$DEV_VALIDATE_CI_EVENT" = pull_request
@@ -5991,13 +5997,21 @@ fn ci_restacks_run_worker_checks_only_after_a_conflict() {
         printf 'validate: lanes=worker selection=subset\n'
         exit "$WORKER_EXIT"
     "#;
-    for (conflict, worker_exit, entry_exit, verdict) in [
-        (false, "1", 0, "pending"),
-        (true, "0", 0, "pending"),
-        (true, "1", 1, "FAILING"),
-        (true, "3", 1, "no-verdict"),
+    git(
+        &w.worktree,
+        &["update-ref", "refs/remotes/origin/main", &base],
+    );
+    for (restack, conflict, worker_exit, entry_exit, verdict) in [
+        (true, false, "1", 0, "pending"),
+        (false, false, "0", 0, "pending"),
+        (true, true, "0", 0, "pending"),
+        (true, true, "1", 1, "FAILING"),
+        (true, true, "3", 1, "no-verdict"),
     ] {
-        let mut args = vec!["--validate-mode", "ci", "--base", &base, "--restack"];
+        let mut args = vec!["--validate-mode", "ci", "--base", &base, "--fresh"];
+        if restack {
+            args.push("--restack");
+        }
         if conflict {
             args.push("--restack-conflict");
         }
@@ -6028,14 +6042,16 @@ fn ci_restacks_run_worker_checks_only_after_a_conflict() {
         assert_eq!(field(&record, "validate-mode"), "ci");
         assert_eq!(field(&record, "head"), head);
         assert_eq!(field(&record, "verdict"), verdict);
+        let worker_runs = !restack || conflict;
         assert_eq!(
             field(&record, "lanes"),
-            if conflict { "worker" } else { "" }
+            if worker_runs { "worker" } else { "" }
         );
-        assert_eq!(field(&record, "scoped"), if conflict { "true" } else { "" });
-        if !conflict {
-            assert!(!invocation.exists());
-        }
+        assert_eq!(
+            field(&record, "scoped"),
+            if worker_runs { "true" } else { "" }
+        );
+        assert_eq!(invocation.exists(), worker_runs);
     }
 }
 
@@ -6098,7 +6114,7 @@ fn conflict_restacks_use_local_validation_when_no_worker_selection_can_run() {
     let local_check = "test -f source.rs && printf 'validate: lanes=local-check selection=all\n'";
     for (context, range, mode, fallback) in [
         ("", "", "full", "setting-empty"),
-        ("CI", local_check, "range", "selection-undeclared"),
+        ("NOT-REQUIRED", local_check, "range", "context-unrequired"),
     ] {
         let w = World::new();
         let base = w.head();
@@ -6140,10 +6156,212 @@ fn conflict_restacks_use_local_validation_when_no_worker_selection_can_run() {
     }
 }
 
+#[test]
+fn required_pr_ci_without_a_selector_publishes_the_pinned_conflict_candidate() {
+    let w = World::lane();
+    let main = w.root.join("main");
+    let (path, replies, log) = ci_world(&w, "required");
+    let settings = format!(
+        "{PER_PUSH_SETTINGS}WORKTREE_DEFAULT_BRANCH = \"main\"\nWORKTREE_BASE_DIR = \"../trees\"\n"
+    );
+    let fork = w.commit_files(&[("kendex.settings.toml", &settings)]);
+    git(&w.worktree, &["push", "-q", "origin", "HEAD:main"]);
+    git(&main, &["pull", "-q", "--ff-only", "origin", "main"]);
+    let original = w.commit_files(&[("source.rs", "worker\n")]);
+    git(&w.worktree, &["push", "-q", "origin", "HEAD:ken-4687"]);
+    fs::write(main.join("source.rs"), "upstream\n").unwrap();
+    git(&main, &["commit", "-qam", "upstream"]);
+    git(&main, &["push", "-q", "origin", "main"]);
+    let base = git(&main, &["rev-parse", "HEAD"]);
+    move_ci_target(&replies, &base);
+    let mut state = w.state();
+    state["dev_round_id"] = Value::Null;
+    w.write_state(&state);
+    ok(&w.op(
+        &json!({"op":"record-push", "mode":"check-live-round", "landing":true,
+                "worktree":w.worktree}),
+        &[],
+    ));
+    let restack = |args: &[&str]| World::worktree_cli(&w.root, args);
+    let paused = restack(&["create", ITEM_ID, "--restack"]);
+    assert!(stderr(&paused).contains("source.rs"), "{}", stderr(&paused));
+    fs::write(w.worktree.join("source.rs"), "resolved\n").unwrap();
+    git(&w.worktree, &["add", "source.rs"]);
+    let landed = restack(&["restack", "continue", ITEM_ID]);
+    assert!(landed.status.success(), "{}", stderr(&landed));
+    let head = w.head();
+    let tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
+    let marker = w.worktree.join(format!("tmp/restack-conflict-{ITEM_ID}"));
+    fs::write(&marker, "conflict\n").unwrap();
+    let check = "touch tmp/local-check-ran; exit 1";
+    let extra = [
+        ("PATH", path.as_str()),
+        ("GH_FAKE_REPLIES", replies.as_str()),
+        ("GH_FAKE_LOG", log.as_str()),
+        ("GH_REPO", "o/r"),
+        ("ORCH_DELIVERY", "pr"),
+        ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+        ("DEV_VALIDATE_CMD", check),
+        ("DEV_VALIDATE_RANGE_CMD", check),
+    ];
+    let ordinary = w.local(&["--validate-mode", "ci", "--base", &base], &extra);
+    assert!(ordinary.status.success(), "{}", stderr(&ordinary));
+    assert_eq!(
+        field(&read_record(&w, &directory(&ordinary)), "verdict"),
+        "pending"
+    );
+    let run = w.local(
+        &[
+            "--validate-mode",
+            "ci",
+            "--base",
+            &base,
+            "--restack",
+            "--restack-conflict",
+        ],
+        &extra,
+    );
+    let dir = directory(&run);
+    let record = read_record(&w, &dir);
+    assert_eq!(field(&record, "verdict"), "pending", "{record}");
+    assert!(run.status.success(), "{}", stderr(&run));
+    assert!(!w.worktree.join("tmp/local-check-ran").exists());
+    for (key, value) in [
+        ("head", head.as_str()),
+        ("tree", tree.as_str()),
+        ("class-base", base.as_str()),
+        ("scoped", ""),
+        ("queue-deferred", ""),
+    ] {
+        assert_eq!(field(&record, key), value, "{key}: {record}");
+    }
+
+    let publish = |extra: &[(&str, &str)]| {
+        w.op(
+            &json!({"op":"record-push", "mode":"branch", "worktree":w.worktree,
+                "args":["--publish-candidate",head,base]}),
+            extra,
+        )
+    };
+    let start = Path::new(&dir).join("start");
+    let saved = run_file(&dir, "start");
+    assert_eq!(field(&saved, "ci-event"), "pull_request");
+    for (key, value) in [
+        ("tree", git(&w.worktree, &["rev-parse", "HEAD^1^{tree}"])),
+        ("validate-base", fork.clone()),
+        ("class-base", fork.clone()),
+    ] {
+        let wrong = saved.replace(
+            &format!("\n{key}={}\n", field(&saved, key)),
+            &format!("\n{key}={value}\n"),
+        );
+        assert_ne!(wrong, saved, "{key}");
+        fs::write(&start, wrong).unwrap();
+        let refused = publish(&extra);
+        fs::write(&start, &saved).unwrap();
+        assert_eq!(refusal(&refused), "restack-conflict-validation", "{key}");
+    }
+    move_ci_target(&replies, &fork);
+    assert_eq!(refusal(&publish(&extra)), "restack-conflict-validation");
+    move_ci_target(&replies, &base);
+    for change in [
+        ("DEV_VALIDATE_SELECTION_CMD", "echo selection=all"),
+        ("DEV_VALIDATE_CI_CONTEXT", "not-required"),
+    ] {
+        let changed = [&extra[..], &[change]].concat();
+        assert_eq!(refusal(&publish(&changed)), "restack-conflict-validation");
+    }
+    assert_eq!(
+        git(&w.worktree, &["rev-parse", "origin/ken-4687"]),
+        original
+    );
+    let sent = ok(&publish(&extra));
+    assert_eq!(sent["attempt"]["outcome"], "confirmed");
+    assert_eq!(sent["stage"], dir);
+    assert_eq!(git(&w.worktree, &["rev-parse", "origin/ken-4687"]), head);
+}
+
+#[test]
+fn a_conflict_uses_the_ordinary_selector_or_range_when_ci_declines_the_class() {
+    const SELECTOR: &str = r#"
+        if [ "$DEV_VALIDATE_SCOPED" = true ]; then
+            test "$DEV_VALIDATE_CI_ADMISSION" = class-uncovered || exit 1
+            echo 'validate: lanes=selector selection=all'
+        else
+            echo "selection=$PREVIEW"
+        fi
+    "#;
+    for (preview, scoped, lane) in [("all", "true", "selector"), ("subset", "", "range")] {
+        let w = World::new();
+        let (path, replies, log) = ci_world(&w, "queue-no-merge-queue");
+        let base = w.base_with(&[]);
+        let head = w.commit("queue.rs");
+        let extra = [
+            ("PATH", path.as_str()),
+            ("GH_FAKE_REPLIES", replies.as_str()),
+            ("GH_FAKE_LOG", log.as_str()),
+            ("GH_REPO", "o/r"),
+            ("ORCH_DELIVERY", "pr"),
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_CMD", "exit 1"),
+            (
+                "DEV_VALIDATE_RANGE_CMD",
+                "echo 'validate: lanes=range selection=all'",
+            ),
+            ("DEV_VALIDATE_SELECTION_CMD", SELECTOR),
+            ("PREVIEW", preview),
+        ];
+        let args = ["--validate-mode", "ci", "--base", &base, "--fresh"];
+        let ordinary = w.local(&args, &extra);
+        let conflict = w.local(
+            &[&args[..], &["--restack", "--restack-conflict"]].concat(),
+            &extra,
+        );
+        for run in [&ordinary, &conflict] {
+            assert!(run.status.success(), "{} {}", text(run), stderr(run));
+            let record = read_record(&w, &directory(run));
+            for (key, value) in [
+                ("validate-mode", "range"),
+                ("verdict", "pass"),
+                ("lanes", lane),
+                ("scoped", scoped),
+                ("ci-fallback", "class-uncovered"),
+                ("class-base", base.as_str()),
+            ] {
+                assert_eq!(field(&record, key), value, "{preview} {key}: {record}");
+            }
+        }
+        let status = || w.conflict_publication(&head, &head, &base, &extra);
+        assert_eq!(status(), "exact", "{preview}");
+        if preview == "all" {
+            let dir = directory(&conflict);
+            let start = Path::new(&dir).join("start");
+            let saved = run_file(&dir, "start");
+            for (key, value) in [
+                ("tree", git(&w.worktree, &["rev-parse", "HEAD^1^{tree}"])),
+                ("class-base", git(&w.worktree, &["rev-parse", "HEAD~2"])),
+            ] {
+                let wrong = saved.replace(
+                    &format!("\n{key}={}\n", field(&saved, key)),
+                    &format!("\n{key}={value}\n"),
+                );
+                assert_ne!(wrong, saved, "{key}");
+                fs::write(&start, wrong).unwrap();
+                assert_ne!(status(), "exact", "{key}");
+                fs::write(&start, &saved).unwrap();
+            }
+        }
+    }
+}
+
 /// A selector that writes the paths it was given to `$SELECTED`, its base
 /// to `$SELECTED.base`, and exits `$WORKER_EXIT`.
 const RECORDING_SELECTOR: &str = r#"
     set -e
+    if [ "$DEV_VALIDATE_SCOPED" != true ]; then
+        echo selection=subset
+        exit 0
+    fi
     cat "$DEV_VALIDATE_PATHS" > "$SELECTED"
     printf '%s\n' "$DEV_VALIDATE_BASE" > "$SELECTED.base"
     printf 'validate: lanes=worker selection=subset\n'
@@ -6564,6 +6782,7 @@ fn a_later_conflict_selects_from_its_standing_conflict_pass_else_the_whole_branc
         let w = World::new();
         let ci = ci_world(&w, "required");
         let fork = w.commit_files(&[
+            ("kendex.settings.toml", SHARED_QUEUE_SETTINGS),
             ("shared.rs", "pre-existing\noriginal\n"),
             ("lock.txt", "lock original\n"),
             ("gone.rs", "gone original\n"),
@@ -6767,6 +6986,7 @@ fn a_later_conflict_the_resolution_leaves_as_the_trial_merge_wrote_it_keeps_the_
         let selected = w.root.join("selected");
         fs::create_dir_all(w.worktree.join("dir")).unwrap();
         let fork = w.commit_files(&[
+            ("kendex.settings.toml", SHARED_QUEUE_SETTINGS),
             ("shared.rs", "original\n"),
             ("bin.dat", "orig\0"),
             ("x.rs", "x original\n"),
@@ -6845,9 +7065,12 @@ fn a_later_conflict_the_resolution_leaves_as_the_trial_merge_wrote_it_keeps_the_
 fn a_later_conflict_classifies_under_the_restack_bases_settings_not_its_sources() {
     let w = World::new();
     let ci = ci_world(&w, "required");
-    let settings = fs::read_to_string(w.worktree.join("kendex.settings.toml")).unwrap();
-    let widened = format!("{settings}HARNESS_CI_TRIVIAL_PATHS = \"shared.rs\"\n");
-    let fork = w.commit_files(&[("shared.rs", "original\n"), (INVENTORY, "[]\n")]);
+    let widened = format!("{SHARED_QUEUE_SETTINGS}HARNESS_CI_TRIVIAL_PATHS = \"shared.rs\"\n");
+    let fork = w.commit_files(&[
+        ("kendex.settings.toml", SHARED_QUEUE_SETTINGS),
+        ("shared.rs", "original\n"),
+        (INVENTORY, "[]\n"),
+    ]);
     let first_base = w.restack_onto(
         &fork,
         &[("shared.rs", "upstream 1\n")],
@@ -6913,7 +7136,10 @@ fn a_narrowed_conflict_pass_stands_only_on_an_unbroken_chain_to_a_whole_branch_p
             (verdict, source, dir)
         };
         let resolved = |text: &'static str| [("own.rs", "own\n"), ("shared.rs", text)];
-        let fork = w.commit_files(&[("shared.rs", "original\n")]);
+        let fork = w.commit_files(&[
+            ("kendex.settings.toml", SHARED_QUEUE_SETTINGS),
+            ("shared.rs", "original\n"),
+        ]);
         let base_a = w.restack_onto(&fork, &[("shared.rs", "upstream a\n")], &resolved("a\n"));
         let a = w.head();
         let (verdict, source, _) = run(&base_a, "0");
@@ -6990,7 +7216,10 @@ fn a_clean_reuse_of_a_narrowed_pass_owes_a_run_once_its_source_is_no_longer_decl
         let ci = ci_world(&w, "required");
         let selected = w.root.join("selected");
         let resolved = |text: &'static str| [("own.rs", "own\n"), ("shared.rs", text)];
-        let fork = w.commit_files(&[("shared.rs", "original\n")]);
+        let fork = w.commit_files(&[
+            ("kendex.settings.toml", SHARED_QUEUE_SETTINGS),
+            ("shared.rs", "original\n"),
+        ]);
         let base_a = w.restack_onto(&fork, &[("shared.rs", "upstream a\n")], &resolved("a\n"));
         let a = w.head();
         let a_dir = directory(&w.conflict_run(&rules_unread(&ci), &base_a, "0", &selected));
