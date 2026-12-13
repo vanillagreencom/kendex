@@ -1697,7 +1697,7 @@ esac
     }
 
     #[test]
-    fn a_queue_deferred_dev_run_without_a_requested_base_proves_branch_publication() {
+    fn queue_deferred_branch_publication_uses_its_bound_comparison_base() {
         let repo = Repo::new("KEN-1", "ORCH_DELIVERY = \"pr\"\n");
         repo.link_agents();
         repo.record(json!({}));
@@ -1709,6 +1709,7 @@ esac
         git(&repo.wt, &["rebase", "origin/main"]);
         let head = repo.head();
         assert_ne!(head, original);
+        repo.plant_github_transport();
 
         let replies = repo.root.join("gh.json");
         fs::write(
@@ -1775,17 +1776,72 @@ esac
         assert_eq!(proof["base"], "");
         assert_eq!(proof["ci_event"], "merge_group");
         assert_eq!(proof["head"], head);
+        assert_eq!(proof["queue_deferred"], base);
 
         result(&repo.op(json!({"op": "accept-result", "round_id": round, "outcome": "pass"})));
-        let sent = result(&repo.op_env(
+        let mut request = json!({"op": "record-push", "mode": "branch", "worktree": repo.wt});
+        let refused = repo.op_env(&repo.item, &request, &env);
+        let reason = refusal(&refused);
+        assert!(reason.contains("cause=unproved"), "{reason}");
+        let binding = reason.split_once(" binding=").unwrap().1;
+        let origin = repo.root.join("origin.git");
+        let tip = || {
+            git(
+                &origin,
+                &["for-each-ref", "--format=%(objectname)", "refs/heads/ken-1"],
+            )
+        };
+        assert_eq!(tip(), "");
+
+        let round =
+            result(&repo.op(json!({"op":"begin-round","kind":"dev"})))["report"]["round_id"]
+                .clone();
+        let admission = result(
+            &repo.op(json!({"op":"record-validation-admission","round_id":round})),
+        )["report"]
+            .clone();
+        let worker = repo.op_env_at(
+            &repo.wt,
             &repo.item,
-            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+            &json!({"op":"record-push","mode":"validate-publication",
+                "worktree":repo.wt,"binding":binding,"round":round,"run_id":admission["run_id"]}),
             &env,
-        ));
+        );
+        let validation = &result(&worker)["validation"];
+        assert_eq!(validation["mode"], "ci", "{validation}");
+        let bound_run = validation["run_dir"].as_str().unwrap();
+        let wait = isolated()
+            .current_dir(&repo.wt)
+            .args([
+                "validate",
+                "entry",
+                "--wait",
+                "--run-dir",
+                bound_run,
+                "--budget",
+                "20",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(exit(&wait), Some(0), "{}", stderr(&wait));
+        let state = repo.read();
+        let stage = state["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stage| stage["kind"] == "validate" && stage["round_id"] == round)
+            .unwrap();
+        assert_eq!(stage["job"]["runner"], "none");
+        assert_eq!(stage["proof"]["ci_event"], "merge_group");
+        assert_eq!(stage["proof"]["queue_deferred"], base);
+        assert!(stage["proof"]["publication_binding"].is_string());
+        result(&repo.op(json!({"op": "accept-result", "round_id": round, "outcome": "pass"})));
+
+        request["binding"] = json!(binding);
+        let sent = result(&repo.op_env(&repo.item, &request, &env));
         assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
         assert_eq!(sent["attempt"]["commit"], head);
-        assert_eq!(repo.remote("ken-1"), head);
-        assert_eq!(proof["queue_deferred"], base);
+        assert_eq!(tip(), head);
     }
 
     /// Under a declaration naming a selector and a CI context, a branch
