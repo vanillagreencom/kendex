@@ -2005,11 +2005,13 @@ fn settle(
         && branch_docs.docs_only
         && branch_docs.fallback.is_none()
         && (settings.validate.selection_cmd.is_some() || text_cmd(&settings.validate).is_some());
-    if docs_mode && !req.restack_conflict {
-        if !pinned_comparison {
-            class = read("", &mut log)?;
-            class_base.clear();
-        }
+    // A publication's docs run keeps the prepared base: its selector and
+    // command compare from the commit the push confirms, not from whatever
+    // an empty base makes them resolve.
+    let publication_docs = docs_mode && matches!(source, RunSource::Publication { .. });
+    if docs_mode && !pinned_comparison {
+        class = read("", &mut log)?;
+        class_base.clear();
         base_sha.clear();
     }
     let mut ci_fallback: Option<CiFallback> = None;
@@ -2134,7 +2136,7 @@ fn settle(
         } else {
             ValidateMode::Full
         };
-        if mode == ValidateMode::Full {
+        if mode == ValidateMode::Full && !publication_docs {
             base_sha.clear();
         }
     }

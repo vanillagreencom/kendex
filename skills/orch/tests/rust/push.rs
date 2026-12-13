@@ -3635,6 +3635,49 @@ esac
         }
     }
 
+    /// With no standing pass, a docs-only publication runs its docs command
+    /// from the prepared base, with or without a declared range command,
+    /// and the push confirms that run.
+    #[test]
+    fn a_fresh_docs_publication_validates_from_the_prepared_base() {
+        let docs = "DEV_VALIDATE_TEXT_CMD = \"printf %s $DEV_VALIDATE_BASE > tmp/docs-base\"\n";
+        for range in [RANGE, ""] {
+            let repo = Repo::new("KEN-1", &format!("{BASE}{range}{docs}"));
+            repo.link_agents();
+            repo.record(json!({}));
+            git(&repo.wt, &["rm", "-q", "feature"]);
+            fs::write(repo.wt.join("note.md"), "note\n").unwrap();
+            git(&repo.wt, &["add", "note.md"]);
+            git(
+                &repo.wt,
+                &["commit", "--amend", "-q", "-m", "docs(KEN-1): add the note"],
+            );
+            let receipt = prepared(&repo);
+            let (base, head) = (receipt["before"].as_str().unwrap(), &receipt["commit"]);
+            let out = repo.op(json!({
+                "op": "record-push", "mode": "publish", "worktree": repo.wt,
+                "base": base, "head": head,
+            }));
+            assert_eq!(
+                result(&out)["delivery"]["commit"],
+                *head,
+                "range: {range:?}"
+            );
+            assert_eq!(repo.remote("main"), *head, "range: {range:?}");
+            let runs = orch_runtime::validate::files::runs(&repo.wt).unwrap();
+            let own: Vec<_> = runs
+                .iter()
+                .map(|run| (run.get("validate-mode"), run.get("validate-base")))
+                .collect();
+            assert_eq!(own, vec![("docs", base)], "range: {range:?}");
+            assert_eq!(
+                fs::read_to_string(repo.wt.join("tmp/docs-base")).unwrap(),
+                base,
+                "range: {range:?}"
+            );
+        }
+    }
+
     #[test]
     fn publication_validates_the_exact_prepared_head_then_transports_it() {
         let range = "DEV_VALIDATE_RANGE_CMD = \"test ! -e tmp/fail && git rev-parse HEAD > tmp/validated\"\nDEV_VALIDATE_CMD = \"true\"\n";

@@ -3258,8 +3258,8 @@ fn validate_range(
         || actual.class_base.as_deref() != Some(base)
         || match actual.mode {
             ValidateMode::Ci => true,
-            ValidateMode::Range => actual.base != base,
-            ValidateMode::Full | ValidateMode::Docs => !actual.base.is_empty(),
+            ValidateMode::Range | ValidateMode::Docs => actual.base != base,
+            ValidateMode::Full => !actual.base.is_empty(),
         }
         || actual.cmd != expected.cmd
         || actual.scoped != expected.scoped
