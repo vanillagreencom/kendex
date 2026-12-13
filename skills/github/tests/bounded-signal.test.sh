@@ -164,17 +164,21 @@ check_signal HUP 129
 check_signal INT 130 "$INT_RESENDS"
 check_signal TERM 143
 
-# The bound is enforced on a 0.1s tick, so a caller may ask for tenths. Junk
-# is refused with 125 rather than run unbounded: a bound that silently stops
+# A caller may ask for tenths. Junk is refused with 125: a bound that silently stops
 # bounding is how a hung `gh` becomes a hung lane.
 check_bound() { # LABEL BOUND EXPECTED-RC [COMMAND...]
   local label="$1" bound="$2" expected="$3" rc=0
   shift 3
   [ "$#" -gt 0 ] || set -- sleep 30
-  BOUNDED="$BOUNDED" BOUND="$bound" bash -c '
-    source "$BOUNDED"
-    kendex_github_run_bounded "$BOUND" "$@"
-  ' bash "$@" >/dev/null 2>&1 || rc=$?
+  (
+    if [[ "${IGNORE_INHERITED_ALRM:-0}" == 1 ]]; then
+      trap '' ALRM
+    fi
+    BOUNDED="$BOUNDED" BOUND="$bound" exec bash -c '
+      source "$BOUNDED"
+      kendex_github_run_bounded "$BOUND" "$@"
+    ' bash "$@"
+  ) >/dev/null 2>&1 || rc=$?
   if [[ "$rc" -eq "$expected" ]]; then
     PASS=$((PASS + 1)); printf '  ok    %s\n' "$label"
   else
@@ -183,7 +187,8 @@ check_bound() { # LABEL BOUND EXPECTED-RC [COMMAND...]
 }
 
 echo "=== bounded runner bound parsing ==="
-check_bound "a tenth-of-a-second bound times out" 0.2 124
+IGNORE_INHERITED_ALRM=1 check_bound "a tenth-of-a-second bound times out with ALRM ignored" \
+  0.2 124 sleep 0.6
 check_bound "a whole-second bound times out" 1 124
 # Under octal arithmetic 08 is not a number at all, so a command that finishes
 # well inside the bound separates the two readings without waiting out either.
@@ -198,6 +203,44 @@ check_bound "a bound too wide for the arithmetic is refused" 1844674407370955161
 # Sub-second bounds must not have become "no bound at all": a zero bound is
 # the documented way to ask for that, and nothing else may reach it.
 check_bound "a zero bound runs the command unbounded" 0.0 0 true
+
+# The median bounded call must beat the old 100 ms polling floor. One fast
+# sample can miss that poll when the child exits before the first probe.
+# Report overhead as the difference between the fastest calls in each mode.
+check_fast_child() {
+  local elapsed
+  if elapsed="$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e '
+    my ($bash, $bounded) = @ARGV;
+    my (%fastest, @bounded_times);
+    for (1 .. 5) {
+      for my $bound (0, 30) {
+        my $start = clock_gettime(CLOCK_MONOTONIC);
+        my $result = system($bash, "-c",
+          q{source "$1" && kendex_github_run_bounded "$2" "$BASH" -c "exit 23"},
+          $bash, $bounded, $bound);
+        if ($result != (23 << 8)) {
+          print "unexpected wait status $result at bound $bound";
+          exit 1;
+        }
+        my $elapsed = clock_gettime(CLOCK_MONOTONIC) - $start;
+        push @bounded_times, $elapsed if $bound;
+        $fastest{$bound} = $elapsed
+          if !defined($fastest{$bound}) || $elapsed < $fastest{$bound};
+      }
+    }
+    my @sorted = sort { $a <=> $b } @bounded_times;
+    my $median = $sorted[int(@sorted / 2)];
+    my $overhead = $fastest{30} - $fastest{0};
+    printf "%.1f ms median bounded, %.1f ms overhead (20 ms target)", $median * 1000, $overhead * 1000;
+    exit($median < 0.100 ? 0 : 1);
+  ' "$BASH" "$BOUNDED")"; then
+    PASS=$((PASS + 1)); printf '  ok    a fast child beats the 100 ms polling floor (%s)\n' "$elapsed"
+  else
+    FAIL=$((FAIL + 1)); printf '  FAIL  a fast child must beat the 100 ms polling floor (%s)\n' "$elapsed"
+  fi
+}
+
+check_fast_child
 
 # WHAT A CALLER CAPTURES IS THE CHILD'S TRANSCRIPT, not the runner's. Under job
 # control bash called setpgid on the child from the parent, and when it lost
