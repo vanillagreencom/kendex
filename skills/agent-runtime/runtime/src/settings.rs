@@ -679,7 +679,7 @@ pub fn account_policy(
     private_env: bool,
 ) -> Result<Layered> {
     if let Some(path) = path
-        && let Some(text) = read_text(path)?
+        && let Some(text) = read_settings_source(path, SettingsSource::AccountPolicy)?
     {
         let mut values = BTreeMap::new();
         let mut lines = BTreeMap::new();
@@ -1275,6 +1275,17 @@ fn private_env_inside(root: &Path, named: &Path) -> Result<()> {
 /// read refuses `unreadable`, and a leading byte-order mark refuses
 /// `byte-order-mark`.
 pub fn read_text(path: &Path) -> Result<Option<String>> {
+    read_settings_source(path, SettingsSource::Ordinary)
+}
+
+enum SettingsSource {
+    Ordinary,
+    AccountPolicy,
+}
+
+fn read_settings_source(path: &Path, source: SettingsSource) -> Result<Option<String>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+
     let refusal = |reason: &str| file_refusal(path, "", reason);
     match fs::metadata(path) {
         Ok(meta) if !meta.is_file() => return Err(refusal("not-file")),
@@ -1282,13 +1293,12 @@ pub fn read_text(path: &Path) -> Result<Option<String>> {
         Err(e) => {
             return match fs::symlink_metadata(path) {
                 Ok(_) => Err(refusal("unresolved-link")),
-                Err(link)
-                    if e.kind() == std::io::ErrorKind::NotFound
-                        && link.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    Ok(None)
-                }
-                _ => Err(refusal("unreadable")),
+                Err(link) => match (e.kind(), link.kind(), source) {
+                    (NotFound, NotFound, _) => Ok(None),
+                    // The shell loader sees no settings below a file.
+                    (NotADirectory, NotADirectory, SettingsSource::Ordinary) => Ok(None),
+                    _ => Err(refusal("unreadable")),
+                },
             };
         }
     }

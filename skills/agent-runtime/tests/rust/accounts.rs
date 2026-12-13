@@ -1314,6 +1314,12 @@ fn an_unreadable_listing_admits_nothing() {
     let mut world = World::new(&[]);
     world.write_fleet(Vec::new(), None);
     world.plant_listing(&[measured("aclaude", 20, 0)]);
+    // Let the account reader reach the listing after HOME becomes unreadable.
+    let config = world.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    world
+        .env
+        .push(("XDG_CONFIG_HOME".to_owned(), config.display().to_string()));
     let home = world.path().join("home");
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o000)).unwrap();
     let refused = world.pick(&claude(None));

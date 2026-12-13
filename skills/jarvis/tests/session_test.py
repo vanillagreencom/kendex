@@ -75,8 +75,12 @@ def validate(output, code, verb, duplicate_boot=False, adopt=False):
         assert answer[field] is None or isinstance(answer[field], str) and all(c.isprintable() for c in answer[field])
     assert answer["harness"] in (None, "claude", "codex", "copilot", "pi")
     assert answer["origin"] in (None, "boot", "manual", "app-on")
-    assert isinstance(answer["detail"], str) and len(answer["detail"]) <= 200
-    assert all(c.isprintable() for c in answer["detail"])
+    detail = answer["detail"]
+    assert isinstance(detail, str)
+    policy_detail = (verb == "succeed" and answer["reason"] == "handover-failed"
+                     and detail.startswith("Account policy "))
+    assert policy_detail or len(detail) <= 200
+    assert all(c.isprintable() for c in detail)
     if answer["state"] == "failed" or (answer["state"], answer["reason"]) in DETAILED:
         assert answer["detail"]
     elif answer["reason"] != "record-unreadable":

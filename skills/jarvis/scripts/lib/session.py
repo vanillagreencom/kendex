@@ -291,9 +291,12 @@ def clean(value):
     return isinstance(value, str) and all(c.isprintable() for c in value)
 
 
+def printable_detail(text):
+    return "".join(c for c in text if c.isprintable())
+
+
 def short(text):
-    # The answer holds a detail of at most 200 printable characters.
-    return "".join(c for c in text if c.isprintable())[:200]
+    return printable_detail(text)[:200]
 
 
 def read_detail(operation, diagnostic, fallback):
@@ -1299,7 +1302,8 @@ class Session:
             return ""
         line = " line=" + fields["line"] if "line" in fields else ""
         reason = fields.get("reason") or fields.get("cause") or refusal.get("text") or refusal["key"]
-        return short("Account policy" + line + " cause=" + reason + " path=" + path)
+        # Keep the complete path so the operator can locate the file.
+        return printable_detail("Account policy" + line + " cause=" + reason + " path=" + path)
 
     def refuse_successor(self, refusal, errors, message):
         sys.stderr.write(errors)
