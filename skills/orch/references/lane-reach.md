@@ -13,7 +13,7 @@ Read from [oversee-lanes.md § Talking to a lane](oversee-lanes.md#talking-to-a-
 | `asking` | Answer the dialog by the lane's harness in § Per harness. |
 | `rate-limit-switch` | Apply [oversee-events.md § lane-asking](oversee-events.md#lane-asking). |
 | `walled` | Follow the wall's cause under [oversee-events.md § usage-limit](oversee-events.md#usage-limit). |
-| `exited`, `gone` | Relaunch it under [lane-directive.md § Recovery relaunch](lane-directive.md#recovery-relaunch). |
+| `exited`, `gone` | Follow the tracker and close-out checks in [oversee-events.md § `window-gone`](oversee-events.md#window-gone). |
 | `unreadable` | Resolve `result.cause` first. |
 | `unjudged` | Resolve `result.cause`, read beside the recorded identity, before deciding to relaunch. |
 
@@ -21,7 +21,7 @@ Read from [oversee-lanes.md § Talking to a lane](oversee-lanes.md#talking-to-a-
 - An `exited` or `gone` lane reads no mail.
 - An unreadable read proves no exit.
 
-The watch's wake duty types one line into a positively idle running lane and confirms it ([oversee-events.md § Wake outcomes](oversee-events.md#wake-delivered-wake-unconfirmed-wake-limit)). A record that is not `running` is never woken: relaunch it.
+The watch's wake duty types one line into a positively idle running lane and confirms it ([oversee-events.md § Wake outcomes](oversee-events.md#wake-delivered-wake-unconfirmed-wake-limit)). For a record outside `running`, follow the route for its state.
 
 ## Ended lanes
 
@@ -31,16 +31,14 @@ On a fleet with no Linear team, the watch reports [`parked-merged`](oversee-even
 
 A line with `tracker=unread` comes first, even when the watch also prints `parked-merged`. Read the item in its tracker. Where it ended, close the lane through § Lane close. Otherwise take its `waits=` value.
 
-- `nothing`: nothing holds the lane.
+- `nothing`: follow the tracker and close-out checks in [oversee-events.md § `window-gone`](oversee-events.md#window-gone) before a recovery relaunch. If those checks call for a relaunch:
   1. Relaunch it in this pass under [lane-directive.md § Recovery relaunch](lane-directive.md#recovery-relaunch).
   2. Where the relaunch reports `launch-overlap`, including `launch-failed` with `refusal=launch-overlap`, judge the named holder's published hunks in this pass under [oversee.md § 2 step 3](../workflows/oversee.md#2-select-work). Where the work can share the path, follow the [manual recovery steps for a shared-path refusal](lane-directive.md#recovery-after-a-shared-path-refusal). For a hold that still stands, relaunch once the holder releases the path.
   3. Where it refuses `holder-unreadable` or `touched-unreadable`, a read the holder judgement needs failed, and the lane stands as it was. Resolve the failed read its `read=` names, then relaunch it again.
   4. Where it refuses otherwise, close it in this pass through § Lane close, and tell the owner the relaunch's refusal.
 - `merge` on `lane=parked`: follow its [`parked-merged`](oversee-events.md#parked-merged) line, which the watch repeats on every pass until the lane closes or relaunches.
 - `merge` on `lane=stopped` with a park owed: its `park-owed` line drives the park ([oversee-events.md § `park-owed`](oversee-events.md#park-owed)).
-- `merge` on any other `running` or `stopped` record: the lane carried a pull request when its harness ended.
-  1. Where the pull request has not merged, relaunch the lane in this pass under [lane-directive.md § Recovery relaunch](lane-directive.md#recovery-relaunch) to finish [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge).
-  2. Where it merged, take the post-merge route of [oversee-events.md § `idle-after-return`](oversee-events.md#idle-after-return): send `merge-pr [PR_NUMBER]` as a directive, then relaunch under [lane-directive.md § Recovery relaunch](lane-directive.md#recovery-relaunch).
+- `merge` on any other `running` or `stopped` record: check the retained pull request and follow [oversee-events.md § `window-gone`](oversee-events.md#window-gone). If the item stays open and the pull request still needs to merge, use the recovery relaunch to finish [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge).
 - `owner`: the lane waits on the owner's answer to its ask. Relaunch it once the answer arrives ([oversee-lanes.md § What ends a park](oversee-lanes.md#what-ends-a-park)).
 - `blocker`: a hold park, a blocking item, the `blocked` label or a saved dependency pull request holds it. When the label clears, use the next `lane-ended` line to judge any saved wait. Only a hand relaunch ends a hold park.
 - A dependency wait, a recorded `until_pr` with no pull request of the lane's own, reads `blocker`.
@@ -178,7 +176,7 @@ The close reads those grounds this way:
 - A launch from Done starts a new `phase_since`. A same-phase relaunch keeps `phase_since` and starts a new `session_since`.
 - A merge in the same phase before the replacement started uses a full Recovery close with `"recover_close_out":true` and the pull request as `delivery`. The close-out stamp or receipt must identify the replacement attempt and name that exact delivery. The project's GitHub reader verifies the merge and its time. Any current recovery binding must agree. A saved cycle from an earlier phase leaves the own-PR route available. Without a current binding, use the lane's own PR in its repository.
 - Before checklist writes or teardown, the full close records the delivery, phase, launch attempt, and provider obligations under the fleet lock. Repeat the close without a delivery to inherit the recorded one. A delivery stated on retry must resolve to the same repository and PR or the same resolved commit in that repository. The watch retries the held delivery before looking for a new one.
-- An `if-terminal` retry of a close with a recorded merge binding rereads the tracker verdict for the lane's item and each item joined to it. Other `if-terminal` retries read the tracker and the dependency wait. A fresh Completed verdict supplies the completion disposition while the original provider obligations stand. An open item or an unread verdict holds the close.
+- An `if-terminal` close checks the tracker verdict for the lane's item and each item joined to it when `require_merge` or `recover_close_out` is true, or when the held attempt has merge or legacy-exit authorization. Other `if-terminal` closes check the lane item's tracker verdict and any retained pull request wait. A fresh Completed verdict supplies the completion disposition while the original provider obligations stand. An open item or an unread verdict holds the close.
 - A dependency-only park can deliver before wake. The terminal close checks the lane's own branch in its recorded repository, excludes the dependency PR, and accepts an advanced branch head. A known PR keeps its binding until GitHub confirms that it closed unmerged. Competing candidates require an explicitly named delivery with its own proof.
 
 Before it acts, the close reads the merged pull request's evidence for the Linear item's branch-provable Done-when boxes wherever it holds proof of that merge: a named pull request delivery, this phase's own merge, or the delivery an earlier attempt of the same close checked. The ground the close ends the lane on does not change this. With all branch boxes proved, the completion sets the item Done, or Verifying where a post-merge box stays open.

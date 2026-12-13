@@ -856,13 +856,22 @@ impl<'a> CloseRead<'a> {
         let mut args = vec!["issues", "bulk-get"];
         args.extend_from_slice(items);
         args.push("--format=raw");
-        match self.linear.json(read, &args)? {
-            Answered::Value(reply) => Ok(reply),
-            Answered::Quota(_) => Err(refused(
-                "supersession-unsettled",
-                &[("item", self.item), ("cause", "quota")],
-            )),
+        let error = match self.linear.json(read, &args) {
+            Ok(Answered::Value(reply)) => return Ok(reply),
+            Ok(Answered::Quota(_)) => refused("supersession-unsettled", &[("cause", "quota")]),
+            Err(error) => error,
+        };
+        let mut fields = error.fields();
+        let (field, scope) = match items {
+            [item] => ("item", (*item).to_owned()),
+            _ => ("items", items.join(",")),
+        };
+        fields.push((field.to_owned(), scope));
+        Err(agent_runtime::Error::Refused {
+            key: error.key(),
+            fields,
         }
+        .into())
     }
 
     fn read(&self) -> Result<&BulkReply> {
@@ -973,15 +982,23 @@ pub(crate) enum VerdictUnread {
 
 impl VerdictUnread {
     pub(crate) fn refusal(&self, lane_item: &str, tracker: &str, source: &str) -> Error {
+        let linear_target;
         let (target, tracker, source, cause, detail) = match self {
             Self::Cause(cause) => (("item", lane_item), tracker, source, *cause, None),
-            Self::Linear(error) => (
-                ("item", lane_item),
-                tracker,
-                source,
-                linear_verdict_cause(error),
-                Some(error),
-            ),
+            Self::Linear(error) => {
+                linear_target = linear_verdict_target(error);
+                (
+                    linear_target
+                        .as_ref()
+                        .map_or(("item", lane_item), |(field, scope)| {
+                            (*field, scope.as_str())
+                        }),
+                    tracker,
+                    source,
+                    linear_verdict_cause(error),
+                    Some(error),
+                )
+            }
             Self::Carried {
                 target,
                 tracker,
@@ -1008,6 +1025,17 @@ impl VerdictUnread {
         fields.extend(detail.as_deref().map(|detail| ("detail", detail)));
         refused("tracker-read-failed", &fields)
     }
+}
+
+fn linear_verdict_target(error: &Error) -> Option<(&'static str, String)> {
+    error
+        .fields()
+        .into_iter()
+        .find_map(|(key, scope)| match key.as_str() {
+            "item" => Some(("item", scope)),
+            "items" => Some(("items", scope)),
+            _ => None,
+        })
 }
 
 fn linear_verdict_cause(error: &Error) -> &'static str {
@@ -1064,12 +1092,8 @@ pub(crate) fn assignment_verdict(
                 let node = read
                     .read()
                     .map_err(|error| {
-                        let batch = if read.settlement.len() > 1 {
-                            ("items", read.settlement.join(","))
-                        } else {
-                            carried_item()
-                        };
-                        unread(batch, linear_verdict_cause(&error), Some(error))
+                        let target = linear_verdict_target(&error).unwrap_or_else(carried_item);
+                        unread(target, linear_verdict_cause(&error), Some(error))
                     })?
                     .node(&carried.item)
                     .ok_or_else(|| unread(carried_item(), "tracker-item-unread", None))?;

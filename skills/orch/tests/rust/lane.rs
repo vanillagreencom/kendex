@@ -5813,6 +5813,7 @@ struct CloseCase2 {
     mail: &'static str,
     close_out: Option<Value>,
     tracker: Option<&'static str>,
+    bulk_refusal: Option<&'static str>,
     request: Value,
     slots: Option<Slots>,
 }
@@ -5833,6 +5834,7 @@ impl CloseCase2 {
             mail: "",
             close_out: None,
             tracker: Some("completed"),
+            bulk_refusal: None,
             request: json!({"op": "close-lane", "item": "KEN-1"}),
             slots: None,
         }
@@ -5867,6 +5869,13 @@ impl CloseCase2 {
         fleet.write_lanes(self.lanes.clone());
         if let Some(state) = self.tracker {
             fleet.plant_tracker("KEN-1", state);
+        }
+        if let Some(stderr) = self.bulk_refusal {
+            std::fs::write(
+                fleet.state_dir().join("linear.json"),
+                json!({"issues bulk-get": {"exit": 1, "stderr": stderr}}).to_string(),
+            )
+            .unwrap();
         }
         plant(fleet.state_dir(), "items/KEN-1/workflow-state-KEN-1.json");
         let answer = fleet.close(self.request.clone());
@@ -6011,6 +6020,22 @@ fn a_close_refuses_each_read_that_does_not_answer_by_its_key() {
             vec![("cause", "read-failed")],
         ),
         (
+            CloseCase2::new(
+                "joined tracker batch unread",
+                vec![with(
+                    "carried",
+                    json!([{"item": "KEN-2", "tracker": "linear", "at": "2026-01-29T15:05:00Z"}]),
+                )],
+            ),
+            "tracker-read-failed",
+            vec![
+                ("items", "KEN-1,KEN-2"),
+                ("tracker", "linear"),
+                ("source", "derived"),
+                ("cause", "read-failed"),
+            ],
+        ),
+        (
             CloseCase2::new("no record", vec![hosted_lane("KEN-2")]),
             "lane-missing",
             vec![("item", "KEN-1")],
@@ -6107,6 +6132,14 @@ fn a_close_refuses_each_read_that_does_not_answer_by_its_key() {
                 case.request =
                     json!({"op": "close-lane", "item": "KEN-1", "mode": "terminal-state"});
             }
+            "joined tracker batch unread" => {
+                // issues bulk-get refuses the batch when a joined ref lookup fails.
+                case.tracker = None;
+                case.bulk_refusal = Some("linear-http: HTTP 502");
+                case.request = json!({
+                    "op": "close-lane", "item": "KEN-1", "mode": "if-terminal", "require_merge": true
+                });
+            }
             // The ask behind a row of another kind is the one that holds.
             "an unanswered ask" => {
                 case.mail = "{\"kind\":\"notice\",\"id\":\"n1\"}\n{\"kind\":\"ask\",\"id\":\"a2\"}";
@@ -6169,6 +6202,13 @@ fn a_close_refuses_each_read_that_does_not_answer_by_its_key() {
             assert_eq!(lane["status"], status, "{}: the record stands", case.name);
         }
         let calls = fleet.provider_calls();
+        if case.bulk_refusal.is_some() {
+            assert_eq!(
+                fleet.lines("linear.log"),
+                ["issues bulk-get KEN-1 KEN-2 --format=raw"]
+            );
+            assert!(calls.is_empty(), "{}: {calls:?}", case.name);
+        }
         assert!(
             !calls
                 .iter()
@@ -9945,6 +9985,7 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
         (false, true, false, false),
         (false, false, true, false),
         (false, true, false, true),
+        (false, false, true, true),
     ] {
         let recover = restore_history || restore_update;
         let body = if recover {
@@ -10058,6 +10099,7 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
 
                 let mut other = request.clone();
                 other["delivery"] = json!({"pr": {"repo": "o/r", "pr": 8}});
+                let updates = fleet.sent("issueUpdate");
                 for timeline_available in [false, true] {
                     if timeline_available {
                         let mut timeline = pulls["graphql number=7 cursor="].clone();
@@ -10071,7 +10113,7 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
                         refused["refusal"]["key"], "merge-delivery-mismatch",
                         "{refused}"
                     );
-                    assert!(fleet.sent("issueUpdate").is_empty());
+                    assert_eq!(fleet.sent("issueUpdate"), updates);
                 }
             }
             let recheck = if bind_attempt {
@@ -10083,9 +10125,11 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
                     reopened["state"] = json!({"name": "Verifying", "type": "started"});
                     std::fs::write(&issue_file, reopened.to_string()).unwrap();
                     let calls = fleet.provider_calls();
+                    let intents = fleet.fleet()["intents"].clone();
                     let refused = fleet.close(retry.clone());
                     assert_eq!(refused["refusal"]["key"], "item-open", "{refused}");
                     assert_eq!(fleet.provider_calls(), calls);
+                    assert_eq!(fleet.fleet()["intents"], intents);
                     std::fs::write(&issue_file, initial_issue.to_string()).unwrap();
                 }
                 retry["landing"] = json!({"disposed": {
@@ -10095,8 +10139,23 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
             } else {
                 request.clone()
             };
+            let close_calls = || {
+                fleet
+                    .provider_calls()
+                    .iter()
+                    .filter(|call| call.starts_with("close "))
+                    .count()
+            };
+            let before = close_calls();
             let rechecked = fleet.close(recheck);
             assert_eq!(rechecked["result"]["word"], "unconfirmed", "{rechecked}");
+            if restore_update && bind_attempt {
+                assert_eq!(
+                    rechecked["result"]["observation"]["host_close"], "failed",
+                    "{rechecked}"
+                );
+                assert_eq!(close_calls(), before + 1);
+            }
             let renewed = &rechecked["result"]["effect"]["report"]["intent"];
             assert_eq!(renewed["id"], intent["id"], "{rechecked}");
             assert_eq!(
