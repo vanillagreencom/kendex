@@ -203,6 +203,22 @@ fn resolve(
         Some(0) if !printed.is_empty() => Ok(printed),
         Some(1) => Err(Unread::Unresolved),
         Some(2) => Err(Unread::SlugForm(printed)),
+        _ if function == "kendex_github_default_branch" => {
+            let stderr = host::stderr_text(&out);
+            let diagnostic = stderr
+                .lines()
+                .find(|line| line.starts_with("default-branch: "))
+                .unwrap_or("default-branch: unreadable");
+            const KEYRING: &str = "Warning: GH_TOKEN/GITHUB_TOKEN failed gh auth; unsetting them and using gh keyring auth.";
+            // The GitHub helper indents gh's output. Only its own header
+            // and the auth helper's fixed warning belong in the refusal.
+            let mut cause = format!("{} {diagnostic}", out.status);
+            if stderr.lines().any(|line| line == KEYRING) {
+                cause.push_str(" | ");
+                cause.push_str(KEYRING);
+            }
+            Err(Unread::Failed(cause))
+        }
         _ => Err(Unread::Failed(format!(
             "{} {}",
             out.status,

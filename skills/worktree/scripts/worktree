@@ -1659,6 +1659,7 @@ parse_push_args() {
   PUSH_TO_BASE=""
   PUSH_CANDIDATE_HEAD=""
   PUSH_CANDIDATE_BASE=""
+  PUSH_EXPECT_BASE=""
   PUSH_CHECKPOINT_REF=""
   PUSH_CHECKPOINT_HEAD=""
   PUSH_ATTEMPT_FILE=""
@@ -1683,6 +1684,13 @@ parse_push_args() {
         PUSH_CANDIDATE_HEAD="$2"
         PUSH_CANDIDATE_BASE="$3"
         shift 3 ;;
+      --expect-base)
+        if [[ -n "$PUSH_EXPECT_BASE" || $# -lt 2 || ! "$2" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+          worktree_message push-expected-base "${2:-missing}" "Pass one complete base commit identity with --expect-base." >&2
+          return 1
+        fi
+        PUSH_EXPECT_BASE="$2"
+        shift 2 ;;
       --checkpoint-ref)
         if [[ -n "$PUSH_CHECKPOINT_REF" || $# -lt 3 ||
               ! "$2" =~ ^refs/heads/recovery/[a-z0-9][a-z0-9._-]*-review-[a-z0-9][a-z0-9._-]*$ ||
@@ -1756,6 +1764,22 @@ parse_push_args() {
     worktree_message push-candidate-options "$PUSH_ARG" "Candidate publication cannot combine with no-rebase or base delivery." >&2
     return 1
   fi
+  if [[ -n "$PUSH_EXPECT_BASE" ]]; then
+    if [[ "$PUSH_PRESERVE_HEAD" == true || -n "$PUSH_CHECKPOINT_REF" ||
+          "$PUSH_PREPARE_BASE" == true || -n "$PUSH_TO_BASE" ]]; then
+      worktree_message push-expected-base-options "$PUSH_ARG" "Use --expect-base with branch or candidate publication." >&2
+      return 1
+    fi
+    if [[ -n "$PUSH_CANDIDATE_BASE" && "$PUSH_EXPECT_BASE" != "$PUSH_CANDIDATE_BASE" ]]; then
+      worktree_message push-expected-base-options "$PUSH_ARG" "Pass the same base commit to --expect-base and --publish-candidate." >&2
+      return 1
+    fi
+    if ! caller_exported WORKTREE_DEFAULT_BRANCH ||
+       ! git check-ref-format "refs/heads/${WORKTREE_DEFAULT_BRANCH:-}"; then
+      worktree_message push-expected-base-branch "${WORKTREE_DEFAULT_BRANCH:-missing}" "Pass the base branch in WORKTREE_DEFAULT_BRANCH with --expect-base." >&2
+      return 1
+    fi
+  fi
   if [[ -n "$PUSH_MESSAGE_FILE" && "$PUSH_PREPARE_BASE" != true ]]; then
     worktree_message push-message-file unused "The message file requires --prepare-base." >&2
     return 1
@@ -1765,6 +1789,30 @@ parse_push_args() {
       worktree_message push-base-options "$PUSH_ARG" "Base preparation and transport cannot combine with upstream, no-rebase or each other." >&2
       return 1
     fi
+  fi
+}
+
+# Confirm the ref from this fetch's own result. Another checkout can update
+# the shared tracking ref or FETCH_HEAD before a separate read sees it.
+fetch_expected_push_base() { # TRACKING_REF REFSPEC EXPECTED_OID
+  local tracking_ref="$1" refspec="$2" expected_oid="$3" output="" oid="" status=0
+  # Git 2.41+ reports the new OID for each updated ref. Verbose also reports
+  # unchanged refs. Porcelain limits this fetch to the superproject.
+  # The remote can write to fetch's stderr.
+  output="$(git_with_github_https_auth -C "$PROJECT_ROOT" fetch --porcelain --verbose origin "$refspec" 2>/dev/null)" || status=$?
+  if [[ "$status" != 0 ]]; then
+    worktree_message push-base-fetch-failed "${tracking_ref#refs/remotes/} status=$status" "Could not fetch the expected base. Retry once origin is reachable." >&2
+    return 1
+  fi
+  if ! oid="$(awk -v ref="$tracking_ref" '
+    substr($0, 1, 2) ~ /^[ +*=] $/ && split(substr($0, 3), row, " ") == 3 && row[3] == ref {
+      oid = row[2]
+      count++
+    }
+    END { if (count == 1) print oid; else exit 1 }
+  ' <<<"$output")" || [[ "$oid" != "$expected_oid" ]]; then
+    worktree_message push-candidate-base-conflict "${tracking_ref#refs/remotes/}" "Could not confirm the expected base commit after fetching. Restack and review the current base before publication." >&2
+    return 1
   fi
 }
 
@@ -6040,7 +6088,7 @@ case "${1:-}" in
     if [[ "$AUTO_REBASE" == true ]]; then
       validate_worktree_setup_config || exit 1
       resolve_default_branch || exit 1
-    elif [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
+    elif [[ -n "$PUSH_CHECKPOINT_REF" || -n "$PUSH_EXPECT_BASE" ]]; then
       resolve_default_branch || exit 1
     fi
 
@@ -6119,23 +6167,29 @@ case "${1:-}" in
       fi
     fi
 
-    if [[ "$AUTO_REBASE" == true ]]; then
+    BASE_COMPARE_REF="origin/$DEFAULT_BRANCH"
+    BASE_TRACKING_REF="refs/remotes/$BASE_COMPARE_REF"
+    BASE_FETCH_REFSPEC="+refs/heads/$DEFAULT_BRANCH:$BASE_TRACKING_REF"
+    if [[ -n "$PUSH_EXPECT_BASE" ]]; then
+      fetch_expected_push_base "$BASE_TRACKING_REF" "$BASE_FETCH_REFSPEC" "$PUSH_EXPECT_BASE" || exit 1
+      BASE_COMPARE_REF="$PUSH_EXPECT_BASE"
+    elif [[ "$AUTO_REBASE" == true ]]; then
       BASE_FETCH_FAILED=false
-      BASE_FETCH_ERR="$(git_with_github_https_auth -C "$PROJECT_ROOT" fetch origin "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH" 2>&1 >/dev/null)" || BASE_FETCH_FAILED=true
-      if [[ -n "$CURRENT_BRANCH" && "$CURRENT_BRANCH" != "$DEFAULT_BRANCH" ]]; then
-        # Every reading below compares the branch with origin/$DEFAULT_BRANCH,
-        # and a failed fetch leaves that ref wherever it last was: a stale base
-        # reads as contained or as merging cleanly after the base GitHub holds
-        # has moved past it.
-        if [[ "$BASE_FETCH_FAILED" == true ]]; then
-          if [[ "$BASE_DELIVERY" == true ]]; then
-            worktree_message push-base-fetch-failed "origin/$DEFAULT_BRANCH" "The base could not be fetched. Prepare again after origin is reachable." >&2
-          else
-            worktree_message push-base-fetch-failed "origin/$DEFAULT_BRANCH" "Error: Could not fetch origin/$DEFAULT_BRANCH, so whether $CURRENT_BRANCH needs a rebase onto it is unknown; refusing to push. Retry once origin is reachable, or push with --no-rebase." >&2
-          fi
-          [[ -z "$BASE_FETCH_ERR" ]] || sed 's/^/  /' <<<"$BASE_FETCH_ERR" >&2
-          exit 1
+      BASE_FETCH_ERR="$(git_with_github_https_auth -C "$PROJECT_ROOT" fetch origin "$BASE_FETCH_REFSPEC" 2>&1 >/dev/null)" || BASE_FETCH_FAILED=true
+      # A failed fetch can leave a stale tracking ref that reads as contained
+      # or as merging cleanly after the remote base has moved past it.
+      if [[ "$BASE_FETCH_FAILED" == true && -n "$CURRENT_BRANCH" && "$CURRENT_BRANCH" != "$DEFAULT_BRANCH" ]]; then
+        if [[ "$BASE_DELIVERY" == true ]]; then
+          worktree_message push-base-fetch-failed "origin/$DEFAULT_BRANCH" "The base could not be fetched. Prepare again after origin is reachable." >&2
+        else
+          worktree_message push-base-fetch-failed "origin/$DEFAULT_BRANCH" "Error: Could not fetch origin/$DEFAULT_BRANCH, so whether $CURRENT_BRANCH needs a rebase onto it is unknown; refusing to push. Retry once origin is reachable, or push with --no-rebase." >&2
         fi
+        [[ -z "$BASE_FETCH_ERR" ]] || sed 's/^/  /' <<<"$BASE_FETCH_ERR" >&2
+        exit 1
+      fi
+    fi
+    if [[ "$AUTO_REBASE" == true ]]; then
+      if [[ -n "$CURRENT_BRANCH" && "$CURRENT_BRANCH" != "$DEFAULT_BRANCH" ]]; then
         if [[ "$PUSH_PREPARE_BASE" == true ]]; then
           # Neither the rebase nor the fold can preserve required merge parents.
           BASE_PREPARE_MERGES="$(git -C "$WT_PATH" rev-list --merges --count "origin/$DEFAULT_BRANCH..HEAD")" || exit 1
@@ -6144,9 +6198,9 @@ case "${1:-}" in
             exit 1
           fi
         fi
-        base_reading "$WT_PATH" "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"
+        base_reading "$WT_PATH" "$DEFAULT_BRANCH" "$BASE_COMPARE_REF"
         if [[ -n "$PUSH_CANDIDATE_HEAD" ]]; then
-          CANDIDATE_BASE_NOW="$(git -C "$WT_PATH" rev-parse --verify "origin/$DEFAULT_BRANCH")" || exit 1
+          CANDIDATE_BASE_NOW="$(git -C "$WT_PATH" rev-parse --verify "$BASE_COMPARE_REF")" || exit 1
           if [[ "$CANDIDATE_BASE_NOW" != "$PUSH_CANDIDATE_BASE" || "$BASE_READING" != contained ]]; then
             worktree_message push-candidate-base-conflict "origin/$DEFAULT_BRANCH" "The fetched base differs from the declared base or is absent from the candidate. Review and validate again before publication." >&2
             exit 1
@@ -6175,17 +6229,17 @@ case "${1:-}" in
           # Snapshot the branch-only commits before/after the rebase so a
           # rewrite is reported as an old→new commit map.
           PRE_REBASE_HEAD="$(git -C "$WT_PATH" rev-parse HEAD)"
-          PRE_REBASE_COMMITS="$(git -C "$WT_PATH" log --reverse --format='%H %s' "origin/$DEFAULT_BRANCH..HEAD")"
+          PRE_REBASE_COMMITS="$(git -C "$WT_PATH" log --reverse --format='%H %s' "$BASE_COMPARE_REF..HEAD")"
           # Write-ahead, before git touches a commit: see record_pending_rewrite.
           record_pending_rewrite "$WT_PATH" "$PRE_REBASE_HEAD" || exit 1
           # The lease check already verified containment, patch equivalence
           # or standing authorization. Preserve that OID before another rewrite
           # so a hook refusal leaves the next push able to publish this head.
           if [[ -n "$LEASE_EXPECTED_OID" ]]; then
-            PUSH_REBASE_BASE_OID="$(git -C "$WT_PATH" rev-parse "origin/$DEFAULT_BRANCH")"
+            PUSH_REBASE_BASE_OID="$(git -C "$WT_PATH" rev-parse "$BASE_COMPARE_REF")"
             record_pending_restack_authorization "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" "$LEASE_EXPECTED_OID" "$PRE_REBASE_HEAD" "$PUSH_REBASE_BASE_OID" || exit 1
           fi
-          if ! without_committed_settings git -C "$WT_PATH" rebase "origin/$DEFAULT_BRANCH" >/dev/null 2>&1; then
+          if ! without_committed_settings git -C "$WT_PATH" rebase "$BASE_COMPARE_REF" >/dev/null 2>&1; then
             git -C "$WT_PATH" rebase --abort >/dev/null 2>&1 || true
             # An abort that unwound the rewrite puts the branch back on the head
             # the record names, so the record and this attempt's pending
@@ -6209,7 +6263,7 @@ case "${1:-}" in
           if [[ -n "$LEASE_EXPECTED_OID" ]]; then
             finalize_pending_restack_authorization "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" "$LEASE_EXPECTED_OID" || exit 1
           fi
-          POST_REBASE_COMMITS="$(git -C "$WT_PATH" log --reverse --format='%H %s' "origin/$DEFAULT_BRANCH..HEAD")"
+          POST_REBASE_COMMITS="$(git -C "$WT_PATH" log --reverse --format='%H %s' "$BASE_COMPARE_REF..HEAD")"
           if ! PUSH_MAP_LINES="$(emit_rebase_map "$PRE_REBASE_COMMITS" "$POST_REBASE_COMMITS")"; then
             # The record written before the rebase stays: a retry reads it
             # above and refuses rather than publishing an undescribed rewrite.

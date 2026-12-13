@@ -1747,6 +1747,7 @@ fn ci_admission(
     worktree: &Path,
     branch_class: &Classified,
     may_defer_selector: bool,
+    pinned: Option<PinnedComparison<'_>>,
     log: &mut String,
 ) -> Result<CiAdmission> {
     if settings.validate.delivery()? == crate::settings::Delivery::PushBase {
@@ -1765,7 +1766,11 @@ fn ci_admission(
     // for the round (no pull request, or only an earlier closed or merged
     // one), is read for its rules.
     let base = match view {
+        PrView::Open { base } if pinned.is_some_and(|target| target.branch() != base) => {
+            return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved));
+        }
         PrView::Open { base } => base,
+        PrView::None if let Some(target) = pinned => target.branch().to_owned(),
         PrView::None => match base_branch(settings, worktree, log)? {
             Some(branch) => branch,
             None => return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved)),
@@ -1776,6 +1781,9 @@ fn ci_admission(
     else {
         return Ok(CiAdmission::Fallback(CiFallback::RulesUnread));
     };
+    if pinned.is_some_and(|target| target.base != target_sha) {
+        return Ok(CiAdmission::Fallback(CiFallback::RulesUnread));
+    }
     // Queue-only work is proved only by the merge queue's required run.
     let merge_group = branch_class.queue_only != Some(false);
     if !contexts.iter().any(|c| c == context) {
@@ -1836,7 +1844,7 @@ pub(crate) fn conflict_range_admitted(
         &mut log,
     )?;
     Ok(admitted_conflict_range(
-        &ci_admission(settings, worktree, &class, false, &mut log)?,
+        &ci_admission(settings, worktree, &class, false, None, &mut log)?,
         base,
     ))
 }
@@ -1972,21 +1980,34 @@ fn settle(
     } else {
         base_sha.clone()
     };
-    let pinned_comparison = req.restack_conflict || matches!(source, RunSource::Publication { .. });
+    let pinned = source.pinned();
+    let committed_tree = pinned.map(|pin| pin.tree(worktree, &mut log)).transpose()?;
+    let pinned_comparison = req.restack_conflict || source.is_publication();
     let mut class_base = if mode == ValidateMode::Range || pinned_comparison {
         round_class_base.clone()
     } else {
         String::new()
     };
     let read = |base: &str, log: &mut String| -> Result<Classified> {
-        classify(
+        let class = classify(
             settings,
             scratch,
             worktree,
             (!base.is_empty()).then_some(base),
-            "HEAD",
+            pinned.map_or("HEAD", |pin| pin.head),
             log,
-        )
+        )?;
+        if committed_tree
+            .as_ref()
+            .is_some_and(|tree| *tree != class.tree)
+        {
+            return Err(files::unread_value(
+                "publication-snapshot",
+                "cause",
+                "tree-changed",
+            ));
+        }
+        Ok(class)
     };
     // A later remote ref read may disagree with a restack or publication's
     // prepared base. Use the pinned comparison throughout classification.
@@ -2008,7 +2029,7 @@ fn settle(
     // A publication's docs run keeps the prepared base: its selector and
     // command compare from the commit the push confirms, not from whatever
     // an empty base makes them resolve.
-    let publication_docs = docs_mode && matches!(source, RunSource::Publication { .. });
+    let publication_docs = docs_mode && source.is_publication();
     if docs_mode && !pinned_comparison {
         class = read("", &mut log)?;
         class_base.clear();
@@ -2017,7 +2038,13 @@ fn settle(
     let mut ci_fallback: Option<CiFallback> = None;
     let mut ci_event = String::new();
     let mut previewed = false;
-    let mut preview_only = matches!(source, RunSource::Admitted { checkpoint: true });
+    let mut preview_only = matches!(
+        source,
+        RunSource::Admitted {
+            checkpoint: true,
+            ..
+        }
+    );
     let mut deferred = false;
     let mut preview = Preview::default();
     let mut merge_group = None;
@@ -2036,10 +2063,22 @@ fn settle(
         if requested != ValidateMode::Full {
             mode = ValidateMode::Range;
         }
-        let may_defer_selector = matches!(source, RunSource::Admitted { checkpoint: false })
-            && !req.restack
+        let may_defer_selector = matches!(
+            source,
+            RunSource::Admitted {
+                checkpoint: false,
+                ..
+            }
+        ) && !req.restack
             && settings.validate.selection_cmd.is_some();
-        let admission = ci_admission(settings, worktree, &branch, may_defer_selector, &mut log)?;
+        let admission = ci_admission(
+            settings,
+            worktree,
+            &branch,
+            may_defer_selector,
+            pinned,
+            &mut log,
+        )?;
         match admission {
             CiAdmission::Admitted { ref event, .. }
                 if req.restack_conflict && settings.validate.selection_cmd.is_none() =>
@@ -2347,8 +2386,67 @@ pub(crate) fn executed_locally(run_dir: &Path) -> std::io::Result<bool> {
 #[derive(Clone, Copy)]
 enum RunSource<'a> {
     Standalone,
-    Publication { head: &'a str },
-    Admitted { checkpoint: bool },
+    Publication {
+        head: &'a str,
+    },
+    Admitted {
+        checkpoint: bool,
+        publication: Option<PinnedComparison<'a>>,
+    },
+}
+
+impl<'a> RunSource<'a> {
+    fn pinned(self) -> Option<PinnedComparison<'a>> {
+        match self {
+            Self::Admitted { publication, .. } => publication,
+            Self::Standalone | Self::Publication { .. } => None,
+        }
+    }
+
+    fn is_publication(self) -> bool {
+        matches!(self, Self::Publication { .. }) || self.pinned().is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PinnedComparison<'a> {
+    pub head: &'a str,
+    pub base_ref: &'a str,
+    pub base: &'a str,
+}
+
+impl<'a> PinnedComparison<'a> {
+    fn branch(self) -> &'a str {
+        self.base_ref
+            .strip_prefix("refs/remotes/origin/")
+            .unwrap_or_default()
+    }
+
+    fn tree(self, worktree: &Path, log: &mut String) -> Result<String> {
+        let changed = || files::unread_value("publication-snapshot", "cause", "binding-changed");
+        if !full_object_id(self.head)
+            || !full_object_id(self.base)
+            || crate::mailbox::publication_branch(&format!("refs/heads/{}", self.branch()))
+                .is_none()
+        {
+            return Err(changed());
+        }
+        let resolve = |rev: &str, log: &mut String| {
+            git(
+                worktree,
+                "publication-snapshot",
+                &["rev-parse", "--verify", "-q", "--end-of-options", rev],
+                log,
+            )
+            .map(|answer| answer.map(|sha| sha.trim().to_owned()))
+        };
+        if resolve("HEAD^{commit}", log)?.as_deref() != Some(self.head)
+            || resolve(&format!("{}^{{commit}}", self.base_ref), log)?.as_deref() != Some(self.base)
+        {
+            return Err(changed());
+        }
+        resolve(&format!("{}^{{tree}}", self.head), log)?.ok_or_else(changed)
+    }
 }
 
 /// Resolve the run from the declaration and the worktree, reading
@@ -2400,6 +2498,15 @@ fn resolve(
         if head != prepared || tree.as_deref().map(str::trim) != Some(class.tree.as_str()) {
             return Err(files::unread_value("publication-snapshot", "head", &head));
         }
+    }
+    if let Some(pin) = source.pinned()
+        && (head != pin.head || pin.tree(worktree, &mut log)? != class.tree)
+    {
+        return Err(files::unread_value(
+            "publication-snapshot",
+            "cause",
+            "binding-changed",
+        ));
     }
     let selection = match preview.selection.as_deref() {
         Some("selection=all") => "all",
@@ -3036,7 +3143,7 @@ pub fn start(
     env: &Env,
     locking: Locking,
 ) -> Result<StartReply> {
-    start_on(settings, req, None, None, env, locking)
+    start_on(settings, req, None, None, None, env, locking)
 }
 
 /// The text entry supplies its canonical `--worktree` and, where set, the
@@ -3047,6 +3154,7 @@ fn start_on(
     req: &StartRequest,
     requested_worktree: Option<&Path>,
     host: Option<&str>,
+    pinned: Option<PinnedComparison<'_>>,
     env: &Env,
     locking: Locking,
 ) -> Result<StartReply> {
@@ -3066,6 +3174,7 @@ fn start_on(
         req,
         requested_worktree,
         host,
+        pinned,
         env,
         locking,
         item,
@@ -3131,6 +3240,7 @@ fn start_admitted(
     req: &StartRequest,
     requested_worktree: Option<&Path>,
     host: Option<&str>,
+    pinned: Option<PinnedComparison<'_>>,
     env: &Env,
     locking: Locking,
     item: String,
@@ -3177,6 +3287,36 @@ fn start_admitted(
             Error::Runtime(agent_runtime::Error::RecordMissing { path: path.clone() })
         })?;
         let mut stages = snapshot.view::<ItemState>(&path)?.stages;
+        if pinned.is_some() {
+            let admitted = req.run_dir.as_deref().unwrap_or_default();
+            let active = snapshot
+                .doc
+                .get("dev_round_id")
+                .and_then(serde_json::Value::as_str);
+            let registered = snapshot
+                .doc
+                .get("worktree")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|path| fs::canonicalize(path).ok());
+            if registered.as_ref() != Some(&worktree)
+                || active != Some(round.as_str())
+                || !state::round_stage(&stages, &round).is_some_and(|stage| {
+                    stage.kind == StageKind::Dev
+                        && stage.end.is_none()
+                        && stage.checkpoint_base.is_none()
+                })
+                || !stages.iter().any(|stage| {
+                    stage.kind == StageKind::Validate
+                        && stage.round_id.as_deref() == Some(round.as_str())
+                        && stage.run_dir.as_deref() == Some(admitted)
+                        && stage.end.is_none()
+                })
+            {
+                return Err(Error::RunUnadmitted {
+                    run_dir: admitted.to_owned(),
+                });
+            }
+        }
         if let Some((dir, _)) = files::live(&worktree)? {
             return Err(Error::RunLive {
                 round_id: round,
@@ -3249,7 +3389,10 @@ fn start_admitted(
             &worktree,
             &stages,
             req,
-            RunSource::Admitted { checkpoint },
+            RunSource::Admitted {
+                checkpoint,
+                publication: pinned,
+            },
             env,
         )?;
         resolved.excused = round_stage
@@ -3461,6 +3604,7 @@ mod tests {
             &settings,
             &req,
             Some(&requested),
+            None,
             None,
             &env,
             Locking::FLOCK,
