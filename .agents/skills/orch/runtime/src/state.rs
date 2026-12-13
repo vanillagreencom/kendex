@@ -625,10 +625,10 @@ pub struct Proof {
     /// `pull_request` or `merge_group` on a ci row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci_event: Option<String>,
-    /// The comparison an admitted round's start left its selected suites
-    /// over to required merge-group CI under the queue policy, recorded
-    /// where that start decided it. A proof read from a run directory,
-    /// which the worker can write, never carries it.
+    /// The comparison whose checks the run left to required merge-group CI.
+    /// Ordinary publication needs a controller-admitted round. Conflict
+    /// publication reads the run directory and rechecks the pinned candidate
+    /// and its queue admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_deferred: Option<String>,
     /// The class read fell back to standard: the cause.

@@ -257,6 +257,9 @@ impl RunFile {
         let complete = paths.is_some() && cmd.is_some();
         let paths = paths.unwrap_or_default();
         let paths: Vec<_> = paths.lines().map(str::to_owned).collect();
+        let queue_deferred = (!self.get("restack-conflict-base").is_empty()
+            && !self.get("queue-deferred").is_empty())
+        .then(|| self.get("queue-deferred").to_owned());
         let proof = Proof {
             tree: self.get("tree").into(),
             head: self.get("head").into(),
@@ -280,8 +283,9 @@ impl RunFile {
             class_base: (!self.get("class-base").is_empty()).then(|| self.get("class-base").into()),
             ci_fallback: (!self.get("ci-fallback").is_empty())
                 .then(|| self.get("ci-fallback").into()),
-            ci_event: None,
-            queue_deferred: None,
+            ci_event: (queue_deferred.is_some() && !self.get("ci-event").is_empty())
+                .then(|| self.get("ci-event").to_owned()),
+            queue_deferred,
             class_fallback: None,
             reused: (!self.get("pass-run").is_empty()).then(|| Reused::PassRun {
                 run_dir: self.get("pass-run").into(),
@@ -347,6 +351,9 @@ impl RunFile {
         }
         if self.get("ci-event") == "merge_group" {
             self.append(&mut line, "ci-event");
+        }
+        if !self.get("restack-conflict-base").is_empty() {
+            self.append(&mut line, "queue-deferred");
         }
         let mut slow: Vec<String> = Vec::new();
         for warning in self.warnings()?.lines() {
