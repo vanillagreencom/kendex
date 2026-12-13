@@ -364,11 +364,11 @@ Options:
                   clean tree whose branch is an ancestor of its remote
                   branch, whose commits another machine pushed, first
                   fast-forwards to it (worktree-reuse-fast-forward).
-                  A clean tree at its remote branch's head stays there,
-                  unrebased, until the next push rebases it; --restack,
-                  --replay and --keep-on-conflict without --keep-published
-                  rebase it. Any other clean
-                  tree rebases onto origin/<default>. A clean tree also
+                  With plain --reuse, a clean tree at its published head
+                  stays there until the next push rebases it. Plain reuse
+                  rebases other clean trees onto origin/<default>.
+                  --restack and --replay request a rewrite. See
+                  --keep-on-conflict for guarded reuse. A clean tree also
                   refreshes setup. With
                   WORKTREE_SETUP_CMD set, a dirty tree refreshes setup and
                   runs that command before returning, without rebasing. The
@@ -392,27 +392,26 @@ Options:
                   cherry-pick replay with no rebase porcelain, for execution
                   policies that reject 'git rebase'
   --keep-on-conflict
-                  With --reuse, not --restack: when the rebase or replay
-                  conflicts, abort it as --reuse does and hand the tree back
-                  on its pre-rebase head, set up as a completed reuse would
-                  be. A clean tree at its remote branch's head is rebased,
-                  unless --keep-published keeps it.
-                  Every tree --reuse hands back whose head does not contain
-                  origin/<default> (a conflict, uncommitted work, a detached
-                  HEAD) then exits 76: the path on stdout, a
-                  'worktree-reuse-unrebased' notice naming the path and the
-                  cause on stderr, the
-                  conflicting files after it. A merged branch stays exit 0,
-                  so exit 0 means the head contains the base, or with
-                  --keep-published stands at its published head. For a
-                  caller that needs a session in the tree more than a
-                  rebased branch, such as a relaunch; a caller that needs
-                  the base omits it and keeps the failure
+                  Use with --reuse to bring the tree onto origin/<default>.
+                  A clean branch behind the fetched base fast-forwards
+                  locally when every configured remote answers and the
+                  base contains its local tip and all published tips.
+                  Other clean branches rebase when they need the base,
+                  unless --keep-published applies or the branch already
+                  merged. Exit 0 means HEAD contains the base, the branch
+                  already merged, or --keep-published kept the clean tree
+                  at its published head.
+                  Exit 76 returns the path on stdout and a
+                  'worktree-reuse-unrebased' notice with the cause on stderr.
+                  The causes are an aborted rebase or replay after a conflict,
+                  a pending restack, or uncommitted work or detached HEAD
+                  on a head without the base. A failed fetch exits 1.
+                  A caller that needs the base must stop on exit 76.
   --keep-published
-                  With --keep-on-conflict: keep a clean tree at its remote
-                  branch's head on that head, exit 0, with no rebase and no
-                  rebase map, since no merge of that head would consume
-                  the map and remove refuses on one
+                  With --keep-on-conflict: keep a clean tree at its
+                  published head when guarded reuse cannot prove all its
+                  tips are in the fetched base. This kept-head case exits
+                  0 and creates no rebase map. --replay requests a rewrite
   --hosted        The create runs for a hosted lane, on a clone that holds one
                   lane worktree: a new tree lands at
                   ../.worktrees/<checkout-name>/<WORKTREE_HOSTED_NAME> beside

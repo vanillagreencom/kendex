@@ -2232,6 +2232,7 @@ fetch_ownership_remote() {
 # arrays scanned linearly; it stays tiny (one entry per reachable remote).
 OWNERSHIP_REMOTE_HEAD_NAMES=()
 OWNERSHIP_REMOTE_HEAD_REFS=()
+OWNERSHIP_REMOTE_HEADS_COMPLETE=false
 
 ownership_heads_for_remote() {
   local remote="$1" i
@@ -2246,14 +2247,16 @@ ownership_heads_for_remote() {
 
 discover_ownership_remote_heads() {
   local remotes=()
-  local remote="" output="" have_origin=false i
+  local remote="" output="" configured_remotes="" have_origin=false complete=true i
+  OWNERSHIP_REMOTE_HEADS_COMPLETE=false
+  configured_remotes="$(git -C "$PROJECT_ROOT" remote)" || complete=false
   while IFS= read -r remote; do
     [[ -n "$remote" ]] || continue
     remotes+=("$remote")
     if [[ "$remote" == "origin" ]]; then
       have_origin=true
     fi
-  done < <(git -C "$PROJECT_ROOT" remote)
+  done <<<"$configured_remotes"
   if [[ "$have_origin" != true ]]; then
     worktree_message origin-required "origin" "Error: Remote 'origin' is required for authoritative worktree ownership discovery." >&2
     return 1
@@ -2269,18 +2272,19 @@ discover_ownership_remote_heads() {
         [[ -n "$output" ]] && sed 's/^/  /' <<<"$output" >&2
         return 1
       fi
-      # An unreachable secondary remote cannot receive another session's
-      # pushes, so skipping it cannot hide active ownership; only origin is
-      # authoritative for initial-work claims.
+      # Initial-work claims use origin as their authority. Guarded reuse's
+      # local fast-forward needs the branch tips from every remote.
       worktree_message remote-unreachable "$remote" "warning: skipping unreachable remote '$remote' for ownership discovery" >&2
+      complete=false
       continue
     fi
     OWNERSHIP_REMOTE_HEAD_NAMES+=("$remote")
     OWNERSHIP_REMOTE_HEAD_REFS+=("$output")
   done
+  OWNERSHIP_REMOTE_HEADS_COMPLETE="$complete"
 }
 
-# Explicit owner reuse requires a fresh origin before rebasing.
+# Explicit owner reuse requires a fresh origin before checking the base.
 fetch_origin() {
   fetch_ownership_remote origin
 }
@@ -2395,11 +2399,9 @@ hand_back_unrebased() { # SENTENCE RESTACK_FLAGS [CONFLICT_FILES]
   exit "$REUSE_UNREBASED_EXIT"
 }
 
-# Every reuse exit that hands the tree back without a conflict. Under
-# --keep-on-conflict exit 0 means the head contains the base, so a caller
-# reading the exit alone never takes a kept tree for a rebased one. A merged
-# branch owes no restack and stays 0, and so does a tree --keep-published
-# kept at its published head.
+# Every reuse exit that reaches the base check. A pending restack refuses
+# earlier because its temporary HEAD can already contain the base. Merged
+# branches and trees kept at their published head also exit 0.
 report_reused_worktree() {
   local branch=""
   if [[ "$KEEP_ON_CONFLICT" == true && -z "$REUSE_MERGED_COMMIT" && "$REUSE_KEPT_PUBLISHED" != true ]]; then
@@ -2422,6 +2424,26 @@ report_reused_worktree() {
     printf 'restack-base: %s\n' "$REUSE_BASE_OID" >&2
   fi
   exit 0
+}
+
+fast_forward_reused_worktree() { # TARGET_REF TARGET_OID
+  local ref="$1" tip="$2" output=""
+  if ! output="$(without_committed_settings git -C "$WT_PATH" merge --ff-only "$tip" 2>&1)"; then
+    worktree_message reuse-fast-forward-failed "$ref" "Error: Could not fast-forward '$CURRENT_BRANCH' in $WT_PATH to $tip:" >&2
+    sed 's/^/  git: /' <<<"$output" >&2
+    return 1
+  fi
+  worktree_message reuse-fast-forward "$ref" "Fast-forwarded '$CURRENT_BRANCH' to the remote's $tip." >&2
+}
+
+published_tips_in_base() {
+  local branch="$1" base="$2" remote="" tip=""
+  [[ "$OWNERSHIP_REMOTE_HEADS_COMPLETE" == true ]] || return 1
+  for remote in "${OWNERSHIP_REMOTE_HEAD_NAMES[@]}"; do
+    if tip="$(remote_branch_oid_discovered "$remote" "$branch")" && ! tip_in_base "$tip" "$base"; then
+      return 1
+    fi
+  done
 }
 
 recorded_worktree_issue() { # WT
@@ -4721,6 +4743,11 @@ case "${1:-}" in
       reuse_respects_session_lease "$WT_PATH" "$(issue_session_owner "$ISSUE")" \
         || exit "$ACTIVE_WORK_EXIT"
 
+      if [[ "$KEEP_ON_CONFLICT" == true && "$(restack_state_get "$WT_PATH" pending)" == true ]]; then
+        worktree_message restack-state "path=$WT_PATH reason=pending-restack" >&2
+        hand_back_unrebased "$WT_PATH has a pending restack record. If Git is paused, resolve and stage conflicts before running '$0 restack continue $ISSUE'. If Git has ended the operation, save any detached tip on a recovery branch and check that the recorded branch still points to its pre-restack commit before running '$0 restack abort $ISSUE'. Bring saved resolutions into the item branch before relaunching." ""
+      fi
+
       REUSE_CHECKOUT_MODE="$(worktree_checkout_mode "$WT_PATH")" || exit 1
       if [[ "$REUSE_CHECKOUT_MODE" != claim && ( "$RESTACK" == true || "$REPLAY" == true ) ]]; then
         require_clean_restack "$WT_PATH" || exit 1
@@ -4740,6 +4767,9 @@ case "${1:-}" in
       REUSE_STATUS="" REUSE_MERGED_COMMIT="" REUSE_BASE_OID="" REUSE_KEPT_PUBLISHED=false
       REUSE_STATUS="$(GIT_OPTIONAL_LOCKS=0 git -C "$WT_PATH" status --porcelain 2>/dev/null)" || { worktree_message reuse-status-failed "$WT_PATH" "Error: could not read the worktree state before reusing $WT_PATH." >&2; exit 1; }
       if [[ "$REUSE" == true && "$RESTACK" != true && "$REPLAY" != true && -n "$REUSE_STATUS" ]]; then
+        if [[ "$KEEP_ON_CONFLICT" == true && "$REUSE_CHECKOUT_MODE" != claim ]]; then
+          fetch_origin || exit 1
+        fi
         if [[ "$REUSE_CHECKOUT_MODE" == claim || -n "${WORKTREE_SETUP_CMD:-}" ]]; then
           setup_app_worktree "$WT_PATH" true true || exit 1
         fi
@@ -4777,12 +4807,7 @@ case "${1:-}" in
         if [[ -n "$REUSE_EXPECTED_OID" && -z "$REUSE_STATUS" ]] \
           && [[ "$(git -C "$WT_PATH" rev-parse HEAD)" != "$REUSE_EXPECTED_OID" ]] \
           && git -C "$WT_PATH" merge-base --is-ancestor HEAD "$REUSE_EXPECTED_OID" 2>/dev/null; then
-          if ! REUSE_FF_OUTPUT="$(without_committed_settings git -C "$WT_PATH" merge --ff-only "$REUSE_EXPECTED_OID" 2>&1)"; then
-            worktree_message reuse-fast-forward-failed "$REUSE_REMOTE/$CURRENT_BRANCH" "Error: Could not fast-forward '$CURRENT_BRANCH' in $WT_PATH to $REUSE_EXPECTED_OID:" >&2
-            sed 's/^/  git: /' <<<"$REUSE_FF_OUTPUT" >&2
-            exit 1
-          fi
-          worktree_message reuse-fast-forward "$REUSE_REMOTE/$CURRENT_BRANCH" "Fast-forwarded '$CURRENT_BRANCH' to the remote's $REUSE_EXPECTED_OID." >&2
+          fast_forward_reused_worktree "$REUSE_REMOTE/$CURRENT_BRANCH" "$REUSE_EXPECTED_OID" || exit 1
         fi
         REUSE_BASE_OID="$(git -C "$WT_PATH" rev-parse --verify "origin/$DEFAULT_BRANCH^{commit}")" || exit 1
         # Read with its status checked: an unread head compared with an
@@ -4794,6 +4819,17 @@ case "${1:-}" in
         fi
         if git -C "$WT_PATH" merge-base --is-ancestor "$REUSE_BASE_OID" HEAD; then
           : # origin/$DEFAULT_BRANCH already contained — nothing to rebase
+        elif [[ "$KEEP_ON_CONFLICT" == true && -z "$REUSE_STATUS" ]] &&
+          tip_in_base "$REUSE_HEAD_OID" "$REUSE_BASE_OID" &&
+          ownership_heads_for_remote "$REUSE_REMOTE" >/dev/null &&
+          published_tips_in_base "$CURRENT_BRANCH" "$REUSE_BASE_OID"; then
+          # There are no item commits to rewrite, including on a remote.
+          # Advance the local tree without creating a restack record.
+          if ! unshadow_tracked_symlink_paths "$WT_PATH" restore ||
+             ! fast_forward_reused_worktree "origin/$DEFAULT_BRANCH" "$REUSE_BASE_OID"; then
+            restore_unshadowed_worktree_setup "$WT_PATH"
+            exit 1
+          fi
         elif merged_branch_commit "$CURRENT_BRANCH"; then
           REUSE_MERGED_COMMIT="$GITHUB_ANSWER"
           # The work landed. A squash merge rewrites the branch into a fresh
