@@ -1704,6 +1704,10 @@ claims_held() {
   done <<< "$1"
   return 1
 }
+build_unconfirmed() {
+  printf 'lane-host-ssh: validate-build-unconfirmed path=%s fix=confirm setup left no active build before clearing the asking mark\\n' "$1" >&2
+  return 1
+}
 stop_unit() (
   lock_unit "$1" "$2" || return 1
   test -s "$lock" || printf 'cancelled\\n' >&9 || return 1
@@ -1716,8 +1720,7 @@ stop_unit() (
     (cd -- "$2/tree" && ORCH_STATE_DIR="$2/tree/tmp" "$(cat -- "$2/runtime")" validate entry --stop --worktree "$2/tree" >&2) 9>&- || return 1
   fi
   if test -e "$2/asking"; then
-    printf 'lane-host-ssh: validate-build-unconfirmed path=%s fix=confirm setup left no active build before clearing the asking mark\\n' "$2" >&2
-    return 1
+    build_unconfirmed "$2" || return 1
   fi
   if test -e "$2/building"; then
     claims=$(cat -- "$2/building") || return 1
@@ -1820,13 +1823,14 @@ def build_unit(row, unit):
     records at UNIT/building the claim of every build it found running,
     <cache>/build/<name>/<key>.lock beside the log its answer names, and
     while it asks, UNIT/asking, since the setup may start a build: a stop
-    refuses while any such claim still holds. If setup dies before it can
-    report its claims, the asking mark keeps removal refused."""
+    refuses while any such claim still holds. A failed setup keeps its
+    asking mark because one builder may have failed to report its claim."""
     step = unit_step(row, unit, '''setup="$2/tree/.agents/skills/orch/scripts/setup"
 if [ ! -x "$setup" ]; then
   printf 'lane-host-ssh: runtime-setup-missing path=%s fix=run a commit whose tree carries the orch render\\n' "$setup" >&2
   exit 1
 fi
+if test -e "$2/asking"; then build_unconfirmed "$2"; fi
 # Record claims even where one setup fails after the other started its build.
 # A disconnected caller still owes their publication.
 trap '' HUP
@@ -1842,11 +1846,11 @@ answers=$("$setup" --detach 9>&-) || status=$?
   done
 } | sort -u > "$2/building.part"
 mv -f -- "$2/building.part" "$2/building"
-rm -f -- "$2/asking"
 if test "$status" -ne 0; then
   printf '%s\\n' "$answers" >&2
-  exit 1
+  build_unconfirmed "$2"
 fi
+rm -f -- "$2/asking"
 line=$(printf '%s\\n' "$answers" | tail -n 1)
 case "$line" in
   *" binary=/"*) printf '%s\\n' "${line##* binary=}" > "$2/runtime"; printf built ;;

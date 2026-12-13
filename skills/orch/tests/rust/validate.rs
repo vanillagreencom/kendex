@@ -10093,9 +10093,9 @@ fn a_stop_during_a_cold_build_leaves_the_build_its_sources() {
         .join("../..")
         .canonicalize()
         .unwrap();
-    // One setup fails after its sibling starts a detached build. The build
-    // holds its claim until the row writes the release mark, and notes a
-    // failure if its source tree disappeared.
+    // Setup reports the detached build's claim. The build holds it until
+    // the row writes the release mark and notes a failure if its source
+    // tree disappeared.
     let marks = tempfile::tempdir().unwrap();
     let key = marks.path().join("cold");
     let mut lane = HostLane::with(LONG_COMMAND, "", |wt| {
@@ -10103,7 +10103,7 @@ fn a_stop_during_a_cold_build_leaves_the_build_its_sources() {
             wt,
             &skills,
             &format!(
-                "#!/bin/bash\nkey='{key}'\nif [ -e \"$key.failed\" ]; then echo \"orch-runtime-setup: runtime-unbuilt cause=build-failed key=cold log=$key.log\"; exit 0; fi\nif [ ! -e \"$key.asked\" ]; then : > \"$key.asked\"; ln -s claim \"$key.lock\"; me=\"$0\"; (i=0; while [ ! -e \"$key.release\" ] && [ \"$i\" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done; [ -e \"$me\" ] || : > \"$key.failed\"; rm -f \"$key.lock\") < /dev/null > /dev/null 2>&1 & echo \"agent-runtime-setup: runtime-building key=cold log=$key.log\"; exit 1; fi\nexec '{setup}' \"$@\"\n",
+                "#!/bin/bash\nkey='{key}'\nif [ -e \"$key.failed\" ]; then echo \"orch-runtime-setup: runtime-unbuilt cause=build-failed key=cold log=$key.log\"; exit 0; fi\nif [ ! -e \"$key.asked\" ]; then : > \"$key.asked\"; ln -s claim \"$key.lock\"; me=\"$0\"; (i=0; while [ ! -e \"$key.release\" ] && [ \"$i\" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done; [ -e \"$me\" ] || : > \"$key.failed\"; rm -f \"$key.lock\") < /dev/null > /dev/null 2>&1 & echo \"agent-runtime-setup: runtime-building key=cold log=$key.log\"; exit 0; fi\nexec '{setup}' \"$@\"\n",
                 key = key.display(),
                 setup = skills.join("orch/scripts/setup").display()
             ),

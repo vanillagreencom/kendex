@@ -5688,6 +5688,28 @@ exec "$REAL_GIT" "$@"
         self.assertTrue((units / "new/tree/.git").is_file(), prepared.stderr)
         self.assertFalse(old.exists(), prepared.stderr)
 
+    def test_validation_stop_keeps_sources_after_setup_is_signalled(self):
+        units, args = self.validation_fixture()
+        prepared = self.validation("old", *args)
+        self.assertEqual(prepared.returncode, 3, prepared.stderr)
+        tree = units / "old/tree"
+        # Setup can die with a detached build's claim still on disk and no
+        # stdout line reporting where it is.
+        self.executable(tree / ".agents/skills/orch/scripts/setup", '''#!/usr/bin/env bash
+set -euo pipefail
+ln -s active-build "$TEST_CLAIM"
+kill -KILL "$$"
+''')
+        claim = self.root / "cold-build.lock"
+        failed = self.validation("old", *args, TEST_CLAIM=str(claim))
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertTrue(claim.is_symlink(), failed.stderr)
+
+        stopped = self.validation("old", "--stop")
+        self.assertEqual((stopped.returncode, stopped.stdout), (1, b""), stopped.stderr)
+        self.assertIn(b"cause=lane-host-ssh: validate-build-unconfirmed ", stopped.stderr)
+        self.assertTrue((tree / ".git").is_file())
+
     def test_worker_inventory_refuses_without_crossing_static_transport(self):
         disabled = {**self.row, "item": "TEST-2", "mode": "worker", "target": "worker.example"}
         validation = {**disabled, "item": "validation"}
