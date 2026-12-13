@@ -18968,18 +18968,54 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
     let foreign_history = neighbour_row("user", &unicode);
     std::fs::write(&standing, &foreign_history).unwrap();
     let panes = world.server.panes();
-    let report = effect_report(&world.runner.op_fleet(&request("KEN-2196", &physical)));
-    let observation = &report["intent"]["observation"];
-    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
-    assert_eq!(observation["cause"], "claude-project-owner", "{report}");
-    assert_eq!(observation["path"], json!(standing), "{report}");
-    assert_eq!(
-        observation["reason"],
-        unicode.display().to_string(),
-        "{report}"
-    );
-    assert_eq!(world.server.panes(), panes, "{report}");
-    assert_eq!(std::fs::read_to_string(&standing).unwrap(), foreign_history);
+    let refuses_foreign = |item, transcript: &Path| {
+        let report = effect_report(&world.runner.op_fleet(&request(item, &physical)));
+        let observation = &report["intent"]["observation"];
+        assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+        assert_eq!(observation["cause"], "claude-project-owner", "{report}");
+        assert_eq!(observation["path"], json!(transcript), "{report}");
+        assert_eq!(observation["reason"], json!(unicode), "{report}");
+        assert_eq!(world.server.panes(), panes, "{report}");
+        assert_eq!(
+            std::fs::read_to_string(transcript).unwrap(),
+            foreign_history
+        );
+    };
+    refuses_foreign("KEN-2196", &standing);
+
+    world.probe_env("PROBE_RUN", "");
+    let second = physical_project.join("other.jsonl");
+    std::fs::write(&second, "").unwrap();
+    let transcript_order = || {
+        std::fs::read_dir(&physical_project)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path == &standing || path == &second)
+            .collect::<Vec<_>>()
+    };
+    // Rewrite the contents in place so both cases use the same directory entries.
+    let order = transcript_order();
+    for (item, unknown, foreign) in [
+        ("KEN-2199", &order[0], &order[1]),
+        ("KEN-2200", &order[1], &order[0]),
+    ] {
+        let permissions = json!({
+            "type": "permission-mode",
+            "permissionMode": "bypassPermissions",
+            "sessionId": unknown.file_stem().unwrap().to_str().unwrap(),
+        })
+        .to_string();
+        std::fs::write(unknown, permissions).unwrap();
+        std::fs::write(foreign, &foreign_history).unwrap();
+        assert_eq!(transcript_order(), order);
+        refuses_foreign(item, foreign);
+        eprintln!(
+            "{item} first={} foreign={} refused",
+            order[0].display(),
+            foreign.display()
+        );
+    }
+    std::fs::remove_file(second).unwrap();
 
     std::fs::write(&standing, &own_history).unwrap();
     let shared_status = physical_project.join("review-status");
@@ -18990,7 +19026,6 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
         .runner
         .env
         .retain(|(name, _)| name != "ORCH_LANE_WRITABLE");
-    world.probe_env("PROBE_RUN", "");
     let report = effect_report(&world.runner.op_fleet(&request("KEN-2198", &physical)));
     let observation = &report["intent"]["observation"];
     assert_eq!(report["intent"]["outcome"], "failed", "{report}");

@@ -418,6 +418,7 @@ pub fn check_claude_project(project: &Path, cwd: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(Error::io("read Claude project", project, e)),
     }
+    let mut first_unknown = None;
     for entry in fs::read_dir(project).map_err(|e| Error::io("list Claude project", project, e))? {
         let file = entry
             .map_err(|e| Error::io("list Claude project", project, e))?
@@ -435,10 +436,14 @@ pub fn check_claude_project(project: &Path, cwd: &Path) -> Result<()> {
             Some(session) => return Err(refuse(&file, &session.cwd.display().to_string())),
             None if meta.len() == 0 => {}
             None if project.ends_with(claude_owned_key(cwd)) && claude_permission_only(&file)? => {}
-            None => return Err(refuse(&file, "checkout-unreadable")),
+            None => {
+                // Pi may open read-only on this result. Check the rest of
+                // the project for a hard refusal before returning it.
+                first_unknown.get_or_insert(file);
+            }
         }
     }
-    Ok(())
+    first_unknown.map_or(Ok(()), |file| Err(refuse(&file, "checkout-unreadable")))
 }
 
 #[derive(Deserialize)]
