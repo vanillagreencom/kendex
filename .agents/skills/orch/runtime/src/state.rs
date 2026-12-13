@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use agent_runtime::controller::Overseer;
 use agent_runtime::controller::transition::target_generation;
 use agent_runtime::controller::views::number;
-use agent_runtime::intent::{EffectOp, Intent, LaunchIdentity, Notice, Phase, PrincipalKeys};
+use agent_runtime::intent::{
+    EffectOp, Intent, LaunchIdentity, Notice, Obligation, Phase, PrincipalKeys,
+};
 use agent_runtime::protocol::Outcome;
 use agent_runtime::record::{self, Document, FLEET_FILE_NAME, field};
 use serde::de::DeserializeOwned;
@@ -2368,6 +2370,89 @@ pub(crate) fn pending_seat_view(intent: &Intent) -> Option<&Path> {
         .seat_view
         .as_deref()
         .filter(|_| !cleaned_by_close && !cleaned_by_rollback)
+}
+
+/// Before closes recorded cleaned launch IDs, ordinary local stop and
+/// reconcile removed the view of the launch they read last. Correlate that
+/// launch with the closed session while both records still stand.
+pub(crate) fn legacy_cleaned_seat_views(
+    path: &Path,
+    lanes: &[Value],
+    intents: &[Value],
+) -> BTreeMap<usize, PathBuf> {
+    let mut launches = BTreeMap::new();
+    let mut cleaned = BTreeMap::new();
+    for (index, row) in intents.iter().enumerate() {
+        let Some(item) = row["target"].as_str() else {
+            continue;
+        };
+        let op = row["op"].as_str();
+        if op == Some(EffectOp::LaunchSession.word()) {
+            launches.insert(item, (index, row));
+        } else if op == Some(EffectOp::CloseResources.word())
+            && row["outcome"] == "confirmed"
+            && let Some(&(launch_index, launch)) = launches.get(item)
+            && !cleaned.contains_key(&launch_index)
+            && let Some(view) = legacy_cleaned_seat_view(path, launch, row, lanes)
+        {
+            cleaned.insert(launch_index, view);
+        }
+    }
+    cleaned
+}
+
+fn legacy_cleaned_seat_view(
+    path: &Path,
+    launch: &Value,
+    close: &Value,
+    lanes: &[Value],
+) -> Option<PathBuf> {
+    let observation = &close["observation"];
+    // A moved-lane or Done sandbox close can confirm without cleaning a
+    // view. The ordinary close has a window result or a reconcile reading.
+    if !close["reconciled"].is_null()
+        || observation["lane"] == "moved"
+        || !observation[CLEANED_SEAT_VIEWS].is_null()
+        || (observation["reconcile"] != "close" && !observation["window"].is_string())
+    {
+        return None;
+    }
+    let launch = Intent::deserialize(launch)
+        .ok()
+        .filter(|launch| !launch.open())?;
+    let view = pending_seat_view(&launch)?;
+    let close = Intent::deserialize(close).ok()?;
+    let members = LaneMembers::of(path, &close).ok()?;
+    let since = members.lane_since.as_deref()?;
+    if since != launch.created_at || matches!(members.close, Some(CloseGround::DoneCleanup { .. }))
+    {
+        return None;
+    }
+    let (attempt, keys, root) = if let Some(attempt) = members.close_attempt {
+        if attempt.host.is_some() || attempt.keys.since.as_deref() != Some(since) {
+            return None;
+        }
+        (attempt.launch_attempt, attempt.keys.keys, attempt.mail_root)
+    } else {
+        let lane = lanes.iter().find(|lane| lane["item"] == close.target)?;
+        let lane = Lane::deserialize(lane).ok()?;
+        if lane.host.is_some() || lane.session_since.as_deref() != Some(since) {
+            return None;
+        }
+        (
+            lane.launch_attempt().map(str::to_owned),
+            agent_runtime::intent::launch_obligations(lane.launch.as_ref()),
+            lane.mail_root,
+        )
+    };
+    let bound = match attempt {
+        Some(id) => id == launch.id,
+        None => keys.contains(&Obligation::Process(
+            launch.phase.as_ref()?.opened()?.identity.clone()?,
+        )),
+    };
+    let root = root?;
+    (bound && Path::new(&root).is_absolute() && view.starts_with(&root)).then(|| view.to_path_buf())
 }
 
 impl LaneMembers {

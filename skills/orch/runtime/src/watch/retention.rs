@@ -494,6 +494,20 @@ fn expired_intent(path: &Path, row: &Value, dir: &Path, cutoff: u64) -> Result<O
     Ok(Some(files))
 }
 
+fn legacy_view_gone(view: &Path) -> bool {
+    use agent_runtime::confine::{pi_sign_in_backing, pi_sign_in_path};
+
+    // A legacy close could confirm with both the checkout and its view
+    // missing, before it checked the Pi backing for this grants receipt.
+    let Some(root) = pi_sign_in_path() else {
+        return false;
+    };
+    let backing = pi_sign_in_backing(&root, &view.with_file_name("grants.json"));
+    [view, &backing].into_iter().all(|path| {
+        std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 /// A scoped marker holds its item until settlement. A shared file can
 /// hold a candidate lane, whose record the operator needs to settle it.
 fn relaunching(dir: &Path, shared: &Path, lanes: &[Value]) -> Result<BTreeSet<String>> {
@@ -734,18 +748,28 @@ struct Checkout {
 }
 
 /// The judgement: the records at `fleet`, the directory beside it and the
-/// [`Places`], at `now`. The fleet is read once, before every selection
-/// read, and a record's stamp is taken before the read that selects it.
+/// [`Places`], at `now`. Stamp each record before it is read for selection.
 fn plan(
     fleet: &Path,
     paths: &Paths,
     project: &Path,
     places: &Places<'_>,
+    locking: Locking,
     days: u32,
     now: u64,
 ) -> Result<Plan> {
     let cutoff = cutoff(now, days);
-    let doc = load(fleet)?;
+    let mut doc = load(fleet)?;
+    if let Some(doc) = doc.as_mut().filter(|_| places.baseline.is_some()) {
+        let cleaned =
+            state::legacy_cleaned_seat_views(fleet, array(doc, "lanes"), array(doc, "intents"))
+                .into_iter()
+                .filter_map(|(index, view)| legacy_view_gone(&view).then_some(index))
+                .collect::<Vec<_>>();
+        if !cleaned.is_empty() {
+            prune::record_cleaned_seat_views(fleet, locking, doc, &cleaned)?;
+        }
+    }
     let empty = Document::new();
     let record = doc.as_ref().unwrap_or(&empty);
     let intents = array(record, "intents");
@@ -1081,6 +1105,7 @@ fn judged_pass(
                 }),
             baseline: watch.map(|pass| pass.baseline),
         },
+        locking,
         settings.retention_days.get()?,
         now,
     )?;
@@ -1546,6 +1571,7 @@ mod tests {
         })
     }
 
+    include!("retention_tests/tests.rs");
     #[test]
     fn retention_holds_rows_only_for_its_fleets_relaunch_markers() {
         let world = tempfile::tempdir().unwrap();

@@ -9,7 +9,7 @@
 //! what it will drop.
 
 use agent_runtime::intent::{EffectOp, Intent};
-use agent_runtime::record::{Document, Locking};
+use agent_runtime::record::{self, Document, Locking};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -379,6 +379,35 @@ pub fn prune_records(
     env: &Env,
 ) -> Result<RecordsPruned> {
     prune(path, doc, r, env.now_secs, &ExpectedIntents::new()).map(|pruned| pruned.records)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "retention records proved launch cleanup through the fleet journal before archiving its evidence"
+)]
+pub(crate) fn record_cleaned_seat_views(
+    path: &Path,
+    locking: Locking,
+    read: &mut Document,
+    cleaned: &[usize],
+) -> Result<()> {
+    journal::commit(path, locking, &|| {}, |doc| {
+        // Row indices only identify the launches in the proved snapshot.
+        if !record::same_document(path, read, doc)? {
+            return Err(agent_runtime::Error::refused(
+                "record-changed",
+                &[("path", &path.display().to_string())],
+            )
+            .into());
+        }
+        let intents = record::array_mut(path, doc, "intents")?;
+        for &index in cleaned {
+            let row = record::element_mut(path, intents, index, "intents")?;
+            record::set(row, crate::state::SEAT_VIEW_CLEANED, true);
+        }
+        Ok::<_, crate::error::Error>(doc.clone())
+    })
+    .map(|written| *read = written)
 }
 
 /// Retention's archive is tied to one plan. A stale journal commit leaves
