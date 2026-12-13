@@ -3567,18 +3567,24 @@ fn record_left_for_with<T>(
     let places = handoff_places(dir, &lane.item, Some(Path::new(root)));
     let fetch = |path: &Path| fetch(scripts, host_of(lane), &lane.item, &path.to_string_lossy());
     let mut stamped_live = false;
+    let mut unstamped = None;
     for place in &places {
         match fetch(place) {
             Answer::Live(text) => match close_out_stamp(place, &text, lane, proof) {
                 Answer::Gone => stamped_live = true,
-                Answer::Live(()) => return Answer::Live(live(place.clone())),
+                Answer::Live(LiveCloseOut::CheckReceipt) => {
+                    unstamped.get_or_insert_with(|| place.clone());
+                }
+                Answer::Live(LiveCloseOut::Unconfirmed) => {
+                    return Answer::Live(live(unstamped.unwrap_or_else(|| place.clone())));
+                }
                 Answer::Unreadable { cause } => return Answer::Unreadable { cause },
             },
             Answer::Gone => {}
             Answer::Unreadable { cause } => return Answer::Unreadable { cause },
         }
     }
-    if stamped_live {
+    if stamped_live && unstamped.is_none() {
         return Answer::Gone;
     }
     for place in places {
@@ -3586,12 +3592,15 @@ fn record_left_for_with<T>(
         match fetch(&receipt) {
             Answer::Live(text) => match close_out_stamp(&receipt, &text, lane, proof) {
                 Answer::Gone => return Answer::Gone,
-                Answer::Live(()) => {}
+                Answer::Live(_) => {}
                 Answer::Unreadable { cause } => return Answer::Unreadable { cause },
             },
             Answer::Gone => {}
             Answer::Unreadable { cause } => return Answer::Unreadable { cause },
         }
+    }
+    if let Some(place) = unstamped {
+        return Answer::Live(live(place));
     }
     if configured.is_none() && matches!(proof, CloseOutProof::Unnamed) {
         // The linked Git file and the live state can both be absent in a
@@ -3627,8 +3636,8 @@ pub(crate) fn worktree_absence(scripts: &Path, lane: &Lane) -> Answer<()> {
     }
 }
 
-/// The local teardown proof. A confined lane stamps its live state. An
-/// unconfined lane leaves a receipt beside the removed state.
+/// The local teardown proof. A handoff can re-create the state after
+/// close-out, so a named close also checks the receipt for unstamped state.
 pub(crate) fn left_locally_for(
     project: &Path,
     fleet_state_dir: &Path,
@@ -3657,13 +3666,22 @@ pub(crate) fn left_locally_for(
     };
     let path = state::item_path(&state_dir, &lane.item);
     match local_text(&path) {
-        Answer::Live(text) => return close_out_stamp(&path, &text, lane, proof),
+        Answer::Live(text) => match close_out_stamp(&path, &text, lane, proof) {
+            Answer::Gone => return Answer::Gone,
+            Answer::Live(LiveCloseOut::CheckReceipt) => {}
+            Answer::Live(LiveCloseOut::Unconfirmed) => return Answer::Live(()),
+            Answer::Unreadable { cause } => return Answer::Unreadable { cause },
+        },
         Answer::Gone => {}
         Answer::Unreadable { cause } => return Answer::Unreadable { cause },
     }
     let receipt = crate::archive::close_out_receipt(&path);
     match local_text(&receipt) {
-        Answer::Live(text) => close_out_stamp(&receipt, &text, lane, proof),
+        Answer::Live(text) => match close_out_stamp(&receipt, &text, lane, proof) {
+            Answer::Gone => Answer::Gone,
+            Answer::Live(_) => Answer::Live(()),
+            Answer::Unreadable { cause } => Answer::Unreadable { cause },
+        },
         Answer::Gone => Answer::Live(()),
         Answer::Unreadable { cause } => Answer::Unreadable { cause },
     }
@@ -3679,14 +3697,27 @@ fn local_text(path: &Path) -> Answer<String> {
     }
 }
 
-fn close_out_stamp(path: &Path, text: &str, lane: &Lane, proof: CloseOutProof<'_>) -> Answer<()> {
+enum LiveCloseOut {
+    CheckReceipt,
+    Unconfirmed,
+}
+
+fn close_out_stamp(
+    path: &Path,
+    text: &str,
+    lane: &Lane,
+    proof: CloseOutProof<'_>,
+) -> Answer<LiveCloseOut> {
     let Some(doc) = doc_of(text) else {
         return Answer::Unreadable {
             cause: format!("{}: no JSON object", path.display()),
         };
     };
     if !doc.contains_key(state::CLOSED_OUT_AT) {
-        return Answer::Live(());
+        return Answer::Live(match proof {
+            CloseOutProof::Named(_) => LiveCloseOut::CheckReceipt,
+            CloseOutProof::Unnamed => LiveCloseOut::Unconfirmed,
+        });
     }
     let stamp: state::CloseOutStamp = match serde_json::from_value(serde_json::Value::Object(doc)) {
         Ok(stamp) => stamp,
@@ -3697,7 +3728,7 @@ fn close_out_stamp(path: &Path, text: &str, lane: &Lane, proof: CloseOutProof<'_
         }
     };
     let Some(stamped) = clock::epoch_secs(&stamp.closed_out_at) else {
-        return Answer::Live(());
+        return Answer::Live(LiveCloseOut::Unconfirmed);
     };
     let bound = match (
         lane.launch_attempt(),
@@ -3718,7 +3749,7 @@ fn close_out_stamp(path: &Path, text: &str, lane: &Lane, proof: CloseOutProof<'_
     if bound && delivery_matches {
         Answer::Gone
     } else {
-        Answer::Live(())
+        Answer::Live(LiveCloseOut::Unconfirmed)
     }
 }
 
@@ -4215,14 +4246,13 @@ pub(super) fn named_work_left(
     }
 }
 
-/// The finished close at a lane's
-/// `lane-exited`, `lane-idle` or `lane-left` line: a lane whose item the GitHub duty read
-/// merged and whose work left nothing behind ([`left_locally`] on this
-/// machine, [`record_left`] on its host) is
-/// closed through the one close; one whose item's record stands with no
-/// close-out stamp of its attempt is inside its merge close-out or resumed
-/// and is left. An idle or exited hosted lane with a live item record is
-/// reported once and checked again while its notification stands.
+/// After a merge at a `lane-exited`, `lane-idle` or `lane-left` line,
+/// [`named_work_left`] checks the attempt's close-out for the delivery.
+/// An unstamped handoff record still permits a matching receipt. The legacy
+/// exit route uses [`work_left`] for an exited lane with no launch identity.
+/// A completed hosted read that leaves close-out owed at idle or exit is
+/// reported once per notification and retried while the notification stands.
+/// An unreadable state or receipt reports `worktree-read-failed`.
 /// A lane its provider's status
 /// verb read exited on two passes (`lane-exited`) whose item has no merge
 /// is closed with its
@@ -4231,8 +4261,8 @@ pub(super) fn named_work_left(
 /// reads no exit and keeps the slot. Failed and deferred closes and
 /// unreadable prerequisites, including an undated merge for a dated
 /// attempt, keep `close-pending` while the notification remains reported.
-/// A merge from an earlier session of the same phase needs a receipt
-/// naming the original delivery and the replacement attempt.
+/// A merge from an earlier session of the same phase needs a close-out stamp
+/// or receipt naming the original delivery and the replacement attempt.
 /// An unanswered close keeps its marker because it
 /// may have acted. `row` and `key` identify the notification.
 /// The return carries a failed prerequisite read alone. Failures after

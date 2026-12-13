@@ -2734,9 +2734,11 @@ pub(super) fn close_owned_resources(
             .and_then(state::CloseAttempt::merge_recovery)
             .is_none()
     {
-        return Err(
-            agent_runtime::Error::refused("merge-proof-missing", &[("item", &r.item)]).into(),
-        );
+        return Err(agent_runtime::Error::refused(
+            "close-out-owed",
+            &[("item", &r.item), ("route", "close-lane")],
+        )
+        .into());
     }
     // A recovery ground retires the lane for the record's own relaunch,
     // which meets the holders of its paths standing now: judged here, by

@@ -620,9 +620,7 @@ pub fn close_lane(
             if let Some(original) = original {
                 close.close_attempt.replace(Some(original));
             }
-            if !checked? {
-                return Err(refused("merge-proof-missing", &[("item", &r.item)]));
-            }
+            checked?.require(&r.item)?;
         }
         if members.close_attempt.is_none()
             && (close.delivery_proof.borrow().is_some() || close.close_attempt.borrow().is_some())
@@ -653,8 +651,8 @@ pub fn close_lane(
         closed.notes.splice(0..0, notes);
         return Ok(closed);
     }
-    if requires_merge && !legacy_exit && !close.merged_and_done()? {
-        return Err(refused("merge-proof-missing", &[("item", &r.item)]));
+    if requires_merge && !legacy_exit {
+        close.merged_and_done()?.require(&r.item)?;
     }
     if let Some(target) = done_sandbox {
         if !cleanup_retry {
@@ -922,6 +920,23 @@ enum AttemptLanding {
     /// close-out are proved, not that the replacement's checkout landed,
     /// so its teardown preserves the retained tip.
     Recovery,
+}
+
+enum MergeClose {
+    Proven,
+    CloseOutOwed,
+    MergeProofMissing,
+}
+
+impl MergeClose {
+    fn require(self, item: &str) -> Result<()> {
+        let key = match self {
+            Self::Proven => return Ok(()),
+            Self::CloseOutOwed => "close-out-owed",
+            Self::MergeProofMissing => "merge-proof-missing",
+        };
+        Err(refused(key, &[("item", item)]))
+    }
 }
 
 /// One close in progress.
@@ -1325,8 +1340,8 @@ impl Close<'_> {
                 }
                 self.close_attempt
                     .replace(Some(state::CloseAttempt::legacy_exit(self.lane)));
-            } else if !self.merged_and_done()? {
-                return Err(refused("merge-proof-missing", &[("item", self.item())]));
+            } else {
+                self.merged_and_done()?.require(self.item())?;
             }
         }
         let ground = match &judged {
@@ -1350,7 +1365,7 @@ impl Close<'_> {
             | LaneState::Working
             | LaneState::Asking
             | LaneState::Unreadable { .. }
-                if self.merged_and_done()? =>
+                if matches!(self.merged_and_done()?, MergeClose::Proven) =>
             {
                 self.by_verdict(Ground::Ended("merged"), &mut notes)?
             }
@@ -1804,14 +1819,14 @@ impl Close<'_> {
             Err(e) => Err(e),
         };
         match self.merged_and_done() {
-            Ok(true) => {
+            Ok(MergeClose::Proven) => {
                 let cause = open
                     .as_ref()
                     .map_or_else(cause_word, |()| "open".to_owned());
                 notes.push(format!("item-files-kept cause={cause}"));
                 Ok(Some(Ground::Ended("merged")))
             }
-            Ok(false) => open.map(|()| None),
+            Ok(MergeClose::CloseOutOwed | MergeClose::MergeProofMissing) => open.map(|()| None),
             Err(e) => Err(open.err().unwrap_or(e)),
         }
     }
@@ -2121,12 +2136,12 @@ impl Close<'_> {
     /// The close stops the session before releasing its worktree. A standing
     /// worktree therefore needs affirmative close-out evidence. The merge
     /// must also belong to the current session, including a named delivery.
-    fn merged_and_done(&self) -> Result<bool> {
+    fn merged_and_done(&self) -> Result<MergeClose> {
         if self.close_attempt.borrow().is_some() {
-            return Ok(true);
+            return Ok(MergeClose::Proven);
         }
         let Some(delivery) = self.merge_delivery() else {
-            return Ok(false);
+            return Ok(MergeClose::MergeProofMissing);
         };
         let pull = match &delivery {
             ops::Delivery::Pr {
@@ -2136,15 +2151,15 @@ impl Close<'_> {
                 repo: repo.clone(),
                 pr: *pr,
             }),
-            ops::Delivery::Pr { repo: None, .. } => return Ok(false),
+            ops::Delivery::Pr { repo: None, .. } => return Ok(MergeClose::MergeProofMissing),
             ops::Delivery::Commit { .. } => None,
         };
         let replacement = if self.r.recover_close_out {
             let Some(ops::Delivery::Pr { .. }) = self.r.delivery else {
-                return Ok(false);
+                return Ok(MergeClose::MergeProofMissing);
             };
             let Some(pull) = &pull else {
-                return Ok(false);
+                return Ok(MergeClose::MergeProofMissing);
             };
             Some(pull)
         } else {
@@ -2154,7 +2169,7 @@ impl Close<'_> {
             .as_ref()
             .map_or(CloseOutProof::Unnamed, CloseOutProof::Named);
         if !self.confirmed_close_out(proof)? {
-            return Ok(false);
+            return Ok(MergeClose::CloseOutOwed);
         }
         let landing = if let Some(replacement) = replacement {
             self.recovery_landed_at(self.lane, replacement)?
@@ -2179,7 +2194,7 @@ impl Close<'_> {
                 .and_then(|cycle| self.merge_landing(&delivery, cycle))
         };
         let Some(landing) = landing else {
-            return Ok(false);
+            return Ok(MergeClose::MergeProofMissing);
         };
         let delivery = self
             .delivery_cycle
@@ -2194,7 +2209,7 @@ impl Close<'_> {
             landing == AttemptLanding::Recovery,
             self.r.delivery.is_none() && self.retry_close.is_none(),
         )));
-        Ok(true)
+        Ok(MergeClose::Proven)
     }
 
     /// How `cycle`, the merge of `delivery`, authorizes the close: merged at

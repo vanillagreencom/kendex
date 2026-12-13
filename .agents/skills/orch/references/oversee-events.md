@@ -141,6 +141,8 @@ On a hosted fleet, also read `.agents/skills/orch/scripts/orch-runtime host list
 
 Follow [oversee.md § Record a lane handoff](../workflows/oversee.md#record-a-lane-handoff).
 
+A handoff can re-create a lane's state record after close-out. [Lane reach § How a running lane is judged](lane-reach.md#how-a-running-lane-is-judged) describes which receipt proves that close-out.
+
 ### Direct-push cycle records
 
 A direct push raises no `merged` line. When a lane reports a successful direct push to the base branch, close the lane with the pushed commit as the close's `delivery`. The close then writes its cycle.
@@ -256,7 +258,8 @@ Each cause, its meaning and its action:
 - A running item: the lane finishes [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) itself.
   - The runtime close can record proofs the lane left in the pull request body's `## Done-when evidence` section ([lane-reach.md § Lane close](lane-reach.md#lane-close)).
   - When a merged lane's work has left its host, the watch closes it at its `lane-exited` or `idle-after-return` line, with the merge as the close's `delivery`.
-  - A hosted lane with a state record still on its host prints `close-out-owed item=[ITEM] path=[PATH]` under that line. Send the lane a directive to finish [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 6 before [presenting results](../workflows/merge-pr.md#6-present-results). Include the merged event's repository and pull request in the directive. Use [Resume Close-out](../workflows/merge-pr.md#resume-close-out) when the handoff is available. If the session exited, send the directive first, then use [Recovery relaunch](lane-directive.md#recovery-relaunch) so the lane reads it from its inbox.
+  - At `idle-after-return` or `lane-exited`, a completed hosted read that leaves close-out owed with a path prints `close-out-owed item=[ITEM] path=[PATH]` once per notification. The watch checks again while the notification stands. An unreadable record or receipt reports `worktree-read-failed`. Correct the failed read so the watch can judge the proof.
+  - When close-out is owed, send the lane a directive to finish [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 6 before [presenting results](../workflows/merge-pr.md#6-present-results). Include the merged event's repository and pull request in the directive. Use [Resume Close-out](../workflows/merge-pr.md#resume-close-out) when the handoff is available. If the session exited, send the directive first, then use [Recovery relaunch](lane-directive.md#recovery-relaunch) so the lane reads it from its inbox.
     The watch requests a Recovery close for a same-phase merge from before the replacement started when it reads the replacement's matching close-out stamp or receipt. If the watch has yet to close the lane after the matching proof arrives, run [`close-lane`](lane-reach.md#lane-close) with `"recover_close_out":true` and the original merged pull request as `delivery`.
   - A running or stopped lane whose harness ended before it finished, which a `lane-ended` line names, takes [lane-reach.md § Ended lanes](lane-reach.md#ended-lanes).
   - Close any other local lane once it has finished `merge-pr.md` § 5. Set `"require_merge":true` and add `"delivery":{"pr":{"pr":[PR_NUMBER],"repo":"[OWNER/REPO]"}}` to the request § Direct-push cycle records shows.
