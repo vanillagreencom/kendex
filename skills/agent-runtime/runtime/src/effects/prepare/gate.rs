@@ -21,7 +21,7 @@
 //!
 //! A refusal is the launch's `failed` cause: its key, then its fields.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -240,6 +240,57 @@ pub fn local_pi_model(home: &Path, model: Option<&str>) -> Result<(), String> {
     let file = home.join("settings.json");
     let settings = pi_settings(&read_local, &file.to_string_lossy())?;
     pi_model_policy(settings.as_ref(), model)
+}
+
+/// Resolve Pi's native session setting before spelling the explicit flag.
+/// A worktree-local setting may select a directory inside that worktree.
+pub(crate) fn pi_session_dir(home: &Path, cwd: &Path) -> crate::Result<PathBuf> {
+    let unreadable = || crate::Error::refused("pi-session-setting-unreadable", &[]);
+    let setting = |path: &Path| {
+        Ok::<_, crate::Error>(
+            pi_settings(&read_local, path.to_str().ok_or_else(unreadable)?)
+                .map_err(|_| unreadable())?
+                .and_then(|doc| doc.get("sessionDir")?.as_str().map(str::to_owned)),
+        )
+    };
+    let normalize = |path: &Path| {
+        let absolute = cwd.join(path);
+        let mut normal = PathBuf::new();
+        for part in absolute.components() {
+            match part {
+                Component::ParentDir => {
+                    normal.pop();
+                }
+                part => normal.push(part),
+            }
+        }
+        normal
+    };
+    let expand = |path: &Path| {
+        let expanded = match path.strip_prefix("~") {
+            Ok(rest) => std::env::home_dir().ok_or_else(unreadable)?.join(rest),
+            Err(_) => path.to_owned(),
+        };
+        Ok(normalize(&expanded))
+    };
+    if let Some(dir) = std::env::var_os("PI_CODING_AGENT_SESSION_DIR").filter(|dir| !dir.is_empty())
+    {
+        return expand(Path::new(&dir));
+    }
+    if let Some(dir) = setting(&cwd.join(".pi/settings.json"))?.filter(|dir| !dir.is_empty()) {
+        let dir = expand(Path::new(&dir))?;
+        if !dir.starts_with(cwd) {
+            return Err(crate::Error::refused(
+                "pi-project-session-dir-outside-worktree",
+                &[],
+            ));
+        }
+        return Ok(dir);
+    }
+    if let Some(dir) = setting(&home.join("settings.json"))?.filter(|dir| !dir.is_empty()) {
+        return expand(Path::new(&dir));
+    }
+    Ok(crate::session::pi_default_session_dir(home, cwd))
 }
 
 /// Pi's rules over its user settings under `root` and the worktree's

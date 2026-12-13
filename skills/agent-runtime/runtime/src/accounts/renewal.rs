@@ -39,6 +39,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, UNIX_EPOCH};
@@ -47,7 +48,7 @@ use crate::harness::Harness;
 use crate::host::{self, Hold, Place};
 use crate::record;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::listing::{self, CLAUDE_OAUTH_BETA};
 use super::usage::{self, Credential};
@@ -67,6 +68,15 @@ const CODEX_BOUND: Duration = Duration::from_secs(60);
 /// How long the CLI's stdin stays open for its answer to request 1: a
 /// server that reads the end of its input first may end before it answers.
 const CODEX_ANSWER_WAIT: Duration = Duration::from_secs(25);
+// Pi's native lock can wait 30s, then its refresh can take 15s.
+const PI_EXPORT_BOUND: Duration = Duration::from_secs(90);
+const PI_HOST_EXTENSION: &str = include_str!("pi-host-sign-in.ts");
+pub const PI_WORKER_EXTENSION: &str = include_str!("pi-worker-sign-in.ts");
+pub const PI_AUTH: &str = "auth.json";
+pub const PI_PROJECTION: &str = "provider.json";
+pub const PI_ACCESS: &str = "access";
+pub const PI_WORKER_EXTENSION_FILE: &str = "pi-worker-sign-in.ts";
+const PI_OAUTH_PROVIDERS: [&str; 2] = ["openai-codex", "github-copilot"];
 /// A peer's renewal under the lock is one renewal under its own bound.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// The step's whole run: the lock's wait and the longer of the two
@@ -136,6 +146,291 @@ struct Step {
     now: u64,
     client_id: Option<String>,
     token_url: String,
+}
+
+/// Files for the confined Pi home. Credential bytes have no Debug or
+/// serialization representation outside their projection files.
+pub struct PiSignIn {
+    pub auth: Vec<u8>,
+    pub provider: Option<PiSignInProvider>,
+}
+
+pub struct PiSignInProvider {
+    pub access: String,
+    pub model_config: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PiProviderConfig {
+    provider: String,
+    endpoint: String,
+    models: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum PiRefusal {
+    ProjectTrusted,
+    ModelUnavailable,
+    CredentialUnavailable,
+    EndpointUnusable,
+}
+
+impl PiRefusal {
+    fn key(self) -> &'static str {
+        match self {
+            Self::ProjectTrusted => "pi-host-project-trusted",
+            Self::ModelUnavailable => "pi-host-model-unavailable",
+            Self::CredentialUnavailable => "pi-host-credential-unavailable",
+            Self::EndpointUnusable => "pi-host-endpoint-unusable",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+enum PiHostReply {
+    None,
+    #[serde(rename = "unsupported-oauth")]
+    UnsupportedOAuth {
+        provider: String,
+    },
+    Refused {
+        cause: PiRefusal,
+    },
+    Projected {
+        access: String,
+        #[serde(flatten)]
+        config: PiProviderConfig,
+    },
+}
+
+fn pi_auth(home: &Path) -> crate::Result<Map<String, Value>> {
+    let path = home.join(PI_AUTH);
+    let unread = |cause| {
+        crate::Error::refused(
+            "pi-auth-unreadable",
+            &[("path", &path.display().to_string()), ("cause", cause)],
+        )
+    };
+    // A bind over one name cannot hide a second name for the standing file.
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => {}
+        Ok(_) => return Err(unread("linked-or-nonregular")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(_) => return Err(unread("metadata")),
+    }
+    let text = std::fs::read_to_string(&path).map_err(|_| unread("read"))?;
+    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).map_err(|_| unread("json"))
+}
+
+fn pi_auth_type<'a>(auth: &'a Map<String, Value>, provider: &str) -> Option<&'a str> {
+    auth.get(provider)?.get("type")?.as_str()
+}
+
+/// Resolve a selected OAuth provider through the same Pi executable that
+/// will launch the worker. `scratch` is a fresh directory under the
+/// caller's private host backing. The exported OAuth result is removed
+/// from that directory before the worker's distinct view is prepared.
+pub fn export_pi_sign_in(
+    home: &Path,
+    binary: &Path,
+    model: Option<&str>,
+    scratch: &Path,
+) -> crate::Result<PiSignIn> {
+    let mut auth = pi_auth(home)?;
+    let explicit_provider = model.and_then(|model| model.split_once('/').map(|(name, _)| name));
+    let (candidates, unsupported): (Vec<_>, Vec<_>) = auth
+        .keys()
+        .map(String::as_str)
+        .filter(|name| pi_auth_type(&auth, name) == Some("oauth"))
+        .filter(|name| explicit_provider.is_none_or(|provider| name.eq_ignore_ascii_case(provider)))
+        .partition(|name| PI_OAUTH_PROVIDERS.contains(name));
+    if explicit_provider.is_some()
+        && let Some(provider) = unsupported.first()
+    {
+        return Err(pi_unsupported_oauth(home, provider));
+    }
+    let provider = if candidates.is_empty() && unsupported.is_empty() {
+        None
+    } else {
+        let required = explicit_provider.and_then(|_| candidates.first().copied());
+        let reply = pi_host_probe(
+            home,
+            binary,
+            model,
+            scratch,
+            &candidates.join(","),
+            required,
+            &unsupported,
+        )?;
+        match reply {
+            PiHostReply::None if required.is_none() => None,
+            PiHostReply::None => return Err(pi_export_refused(home, "pi-host-model-unavailable")),
+            PiHostReply::UnsupportedOAuth { provider } => {
+                return Err(if unsupported.contains(&provider.as_str()) {
+                    pi_unsupported_oauth(home, &provider)
+                } else {
+                    pi_export_refused(home, "pi-host-reply-mismatch")
+                });
+            }
+            PiHostReply::Refused { cause } => return Err(pi_export_refused(home, cause.key())),
+            PiHostReply::Projected { access, config } => {
+                let standing = pi_auth(home)?;
+                let provider = config.provider.as_str();
+                let stored = standing
+                    .get(provider)
+                    .and_then(|entry| entry.get("access")?.as_str());
+                if !candidates.contains(&provider)
+                    || required.is_some_and(|required| required != provider)
+                    || pi_auth_type(&standing, provider) != Some("oauth")
+                    || stored != Some(&access)
+                    || access.is_empty()
+                    || !access.bytes().all(|byte| byte.is_ascii_graphic())
+                    || config.models.is_empty()
+                {
+                    return Err(pi_export_refused(home, "pi-host-reply-mismatch"));
+                }
+                auth = standing;
+                let model_config = serde_json::to_vec(&config)
+                    .map_err(|_| pi_export_refused(home, "pi-host-reply-unreadable"))?;
+                Some(PiSignInProvider {
+                    access,
+                    model_config,
+                })
+            }
+        }
+    };
+    auth.retain(|_, entry| entry.get("type").and_then(Value::as_str) == Some("api_key"));
+    Ok(PiSignIn {
+        auth: serde_json::to_vec(&auth)
+            .map_err(|_| pi_export_refused(home, "pi-auth-unreadable"))?,
+        provider,
+    })
+}
+
+fn pi_export_refused(home: &Path, key: &'static str) -> crate::Error {
+    crate::Error::refused(key, &[("path", &home.display().to_string())])
+}
+
+fn pi_unsupported_oauth(home: &Path, provider: &str) -> crate::Error {
+    crate::Error::refused(
+        "pi-host-oauth-provider-unsupported",
+        &[
+            ("provider", provider),
+            ("path", &home.display().to_string()),
+        ],
+    )
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the host stages one trusted explicit extension, waits for Pi's native credential resolution, and removes the private reply"
+)]
+fn pi_host_probe(
+    home: &Path,
+    binary: &Path,
+    model: Option<&str>,
+    scratch: &Path,
+    candidates: &str,
+    required: Option<&str>,
+    unsupported: &[&str],
+) -> crate::Result<PiHostReply> {
+    let unsupported = serde_json::to_string(unsupported).expect("provider names serialize");
+    let parent = scratch
+        .parent()
+        .ok_or_else(|| pi_export_refused(home, "pi-host-storage"))?;
+    let metadata = std::fs::symlink_metadata(parent)
+        .map_err(|_| pi_export_refused(home, "pi-host-storage"))?;
+    if !metadata.is_dir()
+        || metadata.mode() & 0o077 != 0
+        || !parent.canonicalize().is_ok_and(|path| path == parent)
+    {
+        return Err(pi_export_refused(home, "pi-host-storage"));
+    }
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(scratch)
+        .map_err(|_| pi_export_refused(home, "pi-host-storage"))?;
+    let result = (|| {
+        if !std::fs::symlink_metadata(scratch).is_ok_and(|dir| dir.uid() == metadata.uid()) {
+            return Err(pi_export_refused(home, "pi-host-storage"));
+        }
+        let reply = scratch.join("reply.json");
+        let extension = scratch.join("pi-host-sign-in.ts");
+        std::fs::OpenOptions::new()
+            .mode(0o600)
+            .create_new(true)
+            .write(true)
+            .open(&extension)
+            .and_then(|mut file| file.write_all(PI_HOST_EXTENSION.as_bytes()))
+            .map_err(|_| pi_export_refused(home, "pi-host-storage"))?;
+        let extension = extension
+            .to_str()
+            .ok_or_else(|| pi_export_refused(home, "pi-host-storage"))?;
+        let mut args = vec![
+            "--print",
+            "--mode",
+            "json",
+            "--no-session",
+            "--no-approve",
+            "--no-extensions",
+            "--no-mcp",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-themes",
+            "--offline",
+            "--extension",
+            extension,
+        ];
+        if let Some(model) = model {
+            args.extend(["--model", model]);
+        }
+        let place = Place {
+            cwd: Some(scratch),
+            env: &[
+                (Harness::Pi.home_var(), home.as_os_str()),
+                ("KENDEX_PI_SIGN_IN_REPLY", reply.as_os_str()),
+                ("KENDEX_PI_SIGN_IN_PROVIDERS", OsStr::new(candidates)),
+                ("KENDEX_PI_SIGN_IN_OTHER_OAUTH", OsStr::new(&unsupported)),
+                (
+                    "KENDEX_PI_SIGN_IN_REQUIRED_PROVIDER",
+                    OsStr::new(required.unwrap_or("")),
+                ),
+            ],
+        };
+        // A caller-group stop must leave Pi time to finish native writeback.
+        let out = host::run_tagged_fed_own_group(
+            TAG,
+            "pi",
+            binary,
+            "pi-host-sign-in",
+            &args,
+            place,
+            b"",
+            None,
+            PI_EXPORT_BOUND,
+        )
+        .map_err(|_| pi_export_refused(home, "pi-host-program-unrun"))?;
+        if !out.status.success() {
+            return Err(pi_export_refused(home, "pi-host-program-failed"));
+        }
+        if !std::fs::symlink_metadata(&reply).is_ok_and(|meta| {
+            meta.is_file()
+                && meta.uid() == metadata.uid()
+                && meta.nlink() == 1
+                && meta.mode() & 0o177 == 0
+        }) {
+            return Err(pi_export_refused(home, "pi-host-reply-unreadable"));
+        }
+        let bytes =
+            std::fs::read(reply).map_err(|_| pi_export_refused(home, "pi-host-reply-missing"))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| pi_export_refused(home, "pi-host-reply-unreadable"))
+    })();
+    std::fs::remove_dir_all(scratch)
+        .map_err(|_| pi_export_refused(home, "pi-host-cleanup-failed"))?;
+    result
 }
 
 /// The live access token of the `harness` account at `dir` due for

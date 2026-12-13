@@ -386,6 +386,7 @@ impl Operation<'_> {
                 home: home.map(|h| h.display().to_string()),
                 home_implicit,
                 hosted_mail_root: None,
+                pi_session_dir: None,
             },
         }
     }

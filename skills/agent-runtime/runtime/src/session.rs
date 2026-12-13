@@ -162,16 +162,49 @@ pub(crate) fn resume_file(
     if harness == Harness::Pi {
         return Reading::Gone;
     }
-    let file = match fixed_id_file(harness, home, cwd, id) {
+    resume_from(harness, fixed_id_file(harness, home, cwd, id), None)
+}
+
+/// Pi's explicit `--session-dir` is the directory of the files themselves.
+pub(crate) fn pi_resume_file(dir: &Path, cwd: &Path, id: &str) -> Reading<ResumeFile> {
+    let found = pi_fixed_id_file(dir, id);
+    if let Reading::Live(file) = &found
+        && !fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file())
+    {
+        return Reading::Unreadable {
+            cause: "pi-session-file-unsafe",
+        };
+    }
+    let proof = resume_from(Harness::Pi, found, Some(id));
+    if let Reading::Live(resume) = &proof
+        && !resume
+            .cwd
+            .as_deref()
+            .is_some_and(|recorded| same_directory(recorded, cwd))
+    {
+        return Reading::Unreadable {
+            cause: "session-owned-elsewhere",
+        };
+    }
+    proof
+}
+
+fn resume_from(
+    harness: Harness,
+    read: Reading<PathBuf>,
+    expected_id: Option<&str>,
+) -> Reading<ResumeFile> {
+    let file = match read {
         Reading::Live(file) => file,
         Reading::Gone => return Reading::Gone,
         Reading::Unreadable { cause } => return Reading::Unreadable { cause },
     };
     match identify(harness, &file, None, Written::Turned) {
-        Ok(Some(lead)) => Reading::Live(ResumeFile {
+        Ok(Some(lead)) if expected_id.is_none_or(|id| lead.id == id) => Reading::Live(ResumeFile {
             path: file,
             cwd: Some(lead.cwd),
         }),
+        Ok(Some(_)) => Reading::Gone,
         Ok(None) => match harness {
             // A Claude file under the project's directory records its
             // directory in its rows; one too short to carry a row yet is
@@ -197,19 +230,11 @@ pub(crate) fn resume_file(
 /// file is found by the id its launch bound and never by its age, so a
 /// neighbour's or a subagent's file is never named in its place.
 pub fn fixed_id_file(harness: Harness, home: &Path, cwd: &Path, id: &str) -> Reading<PathBuf> {
-    let present = |file: PathBuf| match fs::metadata(&file) {
-        Ok(meta) if meta.is_file() => Reading::Live(file),
-        Ok(_) => Reading::Gone,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Reading::Gone,
-        Err(_) => Reading::Unreadable {
-            cause: STORE_UNREADABLE.cause,
-        },
-    };
     match harness {
         Harness::Claude => {
-            match present(claude_owned_project(home, cwd).join(format!("{id}.jsonl"))) {
+            match present_file(claude_owned_project(home, cwd).join(format!("{id}.jsonl"))) {
                 Reading::Gone => match fixed_file(harness, home, cwd, id) {
-                    Some(file) => match present(file) {
+                    Some(file) => match present_file(file) {
                         Reading::Gone => claude_named_file(home, cwd, id),
                         found => found,
                     },
@@ -245,30 +270,45 @@ pub fn fixed_id_file(harness: Harness, home: &Path, cwd: &Path, id: &str) -> Rea
                 None => Reading::Gone,
             }
         }
-        Harness::Copilot => present(
+        Harness::Copilot => present_file(
             home.join(COPILOT_SESSION_STATE)
                 .join(id)
                 .join("workspace.yaml"),
         ),
-        Harness::Pi => {
-            // `<stamp>_<id>.jsonl` under the cwd's slug directory.
-            let dir = home.join("sessions").join(pi_slug(cwd));
-            let paths = match listed(&dir) {
-                Reading::Live(paths) => paths,
-                Reading::Gone => return Reading::Gone,
-                Reading::Unreadable { cause } => return Reading::Unreadable { cause },
-            };
-            let suffix = format!("_{id}.jsonl");
-            match paths.into_iter().find(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(&suffix))
-            }) {
-                Some(file) => present(file),
-                None => Reading::Gone,
-            }
-        }
+        Harness::Pi => pi_fixed_id_file(&pi_default_session_dir(home, cwd), id),
     }
+}
+
+fn present_file(file: PathBuf) -> Reading<PathBuf> {
+    match fs::metadata(&file) {
+        Ok(meta) if meta.is_file() => Reading::Live(file),
+        Ok(_) => Reading::Gone,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Reading::Gone,
+        Err(_) => Reading::Unreadable {
+            cause: STORE_UNREADABLE.cause,
+        },
+    }
+}
+
+fn pi_fixed_id_file(dir: &Path, id: &str) -> Reading<PathBuf> {
+    let paths = match listed(dir) {
+        Reading::Live(paths) => paths,
+        Reading::Gone => return Reading::Gone,
+        Reading::Unreadable { cause } => return Reading::Unreadable { cause },
+    };
+    let suffix = format!("_{id}.jsonl");
+    match paths.into_iter().find(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(&suffix))
+    }) {
+        Some(file) => present_file(file),
+        None => Reading::Gone,
+    }
+}
+
+pub fn pi_default_session_dir(home: &Path, cwd: &Path) -> PathBuf {
+    home.join("sessions").join(pi_slug(cwd))
 }
 
 /// Historical launches could use a named project folder in the shell
@@ -1829,25 +1869,6 @@ fn walk(dir: &Path, out: &mut Vec<Candidate>, depth: usize) -> std::result::Resu
 /// exist (a cold directory, an empty set), `Unreadable` where any listing,
 /// entry or file metadata failed. Nothing is filtered by a failed read.
 fn candidates(harness: Harness, home: &Path, cwd: &Path) -> Reading<Vec<Candidate>> {
-    let jsonl_files = |dir: PathBuf| -> Reading<Vec<Candidate>> {
-        let paths = match listed(&dir) {
-            Reading::Live(paths) => paths,
-            Reading::Gone => return Reading::Gone,
-            Reading::Unreadable { cause } => return Reading::Unreadable { cause },
-        };
-        let mut files = Vec::new();
-        for path in paths {
-            if path.extension().is_none_or(|e| e != "jsonl") {
-                continue;
-            }
-            match candidate(path) {
-                Ok(Some(found)) => files.push(found),
-                Ok(None) => {}
-                Err(Unreadable { cause }) => return Reading::Unreadable { cause },
-            }
-        }
-        Reading::Live(files)
-    };
     match harness {
         Harness::Claude => {
             let mut found = Vec::new();
@@ -1856,7 +1877,7 @@ fn candidates(harness: Harness, home: &Path, cwd: &Path) -> Reading<Vec<Candidat
                 claude_owned_project(home, cwd),
                 home.join(CLAUDE_PROJECTS).join(claude_slug(cwd)),
             ] {
-                match jsonl_files(dir) {
+                match candidate_jsonl_files(&dir) {
                     Reading::Live(mut files) => {
                         found.append(&mut files);
                         stands = true;
@@ -1871,7 +1892,7 @@ fn candidates(harness: Harness, home: &Path, cwd: &Path) -> Reading<Vec<Candidat
                 Reading::Gone
             }
         }
-        Harness::Pi => jsonl_files(home.join("sessions").join(pi_slug(cwd))),
+        Harness::Pi => candidate_jsonl_files(&pi_default_session_dir(home, cwd)),
         Harness::Codex => {
             let root = home.join(CODEX_SESSIONS);
             let mut files = Vec::new();
@@ -1936,6 +1957,26 @@ fn candidates(harness: Harness, home: &Path, cwd: &Path) -> Reading<Vec<Candidat
             Reading::Live(files)
         }
     }
+}
+
+fn candidate_jsonl_files(dir: &Path) -> Reading<Vec<Candidate>> {
+    let paths = match listed(dir) {
+        Reading::Live(paths) => paths,
+        Reading::Gone => return Reading::Gone,
+        Reading::Unreadable { cause } => return Reading::Unreadable { cause },
+    };
+    let mut files = Vec::new();
+    for path in paths {
+        if path.extension().is_none_or(|e| e != "jsonl") {
+            continue;
+        }
+        match candidate(path) {
+            Ok(Some(found)) => files.push(found),
+            Ok(None) => {}
+            Err(Unreadable { cause }) => return Reading::Unreadable { cause },
+        }
+    }
+    Reading::Live(files)
 }
 
 /// Every lead session the harness recorded for `cwd` under `home`, oldest
@@ -2031,7 +2072,38 @@ pub fn new_leads(
     since: SystemTime,
     baseline: &[String],
 ) -> Reading<Vec<SessionRef>> {
-    let found = match candidates(harness, home, cwd) {
+    new_leads_from(
+        harness,
+        cwd,
+        since,
+        baseline,
+        candidates(harness, home, cwd),
+    )
+}
+
+pub(crate) fn pi_new_leads(
+    dir: &Path,
+    cwd: &Path,
+    since: SystemTime,
+    baseline: &[String],
+) -> Reading<Vec<SessionRef>> {
+    new_leads_from(
+        Harness::Pi,
+        cwd,
+        since,
+        baseline,
+        candidate_jsonl_files(dir),
+    )
+}
+
+fn new_leads_from(
+    harness: Harness,
+    cwd: &Path,
+    since: SystemTime,
+    baseline: &[String],
+    read: Reading<Vec<Candidate>>,
+) -> Reading<Vec<SessionRef>> {
+    let found = match read {
         Reading::Live(found) => found,
         Reading::Gone => return Reading::Gone,
         Reading::Unreadable { cause } => return Reading::Unreadable { cause },
@@ -2057,6 +2129,38 @@ pub fn new_leads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_explicit_pi_store_binds_and_resumes_the_same_owned_transcript() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("custom-store");
+        let checkout = temp.path().join("checkout");
+        for dir in [&store, &checkout] {
+            fs::create_dir(dir).unwrap();
+        }
+        let file = store.join("stamp_native-id.jsonl");
+        let header = serde_json::json!({"type": "session", "id": "native-id", "cwd": checkout});
+        fs::write(&file, format!("{header}\n")).unwrap();
+        let Reading::Live(appeared) = pi_new_leads(&store, &checkout, std::time::UNIX_EPOCH, &[])
+        else {
+            panic!("the custom store did not yield its transcript");
+        };
+        assert_eq!(appeared.len(), 1);
+        assert_eq!(appeared[0].file, file);
+        assert_eq!(
+            pi_resume_file(&store, &checkout, "native-id"),
+            Reading::Live(ResumeFile {
+                path: file,
+                cwd: Some(checkout),
+            })
+        );
+        assert_eq!(
+            pi_resume_file(&store, temp.path(), "native-id"),
+            Reading::Unreadable {
+                cause: "session-owned-elsewhere",
+            }
+        );
+    }
 
     /// Each row: a failed result's row and what it shows. The texts are
     /// recorded: Claude Code's from a transcript, its refusal from

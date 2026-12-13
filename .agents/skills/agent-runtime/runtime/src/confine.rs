@@ -58,8 +58,10 @@ pub const WRAPPER: &str = "bwrap";
 /// `/dev` and `/proc`, a private `/tmp`; the wrapper's whole tree ends when
 /// its parent does. No new session (the harness keeps its terminal, so the
 /// observer finds it in the pane's foreground group) and no pid namespace
-/// (the observer reads it below the pane's process); the network is shared.
-const BASE: [&str; 10] = [
+/// (the observer reads it below the pane's process). A separate user
+/// namespace protects process views across the boundary. The network is shared.
+const BASE: [&str; 11] = [
+    "--unshare-user",
     "--die-with-parent",
     "--ro-bind",
     "/",
@@ -1866,6 +1868,7 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
             Confinement::Unconfined { cause }
         }
         (Answer::Confined, None) => {
+            check_pi_sign_in_mounts(grants, harness)?;
             let words = linux_words_with_masks(grants, checked_credential_masks()?);
             let (program, words) = if let Some(shared) = &grants.shared_sqlite {
                 let mut guarded = vec![plain(SHARED_SQLITE_ARG)];
@@ -1892,6 +1895,31 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
             }
         }
     })
+}
+
+fn check_pi_sign_in_mounts(grants: &Grants, harness: Harness) -> Result<()> {
+    let Some(root) = pi_sign_in_path() else {
+        return Ok(());
+    };
+    let own = pi_sign_in_backing(&root, &grants.file).join("files");
+    for mount in &grants.seat_mounts {
+        if mount.source == mount.destination {
+            continue;
+        }
+        let source = mount
+            .source
+            .canonicalize()
+            .unwrap_or_else(|_| mount.source.clone());
+        if (root.starts_with(&source) || source.starts_with(&root))
+            && !(harness == Harness::Pi && !mount.writable && source.starts_with(&own))
+        {
+            return Err(Error::refused(
+                "grant-pi-sign-in-overlap",
+                &[("path", &mount.source.display().to_string())],
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// bwrap's words for `grants`. bwrap applies them in order, so the
@@ -2008,6 +2036,7 @@ fn checked_credential_masks() -> Result<Vec<CredentialMask>> {
     for store in linear_token_stores() {
         make_private_folder(&store)?;
     }
+    pi_sign_in_root()?;
     credential_masks()
         .filter_map(|(_, mask)| mask.transpose())
         .collect()
@@ -2024,10 +2053,62 @@ fn credential_masks() -> impl Iterator<Item = (PathBuf, Result<Option<Credential
                 (path, mask)
             })
         });
-    home.chain(linear_token_stores().into_iter().map(|path| {
-        let mask = credential_mask(&path, false);
-        (path, mask)
-    }))
+    home.chain(
+        linear_token_stores()
+            .into_iter()
+            .chain(pi_sign_in_path())
+            .map(|path| {
+                let mask = credential_mask(&path, false);
+                (path, mask)
+            }),
+    )
+}
+
+pub fn pi_sign_in_path() -> Option<PathBuf> {
+    // Use the user's normal Kendex cache root consistently across launches.
+    // A lane's XDG cache override must not move the host credential mask.
+    std::env::home_dir()
+        .filter(|path| path.is_absolute())
+        .map(|home| home.join(".cache/kendex/pi-sign-in"))
+}
+
+#[cfg(unix)]
+pub(crate) fn pi_sign_in_root() -> Result<Option<PathBuf>> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(path) = pi_sign_in_path() else {
+        return Ok(None);
+    };
+    make_private_folder(&path)?;
+    let real = path
+        .canonicalize()
+        .map_err(|e| Error::io("resolve Pi sign-in store", &path, e))?;
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|e| Error::io("inspect Pi sign-in store", &path, e))?;
+    if !meta.is_dir() || meta.mode() & 0o077 != 0 || real != path {
+        return Err(Error::refused(
+            "pi-sign-in-store-unsafe",
+            &[("path", &path.display().to_string())],
+        ));
+    }
+    Ok(Some(real))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn pi_sign_in_root() -> Result<Option<PathBuf>> {
+    Ok(None)
+}
+
+/// The launch's backing is stable from its proved mailbox receipt and
+/// carries no sign-in material in the receipt itself.
+pub fn pi_sign_in_backing(root: &Path, grants_file: &Path) -> PathBuf {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+    let key = Sha256::digest(grants_file.as_os_str().as_encoded_bytes());
+    let mut name = String::from("lane-");
+    for byte in key {
+        write!(name, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    root.join(name)
 }
 
 /// The folders the linear package keeps the operator's minted Linear

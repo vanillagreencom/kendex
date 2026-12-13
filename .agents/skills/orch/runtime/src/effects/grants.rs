@@ -7,6 +7,10 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+use agent_runtime::accounts::renewal::{
+    PI_ACCESS, PI_AUTH, PI_PROJECTION, PI_WORKER_EXTENSION, PI_WORKER_EXTENSION_FILE, PiSignIn,
+};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -96,6 +100,7 @@ const RUNTIME_CACHE_DEFAULT: &str = "agent-runtime";
 /// cargo target folder per key.
 const OWN_RUNTIME_CACHE: &str = "runtime-cache";
 const SEAT_VIEWS: &str = "seat-views";
+const PI_SIGN_IN: &str = ".kendex-pi-sign-in";
 
 /// The folder under the runtime folder holding the stand-ins for overseers'
 /// private files. The runtime folder is hidden from every confined lane, a
@@ -202,6 +207,7 @@ pub(super) struct Granted {
     /// The shared runtime cache whose binaries the own cache links.
     shared_cache: Option<PathBuf>,
     pi_bridge: Option<PathBuf>,
+    pi_view: Option<PiView>,
     lane_settings: Option<LaneSettings>,
 }
 
@@ -899,6 +905,179 @@ fn seat_backing(view_root: &Path, seat: &Path) -> PathBuf {
     view_root.join(format!("{:016x}", key.finish()))
 }
 
+struct PiView {
+    backing: PathBuf,
+    extension: Option<PathBuf>,
+    sign_in: PiSignIn,
+}
+
+struct PiSeat<'a> {
+    view_root: &'a Path,
+    home: &'a Path,
+    cwd: &'a Path,
+    session_dir: &'a Path,
+    program: &'a Path,
+    model: Option<&'a str>,
+}
+
+impl PiView {
+    fn plan(
+        operation: &Operation,
+        views: &mut SeatViews,
+        pi: PiSeat<'_>,
+        missing: &mut Vec<(PathBuf, &'static str)>,
+    ) -> Result<Self> {
+        let PiSeat {
+            view_root,
+            home,
+            cwd,
+            session_dir,
+            program,
+            model,
+        } = pi;
+        if cwd.starts_with(home) || resolved(home).as_deref() != Some(home) {
+            return Err(pi_view_refusal(home, "unsafe-home"));
+        }
+        let root = operation.pi_sign_in_root()?;
+        let view_parent = view_root.parent().expect("the view is in its mailbox");
+        let grants = view_parent.join(GRANTS_FILE);
+        let backing = agent_runtime::confine::pi_sign_in_backing(&root, &grants);
+        let files = backing.join("files");
+        let local_home = view_root.join("pi-home");
+        views.directories.push(local_home.clone());
+        views.bind(local_home.clone(), home.to_path_buf(), true);
+        views.bind(files.join(PI_AUTH), home.join(PI_AUTH), false);
+        for path in seat_entries(home)? {
+            match path.file_name().and_then(|name| name.to_str()) {
+                Some(PI_AUTH | "auth.json.lock" | "trust.json.lock" | "sessions" | "kendex") => {}
+                Some(PI_SIGN_IN) => return Err(pi_view_refusal(&path, "reserved-path")),
+                Some("trust.json") => {
+                    if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                        return Err(pi_view_refusal(&path, "linked-or-nonregular"));
+                    }
+                    views.copies.push((path, local_home.join("trust.json")));
+                }
+                _ => views.bind(read_only_bind(path.clone())?, path, false),
+            }
+        }
+        let kendex = home.join("kendex");
+        let usual = home.join("sessions");
+        if home.starts_with(session_dir)
+            || cwd.starts_with(session_dir)
+            || paths_overlap(&root, session_dir)
+            || paths_overlap(view_root, session_dir)
+            || (session_dir.starts_with(home) && !session_dir.starts_with(&usual))
+        {
+            return Err(pi_view_refusal(session_dir, "unsafe-session-dir"));
+        }
+        for path in [session_dir, kendex.as_path()] {
+            check_pi_directory(path)?;
+            views.shared_dirs.push(path.to_owned());
+            views.bind(path.to_owned(), path.to_owned(), true);
+        }
+        for (name, empty) in [("hooks.json", Some(EMPTY_HOOKS)), ("hooks", None)] {
+            let path = kendex.join(name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(pi_view_refusal(&path, "linked-hook-path"));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => match empty {
+                    Some(body) => missing.push((path.clone(), body)),
+                    None => views.shared_dirs.push(path.clone()),
+                },
+                Err(e) => return Err(seat_read_failed(&path, e)),
+            }
+            views.bind(path.clone(), path, false);
+        }
+        let scratch = root.join(std::path::Path::new(&format!(
+            "export-{}",
+            operation.intent_id()
+        )));
+        if scratch.parent() != Some(root.as_path()) {
+            return Err(pi_view_refusal(&root, "intent-id-invalid"));
+        }
+        let sign_in = operation.export_pi_sign_in(home, program, model, &scratch)?;
+        let extension = sign_in.provider.as_ref().map(|_| {
+            let destination = home.join(PI_SIGN_IN);
+            views.bind(files, destination.clone(), false);
+            destination.join(PI_WORKER_EXTENSION_FILE)
+        });
+        Ok(Self {
+            backing,
+            extension,
+            sign_in,
+        })
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the recorded Pi view writes its private host backing before any pane opens"
+    )]
+    fn write(&self) -> Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        let files = self.backing.join("files");
+        let mkdir = |dir: &Path| {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| seat_read_failed(dir, e))
+        };
+        mkdir(&self.backing)?;
+        let write = |name: &str, bytes: &[u8]| {
+            let path = files.join(name);
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+                .and_then(|mut file| file.write_all(bytes))
+                .map_err(|e| seat_read_failed(&path, e))
+        };
+        let result = (|| {
+            mkdir(&files)?;
+            write(PI_AUTH, &self.sign_in.auth)?;
+            if let Some(provider) = &self.sign_in.provider {
+                write(PI_ACCESS, provider.access.as_bytes())?;
+                write(PI_PROJECTION, &provider.model_config)?;
+                write(PI_WORKER_EXTENSION_FILE, PI_WORKER_EXTENSION.as_bytes())?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            std::fs::remove_dir_all(&self.backing)
+                .map_err(|_| pi_view_refusal(&self.backing, "partial-write-cleanup"))?;
+        }
+        result
+    }
+}
+
+fn paths_overlap(one: &Path, other: &Path) -> bool {
+    one.starts_with(other) || other.starts_with(one)
+}
+
+fn check_pi_directory(path: &Path) -> Result<()> {
+    // Even a missing leaf must have no linked ancestor: the launch will
+    // create it and later bind it writable at this exact name.
+    for dir in path.ancestors() {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(pi_view_refusal(dir, "linked-or-nondirectory")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(seat_read_failed(dir, e)),
+        }
+    }
+    Ok(())
+}
+
+fn pi_view_refusal(path: &Path, cause: &str) -> crate::error::Error {
+    refused(
+        "pi-seat-view-refused",
+        &[("path", &path.display().to_string()), ("cause", cause)],
+    )
+}
+
 /// The `account` directory is reserved only when the launch gives this
 /// view a credential link. Do not follow the link or read either file.
 pub(crate) fn claude_credential_forked(
@@ -1223,6 +1402,9 @@ pub(super) struct LaneLaunch<'a> {
     /// only that session's folder of its own seat's store with the host.
     pub session_id: Option<&'a str>,
     pub confinement: Answer,
+    pub pi_session_dir: Option<&'a Path>,
+    pub pi_program: Option<&'a Path>,
+    pub model: Option<&'a str>,
 }
 
 /// Confined launches give the lane its checkout, item records, caches and
@@ -1248,6 +1430,9 @@ pub(super) fn of(
         lane,
         session_id,
         confinement,
+        pi_session_dir,
+        pi_program,
+        model,
     }: &LaneLaunch,
 ) -> Result<Granted> {
     let item = crate::marker::item_name(&lane.item)?;
@@ -1271,6 +1456,9 @@ pub(super) fn of(
         (Harness::Copilot, Some(seat), Some(id)) => Some((seat, copilot_session_id(id)?)),
         _ => None,
     };
+    let own_pi = pi_session_dir
+        .zip(pi_program)
+        .zip(homes.sessions.as_deref());
     let answer = match confinement {
         Answer::Confined if harness == Harness::Copilot && own_copilot.is_none() => {
             Answer::Unconfined {
@@ -1393,11 +1581,14 @@ pub(super) fn of(
     }
     let view_root = private.join(SEAT_VIEWS);
     let mut seat_paths = Vec::new();
-    let seat_views = answer == Answer::Confined && harness != Harness::Pi;
+    let seat_views = answer == Answer::Confined;
     if seat_views {
         seats.sort_by_key(|(seat, _)| seat.components().count());
     }
-    let uses_view = |kind| seat_views && matches!(kind, Harness::Claude | Harness::Copilot);
+    let uses_view = |kind| {
+        seat_views
+            && (kind == Harness::Copilot || (kind == Harness::Claude && harness != Harness::Pi))
+    };
     seats.retain(|(seat, _)| {
         if seat_paths.contains(seat) {
             return false;
@@ -1407,7 +1598,7 @@ pub(super) fn of(
     });
     for (seat, kind) in &seats {
         let kind = *kind;
-        if uses_view(kind) {
+        if uses_view(kind) || (kind == Harness::Pi && own_pi.is_some()) {
             continue;
         }
         let (name, empty) = settings_file(kind);
@@ -1562,6 +1753,39 @@ pub(super) fn of(
             }
         }
     }
+    let pi_view = match (answer, own_pi) {
+        (Answer::Confined, Some(((session_dir, program), home))) => {
+            if paths_overlap(&checkout.common, session_dir)
+                || paths_overlap(&checkout.git_dir, session_dir)
+                || (lane.read_only
+                    && session_dir.starts_with(&root)
+                    && !session_dir.starts_with(root.join("tmp")))
+            {
+                return Err(pi_view_refusal(session_dir, "unsafe-session-dir"));
+            }
+            if desktop
+                && runtime_dir
+                    .as_deref()
+                    .is_some_and(|dir| paths_overlap(dir, home))
+            {
+                return Err(pi_view_refusal(home, "overlapping-desktop-runtime"));
+            }
+            Some(PiView::plan(
+                operation,
+                &mut views,
+                PiSeat {
+                    view_root: &view_root,
+                    home,
+                    cwd: &root,
+                    session_dir,
+                    program,
+                    model,
+                },
+                &mut missing,
+            )?)
+        }
+        _ => None,
+    };
     // A seat's link may point into a writable checkout. Protect the same
     // contents at their original path as well as at the view's entry name.
     read_only.extend(
@@ -1674,6 +1898,16 @@ pub(super) fn of(
         crate::ready::on_path(SECRET_READER).as_deref(),
         views.mounts,
     )?;
+    if let Some((_, home)) = own_pi {
+        let standing = home.join(PI_AUTH);
+        for mount in &seat_mounts {
+            if mount.source != mount.destination
+                && resolved(&mount.source).is_some_and(|source| paths_overlap(&source, &standing))
+            {
+                return Err(pi_view_refusal(&mount.source, "overlapping-mount-source"));
+            }
+        }
+    }
     let read_only = match answer {
         Answer::Confined => read_only
             .into_iter()
@@ -1713,6 +1947,7 @@ pub(super) fn of(
         own_caches,
         shared_cache,
         pi_bridge: (harness == Harness::Pi).then(|| private.join(PI_BRIDGE_FOLDER)),
+        pi_view,
         lane_settings,
     })
 }
@@ -2306,6 +2541,10 @@ impl Granted {
         (!self.view_dirs.is_empty()).then(|| self.grants.file.with_file_name(SEAT_VIEWS))
     }
 
+    pub fn pi_extension(&self) -> Option<&Path> {
+        self.pi_view.as_ref()?.extension.as_deref()
+    }
+
     /// The launch environment for the granted paths, including Claude's
     /// project key and the explicit config path an implicit view needs.
     pub fn env(&self) -> Vec<(String, String)> {
@@ -2431,6 +2670,9 @@ impl Granted {
         }
         if let Some(lane_settings) = &self.lane_settings {
             lane_settings.write()?;
+        }
+        if let Some(view) = &self.pi_view {
+            view.write()?;
         }
         Ok(())
     }
@@ -2583,31 +2825,59 @@ pub(crate) fn remove_token(path: &Path) -> Result<()> {
     reason = "the close removes the lane's own backing directories after its processes stop"
 )]
 pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<()> {
-    let failed = |cause: &str| {
+    let failed = |path: &Path, cause: &str| {
         refused(
             "grant-view-remove-failed",
             &[("path", &path.display().to_string()), ("cause", cause)],
         )
     };
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(failed(&e.to_string())),
-        Ok(meta) if !meta.is_dir() => return Err(failed("not-a-folder")),
-        Ok(_) => {}
-    }
-    let root = std::fs::canonicalize(mail_root).map_err(|e| failed(&e.to_string()))?;
+    let root = match std::fs::canonicalize(mail_root) {
+        Ok(root) => root,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(failed(path, &e.to_string())),
+    };
     let item = crate::marker::item_name(item)?;
+    // The receipt records the physical mailbox at launch. Worktree repair
+    // may have pointed tmp at another directory since then.
     let suffix = crate::marker::mailbox_path(Path::new(""), item).join(SEAT_VIEWS);
     if !path.starts_with(&root)
         || !path.ends_with(suffix.strip_prefix("tmp").expect("mailbox is under tmp"))
     {
-        return Err(failed("outside-mailbox"));
+        return Err(failed(path, "outside-mailbox"));
     }
-    let physical = std::fs::canonicalize(path).map_err(|e| failed(&e.to_string()))?;
-    if physical != path {
-        return Err(failed("linked-parent"));
+    let checked = |path: &Path| {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(failed(path, &e.to_string())),
+            Ok(meta) if !meta.is_dir() => return Err(failed(path, "not-a-folder")),
+            Ok(_) => {}
+        }
+        let physical = std::fs::canonicalize(path).map_err(|e| failed(path, &e.to_string()))?;
+        if physical != path {
+            return Err(failed(path, "linked-parent"));
+        }
+        Ok(true)
+    };
+    let view_exists = checked(path)?;
+    // This receipt identifies the slot held by the launch or close intent.
+    // The Pi backing can still stand after the mailbox view was removed.
+    if let Some(root) = agent_runtime::confine::pi_sign_in_path() {
+        let backing =
+            agent_runtime::confine::pi_sign_in_backing(&root, &path.with_file_name(GRANTS_FILE));
+        if checked(&backing)? {
+            std::fs::remove_dir_all(&backing).map_err(|e| failed(&backing, &e.to_string()))?;
+        }
     }
-    std::fs::remove_dir_all(path).map_err(|e| failed(&e.to_string()))
+    if view_exists {
+        std::fs::remove_dir_all(path).map_err(|e| failed(path, &e.to_string()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1745,6 +1745,7 @@ mod tests {
                     home: None,
                     home_implicit: false,
                     hosted_mail_root: None,
+                    pi_session_dir: None,
                 },
             },
         }

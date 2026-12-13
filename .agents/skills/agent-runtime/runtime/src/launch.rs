@@ -164,6 +164,41 @@ pub struct LaunchIntent {
     pub context_tier: ContextTier,
 }
 
+/// Give a local Pi lane the same transcript directory its caller reads,
+/// and load the caller's read-only model projection when it has one.
+pub fn configure_pi_worker(
+    intent: &mut LaunchIntent,
+    session_dir: &Path,
+    fresh_session_id: Option<&str>,
+    extension: Option<&Path>,
+) -> Result<()> {
+    let path_word = |path: &Path| {
+        path.is_absolute()
+            .then(|| path.to_str().map(str::to_owned))
+            .flatten()
+            .ok_or_else(|| Error::refused("pi-worker-path-invalid", &[]))
+    };
+    if intent.harness != Harness::Pi {
+        return Err(Error::refused("pi-worker-harness-invalid", &[]));
+    }
+    let directory = path_word(session_dir)?;
+    let extension = extension.map(path_word).transpose()?;
+    intent
+        .extra_args
+        .extend(["--session-dir".to_owned(), directory]);
+    if let Some(id) = fresh_session_id {
+        intent
+            .extra_args
+            .extend(["--session-id".to_owned(), id.to_owned()]);
+    }
+    if let Some(extension) = extension {
+        intent
+            .extra_args
+            .extend(["--extension".to_owned(), extension]);
+    }
+    Ok(())
+}
+
 /// The context tier a launch starts on.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ContextTier {

@@ -10,7 +10,7 @@ use crate::record::Locking;
 use crate::settings::EngineSettings;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::harness::Harness;
 use crate::host;
@@ -263,6 +263,35 @@ pub enum Binding {
     Absent,
     Ambiguous(Vec<String>),
     Unreadable { cause: &'static str },
+}
+
+fn session_baseline(read: Reading<Vec<String>>) -> Result<SessionFloor> {
+    match read {
+        Reading::Live(ids) => Ok(SessionFloor::Baseline(ids)),
+        Reading::Gone => Ok(SessionFloor::Baseline(Vec::new())),
+        Reading::Unreadable { cause } => {
+            Err(Error::refused("baseline-unreadable", &[("cause", cause)]))
+        }
+    }
+}
+
+fn appeared_binding(read: Reading<Vec<session::SessionRef>>) -> Binding {
+    let mut found = match read {
+        Reading::Live(found) => found,
+        Reading::Gone => return Binding::Absent,
+        Reading::Unreadable { cause } => return Binding::Unreadable { cause },
+    };
+    match found.len() {
+        0 => Binding::Absent,
+        1 => {
+            let lead = found.remove(0);
+            Binding::Bound(BoundSession {
+                session_id: lead.id,
+                file: lead.file.display().to_string(),
+            })
+        }
+        _ => Binding::Ambiguous(found.into_iter().map(|s| s.id).collect()),
+    }
 }
 
 /// Whether the process that persisted the intent still runs under its
@@ -2706,6 +2735,46 @@ impl Operation<'_> {
         crate::confine::CopilotLaunch::read(configured, true)
     }
 
+    pub fn export_pi_sign_in(
+        &self,
+        home: &Path,
+        binary: &Path,
+        model: Option<&str>,
+        scratch: &Path,
+    ) -> Result<crate::accounts::renewal::PiSignIn> {
+        crate::accounts::renewal::export_pi_sign_in(home, binary, model, scratch)
+    }
+
+    pub fn pi_sign_in_root(&self) -> Result<PathBuf> {
+        crate::confine::pi_sign_in_root()?
+            .ok_or_else(|| Error::refused("pi-sign-in-store-missing", &[]))
+    }
+
+    pub fn pi_resume_file(dir: &Path, cwd: &Path, id: &str) -> Reading<session::ResumeFile> {
+        session::pi_resume_file(dir, cwd, id)
+    }
+
+    /// Pi can draw its composer before persisting a transcript.
+    pub fn pi_session_floor(&self) -> Result<SessionFloor> {
+        Ok(SessionFloor::Fixed(session::fresh_session_id()?))
+    }
+
+    pub fn pi_session_dir(&self, home: &Path, cwd: &Path) -> Result<PathBuf> {
+        crate::effects::prepare::gate::pi_session_dir(home, cwd)
+    }
+
+    pub fn appeared_pi_session(
+        &self,
+        dir: &Path,
+        cwd: &Path,
+        opened: &OpenedPane,
+    ) -> Result<Binding> {
+        let since = UNIX_EPOCH + Duration::from_millis(opened.since_ms);
+        self.wait_for_session(|| {
+            appeared_binding(session::pi_new_leads(dir, cwd, since, &opened.baseline))
+        })
+    }
+
     /// Mint the session id where the harness and its executable take one, else read the
     /// baseline of lead sessions for `cwd` under `home`. A store with no root
     /// is an empty baseline; one that could not be read refuses before any
@@ -2726,13 +2795,7 @@ impl Operation<'_> {
         if fixed {
             return Ok(SessionFloor::Fixed(session::fresh_session_id()?));
         }
-        match session::lead_ids(harness, home, cwd) {
-            Reading::Live(ids) => Ok(SessionFloor::Baseline(ids)),
-            Reading::Gone => Ok(SessionFloor::Baseline(Vec::new())),
-            Reading::Unreadable { cause } => {
-                Err(Error::refused("baseline-unreadable", &[("cause", cause)]))
-            }
-        }
+        session_baseline(session::lead_ids(harness, home, cwd))
     }
 
     /// The one lead session for `cwd` under `home` that appeared since the
@@ -2749,9 +2812,13 @@ impl Operation<'_> {
         cwd: &Path,
         opened: &OpenedPane,
     ) -> Result<Binding> {
+        self.wait_for_session(|| self.appeared_now(harness, home, cwd, opened))
+    }
+
+    fn wait_for_session(&self, read: impl Fn() -> Binding) -> Result<Binding> {
         let deadline = self.now() + self.run.settings.verify.get()?;
         loop {
-            match self.appeared_now(harness, home, cwd, opened) {
+            match read() {
                 Binding::Absent if self.now() < deadline => self.sleep(POLL),
                 binding => return Ok(binding),
             }
@@ -2795,23 +2862,14 @@ impl Operation<'_> {
         cwd: &Path,
         opened: &OpenedPane,
     ) -> Binding {
-        let since = std::time::UNIX_EPOCH + Duration::from_millis(opened.since_ms);
-        let mut found = match session::new_leads(harness, home, cwd, since, &opened.baseline) {
-            Reading::Live(found) => found,
-            Reading::Gone => Vec::new(),
-            Reading::Unreadable { cause } => return Binding::Unreadable { cause },
-        };
-        match found.len() {
-            0 => Binding::Absent,
-            1 => {
-                let lead = found.remove(0);
-                Binding::Bound(BoundSession {
-                    session_id: lead.id,
-                    file: lead.file.display().to_string(),
-                })
-            }
-            _ => Binding::Ambiguous(found.into_iter().map(|s| s.id).collect()),
-        }
+        let since = UNIX_EPOCH + Duration::from_millis(opened.since_ms);
+        appeared_binding(session::new_leads(
+            harness,
+            home,
+            cwd,
+            since,
+            &opened.baseline,
+        ))
     }
 
     /// Type `text` and Enter into the standing pane: the held brief delivered

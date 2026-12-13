@@ -8887,7 +8887,7 @@ fn a_launch_builds_its_installs_runtimes_before_the_window_and_a_failed_build_op
 #[cfg(target_os = "linux")]
 fn a_confined_launch_s_setup_that_writes_the_home_or_the_shared_cache_is_refused_both_and_opens_no_window()
  {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, _) = outside_tmp();
     let server = Server::start(dir.path(), "fleet");
     let mut runner = Runner::new(&server, "stub-confirm");
     runner.init_fleet();
@@ -18665,7 +18665,7 @@ fn a_confined_claude_resume_refuses_a_named_legacy_session_without_moving_it() {
 
 /// The Copilot review seat keeps standing code read-only, isolates new
 /// names and keeps host sessions read-only. The Pi root protects its code
-/// folders and keeps its writable sessions folder.
+/// folders and shares its native session directory with the host.
 #[test]
 #[cfg(target_os = "linux")]
 fn confined_lanes_keep_copilot_review_sessions_read_only() {
@@ -18746,14 +18746,17 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
         ),
     ]);
     let copilot_review = copilot.join("session-state/pi-review");
+    let pi_sessions =
+        agent_runtime::session::pi_default_session_dir(&root, world.runner.state_dir());
     world.probe_env(
         "PROBE_RUN",
         &format!(
-            "{read_history}\n{}\n{}\n{}\n(touch '{}') 2>/dev/null && echo copilot-session=written || echo copilot-session=refused",
-            folder_writes(&root, &["extensions", "packages", "sessions"]),
+            "{read_history}\n{}\n{}\n{}\n(touch '{}') 2>/dev/null && echo copilot-session=written || echo copilot-session=refused\n(touch '{}') 2>/dev/null && echo pi-session=written || echo pi-session=refused",
+            folder_writes(&root, &["extensions", "packages"]),
             folder_writes(&seat, &["projects"]),
             folder_writes(&review, &["projects"]),
-            copilot_review.display()
+            copilot_review.display(),
+            pi_sessions.join("probe").display(),
         ),
     );
     let mut request = launch_request("KEN-2193", world.runner.state_dir());
@@ -18776,10 +18779,10 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
     for name in ["extensions", "packages"] {
         assert!(probe.contains(&format!("folder={name} refused")), "{probe}");
     }
-    assert!(probe.contains("folder=sessions written"), "{probe}");
+    assert!(probe.contains("pi-session=written"), "{probe}");
     assert!(!root.join("extensions/probe").exists());
-    assert!(root.join("sessions/probe").is_file());
-    assert!(report["intent"]["seat_view"].is_null(), "{report}");
+    assert!(pi_sessions.join("probe").is_file());
+    assert!(report["intent"]["seat_view"].is_string(), "{report}");
     assert!(seat.join("projects/probe").is_file());
     assert!(review.join("projects/probe").is_file());
     assert!(
@@ -18797,6 +18800,348 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
     assert_eq!(
         std::fs::read_to_string(history).unwrap(),
         format!("{event}\n")
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_launch_refuses_before_opening_a_pane_when_the_user_namespace_is_denied() {
+    let world = Confined::new();
+    let tools = world.runner.tools.as_deref().unwrap();
+    write_executable(
+        &tools.join("bwrap"),
+        r#"#!/bin/sh
+for arg; do
+  [ "$arg" != --unshare-user ] || exit 1
+done
+exit 0
+"#,
+    );
+    let original = world.runner.fleet();
+    let request = launch_request("KEN-6011", world.runner.state_dir());
+    let out = world.runner.op_fleet(&request);
+    assert_eq!(refused_by(&out), "unready");
+    let answer = reply(&out);
+    let fields = answer["refusal"]["fields"].as_array().unwrap();
+    assert!(fields.contains(&json!(["program", "bwrap"])), "{answer}");
+    assert!(fields.contains(&json!(["cause", "userns-off"])), "{answer}");
+    assert_eq!(world.runner.fleet(), original);
+    assert_eq!(world.server.panes().len(), 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn confined_pi_refuses_an_unsupported_subscription_before_opening_a_pane() {
+    let mut world = Confined::new();
+    let (_host, host) = outside_tmp();
+    let seat = host.join("pi-root");
+    pi_root_ready(&seat);
+    std::fs::write(
+        seat.join("auth.json"),
+        r#"{"openai":{"type":"oauth","access":"fixture-access","refresh":"fixture-refresh","expires":0}}"#,
+    )
+    .unwrap();
+    let binary = host.join("pi");
+    write_executable(
+        &binary,
+        r#"#!/bin/bash
+set -eu
+[[ $1 == --print && $KENDEX_PI_SIGN_IN_OTHER_OAUTH == '["openai"]' ]]
+umask 077
+printf '%s' '{"status":"unsupported-oauth","provider":"openai"}' > "$KENDEX_PI_SIGN_IN_REPLY"
+"#,
+    );
+    world.runner.env.extend([
+        ("HOME".into(), host.display().to_string()),
+        ("PI_CODING_AGENT_DIR".into(), seat.display().to_string()),
+        (
+            "AGENT_RUNTIME_HARNESS_BINARIES".into(),
+            format!("pi={}", binary.display()),
+        ),
+    ]);
+    world.runner.env.extend(
+        [
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+        ]
+        .map(|name| (name.into(), host.join("xdg").display().to_string())),
+    );
+    for (item, model) in [("KEN-6012", "openai/fixture"), ("KEN-6013", "fixture")] {
+        let mut request = launch_request(item, world.runner.state_dir());
+        request["harness"] = json!("pi");
+        request["model"] = json!(model);
+        request.as_object_mut().unwrap().remove("account");
+        let report = effect_report(&world.runner.op_fleet(&request));
+        assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+        let observation = &report["intent"]["observation"];
+        assert_eq!(
+            observation["cause"], "pi-host-oauth-provider-unsupported",
+            "{report}"
+        );
+        assert_eq!(observation["provider"], "openai", "{report}");
+    }
+    assert_eq!(world.server.panes().len(), 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn confined_pi_projects_only_the_selected_account_and_keeps_its_transcript() {
+    let mut world = Confined::new();
+    let worktree = world.runner.state_dir().to_path_buf();
+    let (_host, host) = outside_tmp();
+    let home = host.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let seat = host.join("pi-root");
+    pi_root_ready(&seat);
+    let auth = json!({
+        "openai-codex": {"type":"oauth","access":"fixture-codex","refresh":"discard-codex","expires":0},
+        "github-copilot": {"type":"oauth","access":"fixture-copilot","refresh":"discard-copilot","expires":0},
+        "fixture-keyed": {"type":"api_key","key":"fixture-api-key"},
+    });
+    std::fs::write(seat.join("auth.json"), auth.to_string()).unwrap();
+    let settings_path = seat.join("settings.json");
+    let mut settings: Value =
+        serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+    let session_dir = worktree.join("tmp/pi-sessions");
+    settings["sessionDir"] = json!(session_dir);
+    std::fs::write(&settings_path, settings.to_string()).unwrap();
+    let bin = host.join("pi");
+    write_executable(
+        &bin,
+        r#"#!/bin/bash
+set -eu
+if [[ ${1:-} == --print ]]; then
+  umask 077
+  [[ ${KENDEX_PI_SIGN_IN_REQUIRED_PROVIDER:-} != github-copilot ]] || {
+    printf '%s' '{"status":"refused","cause":"credential-unavailable"}' > "$KENDEX_PI_SIGN_IN_REPLY"
+    exit 0
+  }
+  printf '%s' '{"status":"projected","provider":"openai-codex","access":"fixture-codex","endpoint":"https://codex.example","models":[{"id":"fixture-model","api":"openai-codex-responses","baseUrl":"https://codex.example"}]}' > "$KENDEX_PI_SIGN_IN_REPLY"
+  exit 0
+fi
+if [[ ${PROBE_PI_FAIL:-} == 1 ]]; then exit 1; fi
+while (( $# )); do
+  case $1 in
+    --session-dir) session_dir=$2; shift;;
+    --session-id) native_id=$2; shift;;
+    --session) transcript=$2; shift;;
+  esac
+  shift
+done
+[[ -d $session_dir ]]
+[[ ! -v transcript || ! -v native_id ]]
+if [[ ! -v transcript ]]; then
+  native_id=${native_id:-fixture-id}
+  transcript=$session_dir/start_${native_id}.jsonl
+else
+  [[ -s $transcript ]]
+fi
+printf '%s\n' '────────────────────────────────' '────────────────────────────────' '~/work (main)' '0.4%/1.0M'
+while IFS= read -r input; do
+  [[ $input == persist-fixture ]] || continue
+  if [[ ! -e $transcript ]]; then
+    printf '{"type":"session","id":"%s","cwd":"%s"}\n' "$native_id" "$PWD" > "$transcript"
+  fi
+  printf '%s\n' '{"type":"message","message":{"role":"user","content":"fixture turn"}}' >> "$transcript"
+done
+"#,
+    );
+    let program_dir = host.join("probe");
+    std::fs::create_dir(&program_dir).unwrap();
+    let program = program_dir.join("pi");
+    write_executable(
+        &program,
+        probe_script(&bin).replace(
+            "exec 3>&1",
+            &format!(
+                "[ \"${{1:-}}\" != --print ] || exec '{}' \"$@\"\nexec 3>&1",
+                bin.display()
+            ),
+        ),
+    );
+    world.runner.env.extend([
+        ("HOME".into(), home.display().to_string()),
+        ("PI_CODING_AGENT_DIR".into(), seat.display().to_string()),
+        (
+            "AGENT_RUNTIME_HARNESS_BINARIES".into(),
+            format!(
+                "pi={},claude={}",
+                program.display(),
+                world.runner.stub.display()
+            ),
+        ),
+    ]);
+    world.probe_env("PROBE_RUN", r#"
+root=$PI_CODING_AGENT_DIR
+projected=$root/.kendex-pi-sign-in
+grep -q 'fixture-api-key' "$root/auth.json" && echo api-key=present
+if grep -qE 'refresh|oauth|fixture-copilot' "$root/auth.json"; then echo standing-auth=exposed; fi
+if [ -f "$projected/access" ] && grep -qx 'fixture-codex' "$projected/access"; then echo access=present; fi
+if [ -f "$projected/provider.json" ] && grep -q 'fixture-model' "$projected/provider.json"; then echo model=present; fi
+if ! (: >> "$root/auth.json") 2>/dev/null; then echo sign-in=read-only; fi
+if ! (: >> "$projected/access") 2>/dev/null; then echo projection=read-only; fi
+"#);
+    let request = |item: &str, model: &str| {
+        let mut request = launch_request(item, &worktree);
+        request["harness"] = json!("pi");
+        request["model"] = json!(model);
+        request.as_object_mut().unwrap().remove("account");
+        request
+    };
+    let refused = effect_report(
+        &world
+            .runner
+            .op_fleet(&request("KEN-6008", "github-copilot/unavailable")),
+    );
+    assert_eq!(refused["intent"]["outcome"], "failed", "{refused}");
+    assert_eq!(
+        refused["intent"]["observation"]["cause"], "pi-host-credential-unavailable",
+        "{refused}"
+    );
+    assert_eq!(world.server.panes().len(), 1);
+
+    let backing_root = home.join(".cache/kendex/pi-sign-in");
+    world.probe_env("PROBE_PI_FAIL", "1");
+    let failed = effect_report(
+        &world
+            .runner
+            .op_fleet(&request("KEN-6007", "openai-codex/fixture-model")),
+    );
+    world.probe_env("PROBE_PI_FAIL", "0");
+    assert_eq!(failed["intent"]["outcome"], "failed", "{failed}");
+    let failed_seat = Path::new(failed["intent"]["seat_view"].as_str().unwrap());
+    let failed_backing = agent_runtime::confine::pi_sign_in_backing(
+        &backing_root,
+        &failed_seat.with_file_name("grants.json"),
+    );
+    assert!(world.probe("KEN-6007", 1).contains("access=present"));
+    assert!(!failed_backing.exists(), "{failed}");
+    assert!(!failed_seat.exists(), "{failed}");
+
+    let launch = world.launch(&request("KEN-6009", "openai-codex/fixture-model"));
+    assert_eq!(
+        launch["lane"]["pi_session_dir"],
+        json!(session_dir),
+        "{launch}"
+    );
+    let session_id = launch["lane"]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the ready Pi lane has no session ID: {launch}"));
+    let probe = world.probe("KEN-6009", 1);
+    for fact in [
+        "api-key=present",
+        "access=present",
+        "model=present",
+        "sign-in=read-only",
+        "projection=read-only",
+    ] {
+        assert!(probe.contains(fact), "missing {fact}: {probe}");
+    }
+    assert!(!probe.contains("standing-auth=exposed"), "{probe}");
+    let transcript = session_dir.join(format!("start_{session_id}.jsonl"));
+    // Pi may draw its composer before there is a transcript to discover.
+    assert_eq!(std::fs::read_dir(&session_dir).unwrap().count(), 0);
+    let persist = |pane: &str, rows: usize| {
+        let sent = tmux(
+            &world.server.socket,
+            &["send-keys", "-t", pane, "persist-fixture", "Enter"],
+        );
+        assert!(sent.status.success(), "{}", stderr(&sent));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&transcript)
+                && text.ends_with('\n')
+                && text.lines().count() == rows
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Pi did not persist turn {rows}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let pane = launch["lane"]["launch"]["pane"].as_str().unwrap();
+    persist(pane, 2);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(seat.join("auth.json")).unwrap()).unwrap(),
+        auth
+    );
+    assert!(!launch.to_string().contains("fixture-codex"));
+
+    let seat_dir = Path::new(launch["intent"]["seat_view"].as_str().unwrap());
+    let grants_file = seat_dir.with_file_name("grants.json");
+    let backing = agent_runtime::confine::pi_sign_in_backing(&backing_root, &grants_file);
+    assert!(backing.join("files/access").is_file());
+    world.runner.env.push((
+        "ORCH_LANE_WRITABLE".into(),
+        backing_root.parent().unwrap().display().to_string(),
+    ));
+    let access =
+        agent_runtime::launch::shell_quote(&backing.join("files/access").display().to_string());
+    let pi_pid = harness_pid(&world.runner, "KEN-6009");
+    let host_pid = std::process::id();
+    world.probe_env(
+        "PROBE_RUN",
+        &format!(
+            r#"
+if [ -r {access} ]; then echo other-pi-projection=visible; else echo other-pi-projection=hidden; fi
+readlink /proc/self/root >/dev/null && echo own-process-view=readable
+for pid in {host_pid} {pi_pid}; do
+  if [ -r "/proc/$pid/comm" ] && ! readlink "/proc/$pid/root" >/dev/null 2>&1; then
+    echo "process-$pid-view=denied"
+  fi
+done
+"#
+        ),
+    );
+    let mut observer = launch_request("KEN-6010", &worktree);
+    observer["desktop"] = json!(true);
+    let second = world.launch(&observer);
+    assert_eq!(second["intent"]["observation"]["desktop"], true);
+    let probe = world.probe("KEN-6010", 1);
+    assert!(probe.contains("other-pi-projection=hidden"), "{probe}");
+    assert!(probe.contains("own-process-view=readable"), "{probe}");
+    for pid in [host_pid, pi_pid] {
+        assert!(
+            probe.contains(&format!("process-{pid}-view=denied")),
+            "{probe}"
+        );
+    }
+
+    let stopped = tmux(&world.server.socket, &["kill-pane", "-t", pane]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while live(pi_pid) {
+        assert!(Instant::now() < deadline, "Pi did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut fleet = world.runner.fleet();
+    fleet["controller"] = json!({"server_socket": world.server.socket});
+    world.runner.write_fleet(&fleet);
+    let resumed = relaunch(&world.runner, world.dir.path(), "KEN-6009", &[]);
+    let line = String::from_utf8_lossy(&resumed.stdout);
+    assert!(resumed.status.success(), "{line} {}", stderr(&resumed));
+    assert!(
+        line.starts_with("resumed item=KEN-6009 route=resume "),
+        "{line}"
+    );
+    world.probe("KEN-6009", 2);
+    let fleet = world.runner.fleet();
+    let resumed_lane = fleet["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|lane| lane["item"] == "KEN-6009")
+        .unwrap();
+    assert_eq!(resumed_lane["session_id"], session_id);
+    persist(resumed_lane["launch"]["pane"].as_str().unwrap(), 3);
+    assert_eq!(std::fs::read_dir(&session_dir).unwrap().count(), 1);
+    effect_report(&world.runner.op_fleet(&terminal_close("KEN-6009")));
+    assert!(!backing.exists(), "normal close left the Pi backing");
+    assert!(
+        transcript.is_file(),
+        "normal close removed the native transcript"
     );
 }
 
