@@ -2019,6 +2019,9 @@ class Watch:
             answer = json.loads(lines[-1])
             if not isinstance(answer, dict):
                 raise ValueError("answer-unread")
+            for line in result.stderr.splitlines(keepends=True):
+                if line.startswith(("agent-runtime: account-retired ", "agent-runtime: settings-migration ")):
+                    sys.stderr.write(line)
             return answer
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             return failure(operation, error)

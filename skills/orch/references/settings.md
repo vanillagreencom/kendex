@@ -245,7 +245,7 @@ The launch record and `orch-runtime ready` name each exception. If the Copilot c
 
 The account judge, `orch-runtime lane pick`, reads these through [agent-runtime settings](../../agent-runtime/runtime/src/settings.rs). See `AccountSettings::read_without_policy` for the judge's defaults and `account_state_dir` for the records folder.
 
-Move `AGENT_RUNTIME_ACCOUNT_ALIASES`, `AGENT_RUNTIME_ACCOUNT_EXCLUDE` and `AGENT_RUNTIME_ACCOUNT_RETIRE` from login or project settings into `$XDG_CONFIG_HOME/kendex/account-policy.env`. With no absolute `XDG_CONFIG_HOME`, use `~/.config/kendex/account-policy.env`. Write each key as `KEY=value`, with optional quoting and no spaces around `=`. Each pick reads the complete file. An empty file clears the policy. Only a missing file uses the settings order above, with one migration warning when the old settings supply policy. A file the runtime cannot read refuses the pick.
+Fleet picker operators and Jarvis admins and members move `AGENT_RUNTIME_ACCOUNT_ALIASES`, `AGENT_RUNTIME_ACCOUNT_EXCLUDE` and `AGENT_RUNTIME_ACCOUNT_RETIRE` from login or project settings into `$XDG_CONFIG_HOME/kendex/account-policy.env` for the user that runs the pick or judge. With no absolute `XDG_CONFIG_HOME`, use `~/.config/kendex/account-policy.env` under that user's home. Write each key as `KEY=value`, with optional quoting and no spaces around `=`. Each pick reads the complete file. An empty file clears the policy. Only a missing file uses the settings order above, with one migration warning when the old settings supply policy. An unreadable file or a malformed assignment refuses the pick. Keep `AGENT_RUNTIME_ACCOUNT_MAX_PCT` in the ordinary settings sources.
 
 | Key | What it changes |
 |---|---|

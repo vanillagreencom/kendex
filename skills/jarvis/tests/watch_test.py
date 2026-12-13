@@ -43,6 +43,23 @@ def load(path=SCRIPTS / "lib/watch.py"):
     return module
 
 
+class SessionDiagnostics(unittest.TestCase):
+    def test_answered_session_forwards_account_notices_to_the_journal(self):
+        watch = load()
+        retired = "agent-runtime: account-retired account=old ends=2026-12-01 source=AGENT_RUNTIME_ACCOUNT_RETIRE\n"
+        migrated = ("agent-runtime: settings-migration reason=account-policy-legacy "
+                    "path=/home/fleet/.config/kendex/account-policy.env\n")
+        answer = {"state": "running", "account": "/home/fleet/ready"}
+        child = subprocess.CompletedProcess(
+            [], 0, json.dumps(answer), retired + "jarvis-session: unrelated\n" + migrated
+        )
+        observer = Mock(bash=BASH, home=Path("/home/fleet"))
+        journal = io.StringIO()
+        with patch.object(watch, "run", return_value=child), contextlib.redirect_stderr(journal):
+            self.assertEqual(watch.Watch.session(observer, "succeed", "succeed"), answer)
+        self.assertEqual(journal.getvalue(), retired + migrated)
+
+
 class Producer(unittest.TestCase):
     def _callSetUp(self):
         self._setup_started = monotonic()

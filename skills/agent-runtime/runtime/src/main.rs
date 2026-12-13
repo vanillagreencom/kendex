@@ -1028,15 +1028,9 @@ impl AccountSettings {
         let values = settings::layered(&roots.project, &environment, true, &keys)?;
         let skipped = values.skipped();
         let controller = settings::ControllerSettings::read(&values);
-        let policy_file = settings::account_policy_file(&environment);
-        let policy = settings::account_policy(policy_file.as_deref(), || Ok(values.clone()))?;
         let loaded = AccountSettings {
             skipped,
-            accounts: settings::Judged {
-                read: Ok(settings::AccountSettings::read_without_policy(&values)
-                    .get()?
-                    .with_policy(&policy)?),
-            },
+            accounts: settings::AccountSettings::read_without_policy(&values),
             state: settings::account_state_dir(&values),
             home: values.get(settings::HOME_KEY).map(str::to_owned),
             copilot_home: values.get(COPILOT_HOME_KEY).map(str::to_owned),
@@ -1050,16 +1044,27 @@ impl AccountSettings {
             tokens: controller.account_tokens,
             project: roots.project,
         };
-        // Every verb reads the account keys first: a value outside its form
-        // refuses before anything is read.
         loaded.state.get()?;
         Ok(loaded)
     }
 
+    fn read_policy(&mut self) -> Result<()> {
+        let environment: Vec<_> = std::env::vars_os().collect();
+        let path = settings::account_policy_file(&environment);
+        let values = settings::account_policy(path.as_deref(), &self.project, &environment, true)?;
+        self.accounts.read = Ok(self.accounts.get()?.with_policy(&values)?);
+        Self::tell_settings_skipped(&values.skipped());
+        Ok(())
+    }
+
     /// Says the load's notices on stderr.
     fn tell_skipped(&self) {
+        Self::tell_settings_skipped(&self.skipped);
+    }
+
+    fn tell_settings_skipped(skipped: &[String]) {
         let mut stderr = std::io::stderr().lock();
-        for line in &self.skipped {
+        for line in skipped {
             let _ = writeln!(stderr, "{line}");
         }
     }
@@ -1149,8 +1154,9 @@ fn account_env_refusal(harness: Harness, answer: &str, exit: i32, cause: Option<
 }
 
 fn accounts_verb(op: AccountsOp) -> Result<serde_json::Value> {
-    let loaded = AccountSettings::load()?;
+    let mut loaded = AccountSettings::load()?;
     loaded.tell_skipped();
+    loaded.read_policy()?;
     let env = loaded.env();
     let now = clock::Clock::wall(&clock::SystemClock)
         .duration_since(std::time::UNIX_EPOCH)
@@ -4104,7 +4110,7 @@ fn hand_over(
 
 fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
     use controller::transition::Request;
-    let loaded = HandOverSettings::load()?;
+    let mut loaded = HandOverSettings::load()?;
     loaded.accounts.tell_skipped();
     // A verb that stamps a record reads this process's identity in its own
     // arm; a read such as `status` answers where that read cannot.
@@ -4131,6 +4137,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
                 let pane = predecessor.as_deref().unwrap_or_default();
                 return controller::successor::recovery(&loaded.launch, &record, pane);
             }
+            loaded.accounts.read_policy()?;
             let now = clock::Clock::wall(&clock::SystemClock)
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());

@@ -4062,14 +4062,18 @@ fn registered_watch_pane() -> Option<(agent_runtime::intent::TmuxEndpoint, Strin
 }
 
 /// One pass of the host's account renewal schedule over the load's account
-/// settings: the renewal reads no retirement statement, so neither a
-/// statement refused since the load nor its read stops a due renewal, and
-/// an idle host reads no setting file.
+/// settings. Renewal reads aliases only for configured worker homes.
+/// A refused policy read cannot stop a due renewal.
 fn renew_ahead(settings: &Settings, time: ReadTime<'_>) -> Vec<String> {
     agent_runtime::accounts::renewal::renew_ahead(
         &accounts::env(settings, &settings.accounts),
         &settings.engine.harness_binaries,
         time,
+        || {
+            settings
+                .account_policy()
+                .map(|policy| agent_runtime::settings::account_aliases(&policy))
+        },
     )
 }
 
@@ -4942,6 +4946,16 @@ exit 1
         )
         .unwrap();
         let state = root.join("account-state");
+        let policy = root.join(".config/kendex/account-policy.env");
+        std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+        std::fs::write(
+            &policy,
+            format!(
+                "{ACCOUNT_RETIRE_KEY}=lane-a=2027-02-30\n{}=lane-a=scheduled\n",
+                agent_runtime::settings::ACCOUNT_ALIASES_KEY
+            ),
+        )
+        .unwrap();
         let text = |path: &Path| path.to_str().unwrap().to_owned();
         let environment: Vec<(OsString, OsString)> = [
             ("HOME".to_owned(), text(&root)),
@@ -4954,10 +4968,6 @@ exit 1
             ("XDG_CACHE_HOME".to_owned(), text(&root.join(".cache"))),
             (ACCOUNT_DIRS_KEY.to_owned(), text(&home)),
             (ACCOUNT_STATE_DIR_KEY.to_owned(), text(&state)),
-            (
-                ACCOUNT_RETIRE_KEY.to_owned(),
-                "lane-a=2027-02-30".to_owned(),
-            ),
         ]
         .into_iter()
         .map(|(k, v)| (k.into(), v.into()))
@@ -5023,10 +5033,8 @@ exit 1
         );
         let log = std::fs::read_to_string(state.join("renewal.log")).unwrap_or_default();
         assert!(
-            log.lines().any(|line| line.contains(&format!(
-                " account={} by=schedule outcome=not-due ",
-                text(&home)
-            ))),
+            log.lines()
+                .any(|line| line.contains(" account=scheduled by=schedule outcome=not-due ")),
             "{notes:?} {log}"
         );
     }

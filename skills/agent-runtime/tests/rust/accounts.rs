@@ -340,6 +340,11 @@ fn the_stdin_judge_uses_the_live_account_policy_over_inherited_exclusions() {
     world.write_fleet(Vec::new(), None);
     let path = world.path().join("home/.config/kendex/account-policy.env");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        world.path().join(".env.local"),
+        "AGENT_RUNTIME_ACCOUNT_EXCLUDE=${RESERVED_ACCOUNTS}\n",
+    )
+    .unwrap();
     let rows = "account=/home/provider/.remote\tharness=codex\tweekly-pct=10\n";
 
     let judge = |verdict, warning| {
@@ -356,6 +361,7 @@ fn the_stdin_judge_uses_the_live_account_policy_over_inherited_exclusions() {
             usize::from(warning),
             "{text}"
         );
+        assert_eq!(text.contains("settings-skipped"), warning, "{text}");
         if warning {
             assert!(text.contains(path.to_str().unwrap()), "{text}");
         }
@@ -365,10 +371,25 @@ fn the_stdin_judge_uses_the_live_account_policy_over_inherited_exclusions() {
     judge("room", false);
     std::fs::write(
         &path,
-        "AGENT_RUNTIME_ACCOUNT_ALIASES=remote=owner\nAGENT_RUNTIME_ACCOUNT_EXCLUDE=owner\n",
+        "# The local name for the provider account.\nAGENT_RUNTIME_ACCOUNT_ALIASES=remote=owner\nAGENT_RUNTIME_ACCOUNT_EXCLUDE=owner\n",
     )
     .unwrap();
     judge("excluded", false);
+
+    for malformed in [
+        "AGENT_RUNTIME_ACCOUNT_EXCLUDE = remote",
+        "AGENT_RUNTIME_ACCOUNT_EXLUDE=remote",
+        "[env]\nAGENT_RUNTIME_ACCOUNT_EXCLUDE = \"remote\"",
+        "AGENT_RUNTIME_ACCOUNT_EXCLUDE= remote",
+        "AGENT_RUNTIME_ACCOUNT_ALIASES=remote",
+    ] {
+        std::fs::write(&path, format!("# Policy\n{malformed}\n")).unwrap();
+        let out = world.judge_output(rows, &[], true);
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["refusal"]["key"], "settings-invalid", "{reply}");
+        assert!(stderr(&out).contains("line=2"), "{}", stderr(&out));
+        assert!(!stderr(&out).contains("account-policy-legacy"));
+    }
 
     std::fs::remove_file(&path).unwrap();
     std::os::unix::fs::symlink(path.with_file_name("missing"), &path).unwrap();
@@ -377,6 +398,54 @@ fn the_stdin_judge_uses_the_live_account_policy_over_inherited_exclusions() {
     assert_eq!(reply["refusal"]["key"], "settings-invalid", "{reply}");
     assert!(stderr(&out).contains("unresolved-link"), "{}", stderr(&out));
     assert!(!stderr(&out).contains("account-policy-legacy"));
+}
+
+#[test]
+fn an_unreadable_policy_does_not_block_controller_or_worker_record_commands() {
+    let world = World::new(&[]);
+    let record = world.fleet_path();
+    let record = record.to_str().unwrap();
+    let cwd = world.path().to_str().unwrap();
+    let verbs: &[&[&str]] = &[
+        &["controller", "status", "--record", record],
+        &["controller", "stop", "--record", record],
+        &["controller", "successor", "--record", record, "--resume"],
+        &[
+            "controller",
+            "successor",
+            "--record",
+            record,
+            "--cwd",
+            cwd,
+            "--recover",
+            "--predecessor",
+            "%1",
+        ],
+        &["process", "group", "--worker", "absent"],
+        &["process", "stop", "--worker", "absent"],
+    ];
+    let reply = |args: &[&str], config: &Path| {
+        let out = world
+            .command()
+            .env("XDG_CONFIG_HOME", config)
+            .args(args)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&out.stdout)
+            .unwrap_or_else(|error| panic!("{args:?}: {error}: {}", stderr(&out)))
+    };
+    let bad_config = world.path().join("unreadable");
+    std::fs::write(&bad_config, "").unwrap();
+    let absent_config = world.path().join("absent");
+    for args in verbs {
+        let expected = reply(args, &absent_config);
+        assert_eq!(reply(args, &bad_config), expected, "{args:?}");
+    }
+    let pick = ["controller", "successor", "--record", record, "--cwd", cwd];
+    assert_eq!(
+        reply(&pick, &bad_config)["refusal"]["key"],
+        "settings-invalid"
+    );
 }
 
 /// The instant every row plants its stamps against, read once per process:

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use agent_runtime::settings::{
     self as shared, AccountSettings, ControllerSettings, EngineSettings, FileRead, Judged, Keys,
-    LaunchSettings, Roots,
+    LaunchSettings, Layered, Roots,
 };
 
 use crate::archive::ArchiveRoot;
@@ -828,17 +828,20 @@ impl Settings {
     /// Combine the ordinary settings with policy from the user's file at
     /// each pick, including picks inside a long-running watch.
     pub fn accounts_now(&self) -> agent_runtime::Result<Restated> {
-        let values = shared::account_policy(self.account_policy_file.as_deref(), || {
-            let keys = Keys {
-                read: &[shared::ACCOUNT_POLICY_KEYS],
-                load: &[],
-            };
-            shared::layered(&self.roots.project, &self.restated, self.private_env, &keys)
-        })?;
+        let values = self.account_policy()?;
         Ok(Restated {
             accounts: self.accounts.get()?.with_policy(&values)?,
             skipped: values.skipped(),
         })
+    }
+
+    pub(crate) fn account_policy(&self) -> agent_runtime::Result<Layered> {
+        shared::account_policy(
+            self.account_policy_file.as_deref(),
+            &self.roots.project,
+            &self.restated,
+            self.private_env,
+        )
     }
 
     /// Says the load's notices on stderr, for a caller whose answer comes

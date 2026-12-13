@@ -183,10 +183,7 @@ const DEFAULT_CLOUD_CREDIT_FLOOR: u64 = 10;
 /// loader that sourced the file, so such a line stays the shell's, as a key
 /// no reader reads does.
 pub const ACCOUNT_KEYS: &[&str] = &[
-    ACCOUNT_RETIRE_KEY,
     COPILOT_POOL_KEY,
-    ACCOUNT_EXCLUDE_KEY,
-    ACCOUNT_ALIASES_KEY,
     ACCOUNT_MAX_PCT_KEY,
     ACCOUNT_BURN_PCT_KEY,
     CONTROLLER_HEADROOM_PCT_KEY,
@@ -602,26 +599,31 @@ impl AccountSettings {
     ) -> std::result::Result<Self, (&'static str, String)> {
         self.retire = retirements(values)?;
         self.exclude.clear();
-        self.aliases.clear();
         for item in list(values.get(ACCOUNT_EXCLUDE_KEY)) {
             if !account_name_valid(item) {
                 return Err((ACCOUNT_EXCLUDE_KEY, item.to_owned()));
             }
             self.exclude.push(item.to_owned());
         }
-        for item in list(values.get(ACCOUNT_ALIASES_KEY)) {
-            if let Some((name, alias)) = item.split_once('=') {
-                let (name, alias) = (name.trim(), alias.trim());
-                if !name.is_empty() && !alias.is_empty() {
-                    self.aliases.push(Alias {
-                        name: name.to_owned(),
-                        alias: alias.to_owned(),
-                    });
-                }
-            }
-        }
+        self.aliases = account_aliases(values);
         Ok(self)
     }
+}
+
+/// Renewal labels an attempt without judging the account's standing.
+pub fn account_aliases(values: &Layered) -> Vec<Alias> {
+    list(values.get(ACCOUNT_ALIASES_KEY))
+        .filter_map(alias)
+        .collect()
+}
+
+fn alias(item: &str) -> Option<Alias> {
+    let (name, alias) = item.split_once('=')?;
+    let (name, alias) = (name.trim(), alias.trim());
+    (!name.is_empty() && !alias.is_empty()).then(|| Alias {
+        name: name.to_owned(),
+        alias: alias.to_owned(),
+    })
 }
 
 /// Locate the account policy under the user's absolute config directory.
@@ -645,24 +647,53 @@ pub fn account_policy_file(environment: &[(OsString, OsString)]) -> Option<PathB
 /// ladder, and a readable empty file clears all three keys.
 pub fn account_policy(
     path: Option<&Path>,
-    legacy: impl FnOnce() -> Result<Layered>,
+    project: &Path,
+    environment: &[(OsString, OsString)],
+    private_env: bool,
 ) -> Result<Layered> {
     if let Some(path) = path
         && let Some(text) = read_text(path)?
     {
-        let keys = Keys {
-            read: &[],
-            load: ACCOUNT_POLICY_KEYS,
-        };
+        let mut values = BTreeMap::new();
+        // A copied TOML assignment or a typo in this complete policy could
+        // otherwise clear the reservation that its author meant to keep.
+        for (index, line) in text.lines().map(str::trim).enumerate() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+            let (key, value) = line
+                .split_once('=')
+                .filter(|(key, _)| ACCOUNT_POLICY_KEYS.contains(key))
+                .and_then(|(key, value)| {
+                    decode_account_value(value, None).map(|value| (key, value))
+                })
+                .filter(|(key, value)| {
+                    *key != ACCOUNT_ALIASES_KEY
+                        || list(Some(value)).all(|item| alias(item).is_some())
+                })
+                .ok_or_else(|| {
+                    refused(
+                        "settings-invalid",
+                        &[
+                            ("path", &path.display().to_string()),
+                            ("line", &(index + 1).to_string()),
+                            ("reason", "account-policy-assignment"),
+                        ],
+                    )
+                })?;
+            values.insert(key.to_owned(), value);
+        }
         return Ok(Layered {
-            values: private_env_text(path, None, &text, &keys)?
-                .values
-                .into_iter()
-                .collect(),
+            values,
             passed_over: None,
         });
     }
-    let legacy = legacy()?;
+    let keys = Keys {
+        read: &[ACCOUNT_POLICY_KEYS],
+        load: &[],
+    };
+    let legacy = layered(project, environment, private_env, &keys)?;
     if let Some(path) = path
         && ACCOUNT_POLICY_KEYS
             .iter()
@@ -1843,7 +1874,7 @@ mod tests {
             (format!("{ACCOUNT_EXCLUDE_KEY}= # cleared\n"), vec![]),
         ] {
             write(tree, ".env.local", &text);
-            let values = load(tree, &[], true).unwrap();
+            let values = account_policy(None, tree, &[], true).unwrap();
             assert_eq!(
                 AccountSettings::read(&values).get().unwrap().exclude,
                 exclude,

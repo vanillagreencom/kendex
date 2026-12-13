@@ -62,6 +62,7 @@ BLOCKED_NOTES = {"successor-not-signed-in": "sign-in-required", "successor-wrong
 # contract. Extend this one list through a package change.
 POLICY_NAMES = ("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "AGENT_RUNTIME_ACCOUNT_RETIRE", "AGENT_RUNTIME_ACCOUNT_ALIASES",
                 "FLEET_USER", "AGENT_TMPDIR", "CLAUDE_CODE_TMPDIR")
+ACCOUNT_NOTICES = ("agent-runtime: account-retired ", "agent-runtime: settings-migration ")
 # An intent of agent-runtime's open on the controller record, by its op.
 OPEN_STATES = {"start-controller": ("starting", "launching"), "request-transfer": ("handing-over", "succession"),
                "stop-controller": ("stopping", "stop-requested")}
@@ -393,6 +394,7 @@ class Session:
         self.emitted = False
         self.fleet_path = None
         self.host = None
+        self.request_account_notices = None
 
     def run(self, argv, *, input=None, check=True, env=None, timeout=None, encoding=None, track_launch=False, cwd=None,
             timeout_answers=False):
@@ -849,11 +851,32 @@ class Session:
             return None
         return (seat and seat.intent_socket(None)) or self.server(harness)
 
+    def pick_diagnostics(self, code, errors, seen=None):
+        """Forward account notices from answered picks and keep other diagnostics for the caller."""
+        if seen is None:
+            seen = self.request_account_notices
+        if seen is None:
+            seen = set()
+        remaining = []
+        for line in errors.splitlines(keepends=True):
+            if line.startswith(ACCOUNT_NOTICES):
+                notice = line.rstrip("\r\n")
+                if notice in seen:
+                    continue
+                if not code:
+                    sys.stderr.write(line)
+                    seen.add(notice)
+                    continue
+            remaining.append(line)
+        return "".join(remaining)
+
     def ready_successor(self, *args):
         words = list(args)
         omitted = set()
+        seen = self.request_account_notices if self.request_account_notices is not None else set()
         while True:
             result, code, refusal, errors = self.runtime(*words)
+            errors = self.pick_diagnostics(code, errors, seen)
             successor = (result or {}).get("successor")
             if code or not successor:
                 return result, code, refusal, errors
@@ -899,6 +922,8 @@ class Session:
             chooser = self.ready_successor if args.account is None else self.runtime
             result, code, refusal, errors = chooser("controller", "successor", "--record", self.fleet(),
                                                     "--cwd", self.home, "--preference", entry)
+            if args.account is not None:
+                errors = self.pick_diagnostics(code, errors)
             if code or not result.get("successor"):
                 sys.stderr.write(errors)
                 print("jarvis-session: selection-failed walk=" + json.dumps((result or {}).get("walk")), file=sys.stderr)
@@ -1275,6 +1300,7 @@ class Session:
         if max_pct is not None:
             pick.extend(("--max-pct", str(max_pct)))
         room, code, _, errors = self.runtime(*pick)
+        errors = self.pick_diagnostics(code, errors)
         if code:
             sys.stderr.write(errors)
             return None
@@ -2058,6 +2084,7 @@ def main():
         return forward.main(args, home_module().home_state)
     try:
         session = Session(args.home)
+        session.request_account_notices = set()
     except OSError:
         parser.error("home")
     if args.verb == "attach":

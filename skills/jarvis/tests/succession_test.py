@@ -256,6 +256,9 @@ class SuccessionContract(SessionContract):
                 before = after
 
     def test_successor_setup_readiness(self):
+        policy = Path(self.env["XDG_CONFIG_HOME"]) / "kendex" / "account-policy.env"
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text("")
         # A walled succession, the one the watch loop starts for a wall of
         # either kind, briefs its successor with the home's stored Start brief.
         brief = self.root / "brief.md"
@@ -269,6 +272,9 @@ class SuccessionContract(SessionContract):
                 before = self.controller()
                 config = pending / ".claude.json"
                 config.write_text("{}")
+                if runner_up:
+                    self.plant_account("retired", 0)
+                    policy.write_text("AGENT_RUNTIME_ACCOUNT_RETIRE=retired=2000-01-01\n")
                 # The caller's own entry walks accounts in room order.
                 answer, code = self.succeed(account_walled=True)
                 if not runner_up:
@@ -276,6 +282,8 @@ class SuccessionContract(SessionContract):
                     self.assertEqual(self.seat_of(self.controller()), self.seat_of(before))
                 else:
                     self.assertEqual((answer["state"], answer["account"], code), ("running", str(ready), 0), self.stderr)
+                    self.assertEqual(self.stderr.count("agent-runtime: account-retired account=retired "), 1,
+                                     self.stderr)
                     successor = self.started()[-1]
                     prompts = [json.loads(line) for line in self.rows.read_text().splitlines() if "prompt" in json.loads(line)]
                     self.assertEqual([row["prompt"] for row in prompts if row["id"] == successor["id"]],
