@@ -207,6 +207,7 @@ pub(super) struct Granted {
     /// The shared runtime cache whose binaries the own cache links.
     shared_cache: Option<PathBuf>,
     pi_bridge: Option<PathBuf>,
+    pi_claude_transcript_skipped: Option<PathBuf>,
     pi_view: Option<PiView>,
     lane_settings: Option<LaneSettings>,
 }
@@ -1582,6 +1583,16 @@ pub(super) fn of(
     let view_root = private.join(SEAT_VIEWS);
     let mut seat_paths = Vec::new();
     let seat_views = answer == Answer::Confined;
+    let pi_on_claude = seat_views
+        && harness == Harness::Pi
+        && harness.billed(model.unwrap_or_default()) == Some(Harness::Claude);
+    let pi_claude_seat = pi_on_claude
+        .then(|| homes.account.as_deref().and_then(resolved))
+        .flatten();
+    let pi_claude_transcript_skipped =
+        (pi_on_claude && !root.as_os_str().as_encoded_bytes().is_ascii()).then(|| root.clone());
+    let mut pi_claude_projects = Vec::new();
+    let mut pi_claude_transcript = None;
     if seat_views {
         seats.sort_by_key(|(seat, _)| seat.components().count());
     }
@@ -1622,7 +1633,21 @@ pub(super) fn of(
                     &mut writable
                 };
                 for folder in folders {
-                    session_grants.push(seat_folder(seat.join(folder), &mut kept)?);
+                    let dir = seat_folder(seat.join(folder), &mut kept)?;
+                    if pi_on_claude && kind == Harness::Claude && *folder == CLAUDE_PROJECTS {
+                        let billed = pi_claude_seat.as_ref() == Some(seat);
+                        if billed && pi_claude_transcript_skipped.is_none() {
+                            // cc-session-io in the shipped Pi Claude bridge applies NFC to
+                            // the real path before slugging. For ASCII it agrees with Claude.
+                            let transcript = dir.join(claude_slug(&root));
+                            check_pi_directory(&dir)?;
+                            operation.check_claude_project(&transcript, &root)?;
+                            pi_claude_transcript = Some(seat_folder(transcript, &mut kept)?);
+                        }
+                        pi_claude_projects.push((dir, billed));
+                    } else {
+                        session_grants.push(dir);
+                    }
                 }
             }
             HomeWrites::Whole(code) => {
@@ -1657,6 +1682,7 @@ pub(super) fn of(
             }
         }
     }
+    read_only.extend(pi_claude_projects.iter().map(|(dir, _)| dir.clone()));
     let home = settings
         .home
         .as_deref()
@@ -1857,6 +1883,34 @@ pub(super) fn of(
     if !views.directories.is_empty() {
         read_only.push(view_root);
     }
+    for (dir, billed) in &pi_claude_projects {
+        // Ordinary read-only binds cover ordinary writable ancestors. A
+        // later seat mount would replace that protection or alias the store.
+        let overlap = views
+            .mounts
+            .iter()
+            .filter(|mount| mount.writable)
+            .find_map(|mount| {
+                [&mount.source, &mount.destination]
+                    .into_iter()
+                    .find(|path| paths_overlap(path, dir))
+            });
+        let review_alias = pi_claude_transcript
+            .as_ref()
+            .filter(|path| !billed && paths_overlap(path, dir));
+        if let Some(path) = overlap.or(review_alias) {
+            return Err(refused(
+                "grant-pi-claude-projects-overlap",
+                &[
+                    ("projects", &dir.display().to_string()),
+                    ("path", &path.display().to_string()),
+                ],
+            ));
+        }
+    }
+    if let Some(transcript) = pi_claude_transcript {
+        views.bind(transcript.clone(), transcript, true);
+    }
     let gh_token = match answer {
         Answer::Confined => {
             let directory = fleet_token_directory(
@@ -1947,6 +2001,7 @@ pub(super) fn of(
         own_caches,
         shared_cache,
         pi_bridge: (harness == Harness::Pi).then(|| private.join(PI_BRIDGE_FOLDER)),
+        pi_claude_transcript_skipped,
         pi_view,
         lane_settings,
     })
@@ -2593,6 +2648,12 @@ impl Granted {
         }
         if let Some(dir) = &self.pi_bridge {
             record["pi_bridge_dir"] = json!(dir);
+        }
+        if let Some(path) = &self.pi_claude_transcript_skipped {
+            record["pi_claude_transcript_skipped"] = json!({
+                "path": path.display().to_string(),
+                "cause": "non-ascii-checkout",
+            });
         }
         if !self.lane_writable.is_empty() {
             record["lane_writable"] = json!(self.lane_writable);
