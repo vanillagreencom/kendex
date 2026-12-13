@@ -164,22 +164,24 @@ fn read(
         previous_base: &previous_base,
         matches_tree: &matches_tree,
     });
+    let comparison_error = RefCell::new(None);
     let mut comparison_tree = |comparison: &str, head: &str| {
         let worktree = worktree?;
         let base = request.base.as_deref()?;
-        if comparison == head || comparison == base {
-            return None;
+        for (older, newer) in [(base, comparison), (comparison, head)] {
+            if older == newer
+                || !matches!(
+                    observe(self::previous_base(worktree, older, newer), &comparison_error)?,
+                    PriorBase::Unique(merge_base) if merge_base == older
+                )
+            {
+                return None;
+            }
         }
-        let ancestor = |older, newer| {
-            matches!(
-                self::previous_base(worktree, older, newer),
-                Ok(PriorBase::Unique(merge_base)) if merge_base == older
-            )
-        };
-        if !ancestor(base, comparison) || !ancestor(comparison, head) {
-            return None;
-        }
-        named_object(worktree, comparison, "tree").ok().flatten()
+        observe(
+            named_object(worktree, comparison, "tree"),
+            &comparison_error,
+        )?
     };
     let (read, _) = proof::read_with_context(
         &stages,
@@ -190,6 +192,11 @@ fn read(
         &mut docs_only,
         (None, &mut comparison_tree),
     );
+    if !read.authorizes_publication()
+        && let Some(error) = comparison_error.into_inner()
+    {
+        return Err(error);
+    }
     if read.proof == Verdict::Missing
         && let Some(error) = diagnostic.into_inner()
     {

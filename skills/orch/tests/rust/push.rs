@@ -1726,6 +1726,15 @@ esac
 
     #[test]
     fn a_fix_round_selects_the_reverted_suite_and_publishes_its_checked_tree() {
+        fix_round_publication(false);
+    }
+
+    #[test]
+    fn a_source_fix_reuses_the_complete_proof_that_published_the_docs_head() {
+        fix_round_publication(true);
+    }
+
+    fn fix_round_publication(prior_docs: bool) {
         let repo = Repo::new(
             "KEN-1",
             "ORCH_DELIVERY = \"pr\"\nHARNESS_CI_QUEUE_PATHS = \"queue-only.rs\"\nHARNESS_CI_PER_PUSH_REASON = \"fixture\"\n",
@@ -1736,8 +1745,16 @@ esac
         let source = (0..100)
             .map(|n| format!("fn fixture_{n}() {{}}\n"))
             .collect::<String>();
-        let source_head = commit(&repo.wt, "source.rs", &source, "add source");
-        let previous = commit(&repo.wt, "base", "reviewed change\n", "edit a suite input");
+        let (source_head, previous) = if prior_docs {
+            git(&repo.wt, &["reset", "--hard", &landing]);
+            let first = commit(&repo.wt, "guide.md", "# Guide\n", "write a guide");
+            let head = commit(&repo.wt, "notes.md", "# Notes\n", "write notes");
+            (first, head)
+        } else {
+            let first = commit(&repo.wt, "source.rs", &source, "add source");
+            let head = commit(&repo.wt, "base", "reviewed change\n", "edit a suite input");
+            (first, head)
+        };
         let path = tool_path(&[
             &support::fixtures().join("validate-gh"),
             &repo.root.join("bin"),
@@ -1828,21 +1845,30 @@ esac
                 .unwrap()
                 .clone()
         };
-        let push = || {
-            repo.op_env(
+        let push = |path: &str| {
+            repo.op_command_at(
+                &repo.main,
                 &repo.item,
                 &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
-                &env,
             )
+            .envs(env)
+            .env("PATH", path)
+            .output()
+            .unwrap()
         };
         let accept = |round: &str| {
             result(&repo.op(json!({"op": "accept-result", "round_id": round, "outcome": "pass"})));
         };
 
         let implementation = begin();
-        assert_eq!(validate(&implementation, &landing)["outcome"], "pass");
+        let initial = validate(&implementation, &landing);
+        assert_eq!(initial["outcome"], "pass");
+        assert_eq!(
+            initial["proof"]["mode"],
+            if prior_docs { "docs" } else { "ci" }
+        );
         accept(&implementation);
-        assert_eq!(result(&push())["attempt"]["commit"], previous);
+        assert_eq!(result(&push(&path))["attempt"]["commit"], previous);
 
         let fix = begin();
         let identity = ["--worktree", wt, "--issue", "KEN-1", "--round-id", &fix];
@@ -1855,22 +1881,27 @@ esac
             "review fix fixture",
         ]);
         run(&stamp);
-        fs::write(repo.wt.join("base"), "base\n").unwrap();
-        git(&repo.wt, &["add", "base"]);
+        let (changed_path, contents, expected_suite, other_suite) = if prior_docs {
+            ("source.rs", source.as_str(), "source-suite", "base-suite")
+        } else {
+            ("base", "base\n", "base-suite", "source-suite")
+        };
+        fs::write(repo.wt.join(changed_path), contents).unwrap();
+        git(&repo.wt, &["add", changed_path]);
         let stage = validate(&fix, &previous);
         let dir = stage["run_dir"].as_str().unwrap();
         assert_eq!(stage["outcome"], "pass");
         assert_eq!(stage["proof"]["class_base"], previous);
         let selected = fs::read_to_string(Path::new(dir).join("log")).unwrap();
         assert!(
-            selected.lines().any(|line| line == "base-suite"),
+            selected.lines().any(|line| line == expected_suite),
             "{selected}"
         );
         assert!(
-            !selected.lines().any(|line| line == "source-suite"),
+            !selected.lines().any(|line| line == other_suite),
             "{selected}"
         );
-        git(&repo.wt, &["commit", "-qm", "restore the suite input"]);
+        git(&repo.wt, &["commit", "-qm", "fix the suite input"]);
         let fixed = repo.head();
         assert!(
             git(&repo.wt, &["diff", "--name-only", &landing, &fixed])
@@ -1904,6 +1935,50 @@ esac
         run(&check);
         accept(&fix);
 
+        if prior_docs {
+            let checked = repo.read();
+            let after_fix = stage["start"].as_u64().unwrap() + 1;
+            for case in ["unadmitted", "later pass", "later failure"] {
+                let mut state = checked.clone();
+                let stages = state["stages"].as_array_mut().unwrap();
+                let prior = stages
+                    .iter_mut()
+                    .find(|stage| {
+                        stage["kind"] == "validate" && stage["round_id"] == implementation
+                    })
+                    .unwrap();
+                match case {
+                    "unadmitted" => prior["round_id"] = Value::Null,
+                    "later pass" => {
+                        prior["start"] = json!(after_fix);
+                        prior["end"] = json!(after_fix);
+                    }
+                    "later failure" => {
+                        let mut failed = prior.clone();
+                        failed["start"] = json!(after_fix);
+                        failed["end"] = json!(after_fix);
+                        failed["outcome"] = json!("fail");
+                        stages.push(failed);
+                    }
+                    _ => unreachable!(),
+                }
+                repo.record(state);
+                let refused = refusal(&push(&path));
+                assert!(
+                    refused.starts_with("orch-runtime: selector-worker-unproved ")
+                        && refused.contains("cause=unproved"),
+                    "{case}: {refused}"
+                );
+                assert_eq!(repo.remote("ken-1"), previous, "{case}");
+            }
+            repo.record(checked);
+            let sent = result(&push(&path));
+            assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
+            assert_eq!(sent["attempt"]["commit"], fixed);
+            assert_eq!(repo.remote("ken-1"), fixed);
+            return;
+        }
+
         let checked = repo.read();
         let previous_tree = git(&repo.wt, &["rev-parse", &format!("{previous}^{{tree}}")]);
         let off_branch = git(
@@ -1931,7 +2006,7 @@ esac
             changed["proof"]["base"] = json!(comparison);
             changed["proof"]["class_base"] = json!(comparison);
             repo.record(state);
-            let refused = refusal(&push());
+            let refused = refusal(&push(&path));
             assert!(
                 refused.starts_with("orch-runtime: selector-worker-unproved ")
                     && refused.contains("cause=unproved"),
@@ -1941,7 +2016,43 @@ esac
         }
         repo.record(checked);
 
-        let sent = result(&push());
+        let bin = repo.root.join("bin-proof-git");
+        fs::create_dir(&bin).unwrap();
+        let real_git = program("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        assert!(real_git.status.success());
+        let real_git = String::from_utf8(real_git.stdout).unwrap();
+        for (args, read) in [
+            (
+                "[ \"$1 $2\" = 'merge-base --all' ]",
+                "restack prior merge base",
+            ),
+            (
+                "[ \"$1 $2 $3 $4\" = 'rev-parse --verify -q --end-of-options' ]",
+                "restack object",
+            ),
+        ] {
+            write_executable(
+                &bin.join("git"),
+                format!(
+                    "#!/bin/sh\nif {args}; then printf 'fixture read failed\\n' >&2; exit 128; fi\nexec '{}' \"$@\"\n",
+                    real_git.trim()
+                ),
+            );
+            let refused = push(&format!("{}:{path}", bin.display()));
+            assert!(
+                refusal(&refused).starts_with("orch-runtime: validate-unreadable ")
+                    && stderr(&refused).contains(read)
+                    && stderr(&refused).contains(&previous),
+                "{}",
+                stderr(&refused)
+            );
+            assert_eq!(repo.remote("ken-1"), previous);
+        }
+
+        let sent = result(&push(&path));
         assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
         assert_eq!(sent["attempt"]["commit"], fixed);
         assert_eq!(repo.remote("ken-1"), fixed);

@@ -403,93 +403,84 @@ pub(super) fn starts_at_or_after(start: u64, pass_start: u64) -> bool {
 }
 
 /// The admitted worker's result for the requested tree and landing base.
-/// Each step is a selector pass or an explicit deferral to merge-group CI
-/// over its comparison. A narrower comparison starts at a committed tree
-/// an earlier step already proved for the landing base.
+/// A narrower comparison needs an earlier proof of its committed tree
+/// over the landing base.
 ///
 /// Only the controller's admission records a round on a validate stage: a
 /// run imported from its directory records none, and the worker can write
 /// that directory.
 fn worker_result(
-    stages: &[Stage],
+    reader: &mut Reader<'_>,
     request: &ReadProof,
     selector: &str,
-    declaration: &Declaration,
     comparison_tree: &mut ComparisonTree<'_>,
 ) -> Option<Vec<ProofRow>> {
     let base = request.base.as_deref().filter(|base| !base.is_empty())?;
     if request.tree.is_empty() {
         return None;
     }
-    let mut rows: Vec<_> = stages
+    let mut rows: Vec<_> = reader
+        .stages
         .iter()
         .enumerate()
-        .filter(|(_, stage)| {
-            stage.kind == StageKind::Validate
-                && stage.round_id.is_some()
-                && stage.end.is_some()
-                && stage.outcome == Some(StageOutcome::Pass)
-        })
         .filter_map(|(index, stage)| {
-            let proof = stage
-                .proof
-                .as_ref()
-                .filter(|proof| proof.reused.is_none())?;
+            let proof = stage.proof.as_ref()?;
+            if stage.round_id.is_none()
+                || stage.end.is_none()
+                || stage.outcome != Some(StageOutcome::Pass)
+                || proof.reused.is_some()
+            {
+                return None;
+            }
             let selected = proof.class_base.as_deref().filter(|from| {
                 proof.scoped
                     && proof.cmd == selector
-                    && proof.finding_prefix == declaration.finding_prefix
+                    && proof.finding_prefix == reader.declaration.finding_prefix
                     && (proof.base.is_empty() || proof.base == *from)
             });
             let comparisons = [selected, proof.queue_deferred.as_deref()];
-            if comparisons.iter().all(Option::is_none) {
-                return None;
-            }
             let mut row = row_of((index, stage))?;
             row.worker_pass = true;
-            Some((row, comparisons))
+            (comparisons != [None, None]).then_some((row, comparisons))
         })
         .collect();
-    rows.sort_by_key(|(row, _)| std::cmp::Reverse((row.start, row.index)));
+    rows.sort_unstable_by_key(|(row, comparisons)| {
+        std::cmp::Reverse((comparisons.contains(&Some(base)), row.start, row.index))
+    });
 
     fn chain(
+        reader: &mut Reader<'_>,
         rows: &[(ProofRow, [Option<&str>; 2])],
-        stages: &[Stage],
-        tree: &str,
-        head: Option<&str>,
+        (tree, head): (&str, Option<&str>),
         base: &str,
-        before: u64,
+        before: Option<(u64, usize)>,
         comparison_tree: &mut ComparisonTree<'_>,
     ) -> Option<Vec<ProofRow>> {
-        let eligible = |row: &ProofRow| {
-            row.tree == tree
-                && row.end.is_some_and(|end| end <= before)
-                && !voided(stages, tree, row, &[])
-        };
-        if let Some((row, _)) = rows
-            .iter()
-            .find(|(row, comparisons)| comparisons.contains(&Some(base)) && eligible(row))
-        {
-            return Some(vec![row.clone()]);
-        }
-        let head = head?;
-        for (index, (row, comparisons)) in rows.iter().enumerate() {
-            if !eligible(row) {
+        for (row, comparisons) in rows {
+            if row.tree != tree || !earlier(row, before) || voided(reader.stages, tree, row, &[]) {
                 continue;
             }
+            if comparisons.contains(&Some(base)) {
+                return Some(vec![row.clone()]);
+            }
+            let head = head?;
             for from in comparisons.iter().copied().flatten() {
-                if let Some(prior_tree) = comparison_tree(from, head)
-                    && let Some(mut prior) = chain(
-                        &rows[index + 1..],
-                        stages,
-                        &prior_tree,
-                        Some(from),
-                        base,
-                        row.start,
-                        comparison_tree,
-                    )
-                {
-                    prior.push(row.clone());
+                let Some(prior_tree) = comparison_tree(from, head) else {
+                    continue;
+                };
+                let before = Some((row.start, row.index));
+                let complete = reader.covers(
+                    &prior_tree,
+                    Some(from),
+                    Some(base),
+                    Coverage::Direct(before),
+                    &mut vec![prior_tree.clone()],
+                );
+                if let Some(mut prior) = complete.or_else(|| {
+                    let snapshot = (prior_tree.as_str(), Some(from));
+                    chain(reader, rows, snapshot, base, before, comparison_tree)
+                }) {
+                    prior.insert(0, row.clone());
                     return Some(prior);
                 }
             }
@@ -497,17 +488,14 @@ fn worker_result(
         None
     }
 
-    let mut chain = chain(
-        &rows,
-        stages,
-        &request.tree,
-        request.head.as_deref(),
-        base,
-        u64::MAX,
-        comparison_tree,
-    )?;
-    chain.reverse();
-    Some(chain)
+    let snapshot = (request.tree.as_str(), request.head.as_deref());
+    chain(reader, &rows, snapshot, base, None, comparison_tree)
+}
+
+fn earlier(row: &ProofRow, before: Option<(u64, usize)>) -> bool {
+    before.is_none_or(|bound| {
+        (row.start, row.index) < bound && row.end.is_some_and(|end| end <= bound.0)
+    })
 }
 
 /// Whether the row is a pass that ran its own command: closed `pass` or an
@@ -652,6 +640,8 @@ pub(super) fn read_with_bound_run(
     docs_only: &mut DocsOnly,
     bound_run: Option<usize>,
 ) -> (ProofRead, Option<String>) {
+    let mut no_comparison = |_: &str, _: &str| None;
+    let context = (bound_run, &mut no_comparison as &mut ComparisonTree<'_>);
     read_with_context(
         stages,
         restacks,
@@ -659,7 +649,7 @@ pub(super) fn read_with_bound_run(
         declaration,
         tree_of,
         docs_only,
-        (bound_run, &mut |_, _| None),
+        context,
     )
 }
 
@@ -717,9 +707,7 @@ pub(crate) fn read_with_context(
         &r.tree,
         r.head.as_deref(),
         r.base.as_deref(),
-        Coverage::Direct {
-            recheck_docs: r.base.is_some(),
-        },
+        Coverage::Direct(None),
         &mut vec![r.tree.clone()],
     ) {
         return (answer(Verdict::Complete, rows, None), None);
@@ -730,7 +718,7 @@ pub(crate) fn read_with_context(
     if matches!(r.need, Need::Submit | Need::Restack)
         && declaration.gates_publication()
         && let Some(selector) = declaration.selector_cmd.as_deref()
-        && let Some(rows) = worker_result(stages, r, selector, declaration, comparison_tree)
+        && let Some(rows) = worker_result(&mut reader, r, selector, comparison_tree)
     {
         return (answer(Verdict::Pending, rows, None), None);
     }
@@ -838,7 +826,7 @@ struct Reader<'a> {
 
 #[derive(Clone, Copy)]
 enum Coverage {
-    Direct { recheck_docs: bool },
+    Direct(Option<(u64, usize)>),
     OrdinarySkip,
 }
 
@@ -891,18 +879,21 @@ impl Reader<'_> {
             return None;
         }
         let reach = match coverage {
-            Coverage::Direct { .. } => Reach::Own,
+            Coverage::Direct(_) => Reach::Own,
             Coverage::OrdinarySkip => Reach::Carried,
         };
         let rows: Vec<ProofRow> = self.rows(reach).filter(|row| row.tree == tree).collect();
         for row in rows {
-            if voided(self.stages, tree, &row, &self.excused) {
+            if matches!(coverage, Coverage::Direct(Some(bound))
+                if row.round_id.is_none() || !earlier(&row, Some(bound)))
+                || voided(self.stages, tree, &row, &self.excused)
+            {
                 continue;
             }
             if row.mode == ValidateMode::Docs {
                 let still_docs = match coverage {
                     Coverage::OrdinarySkip => true,
-                    Coverage::Direct { recheck_docs } => {
+                    Coverage::Direct(_) => {
                         let proof = self.stages[row.index].proof.as_ref()?;
                         // The conflict worker pins its docs classification
                         // base. An ordinary docs round instead records its
@@ -910,7 +901,7 @@ impl Reader<'_> {
                         let conflict = matches!(self.need, Need::Submit | Need::Restack)
                             && (self.conflict_run.is_some() || proof.class_base.is_some());
                         (!conflict || commit.is_some_and(|head| docs_scope_reaches(proof, head)))
-                            && (!recheck_docs
+                            && (base.is_none()
                                 || commit.is_some_and(|head| (self.docs_only)(head) == Some(true)))
                     }
                 };
