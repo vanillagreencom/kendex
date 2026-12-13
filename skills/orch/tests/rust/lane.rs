@@ -4781,6 +4781,23 @@ esac
 "#,
         );
         runner.tools = Some(host.tools.clone());
+        let tracker = runner.state_dir().join("linear.sh");
+        std::os::unix::fs::symlink(fixtures().join("linear-fixture/linear.sh"), &tracker).unwrap();
+        runner.env.extend([
+            (
+                "OVERSEE_WATCH_TRACKER".to_owned(),
+                tracker.display().to_string(),
+            ),
+            (
+                "CHANGE_SCOPE_PATHS_CLI".to_owned(),
+                orch_package()
+                    .parent()
+                    .unwrap()
+                    .join("change-scope/scripts/harness-only")
+                    .display()
+                    .to_string(),
+            ),
+        ]);
         let checkout = runner.state_dir();
         std::fs::write(checkout.join("setup-token"), "claude-token-row\n").unwrap();
         let mut request = launch_request(item, checkout);
@@ -4855,10 +4872,94 @@ esac
             );
             assert_eq!(runner.fleet(), overlapping);
             runner.write_fleet(&stopped);
+
+            // The same checkout and live, pre-review holder can take a
+            // first launch. A promotion must keep its own checkout.
+            let mut blocked = overlapping;
+            blocked["lanes"][1]["pending_pr"] = Value::Null;
+            runner.write_fleet(&blocked);
+            std::fs::write(
+                checkout.join("linear.json"),
+                json!({
+                    "issues get": {"body": {
+                        "uuid": "uuid-KEN-1", "state": "Todo", "state_type": "unstarted",
+                        "blocked_by_launch": ["KEN-2"],
+                    }}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut tracked = writing.clone();
+            tracked["tracker"] = json!("linear");
+            let answer = reply(&runner.op_fleet(&tracked));
+            assert_eq!(answer["refusal"]["key"], "launch-blocked", "{answer}");
+            assert_eq!(refusal_fields(&answer)["blockers"], "KEN-2");
+            assert_eq!(runner.fleet(), blocked);
+            runner.write_fleet(&stopped);
+
+            let narrow = checkout.join("tmp/narrow.md");
+            std::fs::write(
+                &narrow,
+                "tier=micro brief=micro cause=estimate-within-micro production=1 estimate=1 delta=- paths=1\nUpdate `.github/workflows/ci.yml`.\n",
+            ).unwrap();
+            let mut too_narrow = writing.clone();
+            too_narrow["brief_file"] = json!(narrow);
+            let answer = reply(&runner.op_fleet(&too_narrow));
+            assert_eq!(answer["refusal"]["key"], "tier-narrower", "{answer}");
+            assert_eq!(refusal_fields(&answer)["judged"], "standard");
+            assert_eq!(runner.fleet(), stopped);
+
+            let provider = host.scripts.join(SSH_PROVIDER);
+            let original = provider.with_extension("real");
+            std::fs::rename(&provider, &original).unwrap();
+            write_executable(
+                &provider,
+                format!(
+                    r#"#!/bin/sh
+case "$1" in
+  capabilities) '{original}' "$@" | sed 's/park=none/park=verb/' ;;
+  list) printf 'o/r/KEN-1\tstopped\t1h\tlane-o-r-ken-1\n' ;;
+  start) printf '%s\n' 'lane-host-fixture: item-unknown item=KEN-1' >&2; exit 1 ;;
+  *) exec '{original}' "$@" ;;
+esac
+"#,
+                    original = original.display()
+                ),
+            );
+            let mut held = stopped.clone();
+            held["lanes"][0]["tier"] = json!("micro");
+            held["lanes"][0]["in_scope"] = json!(["docs/{old,alias}.md"]);
+            runner.write_fleet(&held);
+            writing["in_scope"] = json!(["docs/new.md"]);
+            let call_count = host.calls().len();
+            for _ in 0..2 {
+                let absent = effect_report(&runner.op_fleet(&writing));
+                assert_eq!(absent["intent"]["outcome"], "failed", "{absent}");
+                assert_eq!(
+                    absent["intent"]["observation"]["cause"], "writing-relaunch-sandbox-absent",
+                    "{absent}"
+                );
+                assert_eq!(
+                    absent["intent"]["observation"]["host_start"],
+                    "item-unknown"
+                );
+                for field in ["read_only", "tier", "in_scope", "touched"] {
+                    assert_eq!(absent["lane"][field], held["lanes"][0][field], "{field}");
+                }
+            }
+            assert!(
+                host.calls()[call_count..]
+                    .iter()
+                    .all(|call| !call.contains(" create "))
+            );
+            std::fs::rename(&original, &provider).unwrap();
         }
         request.as_object_mut().unwrap().remove("read_only");
         if let Some(requested) = requested {
             request["read_only"] = json!(requested);
+        }
+        if was_read_only && requested == Some(false) {
+            request.as_object_mut().unwrap().remove("repo");
         }
         let again = effect_report(&runner.op_fleet(&request));
         assert_eq!(again["intent"]["outcome"], "confirmed", "{again}");

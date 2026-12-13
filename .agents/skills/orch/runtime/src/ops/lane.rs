@@ -1915,26 +1915,19 @@ pub(super) fn launch_lane(
                 &[("item", &r.item)],
             )));
         }
-        let mut in_scope = previous.in_scope.clone().unwrap_or_default();
-        in_scope.extend(r.in_scope.iter().cloned());
-        let judged = admission::judge(
+        admission::judge_writing_relaunch(
             path,
             &lanes,
             &intents,
             &Admission {
                 tracker: candidate.tracker.or(previous.tracker.as_deref()),
                 repo: candidate.repo.or(repo),
-                in_scope: &in_scope,
                 ..inputs
             },
+            previous,
             env,
             host,
-        )?;
-        if let Some(join) = &judged.join {
-            // A join cannot carry the commits already in this worktree.
-            return Err(join.refusal(&r.item));
-        }
-        admission::LaunchJudgement::First(judged)
+        )?
     } else {
         admission::judge_launch(
             path,
@@ -2016,6 +2009,7 @@ pub(super) fn launch_lane(
         admission::tier_judged(&r.item, tier.tier, judged, Path::new(&r.mail_root), host)?;
     }
     let at = env.iso();
+    let mut previous_admission = None;
     let index = match position {
         Some(index) => {
             // The relaunch patch: what this launch knows, over a record that
@@ -2097,28 +2091,18 @@ pub(super) fn launch_lane(
             if r.desktop {
                 record::set(lane, "desktop", true);
             }
-            if read_only {
-                record::set(lane, "read_only", true);
-            } else {
-                record::delete(lane, "read_only");
-            }
             record::set(lane, "session_since", at.as_str());
             record::set(lane, "running_at", Value::Null);
             record::set(lane, "status", LaneStatus::Preparing.word());
             record::delete(lane, state::UNSTARTED);
             // What this launch states of the lane, over what the record
             // keeps: a grant judged now, and the lineage where the record
-            // binds none. A new admission takes the brief's tier. Its
-            // ordinary recovery brief opens with `start` at any tier.
+            // binds none.
             if allow_all.is_some() {
                 record::set(lane, "allow_all", allow_all);
             }
             if let Some(obligation) = &obligation {
                 record::set(lane, "obligation", obligation.clone());
-            }
-            if judged.is_some() {
-                record::set(lane, "tier", tier.tier);
-                record::set(lane, "tier_inputs", tier.inputs());
             }
             if relaunch.is_none() {
                 record::delete(lane, TMUX_REACH);
@@ -2144,8 +2128,22 @@ pub(super) fn launch_lane(
             record::delete(lane, "wall_slot");
             close_capacity_wait(path, lane, &at)?;
             unpark(path, lane, index, &at)?;
+            let before = (writing_relaunch.is_some() && r.hosted()).then(|| lane.clone());
+            if read_only {
+                record::set(lane, "read_only", true);
+            } else {
+                record::delete(lane, "read_only");
+            }
             if let Some(judged) = &judged {
+                record::set(lane, "tier", tier.tier);
+                record::set(lane, "tier_inputs", tier.inputs());
                 admission::record(path, doc, index, judged)?;
+            }
+            if let Some(before) = before {
+                previous_admission = Some(PreviousAdmission::changed(
+                    before,
+                    lane_doc_mut(path, doc, index)?,
+                ));
             }
             index
         }
@@ -2207,6 +2205,13 @@ pub(super) fn launch_lane(
     }
     if let Some(root) = kept {
         record::set(&mut intent.extra, KEPT_ROOT, root);
+    }
+    if let Some(previous) = previous_admission {
+        record::set(
+            &mut intent.extra,
+            WRITING_RELAUNCH,
+            serde_json::to_value(previous)?,
+        );
     }
     if let Some(copilot) = copilot {
         record::set(
@@ -2352,6 +2357,40 @@ fn server_in_receipt(opened: &TmuxOpened) -> Option<agent_runtime::host::Server>
 /// The launch intent's member naming the root a relaunch's failure gives
 /// back to the record ([`kept_root`]).
 const KEPT_ROOT: &str = "kept_mail_root";
+
+/// An admitted hosted writing relaunch needs its retained sandbox.
+pub(crate) const WRITING_RELAUNCH: &str = "writing_relaunch_admission";
+pub(crate) const WRITING_RELAUNCH_SANDBOX_ABSENT: &str = "writing-relaunch-sandbox-absent";
+
+#[derive(Serialize, Deserialize)]
+struct PreviousAdmission {
+    restore: Document,
+    remove: Vec<String>,
+}
+
+impl PreviousAdmission {
+    /// Keep only the fields the writing admission changed. A lost sandbox
+    /// strands that admission, and the next attempt must judge it again.
+    fn changed(mut before: Document, after: &Document) -> Self {
+        let remove = after
+            .keys()
+            .filter(|&key| !before.contains_key(key))
+            .cloned()
+            .collect();
+        before.retain(|key, value| after.get(key) != Some(value));
+        Self {
+            restore: before,
+            remove,
+        }
+    }
+
+    fn restore(self, lane: &mut Document) {
+        for key in self.remove {
+            record::delete(lane, &key);
+        }
+        lane.extend(self.restore);
+    }
+}
 
 /// The failed launch outcome's member a hosted relaunch's own run writes
 /// where it took up the sandbox the record's confirmed root stands in and
@@ -3775,6 +3814,16 @@ pub(super) fn record_launch_outcome(
             let kept =
                 record::field::<String>(path, &intent.extra, KEPT_ROOT)?.filter(|_| sandbox_kept);
             let lane = lane_doc_mut(path, doc, index)?;
+            if r.observation
+                .as_ref()
+                .and_then(|o| o.get("cause"))
+                .and_then(Value::as_str)
+                == Some(WRITING_RELAUNCH_SANDBOX_ABSENT)
+                && let Some(previous) =
+                    record::field::<PreviousAdmission>(path, &intent.extra, WRITING_RELAUNCH)?
+            {
+                previous.restore(lane);
+            }
             record::set(lane, "status", LaneStatus::Stopped.word());
             if pane_gone && pane_only {
                 record::set(lane, "launch", Value::Null);
