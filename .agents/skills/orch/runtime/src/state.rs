@@ -1371,10 +1371,6 @@ impl<'de> Deserialize<'de> for Lane {
 
 // The one reading of a lane's channel the runtime makes.
 impl Lane {
-    pub(crate) fn refused_path_ask(&self) -> Option<&RefusedPathAsk> {
-        self.touched.as_ref()?.refused_path_ask.as_ref()
-    }
-
     fn normalize_paths(&mut self) -> std::result::Result<(), String> {
         let normalize = |paths: &[String]| LanePaths::read(paths, None, PathInput::Stored);
         let normalize_checkout = |paths: &[String]| {
@@ -1632,6 +1628,10 @@ impl Lane {
 
     pub(crate) fn touched_paths(&self) -> Option<&[String]> {
         self.touched.as_ref()?.include.as_deref()
+    }
+
+    pub(crate) fn refused_path_ask(&self) -> Option<&RefusedPathAsk> {
+        self.touched.as_ref()?.refused_path_ask.as_ref()
     }
 
     pub(crate) fn admitted_paths(&self) -> Option<&[String]> {
