@@ -397,7 +397,6 @@ agent_runtime_path_dependencies() { # RUNTIME_DIR
 # RUNTIME_DIR and its path dependencies, each path under PREFIX.
 agent_runtime_manifest() { # RUNTIME_DIR PREFIX
   local dir="$1" prefix="$2" rel paths digests row deps dep
-  local newline=$'\n' breaks
   local -a inputs
   [ -f "$dir/Cargo.toml" ] && [ -f "$dir/Cargo.lock" ] && [ -d "$dir/src" ] ||
     refuse inputs-missing "runtime=$dir"
@@ -413,8 +412,7 @@ agent_runtime_manifest() { # RUNTIME_DIR PREFIX
 $paths
 EOF
   digests="$(cd -- "$dir" && agent_runtime_digest_files "${inputs[@]}")" || refuse inputs-unreadable "runtime=$dir"
-  breaks="${digests//[!$newline]/}"
-  [ "$(( ${#breaks} + 1 ))" -eq "${#inputs[@]}" ] || refuse inputs-unreadable "runtime=$dir"
+  [ "$(printf '%s\n' "$digests" | wc -l)" -eq "${#inputs[@]}" ] || refuse inputs-unreadable "runtime=$dir"
   case "$prefix" in
     *\\*)
       # A backslash in a declared dependency prefix keeps awk's -v escape rules.
