@@ -355,7 +355,7 @@ Compose the steps below by hand to change the harness, account or brief, to supp
 | `brief_file` | The continuation (§ Brief file). |
 | `in_scope` | Additional append-only paths under [lane-launch.md § Shared files](lane-launch.md#shared-files). |
 
-Before a writing relaunch of a read-only lane, run `git diff --name-only <base>...<branch>` on the lane's host or use the provider's equivalent. Name every path the saved commits changed in the relaunch brief as a backticked file path. Use file paths only so admission checks each one against current holders.
+Before a writing relaunch of a read-only lane, run `git diff --no-relative --ignore-submodules=none --no-renames --name-only -z <base>...<branch> --` on the lane's host or use a provider command that gives the same checkout-root-relative list, including changed submodule entries and both sides of a saved rename. Read the NUL-delimited Git output for the exact names. In the relaunch brief, name each changed file as an edit path in its own pair of backticks, using `./` for root files such as `./LICENSE`. Keep the read-only hold if you cannot read the full list or express every file as an exact brief path. The brief reader omits path tokens containing whitespace, uses backticks as delimiters, and can interpret glob characters, brace lists and line suffixes as syntax.
 
 - A request naming neither `host` nor `kind` opens a window on this machine and records a local lane.
 - A relaunch without `refresh` drops the record's `refresh`.
@@ -403,7 +403,7 @@ Outside § Parked record, a host whose capability line declares `park=none` ([la
 - Standing, as the `no_landing` close of § Recovery relaunch step 2 keeps it: the launch asks the provider's `start`, then `create --relaunch`.
 - Gone: an ordinary relaunch goes straight to `create --relaunch`.
 
-A list that fails refuses the launch `host-list-failed`. An ordinary hosted relaunch whose provider's `start` answers it holds no sandbox for the item gets a fresh sandbox, with no kept worktree, session or mailbox: its observation reads `host_start: item-unknown` and `route_cause` `sandbox-absent`. A writing relaunch of a read-only lane refuses `writing-relaunch-sandbox-absent` when the provider reports the retained sandbox is gone.
+A list that fails refuses the launch `host-list-failed`. An ordinary hosted relaunch whose provider's `start` answers it holds no sandbox for the item gets a fresh sandbox, with no kept worktree, session or mailbox: its observation reads `host_start: item-unknown` and `route_cause` `sandbox-absent`. A writing relaunch of a read-only lane refuses `writing-relaunch-sandbox-absent` when the inventory omits the item or `start` reports `item-unknown`. An unread inventory, a definitive start refusal, or either missing-sandbox response keeps the read-only admission. A new writing request checks current holders and requires the retained sandbox again.
 
 A fresh start continues through the handoff record:
 

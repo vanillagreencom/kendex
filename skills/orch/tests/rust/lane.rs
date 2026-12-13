@@ -4770,6 +4770,21 @@ fn a_hosted_relaunch_can_lift_its_read_only_hold_and_publish_existing_work() {
             &runner.state_dir().join(".agents/skills/orch/scripts"),
             item,
         );
+        let git = |dir: &Path, args: &[&str]| {
+            let out = program("git").current_dir(dir).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        let promotes = was_read_only && requested == Some(false);
+        let old = "docs/old.md";
+        let moved = "docs/moved.md";
+        if promotes {
+            let source = host.source();
+            std::fs::create_dir_all(source.join("docs")).unwrap();
+            std::fs::write(source.join(old), "Document to move\n").unwrap();
+            git(&source, &["add", old]);
+            git(&source, &["commit", "-qm", "Add original document"]);
+        }
         std::fs::rename(host.tools.join("gh"), host.tools.join("gh-host")).unwrap();
         write_executable(
             &host.tools.join("gh"),
@@ -4807,20 +4822,25 @@ esac
         request["read_only"] = json!(was_read_only);
         let brief = checkout.join("tmp/brief.md");
         let path = "docs/existing.md";
-        std::fs::write(&brief, format!("Update `{path}`.\n")).unwrap();
+        let first_tier = if promotes {
+            "tier=small brief=small cause=fixture production=0 estimate=2 delta=- paths=1\n"
+        } else {
+            ""
+        };
+        std::fs::write(&brief, format!("{first_tier}Update `{path}`.\n")).unwrap();
         request["brief_file"] = json!(brief);
         let first = effect_report(&runner.op_fleet(&request));
         assert_eq!(first["intent"]["outcome"], "confirmed", "{first}");
 
         let worktree = host.worktree();
-        let git = |dir: &Path, args: &[&str]| {
-            let out = program("git").current_dir(dir).args(args).output().unwrap();
-            assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
-            String::from_utf8(out.stdout).unwrap().trim().to_owned()
-        };
         std::fs::create_dir_all(worktree.join("docs")).unwrap();
         std::fs::write(worktree.join(path), "Existing work\n").unwrap();
         git(&worktree, &["add", path]);
+        if promotes {
+            git(&worktree, &["mv", old, moved]);
+            std::fs::write(worktree.join("LICENSE"), "Example license\n").unwrap();
+            git(&worktree, &["add", "LICENSE"]);
+        }
         git(&worktree, &["commit", "-qm", "Existing work"]);
         let head = git(&worktree, &["rev-parse", "HEAD"]);
         let branch = git(&worktree, &["branch", "--show-current"]);
@@ -4842,7 +4862,33 @@ esac
         }
         let closed = effect_report(&runner.op_fleet(&retire(item, "restart-recovery", false)));
         assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
-        if requested.is_none() {
+        if promotes {
+            git(&worktree, &["config", "diff.relative", "true"]);
+            git(&worktree, &["config", "diff.ignoreSubmodules", "all"]);
+            let range = format!("origin/main...{branch}");
+            let paths = git(
+                &worktree.join("docs"),
+                &[
+                    "diff",
+                    "--no-relative",
+                    "--ignore-submodules=none",
+                    "--no-renames",
+                    "--name-only",
+                    "-z",
+                    &range,
+                    "--",
+                ],
+            );
+            let saved: Vec<_> = paths.split_terminator('\0').collect();
+            assert_eq!(saved, ["LICENSE", path, moved, old]);
+            let mut text = String::from(
+                "tier=standard brief=start cause=fixture production=0 estimate=3 delta=5 paths=4\n",
+            );
+            for path in saved {
+                let prefix = if path.contains('/') { "" } else { "./" };
+                text.push_str(&format!("Saved change to `{prefix}{path}`.\n"));
+            }
+            std::fs::write(&brief, text).unwrap();
             let mut writing = request.clone();
             writing["read_only"] = json!(false);
             for (field, value) in [
@@ -4861,16 +4907,19 @@ esac
             let holder = Owned::sleep();
             let mut other = record("KEN-2", "running", Some(&holder), checkout);
             other["repo"] = json!(FIXTURE_REPO);
-            other["touched"] = json!([path]);
             let stopped = runner.fleet();
             let mut overlapping = stopped.clone();
             overlapping["lanes"].as_array_mut().unwrap().push(other);
-            runner.write_fleet(&overlapping);
-            assert_eq!(
-                reply(&runner.op_fleet(&writing))["refusal"]["key"],
-                "launch-overlap"
-            );
-            assert_eq!(runner.fleet(), overlapping);
+            for held_path in ["LICENSE", moved, old] {
+                overlapping["lanes"][1]["touched"] = json!([held_path]);
+                runner.write_fleet(&overlapping);
+                assert_eq!(
+                    reply(&runner.op_fleet(&writing))["refusal"]["key"],
+                    "launch-overlap",
+                    "{held_path}"
+                );
+                assert_eq!(runner.fleet(), overlapping);
+            }
             runner.write_fleet(&stopped);
 
             // The same checkout and live, pre-review holder can take a
@@ -4911,6 +4960,7 @@ esac
 
             let provider = host.scripts.join(SSH_PROVIDER);
             let original = provider.with_extension("real");
+            let inventory_mode = host.scripts.join("inventory-mode");
             std::fs::rename(&provider, &original).unwrap();
             write_executable(
                 &provider,
@@ -4918,34 +4968,81 @@ esac
                     r#"#!/bin/sh
 case "$1" in
   capabilities) '{original}' "$@" | sed 's/park=none/park=verb/' ;;
-  list) printf 'o/r/KEN-1\tstopped\t1h\tlane-o-r-ken-1\n' ;;
-  start) printf '%s\n' 'lane-host-fixture: item-unknown item=KEN-1' >&2; exit 1 ;;
+  list)
+    case "$(cat '{inventory_mode}')" in
+      failed) exit 1 ;;
+      empty) exit 0 ;;
+      busy|listed) printf 'o/r/KEN-1\tstopped\t1h\tlane-o-r-ken-1\n' ;;
+      *) exit 2 ;;
+    esac ;;
+  start)
+    case "$(cat '{inventory_mode}')" in
+      busy) printf '%s\n' 'lane-host-fixture: host-busy count=1 cap=1 verb=start item=KEN-1' >&2 ;;
+      *) printf '%s\n' 'lane-host-fixture: item-unknown item=KEN-1' >&2 ;;
+    esac
+    exit 1 ;;
   *) exec '{original}' "$@" ;;
 esac
 "#,
-                    original = original.display()
+                    original = original.display(),
+                    inventory_mode = inventory_mode.display(),
                 ),
             );
             let mut held = stopped.clone();
-            held["lanes"][0]["tier"] = json!("micro");
             held["lanes"][0]["in_scope"] = json!(["docs/{old,alias}.md"]);
             runner.write_fleet(&held);
             writing["in_scope"] = json!(["docs/new.md"]);
             let call_count = host.calls().len();
-            for _ in 0..2 {
+            let assert_read_only = |lane: &Value| {
+                for field in ["read_only", "tier", "tier_inputs", "in_scope", "touched"] {
+                    assert_eq!(lane[field], held["lanes"][0][field], "{field}");
+                }
+            };
+            std::fs::write(&inventory_mode, "failed").unwrap();
+            let failed = effect_report(&runner.op_fleet(&writing));
+            assert_eq!(failed["intent"]["outcome"], "failed", "{failed}");
+            assert!(
+                failed["intent"]["observation"]["cause"]
+                    .as_str()
+                    .is_some_and(|cause| cause.starts_with("host-list-failed ")),
+                "{failed}"
+            );
+            let after_failure = runner.fleet();
+            assert_read_only(&after_failure["lanes"][0]);
+            let mut newly_held = after_failure.clone();
+            newly_held["lanes"]
+                .as_array_mut()
+                .unwrap()
+                .push(blocked["lanes"][1].clone());
+            newly_held["lanes"][1]["touched"] = json!(["LICENSE"]);
+            runner.write_fleet(&newly_held);
+            assert_eq!(
+                reply(&runner.op_fleet(&writing))["refusal"]["key"],
+                "launch-overlap"
+            );
+            runner.write_fleet(&after_failure);
+
+            std::fs::write(&inventory_mode, "busy").unwrap();
+            let refused = effect_report(&runner.op_fleet(&writing));
+            assert_eq!(refused["intent"]["outcome"], "failed", "{refused}");
+            assert!(
+                refused["intent"]["observation"]["cause"]
+                    .as_str()
+                    .is_some_and(|cause| cause.starts_with("host-start-failed ")),
+                "{refused}"
+            );
+            assert_read_only(&runner.fleet()["lanes"][0]);
+
+            for (mode, host_start) in [("empty", Value::Null), ("listed", json!("item-unknown"))] {
+                std::fs::write(&inventory_mode, mode).unwrap();
                 let absent = effect_report(&runner.op_fleet(&writing));
                 assert_eq!(absent["intent"]["outcome"], "failed", "{absent}");
                 assert_eq!(
                     absent["intent"]["observation"]["cause"], "writing-relaunch-sandbox-absent",
                     "{absent}"
                 );
-                assert_eq!(
-                    absent["intent"]["observation"]["host_start"],
-                    "item-unknown"
-                );
-                for field in ["read_only", "tier", "in_scope", "touched"] {
-                    assert_eq!(absent["lane"][field], held["lanes"][0][field], "{field}");
-                }
+                assert_eq!(absent["intent"]["observation"]["host_start"], host_start);
+                assert_read_only(&runner.fleet()["lanes"][0]);
             }
             assert!(
                 host.calls()[call_count..]
@@ -4958,7 +5055,7 @@ esac
         if let Some(requested) = requested {
             request["read_only"] = json!(requested);
         }
-        if was_read_only && requested == Some(false) {
+        if promotes {
             request.as_object_mut().unwrap().remove("repo");
         }
         let again = effect_report(&runner.op_fleet(&request));
@@ -4979,7 +5076,19 @@ esac
                 stderr(&published)
             );
             assert_eq!(git(&host.source(), &["rev-parse", &branch_ref]), head);
-            assert_eq!(again["lane"]["touched"], json!([path]), "{again}");
+            if promotes {
+                assert_eq!(
+                    again["lane"]["touched"],
+                    json!(["LICENSE", path, moved, old])
+                );
+                assert_eq!(again["lane"]["tier"], "standard");
+                assert_eq!(
+                    again["lane"]["tier_inputs"],
+                    json!({"estimate": 3, "delta": 5, "paths": 4})
+                );
+            } else {
+                assert_eq!(again["lane"]["touched"], json!([path]), "{again}");
+            }
         }
         let closed = effect_report(&runner.op_fleet(&retire(item, "restart-recovery", false)));
         assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");

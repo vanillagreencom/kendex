@@ -2361,6 +2361,7 @@ const KEPT_ROOT: &str = "kept_mail_root";
 /// An admitted hosted writing relaunch needs its retained sandbox.
 pub(crate) const WRITING_RELAUNCH: &str = "writing_relaunch_admission";
 pub(crate) const WRITING_RELAUNCH_SANDBOX_ABSENT: &str = "writing-relaunch-sandbox-absent";
+pub(crate) const HOST_START_REFUSED: &str = "refused";
 
 #[derive(Serialize, Deserialize)]
 struct PreviousAdmission {
@@ -2369,8 +2370,8 @@ struct PreviousAdmission {
 }
 
 impl PreviousAdmission {
-    /// Keep only the fields the writing admission changed. A lost sandbox
-    /// strands that admission, and the next attempt must judge it again.
+    /// Keep only the fields the writing admission changed so a launch that
+    /// fails to take up the retained sandbox can require admission again.
     fn changed(mut before: Document, after: &Document) -> Self {
         let remove = after
             .keys()
@@ -3817,11 +3818,20 @@ pub(super) fn record_launch_outcome(
             let kept =
                 record::field::<String>(path, &intent.extra, KEPT_ROOT)?.filter(|_| sandbox_kept);
             let lane = lane_doc_mut(path, doc, index)?;
-            if r.observation
+            let start = r
+                .observation
                 .as_ref()
-                .and_then(|o| o.get("cause"))
-                .and_then(Value::as_str)
-                == Some(WRITING_RELAUNCH_SANDBOX_ABSENT)
+                .and_then(|o| o.get("host_start"))
+                .and_then(Value::as_str);
+            let start_failed = matches!(
+                start,
+                Some(HOST_START_REFUSED | crate::watch::hosted::ITEM_UNKNOWN)
+            );
+            // The hosted launch records a phase before asking for start or
+            // create. Before that point, or after a definitive start
+            // refusal, the next attempt must judge writing admission and
+            // find the retained sandbox again.
+            if (intent.phase.is_none() || start_failed)
                 && let Some(previous) =
                     record::field::<PreviousAdmission>(path, &intent.extra, WRITING_RELAUNCH)?
             {
