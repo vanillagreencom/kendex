@@ -414,18 +414,7 @@ fn group_leader(settings: &Settings) -> PathBuf {
 
 /// The classifier: harness-ci's wrapper where that sibling is installed,
 /// else change-scope's own.
-fn classifier(
-    settings: &Settings,
-    tools: Option<&PublicationTools>,
-) -> (PathBuf, Vec<&'static str>) {
-    if let Some(tools) = tools {
-        let arguments = if tools.wrapper {
-            vec!["--output", "/dev/null"]
-        } else {
-            Vec::new()
-        };
-        return (tools.classifier.clone(), arguments);
-    }
+fn classifier(settings: &Settings) -> (PathBuf, Vec<&'static str>) {
     let scripts = settings
         .scope_paths_cli
         .parent()
@@ -436,48 +425,6 @@ fn classifier(
         return (wrapper, vec!["--output", "/dev/null"]);
     }
     (scripts.join("change-scope"), Vec::new())
-}
-
-/// A bound worker reads the publication comparison with the publisher's
-/// programs while retaining the worker's execution context.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PublicationTools {
-    pub(crate) scope_paths_cli: PathBuf,
-    classifier: PathBuf,
-    wrapper: bool,
-}
-
-impl PublicationTools {
-    pub(crate) fn read(settings: &Settings, candidate: &Path) -> Result<Self> {
-        let absolute = |path: &Path| {
-            if path.is_absolute() {
-                return Ok(path.to_path_buf());
-            }
-            path.to_str()
-                .and_then(crate::ready::on_path)
-                .filter(|program| program.is_absolute())
-                .ok_or_else(Self::unreadable)
-        };
-        let (class, args) = classifier(settings, None);
-        let scope_paths_cli = absolute(&settings.scope_paths_cli)?;
-        let classifier = absolute(&class)?;
-        for program in [&scope_paths_cli, &classifier] {
-            let target = fs::canonicalize(program).map_err(|_| Self::unreadable())?;
-            if target.starts_with(candidate) || crate::ready::executable(&target).is_some() {
-                return Err(Self::unreadable());
-            }
-        }
-        Ok(Self {
-            scope_paths_cli,
-            classifier,
-            wrapper: !args.is_empty(),
-        })
-    }
-
-    fn unreadable() -> Error {
-        files::unread_value("publication-tools", "cause", "classifier-unreadable")
-    }
 }
 
 /// The result the publisher's readers give for the committed comparison.
@@ -492,12 +439,28 @@ impl PublicationScope {
     pub(crate) fn read(
         settings: &Settings,
         scratch: &Scratch,
-        publisher: &Path,
+        candidate: &Path,
         (head, base): (&str, &str),
-        tools: &PublicationTools,
         read_queue: bool,
         log: &mut String,
     ) -> Result<Self> {
+        let tool_unread =
+            || files::unread_value("publication-tools", "cause", "classifier-unreadable");
+        let publisher = &settings.roots.project;
+        for program in [&settings.scope_paths_cli, &classifier(settings).0] {
+            let absolute = if program.is_absolute() {
+                program.clone()
+            } else {
+                program
+                    .to_str()
+                    .and_then(crate::ready::on_path)
+                    .ok_or_else(tool_unread)?
+            };
+            let canonical = fs::canonicalize(absolute).map_err(|_| tool_unread())?;
+            if canonical.starts_with(candidate) || crate::ready::executable(&canonical).is_some() {
+                return Err(tool_unread());
+            }
+        }
         let refused = |cause| files::unread_value("publication-classification", "cause", cause);
         let tree = git(
             publisher,
@@ -514,16 +477,9 @@ impl PublicationScope {
         .map_err(|_| refused("tree-unreadable"))?
         .map(|tree| tree.trim().to_owned())
         .ok_or_else(|| refused("tree-unreadable"))?;
-        let classification = classify_commit(
-            settings,
-            scratch,
-            publisher,
-            (base, head, tree),
-            Some(tools),
-            &[],
-            log,
-        )
-        .map_err(|_| refused("paths-unreadable"))?;
+        let classification =
+            classify_commit(settings, scratch, publisher, (base, head, tree), &[], log)
+                .map_err(|_| refused("paths-unreadable"))?;
         if let Some(cause) = &classification.fallback {
             let cause = match cause.as_str() {
                 "classifier-absent"
@@ -550,7 +506,7 @@ impl PublicationScope {
             && !classification.docs_only
             && classification.queue_only != Some(false)
         {
-            queue_policy_at(settings, publisher, base, Some(tools), log).unwrap_or(None)
+            queue_policy_at(settings, publisher, base, log).unwrap_or(None)
         } else {
             None
         };
@@ -731,7 +687,6 @@ fn classify(
         scratch,
         worktree,
         (&base, &head, tree),
-        None,
         &store,
         log,
     )
@@ -746,7 +701,6 @@ fn classify_commit(
     scratch: &Scratch,
     worktree: &Path,
     (base, head, tree): (&str, &str, String),
-    tools: Option<&PublicationTools>,
     store: &[(&str, &OsStr)],
     log: &mut String,
 ) -> Result<Classified> {
@@ -758,7 +712,7 @@ fn classify_commit(
     let wt = worktree.display().to_string();
     // The classifier: one `change_class=<word>` line on stdout; its stderr
     // carries `class: class=X measured=Y` and the change's queue-only record.
-    let (program, extra) = classifier(settings, tools);
+    let (program, extra) = classifier(settings);
     let mut args: Vec<&str> = extra;
     args.extend([
         "--event",
@@ -1833,10 +1787,9 @@ fn queue_policy_at(
     settings: &Settings,
     worktree: &Path,
     sha: &str,
-    tools: Option<&PublicationTools>,
     log: &mut String,
 ) -> Result<Option<bool>> {
-    let (program, mut args) = classifier(settings, tools);
+    let (program, mut args) = classifier(settings);
     let wt = worktree.display().to_string();
     args.extend([
         "--event",
@@ -1881,7 +1834,6 @@ fn target_queue_only(
     worktree: &Path,
     target: &str,
     target_sha: &str,
-    tools: Option<&PublicationTools>,
     log: &mut String,
 ) -> Result<bool> {
     let commit = |rev: &str, log: &mut String| {
@@ -1899,7 +1851,7 @@ fn target_queue_only(
         ));
         return Ok(false);
     }
-    let Some(live) = queue_policy_at(settings, worktree, target_sha, tools, log)? else {
+    let Some(live) = queue_policy_at(settings, worktree, target_sha, log)? else {
         return Ok(false);
     };
     // Base freshness may have fetched a different branch. A policy change
@@ -1912,7 +1864,7 @@ fn target_queue_only(
     if cached == target_sha {
         return Ok(live);
     }
-    match queue_policy_at(settings, worktree, cached, tools, log)? {
+    match queue_policy_at(settings, worktree, cached, log)? {
         Some(policy) if policy == live => Ok(live),
         Some(_) => {
             log.push_str(&format!(
@@ -1922,6 +1874,14 @@ fn target_queue_only(
         }
         None => Ok(false),
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PublicationCiTarget<'a> {
+    pub repository: Option<&'a str>,
+    pub branch: &'a str,
+    pub base: &'a str,
+    pub queue_policy: Option<bool>,
 }
 
 /// Whether required CI validates the change: the context is declared,
@@ -1936,7 +1896,7 @@ fn ci_admission(
     worktree: &Path,
     branch_class: &Classified,
     may_defer_selector: bool,
-    pinned: Option<PinnedComparison<'_>>,
+    target: Option<PublicationCiTarget<'_>>,
     log: &mut String,
 ) -> Result<CiAdmission> {
     if settings.validate.delivery()? == crate::settings::Delivery::PushBase {
@@ -1945,8 +1905,8 @@ fn ci_admission(
     let Some(context) = &settings.validate.ci_context else {
         return Ok(CiAdmission::Fallback(CiFallback::SettingEmpty));
     };
-    let repository = match pinned {
-        Some(pin) => match pin.repository {
+    let repository = match target {
+        Some(target) => match target.repository {
             Some(repository) => Some(repository),
             None => return Ok(CiAdmission::Fallback(CiFallback::RulesUnread)),
         },
@@ -1973,11 +1933,11 @@ fn ci_admission(
     // for the round (no pull request, or only an earlier closed or merged
     // one), is read for its rules.
     let base = match view {
-        PrView::Open { base } if pinned.is_some_and(|target| target.branch() != base) => {
+        PrView::Open { base } if target.is_some_and(|target| target.branch != base) => {
             return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved));
         }
         PrView::Open { base } => base,
-        PrView::None if let Some(target) = pinned => target.branch().to_owned(),
+        PrView::None if let Some(target) = target => target.branch.to_owned(),
         PrView::None => match base_branch(settings, worktree, log)? {
             Some(branch) => branch,
             None => return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved)),
@@ -1993,7 +1953,7 @@ fn ci_admission(
     ) else {
         return Ok(CiAdmission::Fallback(CiFallback::RulesUnread));
     };
-    if pinned.is_some_and(|target| target.base != target_sha) {
+    if target.is_some_and(|target| target.base != target_sha) {
         return Ok(CiAdmission::Fallback(CiFallback::RulesUnread));
     }
     // Queue-only work is proved only by the merge queue's required run.
@@ -2014,16 +1974,16 @@ fn ci_admission(
     // but it does not change the CI event already selected above.
     let preview_only = merge_group
         && may_defer_selector
-        && pinned.map_or_else(
+        && target.map_or_else(
             || {
-                target_queue_only(settings, worktree, &base, &target_sha, None, log).unwrap_or_else(
+                target_queue_only(settings, worktree, &base, &target_sha, log).unwrap_or_else(
                     |error| {
                         log.push_str(&format!("{error}\n"));
                         false
                     },
                 )
             },
-            |pin| pin.scope.queue_policy == Some(true),
+            |target| target.queue_policy == Some(true),
         );
     Ok(CiAdmission::Admitted {
         event: if merge_group {
@@ -2042,30 +2002,27 @@ fn admitted_conflict_range(admission: &CiAdmission, base: &str) -> bool {
         if event == "merge_group" && target_sha == base)
 }
 
-/// Recheck queue admission over the whole candidate against its pinned base.
-pub(crate) fn conflict_range_admitted(
+/// Recheck CI over the conflict candidate in the repository receiving it.
+pub(crate) fn conflict_ci_admitted(
     settings: &Settings,
     worktree: &Path,
     head: &str,
-    base: &str,
+    target: PublicationCiTarget<'_>,
     env: &Env,
-) -> Result<bool> {
-    if settings.validate.selection_cmd.is_some() || settings.validate.range_cmd.is_none() {
-        return Ok(false);
-    }
+) -> Result<Option<String>> {
     let mut log = String::new();
     let class = classify(
         settings,
         &Scratch::new(env)?,
         worktree,
-        Some(base),
+        Some(target.base),
         head,
         &mut log,
     )?;
-    Ok(admitted_conflict_range(
-        &ci_admission(settings, worktree, &class, false, None, &mut log)?,
-        base,
-    ))
+    match ci_admission(settings, worktree, &class, false, Some(target), &mut log)? {
+        CiAdmission::Admitted { event, .. } => Ok(Some(event)),
+        CiAdmission::Fallback(_) => Ok(None),
+    }
 }
 
 // --- The resolved run ------------------------------------------------------------
@@ -2203,23 +2160,7 @@ fn settle(
     let pinned_class = pinned
         .map(|pin| -> Result<_> {
             pin.clean_tree(worktree, &mut log)?;
-            let effective = PublicationScope::read(
-                settings,
-                scratch,
-                pin.publisher,
-                (pin.head, pin.base),
-                pin.tools,
-                !pin.direct && pin.repository.is_some(),
-                &mut log,
-            )?;
-            if effective != *pin.scope {
-                return Err(files::unread_value(
-                    "publication-classification",
-                    "cause",
-                    "scope-changed",
-                ));
-            }
-            Ok(effective.classification)
+            Ok(pin.scope.classification.clone())
         })
         .transpose()?;
     let pinned_comparison = req.restack_conflict || source.is_publication();
@@ -2308,7 +2249,12 @@ fn settle(
             worktree,
             &branch,
             may_defer_selector,
-            pinned,
+            pinned.map(|pin| PublicationCiTarget {
+                repository: pin.repository,
+                branch: pin.branch(),
+                base: pin.base,
+                queue_policy: pin.scope.queue_policy,
+            }),
             &mut log,
         )?;
         match admission {
@@ -2665,8 +2611,6 @@ pub(crate) struct PinnedComparison<'a> {
     pub base: &'a str,
     pub binding: &'a crate::state::PublicationBindingId,
     pub direct: bool,
-    pub tools: &'a PublicationTools,
-    pub publisher: &'a Path,
     pub scope: &'a PublicationScope,
     pub repository: Option<&'a str>,
 }

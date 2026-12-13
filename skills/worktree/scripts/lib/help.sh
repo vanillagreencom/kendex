@@ -40,6 +40,8 @@ Commands:
                    refuses (worktree-unpushed-unreadable)
   push [ID|PATH]   Push the worktree branch, rebasing it where the base needs
                    it (push --help)
+  publication-target PATH MODE
+                   Report the bound base and publication expectation as JSON
   fix-links        Restore configured symlinks in a worktree (fix-links --help)
   repair-links     Git-hook-driven variant of fix-links that never destroys
                    untracked data (fix-links --help)
@@ -726,10 +728,11 @@ print_push_help() {
   cat <<'EOF'
 Usage: worktree push [ID|/path] [--set-upstream|-u] [--no-rebase] [--expect-base BASE_OID]
        worktree push [ID|/path] --preserve-head
-       worktree push [ID|/path] --publish-candidate HEAD_OID BASE_OID [-u] [--expect-base BASE_OID]
+       worktree push [ID|/path] --publish-candidate HEAD_OID BASE_OID [-u]
        worktree push [ID|/path] --checkpoint-ref REF HEAD_OID --record-attempt FILE
        worktree push [ID|/path] --prepare-base [--message-file FILE] [--expect-base BASE_OID]
-       worktree push [ID|/path] --to-base BASE_OID [--expect-base BASE_OID]
+       worktree push [ID|/path] --to-base BASE_OID [--expect-head HEAD_OID]
+       worktree publication-target /path branch|prepare-base|to-base
 
 Branch preservation: --preserve-head publishes the exact checked-out item
 commit to the same branch on origin without rebasing or changing tracking.
@@ -738,6 +741,13 @@ under its exact saved remote lease. Without that authorization Git requires
 a fast-forward or an absent branch. This form takes no other push options.
 
 Managed attempt capability: shared-check-v1.
+Run publication-target from the publisher's checkout to read the bound
+repository, tracking ref, base OID and publication expectation. The
+prepare-base mode has no send expectation. Pass the selected OID with
+--expect-base and the send expectation with --expect-publication. Worktree
+refuses a changed plan before transport. The GitHub default branch comes
+from the bound fetch repository unless WORKTREE_DEFAULT_BRANCH is set.
+
 Managed publication can pass --record-attempt FILE with an absolute path.
 Worktree writes a versioned JSON record with the publisher PID before preparation.
 Before transport it adds the effective push URLs without credentials, destination
@@ -808,14 +818,18 @@ Uses BOT_REMOTE_NAME from project config if set, otherwise falls back to
 origin. The auto-rebase fetches origin/<default> first; on a branch other
 than <default>, a fetch that fails refuses the push
 ('worktree-push-base-fetch-failed', git's output below it) rather than
-reading the branch against a stale base. A push of <default> itself reads no
-base unless --expect-base is given.
+reading the branch against a stale base. Guarded branch publication requires
+an item branch.
 
-With --expect-base, export WORKTREE_DEFAULT_BRANCH to name the base branch.
-Worktree fetches that branch from origin and checks the full BASE_OID before
-any rebase, fold or push. This check also runs with --no-rebase and in a
-remote-work claim. With --publish-candidate or --to-base, pass the same base
-commit to both options.
+With --expect-base, Worktree fetches the bound base branch and checks the
+full BASE_OID before any rebase, fold or push. This check also runs with
+--no-rebase and in a remote-work claim. Candidate and prepared-base sends
+use their mandatory base OID. Any additional --expect-base must match it.
+Guarded sends require every effective push destination to match the base
+repository and use the checked endpoints. They send only the selected
+branch ref, with submodule recursion and tag following disabled. The binding
+supports local Git repositories and public GitHub endpoints. Supply
+credentials through Git authentication.
 
 Remote-work claim: a worktree created with --no-checkout keeps that mode
 until 'create --reuse' or 'create --restack' checks out its files for local

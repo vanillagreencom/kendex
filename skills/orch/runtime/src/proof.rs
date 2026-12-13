@@ -95,14 +95,14 @@ fn read(
 ) -> Result<ProofRead> {
     let mut stages = snapshot.view::<ItemState>(path)?.stages;
     if unbound_publication {
-        // A failed run still voids older proof. Only positive evidence is
-        // reserved for the caller that presents its binding.
+        // A failed local run still voids older proof. CI can authorize
+        // only the publication whose repository and base admitted it.
         stages.retain_mut(|stage| {
-            if stage
-                .proof
-                .as_ref()
-                .is_none_or(|proof| proof.publication_binding.is_none())
-            {
+            if stage.proof.as_ref().is_none_or(|proof| {
+                proof.publication_binding.is_none()
+                    && proof.mode != crate::state::ValidateMode::Ci
+                    && proof.queue_deferred.is_none()
+            }) {
                 return true;
             }
             // Keep failed bound attempts for the void check, without letting
