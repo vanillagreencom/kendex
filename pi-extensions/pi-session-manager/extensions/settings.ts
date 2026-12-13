@@ -1,5 +1,5 @@
-import { join, resolve } from "node:path";
-import { piSettingsPaths, readPackageConfig, readSettingsFiles } from "./package-config.js";
+import { isAbsolute, join, resolve } from "node:path";
+import { expandHome, piSettingsPaths, readPackageConfig, readSettingsFiles } from "./package-config.js";
 import { resolveSettingsRelativePath } from "./paths.js";
 import { DEFAULT_SHORTCUT, PACKAGE_ID, type Scope, type SortMode, type kendexConfig } from "./types.js";
 
@@ -51,7 +51,10 @@ export function configuredSessionDir(cwd: string): string | undefined {
 	for (const file of readSettingsFiles(piSettingsPaths(cwd))) {
 		if (file.kind !== "parsed") continue;
 		const sessionDir = file.settings.sessionDir;
-		if (typeof sessionDir === "string" && sessionDir.trim()) configured = resolveSettingsRelativePath(sessionDir, file.path);
+		if (typeof sessionDir !== "string" || !sessionDir.trim()) continue;
+		const expanded = expandHome(sessionDir.trim());
+		// Pi opens relative session directories from the checkout.
+		configured = isAbsolute(expanded) ? expanded : resolve(cwd, expanded);
 	}
 	return configured;
 }
