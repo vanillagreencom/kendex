@@ -2361,6 +2361,7 @@ const KEPT_ROOT: &str = "kept_mail_root";
 /// An admitted hosted writing relaunch needs its retained sandbox.
 pub(crate) const WRITING_RELAUNCH: &str = "writing_relaunch_admission";
 pub(crate) const WRITING_RELAUNCH_SANDBOX_ABSENT: &str = "writing-relaunch-sandbox-absent";
+pub(crate) const HOST_START_REFUSED: &str = "refused";
 
 #[derive(Serialize, Deserialize)]
 struct PreviousAdmission {
@@ -3817,17 +3818,20 @@ pub(super) fn record_launch_outcome(
             let kept =
                 record::field::<String>(path, &intent.extra, KEPT_ROOT)?.filter(|_| sandbox_kept);
             let lane = lane_doc_mut(path, doc, index)?;
-            let sandbox_absent = r
+            let start = r
                 .observation
                 .as_ref()
-                .and_then(|o| o.get("cause"))
-                .and_then(Value::as_str)
-                == Some(WRITING_RELAUNCH_SANDBOX_ABSENT);
+                .and_then(|o| o.get("host_start"))
+                .and_then(Value::as_str);
+            let start_failed = matches!(
+                start,
+                Some(HOST_START_REFUSED | crate::watch::hosted::ITEM_UNKNOWN)
+            );
             // The hosted launch records a phase before asking for start or
-            // create. A failure before that point, including an unread
-            // inventory, leaves the next attempt responsible for both
-            // writing admission and finding the retained sandbox.
-            if (intent.phase.is_none() || sandbox_absent)
+            // create. Before that point, or after a definitive start
+            // refusal, the next attempt must judge writing admission and
+            // find the retained sandbox again.
+            if (intent.phase.is_none() || start_failed)
                 && let Some(previous) =
                     record::field::<PreviousAdmission>(path, &intent.extra, WRITING_RELAUNCH)?
             {

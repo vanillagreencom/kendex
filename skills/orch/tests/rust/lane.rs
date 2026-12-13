@@ -4863,10 +4863,21 @@ esac
         let closed = effect_report(&runner.op_fleet(&retire(item, "restart-recovery", false)));
         assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
         if promotes {
+            git(&worktree, &["config", "diff.relative", "true"]);
+            git(&worktree, &["config", "diff.ignoreSubmodules", "all"]);
             let range = format!("origin/main...{branch}");
             let paths = git(
-                &worktree,
-                &["diff", "--no-renames", "--name-only", "-z", &range, "--"],
+                &worktree.join("docs"),
+                &[
+                    "diff",
+                    "--no-relative",
+                    "--ignore-submodules=none",
+                    "--no-renames",
+                    "--name-only",
+                    "-z",
+                    &range,
+                    "--",
+                ],
             );
             let saved: Vec<_> = paths.split_terminator('\0').collect();
             assert_eq!(saved, ["LICENSE", path, moved, old]);
@@ -4961,10 +4972,15 @@ case "$1" in
     case "$(cat '{inventory_mode}')" in
       failed) exit 1 ;;
       empty) exit 0 ;;
-      listed) printf 'o/r/KEN-1\tstopped\t1h\tlane-o-r-ken-1\n' ;;
+      busy|listed) printf 'o/r/KEN-1\tstopped\t1h\tlane-o-r-ken-1\n' ;;
       *) exit 2 ;;
     esac ;;
-  start) printf '%s\n' 'lane-host-fixture: item-unknown item=KEN-1' >&2; exit 1 ;;
+  start)
+    case "$(cat '{inventory_mode}')" in
+      busy) printf '%s\n' 'lane-host-fixture: host-busy count=1 cap=1 verb=start item=KEN-1' >&2 ;;
+      *) printf '%s\n' 'lane-host-fixture: item-unknown item=KEN-1' >&2 ;;
+    esac
+    exit 1 ;;
   *) exec '{original}' "$@" ;;
 esac
 "#,
@@ -5005,6 +5021,17 @@ esac
                 "launch-overlap"
             );
             runner.write_fleet(&after_failure);
+
+            std::fs::write(&inventory_mode, "busy").unwrap();
+            let refused = effect_report(&runner.op_fleet(&writing));
+            assert_eq!(refused["intent"]["outcome"], "failed", "{refused}");
+            assert!(
+                refused["intent"]["observation"]["cause"]
+                    .as_str()
+                    .is_some_and(|cause| cause.starts_with("host-start-failed ")),
+                "{refused}"
+            );
+            assert_read_only(&runner.fleet()["lanes"][0]);
 
             for (mode, host_start) in [("empty", Value::Null), ("listed", json!("item-unknown"))] {
                 std::fs::write(&inventory_mode, mode).unwrap();

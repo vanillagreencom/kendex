@@ -33,7 +33,8 @@ use super::{Run, Target, fleet_tmux_session, lane_for_intent, pane_harness, refu
 use crate::error::{Error, Result};
 use crate::marker;
 use crate::ops::lane::{
-    COPILOT_LAUNCH, PI_SESSION_DIR, PRIVATE_SETTINGS_BINDS, TMUX_LAUNCH_ROUTE, TmuxLaunchRoute,
+    COPILOT_LAUNCH, HOST_START_REFUSED, PI_SESSION_DIR, PRIVATE_SETTINGS_BINDS, TMUX_LAUNCH_ROUTE,
+    TmuxLaunchRoute,
 };
 use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch};
 use crate::policy::{Stage, Stages};
@@ -1753,7 +1754,11 @@ fn hosted_launch(
             }
             Ok(hosted::Started::Unknown) => relaunch = false,
             Err(hosted::Asked::Failed(cause)) => {
-                return failed(operation, &format!("host-start-failed {cause}"));
+                let mut outcome = failed(operation, &format!("host-start-failed {cause}"))?;
+                if sandbox.writing_relaunch {
+                    outcome.annotate("host_start", json!(HOST_START_REFUSED));
+                }
+                return Ok(outcome);
             }
             Err(hosted::Asked::Unknown(cause)) => {
                 return Ok(preparing_held(operation, HOST_START, provider, &cause));
