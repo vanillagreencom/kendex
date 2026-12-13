@@ -55,7 +55,8 @@ cat > "$TMP_ROOT/bin/gh" <<'SH'
 #!/usr/bin/env bash
 case "$*" in
   "auth status") exit 0 ;;
-  "api user --include --jq .login") printf 'HTTP/2 200 OK\n\nfixture\n' ;;
+  "api user --include --jq .login"|"api user --include --jq .login --hostname github.com")
+    printf 'HTTP/2 200 OK\n\nfixture\n' ;;
   "api --hostname github.com repos/o/r/pulls/42")
     jq -cn --arg head "$GH_PR_HEAD" --arg ref "${GH_PR_BRANCH:-ken-1}" '{number:42,state:"closed",title:"Fix",body:null,
       merged_at:null,merge_commit_sha:null,author_association:"OWNER",user:null,

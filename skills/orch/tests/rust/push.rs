@@ -447,6 +447,12 @@ mod numbered_branch {
                 Some("push-destination-mismatch"),
             ),
             (
+                "push-host",
+                Some("o/r"),
+                "ken-1",
+                Some("push-destination-mismatch"),
+            ),
+            (
                 "remote-helper",
                 Some("o/r"),
                 "ken-1",
@@ -460,7 +466,11 @@ mod numbered_branch {
                 "github.com"
             };
             let url = format!("https://{host}/o/r.git");
-            let other = format!("https://{host}/o/other.git");
+            let other = if row == "push-host" {
+                "https://github.example/o/r.git".to_owned()
+            } else {
+                format!("https://{host}/o/other.git")
+            };
             let worktree = if row == "main" {
                 git(&repo.wt, &["switch", "--detach"]);
                 git(&repo.main, &["switch", "ken-1"]);
@@ -496,6 +506,8 @@ mod numbered_branch {
                     &repo.main,
                     &["remote", "set-url", "--add", "--push", "origin", &url],
                 );
+            }
+            if matches!(row, "push-url" | "push-host") {
                 git(
                     &repo.main,
                     &["remote", "set-url", "--add", "--push", "origin", &other],
@@ -554,7 +566,16 @@ exec '{native_git}' "$@"
                 r#"#!/bin/sh
 root=${0%/*}
 case "$*" in
-  'auth status') [ "$FIXTURE_PRIVATE_CREDENTIAL" = false ]; exit $? ;;
+  'auth status')
+    if [ "$FIXTURE_HOST" = github.example ]; then
+      printf '%s\n' 'github.com: the saved login is invalid.' >&2
+      exit 1
+    fi
+    [ "$FIXTURE_PRIVATE_CREDENTIAL" = false ]; exit $? ;;
+  "api user --include --jq .login --hostname $FIXTURE_HOST")
+    [ "$GH_HOST" = "$FIXTURE_HOST" ] && [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ] || exit 4
+    [ "$FIXTURE_PRIVATE_CREDENTIAL" = false ] || exit 4
+    printf 'HTTP/2 200 OK\n\nfixture\n'; exit 0 ;;
   'api user --include --jq .login')
     [ "$FIXTURE_PRIVATE_CREDENTIAL" = false ] || [ "${GH_TOKEN:-}" = fixture-publisher-token ] || exit 4
     printf 'HTTP/2 200 OK\n\nfixture\n'; exit 0 ;;

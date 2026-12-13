@@ -1207,13 +1207,15 @@ fn check_branch_pull(
         ("GH_REPO".into(), "".into()),
         ("GITHUB_REPOSITORY".into(), "".into()),
     ];
-    let mut credentials =
-        crate::watch::github::select_sign_in(publisher, &scope).map_err(|error| match error {
-            Error::Runtime(ref error) if host::reached_deadline(error) => {
-                refused("credentials-timeout")
-            }
-            _ => refused("credentials-unread"),
-        })?;
+    let mut credentials = crate::watch::github::select_sign_in_for_host(
+        publisher, &scope, hostname,
+    )
+    .map_err(|error| match error {
+        Error::Runtime(ref error) if host::reached_deadline(error) => {
+            refused("credentials-timeout")
+        }
+        _ => refused("credentials-unread"),
+    })?;
     credentials.extend(scope);
     let gh = crate::verify::Gh::with_env(Path::new("gh"), credentials)
         .tagged(TAG)

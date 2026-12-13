@@ -248,22 +248,44 @@ pub fn select_sign_in(project: &Path, current: &[(String, OsString)]) -> Result<
     select_sign_in_bounded(project, current, GH_AUTH_LADDER_TIMEOUT)
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the watch's run of the github skill's credential ladder through the one runner, at its start and on a refused sign-in"
-)]
+pub(crate) fn select_sign_in_for_host(
+    project: &Path,
+    current: &[(String, OsString)],
+    hostname: &str,
+) -> Result<Credential> {
+    run_sign_in_ladder(project, current, GH_AUTH_LADDER_TIMEOUT, Some(hostname))
+}
+
 fn select_sign_in_bounded(
     project: &Path,
     current: &[(String, OsString)],
     bound: Duration,
 ) -> Result<Credential> {
+    run_sign_in_ladder(project, current, bound, None)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the watch's run of the github skill's credential ladder through the one runner, at its start and on a refused sign-in"
+)]
+fn run_sign_in_ladder(
+    project: &Path,
+    current: &[(String, OsString)],
+    bound: Duration,
+    hostname: Option<&str>,
+) -> Result<Credential> {
     let env = credential_env(current);
+    let project_root = project.display().to_string();
+    let mut args = vec!["--project", project_root.as_str()];
+    if let Some(hostname) = hostname {
+        args.extend(["--hostname", hostname]);
+    }
     let out = agent_runtime::host::run_tagged_in(
         "watch",
         "gh-auth-ladder",
         &project.join(GH_AUTH_LADDER),
         "select",
-        &["--project", &project.display().to_string()],
+        &args,
         agent_runtime::host::Place {
             cwd: None,
             env: &env,

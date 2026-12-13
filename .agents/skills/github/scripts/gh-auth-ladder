@@ -10,7 +10,7 @@
 # one.
 #
 # Usage:
-#   gh-auth-ladder --project ROOT
+#   gh-auth-ladder --project ROOT [--hostname HOST]
 #       ROOT is the project whose env files hold GH_BOT_TOKEN. Prints two
 #       lines, `GH_TOKEN=VALUE` and `GITHUB_TOKEN=VALUE`, the two variables as
 #       the ladder leaves them; an empty VALUE is a variable the caller unsets.
@@ -19,6 +19,8 @@
 #       [keyring=CLASS] bot-token=CLASS`, each source tried with the class
 #       of its failure: absent, expired, refused or unreadable, keyring only
 #       where it was asked; 3 usage.
+#       HOST scopes the credential checks to that GitHub instance. The saved
+#       login probe checks the active account on HOST.
 #       Worker App mode probes the managed dispatcher. On success it prints
 #       empty token assignments, and gh reads the current Fleet export on
 #       each call. A failed worker probe exits 2 without printing assignments.
@@ -30,14 +32,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 usage() { sed -n '/^# Usage:/,/^#   gh-auth-ladder --help$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 PROJECT=""
+SAVED_LOGIN_HOST=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --project) [[ -n "${2:-}" ]] || { echo 'gh-auth-ladder: usage option=--project' >&2; exit 3; }; PROJECT="$2"; shift 2 ;;
+    --hostname) [[ -n "${2:-}" ]] || { echo 'gh-auth-ladder: usage option=--hostname' >&2; exit 3; }; SAVED_LOGIN_HOST="$2"; shift 2 ;;
     --help | -h | help) usage; exit 0 ;;
     *) echo "gh-auth-ladder: usage option=$1" >&2; exit 3 ;;
   esac
 done
 [[ -n "$PROJECT" ]] || { echo 'gh-auth-ladder: usage option=--project' >&2; exit 3; }
+[[ -z "$SAVED_LOGIN_HOST" ]] || export GH_HOST="$SAVED_LOGIN_HOST"
 
 # shellcheck source=lib/gh-auth.sh
 source "$SCRIPT_DIR/lib/gh-auth.sh"
@@ -52,7 +57,7 @@ fi
 auth_status() {
   local status=0
   kendex_github_has_env_token || {
-    kendex_github_keyring_auth_status
+    kendex_github_keyring_auth_status "$SAVED_LOGIN_HOST"
     return
   }
   kendex_github_token_auth_status || status=$?
@@ -82,7 +87,7 @@ refuse() { # BOT_TOKEN_CLASS
 ENV_CLASS=absent
 ENV_HELD=""
 kendex_github_has_env_token && ENV_HELD=1
-kendex_github_sanitize_gh_env
+kendex_github_sanitize_gh_env "$SAVED_LOGIN_HOST"
 if ! auth_status; then
   [[ -z "$ENV_HELD" ]] || ENV_CLASS="$(failure_class "${KENDEX_GITHUB_TOKEN_AUTH_FAILURE:-unknown}")"
   unset GH_TOKEN GITHUB_TOKEN KENDEX_GITHUB_TOKEN_AUTH_FAILURE
