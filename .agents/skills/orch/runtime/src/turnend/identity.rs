@@ -4,22 +4,26 @@
 //! a mailbox a repository commits never poses as a lane; the marker's
 //! spelling and its reader are `marker`'s.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::ReadDir;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use agent_runtime::effects::Target;
+use agent_runtime::harness::Harness as NativeHarness;
 use agent_runtime::host::{self, Place};
 use agent_runtime::journal::Env;
-use agent_runtime::process::Identity;
-use agent_runtime::reading::Reading;
+use agent_runtime::process::{self, Identity};
+use agent_runtime::reading::{Reading, Unreadable};
 use agent_runtime::record::Locking;
+use agent_runtime::{group, rows};
 
-use super::answer::Said;
-use super::marks;
+use super::answer::{Harness, Said};
 use super::payload::{Caller, Payload};
 use super::{Answer, Arm, Flow, Turn, Vars};
+use super::{marks, model};
 use crate::marker;
 use crate::ops::store::{self, Write};
 use crate::send;
@@ -220,12 +224,11 @@ impl Lane {
     /// record's launch process stands on the call's ancestor chain with no
     /// other harness process between and still runs, so a native session
     /// change in that process keeps the lane's mail and a job the lead's
-    /// shell started gets none. A record naming no session, no fleet record
-    /// and no record for the item leave the call the lead's, since the
-    /// launch binds it; a launch naming no process while the record names a
-    /// session is a relaunch in flight, whose mail waits for its confirm. A
-    /// process table that cannot be read leaves the call the lead's, noted,
-    /// so a host fault never silences the lane. The lead's own session start
+    /// shell started gets none. Hosted Claude and Codex launches record
+    /// their lead on the worker, where fleet state may be absent. Before a
+    /// fleet binds a native session, its recorded Claude or Codex process
+    /// can already identify the lead. A relaunch with a recorded session
+    /// and no process waits for confirmation. The lead's own session start
     /// from a cleared session is kept on the item record for the watch to
     /// bind the lane record to.
     pub(super) fn seat(&self, turn: &mut Turn, vars: &Vars, payload: &Payload) -> Flow<Seat> {
@@ -234,6 +237,19 @@ impl Lane {
         };
         if !self.launched(turn)? {
             return Ok(Seat::Lead);
+        }
+        // A model switch has its own predecessor check and diagnostics.
+        let native = matches!(turn.harness, Harness::Claude | Harness::Codex)
+            && turn.arm != Some(Arm::ModelSwitch);
+        if native {
+            match hosted_seat(self, turn, vars) {
+                Ok(Some(seat)) => return Ok(seat),
+                Ok(None) => {}
+                Err(cause) => {
+                    turn.note(&Said::LaneLeadUnjudged, &cause);
+                    return Ok(Seat::Elsewhere);
+                }
+            }
         }
         let settings = match marks::marks_settings(turn, &self.root, vars.private_env) {
             Ok(settings) => settings,
@@ -244,28 +260,30 @@ impl Lane {
             Ok(None) => return Ok(Seat::Lead),
             Err(e) => return Ok(Seat::Unread(e.to_string())),
         };
-        let Some(bound) = record
-            .session_id
-            .as_deref()
-            .filter(|bound| !bound.is_empty())
-        else {
-            return Ok(Seat::Lead);
-        };
-        if bound == payload.session {
+        let bound = record.session_id.as_deref().filter(|id| !id.is_empty());
+        if bound == Some(payload.session.as_str()) || (bound.is_none() && !native) {
             return Ok(Seat::Lead);
         }
         let Some(served) = send::lead_call(&settings, &record) else {
-            return Ok(Seat::Elsewhere);
+            return Ok(if bound.is_none() {
+                Seat::Lead
+            } else {
+                Seat::Elsewhere
+            });
         };
         let launch = match served {
             Reading::Live(launch) => launch,
             Reading::Gone => return Ok(Seat::Elsewhere),
+            Reading::Unreadable { cause } if bound.is_none() => {
+                turn.note(&Said::LaneLeadUnjudged, cause);
+                return Ok(Seat::Elsewhere);
+            }
             Reading::Unreadable { cause } => {
                 turn.note(&Said::LaneProcess(cause), "");
                 return Ok(Seat::Lead);
             }
         };
-        if cleared_start(turn, payload) && !payload.session.is_empty() {
+        if bound.is_some() && cleared_start(turn, payload) && !payload.session.is_empty() {
             rebind(turn, &settings, &self.root, item, &payload.session, &launch);
         }
         Ok(Seat::Lead)
@@ -313,6 +331,94 @@ impl Lane {
             }
         }
     }
+}
+
+fn hosted_seat(lane: &Lane, turn: &mut Turn, vars: &Vars) -> Result<Option<Seat>, String> {
+    let Some(model::HostedLaunch { file, .. }) = model::hosted_launch(lane)? else {
+        return Ok(None);
+    };
+    let Some(leader) = group::read(&file).map_err(|error| error.to_string())? else {
+        return Ok(Some(Seat::Elsewhere));
+    };
+    let settings = marks::marks_settings(turn, &lane.root, vars.private_env)?;
+    let lead = served_by_hosted_lead(&settings, &leader).map_err(|error| error.cause.to_owned())?;
+    Ok(Some(if lead { Seat::Lead } else { Seat::Elsewhere }))
+}
+
+/// The provider's recorded Bash may exec the harness or keep it as a child.
+/// The last harness found walking from the hook back to that launch is the
+/// lead. The strict reader checks whether two adjacent harness names are
+/// an installed Node launcher and its own native process.
+/// A nested caller can use a different harness from its lead, so configured
+/// executable names count for every harness.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read the hosted hook or session command's ancestry and verify the launch identity; this path signals nothing"
+)]
+pub(super) fn served_by_hosted_lead(
+    settings: &Settings,
+    launch: &Identity,
+) -> Result<bool, Unreadable> {
+    let binaries = settings
+        .engine
+        .harness_binaries
+        .get()
+        .map_err(|_| Unreadable {
+            cause: "harness-binaries-invalid",
+        })?;
+    let is_harness = |name: &str| {
+        NativeHarness::ALL.iter().any(|harness| {
+            let program = binaries.get(harness).map(PathBuf::as_path);
+            harness.owns_process_of(program, name)
+        })
+    };
+    let table = process::table()?;
+    let by_pid: HashMap<_, _> = table.iter().map(|row| (row.pid, row)).collect();
+    let mut pid = std::os::unix::process::parent_id();
+    let mut lead: Option<&process::Row> = None;
+    let mut possible_node_launch = false;
+    for _ in 0..64 {
+        let Some(row) = by_pid.get(&pid).filter(|_| pid > 1) else {
+            break;
+        };
+        if is_harness(&row.name)
+            && let Some(inner) = lead.replace(row)
+        {
+            if possible_node_launch || inner.ppid != row.pid {
+                break;
+            }
+            possible_node_launch = true;
+        }
+        if pid == launch.pid {
+            let Some(lead) = lead else {
+                break;
+            };
+            if possible_node_launch && !rows::served_by_here(lead.pid, &is_harness)? {
+                break;
+            }
+            return match process::still_runs(launch) {
+                Reading::Live(_) => Ok(true),
+                Reading::Gone => Ok(false),
+                Reading::Unreadable { cause } => Err(Unreadable { cause }),
+            };
+        }
+        pid = row.ppid;
+    }
+    Ok(false)
+}
+
+pub(super) fn served_by_harness(
+    settings: &Settings,
+    harness: NativeHarness,
+    pid: u32,
+) -> Result<bool, Unreadable> {
+    let target = Target::new(&settings.engine.harness_binaries, harness).ok();
+    rows::served_by_here(pid, &|name| {
+        NativeHarness::ALL
+            .iter()
+            .any(|harness| harness.owns_process(name))
+            || target.as_ref().is_some_and(|target| target.owns(name))
+    })
 }
 
 fn marked_item(turn: &mut Turn, common: Option<&Path>, root: &Path) -> Flow<Option<String>> {

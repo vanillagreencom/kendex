@@ -9,7 +9,7 @@
 //! record, which its lane may write: the check, the handoff its replacement
 //! resumes from and the start mark, from which the watch's lane pass starts
 //! the fleet's recovery. A hosted lane, which no fleet record names, is
-//! judged only where its turn end is its recorded process group's: the
+//! judged only where its recorded lead serves the turn end: the
 //! check, the start mark and the handoff on its item record, then its
 //! predecessor stop's job.
 
@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 
 use super::agents;
 use super::answer::{self, Harness, Hosted, Recovered, Said};
-use super::identity::Lane;
+use super::identity::{Lane, served_by_hosted_lead};
 use super::marks;
 use super::payload::Payload;
 use super::role::{Binding, Identity, Kind};
@@ -367,8 +367,12 @@ pub(super) struct HostedCaller {
     pub leader: agent_runtime::process::Identity,
 }
 
-/// The hosted launch, only when its live recorded group serves this caller.
-pub(super) fn hosted_caller(lane: &Lane) -> Result<Option<HostedCaller>, String> {
+pub(super) struct HostedLaunch {
+    record: serde_json::Map<String, Value>,
+    pub file: PathBuf,
+}
+
+pub(super) fn hosted_launch(lane: &Lane) -> Result<Option<HostedLaunch>, String> {
     let Some(record) = launch_record(lane)? else {
         return Ok(None);
     };
@@ -378,6 +382,14 @@ pub(super) fn hosted_caller(lane: &Lane) -> Result<Option<HostedCaller>, String>
     if !std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()) {
         return Err(format!("{}: no regular identity file", file.display()));
     }
+    Ok(Some(HostedLaunch { record, file }))
+}
+
+/// The hosted launch, only when its live recorded group serves this caller.
+pub(super) fn hosted_caller(lane: &Lane) -> Result<Option<HostedCaller>, String> {
+    let Some(HostedLaunch { record, file }) = hosted_launch(lane)? else {
+        return Ok(None);
+    };
     let reading = agent_runtime::group::reading(&file, Some(std::process::id()))
         .map_err(|e| e.to_string())?;
     if reading["reading"] != "live" || reading["member"] != true {
@@ -808,11 +820,7 @@ impl Switch<'_> {
 
     /// A lane no fleet record names, read before anything is written: a
     /// hosted lane on its host, whose launch record names the group its
-    /// launch recorded, judged only where this turn end is that group's
-    /// (`group::reading`'s member rule), with the item record its check,
-    /// start mark, handoff and stop are kept on. `None` for a lane whose
-    /// launch record names no identity file, which nothing here recovers;
-    /// each read that fails is told once through the item's slot.
+    /// launch recorded. Only the lead can change the item or start its stop.
     fn hosting(&self, turn: &mut Turn, lane: &Lane) -> Flow<Option<Hosting>> {
         let HostedCaller {
             record,
@@ -827,6 +835,17 @@ impl Switch<'_> {
                     .map(|()| None);
             }
         };
+        match served_by_hosted_lead(&self.settings, &leader) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(unread) => {
+                return Err(handed(
+                    turn,
+                    &Said::ModelUnavailable("launch-unread"),
+                    unread.cause,
+                ));
+            }
+        }
         if self.session.is_empty() {
             return self.unavailable(turn, "launch-unbound", "").map(|()| None);
         }

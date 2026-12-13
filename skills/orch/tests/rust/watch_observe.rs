@@ -17092,7 +17092,41 @@ fn local_restack_observation_and_delivery_follow_the_exported_state_directory() 
     .unwrap();
     fixture.state = state;
     fixture.op(json!({"mode":"check-live-round","landing":true}));
-    fixture.stop();
+    // This hook runs outside the stand-in's pane. Bind it by native session.
+    let session = "5cb5489b-5f16-4ced-89dc-25f1455e6f1f";
+    let mut fleet_record = fixture.fleet.runner.fleet();
+    fleet_record["lanes"][0]["session_id"] = json!(session);
+    fixture.fleet.runner.write_fleet(&fleet_record);
+    let payload = fixture.tree.join("tmp/hook-input.json");
+    std::fs::write(
+        &payload,
+        json!({"hook_event_name":"Stop","session_id":session,"stop_hook_active":false}).to_string(),
+    )
+    .unwrap();
+    let stop = isolated()
+        .args(["turn-end", "--hook-dir"])
+        .arg(fixture.tree.join(".codex/hooks"))
+        .env("ORCH_STATE_DIR", &fixture.state)
+        .env("LANE_MAIL_ITEM", "KEN-1")
+        .env("LANE_MAIL_CLI", lane_mail())
+        .stdin(std::fs::File::open(payload).unwrap())
+        .current_dir(&fixture.tree)
+        .output()
+        .unwrap();
+    assert_eq!(
+        stop.status.code(),
+        Some(2),
+        "Stop did not hold the guarded landing: {}",
+        stderr(&stop)
+    );
+    assert!(
+        stderr(&stop).contains(&format!(
+            "landing-step=restack-before-push head={}",
+            fixture.head
+        )),
+        "{}",
+        stderr(&stop)
+    );
     let fake = fixture.delivery_fake();
     lane_driver!(
         fixture.server,

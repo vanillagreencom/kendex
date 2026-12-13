@@ -132,6 +132,7 @@ pub enum Said {
     /// Whether the call runs under the lane's own harness process could not
     /// be read, with the reader's cause word.
     LaneProcess(&'static str),
+    LaneLeadUnjudged,
     /// The lane record could not be bound to the lead's new session.
     LaneSessionUnbound,
     /// The reader's peek ended other than with its answer: its exit status,
@@ -505,6 +506,7 @@ impl Said {
             Said::ReaderUnsettled => ("reader", "unsettled".to_owned()),
             Said::LaneRecord => ("lane-record", "unread".to_owned()),
             Said::LaneProcess(cause) => ("lane-process", format!("unread cause={cause}")),
+            Said::LaneLeadUnjudged => ("lane-lead", "unread".to_owned()),
             Said::LaneSessionUnbound => ("lane-session", "unbound".to_owned()),
             Said::Inbox(status) => ("inbox", status.clone()),
             Said::InboxHeader => ("inbox", "header".to_owned()),
@@ -686,6 +688,7 @@ impl Said {
             Said::ReaderUnsettled => "the lane mailbox has a to-lane.jsonl and the settings that name its reader could not be read, so whatever it holds cannot be handed over:".to_owned(),
             Said::LaneRecord => "the lane's record in the fleet state names the one session the lane's mail is handed to, and it could not be read, so nothing of the lane's mail is handed over or judged here and none is marked read; the cause follows:".to_owned(),
             Said::LaneProcess(_) => "whether this call runs under the lane's own harness process could not be read, so it is judged as the lane's lead".to_owned(),
+            Said::LaneLeadUnjudged => "this hook could not verify the lane lead, so it skips lead mail, rows and handoff. The cause follows:".to_owned(),
             Said::LaneSessionUnbound => "this session started in place of the one the lane's record names, in the lane's own harness process, and the record could not be bound to it, so the watch reads the lane's context as another session's until a later start or a relaunch binds it; the session goes on as the lane's lead. The writer's words follow:".to_owned(),
             Said::Inbox(status) => format!(
                 "the lane mailbox reader exited {status}, so whether messages are waiting is unknown:"

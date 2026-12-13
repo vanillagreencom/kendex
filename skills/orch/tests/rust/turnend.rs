@@ -1340,6 +1340,258 @@ fn a_claude_lane_failure_ends_its_prompt_without_a_stop() {
 }
 
 #[test]
+fn nested_hosted_codex_cannot_record_the_leads_turn_or_handoff() {
+    let usage = json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+        "last_token_usage": {"total_tokens": 650_000}, "model_context_window": 1_000_000}}});
+    for retained_shell in [false, true] {
+        nested_hosted_turn("codex", &usage, retained_shell);
+    }
+}
+
+#[test]
+fn nested_hosted_claude_cannot_record_the_leads_turn_or_handoff() {
+    let usage = claude_usage("claude-haiku-5-5", 650_000);
+    for retained_shell in [false, true] {
+        nested_hosted_turn("claude", &usage, retained_shell);
+    }
+}
+
+#[test]
+fn nested_hosted_codex_cannot_act_as_a_configured_claude_lead() {
+    let world = World::launched();
+    let identity = hosted_identity(&world);
+    let outer = world.root.join("lane-harness");
+    let inner = world.root.join("codex");
+    for program in [&outer, &inner] {
+        copy_executable(Path::new("/bin/sh"), program);
+    }
+    let configured = format!("claude={}", outer.display());
+    let shell = r#""$@"; exit $?"#;
+    let run = |nested: bool, payload: &str, binaries: &str| {
+        let mut launch = program(agent_runtime());
+        launch
+            .args(["process", "lead", "--file"])
+            .arg(&identity)
+            .arg("--")
+            .arg(&outer)
+            .args(["-c", shell, "lead"]);
+        let harness = if nested {
+            launch
+                .args(["/bin/sh", "-c", shell, "shell-tool"])
+                .arg(&inner)
+                .args(["-c", shell, "nested"]);
+            "codex"
+        } else {
+            "claude"
+        };
+        launch.arg(binary()).arg("--no-private-env");
+        world.run_in(
+            launch,
+            &world.lane,
+            &world.hooks(harness),
+            &[],
+            payload,
+            &[
+                ("AGENT_RUNTIME_HARNESS_BINARIES", binaries),
+                ("ORCH_HANDOFF_CONTEXT_TOKENS", "123457"),
+            ],
+        )
+    };
+    let transcript = world.transcript(
+        "nested.jsonl",
+        &[json!({
+            "type": "event_msg", "payload": {"type": "token_count", "info": {
+                "last_token_usage": {"total_tokens": 650_000}, "model_context_window": 1_000_000}}
+        })],
+    );
+    let stop = of_session("nested", json!({"transcript_path": transcript}));
+    let nested = run(true, &stop, &configured);
+    assert_eq!(
+        (nested.code, nested.stdout.as_str(), nested.stderr.as_str()),
+        (0, "", "")
+    );
+    let unread = run(true, &stop, "invalid-binary-setting");
+    assert_eq!((unread.code, unread.stdout.as_str()), (0, ""));
+    assert_eq!(unread.first(), "lane-mail-check: lane-lead=unread");
+    assert!(
+        unread
+            .stderr
+            .lines()
+            .any(|line| line == "harness-binaries-invalid")
+    );
+    assert!(lane_turn_rows(&world).is_empty());
+    assert!(!world.lane_box().join("handoff-told").exists());
+
+    world.report("reported", "notice");
+    let lead = run(false, &of_session("lead", json!({})), &configured);
+    assert_eq!(lead.code, 0, "{}", lead.stderr);
+    let rows = lane_turn_rows(&world);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["event"], "Stop");
+    assert_eq!(rows[0]["harness"], "claude");
+}
+
+#[derive(Clone, Copy)]
+enum HostedCall {
+    Lead,
+    Nested,
+    ImmediateChild,
+}
+
+fn hosted_identity(world: &World) -> PathBuf {
+    let identity = world.root.join("identity");
+    let launches = world.common().join("lane-launch");
+    fs::create_dir_all(&launches).unwrap();
+    fs::write(
+        launches.join("ken-1.json"),
+        json!({"identity_file": identity, "runtime": "tmux"}).to_string(),
+    )
+    .unwrap();
+    identity
+}
+
+fn nested_hosted_turn(harness: &str, usage: &Value, retained_shell: bool) {
+    use HostedCall::{ImmediateChild, Lead, Nested};
+    let world = World::launched();
+    let identity = hosted_identity(&world);
+    let harness_program = world.root.join(harness);
+    copy_executable(Path::new("/bin/sh"), &harness_program);
+    let shell = r#""$@"; result=$?; exit "$result""#;
+    let run = |caller: HostedCall, args: &[&str], payload: &str| {
+        let mut lead = program(agent_runtime());
+        lead.args(["process", "lead", "--file"])
+            .arg(&identity)
+            .arg("--");
+        if retained_shell {
+            // The provider's Bash waits for the harness when it cannot exec it.
+            lead.args(["/bin/bash", "-c", shell, "launch"]);
+        }
+        lead.arg(&harness_program).args(["-c", shell, "lead"]);
+        if matches!(caller, Nested) {
+            lead.args(["/bin/sh", "-c", shell, "shell-tool"]);
+        }
+        if matches!(caller, Nested | ImmediateChild) {
+            lead.arg(&harness_program).args(["-c", shell, "nested"]);
+        }
+        lead.arg(binary()).arg("--no-private-env");
+        world.run_in(
+            lead,
+            &world.lane,
+            &world.hooks(harness),
+            args,
+            payload,
+            &[
+                ("LANE_MAIL_ITEM", ITEM),
+                ("DISABLE_AUTO_COMPACT", "1"),
+                ("ORCH_HANDOFF_CONTEXT_TOKENS", "123457"),
+            ],
+        )
+    };
+    let transcript = world.transcript("near-limit.jsonl", std::slice::from_ref(usage));
+    let stop = |session: &str| of_session(session, json!({"transcript_path": transcript}));
+    let prompt = |session: &str| of_session(session, json!({"prompt": "work"}));
+    let tool = |session: &str| {
+        of_session(
+            session,
+            json!({"tool_name": "Bash", "tool_input": {"command": "pwd"}}),
+        )
+    };
+    let state_dir = world.lane.join("tmp");
+    let runtime = world.lane.join(".agents/skills/orch/scripts/orch-runtime");
+    fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(binary(), &runtime).unwrap();
+    world.report("reported", "notice");
+
+    let nested_stop = run(Nested, &[], &of_session("nested", json!({})));
+    let nested_mark = run(Nested, &[], &stop("nested"));
+    assert!(
+        lane_turn_rows(&world).is_empty(),
+        "nested Stop wrote lane rows: {:?}",
+        lane_turn_rows(&world)
+    );
+    assert!(!world.lane_box().join("handoff-told").exists());
+    for out in [
+        nested_stop,
+        nested_mark,
+        run(Nested, &["prompt"], &prompt("nested")),
+        run(Nested, &["halt"], &tool("nested")),
+        world.turn(harness, &[], &stop("unrelated")),
+    ] {
+        assert_eq!(
+            (out.code, out.stdout.as_str(), out.stderr.as_str()),
+            (0, "", "")
+        );
+    }
+    assert!(lane_turn_rows(&world).is_empty());
+    let nested = run(ImmediateChild, &[], &stop("immediate-child"));
+    assert_eq!(
+        (nested.code, nested.stdout.as_str(), nested.stderr.as_str()),
+        (0, "", ""),
+        "immediate child of {harness}, retained_shell={retained_shell}",
+    );
+    assert!(lane_turn_rows(&world).is_empty());
+    assert!(!world.lane_box().join("handoff-told").exists());
+
+    let settings = world.lane.join("kendex.settings.toml");
+    fs::create_dir(&settings).unwrap();
+    let unread = run(Nested, &[], &stop("nested"));
+    fs::remove_dir(&settings).unwrap();
+    assert_eq!(unread.code, 0, "{}", unread.stderr);
+    assert_eq!(unread.first(), "lane-mail-check: lane-lead=unread");
+    assert!(lane_turn_rows(&world).is_empty());
+    assert!(!world.lane_box().join("handoff-told").exists());
+
+    assert_eq!(run(Lead, &["halt"], &tool("lead")).code, 0);
+    assert_eq!(run(Lead, &["prompt"], &prompt("lead")).code, 0);
+    let lead_mark = run(Lead, &[], &stop("lead"));
+    assert_eq!(
+        lead_mark.code, 2,
+        "{harness} retained_shell={retained_shell}: {}",
+        lead_mark.stderr,
+    );
+    let prefix = format!(
+        "  {} --state-dir {} ",
+        runtime.display(),
+        state_dir.display()
+    );
+    for verb in ["state init ", "op "] {
+        let command = lead_mark
+            .stderr
+            .lines()
+            .find(|line| {
+                line.strip_prefix(&prefix)
+                    .is_some_and(|tail| tail.starts_with(verb))
+            })
+            .unwrap_or_else(|| panic!("missing handoff command for {verb}: {}", lead_mark.stderr));
+        let ran = program("/bin/sh")
+            .args(["-c", command])
+            .current_dir(&world.lane)
+            .env("HOME", &world.home)
+            .env("PATH", tool_path(&[]))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{command}: {}", stderr(&ran));
+    }
+    let record: Value =
+        serde_json::from_str(&fs::read_to_string(item_record(&state_dir, ITEM)).unwrap()).unwrap();
+    assert_eq!(record["handoff"]["context"]["source"]["session_id"], "lead");
+    assert_eq!(run(Lead, &[], &stop("lead")).code, 0);
+    let rows = lane_turn_rows(&world);
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["event"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["PreToolUse", "UserPromptSubmit", "Stop"],
+    );
+    assert!(rows.iter().all(|row| row["harness"] == harness));
+    assert_eq!(
+        rows[1]["digest"],
+        agent_runtime::session::text_digest("work")
+    );
+}
+
+#[test]
 fn calls_outside_the_lane_lead_leave_its_turn_rows_untouched() {
     let world = World::launched();
     world.bind(Some("lead-1"));
@@ -1582,6 +1834,22 @@ fn a_new_session_in_the_lanes_own_harness_is_handed_its_mail_and_kept_on_its_ite
 }
 
 #[test]
+fn an_unbound_local_lane_with_an_unreadable_start_leaves_its_mail_and_rows_untouched() {
+    let world = World::launched();
+    world.bind_here(None, "unreadable-start");
+    world.direct("d1", "rebase", false);
+    let cursor = world.cursor();
+
+    let out = world.mail("claude", &[], &of_session("s1", json!({})));
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(out.first(), "lane-mail-check: lane-lead=unread");
+    assert!(out.stderr.lines().any(|line| line == "start-form"));
+    assert_eq!(world.cursor(), cursor);
+    assert!(lane_turn_rows(&world).is_empty());
+    assert!(!world.lane_box().join("handoff-told").exists());
+}
+
+#[test]
 fn a_job_under_the_lane_lead_is_handed_nothing_and_moves_no_record_of_the_lanes() {
     let world = World::launched();
     world.bind_here(Some("s0"), &start_of(std::process::id()));
@@ -1628,6 +1896,13 @@ fn a_job_under_the_lane_lead_is_handed_nothing_and_moves_no_record_of_the_lanes(
             .exists()
     );
     assert_eq!(world.lane_record(), before);
+
+    // The process binding precedes the fleet's first recorded session.
+    world.bind_here(None, &start_of(std::process::id()));
+    let out = world.job_mail(&job, "claude", &[], &of_session("j1", json!({})));
+    assert_eq!((out.code, out.stderr.as_str()), (0, ""));
+    assert_eq!(world.cursor(), "0");
+    assert!(lane_turn_rows(&world).is_empty());
 
     // The same tool call from the lane's own process binds the context
     // record to its session.
@@ -4461,14 +4736,17 @@ fn a_hosted_lane_session_is_named_only_for_its_launch_lead() {
         json!({"identity_file": identity}).to_string(),
     )
     .unwrap();
-    // The hosted provider records the program it execs. The fixture keeps
-    // that lead alive as the direct parent while it serves each valid call.
+    // The hosted provider can record a shell that stays above the harness.
+    let harness = world.root.join("claude");
+    copy_executable(Path::new("/bin/sh"), &harness);
     let shell = r#""$@"; result=$?; exit "$result""#;
     let run = |nested: Option<&Path>| {
         let mut lead = program(agent_runtime());
         lead.args(["process", "lead", "--file"])
             .arg(&identity)
-            .args(["--", "/bin/sh", "-c", shell, "hosted"]);
+            .args(["--", "/bin/bash", "-c", shell, "hosted"])
+            .arg(&harness)
+            .args(["-c", shell, "lead"]);
         if let Some(nested) = nested {
             lead.arg(nested).args(["-c", shell, "nested"]);
         }

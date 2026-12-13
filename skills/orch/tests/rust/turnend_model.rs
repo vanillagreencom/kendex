@@ -483,10 +483,6 @@ fn a_controllers_switch_reserves_nothing_when_successor_admission_refuses() {
 /// The planted account a lane's credential lives in, as the listing names it.
 const ACCOUNT: &str = "/home/me/.aclaude";
 
-/// A launch record naming a native identity file, as a hosted provider
-/// records it.
-const HOSTED_RECORD: &str = r#"{"identity_file": "/sandbox/identity"}"#;
-
 /// [`ACCOUNT`]'s row of the listing: a measured Claude account whose weekly
 /// window, its binding, is `weekly` percent used, read this instant.
 fn account_row(weekly: u64) -> Value {
@@ -611,6 +607,32 @@ fn plant_launch_record(lane: &Path, record: &[u8]) {
     let launch = lane.join(".git/lane-launch");
     fs::create_dir_all(&launch).unwrap();
     fs::write(launch.join(format!("{ITEM}.json")), record).unwrap();
+}
+
+/// The account hook runs under the harness whose hosted launch it reads.
+fn hosted_account_turn(
+    world: &TurnWorld,
+    lane: &Path,
+    harness: &str,
+    payload: &str,
+    env: &[(String, String)],
+) -> TurnOut {
+    let identity = world.root.join("account-lead");
+    plant_launch_record(
+        lane,
+        json!({"identity_file": identity}).to_string().as_bytes(),
+    );
+    let program_path = world.root.join(harness);
+    copy_executable(Path::new("/bin/sh"), &program_path);
+    let mut lead = program(agent_runtime());
+    lead.args(["process", "lead", "--file"])
+        .arg(&identity)
+        .arg("--")
+        .arg(program_path)
+        .args(["-c", r#""$@"; exit $?"#, "lead"])
+        .arg(binary())
+        .arg("--no-private-env");
+    world.turn_with(lead, lane, harness, &[], payload, env)
 }
 
 /// A lane's account mark at a Stop that left its context mark nothing to
@@ -752,7 +774,7 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
             ".aclaude",
             Beside::LaunchUnread,
             0,
-            Some("account=unmeasured"),
+            None,
         ),
         (
             "launch record not text",
@@ -762,7 +784,7 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
             ".aclaude",
             Beside::LaunchNotText,
             0,
-            Some("account=unmeasured"),
+            None,
         ),
         (
             "pi with no model",
@@ -802,7 +824,7 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
         let planted = plant_listing(&world.root, &world.account_state(), &[row], now);
         let account = world.home.join(dir);
         match beside {
-            Beside::Nothing => {}
+            Beside::Nothing | Beside::Hosted => {}
             Beside::Seat => {
                 fs::write(fleet_path(&lane), json!({ "lanes": [] }).to_string()).unwrap();
                 let Reading::Live(own) = process::identity(std::process::id()) else {
@@ -816,7 +838,6 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
                 )
                 .unwrap();
             }
-            Beside::Hosted => plant_launch_record(&lane, HOSTED_RECORD.as_bytes()),
             Beside::LaunchUnread => plant_launch_record(&lane, b"{"),
             Beside::LaunchNotText => plant_launch_record(&lane, &[0xff, 0xfe]),
         }
@@ -830,12 +851,17 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
         );
-        let out = if harness.is_empty() {
+        let out = if matches!(beside, Beside::Hosted) {
+            hosted_account_turn(&world, &lane, harness, &stop(), &env)
+        } else if harness.is_empty() {
             turn_under(&world, &lane, &world.root.join("install/hooks"), &env)
         } else {
             world.turn(&lane, harness, &[], &stop(), &env)
         };
         assert_eq!(out.code, code, "{case}: {}", out.stderr);
+        if matches!(beside, Beside::LaunchUnread | Beside::LaunchNotText) {
+            assert_eq!(out.keyed(), ["lane-lead=unread"], "{case}: {}", out.stderr);
+        }
         let told = account_line(&out);
         match want {
             None => assert_eq!(told, None, "{case}: {}", out.stderr),
@@ -1109,10 +1135,9 @@ fn a_lanes_account_mark_judges_the_account_and_model_its_session_names() {
         let account = world.home.join(".aclaude").display().to_string();
         let mut payload = stop();
         match named {
-            Named::Home => {}
+            Named::Home | Named::HomeHosted => {}
             Named::LanesHome => add("LANES_HOME", listed.join("home").display().to_string()),
             Named::LanesHomeEmpty => add("LANES_HOME", String::new()),
-            Named::HomeHosted => plant_launch_record(&lane, HOSTED_RECORD.as_bytes()),
             Named::PrivateEnv => {
                 add("CLAUDE_CONFIG_DIR", account);
                 fs::write(
@@ -1150,7 +1175,11 @@ fn a_lanes_account_mark_judges_the_account_and_model_its_session_names() {
                 .to_string();
             }
         }
-        let out = world.turn(&lane, harness, &[], &payload, &env);
+        let out = if matches!(named, Named::HomeHosted) {
+            hosted_account_turn(&world, &lane, harness, &payload, &env)
+        } else {
+            world.turn(&lane, harness, &[], &payload, &env)
+        };
         assert_eq!(out.code, code, "{case}: {}", out.stderr);
         let told = account_line(&out);
         match want {
@@ -1293,18 +1322,35 @@ impl Drop for Group {
 }
 
 /// The verb run as [`TurnWorld::turn`] runs it on `payload`, inside a group
-/// a lead made and recorded at `file`, as a harness runs its hook in its own
-/// group: the leader is `bash`, with a member beside the verb, which writes
-/// its answer under the root and marks it done, then waits on the member.
-fn turn_in_group(world: &TurnWorld, lane: &Path, file: &Path, payload: &str) -> Group {
+/// a lead made and recorded at `file`. The launch leads a member beside the
+/// verb and waits on it after the hook returns. A second harness can serve
+/// the hook instead of the lead.
+fn turn_in_group(
+    world: &TurnWorld,
+    lane: &Path,
+    file: &Path,
+    payload: &str,
+    nested: bool,
+) -> Group {
     let input = world.root.join("payload.json");
     fs::write(&input, payload).unwrap();
     let line = r#"sleep 600 >/dev/null 2>&1 & printf '%s\n' "$!" > "$1/member"; shift; "$@" < "$TURN_PAYLOAD" > "$TURN_OUT" 2> "$TURN_ERR"; printf 'done\n' > "$TURN_DONE"; wait"#;
-    let leader = program(agent_runtime())
+    let harness = world.root.join("claude");
+    copy_executable(Path::new("/bin/bash"), &harness);
+    let mut launch = program(agent_runtime());
+    launch
         .args(["process", "lead", "--file"])
         .arg(file)
-        .args(["--", "bash", "-c", line, "lane"])
-        .arg(&world.root)
+        .arg("--")
+        .arg(&harness)
+        .args(["-c", line, "lane"])
+        .arg(&world.root);
+    if nested {
+        launch
+            .arg(&harness)
+            .args(["-c", r#""$@"; exit $?"#, "nested"]);
+    }
+    let leader = launch
         .arg(binary())
         .args(["--no-private-env", "turn-end", "--hook-dir"])
         .arg(world.hooks("claude"))
@@ -1330,10 +1376,14 @@ fn turn_in_group(world: &TurnWorld, lane: &Path, file: &Path, payload: &str) -> 
 }
 
 /// What the verb inside the group answered, once it marked itself done.
-fn group_answer(world: &TurnWorld) -> TurnOut {
+fn group_answer(world: &TurnWorld, group: &mut Group) -> TurnOut {
     let done = world.root.join("turn.done");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !done.exists() {
+        assert!(
+            group.leader.try_wait().unwrap().is_none(),
+            "the group ended before the hook answered"
+        );
         assert!(
             std::time::Instant::now() < deadline,
             "the turn end inside the group never finished"
@@ -1389,7 +1439,7 @@ fn a_hosted_lanes_switch_stops_only_a_predecessor_whose_group_holds_this_turn_en
             .spawn()
             .unwrap(),
     );
-    let mut group = turn_in_group(&world, &lane, &file, &payload);
+    let mut group = turn_in_group(&world, &lane, &file, &payload, false);
     let member = group_member(&world);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while group.leader.try_wait().unwrap().is_none() {
@@ -1469,6 +1519,28 @@ fn a_hosted_lanes_switch_stops_only_a_predecessor_whose_group_holds_this_turn_en
     assert!(read(&item_path(&lane))["handoff"].is_null());
 }
 
+#[test]
+fn a_nested_hosted_model_switch_leaves_the_leads_record_and_process_alone() {
+    let world = TurnWorld::new();
+    let file = world.root.join("lane-host-pid");
+    let lane = hosted_lane(&world, &file);
+    let mut payload: Value =
+        serde_json::from_str(&switched("nested", Some("claude-sonnet-4-5"))).unwrap();
+    payload["source"] = json!("resume");
+    let mut group = turn_in_group(&world, &lane, &file, &payload.to_string(), true);
+    let out = group_answer(&world, &mut group);
+    assert_eq!((out.stdout.as_str(), out.stderr.as_str()), ("", ""));
+    assert!(
+        !item_path(&lane).exists(),
+        "the nested switch wrote the item record"
+    );
+    assert!(
+        !stop_log(&lane).exists(),
+        "the nested switch started a stop"
+    );
+    assert!(group.leader.try_wait().unwrap().is_none());
+}
+
 /// A hosted lane's switch inside its group whose handoff cannot be written,
 /// or whose stop's job cannot start, is handed to the session with the
 /// step's words, and the group stands.
@@ -1509,9 +1581,9 @@ fn a_hosted_lanes_switch_whose_handoff_or_stop_cannot_start_stops_nothing() {
         assert!(init.status.success(), "{case}: init: {}", stderr(&init));
         plant(&lane);
         let payload = switched(SESSION, Some("claude-sonnet-4-5"));
-        let _group = turn_in_group(&world, &lane, &file, &payload);
+        let mut group = turn_in_group(&world, &lane, &file, &payload, false);
         let member = group_member(&world);
-        let out = group_answer(&world);
+        let out = group_answer(&world, &mut group);
         assert_eq!(
             handed(&out),
             format!("lane-mail-check: model-unavailable={cause}"),
