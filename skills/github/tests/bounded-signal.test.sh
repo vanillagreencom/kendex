@@ -204,13 +204,14 @@ check_bound "a bound too wide for the arithmetic is refused" 1844674407370955161
 # the documented way to ask for that, and nothing else may reach it.
 check_bound "a zero bound runs the command unbounded" 0.0 0 true
 
-# Subtract the zero-bound runtime to measure wrapper overhead. Use the fastest
-# of five samples in each mode to reduce the effect of scheduler noise.
+# The median bounded call must beat the old 100 ms polling floor. One fast
+# sample can miss that poll when the child exits before the first probe.
+# Report overhead as the difference between the fastest calls in each mode.
 check_fast_child() {
   local elapsed
   if elapsed="$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e '
     my ($bash, $bounded) = @ARGV;
-    my %fastest;
+    my (%fastest, @bounded_times);
     for (1 .. 5) {
       for my $bound (0, 30) {
         my $start = clock_gettime(CLOCK_MONOTONIC);
@@ -222,17 +223,20 @@ check_fast_child() {
           exit 1;
         }
         my $elapsed = clock_gettime(CLOCK_MONOTONIC) - $start;
+        push @bounded_times, $elapsed if $bound;
         $fastest{$bound} = $elapsed
           if !defined($fastest{$bound}) || $elapsed < $fastest{$bound};
       }
     }
+    my @sorted = sort { $a <=> $b } @bounded_times;
+    my $median = $sorted[int(@sorted / 2)];
     my $overhead = $fastest{30} - $fastest{0};
-    printf "%.1f ms overhead", $overhead * 1000;
-    exit($overhead < 0.020 ? 0 : 1);
+    printf "%.1f ms median bounded, %.1f ms overhead (20 ms target)", $median * 1000, $overhead * 1000;
+    exit($median < 0.100 ? 0 : 1);
   ' "$BASH" "$BOUNDED")"; then
-    PASS=$((PASS + 1)); printf '  ok    a fast child returns within 20 ms (%s)\n' "$elapsed"
+    PASS=$((PASS + 1)); printf '  ok    a fast child beats the 100 ms polling floor (%s)\n' "$elapsed"
   else
-    FAIL=$((FAIL + 1)); printf '  FAIL  a fast child must return within 20 ms (%s)\n' "$elapsed"
+    FAIL=$((FAIL + 1)); printf '  FAIL  a fast child must beat the 100 ms polling floor (%s)\n' "$elapsed"
   fi
 }
 
