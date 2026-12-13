@@ -201,7 +201,10 @@ Usage: worktree recover-park <ID|/path> <full-park-sha>
 
 Recover a rebuilt park commit when create --restack refuses with
 worktree-restack-remote-uncontained. Pass the full SHA from that refusal.
-The checked-out branch must carry the park commit's changes and predecessor.
+The checked-out branch must contain the park commit's predecessor, and its
+head must hold every path the park commit changed exactly as the park left
+it: content, mode and type. A parked file edited again after its rebuild is
+refused.
 Origin must be one GitHub repository with no open PR for the branch.
 The github skill is required. Exit 75 means activity or a session lease
 holds the worktree.

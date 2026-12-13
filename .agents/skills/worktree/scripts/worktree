@@ -960,95 +960,15 @@ restack_recovery_hint() {
   fi
 }
 
-park_hunks_carried() { # PARK_DIFF LOCAL_DIFF TRANSITION_DIFF PENDING
-  # PENDING records the unresolved hunk numbers and their first line in the
-  # newer commit. Text must match at its original parent span to prove a hunk.
-  local patch
-  for patch in "$2" "$3"; do
-    LC_ALL=C tr -d '\000' <"$patch" | cmp -s "$patch" - || return 1
-  done
-  LC_ALL=C awk -v prior="$4" '
-    BEGIN {
-      size = split(prior, entries, " ")
-      for (j = 1; j <= size; j++) {
-        split(entries[j], entry, ":")
-        newer[entry[1]] = entry[2] + 0
-      }
-    }
-    FNR == 1 { hunk = last_add = 0 }
-    /^(old|new|new file|deleted file) mode / { metadata = 1 }
-    /^index [^ ]+ (120000|160000)$/ { metadata = 1 }
-    /^GIT binary patch$|^Binary files / { metadata = 1 }
-    /^@@ / {
-      split(substr($2, 2), old, ","); split(substr($3, 2), new, ",")
-      start = old[1] + 0; count = old[2] == "" ? 1 : old[2] + 0
-      dest = new[1] + 0
-      adds = new[2] == "" ? 1 : new[2] + 0
-      hunk = line = last_add = 0
-      if (FILENAME == ARGV[1]) {
-        n++; first[n] = start; end[n] = start + count
-        inserted[n] = adds
-        hunk = n
-      } else if (FILENAME == ARGV[2]) {
-        for (i = 1; i <= n; i++) {
-          if (prior != "" && !(i in newer)) continue
-          if (adds && adds == inserted[i] && start == first[i] && start + count == end[i]) {
-            hunk = i; older[i] = dest
-          }
-          lo = start > first[i] ? start : first[i]
-          hi = start + count < end[i] ? start + count : end[i]
-          if (hi > lo) removed[i] += hi - lo
-        }
-      } else {
-        for (i in newer) {
-          # Reading older[i] would create it and pass the END witness check.
-          if (!(i in older)) continue
-          old_lo = older[i]; new_lo = newer[i]; len = inserted[i]
-          if (!(count && start < old_lo + len && old_lo < start + count) &&
-              !(adds && dest < new_lo + len && new_lo < dest + adds)) continue
-          # A deletion and neighboring insertion can preserve the net size.
-          # Only a replacement wholly within the block carries its lineage.
-          if (count != adds || start - old_lo != dest - new_lo ||
-              start < old_lo || start + count > old_lo + len) broken = 1
-        }
-      }
-      next
-    }
-    hunk && /^\+/ {
-      line++; last_add = 1
-      if (FILENAME == ARGV[1]) text[hunk, line] = ":" $0
-      else if (text[hunk, line] != ":" $0) different[hunk] = 1
-      next
-    }
-    last_add && /^\\ / {
-      if (FILENAME == ARGV[1]) park_no_newline[hunk] = 1
-      else local_no_newline[hunk] = 1
-    }
-    { last_add = 0 }
-    END {
-      if (!n || metadata || broken) exit 1
-      for (i = 1; i <= n; i++) {
-        if (prior != "" && !(i in newer)) continue
-        if (removed[i] != end[i] - first[i]) exit 1
-        if (!inserted[i]) continue
-        if (!(i in older)) exit 1
-        if (different[i] || park_no_newline[i] != local_no_newline[i]) {
-          printf "%s%d:%d", separator, i, older[i]
-          separator = " "
-        }
-      }
-    }
-  ' "$1" "$2" "$3"
-}
-
 # Use the original parent so recovery cannot retire earlier remote-only work.
+# Each path the park changed must hold the park's whole tree entry at the
+# local head, so a later edit of a parked path goes to the manual route.
 park_content_carried() ( # WT PARK LOCAL_HEAD
-  local wt="$1" park="$2" head="$3" parents="" parent="" scratch="" path="" commits="" commit="" rc=0
-  local newer="" pending=""
-  local -a history=(git_stored_history --no-lazy-fetch -C "$wt")
-  local -a delta=(--binary --no-ext-diff --no-textconv --no-renames --no-relative --no-color
-    --ignore-submodules=none --src-prefix=a/ --dst-prefix=b/ --diff-algorithm=myers
-    --no-indent-heuristic --inter-hunk-context=0)
+  local wt="$1" park="$2" head="$3" parents="" parent="" scratch="" path="" name="" rc=0
+  local -a history=(git_stored_history --no-lazy-fetch -C "$wt") parked=()
+  # Plumbing compares mode, type and object id, and reads no diff.* config or
+  # .gitmodules ignore setting that could hide an entry.
+  local -a entries=(--literal-pathspecs diff-tree -r -z --name-only --no-renames --ignore-submodules=none)
   parents="$("${history[@]}" rev-list --parents -n 1 "$park")" || return 1
   parent="${parents#"$park "}"
   [[ "$parent" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ && "$parent" != "$park" ]] || return 1
@@ -1057,34 +977,16 @@ park_content_carried() ( # WT PARK LOCAL_HEAD
   [[ "$rc" == 1 ]] || return 1
   scratch="$(mktemp -d "${TMPDIR:-/tmp}/worktree-park.XXXXXX")" || return 1
   trap 'rm -rf -- "${scratch:?}"' EXIT
-  # GIT_DIFF_OPTS can override -U and merge unchanged lines into the hunks.
-  unset GIT_DIFF_OPTS
-  "${history[@]}" diff --name-only -z --no-renames --ignore-submodules=none "$parent" "$park" -- >"$scratch/paths" || return 1
-  [[ -s "$scratch/paths" ]] || return 1
-  commits="$("${history[@]}" rev-list --first-parent --ancestry-path "$parent..$head")" || return 1
-  [[ "${commits%%$'\n'*}" == "$head" ]] || return 1
-  while IFS= read -r -d '' path; do
-    # Exact paths also prove binary changes, file additions/deletions and modes.
-    rc=0
-    "${history[@]}" --literal-pathspecs diff "${delta[@]}" --quiet "$park" "$head" -- "$path" || rc=$?
-    [[ "$rc" == 0 ]] && continue
-    [[ "$rc" == 1 ]] || return 1
-    "${history[@]}" --literal-pathspecs diff "${delta[@]}" -U0 "$parent" "$park" -- "$path" >"$scratch/park" || return 1
-    LC_ALL=C tr -d '\000' <"$scratch/park" | cmp -s "$scratch/park" - || return 1
-    newer="" pending=""
-    : >"$scratch/transition" || return 1
-    while IFS= read -r commit; do
-      "${history[@]}" --literal-pathspecs diff "${delta[@]}" -U0 "$parent" "$commit" -- "$path" >"$scratch/local" &&
-        [[ -s "$scratch/local" ]] || return 1
-      if [[ -n "$newer" ]]; then
-        "${history[@]}" --literal-pathspecs diff "${delta[@]}" -U0 "$commit" "$newer" -- "$path" >"$scratch/transition" || return 1
-      fi
-      pending="$(park_hunks_carried "$scratch/park" "$scratch/local" "$scratch/transition" "$pending")" || return 1
-      [[ -n "$pending" ]] || break
-      newer="$commit"
-    done <<<"$commits"
-    [[ -z "$pending" ]] || return 1
-  done <"$scratch/paths"
+  "${history[@]}" "${entries[@]}" "$parent" "$park" >"$scratch/parked" || return 1
+  while IFS= read -r -d '' path; do parked+=("$path"); done <"$scratch/parked"
+  ((${#parked[@]})) || return 1
+  "${history[@]}" "${entries[@]}" "$park" "$head" -- "${parked[@]}" >"$scratch/changed" || return 1
+  # A pathspec also matches entries beneath it that the park did not change.
+  while IFS= read -r -d '' name; do
+    for path in "${parked[@]}"; do
+      [[ "$name" != "$path" ]] || return 1
+    done
+  done <"$scratch/changed"
 )
 
 park_recovery_refused() { # CAUSE DETAIL [EXPLANATION]

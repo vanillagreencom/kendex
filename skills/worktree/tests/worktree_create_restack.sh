@@ -8,8 +8,7 @@
 # own stderr, and the worktree's state afterwards: the engine, the branch,
 # the head, the commits ahead of origin/main, the index, every tracked file
 # with its first line, the restack record, the remote ref and the rebase map
-# the restack left in the worktree for orch's `record-push`. An optional
-# final column sets GIT_DIFF_OPTS for the command under test.
+# the restack left in the worktree for orch's `record-push`.
 set -euo pipefail
 # The fixture sets its default branch without a GitHub settings read.
 export WORKTREE_DEFAULT_BRANCH=main
@@ -223,11 +222,20 @@ build_park() {
     printf 'mode\n' >"$WT/mode.txt"
     git -C "$WT" add .gitattributes binary.dat mode.txt
   fi
+  if [[ "$variant" == submodule ]]; then
+    # A gitlink stores only an id. Blob ids keep the tree column readable.
+    printf '[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n' >"$WT/.gitmodules"
+    mkdir "$WT/sub"
+    git -C "$WT" add .gitmodules
+    git -C "$WT" update-index --add --cacheinfo "160000,$(printf 'old\n' | git -C "$WT" hash-object -w --stdin),sub"
+  fi
   git -C "$WT" commit -qam 'park predecessor'
   case "$variant" in
     insertion) { printf '%s\n' "${2:-inserted}"; park_file before bottom; } >"$WT/file.txt" ;;
     duplicate) park_duplicate_file parked >"$WT/file.txt" ;;
     newline) { printf '%s\n' parked line2 line3 line4 line5 line6 line7 line8; printf 'lowered'; } >"$WT/file.txt" ;;
+    deletion) park_file parked lowered | sed 5d >"$WT/file.txt" ;;
+    revert) printf 'orig\n' >"$WT/file.txt" ;;
     *) park_file parked lowered >"$WT/file.txt" ;;
   esac
   if [[ "$variant" == metadata ]]; then
@@ -239,6 +247,9 @@ build_park() {
   fi
   printf 'feature\n' >"$WT/feature.txt"
   git -C "$WT" add file.txt feature.txt
+  [[ "$variant" != mode ]] || git -C "$WT" update-index --chmod=+x -- other.txt
+  [[ "$variant" != submodule ]] ||
+    git -C "$WT" update-index --cacheinfo "160000,$(printf 'new\n' | git -C "$WT" hash-object -w --stdin),sub"
   git -C "$WT" commit -qm 'park'
   git -C "$WT" push -q origin HEAD
   park="$(git -C "$WT" rev-parse HEAD)"
@@ -345,10 +356,28 @@ step() {
     park-independent)
       build_park newline
       git -C "$WT" reset -q --hard "$PRE1"
+      commit_wt feature.txt feature
       git -C "$WT" checkout "$PRE" -- file.txt
       git -C "$WT" commit -qm 'rebuild parked replacements'
-      commit_wt file.txt "$(park_file replacement lowered)"
+      ;;
+    park-deletion) build_park deletion ;;
+    park-deletion-restored) commit_wt file.txt "$(park_file parked lowered)" ;;
+    park-deletion-replaced)
+      build_park deletion
+      git -C "$WT" reset -q --hard "$PRE1"
+      commit_wt file.txt "$(park_file parked lowered | sed 's/^line5$/line5 # keep enabled/')"
       commit_wt feature.txt feature
+      ;;
+    park-feature-edited) commit_wt feature.txt edited ;;
+    park-mode) build_park mode ;;
+    park-submodule) build_park submodule ;;
+    # The park reverts the predecessor's edit. Only main, merged as a second
+    # parent, and the base under the predecessor still hold that content.
+    park-revert-merged)
+      build_park revert
+      git -C "$WT" reset -q --hard "$PRE1"
+      commit_wt feature.txt feature
+      git -C "$WT" merge -q -s ours --no-edit main
       ;;
     park-missing-newline-proof)
       build_park newline
@@ -357,10 +386,13 @@ step() {
       commit_wt feature.txt feature
       ;;
     park-metadata) build_park metadata ;;
-    park-foreign-lease)
+    park-foreign-lease|park-own-lease)
+      local lease_owner=other
+      # orch claims the lease with the issue in the caller's spelling.
+      [[ "$1" != park-own-lease ]] || lease_owner=TOPIC
       session_harness_start "$ROOT/harness" claude
       session_harness_run "$ROOT/harness" "$MAIN" "$PACKAGE_DIR/scripts/worktree-session-guard" \
-        claim "$WT" --owner other --session
+        claim "$WT" --owner "$lease_owner" --session
       ;;
     park-live)
       FIXTURE_LIVE_RUNTIME="$ROOT/live-runtime"
@@ -763,7 +795,7 @@ run() {
       @park) argv[i]="$PRE" ;;
     esac
   done
-  (cd "$MAIN" && GIT_DIFF_OPTS="${2:-}" ORCH_RUNTIME_BINARY="${FIXTURE_LIVE_RUNTIME:-${ORCH_RUNTIME_BINARY:-}}" \
+  (cd "$MAIN" && ORCH_RUNTIME_BINARY="${FIXTURE_LIVE_RUNTIME:-${ORCH_RUNTIME_BINARY:-}}" \
     "${FIXTURE_WORKTREE_SCRIPT:-$WORKTREE_SCRIPT}" "${argv[@]}" >"$ROOT/out" 2>"$ROOT/err") || rc=$?
   printf 'rc=%s out=%s err=%s ' "$rc" "$(alias_text <"$ROOT/out")" "$(alias_text <"$ROOT/err")"
   if [[ -n "$attempt" ]]; then
@@ -935,25 +967,32 @@ abort succeeds under a setup config that no longer applies|conflict publish rest
 remote movement after authorization fails the exact lease|clean restack move-remote|push topic|1|-|skip-rebase+lease-rejected|engine=none branch=topic head=end ahead=1 dirty=- tree=feature.txt:feature,file.txt:orig,main-advanced.txt:advanced,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:head remote=external map=1
 a local rewrite is not covered by prior authorization|clean restack local-rewrite|push topic|1|-|not-contained|engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:orig,main-advanced.txt:advanced,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:restacked remote=pre map=1r
 a rebuilt park is saved before the guarded retire, restack and republish|park|recover-park topic @park|0|park|-|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=- map=-
-a rebuilt park can carry a later committed replacement|park park-replaced|recover-park topic @park|0|park|-|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:replacement,other.txt:orig restack=- remote=- map=-
+a later commit that replaces a rebuilt parked line is refused|park park-replaced|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:replacement,other.txt:orig restack=- remote=pre map=-
 a rebuilt pure insertion survives at its original location|park-insert|recover-park topic @park|0|park|-|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:inserted,other.txt:orig restack=- remote=- map=-
 a later commit that drops one line of a two-line park insertion is refused|park-insert-shortened|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:inserted,other.txt:orig restack=- remote=pre map=-
 an unrelated insertion cannot mask an earlier drop|park-insert-shortened park-insert-after-drop|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=5 dirty=- tree=feature.txt:feature,file.txt:inserted,other.txt:orig restack=- remote=pre map=-
 a replacement block never committed with the parked text cannot prove it|park-insert-unwitnessed|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:inserted,other.txt:orig restack=- remote=pre map=-
 a neighboring insertion cannot mask a drop in the same commit|park-insert-neighbor|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:neighboring,other.txt:orig restack=- remote=pre map=-
-a later replacement carries a parked line within a multiline insertion|park-insert-replacement|recover-park topic @park|0|park|-|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:inserted,other.txt:orig restack=- remote=- map=-
+a later replacement within a rebuilt multiline insertion is refused|park-insert-replacement|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:inserted,other.txt:orig restack=- remote=pre map=-
 a duplicate outside the park span cannot prove recovery|park-duplicate|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:begin,other.txt:orig restack=- remote=pre map=-
-park edits can be rebuilt independently in different commits|park-independent|recover-park topic @park|0|park|-|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:replacement,other.txt:orig restack=- remote=- map=-
+park edits can be rebuilt independently in different commits|park-independent|recover-park topic @park|0|park|-|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=- map=-
+a rebuilt park deletion recovers|park-deletion|recover-park topic @park|0|park|-|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=- map=-
+a later commit that restores a parked deletion is refused|park-deletion park-deletion-restored|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
+a replacement line cannot prove a parked deletion|park-deletion-replaced|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
+a later edit of a rebuilt parked new file is refused|park park-feature-edited|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:edited,file.txt:parked,other.txt:orig restack=- remote=pre map=-
+a rebuild without the parked mode change is refused|park-mode|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
+an ignore-all submodule setting cannot hide a gitlink the rebuild kept at its old pointer|park-submodule|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=3 dirty=- tree=.gitmodules:[submodule "sub"],feature.txt:feature,file.txt:parked,other.txt:orig,sub:old restack=- remote=pre map=-
+a parked revert reached only through a merged parent or the base is refused|park-revert-merged|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:before,other.txt:orig restack=- remote=pre map=-
 a newline cannot prove a park that lacked a final newline|park-missing-newline-proof|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
 exact binary, mode and deletion changes carry a park|park-metadata|recover-park topic @park|0|park|-|engine=none branch=topic head=end ahead=3 dirty=- tree=.gitattributes:binary.dat binary,binary.dat:parked,feature.txt:feature,file.txt:parked,mode.txt:mode restack=- remote=- map=-
 a live foreign lease refuses park recovery by path|park park-foreign-lease|recover-park @wt @park|75|-|park-foreign|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
+an owning lane lease that spells the issue in upper case admits park recovery|park park-own-lease|recover-park @wt @park|0|park|-|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=- map=-
 active validation refuses park recovery|park park-live|recover-park topic @park|75|-|park-live|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
 standalone park recovery names its missing GitHub skill|park park-no-github|recover-park topic @park|1|-|park-no-github|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
 a neighboring edit cannot prove a dropped park insertion|park-insert park-adjacent|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:neighboring,other.txt:orig restack=- remote=pre map=-
 a park with only its added file rebuilt is refused|park park-missing|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=2 dirty=- tree=feature.txt:feature,file.txt:before,other.txt:orig restack=- remote=pre map=-
 a rebuilt park without its predecessor is refused|park park-predecessor-missing|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=1 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
 a later commit that restores one park hunk is refused|park park-restored|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
-a wider Git diff context cannot hide a restored park hunk|park park-restored|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-|--unified=20
 a rebuilt park with an open PR is refused|park park-open|recover-park topic @park|1|-|park-open|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
 a rebuilt park is kept when GitHub cannot read PRs|park gh-fail|recover-park topic @park|1|-|park-unread|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
 a rebuilt park refuses a tip already advanced on origin|park cloud-push|recover-park topic @park|1|-|park-moved|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=external map=-
@@ -982,7 +1021,7 @@ a second rewrite refuses while the first one is still unresolved|twins restack a
 
 echo "=== worktree create reuse rebase-conflict recovery ==="
 n=0
-while IFS='|' read -r label fixture command rc out err want_state diff_opts; do
+while IFS='|' read -r label fixture command rc out err want_state; do
   [[ -n "$label$fixture$command$rc$out$err$want_state" ]] || continue
   n=$((n + 1))
   # shellcheck disable=SC2086
@@ -990,7 +1029,7 @@ while IFS='|' read -r label fixture command rc out err want_state diff_opts; do
   # The state column's trailing map= carries a hop-shape list, expanded here
   # from the same renderer the err column's map: spec draws its lines from.
   want_state="${want_state% map=*} map=$(map_file_text "${want_state##* map=}")"
-  assert_eq "$(run "$command" "$diff_opts")" "rc=$rc out=$(out_text "$out") err=$(err_text "$err") $want_state" "$label"
+  assert_eq "$(run "$command")" "rc=$rc out=$(out_text "$out") err=$(err_text "$err") $want_state" "$label"
   if [[ "${command%% *}" == recover-park ]]; then
     backup_ref="refs/heads/recovery/topic-park-${PRE:0:12}"
     backup_oid="$(git --git-dir="$PARK_ORIGIN" rev-parse -q --verify "$backup_ref" || true)"
@@ -1022,7 +1061,7 @@ while IFS='|' read -r label fixture command rc out err want_state diff_opts; do
         assert_eq "$park_events" "" "$label makes no remote write"
         ;;
     esac
-    [[ "$fixture" != *' park-foreign-lease' ]] || session_harness_stop "$ROOT/harness"
+    case "$fixture" in *' park-foreign-lease'|*' park-own-lease') session_harness_stop "$ROOT/harness" ;; esac
     if [[ "$fixture" == park ]]; then
       park_rc=0
       (cd "$MAIN" && "$WORKTREE_SCRIPT" create topic --restack && "$WORKTREE_SCRIPT" push topic) >"$ROOT/park-followup" 2>&1 || park_rc=$?
