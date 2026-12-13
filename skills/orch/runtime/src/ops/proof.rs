@@ -901,6 +901,9 @@ impl Reader<'_> {
             if whole(&row) {
                 return Some(vec![row]);
             }
+            if matches!(coverage, Coverage::Direct(Some(_))) {
+                continue;
+            }
             let Some(from) = partial_base(&row) else {
                 continue;
             };

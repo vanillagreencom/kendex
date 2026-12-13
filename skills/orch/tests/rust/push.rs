@@ -2012,7 +2012,7 @@ esac
         // An admitted run can name another comparison. The same tree on a
         // sibling commit, or an earlier pass that starts above main, cannot
         // supply the missing boundary.
-        for (round, comparison) in [(&fix, off_branch), (&implementation, source_head)] {
+        for (round, comparison) in [(&fix, &off_branch), (&implementation, &source_head)] {
             let mut state = checked.clone();
             let changed = state["stages"]
                 .as_array_mut()
@@ -2031,6 +2031,62 @@ esac
             );
             assert_eq!(repo.remote("ken-1"), previous);
         }
+
+        // An older range pass over a sibling can prove that comparison's
+        // tree for an ordinary read, but cannot anchor this fix's push.
+        let tree = git(
+            &repo.wt,
+            &["rev-parse", &format!("{source_head}~1^{{tree}}")],
+        );
+        assert_ne!(tree, previous_tree);
+        assert_ne!(stage["proof"]["tree"], tree);
+        let sibling = git(
+            &repo.wt,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &landing,
+                "-m",
+                "partial comparison",
+            ],
+        );
+        assert_eq!(git(&repo.wt, &["merge-base", &sibling, &fixed]), landing);
+        let mut state = checked.clone();
+        let stages = state["stages"].as_array_mut().unwrap();
+        let partial = stages
+            .iter_mut()
+            .find(|stage| stage["kind"] == "validate" && stage["round_id"] == implementation)
+            .unwrap();
+        let proof = &mut partial["proof"];
+        proof["mode"] = json!("range");
+        proof["cmd"] = json!("true");
+        proof["scoped"] = json!(false);
+        proof["base"] = json!(sibling);
+        proof["class_base"] = json!(sibling);
+        proof["ci_fallback"] = json!("class-uncovered");
+        proof["ci_event"] = Value::Null;
+        let mut earlier = partial.clone();
+        earlier["start"] = json!(partial["start"].as_u64().unwrap() - 1);
+        earlier["end"] = earlier["start"].clone();
+        earlier["run_dir"] = json!(repo.wt.join("tmp/dev-validate-sibling"));
+        earlier["proof"]["head"] = json!(sibling);
+        earlier["proof"]["tree"] = json!(tree);
+        earlier["proof"]["base"] = json!(landing);
+        earlier["proof"]["class_base"] = json!(landing);
+        stages.push(earlier);
+        repo.record(state);
+        let partial = push_command(&path)
+            .env("DEV_VALIDATE_RANGE_CMD", "true")
+            .output()
+            .unwrap();
+        let refused = refusal(&partial);
+        assert!(
+            refused.starts_with("orch-runtime: selector-worker-unproved ")
+                && refused.contains("cause=unproved"),
+            "{refused}"
+        );
+        assert_eq!(repo.remote("ken-1"), previous);
         repo.record(checked);
 
         let bin = repo.root.join("bin-proof-git");
