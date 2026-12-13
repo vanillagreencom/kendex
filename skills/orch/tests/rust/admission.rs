@@ -1289,7 +1289,7 @@ fn a_stopped_record_with_an_unconfirmed_pane_or_live_wake_cannot_stage_paths() {
         stopped["launch"] = launch;
         stopped["wake"] = wake;
         fleet.write_lanes(vec![stopped, held.clone()]);
-        let before = fleet.fleet();
+        let mut expected = fleet.fleet();
 
         let release = fleet.admit(&json!({"item": "KEN-R", "remove_paths": ["src/old.sh"]}));
         let addition = fleet.admit(&json!({"item": "KEN-R", "paths": ["src/new.sh"]}));
@@ -1313,7 +1313,8 @@ fn a_stopped_record_with_an_unconfirmed_pane_or_live_wake_cannot_stage_paths() {
                 overlap_fields("KEN-R", "src/new.sh", "KEN-H")
             )
         );
-        assert_eq!(fleet.fleet(), before, "{source}");
+        expected["lanes"][0]["refused_path_ask"] = json!({"paths": ["src/new.sh"], "in_scope": []});
+        assert_eq!(fleet.fleet(), expected, "{source}");
     }
 }
 
