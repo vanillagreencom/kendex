@@ -1356,6 +1356,81 @@ fn nested_hosted_claude_cannot_record_the_leads_turn_or_handoff() {
     }
 }
 
+#[test]
+fn nested_hosted_codex_cannot_act_as_a_configured_claude_lead() {
+    let world = World::launched();
+    let identity = hosted_identity(&world);
+    let outer = world.root.join("lane-harness");
+    let inner = world.root.join("codex");
+    for program in [&outer, &inner] {
+        copy_executable(Path::new("/bin/sh"), program);
+    }
+    let configured = format!("claude={}", outer.display());
+    let shell = r#""$@"; exit $?"#;
+    let run = |nested: bool, payload: &str, binaries: &str| {
+        let mut launch = program(agent_runtime());
+        launch
+            .args(["process", "lead", "--file"])
+            .arg(&identity)
+            .arg("--")
+            .arg(&outer)
+            .args(["-c", shell, "lead"]);
+        let harness = if nested {
+            launch
+                .args(["/bin/sh", "-c", shell, "shell-tool"])
+                .arg(&inner)
+                .args(["-c", shell, "nested"]);
+            "codex"
+        } else {
+            "claude"
+        };
+        launch.arg(binary()).arg("--no-private-env");
+        world.run_in(
+            launch,
+            &world.lane,
+            &world.hooks(harness),
+            &[],
+            payload,
+            &[
+                ("AGENT_RUNTIME_HARNESS_BINARIES", binaries),
+                ("ORCH_HANDOFF_CONTEXT_TOKENS", "123457"),
+            ],
+        )
+    };
+    let transcript = world.transcript(
+        "nested.jsonl",
+        &[json!({
+            "type": "event_msg", "payload": {"type": "token_count", "info": {
+                "last_token_usage": {"total_tokens": 650_000}, "model_context_window": 1_000_000}}
+        })],
+    );
+    let stop = of_session("nested", json!({"transcript_path": transcript}));
+    let nested = run(true, &stop, &configured);
+    assert_eq!(
+        (nested.code, nested.stdout.as_str(), nested.stderr.as_str()),
+        (0, "", "")
+    );
+    let unread = run(true, &stop, "invalid-binary-setting");
+    assert_eq!((unread.code, unread.stdout.as_str()), (0, ""));
+    assert_eq!(unread.first(), "lane-mail-check: lane-lead=unread");
+    assert!(
+        unread
+            .stderr
+            .lines()
+            .any(|line| line == "harness-binaries-invalid")
+    );
+    assert!(lane_turn_rows(&world).is_empty());
+    assert!(!world.lane_box().join("handoff-told").exists());
+
+    world.report("reported", "notice");
+    let lead = run(false, &of_session("lead", json!({})), &configured);
+    assert_eq!(lead.code, 0, "{}", lead.stderr);
+    let rows = lane_turn_rows(&world);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["event"], "Stop");
+    assert_eq!(rows[0]["harness"], "claude");
+}
+
 #[derive(Clone, Copy)]
 enum HostedCall {
     Lead,
@@ -1363,9 +1438,7 @@ enum HostedCall {
     ImmediateChild,
 }
 
-fn nested_hosted_turn(harness: &str, usage: &Value, retained_shell: bool) {
-    use HostedCall::{ImmediateChild, Lead, Nested};
-    let world = World::launched();
+fn hosted_identity(world: &World) -> PathBuf {
     let identity = world.root.join("identity");
     let launches = world.common().join("lane-launch");
     fs::create_dir_all(&launches).unwrap();
@@ -1374,6 +1447,13 @@ fn nested_hosted_turn(harness: &str, usage: &Value, retained_shell: bool) {
         json!({"identity_file": identity, "runtime": "tmux"}).to_string(),
     )
     .unwrap();
+    identity
+}
+
+fn nested_hosted_turn(harness: &str, usage: &Value, retained_shell: bool) {
+    use HostedCall::{ImmediateChild, Lead, Nested};
+    let world = World::launched();
+    let identity = hosted_identity(&world);
     let harness_program = world.root.join(harness);
     copy_executable(Path::new("/bin/sh"), &harness_program);
     let shell = r#""$@"; result=$?; exit "$result""#;

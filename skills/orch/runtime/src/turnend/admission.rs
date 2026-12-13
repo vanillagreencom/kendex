@@ -200,7 +200,7 @@ fn lane_effort(
     if let Some(hosted) = super::model::hosted_caller(lane)? {
         let bound = match harness {
             NativeHarness::Claude | NativeHarness::Codex => {
-                served_by_hosted_lead(settings, harness, &hosted.leader)
+                served_by_hosted_lead(settings, &hosted.leader)
             }
             NativeHarness::Pi | NativeHarness::Copilot => {
                 served_by_harness(settings, harness, hosted.leader.pid)

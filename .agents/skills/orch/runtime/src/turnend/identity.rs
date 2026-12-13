@@ -238,15 +238,11 @@ impl Lane {
         if !self.launched(turn)? {
             return Ok(Seat::Lead);
         }
-        let native = match (turn.harness, &turn.arm) {
-            // A model switch has its own predecessor check and diagnostics.
-            (_, Some(Arm::ModelSwitch)) => None,
-            (Harness::Claude, _) => Some(NativeHarness::Claude),
-            (Harness::Codex, _) => Some(NativeHarness::Codex),
-            (Harness::Pi | Harness::Copilot | Harness::Unlisted, _) => None,
-        };
-        if let Some(harness) = native {
-            match hosted_seat(self, turn, vars, harness) {
+        // A model switch has its own predecessor check and diagnostics.
+        let native = matches!(turn.harness, Harness::Claude | Harness::Codex)
+            && turn.arm != Some(Arm::ModelSwitch);
+        if native {
+            match hosted_seat(self, turn, vars) {
                 Ok(Some(seat)) => return Ok(seat),
                 Ok(None) => {}
                 Err(cause) => {
@@ -265,7 +261,7 @@ impl Lane {
             Err(e) => return Ok(Seat::Unread(e.to_string())),
         };
         let bound = record.session_id.as_deref().filter(|id| !id.is_empty());
-        if bound == Some(payload.session.as_str()) || (bound.is_none() && native.is_none()) {
+        if bound == Some(payload.session.as_str()) || (bound.is_none() && !native) {
             return Ok(Seat::Lead);
         }
         let Some(served) = send::lead_call(&settings, &record) else {
@@ -337,12 +333,7 @@ impl Lane {
     }
 }
 
-fn hosted_seat(
-    lane: &Lane,
-    turn: &mut Turn,
-    vars: &Vars,
-    harness: NativeHarness,
-) -> Result<Option<Seat>, String> {
+fn hosted_seat(lane: &Lane, turn: &mut Turn, vars: &Vars) -> Result<Option<Seat>, String> {
     let Some(model::HostedLaunch { file, .. }) = model::hosted_launch(lane)? else {
         return Ok(None);
     };
@@ -350,8 +341,7 @@ fn hosted_seat(
         return Ok(Some(Seat::Elsewhere));
     };
     let settings = marks::marks_settings(turn, &lane.root, vars.private_env)?;
-    let lead = served_by_hosted_lead(&settings, harness, &leader)
-        .map_err(|error| error.cause.to_owned())?;
+    let lead = served_by_hosted_lead(&settings, &leader).map_err(|error| error.cause.to_owned())?;
     Ok(Some(if lead { Seat::Lead } else { Seat::Elsewhere }))
 }
 
@@ -359,16 +349,29 @@ fn hosted_seat(
 /// The last harness found walking from the hook back to that launch is the
 /// lead. The strict reader checks whether two adjacent harness names are
 /// an installed Node launcher and its own native process.
+/// A nested caller can use a different harness from its lead, so configured
+/// executable names count for every harness.
 #[allow(
     clippy::disallowed_methods,
     reason = "read the hosted hook or session command's ancestry and verify the launch identity; this path signals nothing"
 )]
 pub(super) fn served_by_hosted_lead(
     settings: &Settings,
-    harness: NativeHarness,
     launch: &Identity,
 ) -> Result<bool, Unreadable> {
-    let is_harness = harness_process(settings, harness);
+    let binaries = settings
+        .engine
+        .harness_binaries
+        .get()
+        .map_err(|_| Unreadable {
+            cause: "harness-binaries-invalid",
+        })?;
+    let is_harness = |name: &str| {
+        NativeHarness::ALL.iter().any(|harness| {
+            let program = binaries.get(harness).map(PathBuf::as_path);
+            harness.owns_process_of(program, name)
+        })
+    };
     let table = process::table()?;
     let by_pid: HashMap<_, _> = table.iter().map(|row| (row.pid, row)).collect();
     let mut pid = std::os::unix::process::parent_id();
@@ -409,17 +412,13 @@ pub(super) fn served_by_harness(
     harness: NativeHarness,
     pid: u32,
 ) -> Result<bool, Unreadable> {
-    rows::served_by_here(pid, &harness_process(settings, harness))
-}
-
-fn harness_process(settings: &Settings, harness: NativeHarness) -> impl Fn(&str) -> bool {
     let target = Target::new(&settings.engine.harness_binaries, harness).ok();
-    move |name| {
+    rows::served_by_here(pid, &|name| {
         NativeHarness::ALL
             .iter()
             .any(|harness| harness.owns_process(name))
             || target.as_ref().is_some_and(|target| target.owns(name))
-    }
+    })
 }
 
 fn marked_item(turn: &mut Turn, common: Option<&Path>, root: &Path) -> Flow<Option<String>> {

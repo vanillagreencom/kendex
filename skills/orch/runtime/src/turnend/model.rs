@@ -835,7 +835,7 @@ impl Switch<'_> {
                     .map(|()| None);
             }
         };
-        match served_by_hosted_lead(&self.settings, harness::Harness::Claude, &leader) {
+        match served_by_hosted_lead(&self.settings, &leader) {
             Ok(true) => {}
             Ok(false) => return Ok(None),
             Err(unread) => {
