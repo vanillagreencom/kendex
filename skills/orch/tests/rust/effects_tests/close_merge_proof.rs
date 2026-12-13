@@ -123,6 +123,128 @@ fn description(runner: &Runner) -> String {
 }
 
 #[test]
+fn named_close_uses_a_local_receipt_after_the_handoff_recreates_state() {
+    const CURRENT: &str = "launch-session:KEN-1:1769700000-2-new";
+    const OUTGOING: &str = "launch-session:KEN-1:1769700000-1-old";
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let unstamped = r#"{"handoff":{"merged":["o/r#7"],"written_at":"2026-01-29T16:20:00Z"}}"#;
+    for (name, attempt, pull, state, landed, refusal) in [
+        (
+            "matching receipt",
+            Some(CURRENT),
+            "o/r#7",
+            unstamped,
+            true,
+            None,
+        ),
+        (
+            "no receipt",
+            None,
+            "o/r#7",
+            unstamped,
+            true,
+            Some("close-out-owed"),
+        ),
+        (
+            "other attempt",
+            Some(OUTGOING),
+            "o/r#7",
+            unstamped,
+            true,
+            Some("close-out-owed"),
+        ),
+        (
+            "other pull",
+            Some(CURRENT),
+            "o/r#8",
+            unstamped,
+            true,
+            Some("close-out-owed"),
+        ),
+        (
+            "no landing",
+            Some(CURRENT),
+            "o/r#7",
+            unstamped,
+            false,
+            Some("merge-proof-missing"),
+        ),
+        (
+            "unreadable state",
+            Some(CURRENT),
+            "o/r#7",
+            "{",
+            true,
+            Some("state-unreadable"),
+        ),
+        (
+            "stale live stamp",
+            Some(CURRENT),
+            "o/r#7",
+            r#"{"closed_out_at":"2026-01-29T16:20:00Z","close_out_attempt":"launch-session:KEN-1:1769700000-1-old","close_out_delivery":{"repo":"o/r","pr":7}}"#,
+            true,
+            Some("close-out-owed"),
+        ),
+    ] {
+        let runner = close_world(&server, "none", MERGED, "ken-1");
+        let mut lane = row(&runner, "stopped");
+        lane["launch_attempt"] = json!(CURRENT);
+        let mut delivery = cycle();
+        delivery["delivery_phase"] = json!({
+            "bound": "phase", "at": agent_runtime::clock::epoch_secs(PHASE).unwrap()
+        });
+        if !landed {
+            delivery["stamps"].as_object_mut().unwrap().remove("merged");
+        }
+        lane["cycle"] = delivery;
+        set_lane(&runner, lane);
+        let record = item_record(runner.state_dir(), ITEM);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        if let Some(attempt) = attempt {
+            std::fs::write(&record, "{}\n").unwrap();
+            let remove = runner.run_env(
+                &["state", "remove", "--item", ITEM, "--merged", pull],
+                &[
+                    ("AGENT_RUNTIME_CONFINED", "0"),
+                    ("KENDEX_LANE_ATTEMPT", attempt),
+                ],
+            );
+            assert!(remove.status.success(), "{name}: {}", stderr(&remove));
+            assert!(!record.exists(), "{name}: close-out left a live record");
+        }
+        std::fs::write(&record, state).unwrap();
+
+        let answer = reply(&runner.op_fleet(&json!({
+            "op": "close-lane", "item": ITEM, "require_merge": true,
+            "delivery": {"pr": {"repo": "o/r", "pr": 7}}
+        })));
+        if let Some(refusal) = refusal {
+            assert_eq!(answer["refusal"]["key"], refusal, "{name}: {answer}");
+            assert_eq!(refusal_field(&answer, "item").as_deref(), Some(ITEM));
+            assert_eq!(runner.fleet()["lanes"][0]["status"], "stopped", "{name}");
+            assert!(record.exists(), "{name}: refusal removed the record");
+        } else {
+            assert_eq!(answer["result"]["word"], "closed", "{name}: {answer}");
+        }
+    }
+}
+
+#[test]
+fn a_direct_close_on_the_merge_ground_requires_the_close_attempt_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = close_world(&server, "none", MERGED, "ken-1");
+    set_lane(&runner, row(&runner, "stopped"));
+    let answer = reply(&runner.op_fleet(&json!({
+        "op": "close-owned-resources", "item": ITEM, "ended": {"source": "merged"}
+    })));
+    assert_eq!(answer["refusal"]["key"], "close-out-owed", "{answer}");
+    assert_eq!(refusal_field(&answer, "item").as_deref(), Some(ITEM));
+    assert_eq!(runner.fleet()["lanes"][0]["status"], "stopped");
+}
+
+#[test]
 fn close_merge_proof_rejects_foreign_and_out_of_phase_carried_pulls() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");

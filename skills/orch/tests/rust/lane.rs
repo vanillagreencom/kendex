@@ -7462,10 +7462,7 @@ fn a_held_terminal_copilot_close_keeps_its_owed_stop_after_merge_proof() {
     let merged = json!({"op":"close-lane","item":"KEN-1","require_merge":true});
     let before = fleet.host().calls().len();
     let refused = fleet.close(merged.clone());
-    assert_eq!(
-        refused["refusal"]["key"], "merge-proof-missing",
-        "{refused}"
-    );
+    assert_eq!(refused["refusal"]["key"], "close-out-owed", "{refused}");
     assert!(fleet.host().calls()[before..].iter().all(|call| {
         !call.contains(" stop --item KEN-1") && !call.contains(" close --item KEN-1")
     }));
@@ -10697,6 +10694,7 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
     enum CloseOut {
         Absent,
         Live,
+        Handoff(Option<(&'static str, &'static str)>),
         Receipt,
         UnnamedReceipt,
         WrongReceipt(&'static str),
@@ -10742,6 +10740,34 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
     let relaunched = |phase, wait| Relaunched { phase, wait };
     let original = Some(("o/r", 7));
     for (case, capture_fails, close_out, merge, closes) in [
+        (
+            "handoff recreates state beside its exact receipt",
+            false,
+            Handoff(Some(("o/r#7", OUTGOING_ATTEMPT))),
+            CurrentPr("o/r"),
+            true,
+        ),
+        (
+            "handoff stands without a receipt",
+            false,
+            Handoff(None),
+            CurrentPr("o/r"),
+            false,
+        ),
+        (
+            "handoff stands beside another attempt's receipt",
+            false,
+            Handoff(Some(("o/r#7", REPLACEMENT_ATTEMPT))),
+            CurrentPr("o/r"),
+            false,
+        ),
+        (
+            "handoff stands beside another pull request's receipt",
+            false,
+            Handoff(Some(("o/r#8", OUTGOING_ATTEMPT))),
+            CurrentPr("o/r"),
+            false,
+        ),
         (
             "current merge before the first state write",
             false,
@@ -10996,7 +11022,11 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
         .unwrap();
         if matches!(
             close_out,
-            Live | Receipt | UnnamedReceipt | WrongReceipt(_) | OutgoingReceipt(_)
+            Live | Handoff(Some(_))
+                | Receipt
+                | UnnamedReceipt
+                | WrongReceipt(_)
+                | OutgoingReceipt(_)
         ) {
             let record = disk.join(RECORD.trim_start_matches('/'));
             std::fs::create_dir_all(record.parent().unwrap()).unwrap();
@@ -11004,14 +11034,16 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
         }
         if matches!(
             close_out,
-            Receipt | UnnamedReceipt | WrongReceipt(_) | OutgoingReceipt(_)
+            Handoff(Some(_)) | Receipt | UnnamedReceipt | WrongReceipt(_) | OutgoingReceipt(_)
         ) {
             let delivery = match close_out {
                 WrongReceipt(delivery) => Some(delivery),
+                Handoff(Some((delivery, _))) => Some(delivery),
                 UnnamedReceipt => None,
                 _ => Some("o/r#7"),
             };
             let attempt = match (close_out, &merge) {
+                (Handoff(Some((_, attempt))), _) => Some(attempt),
                 (OutgoingReceipt(_), _) => Some(OUTGOING_ATTEMPT),
                 (_, Recovery { .. } | Relaunched { .. }) => Some(REPLACEMENT_ATTEMPT),
                 (_, LegacyNamed { .. }) => None,
@@ -11031,6 +11063,12 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
                 doc["closed_out_at"] = json!(stamp);
                 std::fs::write(receipt, doc.to_string()).unwrap();
             }
+        }
+        if matches!(close_out, Handoff(_)) {
+            fleet.disk(
+                RECORD,
+                r#"{"handoff":{"merged":["o/r#7"],"written_at":"2026-01-29T16:20:00Z"}}"#,
+            );
         }
         if let Saved(item) = close_out {
             fleet.disk(SAVED, &json!({"issue_id": item}).to_string());
@@ -11182,12 +11220,13 @@ exec '{fixture}' "$@"
         if !closes {
             let key = match merge {
                 Moved { .. } => "lane-moved",
-                PriorPr
-                | CurrentPr(_)
-                | MissingRepo
-                | Recovery { .. }
-                | LegacyNamed { .. }
-                | Relaunched { .. } => "merge-proof-missing",
+                CurrentPr(_) | LegacyNamed { .. } => "close-out-owed",
+                Recovery { .. } | Relaunched { .. } if !matches!(close_out, Receipt) => {
+                    "close-out-owed"
+                }
+                PriorPr | MissingRepo | Recovery { .. } | Relaunched { .. } => {
+                    "merge-proof-missing"
+                }
                 _ => "lane-live",
             };
             assert_eq!(answer["refusal"]["key"], key, "{case}: {answer}");
