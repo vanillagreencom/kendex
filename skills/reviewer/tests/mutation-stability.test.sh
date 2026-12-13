@@ -136,6 +136,8 @@ echo $$ > "$HANG_PID_FILE"
 trap '' TERM
 while :; do :; done
 CASE
+mkdir "$REPO/nested"
+: > "$REPO/nested/empty"
 git -C "$REPO" add -A
 git -C "$REPO" -c user.email=t@t -c user.name=t commit -qm base
 SHA_BASE=$(git -C "$REPO" rev-parse HEAD)
@@ -317,10 +319,12 @@ printf 'target/\n' >> "$REPO/.git/info/exclude"
 
 # A revision off HEAD whose tree adds a 2 MiB tracked blob, so SHA_BASE and
 # HEAD stay as the other tables expect. The headroom is the 1 GiB --help
-# states. SHA_BASE has three 4 KiB file allocations per copy. Adding 128 KiB
-# of fixture output per copy takes the need to 1048856 KiB, far below the
-# cost of including the 2 MiB ignored tree. The large revision's row adds
-# 3000 KiB to the margin: one copy of its 2 MiB blob fits that, two do not.
+# states. Each SHA_BASE copy needs 36 KiB: three small file payloads and
+# six metadata blocks for the root, nested directory and four file entries.
+# Add 4 KiB for workspace metadata and 128 KiB per copy for the isolated
+# output row. Its need is 1048908 KiB, far below counting the 2 MiB ignored
+# tree. The large revision adds 2052 KiB per copy for the tracked blob and
+# its entry; 3000 KiB above the margin fits one, but not two.
 dd if=/dev/zero of="$TMP/large.bin" bs=1024 count=2048 2>/dev/null
 large_blob=$(git -C "$REPO" hash-object -w "$TMP/large.bin") || exit 2
 large_listing=$(git -C "$REPO" ls-tree "$SHA_BASE") || exit 2
@@ -352,7 +356,7 @@ while IFS=$'\t' read -r name revision free budget fixture expected; do
       mkdir -p "$BUILD_OUTPUT"
       dd if=/dev/zero of="$BUILD_OUTPUT/out.bin" bs=1024 count=2048 2>/dev/null
       # TEST writes it too because the clean copy runs TEST without BUILD.
-      build_cmd='dd if=/dev/zero of=out.bin bs=1024 count=128'
+      build_cmd='dd if=/dev/zero of=out.bin bs=1024 count=128 2>/dev/null'
       ;;
   esac
   stub_path="$DF_STUB_BIN:$PATH"
@@ -379,16 +383,16 @@ while IFS=$'\t' read -r name revision free budget fixture expected; do
   assert_row "disk space" "$name" "rc=$rc;diagnostic=$(disk_diagnostic);copies=$copies" "$expected"
   disk_rows=$((disk_rows + 1))
 done <<'ROWS'
-free space below two copies and headroom	base	1024	0	none	rc=2;diagnostic=error=disk-space-short kib=need:1048600/free:1024;copies=0
-free space covers copies and headroom	base	1049576	0	none	rc=0;diagnostic=notice=disk-space-fit kib=need:1048600/free:1049576;copies=2
-tracked files fit one copy but not two	large	1051576	0	none	rc=2;diagnostic=error=disk-space-short kib=need:1052696/free:1051576;copies=0
-isolated build output fits despite larger ignored tree	base	1048856	128	ignored-2mib	rc=0;diagnostic=notice=disk-space-fit kib=need:1048856/free:1048856;copies=2
-isolated build output exceeds free space	base	1048855	128	ignored-2mib	rc=2;diagnostic=error=disk-space-short kib=need:1048856/free:1048855;copies=0
+free space below two copies and headroom	base	1024	0	none	rc=2;diagnostic=error=disk-space-short kib=need:1048652/free:1024;copies=0
+free space covers copies and headroom	base	1049576	0	none	rc=0;diagnostic=notice=disk-space-fit kib=need:1048652/free:1049576;copies=2
+tracked files fit one copy but not two	large	1051576	0	none	rc=2;diagnostic=error=disk-space-short kib=need:1052756/free:1051576;copies=0
+isolated build output fits despite larger ignored tree	base	1048908	128	ignored-2mib	rc=0;diagnostic=notice=disk-space-fit kib=need:1048908/free:1048908;copies=2
+isolated build output exceeds free space	base	1048907	128	ignored-2mib	rc=2;diagnostic=error=disk-space-short kib=need:1048908/free:1048907;copies=0
 absent build output size	base	1049576	unset	none	rc=2;diagnostic=error=build-output-unreadable variable=MUTATION_STABILITY_BUILD_OUTPUT_KIB;copies=0
 unreadable build output size	base	1049576	unknown	none	rc=2;diagnostic=error=build-output-unreadable variable=MUTATION_STABILITY_BUILD_OUTPUT_KIB;copies=0
 over-wide build output size	base	1049576	1000000000000000000	none	rc=2;diagnostic=error=build-output-unreadable variable=MUTATION_STABILITY_BUILD_OUTPUT_KIB;copies=0
 unreadable tracked size	base	1049576	0	ls-tree-bad	rc=2;diagnostic=error=revision-unreadable sha=selected;copies=0
-source name with a space	base	1024	0	spaced-source	rc=2;diagnostic=error=disk-space-short kib=need:1048600/free:1024;copies=0
+source name with a space	base	1024	0	spaced-source	rc=2;diagnostic=error=disk-space-short kib=need:1048652/free:1024;copies=0
 unreadable free space	base	fail	0	none	rc=2;diagnostic=error=disk-space-unreadable path=workspace;copies=0
 ROWS
 assert_table_executed "disk space" "$disk_rows"
@@ -487,7 +491,7 @@ assert_table_executed "process cleanup" "$process_rows"
 # discarded.
 #
 # Pin the complete transcript with a known free-space reading.
-QUIET_TRANSCRIPT="notice=settle-disabled value=0|copies are not mtime-separated; verdicts assume BUILD shares no cache|notice=disk-space-fit kib=need:1048600/free:2000000|two copies of $SHA_BASE with their build output and 1048576 KiB headroom need 1048600 KiB; the workspace volume has 2000000 KiB free|"
+QUIET_TRANSCRIPT="notice=settle-disabled value=0|copies are not mtime-separated; verdicts assume BUILD shares no cache|notice=disk-space-fit kib=need:1048652/free:2000000|two copies of $SHA_BASE with their generated output, workspace metadata and 1048576 KiB headroom need 1048652 KiB; the workspace volume has 2000000 KiB free|"
 
 transcript_of() { # ARGS... — the script's own stderr, stdout discarded
   ms_rc=0
@@ -643,7 +647,9 @@ pid_path = Path(scratch) / "detached.pid"
 ack_path = Path(scratch) / "detached.ack"
 pid_path.unlink(missing_ok=True)
 ack_path.unlink(missing_ok=True)
-env = {key: os.environ[key] for key in ("PATH", "TMPDIR", "MUTATION_STABILITY_SETTLE")}
+env = {key: os.environ[key] for key in (
+    "PATH", "TMPDIR", "MUTATION_STABILITY_SETTLE", "MUTATION_STABILITY_BUILD_OUTPUT_KIB"
+)}
 env.update(DETACHED_PID_FILE=str(pid_path), DETACHED_ACK_FILE=str(ack_path), DETACHED_MODE=mode)
 private = mode in ("private-pass", "private-fail", "other-user")
 env["PYTHONPATH"] = str(Path(scratch) / ("other-user" if mode == "other-user" else

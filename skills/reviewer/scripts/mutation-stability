@@ -43,14 +43,15 @@ usage: mutation-stability --worktree PATH --sha SHA --test CMD --build CMD
   --keep           print the temp dirs instead of deleting them
 
   Before extracting, the workspace volume must hold two copies of SHA's
-  tracked files, each copy's build output and 1 GiB of headroom; otherwise
-  it refuses disk-space-short.
+  tracked files and directories, each copy's generated output, workspace
+  metadata, and 1 GiB of headroom; otherwise it refuses disk-space-short.
 
   MUTATION_STABILITY_BUILD_OUTPUT_KIB
                    required upper bound in whole KiB for the peak extra disk
-                   space BUILD and TEST together use in either isolated copy.
-                   Include a fresh build, any rebuild after mutation, and
-                   compilation by TEST. Use 0 only when neither writes output.
+                   space used in and beside either isolated copy. Include
+                   the fresh build, rebuild after mutation, compilation by
+                   TEST, temporary files and all retained logs for that copy.
+                   Use 0 only when the probe writes no extra data for a copy.
 
   MUTATION_STABILITY_SETTLE  seconds each write to a copy waits so a shared
                    mtime-keyed build cache cannot answer it with the previous
@@ -432,28 +433,34 @@ cargo_selection_nonempty() {
 # Each read that fails refuses by name; an unread size never counts as zero.
 copy_size_kib() {
   listing_status=0
-  listing=$(git -C "$WORKTREE" ls-tree -r -l "$SHA" 2>"$ROOT/size.log") || listing_status=$?
+  listing=$(git -C "$WORKTREE" ls-tree -r -t -l "$SHA" 2>"$ROOT/size.log") || listing_status=$?
   [ "$listing_status" -eq 0 ] ||
     refuse_with_log revision-unreadable sha "$SHA" "could not list the tracked files of the revision" "$ROOT/size.log"
-  # A file takes whole blocks; 4 KiB is the default block of ext4 and APFS, so
-  # a tree of small files is not read as smaller than the copy it becomes.
+  # Allow a 4 KiB block for the copy root and each entry to cover directory
+  # allocations and growth as entries accumulate. Round blob data separately.
   # ls-tree exits 0 and prints BAD as the size of a blob it cannot read, such
   # as one a partial clone has not fetched; that row ends the sum with its path.
   sum_status=0
   sum=$(awk -F '\t' '
-    { split($1, meta, " ") }
+    BEGIN { kib = 4 }
+    NF > 1 { kib += 4; split($1, meta, " ") }
     meta[2] == "blob" && meta[4] !~ /^[0-9]+$/ { print $2; unread = 1; exit 1 }
     meta[2] == "blob" { kib += int((meta[4] + 4095) / 4096) * 4 }
-    END { if (unread) exit 1; printf "%d\n", kib }
+    END { if (unread) exit 1; printf "%.0f\n", kib }
   ' <<<"$listing") || sum_status=$?
   [ "$sum_status" -eq 0 ] ||
     refuse revision-unreadable sha "$SHA" "ls-tree reported no readable size for the tracked file $sum"
+  [[ "$sum" =~ ^[0-9]{1,15}$ ]] ||
+    refuse revision-unreadable sha "$SHA" "the tracked tree size is outside the supported range"
   echo "$sum"
 }
 
 # Headroom for the lane's own writes while the probe runs, its build and its
 # mailbox watch among them, which are what a full disk stops.
 DISK_MARGIN_KIB=1048576
+# Allow a block for workspace directory entries made after df. The caller
+# includes the data in the per-copy logs and other scratch in its bound.
+WORKSPACE_OVERHEAD_KIB=4
 
 free_kib() {
   df_status=0
@@ -470,18 +477,18 @@ free_kib() {
 }
 
 copy_kib=$(copy_size_kib) || exit 2
-# The workflow supplies peak extra disk use per isolated copy across BUILD
-# and TEST, including the rebuild after mutation. These arbitrary commands
-# cannot be measured here before they write to the volume this check protects.
+# The workflow supplies peak extra disk use per isolated copy, including
+# the rebuild after mutation, temporary files and captured logs. Running
+# arbitrary commands to size them would write to the volume before the check.
 # Eighteen decimal digits keep the doubled budget within signed arithmetic.
 build_kib=${MUTATION_STABILITY_BUILD_OUTPUT_KIB:-}
 [[ "$build_kib" =~ ^[0-9]{1,18}$ ]] ||
   refuse build-output-unreadable variable MUTATION_STABILITY_BUILD_OUTPUT_KIB \
     "set MUTATION_STABILITY_BUILD_OUTPUT_KIB to the per-copy build output bound in whole KiB (up to 18 digits)"
 available_kib=$(free_kib) || exit 2
-need_kib=$((2 * (copy_kib + 10#$build_kib) + DISK_MARGIN_KIB))
+need_kib=$((2 * (copy_kib + 10#$build_kib) + WORKSPACE_OVERHEAD_KIB + DISK_MARGIN_KIB))
 disk_budget="need:$need_kib/free:$available_kib"
-disk_detail="two copies of $SHA with their build output and ${DISK_MARGIN_KIB} KiB headroom need ${need_kib} KiB; the workspace volume has ${available_kib} KiB free"
+disk_detail="two copies of $SHA with their generated output, workspace metadata and ${DISK_MARGIN_KIB} KiB headroom need ${need_kib} KiB; the workspace volume has ${available_kib} KiB free"
 [ "$available_kib" -ge "$need_kib" ] || refuse disk-space-short kib "$disk_budget" "$disk_detail"
 notice disk-space-fit kib "$disk_budget" "$disk_detail"
 
