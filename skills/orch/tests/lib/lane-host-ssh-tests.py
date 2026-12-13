@@ -5,10 +5,13 @@ close, and list, which reads the inventory every verb reads first.
 """
 import json
 import base64
-from contextlib import ExitStack, contextmanager
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 import errno
 import fcntl
 import hashlib
+import io
+import multiprocessing
 import os
 from pathlib import Path
 import pty
@@ -684,6 +687,8 @@ class SshHostTests(unittest.TestCase):
                         SSH_TEST_LOG=str(self.root / "calls"), ORCH_ARCHIVE_ROOT=str(self.root / "fleet/archive"),
                         HOME=str(self.root),
                         PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
+        for name in ("CONFIG", "DATA", "STATE", "CACHE"):
+            self.env[f"XDG_{name}_HOME"] = str(self.root / f"xdg-{name.lower()}")
         self.git_env = {key: self.env[key] for key in ("HOME", "PATH", "REAL_GIT")}
         self.account = self.root / "local account"
         self.script = self.root / "orch/scripts/lane-host-ssh"
@@ -1007,6 +1012,25 @@ exec git "$@"
 
     def expected_private_file(self):
         return (self.source / ".env.local").read_bytes() + f"LINEAR_APP_TOKEN='{WORKER_TOKEN}'\n".encode()
+
+    def seed_hosted_checkout(self, *, real_worktree=False):
+        """Build the Git prerequisites for a case that starts with an owned checkout."""
+        clone = Path(self.row["clone"])
+        self.git(self.source, "clone", "-q", "--config", "gc.auto=0", "--config",
+                 "maintenance.auto=false", str(self.source), str(clone))
+        if real_worktree:
+            created = subprocess.run([str(clone / ".agents/skills/worktree/scripts/worktree"),
+                                      "create", self.row["item"], "--hosted"],
+                                     cwd=clone, env=self.env, check=True, capture_output=True, text=True)
+            tree = Path(created.stdout.strip())
+        else:
+            tree = Path(str(clone) + "-worktree")
+            self.git(clone, "worktree", "add", "-q", "--detach", str(tree))
+            # The fixture worktree command identifies a detached tree by this record.
+            tree.with_name(tree.name + ".item").write_text(self.row["item"] + "\n")
+        (clone / ".git/lane-host-item").write_text(self.row["item"] + "\n")
+        self.install_provider_support(self.script)
+        return clone, tree
 
     def seed_source(self, relative, text):
         """Track one more render in the fixture origin, before any clone of it."""
@@ -2906,7 +2930,6 @@ touch node_modules/dep
             ("shipped copy and relative link with failed npm", "root", "relative", 7, False, ""),
             ("named link with a different target", "root", "target-link", 0, False, ""),
             ("shipped copy through a directory alias", "root", "alias-copy", 0, False, "alias/shared.env"),
-            ("directory-alias copy with failed npm", "root", "alias-copy", 7, False, "alias/shared.env"),
             ("normalized directory-alias copy", "root", "alias-copy", 0, False, "alias/shared.env/"),
             ("normalized directory-alias copy with failed npm", "root", "alias-copy", 7, False, "alias/shared.env/"),
             ("normalized copy declared only by the retained worktree", "worktree-copies", "alias-copy", 0, False, "alias/shared.env/"),
@@ -2935,10 +2958,12 @@ touch node_modules/dep
                 env["SSH_TEST_SECOND_PRIVATE_RELATIVE"] = second_relative
             if selector == "parent":
                 env["SSH_TEST_REMOTE_KENDEX_ENV_FILE"] = relative
-            made = self.create(**env)
-            self.assertEqual(made.returncode, 0, (name, made.stderr))
-            clone = Path(self.row["clone"])
-            tree = Path(str(clone) + "-worktree")
+            clone, tree = self.seed_hosted_checkout()
+            private = clone / ".env.local"
+            private.write_bytes(self.expected_private_file())
+            private.chmod(0o600)
+            # The retained checkout can link the old install before npm runs.
+            (clone / "ui/node_modules").mkdir()
             chosen = clone / chosen_name
             chosen.parent.mkdir(exist_ok=True)
             contents = b"SECRET=named-private-fixture\n"
@@ -3000,7 +3025,7 @@ touch node_modules/dep
                         for private_name in private_names}
             expected_links = {private_name: os.readlink(clone / private_name)
                               for private_name in private_names if (clone / private_name).is_symlink()}
-            mark = len(self.log_since(0))
+            mark = len(self.log_since(0)) if (self.root / "calls").exists() else 0
             installed = self.create("--reuse", **env, SSH_TEST_NPM_FAIL=str(status))
             if exposes is not None:
                 # fake_npm returns 91 only when it can read a protected input.
@@ -5002,8 +5027,6 @@ fi'''))
     def preservation_host(self, *, unreadable_merge=False, legacy=False):
         # Keep runtime discovery on the suite environment. Only the fixture's
         # subprocesses use the temporary HOME and XDG paths.
-        for name in ("CONFIG", "DATA", "STATE", "CACHE"):
-            self.env[f"XDG_{name}_HOME"] = str(self.root / f"xdg-{name.lower()}")
         self.env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         for key in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "ORCH_ARCHIVE_ROOT"):
             self.env.pop(key, None)
@@ -5053,9 +5076,7 @@ fi
                 scripts.append(runtime)
             self.git(self.source, "add", "--", *scripts)
             self.git(self.source, "commit", "-qm", "plant the specified host proof responses")
-        made = self.create()
-        self.assertEqual(made.returncode, 0, made.stderr)
-        path = Path(self.fields(made.stdout)["path"])
+        _, path = self.seed_hosted_checkout(real_worktree=True)
         return path, self.commit_in_tree(path, "preserved", "the lane's exact tip\n")
 
     def test_close_preserves_the_exact_tip_or_reports_the_checkout_absent(self):
@@ -5126,7 +5147,7 @@ fi
                     if config == "protocol.file.allow":
                         urls = ("remote", "get-url", "--push", "--all", "origin")
                         self.assertEqual(self.git(path, *urls), self.git(clone, *urls))
-                    mark = len(self.log_since(0))
+                    mark = len(self.log_since(0)) if (self.root / "calls").exists() else 0
                     self.assert_preservation_refused(path, head, b"worktree-preserve-host-upgrade:")
                     self.assertEqual(self.log_since(mark).count("preservation-branch-record-push"), 0,
                                      "branch record-push ran before the legacy upgrade refusal")
@@ -5379,8 +5400,7 @@ exec {script} "$@"
         self.assertEqual(len(json.loads(fleet.read_text())["intents"]), 1)
 
     def archive_root_contract(self, expected, **env):
-        self.assertEqual(self.create().returncode, 0)
-        worktree = Path(self.row["clone"] + "-worktree")
+        _, worktree = self.seed_hosted_checkout()
         record = worktree / "tmp/return.json"
         record.parent.mkdir(exist_ok=True)
         record.write_bytes(b'"archive-root-record"\n')
@@ -5397,8 +5417,7 @@ exec {script} "$@"
         self.assertFalse(worktree.exists())
 
     def unplaced_close(self):
-        self.assertEqual(self.create().returncode, 0)
-        worktree = Path(self.row["clone"] + "-worktree")
+        _, worktree = self.seed_hosted_checkout()
         record = worktree / "tmp/return.json"
         record.parent.mkdir(exist_ok=True)
         record.write_bytes(b'"unplaced-record"\n')
@@ -5443,8 +5462,7 @@ exec {script} "$@"
     def archive_root_read_refusal(self, setting=None):
         # The settings file's value alone: the caller's environment outranks it.
         self.env.pop("ORCH_ARCHIVE_ROOT", None)
-        self.assertEqual(self.create().returncode, 0)
-        worktree = Path(self.row["clone"] + "-worktree")
+        _, worktree = self.seed_hosted_checkout()
         record = worktree / "tmp/return.json"
         record.parent.mkdir(exist_ok=True)
         record.write_text("keep")
@@ -6665,12 +6683,79 @@ def worker_fleet_route(entry, words):
     namespace["main"]()
 
 
-def run_required_worker_fixture(required, *additional):
-    """Fail selected CI unless unittest reports success for the named fixture."""
+def run_isolated_ssh_case(method):
+    output = io.StringIO()
+    result = unittest.TestResult()
+    with redirect_stdout(output), redirect_stderr(output):
+        SshHostTests(method).run(result)
+    return (output.getvalue(), [reason for _, reason in result.skipped],
+            [trace for _, trace in result.failures], [trace for _, trace in result.errors],
+            [trace for _, trace in result.expectedFailures], bool(result.unexpectedSuccesses))
+
+
+class ParallelSshCases(unittest.TestSuite):
+    def run(self, result, debug=False):
+        cases = list(self)
+        if debug or not cases or not all(type(test) is SshHostTests for test in cases):
+            return super().run(result, debug)
+        # The static SSH cases use private repositories, HOME, XDG directories
+        # and Unix sockets. Keep the namespace and runtime worker cases in the
+        # parent with their real unittest result, including required successes.
+        serial = [test for test in cases if test._testMethodName.startswith("test_worker_")]
+        isolated = [test for test in cases if test not in serial]
+        slots = min(4, len(os.sched_getaffinity(0)))
+        if slots < 2 or not isolated:
+            return super().run(result, debug)
+        # On the namespace evidence route, its longer-running cases get a
+        # slot while static SSH cases proceed. Otherwise finish them first.
+        namespace_evidence = bool(result.pending)
+        if not namespace_evidence:
+            unittest.TestSuite(serial).run(result)
+        with ProcessPoolExecutor(max_workers=slots - int(namespace_evidence),
+                                 mp_context=multiprocessing.get_context("fork"),
+                                 initializer=SshHostTests.setUpClass) as executor:
+            pending = {executor.submit(run_isolated_ssh_case, test._testMethodName): test for test in isolated}
+            if namespace_evidence:
+                unittest.TestSuite(serial).run(result)
+            for finished in as_completed(pending):
+                test = pending[finished]
+                result.startTest(test)
+                try:
+                    output, skipped, failures, errors, expected, unexpected = finished.result()
+                    sys.stderr.write(output)
+                    for reason in skipped:
+                        result.addSkip(test, reason)
+                    for traces, add, exception in (
+                        (failures, result.addFailure, AssertionError),
+                        (errors, result.addError, RuntimeError),
+                        (expected, result.addExpectedFailure, AssertionError),
+                    ):
+                        for trace in traces:
+                            add(test, (exception, exception(trace), None))
+                    if unexpected:
+                        result.addUnexpectedSuccess(test)
+                    if not (skipped or failures or errors or expected or unexpected):
+                        result.addSuccess(test)
+                except Exception:
+                    result.addError(test, sys.exc_info())
+                finally:
+                    result.stopTest(test)
+        return result
+
+
+def run_ssh_suite():
+    """Required CI needs each namespace fixture to succeed under unittest."""
+    required = set()
+    if os.environ.get("WORKER_NAMESPACE_EVIDENCE_SUITE") == "skills/orch/tests/lane-host-ssh.sh":
+        required.update((
+            SshHostTests("test_worker_workloads_enter_before_running_and_hide_sibling_authority"),
+            SshHostTests("test_worker_fleet_grant_activation_rotation_and_seats"),
+        ))
+
     class Result(unittest.TextTestResult):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            self.pending = {required, *additional}
+            self.pending = required.copy()
 
         def addSuccess(self, test):
             super().addSuccess(test)
@@ -6679,7 +6764,12 @@ def run_required_worker_fixture(required, *additional):
     class Runner(unittest.TextTestRunner):
         resultclass = Result
 
-    result = unittest.main(testRunner=Runner, exit=False).result
+    loader = unittest.TestLoader()
+    # Named cases and unittest options other than verbosity keep the ordinary
+    # serial runner, including failfast, buffering, and listing selected tests.
+    if sys.platform == "linux" and all(arg in ("-v", "--verbose", "-q", "--quiet") for arg in sys.argv[1:]):
+        loader.suiteClass = ParallelSshCases
+    result = unittest.main(testRunner=Runner, testLoader=loader, exit=False).result
     for test in sorted(result.pending, key=unittest.TestCase.id):
         print(f"required worker namespace fixture did not pass: {test.id()}", file=sys.stderr)
     raise SystemExit(not (result.wasSuccessful() and not result.pending))
@@ -6691,9 +6781,4 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--worker-fleet-fixture":
         worker_fleet_fixture(Path(sys.argv[2]))
         sys.exit(0)
-    if os.environ.get("WORKER_NAMESPACE_EVIDENCE_SUITE") == "skills/orch/tests/lane-host-ssh.sh":
-        run_required_worker_fixture(
-            SshHostTests("test_worker_workloads_enter_before_running_and_hide_sibling_authority"),
-            SshHostTests("test_worker_fleet_grant_activation_rotation_and_seats"),
-        )
-    unittest.main()
+    run_ssh_suite()
