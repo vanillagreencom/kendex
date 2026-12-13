@@ -3659,6 +3659,7 @@ mod tests {
             class_missed: None,
             session_id: Some("0f6e2c1a-7d1b-4a0e-9f3c-2b5d8e1f4a6c".to_owned()),
             session_since: None,
+            account_spend_since: None,
             launched_at: None,
             running_at: None,
             status: LaneStatus::Stopped,

@@ -21,6 +21,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::accounts::wall;
+use crate::clock;
 use crate::error::{Error, Result, ShapeReason};
 use crate::host;
 use crate::process::{self, Identity, Stop};
@@ -69,6 +70,16 @@ struct Worker {
     #[serde(flatten)]
     leader: Identity,
     account: Option<String>,
+    // A missing or malformed date leaves the account and identity usable.
+    #[serde(default)]
+    started_at: Value,
+}
+
+struct Accounted {
+    name: String,
+    leader: Identity,
+    account: String,
+    started: Option<u64>,
 }
 
 /// The records under `dir` that name an account, each with its file's name,
@@ -76,7 +87,7 @@ struct Worker {
 /// of another shape, is none. Each file is its writer's: this read removes
 /// none. The names a write's temporary files take (a leading `.`) are not
 /// records.
-fn accounted(dir: &Path) -> Result<Vec<(String, Identity, String)>> {
+fn accounted(dir: &Path) -> Result<Vec<Accounted>> {
     let mut records = Vec::new();
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -97,6 +108,7 @@ fn accounted(dir: &Path) -> Result<Vec<(String, Identity, String)>> {
         let Ok(Worker {
             leader,
             account: Some(account),
+            started_at,
         }) = serde_json::from_slice(&bytes)
         else {
             continue;
@@ -105,7 +117,12 @@ fn accounted(dir: &Path) -> Result<Vec<(String, Identity, String)>> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        records.push((name, leader, wall::canon(&account)));
+        records.push(Accounted {
+            name,
+            leader,
+            account: wall::canon(&account),
+            started: started_at.as_str().and_then(clock::epoch_secs),
+        });
     }
     Ok(records)
 }
@@ -128,7 +145,10 @@ pub fn charges(
     still_runs: &dyn Fn(&Identity) -> Reading<Identity>,
 ) -> Result<BTreeMap<String, u32>> {
     let mut charges = BTreeMap::new();
-    for (_, leader, account) in accounted(dir)? {
+    for Accounted {
+        leader, account, ..
+    } in accounted(dir)?
+    {
         if leader_holds(&leader, still_runs) {
             *charges.entry(account).or_insert(0) += 1;
         }
@@ -137,8 +157,8 @@ pub fn charges(
 }
 
 /// The one folder under the account records' root a controller's seat is
-/// recorded in: one record per controller, in the form of a worker's, so a
-/// seat on an account is a fact of the machine every fleet's pick reads.
+/// recorded in: one record per controller, with the worker record's
+/// identity and account plus the seat's start.
 pub fn seats_dir(account_state: &Path) -> PathBuf {
     account_state.join("seats")
 }
@@ -153,15 +173,35 @@ fn seat_name(record: &Path) -> std::io::Result<String> {
 }
 
 /// Record that the controller published into the record at `record`, its
-/// harness `leader`, sits on `account`.
+/// harness `leader`, sits on `account`. Repeating the same seat keeps its
+/// start. A predecessor without a usable start gets the current time.
 pub fn seat(account_state: &Path, record: &Path, leader: &Identity, account: &str) -> Result<()> {
     let name = seat_name(record).map_err(|e| Error::io("resolve", record, e))?;
     let path = seats_dir(account_state).join(name);
+    let previous = match crate::record::read_value(&path) {
+        Ok(value) => value,
+        Err(Error::Json { .. }) => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(previous) = previous.and_then(|value| serde_json::from_value::<Worker>(value).ok())
+        && previous.leader == *leader
+        && previous
+            .account
+            .is_some_and(|old| wall::canon(&old) == wall::canon(account))
+        && previous
+            .started_at
+            .as_str()
+            .and_then(clock::epoch_secs)
+            .is_some()
+    {
+        return Ok(());
+    }
     let mut value = serde_json::to_value(leader).map_err(|source| Error::Json {
         path: path.clone(),
         source,
     })?;
     value["account"] = json!(account);
+    value["started_at"] = json!(clock::now());
     crate::record::replace_atomically(&path, &value)
 }
 
@@ -174,6 +214,10 @@ pub struct Seats {
     pub others: BTreeMap<String, u32>,
     /// The account the caller's seat names and whether its identity is proved live.
     pub own: Option<(String, bool)>,
+    /// Dated seats that stay charged, per canonical account.
+    pub others_started: BTreeMap<String, Vec<u64>>,
+    /// The start of the caller's replaceable seat, if dated.
+    pub own_started: Option<u64>,
 }
 
 /// The seats recorded under `account_state`, the seat of the controller
@@ -192,14 +236,30 @@ pub fn seats(
         },
     };
     let mut seats = Seats::default();
-    for (name, leader, account) in accounted(&seats_dir(account_state))? {
+    for Accounted {
+        name,
+        leader,
+        account,
+        started,
+    } in accounted(&seats_dir(account_state))?
+    {
         let own_seat = own.as_deref() == Some(name.as_str());
         let reading = still_runs(&leader);
         let replaceable = own_seat && matches!(reading, Reading::Live(_));
         if own_seat {
             seats.own = Some((account.clone(), replaceable));
         }
+        if replaceable {
+            seats.own_started = started;
+        }
         if !replaceable && matches!(reading, Reading::Live(_) | Reading::Unreadable { .. }) {
+            if let Some(start) = started {
+                seats
+                    .others_started
+                    .entry(account.clone())
+                    .or_default()
+                    .push(start);
+            }
             *seats.others.entry(account).or_insert(0) += 1;
         }
     }

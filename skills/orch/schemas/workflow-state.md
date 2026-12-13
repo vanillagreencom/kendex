@@ -381,7 +381,7 @@ A conversation cleared with `/clear` reads `conversation-mismatch` until the con
 
 ### Lane records
 
-A first `launch-lane` appends the record `{item, tracker, repo, harness, window, account, host, kind, mail_root, surface, model, effort, class, class_reason, permission, session_id, session_since, phase_since, launched_at, launch_attempt, running_at, status, over_cap, allow_all, tier, tier_inputs, launch}`, with `status` `preparing`. `item` is the record's identity. [state.rs](../runtime/src/state.rs) `Lane` is the typed view; [`ops/lane.rs`](../runtime/src/ops/lane.rs) holds the writes.
+A first `launch-lane` appends the record `{item, tracker, repo, harness, window, account, account_spend_since, host, kind, mail_root, surface, model, effort, class, class_reason, permission, session_id, session_since, phase_since, launched_at, launch_attempt, running_at, status, over_cap, allow_all, tier, tier_inputs, launch}`, with `status` `preparing`. `item` is the record's identity. [state.rs](../runtime/src/state.rs) `Lane` is the typed view; [`ops/lane.rs`](../runtime/src/ops/lane.rs) holds the writes.
 
 `register --fleet` refuses the released statuses `closed`, `handed-off` and `canceled` with `released-lane-status`. The diagnostic names the fleet file, lane row, item and status. Set the named row's `status` to `done`, then retry registration.
 
@@ -402,6 +402,7 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 | `model`, `effort`, `permission`, `allow_all` | The launch line's model, effort word and permission word, each null where the line names none, and the Copilot allow-all grant. |
 | `class`, `class_reason`, `class_missed` | The model class the assignment runs at (`top`, `standard`, `light`, `fast`), its reason, and a retired attempt below `standard`. |
 | `session_id`, `session_since`, `launched_at`, `running_at` | The bound harness session; the UTC time the launch or relaunch started; the first launch's time; the time the lane read `running`. |
+| `account_spend_since` | The UTC start used to project spend on the recorded account. A relaunch onto the same account keeps it. A confirmed account switch or a new phase takes the attempt's start. A confirmed launch without an account clears it. Earlier records use `session_since`, then `running_at`, then `launched_at`. |
 | `phase_since` | The UTC start of the current phase. A launch over a `done` row starts a new phase. A same-phase relaunch keeps this field. A legacy relaunch can fill it from a proved first launch. It stays absent when the phase has only a strict previous-close or prior-landing floor, or when its start is unreadable. |
 | `launch_attempt` | The current launch intent ID, written at admission and passed to the worker for close-out. |
 | `status` | `preparing`, `running`, `stopped`, `parked` or `done`. |

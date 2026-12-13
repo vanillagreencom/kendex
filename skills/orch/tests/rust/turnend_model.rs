@@ -874,6 +874,76 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
     }
 }
 
+/// A refused weekly reading at 87% has ten points to the 97% mark.
+/// At twelve points per hour, a sampled lane relaunched on the same
+/// account leaves six points of spend over thirty minutes. A recorded
+/// worker beside a sampled lane splits that rate, so a new lane brings
+/// the projected spend to nine points.
+fn refused_week_with_fleet_spend(relaunched: bool) {
+    use agent_runtime::accounts::cache::{Refusal, record_path, write_refusal};
+
+    let world = TurnWorld::new();
+    let lane = lane_in(&world);
+    let now = now_ms() / 1000;
+    let mut row = account_row(87);
+    row["usage_age_s"] = json!(1800);
+    row["usage_rate_pct_per_min"] = json!(0.2);
+    let state = world.account_state();
+    let mut env = plant_listing(&world.root, &state, &[row], now).env;
+    let account = world.home.join(".aclaude");
+    let account = account.to_str().unwrap();
+    write_refusal(
+        &record_path(&state.join("usage"), "claude", account),
+        "claude",
+        account,
+        Refusal {
+            endpoint: "usage".into(),
+            status: "rate_limited".into(),
+            code: Some("429".into()),
+            detail: "usage query refused with HTTP 429".into(),
+            expires_at: now + 300,
+        },
+        now,
+    )
+    .unwrap();
+    env.push(("CLAUDE_CONFIG_DIR".to_owned(), account.to_owned()));
+    let Reading::Live(leader) = process::identity(std::process::id()) else {
+        panic!("this test's own identity reads");
+    };
+    let stamp = agent_runtime::clock::iso_utc;
+    let live_lane = |item, since| {
+        json!({"item": item, "status": "running", "account": account,
+            "session_since": stamp(since), "launch": {"pid": leader.pid, "start": leader.start}})
+    };
+    let sampled = live_lane("ken-sampled", now - 2700);
+    let mut later = live_lane("ken-later", now - 900);
+    if relaunched {
+        later["account_spend_since"] = json!(stamp(now - 2700));
+    } else {
+        let worker = agent_runtime::group::worker_file(&state, "recorded").unwrap();
+        fs::create_dir_all(worker.parent().unwrap()).unwrap();
+        fs::write(
+            worker,
+            json!({"pid": leader.pid, "start": leader.start, "account": account}).to_string(),
+        )
+        .unwrap();
+    }
+    plant_lanes(&lane, json!([sampled, later]));
+    let out = world.turn(&lane, "claude", &[], &stop(), &env);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(account_line(&out), None, "{}", out.stderr);
+}
+
+#[test]
+fn a_same_account_relaunch_does_not_add_spend_to_a_refused_reading() {
+    refused_week_with_fleet_spend(true);
+}
+
+#[test]
+fn a_recorded_worker_shares_the_sample_rate_on_a_refused_reading() {
+    refused_week_with_fleet_spend(false);
+}
+
 /// A lane at its account's headroom mark is told to hand off once. A later turn
 /// end of the same session without the handoff, continued or fresh, ends
 /// the turn under `handoff-stopped` and sends the overseer a

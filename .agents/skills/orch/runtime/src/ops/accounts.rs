@@ -786,17 +786,15 @@ pub fn fleet_facts(
 /// live, protects it unknown, or holds it preparing or reserved (a
 /// preparing launch the account its open selection names, none where it
 /// names none), and
-/// names the instant it began spending on that account where its record
-/// carries one: `session_since`, which every launch and relaunch rewrites
-/// and a wake keeps, else `running_at`, else `launched_at`, which a
-/// relaunch keeps from the first launch, so a lane relaunched onto the
-/// account after a usage sample is counted after it; the lane `replaces`
+/// names the instant it began spending on that account. A relaunch on
+/// the same account keeps that instant. A preparing switch spends on its
+/// selected account from the attempt's start. The lane `replaces`
 /// names is left out. The provider's `seat=1` rows are the listing's, read
 /// before the readings are resolved, so a seat the provider holds is a seat
 /// whichever reading is judged. A worker
 /// outside the fleet that a lead recorded on an account under
 /// `account_state` charges it while it runs, fleet record or none, with no
-/// instant: its spend is projected as begun after any sample.
+/// instant: it shares the measured rate at the sample.
 #[allow(
     clippy::disallowed_methods,
     reason = "the accounts judge's one read of the fleet state, a snapshot it judges room on; it acts on nothing"
@@ -855,13 +853,12 @@ fn fleet_ground(
         };
         let canon = wall::canon(account);
         *facts.charges.entry(canon.clone()).or_insert(0) += 1;
-        if let Some(start) = lane
-            .session_since
-            .as_deref()
-            .or(lane.running_at.as_deref())
-            .or(lane.launched_at.as_deref())
-            .and_then(clock::epoch_secs)
-        {
+        let start = if charge.reason == ChargeReason::Preparing {
+            lane.account_spend_start_for_attempt(&canon)
+        } else {
+            lane.account_spend_start()
+        };
+        if let Some(start) = start.and_then(clock::epoch_secs) {
             facts.started.entry(canon).or_default().push(start);
         }
     }

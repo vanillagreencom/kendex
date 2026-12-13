@@ -1916,16 +1916,46 @@ fn the_controllers_an_overseers_choice_charges_are_the_other_seats_and_marks() {
     )
     .unwrap();
     let account_state = world.settings.account_state.get().unwrap();
+    let name = agent_runtime::record::cksum(
+        elsewhere
+            .canonicalize()
+            .unwrap()
+            .as_os_str()
+            .as_encoded_bytes(),
+    );
+    let seat_path = group::seats_dir(&account_state).join(name.to_string());
+    let mut seat = agent_runtime::record::read_value(&seat_path)
+        .unwrap()
+        .unwrap();
+    let first = 1;
+    assert!(
+        seat["started_at"]
+            .as_str()
+            .and_then(clock::epoch_secs)
+            .is_some()
+    );
+    seat["started_at"] = json!(stamp(first));
+    std::fs::write(&seat_path, seat.to_string()).unwrap();
+    group::seat(&account_state, &elsewhere, &leader, &format!("{other}/")).unwrap();
     let live = |reader: &dyn Fn(&process::Identity) -> Reading<process::Identity>| {
         group::seats(&account_state, Some(&world.fleet_path()), reader).unwrap()
     };
     let separate = live(&process::still_runs);
+    let other_canon = agent_runtime::accounts::wall::canon(&other);
+    assert_eq!(separate.others_started[&other_canon], [first]);
     let gone = live(&|_| Reading::Gone);
     let unread = live(&|_| Reading::Unreadable {
         cause: "process-unreadable",
     });
     group::seat(&account_state, &elsewhere, &leader, &own).unwrap();
     let shared = live(&process::still_runs);
+    let own_canon = agent_runtime::accounts::wall::canon(&own);
+    assert!(shared.others_started[&own_canon][0] > first);
+    seat["started_at"] = json!({"invalid": true});
+    std::fs::write(&seat_path, seat.to_string()).unwrap();
+    let undated = live(&process::still_runs);
+    assert_eq!(undated.others[&other_canon], 1);
+    assert!(!undated.others_started.contains_key(&other_canon));
     harness.kill().unwrap();
     harness.wait().unwrap();
 
@@ -4343,7 +4373,7 @@ fn a_launch_admits_an_account_only_on_fresh_readings_of_every_window() {
 /// refusal kept, is judged on its figures, and a controller's read of its
 /// own account keeps the kept figure. Each row: the case, the account's
 /// reading, the lane's model, the lanes on the account (spending at the
-/// sample, started after it, recorded with no start), the seats on it, who
+/// sample, started after it, recorded with no start), a seat's timing, who
 /// asks (a lane's mark, the controller of its own account, or a launch),
 /// then the verdict at a mark of 3 and the window a stale reading names.
 /// The weekly drain is a recorded one: an account that fell from 10 to 0
@@ -4418,23 +4448,59 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         row["wall"] = json!(used);
         row
     };
+    enum SeatAt {
+        None,
+        Undated,
+        Sample,
+        AfterSample,
+    }
     type Row<'a> = (
         &'a str,
         Value,
         Option<&'a str>,
         (u32, u32, u32),
-        u32,
+        SeatAt,
         &'a str,
         &'a str,
         Option<&'a str>,
     );
     let rows: Vec<Row> = vec![
         (
+            "a seat at the weekly sample shares the reading",
+            reading(week(87), "rate_limited", Some(12.0), 1800),
+            None,
+            (1, 0, 0),
+            SeatAt::Sample,
+            "lane",
+            "room",
+            None,
+        ),
+        (
+            "a seat just after the weekly sample adds spend",
+            reading(week(87), "rate_limited", Some(12.0), 1800),
+            None,
+            (1, 0, 0),
+            SeatAt::AfterSample,
+            "lane",
+            "unmeasured",
+            Some("weekly"),
+        ),
+        (
+            "an undated seat adds spend beyond the weekly sample",
+            reading(week(87), "rate_limited", Some(12.0), 1800),
+            None,
+            (1, 0, 0),
+            SeatAt::Undated,
+            "lane",
+            "unmeasured",
+            Some("weekly"),
+        ),
+        (
             "a 429 beside 95 percent headroom read 70 minutes ago under five lanes",
             reading(week(5), "rate_limited", None, 4200),
             None,
             (5, 0, 0),
-            0,
+            SeatAt::None,
             "lane",
             "room",
             None,
@@ -4444,7 +4510,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(week(96), "rate_limited", None, 14400),
             None,
             (1, 0, 0),
-            1,
+            SeatAt::Undated,
             "lane",
             "unmeasured",
             Some("weekly"),
@@ -4454,7 +4520,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(week(90), "rate_limited", Some(drain_burn), 780),
             None,
             (2, 0, 0),
-            0,
+            SeatAt::None,
             "lane",
             "room",
             None,
@@ -4464,7 +4530,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(week(90), "rate_limited", Some(drain_burn), 3300),
             None,
             (2, 0, 0),
-            0,
+            SeatAt::None,
             "lane",
             "unmeasured",
             Some("weekly"),
@@ -4474,7 +4540,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(week(90), "rate_limited", Some(drain_burn), 2400),
             None,
             (1, 0, 1),
-            0,
+            SeatAt::None,
             "lane",
             "room",
             None,
@@ -4484,7 +4550,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(week(90), "rate_limited", Some(drain_burn), 3300),
             None,
             (2, 0, 0),
-            0,
+            SeatAt::None,
             "controller",
             "room",
             None,
@@ -4494,7 +4560,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(week(98), "rate_limited", None, 60),
             None,
             (1, 0, 0),
-            0,
+            SeatAt::None,
             "lane",
             "walled",
             None,
@@ -4504,7 +4570,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(week(90), "ok", Some(drain_burn), 3300),
             None,
             (2, 0, 0),
-            0,
+            SeatAt::None,
             "lane",
             "room",
             None,
@@ -4514,7 +4580,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(opus(90), "rate_limited", Some(4.0), 1800),
             Some("opus"),
             (5, 0, 0),
-            0,
+            SeatAt::None,
             "lane",
             "room",
             None,
@@ -4524,7 +4590,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(opus(90), "rate_limited", Some(4.0), 7200),
             Some("opus"),
             (5, 0, 0),
-            0,
+            SeatAt::None,
             "lane",
             "unmeasured",
             Some("model"),
@@ -4534,7 +4600,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(opus(90), "rate_limited", Some(4.0), 1800),
             Some("opus"),
             (1, 4, 0),
-            0,
+            SeatAt::None,
             "lane",
             "unmeasured",
             Some("model"),
@@ -4544,7 +4610,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(week(96), "rate_limited", Some(0.0), 7200),
             None,
             (1, 4, 0),
-            0,
+            SeatAt::None,
             "lane",
             "unmeasured",
             Some("weekly"),
@@ -4554,7 +4620,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(codex(), "rate_limited", None, 14000),
             None,
             (1, 0, 0),
-            0,
+            SeatAt::None,
             "lane",
             "unmeasured",
             Some("weekly"),
@@ -4564,7 +4630,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(codex(), "ok", None, 60),
             None,
             (0, 0, 0),
-            0,
+            SeatAt::None,
             "launch",
             "room",
             None,
@@ -4574,7 +4640,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(credit(), "rate_limited", None, 14000),
             None,
             (1, 0, 0),
-            0,
+            SeatAt::None,
             "lane",
             "unmeasured",
             Some("credits"),
@@ -4584,7 +4650,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(copilot(96), "rate_limited", Some(2.0), 3600),
             None,
             (1, 0, 0),
-            0,
+            SeatAt::None,
             "lane",
             "unmeasured",
             Some("monthly"),
@@ -4594,7 +4660,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(copilot(96), "rate_limited", Some(2.0), 900),
             None,
             (1, 0, 0),
-            0,
+            SeatAt::None,
             "lane",
             "room",
             None,
@@ -4604,7 +4670,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(copilot(96), "rate_limited", None, 72_000),
             None,
             (1, 0, 0),
-            1,
+            SeatAt::Undated,
             "lane",
             "unmeasured",
             Some("monthly"),
@@ -4614,7 +4680,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             reading(copilot(96), "rate_limited", Some(2.0), 1080),
             None,
             (1, 1, 0),
-            1,
+            SeatAt::Undated,
             "lane",
             "unmeasured",
             Some("monthly"),
@@ -4631,14 +4697,24 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         let starts = std::iter::repeat_n(now() - age - 3600, sampled as usize)
             .chain(std::iter::repeat_n(now() - age / 2, after as usize))
             .collect();
+        let (seat_count, seat_start) = match seats {
+            SeatAt::None => (0, None),
+            SeatAt::Undated => (1, None),
+            SeatAt::Sample => (1, Some(now() - age)),
+            SeatAt::AfterSample => (1, Some(now() - age + 1)),
+        };
         let facts = FleetFacts {
             charges: [(canon.clone(), sampled + after + unstarted)]
                 .into_iter()
                 .collect(),
             started: [(canon.clone(), starts)].into_iter().collect(),
-            seats: [(canon, seats)]
+            seats: [(canon.clone(), seat_count)]
                 .into_iter()
                 .filter(|(_, n)| *n > 0)
+                .collect(),
+            others_started: seat_start
+                .map(|start| (canon, vec![start]))
+                .into_iter()
                 .collect(),
             ..FleetFacts::default()
         };

@@ -953,6 +953,7 @@ fn new_lane_record(
         "harness": r.harness,
         "window": Value::Null,
         "account": string_or_null(&r.account),
+        "account_spend_since": r.account.as_ref().filter(|a| !a.is_empty()).map(|_| at),
         "host": r.host().map_or(Value::Null, Value::from),
         "kind": r.kind(),
         "mail_root": r.mail_root,
@@ -2090,6 +2091,12 @@ pub(super) fn launch_lane(
             }
             if r.desktop {
                 record::set(lane, "desktop", true);
+            }
+            if lanes[index].account.as_ref().is_some_and(|a| !a.is_empty())
+                && lanes[index].account_spend_since.is_none()
+                && let Some(start) = lanes[index].account_spend_start()
+            {
+                record::set(lane, "account_spend_since", start);
             }
             record::set(lane, "session_since", at.as_str());
             record::set(lane, "running_at", Value::Null);
@@ -3660,13 +3667,21 @@ pub(super) fn record_launch_outcome(
             if let Some(session) = &members.tmux_session {
                 record_tmux_session(path, doc, session)?;
             }
-            let local = lane_at(path, doc, index)?.mail_host().is_none();
+            let prior = lane_at(path, doc, index)?;
+            let local = prior.mail_host().is_none();
             let hosted_root = members.mail_root.is_some() && !local;
             let lane = lane_doc_mut(path, doc, index)?;
             // The whole selection, null where the request named none: the
             // session that runs is this request's, so no account, model or
             // effort of the earlier session survives into its record.
             if let Some(selection) = &selection {
+                if let Some(account) = selection.account.as_deref().filter(|a| !a.is_empty()) {
+                    let canon = agent_runtime::accounts::wall::canon(account);
+                    let start = prior.account_spend_start_for_attempt(&canon).unwrap_or(at);
+                    record::set(lane, "account_spend_since", start);
+                } else {
+                    record::delete(lane, "account_spend_since");
+                }
                 record::set(lane, "harness", selection.harness.as_str());
                 // The record's harness and a relaunch's named word change
                 // here alone, so a launch that fails leaves the record the
@@ -5553,6 +5568,8 @@ mod tests {
         assert_eq!(view.session_id.as_deref(), Some("cloud-7"));
         assert_eq!(view.launched_at.as_deref(), Some("2026-10-24T18:02:11Z"));
         assert_eq!(view.session_since.as_deref(), Some("2026-01-29T15:20:00Z"));
+        let prior_start = before["session_since"].as_str().unwrap();
+        assert_eq!(view.account_spend_since.as_deref(), Some(prior_start));
         assert_eq!(
             view.harness.as_deref(),
             Some("codex"),
@@ -5567,7 +5584,10 @@ mod tests {
         let expected: Vec<String> = keys(&before)
             .into_iter()
             .filter(|k| k != "prepare")
-            .chain([state::LAUNCH_ATTEMPT.to_owned()])
+            .chain([
+                "account_spend_since".to_owned(),
+                state::LAUNCH_ATTEMPT.to_owned(),
+            ])
             .collect();
         assert_eq!(keys(&after), expected, "kept keys keep their sequence");
         assert!(
@@ -5588,7 +5608,15 @@ mod tests {
             assert_eq!(doc.get(key), Some(&Value::Null), "{key} written null");
         }
         assert_eq!(doc.get("model"), Some(&Value::from("claude-fable-5-1")));
-        assert_eq!(keys(&doc), expected, "nulled keys keep their place");
+        assert_eq!(view.account_spend_since, None);
+        assert_eq!(
+            keys(&doc),
+            expected
+                .into_iter()
+                .filter(|key| key != "account_spend_since")
+                .collect::<Vec<_>>(),
+            "nulled keys keep their place"
+        );
         // A request that supplies a field writes it, at `running` too.
         fs::write(&path, &text).unwrap();
         let id = intend(&path, &launch_full("KEN-4437"));
@@ -5600,6 +5628,7 @@ mod tests {
         let view = lane(&path, "KEN-4437");
         assert_eq!(view.harness.as_deref(), Some("claude"));
         assert_eq!(view.account.as_deref(), Some("/a/a1"));
+        assert_eq!(view.account_spend_since, view.session_since);
         assert_eq!(view.model.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(view.effort.as_deref(), Some("high"));
         assert_eq!(
@@ -5616,7 +5645,53 @@ mod tests {
         assert_eq!(view.status, LaneStatus::Stopped);
         assert_eq!(view.harness.as_deref(), Some("codex"));
         assert_eq!(view.account.as_deref(), Some("/home/u/.codex-lanes/c2"));
+        assert_eq!(view.account_spend_since.as_deref(), Some(prior_start));
         assert_eq!(view.model.as_deref(), Some("gpt-5.5-codex"));
+    }
+
+    #[test]
+    fn a_same_account_relaunch_keeps_spend_start_until_the_next_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let account = dir.path().join("account");
+        fs::create_dir(&account).unwrap();
+        let alias = account.join(".");
+        let start = "2026-01-28T15:20:00Z";
+        let mut request = launch_fields("KEN-4437");
+        request.account = Some(alias.display().to_string());
+        request.effort = Some("high".into());
+        let request = Request::LaunchLane(Box::new(request));
+        for (status, outcome_kind, keeps_start) in [
+            ("stopped", Outcome::Confirmed, true),
+            ("done", Outcome::Confirmed, false),
+            ("done", Outcome::Failed, true),
+        ] {
+            let mut fleet: Value = serde_json::from_str(&fleet_fixture()).unwrap();
+            let row = &mut fleet["lanes"][0];
+            row["status"] = json!(status);
+            row["account"] = json!(account);
+            row["session_since"] = json!(start);
+            fs::write(&path, fleet.to_string()).unwrap();
+            let id = intend(&path, &request);
+            run(&path, &outcome(&id, outcome_kind)).unwrap();
+            let recorded = lane(&path, "KEN-4437");
+            let expected_account = if outcome_kind == Outcome::Confirmed {
+                &alias
+            } else {
+                &account
+            };
+            assert_eq!(recorded.account.as_deref(), expected_account.to_str());
+            let expected = if keeps_start {
+                Some(start)
+            } else {
+                recorded.session_since.as_deref()
+            };
+            assert_eq!(
+                recorded.account_spend_since.as_deref(),
+                expected,
+                "{status}"
+            );
+        }
     }
 
     /// A confirmed local launch writes the home its sessions ran under and
