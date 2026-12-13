@@ -284,6 +284,9 @@ class SuccessionContract(SessionContract):
                     self.assertEqual((answer["state"], answer["account"], code), ("running", str(ready), 0), self.stderr)
                     self.assertEqual(self.stderr.count("agent-runtime: account-retired account=retired "), 1,
                                      self.stderr)
+                    notice = next(line for line in self.stderr.splitlines()
+                                  if line.startswith("agent-runtime: account-retired account=retired "))
+                    self.assertEqual(answer["account_notices"], [notice])
                     successor = self.started()[-1]
                     prompts = [json.loads(line) for line in self.rows.read_text().splitlines() if "prompt" in json.loads(line)]
                     self.assertEqual([row["prompt"] for row in prompts if row["id"] == successor["id"]],
@@ -297,6 +300,18 @@ class SuccessionContract(SessionContract):
                 self.accounts.remove(str(pending))
                 if runner_up:
                     self.accounts.remove(str(ready))
+
+    def test_an_invalid_policy_names_the_file_and_line_on_handover_failure(self):
+        before = self.running()
+        policy = Path(self.env["XDG_CONFIG_HOME"]) / "kendex/account-policy.env"
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text("# Accounts\nAGENT_RUNTIME_ACCOUNT_EXCLUDE = reserved\n")
+        answer, code = self.succeed(account_walled=True, usage_wall=before)
+        self.assertEqual((answer["state"], answer["reason"], code), ("failed", "handover-failed", 1), answer)
+        for field in (str(policy), "line=2", "cause=account-policy-assignment"):
+            self.assertIn(field, answer["detail"])
+        self.assertIn("line=2", self.stderr)
+        self.assertEqual(self.seat_of(self.controller()), self.seat_of(before))
 
     def test_a_successor_that_cannot_sign_in_is_passed_for_the_next_account(self):
         # Wanted outcome 2: the first successor account cannot be proved, so

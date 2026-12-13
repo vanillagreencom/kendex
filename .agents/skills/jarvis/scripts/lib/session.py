@@ -726,6 +726,8 @@ class Session:
         return predecessor(status["recorded"]).attach(self, terminal)
 
     def _emit(self, answer):
+        if self.request_account_notices:
+            answer = {**answer, "account_notices": list(self.request_account_notices)}
         print(json.dumps(answer, separators=(",", ":")), flush=True)
         self.emitted = True
 
@@ -856,16 +858,17 @@ class Session:
         if seen is None:
             seen = self.request_account_notices
         if seen is None:
-            seen = set()
+            seen = {}
         remaining = []
         for line in errors.splitlines(keepends=True):
             if line.startswith(ACCOUNT_NOTICES):
                 notice = line.rstrip("\r\n")
-                if notice in seen:
+                if seen.get(notice):
                     continue
+                # The caller still writes failed calls' diagnostics in their original order.
+                seen[notice] = not code
                 if not code:
                     sys.stderr.write(line)
-                    seen.add(notice)
                     continue
             remaining.append(line)
         return "".join(remaining)
@@ -873,9 +876,9 @@ class Session:
     def ready_successor(self, *args):
         words = list(args)
         omitted = set()
-        seen = self.request_account_notices if self.request_account_notices is not None else set()
+        seen = self.request_account_notices if self.request_account_notices is not None else {}
         while True:
-            result, code, refusal, errors = self.runtime(*words)
+            result, code, refusal, errors = self.reply(*words)
             errors = self.pick_diagnostics(code, errors, seen)
             successor = (result or {}).get("successor")
             if code or not successor:
@@ -919,7 +922,7 @@ class Session:
             # The walk is the one judge of an account and the one reader of a
             # model's class; a stated account takes the walk's model alone.
             entry = ":".join([args.harness] + ([args.model, args.effort] if args.model is not None else []))
-            chooser = self.ready_successor if args.account is None else self.runtime
+            chooser = self.ready_successor if args.account is None else self.reply
             result, code, refusal, errors = chooser("controller", "successor", "--record", self.fleet(),
                                                     "--cwd", self.home, "--preference", entry)
             if args.account is not None:
@@ -927,7 +930,7 @@ class Session:
             if code or not result.get("successor"):
                 sys.stderr.write(errors)
                 print("jarvis-session: selection-failed walk=" + json.dumps((result or {}).get("walk")), file=sys.stderr)
-                raise Refusal("selection-conflict", cause="selection-failed " + str(refusal or "no-successor"))
+                raise Refusal("selection-conflict", cause="selection-failed " + str(refusal.get("key") or "no-successor"))
             pending = result["successor"]
         if args.account is not None:
             pending["account"] = str(Path(args.account).resolve(strict=True))
@@ -1284,9 +1287,21 @@ class Session:
             "controller", "successor", "--record", self.fleet(), "--cwd", self.home,
             "--predecessor", predecessor(recorded).name, "--mark", mark, "--handoff", handoff)
         if code:
-            sys.stderr.write(errors)
-            raise Refusal("handover-failed", "The successor could not be chosen: " + str(refusal) + ".", "failed")
+            self.refuse_successor(refusal, errors, "The successor could not be chosen: ")
         return choice
+
+    @staticmethod
+    def refuse_successor(refusal, errors, message):
+        sys.stderr.write(errors)
+        message += str(refusal.get("key")) + "."
+        fields = dict(refusal.get("fields") or [])
+        path = fields.get("path")
+        detail = message
+        if path and Path(path).name == "account-policy.env":
+            line = " line=" + fields["line"] if "line" in fields else ""
+            reason = fields.get("reason") or fields.get("cause") or refusal.get("text") or refusal["key"]
+            detail = short("Account policy" + line + " cause=" + reason + " path=" + path)
+        raise Refusal("handover-failed", detail, "failed", cause=message)
 
     def room(self, harness, account, model=None, max_pct=None):
         """The controller's own judgement of ACCOUNT for HARNESS and MODEL,
@@ -1368,8 +1383,7 @@ class Session:
                 "controller", "successor", "--record", self.fleet(), "--cwd", self.home, "--predecessor",
                 predecessor(recorded).name, "--stop", "provider", *since, "--handoff", handoff)
             if code:
-                sys.stderr.write(errors)
-                raise Refusal("handover-failed", "The provider stop was not decided: " + str(refusal) + ".", "failed")
+                self.refuse_successor(refusal, errors, "The provider stop was not decided: ")
             return decision
 
         decision = decide(recorded)
@@ -2084,7 +2098,7 @@ def main():
         return forward.main(args, home_module().home_state)
     try:
         session = Session(args.home)
-        session.request_account_notices = set()
+        session.request_account_notices = {}
     except OSError:
         parser.error("home")
     if args.verb == "attach":

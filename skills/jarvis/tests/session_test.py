@@ -63,7 +63,13 @@ def validate(output, code, verb, duplicate_boot=False, adopt=False):
     lines = output.splitlines()
     assert len(lines) == 1
     answer = json.loads(lines[0])
-    assert set(answer) == {"v", "state", "reason", "home", "harness", "account", "origin", "boot", "terminal", "detail"}
+    fields = {"v", "state", "reason", "home", "harness", "account", "origin", "boot", "terminal", "detail"}
+    assert set(answer) - {"account_notices"} == fields
+    if "account_notices" in answer:
+        notices = answer["account_notices"]
+        assert isinstance(notices, list) and notices
+        assert all(isinstance(line, str) and line and "\n" not in line and "\r" not in line for line in notices)
+        assert len(notices) == len(set(notices))
     assert answer["v"] == 1 and answer["reason"] in REASONS[answer["state"]]
     for field in ("home", "harness", "account", "origin", "boot"):
         assert answer[field] is None or isinstance(answer[field], str) and all(c.isprintable() for c in answer[field])
