@@ -3634,6 +3634,7 @@ impl LaneOutcome {
 }
 
 pub(crate) const PRIVATE_SETTINGS_BINDS: &str = "private_settings_binds";
+pub(crate) const PI_SESSION_DIR: &str = "pi_session_dir";
 /// The canonical bind destination and its [device, inode] at launch.
 pub(crate) type SettingsBind = (PathBuf, [u64; 2]);
 
@@ -3722,18 +3723,20 @@ pub(super) fn record_launch_outcome(
             record::delete(lane, state::RESTART_CLOSED);
             record::set(lane, "running_at", at);
             record::set(lane, "launch", serde_json::to_value(&r.launch)?);
+            record::delete(lane, PI_SESSION_DIR);
             if local
                 && let Some(launch) = &r.launch
-                && let Some(opened) = intent
-                    .phase
-                    .as_ref()
-                    .and_then(Phase::opened)
-                    .and_then(|opened| opened.tmux())
-                && launch_names_opening(launch, opened)
-                && let Some(server) = server_in_receipt(opened)
+                && let Some(opened) = intent.phase.as_ref().and_then(Phase::opened)
+                && let Some(tmux) = opened.tmux()
+                && launch_names_opening(launch, tmux)
             {
-                record::set(lane, TMUX_REACH, serde_json::to_value(server)?);
-                record::delete(lane, LEGACY_TMUX_REACH);
+                if let Some(server) = server_in_receipt(tmux) {
+                    record::set(lane, TMUX_REACH, serde_json::to_value(server)?);
+                    record::delete(lane, LEGACY_TMUX_REACH);
+                }
+                if let Some(dir) = &opened.pi_session_dir {
+                    record::set(lane, PI_SESSION_DIR, serde_json::to_value(dir)?);
+                }
             }
             if let Some(position) = members.session_rows_at_launch {
                 record::set(lane, "session_rows_at_launch", position);
@@ -5709,6 +5712,7 @@ mod tests {
                 home: None,
                 home_implicit: false,
                 hosted_mail_root: None,
+                pi_session_dir: None,
             },
             identity: None,
         };

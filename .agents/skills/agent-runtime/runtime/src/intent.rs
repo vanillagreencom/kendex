@@ -4,6 +4,8 @@
 //! opened, the failure notice an intent makes and why a reconcile closed it,
 //! in the shape the fleet record holds them.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
@@ -244,6 +246,9 @@ pub struct OpeningMeta {
     pub home_implicit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosted_mail_root: Option<String>,
+    /// The explicit native transcript directory of a local confined Pi lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_session_dir: Option<PathBuf>,
 }
 
 /// The named host, before it has proved that the attempt owns a terminal.
