@@ -208,7 +208,7 @@ build_park() {
   park_file before bottom >"$WT/file.txt"
   git -C "$WT" commit -qam 'park predecessor'
   if [[ "${1:-}" == insertion ]]; then
-    { printf 'inserted\n'; park_file before bottom; } >"$WT/file.txt"
+    { printf '%s\n' "${2:-inserted}"; park_file before bottom; } >"$WT/file.txt"
   else
     park_file parked lowered >"$WT/file.txt"
   fi
@@ -288,6 +288,10 @@ step() {
   case "$1" in
     park) build_park ;;
     park-insert) build_park insertion ;;
+    park-insert-shortened)
+      build_park insertion $'inserted\nsecond'
+      commit_wt file.txt "$(printf 'inserted\n'; park_file before bottom)"
+      ;;
     park-adjacent) commit_wt file.txt "$(park_file neighboring bottom)" ;;
     park-missing)
       git -C "$WT" reset -q --hard "$PRE1"
@@ -847,6 +851,7 @@ a local rewrite is not covered by prior authorization|clean restack local-rewrit
 a rebuilt park is saved before the guarded retire, restack and republish|park|recover-park topic @park|0|park|-|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=- map=-
 a rebuilt park can carry a later committed replacement|park park-replaced|recover-park topic @park|0|park|-|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:replacement,other.txt:orig restack=- remote=- map=-
 a rebuilt pure insertion survives at its original location|park-insert|recover-park topic @park|0|park|-|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:inserted,other.txt:orig restack=- remote=- map=-
+a later commit that drops one line of a two-line park insertion is refused|park-insert-shortened|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:inserted,other.txt:orig restack=- remote=pre map=-
 a neighboring edit cannot prove a dropped park insertion|park-insert park-adjacent|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:neighboring,other.txt:orig restack=- remote=pre map=-
 a park with only its added file rebuilt is refused|park park-missing|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=2 dirty=- tree=feature.txt:feature,file.txt:before,other.txt:orig restack=- remote=pre map=-
 a rebuilt park without its predecessor is refused|park park-predecessor-missing|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=1 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-

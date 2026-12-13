@@ -968,17 +968,14 @@ park_hunks_retained() { # PARK_DIFF LOCAL_DIFF, zero-context
     /^@@ / {
       split(substr($2, 2), old, ","); split(substr($3, 2), new, ",")
       start = old[1] + 0; count = old[2] == "" ? 1 : old[2] + 0
-      anchor = count ? start - 1 : start
-      adds = new[2] == "" || new[2] + 0 > 0
+      adds = new[2] == "" ? 1 : new[2] + 0
       if (FNR == NR) {
         n++; first[n] = start; end[n] = start + count
-        inserted[n] = adds; at[n] = anchor
+        inserted[n] = adds
       } else {
         for (i = 1; i <= n; i++) {
-          # A replacement of a neighboring original line cannot prove that
-          # a pure insertion survived. Require an insertion at that anchor.
-          if (adds && (first[i] == end[i] ? !count && anchor == at[i] :
-            anchor <= at[i] && at[i] <= anchor + count)) replaced[i] = 1
+          # A larger hunk can include lines unrelated to the park block.
+          if (start == first[i] && start + count == end[i] && adds == inserted[i]) retained[i] = 1
           lo = start > first[i] ? start : first[i]
           hi = start + count < end[i] ? start + count : end[i]
           if (hi > lo) removed[i] += hi - lo
@@ -988,14 +985,14 @@ park_hunks_retained() { # PARK_DIFF LOCAL_DIFF, zero-context
     END {
       if (!n || metadata) exit 2
       for (i = 1; i <= n; i++)
-        if (removed[i] != end[i] - first[i] || inserted[i] && !replaced[i]) exit 1
+        if (removed[i] != end[i] - first[i] || inserted[i] && !retained[i]) exit 1
     }
   ' "$1" "$2"
 }
 
 # Use the original parent so recovery cannot retire earlier remote-only work.
 park_content_carried() ( # WT PARK LOCAL_HEAD
-  local wt="$1" park="$2" head="$3" parents="" parent="" scratch="" path="" commits="" commit="" rc=0
+  local wt="$1" park="$2" head="$3" parents="" parent="" scratch="" path="" commits="" commit="" rc=0 i=0
   local -a history=(git_stored_history --no-lazy-fetch -C "$wt")
   local -a delta=(--binary --no-ext-diff --no-textconv --no-renames --no-relative --no-color
     --ignore-submodules=none --src-prefix=a/ --dst-prefix=b/ --diff-algorithm=myers
@@ -1015,20 +1012,26 @@ park_content_carried() ( # WT PARK LOCAL_HEAD
   [[ -s "$scratch/patch" ]] || return 1
   "${history[@]}" diff --name-only -z --no-renames --ignore-submodules=none "$parent" "$park" -- >"$scratch/paths" || return 1
   while IFS= read -r -d '' path; do
-    "${history[@]}" --literal-pathspecs diff "${delta[@]}" -U0 "$parent" "$park" -- "$path" >"$scratch/park" &&
-      "${history[@]}" --literal-pathspecs diff "${delta[@]}" -U0 "$parent" "$head" -- "$path" >"$scratch/local" &&
-      [[ -s "$scratch/local" ]] || return 1
-    rc=0
-    park_hunks_retained "$scratch/park" "$scratch/local" || rc=$?
-    if [[ "$rc" != 0 ]]; then
-      [[ "$rc" == 2 ]] && "${history[@]}" --literal-pathspecs diff "${delta[@]}" --quiet "$park" "$head" -- "$path" || return 1
-    fi
+    "${history[@]}" --literal-pathspecs diff "${delta[@]}" -U0 "$parent" "$park" -- "$path" >"$scratch/park.$i" || return 1
+    i=$((i + 1))
   done <"$scratch/paths"
-  # A first-parent commit can establish the whole patch before later commits
-  # change its lines. Reverse application checks hunk context in a private index.
+  # Each first-parent revision must carry the full span until we find the
+  # original patch. Otherwise a separate addition could hide a prior drop.
   commits="$("${history[@]}" rev-list --first-parent --ancestry-path "$parent..$head")" || return 1
   while IFS= read -r commit; do
     [[ -n "$commit" ]] || continue
+    i=0
+    while IFS= read -r -d '' path; do
+      "${history[@]}" --literal-pathspecs diff "${delta[@]}" -U0 "$parent" "$commit" -- "$path" >"$scratch/local" &&
+        [[ -s "$scratch/local" ]] || return 1
+      rc=0
+      park_hunks_retained "$scratch/park.$i" "$scratch/local" || rc=$?
+      if [[ "$rc" != 0 ]]; then
+        [[ "$rc" == 2 ]] && "${history[@]}" --literal-pathspecs diff "${delta[@]}" --quiet "$park" "$commit" -- "$path" || return 1
+      fi
+      i=$((i + 1))
+    done <"$scratch/paths"
+    # Reverse application checks hunk context in a private index.
     "${history[@]}" read-tree "$commit" || return 1
     "${history[@]}" -c apply.ignoreWhitespace=false apply --cached --check --reverse --whitespace=nowarn \
       "$scratch/patch" 2>/dev/null && return 0
