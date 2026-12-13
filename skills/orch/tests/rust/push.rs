@@ -1632,6 +1632,98 @@ esac
         assert!(repo.read().get("restack_landing").is_none());
     }
 
+    #[test]
+    fn a_queue_deferred_dev_run_without_a_requested_base_proves_branch_publication() {
+        let repo = Repo::new("KEN-1", "ORCH_DELIVERY = \"pr\"\n");
+        repo.link_agents();
+        repo.record(json!({}));
+        let source = (0..100)
+            .map(|n| format!("fn fixture_{n}() {{}}\n"))
+            .collect::<String>();
+        let original = commit(&repo.wt, "source.rs", &source, "add source");
+        let base = repo.advance("upstream");
+        git(&repo.wt, &["rebase", "origin/main"]);
+        let head = repo.head();
+        assert_ne!(head, original);
+
+        let replies = repo.root.join("gh.json");
+        fs::write(
+            &replies,
+            json!({
+                "repo view": {"text": "o/r\n"},
+                "pr view --json": {"body": {"state": "OPEN", "baseRefName": "main"}},
+                "repos/o/r/rules/branches/main?per_page=100&page=1": {"body": [
+                    {"type": "merge_queue"},
+                    {"type": "required_status_checks",
+                     "parameters": {"required_status_checks": [{"context": "CI"}]}},
+                ]},
+                "repos/o/r/branches/main": {"body": {
+                    "commit": {"sha": base, "commit": {"committer": null}},
+                    "protected": false,
+                    "protection": {"required_status_checks": {"contexts": [], "checks": []}},
+                }},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let gh_log = repo.root.join("gh.log");
+        let path = tool_path(&[
+            &support::fixtures().join("validate-gh"),
+            &repo.root.join("bin"),
+        ]);
+        let env = [
+            ("PATH", path.as_str()),
+            ("GH_FAKE_REPLIES", replies.to_str().unwrap()),
+            ("GH_FAKE_LOG", gh_log.to_str().unwrap()),
+            ("GH_REPO", "o/r"),
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_CMD", "exit 1"),
+            (
+                "DEV_VALIDATE_SELECTION_CMD",
+                "test \"$DEV_VALIDATE_SCOPED\" = false && echo selection=subset",
+            ),
+        ];
+        let begun = result(&repo.op(json!({"op": "begin-round", "kind": "dev"})));
+        let round = &begun["report"]["round_id"];
+        let admission = result(&repo.op(json!({
+            "op": "record-validation-admission", "round_id": round
+        })));
+        let id = admission["report"]["run_id"].as_str().unwrap();
+        let run = isolated()
+            .args(["--state-dir", repo.state.to_str().unwrap()])
+            .args(["validate", "entry", "--worktree", repo.wt.to_str().unwrap()])
+            .args(["--run-id", id, "--foreground", "--poll", "1"])
+            .current_dir(&repo.wt)
+            .envs(env)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{}", stderr(&run));
+        let state = repo.read();
+        let stage = state["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stage| stage["kind"] == "validate" && stage["round_id"] == *round)
+            .unwrap();
+        assert_eq!(stage["outcome"], "pass");
+        assert_eq!(stage["job"]["runner"], "none");
+        let proof = &stage["proof"];
+        assert_eq!(proof["base"], "");
+        assert_eq!(proof["ci_event"], "merge_group");
+        assert_eq!(proof["head"], head);
+
+        result(&repo.op(json!({"op": "accept-result", "round_id": round, "outcome": "pass"})));
+        let sent = result(&repo.op_env(
+            &repo.item,
+            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+            &env,
+        ));
+        assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
+        assert_eq!(sent["attempt"]["commit"], head);
+        assert_eq!(repo.remote("ken-1"), head);
+        assert_eq!(proof["queue_deferred"], base);
+    }
+
     /// Under a declaration naming a selector and a CI context, a branch
     /// publication sends only the exact head the admitted worker's result
     /// authorizes over the base it lands on. The publisher's runtime, run
