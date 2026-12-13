@@ -613,6 +613,12 @@ EOF
       git -C "$MAIN" remote add bot "$ROOT/bot.git"
       printf 'BOT_REMOTE_NAME="bot"\n' >>"$MAIN/.env.local"
       ;;
+    split-bot-push)
+      step bot-remote
+      git -C "$MAIN" config --add remote.bot.pushurl "$ROOT/origin.git"
+      git -C "$MAIN" config --add remote.bot.pushurl fixture-bot:push
+      git -C "$MAIN" config "url.$ROOT/bot.git.insteadOf" fixture-bot:push
+      ;;
     broken-remote)
       git -C "$MAIN" remote add broken "$ROOT/missing.git"
       printf 'BOT_REMOTE_NAME="broken"\n' >>"$MAIN/.env.local"
@@ -935,6 +941,7 @@ err_text() {
     base-conflict) printf 'worktree-push-base-conflict: topic' ;;
     base-fetch-failed) printf 'worktree-push-base-fetch-failed: origin/main' ;;
     expected-base-moved) printf 'worktree-push-candidate-base-conflict: origin/main' ;;
+    base-destination-mismatch) printf 'worktree-push-base-destination-mismatch: bot' ;;
     map:*) printf 'worktree-rebase-count: %s' "${spec#map:}" ;;
     ambiguous) printf 'worktree-rebase-map-ambiguous: twin subject' ;;
     unmapped) printf 'worktree-push-rebase-unmapped: <end>' ;;
@@ -1061,6 +1068,7 @@ a trial merge that cannot run keeps the rebase|pair queue advance fix merge-tree
 an inherited GH_REPO does not stand for the checkout, whose strict rule keeps the rebase|pair strict-here inherited-repo advance fix|push @wt --set-upstream|0|map1|map:1|head=rebased ahead=1 tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced remote=origin:head upstream=origin push=- auth=- map=hop:map1
 a failed base fetch refuses the push rather than reading the branch against the stale base|pair fix advance-unseen base-fetch-fails|push @wt --set-upstream|1|-|base-fetch-failed|head=end ahead=1 tree=file.txt:orig,fix.txt:fix remote=origin:- upstream=- push=- auth=- map=-
 an ordinary push refuses a fetched base past the expected tip before rebase or send|pair fix advance-unseen|push @wt --expect-base @base|1|-|expected-base-moved|head=end ahead=1 tree=file.txt:orig,fix.txt:fix remote=origin:- upstream=- push=- auth=- map=-
+a pinned push refuses before send when a second rewritten push URL names a different repository|pair fix split-bot-push record-push|push @wt --expect-base @base --no-rebase|1|-|base-destination-mismatch|head=end ahead=1 tree=file.txt:orig,fix.txt:fix remote=origin:-,bot:- upstream=- push=- auth=- map=-
 a pinned base fetch succeeds when a populated submodule origin is unreachable|pair fix unreachable-submodule|push @wt --expect-base @base --no-rebase|0|-|-|head=end ahead=1 tree=file.txt:orig,fix.txt:fix remote=origin:end upstream=origin push=- auth=- map=-
 on a merge-queue base, a failed base fetch refuses rather than reading a stale clean merge|pair queue advance fix advance-unseen base-fetch-fails|push @wt --set-upstream|1|-|base-fetch-failed|head=end ahead=1 tree=file.txt:orig,fix.txt:fix remote=origin:- upstream=- push=- auth=- map=-
 '

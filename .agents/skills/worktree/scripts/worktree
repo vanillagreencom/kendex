@@ -1934,7 +1934,7 @@ fetch_expected_push_base() ( # TRACKING_REF REFSPEC EXPECTED_OID CONFLICT_KEY
   trap 'exit 130' INT
   trap 'exit 143' TERM
   # The pin covers the superproject. The remote can write to fetch's stderr.
-  git_with_github_https_auth -C "$PROJECT_ROOT" fetch --no-recurse-submodules origin "$refspec" "${refspec%%:*}:$request_ref" >/dev/null 2>&1 || status=$?
+  without_committed_settings git_with_github_https_auth -C "$PROJECT_ROOT" fetch --no-recurse-submodules origin "$refspec" "${refspec%%:*}:$request_ref" >/dev/null 2>&1 || status=$?
   if [[ "$status" != 0 ]]; then
     worktree_message push-base-fetch-failed "${tracking_ref#refs/remotes/} status=$status" "Could not fetch the expected base. Retry once origin is reachable." >&2
     return 1
@@ -1967,7 +1967,7 @@ check_shared_publication() ( # CALLBACK WT HEAD REF REPOSITORIES [PREPARED_BASE]
     flags=(--no-private-env)
   fi
   if origin="$(remote_urls "$2" origin)"; then
-    shared_destination_matches "$2" "$5" "$origin" "$4" || status=$?
+    push_destinations_match "$2" "$5" "$2" "$origin" "$4" || status=$?
     case "$status" in
       0) destination=origin ;;
       1) destination=other ;;
@@ -2064,14 +2064,16 @@ local_push_git_dir() { # CHECKOUT PATH OUT
   return 1
 }
 
-push_destination_identities() { # CHECKOUT URLS REF
+push_destination_identities() { # CHECKOUT URLS [PROBE_REF]
   local url path directory
   while IFS= read -r url; do
     case "$url" in
       /*|file://*)
         # Use Git's actual endpoint read before sending. No matching ref is
         # an ordinary answer. The file-only protocol forbids network probes.
-        GIT_ALLOW_PROTOCOL=file push_endpoint_oid "$1" "$url" "$3" >/dev/null 2>&1 || return 1
+        if [[ -n "${3:-}" ]]; then
+          GIT_ALLOW_PROTOCOL=file push_endpoint_oid "$1" "$url" "$3" >/dev/null 2>&1 || return 1
+        fi
         ;;
     esac
     path="$url"
@@ -2085,13 +2087,32 @@ push_destination_identities() { # CHECKOUT URLS REF
   done <<<"$2"
 }
 
-shared_destination_matches() { # WT PUSH_URLS FETCH_ORIGIN REF
+push_destinations_match() { # PUSH_CHECKOUT PUSH_URLS FETCH_CHECKOUT FETCH_URL [PROBE_REF]
   local expected="" effective="" identity=""
-  expected="$(push_destination_identities "$1" "$3" "$4")" || return 2
-  effective="$(push_destination_identities "$1" "$2" "$4")" || return 2
+  expected="$(push_destination_identities "$3" "$4" "${5:-}")" || return 2
+  effective="$(push_destination_identities "$1" "$2" "${5:-}")" || return 2
   while IFS= read -r identity; do
     [[ "$identity" == "$expected" ]] || return 1
   done <<<"$effective"
+}
+
+require_expected_push_destination() { # WT REMOTE
+  local wt="" fetch_url="" destinations="" status=2
+  # Fetch uses origin's first URL in the common checkout. Git pushes to all
+  # effective push URLs in the item checkout, even for a single named remote.
+  # https://git-scm.com/docs/git-push#_remotes
+  if wt="$(canonical_existing_dir "$1")" &&
+     fetch_url="$(remote_urls "$PROJECT_ROOT" origin)" &&
+     destinations="$(push_urls "$wt" "$2")"; then
+    status=0
+    push_destinations_match "$wt" "$destinations" "$PROJECT_ROOT" "$fetch_url" || status=$?
+  fi
+  case "$status" in
+    0) return 0 ;;
+    1) worktree_message push-base-destination-mismatch "$2" "A push destination differs from the repository used to fetch the expected base." >&2 ;;
+    *) worktree_message push-base-destination-unread "$2" "Could not confirm that every push destination matches the repository used to fetch the expected base." >&2 ;;
+  esac
+  return 1
 }
 
 push_transport_config() { # CHECKOUT
@@ -6273,6 +6294,9 @@ case "${1:-}" in
     if ! read_committed_unexport; then
       worktree_message push-settings-unread "$PROJECT_ROOT" "Error: could not read the main checkout's committed settings to keep them out of the commit and pre-push hooks; refusing to push." >&2
       exit 1
+    fi
+    if [[ -n "$PUSH_EXPECT_BASE" && "$PUSH_PREPARE_BASE" != true ]]; then
+      require_expected_push_destination "$WT_PATH" "$REMOTE" || exit 1
     fi
     PUSH_LEASE=()
     LEASE_EXPECTED_OID=""
