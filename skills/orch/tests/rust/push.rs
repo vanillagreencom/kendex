@@ -2095,6 +2095,110 @@ esac
     }
 
     #[test]
+    fn an_admitted_publication_worker_uses_the_publishers_pinned_declaration() {
+        let repo = Repo::new("KEN-1", "");
+        repo.link_agents();
+        repo.record(json!({}));
+        git(&repo.wt, &["rm", "-q", "feature"]);
+        fs::write(repo.wt.join("note.md"), "note\n").unwrap();
+        git(&repo.wt, &["add", "note.md"]);
+        git(
+            &repo.wt,
+            &["commit", "--amend", "-qm", "docs(KEN-1): add the note"],
+        );
+        let head = repo.head();
+        let base = repo.remote("main");
+        let selector = "printf '%s %s\\n' \"$DEV_VALIDATE_BASE\" \"$DEV_VALIDATE_SCOPED\" >> tmp/selector-runs; printf 'selection=subset\\nvalidate: lanes=docs selection=subset\\n'";
+        let publisher_env = [
+            ("DEV_VALIDATE_SELECTION_CMD", selector),
+            ("DEV_VALIDATE_CI_CONTEXT", "Publisher CI"),
+        ];
+        let push = json!({"op":"record-push","mode":"branch","worktree":repo.wt});
+        let out = repo.op_env(&repo.item, &push, &publisher_env);
+        let refusal_text = refusal(&out);
+        assert!(refusal_text.contains("cause=unproved"), "{}", stderr(&out));
+        assert!(!refusal_text.contains("selector-runs"));
+        let binding = refusal_text.split_once(" binding=").unwrap().1;
+        let round =
+            result(&repo.op(json!({"op":"begin-round","kind":"dev"})))["report"]["round_id"]
+                .clone();
+        let admission = result(
+            &repo.op(json!({"op":"record-validation-admission","round_id":round})),
+        )["report"]
+            .clone();
+        let worker = |run_id: &Value| {
+            repo.op_env_at(
+                &repo.wt,
+                &repo.item,
+                &json!({
+                    "op":"record-push","mode":"validate-publication","worktree":repo.wt,
+                    "binding":binding,"round":round,"run_id":run_id,
+                }),
+                &[("KENDEX_LANE_ORIGIN", repo.wt.to_str().unwrap())],
+            )
+        };
+        assert!(refusal(&worker(&json!("unadmitted"))).contains("run-unadmitted"));
+        assert!(!repo.wt.join("tmp/selector-runs").exists());
+        let start = result(&worker(&admission["run_id"]));
+        let run_dir = start["validation"]["run_dir"].as_str().unwrap();
+        assert_eq!(start["validation"]["mode"], "docs");
+        let wait = isolated()
+            .current_dir(&repo.wt)
+            .args([
+                "validate",
+                "entry",
+                "--wait",
+                "--run-dir",
+                run_dir,
+                "--budget",
+                "20",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            exit(&wait),
+            Some(0),
+            "{}{}",
+            stderr(&wait),
+            String::from_utf8_lossy(&wait.stdout)
+        );
+        assert_eq!(
+            fs::read_to_string(repo.wt.join("tmp/selector-runs")).unwrap(),
+            format!("{base} false\n{base} true\n")
+        );
+        let accepted = repo.op(json!({"op":"accept-result","round_id":round,"outcome":"pass"}));
+        assert_eq!(exit(&accepted), Some(0), "{}", stderr(&accepted));
+
+        let mut retry = push;
+        retry["binding"] = json!(binding);
+        git(&repo.main, &["push", "-q", "origin", "main:another-base"]);
+        for changed in [
+            [
+                ("WORKTREE_DEFAULT_BRANCH", "another-base"),
+                publisher_env[1],
+            ],
+            [
+                publisher_env[0],
+                ("DEV_VALIDATE_CI_CONTEXT", "Different CI"),
+            ],
+        ] {
+            let mut env = publisher_env.to_vec();
+            env.extend(changed);
+            let out = repo.op_env(&repo.item, &retry, &env);
+            assert!(
+                refusal(&out).contains("cause=binding-changed"),
+                "{}",
+                stderr(&out)
+            );
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("selector-runs"));
+            assert_eq!(repo.remote("ken-1"), "");
+        }
+        let out = repo.op_env(&repo.item, &retry, &publisher_env);
+        assert_eq!(result(&out)["attempt"]["commit"], head);
+        assert_eq!(repo.remote("ken-1"), head);
+    }
+
+    #[test]
     fn an_unreadable_github_default_branch_cannot_open_the_publication_gate() {
         let repo = Repo::new("KEN-1", "");
         repo.link_agents();
@@ -2123,7 +2227,7 @@ esac
         );
         write_executable(
             &repo.root.join("bin/gh"),
-            "#!/bin/sh\ncase \"$1 $2\" in\n'repo view') echo fixture/publication ;;\n'pr list') exit 0 ;;\n*) exit 1 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1 $2\" in\n'auth status') test -z \"${GH_TOKEN:-}\" ;;\n'repo view') echo fixture/publication ;;\n'pr list') exit 0 ;;\n*) echo 'fixture private gh diagnostic' >&2; exit 1 ;;\nesac\n",
         );
         repo.record(json!({}));
         let request = json!({
@@ -2133,16 +2237,18 @@ esac
             "args": ["--no-rebase"],
         });
 
-        let out = repo.op_installed(&repo.main, &request, &[]);
+        let out = repo.op_installed(&repo.main, &request, &[("GH_TOKEN", "fixture-token")]);
         let line = refusal(&out);
         assert!(
             line.contains("selector-worker-unproved")
                 && line.contains("cause=unread")
                 && line.contains("publication-base:")
-                && line.contains("default-branch: unreadable repo=fixture/publication"),
+                && line.contains("default-branch: unreadable repo=fixture/publication | Warning:")
+                && line.contains("using gh keyring auth"),
             "{}",
             stderr(&out)
         );
+        assert!(!stderr(&out).contains("fixture private gh diagnostic"));
         assert_eq!(repo.remote("ken-1"), "");
     }
 
@@ -3284,6 +3390,37 @@ esac
     }
 
     #[test]
+    fn gated_base_delivery_refuses_the_candidate_as_publisher() {
+        let gated = "DEV_VALIDATE_SELECTION_CMD = \"true\"\nDEV_VALIDATE_CI_CONTEXT = \"CI\"\n";
+        let repo = Repo::new("KEN-1", &format!("{BASE}{RANGE}{gated}"));
+        repo.link_agents();
+        repo.record(json!({}));
+        let base = repo.remote("main");
+        let transport = repo.root.join("inert-worktree");
+        write_executable(&transport, "#!/bin/sh\nexit 12\n");
+        let answers = [
+            json!({"op": "record-push", "mode": "prepare", "worktree": repo.wt}),
+            json!({"op": "record-push", "mode": "publish", "worktree": repo.wt,
+                "base": base, "head": repo.head()}),
+        ]
+        .map(|request| {
+            repo.op_env_at(
+                &repo.wt,
+                &repo.item,
+                &request,
+                &[("WORKTREE_CLI", transport.to_str().unwrap())],
+            )
+        });
+        for out in answers {
+            assert_eq!(
+                refusal(&out),
+                "orch-runtime: selector-worker-unproved issue=KEN-1 cause=publisher-is-candidate",
+            );
+        }
+        assert_eq!(repo.remote("main"), base);
+    }
+
+    #[test]
     fn preparation_returns_its_receipt_before_validation_or_transport() {
         let repo = Repo::new(
             "KEN-1",
@@ -3692,6 +3829,16 @@ esac
             )
         };
         let receipt = prepared(&repo);
+        git(&repo.main, &["push", "-q", "origin", "main:another-base"]);
+        let renamed = repo.op_env(
+            &repo.item,
+            &json!({"op": "record-push", "mode": "publish", "worktree": repo.wt,
+                "branch": receipt["base"], "base": receipt["before"], "head": receipt["commit"]}),
+            &[("WORKTREE_DEFAULT_BRANCH", "another-base")],
+        );
+        assert!(refusal(&renamed).starts_with("orch-runtime: delivery-base-changed"));
+        assert!(!repo.wt.join("tmp/validated").exists());
+        assert_eq!(repo.remote("another-base"), base);
         commit(&repo.wt, "late", "late\n", "fix(KEN-1): late");
         assert!(refusal(&publish(&receipt)).starts_with("orch-runtime: delivery-validate"));
         assert_eq!(
@@ -4261,10 +4408,28 @@ esac
         );
         repo.lift("fail");
         let head = repo.head();
-        let fresh = result(&repo.op(json!({
+        let fresh_request = json!({
             "op": "record-push", "mode": "branch", "worktree": repo.wt,
             "args": ["--no-rebase"],
-        })));
+        });
+        let unconfirmed = result(&repo.op(fresh_request.clone()));
+        assert_eq!(unconfirmed["attempt"]["outcome"], "not-landed");
+        assert!(
+            unconfirmed["push"]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("worktree-push-base-fetch-failed")
+        );
+        assert_eq!(repo.head(), head);
+        git(
+            &repo.main,
+            &[
+                "push",
+                other.to_str().unwrap(),
+                &format!("{base}:refs/heads/main"),
+            ],
+        );
+        let fresh = result(&repo.op(fresh_request));
         assert_eq!(fresh["attempt"]["outcome"], "confirmed");
         assert_ne!(fresh["attempt"]["id"], *id);
         assert_eq!(fresh["attempt"]["commit"], head);

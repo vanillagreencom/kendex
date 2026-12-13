@@ -724,9 +724,9 @@ EOF
 print_push_help() {
   worktree_message help push
   cat <<'EOF'
-Usage: worktree push [ID|/path] [--set-upstream|-u] [--no-rebase]
+Usage: worktree push [ID|/path] [--set-upstream|-u] [--no-rebase] [--expect-base BASE_OID]
        worktree push [ID|/path] --preserve-head
-       worktree push [ID|/path] --publish-candidate HEAD_OID BASE_OID [-u]
+       worktree push [ID|/path] --publish-candidate HEAD_OID BASE_OID [-u] [--expect-base BASE_OID]
        worktree push [ID|/path] --checkpoint-ref REF HEAD_OID --record-attempt FILE
        worktree push [ID|/path] --prepare-base [--message-file FILE]
        worktree push [ID|/path] --to-base BASE_OID
@@ -809,7 +809,13 @@ origin. The auto-rebase fetches origin/<default> first; on a branch other
 than <default>, a fetch that fails refuses the push
 ('worktree-push-base-fetch-failed', git's output below it) rather than
 reading the branch against a stale base. A push of <default> itself reads no
-base and goes ahead.
+base unless --expect-base is given.
+
+With --expect-base, export WORKTREE_DEFAULT_BRANCH to name the base branch.
+This option requires Git 2.41 or later. Worktree requires a successful fetch
+of the named branch from origin and a match with the full BASE_OID before
+any rebase or push. This check also runs with --no-rebase and in a remote-work
+claim. With --publish-candidate, pass the same base commit to both options.
 
 Remote-work claim: a worktree created with --no-checkout keeps that mode
 until 'create --reuse' or 'create --restack' checks out its files for local
