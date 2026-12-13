@@ -1724,6 +1724,229 @@ esac
         assert_eq!(proof["queue_deferred"], base);
     }
 
+    #[test]
+    fn a_fix_round_selects_the_reverted_suite_and_publishes_its_checked_tree() {
+        let repo = Repo::new(
+            "KEN-1",
+            "ORCH_DELIVERY = \"pr\"\nHARNESS_CI_QUEUE_PATHS = \"queue-only.rs\"\nHARNESS_CI_PER_PUSH_REASON = \"fixture\"\n",
+        );
+        repo.link_agents();
+        repo.record(json!({}));
+        let landing = repo.remote("main");
+        let source = (0..100)
+            .map(|n| format!("fn fixture_{n}() {{}}\n"))
+            .collect::<String>();
+        let source_head = commit(&repo.wt, "source.rs", &source, "add source");
+        let previous = commit(&repo.wt, "base", "reviewed change\n", "edit a suite input");
+        let path = tool_path(&[
+            &support::fixtures().join("validate-gh"),
+            &repo.root.join("bin"),
+        ]);
+        let replies = repo.root.join("gh.json");
+        fs::write(
+            &replies,
+            json!({
+                "repo view": {"text": "o/r\n"},
+                "pr view --json": {"body": {"state": "OPEN", "baseRefName": "main"}},
+                "repos/o/r/rules/branches/main?per_page=100&page=1": {"body": [
+                    {"type": "required_status_checks",
+                     "parameters": {"required_status_checks": [{"context": "CI"}]}},
+                ]},
+                "repos/o/r/branches/main": {"body": {
+                    "commit": {"sha": landing, "commit": {"committer": null}},
+                    "protected": false,
+                    "protection": {"required_status_checks": {"contexts": [], "checks": []}},
+                }},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let log = repo.root.join("gh.log");
+        let env = [
+            ("PATH", path.as_str()),
+            ("GH_FAKE_REPLIES", replies.to_str().unwrap()),
+            ("GH_FAKE_LOG", log.to_str().unwrap()),
+            ("GH_REPO", "o/r"),
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_CMD", "exit 1"),
+            (
+                "DEV_VALIDATE_SELECTION_CMD",
+                r#"
+                if test "$DEV_VALIDATE_SCOPED" = true; then
+                    if grep -Fxq base "$DEV_VALIDATE_PATHS"; then echo base-suite; fi
+                    if grep -Fxq source.rs "$DEV_VALIDATE_PATHS"; then echo source-suite; fi
+                fi
+                echo selection=subset
+            "#,
+            ),
+        ];
+        let wt = repo.wt.to_str().unwrap();
+        let run = |args: &[&str]| {
+            let out = isolated()
+                .args(["--state-dir", repo.state.to_str().unwrap()])
+                .args(args)
+                .current_dir(&repo.wt)
+                .envs(env)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                stderr(&out)
+            );
+            out
+        };
+        let begin = || {
+            result(&repo.op(json!({"op": "begin-round", "kind": "dev"})))["report"]["round_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let validate = |round: &str, base: &str| {
+            let admission = result(&repo.op(json!({
+                "op": "record-validation-admission", "round_id": round
+            })));
+            run(&[
+                "validate",
+                "entry",
+                "--worktree",
+                wt,
+                "--base",
+                base,
+                "--run-id",
+                admission["report"]["run_id"].as_str().unwrap(),
+                "--foreground",
+                "--poll",
+                "1",
+            ]);
+            repo.read()["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|stage| stage["kind"] == "validate" && stage["round_id"] == round)
+                .unwrap()
+                .clone()
+        };
+        let push = || {
+            repo.op_env(
+                &repo.item,
+                &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+                &env,
+            )
+        };
+        let accept = |round: &str| {
+            result(&repo.op(json!({"op": "accept-result", "round_id": round, "outcome": "pass"})));
+        };
+
+        let implementation = begin();
+        assert_eq!(validate(&implementation, &landing)["outcome"], "pass");
+        accept(&implementation);
+        assert_eq!(result(&push())["attempt"]["commit"], previous);
+
+        let fix = begin();
+        let identity = ["--worktree", wt, "--issue", "KEN-1", "--round-id", &fix];
+        let mut stamp = vec!["round", "stamp"];
+        stamp.extend(identity);
+        stamp.extend([
+            "--item",
+            "1",
+            "Restore the suite input",
+            "review fix fixture",
+        ]);
+        run(&stamp);
+        fs::write(repo.wt.join("base"), "base\n").unwrap();
+        git(&repo.wt, &["add", "base"]);
+        let stage = validate(&fix, &previous);
+        let dir = stage["run_dir"].as_str().unwrap();
+        assert_eq!(stage["outcome"], "pass");
+        assert_eq!(stage["proof"]["class_base"], previous);
+        let selected = fs::read_to_string(Path::new(dir).join("log")).unwrap();
+        assert!(
+            selected.lines().any(|line| line == "base-suite"),
+            "{selected}"
+        );
+        assert!(
+            !selected.lines().any(|line| line == "source-suite"),
+            "{selected}"
+        );
+        git(&repo.wt, &["commit", "-qm", "restore the suite input"]);
+        let fixed = repo.head();
+        assert!(
+            git(&repo.wt, &["diff", "--name-only", &landing, &fixed])
+                .lines()
+                .all(|path| path != "base")
+        );
+        let mut write = vec!["dev-return", "write"];
+        write.extend(identity);
+        write.extend([
+            "--kind",
+            "fix",
+            "--branch",
+            "ken-1",
+            "--commit",
+            &fixed,
+            "--validate",
+            "pass",
+            "--validate-run-dir",
+            dir,
+            "--item",
+            "1",
+            "Applied",
+            "Restored the suite input",
+            "--no-labels",
+            "--no-summary",
+        ]);
+        run(&write);
+        let mut check = vec!["dev-return", "check"];
+        check.extend(identity);
+        check.push("--expect-items-from-round");
+        run(&check);
+        accept(&fix);
+
+        let checked = repo.read();
+        let previous_tree = git(&repo.wt, &["rev-parse", &format!("{previous}^{{tree}}")]);
+        let off_branch = git(
+            &repo.wt,
+            &[
+                "commit-tree",
+                &previous_tree,
+                "-p",
+                &landing,
+                "-m",
+                "off-branch comparison",
+            ],
+        );
+        // An admitted run can name another comparison. The same tree on a
+        // sibling commit, or an earlier pass that starts above main, cannot
+        // supply the missing boundary.
+        for (round, comparison) in [(&fix, off_branch), (&implementation, source_head)] {
+            let mut state = checked.clone();
+            let changed = state["stages"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|stage| stage["kind"] == "validate" && stage["round_id"] == *round)
+                .unwrap();
+            changed["proof"]["base"] = json!(comparison);
+            changed["proof"]["class_base"] = json!(comparison);
+            repo.record(state);
+            let refused = refusal(&push());
+            assert!(
+                refused.starts_with("orch-runtime: selector-worker-unproved ")
+                    && refused.contains("cause=unproved"),
+                "{refused}"
+            );
+            assert_eq!(repo.remote("ken-1"), previous);
+        }
+        repo.record(checked);
+
+        let sent = result(&push());
+        assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
+        assert_eq!(sent["attempt"]["commit"], fixed);
+        assert_eq!(repo.remote("ken-1"), fixed);
+    }
+
     /// Under a declaration naming a selector and a CI context, a branch
     /// publication sends only the exact head the admitted worker's result
     /// authorizes over the base it lands on. The publisher's runtime, run

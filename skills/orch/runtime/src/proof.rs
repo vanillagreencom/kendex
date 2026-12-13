@@ -164,13 +164,31 @@ fn read(
         previous_base: &previous_base,
         matches_tree: &matches_tree,
     });
-    let read = proof::read(
+    let mut comparison_tree = |comparison: &str, head: &str| {
+        let worktree = worktree?;
+        let base = request.base.as_deref()?;
+        if comparison == head || comparison == base {
+            return None;
+        }
+        let ancestor = |older, newer| {
+            matches!(
+                self::previous_base(worktree, older, newer),
+                Ok(PriorBase::Unique(merge_base)) if merge_base == older
+            )
+        };
+        if !ancestor(base, comparison) || !ancestor(comparison, head) {
+            return None;
+        }
+        named_object(worktree, comparison, "tree").ok().flatten()
+    };
+    let (read, _) = proof::read_with_context(
         &stages,
         restack.as_slice(),
         request,
         &declaration,
         &mut tree_of,
         &mut docs_only,
+        (None, &mut comparison_tree),
     );
     if read.proof == Verdict::Missing
         && let Some(error) = diagnostic.into_inner()
