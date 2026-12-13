@@ -207,7 +207,7 @@ pub(super) struct Granted {
     /// The shared runtime cache whose binaries the own cache links.
     shared_cache: Option<PathBuf>,
     pi_bridge: Option<PathBuf>,
-    pi_claude_transcript_skipped: Option<PathBuf>,
+    pi_claude_transcript: Option<PiClaudeTranscript>,
     pi_view: Option<PiView>,
     lane_settings: Option<LaneSettings>,
 }
@@ -1058,6 +1058,48 @@ fn paths_overlap(one: &Path, other: &Path) -> bool {
     one.starts_with(other) || other.starts_with(one)
 }
 
+enum PiClaudeTranscript {
+    NoProject,
+    Writable(PathBuf),
+    Skipped { path: PathBuf, cause: &'static str },
+}
+
+impl PiClaudeTranscript {
+    fn plan(
+        operation: &Operation,
+        dir: &Path,
+        cwd: &Path,
+        kept: &mut Vec<PathBuf>,
+    ) -> Result<Self> {
+        // The bridge's cc-session-io normalizes the physical path to NFC.
+        // On ASCII paths its slug agrees with Claude's.
+        let transcript = dir.join(claude_slug(cwd));
+        check_pi_directory(dir)?;
+        match operation.check_claude_project(&transcript, cwd) {
+            Ok(()) => Ok(Self::Writable(seat_folder(transcript, kept)?)),
+            Err(error) => {
+                if let agent_runtime::Error::Refused {
+                    key: "claude-project-owner",
+                    fields,
+                } = &error
+                    && fields
+                        .iter()
+                        .any(|(key, reason)| key == "reason" && reason == "checkout-unreadable")
+                    && let Some((_, path)) = fields.iter().find(|(key, _)| key == "path")
+                {
+                    // Claude may write permissions before a turn records the cwd.
+                    // Keep the store read-only while the native Pi session opens.
+                    return Ok(Self::Skipped {
+                        path: PathBuf::from(path),
+                        cause: "checkout-unreadable",
+                    });
+                }
+                Err(error.into())
+            }
+        }
+    }
+}
+
 fn check_pi_directory(path: &Path) -> Result<()> {
     // Even a missing leaf must have no linked ancestor: the launch will
     // create it and later bind it writable at this exact name.
@@ -1412,7 +1454,7 @@ pub(super) struct LaneLaunch<'a> {
 /// seat views. Each view projects standing entries read-only. A Claude view
 /// shares the lane's project transcripts with the host, and a Copilot
 /// lane's view of its own seat its session's folder and status records.
-/// Pi workers take the ordinary seat grants.
+/// A Pi-on-Claude worker shares only its billed seat's checked bridge project.
 ///
 /// The checkout's tmp must stay inside it so its own caches and views
 /// cannot write another lane's files. Read-only lanes write only their tmp.
@@ -1583,16 +1625,24 @@ pub(super) fn of(
     let view_root = private.join(SEAT_VIEWS);
     let mut seat_paths = Vec::new();
     let seat_views = answer == Answer::Confined;
-    let pi_on_claude = seat_views
+    let mut pi_claude_transcript = (seat_views
         && harness == Harness::Pi
-        && harness.billed(model.unwrap_or_default()) == Some(Harness::Claude);
-    let pi_claude_seat = pi_on_claude
-        .then(|| homes.account.as_deref().and_then(resolved))
-        .flatten();
-    let pi_claude_transcript_skipped =
-        (pi_on_claude && !root.as_os_str().as_encoded_bytes().is_ascii()).then(|| root.clone());
+        && harness.billed(model.unwrap_or_default()) == Some(Harness::Claude))
+    .then(|| {
+        if root.as_os_str().as_encoded_bytes().is_ascii() {
+            PiClaudeTranscript::NoProject
+        } else {
+            PiClaudeTranscript::Skipped {
+                path: root.clone(),
+                cause: "non-ascii-checkout",
+            }
+        }
+    });
+    let pi_claude_seat = pi_claude_transcript
+        .as_ref()
+        .and(homes.account.as_deref())
+        .and_then(resolved);
     let mut pi_claude_projects = Vec::new();
-    let mut pi_claude_transcript = None;
     if seat_views {
         seats.sort_by_key(|(seat, _)| seat.components().count());
     }
@@ -1634,15 +1684,16 @@ pub(super) fn of(
                 };
                 for folder in folders {
                     let dir = seat_folder(seat.join(folder), &mut kept)?;
-                    if pi_on_claude && kind == Harness::Claude && *folder == CLAUDE_PROJECTS {
+                    if pi_claude_transcript.is_some()
+                        && kind == Harness::Claude
+                        && *folder == CLAUDE_PROJECTS
+                    {
                         let billed = pi_claude_seat.as_ref() == Some(seat);
-                        if billed && pi_claude_transcript_skipped.is_none() {
-                            // cc-session-io in the shipped Pi Claude bridge applies NFC to
-                            // the real path before slugging. For ASCII it agrees with Claude.
-                            let transcript = dir.join(claude_slug(&root));
-                            check_pi_directory(&dir)?;
-                            operation.check_claude_project(&transcript, &root)?;
-                            pi_claude_transcript = Some(seat_folder(transcript, &mut kept)?);
+                        if billed
+                            && matches!(pi_claude_transcript, Some(PiClaudeTranscript::NoProject))
+                        {
+                            pi_claude_transcript =
+                                Some(PiClaudeTranscript::plan(operation, &dir, &root, &mut kept)?);
                         }
                         pi_claude_projects.push((dir, billed));
                     } else {
@@ -1682,7 +1733,6 @@ pub(super) fn of(
             }
         }
     }
-    read_only.extend(pi_claude_projects.iter().map(|(dir, _)| dir.clone()));
     let home = settings
         .home
         .as_deref()
@@ -1863,26 +1913,14 @@ pub(super) fn of(
             ));
         }
         codex_links.mount_read_only(&mut read_only, &mut views.mounts);
-        let databases = codex_links.mount_shared_files(&writable, &mut views.mounts);
-        let copilot_seats = seats
-            .iter()
-            .filter_map(|(seat, kind)| (*kind == Harness::Copilot).then_some(seat.clone()))
-            .collect::<Vec<_>>();
-        check_copilot_stores(
-            &copilot_seats,
-            &writable,
-            &views,
-            &view_root,
-            &databases,
-            own_copilot.as_ref().map(|(seat, id)| (seat.as_path(), *id)),
-        )?;
-        databases
+        codex_links.mount_shared_files(&writable, &mut views.mounts)
     } else {
         Vec::new()
     };
-    if !views.directories.is_empty() {
-        read_only.push(view_root);
-    }
+    let transcript = match &pi_claude_transcript {
+        Some(PiClaudeTranscript::Writable(path)) => Some(path),
+        Some(PiClaudeTranscript::NoProject | PiClaudeTranscript::Skipped { .. }) | None => None,
+    };
     for (dir, billed) in &pi_claude_projects {
         // Ordinary read-only binds cover ordinary writable ancestors. A
         // later seat mount would replace that protection or alias the store.
@@ -1895,9 +1933,7 @@ pub(super) fn of(
                     .into_iter()
                     .find(|path| paths_overlap(path, dir))
             });
-        let review_alias = pi_claude_transcript
-            .as_ref()
-            .filter(|path| !billed && paths_overlap(path, dir));
+        let review_alias = transcript.filter(|path| !billed && paths_overlap(path, dir));
         if let Some(path) = overlap.or(review_alias) {
             return Err(refused(
                 "grant-pi-claude-projects-overlap",
@@ -1908,8 +1944,25 @@ pub(super) fn of(
             ));
         }
     }
-    if let Some(transcript) = pi_claude_transcript {
-        views.bind(transcript.clone(), transcript, true);
+    if let Some(transcript) = transcript {
+        views.bind(transcript.clone(), transcript.clone(), true);
+    }
+    if answer == Answer::Confined {
+        let copilot_seats = seats
+            .iter()
+            .filter_map(|(seat, kind)| (*kind == Harness::Copilot).then_some(seat.clone()))
+            .collect::<Vec<_>>();
+        check_copilot_stores(
+            &copilot_seats,
+            &writable,
+            &views,
+            &view_root,
+            &databases,
+            own_copilot.as_ref().map(|(seat, id)| (seat.as_path(), *id)),
+        )?;
+    }
+    if !views.directories.is_empty() {
+        read_only.push(view_root);
     }
     let gh_token = match answer {
         Answer::Confined => {
@@ -1962,6 +2015,29 @@ pub(super) fn of(
             }
         }
     }
+    if let Some(transcript) = transcript {
+        let mut protected = read_only.iter().chain(&views.private_targets).chain(
+            seat_mounts
+                .iter()
+                .filter(|mount| !mount.writable)
+                .flat_map(|mount| [&mount.source, &mount.destination]),
+        );
+        if let Some(path) = protected.find(|path| {
+            paths_overlap(transcript, path)
+                || paths_overlap(transcript, &crate::archive::resolve(path))
+        }) {
+            return Err(refused(
+                "grant-pi-claude-transcript-overlap",
+                &[
+                    ("transcript", &transcript.display().to_string()),
+                    ("path", &path.display().to_string()),
+                ],
+            ));
+        }
+    }
+    // Only the billed parent admits a writable child. Review parents were
+    // checked above and no existing read-only grant can be replaced.
+    read_only.extend(pi_claude_projects.into_iter().map(|(dir, _)| dir));
     let read_only = match answer {
         Answer::Confined => read_only
             .into_iter()
@@ -2001,7 +2077,7 @@ pub(super) fn of(
         own_caches,
         shared_cache,
         pi_bridge: (harness == Harness::Pi).then(|| private.join(PI_BRIDGE_FOLDER)),
-        pi_claude_transcript_skipped,
+        pi_claude_transcript,
         pi_view,
         lane_settings,
     })
@@ -2600,6 +2676,10 @@ impl Granted {
         self.pi_view.as_ref()?.extension.as_deref()
     }
 
+    pub fn clears_claude_project_name(&self) -> bool {
+        self.pi_claude_transcript.is_some()
+    }
+
     /// The launch environment for the granted paths, including Claude's
     /// project key and the explicit config path an implicit view needs.
     pub fn env(&self) -> Vec<(String, String)> {
@@ -2649,10 +2729,10 @@ impl Granted {
         if let Some(dir) = &self.pi_bridge {
             record["pi_bridge_dir"] = json!(dir);
         }
-        if let Some(path) = &self.pi_claude_transcript_skipped {
+        if let Some(PiClaudeTranscript::Skipped { path, cause }) = &self.pi_claude_transcript {
             record["pi_claude_transcript_skipped"] = json!({
                 "path": path.display().to_string(),
-                "cause": "non-ascii-checkout",
+                "cause": cause,
             });
         }
         if !self.lane_writable.is_empty() {

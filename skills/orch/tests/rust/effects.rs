@@ -18826,12 +18826,37 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
         request
     };
     let standing = physical_project.join("neighbour.jsonl");
+    let own_history = neighbour_row("user", &physical);
+    let permission_only = r#"{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"neighbour"}"#;
 
-    for (item, checkout, transcript, writable) in [
-        ("KEN-2193", &physical, &physical_project, true),
-        ("KEN-2194", &linked, &physical_project, true),
-        ("KEN-2195", &unicode, &unicode_project, false),
+    for (item, checkout, transcript, history, expected_skip) in [
+        ("KEN-2193", &physical, &physical_project, None, None),
+        (
+            "KEN-2194",
+            &linked,
+            &physical_project,
+            Some(own_history.as_str()),
+            None,
+        ),
+        (
+            "KEN-2195",
+            &unicode,
+            &unicode_project,
+            None,
+            Some((&unicode, "non-ascii-checkout")),
+        ),
+        (
+            "KEN-2197",
+            &physical,
+            &physical_project,
+            Some(permission_only),
+            Some((&standing, "checkout-unreadable")),
+        ),
     ] {
+        if let Some(body) = history {
+            std::fs::write(&standing, body).unwrap();
+        }
+        let writable = expected_skip.is_none();
         let project = transcript.strip_prefix(&seat).unwrap().to_str().unwrap();
         std::fs::create_dir_all(review.join(project)).unwrap();
         world.probe_env(
@@ -18856,18 +18881,48 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
             ),
             "{report}"
         );
-        assert!(report["intent"]["seat_view"].is_string(), "{report}");
+        let view = Path::new(report["intent"]["seat_view"].as_str().unwrap());
+        let grants: agent_runtime::confine::Grants =
+            serde_json::from_slice(&std::fs::read(view.with_file_name("grants.json")).unwrap())
+                .unwrap();
+        let projects = [seat.join("projects"), review.join("projects")];
+        let in_projects = |path: &Path| projects.iter().any(|dir| path.starts_with(dir));
+        assert!(
+            !grants.writable.iter().any(|path| in_projects(path)),
+            "{grants:?}"
+        );
+        let mounts: Vec<_> = grants
+            .seat_mounts
+            .into_iter()
+            .filter(|mount| {
+                mount.writable && (in_projects(&mount.source) || in_projects(&mount.destination))
+            })
+            .collect();
+        let expected_mount = agent_runtime::confine::SeatMount {
+            source: transcript.clone(),
+            destination: transcript.clone(),
+            writable: true,
+        };
+        assert_eq!(
+            mounts.as_slice(),
+            if writable {
+                std::slice::from_ref(&expected_mount)
+            } else {
+                &[]
+            },
+            "{report}"
+        );
         let skipped = &observation["pi_claude_transcript_skipped"];
-        if writable {
-            assert!(skipped.is_null(), "{report}");
-        } else {
+        if let Some((path, cause)) = expected_skip {
             assert_eq!(
                 skipped,
                 &json!({
-                    "path": checkout.canonicalize().unwrap(), "cause": "non-ascii-checkout",
+                    "path": path.canonicalize().unwrap(), "cause": cause,
                 }),
                 "{report}"
             );
+        } else {
+            assert!(skipped.is_null(), "{report}");
         }
         let probe = world.probe_in(&checkout.canonicalize().unwrap(), item, 1);
         for expected in [
@@ -18904,36 +18959,49 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
         if writable {
             std::fs::remove_file(transcript.join("probe")).unwrap();
         }
-        if checkout == &physical {
-            // A second launch can still grant a project with its checkout's history.
-            std::fs::write(&standing, neighbour_row("user", &physical)).unwrap();
+        if let Some(body) = history {
+            assert_eq!(std::fs::read_to_string(&standing).unwrap(), body);
         }
         let closed = effect_report(&world.runner.op_fleet(&terminal_close(item)));
         assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
     }
-    for (item, body, reason) in [
-        (
-            "KEN-2196",
-            neighbour_row("user", &unicode),
-            unicode.display().to_string(),
-        ),
-        (
-            "KEN-2197",
-            "{}\n".to_owned(),
-            "checkout-unreadable".to_owned(),
-        ),
-    ] {
-        std::fs::write(&standing, &body).unwrap();
-        let panes = world.server.panes();
-        let report = effect_report(&world.runner.op_fleet(&request(item, &physical)));
-        let observation = &report["intent"]["observation"];
-        assert_eq!(report["intent"]["outcome"], "failed", "{report}");
-        assert_eq!(observation["cause"], "claude-project-owner", "{report}");
-        assert_eq!(observation["path"], json!(standing), "{report}");
-        assert_eq!(observation["reason"], reason, "{report}");
-        assert_eq!(world.server.panes(), panes, "{report}");
-        assert_eq!(std::fs::read_to_string(&standing).unwrap(), body);
-    }
+    let foreign_history = neighbour_row("user", &unicode);
+    std::fs::write(&standing, &foreign_history).unwrap();
+    let panes = world.server.panes();
+    let report = effect_report(&world.runner.op_fleet(&request("KEN-2196", &physical)));
+    let observation = &report["intent"]["observation"];
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(observation["cause"], "claude-project-owner", "{report}");
+    assert_eq!(observation["path"], json!(standing), "{report}");
+    assert_eq!(
+        observation["reason"],
+        unicode.display().to_string(),
+        "{report}"
+    );
+    assert_eq!(world.server.panes(), panes, "{report}");
+    assert_eq!(std::fs::read_to_string(&standing).unwrap(), foreign_history);
+
+    std::fs::write(&standing, &own_history).unwrap();
+    let shared_status = physical_project.join("review-status");
+    std::fs::create_dir(&shared_status).unwrap();
+    let review_status = copilot.join(agent_runtime::context::COPILOT_STATUS_DIR);
+    std::os::unix::fs::symlink(&shared_status, &review_status).unwrap();
+    world
+        .runner
+        .env
+        .retain(|(name, _)| name != "ORCH_LANE_WRITABLE");
+    world.probe_env("PROBE_RUN", "");
+    let report = effect_report(&world.runner.op_fleet(&request("KEN-2198", &physical)));
+    let observation = &report["intent"]["observation"];
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(
+        observation["cause"], "grant-copilot-store-overlap",
+        "{report}"
+    );
+    assert_eq!(observation["path"], json!(review_status), "{report}");
+    assert_eq!(observation["target"], json!(shared_status), "{report}");
+    assert_eq!(observation["grant"], json!(physical_project), "{report}");
+    assert_eq!(world.server.panes(), panes, "{report}");
     assert!(!root.join("extensions/probe").exists());
     assert!(pi_sessions.join("probe").is_file());
     assert!(!copilot.join("session-state/probe").exists());
