@@ -731,7 +731,7 @@ Usage: worktree push [ID|/path] [--set-upstream|-u] [--no-rebase] [--expect-base
        worktree push [ID|/path] --publish-candidate HEAD_OID BASE_OID [-u]
        worktree push [ID|/path] --checkpoint-ref REF HEAD_OID --record-attempt FILE
        worktree push [ID|/path] --prepare-base [--message-file FILE] [--expect-base BASE_OID]
-       worktree push [ID|/path] --to-base BASE_OID [--expect-head HEAD_OID]
+       worktree push [ID|/path] --to-base BASE_OID --expect-repository REPO --expect-base-ref REF [--expect-head HEAD_OID]
        worktree publication-target /path branch|prepare-base|to-base|checkpoint|preserve
 
 Branch preservation: --preserve-head publishes the exact checked-out item
@@ -746,7 +746,10 @@ repository, tracking ref, base OID, endpoint list and publication expectation.
 Pass the selected OID with --expect-base and the expectation with
 --expect-publication when preparing or sending. Worktree
 refuses a changed plan before transport. The GitHub default branch comes
-from the bound fetch repository unless WORKTREE_DEFAULT_BRANCH is set.
+from the bound fetch repository unless WORKTREE_DEFAULT_BRANCH is set. A
+bound local repository must advertise its default branch through HEAD when
+WORKTREE_DEFAULT_BRANCH is unset. Worktree fetches the bound branch to read
+the base OID it returns.
 
 Managed publication can pass --record-attempt FILE with an absolute path.
 Worktree writes a versioned JSON record with the publisher PID before preparation.
@@ -803,7 +806,9 @@ An unread message file restores the item head through the same rollback.
 It pushes nothing and prints:
   prepared-base: base=BRANCH before=BASE_OID commit=SHA repository=REPOSITORY base_ref=REF
 
-Validate that final head locally before --to-base BASE_OID. This transport
+Validate that final head locally before --to-base BASE_OID. Pass the prepared
+repository with --expect-repository and its full tracking ref with
+--expect-base-ref. This transport
 fetches origin/<default> again and refuses worktree-push-base-conflict when
 it differs from BASE_OID or is absent from the item head. It never rebases.
 It requires a clean item branch with one commit above that base. It pushes
@@ -837,6 +842,8 @@ repository and use the checked endpoints. They send only the selected
 branch ref, with submodule recursion and tag following disabled. The binding
 supports local Git repositories and public GitHub endpoints. Supply
 credentials through Git authentication.
+A named review checkpoint uses its starting base OID as attempt context.
+Its recovery ref, exact head, and empty lease govern the send.
 
 Remote-work claim: a worktree created with --no-checkout keeps that mode
 until 'create --reuse' or 'create --restack' checks out its files for local

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Inputs: skills/commit-guards/scripts/
 # `worktree push`: the auto-rebase and its skip, the rebase map, the argument
 # parser, the target resolution, the force-with-lease expectation and the git
 # invocation it delegates: one table, a row per scenario. A row's fixture is a
@@ -185,6 +186,13 @@ tool() {
 
 remote_oid() {
   git --git-dir="$ROOT/$1.git" rev-parse -q --verify "refs/heads/$ISSUE" 2>/dev/null || true
+}
+
+fixture_repository_id() { # BARE REPOSITORY
+  local path hash
+  path="$(cd -P -- "$1" && pwd)" || return 1
+  hash="$(printf '%s' "$path" | git -C "$MAIN" hash-object --stdin)" || return 1
+  printf 'local:%s\n' "$hash"
 }
 
 # An outsider's commit on top of the remote branch: the tree it already has,
@@ -1154,7 +1162,8 @@ for bound_case in unproved equivalent mandatory-base lookup explicit-ref credent
     mandatory-base)
       bound_refusal worktree-push-base-destination-mismatch "$bound_rc" candidate
       bound_rc=0
-      run_bound_candidate main --to-base "$BASE" || bound_rc=$?
+      run_bound_candidate main --to-base "$BASE" --expect-repository "$(fixture_repository_id "$ROOT/origin.git")" \
+        --expect-base-ref refs/remotes/origin/main || bound_rc=$?
       bound_refusal worktree-push-base-destination-mismatch "$bound_rc" prepared-base
       ;;
     lookup)
@@ -1413,6 +1422,162 @@ else
 fi
 
 echo
+from_main() { (cd "$MAIN" && "$WORKTREE_SCRIPT" "$@"); }
+
+echo "=== bound publication evidence ==="
+fixture_guard="$PACKAGE_DIR/../commit-guards/scripts/pre-push"
+
+build bound-target-fresh pair fix
+git clone -q --bare -c gc.auto=0 -c maintenance.auto=false -- "$ROOT/origin.git" "$ROOT/mirror.git"
+git -C "$MAIN" commit -q --allow-empty -m mirror-only
+mirror_base="$(git -C "$MAIN" rev-parse HEAD)"
+git -C "$MAIN" push -q "$ROOT/mirror.git" "$mirror_base:refs/heads/main"
+git -C "$WT" fetch -q "$ROOT/mirror.git" '+refs/heads/main:refs/remotes/origin/main'
+target="$(from_main publication-target "$WT" prepare-base)"
+assert_eq "$(jq -r .base_oid <<<"$target")" "$BASE" 'target judges the bound origin base after a mirror writes the shared tracking ref'
+
+build bound-target-default pair fix
+git --git-dir="$ROOT/origin.git" update-ref refs/heads/release "$BASE"
+git --git-dir="$ROOT/origin.git" symbolic-ref HEAD refs/heads/release
+git -C "$MAIN" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+git -C "$MAIN" update-ref refs/remotes/origin/release "$BASE"
+target="$(unset WORKTREE_DEFAULT_BRANCH; from_main publication-target "$WT" prepare-base)"
+assert_eq "$(jq -r .base_ref <<<"$target")" refs/remotes/origin/release 'bound default follows live remote HEAD'
+git --git-dir="$ROOT/origin.git" update-ref --no-deref HEAD "$BASE"
+rc=0
+(unset WORKTREE_DEFAULT_BRANCH; from_main publication-target "$WT" prepare-base >"$ROOT/target.out" 2>"$ROOT/target.err") || rc=$?
+assert_eq "$rc:$(sed -n 's/^\(worktree-default-branch-unknown\): .*/\1/p' "$ROOT/target.err")" \
+  '1:worktree-default-branch-unknown' 'detached remote HEAD requires an explicit base setting'
+
+build bound-target-unreadable pair fix
+mkdir -p "$ROOT/bin"
+cat >"$ROOT/bin/git" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\$*" == *' show-ref --verify --hash refs/worktree/kendex/push-base/'* ]]; then
+  : >"$ROOT/read-ref"
+  exit 128
+fi
+exec "$REAL_GIT" "\$@"
+SH
+chmod +x "$ROOT/bin/git"
+rc=0
+PATH="$ROOT/bin:$PATH" from_main publication-target "$WT" prepare-base >"$ROOT/target.out" 2>"$ROOT/target.err" || rc=$?
+[[ -f "$ROOT/read-ref" ]] || { echo 'The fetch did not reach its private ref read.' >&2; exit 2; }
+remaining="$(git -C "$MAIN" for-each-ref --format='%(refname)' refs/worktree/kendex/push-base)" || exit 2
+assert_eq "$rc:$remaining" '1:' 'an unread snapshot refuses and releases the fetched private ref'
+
+build prepared-full-ref pair fix
+git -C "$MAIN" tag origin/main "$END"
+rc=0
+prep="$(from_main push "$WT" --prepare-base 2>"$ROOT/prepare.err")" || rc=$?
+base_before="$(sed -n 's/^prepared-base: .* before=\([^ ]*\) .*/\1/p' <<<"$prep")"
+assert_eq "$rc:$base_before" "0:$BASE" 'standalone preparation uses the full bound base tracking ref'
+
+for reselection in matched other-repo other-ref; do
+  build "standalone-$reselection" pair fix
+  prep="$(from_main push "$WT" --prepare-base 2>"$ROOT/prepare.err")"
+  prepared_repo="$(sed -n 's/^prepared-base: .* repository=\([^ ]*\) .*/\1/p' <<<"$prep")"
+  prepared_ref="$(sed -n 's/^prepared-base: .* base_ref=\([^ ]*\)$/\1/p' <<<"$prep")"
+  send_repo="$ROOT/origin.git"
+  send_ref=main
+  case "$reselection" in
+    other-repo)
+      send_repo="$ROOT/other.git"
+      git clone -q --bare -c gc.auto=0 -c maintenance.auto=false -- "$ROOT/origin.git" "$send_repo"
+      git -C "$MAIN" remote set-url origin "$send_repo"
+      ;;
+    other-ref)
+      send_ref=release
+      git --git-dir="$send_repo" update-ref "refs/heads/$send_ref" "$BASE"
+      export WORKTREE_DEFAULT_BRANCH="$send_ref"
+      ;;
+  esac
+  rc=0
+  if [[ "$reselection" == matched ]]; then
+    from_main push "$WT" --to-base "$BASE" >"$ROOT/without-proof.out" 2>"$ROOT/without-proof.err" || rc=$?
+    assert_eq "$rc:$(git --git-dir="$send_repo" rev-parse refs/heads/main)" "1:$BASE" 'standalone send requires the prepared binding'
+    rc=0
+  fi
+  from_main push "$WT" --to-base "$BASE" --expect-repository "$prepared_repo" --expect-base-ref "$prepared_ref" \
+    >"$ROOT/send.out" 2>"$ROOT/send.err" || rc=$?
+  export WORKTREE_DEFAULT_BRANCH=main
+  if [[ "$reselection" == matched ]]; then
+    assert_eq "$rc:$(git --git-dir="$send_repo" rev-parse "refs/heads/$send_ref")" "0:$(git -C "$WT" rev-parse HEAD)" 'prepared identity admits the bound send'
+  else
+    assert_eq "$rc:$(git --git-dir="$send_repo" rev-parse "refs/heads/$send_ref")" "1:$BASE" "$reselection: same OID cannot replace prepared repository or branch"
+  fi
+done
+
+build hosted-reuse-binding pair fix
+git -C "$MAIN" merge -q --ff-only topic
+printf 'first\nkeep a\nkeep b\nkeep c\nkeep d\nlast\n' >"$MAIN/file.txt"
+git -C "$MAIN" commit -qam 'rebase fixture base'
+git -C "$MAIN" push -q origin main
+git -C "$WT" merge -q --ff-only origin/main
+sed 's/^first$/published/' "$WT/file.txt" >"$ROOT/edited"
+mv -- "$ROOT/edited" "$WT/file.txt"
+git -C "$WT" commit -qam 'published same-file edit'
+git -C "$WT" push -q -u origin HEAD:refs/heads/topic
+commit_wt note.txt unpublished
+sed 's/^last$/advanced/' "$MAIN/file.txt" >"$ROOT/edited"
+mv -- "$ROOT/edited" "$MAIN/file.txt"
+git -C "$MAIN" commit -qam 'upstream disjoint same-file edit'
+git -C "$MAIN" push -q origin main
+from_main create "$ISSUE" --hosted --reuse --keep-on-conflict --keep-published >"$ROOT/reuse.log" 2>&1
+rc=0
+from_main push "$WT" --expect-base "$(git -C "$MAIN" rev-parse origin/main)" >"$ROOT/push.log" 2>&1 || rc=$?
+assert_eq "$rc:$(remote_oid origin)" "0:$(git -C "$WT" rev-parse HEAD)" 'hosted reuse keeps a publishable bound same-file rewrite lease'
+
+for hook_row in unchanged-base item-oversized unverified-base; do
+  build "native-hook-$hook_row" pair fix
+  git -C "$MAIN" merge -q --ff-only topic
+  git -C "$WT" config core.hooksPath "$ROOT/hooks"
+  mkdir -p "$ROOT/hooks"
+  dd if=/dev/zero of="$MAIN/base.bin" bs=2048 count=1 2>/dev/null
+  git -C "$MAIN" add base.bin
+  git -C "$MAIN" commit -qm 'existing oversized base file'
+  git -C "$MAIN" push -q origin main
+  git -C "$WT" merge -q --ff-only origin/main
+  hook_base="$(git -C "$WT" rev-parse HEAD)"
+  if [[ "$hook_row" == item-oversized ]]; then
+    dd if=/dev/zero of="$WT/change.bin" bs=2048 count=1 2>/dev/null
+    git -C "$WT" add change.bin
+    git -C "$WT" commit -qm 'new oversized file'
+  else
+    commit_wt change.md small
+  fi
+  cat >"$ROOT/hooks/pre-push" <<HOOK
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' 'fixture-transport: endpoint=https://fixture-user:fixture-password@example.invalid/repo' >&2
+exec "$fixture_guard" "\$@"
+HOOK
+  chmod +x "$ROOT/hooks/pre-push"
+  rc=0
+  hook_options=(--expect-base "$hook_base")
+  if [[ "$hook_row" == unverified-base ]]; then hook_options=(--no-rebase --record-attempt "$ROOT/attempt.json"); fi
+  COMMIT_GUARDS_CHECKS=byte-ceiling COMMIT_GUARDS_BYTE_CEILING_KB=1 from_main push "$WT" "${hook_options[@]}" \
+    >"$ROOT/push.out" 2>"$ROOT/push.err" || rc=$?
+  case "$hook_row" in
+    unchanged-base)
+      assert_eq "$rc:$(remote_oid origin)" "0:$(git -C "$WT" rev-parse HEAD)" 'native hook accepts the unchanged oversized file in its verified base'
+      ;;
+    item-oversized)
+      assert_eq "$rc:$(remote_oid origin)" '1:' 'native hook still blocks the new oversized item file'
+      assert_eq "$(sed -n 's/^  git: byte-ceiling: oversized=\(change\.bin\):.*/\1/p' "$ROOT/push.err")" change.bin 'bound refusal relays the actionable hook record'
+      assert_eq "$(grep -c 'fixture-password' "$ROOT/push.err" || true)" 0 'bound refusal omits credential-bearing diagnostic'
+      ;;
+    unverified-base)
+      assert_eq "$rc:$(remote_oid origin)" '1:' 'without a verified base the native hook checks the whole tree'
+      assert_eq "$(sed -n 's/^  git: byte-ceiling: oversized=\(base\.bin\):.*/\1/p' "$ROOT/push.err")" base.bin 'whole-tree refusal names the base fixture file'
+      ;;
+  esac
+  remaining="$(git -C "$WT" for-each-ref --format='%(refname)' refs/remotes | sed -n '/^refs\/remotes\/kendex-publication-/p')" || exit 2
+  assert_eq "$remaining" '' "$hook_row: temporary tracking ref is released"
+done
+
+echo
 # Base transport never changes the already-validated head. The remote base
 # can advance before the final fetch or during pre-push hook execution.
 for race in success before-fetch during-push message-control; do
@@ -1439,6 +1604,8 @@ for race in success before-fetch during-push message-control; do
   fi
   prepared="$(cd "$MAIN" && "$fold_script" push "$WT" --prepare-base ${fold_options[@]+"${fold_options[@]}"} 2>"$ROOT/prepare.err")"
   prepared_before="$(sed -n 's/^prepared-base: .* before=\([^ ]*\) .*/\1/p' <<<"$prepared")"
+  prepared_repo="$(sed -n 's/^prepared-base: .* repository=\([^ ]*\) .*/\1/p' <<<"$prepared")"
+  prepared_ref="$(sed -n 's/^prepared-base: .* base_ref=\([^ ]*\)$/\1/p' <<<"$prepared")"
   prepared_head="$(git -C "$WT" rev-parse HEAD)"
   assert_eq "$(git -C "$WT" rev-parse 'HEAD^{tree}')" "$fold_tree" "$race: folding preserves the delivered tree"
   assert_eq "$(remote_oid origin)" "" "$race: preparation publishes no item branch"
@@ -1455,7 +1622,8 @@ for race in success before-fetch during-push message-control; do
   fi
   assert_eq "$(git -C "$WT" show -s --format=%B HEAD)" "$fold_expected_message" "$race: the selected message and trailers reach the prepared commit"
   if [[ "$race" == success ]]; then
-    (cd "$MAIN" && "$WORKTREE_SCRIPT" push "$WT" --to-base "$prepared_before" >"$ROOT/out" 2>"$ROOT/err")
+    (cd "$MAIN" && "$WORKTREE_SCRIPT" push "$WT" --to-base "$prepared_before" \
+      --expect-repository "$prepared_repo" --expect-base-ref "$prepared_ref" >"$ROOT/out" 2>"$ROOT/err")
     assert_eq "$(git --git-dir="$ROOT/origin.git" rev-parse main)" "$prepared_head" "linear publication lands the prepared commit"
     assert_eq "$(git -C "$WT" rev-parse HEAD)" "$prepared_head" "linear publication keeps the validated head"
     assert_eq "$(git -C "$WT" show -s --format=%P HEAD)" "$BASE" "linear publication retains the expected base parent"
@@ -1480,7 +1648,8 @@ SH
     want_key=worktree-push-base-rejected
   fi
   race_rc=0
-  (cd "$MAIN" && GIT_TRACE="$ROOT/trace" "$WORKTREE_SCRIPT" push "$WT" --to-base "$prepared_before" >"$ROOT/out" 2>"$ROOT/err") || race_rc=$?
+  (cd "$MAIN" && GIT_TRACE="$ROOT/trace" "$WORKTREE_SCRIPT" push "$WT" --to-base "$prepared_before" \
+    --expect-repository "$prepared_repo" --expect-base-ref "$prepared_ref" >"$ROOT/out" 2>"$ROOT/err") || race_rc=$?
   assert_eq "$race_rc" 1 "$race: base race refuses transport"
   assert_eq "$(grep "^$want_key:" "$ROOT/err" | cut -d: -f1)" "$want_key" "$race: keyed restack refusal"
   assert_eq "$(git -C "$WT" rev-parse HEAD)" "$prepared_head" "$race: transport does not rebase after validation"
@@ -1591,7 +1760,8 @@ SH
     [[ "$branch_case" != alias && "$branch_case" != legacy ]] || item_after="$base_item_head"
   fi
   (cd "$MAIN" && GIT_ALLOW_PROTOCOL=file PATH="${ROW_PATH:+$ROW_PATH:}$PATH" \
-    "$WORKTREE_SCRIPT" push "$WT" --to-base "$BASE" >"$ROOT/out" 2>"$ROOT/err")
+    "$WORKTREE_SCRIPT" push "$WT" --to-base "$BASE" --expect-repository "$(fixture_repository_id "$base_remote")" \
+      --expect-base-ref refs/remotes/origin/main >"$ROOT/out" 2>"$ROOT/err")
   assert_eq "$(remote_oid origin)" "$item_after" "$branch_case: item branch in the bound repository after cleanup"
   assert_eq "$(git --git-dir="$base_remote" rev-parse refs/heads/main)" "$base_item_head" "$branch_case: the base contains the delivered commit"
   assert_eq "$(sed -n 's/^pushed-base: .* commit=\([^ ]*\) .*/\1/p' "$ROOT/out")" "$base_item_head" "$branch_case: delivery keeps its success receipt"
@@ -1612,7 +1782,8 @@ for base_checkout in default detached; do
   fi
   git -C "$MAIN" commit -q --allow-empty -m 'not an item checkout'
   checkout_rc=0
-  (cd "$MAIN" && "$WORKTREE_SCRIPT" push "$MAIN" --to-base "$BASE" >"$ROOT/out" 2>"$ROOT/err") || checkout_rc=$?
+  (cd "$MAIN" && "$WORKTREE_SCRIPT" push "$MAIN" --to-base "$BASE" --expect-repository "$(fixture_repository_id "$ROOT/origin.git")" \
+    --expect-base-ref refs/remotes/origin/main >"$ROOT/out" 2>"$ROOT/err") || checkout_rc=$?
   assert_eq "$checkout_rc" 1 "$base_checkout: publishing requires an item branch"
   assert_eq "$(git --git-dir="$ROOT/origin.git" rev-parse refs/heads/main)" "$BASE" "$base_checkout: origin base is preserved"
 done

@@ -82,7 +82,7 @@ The request publishes the exact prepared head through the worktree skill's pinne
 - It checks the prepared repository, base ref, base tip and head against the recorded preparation and Worktree's current publication target before validation. Worktree confirms the base tip with the bound repository before sending.
 - A micro item takes the tier check first, which refuses any range that is not micro.
 - Where the selector gate applies, the trusted publisher checks the effective classification and changed paths and requires an admitted local selector pass bound to the prepared head and base.
-- With the selector gate open, the request runs local range validation. Where the consumer's committed policy runs the `git-hooks` stage, the armed commit chain stands in for a micro item's range validation.
+- With the selector gate open, the publisher reuses applicable local proof or runs the local mode selected by the project's declaration. Where the consumer's committed policy runs the `git-hooks` stage, the armed commit chain stands in for a micro item's range validation.
 
 Route the reply:
 
@@ -109,13 +109,13 @@ A matching trusted origin base ref with no proven publication time returns `held
 
 ## 5. Verify The Published Head
 
-Verify `[PUSHED_SHA]` in the repository named by the delivery receipt. If `[DELIVERY_REPOSITORY]` starts with `github.com/`, remove that prefix and bind the remaining owner and repository as `[DELIVERY_SLUG]`. If it is a local repository, write `verification: head=[PUSHED_SHA] unconfirmed` in the completion notice and continue to § 6.
+Verify `[PUSHED_SHA]` in the repository named by the delivery receipt. If `[DELIVERY_REPOSITORY]` starts with `github.com/`, bind the remaining owner and repository as `[DELIVERY_SLUG]` and pin the verification call to `github.com`. If it is a local repository, write `verification: head=[PUSHED_SHA] unconfirmed` in the completion notice and continue to § 6.
 
 ```bash
 jq -cn --arg repo "[DELIVERY_SLUG]" --arg base "[BASE]" --arg head "[PUSHED_SHA]" \
   '{op: "verify-head", repo: $repo, base: $base, head: $head, required_only: true}' \
   > "[WORKTREE_PATH]/tmp/verify-request-[ISSUE_ID].json"
-.agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/verify-request-[ISSUE_ID].json"
+GH_HOST=github.com .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/verify-request-[ISSUE_ID].json"
 ```
 
 | Reply | Action |

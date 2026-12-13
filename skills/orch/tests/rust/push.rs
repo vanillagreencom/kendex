@@ -224,6 +224,27 @@ impl Repo {
         sha
     }
 
+    fn advance_base_on_push(&self) -> (String, String, PathBuf) {
+        let previous = self.remote("main");
+        let next = commit(&self.main, "next-base", "upstream\n", "advance main");
+        git(
+            &self.main,
+            &["push", "-q", "origin", "HEAD:refs/heads/next-base"],
+        );
+        let cli = self.root.join("worktree-with-base-advance");
+        write_executable(
+            &cli,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = push ] && [ \"$2\" != --help ]; then\n  git -C '{}' update-ref refs/heads/main {} {} || exit 1\nfi\nexec '{}' \"$@\"\n",
+                self.root.join("origin.git").display(),
+                next,
+                previous,
+                worktree_cli().display(),
+            ),
+        );
+        (previous, next, cli)
+    }
+
     fn map(&self) -> PathBuf {
         let path = git(&self.wt, &["rev-parse", "--git-path", "kendex-rebase-map"]);
         let path = PathBuf::from(path);
@@ -1502,6 +1523,7 @@ esac
             &repo.main,
             &["remote", "add", "alternate", alternate.to_str().unwrap()],
         );
+        let (previous_base, next_base, cli) = repo.advance_base_on_push();
         let transport = repo.planted_git("land-and-kill");
         let sent = repo.op_env(
             "KEN-1",
@@ -1509,9 +1531,20 @@ esac
                 "op": "record-push", "mode": "checkpoint", "worktree": repo.wt,
                 "round": {"id": id, "head": head},
             }),
-            &[("PATH", &transport), ("BOT_REMOTE_NAME", "alternate")],
+            &[
+                ("PATH", &transport),
+                ("BOT_REMOTE_NAME", "alternate"),
+                ("WORKTREE_CLI", cli.to_str().unwrap()),
+            ],
         );
-        assert_eq!(exit(&sent), Some(75), "{}", stderr(&sent));
+        assert_eq!(repo.remote("main"), next_base);
+        assert_eq!(
+            exit(&sent),
+            Some(75),
+            "{}\n{}",
+            stderr(&sent),
+            String::from_utf8_lossy(&sent.stdout)
+        );
         let attempt = result(&sent)["attempt"]["id"].clone();
         repo.lift("land-and-kill");
         let retry = |target: &str| {
@@ -1533,6 +1566,9 @@ esac
             "confirmed"
         );
         assert_eq!(repo.remote(&branch), head);
+        let recorded = repo.read();
+        assert_eq!(recorded["push_attempt"]["send"]["lease"], "");
+        assert_eq!(recorded["push_attempt"]["send"]["base_oid"], previous_base);
         assert!(git(&repo.main, &["ls-remote", "alternate", &reference]).is_empty());
         let closed = repo.op(json!({
             "op": "accept-result", "round_id": id, "outcome": "pass",
@@ -1838,6 +1874,40 @@ esac
         result(&repo.op(json!({"op": "accept-result", "round_id": round, "outcome": "pass"})));
 
         request["binding"] = json!(binding);
+        let rules = "repos/o/r/rules/branches/main?per_page=100&page=1";
+        let branch = "repos/o/r/branches/main";
+        let fixture: Value = serde_json::from_slice(&fs::read(&replies).unwrap()).unwrap();
+        for (row, reply) in [
+            (
+                "context removed",
+                (rules, json!({"body": [fixture[rules]["body"][0]]})),
+            ),
+            (
+                "queue removed",
+                (rules, json!({"body": [fixture[rules]["body"][1]]})),
+            ),
+            (
+                "forge tip differs",
+                (branch, {
+                    let mut changed = fixture[branch].clone();
+                    changed["body"]["commit"]["sha"] = json!(original);
+                    changed
+                }),
+            ),
+        ] {
+            let mut current = fixture.clone();
+            current[reply.0] = reply.1;
+            fs::write(&replies, current.to_string()).unwrap();
+            let held = repo.op_env(&repo.item, &request, &env);
+            assert_eq!(
+                tip(),
+                "",
+                "{row}: {}",
+                String::from_utf8_lossy(&held.stdout)
+            );
+            assert!(refusal(&held).contains("cause=unproved"), "{row}");
+        }
+        fs::write(&replies, fixture.to_string()).unwrap();
         let sent = result(&repo.op_env(&repo.item, &request, &env));
         assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
         assert_eq!(sent["attempt"]["commit"], head);
@@ -4053,14 +4123,14 @@ esac
             ("DEV_VALIDATE_CI_CONTEXT", "Publisher CI"),
         ];
         let candidate = repo.head();
-        let stale = repo.remote("main");
-        let updated = repo.advance("moved-before-prepare");
-        git(
-            &repo.wt,
-            &["update-ref", "refs/remotes/origin/main", &stale],
-        );
+        let (_, updated, cli) = repo.advance_base_on_push();
+        let racing_prepare = [
+            publisher[0],
+            publisher[1],
+            ("WORKTREE_CLI", cli.to_str().unwrap()),
+        ];
         let prepare_request = json!({"op":"record-push","mode":"prepare","worktree":repo.wt});
-        let stale_prepare = result(&repo.op_env(&repo.item, &prepare_request, &publisher));
+        let stale_prepare = result(&repo.op_env(&repo.item, &prepare_request, &racing_prepare));
         assert!(
             stale_prepare["push"]["stderr"]
                 .as_str()
@@ -4070,7 +4140,6 @@ esac
         );
         assert_eq!(repo.head(), candidate);
         assert_eq!(repo.remote("main"), updated);
-        git(&repo.main, &["fetch", "-q", "origin"]);
         let prepare = repo.op_env(&repo.item, &prepare_request, &publisher);
         let receipt = result(&prepare)["prepared"].clone();
         let mut publish = json!({"op":"record-push","mode":"publish","worktree":repo.wt,

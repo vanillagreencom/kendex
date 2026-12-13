@@ -5996,14 +5996,33 @@ esac
                 .output()
                 .unwrap();
             assert!(out.status.success(), "push {args:?}: {}", stderr(&out));
+            String::from_utf8(out.stdout).unwrap()
         };
         std::fs::write(wt.join("landed"), "landed\n").unwrap();
         git(&wt, &["add", "landed"]);
         commit(&wt, "work to land");
         let original = git(&wt, &["rev-parse", "HEAD"]);
         let base = advance_base();
-        worktree_push(&["--prepare-base"]);
-        worktree_push(&["--to-base", &base]);
+        let prepared = worktree_push(&["--prepare-base"]);
+        let receipt = prepared
+            .lines()
+            .find_map(|line| line.strip_prefix("prepared-base: "))
+            .unwrap();
+        let field = |name| {
+            receipt
+                .split_whitespace()
+                .filter_map(|field| field.split_once('='))
+                .find_map(|(key, value)| (key == name).then_some(value))
+                .unwrap()
+        };
+        worktree_push(&[
+            "--to-base",
+            &base,
+            "--expect-repository",
+            field("repository"),
+            "--expect-base-ref",
+            field("base_ref"),
+        ]);
         let delivered = git(&wt, &["rev-parse", "HEAD"]);
         assert_ne!(original, delivered);
         assert_eq!(git(&repo, &["rev-parse", "origin/develop"]), delivered);

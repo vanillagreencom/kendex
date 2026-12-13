@@ -506,7 +506,7 @@ step verification
 case "$DELIVERY_REPOSITORY" in
   local:*) verification="verification: head=$PUSHED unconfirmed" ;;
   github.com/*)
-    verified="$(op_reply --item "$(jq -cn --arg repo "${DELIVERY_REPOSITORY#github.com/}" --arg base "$PUSHED_BASE" --arg head "$PUSHED" \
+    verified="$(GH_HOST=github.com op_reply --item "$(jq -cn --arg repo "${DELIVERY_REPOSITORY#github.com/}" --arg base "$PUSHED_BASE" --arg head "$PUSHED" \
       '{op: "verify-head", repo: $repo, base: $base, head: $head, required_only: true}')")" || fail verify-head
     verdict="$(jq -er '.result | select(.status == "complete") | .verdict' <<<"$verified")" || fail verify-status
     verification="verification: head=$PUSHED verdict=$verdict"

@@ -1335,11 +1335,11 @@ push_trace_hook_rejected() { # TRACE_FILE
   ' "$1" >/dev/null 2>&1
 }
 
-preservation_hook_diagnostics() { # OUTPUT
+publication_hook_diagnostics() { # OUTPUT
   local line="" LC_ALL=C
   local record='^[a-z][a-z0-9-]*: [a-z][a-z0-9-]*='
   # Guard records carry the repair detail. Keep URLs and unstructured
-  # transport or authentication output out of the hosted refusal.
+  # transport or authentication output out of the refusal.
   while IFS= read -r line; do
     [[ "$line" =~ $record && "$line" != *://* && "$line" != *[[:cntrl:]]* ]] || continue
     printf '  git: %s\n' "$line"
@@ -1349,17 +1349,36 @@ preservation_hook_diagnostics() { # OUTPUT
 # Keep the optional trace outside the returned Git transcript. Only
 # managed callers consume the new classification.
 send_push_transport() (
-  local output="" trace="" status=0
+  local output="" trace="" status=0 hook_ref=""
   local -a machine=()
+  trap '
+    if [[ -n "$hook_ref" ]] && ! git -C "$WT_PATH" update-ref --no-deref -d "$hook_ref" "$PUBLICATION_BASE_OID" 2>/dev/null; then
+      worktree_message push-hook-base-cleanup "$hook_ref" "Could not release the temporary tracking ref." >&2
+    fi
+    if [[ -n "$trace" ]]; then rm -f -- "$trace"; fi
+  ' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
     machine=(--porcelain)
     trace="$(mktemp "$PUSH_ATTEMPT_FILE.trace.XXXXXX")" || trace=""
     if [[ -n "$trace" ]]; then
-      trap 'rm -f -- "$trace"' EXIT
       export GIT_TRACE2_EVENT="$trace"
     fi
   fi
   if [[ -n "${PUBLICATION_PUSH_REMOTE:-}" ]]; then
+    if [[ "$PUBLICATION_BASE_VERIFIED" == true ]]; then
+      # The native hook uses this remote's tracking namespace only when
+      # the pushed ref lacks a usable destination OID. Expose the verified
+      # base there for that fallback, under an exclusive ref update.
+      hook_ref="refs/remotes/$PUBLICATION_PUSH_REMOTE/$DEFAULT_BRANCH"
+      if ! git -C "$WT_PATH" update-ref --no-deref "$hook_ref" "$PUBLICATION_BASE_OID" "" 2>/dev/null; then
+        hook_ref=""
+        worktree_message push-hook-base-unrecorded "$PUSH_TARGET" "Could not reserve the verified base for the pre-push hook." >&2
+        return 1
+      fi
+    fi
     output="$(LC_ALL=C publication_git -C "$WT_PATH" "${PUBLICATION_PUSH_ARGS[@]}" push \
       ${machine[@]+"${machine[@]}"} ${PUSH_LEASE[@]+"${PUSH_LEASE[@]}"} \
       --no-follow-tags --recurse-submodules=no -- "$PUBLICATION_PUSH_REMOTE" "$PUSH_REF" 2>&1)" || status=$?
@@ -1376,7 +1395,7 @@ send_push_transport() (
   elif push_output_refused_by_hook "$output" || push_trace_hook_rejected "$trace"; then
     if [[ -n "${PUBLICATION_PUSH_REMOTE:-}" ]]; then
       worktree_message push-hook-rejected "$REMOTE/$PUSH_TARGET" "A pre-push hook refused the push. Check the hook." >&2
-      if [[ "$PUSH_PRESERVE_HEAD" == true ]]; then preservation_hook_diagnostics "$output" >&2; fi
+      publication_hook_diagnostics "$output" >&2
     else
       worktree_message push-hook-rejected "$REMOTE/$PUSH_TARGET" "A pre-push hook refused the push. Check the hook and its output below." >&2
     fi
@@ -1849,6 +1868,8 @@ parse_push_args() {
   PUSH_CANDIDATE_BASE=""
   PUSH_EXPECT_BASE=""
   PUSH_EXPECT_PUBLICATION=""
+  PUSH_EXPECT_REPOSITORY=""
+  PUSH_EXPECT_BASE_REF=""
   PUSH_EXPECT_HEAD=""
   PUSH_CHECKPOINT_REF=""
   PUSH_CHECKPOINT_HEAD=""
@@ -1894,6 +1915,19 @@ parse_push_args() {
           return 1
         fi
         PUSH_EXPECT_PUBLICATION="$2"; shift 2 ;;
+      --expect-repository)
+        if [[ -n "$PUSH_EXPECT_REPOSITORY" || $# -lt 2 || -z "$2" ]]; then
+          worktree_message push-base-proof repository "Pass the prepared repository once." >&2
+          return 1
+        fi
+        PUSH_EXPECT_REPOSITORY="$2"; shift 2 ;;
+      --expect-base-ref)
+        if [[ -n "$PUSH_EXPECT_BASE_REF" || $# -lt 2 || "$2" != refs/remotes/origin/?* ]] ||
+           ! git check-ref-format "$2"; then
+          worktree_message push-base-proof base-ref "Pass the full prepared base tracking ref once." >&2
+          return 1
+        fi
+        PUSH_EXPECT_BASE_REF="$2"; shift 2 ;;
       --expect-head)
         if [[ -n "$PUSH_EXPECT_HEAD" || $# -lt 2 || ! "$2" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
           worktree_message push-expected-head invalid "Pass one complete prepared head commit identity." >&2
@@ -1984,6 +2018,15 @@ parse_push_args() {
     worktree_message push-expected-publication unused "A publication expectation requires a declared base." >&2
     return 1
   fi
+  if [[ -n "$PUSH_TO_BASE" ]]; then
+    if [[ -z "$PUSH_EXPECT_REPOSITORY" || -z "$PUSH_EXPECT_BASE_REF" ]]; then
+      worktree_message push-base-proof binding "Pass the prepared repository and full base ref with --to-base." >&2
+      return 1
+    fi
+  elif [[ -n "$PUSH_EXPECT_REPOSITORY" || -n "$PUSH_EXPECT_BASE_REF" ]]; then
+    worktree_message push-base-proof unused "Use the prepared repository and full base ref with --to-base." >&2
+    return 1
+  fi
   if [[ -n "$PUSH_SHARED_CONTEXT" && ( -z "$PUSH_ATTEMPT_FILE" || "$PUSH_PREPARE_BASE" == true ) ]]; then
     worktree_message push-shared-evidence-unread missing "A required shared-path check needs a managed send attempt." >&2
     return 1
@@ -2004,18 +2047,27 @@ parse_push_args() {
   fi
 }
 
-# The shared tracking ref and FETCH_HEAD can both change before a read sees
-# them. Fetch to the usual destination and to a ref reserved for this request.
-fetch_expected_push_base() ( # TRACKING_REF REFSPEC EXPECTED_OID CONFLICT_KEY
-  local tracking_ref="$1" refspec="$2" expected_oid="$3" conflict_key="$4"
-  local reservation="" request_ref="" oid="" status=0
+# Read the OID from this fetch's private ref. A linked checkout can write the
+# shared tracking ref from a different remote before this command reads it.
+fetch_publication_base() ( # TRACKING_REF [EXPECTED_OID [CONFLICT_KEY]]
+  local tracking_ref="$1" expected_oid="${2:-}" conflict_key="${3:-push-base-conflict}"
+  local source_ref="refs/heads/${tracking_ref#refs/remotes/origin/}"
+  local reservation="" request_ref="" oid="" status=0 rows=""
   if ! reservation="$(mktemp -d "$PROJECT_COMMON_GIT_DIR/kendex-push-base.XXXXXXXXXX" 2>/dev/null)"; then
     worktree_message push-base-fetch-failed "${tracking_ref#refs/remotes/}" "Could not reserve a private ref for the base fetch." >&2
     return 1
   fi
   request_ref="refs/worktree/kendex/push-base/${reservation##*.}"
   trap '
-    if ! git -C "$PROJECT_ROOT" update-ref --no-deref -d "$request_ref" >/dev/null 2>&1 ||
+    if [[ -z "$oid" ]]; then
+      if ! rows="$(git -C "$PROJECT_ROOT" for-each-ref --format="%(objectname) %(refname)" "$request_ref" 2>/dev/null)" ||
+         [[ -n "$rows" && "$rows" != "${rows%% *} $request_ref" ]]; then
+        worktree_message push-base-fetch-cleanup "${tracking_ref#refs/remotes/}" "Could not read the reserved ref for cleanup." >&2
+        exit 1
+      fi
+      oid="${rows%% *}"
+    fi
+    if { [[ -n "$oid" ]] && ! git -C "$PROJECT_ROOT" update-ref --no-deref -d "$request_ref" "$oid" >/dev/null 2>&1; } ||
        ! rmdir -- "$reservation" 2>/dev/null; then
       worktree_message push-base-fetch-cleanup "${tracking_ref#refs/remotes/}" "Could not release the private ref after the base fetch." >&2
       exit 1
@@ -2025,15 +2077,19 @@ fetch_expected_push_base() ( # TRACKING_REF REFSPEC EXPECTED_OID CONFLICT_KEY
   trap 'exit 130' INT
   trap 'exit 143' TERM
   # The pin covers the superproject. The remote can write to fetch's stderr.
-  publication_fetch "$refspec" "${refspec%%:*}:$request_ref" >/dev/null 2>&1 || status=$?
+  publication_git --bounded -C "$PROJECT_ROOT" "${PUBLICATION_FETCH_ARGS[@]}" fetch \
+    --atomic --no-write-fetch-head --no-recurse-submodules --no-tags -- "$PUBLICATION_FETCH_REMOTE" \
+    "+$source_ref:$tracking_ref" "$source_ref:$request_ref" >/dev/null 2>&1 || status=$?
   if [[ "$status" != 0 ]]; then
     worktree_message push-base-fetch-failed "${tracking_ref#refs/remotes/} status=$status" "Could not fetch the expected base. Retry once origin is reachable." >&2
     return 1
   fi
-  if ! oid="$(git -C "$PROJECT_ROOT" show-ref --verify --hash "$request_ref" 2>/dev/null)" || [[ "$oid" != "$expected_oid" ]]; then
+  if ! oid="$(git -C "$PROJECT_ROOT" show-ref --verify --hash "$request_ref" 2>/dev/null)" ||
+     [[ -z "$oid" || ( -n "$expected_oid" && "$oid" != "$expected_oid" ) ]]; then
     worktree_message "$conflict_key" "${tracking_ref#refs/remotes/}" "Could not confirm the expected base commit after fetching. Restack and review the current base before publication." >&2
     return 1
   fi
+  printf '%s\n' "$oid"
 )
 
 # The caller owns the attempt path. Replace each phase whole so a failed
@@ -2288,7 +2344,7 @@ publication_repository() { # CHECKOUT SAFE_URL
 }
 
 publication_default_branch() {
-  local recorded=""
+  local recorded="" symref="" oid=""
   if [[ -n "${WORKTREE_DEFAULT_BRANCH:-}" ]]; then
     DEFAULT_BRANCH="$WORKTREE_DEFAULT_BRANCH"
   elif [[ "$PUBLICATION_REPOSITORY" == github.com/* ]]; then
@@ -2302,12 +2358,16 @@ publication_default_branch() {
       return 1
     fi
   else
-    recorded="$(git -C "$PROJECT_ROOT" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)" || recorded=""
-    if [[ "$recorded" != origin/?* ]]; then
-      worktree_message default-branch-unknown origin "Set WORKTREE_DEFAULT_BRANCH or record origin's default branch in Git." >&2
+    recorded="$(publication_git --bounded -C "$PROJECT_ROOT" "${PUBLICATION_FETCH_ARGS[@]}" \
+      ls-remote --symref -- "$PUBLICATION_FETCH_REMOTE" HEAD 2>/dev/null)" || recorded=""
+    symref="${recorded%%$'\n'*}"
+    if [[ "$symref" != 'ref: refs/heads/'?*$'\tHEAD' || "$symref" == "$recorded" ]] ||
+       ! oid="$(push_endpoint_ref_oid "${recorded#*$'\n'}" HEAD)" || [[ -z "$oid" ]]; then
+      worktree_message default-branch-unknown origin "The bound repository did not advertise a default branch. Set WORKTREE_DEFAULT_BRANCH." >&2
       return 1
     fi
-    DEFAULT_BRANCH="${recorded#origin/}"
+    DEFAULT_BRANCH="${symref#ref: refs/heads/}"
+    DEFAULT_BRANCH="${DEFAULT_BRANCH%$'\tHEAD'}"
   fi
   git check-ref-format "refs/heads/$DEFAULT_BRANCH" || {
     worktree_message default-branch-unreadable publication "The selected default branch is invalid." >&2
@@ -2348,8 +2408,11 @@ publication_pin_remote_available() { # WT REMOTE
 }
 
 publication_send_pin_matches() { # WT
+  local tracking=""
   publication_transport_safe "$1" "$REMOTE" push &&
     publication_pin_remote_available "$1" "$PUBLICATION_PUSH_REMOTE" &&
+    tracking="$(git -C "$1" for-each-ref --format='%(refname)' "refs/remotes/$PUBLICATION_PUSH_REMOTE")" &&
+    [[ -z "$tracking" ]] &&
     publication_push_pin_matches "$1" "$PUBLICATION_PUSH_REMOTE" "$PUBLICATION_PUSH_URLS" "${PUBLICATION_PUSH_ARGS[@]}"
 }
 
@@ -3587,7 +3650,7 @@ merged_pr_for_branch() { # BRANCH [TIP [same-repository [BOUND_REPOSITORY]]]
 # Retirement may proceed directly only with proof from the preservation
 # sender's repository. The exact tip still has to be checked out afterward.
 preservation_landed() { # WT
-  local wt="$1" branch="" tip="" base="" ref="" current="" contained=false
+  local wt="$1" branch="" tip="" base="" current="" contained=false
   local CALLER_ROOT="$PROJECT_ROOT"
   if ! branch="$(git -C "$wt" branch --show-current 2>/dev/null)" || [[ -z "$branch" ]]; then
     worktree_message push-preserve-branch "$wt" "Preservation requires a checked-out item branch." >&2
@@ -3606,11 +3669,9 @@ preservation_landed() { # WT
     worktree_message push-preserve-branch "$wt" "Preservation requires a checked-out item branch." >&2
     return 3
   fi
-  ref="refs/heads/$DEFAULT_BRANCH"
-  if base="$(publication_fetch_endpoint_oid "$ref")" && [[ -n "$base" ]]; then
+  if base="$(fetch_publication_base "$PUBLICATION_BASE_REF" 2>/dev/null)"; then
     PRESERVE_TARGET="$(publication_target_json "$base" "$PUBLICATION_PUSH_URLS")" || return 2
-    if fetch_expected_push_base "$PUBLICATION_BASE_REF" "+$ref:$PUBLICATION_BASE_REF" "$base" push-base-conflict 2>/dev/null &&
-       git_stored_history -C "$wt" merge-base --is-ancestor "$tip" "$base"; then
+    if git_stored_history -C "$wt" merge-base --is-ancestor "$tip" "$base"; then
       contained=true
     fi
   fi
@@ -5388,15 +5449,10 @@ case "${1:-}" in
           worktree_message reuse-settings-unread "$PROJECT_ROOT" "Error: could not read the main checkout's committed settings to keep them out of the commit hooks; refusing to move the branch." >&2
           exit 1
         fi
-        if [[ "$RESTACK" == true ]]; then
+        if [[ "$RESTACK" == true || ( "$HOST_KIND" == hosted && "$REUSE" == true ) ]]; then
           publication_binding "$WT_PATH" branch "$CURRENT_BRANCH" || exit 1
           REUSE_REMOTE="$REMOTE"
-          REUSE_BASE_REF="refs/heads/$DEFAULT_BRANCH"
-          REUSE_BASE_OID="$(publication_fetch_endpoint_oid "$REUSE_BASE_REF")" || exit 1
-          if [[ -z "$REUSE_BASE_OID" ]] ||
-             ! fetch_expected_push_base "$PUBLICATION_BASE_REF" "+$REUSE_BASE_REF:$PUBLICATION_BASE_REF" "$REUSE_BASE_OID" push-base-conflict; then
-            exit 1
-          fi
+          REUSE_BASE_OID="$(fetch_publication_base "$PUBLICATION_BASE_REF")" || exit 1
           REUSE_EXPECTED_OID="$(publication_lease_oid "$WT_PATH" "refs/heads/$CURRENT_BRANCH")" || exit 1
           if [[ -n "$REUSE_EXPECTED_OID" ]] && ! git -C "$WT_PATH" cat-file -e "${REUSE_EXPECTED_OID}^{commit}" 2>/dev/null; then
             publication_fetch "$REUSE_EXPECTED_OID" >/dev/null 2>&1 || exit 1
@@ -6559,10 +6615,7 @@ case "${1:-}" in
     read_committed_unexport || exit 1
     TARGET_BRANCH="$(git -C "$2" branch --show-current 2>/dev/null)" || exit 1
     publication_binding "$2" "$3" "$TARGET_BRANCH" || exit 1
-    if ! TARGET_BASE="$(git -C "$PROJECT_ROOT" show-ref --verify --hash "$PUBLICATION_BASE_REF" 2>/dev/null)"; then
-      worktree_message push-base-fetch-failed "$PUBLICATION_BASE_REF" "The bound base tracking ref is missing. Fetch the base before publication." >&2
-      exit 1
-    fi
+    TARGET_BASE="$(fetch_publication_base "$PUBLICATION_BASE_REF")" || exit 1
     TARGET_URLS="$PUBLICATION_PUSH_URLS"
     [[ "$3" != prepare-base ]] || TARGET_URLS=""
     publication_target_json "$TARGET_BASE" "$TARGET_URLS"
@@ -6786,6 +6839,11 @@ case "${1:-}" in
         publication_refusal mismatch
         exit 1
       fi
+      if [[ -n "$PUSH_TO_BASE" &&
+            ( "$PUSH_EXPECT_REPOSITORY" != "$PUBLICATION_REPOSITORY" || "$PUSH_EXPECT_BASE_REF" != "$PUBLICATION_BASE_REF" ) ]]; then
+        publication_refusal mismatch
+        exit 1
+      fi
     fi
     if [[ -n "$PUSH_CANDIDATE_HEAD" ]]; then
       if [[ -z "$CURRENT_BRANCH" || "$CURRENT_BRANCH" == "$DEFAULT_BRANCH" ]]; then
@@ -6839,22 +6897,23 @@ case "${1:-}" in
       fi
     fi
 
-    BASE_COMPARE_REF="origin/$DEFAULT_BRANCH"
-    BASE_TRACKING_REF="refs/remotes/$BASE_COMPARE_REF"
+    BASE_TRACKING_REF="refs/remotes/origin/$DEFAULT_BRANCH"
+    BASE_COMPARE_REF="$BASE_TRACKING_REF"
     BASE_FETCH_REFSPEC="+refs/heads/$DEFAULT_BRANCH:$BASE_TRACKING_REF"
-    if [[ -n "$PUSH_EXPECT_BASE" ]]; then
+    PUBLICATION_BASE_VERIFIED=false
+    if [[ "$PUBLICATION_MODE" == checkpoint && -n "$PUSH_EXPECT_BASE" ]]; then
+      # The checkpoint records the launch's base as context. Its recovery
+      # ref and empty lease govern the send even if the base has moved.
+      BASE_COMPARE_REF="$PUSH_EXPECT_BASE"
+    elif [[ -n "$PUBLICATION_MODE" && ( -n "$PUSH_EXPECT_BASE" || "$AUTO_REBASE" == true ) ]]; then
       BASE_EXPECT_CONFLICT_KEY=push-candidate-base-conflict
       [[ "$BASE_DELIVERY" != true ]] || BASE_EXPECT_CONFLICT_KEY=push-base-conflict
-      fetch_expected_push_base "$BASE_TRACKING_REF" "$BASE_FETCH_REFSPEC" "$PUSH_EXPECT_BASE" "$BASE_EXPECT_CONFLICT_KEY" || exit 1
-      BASE_COMPARE_REF="$PUSH_EXPECT_BASE"
+      FETCHED_BASE="$(fetch_publication_base "$BASE_TRACKING_REF" "$PUSH_EXPECT_BASE" "$BASE_EXPECT_CONFLICT_KEY")" || exit 1
+      BASE_COMPARE_REF="${PUSH_EXPECT_BASE:-$FETCHED_BASE}"
+      PUBLICATION_BASE_VERIFIED=true
     elif [[ "$AUTO_REBASE" == true ]]; then
       BASE_FETCH_FAILED=false
-      if [[ -n "$PUBLICATION_MODE" ]]; then
-        publication_fetch "$BASE_FETCH_REFSPEC" >/dev/null 2>&1 || BASE_FETCH_FAILED=true
-        BASE_FETCH_ERR=""
-      else
-        BASE_FETCH_ERR="$(git_with_github_https_auth -C "$PROJECT_ROOT" fetch origin "$BASE_FETCH_REFSPEC" 2>&1 >/dev/null)" || BASE_FETCH_FAILED=true
-      fi
+      BASE_FETCH_ERR="$(git_with_github_https_auth -C "$PROJECT_ROOT" fetch origin "$BASE_FETCH_REFSPEC" 2>&1 >/dev/null)" || BASE_FETCH_FAILED=true
       # A failed fetch can leave a stale tracking ref that reads as contained
       # or as merging cleanly after the remote base has moved past it.
       if [[ "$BASE_FETCH_FAILED" == true && -n "$CURRENT_BRANCH" && "$CURRENT_BRANCH" != "$DEFAULT_BRANCH" ]]; then

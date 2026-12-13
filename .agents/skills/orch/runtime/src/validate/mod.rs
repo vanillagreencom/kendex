@@ -523,6 +523,36 @@ impl PublicationScope {
             && proof.docs_only == class.docs_only
             && proof.paths_hash == crate::ops::validate::paths_hash(&class.paths)
     }
+
+    /// Read current forge admission for the publication's pinned comparison.
+    pub(crate) fn admits_queue_now(
+        &self,
+        settings: &Settings,
+        worktree: &Path,
+        repository: Option<&str>,
+        branch: &str,
+        base: &str,
+    ) -> bool {
+        matches!(
+            ci_admission(
+                settings,
+                worktree,
+                &self.classification,
+                true,
+                Some(PublicationCiTarget {
+                    repository,
+                    branch,
+                    base,
+                    queue_policy: self.queue_policy,
+                }),
+                &mut String::new(),
+            ),
+            Ok(CiAdmission::Admitted {
+                preview_only: true,
+                ..
+            })
+        )
+    }
 }
 
 /// The base branch `resolve-base-branch` names for the worktree.

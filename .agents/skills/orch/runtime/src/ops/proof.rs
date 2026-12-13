@@ -422,6 +422,7 @@ pub(crate) struct BoundWorker<'a> {
     pub head: &'a str,
     pub direct: bool,
     pub scope: &'a crate::validate::PublicationScope,
+    pub queue_admitted: &'a dyn Fn(&crate::validate::PublicationScope) -> bool,
 }
 
 fn worker_result(
@@ -445,7 +446,9 @@ fn worker_result(
     let deferred = |proof: &Proof| {
         proof.queue_deferred.as_deref() == Some(base)
             && binding.is_none_or(|bound| {
-                !bound.direct && proof.ci_event.as_deref() == Some("merge_group")
+                !bound.direct
+                    && proof.ci_event.as_deref() == Some("merge_group")
+                    && (bound.queue_admitted)(bound.scope)
             })
     };
     stages
@@ -463,12 +466,15 @@ fn worker_result(
                         && binding.is_none_or(|bound| {
                             proof.head == bound.head && bound.scope.matches_proof(proof)
                         })
-                        && (selected(proof)
-                            || deferred(proof)
-                            || (binding.is_some_and(|bound| !bound.direct)
-                                && proof.class_base.as_deref() == Some(base)
-                                && (proof.mode == ValidateMode::Full || proof.base == base)
-                                && declaration.proves(stage, Need::Submit, Reach::Own, &[])))
+                        && if proof.queue_deferred.is_some() {
+                            deferred(proof)
+                        } else {
+                            selected(proof)
+                                || (binding.is_some_and(|bound| !bound.direct)
+                                    && proof.class_base.as_deref() == Some(base)
+                                    && (proof.mode == ValidateMode::Full || proof.base == base)
+                                    && declaration.proves(stage, Need::Submit, Reach::Own, &[]))
+                        }
                 })
         })
         .filter_map(|(index, stage)| {

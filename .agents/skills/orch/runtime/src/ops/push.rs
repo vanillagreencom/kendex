@@ -3712,6 +3712,18 @@ fn worker_candidate(
                 && stage.outcome == Some(state::StageOutcome::PassExcused)
         })
         .and_then(|stage| stage.exception);
+    let queue_admission = std::cell::OnceCell::new();
+    let queue_admitted = |scope: &crate::validate::PublicationScope| {
+        *queue_admission.get_or_init(|| {
+            scope.admits_queue_now(
+                &judgement.declaration,
+                worktree,
+                target.ci_repository(),
+                target.branch(),
+                &target.tip,
+            )
+        })
+    };
     let bound = binding
         .expected
         .map(|(identity, scope)| proof::BoundWorker {
@@ -3719,6 +3731,7 @@ fn worker_candidate(
             head: &candidate,
             direct: binding.direct,
             scope,
+            queue_admitted: &queue_admitted,
         });
     let read = (!binding.direct || bound.is_some())
         .then(|| {
@@ -4850,6 +4863,10 @@ fn run_resolved(
             vec![
                 "--to-base".to_owned(),
                 base.clone(),
+                "--expect-repository".to_owned(),
+                target.repository.clone(),
+                "--expect-base-ref".to_owned(),
+                target.base_ref.clone(),
                 "--expect-head".to_owned(),
                 prepared.clone(),
             ]
