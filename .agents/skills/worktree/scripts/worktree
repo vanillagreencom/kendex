@@ -954,7 +954,158 @@ restack_recovery_hint() {
     echo "Save your changes and restore the recorded restack head $authorized_head before running worktree create <ID> --restack." >&2
   else
     echo "Recover the remote-only commits from '$remote/$branch' before running worktree create <ID> --restack." >&2
+    if [[ "$remote" == origin ]]; then
+      printf 'If this is a rebuilt park commit, run: worktree recover-park %q %q\n' "$wt" "$expected_oid" >&2
+    fi
   fi
+}
+
+park_hunks_retained() { # PARK_DIFF LOCAL_DIFF, zero-context
+  # Use the common parent's line coordinates. A restored old line falls
+  # outside the local removal spans even if another hunk in the file survives.
+  awk '
+    FNR == NR && /^(old|new) mode / { metadata = 1 }
+    /^@@ / {
+      split(substr($2, 2), old, ","); split(substr($3, 2), new, ",")
+      start = old[1] + 0; count = old[2] == "" ? 1 : old[2] + 0
+      anchor = count ? start - 1 : start
+      adds = new[2] == "" || new[2] + 0 > 0
+      if (FNR == NR) {
+        n++; first[n] = start; end[n] = start + count
+        inserted[n] = adds; at[n] = anchor
+      } else {
+        for (i = 1; i <= n; i++) {
+          # A replacement of a neighboring original line cannot prove that
+          # a pure insertion survived. Require an insertion at that anchor.
+          if (adds && (first[i] == end[i] ? !count && anchor == at[i] :
+            anchor <= at[i] && at[i] <= anchor + count)) replaced[i] = 1
+          lo = start > first[i] ? start : first[i]
+          hi = start + count < end[i] ? start + count : end[i]
+          if (hi > lo) removed[i] += hi - lo
+        }
+      }
+    }
+    END {
+      if (!n || metadata) exit 2
+      for (i = 1; i <= n; i++)
+        if (removed[i] != end[i] - first[i] || inserted[i] && !replaced[i]) exit 1
+    }
+  ' "$1" "$2"
+}
+
+# Use the original parent so recovery cannot retire earlier remote-only work.
+park_content_carried() ( # WT PARK LOCAL_HEAD
+  local wt="$1" park="$2" head="$3" parents="" parent="" scratch="" path="" commits="" commit="" rc=0
+  local -a history=(git_stored_history --no-lazy-fetch -C "$wt")
+  local -a delta=(--binary --no-ext-diff --no-textconv --no-renames --no-relative --no-color
+    --ignore-submodules=none --src-prefix=a/ --dst-prefix=b/ --diff-algorithm=myers
+    --no-indent-heuristic --inter-hunk-context=0)
+  parents="$("${history[@]}" rev-list --parents -n 1 "$park")" || return 1
+  parent="${parents#"$park "}"
+  [[ "$parent" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ && "$parent" != "$park" ]] || return 1
+  "${history[@]}" merge-base --is-ancestor "$parent" "$head" || return 1
+  "${history[@]}" merge-base --is-ancestor "$park" "$head" || rc=$?
+  [[ "$rc" == 1 ]] || return 1
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/worktree-park.XXXXXX")" || return 1
+  trap 'rm -rf -- "${scratch:?}"' EXIT
+  export GIT_INDEX_FILE="$scratch/index"
+  "${history[@]}" diff "${delta[@]}" -U3 "$parent" "$park" -- >"$scratch/patch" || return 1
+  [[ -s "$scratch/patch" ]] || return 1
+  "${history[@]}" diff --name-only -z --no-renames --ignore-submodules=none "$parent" "$park" -- >"$scratch/paths" || return 1
+  while IFS= read -r -d '' path; do
+    "${history[@]}" --literal-pathspecs diff "${delta[@]}" -U0 "$parent" "$park" -- "$path" >"$scratch/park" &&
+      "${history[@]}" --literal-pathspecs diff "${delta[@]}" -U0 "$parent" "$head" -- "$path" >"$scratch/local" &&
+      [[ -s "$scratch/local" ]] || return 1
+    rc=0
+    park_hunks_retained "$scratch/park" "$scratch/local" || rc=$?
+    if [[ "$rc" != 0 ]]; then
+      [[ "$rc" == 2 ]] && "${history[@]}" --literal-pathspecs diff "${delta[@]}" --quiet "$park" "$head" -- "$path" || return 1
+    fi
+  done <"$scratch/paths"
+  # A first-parent commit can establish the whole patch before later commits
+  # change its lines. Reverse application checks hunk context in a private index.
+  commits="$("${history[@]}" rev-list --first-parent --ancestry-path "$parent..$head")" || return 1
+  while IFS= read -r commit; do
+    [[ -n "$commit" ]] || continue
+    "${history[@]}" read-tree "$commit" || return 1
+    "${history[@]}" -c apply.ignoreWhitespace=false apply --cached --check --reverse --whitespace=nowarn \
+      "$scratch/patch" 2>/dev/null && return 0
+  done <<<"$commits"
+  return 1
+)
+
+park_recovery_refused() { # CAUSE DETAIL [EXPLANATION]
+  local cause="$1"
+  shift
+  worktree_message "park-$cause" "$@" >&2
+}
+
+recover_park() { # WT PARK
+  local wt="$1" park="$2" branch="" head="" ref="" backup="" fetch="" target="" rows="" repo="" current=""
+  [[ "$park" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
+    { park_recovery_refused sha-required "$park" "Pass the full park commit SHA."; return 1; }
+  require_non_main_project_worktree "$wt" "recover a parked branch" || return 1
+  ref="$(git -C "$wt" symbolic-ref --quiet HEAD)" && [[ "$ref" == refs/heads/?* ]] ||
+    { park_recovery_refused branch-refused "$wt" "Select a checked-out item branch."; return 1; }
+  branch="${ref#refs/heads/}"
+  resolve_default_branch && [[ "$branch" != "$DEFAULT_BRANCH" && "$branch" != recovery/* ]] ||
+    { park_recovery_refused branch-refused "$wt" "Select a checked-out item branch."; return 1; }
+  acquire_issue_claim_lock "$branch" || return 1
+  backup="refs/heads/recovery/$branch-park-${park:0:12}"
+  head="$(git_stored_history -C "$wt" rev-parse --verify "HEAD^{commit}")" &&
+    [[ "$(git -C "$wt" symbolic-ref --quiet HEAD)" == "$ref" ]] ||
+    { park_recovery_refused head-unread "$wt"; return 1; }
+
+  # Match the forge that answers PRs and saves the ref to the effective Git
+  # destination. A split or rewritten origin must not retire a different repo.
+  if ! github_ownership_repo || ! read_committed_unexport ||
+     ! bind_origin_push "$wt" checkpoint 2>/dev/null ||
+     ! fetch="$(git_with_bounded_github_https_auth -C "$wt" remote get-url --all origin 2>/dev/null)" ||
+     [[ "$fetch" != "$ORIGIN_PUSH_URL" ]] ||
+     ! target="$(git() { printf '%s\n' "$fetch"; }; kendex_github_origin_candidate "$wt" effective)" ||
+     [[ "$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$target")" != "$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$GITHUB_ORIGIN_REPO")" ]]; then
+    park_recovery_refused origin-unbound "$branch" "Origin must fetch and push to the selected GitHub repository."
+    return 1
+  fi
+  repo="${GITHUB_ORIGIN_REPO#*/}"
+  rows="$(origin_push_refs "$wt" "$ref")" || { park_recovery_refused ref-unread "$ref"; return 1; }
+  [[ "$rows" == "$park"$'\t'"$ref" ]] ||
+    { park_recovery_refused remote-moved "origin/$branch" "The origin branch does not point directly at the requested park commit."; return 1; }
+  if ! git_stored_history --no-lazy-fetch -C "$wt" cat-file -e "$park^{commit}"; then
+    origin_push_git "$wt" fetch --no-tags --no-write-fetch-head -- "$ORIGIN_PUSH_ENDPOINT" "$park" ||
+      { park_recovery_refused commit-unread "$park"; return 1; }
+  fi
+  park_content_carried "$wt" "$park" "$head" ||
+    { park_recovery_refused content-unproved "$park" "Could not prove that the local branch carries the park commit and its predecessor."; return 1; }
+  open_pr_for_branch "$branch" || { park_recovery_refused pr-unread "$branch"; return 1; }
+  [[ -z "$GITHUB_ANSWER" ]] ||
+    { park_recovery_refused pr-open "$branch" "Close the open pull request before retiring its branch."; return 1; }
+  rows="$(origin_push_refs "$wt" "$backup" "$ref")" || { park_recovery_refused ref-unread "$backup"; return 1; }
+  case "$rows" in
+    "$park"$'\t'"$ref"|"$park"$'\t'"$backup"$'\n'"$park"$'\t'"$ref"|"$park"$'\t'"$ref"$'\n'"$park"$'\t'"$backup") ;;
+    *) park_recovery_refused ref-changed "$branch" "The park or recovery ref changed."; return 1 ;;
+  esac
+  current="$(git -C "$wt" show-ref --verify --hash "$ref")" && [[ "$current" == "$head" ]] ||
+    { park_recovery_refused local-moved "$ref" "The local head moved after the content proof."; return 1; }
+  if [[ "$rows" == "$park"$'\t'"$ref" ]] &&
+     ! github_read gh api --hostname "$GITHUB_ORIGIN_HOST" --method POST "repos/$repo/git/refs" -f "ref=$backup" -f "sha=$park" >/dev/null; then
+    park_recovery_refused save-unconfirmed "$backup" "GitHub did not confirm creation of the recovery ref."
+    return 1
+  fi
+  # https://docs.github.com/en/rest/git/refs#create-a-reference
+  # A successful POST alone is not a proof that the remote advertises the saved commit.
+  rows="$(origin_push_refs "$wt" "$backup")" &&
+    [[ "$rows" == "$park"$'\t'"$backup" ]] ||
+    { park_recovery_refused save-unverified "$backup" "The parked branch was kept because its recovery ref could not be verified."; return 1; }
+  current="$(git -C "$wt" show-ref --verify --hash "$ref")" && [[ "$current" == "$head" ]] ||
+    { park_recovery_refused local-moved "$ref" "The local head moved after the content proof."; return 1; }
+  if ! LC_ALL=C delete_origin_ref "$wt" "$ref" "$park" bound ||
+     [[ "$DELETE_OUTPUT" != *$'-\t:'"$ref"$'\t[deleted]'* ]]; then
+    park_recovery_refused retire-unconfirmed "$backup" "The recovery ref is saved. Could not confirm retirement under the park commit lease."
+    printf '%s\n' "$DELETE_OUTPUT" >&2
+    return 1
+  fi
+  worktree_message park-recovered "${backup#refs/heads/}" "Recovered the parked commit. Retry worktree create <ID> --restack."
 }
 
 prepare_restack_authorization() {
@@ -4453,6 +4604,15 @@ guard_new_target_path() {
 }
 
 case "${1:-}" in
+  recover-park)
+    if [[ $# -ne 3 || -z "$2" ]]; then
+      print_recover_park_help >&2
+      exit 1
+    fi
+    WT_PATH="$(resolve_restack_worktree "$2")" || exit 1
+    recover_park "$WT_PATH" "$3"
+    ;;
+
   restack)
     ACTION="${2:-}"
     REPORT_DISPOSITION=false
