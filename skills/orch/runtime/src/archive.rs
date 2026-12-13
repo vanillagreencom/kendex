@@ -963,13 +963,18 @@ pub fn close_out(
 ) -> Result<CloseOut> {
     let close = close.into();
     let paths = if stands(state_dir)? {
-        Some(Paths::of(&record::fleet_path(state_dir))?)
+        let paths = Paths::of(&record::fleet_path(state_dir))?;
+        // A caller may name another checkout's linked tmp directly.
+        let keep_status = state_dir.ends_with("tmp")
+            || paths.dir.ends_with("tmp")
+            || paths.dir == resolve(&project.join("tmp"));
+        Some(CloseOutPaths { paths, keep_status })
     } else {
         None
     };
     let state_dir = paths
         .as_ref()
-        .map_or(state_dir, |paths| paths.dir.as_path());
+        .map_or(state_dir, |site| site.paths.dir.as_path());
     let record = state::item_path(state_dir, item);
     if let Some(delivery) = &close.stamp.close_out_delivery {
         if paths.is_none() {
@@ -1132,12 +1137,12 @@ fn items_record(name: &str, item: &str, directory: bool) -> bool {
 /// `handoffs/` named for it, but the mailbox, the fleet's and the runner's
 /// own records (the runner's share the log's stem), the status file in
 /// checkout scratch and a caller's own entries ([`items_record`]).
-fn lane_paths(paths: &Paths, project: &Path, item: &str) -> Result<Vec<PathBuf>> {
+fn lane_paths(site: &CloseOutPaths, item: &str) -> Result<Vec<PathBuf>> {
+    let paths = &site.paths;
     let fleet_name = name_of(&paths.state);
     let fleet_lock = format!("{fleet_name}.lock");
     let runner = paths.runner_prefix();
     let lane_status = state::status_file_name(item);
-    let checkout_scratch = paths.dir.ends_with("tmp") || paths.dir == resolve(&project.join("tmp"));
     let mut out = read_dir(&state::item_dir(&paths.dir, item))?;
     for entry in read_dir(&paths.dir)? {
         let name = name_of(&entry);
@@ -1145,7 +1150,7 @@ fn lane_paths(paths: &Paths, project: &Path, item: &str) -> Result<Vec<PathBuf>>
             || name == fleet_lock
             || name.starts_with(&runner)
             || name == "lane-mail"
-            || (checkout_scratch && name == lane_status)
+            || (site.keep_status && name == lane_status)
             || entry == state::items_dir(&paths.dir)
         {
             continue;
@@ -1182,11 +1187,16 @@ struct PreparedCloseOut {
     archive: Option<PathBuf>,
 }
 
+struct CloseOutPaths {
+    paths: Paths,
+    keep_status: bool,
+}
+
 fn prepare_close_out(
     root: &ArchiveRoot,
     project: &Path,
     state_dir: &Path,
-    paths: Option<&Paths>,
+    paths: Option<&CloseOutPaths>,
     item: &str,
     extra: &[PathBuf],
     now: u64,
@@ -1196,17 +1206,16 @@ fn prepare_close_out(
     let record = state::item_path(state_dir, item);
     let receipt = close_out_receipt(&record);
     if let Some(paths) = paths {
-        for path in without_record_locks(
-            lane_paths(paths, project, item)?,
-            &[record.clone(), receipt.clone()],
-        ) {
+        for path in
+            without_record_locks(lane_paths(paths, item)?, &[record.clone(), receipt.clone()])
+        {
             if path == receipt {
                 continue;
             }
             targets.push(path.clone());
             evidence.push(path);
         }
-        let mailbox = paths.dir.join("lane-mail").join(item);
+        let mailbox = paths.paths.dir.join("lane-mail").join(item);
         if std::fs::symlink_metadata(&mailbox).is_ok() {
             evidence.push(mailbox);
         }
@@ -1295,7 +1304,7 @@ fn close_out_held(
     root: &ArchiveRoot,
     project: &Path,
     state_dir: &Path,
-    paths: Option<&Paths>,
+    paths: Option<&CloseOutPaths>,
     item: &str,
     extra: &[PathBuf],
     close: &CloseOutDelivery,

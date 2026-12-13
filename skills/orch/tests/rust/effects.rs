@@ -6545,6 +6545,128 @@ fn state_remove_keeps_the_lane_status_file_in_worktree_scratch() {
 }
 
 #[test]
+fn state_remove_from_main_keeps_the_status_in_a_linked_worktree_tmp() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (repo, wt) = worktree_fixture(&root);
+    let tmp = wt.join("tmp");
+    std::os::unix::fs::symlink("scratch", &tmp).unwrap();
+    std::fs::create_dir(wt.join("scratch")).unwrap();
+    let item = "KEN-5974";
+    let record = item_record(&tmp, item);
+    let status = tmp.join("lane-status-KEN-5974.md");
+    let extra = wt.join("scratch/close-evidence.txt");
+    std::fs::write(&record, "{}\n").unwrap();
+    std::fs::write(&status, "Status: done\n").unwrap();
+    std::fs::write(&extra, "fixture evidence\n").unwrap();
+    let out = isolated()
+        .current_dir(&repo)
+        .env("ORCH_ARCHIVE_ROOT", root.join("archive"))
+        .args([
+            "--state-dir",
+            tmp.to_str().unwrap(),
+            "state",
+            "remove",
+            "--item",
+            item,
+            "--archive",
+            extra.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert!(Path::new(answer["result"]["kept"].as_str().unwrap()).is_file());
+    assert!(!record.exists());
+    assert_eq!(std::fs::read_to_string(status).unwrap(), "Status: done\n");
+}
+
+#[test]
+fn close_removes_a_view_from_the_previous_worktree() {
+    close_retained_view_from_previous_worktree(false, false);
+    close_retained_view_from_previous_worktree(false, true);
+}
+
+#[test]
+fn close_removes_a_view_moved_by_an_earlier_worktree_release() {
+    close_retained_view_from_previous_worktree(true, false);
+    close_retained_view_from_previous_worktree(true, true);
+}
+
+fn close_retained_view_from_previous_worktree(released: bool, legacy: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let server = Server::start(&root, "fleet");
+    let runner = Runner::new(&server, "stub-confirm");
+    let repo = runner.state_dir().to_path_buf();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    seed_release_repository(&repo);
+    runner.init_fleet();
+    let first = root.join("prior");
+    let second = root.join("next");
+    add_fixture_worktree(&repo, &first);
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            second.to_str().unwrap(),
+            "-b",
+            "lane-next",
+        ],
+    );
+    link_private_file(&repo, &second);
+    let item = "KEN-5974";
+    let mailbox = Path::new("tmp/lane-mail").join(item);
+    let view = first.join(&mailbox).join("seat-views");
+    std::fs::create_dir_all(view.join("synthetic-seat")).unwrap();
+    std::fs::write(view.join("synthetic-seat/session.txt"), "fixture session\n").unwrap();
+    let mut attempt = lane_intent("launch-session", item, "failed", None);
+    attempt["seat_view"] = json!(view);
+    if legacy {
+        let marker = orch_runtime::marker::marker_path(&repo.join(".git"), item);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(marker, format!("{}\n", first.display())).unwrap();
+    } else {
+        attempt["launch_checkout"] = json!({"root": first, "common": repo.join(".git")});
+    }
+    let mut prior = worktree_lane(item, &runner, &first);
+    prior["status"] = json!("stopped");
+    let mut fleet = runner.fleet();
+    fleet["lanes"] = json!([prior]);
+    fleet["intents"] = json!([attempt]);
+    runner.write_fleet(&fleet);
+
+    let missing = format!("claude={}", root.join("missing-claude").display());
+    let failed = effect_report(&runner.op_fleet_in(
+        &repo,
+        &launch_request(item, &second),
+        &[("AGENT_RUNTIME_HARNESS_BINARIES", &missing)],
+    ));
+    assert_eq!(failed["intent"]["outcome"], "failed", "{failed}");
+    assert!(failed["intent"]["seat_view"].is_null(), "{failed}");
+    assert_eq!(failed["lane"]["mail_root"], json!(second), "{failed}");
+
+    let main_view = repo.join(mailbox).join("seat-views");
+    if released {
+        let out = program(worktree_cli())
+            .current_dir(&repo)
+            .args(["remove", first.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(!first.exists());
+        assert!(main_view.join("synthetic-seat/session.txt").is_file());
+    }
+    let closed = close_with_worktree(&runner, &repo, item);
+    assert_released(&closed, &second);
+    assert!(!view.exists());
+    assert!(!main_view.exists());
+    assert_eq!(runner.fleet()["intents"][0]["seat_view_cleaned"], true);
+}
+
+#[test]
 fn a_close_releases_the_squash_merged_tip_and_keeps_a_later_commit() {
     for (branch, later_commit, unread) in [
         ("lane", false, false),

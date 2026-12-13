@@ -36,7 +36,8 @@ use crate::error::Result;
 use crate::ops::{LaneObligation, LaneObligationRecord};
 use crate::settings::Settings;
 use crate::state::{
-    CloseGround, CloseKind, CloseMail, DoneSandbox, Lane, LaneMembers, LaneStatus, TerminalVerdict,
+    self, CloseGround, CloseKind, CloseMail, DoneSandbox, Lane, LaneMembers, LaneStatus,
+    LaunchCheckout, TerminalVerdict,
 };
 use crate::watch::hosted::{self, Asked, HostClosed, HostOwnership};
 use crate::watch::lanes::{self, LaneState};
@@ -46,19 +47,100 @@ use agent_runtime::effects::{
 };
 use agent_runtime::intent::Intent;
 
-fn remove_local_grant_files(lane: &Lane, launches: &[Intent]) -> Result<()> {
-    if lane.host.is_none()
-        && let Some(root) = lane.mail_root.as_deref()
-    {
-        let root = Path::new(root);
-        // A launch can fail before it records a view, leaving an earlier
-        // attempt's view for this close to remove.
-        for view in launches
-            .iter()
-            .filter_map(|launch| launch.seat_view.as_deref())
-        {
-            grants::remove_views(root, &lane.item, view)?;
+fn legacy_launch_checkout(settings: &Settings, lane: &Lane, view: &Path) -> Option<LaunchCheckout> {
+    use crate::archive::resolve;
+    let overseer = settings.roots.common.join(".git");
+    let common = lane
+        .extra
+        .get(crate::ops::lane::CHECKOUT_COMMON)
+        .and_then(Value::as_str)
+        .map(Path::new);
+    let bound = |root, common: &Path| LaunchCheckout {
+        root,
+        common: Some(common.to_path_buf()),
+    };
+    let current = lane
+        .mail_root
+        .as_deref()
+        .map(Path::new)
+        .map(resolve)
+        .filter(|root| view.starts_with(root));
+    if let Some((root, common)) = current.as_ref().zip(common) {
+        return Some(bound(root.clone(), common));
+    }
+    if current.as_deref() == Some(settings.roots.common.as_path()) {
+        return current.map(|root| bound(root, &overseer));
+    }
+    // The launch writes its marker in the common Git directory and grants
+    // the worker read-only access to it.
+    for common in [common, Some(overseer.as_path())].into_iter().flatten() {
+        if let Reading::Live(root) = crate::marker::read_in(common, &lane.item) {
+            let root = resolve(Path::new(&root));
+            if view.starts_with(&root) {
+                return Some(bound(root, common));
+            }
         }
+    }
+    current.map(|root| LaunchCheckout { root, common: None })
+}
+
+fn remove_local_grant_files(
+    settings: &Settings,
+    fleet: &Path,
+    lane: &Lane,
+    launches: &[Intent],
+    observation: &mut Value,
+) -> Result<()> {
+    let mut cleaned = Vec::new();
+    for (launch, view) in launches
+        .iter()
+        .filter_map(|launch| state::pending_seat_view(launch).map(|view| (launch, view)))
+    {
+        let failed = |cause: &str| {
+            agent_runtime::Error::refused(
+                "grant-view-remove-failed",
+                &[("path", &view.display().to_string()), ("cause", cause)],
+            )
+        };
+        let checkout = match LaneMembers::of(fleet, launch)?.launch_checkout {
+            Some(checkout) => checkout,
+            None => legacy_launch_checkout(settings, lane, view)
+                .ok_or_else(|| failed("checkout-unproved"))?,
+        };
+        let name = "seat-views";
+        let item = crate::marker::item_name(&lane.item)?;
+        let suffix = crate::marker::mailbox_path(Path::new(""), item).join(name);
+        if !view.starts_with(&checkout.root)
+            || !view.ends_with(suffix.strip_prefix("tmp").expect("mailbox is under tmp"))
+        {
+            return Err(failed("outside-mailbox").into());
+        }
+        grants::remove_views(&checkout.root, item, view)?;
+        // Worktree release moves the mailbox before unlinking its checkout.
+        // Check its bounded destination even while the source checkout stands.
+        if let Some(main) = checkout
+            .common
+            .as_deref()
+            .filter(|common| common.ends_with(".git"))
+            .and_then(Path::parent)
+            .filter(|main| *main != checkout.root)
+        {
+            if crate::archive::resolve(main) != main {
+                return Err(failed("mailbox-destination-unproved").into());
+            }
+            let moved = grants::folder(main, item).join(name);
+            grants::remove_views(main, item, &moved)?;
+        } else if !std::fs::metadata(&checkout.root).is_ok_and(|meta| meta.is_dir()) {
+            return Err(failed("mailbox-destination-unproved").into());
+        }
+        cleaned.push(&launch.id);
+    }
+    if !cleaned.is_empty() {
+        observation[state::CLEANED_SEAT_VIEWS] = json!(cleaned);
+    }
+    if lane.host.is_none()
+        && let Some(root) = lane.mail_root.as_deref().map(Path::new)
+    {
         let private = grants::folder(root, &lane.item);
         grants::remove_token(&private.join(grants::GH_TOKEN_FILE))?;
     }
@@ -103,6 +185,7 @@ pub(super) fn stop_effect(
     operation.engine().already_read_stale(stale);
     let close = Close {
         settings: run.settings,
+        fleet: run.engine.path,
         item,
         lane: &lane,
         launches: &launches,
@@ -653,6 +736,7 @@ fn close_progress<'a>(members: &LaneMembers, intent: &'a Intent) -> CloseProgres
 /// close stands on.
 struct Close<'a> {
     settings: &'a Settings,
+    fleet: &'a Path,
     item: &'a str,
     lane: &'a Lane,
     launches: &'a [Intent],
@@ -1176,7 +1260,13 @@ impl Close<'_> {
         }
         // The close-out and worktree release can carry the mailbox into
         // the main checkout. The lane's credential must leave first.
-        remove_local_grant_files(self.lane, self.launches)?;
+        remove_local_grant_files(
+            self.settings,
+            self.fleet,
+            self.lane,
+            self.launches,
+            observation,
+        )?;
         // The item's files leave before the provider's close, so a close
         // that stops past this point repeats whole, the removal included.
         let ends_item = self.ground.is_some_and(CloseGround::ends_item);
@@ -1751,7 +1841,13 @@ pub(super) fn reconcile_close(
             observation["close_out"] = json!("owed");
             return Ok(hold(operation, observation));
         }
-        remove_local_grant_files(&lane, &launch_intents_of(run.engine.path, item)?)?;
+        remove_local_grant_files(
+            run.settings,
+            run.engine.path,
+            &lane,
+            &launch_intents_of(run.engine.path, item)?,
+            &mut observation,
+        )?;
         let mut outcome =
             operation.settle(Word::Confirmed, reconcile_observation(item, observation));
         // A recorded handle still standing after every read is the repeated

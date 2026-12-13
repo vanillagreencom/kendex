@@ -2230,6 +2230,7 @@ pub struct LaneMembers {
     pub lane_since: Option<String>,
     /// What a launch intent writes on the lane when its outcome confirms.
     pub selection: Option<Selection>,
+    pub(crate) launch_checkout: Option<LaunchCheckout>,
     /// The account a wall relaunch must not run on, canonical, recorded on
     /// the launch intent that refused it. Absent elsewhere.
     pub exclude_account: Option<String>,
@@ -2262,6 +2263,22 @@ pub struct LaneMembers {
     /// The lane status an outcome read when the lane had moved under its
     /// intent.
     pub observed_status: Option<LaneStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LaunchCheckout {
+    pub root: PathBuf,
+    pub common: Option<PathBuf>,
+}
+
+pub(crate) const CLEANED_SEAT_VIEWS: &str = "cleaned_seat_views";
+pub(crate) const SEAT_VIEW_CLEANED: &str = "seat_view_cleaned";
+
+pub(crate) fn pending_seat_view(intent: &Intent) -> Option<&Path> {
+    intent
+        .seat_view
+        .as_deref()
+        .filter(|_| intent.extra.get(SEAT_VIEW_CLEANED) != Some(&Value::Bool(true)))
 }
 
 impl LaneMembers {
@@ -2322,6 +2339,7 @@ impl LaneMembers {
         Ok(LaneMembers {
             lane_since: field(path, row, "lane_since")?,
             selection: field(path, row, "selection")?,
+            launch_checkout: field(path, row, "launch_checkout")?,
             exclude_account: field(path, row, "exclude_account")?,
             close: field(path, row, "close")?,
             close_attempt: field(path, row, "close_attempt")?,
@@ -2349,6 +2367,7 @@ impl LaneMembers {
     pub fn write(&self, row: &mut Document) -> Result<()> {
         put(row, "lane_since", self.lane_since.as_ref())?;
         put(row, "selection", self.selection.as_ref())?;
+        put(row, "launch_checkout", self.launch_checkout.as_ref())?;
         put(row, "exclude_account", self.exclude_account.as_ref())?;
         put(row, "close", self.close.as_ref())?;
         put(row, "close_attempt", self.close_attempt.as_ref())?;
