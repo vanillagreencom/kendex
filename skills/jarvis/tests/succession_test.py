@@ -553,13 +553,21 @@ class SuccessionContract(SessionContract):
     def plant_rows(self, hand, session_id, prompted):
         """The rows the writer keeps for HAND's tmux pane, under their
         documented name: the start, and the first prompt's stated mode."""
-        server = self.tmux_read(hand.server, "display-message", "-p", "-t", hand.terminal, "#{pid}").stdout.strip()
+        # The pane execs the native launcher. The fixture log's PID is its Python child.
+        pane = self.tmux_read(hand.server, "display-message", "-p", "-t", hand.terminal, "#{pid} #{pane_pid}")
+        pane.check_returncode()
+        server, pid = map(int, pane.stdout.split())
         rows = [{"at": 1, "event": "SessionStart", "harness": "claude", "session_id": session_id,
                  "cwd": str(self.home), "source": "startup"}]
         if prompted:
             rows.append({"at": 2, "event": "UserPromptSubmit", "harness": "claude", "session_id": session_id,
                          "permission_mode": "default"})
-        file = self.home / "tmp/lane-mail/overseer" / ("session-" + server + "-" + hand.terminal.lstrip("%") + ".jsonl")
+        runtime = session_test.SKILLS / "agent-runtime/scripts/agent-runtime"
+        identity = json.loads(subprocess.check_output(
+            [str(runtime), "process", "identity", str(pid)], env=self.env, text=True))["result"]
+        for row in rows:
+            row.update(harness_pid=pid, harness_start=identity["start"])
+        file = self.home / "tmp/lane-mail/overseer" / f"session-{server}-{hand.terminal.lstrip('%')}.jsonl"
         file.write_text("".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows))
 
     def refusal_candidate(self, case):

@@ -6655,34 +6655,37 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
     };
     let adopt = |target: &str| adopt_in(target, true);
     // The same adoption by a request file naming the posture's words alone.
-    let adopt_naming_words = |words: serde_json::Value| -> (Option<i32>, serde_json::Value) {
-        let request = dir.path().join("adopt-request.json");
-        let body = json!({
-            "pane": pane.pane,
-            "socket": socket,
-            "harness": "claude",
-            "session_id": "by-hand-1",
-            "account": cwd,
-            "cwd": cwd,
-            "extra_args": words,
-        });
-        std::fs::write(&request, body.to_string()).unwrap();
-        let out = Command::new(binary())
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", dir.path())
-            .env("TMPDIR", dir.path())
-            .env("LANG", "C.UTF-8")
-            .args(["controller", "adopt", "--record"])
-            .arg(&record)
-            .arg("--request")
-            .arg(&request)
-            .output()
-            .unwrap();
-        let reply = serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|_| panic!("no reply: {}", String::from_utf8_lossy(&out.stderr)));
-        (out.status.code(), reply)
-    };
+    let adopt_naming_words =
+        |words: serde_json::Value, named_cwd| -> (Option<i32>, serde_json::Value) {
+            let request = dir.path().join("adopt-request.json");
+            let mut body = json!({
+                "pane": pane.pane,
+                "socket": socket,
+                "harness": "claude",
+                "session_id": "by-hand-1",
+                "account": cwd,
+                "extra_args": words,
+            });
+            if named_cwd {
+                body["cwd"] = json!(cwd);
+            }
+            std::fs::write(&request, body.to_string()).unwrap();
+            let out = Command::new(binary())
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("HOME", dir.path())
+                .env("TMPDIR", dir.path())
+                .env("LANG", "C.UTF-8")
+                .args(["controller", "adopt", "--record"])
+                .arg(&record)
+                .arg("--request")
+                .arg(&request)
+                .output()
+                .unwrap();
+            let reply = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|_| panic!("no reply: {}", String::from_utf8_lossy(&out.stderr)));
+            (out.status.code(), reply)
+        };
     let fleet = || -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap()
     };
@@ -6704,11 +6707,14 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
     );
     // Rows the pane's Claude harness writes: a conversation it opened from
     // `source`, then the mode a turn end stated.
-    let say = |session: &str, source: &str, mode: &str| {
+    let say = |pid, session: &str, source: &str, mode: &str| {
+        let identity = identity_reading(pid);
         let start = json!({"at": 1, "event": "SessionStart", "harness": "claude",
-                           "session_id": session, "source": source});
+                           "session_id": session, "source": source,
+                           "harness_pid": pid, "harness_start": identity["start"]});
         let stop = json!({"at": 2, "event": "Stop", "harness": "claude",
-                          "session_id": session, "permission_mode": mode});
+                          "session_id": session, "permission_mode": mode,
+                          "harness_pid": pid, "harness_start": identity["start"]});
         let mut text = std::fs::read_to_string(&rows).unwrap_or_default();
         text.push_str(&format!("{start}\n{stop}\n"));
         std::fs::write(&rows, text).unwrap();
@@ -6756,7 +6762,8 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
         format!(
             "{}\n",
             json!({"at": 1, "event": "UserPromptSubmit", "harness": "claude",
-                   "session_id": "by-hand-1", "permission_mode": "plan"})
+                   "session_id": "by-hand-1", "permission_mode": "plan",
+                   "harness_pid": harness_pid, "harness_start": identity_reading(harness_pid)["start"]})
         ),
     )
     .unwrap();
@@ -6785,7 +6792,7 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
     // Named words alone spell the posture, whatever the harness was
     // launched under: never native beside a full-bypass word, which the
     // successor's launch refuses.
-    let (code, answer) = adopt_naming_words(json!(["--dangerously-skip-permissions"]));
+    let (code, answer) = adopt_naming_words(json!(["--dangerously-skip-permissions"]), true);
     assert_eq!(code, Some(0), "{answer}");
     assert_eq!(answer["result"]["healed"], true, "{answer}");
     let overseer = fleet()["controller"].clone();
@@ -6807,7 +6814,7 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
     assert_eq!(overseer["permission_unread"], "rows-unrecorded");
     // Its harness states Plan for the conversation adopted: that mode, in
     // Claude's own words.
-    say("by-hand-1", "startup", "plan");
+    say(harness_pid, "by-hand-1", "startup", "plan");
     let (code, answer) = adopt(&pane.pane);
     assert_eq!(code, Some(0), "{answer}");
     assert_eq!(answer["result"].get("notices"), None, "{answer}");
@@ -6816,23 +6823,30 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
     assert_eq!(overseer["extra_args"], json!(["--permission-mode", "plan"]));
     assert_eq!(overseer.get("permission_unread"), None, "{overseer}");
     // A cleared conversation's window, which the adoption does not name.
-    say("cleared-2", "clear", "bypassPermissions");
+    say(harness_pid, "cleared-2", "clear", "bypassPermissions");
     let (_, answer) = adopt(&pane.pane);
     assert_eq!(answer["result"]["notices"], unread("conversation-mismatch"));
     let overseer = fleet()["controller"].clone();
     assert_eq!(overseer.get("permission"), None, "{overseer}");
     assert_eq!(overseer["permission_unread"], "conversation-mismatch");
-    // The same pane again, its harness now started under the full bypass
-    // and resuming the conversation, its turn end stating that bypass:
-    // healed, the generation kept, the bypass with no word of its own,
-    // which the launch writes.
+    // A new process reuses the pane and resumes the same conversation. It
+    // has not written its start row, so the latest bypass is the old process's.
+    say(harness_pid, "by-hand-1", "resume", "bypassPermissions");
+    let prior = fleet();
+    let stale_rows = std::fs::read_to_string(&rows).unwrap();
+    let replacement_cwd = dir.path().join("replacement-cwd");
+    std::fs::create_dir(&replacement_cwd).unwrap();
     std::fs::remove_file(&own_pid).unwrap();
     pane.tmux(&[
         "respawn-pane",
         "-k",
         "-t",
         &pane.pane,
-        &format!("'{}' --dangerously-skip-permissions; :", stub.display()),
+        &format!(
+            "cd '{}' && '{}' --dangerously-skip-permissions; :",
+            replacement_cwd.display(),
+            stub.display()
+        ),
     ]);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while std::fs::read_to_string(&own_pid).map_or(true, |pid| !pid.ends_with('\n')) {
@@ -6842,7 +6856,63 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    say("by-hand-1", "resume", "bypassPermissions");
+    let replacement_pid: u32 = std::fs::read_to_string(&own_pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    std::fs::remove_dir(&replacement_cwd).unwrap();
+    for (case, legacy, named_cwd) in [
+        ("lost start", false, true),
+        ("lost start, legacy rows", true, true),
+        ("cwd-less", false, false),
+    ] {
+        std::fs::write(&record, prior.to_string()).unwrap();
+        if legacy {
+            let unstamped: String = stale_rows
+                .lines()
+                .map(|line| {
+                    let mut row: serde_json::Map<String, serde_json::Value> =
+                        serde_json::from_str(line).unwrap();
+                    row.remove("harness_pid");
+                    row.remove("harness_start");
+                    format!("{}\n", serde_json::Value::Object(row))
+                })
+                .collect();
+            std::fs::write(&rows, unstamped).unwrap();
+        } else {
+            std::fs::write(&rows, &stale_rows).unwrap();
+        }
+        let (code, answer) = if named_cwd {
+            adopt(&pane.pane)
+        } else {
+            // No checkout can resolve from the replacement's cwd. Naming
+            // permission lets this adoption write the healed record anyway.
+            adopt_naming_words(json!(["--permission-mode", "plan"]), false)
+        };
+        assert_eq!(code, Some(0), "{case}: {answer}");
+        assert_eq!(answer["result"]["healed"], true, "{case}: {answer}");
+        let healed = fleet()["controller"].clone();
+        assert_eq!(healed["harness_pid"], replacement_pid, "{case}: {healed}");
+        if named_cwd {
+            let cause = if legacy {
+                "rows-owner-unread"
+            } else {
+                "rows-unrecorded"
+            };
+            assert_eq!(healed["permission_unread"], cause, "{case}: {healed}");
+            assert!(healed.get("permission").is_none(), "{case}: {healed}");
+            assert_eq!(
+                posture(),
+                Err(agent_runtime::controller::views::PermissionUnread { cause }),
+                "{case}: {healed}"
+            );
+        } else {
+            assert!(healed.get("session_rows").is_none(), "{case}: {healed}");
+        }
+    }
+    // The replacement's own start and turn end state its mode.
+    say(replacement_pid, "by-hand-1", "resume", "bypassPermissions");
     let (_, answer) = adopt(&pane.pane);
     assert_eq!(answer["result"]["healed"], true, "{answer}");
     let overseer = fleet()["controller"].clone();

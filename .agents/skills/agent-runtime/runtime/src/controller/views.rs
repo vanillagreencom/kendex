@@ -660,9 +660,9 @@ impl Record {
     /// onto the record's words. Where no row of that window states a mode,
     /// and the window is the launch's own first start or no window is
     /// recorded at all, as for a launch whose harness writes no rows, the
-    /// stored posture stands: nothing the harness said contradicts the
-    /// posture it was launched under. An adoption records no posture it did
-    /// not read (`permission_unread`), so its controller reads unread until
+    /// stored posture stands unless relevant tmux rows have an unknown
+    /// writer. An adoption records no posture it did not read
+    /// (`permission_unread`), so its controller reads unread until
     /// a row states a mode. A Codex, Copilot or Pi controller keeps its
     /// stored posture: Codex documents no launch word for a stated mode, and
     /// the others' hooks state none.
@@ -674,9 +674,13 @@ impl Record {
             }
         };
         let id = self.session_id.as_deref().filter(|id| !id.is_empty());
-        let window = self
-            .rows_file()
-            .and_then(|file| crate::rows::mode_window(&file, harness.name(), id));
+        let window = self.rows_file().and_then(|file| {
+            let writer = match &self.host {
+                RecordHost::Tmux { .. } => crate::rows::RowWriter::Tmux(self.identity.as_ref()),
+                RecordHost::Herdr(_) => crate::rows::RowWriter::Herdr,
+            };
+            crate::rows::mode_window(&file, harness.name(), id, writer)
+        });
         let unrecorded = match window {
             Ok(crate::rows::ModeWindow {
                 mode: crate::rows::WindowMode::Reported(mode),

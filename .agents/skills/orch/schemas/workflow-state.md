@@ -343,8 +343,8 @@ The writers:
 - A Claude adoption records the rows file it locates as `session_rows` and creates that file's directory, so the session's hook writes its rows from its next event.
 - A Claude adoption that names no posture records the mode its harness last stated in the pane's session rows for the conversation it names, in Claude's permission words.
   - With no mode read, it records `permission_unread` with the cause and no `permission`.
-  - The causes are `rows-unrecorded` (no rows file, or no row in it opening a conversation or stating a mode), `rows-file-unreadable`, `conversation-mismatch`, `mode-unreported` and `mode-unknown`.
-  - A later row stating a mode clears every cause but `conversation-mismatch`, whose conversation is no longer the session's: the session is adopted or registered again.
+  - The causes are `rows-unrecorded` (no file or no relevant opening row or mode), `rows-owner-unread`, `rows-file-unreadable`, `conversation-mismatch`, `mode-unreported` and `mode-unknown`.
+  - A later row from the controller's process can establish a mode. A different conversation requires adoption or registration again.
   - With no mode read and no rows file located because the git roots of the harness's directory are unread, the adoption is refused with `checkout-unresolved` and writes nothing.
 - A Claude adoption whose host gives no directory to find the rows in, with no `/proc` and the request naming no `cwd`, records no rows file and takes the launch-words posture below, as before the mode was read.
   - A posture read, an adoption into Codex, Copilot or Pi, and a confirmed succession drop `permission_unread`.
@@ -353,9 +353,11 @@ The writers:
 
 A succession, a resume and the watch's recovery decide a Claude controller's posture on the mode its session rows last stated in the current conversation, mapped onto `extra_args`. A Codex, Copilot or Pi controller keeps its stored posture.
 
+In tmux, an opening row or a stated mode counts only when its `harness_pid` and `harness_start` match the controller's process. A row stamped by another process is ignored. If a legacy row could affect the conversation or mode and its writer cannot be proved, the reader reports `rows-owner-unread` until it can establish a current mode. Herdr uses its existing file binding.
+
 A Claude controller whose rows state no mode keeps its stored posture in two cases, each only when the record carries no `permission_unread`:
 
-- no rows file is recorded or found, or its rows hold no opening row and no stated mode;
+- no rows file is recorded or found, or its rows hold no relevant opening row or stated mode;
 - the window is the first `startup` of the record's conversation.
 
 Every other reading with no mode refuses `permission-unread` with its cause, before any walk or account pick, whatever the record holds:
@@ -363,9 +365,9 @@ Every other reading with no mode refuses `permission-unread` with its cause, bef
 - `rows-unrecorded` or `mode-unreported` where the record carries `permission_unread`;
 - `mode-unreported` for a resume or clear window that states no mode;
 - `conversation-mismatch` for a window another conversation opened;
-- `rows-file-unreadable`, `mode-unknown` and `checkout-unresolved`.
+- `rows-owner-unread`, `rows-file-unreadable`, `mode-unknown` and `checkout-unresolved`.
 
-A conversation cleared with `/clear` reads `conversation-mismatch` until the controller is registered or adopted again, since only a confirmed transfer or an adoption rewrites the record's `session_id`. A rows file with no opening row, written by a hook whose directory appeared after its session started, reads the mode its rows last stated for the record's conversation.
+A conversation cleared with `/clear` reads `conversation-mismatch` until the controller is registered or adopted again, since only a confirmed transfer or an adoption rewrites the record's `session_id`. Without an eligible opening row, as when the hook's directory appeared after the session started, the reader takes the last eligible mode for the recorded conversation.
 
 `watch` names the fleet watch a confirmed `start-controller` launched or found claimed. The watch's claim `oversee-watch.pid`, beside the fleet record, stays the watch's liveness record.
 

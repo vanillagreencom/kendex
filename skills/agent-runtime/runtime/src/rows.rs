@@ -572,6 +572,7 @@ fn herdr_key(prefix: &str, bytes: &[u8]) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartRow {
     pub harness: Option<String>,
+    pub process: Option<process::Identity>,
     pub session_id: Option<String>,
     pub account: Option<String>,
     pub model: Option<String>,
@@ -592,20 +593,19 @@ pub fn start_row(file: &Path) -> Reading<StartRow> {
             .collect();
         let from = starts.len().saturating_sub(SPAN);
         let Some(row) = starts[from..].iter().rev().find_map(|line| {
-            serde_json::from_str::<Value>(line)
+            serde_json::from_str::<Map<String, Value>>(line)
                 .ok()
-                .filter(|row| row.get("event").and_then(Value::as_str) == Some("SessionStart"))
+                .filter(|row| event_of(row) == "SessionStart")
         }) else {
             return Reading::Gone;
         };
-        let text_of = |key: &str| {
-            row.get(key)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        };
+        let text_of = |key: &str| row_word(&row, key).map(str::to_owned);
         Reading::Live(StartRow {
             harness: text_of("harness"),
+            process: writer_of(&row).map(|(pid, start)| process::Identity {
+                pid,
+                start: start.to_owned(),
+            }),
             session_id: text_of("session_id"),
             account: text_of("account"),
             model: text_of("model"),
@@ -613,6 +613,15 @@ pub fn start_row(file: &Path) -> Reading<StartRow> {
             at: row.get("at").and_then(Value::as_u64),
         })
     })
+}
+
+fn writer_of(row: &Map<String, Value>) -> Option<(u32, &str)> {
+    let pid = u32::try_from(row.get("harness_pid")?.as_u64()?).ok()?;
+    let start = row_word(row, "harness_start")?;
+    if pid <= 1 {
+        return None;
+    }
+    Some((pid, start))
 }
 
 /// The conversation a session's rows hold open now and the permission mode
@@ -638,22 +647,32 @@ pub enum WindowMode {
 /// a compaction opens no window.
 const WINDOW_KEPT: [&str; 1] = ["compact"];
 
+/// How the rows file binds to the controller that reads it.
+#[derive(Clone, Copy)]
+pub enum RowWriter<'a> {
+    Tmux(Option<&'a process::Identity>),
+    Herdr,
+}
+
+fn row_word<'a>(row: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    row.get(key)
+        .and_then(Value::as_str)
+        .filter(|word| !word.is_empty())
+}
+
 /// The permission mode the session in `file` runs under, as its harness
-/// `harness` stated it in the window its last opening `SessionStart` row
-/// begins (any source but [`WINDOW_KEPT`]'s). That row must name the
-/// conversation `session_id` names, or, where that is `None`, names the
-/// window's. The mode is the last one a row of that window and conversation
-/// states; rows only append, so a later row that states none, an end
-/// included, never clears it. A file with no opening row is one whose hook
-/// started writing after its session began, its directory made since
-/// (`turnend::rows` writes only where it stands): every row in it is of
-/// that session's one conversation, so the window is the rows naming the
-/// conversation `session_id` names, or, where that is `None`, the one the
-/// last row stating a mode names. The causes a reading fails with, each a
-/// word the record and a refusal carry:
+/// `harness` stated it. Tmux shares the file across a pane's processes.
+/// Only rows stamped with the controller's pid and start can establish a
+/// window or mode. Herdr uses its file binding. The last owned opening
+/// `SessionStart` (any source but [`WINDOW_KEPT`]'s) must match the named
+/// conversation and bounds the mode search. Without one, as when the hook's
+/// directory appeared after launch, the reader searches eligible rows for
+/// the named conversation or the latest mode if no conversation is named.
+/// An unknown writer's relevant opener or mode can prevent a reading.
+/// A later owned mode establishes the current reading.
 ///
-/// - `rows-unrecorded`: no file, or no opening row in it naming a
-///   conversation of `harness` and no row stating its mode;
+/// - `rows-unrecorded`: no file or no relevant opening row or mode;
+/// - `rows-owner-unread`: a relevant row has no provable writer;
 /// - `rows-file-unreadable`: the file could not be read;
 /// - `conversation-mismatch`: the window is another conversation's, or
 ///   another harness's;
@@ -666,9 +685,10 @@ pub fn mode_window(
     file: &Path,
     harness: &str,
     session_id: Option<&str>,
+    writer: RowWriter<'_>,
 ) -> Result<ModeWindow, &'static str> {
     match fs::read_to_string(file) {
-        Ok(text) => mode_window_in(&text, harness, session_id),
+        Ok(text) => mode_window_in(&text, harness, session_id, writer),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("rows-unrecorded"),
         Err(_) => Err("rows-file-unreadable"),
     }
@@ -679,8 +699,9 @@ pub fn mode_window_in(
     text: &str,
     harness: &str,
     session_id: Option<&str>,
+    writer: RowWriter<'_>,
 ) -> Result<ModeWindow, &'static str> {
-    let rows: Vec<Map<String, Value>> = text
+    let rows: Vec<_> = text
         .lines()
         .filter(|line| {
             line.contains("\"event\":\"SessionStart\"") || line.contains("\"permission_mode\"")
@@ -689,63 +710,69 @@ pub fn mode_window_in(
             Ok(Value::Object(row)) => Some(row),
             Ok(_) | Err(_) => None,
         })
+        .filter_map(|row| match writer {
+            RowWriter::Herdr => Some((true, row)),
+            RowWriter::Tmux(None) => Some((false, row)),
+            RowWriter::Tmux(Some(writer)) => match writer_of(&row) {
+                Some(stamp) if stamp == (writer.pid, writer.start.as_str()) => Some((true, row)),
+                Some(_) => None,
+                None => Some((false, row)),
+            },
+        })
         .collect();
-    let word = |row: &Map<String, Value>, key: &str| -> Option<String> {
-        row.get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
     let start = |row: &Map<String, Value>| event_of(row) == "SessionStart";
-    let Some(opens) = rows.iter().rposition(|row| {
-        start(row)
-            && word(row, "source").is_none_or(|source| !WINDOW_KEPT.contains(&source.as_str()))
-    }) else {
-        return rows
-            .iter()
-            .rev()
-            .filter(|row| word(row, "harness").as_deref() == Some(harness))
-            .find_map(|row| {
-                let id = word(row, "session_id")?;
-                let mode = word(row, "permission_mode")?;
-                session_id
-                    .is_none_or(|named| named == id)
-                    .then_some(ModeWindow {
-                        session_id: id,
-                        mode: WindowMode::Reported(mode),
-                    })
-            })
-            .ok_or("rows-unrecorded");
+    let opens_window = |row: &Map<String, Value>| {
+        start(row) && row_word(row, "source").is_none_or(|source| !WINDOW_KEPT.contains(&source))
     };
-    let opening = &rows[opens];
-    let Some(window) = word(opening, "session_id") else {
-        return Err("rows-unrecorded");
-    };
-    if word(opening, "harness").as_deref() != Some(harness)
-        || session_id.is_some_and(|id| id != window)
+    let opens = rows
+        .iter()
+        .rposition(|(owned, row)| *owned && opens_window(row));
+    let opening = opens.map(|index| &rows[index].1);
+    let window = opening.and_then(|row| row_word(row, "session_id"));
+    if let Some(opening) = opening
+        && (row_word(opening, "harness") != Some(harness)
+            || matches!((session_id, window), (Some(expected), Some(found)) if expected != found))
     {
         return Err("conversation-mismatch");
     }
-    let ours = |row: &Map<String, Value>| {
-        word(row, "session_id").as_deref() == Some(window.as_str())
-            && word(row, "harness").as_deref() == Some(harness)
+    let relevant = |row: &Map<String, Value>, id: Option<&str>| {
+        row_word(row, "harness") == Some(harness)
+            && id.is_none_or(|id| row_word(row, "session_id") == Some(id))
     };
-    if let Some(mode) = rows[opens..]
-        .iter()
-        .rev()
-        .filter(|row| ours(row))
-        .find_map(|row| word(row, "permission_mode"))
-    {
-        return Ok(ModeWindow {
-            session_id: window,
-            mode: WindowMode::Reported(mode),
-        });
+    let window_id = window.or(session_id);
+    for (owned, row) in rows[opens.unwrap_or(0)..].iter().rev() {
+        let mode = row_word(row, "permission_mode").filter(|_| relevant(row, window_id));
+        if !owned && (mode.is_some() || (opens_window(row) && relevant(row, None))) {
+            return Err("rows-owner-unread");
+        }
+        if *owned
+            && (opening.is_none() || window.is_some())
+            && let (Some(id), Some(mode)) = (row_word(row, "session_id"), mode)
+        {
+            return Ok(ModeWindow {
+                session_id: id.to_owned(),
+                mode: WindowMode::Reported(mode.to_owned()),
+            });
+        }
     }
-    let first_start = word(opening, "source").as_deref() == Some("startup")
-        && !rows[..opens].iter().any(|row| start(row) && ours(row));
+    let Some((opens, window)) = opens.zip(window) else {
+        return Err("rows-unrecorded");
+    };
+    let earlier = &rows[..opens];
+    let first_start = row_word(&rows[opens].1, "source") == Some("startup")
+        && !earlier
+            .iter()
+            .any(|(owned, row)| *owned && start(row) && relevant(row, Some(window)));
     if first_start {
+        if earlier.iter().any(|(owned, row)| {
+            !owned
+                && relevant(row, Some(window))
+                && (opens_window(row) || row_word(row, "permission_mode").is_some())
+        }) {
+            return Err("rows-owner-unread");
+        }
         Ok(ModeWindow {
-            session_id: window,
+            session_id: window.to_owned(),
             mode: WindowMode::Launched,
         })
     } else {
@@ -913,6 +940,8 @@ pub const PROMPT_EVENT: &str = "UserPromptSubmit";
 /// where the payload carries it, a compact Stop row's included.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stated<'a> {
+    /// The harness process in a tmux pane, whose session rows share a file.
+    pub process: Option<&'a process::Identity>,
     /// The native event time in epoch milliseconds; the row's `at` still
     /// dates its write in seconds.
     pub at_ms: Option<u64>,
@@ -942,10 +971,10 @@ fn put(row: &mut Map<String, Value>, key: &str, value: Option<&str>) {
 }
 
 /// Append one session row to `file`. A Stop row is compact, its time,
-/// event, harness, session and permission mode alone, so the file takes one
-/// per turn, except over a standing StopFailure, which it lifts carrying the
-/// turn's last message. A UserPromptSubmit row is always compact: it is
-/// written at every prompt for the mode it states.
+/// event, harness, session, permission mode and tmux process identity. The
+/// file takes one per turn, except over a standing StopFailure, which it
+/// lifts carrying the turn's last message. A UserPromptSubmit row is always
+/// compact: it is written at every prompt for the mode it states.
 pub fn write_session(file: &Path, row: &SessionRow, wait: Wait) -> Result<(), Unwritten> {
     write_session_stated(file, row, Stated::default(), wait)
 }
@@ -964,6 +993,10 @@ pub fn write_session_stated(
     }
     line.insert("event".to_owned(), Value::from(row.event));
     line.insert("harness".to_owned(), Value::from(row.harness));
+    if let Some(process) = stated.process {
+        line.insert("harness_pid".to_owned(), Value::from(process.pid));
+        put(&mut line, "harness_start", Some(&process.start));
+    }
     let fields = &row.fields;
     put(&mut line, "session_id", fields.session_id);
     put(&mut line, "permission_mode", stated.permission_mode);
@@ -1123,7 +1156,7 @@ fn turn_end(transcript: &Path, line: &mut Map<String, Value>) -> Result<(), Unwr
     Ok(())
 }
 
-/// Whether the session this process's parent `from` serves is its pane's
+/// The pid of the harness this process's parent `from` serves if it is its pane's
 /// top-level harness: exactly one process that is no shell stands from
 /// `from` up to the pane's own process, the child of the tmux server
 /// `server` (tmux forks every pane's process from its server), that
@@ -1134,46 +1167,47 @@ fn turn_end(transcript: &Path, line: &mut Map<String, Value>) -> Result<(), Unwr
 /// as one, which `launcher` judges of the native process's parent. A
 /// process under no pane of `server` never reaches one, and the walk
 /// refuses past 64 steps.
-pub fn top_level(
-    rows: &[process::Row],
+pub fn top_level<'a>(
+    rows: impl IntoIterator<Item = &'a process::Row>,
     from: u32,
     server: u32,
     launcher: &dyn Fn(u32, Harness) -> bool,
-) -> bool {
-    let by_pid: HashMap<u32, &process::Row> = rows.iter().map(|row| (row.pid, row)).collect();
+) -> Option<u32> {
+    let by_pid: HashMap<u32, &process::Row> = rows.into_iter().map(|row| (row.pid, row)).collect();
     let mut pid = from;
     let mut child: Option<&str> = None;
-    let mut harnesses = 0u32;
+    let mut top = None;
     for _ in 0..64 {
-        let Some(row) = by_pid.get(&pid).filter(|_| pid > 1) else {
-            return false;
-        };
+        let row = by_pid.get(&pid).filter(|_| pid > 1)?;
         let launched = child
             .and_then(launched_by_node)
             .is_some_and(|harness| launcher(pid, harness));
         let uncounted = process::is_shell(&row.name) || launched;
-        if !uncounted {
-            harnesses += 1;
+        if !uncounted && top.replace(pid).is_some() {
+            return None;
         }
         if row.ppid == server {
-            return harnesses == 1;
+            return top;
         }
         child = Some(&row.name);
         pid = row.ppid;
     }
-    false
+    None
 }
 
 /// [`top_level`] for this process's own parent, over one read of the
 /// process table.
-pub fn top_level_here(server: u32) -> Result<bool, Unwritten> {
-    let rows = process::table().map_err(|unread| Unwritten::TableUnread(unread.cause))?;
-    Ok(top_level(
-        &rows,
+pub fn top_level_here(server: u32) -> Result<Option<process::Identity>, Unwritten> {
+    let rows = process::process_table().map_err(|unread| Unwritten::TableUnread(unread.cause))?;
+    let top = top_level(
+        rows.iter().map(|entry| &entry.row),
         std::os::unix::process::parent_id(),
         server,
         &node_launcher,
-    ))
+    );
+    Ok(rows
+        .into_iter()
+        .find_map(|entry| (Some(entry.row.pid) == top).then_some(entry.id)))
 }
 
 /// Whether the call this process's parent `from` serves runs under the
@@ -1733,6 +1767,7 @@ mod tests {
             start_row(&file),
             Reading::Live(StartRow {
                 harness: Some("pi".to_owned()),
+                process: None,
                 session_id: Some("s2".to_owned()),
                 account: Some("/h/.pi/agent".to_owned()),
                 model: None,
@@ -1825,18 +1860,32 @@ mod tests {
                 ..Fields::default()
             },
         };
+        let process = process::Identity {
+            pid: 4243,
+            start: "ticks:99".to_owned(),
+        };
         let plan = Stated {
+            process: Some(&process),
             permission_mode: Some("plan"),
             ..Stated::default()
         };
-        write_session(&file, &row("SessionStart", Some("startup")), BOUND).unwrap();
+        write_session_stated(
+            &file,
+            &row("SessionStart", Some("startup")),
+            Stated {
+                process: Some(&process),
+                ..Stated::default()
+            },
+            BOUND,
+        )
+        .unwrap();
         write_session_stated(&file, &row("Stop", None), plan, BOUND).unwrap();
         assert_eq!(
             lines(&file)[1],
-            r#"{"at":100,"event":"Stop","harness":"claude","session_id":"s1","permission_mode":"plan"}"#
+            r#"{"at":100,"event":"Stop","harness":"claude","harness_pid":4243,"harness_start":"ticks:99","session_id":"s1","permission_mode":"plan"}"#
         );
         assert_eq!(
-            mode_window(&file, "claude", Some("s1")),
+            mode_window(&file, "claude", Some("s1"), RowWriter::Tmux(Some(&process))),
             Ok(ModeWindow {
                 session_id: "s1".to_owned(),
                 mode: WindowMode::Reported("plan".to_owned()),
@@ -1875,11 +1924,11 @@ mod tests {
                 (31, Harness::Codex) | (41, Harness::Copilot)
             )
         };
-        let cases: [(&str, Vec<process::Row>, bool); 12] = [
+        let cases = [
             (
                 "a harness under the pane's shell",
                 table(&[(20, SERVER, "bash"), (21, 20, "claude"), (22, 21, "bash")]),
-                true,
+                Some(21),
             ),
             (
                 "a harness nested under another",
@@ -1890,7 +1939,7 @@ mod tests {
                     (24, 23, "codex"),
                     (22, 24, "sh"),
                 ]),
-                false,
+                None,
             ),
             (
                 "a harness nested under the pane's own harness",
@@ -1900,17 +1949,17 @@ mod tests {
                     (24, 23, "codex"),
                     (22, 24, "sh"),
                 ]),
-                false,
+                None,
             ),
             (
                 "a harness that is the pane's process",
                 table(&[(21, SERVER, "claude"), (22, 21, "bash")]),
-                true,
+                Some(21),
             ),
             (
                 "codex under its installed node launcher as the pane's process",
                 table(&[(31, SERVER, "node"), (32, 31, "codex"), (22, 32, "bash")]),
-                true,
+                Some(32),
             ),
             (
                 "codex under its installed node launcher",
@@ -1920,7 +1969,7 @@ mod tests {
                     (32, 31, "codex"),
                     (22, 32, "bash"),
                 ]),
-                true,
+                Some(32),
             ),
             (
                 "codex under another node",
@@ -1930,7 +1979,7 @@ mod tests {
                     (32, 33, "codex"),
                     (22, 32, "bash"),
                 ]),
-                false,
+                None,
             ),
             (
                 "copilot under its installed node launcher as the pane's process",
@@ -1940,7 +1989,7 @@ mod tests {
                     (23, 42, "sh"),
                     (22, 23, "bash"),
                 ]),
-                true,
+                Some(42),
             ),
             (
                 "copilot under its installed node launcher",
@@ -1950,7 +1999,7 @@ mod tests {
                     (42, 41, "copilot"),
                     (22, 42, "bash"),
                 ]),
-                true,
+                Some(42),
             ),
             (
                 "copilot under codex's node launcher",
@@ -1959,17 +2008,17 @@ mod tests {
                     (42, 31, "MainThread"),
                     (22, 42, "bash"),
                 ]),
-                false,
+                None,
             ),
             (
                 "a process under no pane of the server",
                 table(&[(2, 1, "systemd"), (21, 2, "claude"), (22, 21, "bash")]),
-                false,
+                None,
             ),
             (
                 "a parent the table lacks",
                 table(&[(21, 99, "claude"), (22, 21, "bash")]),
-                false,
+                None,
             ),
         ];
         for (what, rows, want) in cases {
@@ -1982,7 +2031,7 @@ mod tests {
         std::thread::spawn(move || {
             let _ = tx.send(top_level(&cycle, 22, SERVER, &|_, _| false));
         });
-        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(false));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(None));
     }
 
     /// A call is served by the recorded harness process where that process
@@ -2402,17 +2451,107 @@ mod tests {
                 reported("s1", "plan"),
             ),
         ];
-        for (case, lines, id, expected) in cases {
+        let reader = process::Identity {
+            pid: 4242,
+            start: "ticks:200".to_owned(),
+        };
+        let tmux = RowWriter::Tmux(Some(&reader));
+        let stamp = |row: String, ticks: u64| {
+            let mut row: Value = serde_json::from_str(&row).unwrap();
+            row["harness_pid"] = Value::from(reader.pid);
+            row["harness_start"] = Value::from(format!("ticks:{ticks}"));
+            row.to_string()
+        };
+        let owned_cases = [
+            (
+                "the same pid under another start supplies neither window nor mode",
+                vec![
+                    stamp(start("s1", "startup"), 100),
+                    stamp(stop("s1", "bypassPermissions"), 100),
+                ],
+                Some("s1"),
+                tmux,
+                Err("rows-unrecorded"),
+            ),
+            (
+                "legacy Plan leaves the named conversation unread",
+                vec![start("s1", "startup"), stop("s1", "plan")],
+                Some("s1"),
+                tmux,
+                Err("rows-owner-unread"),
+            ),
+            (
+                "a legacy mode of another conversation leaves no relevant evidence",
+                vec![stop("s2", "plan")],
+                Some("s1"),
+                tmux,
+                Err("rows-unrecorded"),
+            ),
+            (
+                "the record lacks an identity to verify a stamped mode",
+                vec![stamp(stop("s1", "plan"), 200)],
+                Some("s1"),
+                RowWriter::Tmux(None),
+                Err("rows-owner-unread"),
+            ),
+            (
+                "a legacy opener may invalidate the named conversation",
+                vec![
+                    stamp(stop("s1", "bypassPermissions"), 200),
+                    start("s2", "clear"),
+                ],
+                Some("s1"),
+                tmux,
+                Err("rows-owner-unread"),
+            ),
+            (
+                "a later legacy mode leaves a previously verified mode unread",
+                vec![
+                    stamp(start("s1", "startup"), 200),
+                    stamp(stop("s1", "bypassPermissions"), 200),
+                    stop("s1", "plan"),
+                ],
+                Some("s1"),
+                tmux,
+                Err("rows-owner-unread"),
+            ),
+            (
+                "an owned startup alone cannot resolve legacy Plan",
+                vec![stop("s1", "plan"), stamp(start("s1", "startup"), 200)],
+                Some("s1"),
+                tmux,
+                Err("rows-owner-unread"),
+            ),
+            (
+                "a verified mode resolves an earlier unknown row without a verified opener",
+                vec![
+                    start("s1", "startup"),
+                    stop("s1", "bypassPermissions"),
+                    stamp(stop("s1", "plan"), 200),
+                ],
+                Some("s1"),
+                tmux,
+                reported("s1", "plan"),
+            ),
+        ];
+        let cases = cases
+            .into_iter()
+            .map(|(case, lines, id, expected)| (case, lines, id, RowWriter::Herdr, expected));
+        for (case, lines, id, writer, expected) in cases.chain(owned_cases) {
             let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
-            assert_eq!(mode_window_in(&text, "claude", id), expected, "{case}");
+            assert_eq!(
+                mode_window_in(&text, "claude", id, writer),
+                expected,
+                "{case}"
+            );
         }
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            mode_window(&dir.path().join("absent.jsonl"), "claude", None),
+            mode_window(&dir.path().join("absent.jsonl"), "claude", None, tmux),
             Err("rows-unrecorded")
         );
         assert_eq!(
-            mode_window(dir.path(), "claude", None),
+            mode_window(dir.path(), "claude", None, tmux),
             Err("rows-file-unreadable")
         );
     }

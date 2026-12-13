@@ -2994,7 +2994,7 @@ fn adopt_target(r: &AdoptController) -> Result<AdoptHost> {
             AdoptHost::Herdr(host::HerdrTerminal::local(address.clone())?)
         }
         Some(_) => return Err(Error::refused("adoption-target-ambiguous", &[])),
-        None => AdoptHost::Tmux(None),
+        None => AdoptHost::Tmux(None, None),
     })
 }
 
@@ -3011,7 +3011,7 @@ enum Unnamed {
 }
 
 enum AdoptHost {
-    Tmux(Option<host::Server>),
+    Tmux(Option<host::Server>, Option<Identity>),
     Herdr(host::HerdrTerminal),
     Caller(host::HerdrController),
 }
@@ -3107,7 +3107,7 @@ fn adoption_plan(
     let request;
     let mut r = r;
     let (identity, host, pane, same) = match host {
-        AdoptHost::Tmux(confirmed) => {
+        AdoptHost::Tmux(confirmed, expected) => {
             if !is_pane_id(&r.pane) {
                 return Err(Error::refused("pane-invalid", &[("pane", &r.pane)]));
             }
@@ -3121,6 +3121,12 @@ fn adoption_plan(
             };
             let fields = pane_read(&server, &r.pane)?;
             let identity = selected_foreground(settings, harness, &r.pane, fields.pid)?;
+            if expected.is_some_and(|expected| expected != identity) {
+                return Err(Error::refused(
+                    "registration-process-moved",
+                    &[("pane", &r.pane)],
+                ));
+            }
             let same = overseer
                 .as_ref()
                 .is_some_and(|o| names_pane(o, server.pid, server.start, &r.pane));
@@ -3221,6 +3227,10 @@ fn adoption_plan(
         same,
         overseer.as_ref(),
         &identity,
+        match &host {
+            AdoptionHostRead::Tmux { .. } => crate::rows::RowWriter::Tmux(Some(&identity)),
+            AdoptionHostRead::Herdr(_) => crate::rows::RowWriter::Herdr,
+        },
         r.session_id.as_deref(),
     );
     let (posture, permission_unread) = recorded_or_refused(
@@ -3634,7 +3644,7 @@ pub fn heal_controller(
     adopt_on(
         path,
         &request,
-        AdoptHost::Tmux(Some(server)),
+        AdoptHost::Tmux(Some(server), None),
         Unnamed::Kept,
         None,
         settings,
@@ -3980,6 +3990,7 @@ fn adopted_posture(
     same: bool,
     recorded: Option<&Overseer>,
     identity: &Identity,
+    writer: crate::rows::RowWriter<'_>,
     session_id: Option<&str>,
 ) -> std::result::Result<Option<(Permission, Vec<String>)>, &'static str> {
     let recorded_process = || {
@@ -4000,7 +4011,7 @@ fn adopted_posture(
                 None => Some((Permission::Native, Vec::new())),
             }),
             (Harness::Claude, rows) => {
-                let window = crate::rows::mode_window(rows?, harness.name(), session_id)?;
+                let window = crate::rows::mode_window(rows?, harness.name(), session_id, writer)?;
                 match window.mode {
                     crate::rows::WindowMode::Reported(mode) => {
                         let words: Vec<String> = recorded
@@ -4078,39 +4089,48 @@ pub fn register_controller(
     };
     let given = account.map(str::to_owned);
     let mut notices = Vec::new();
-    // A start row is the harness's own statement only where it names the
-    // harness and the directory it started in.
+    // A tmux pane's file survives its harness. Only a start stamped by the
+    // foreground process can name this registration's launch fields.
     let stated = match crate::rows::start_row(&rows) {
         Reading::Live(crate::rows::StartRow {
-            harness: Some(harness),
+            harness: Some(row_harness),
+            process,
             session_id,
             account,
             model,
             cwd: Some(cwd),
             ..
-        }) => Ok((harness, session_id, account, model, cwd)),
+        }) => {
+            let owner = match &resolved {
+                Some((harness, binding)) => {
+                    if Harness::named(&row_harness)? != *harness {
+                        return Err(Error::refused("hc-caller-harness-mismatch", &[]));
+                    }
+                    Some((*harness, binding.foreground.clone()))
+                }
+                None => match (Harness::parse(&row_harness), process) {
+                    (Some(harness), Some(writer)) => {
+                        let root = tmux.as_ref().expect("tmux registration").1.pid;
+                        match harness_in_pane(settings, harness, &pane, root)? {
+                            Ok(identity) if identity == writer => Some((harness, identity)),
+                            Ok(_) | Err(_) => None,
+                        }
+                    }
+                    _ => None,
+                },
+            };
+            owner
+                .map(|(harness, identity)| (harness, identity, session_id, account, model, cwd))
+                .ok_or("start-row-unowned")
+        }
         Reading::Live(_) | Reading::Gone => Err("no-start-row"),
         Reading::Unreadable { .. } => Err("unreadable"),
     };
-    let mut native_id = None;
-    let (harness, identity, row_account, row_model, cwd) = match (stated, &resolved) {
-        (Ok((row_harness, session_id, account, model, cwd)), Some((harness, binding))) => {
-            if Harness::named(&row_harness)? != *harness {
-                return Err(Error::refused("hc-caller-harness-mismatch", &[]));
-            }
-            native_id = session_id;
-            (*harness, binding.foreground.clone(), account, model, cwd)
-        }
-        (Ok((row_harness, session_id, account, model, cwd)), None) => {
-            let harness = Harness::named(&row_harness)?;
-            let root = tmux.as_ref().expect("tmux registration").1.pid;
-            let identity = selected_foreground(settings, harness, &pane, root)?;
-            native_id = session_id;
-            (harness, identity, account, model, cwd)
-        }
-        (Err(cause), host) => {
+    let (harness, identity, native_id, row_account, row_model, cwd) = match stated {
+        Ok(stated) => stated,
+        Err(cause) => {
             notices.push(format!("identity-fallback session={pane} cause={cause}"));
-            let (harness, identity) = match host {
+            let (harness, identity) = match &resolved {
                 Some((harness, binding)) => (*harness, binding.foreground.clone()),
                 None => foreground_harness(
                     settings,
@@ -4121,7 +4141,14 @@ pub fn register_controller(
             let cwd = std::fs::read_link(format!("/proc/{}/cwd", identity.pid))
                 .or_else(|_| std::env::current_dir())
                 .map_err(|e| Error::io("cwd", Path::new("."), e))?;
-            (harness, identity, None, None, cwd.display().to_string())
+            (
+                harness,
+                identity,
+                None,
+                None,
+                None,
+                cwd.display().to_string(),
+            )
         }
     };
     // The process's own environment and words where the host keeps them;
@@ -4207,7 +4234,10 @@ pub fn register_controller(
         &request,
         match resolved {
             Some((_, binding)) => AdoptHost::Caller(binding),
-            None => AdoptHost::Tmux(tmux.as_ref().map(|(server, _)| server.clone())),
+            None => AdoptHost::Tmux(
+                tmux.as_ref().map(|(server, _)| server.clone()),
+                Some(identity),
+            ),
         },
         Unnamed::Launched,
         registered,
@@ -4781,7 +4811,7 @@ mod tests {
         let launched_only = dir.path().join("session-rows.jsonl");
         std::fs::write(
             &launched_only,
-            "{\"at\":1,\"event\":\"SessionStart\",\"harness\":\"claude\",\"session_id\":\"s1\",\"source\":\"startup\"}\n",
+            "{\"at\":1,\"event\":\"SessionStart\",\"harness\":\"claude\",\"session_id\":\"s1\",\"source\":\"startup\",\"harness_pid\":4242,\"harness_start\":\"ticks:100\"}\n",
         )
         .unwrap();
         let same_process = json!({"harness_pid": 4242, "harness_start": "ticks:100"});
@@ -4875,6 +4905,7 @@ mod tests {
                     same,
                     Some(&recorded),
                     &read,
+                    crate::rows::RowWriter::Tmux(Some(&read)),
                     Some("s1"),
                 ),
                 expected,
@@ -4897,6 +4928,7 @@ mod tests {
                     true,
                     Some(&record(extra)),
                     &read,
+                    crate::rows::RowWriter::Tmux(Some(&read)),
                     Some("s1"),
                 ),
                 expected,
