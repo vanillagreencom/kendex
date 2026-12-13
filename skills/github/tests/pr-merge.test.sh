@@ -139,21 +139,34 @@ consumer_notice_contract() {
   local receipt="- Consumer notice receipt for $hyprtrade: recipient=$hyprtrade id=1796976200-123-2345 at=2026-12-11T08:03:20Z"
   local fallback="- Consumer notice receipt for $hyprtrade: recipient=jarvis id=1796976260-123-2346 at=2026-12-11T08:04:20Z"
   local callers='## Callers'
-  printf '%s\n' "$callers" '- Unread: vanillagreencom/hyprtrade (GitHub returns 404 to this account).' >"$TMPDIR/no-notice"
+  printf '%s\n' "$callers" '- Unread: vanillagreencom/hyprtrade (GitHub returns 404 to this account).' \
+    '- The search found no consumer notice declarations.' "$receipt" >"$TMPDIR/no-notice"
   printf '%s\n' "$callers" "$notice" >"$TMPDIR/unsent"
+  # Shared notice forms from kendex#8086 and kendex#8070.
+  printf '%s\n' "$callers" \
+    '- Consumer notice. Refresh `agent-runtime` and `second-opinion` together. A custom wrapper that calls `accounts pick --env` must pass through status 6 and stdout for paced room.' \
+    '- `hyprtrade` calls the picker directly through `SECOND_OPINION_CODEX_ASTRA_ROOM_CMD`. Peer-mail notice `1797116990-3710125-10132` reached its overseer at `2026-12-12T23:09:50Z`.' \
+    '- `vsys` calls the picker directly from its three room-command settings. Peer mail returned `overseer-absent` while its home host is offline. The overseer will resend on registration. The paired refresh handles exit 6 in the existing settings.' >"$TMPDIR/shared-prose"
+  printf '%s\n' "$callers" \
+    '- Consumer notice for `vanillagreencom/vgshell` and `vanillagreencom/vsys`: a branch publish now holds the gate declared by its base and refuses if GitHub'\''s default branch cannot be read. If the base read fails, restore GitHub access and retry the same publication. The existing refresh route delivers the change.' >"$TMPDIR/shared-recipients"
   printf '%s\n' "$callers" "$notice" "$receipt" >"$TMPDIR/delivered"
   printf '%s\n' "$callers" "$notice" "- Consumer notice for $other: Consumer change." "$receipt" >"$TMPDIR/one-of-two"
+  printf '%s\n' "$callers" "$notice" "- Consumer notice for $other: Consumer change." "$fallback" >"$TMPDIR/one-of-two-jarvis"
   printf '%s\n' "$callers" "$notice" '## Test Plan' "$receipt" >"$TMPDIR/wrong-section"
   printf '%s\n' "$callers" "$notice" "${receipt/recipient=$hyprtrade/recipient=$other}" >"$TMPDIR/wrong-recipient"
   printf '%s\n' "$callers" "$notice" "${receipt/id=1796976200-123-2345/id=pending}" >"$TMPDIR/bad-id"
   printf '%s\n' "$callers" "$notice" "${receipt/2026-12-11T08:03:20Z/2026-12-11}" >"$TMPDIR/bad-time"
   printf '%s\n' "$callers" "$notice" "${receipt/08:03:20Z/08:03:21Z}" >"$TMPDIR/time-mismatch"
   printf '%s\n' "$callers" "$notice" "$receipt reader=offline" >"$TMPDIR/offline"
+  printf '%s\n' "$callers" "$notice" "$fallback reader=offline" >"$TMPDIR/jarvis-offline"
   printf '%s\n' "$callers" "$notice" "$receipt reader=offline" "$fallback" >"$TMPDIR/fallback"
+  jq -cn --arg head "$RANGE_HEAD" '{headRefOid:$head,body:null}' >"$TMPDIR/snapshot-no-body"
+  printf '%s\n' '{"headRefOid":null,"body":null}' >"$TMPDIR/snapshot-no-head-or-body"
 
   local label fixture argv rc err call_trace result world
   local missing='pr-merge: consumer-notice-receipt-missing pr=123'
   local missing_hyprtrade="$missing consumer=$hyprtrade recipient=$hyprtrade"
+  local format='pr-merge: consumer-notice-format pr=123 expected=- Consumer notice for OWNER/REPO: NOTICE'
   local direct="--expected-head+$RANGE_HEAD"
   local queue="--auto+--queue+$direct"
   local done='MERGED PR #123'
@@ -163,23 +176,30 @@ consumer_notice_contract() {
     world=post:MERGED
     if [[ "$argv" == "$queue" ]]; then world=post-queue; fi
     build checks:ci-required "head:$RANGE_HEAD" "$world" merge-commit:merged-oid
+    if [[ "$fixture" == snapshot-* ]]; then W_ENV+=("STUB_PR_SNAPSHOT_FILE=$TMPDIR/$fixture"); fi
     result=$(STUB_GITHUB_ROUTER="$GITHUB" STUB_PR_BODY_FILE="$TMPDIR/$fixture" run "with:$argv")
     assert_eq "$result" "rc=$rc out=- err=$err calls=$call_trace auth=<unset>" "$label"
   done <<EOF
 an unsent consumer notice from the incident blocks the direct attempt|unsent|$direct|1|$missing_hyprtrade|$PRE
 an unsent consumer notice from the incident blocks the explicit queue arm|unsent|$queue|1|$missing_hyprtrade|$PRE
+a shared prose notice from kendex#8086 blocks the direct attempt|shared-prose|$direct|1|$format|$PRE
+an old notice naming multiple repositories from kendex#8070 blocks the explicit queue arm|shared-recipients|$queue|1|$format|$PRE
 a body with no consumer notice reaches the merge call|no-notice|$direct|0|$done|$merged
 a confirmed receipt lets the exact-head merge proceed|delivered|$direct|0|$done|$merged
 a confirmed receipt lets the explicit queue arm proceed|delivered|$queue|75|$queued|$PRE,merge:squash:auto,graphql:queue
 one recipient's receipt leaves the other recipient outstanding|one-of-two|$direct|1|$missing consumer=$other recipient=$other|$PRE
+a Jarvis-only receipt for one consumer leaves the other consumer outstanding|one-of-two-jarvis|$direct|1|$missing consumer=$other recipient=$other|$PRE
 a receipt after the next section cannot satisfy the notice|wrong-section|$direct|1|$missing_hyprtrade|$PRE
 a receipt to another consumer cannot satisfy the notice|wrong-recipient|$direct|1|$missing_hyprtrade|$PRE
 a placeholder message ID cannot satisfy the notice|bad-id|$direct|1|$missing_hyprtrade|$PRE
 an incomplete receipt timestamp cannot satisfy the notice|bad-time|$direct|1|$missing_hyprtrade|$PRE
 a timestamp for a different message cannot satisfy the notice|time-mismatch|$direct|1|$missing_hyprtrade|$PRE
 an offline consumer receipt leaves Jarvis delivery outstanding|offline|$direct|1|$missing consumer=$hyprtrade recipient=jarvis|$PRE
+an offline Jarvis-only receipt leaves Jarvis delivery outstanding|jarvis-offline|$direct|1|$missing consumer=$hyprtrade recipient=jarvis|$PRE
 the recorded Jarvis delivery satisfies the consumer notice|fallback|$direct|0|$done|$merged
-an unreadable live body blocks the merge|missing-body|$direct|1|pr-merge: consumer-notice-body-unreadable pr=123|$PRE
+a failed guarded snapshot read refuses at the head lookup|failed-snapshot|$direct|1|BLOCKED PR #123|$PRE
+an unreadable live body with a guarded head blocks the merge|snapshot-no-body|$direct|1|pr-merge: consumer-notice-body-unreadable pr=123|$PRE
+an unreadable head comes before an unreadable body|snapshot-no-head-or-body|$direct|1|BLOCKED PR #123|$PRE
 EOF
 }
 

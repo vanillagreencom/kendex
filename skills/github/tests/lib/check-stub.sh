@@ -19,7 +19,8 @@
 # reviewDecision and latestReviews, beside the stderr STUB_REVIEW_STDERR_FILE
 # holds on that successful read, and STUB_REQUIRE_TOKEN refuses a
 # merge-path call without the bot token. STUB_PR_BODY_FILE supplies the body
-# for the guarded head read. The repository read answers
+# for the guarded head read. STUB_PR_SNAPSHOT_FILE supplies the whole answer
+# for an unreadable-field case. The repository read answers
 # STUB_MERGE_METHODS, STUB_DELETE_BRANCH_ON_MERGE, STUB_DEFAULT_BRANCH and
 # STUB_REPO_PUSHLESS, or fails on STUB_REPO_EXIT; check-review-replies' reads
 # answer the pull request by STUB_HEAD (default test-head) and its author
@@ -406,9 +407,13 @@ case "${1:-}" in
                         exit 42
                     fi
                     if [[ "$*" == *"--json headRefOid,body"* ]]; then
-                        jq -cn --arg head "${STUB_HEAD:-test-head}" \
-                            --rawfile body "${STUB_PR_BODY_FILE:-/dev/null}" \
-                            '{headRefOid:$head,body:$body}'
+                        if [[ -n "${STUB_PR_SNAPSHOT_FILE:-}" ]]; then
+                            cat -- "$STUB_PR_SNAPSHOT_FILE"
+                        else
+                            jq -cn --arg head "${STUB_HEAD:-test-head}" \
+                                --rawfile body "${STUB_PR_BODY_FILE:-/dev/null}" \
+                                '{headRefOid:$head,body:$body}'
+                        fi
                     else
                         echo "${STUB_HEAD:-test-head}"
                     fi
