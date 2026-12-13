@@ -9675,8 +9675,8 @@ impl HostLane {
     /// The run passed as a local admitted run does: its stage holds the
     /// proof and closes pass with its notice sent, `read-proof` reads its
     /// tree complete for the round, the run index lists it, its record
-    /// names the host's kind and the lane's commit, the host's process records
-    /// stay behind and the host's unit is removed.
+    /// names the host kind, target and lane commit, the host's process
+    /// records stay behind and the host's unit is removed.
     fn assert_returned(&self, out: &Output) {
         assert_eq!(
             out.status.code(),
@@ -9706,6 +9706,7 @@ impl HostLane {
         let record = read_record(&self.w, &self.dir);
         assert_eq!(field(&record, "verdict"), "pass", "{record}");
         assert_eq!(field(&record, "host"), "ssh", "{record}");
+        assert_eq!(field(&record, "host-target"), "lane.example", "{record}");
         assert_eq!(field(&record, "head"), self.w.head(), "{record}");
         assert_eq!(field(&record, "tree"), tree, "{record}");
         assert_eq!(field(&record, "lanes"), "unit", "{record}");
@@ -10083,22 +10084,18 @@ fn a_unit_the_host_kept_after_its_hand_back_is_logged_and_removed_by_the_next_st
     assert_eq!(field(&read_record(&lane.w, &lane.dir), "verdict"), "pass");
 }
 
-/// A stop while the unit's runtime builds cold leaves the build its
-/// sources: the build ends built, and the next run of the same commit
-/// launches with it. The unit the build still reads holds no stop lock: a
-/// later stop of the same run answers stopped at once while the claim
-/// stands.
+/// A stop leaves a cold build its sources and keeps the unit owed as
+/// long as the build holds its claim. A retry releases the unit after the
+/// build ends, and the next run uses the built runtime.
 #[test]
 fn a_stop_during_a_cold_build_leaves_the_build_its_sources() {
     let skills = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
         .unwrap();
-    // The tree's orch setup holds its first answer's build under a claim,
-    // as a detached build does, until the row writes the release mark (or
-    // for a minute), and records the key failed where its own tree is gone
-    // by then; every later setup answers that failure, or goes through the
-    // shipped setup.
+    // Setup reports the detached build's claim. The build holds it until
+    // the row writes the release mark and notes a failure if its source
+    // tree disappeared.
     let marks = tempfile::tempdir().unwrap();
     let key = marks.path().join("cold");
     let mut lane = HostLane::with(LONG_COMMAND, "", |wt| {
@@ -10106,7 +10103,7 @@ fn a_stop_during_a_cold_build_leaves_the_build_its_sources() {
             wt,
             &skills,
             &format!(
-                "#!/bin/bash\nkey='{key}'\nif [ -e \"$key.failed\" ]; then echo \"orch-runtime-setup: runtime-unbuilt cause=build-failed key=cold log=$key.log\"; exit 0; fi\nif [ ! -e \"$key.asked\" ]; then : > \"$key.asked\"; ln -s claim \"$key.lock\"; me=\"$0\"; (i=0; while [ ! -e \"$key.release\" ] && [ \"$i\" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done; [ -e \"$me\" ] || : > \"$key.failed\"; rm -f \"$key.lock\") < /dev/null > /dev/null 2>&1 & echo \"orch-runtime-setup: runtime-building key=cold log=$key.log\"; exit 0; fi\nexec '{setup}' \"$@\"\n",
+                "#!/bin/bash\nkey='{key}'\nif [ -e \"$key.failed\" ]; then echo \"orch-runtime-setup: runtime-unbuilt cause=build-failed key=cold log=$key.log\"; exit 0; fi\nif [ ! -e \"$key.asked\" ]; then : > \"$key.asked\"; ln -s claim \"$key.lock\"; me=\"$0\"; (i=0; while [ ! -e \"$key.release\" ] && [ \"$i\" -lt 600 ]; do sleep 0.1; i=$((i + 1)); done; [ -e \"$me\" ] || : > \"$key.failed\"; rm -f \"$key.lock\") < /dev/null > /dev/null 2>&1 & echo \"agent-runtime-setup: runtime-building key=cold log=$key.log\"; exit 0; fi\nexec '{setup}' \"$@\"\n",
                 key = key.display(),
                 setup = skills.join("orch/scripts/setup").display()
             ),
@@ -10114,44 +10111,36 @@ fn a_stop_during_a_cold_build_leaves_the_build_its_sources() {
     });
     let mut holder = Owned(lane.spawn(&lane.host.provider(), "1", &[]));
     until(|| fs::symlink_metadata(key.with_extension("lock")).is_ok());
-    let stop = lane.stop();
-    assert_eq!(stop.status.code(), Some(0), "{}", stderr(&stop));
+    for _ in 0..2 {
+        let stop = lane.stop();
+        assert_eq!(stop.status.code(), Some(1), "{}", stderr(&stop));
+        assert!(
+            stderr(&stop).contains("validate-build-held"),
+            "{}",
+            stderr(&stop)
+        );
+        assert!(!Path::new(&lane.dir).join("host-released").exists());
+    }
     assert!(lane.unit().exists(), "the claim keeps the unit");
-    let mut again = Owned(
-        program(lane.host.provider())
-            .args([
-                "validate", "--item", ITEM_ID, "--run-id", &lane.id, "--stop",
-            ])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
     let deadline = Instant::now() + JOB_BOUND;
-    while again.0.try_wait().unwrap().is_none() {
+    while holder.0.try_wait().unwrap().is_none() {
         assert!(
             Instant::now() < deadline,
-            "a stop waited on the lock the build's waiter holds"
+            "the caller did not read the stop"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    let mut answer = String::new();
-    std::io::Read::read_to_string(&mut again.0.stdout.take().unwrap(), &mut answer).unwrap();
-    assert_eq!(again.0.wait().unwrap().code(), Some(0));
-    assert_eq!(
-        answer.trim(),
-        format!(
-            "host=lane.example stopped item={ITEM_ID} run-id={}",
-            lane.id
-        )
-    );
-    fs::write(key.with_extension("release"), "").unwrap();
     assert_eq!(holder.0.wait().unwrap().code(), Some(1));
-    until(|| !lane.unit().exists());
+    fs::write(key.with_extension("release"), "").unwrap();
     until(|| fs::symlink_metadata(key.with_extension("lock")).is_err());
     assert!(
         !key.with_extension("failed").exists(),
         "the build lost its sources"
     );
+    let retry = lane.stop();
+    assert!(stderr(&retry).contains("run-closed"), "{}", stderr(&retry));
+    assert_eq!(run_file(&lane.dir, "host-released"), "released=stopped\n");
+    assert!(!lane.unit().exists(), "the retry removed the unit");
     lane.command = HOST_COMMAND;
     lane.admit(json!({"op":"record-validation-admission","round_id":ROUND,"attempt":"next"}));
     lane.assert_returned(&lane.run(&lane.host.provider()));
@@ -10582,14 +10571,13 @@ fn overlapping_stops_of_one_host_unit_both_answer_stopped() {
     assert!(!lane.unit().exists(), "the unit is removed");
 }
 
-/// A host stop of a unit that is not there answers stopped and writes
-/// nothing, so a stop before the validation row's clone is made leaves its
-/// path for the clone. A stop whose lock stays held refuses
+/// A host stop before the validation row's clone exists refuses and leaves
+/// its path for the clone. A stop whose lock stays held refuses
 /// validate-stop-failed with its own lock-timeout line as the cause and
 /// keeps the unit: the host's `flock` here times out at once and silently,
 /// as util-linux flock does.
 #[test]
-fn a_host_stop_with_no_unit_writes_nothing_and_a_held_lock_names_lock_timeout() {
+fn a_host_stop_without_a_clone_refuses_and_a_held_lock_names_lock_timeout() {
     let lane = HostLane::new(HOST_COMMAND);
     let provider = lane.host.provider();
     let stop = || {
@@ -10604,13 +10592,11 @@ fn a_host_stop_with_no_unit_writes_nothing_and_a_held_lock_names_lock_timeout() 
     let away = clone.with_extension("away");
     fs::rename(&clone, &away).unwrap();
     let out = stop();
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert_eq!(
-        text(&out),
-        format!(
-            "host=lane.example stopped item={ITEM_ID} run-id={}",
-            lane.id
-        )
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("validate-clone-missing"),
+        "{}",
+        stderr(&out)
     );
     assert!(
         fs::symlink_metadata(&clone).is_err(),

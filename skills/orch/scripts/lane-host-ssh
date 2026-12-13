@@ -1657,7 +1657,7 @@ VALIDATION_ROW = "validation"
 # The exit the protocol gives a unit still running or still preparing: ask
 # again.
 UNIT_RUNNING = 3
-# The exit for a run the host's runtime refused to launch: final, ask no more.
+# The exit for a cancelled or refused run: final, ask no more.
 UNIT_REFUSED = 4
 UNIT_FIX = "repair what cause= names on the host, then ask again"
 # What each call reads of a host run: the runtime's least wait budget, so a
@@ -1668,47 +1668,50 @@ UNIT_READ_SECS = "1"
 # the host's launch writes the host copy's own, and the unit reads a run as
 # launched only once it stands.
 LANE_RUNNER = "runner"
-# stop_unit CLONE UNIT: end the unit's run through the unit's own runtime,
-# which stops the runs of its tree by their recorded identities, then remove
-# the unit. A unit with no copy launched, no runner record under its tree's
-# tmp, runs nothing; its copy may still hold the lane's start, which names
-# the host run. A detached build of the
-# tree's runtime reads the tree until it releases its claim, and a build that
-# loses its sources records its key failed for every later detached setup
-# (agent-runtime setup --help): while a claim UNIT/building names stands, the
-# unit is left to a detached waiter that removes it once no such claim does,
-# and the run counts as stopped. Two stops of one unit overlap, as the
-# executor's own end and the stop that recorded it ask the host at once:
-# each stop holds the item's lock, beside the item's folder so the sweep of
-# its units never meets it, and a later stop finds the unit gone and answers
-# stopped. Without it one stop removes the tree the other still reads. A
-# unit that is not there is stopped already, so its stop takes no lock and
-# writes nothing, a clone not yet made included. The lock waits 120
-# seconds, half the runtime's bound on a host call, so a stop still held
-# refuses with its own lock-timeout line before its caller gives up on it:
-# util-linux flock times out with no message.
-# The runtime and the detached waiter do not inherit the lock: a process
-# either leaves behind would hold it past this stop.
-STOP_UNIT = '''remove_unit() {
-  if test -d "$2/tree"; then git -C "$1" worktree remove --force "$2/tree" >&2; fi
+# The lock file doubles as the cancel mark. It outlives the unit directory,
+# so a step still gathering its input when stop answers cannot recreate it.
+# The lock waits half of the runtime's host-call bound so contention reaches
+# the caller as a refusal. Detached runtimes and builds close its fd.
+VALIDATION_UNIT = '''lock_unit() {
+  if ! test -d "$1/.git"; then
+    printf 'lane-host-ssh: validate-clone-missing path=%s fix=clone the repository at the validation row on the host\\n' "$1" >&2
+    return 1
+  fi
+  lock="${2%/*}/.locks/${2##*/}"
+  mkdir -p -- "${lock%/*}" || return 1
+  exec 9>>"$lock" || return 1
+  # Bash defers the signal until the foreground operation leaves the lock.
+  trap 'exit 129' HUP
+  if ! orch_take_lock 9 "$lock" 120; then
+    printf 'lane-host-ssh: lock-timeout lock=%s wait-s=120 fix=ask again once the current step or stop ends\\n' "$lock" >&2
+    return 1
+  fi
+}
+remove_unit() {
+  # Git can remove the tree before failing to remove its registration.
+  root=$(cd -- "$2" && pwd -P) || return 1
+  registered=$(git -C "$1" worktree list --porcelain -z | while IFS= read -r -d '' field; do
+    if test "$field" = "worktree $root/tree"; then printf registered; fi
+  done) || return 1
+  if test -n "$registered"; then
+    git -C "$1" worktree remove --force "$root/tree" >&2 || return 1
+  fi
   rm -rf -- "${2:?}"
 }
 claims_held() {
-  test -s "$1/building" || return 1
   while IFS= read -r claim; do
     if test -L "$claim" || test -e "$claim"; then return 0; fi
-  done < "$1/building"
+  done <<< "$1"
+  return 1
+}
+build_unconfirmed() {
+  printf 'lane-host-ssh: validate-build-unconfirmed path=%s fix=confirm setup left no active build before clearing the asking mark\\n' "$1" >&2
   return 1
 }
 stop_unit() (
+  lock_unit "$1" "$2" || return 1
+  test -s "$lock" || printf 'cancelled\\n' >&9 || return 1
   test -e "$2" || return 0
-  lock="${2%/*}.stop.lock"
-  exec 9>>"$lock"
-  if ! orch_take_lock 9 "$lock" 120; then
-    printf 'lane-host-ssh: lock-timeout lock=%s wait-s=120 fix=ask again once the stop of this item that holds the lock ends\n' "$lock" >&2
-    return 1
-  fi
-  if test -e "$2/stopping"; then return 0; fi
   launched=
   for runner in "$2"/tree/tmp/*/runner; do
     if test -e "$runner"; then launched=1; fi
@@ -1716,24 +1719,37 @@ stop_unit() (
   if test -n "$launched" && test -s "$2/runtime"; then
     (cd -- "$2/tree" && ORCH_STATE_DIR="$2/tree/tmp" "$(cat -- "$2/runtime")" validate entry --stop --worktree "$2/tree" >&2) 9>&- || return 1
   fi
-  if claims_held "$2"; then
-    : > "$2/stopping"
-    set -m
-    (
-      trap '' HUP
-      while claims_held "$2"; do sleep 5; done
-      remove_unit "$1" "$2"
-    ) < /dev/null > /dev/null 2>&1 9>&- &
-    return 0
+  if test -e "$2/asking"; then
+    build_unconfirmed "$2" || return 1
+  fi
+  if test -e "$2/building"; then
+    claims=$(cat -- "$2/building") || return 1
+    if claims_held "$claims"; then
+      printf 'lane-host-ssh: validate-build-held path=%s fix=retry the stop after the runtime build releases its claim\\n' "$2" >&2
+      return 1
+    fi
   fi
   remove_unit "$1" "$2"
 )
 '''
 
 
-def stop_unit_script():
-    """STOP_UNIT with the lock it takes."""
-    return file_lock_library() + '\n' + STOP_UNIT
+def unit_script():
+    return file_lock_library() + '\n' + VALIDATION_UNIT
+
+
+def unit_step(row, unit, script, *args, data=None, accept=()):
+    """Lock the host operation and check for cancellation before it acts."""
+    answer = remote(row, unit_script() + '''lock_unit "$1" "$2"
+if test -s "$lock" || test -e "$2/stopping"; then
+  printf 'lane-host-ssh: validate-cancelled path=%s fix=start a new run\\n' "$2" >&2
+  exit 4
+fi
+''' + script, row["clone"], unit, *args, data=data,
+                    accept=None if accept is None else (*accept, UNIT_REFUSED))
+    if answer.returncode == UNIT_REFUSED:
+        raise SystemExit(UNIT_REFUSED)
+    return answer
 
 
 def unit_run(unit, args):
@@ -1751,7 +1767,7 @@ def preparing(row, step):
 
 def release_unit(row, unit):
     """Stop the unit's run and remove the unit from the clone."""
-    return remote(row, stop_unit_script() + 'stop_unit "$1" "$2"', row["clone"], unit, accept=None)
+    return remote(row, unit_script() + 'stop_unit "$1" "$2"', row["clone"], unit, accept=None)
 
 
 def prepare_unit(row, args, unit):
@@ -1776,16 +1792,26 @@ def prepare_unit(row, args, unit):
     bundle = b""
     if int(source("rev-list", "--count", "HEAD", "--not", "--remotes=origin")) > 0:
         bundle = source("bundle", "create", "-", "HEAD", "--not", "--remotes=origin")
-    remote(row, stop_unit_script() + '''clone=$1 unit=$2 commit=$3
-for other in "${unit%/*}"/*; do
-  if test -e "$other" && test "$other" != "$unit"; then stop_unit "$clone" "$other"; fi
+    # Read existing units while this run can still prepare. Each sibling's
+    # stop takes its own lock after releasing this run's.
+    siblings = unit_step(row, unit, '''for other in "${2%/*}"/*; do
+  if test -d "$other" && test "$other" != "$2"; then printf '%s\\0' "$other"; fi
 done
+''').stdout
+    for other in siblings.split(b"\0")[:-1]:
+        stopped = release_unit(row, os.fsdecode(other))
+        if stopped.returncode:
+            step_failed("validate-stop-failed", stopped.stderr, UNIT_FIX, target=row["target"],
+                        exit=stopped.returncode)
+            raise SystemExit(1)
+    unit_step(row, unit, '''clone=$1 unit=$2 commit=$3
+test ! -d "$unit/tree" || exit 0
 mkdir -p -- "$unit"
 "$clone/.agents/skills/github/scripts/git-https-auth" -C "$clone" fetch -q origin >&2
 cat > "$unit/commits.bundle"
 if test -s "$unit/commits.bundle"; then git -C "$clone" fetch -q "$unit/commits.bundle" HEAD >&2; fi
 rm -f -- "${unit:?}/commits.bundle"
-git -C "$clone" worktree add -q --detach "$unit/tree" "$commit" >&2''', row["clone"], unit, args.commit, data=bundle)
+git -C "$clone" worktree add -q --detach "$unit/tree" "$commit" >&2''', args.commit, data=bundle)
     preparing(row, "tree")
 
 
@@ -1797,28 +1823,40 @@ def build_unit(row, unit):
     records at UNIT/building the claim of every build it found running,
     <cache>/build/<name>/<key>.lock beside the log its answer names, and
     while it asks, UNIT/asking, since the setup may start a build: a stop
-    waits on each before it removes the tree."""
-    step = remote(row, '''setup="$1/tree/.agents/skills/orch/scripts/setup"
+    refuses while any such claim still holds. A failed setup keeps its
+    asking mark because one builder may have failed to report its claim."""
+    step = unit_step(row, unit, '''setup="$2/tree/.agents/skills/orch/scripts/setup"
 if [ ! -x "$setup" ]; then
   printf 'lane-host-ssh: runtime-setup-missing path=%s fix=run a commit whose tree carries the orch render\\n' "$setup" >&2
   exit 1
 fi
-: > "$1/asking"
-printf '%s\\n' "$1/asking" > "$1/building"
-answers=$("$setup" --detach) || { rm -f -- "$1/asking"; exit 1; }
-printf '%s\\n' "$answers" | while IFS= read -r answer; do
-  case "$answer" in
-    *" runtime-building "*" log="*) log=${answer##* log=}; printf '%s\\n' "${log%.log}.lock" ;;
-  esac
-done > "$1/building.part"
-mv -f -- "$1/building.part" "$1/building"
-rm -f -- "$1/asking"
+if test -e "$2/asking"; then build_unconfirmed "$2"; fi
+# Record claims even where one setup fails after the other started its build.
+# A disconnected caller still owes their publication.
+trap '' HUP
+: > "$2/asking"
+status=0
+answers=$("$setup" --detach 9>&-) || status=$?
+{
+  if test -f "$2/building"; then cat -- "$2/building"; fi
+  printf '%s\\n' "$answers" | while IFS= read -r answer; do
+    case "$answer" in
+      *" runtime-building "*" log="*) log=${answer##* log=}; printf '%s\\n' "${log%.log}.lock" ;;
+    esac
+  done
+} | sort -u > "$2/building.part"
+mv -f -- "$2/building.part" "$2/building"
+if test "$status" -ne 0; then
+  printf '%s\\n' "$answers" >&2
+  build_unconfirmed "$2"
+fi
+rm -f -- "$2/asking"
 line=$(printf '%s\\n' "$answers" | tail -n 1)
 case "$line" in
-  *" binary=/"*) printf '%s\\n' "${line##* binary=}" > "$1/runtime"; printf built ;;
+  *" binary=/"*) printf '%s\\n' "${line##* binary=}" > "$2/runtime"; printf built ;;
   *" runtime-building "*) printf building ;;
   *) printf 'lane-host-ssh: runtime-unbuilt output=%s fix=run that setup in the unit tree on the host and repair the build it reports\\n' "$line" >&2; exit 1 ;;
-esac''', unit).stdout
+esac''').stdout
     preparing(row, "runtime" if step == b"built" else "building")
 
 
@@ -1834,20 +1872,21 @@ def launch_unit(row, args, unit):
         for path in sorted(Path(args.run_dir).iterdir()):
             if path.is_file() and not path.is_symlink() and path.name != LANE_RUNNER:
                 archive.add(str(path), arcname=path.name)
-    answer = remote(row, '''unit=$1 run=$2
+    answer = unit_step(row, unit, '''unit=$2 run=$3
+if test -e "$run/runner"; then printf 'state=started already=running\\n'; exit 0; fi
 mkdir -p -- "$run"
 tar -xf - -C "$run"
 runtime=$(cat -- "$unit/runtime")
 cd -- "$unit/tree"
-ORCH_STATE_DIR="$unit/tree/tmp" exec "$runtime" validate entry --host-child --worktree "$unit/tree" --run-dir "$run"''',
-                    unit, unit_run(unit, args), data=shipped.getvalue(), accept=None)
+ORCH_STATE_DIR="$unit/tree/tmp" "$runtime" validate entry --host-child --worktree "$unit/tree" --run-dir "$run" 9>&-''',
+                       unit_run(unit, args), data=shipped.getvalue(), accept=None)
     if answer.returncode == 0 and any(line.startswith(b"state=started ") for line in answer.stdout.splitlines()):
         lifecycle_output(row, f"host={row['target']} state=running\n".encode())
         raise SystemExit(UNIT_RUNNING)
     # Only the runtime's own refusal, exit 2, says no run launched; even then
     # a runner record it left is a run the next call reads.
     if answer.returncode == 2:
-        launched = remote(row, 'if test -e "$1/runner"; then printf launched; fi', unit_run(unit, args)).stdout
+        launched = unit_step(row, unit, 'if test -e "$3/runner"; then printf launched; fi', unit_run(unit, args)).stdout
         if launched != b"launched":
             released = release_unit(row, unit)
             if released.returncode != 0:
@@ -1863,7 +1902,7 @@ def fetch_unit(row, args, unit, into):
     """Carry the ended run's folder to INTO, whole or not at all, then remove
     the unit from the host. Only the folder's regular files travel; which of
     them the lane keeps is the runtime's choice."""
-    data = remote(row, 'cd -- "$1" && exec tar -cf - .', unit_run(unit, args)).stdout
+    data = unit_step(row, unit, 'cd -- "$3" && tar -cf - .', unit_run(unit, args)).stdout
     staged = Path(tempfile.mkdtemp(prefix=into.name + ".", dir=into.parent))
     try:
         with tarfile.open(fileobj=io.BytesIO(data)) as archive:
@@ -1879,6 +1918,7 @@ def fetch_unit(row, args, unit, into):
     removed = release_unit(row, unit)
     if removed.returncode != 0:
         notice("validate-unit-kept", target=row["target"], path=unit, exit=removed.returncode)
+    lifecycle_output(row, f"host={row['target']}\n".encode())
 
 
 def validate(row, args):
@@ -1907,29 +1947,25 @@ def validate(row, args):
     if into.exists() or into.is_symlink():
         notice("validate-into-exists", path=into, fix="place or remove that folder, then ask again")
         raise SystemExit(1)
-    held = remote(row, '''if ! test -d "$1/.git"; then
-  printf 'lane-host-ssh: validate-clone-missing path=%s fix=clone the repository at the validation row'"'"'s clone on the host\\n' "$1" >&2
-  exit 1
-fi
-test -d "$2/tree" || exit 0
+    held = unit_step(row, unit, '''test -d "$2/tree" || exit 0
 head=$(git -C "$2/tree" rev-parse HEAD) || exit 1
 if test "$head" != "$3"; then
   printf 'lane-host-ssh: validate-commit-moved path=%s head=%s fix=start a new run for the lane'"'"'s current commit\\n' "$2/tree" "$head" >&2
   exit 1
 fi
 if ! test -s "$2/runtime"; then printf tree; exit 0; fi
-if test -e "$4/runner"; then printf run; else printf built; fi''', row["clone"], unit, args.commit, unit_run(unit, args)).stdout
+if test -e "$4/runner"; then printf run; else printf built; fi''', args.commit, unit_run(unit, args)).stdout
     if held == b"":
         prepare_unit(row, args, unit)
     if held == b"tree":
         build_unit(row, unit)
     if held == b"built":
         launch_unit(row, args, unit)
-    answer = remote(row, '''unit=$1 run=$2
+    answer = unit_step(row, unit, '''unit=$2 run=$3
 runtime=$(cat -- "$unit/runtime")
 cd -- "$unit/tree"
-ORCH_STATE_DIR="$unit/tree/tmp" exec "$runtime" validate entry --wait --run-dir "$run" --budget "$3"''',
-                    unit, unit_run(unit, args), UNIT_READ_SECS, accept=None)
+ORCH_STATE_DIR="$unit/tree/tmp" "$runtime" validate entry --wait --run-dir "$run" --budget "$4" 9>&-''',
+                       unit_run(unit, args), UNIT_READ_SECS, accept=None)
     states = [line for line in answer.stdout.decode("utf-8", errors="replace").splitlines()
               if line.startswith("state=")]
     word = states[-1].split()[0] if states else ""
@@ -2041,10 +2077,12 @@ ownership exits 75; --reuse and --relaunch pass --reuse --keep-on-conflict
 --keep-published to the worktree command when the target exists, without
 --keep-published where the clone's committed worktree command predates it
 (worktree-probe-failed where its answer is neither): a clean tree at its
-published head is kept there, not rebased. A tree that command hands back
-without the base (a conflicting rebase aborted, uncommitted work, a detached
-head, or, under a command that predates --keep-published, a clean published
-head) is kept on the item's own head, and the line adds tree=unrebased. Without a target, an origin item branch uses
+published head is kept there, not rebased. The line adds tree=unrebased when
+the worktree command hands the tree back at exit 76 for a pending restack,
+an aborted rebase or replay after a conflict, uncommitted work or detached
+HEAD without the current base, or a clean published head under a command
+that predates --keep-published, and other nonzero exits fail the step.
+Without a target, an origin item branch uses
 --base; no origin item branch uses plain create.
 Every create passes --hosted, so the item's worktree sits at the clone's one
 hosted lane path (worktree path --hosted), and path= names it.
@@ -2143,19 +2181,23 @@ for one second. A step that prepared the unit exits 3 with host=TARGET
 state=preparing step=STEP, and a run still going exits 3 with host=TARGET
 state=running, both on stdout. A run that ended, with its sentinel or read
 lost, travels back whole: its folder's regular files land in STAGE, a folder
-this call creates on the control machine, and the unit leaves the host
-(validate-unit-kept names one that would not). A launch the runtime refused,
+this call creates on the control machine, the call exits 0 with host=TARGET,
+and the unit leaves the host (validate-unit-kept names one that would not).
+A launch the runtime refused,
 exit 2 with no runner record, removes the unit (validate-unit-kept names one
 that would not go) and exits 4 with validate-launch-refused, which is final;
 any other failed launch keeps the unit, and the next call reads the run it may
 have launched, exiting 1 with validate-start-failed. validate --item ID
 --run-id RUN --stop ends the unit's run through the unit's own runtime
-(validate entry --stop --worktree UNIT/tree), removes the unit and prints
-stopped item=ID run-id=RUN, also where the host holds no unit; a unit whose
-tree a runtime build is still reading is removed by a detached waiter once the
-build releases its claim. A stop waits up to 120 seconds for another stop of
-the same item to end, then fails validate-stop-failed with
-cause=lane-host-ssh: lock-timeout.
+(validate entry --stop --worktree UNIT/tree) and removes the unit before
+printing host=TARGET stopped item=ID run-id=RUN. Every stop records
+cancellation, including when no unit exists, and late steps exit 4 with
+validate-cancelled. Stop refuses validate-build-held while a build holds
+the tree, or validate-build-unconfirmed if setup left an asking mark
+without confirming its claims. A later stop or preparation retries
+removal. Steps and stops wait up to 120 seconds for the lock of the same
+run, then refuse with
+lock-timeout.
 validate-stop-failed names a stop that failed.
 validate-arguments refuses a step that names no --commit, --source, --run-dir
 or --into. validate-clone-missing, validate-commit-moved (DIR's

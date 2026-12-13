@@ -214,15 +214,17 @@ Each verb, its arguments, and its answer:
   - Each call takes one step of the unit: it prepares the unit, launches the host's copy of the run, or reads the run's state. It waits for no run inside the call.
   - Exit `3` with `state=preparing` on stdout is a unit still preparing: `step=tree` and `step=runtime` moved it a step, and `step=building` is a build still running. Exit `3` with `state=running` is a run still going. The caller asks again with the same arguments, at once after a step that moved the unit and after its poll otherwise.
   - Exit `0` is a run that ended. Its folder stands at `STAGE`, a folder the call creates on the control machine. The host removes its copy, and names on stderr one it could not remove.
-  - Exit `4` is a run the host's runtime refused to launch, its cause on stderr. The host removes the unit, and names on stderr one it could not remove. The caller asks no more steps.
+  - On exits `0` and `3`, the SSH provider starts stdout with `host=TARGET`. The caller records that target as `host-target` alongside the host kind.
+  - Exit `4` is a cancelled run or a run the host's runtime refused to launch, its cause on stderr. On a launch refusal the host removes the unit and names on stderr one it could not remove. The caller asks no more steps.
   - A launch that may have started a run keeps the unit, and the next call reads that run.
   - Preparing a unit first stops and removes the item's other units: a lane holds one run at a time, so another unit of its item is a run it no longer holds.
 - `validate --item ID --run-id RUN --stop`.
-  - Ends the unit's run on the host and removes the unit, then exits `0` with `stopped item=ID run-id=RUN` on stdout, also where the host holds no unit.
-  - A unit whose tree a runtime build still reads is removed once that build ends, since a build that loses its sources records its key failed; its run is stopped all the same.
+  - Records cancellation under the run lock shared by stop and validation steps. The mark survives removal and prevents a late step from recreating or launching the unit.
+  - Ends the unit's run on the host and removes the unit, then exits `0` with `stopped item=ID run-id=RUN` on stdout. If the unit is absent, the provider still records the cancellation mark. A missing clone prevents recording the mark and the stop fails.
+  - A live runtime build claim keeps its source tree and the stop fails. A failed removal also leaves the unit owed. A later stop or preparation of another run retries cleanup.
   - The executor asks it at each end of the run it did not take from a clean hand-back: a recorded stop, a host that answered no call for the start's quiet time, a refused launch, a folder an earlier call staged, or a unit a hand-back kept.
   - A stop of the run by its directory (`validate stop --run-dir`), or a lane close's or a round recovery's stop of its worktree, asks it whatever holds the run, until the host has answered `stopped` once. Any other answer refuses the stop `stop-failed`. A lane close and a round recovery wait on that answer.
-  - Such a stop asks the provider the stopping process's `ORCH_VALIDATE_HOST` names, and the item and run id the run's start recorded. The run folder names only the host's kind.
+  - Such a stop asks the provider the stopping process's `ORCH_VALIDATE_HOST` names, and the item and run id the run's start recorded. The recorded target is for run reports.
   - `validate entry --stop --worktree DIR` reads its settings from the worktree, which the lane writes, so it asks no provider and refuses `stop-failed` for a host run its host may still hold.
   - Once the run has ended, `validate entry --stop --release-host --worktree DIR` releases it and asks no host: `host-released released=operator` with its stop's cause, which the run's log also names. A run that has not ended keeps the refusal.
 - `accounts`, no arguments.

@@ -203,7 +203,7 @@ See [provider.rs](../runtime/src/provider.rs) for provider call limits and waits
 | `ORCH_LANE_PREFERENCE` | The `harness[@host]:model:effort` entries a lane launch walks (`orch-runtime lane walk`). |
 | `ORCH_LANE_OUTPUT` | `quiet` or `normal`: what a lane prints in its pane, stated in its brief. |
 | `ORCH_LANE_HOST` | The lane host: `local`, `claude-cloud` or a provider executable: [lane-host.md](../schemas/lane-host.md) § Host kinds. |
-| `ORCH_VALIDATE_HOST` | The host a `validate entry --host` run goes to, in `ORCH_LANE_HOST`'s forms: [lane-host.md](../schemas/lane-host.md) § Host selection. |
+| `ORCH_VALIDATE_HOST` | Enables host runs through `validate entry --host` and selects their host in `ORCH_LANE_HOST`'s forms. Unset, validation runs locally. See [lane-host.md](../schemas/lane-host.md) § Host selection. |
 | `ORCH_LANE_HOST_MAX_CALLS`, `ORCH_LANE_HOST_BUSY_WAIT_SECS` | The provider's long-call cap per home, and the seconds a call waits at it. A launch's `create`, `wait` and `start` wait up to their own bound instead: [lane-host.md](../schemas/lane-host.md) § Call bound. |
 | `ORCH_LANE_HOST_SHORT_MAX_CALLS`, `ORCH_LANE_HOST_SHORT_BUSY_WAIT_SECS` | The independent short-call cap and wait, so mailbox reads run while long calls wait. |
 | `ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S` | Seconds the provider's `accounts` verb may take. `0` asks for no bound. |

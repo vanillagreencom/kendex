@@ -15,7 +15,7 @@ use agent_runtime::{
 };
 use serde::Serialize;
 
-use super::files::StopRecord;
+use super::files::{HOST_TARGET, StopRecord, host_target_word};
 use super::{EXCUSED_FILE, MERGE_GROUP_CONTEXT_ENV, MERGE_GROUP_CONTEXT_FILE, MergeGroupContext};
 use super::{KILL_GRACE, apply, ci_env, item_of_run_dir, load};
 use crate::error::{Error, Result};
@@ -1482,8 +1482,7 @@ pub(super) fn host_ready(worktree: &Path, host: &str) -> Result<&'static str> {
     }
 }
 
-/// The provider's exit for a run the host's runtime refused to launch: the
-/// answer is final, so the executor asks no more.
+/// A final provider refusal. The executor asks no more steps.
 const HOST_REFUSED: i32 = 4;
 
 /// Whether a stop has been recorded on the run. A live host executor needs
@@ -1591,9 +1590,9 @@ fn release_host(run_dir: &Path) -> std::result::Result<(), String> {
 /// start recorded, which ends the unit's run and removes the unit. Only its
 /// `stopped` answer for this item and run is a stop, recorded as
 /// `host-released`; anything else is the cause it returns, leading
-/// `host-stop-failed`. The executor asks it at its own end even on a
-/// released run, since a call it had in flight when another stop was
-/// confirmed may have prepared the unit again.
+/// `host-stop-failed`. The executor also asks at its own end because
+/// older providers may allow a step in flight to prepare the unit after
+/// confirming another stop.
 #[allow(
     clippy::disallowed_methods,
     reason = "the host stop's one provider call, by the host this process's settings name"
@@ -1729,11 +1728,28 @@ pub fn execute_on_host(run_dir: &Path, host: &str, item: &str, clock: &dyn Clock
     let mut answered = clock.now();
     let mut fetched = false;
     let mut kept = None;
+    let mut target = String::new();
     while fs::symlink_metadata(&staged).is_err() {
         if stop_recorded(run_dir) {
             return end("host-run-stopped");
         }
-        let failed = match crate::provider::call(host, &argv, None, HOST_CALL_BOUND, HOST_TAG) {
+        let reply = crate::provider::call(host, &argv, None, HOST_CALL_BOUND, HOST_TAG);
+        if let Ok(out) = &reply
+            && matches!(out.status.code(), Some(0 | 3))
+            && let Ok(answer) = std::str::from_utf8(&out.stdout)
+            && let Some(reported) = answer
+                .split_whitespace()
+                .next()
+                .and_then(|word| word.strip_prefix("host="))
+                .filter(|value| host_target_word(value))
+            && reported != target
+        {
+            if let Err(error) = atomic(run_dir, HOST_TARGET, &format!("{reported}\n")) {
+                return end(&format!("host-target-unrecorded {error}"));
+            }
+            target = reported.to_owned();
+        }
+        let failed = match reply {
             // A full pool is this machine's wait, not the host's silence.
             Err(crate::provider::Failure::Busy { .. }) => {
                 answered = clock.now();
