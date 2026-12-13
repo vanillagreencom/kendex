@@ -2369,8 +2369,8 @@ struct PreviousAdmission {
 }
 
 impl PreviousAdmission {
-    /// Keep only the fields the writing admission changed. A lost sandbox
-    /// strands that admission, and the next attempt must judge it again.
+    /// Keep only the fields the writing admission changed so a launch that
+    /// fails to take up the retained sandbox can require admission again.
     fn changed(mut before: Document, after: &Document) -> Self {
         let remove = after
             .keys()
@@ -3817,11 +3817,17 @@ pub(super) fn record_launch_outcome(
             let kept =
                 record::field::<String>(path, &intent.extra, KEPT_ROOT)?.filter(|_| sandbox_kept);
             let lane = lane_doc_mut(path, doc, index)?;
-            if r.observation
+            let sandbox_absent = r
+                .observation
                 .as_ref()
                 .and_then(|o| o.get("cause"))
                 .and_then(Value::as_str)
-                == Some(WRITING_RELAUNCH_SANDBOX_ABSENT)
+                == Some(WRITING_RELAUNCH_SANDBOX_ABSENT);
+            // The hosted launch records a phase before asking for start or
+            // create. A failure before that point, including an unread
+            // inventory, leaves the next attempt responsible for both
+            // writing admission and finding the retained sandbox.
+            if (intent.phase.is_none() || sandbox_absent)
                 && let Some(previous) =
                     record::field::<PreviousAdmission>(path, &intent.extra, WRITING_RELAUNCH)?
             {
