@@ -2193,7 +2193,36 @@ esac
                 );
                 assert_eq!(repo.remote("ken-1"), previous, "{case}");
             }
-            repo.record(checked);
+            repo.record(checked.clone());
+            let bin = repo.root.join("bin-docs-diff");
+            fs::create_dir(&bin).unwrap();
+            // Let the shipped classifier emit its fallback for the prior proof's diff.
+            write_executable(
+                &bin.join("git"),
+                r#"#!/bin/sh
+if [ "$#" -eq 9 ] && [ "$1 $3 $4 $5 $6 $7" = '-C -c core.quotePath=false diff --name-only --no-renames' ] &&
+    [ "$2" = "$DOCS_REPO" ] && [ "$8" = "$DOCS_BASE" ] && [ "$9" = "$DOCS_HEAD" ]; then
+    exit 128
+fi
+PATH="$ORIGINAL_PATH" exec git "$@"
+"#,
+            );
+            let unread = push_command(&format!("{}:{path}", bin.display()))
+                .env("ORIGINAL_PATH", &path)
+                .env("DOCS_REPO", &repo.wt)
+                .env("DOCS_BASE", &landing)
+                .env("DOCS_HEAD", &previous)
+                .output()
+                .unwrap();
+            assert!(
+                refusal(&unread).starts_with("orch-runtime: validate-unreadable ")
+                    && stderr(&unread).contains("fallback: cause=unreadable-diff "),
+                "{}",
+                stderr(&unread)
+            );
+            assert_eq!(repo.read()["stages"], checked["stages"]);
+            assert_eq!(repo.remote("ken-1"), previous);
+
             let classifier = repo.root.join("failing-docs-classifier");
             write_executable(
                 &classifier,
