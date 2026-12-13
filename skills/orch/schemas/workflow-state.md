@@ -497,7 +497,7 @@ The retention is `ORCH_RECORD_RETENTION_DAYS` days past a record's stamp. [setti
 | Overseer handoff file, `handoffs/OVERSEER-HANDOFF.md` | The successor overseer, at [oversee-takeover.md § 1](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff). | None. |
 | Lane records, `lanes[]` | The watch, the close, the overseer, and every rollup of a lane's times. | Judged by the record's recorded end. |
 | Operation intents, `intents[]` | The watch, the effect journal and detached jobs. | [§ Prune](#prune). |
-| Lane status file, `tmp/lane-status-[ISSUE_ID].md` under the lane's `mail_root` | The overseer, through [oversee-reads.md § Bounded lane reads](../references/oversee-reads.md#bounded-lane-reads), and the watch. | Leaves with the lane's worktree. |
+| Lane status file, `tmp/lane-status-[ISSUE_ID].md` under the lane's `mail_root` | The overseer, through [oversee-reads.md § Bounded lane reads](../references/oversee-reads.md#bounded-lane-reads), and the watch. | [§ Item close-out](#item-close-out) preserves it until the worktree leaves. |
 | Lane mailbox, `tmp/lane-mail/[ISSUE_ID]/` | The lane and the overseer, through `lane-mail`, whose `--help` defines the envelope. | No retention removes it. |
 | Overseer mailbox, `tmp/lane-mail/overseer/` | The overseer, the owner relay and peers, through `lane-mail`. | Each retention pass runs `lane-mail compact --item overseer` before its prune. |
 | Overseer session rows in the overseer mailbox: `session-[SERVER_PID]-[PANE].jsonl` for a tmux pane, `session-hc-[HASH].jsonl` or `session-hc-managed-[HASH].jsonl` for an engine terminal | The watch, registration, adoption and succession. | [§ Prune](#prune). |
@@ -522,7 +522,7 @@ The records' rules, in the table's order:
 - The item's record can leave once every lane record of the item qualifies for pruning.
 - The fleet's first lane record stays because the report can read it for the fleet start.
 - Lane status file: its shape is [lane-launch.md § Lane directive](../references/lane-launch.md#lane-directive)'s.
-- Lane status file: the item's close-out removes one standing directly in the state directory.
+- Lane status file: [§ Item close-out](#item-close-out) states what the close preserves.
 - Lane mailbox: `worktree remove` moves it to the main checkout's `tmp/lane-mail/` (`worktree remove --help`).
 - Lane mailbox: the close-out archives it and removes nothing.
 - Overseer mailbox: a refused compaction fails the pass; the prune still runs.
@@ -617,6 +617,7 @@ The watch's own logs:
 These stay:
 
 - The item's lane mailbox, the fleet record and the watch's records.
+- The lane status file, `tmp/lane-status-[ITEM].md` in its worktree, including when a caller names that worktree's linked `tmp` as the state directory.
 - A caller's own entry whose name holds the key: a file that begins with `[ITEM]-` or `[ITEM]_`, and any other folder, such as `[ITEM]-final/` or `final-[ITEM]/`.
 - A lane's round artifacts, which live under its worktree's `tmp/` and leave with the worktree.
 
