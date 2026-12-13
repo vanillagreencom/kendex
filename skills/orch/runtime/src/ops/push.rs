@@ -3156,6 +3156,8 @@ struct ValidationBinding {
     direct: bool,
     declaration: PublicationValidation,
     tools: crate::validate::PublicationTools,
+    scope: crate::validate::PublicationScope,
+    ci_repository: Option<String>,
 }
 
 impl ValidationBinding {
@@ -3168,8 +3170,43 @@ impl ValidationBinding {
 
 struct WorkerBinding<'a> {
     handoff: bool,
-    expected: Option<&'a state::PublicationBindingId>,
+    expected: Option<&'a (
+        state::PublicationBindingId,
+        crate::validate::PublicationScope,
+    )>,
     direct: bool,
+    env: &'a Env,
+}
+
+fn publisher_scope(
+    settings: &Settings,
+    worktree: &Path,
+    comparison: (&str, &str),
+    direct: bool,
+    env: &Env,
+) -> Result<(
+    crate::validate::PublicationTools,
+    crate::validate::PublicationScope,
+    Option<String>,
+)> {
+    let tools = crate::validate::PublicationTools::read(settings, worktree)?;
+    let ci_repository = if direct {
+        None
+    } else {
+        crate::repo::publication_ci_repository(&settings.roots.project, &settings.roots.common)
+    };
+    let mut chosen = settings.clone();
+    chosen.scope_paths_cli.clone_from(&tools.scope_paths_cli);
+    let scope = crate::validate::PublicationScope::read(
+        &chosen,
+        &crate::validate::Scratch::new(env)?,
+        &settings.roots.project,
+        comparison,
+        &tools,
+        ci_repository.is_some(),
+        &mut String::new(),
+    )?;
+    Ok((tools, scope, ci_repository))
 }
 
 const BINDING_PREFIX: &str = "publication-binding-";
@@ -3189,7 +3226,7 @@ fn binding_folder(common: &Path, item: &str) -> Result<PathBuf> {
     reason = "the publisher creates one private validation handoff in its own scratch directory"
 )]
 fn write_binding(common: &Path, binding: &ValidationBinding) -> Result<PathBuf> {
-    let failed = || binding_refusal(&binding.item, "binding-unwritable");
+    let failed = || files::unread_value("publication-binding", "cause", "binding-unwritable");
     let folder = binding_folder(common, &binding.item)?;
     match fs::create_dir(&folder) {
         Ok(()) => (),
@@ -3300,11 +3337,14 @@ fn worker_candidate(
                 && stage.outcome == Some(state::StageOutcome::PassExcused)
         })
         .and_then(|stage| stage.exception);
-    let bound = binding.expected.map(|identity| proof::BoundWorker {
-        identity,
-        head: &candidate,
-        direct: binding.direct,
-    });
+    let bound = binding
+        .expected
+        .map(|(identity, scope)| proof::BoundWorker {
+            identity,
+            head: &candidate,
+            direct: binding.direct,
+            scope,
+        });
     let read = (!binding.direct || bound.is_some())
         .then(|| {
             crate::proof::run_at(
@@ -3341,8 +3381,13 @@ fn worker_candidate(
         let binding = binding
             .handoff
             .then(|| {
-                let tools =
-                    crate::validate::PublicationTools::read(&judgement.declaration, worktree)?;
+                let (tools, scope, ci_repository) = publisher_scope(
+                    &judgement.declaration,
+                    worktree,
+                    (&candidate, &base),
+                    binding.direct,
+                    binding.env,
+                )?;
                 write_binding(
                     &judgement.declaration.roots.common,
                     &ValidationBinding {
@@ -3354,6 +3399,8 @@ fn worker_candidate(
                         direct: binding.direct,
                         declaration: PublicationValidation::of(&judgement.declaration.validate),
                         tools,
+                        scope,
+                        ci_repository,
                     },
                 )
             })
@@ -3363,6 +3410,19 @@ fn worker_candidate(
             Ok(Some(path)) => {
                 field = path.to_string_lossy();
                 fields.push(("binding", &field));
+            }
+            Err(Error::ValidateValue {
+                read:
+                    read @ ("publication-tools" | "publication-classification" | "publication-binding"),
+                field: "cause",
+                value,
+            }) => {
+                fields.push(("binding-read", read));
+                fields.push(("binding-error", value));
+            }
+            Err(Error::ValidateUnreadable { read, .. }) => {
+                fields.push(("binding-read", read));
+                fields.push(("binding-error", "validate-unreadable"));
             }
             Err(error) => {
                 fields.push(("binding-error", error.key()));
@@ -3645,9 +3705,6 @@ fn run_resolved(
         worker
             .scope_paths_cli
             .clone_from(&expected.tools.scope_paths_cli);
-        if !expected.tools.still_matches(&worktree)? {
-            return Err(binding_refusal(&item, "binding-tools-changed"));
-        }
         let comparison = crate::validate::PinnedComparison {
             head: &expected.head,
             base_ref: &expected.base.reference,
@@ -3655,6 +3712,9 @@ fn run_resolved(
             binding: &id,
             direct: expected.direct,
             tools: &expected.tools,
+            publisher: &expected.publisher,
+            scope: &expected.scope,
+            repository: expected.ci_repository.as_deref(),
         };
         reply.validation = Some(crate::validate::entry::start_bound_publication(
             &worker,
@@ -4036,12 +4096,17 @@ fn run_resolved(
         {
             return Err(binding_refusal(&item, "binding-changed"));
         }
-        if crate::validate::PublicationTools::read(&judgement.declaration, &worktree)?
-            != expected.tools
-        {
-            return Err(binding_refusal(&item, "binding-tools-changed"));
+        let (_, scope, ci_repository) = publisher_scope(
+            &judgement.declaration,
+            &worktree,
+            (&expected.head, &expected.base.tip),
+            expected.direct,
+            env,
+        )?;
+        if scope != expected.scope || ci_repository != expected.ci_repository {
+            return Err(binding_refusal(&item, "binding-scope-changed"));
         }
-        Some(expected.identity(file)?)
+        Some((expected.identity(file)?, scope))
     } else {
         None
     };
@@ -4126,6 +4191,7 @@ fn run_resolved(
                     && settings.roots.common == worktree_roots.common,
                 expected: expected.as_ref(),
                 direct: delivery,
+                env,
             },
         )?;
     }

@@ -75,6 +75,14 @@ pub(crate) fn publication_base(project: &Path, dir: &Path) -> Result<String, Unr
     )
 }
 
+/// Bound CI uses the public GitHub identity of the target checkout's
+/// effective origin. Other forges and local origins cannot confirm it.
+pub(crate) fn publication_ci_repository(project: &Path, target_common: &Path) -> Option<String> {
+    origin(&resolver(project), target_common)
+        .ok()
+        .map(|repository| repository.to_ascii_lowercase())
+}
+
 /// The repository a lane works in: the one its record names, else the
 /// fleet's own, the checkout at `project`. A hosted lane's worktree is on
 /// the provider's disk, so a lane's repository is never read from it.

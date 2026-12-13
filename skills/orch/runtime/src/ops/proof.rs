@@ -421,6 +421,7 @@ pub(crate) struct BoundWorker<'a> {
     pub identity: &'a crate::state::PublicationBindingId,
     pub head: &'a str,
     pub direct: bool,
+    pub scope: &'a crate::validate::PublicationScope,
 }
 
 fn worker_result(
@@ -459,7 +460,9 @@ fn worker_result(
                     proof.tree == tree
                         && proof.reused.is_none()
                         && proof.publication_binding.as_ref() == binding.map(|bound| bound.identity)
-                        && binding.is_none_or(|bound| proof.head == bound.head)
+                        && binding.is_none_or(|bound| {
+                            proof.head == bound.head && bound.scope.matches_proof(proof)
+                        })
                         && (selected(proof)
                             || deferred(proof)
                             || (binding.is_some_and(|bound| !bound.direct)

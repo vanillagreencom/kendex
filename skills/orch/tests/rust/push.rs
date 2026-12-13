@@ -2136,6 +2136,99 @@ esac
         assert_eq!(repo.remote("ken-1"), "");
     }
 
+    fn accept_bound_worker(repo: &Repo, round: &Value, run: &str) {
+        let round = round.as_str().unwrap();
+        let head = repo.head();
+        let command = || {
+            let mut call = isolated();
+            call.arg("--state-dir")
+                .arg(&repo.state)
+                .current_dir(&repo.wt);
+            call
+        };
+        let write = command()
+            .args(["dev-return", "write", "--worktree"])
+            .arg(&repo.wt)
+            .args([
+                "--issue",
+                &repo.item,
+                "--round-id",
+                round,
+                "--kind",
+                "implement",
+                "--branch",
+                "ken-1",
+                "--commit",
+                &head,
+                "--validate",
+                "pass",
+                "--validate-run-dir",
+                run,
+                "--no-summary",
+                "--no-labels",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(exit(&write), Some(0), "{}", stderr(&write));
+        let checked = command()
+            .args(["dev-return", "check", "--worktree"])
+            .arg(&repo.wt)
+            .args(["--issue", &repo.item, "--round-id", round])
+            .output()
+            .unwrap();
+        let accepted = result(&checked);
+        assert_eq!(accepted["verdict"], "accept", "{accepted}");
+        let receipt: Value =
+            serde_json::from_slice(&fs::read(accepted["path"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(receipt["commit"], head);
+        assert_eq!(receipt["validate"], "pass");
+        assert!(git(&repo.wt, &["status", "--porcelain"]).is_empty());
+
+        // The ordinary implementation proof does not cover a scoped local
+        // selector. The publication retry checks its own bound evidence.
+        let tree = git(&repo.wt, &["rev-parse", "HEAD^{tree}"]);
+        let ordinary = command()
+            .args([
+                "read-proof",
+                "--item",
+                &repo.item,
+                "--need",
+                "round",
+                "--tree",
+                &tree,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(result(&ordinary)["proof"], "missing");
+        assert_eq!(
+            exit(&repo.op(json!({"op":"accept-result","round_id":round,"outcome":"pass"}))),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn an_unreadable_publisher_classifier_names_the_missing_binding_input() {
+        let repo = Repo::new("KEN-1", "");
+        repo.link_agents();
+        repo.record(json!({}));
+        let missing = repo.main.join("tmp/uninstalled/harness-only");
+        let out = repo.op_env(
+            &repo.item,
+            &json!({"op":"record-push","mode":"branch","worktree":repo.wt}),
+            &[
+                ("DEV_VALIDATE_SELECTION_CMD", "true"),
+                ("DEV_VALIDATE_CI_CONTEXT", "Fixture CI"),
+                ("CHANGE_SCOPE_PATHS_CLI", missing.to_str().unwrap()),
+            ],
+        );
+        let line = refusal(&out);
+        assert!(
+            line.contains("binding-read=publication-tools binding-error=classifier-unreadable"),
+            "{line}"
+        );
+        assert!(!line.contains(" binding="));
+    }
+
     #[test]
     fn an_admitted_publication_worker_uses_the_publishers_pinned_declaration() {
         let repo = Repo::new("KEN-1", "");
@@ -2150,10 +2243,29 @@ esac
         );
         let head = repo.head();
         let base = repo.remote("main");
+        let tools = repo.main.join("tmp/publisher-tools");
+        let docs_reader = tools.join("harness-only");
+        fs::create_dir_all(&tools).unwrap();
+        write_executable(
+            &docs_reader,
+            format!(
+                "#!/bin/sh\nif test -f \"$0.fail\"; then echo 'private fixture reader error' >&2; exit 7; fi\nexec '{}' \"$@\"\n",
+                repo.main
+                    .join(".agents/skills/change-scope/scripts/harness-only")
+                    .display()
+            ),
+        );
+        let policy = tools.join("class-policy");
+        fs::write(&policy, "change_class=standard\n").unwrap();
+        write_executable(
+            &tools.join("change-scope"),
+            "#!/bin/sh\nwhile test \"$1\" != --base; do shift; done\nprintf 'base-rev: %s\\n' \"$2\" >&2\ncat \"${0%/*}/class-policy\"\n",
+        );
         let selector = "printf '%s %s\\n' \"$DEV_VALIDATE_BASE\" \"$DEV_VALIDATE_SCOPED\" >> tmp/selector-runs; printf 'selection=subset\\nvalidate: lanes=docs selection=subset\\n'";
         let publisher_env = [
             ("DEV_VALIDATE_SELECTION_CMD", selector),
             ("DEV_VALIDATE_CI_CONTEXT", "Publisher CI"),
+            ("CHANGE_SCOPE_PATHS_CLI", docs_reader.to_str().unwrap()),
         ];
         let push = json!({"op":"record-push","mode":"branch","worktree":repo.wt});
         let out = repo.op_env(&repo.item, &push, &publisher_env);
@@ -2190,6 +2302,22 @@ esac
         assert!(refusal(&dirty).contains("read=publication-snapshot"));
         assert!(refusal(&dirty).contains("cause=tree-changed"));
         fs::write(repo.wt.join("note.md"), "note\n").unwrap();
+        fs::write(&policy, "change_class=small\n").unwrap();
+        let changed = worker(&admission["run_id"], &[]);
+        assert!(
+            refusal(&changed).contains("read=publication-classification cause=scope-changed"),
+            "{}",
+            stderr(&changed)
+        );
+        fs::write(&policy, "change_class=standard\n").unwrap();
+        let failed_reader = tools.join("harness-only.fail");
+        fs::write(&failed_reader, "").unwrap();
+        let unread = worker(&admission["run_id"], &[]);
+        assert!(
+            refusal(&unread).contains("read=publication-classification cause=docs-reader-exit")
+        );
+        assert!(!stderr(&unread).contains("private fixture reader error"));
+        fs::remove_file(&failed_reader).unwrap();
         assert!(!repo.wt.join("tmp/selector-runs").exists());
         let unused = repo.wt.join("tmp/uninstalled/harness-only");
         let start = result(&worker(
@@ -2234,6 +2362,11 @@ esac
             refusal(&repo.op_env(&repo.item, &retry, &publisher_env)).contains("cause=unproved")
         );
         retry["binding"] = json!(binding);
+        fs::write(&policy, "change_class=small\n").unwrap();
+        let changed = repo.op_env(&repo.item, &retry, &publisher_env);
+        assert!(refusal(&changed).contains("cause=binding-scope-changed"));
+        assert_eq!(repo.remote("ken-1"), "");
+        fs::write(&policy, "change_class=standard\n").unwrap();
         git(&repo.main, &["push", "-q", "origin", "main:another-base"]);
         for changed in [
             [
@@ -2267,12 +2400,34 @@ esac
         repo.link_agents();
         repo.record(json!({}));
         let base = repo.remote("main");
+        // Supply public repository identity to the reader without changing
+        // the fixture's local Git transport.
+        let which = program("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        let git_program = String::from_utf8(which.stdout).unwrap();
+        write_executable(
+            &repo.root.join("bin/git"),
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = -C ] && [ \"$2\" = '{}' ] && [ \"$3 $4 $5\" = 'remote get-url origin' ]; then\n  printf '%s\\n' https://github.com/publisher/r.git\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+                repo.main.display(),
+                git_program.trim()
+            ),
+        );
+        write_executable(
+            &repo.root.join("bin/gh"),
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = api ] && [ \"${{GH_HOST:-}}\" != github.com ]; then exit 77; fi\nexec '{}' \"$@\"\n",
+                support::fixtures().join("validate-gh/gh").display()
+            ),
+        );
         let replies = repo.root.join("gh.json");
         fs::write(&replies, json!({
             "repo view": {"text":"o/r\n"},
             "pr view --json": {"body":{"state":"OPEN","baseRefName":"main"}},
-            "repos/o/r/rules/branches/main?per_page=100&page=1": {"body":[{"type":"merge_queue"}]},
-            "repos/o/r/branches/main": {"body":{
+            "repos/publisher/r/rules/branches/main?per_page=100&page=1": {"body":[{"type":"merge_queue"}]},
+            "repos/publisher/r/branches/main": {"body":{
                 "commit":{"sha":base,"commit":{"committer":null}},"protected":false,
                 "protection":{"required_status_checks":{"contexts":[],"checks":[]}}
             }},
@@ -2294,10 +2449,6 @@ esac
             &repo.op(json!({"op":"record-validation-admission","round_id":round})),
         )["report"]
             .clone();
-        let gh = tool_path(&[
-            &support::fixtures().join("validate-gh"),
-            &repo.root.join("bin"),
-        ]);
         let log = repo.root.join("gh.log");
         let worker = repo.op_env_at(
             &repo.wt,
@@ -2305,7 +2456,7 @@ esac
             &json!({"op":"record-push","mode":"validate-publication",
             "worktree":repo.wt,"binding":binding,"round":round,"run_id":admission["run_id"]}),
             &[
-                ("PATH", &gh),
+                ("GH_HOST", "local-fixture.invalid"),
                 ("GH_FAKE_REPLIES", replies.to_str().unwrap()),
                 ("GH_FAKE_LOG", log.to_str().unwrap()),
             ],
@@ -2335,9 +2486,23 @@ esac
         );
         let start = orch_runtime::validate::files::RunFile::read(Path::new(run)).unwrap();
         assert_eq!(start.get("ci-fallback"), "class-uncovered");
+        let reads = fs::read_to_string(log).unwrap();
+        assert!(reads.contains("api repos/publisher/r/rules/branches/main"));
+        assert!(!reads.contains("api repos/o/r/"));
         assert_eq!(
             fs::read_to_string(repo.wt.join("tmp/selector-base")).unwrap(),
             format!("{base} false\n{base} true\n")
+        );
+        accept_bound_worker(&repo, &round, run);
+        let inert = repo.root.join("inert-worktree");
+        write_executable(&inert, "#!/bin/sh\nexit 18\n");
+        let mut retry = request;
+        retry["binding"] = json!(binding);
+        let mut env = publisher.to_vec();
+        env.push(("WORKTREE_CLI", inert.to_str().unwrap()));
+        assert_eq!(
+            result(&repo.op_env(&repo.item, &retry, &env))["push"]["exit"],
+            18
         );
     }
 
@@ -3606,11 +3771,26 @@ esac
             ("DEV_VALIDATE_SELECTION_CMD", selector),
             ("DEV_VALIDATE_CI_CONTEXT", "Publisher CI"),
         ];
-        let prepare = repo.op_env(
-            &repo.item,
-            &json!({"op":"record-push","mode":"prepare","worktree":repo.wt}),
-            &publisher,
+        let candidate = repo.head();
+        let stale = repo.remote("main");
+        let updated = repo.advance("moved-before-prepare");
+        git(
+            &repo.wt,
+            &["update-ref", "refs/remotes/origin/main", &stale],
         );
+        let prepare_request = json!({"op":"record-push","mode":"prepare","worktree":repo.wt});
+        let stale_prepare = result(&repo.op_env(&repo.item, &prepare_request, &publisher));
+        assert!(
+            stale_prepare["push"]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("worktree-push-base-conflict"),
+            "{stale_prepare}"
+        );
+        assert_eq!(repo.head(), candidate);
+        assert_eq!(repo.remote("main"), updated);
+        git(&repo.main, &["fetch", "-q", "origin"]);
+        let prepare = repo.op_env(&repo.item, &prepare_request, &publisher);
         let receipt = result(&prepare)["prepared"].clone();
         let mut publish = json!({"op":"record-push","mode":"publish","worktree":repo.wt,
             "branch":receipt["base"],"base":receipt["before"],"head":receipt["commit"]});
@@ -3655,10 +3835,7 @@ esac
             fs::read_to_string(repo.wt.join("tmp/direct-runs")).unwrap(),
             format!("{base} false\n{base} true\n")
         );
-        assert_eq!(
-            exit(&repo.op(json!({"op":"accept-result","round_id":round,"outcome":"pass"}))),
-            Some(0)
-        );
+        accept_bound_worker(&repo, &round, validation["run_dir"].as_str().unwrap());
         publish["binding"] = json!(binding);
         let sent = repo.op_env(&repo.item, &publish, &publisher);
         assert_eq!(result(&sent)["delivery"]["commit"], receipt["commit"]);

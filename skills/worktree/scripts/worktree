@@ -1933,8 +1933,8 @@ fetch_expected_push_base() ( # TRACKING_REF REFSPEC EXPECTED_OID CONFLICT_KEY
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  # The remote can write to fetch's stderr.
-  git_with_github_https_auth -C "$PROJECT_ROOT" fetch origin "$refspec" "${refspec%%:*}:$request_ref" >/dev/null 2>&1 || status=$?
+  # The pin covers the superproject. The remote can write to fetch's stderr.
+  git_with_github_https_auth -C "$PROJECT_ROOT" fetch --no-recurse-submodules origin "$refspec" "${refspec%%:*}:$request_ref" >/dev/null 2>&1 || status=$?
   if [[ "$status" != 0 ]]; then
     worktree_message push-base-fetch-failed "${tracking_ref#refs/remotes/} status=$status" "Could not fetch the expected base. Retry once origin is reachable." >&2
     return 1

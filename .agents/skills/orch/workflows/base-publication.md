@@ -81,7 +81,7 @@ The request publishes the exact prepared head through the worktree skill's pinne
 - It refuses a head that moved from `[PREPARED_HEAD]`, before validation and again after it.
 - It checks the prepared branch and tip against the publisher's current base before validation. Transport confirms the named base and tip with origin before sending.
 - A micro item takes the tier check first, which refuses any range that is not micro.
-- Where the selector gate applies, the trusted publisher requires an admitted local selector pass bound to the prepared head and base.
+- Where the selector gate applies, the trusted publisher checks the effective classification and changed paths and requires an admitted local selector pass bound to the prepared head and base.
 - With the selector gate open, the request runs local range validation. Where the consumer's committed policy runs the `git-hooks` stage, the armed commit chain stands in for a micro item's range validation.
 
 Route the reply:

@@ -588,7 +588,7 @@ pub(crate) fn start_bound_publication(
             error
         }
         error @ Error::ValidateValue {
-            read: "publication-snapshot",
+            read: "publication-snapshot" | "publication-classification" | "publication-tools",
             field: "cause",
             ..
         } => error,
