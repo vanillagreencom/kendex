@@ -760,6 +760,12 @@ impl CloseProgress<'_> {
     }
 }
 
+fn recorded_provider_close(intent: &Intent) -> Option<&str> {
+    intent.observation.as_ref()?["host_close"]
+        .as_str()
+        .filter(|line| hosted::close_receipt(&intent.target, line))
+}
+
 fn close_progress<'a>(members: &LaneMembers, intent: &'a Intent) -> CloseProgress<'a> {
     let Some(prior) = intent
         .observation
@@ -774,9 +780,7 @@ fn close_progress<'a>(members: &LaneMembers, intent: &'a Intent) -> CloseProgres
         stop: prior["host_stop"].as_str().filter(|line| {
             line.starts_with("stopped processes=") || line.starts_with("stop-skipped ")
         }),
-        close: prior["host_close"]
-            .as_str()
-            .filter(|line| hosted::close_receipt(&intent.target, line)),
+        close: recorded_provider_close(intent),
     }
 }
 
@@ -1930,6 +1934,11 @@ pub(super) fn reconcile_close(
             }
             hosted_absent(&mut operation, &lane, &mut observation);
             progress.carry(&mut observation);
+            // The listing settles provider teardown. Keep its earlier receipt
+            // even when a direct close had no dispatch proof to carry.
+            if let Some(receipt) = recorded_provider_close(intent) {
+                observation["host_close"] = json!(receipt);
+            }
         }
         let launches = launch_intents_of(run.engine.path, item)?;
         remove_local_grant_files(

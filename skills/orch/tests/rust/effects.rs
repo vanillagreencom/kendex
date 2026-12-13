@@ -1680,38 +1680,52 @@ printf '%s\n' main
 #[test]
 fn a_hosted_full_close_reconciles_with_its_provider_archive_receipt() {
     let item = "KEN-H";
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), "fleet");
-    let world = HostedLaunch::new(&server, dir.path(), json!({}));
-    world.plant_detached("exec true", json!({"list": {"stdout": ""}}));
-    let pane = tmux(
-        &server.socket,
-        &["new-window", "-d", "-P", "-F", "#{pane_id}"],
-    );
-    assert!(pane.status.success(), "{}", stderr(&pane));
-    let pane = String::from_utf8(pane.stdout).unwrap();
-    let pane = pane.trim();
-    let archive = "kept=/archives/KEN-H.bundle";
-    let mut fleet = interrupted_hosted_merge_close(&world, item);
-    fleet["lanes"][0]["launch"] = json!({"pane": pane, "server": server.pid});
-    let intent = &mut fleet["intents"][0];
-    intent["close_attempt"]["keys"]["keys"] =
-        json!([{"kind": "pane", "pane": pane, "server": server.pid}]);
-    intent["obligations"]["standing"] =
-        json!([{"kind": "pane", "pane": pane, "server": server.pid, "role": "harness"}]);
-    // The foreground close received its archive path but held on the window.
-    intent["observation"] = json!({"host_close": archive, "window": "unobservable"});
-    world.runner.write_fleet(&fleet);
+    for (case, named_merge) in [("named merge", true), ("direct ended", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let world = HostedLaunch::new(&server, dir.path(), json!({}));
+        world.plant_detached("exec true", json!({"list": {"stdout": ""}}));
+        let pane = tmux(
+            &server.socket,
+            &["new-window", "-d", "-P", "-F", "#{pane_id}"],
+        );
+        assert!(pane.status.success(), "{}", stderr(&pane));
+        let pane = String::from_utf8(pane.stdout).unwrap();
+        let pane = pane.trim();
+        let archive = "kept=/archives/KEN-H.bundle";
+        let mut fleet = interrupted_hosted_merge_close(&world, item);
+        fleet["lanes"][0]["launch"] = json!({"pane": pane, "server": server.pid});
+        if !named_merge {
+            fleet["lanes"][0]["viewer"] = json!(true);
+        }
+        let intent = &mut fleet["intents"][0];
+        if named_merge {
+            intent["close_attempt"]["keys"]["keys"] =
+                json!([{"kind": "pane", "pane": pane, "server": server.pid}]);
+        } else {
+            // A direct close-owned-resources with an ended ground has no merge proof.
+            let fields = intent.as_object_mut().unwrap();
+            for key in ["close_attempt", "checklist_pending", "cycle"] {
+                fields.remove(key);
+            }
+            intent["close"] = json!({"ground": "ended", "source": "review-finished"});
+        }
+        intent["obligations"]["standing"] =
+            json!([{"kind": "pane", "pane": pane, "server": server.pid, "role": "harness"}]);
+        // The foreground close received its archive path but held on the window.
+        intent["observation"] = json!({"host_close": archive, "window": "unobservable"});
+        world.runner.write_fleet(&fleet);
 
-    let ended = tmux(&server.socket, &["kill-pane", "-t", pane]);
-    assert!(ended.status.success(), "{}", stderr(&ended));
-    let report = world.runner.reconcile_one();
-    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
-    assert_eq!(
-        report["intent"]["observation"]["host_close"], archive,
-        "{report}"
-    );
-    assert_eq!(world.verbs(), ["list"], "{report}");
+        let ended = tmux(&server.socket, &["kill-pane", "-t", pane]);
+        assert!(ended.status.success(), "{}", stderr(&ended));
+        let report = world.runner.reconcile_one();
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{case}: {report}");
+        assert_eq!(
+            report["intent"]["observation"]["host_close"], archive,
+            "{case}: {report}"
+        );
+        assert_eq!(world.verbs(), ["list"], "{case}: {report}");
+    }
 }
 
 #[test]
