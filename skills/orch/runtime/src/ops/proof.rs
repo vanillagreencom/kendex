@@ -105,8 +105,9 @@ impl Declaration {
                 .selector_cmd
                 .as_deref()
                 .filter(|_| self.ci_declared && !is_conflict_range(proof)),
-            // A range fallback with declared CI can serve the exact worker
-            // snapshot, which already has a bound head, tree and base.
+            (ConflictCoverage::Exact, _) if self.gates_publication() => {
+                self.admitted(Need::Submit, proof, Reach::Own)
+            }
             (ConflictCoverage::Exact, _) => self.admitted(Need::Round, proof, Reach::Own),
             (ConflictCoverage::Restacked, _) => self.admitted(Need::Restack, proof, Reach::Carried),
         };
@@ -118,6 +119,52 @@ impl Declaration {
     /// both a selector and a CI context are declared.
     pub fn gates_publication(&self) -> bool {
         self.ci_declared && self.selector_cmd.is_some()
+    }
+
+    fn selected_comparison<'a>(&self, proof: &'a Proof) -> Option<&'a str> {
+        proof.class_base.as_deref().filter(|from| {
+            proof.scoped
+                && self.selector_cmd.as_deref() == Some(proof.cmd.as_str())
+                && proof.finding_prefix == self.finding_prefix
+                && (proof.base.is_empty() || proof.base == *from)
+        })
+    }
+
+    /// A conflict selector proves only the candidate it compared with its pinned base.
+    pub(super) fn exact_conflict_selection(
+        &self,
+        stage: &Stage,
+        stages: &[Stage],
+        (head, tree, base): (&str, &str, &str),
+    ) -> bool {
+        self.gates_publication()
+            && admitted_worker_pass(stage).is_some_and(|proof| {
+                proof.head == head
+                    && proof.tree == tree
+                    && proof.base == base
+                    && self.selected_comparison(proof) == Some(base)
+            })
+            && !stages
+                .iter()
+                .any(|s| starts_at_or_after(s.start, stage.start) && unpassed_at(tree, s, &[]))
+    }
+
+    /// An unread selector can leave a complete local proof under the ordinary rules.
+    pub(super) fn complete_conflict_fallback(
+        &self,
+        stage: &Stage,
+        stages: &[Stage],
+        (head, tree, base): (&str, &str, &str),
+    ) -> bool {
+        self.gates_publication()
+            && admitted_worker_pass(stage).is_some()
+            && self.proves(stage, Need::Submit, Reach::Own, &[])
+            && row_of((0, stage)).is_some_and(|row| {
+                row.head == head
+                    && row.tree == tree
+                    && (whole(&row) || partial_base(&row) == Some(base))
+                    && !voided(stages, tree, &row, &[])
+            })
     }
 
     /// The narrowest mode the declaration names: what a `missing` answer
@@ -402,6 +449,16 @@ pub(super) fn starts_at_or_after(start: u64, pass_start: u64) -> bool {
     start >= pass_start
 }
 
+fn admitted_worker_pass(stage: &Stage) -> Option<&Proof> {
+    let proof = stage.proof.as_ref()?;
+    (stage.kind == StageKind::Validate
+        && stage.round_id.is_some()
+        && stage.end.is_some()
+        && stage.outcome == Some(StageOutcome::Pass)
+        && proof.reused.is_none())
+    .then_some(proof)
+}
+
 /// The admitted worker's result that authorizes publishing `tree` judged
 /// from `base`. A narrower comparison needs earlier proof of its tree.
 ///
@@ -411,7 +468,6 @@ pub(super) fn starts_at_or_after(start: u64, pass_start: u64) -> bool {
 fn worker_result(
     reader: &mut Reader<'_>,
     request: &ReadProof,
-    selector: &str,
     comparison_tree: &mut ComparisonTree<'_>,
 ) -> Option<Vec<ProofRow>> {
     let base = request.base.as_deref().filter(|base| !base.is_empty())?;
@@ -422,23 +478,9 @@ fn worker_result(
     let mut rows: Vec<_> = stages
         .iter()
         .enumerate()
-        .filter(|(_, stage)| {
-            stage.kind == StageKind::Validate
-                && stage.round_id.is_some()
-                && stage.end.is_some()
-                && stage.outcome == Some(StageOutcome::Pass)
-        })
         .filter_map(|(index, stage)| {
-            let proof = stage
-                .proof
-                .as_ref()
-                .filter(|proof| proof.reused.is_none())?;
-            let selected = proof.class_base.as_deref().filter(|from| {
-                proof.scoped
-                    && proof.cmd == selector
-                    && proof.finding_prefix == reader.declaration.finding_prefix
-                    && (proof.base.is_empty() || proof.base == *from)
-            });
+            let proof = admitted_worker_pass(stage)?;
+            let selected = reader.declaration.selected_comparison(proof);
             let comparisons = [selected, proof.queue_deferred.as_deref()];
             let mut row = row_of((index, stage))?;
             row.worker_pass = true;
@@ -532,13 +574,16 @@ fn is_conflict_range(proof: &Proof) -> bool {
         && proof.ci_fallback.as_deref() == Some(crate::validate::RANGE_WORKER)
 }
 
-pub(super) fn conflict_pass(stage: &Stage) -> Option<&Proof> {
+pub(super) fn is_conflict_local_selection(stage: &Stage) -> bool {
+    stage.proof.as_ref().is_some_and(|proof| {
+        matches!(proof.mode, ValidateMode::Full | ValidateMode::Range)
+            && proof.scoped
+            && proof.ci_fallback.as_deref() == Some("class-uncovered")
+    })
+}
+
+pub(super) fn conflict_attempt(stage: &Stage) -> Option<&Proof> {
     let proof = stage.proof.as_ref()?;
-    let scoped = if proof.mode == ValidateMode::Ci {
-        proof.scoped
-    } else {
-        local_pass_scope(proof)
-    };
     (stage.kind == StageKind::Validate
         && stage.end.is_some()
         && stage.outcome == Some(StageOutcome::Pass)
@@ -546,9 +591,18 @@ pub(super) fn conflict_pass(stage: &Stage) -> Option<&Proof> {
         && !proof.head.is_empty()
         && !proof.tree.is_empty()
         && !proof.cmd.is_empty()
-        && proof.reused.is_none()
-        && scoped)
-        .then_some(proof)
+        && proof.reused.is_none())
+    .then_some(proof)
+}
+
+pub(super) fn conflict_pass(stage: &Stage) -> Option<&Proof> {
+    conflict_attempt(stage).filter(|proof| {
+        if proof.mode == ValidateMode::Ci {
+            proof.scoped
+        } else {
+            local_pass_scope(proof)
+        }
+    })
 }
 
 /// Admit the original run for a conflict reuse. Git equivalence and newer
@@ -700,13 +754,8 @@ pub(crate) fn read_with_bound_run<'a>(
     // conflict pass leaves required CI pending and authorizes nothing.
     if matches!(r.need, Need::Submit | Need::Restack)
         && declaration.gates_publication()
-        && let Some(selector) = declaration.selector_cmd.as_deref()
-        && let Some(rows) = worker_result(
-            &mut reader,
-            r,
-            selector,
-            comparison_tree.unwrap_or(&mut |_, _| None),
-        )
+        && let Some(rows) =
+            worker_result(&mut reader, r, comparison_tree.unwrap_or(&mut |_, _| None))
     {
         return (answer(Verdict::Pending, rows, None), None);
     }

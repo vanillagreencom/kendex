@@ -48,8 +48,9 @@ Read when a workflow writes, checks or recovers a round's completion artifact, o
 `--record` reports two fallbacks from the `start` record:
 
 - `class-fallback=` names why the change class fell back to the whole battery: `base-unresolved`, `worktree-unrecorded`, `classifier-absent`, `classifier-unreadable`, `docs-reader-unreadable`, `docs-reader-exit`, or `docs-reader-absent:` with the cause.
-- `ci-fallback=` names why a `ci` request ran locally: `push-base`, `setting-empty`, `base-unresolved`, `class-uncovered`, `rules-unread`, `context-unrequired`, `selection-undeclared` or `selection-unread`. Only a record an earlier runtime wrote carries `pr-not-open`. It still reads as a decline.
+- `ci-fallback=` names why a `ci` request ran locally: `push-base`, `setting-empty`, `base-unresolved`, `class-uncovered`, `rules-unread`, `context-unrequired` or `selection-unread`. Earlier runtimes also wrote `pr-not-open`, which still reads as a decline, and `selection-undeclared`, which identifies a legacy conflict range worker.
   - `standard` and measured `trivial`, `micro`, and `small` satisfy the class check when classification succeeds and the change is not docs-only. Admission also requires the target's CI context and, for queue-only work, a required merge queue.
+- `ci-event=pull_request` is read from the run's `start` file. `--record` prints the event for `merge_group`.
 
 ## Receipt check answers
 
