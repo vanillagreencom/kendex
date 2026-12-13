@@ -4693,12 +4693,11 @@ impl World {
         self.head()
     }
 
-    /// A base whose settings put `notes.txt` on the trivial allowlist and
-    /// whose inventory a size is measured against: a round of `notes.txt`
-    /// is then trivial, a class CI never stands its checks down for.
+    /// A base with the inventory and path allowlist needed to measure a
+    /// change to `earlier.txt` or `notes.txt` as trivial.
     fn trivial_base(&self) -> String {
         let settings = fs::read_to_string(self.worktree.join("kendex.settings.toml")).unwrap();
-        let settings = format!("{settings}HARNESS_CI_TRIVIAL_PATHS = \"notes.txt\"\n");
+        let settings = format!("{settings}HARNESS_CI_TRIVIAL_PATHS = \"earlier.txt notes.txt\"\n");
         self.base_with(&[("kendex.settings.toml", &settings), (INVENTORY, "[]\n")])
     }
 }
@@ -4719,7 +4718,7 @@ fn ci_admission_reads_the_real_pr_reader_and_both_rule_sources_before_skipping_l
         ("setting-empty", "range", "setting-empty", ""),
         ("stacked", "range", "context-unrequired", ""),
         ("no-pr", "ci", "", ""),
-        ("class-trivial", "range", "class-uncovered", ""),
+        ("class-trivial", "ci", "", ""),
         ("class-standard-unmeasured", "ci", "", ""),
         ("class-docs", "range", "class-uncovered", ""),
         ("queue-required", "ci", "", ""),
@@ -5088,6 +5087,77 @@ fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories(
             "selection-unread",
         ),
     ]);
+}
+
+#[test]
+fn a_trivial_queue_only_publication_round_previews_the_pinned_paths_and_defers() {
+    let w = World::new();
+    w.base_with(&[("kendex.settings.toml", QUEUE_ONLY_SETTINGS)]);
+    let branch_base = w.trivial_base();
+    let base = w.commit("earlier.txt");
+    // The server sees the prepared base before the worker's cached ref.
+    let (path, replies, log) = ci_world_at(&w, "required", Some(&base));
+    git(&w.worktree, &["reset", "--hard", &base]);
+    let head = w.commit("notes.txt");
+    assert_eq!(
+        git(&w.worktree, &["diff", "--name-only", &branch_base, &head]),
+        "earlier.txt\nnotes.txt"
+    );
+    let admission = ok(&w.op(
+        &json!({"op":"record-validation-admission","round_id":ROUND}),
+        &[],
+    ));
+    let id = admission["report"]["run_id"].as_str().unwrap();
+    let extra = [
+        ("PATH", path.as_str()),
+        ("GH_FAKE_REPLIES", replies.as_str()),
+        ("GH_FAKE_LOG", log.as_str()),
+        ("GH_REPO", "o/r"),
+        ("ORCH_DELIVERY", "pr"),
+        ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+        ("DEV_VALIDATE_RANGE_CMD", "exit 1"),
+        ("EXPECTED_BASE", base.as_str()),
+        (
+            "DEV_VALIDATE_SELECTION_CMD",
+            r#"
+                set -e
+                test "$DEV_VALIDATE_SCOPED" = false
+                test "$DEV_VALIDATE_BASE" = "$EXPECTED_BASE"
+                test "$DEV_VALIDATE_CLASS" = trivial
+                test "$DEV_VALIDATE_CI_EVENT" = merge_group
+                cat "$DEV_VALIDATE_PATHS" > tmp/preview-paths
+                test "$(cat tmp/preview-paths)" = notes.txt
+                echo selection=subset
+            "#,
+        ),
+    ];
+    let out = w.local(
+        &["--run-id", id, "--validate-mode", "ci", "--base", &base],
+        &extra,
+    );
+    let dir = directory(&out);
+    let record = read_record(&w, &dir);
+    assert_eq!(field(&record, "validate-mode"), "ci", "{record}");
+    assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
+    assert_eq!(field(&record, "ci-fallback"), "", "{record}");
+    assert_eq!(field(&record, "verdict"), "pending", "{record}");
+    assert_eq!(field(&record, "scoped"), "", "{record}");
+    assert_eq!(field(&record, "selection"), "subset", "{record}");
+    assert_eq!(w.wait_closed(&dir)["job"]["runner"], "none");
+    assert_eq!(run_file(&dir, "paths"), "notes.txt\n");
+    assert_eq!(
+        fs::read_to_string(w.worktree.join("tmp/preview-paths")).unwrap(),
+        run_file(&dir, "paths")
+    );
+    let tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
+    let proof = w.read_proof(
+        &[
+            "--need", "submit", "--tree", &tree, "--head", &head, "--base", &base,
+        ],
+        &extra,
+    );
+    assert_eq!(proof["proof"], "pending", "{proof}");
+    assert!(worker_pass(&proof), "{proof}");
 }
 
 #[test]
@@ -6940,14 +7010,14 @@ fn every_start_asks_the_ci_admission_before_its_selection_and_scopes_an_all_ci_d
         (
             "full",
             "all-red",
-            "no-pr",
+            "no-pr-no-queue",
             "trivial",
             ("full", "true", "class-uncovered", "FAILING"),
         ),
         (
             "full",
             "all",
-            "no-pr",
+            "no-pr-no-queue",
             "trivial",
             ("full", "true", "class-uncovered", "pass"),
         ),
@@ -6956,7 +7026,7 @@ fn every_start_asks_the_ci_admission_before_its_selection_and_scopes_an_all_ci_d
             "all",
             "required",
             "trivial",
-            ("full", "true", "class-uncovered", "pass"),
+            ("ci", "true", "", "pending"),
         ),
         (
             "full",
@@ -6985,6 +7055,7 @@ fn every_start_asks_the_ci_admission_before_its_selection_and_scopes_an_all_ci_d
         let w = World::new();
         let (path, replies, log) = ci_world(&w, world);
         let mut base = if fixture == "trivial" {
+            w.base_with(&[("kendex.settings.toml", QUEUE_ONLY_SETTINGS)]);
             w.trivial_base()
         } else {
             w.base_with(&[])
