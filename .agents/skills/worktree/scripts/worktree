@@ -964,29 +964,32 @@ restack_recovery_hint() {
 # Each path the park changed must hold the park's whole tree entry at the
 # local head, so a later edit of a parked path goes to the manual route.
 park_content_carried() ( # WT PARK LOCAL_HEAD
-  local wt="$1" park="$2" head="$3" parents="" parent="" scratch="" path="" name="" rc=0
+  local wt="$1" park="$2" head="$3" parents="" parent="" commits="" scratch="" path="" rc=0
   local -a history=(git_stored_history --no-lazy-fetch -C "$wt") parked=()
   # Plumbing compares mode, type and object id, and reads no diff.* config or
   # .gitmodules ignore setting that could hide an entry.
   local -a entries=(--literal-pathspecs diff-tree -r -z --name-only --no-renames --ignore-submodules=none)
+  # A UTF-8 locale makes read lose a name that ends mid-character, or the
+  # name after it.
+  export LC_ALL=C
   parents="$("${history[@]}" rev-list --parents -n 1 "$park")" || return 1
   parent="${parents#"$park "}"
   [[ "$parent" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ && "$parent" != "$park" ]] || return 1
   "${history[@]}" merge-base --is-ancestor "$parent" "$head" || return 1
   "${history[@]}" merge-base --is-ancestor "$park" "$head" || rc=$?
   [[ "$rc" == 1 ]] || return 1
+  # A predecessor reached only through a merged side branch is not this
+  # branch's rebuild of the park.
+  commits="$("${history[@]}" rev-list --first-parent --ancestry-path "$parent..$head")" || return 1
+  [[ "${commits%%$'\n'*}" == "$head" ]] || return 1
   scratch="$(mktemp -d "${TMPDIR:-/tmp}/worktree-park.XXXXXX")" || return 1
   trap 'rm -rf -- "${scratch:?}"' EXIT
   "${history[@]}" "${entries[@]}" "$parent" "$park" >"$scratch/parked" || return 1
   while IFS= read -r -d '' path; do parked+=("$path"); done <"$scratch/parked"
   ((${#parked[@]})) || return 1
-  "${history[@]}" "${entries[@]}" "$park" "$head" -- "${parked[@]}" >"$scratch/changed" || return 1
-  # A pathspec also matches entries beneath it that the park did not change.
-  while IFS= read -r -d '' name; do
-    for path in "${parked[@]}"; do
-      [[ "$name" != "$path" ]] || return 1
-    done
-  done <"$scratch/changed"
+  # Any entry at or under a parked path differs from the park, including a
+  # directory that replaced a file the park deleted.
+  "${history[@]}" "${entries[@]}" --quiet "$park" "$head" -- "${parked[@]}"
 )
 
 park_recovery_refused() { # CAUSE DETAIL [EXPLANATION]

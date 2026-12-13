@@ -200,6 +200,10 @@ commit_wt() {
   git -C "$WT" commit -q -m "wt: $file"
 }
 
+# A tracked name whose last byte opens a two-byte UTF-8 sequence. It sorts
+# last, where a UTF-8 read of the park's name list drops it.
+PARK_INCOMPLETE_NAME=$'z\xC3'
+
 park_file() {
   printf '%s\n' "$1" line2 line3 line4 line5 line6 line7 line8 "$2"
 }
@@ -248,6 +252,11 @@ build_park() {
   printf 'feature\n' >"$WT/feature.txt"
   git -C "$WT" add file.txt feature.txt
   [[ "$variant" != mode ]] || git -C "$WT" update-index --chmod=+x -- other.txt
+  [[ "$variant" != removal ]] || git -C "$WT" rm -q other.txt
+  if [[ "$variant" == incomplete-utf8 ]]; then
+    printf 'parked\n' >"$WT/$PARK_INCOMPLETE_NAME"
+    git -C "$WT" add -- "$PARK_INCOMPLETE_NAME"
+  fi
   [[ "$variant" != submodule ]] ||
     git -C "$WT" update-index --cacheinfo "160000,$(printf 'new\n' | git -C "$WT" hash-object -w --stdin),sub"
   git -C "$WT" commit -qm 'park'
@@ -386,6 +395,27 @@ step() {
       commit_wt feature.txt feature
       ;;
     park-metadata) build_park metadata ;;
+    # The rebuild omits the parked file, and the command runs under the
+    # locale whose read would drop its name.
+    park-incomplete-utf8)
+      build_park incomplete-utf8
+      rm -- "${WT:?}/$PARK_INCOMPLETE_NAME"
+      FIXTURE_LC_ALL=C.UTF-8
+      ;;
+    park-removal-directory)
+      build_park removal
+      mkdir "$WT/other.txt"
+      commit_wt other.txt/child child
+      ;;
+    # The park reverts the predecessor's edit. The branch holds the reverted
+    # bytes, but reaches the predecessor only through a merged side commit.
+    park-revert-side-merge)
+      build_park revert
+      git -C "$WT" reset -q --hard "$PRE1^"
+      commit_wt feature.txt feature
+      git -C "$WT" merge -q -s ours --no-edit \
+        "$(git -C "$WT" commit-tree "$PRE1^{tree}" -p "$PRE1" -m 'side commit after the predecessor')"
+      ;;
     park-foreign-lease|park-own-lease)
       local lease_owner=other
       # orch claims the lease with the issue in the caller's spelling.
@@ -649,7 +679,7 @@ build() {
   MAIN="$ROOT/main"
   WT="$ROOT/trees/$ISSUE"
   PRE="" PRE1="" BASE="" END="" EXTERNAL="" UNEXPECTED="" RESTACKED="" AMENDED=""
-  FIXTURE_LIVE_RUNTIME="" FIXTURE_WORKTREE_SCRIPT=""
+  FIXTURE_LIVE_RUNTIME="" FIXTURE_WORKTREE_SCRIPT="" FIXTURE_LC_ALL=""
   GH_STUB_STATE="$ROOT/gh-state"
   export GH_STUB_STATE
   unset GH_STUB_FAIL PARK_ORIGIN PARK_CASE PARK_NEW_OID
@@ -795,7 +825,7 @@ run() {
       @park) argv[i]="$PRE" ;;
     esac
   done
-  (cd "$MAIN" && ORCH_RUNTIME_BINARY="${FIXTURE_LIVE_RUNTIME:-${ORCH_RUNTIME_BINARY:-}}" \
+  (cd "$MAIN" && { [[ -z "$FIXTURE_LC_ALL" ]] || export LC_ALL="$FIXTURE_LC_ALL"; } && ORCH_RUNTIME_BINARY="${FIXTURE_LIVE_RUNTIME:-${ORCH_RUNTIME_BINARY:-}}" \
     "${FIXTURE_WORKTREE_SCRIPT:-$WORKTREE_SCRIPT}" "${argv[@]}" >"$ROOT/out" 2>"$ROOT/err") || rc=$?
   printf 'rc=%s out=%s err=%s ' "$rc" "$(alias_text <"$ROOT/out")" "$(alias_text <"$ROOT/err")"
   if [[ -n "$attempt" ]]; then
@@ -983,6 +1013,9 @@ a later edit of a rebuilt parked new file is refused|park park-feature-edited|re
 a rebuild without the parked mode change is refused|park-mode|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
 an ignore-all submodule setting cannot hide a gitlink the rebuild kept at its old pointer|park-submodule|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=3 dirty=- tree=.gitmodules:[submodule "sub"],feature.txt:feature,file.txt:parked,other.txt:orig,sub:old restack=- remote=pre map=-
 a parked revert reached only through a merged parent or the base is refused|park-revert-merged|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:before,other.txt:orig restack=- remote=pre map=-
+a rebuild that omits a parked name ending mid-character is refused under a UTF-8 locale|park-incomplete-utf8|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
+a directory at a path the park deleted is refused|park-removal-directory|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt/child:child restack=- remote=pre map=-
+a head holding the park is refused when it reaches the predecessor only through a merged side commit|park-revert-side-merge|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:orig,other.txt:orig restack=- remote=pre map=-
 a newline cannot prove a park that lacked a final newline|park-missing-newline-proof|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
 exact binary, mode and deletion changes carry a park|park-metadata|recover-park topic @park|0|park|-|engine=none branch=topic head=end ahead=3 dirty=- tree=.gitattributes:binary.dat binary,binary.dat:parked,feature.txt:feature,file.txt:parked,mode.txt:mode restack=- remote=- map=-
 a live foreign lease refuses park recovery by path|park park-foreign-lease|recover-park @wt @park|75|-|park-foreign|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:parked,other.txt:orig restack=- remote=pre map=-
