@@ -406,6 +406,138 @@ fn exit(out: &Output) -> Option<i32> {
     out.status.code()
 }
 
+mod numbered_branch {
+    use super::*;
+
+    #[test]
+    fn publication_matches_the_numbered_pull_requests_live_head() {
+        let native_git = program("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        assert!(native_git.status.success());
+        let native_git = agent_runtime::host::stdout_text(&native_git);
+        let url = "https://github.com/o/r.git";
+        let other = "https://github.com/o/other.git";
+        for (row, head_repo, head_branch, cause) in [
+            ("linked", Some("O/R"), "ken-1", None),
+            ("main", Some("o/r"), "ken-1", None),
+            (
+                "fork",
+                Some("fork/r"),
+                "ken-1",
+                Some("pr-head-repo-mismatch"),
+            ),
+            ("deleted", None, "ken-1", Some("pr-head-repo-missing")),
+            (
+                "wrong-branch",
+                Some("o/r"),
+                "ken-2",
+                Some("pr-branch-mismatch"),
+            ),
+            (
+                "push-url",
+                Some("o/r"),
+                "ken-1",
+                Some("push-destination-mismatch"),
+            ),
+        ] {
+            let repo = Repo::new("KEN-1", "");
+            let worktree = if row == "main" {
+                git(&repo.wt, &["switch", "--detach"]);
+                git(&repo.main, &["switch", "ken-1"]);
+                repo.record(json!({"worktree": repo.main}));
+                &repo.main
+            } else {
+                &repo.wt
+            };
+            let landed = git(worktree, &["rev-parse", "HEAD"]);
+            let origin = repo.root.join("origin.git");
+            let bin = repo.root.join("bin");
+            git(&repo.main, &["remote", "set-url", "origin", url]);
+            if row == "push-url" {
+                git(
+                    &repo.main,
+                    &["remote", "set-url", "--add", "--push", "origin", url],
+                );
+                git(
+                    &repo.main,
+                    &["remote", "set-url", "--add", "--push", "origin", other],
+                );
+            }
+            // Leave endpoint discovery on real Git configuration. Substitute
+            // the bare fixture only when Git opens the transport.
+            write_executable(
+                &bin.join("git"),
+                format!(
+                    r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    push|ls-remote) exec '{native_git}' -c 'url.{origin}.insteadOf={url}' -c 'url.{origin}.insteadOf={other}' "$@" ;;
+    get-url) break ;;
+  esac
+done
+exec '{native_git}' "$@"
+"#,
+                    origin = origin.display(),
+                ),
+            );
+            let response = json!({
+                "number": 42, "state": "open", "title": "Fix", "body": null,
+                "merged_at": null, "merge_commit_sha": null, "author_association": "OWNER",
+                "head": {
+                    "sha": landed, "ref": head_branch,
+                    "repo": head_repo.map(|name| json!({
+                        "full_name": name, "owner": {"login": name.split_once('/').unwrap().0, "type": "User"},
+                    })),
+                },
+                "base": {"ref": "main", "sha": git(&repo.main, &["rev-parse", "main"])},
+                "user": null,
+            });
+            fs::write(bin.join("pull.json"), response.to_string()).unwrap();
+            write_executable(
+                &bin.join("gh"),
+                r#"#!/bin/sh
+root=${0%/*}
+[ "$*" = 'api repos/o/r/pulls/42' ] && [ "$GH_HOST" = github.com ] || exit 4
+printf '%s\n' "$*" >> "$root/gh.calls"
+cat "$root/pull.json"
+"#,
+            );
+            let out = repo.op(json!({
+                "op": "record-push", "mode": "branch", "worktree": worktree,
+                "pr_number": 42, "args": ["--no-rebase"],
+            }));
+            let actual = git(
+                &repo.root,
+                &["ls-remote", origin.to_str().unwrap(), "refs/heads/ken-1"],
+            );
+            let result = result(&out);
+            if let Some(cause) = cause {
+                assert_eq!(exit(&out), Some(1), "{row}: {result}");
+                assert_eq!(result["attempt"]["outcome"], "not-landed", "{row}");
+                let diagnostic = result["push"]["stderr"].as_str().unwrap();
+                assert!(
+                    diagnostic.contains("push-pr-binding:"),
+                    "{row}: {diagnostic}"
+                );
+                assert!(diagnostic.contains(cause), "{row}: {diagnostic}");
+                assert!(actual.is_empty(), "{row}: {actual}");
+            } else {
+                assert_eq!(exit(&out), Some(0), "{row}: {result}");
+                assert_eq!(result["attempt"]["commit"], landed, "{row}");
+                assert_eq!(result["attempt"]["ref"], "refs/heads/ken-1", "{row}");
+                assert_eq!(actual, format!("{landed}\trefs/heads/ken-1"), "{row}");
+            }
+            assert_eq!(
+                fs::read_to_string(bin.join("gh.calls")).unwrap(),
+                "api repos/o/r/pulls/42\n",
+                "{row}"
+            );
+        }
+    }
+}
+
 mod push {
     use super::*;
 

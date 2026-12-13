@@ -79,7 +79,7 @@ The Owner column names the writer. An `op` request is `orch-runtime op --item [I
 | `rebase_map` | object | `record-push` | Pre-rebase SHA to post-rebase SHA, or `dropped`, read from the worktree's `kendex-rebase-map`. |
 | `restacks` | number | `record-push` | Restack hops reconciled. |
 | `restack_landing` | object | `record-push` | The guarded restack's starting commit, round and time. The push consumes it with the rebase map. |
-| `push_attempt` | object | `record-push` | The latest push attempt, written with its ID before the sender starts. |
+| `push_attempt` | object | `record-push` | The latest push attempt, written with its ID before the sender starts. A branch request with `pr_number` records `branch_pull: {number, worktree}` for its pre-send check against the live pull request. |
 | `push_attempt_history` | object | `record-push` | Prior attempts keyed by ID, available for explicit retry. |
 | `restack_skips` | object[] | `record-pr-progress` step `restack-skip` or `record-push` after confirmed conflict reuse | `{head, condition, validated_head, paths}` per skipped re-test. Conflict reuse adds `conflict: {base, run_dir}` with the published candidate's pinned base and the original validation's run directory. |
 | `pr_order` | string | `record-pr-progress` step `order` | When the lane opens its pull request: `review-first`, `open-first`, `open-first-returned`, `open-first-pushed`, `push-first`, `push-first-returned` or `push-first-pushed`. |
