@@ -89,6 +89,12 @@ Merge-mode exit codes:
   1    pr-merge: merge-method-unreadable cause=<base|rules|settings|queue>
        Nothing mutated: the base allows none of the accepted methods, or its
        method could not be read; see Merge method below.
+  1    pr-merge: consumer-notice-format pr=N expected=Consumer notice: none needed. or - Consumer notice for OWNER/REPO: NOTICE
+       In Callers, use the no-notice line or record a notice and receipt for each consumer.
+  1    pr-merge: consumer-notice-receipt-missing pr=N consumer=OWNER/REPO recipient=RECIPIENT
+       Record the named recipient's receipt in the live PR body's Callers section.
+  1    pr-merge: consumer-notice-body-unreadable pr=N
+       The live PR body could not be checked for consumer notice receipts.
   1    CLOSED (not merged) PR #N
        The PR is closed unmerged. Nothing was attempted.
 
@@ -1074,6 +1080,43 @@ queue_only_at() { # ROOT CLASSIFIER NOTES BASE HEAD
     esac
 }
 
+# GitHub's merge rules cannot read notice receipts. The PR body is the
+# publication workflow's record of peer delivery.
+consumer_notice_refusals() { # PR, reads the head/body snapshot on stdin
+    jq -r --arg pr "$1" '
+      def repo: "[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+";
+      def callers:
+        split("\n") | map(rtrimstr("\r") | sub("[ \t]+$"; ""))
+        | index("## Callers") as $start
+        | if $start == null then empty else .[$start + 1:] end
+        | (map(test("^#{1,2}([ \t]|$)")) | index(true)) as $end
+        | .[:$end];
+      def no_notice:
+        . == "Consumer notice: none needed." or test("^- Consumer notice: none needed\\.([ \t]|$)");
+      def receipt:
+        capture("^- Consumer notice receipt for (?<consumer>" + repo +
+          "): recipient=(?<recipient>" + repo + "|jarvis) id=(?<epoch>[0-9]+)-[0-9]+-[0-9]+ at=(?<at>[^ ]+)(?<offline> reader=offline)?$")
+        # lane-mail uses the same Unix second for the envelope time and ID.
+        | select((try (.epoch | tonumber | todateiso8601) catch "") == .at)
+        | .consumer |= ascii_downcase | .recipient |= ascii_downcase;
+
+      if (.body | type) != "string" then error("unreadable body") else .body end
+      | callers as $lines
+      | [$lines[] | capture("^- Consumer notice for (?<consumer>" + repo + "):") | .consumer] as $notices
+      | if ($notices | length) == 0 and (any($lines[]; no_notice) | not) then
+          "pr-merge: consumer-notice-format pr=\($pr) expected=Consumer notice: none needed. or - Consumer notice for OWNER/REPO: NOTICE"
+        else
+          [$lines[] | receipt] as $receipts
+          | ($notices | unique_by(ascii_downcase))[] as $consumer
+          | ($consumer | ascii_downcase) as $name
+          | [$receipts[] | select(.consumer == $name and (.recipient == $name or .recipient == "jarvis"))] as $matching
+          | select(all($matching[]; .offline != null))
+          | (if ($matching | length) > 0 then "jarvis" else $consumer end) as $recipient
+          | "pr-merge: consumer-notice-receipt-missing pr=\($pr) consumer=\($consumer) recipient=\($recipient)"
+        end
+    '
+}
+
 main() {
     local pr_num="" delete_branch=false
     local -a accepted=()
@@ -1207,15 +1250,24 @@ main() {
     # Resolve and guard the exact head before mutating merge state. This prevents
     # a review/CI race from queuing or merging a newer, unverified commit.
     # It prints nothing unless it refuses, so it keeps the arm's first line.
-    local expected_head="" current_head
+    local expected_head="" current_head merge_snapshot notice_refusals
     if [ "$dry_run" != true ]; then
-        if ! current_head=$(with_token "$token" gh pr view "$pr_num" --json headRefOid --jq '.headRefOid' 2>/dev/null) || [ -z "$current_head" ]; then
+        if ! merge_snapshot=$(with_token "$token" gh pr view "$pr_num" --json headRefOid,body 2>/dev/null) ||
+           ! current_head=$(jq -ser 'select(length == 1) | .[0].headRefOid | strings | select(length > 0)' <<<"$merge_snapshot" 2>/dev/null); then
             echo "BLOCKED PR #$pr_num — could not resolve exact head SHA for guarded merge" >&2
             exit 1
         fi
         expected_head="${supplied_head:-$current_head}"
         if [ "$current_head" != "$expected_head" ]; then
             echo "BLOCKED PR #$pr_num — prepared head changed before merge attempt (expected=$expected_head, actual=$current_head)" >&2; exit 1
+        fi
+        if ! notice_refusals=$(consumer_notice_refusals "$pr_num" <<<"$merge_snapshot" 2>/dev/null); then
+            printf 'pr-merge: consumer-notice-body-unreadable pr=%s\n' "$pr_num" >&2
+            exit 1
+        fi
+        if [ -n "$notice_refusals" ]; then
+            printf '%s\n' "$notice_refusals" >&2
+            exit 1
         fi
     fi
 
