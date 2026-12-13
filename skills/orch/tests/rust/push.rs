@@ -1969,6 +1969,7 @@ esac
             .collect::<String>();
         let (source_head, previous) = if prior_docs {
             git(&repo.wt, &["reset", "--hard", &landing]);
+            write_executable(&repo.wt.join("guide.md"), "# Guide\n");
             let first = commit(&repo.wt, "guide.md", "# Guide\n", "write a guide");
             let head = commit(&repo.wt, "notes.md", "# Notes\n", "write notes");
             (first, head)
@@ -2020,14 +2021,17 @@ esac
             ),
         ];
         let wt = repo.wt.to_str().unwrap();
-        let run = |args: &[&str]| {
-            let out = isolated()
+        let command = |args: &[&str]| {
+            let mut command = isolated();
+            command
                 .args(["--state-dir", repo.state.to_str().unwrap()])
                 .args(args)
                 .current_dir(&repo.wt)
-                .envs(env)
-                .output()
-                .unwrap();
+                .envs(env);
+            command
+        };
+        let run = |args: &[&str]| {
+            let out = command(args).output().unwrap();
             assert!(
                 out.status.success(),
                 "{args:?}: {}{}",
@@ -2193,7 +2197,40 @@ esac
                 );
                 assert_eq!(repo.remote("ken-1"), previous, "{case}");
             }
-            repo.record(checked);
+            repo.record(checked.clone());
+            let bin = repo.root.join("bin-docs-diff");
+            fs::create_dir(&bin).unwrap();
+            // Let the shipped classifier report failed comparison reads.
+            write_executable(
+                &bin.join("git"),
+                r#"#!/bin/sh
+if [ "$#" -eq 9 ] && [ "$1 $3 $4 $5 $6 $7" = '-C -c core.quotePath=false diff --name-only --no-renames' ] &&
+    [ "$2" = "$DOCS_REPO" ] && [ "$8" = "$DOCS_BASE" ] && [ "$9" = "$DOCS_HEAD" ]; then
+    exit 128
+fi
+if [ "$#" -eq 5 ] && [ "$1 $3 $4" = '-C cat-file blob' ] &&
+    [ "$2" = "$DOCS_REPO" ] && [ "$5" = "$DOCS_BLOB" ]; then
+    exit 128
+fi
+PATH="$ORIGINAL_PATH" exec git "$@"
+"#,
+            );
+            let unread = push_command(&format!("{}:{path}", bin.display()))
+                .env("ORIGINAL_PATH", &path)
+                .env("DOCS_REPO", &repo.wt)
+                .env("DOCS_BASE", &landing)
+                .env("DOCS_HEAD", &previous)
+                .output()
+                .unwrap();
+            assert!(
+                refusal(&unread).starts_with("orch-runtime: validate-unreadable ")
+                    && stderr(&unread).contains("fallback: cause=unreadable-diff "),
+                "{}",
+                stderr(&unread)
+            );
+            assert_eq!(repo.read()["stages"], checked["stages"]);
+            assert_eq!(repo.remote("ken-1"), previous);
+
             let classifier = repo.root.join("failing-docs-classifier");
             write_executable(
                 &classifier,
@@ -2215,6 +2252,43 @@ esac
             assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
             assert_eq!(sent["attempt"]["commit"], fixed);
             assert_eq!(repo.remote("ken-1"), fixed);
+
+            let settings = fs::read_to_string(repo.main.join("kendex.settings.toml")).unwrap();
+            let declared = commit(
+                &repo.main,
+                "kendex.settings.toml",
+                &format!("{settings}HARNESS_CI_DOCS_PATHS = \"guide.md\"\n"),
+                "declare guide as text",
+            );
+            let comparison = [
+                "read-proof",
+                "--item",
+                "KEN-1",
+                "--need",
+                "submit",
+                "--tree",
+                initial["proof"]["tree"].as_str().unwrap(),
+                "--head",
+                &previous,
+                "--base",
+                &declared,
+            ];
+            assert_eq!(result(&run(&comparison))["proof"], "missing");
+
+            let blob = git(&repo.wt, &["rev-parse", &format!("{previous}:guide.md")]);
+            let unread = command(&comparison)
+                .env("PATH", format!("{}:{path}", bin.display()))
+                .env("ORIGINAL_PATH", &path)
+                .env("DOCS_REPO", &repo.wt)
+                .env("DOCS_BLOB", blob)
+                .output()
+                .unwrap();
+            assert!(
+                refusal(&unread).starts_with("orch-runtime: validate-unreadable read=docs")
+                    && stderr(&unread).contains("fallback: cause=unreadable-docs-path"),
+                "{}",
+                stderr(&unread)
+            );
             return;
         }
 
@@ -2254,12 +2328,10 @@ esac
             assert_eq!(repo.remote("ken-1"), previous);
         }
 
-        // An older range pass over a sibling can prove that comparison's
-        // tree for an ordinary read, but cannot anchor this fix's push.
-        let tree = git(
-            &repo.wt,
-            &["rev-parse", &format!("{source_head}~1^{{tree}}")],
-        );
+        // The fix's comparison is on the branch, but the earlier range
+        // proof leads through a sibling with the same tree as an ancestor.
+        let ancestor = git(&repo.wt, &["rev-parse", &format!("{source_head}~1")]);
+        let tree = git(&repo.wt, &["rev-parse", &format!("{ancestor}^{{tree}}")]);
         assert_ne!(tree, previous_tree);
         assert_ne!(stage["proof"]["tree"], tree);
         let sibling = git(
@@ -2297,7 +2369,7 @@ esac
         earlier["proof"]["base"] = json!(landing);
         earlier["proof"]["class_base"] = json!(landing);
         stages.push(earlier);
-        repo.record(state);
+        repo.record(state.clone());
         let partial = push_command(&path)
             .env("DEV_VALIDATE_RANGE_CMD", "true")
             .output()
@@ -2309,6 +2381,31 @@ esac
             "{refused}"
         );
         assert_eq!(repo.remote("ken-1"), previous);
+        let read_proof = |head: &str, tree: &str| {
+            result(
+                &isolated()
+                    .args(["--state-dir", repo.state.to_str().unwrap()])
+                    .args([
+                        "read-proof",
+                        "--item",
+                        "KEN-1",
+                        "--need",
+                        "submit",
+                        "--head",
+                        head,
+                        "--tree",
+                        tree,
+                        "--base",
+                        &landing,
+                    ])
+                    .current_dir(&repo.wt)
+                    .envs(env)
+                    .env("DEV_VALIDATE_RANGE_CMD", "true")
+                    .output()
+                    .unwrap(),
+            )
+        };
+        let sibling_proof = read_proof(&previous, &previous_tree);
         repo.record(checked);
 
         let bin = repo.root.join("bin-proof-git");
@@ -2347,10 +2444,89 @@ esac
             assert_eq!(repo.remote("ken-1"), previous);
         }
 
-        let sent = result(&push(&path));
+        let fixed_tree = stage["proof"]["tree"].as_str().unwrap();
+        let original = read_proof(&fixed, fixed_tree);
+        assert_eq!(original["proof"], "pending");
+        assert_eq!(original["rows"][0]["worker_pass"], true);
+        assert_eq!(original["rows"][1]["head"], previous);
+
+        // Change only the older comparison's commit. The tree and the runs
+        // stay the same, and both recursive comparisons are now on the branch.
+        for proof in state["stages"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .filter_map(|stage| stage.get_mut("proof"))
+        {
+            if proof["base"] == sibling {
+                proof["base"] = json!(ancestor);
+                proof["class_base"] = json!(ancestor);
+            }
+            if proof["head"] == sibling {
+                proof["head"] = json!(ancestor);
+            }
+        }
+        repo.record(state);
+        let covered = read_proof(&fixed, fixed_tree);
+        let sent = push_command(&path)
+            .env("DEV_VALIDATE_RANGE_CMD", "true")
+            .output()
+            .unwrap();
+        let reply = support::reply(&sent);
+        assert_eq!(
+            (sibling_proof["proof"].as_str(), reply["ok"].as_bool()),
+            (Some("missing"), Some(true)),
+            "direct sibling proof: {sibling_proof}\nguarded ancestor push: {}",
+            stderr(&sent)
+        );
+        assert_eq!(covered["proof"], "pending");
+        assert_eq!(covered["rows"][0]["worker_pass"], true);
+        assert_eq!(covered["rows"][1]["head"], previous);
+        assert_eq!(covered["rows"][2]["head"], ancestor);
+        let sent = &reply["result"];
         assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
         assert_eq!(sent["attempt"]["commit"], fixed);
         assert_eq!(repo.remote("ken-1"), fixed);
+    }
+
+    #[test]
+    fn a_failed_comparison_does_not_hide_another_ancestor_with_the_same_tree() {
+        let repo = Repo::new(
+            "KEN-1",
+            "ORCH_DELIVERY = \"pr\"\nDEV_VALIDATE_CI_CONTEXT = \"CI\"\nDEV_VALIDATE_SELECTION_CMD = \"sh selector.sh\"\nDEV_VALIDATE_RANGE_CMD = \"true\"\n",
+        );
+        repo.link_agents();
+        let landing = repo.remote("main");
+        let first = repo.head();
+        let edited = commit(&repo.wt, "feature", "intermediate\n", "edit feature");
+        let restored = commit(&repo.wt, "feature", "feature\n", "restore feature");
+        let candidate = commit(&repo.wt, "feature", "candidate\n", "finish feature");
+        let tree = |head: &str| git(&repo.wt, &["rev-parse", &format!("{head}^{{tree}}")]);
+        assert_eq!(tree(&first), tree(&restored));
+
+        let range_pass = |start, head: &str, base: &str| {
+            json!({
+                "kind": "validate", "round_id": format!("r{start}"),
+                "start": start, "end": start + 1, "outcome": "pass",
+                "run_dir": repo.wt.join(format!("tmp/dev-validate-{start}")),
+                "proof": {
+                    "tree": tree(head), "head": head, "base": base, "class_base": base,
+                    "mode": "range", "caller": "dev", "cmd": "true", "class": "standard",
+                    "docs_only": false, "scoped": false, "ci_fallback": "class-uncovered",
+                    "paths_hash": "", "selection": "subset", "finding_prefix": "", "poll_secs": 1,
+                },
+            })
+        };
+        repo.record(json!({"stages": [
+            range_pass(10, &edited, &landing),
+            range_pass(20, &restored, &edited),
+            range_pass(30, &candidate, &restored),
+            range_pass(40, &candidate, &first),
+        ]}));
+        let sent = result(&repo.push("branch"));
+        assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
+        assert_eq!(sent["attempt"]["commit"], candidate, "{sent}");
+        assert_eq!(repo.remote("ken-1"), candidate);
     }
 
     /// Under a declaration naming a selector and a CI context, a branch

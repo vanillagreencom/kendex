@@ -653,16 +653,15 @@ fn classify(
         "--paths-output",
         &paths_text,
     ];
-    let docs_log_at = log.len();
-    let docs_only = match docs_verdict(settings, worktree, &store, &range, log) {
-        Ok(docs_only) => docs_only,
+    let docs = match docs_verdict(settings, worktree, &store, &range, log) {
+        Ok(verdict) => verdict,
         Err(cause) => {
             out.fallback = Some(cause);
             return Ok(out);
         }
     };
     out.class = class.to_owned();
-    out.docs_only = docs_only;
+    out.docs_only = matches!(docs, DocsVerdict::DocsOnly);
     if let Ok(paths) = fs::read_to_string(&paths_file) {
         out.paths = paths.lines().map(str::to_owned).collect();
         out.paths_read = true;
@@ -672,12 +671,10 @@ fn classify(
         .filter_map(|line| line.strip_prefix("base-rev: "))
         .next_back()
         .map(str::to_owned);
-    out.empty_diff = class_log
-        .lines()
-        .any(|line| line.starts_with("harness-note: cause=empty-diff "))
-        && log[docs_log_at..]
+    out.empty_diff = matches!(docs, DocsVerdict::EmptyDiff)
+        && class_log
             .lines()
-            .any(|line| line.starts_with("fallback: cause=empty-diff "));
+            .any(|line| line.starts_with("harness-note: cause=empty-diff "));
     if out.base.is_none() && out.empty_diff && out.paths_read && out.paths.is_empty() {
         // The classifier prints no base revision for an empty diff.
         // Read only the range's comparison base against the same snapshot.
@@ -710,6 +707,12 @@ fn classify(
     Ok(out)
 }
 
+enum DocsVerdict {
+    DocsOnly,
+    OutsideDocs,
+    EmptyDiff,
+}
+
 /// harness-only's docs verdict over `range`, its event, endpoints and any
 /// paths file: the one docs reading a validation start classifies with and
 /// a proof read judges a docs pass by. `Err` is the class fallback's cause
@@ -720,12 +723,13 @@ fn docs_verdict(
     env: &[(&str, &OsStr)],
     range: &[&str],
     log: &mut String,
-) -> std::result::Result<bool, String> {
+) -> std::result::Result<DocsVerdict, String> {
     let wt = worktree.display().to_string();
     let mut args = vec!["--mode", "docs"];
     args.extend(range);
     args.extend(["--repo", &wt, "--output", "/dev/null"]);
-    let answer = run_in(
+    let log_at = log.len();
+    let answer = match run_in(
         "harness-only",
         &settings.scope_paths_cli,
         "docs",
@@ -733,15 +737,29 @@ fn docs_verdict(
         at(worktree, env),
         READ_TIMEOUT,
         log,
-    );
-    match answer {
-        Ok(Some(answer)) => match answer.trim() {
-            "docs_only=true" => Ok(true),
-            "docs_only=false" => Ok(false),
-            _ => Err("docs-reader-unreadable".to_owned()),
-        },
-        Ok(None) => Err("docs-reader-exit".to_owned()),
-        Err(e) => Err(format!("docs-reader-absent:{e}")),
+    ) {
+        Ok(Some(answer)) => answer,
+        Ok(None) => return Err("docs-reader-exit".to_owned()),
+        Err(e) => return Err(format!("docs-reader-absent:{e}")),
+    };
+    // harness-only names failed reads with unreadable or unresolved causes,
+    // even when it exits zero with a false verdict.
+    let cause = log[log_at..]
+        .lines()
+        .find_map(|line| line.strip_prefix("fallback: cause="))
+        .and_then(|fields| fields.split_whitespace().next());
+    match (answer.trim(), cause) {
+        ("docs_only=true", _) => Ok(DocsVerdict::DocsOnly),
+        ("docs_only=false", Some(cause))
+            if cause.starts_with("unreadable-")
+                || cause.ends_with("-unreadable")
+                || cause.starts_with("unresolved-") =>
+        {
+            Err(cause.to_owned())
+        }
+        ("docs_only=false", Some("empty-diff")) => Ok(DocsVerdict::EmptyDiff),
+        ("docs_only=false", _) => Ok(DocsVerdict::OutsideDocs),
+        _ => Err("docs-reader-unreadable".to_owned()),
     }
 }
 
@@ -765,6 +783,7 @@ pub(crate) fn docs_proof(settings: &Settings, worktree: &Path, refs: (&str, &str
     let range = ["--event", "push", "--base", base, "--head", head];
     let mut log = String::new();
     docs_verdict(settings, worktree, &[], &range, &mut log)
+        .map(|verdict| matches!(verdict, DocsVerdict::DocsOnly))
         .map_err(|cause| files::unreadable("docs", format!("{cause} {}", log.trim_end())))
 }
 
