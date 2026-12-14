@@ -314,10 +314,12 @@ Full and local mode both reject each marked `## Code Review Rules` section of `A
 - In full mode, `render`, `check` and `adopt` report each marked whole file the judged tree holds at a path this rule scans as an `orphan` finding.
 - Both full and local mode report each marked `## Code Review Rules` section of `AGENTS.md`, however many such headings there are.
 - No render removes these outputs without the table.
-- If the scan finds none, `render` and `check` exit 0 and write nothing. This includes `render --dry-run`, `render --discover` and `check --staged`.
-- Plain output starts with `bot-instructions: unconfigured=MANIFEST` and `bot-instructions: renders=none`. The second line attests that the orphan scan ran and found nothing.
-- `check --json` instead writes only `{"version":1,"paths":[]}` to stdout.
-- `adopt` still exits 2 with the same record and attestation on stderr: no configured set exists to take over.
+- If `render` or `check` completes the relevant orphan scan and finds none, it exits 0 without changing repository files. This includes `render --dry-run`, `render --discover` and `check --staged` when they run the scan.
+- Ordinary `github-repository-settings` renders and checks that reach this result start with `bot-instructions: unconfigured=MANIFEST` and `bot-instructions: renders=none` on stdout. They append the same pair under `github-repository-settings:` and one warning. The `renders=none` line attests that the scan ran and found nothing. The legacy pair stays until the next major release; released hosted refresh reads the old key.
+- Staged checks that reach this result emit only the legacy attestation pair, before any advice, so released pre-commit hooks still recognize it. The standalone launcher and render discovery keep their existing output.
+- `check --json` that completes a clean scan writes only `{"version":1,"paths":[]}` to stdout.
+- With review mode unset, the successor check delegates to the standalone sibling when available on the ordinary check route. The predecessor owns its output. Without that sibling, the check exits 0 with `github-repository-settings: not-adopted=unset` on stderr and no stdout, even with `--json`. That result does not attest to a scan.
+- `adopt` still exits 2 with the `bot-instructions:` record and attestation on stderr: no configured set exists to take over.
 - The commit-guards pre-commit lane also accepts an older check's refusal only when it carries that attestation. A copy older than the scan omits it.
 - `retire` and `region-bounds` read no manifest, so they report neither.
 - This list owns the unconfigured contract.

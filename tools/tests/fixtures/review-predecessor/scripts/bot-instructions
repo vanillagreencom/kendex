@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# A released predecessor's attested refusal on an unconfigured repository.
+case "${1:-}" in
+  render|check)
+    printf '%s\n' 'bot-instructions: unconfigured=kendex.toml' 'bot-instructions: renders=none' >&2
+    exit 2 ;;
+  *) exit 2 ;;
+esac

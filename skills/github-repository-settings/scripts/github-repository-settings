@@ -267,9 +267,8 @@ if [ -n "$spec" ]; then
 else
   review="$(rg_setting GITHUB_STANDARD_BOT_REVIEW '')" || exit 2
 fi
-# A consumer that has not chosen a mode keeps the standalone package's full
-# output while that package stands beside this one. Its retirement (KEN-2362
-# proposal c28ea5bc) removes this route together with the package.
+# A consumer that has not chosen a mode keeps the full output of an older
+# standalone install while its checker still stands beside this package.
 package_dir="${spec:-${script_dir%/*}}"
 standalone="$package_dir/../bot-instructions"
 case "$verb:$review" in
@@ -295,6 +294,9 @@ case "$verb:$review" in
 esac
 # Core uses this installer for setup, ordinary render and one-run refresh.
 # Every invocation keeps the shared renderer's marker gate; takeover is adopt.
+if [ "$library" = "$script_dir/bot-instructions" ]; then
+  args+=(--successor-diagnostics)
+fi
 [ "$verb" != setup-install ] || args[0]=render
 if [ "$verb" = adopt ] && [ "$preview" = false ]; then
   status=0

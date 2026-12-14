@@ -4,8 +4,7 @@
 # Held-render rows use a
 # real kendex, an isolated HOME and a local catalog.
 # Inputs: skills/github/, skills/github-repository-settings/scripts/,
-# skills/bot-instructions/scripts/, skills/bot-instructions/SKILL.md,
-# skills/bot-instructions/schemas/renders.md, skills/harness-ci/SKILL.md,
+# tools/tests/fixtures/review-predecessor/,
 # skills/github-repository-settings/SKILL.md, skills/github-repository-settings/schemas/renders.md,
 # skills/github-repository-settings/schemas/repo-toml.md,
 # skills/github-repository-settings/tests/lib/.
@@ -20,6 +19,7 @@ if ! REAL_KENDEX="$(command -v kendex)"; then
 fi
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REFRESH_DIR="$(cd "$TEST_DIR/.." && pwd)"
+REVIEW_PREDECESSOR="$REFRESH_DIR/../tools/tests/fixtures/review-predecessor"
 TMP="$(mktemp -d)" || { echo 'refresh-consumer: scratch=mktemp-failed' >&2; exit 1; }
 [[ -d $TMP && ! -L $TMP ]] || { echo "refresh-consumer: scratch=not-a-directory value=[$TMP]" >&2; exit 1; }
 TMP="$(cd -- "$TMP" && pwd -P)" || { echo 'refresh-consumer: scratch=resolve-failed' >&2; exit 1; }
@@ -2910,7 +2910,9 @@ unset REFRESH_ADDS
 # Each render result is exercised with the actual render call and its refusal.
 bot_arm() { # NAME RENDER_EXIT RENDER_SAID RC LINE PUBLISHED OLD NEW
   local mutation published held
-  for mutation in none "$1"; do
+  local mutations=(none)
+  [ -z "${7:-}" ] || mutations+=("$1")
+  for mutation in "${mutations[@]}"; do
     reset_default
     printf '%s\n' "$2" >"$TMP/state/render-exit"
     printf '%s\n' "$3" >"$TMP/state/render-said"
@@ -2930,39 +2932,43 @@ bot_arm() { # NAME RENDER_EXIT RENDER_SAID RC LINE PUBLISHED OLD NEW
 }
 skip_line='refresh-render=skipped package=bot-instructions cause='
 bot_arm absent 0 'bot-instructions-render=absent' 0 "${skip_line}absent" yes \
-  "  0) if grep -qxF 'bot-instructions-render=absent' <<<\"\$render_output\"; then render_skip=absent; fi ;;"$'\n' ''
+  "  if [ \"\$render_status\" -eq 0 ] && grep -qxF 'bot-instructions-render=absent' <<<\"\$render_output\"; then render_skip=absent; fi" \
+  '  :'
 bot_arm render-error 1 'bot-instructions: findings=1' 1 'refresh-error=bot-instructions-render value=1' no \
-  $'"$render_status" >&2\n  exit 1\n' $'"$render_status" >&2\n'
+  $'"${render_failure:+ cause=$render_failure}" >&2\n  exit 1\n' $'"${render_failure:+ cause=$render_failure}" >&2\n'
 bot_arm refused 2 'bot-instructions: findings=1' 1 'refresh-error=bot-instructions-render value=2' no \
   "grep -qx 'bot-instructions: unconfigured=.*'" 'true'
 # A copy installed before the render reported an unconfigured repository with
 # exit 0 refuses it with exit 2, and the run still leaves that consumer alone.
-bot_arm unconfigured-earlier 2 $'bot-instructions: unconfigured=kendex.toml\nbot-instructions: renders=none' 0 "${skip_line}unconfigured" yes \
-  "  0|2) if grep -qx 'bot-instructions: unconfigured=.*' <<<\"\$render_output\"; then render_skip=unconfigured; fi ;;"$'\n' ''
+legacy_status=0
+legacy_record="$("$BASH" "$REVIEW_PREDECESSOR/scripts/bot-instructions" render 2>&1)" || legacy_status=$?
+bot_arm unconfigured-earlier "$legacy_status" "$legacy_record" 0 "${skip_line}unconfigured" yes \
+  "    0|2) if grep -qx 'bot-instructions: unconfigured=.*' <<<\"\$render_output\"; then render_skip=unconfigured; fi ;;"$'\n' ''
+successor_record=$'github-repository-settings: unconfigured=kendex.toml\ngithub-repository-settings: renders=none'
+bot_arm canonical-only 0 "$successor_record" 0 "${skip_line}unconfigured" yes
+bot_arm appended-successor 0 "$legacy_record"$'\n'"$successor_record" 0 "${skip_line}unconfigured" yes
+bot_arm appended-refusal 2 "$legacy_record"$'\n'"$successor_record" 1 'refresh-error=bot-instructions-render value=2' no
+bot_arm appended-incomplete 0 "$legacy_record"$'\n'"${successor_record%%$'\n'*}" 1 \
+  'refresh-error=bot-instructions-render value=0 cause=malformed-attestation' no
 rm -f -- "${TMP:?}/state/render-exit" "${TMP:?}/state/render-said"
 # A consumer that installed the package and never configured it is not set
 # up by a refresh: the package reports it unconfigured, nothing renders, and
-# the run says why. A runner that does not read the record is the control,
-# and fails on the refusal.
+# the run says why. The released reader still needs the old pair.
 reset_default
 git -C "$repo" rm -q -r -- .github AGENTS.md
 printf 'schema = 7\n' >"$repo/kendex.toml"
 commit "$repo"
 git -C "$repo" push -q origin main
-unconfigured_case="  0|2) if grep -qx 'bot-instructions: unconfigured=.*' <<<\"\$render_output\"; then render_skip=unconfigured; fi ;;
-"
-for mutation in none unread; do
+historical_refresh_files bf6b7cc0f39c741452315bfc2896d25057fd5500 "$TMP/older-review-refresh" refresh/refresh-consumer.sh
+for reader in current older; do
   reset_default
-  [ "$mutation" = none ] || bot_runner_edit "$unconfigured_case" ''
-  run_refresh bot-unconfigured pass render
-  skipped=no
+  if [ "$reader" = older ]; then cp "$TMP/older-review-refresh/refresh/refresh-consumer.sh" "$runner"; fi
+  run_refresh "bot-unconfigured-$reader" pass render
   if [ "$RC" -eq 0 ] && grep -qxF 'refresh-render=skipped package=bot-instructions cause=unconfigured' <<<"$OUT" &&
-      [ ! -e "$repo/.github/copilot-instructions.md" ]; then skipped=yes; fi
-  case "$mutation:$skipped" in
-    none:yes) ok 'an unconfigured bot-instructions install is not rendered by a refresh, and the run says so' ;;
-    unread:no) ok 'control: a runner that ignores the unconfigured record fails the refresh' ;;
-    *) bad "unconfigured bot-instructions mutation=$mutation" "$OUT" ;;
-  esac
+      grep -qxF 'github-repository-settings: renders=none' <<<"$OUT" &&
+      [ ! -e "$repo/.github/copilot-instructions.md" ]; then
+    ok "$reader hosted reader skips a clean unconfigured successor"
+  else bad "unconfigured successor reader=$reader" "$OUT"; fi
   cp "$TMP/bot-runner" "$runner"
 done
 reset_default
@@ -3024,9 +3030,15 @@ REAL_KENDEX_SH
     # real CLI install the dependency from its own catalog.
     rm -rf -- "${repo:?}/.agents/skills/review-gate"
     review_catalog="$real_root/git/owner/catalog"
-    for package in bot-instructions github-repository-settings; do
-      cp -R "$SKILLS_DIR/$package" "$review_catalog/skills/$package"
-    done
+    cp -R "$SKILLS_DIR/github-repository-settings" "$review_catalog/skills/github-repository-settings"
+    if [ "$mode" != dependency ]; then
+      legacy="$review_catalog/skills/bot-instructions"
+      cp -R "$REVIEW_PREDECESSOR" "$legacy"
+      cp -R "$SKILLS_DIR/github-repository-settings/scripts/lib" "$legacy/scripts/lib"
+      cp "$SKILLS_DIR/github-repository-settings/scripts/bot-instructions" "$legacy/scripts/bot-instructions"
+      cp "$SKILLS_DIR/github-repository-settings/schemas/repo-toml.md" "$legacy/schemas/repo-toml.md"
+      chmod +x "$legacy/scripts/bot-instructions"
+    fi
     for package in reviewer review-gate; do
       mkdir -p "$review_catalog/skills/$package"
       printf '%s\n' '---' "name: $package" 'description: fixture dependency' '---' >"$review_catalog/skills/$package/SKILL.md"
@@ -3034,21 +3046,13 @@ REAL_KENDEX_SH
     file_edit "$review_catalog" skills/github-repository-settings/SKILL.md 1 '^### rounds$' \
       's/^### rounds$/### rounds\n\nSuccessor fixture doctrine./'
     printf '\n%s\n' "$bot_table" >>"$repo/kendex.toml"
-    if [ "$mode" = on ] || [ "$mode" = off ]; then
+    if [ "$mode" != dependency ]; then
       printf '[skills.bot-instructions]\nsource = "cat"\n' >>"$repo/kendex.toml"
     fi
     if [ "$mode" = dependency ]; then
-      # Exercise the shipped dependency list through the real engine. The
-      # fixture classifier keeps the publication inputs the same as other rows.
-      cp -R "$SKILLS_DIR/harness-ci" "$review_catalog/skills/harness-ci"
-      cp "$TMP/stub-change-class" "$review_catalog/skills/harness-ci/scripts/change-class"
-      rm -rf -- "${repo:?}/.agents/skills/harness-ci" "$repo/.agents/skills/change-scope"
-      for package in change-scope commit-guards; do
-        mkdir -p "$review_catalog/skills/$package"
-        printf '%s\n' '---' "name: $package" 'description: fixture dependency' '---' >"$review_catalog/skills/$package/SKILL.md"
-      done
-      printf '[skills.harness-ci]\nsource = "cat"\n' >>"$repo/kendex.toml"
-      : >"$repo/kendex.settings.toml"
+      file_edit "$review_catalog" skills/probe/SKILL.md 1 '^description: fixture skill$' \
+        's/^description: fixture skill$/description: fixture skill\ndependencies:\n  required: [github-repository-settings]/'
+      printf '[env]\nGITHUB_STANDARD_BOT_REVIEW = "on"\n' >"$repo/kendex.settings.toml"
     elif [ "$mode" = migrated ]; then
       file_edit "$review_catalog" skills/probe/SKILL.md 1 '^description: fixture skill$' \
         's/^description: fixture skill$/description: fixture skill\ndependencies:\n  required: [github-repository-settings, bot-instructions]/'
@@ -3062,22 +3066,41 @@ REAL_KENDEX_SH
     (cd -- "$repo" && env -i PATH="$PATH" HOME="$real_root/home" KENDEX_REAL_HOME=1 \
       GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
       KENDEX_GIT_BASE="file://$real_root/git" KENDEX_UI=plain "$REAL_KENDEX" refresh --scope project --yes --leave) || exit 1
-    if [ "$mode" = dependency ] && [ ! -x "$repo/.agents/skills/bot-instructions/scripts/bot-instructions" ]; then
-      bad 'harness-ci installs the standalone checker with review mode unset' ''
-      continue
+    seed="$repo/.agents/skills/bot-instructions/scripts/bot-instructions"
+    if [ "$mode" = dependency ]; then
+      seed="$repo/.agents/skills/github-repository-settings/scripts/bot-instructions"
+      if [ -e "$repo/.agents/skills/bot-instructions" ] || [ ! -x "$seed" ]; then
+        bad 'a dependency-only successor installs without a predecessor' ''
+        continue
+      fi
     fi
     adopt_status=0
-    "$repo/.agents/skills/bot-instructions/scripts/bot-instructions" adopt --repo "$repo" \
-      >"$real_root/adopt-review" 2>&1 || adopt_status=$?
+    "$seed" adopt --repo "$repo" >"$real_root/adopt-review" 2>&1 || adopt_status=$?
     [ "$adopt_status" -le 1 ] || { cat "$real_root/adopt-review" >&2; exit 1; }
-    "$repo/.agents/skills/bot-instructions/scripts/bot-instructions" render --repo "$repo" \
-      >"$real_root/seed-review" 2>&1 || { cat "$real_root/seed-review" >&2; exit 1; }
+    "$seed" render --repo "$repo" >"$real_root/seed-review" 2>&1 || { cat "$real_root/seed-review" >&2; exit 1; }
     cp "$repo/.github/instructions/code-review.md" "$real_root/before-doctrine"
     # A changed summary forces a refresh even when the legacy mode remains.
     file_edit "$repo" kendex.toml 1 '^summary = "A fixture repository\."' \
       's/A fixture repository\./Current fixture summary./'
     if [ "$mode" = migrated ]; then
-      # Commit the legacy output mode while the predecessor is still installed.
+      # Ordinary refresh preserves a still-declared retired owner and prints
+      # the migration advice from its catalog before the consumer removes it.
+      migration='Declare github-repository-settings and set GITHUB_STANDARD_BOT_REVIEW to on or off in kendex.settings.toml.'
+      printf 'is_source_catalog = true\n[retired.skills]\nbot-instructions = "%s"\n' "$migration" >"$review_catalog/kendex.toml"
+      git -C "$review_catalog" rm -qr -- skills/bot-instructions
+      commit "$review_catalog"
+      kept_status=0
+      kept="$(cd -- "$repo" && env -i PATH="$PATH" HOME="$real_root/home" KENDEX_REAL_HOME=1 \
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        KENDEX_GIT_BASE="file://$real_root/git" KENDEX_UI=plain "$REAL_KENDEX" refresh --scope project --yes --leave 2>&1)" || kept_status=$?
+      if [ "$kept_status" -eq 0 ] && [ -x "$seed" ] &&
+        [[ "$kept" == *'bot-instructions: retired by cat; kept;'*"$migration"* ]]; then
+        ok 'ordinary refresh keeps the declared retired predecessor and reports its migration'
+      else
+        bad 'ordinary refresh keeps the declared retired predecessor and reports its migration' "$kept"
+        continue
+      fi
+      file_edit "$repo" kendex.toml 1 '^\[skills.bot-instructions\]$' '/^\[skills.bot-instructions\]$/{N;d;}'
       printf '[env]\nGITHUB_STANDARD_BOT_REVIEW = "on"\n' >"$repo/kendex.settings.toml"
       commit "$repo"
       git -C "$repo" cat-file -e HEAD:.agents/skills/bot-instructions/SKILL.md
@@ -3111,12 +3134,13 @@ REAL_KENDEX_SH
               jq -e '.version == 1 and (.paths | contains([".github/copilot-instructions.md", ".github/instructions/code-review.md"]))' \
                 <<<"$check_out" >/dev/null &&
               grep -qF 'Current fixture summary.' "$candidate/.github/copilot-instructions.md" &&
-              ! grep -qF 'Successor fixture doctrine.' "$real_root/review-doctrine"; then
-            ok 'one-run refresh checks whole review files with harness-ci dependencies and review mode unset'
+              grep -qF 'Successor fixture doctrine.' "$real_root/review-doctrine"; then
+            ok 'one-run refresh checks whole review files with a dependency-only successor'
             continue
           fi ;;
         migrated) if ! git --git-dir="$real_root/remote" cat-file -e "$review_ref:.agents/skills/bot-instructions/SKILL.md" 2>/dev/null &&
-                    grep -qF 'Successor fixture doctrine.' "$real_root/review-doctrine"; then
+                    grep -qF 'Successor fixture doctrine.' "$real_root/review-doctrine" &&
+                    grep -qF '.github/instructions/code-review.md' "$real_root/review-agents"; then
                     ok 'one-run refresh uses the committed full mode after the standalone dependency leaves'; continue
                   fi ;;
       esac

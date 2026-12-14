@@ -50,6 +50,32 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+fn successor_package() -> PathBuf {
+    test_util::checkout_root().join("skills/github-repository-settings")
+}
+
+/// Keep the old install's spec and declaration, but use the successor's
+/// inner launcher, which speaks the standalone protocol.
+#[allow(clippy::unwrap_used)]
+fn install_standalone_fixture(package: &Path) {
+    let spec = test_util::checkout_root().join("tools/tests/fixtures/review-predecessor");
+    let successor = successor_package();
+    let scripts = successor.join("scripts");
+    copy_tree(&scripts.join("lib"), &package.join("scripts/lib"));
+    fs::copy(
+        scripts.join("bot-instructions"),
+        package.join("scripts/bot-instructions"),
+    )
+    .unwrap();
+    fs::copy(spec.join("SKILL.md"), package.join("SKILL.md")).unwrap();
+    copy_tree(&spec.join("schemas"), &package.join("schemas"));
+    fs::copy(
+        successor.join("schemas/repo-toml.md"),
+        package.join("schemas/repo-toml.md"),
+    )
+    .unwrap();
+}
+
 #[allow(clippy::unwrap_used)]
 fn git(root: &Path, args: &[&str]) {
     let output = Hardened::git(args, Some(root)).run().unwrap();
@@ -80,14 +106,15 @@ fn fixture_at(manifest: &str, armed: bool, harness: HarnessId, package_rel: &str
     } else {
         PACKAGE
     };
-    let skills = test_util::checkout_root().join("skills");
-    copy_tree(&skills.join(name), &package);
     if name == PACKAGE {
+        copy_tree(&successor_package(), &package);
         fs::write(
             root.join("kendex.settings.toml"),
             "[env]\nGITHUB_STANDARD_BOT_REVIEW = \"on\"\n",
         )
         .unwrap();
+    } else {
+        install_standalone_fixture(&package);
     }
     git(root, &["add", "-A"]);
     record_named_install(env, root, harness, name, package);
@@ -214,11 +241,10 @@ fn enabled_fixture_with_arming(armed: bool) -> Fixture {
 
 #[allow(clippy::unwrap_used)]
 fn enabled_fixture_at(armed: bool, harness: HarnessId, package_rel: &str) -> Fixture {
-    let canonical = fs::read_to_string(
-        test_util::checkout_root().join("skills/bot-instructions/tests/fixtures/canonical.toml"),
-    )
-    .unwrap();
-    let fixture = fixture_at(&canonical, armed, harness, package_rel);
+    let canonical = include_str!(
+        "../../../skills/github-repository-settings/tests/fixtures/review-manifest.toml"
+    );
+    let fixture = fixture_at(canonical, armed, harness, package_rel);
     for directory in [
         ".bot-instructions",
         ".agents/skills/dev",
@@ -228,12 +254,11 @@ fn enabled_fixture_at(armed: bool, harness: HarnessId, package_rel: &str) -> Fix
     ] {
         fs::create_dir_all(fixture.root.join(directory)).unwrap();
     }
-    fs::copy(
-        test_util::checkout_root()
-            .join("skills/bot-instructions/tests/fixtures/coderabbit-schema.json"),
+    fs::write(
         fixture
             .root
             .join(".bot-instructions/coderabbit-schema.json"),
+        include_bytes!("fixtures/review-coderabbit-schema.json"),
     )
     .unwrap();
     for (path, text) in [
@@ -305,11 +330,8 @@ fn trusted_verification_compares_whole_bot_files_without_running_installed_code(
         }
         let before = fs::read(&copilot).unwrap();
         let index = fs::read(fixture.root.join(".git/index")).unwrap();
-        let positions = bot_instructions::verify(
-            &fixture.env,
-            &fixture.scope,
-            &test_util::checkout_root().join("skills/bot-instructions"),
-        );
+        let positions =
+            bot_instructions::verify(&fixture.env, &fixture.scope, &successor_package());
         match change {
             Change::Output => assert!(matches!(
                 positions,
@@ -372,8 +394,7 @@ fn trusted_successor_verifies_its_committed_mode_without_running_installed_code(
         let fixture = enabled_fixture_at(false, HarnessId::Claude, CLAUDE_PACKAGE);
         let root = &fixture.root;
         let sibling = root.join(".claude/skills/bot-instructions");
-        let skills = test_util::checkout_root().join("skills");
-        let standalone = skills.join("bot-instructions");
+        let trusted = successor_package();
         let standalone_sibling = matches!(predecessor, Enabled | Disabled);
         let lock_path = kendex_core::lock::lock_path(&fixture.env, &fixture.scope);
         let settings = root.join("kendex.settings.toml");
@@ -384,7 +405,7 @@ fn trusted_successor_verifies_its_committed_mode_without_running_installed_code(
             root.join(CLAUDE_PACKAGE).join("scripts/bot-instructions"),
         ];
         if !matches!(predecessor, Absent) {
-            copy_tree(&standalone, &sibling);
+            install_standalone_fixture(&sibling);
             record_named_install(
                 &fixture.env,
                 root,
@@ -397,8 +418,8 @@ fn trusted_successor_verifies_its_committed_mode_without_running_installed_code(
             let doctrine = sibling.join("SKILL.md");
             let source = fs::read_to_string(&doctrine).unwrap();
             let installed = source.replacen(
-                "Raise a defect only in changed lines",
-                INSTALLED_DOCTRINE,
+                "### scope\n",
+                &format!("### scope\n\n{INSTALLED_DOCTRINE}.\n"),
                 1,
             );
             assert_ne!(installed, source);
@@ -457,12 +478,11 @@ fn trusted_successor_verifies_its_committed_mode_without_running_installed_code(
             )
             .unwrap();
         }
-        let trusted = skills.join("github-repository-settings");
         let verify = || {
             bot_instructions::verify_selected(
                 &fixture.env,
                 &fixture.scope,
-                standalone_sibling.then_some(standalone.as_path()),
+                standalone_sibling.then_some(trusted.as_path()),
                 &trusted,
             )
         };
@@ -499,8 +519,8 @@ fn trusted_successor_verifies_its_committed_mode_without_running_installed_code(
             assert!(verified.positions.iter().any(|position| {
                 position.path == doctrine && position.owns == kendex_core::engine::Owns::File
             }));
-            for wrong_spec in [standalone.clone(), root.join(CLAUDE_PACKAGE)] {
-                let program = standalone.join("scripts/bot-instructions");
+            for wrong_spec in [trusted.clone(), root.join(CLAUDE_PACKAGE)] {
+                let program = trusted.join("scripts/bot-instructions");
                 let wrong = Hardened::package_script(
                     &program,
                     vec![
@@ -582,13 +602,9 @@ fn trusted_verification_excludes_caller_settings_and_interpreter_imports() {
         let root = PathBuf::from(root);
         let env = Env::fake(root.parent().unwrap().join("home"), FakeOs::Linux);
         let scope = Scope::Project { root: root.clone() };
-        let positions = bot_instructions::verify(
-            &env,
-            &scope,
-            &test_util::checkout_root().join("skills/bot-instructions"),
-        )
-        .unwrap()
-        .unwrap();
+        let positions = bot_instructions::verify(&env, &scope, &successor_package())
+            .unwrap()
+            .unwrap();
         assert!(positions.iter().any(|position| {
             position.path == root.join(".github/copilot-instructions.md")
                 && position.owns == kendex_core::engine::Owns::File
@@ -692,19 +708,29 @@ fn trusted_verification_refuses_code_in_the_checked_project() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn trusted_verification_without_configuration_grants_no_positions() {
-    let fixture = fixture_at(
-        "schema = 8\n[install]\nharnesses = [\"codex\"]\n",
-        false,
-        HarnessId::Codex,
-        STANDALONE_PACKAGE,
-    );
-    let verified = bot_instructions::verify(
-        &fixture.env,
-        &fixture.scope,
-        &test_util::checkout_root().join("skills/bot-instructions"),
-    )
-    .unwrap();
-    assert!(verified.is_some_and(|positions| positions.is_empty()));
+    let trusted = successor_package();
+    for (install, owner) in [
+        (STANDALONE_PACKAGE, "bot-instructions"),
+        (CODEX_PACKAGE, PACKAGE),
+    ] {
+        let fixture = fixture_at(
+            "schema = 8\n[install]\nharnesses = [\"codex\"]\n",
+            false,
+            HarnessId::Codex,
+            install,
+        );
+        commit_fixture(&fixture.root);
+        let verified = bot_instructions::verify_selected(
+            &fixture.env,
+            &fixture.scope,
+            (install == STANDALONE_PACKAGE).then_some(trusted.as_path()),
+            &trusted,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(verified.package, owner);
+        assert!(verified.positions.is_empty());
+    }
 }
 
 /// A caller can select an older or incompatible trusted checker. Its report
@@ -1190,10 +1216,7 @@ fn removing_the_successor_preserves_output_with_a_predecessor_in_another_harness
     for armed in [false, true] {
         let fixture = enabled_fixture_with_arming(false);
         let predecessor = fixture.root.join(".claude/skills/bot-instructions");
-        copy_tree(
-            &test_util::checkout_root().join("skills/bot-instructions"),
-            &predecessor,
-        );
+        install_standalone_fixture(&predecessor);
         record_named_install(
             &fixture.env,
             &fixture.root,

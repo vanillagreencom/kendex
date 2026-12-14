@@ -575,7 +575,7 @@ step_coverage_gap() { # WORKFLOW
 # EVENT|STEP|RUNS
 STEP_ROWS="merge_group|$DOC_STEP|yes
 merge_group|$SECRETS_STEP|yes
-merge_group|bot-instructions-check|yes
+merge_group|review-settings-check|yes
 merge_group|decision-ids|yes
 merge_group|changelog-entries|yes"
 while IFS='|' read -r event step runs; do

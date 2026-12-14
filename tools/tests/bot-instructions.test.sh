@@ -4,55 +4,59 @@
 # a change to the renderer or the derivation is judged by itself; the trusted
 # default-branch checker is the consumer rule, and here it reported drift by
 # construction on every such change.
+# Inputs: .github/workflows/skill-tests.yml, skills/github-repository-settings/scripts/,
+# skills/github-repository-settings/SKILL.md, skills/github-repository-settings/schemas/renders.md.
 set -euo pipefail
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-source "$REPO/skills/bot-instructions/tests/lib/harness.sh"
-
-candidate="$(bi_new_repo candidate)" || exit 1
-spec="$candidate/skills/bot-instructions"
-mkdir -p "$spec/schemas" || exit 1
-cp "$BI_ROOT/skills/bot-instructions/SKILL.md" "$spec/SKILL.md" || exit 1
-cp "$BI_ROOT/skills/bot-instructions/schemas/renders.md" "$spec/schemas/renders.md" || exit 1
-bi_must_adopt --repo "$candidate" --spec "$spec" || exit 1
-bi_must render --repo "$candidate" --spec "$spec" || exit 1
-bi_commit "$candidate"
+TMP_ROOT="$(mktemp -d)" || { echo 'bot-instructions-test: scratch=mktemp-failed' >&2; exit 1; }
+[[ -d $TMP_ROOT && ! -L $TMP_ROOT ]] || { echo 'bot-instructions-test: scratch=not-a-directory' >&2; exit 1; }
+TMP_ROOT="$(cd -- "$TMP_ROOT" && pwd -P)" || { echo 'bot-instructions-test: scratch=resolve-failed' >&2; exit 1; }
+trap 'rm -rf -- "${TMP_ROOT:?}"' EXIT
+candidate="$TMP_ROOT/candidate"
+spec="$candidate/skills/github-repository-settings"
+mkdir -p "$candidate/skills"
+cp -R "$REPO/skills/github-repository-settings" "$spec"
+git -C "$candidate" init -q
+git -C "$candidate" config gc.auto 0
+git -C "$candidate" config maintenance.auto false
+printf '%s\n' '[bot-instructions]' 'schema = 1' \
+  '[bot-instructions.repo]' 'name = "fixture"' 'summary = "A fixture repository."' \
+  '[bot-instructions.bots]' 'codex = true' 'copilot = true' >"$candidate/kendex.toml"
+printf '# Fixture\n\n## Code Review Rules\n' >"$candidate/AGENTS.md"
+checker="$spec/scripts/bot-instructions"
+status=0
+output="$("$checker" adopt --repo "$candidate" --spec "$spec" 2>&1)" || status=$?
+if [ "$status" -ne 0 ] && { [ "$status" -ne 1 ] || [[ "$output" != *"agents-region:"* ]]; }; then
+  printf 'FAIL setup: adopt exited %s\n%s\n' "$status" "$output" >&2
+  exit 1
+fi
+"$checker" render --repo "$candidate" --spec "$spec"
 
 command="$(awk '
-  $1 == "-" && $2 == "id:" && $3 == "bot-instructions-check" { selected = 1; next }
+  $1 == "-" && $2 == "id:" && $3 == "review-settings-check" { selected = 1; next }
   selected && $1 == "run:" { sub(/^[[:space:]]*run:[[:space:]]*/, ""); print; found++; selected = 0 }
   END { if (found != 1) exit 1 }
 ' "$REPO/.github/workflows/skill-tests.yml")" || exit 1
-runner="$BI_TMP/runner"
-mkdir -p "$runner" || exit 1
-ln -s "$candidate" "$runner/candidate" || exit 1
-
-# The candidate's checker is what runs: a stub in the candidate's own package
-# copy decides the exit code. With a trusted-checkout checker this stub would
-# never be reached.
-mkdir -p "$spec/scripts" || exit 1
-printf '#!/usr/bin/env bash\nexit 3\n' >"$spec/scripts/bot-instructions"
-chmod +x "$spec/scripts/bot-instructions" || exit 1
-output="$(cd "$runner" && bash -c "$command" 2>&1)" && status=0 || status=$?
-[ "$status" -eq 3 ] && ok "CI runs the candidate's checker" \
-  || bad "CI runs the candidate's checker" "exit $status: $output"
-
-# The real package in the candidate's copy: a clean candidate passes and a
-# stale one is refused, so the wiring judges what it reads. The whole package,
-# as an install copies it, since the running copy reads its own schemas.
-rm -rf -- "${spec:?}/scripts"
-python3 - "$BI_ROOT/skills/bot-instructions" "$spec" <<'PY' || exit 1
-import shutil, sys
-shutil.copytree(sys.argv[1], sys.argv[2], dirs_exist_ok=True,
-                ignore=shutil.ignore_patterns('tests', '__pycache__', '*.pyc'))
-PY
-output="$(cd "$runner" && bash -c "$command" 2>&1)" && status=0 || status=$?
-[ "$status" -eq 0 ] && ok "a clean candidate passes its own checker" \
-  || bad "a clean candidate passes its own checker" "exit $status: $output"
-printf '\nStale instructions.\n' >>"$candidate/.github/copilot-instructions.md"
-output="$(cd "$runner" && bash -c "$command" 2>&1)" && status=0 || status=$?
-if [ "$status" -eq 1 ] && [[ "$output" == *"drift:"*".github/copilot-instructions.md"* ]]; then
-  ok "CI refuses stale candidate output"
-else
-  bad "CI refuses stale candidate output" "exit $status: $output"
-fi
-bi_summary
+pass_count=0
+for check in clean drift candidate; do
+  case "$check" in
+    clean) expected=0 ;;
+    drift)
+      printf '\nStale instructions.\n' >>"$candidate/.github/copilot-instructions.md"
+      expected=1 ;;
+    candidate)
+      printf '#!/usr/bin/env bash\nexit 3\n' >"$checker"
+      expected=3 ;;
+  esac
+  status=0
+  output="$(cd "$TMP_ROOT" && "$BASH" -c "$command" 2>&1)" || status=$?
+  if [ "$status" -ne "$expected" ] ||
+    { [ "$check" = drift ] && [[ "$output" != *"drift:"*"[.github/copilot-instructions.md]"* ]]; }; then
+    printf 'FAIL %s: exit %s (expected %s)\n%s\n' "$check" "$status" "$expected" "$output" >&2
+    exit 1
+  fi
+  pass_count=$((pass_count + 1))
+  printf 'pass: %s\n' "$check"
+done
+printf 'pass: %s   fail: 0\n' "$pass_count"

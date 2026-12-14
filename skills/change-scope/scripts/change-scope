@@ -90,10 +90,10 @@
 # The render proof runs `kendex verify --scope
 # project --json` in the head revision's private checkout, with `--base` set to the base-rev:
 # line harness-only printed and `--at-record` beside it, and reads its
-# document. Where supported, `--github-repository-settings-from` and
-# `--bot-instructions-from` supply trusted sibling checkers. The judged
-# packages supply doctrine data only. Older standalone proof cannot select
-# the successor, so it covers standalone installations alone.
+# document. Where supported, `--github-repository-settings-from` supplies the
+# trusted successor package, and `--bot-instructions-from` supplies its inner
+# launcher or the trusted standalone sibling. The judged packages supply
+# doctrine data only. Older proof covers standalone installations alone.
 # The classes, first match winning:
 #
 #   render   every surviving changed path has trusted render ownership, `kendex verify`
@@ -284,10 +284,9 @@ shopt -s extglob
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HARNESS_ONLY="$SCRIPT_DIR/harness-only"
-# The trusted sibling checker the render proof hands `kendex verify`; absent,
-# verify refuses the option and the proof answers standard.
-BOT_INSTRUCTIONS_DIR="$SCRIPT_DIR/../../bot-instructions"
+# Verifier launchers come from trusted siblings, never the judged tree.
 GITHUB_REPOSITORY_SETTINGS_DIR="$SCRIPT_DIR/../../github-repository-settings"
+BOT_INSTRUCTIONS_DIR="$SCRIPT_DIR/../../bot-instructions"
 NARROW_CONF="$SCRIPT_DIR/../references/narrow-change.conf"
 # shellcheck source=lib/change-scope.sh
 . "$SCRIPT_DIR/lib/change-scope.sh"
@@ -981,7 +980,7 @@ full_render_candidate() {
 }
 
 renders_match() { # [mixed SKILL_MARKDOWN]
-  local verify_args verify_help counts checked failed version verifier=kendex kind=path verifier_version
+  local verify_args verify_help counts checked failed version verifier=kendex kind=path verifier_version legacy_checker
   if [ "$render_probe" = true ]; then
     local needed=false
     # The mixed proof enters with its inventoried paths already selected.
@@ -1031,8 +1030,14 @@ renders_match() { # [mixed SKILL_MARKDOWN]
   if verify_help="$("$verifier" verify --help 2>/dev/null </dev/null)" &&
     [ -n "$verify_help" ]; then
     if grep -Eq -- '(^|[[:space:]])--bot-instructions-from([[:space:]=]|$)' <<<"$verify_help"; then
-      RENDER_BOT_INSTRUCTIONS=true
-      verify_args=("${verify_args[@]}" --bot-instructions-from "$BOT_INSTRUCTIONS_DIR")
+      legacy_checker="$GITHUB_REPOSITORY_SETTINGS_DIR"
+      if [ ! -x "$legacy_checker/scripts/bot-instructions" ]; then
+        legacy_checker="$BOT_INSTRUCTIONS_DIR"
+      fi
+      if [ -x "$legacy_checker/scripts/bot-instructions" ]; then
+        RENDER_BOT_INSTRUCTIONS=true
+        verify_args=("${verify_args[@]}" --bot-instructions-from "$legacy_checker")
+      fi
     fi
     if [ -x "$GITHUB_REPOSITORY_SETTINGS_DIR/scripts/github-repository-settings" ] &&
       grep -Eq -- '(^|[[:space:]])--github-repository-settings-from([[:space:]=]|$)' <<<"$verify_help"; then

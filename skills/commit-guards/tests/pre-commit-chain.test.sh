@@ -176,7 +176,7 @@ for review_row in \
   "new-incomplete|0|2|yes|fixture=new-review|both|rc=2 $NEW_BAD;$(incomplete 'github-repository-settings check --staged' 2);$BATCH_OK;$LOCAL_NONE;$ERRORS" \
   "new-unexecutable|0|0|no|fixture=new-review|both|rc=2 $NEW;$(broken github-repository-settings);$(incomplete 'github-repository-settings check --staged' 2);$BATCH_OK;$LOCAL_NONE;$ERRORS" \
   "neither-installed|-|-|yes||none|rc=0 $BATCH_OK;$LOCAL_NONE;$CHAIN_OK" \
-  "new-unconfigured|0|0|yes|bot-instructions: unconfigured=kendex.toml\\nbot-instructions: renders=none|both|rc=0 $NEW;pre-commit: not-adopted=github-repository-settings:kendex.toml;$BATCH_OK;$LOCAL_NONE;$CHAIN_OK" \
+  "new-unconfigured|0|0|yes|github-repository-settings: unconfigured=kendex.toml\\ngithub-repository-settings: renders=none|both|rc=0 $NEW;pre-commit: not-adopted=github-repository-settings:kendex.toml;$BATCH_OK;$LOCAL_NONE;$CHAIN_OK" \
   "new-older-attested|0|2|yes|bot-instructions: unconfigured=kendex.toml\\nbot-instructions: renders=none|both|rc=0 $NEW;pre-commit: not-adopted=github-repository-settings:kendex.toml;$BATCH_OK;$LOCAL_NONE;$CHAIN_OK" \
   "new-unattested|0|2|yes|bot-instructions: unconfigured=kendex.toml|both|rc=2 $NEW;bot-instructions: unconfigured=kendex.toml;pre-commit: unattested=github-repository-settings:kendex.toml;$(incomplete 'github-repository-settings check --staged' 2);$BATCH_OK;$LOCAL_NONE;$ERRORS"; do
   IFS='|' read -r label old_status new_status executable new_record armed expect <<<"$review_row"
@@ -186,7 +186,7 @@ for review_row in \
     # The library emits records on stdout without command arguments, unlike
     # the fixture identity line.
     tree github-repository-settings fixture=new-review "$new_status"
-    if [[ "$new_record" == bot-instructions:* ]]; then
+    if [[ "$new_record" == bot-instructions:* || "$new_record" == github-repository-settings:* ]]; then
       printf '#!/bin/sh\nprintf "%%b\\n" "%s"\nexit %s\n' \
         "$new_record" "$new_status" >"$R/.agents/skills/github-repository-settings/scripts/github-repository-settings"
     fi
@@ -337,8 +337,8 @@ assert_eq "control: a package that never looks for marked renders passes the rem
 # Controls, each on a private install: without the not-adopted branch the
 # successful empty result prints raw advice, with the record's key unread every exit-2
 # refusal passes, and with the attestation unread the bare record passes.
-chain_mutant unread 'if { [ "$status" -eq 0 ] || [ "$status" -eq 2 ]; } && [[' 'if false && [['
-chain_mutant keyless '"bot-instructions: unconfigured="*' '"bot-instructions: "*'
+chain_mutant unread 'if { [ "$status" -eq 0 ] || [ "$status" -eq 2 ]; } &&' 'if false &&'
+chain_mutant keyless '"$prefix: unconfigured="?*' '"$prefix: "?*'
 chain_mutant unattested 'if [ "${rest' 'if true || [ "${rest'
 fx_bot_unadopted_control() { repo bot-unadopted-control; bot_real '[skills.orch]\n'; }
 # The attestation under another key, so only the key match stands between it

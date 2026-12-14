@@ -114,3 +114,9 @@ skills/agent-runtime/tests/rust/fixtures/codex-idle.txt text eol=lf whitespace=-
 skills/agent-runtime/tests/rust/fixtures/copilot-idle.txt text eol=lf whitespace=-blank-at-eol,-blank-at-eof
 
 skills/orch/tests/fixtures/oversee-watch/codex-api-error-live.txt text eol=lf whitespace=-blank-at-eol,-blank-at-eof
+
+crates/core/tests/fixtures/review-coderabbit-schema.json text eol=lf
+skills/github-repository-settings/tests/fixtures/review-manifest.toml text eol=lf
+tools/tests/fixtures/review-predecessor/SKILL.md text eol=lf
+tools/tests/fixtures/review-predecessor/schemas/renders.md text eol=lf
+tools/tests/fixtures/review-predecessor/scripts/bot-instructions text eol=lf

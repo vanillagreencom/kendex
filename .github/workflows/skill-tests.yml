@@ -336,7 +336,7 @@ jobs:
   # This repository is the package's source, so the candidate's own checker
   # judges the candidate's renders: a change to the renderer or the derivation
   # is judged by itself. The trusted default-branch checker is the consumer
-  # rule (../../skills/bot-instructions/SKILL.md § A pull request changing its own review); here it
+  # rule (../../skills/github-repository-settings/schemas/renders.md § A pull request changing its own review); here it
   # would report drift by construction on every such change. Code review covers the
   # checker; GitHub requires a current-head approval and resolved threads.
   bot-instructions:
@@ -404,8 +404,8 @@ jobs:
           fi
           echo "::notice title=secrets scan::$((SECONDS - start)) seconds, gitleaks install included"
           exit "$status"
-      - id: bot-instructions-check
-        run: candidate/skills/bot-instructions/scripts/bot-instructions check --repo candidate --spec candidate/skills/bot-instructions
+      - id: review-settings-check
+        run: candidate/skills/github-repository-settings/scripts/bot-instructions check --repo candidate --spec candidate/skills/github-repository-settings
       # Independent branches can allocate the same decision ID. Check the
       # base branch's current tip, including after another branch lands while
       # this change waits in the queue.

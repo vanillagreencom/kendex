@@ -300,7 +300,7 @@ fn a_refusing_uninstaller_stops_the_removal() {
 #[allow(clippy::unwrap_used)]
 fn a_renderer_failure_after_removal_answers_with_the_written_removal() {
     let f = fixture();
-    let installed = install_skills(&f, &["commit-guards", "bot-instructions"], None);
+    let installed = install_skills(&f, &["commit-guards", "github-repository-settings"], None);
     let guards = installed
         .repo_effects
         .shown
@@ -311,13 +311,24 @@ fn a_renderer_failure_after_removal_answers_with_the_written_removal() {
     let repo = kendex_core::guard::Repo::at(&f.project).unwrap();
     kendex_core::repo_effects::armed::arm(
         kendex_core::repo_effects::armed::record_dir(&repo, false),
-        "bot-instructions",
+        "github-repository-settings",
     )
     .unwrap();
 
     let manifest = f.project.join("kendex.toml");
     let existing = fs::read_to_string(&manifest).unwrap();
-    fs::write(&manifest, format!("{existing}\n[bot-instructions]\n")).unwrap();
+    fs::write(
+        &manifest,
+        format!(
+            "{existing}\n[bot-instructions]\nschema = 1\n[bot-instructions.bots]\ncopilot = true\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        f.project.join("kendex.settings.toml"),
+        "[env]\nGITHUB_STANDARD_BOT_REVIEW = \"on\"\n",
+    )
+    .unwrap();
 
     let removed = kendex_app::audit::remove(&f.env, &f.scope, ItemKind::Skill, "commit-guards")
         .unwrap_or_else(|error| panic!("the written removal was reported as refused: {error}"));
@@ -337,7 +348,7 @@ fn a_renderer_failure_after_removal_answers_with_the_written_removal() {
         .unfinished
         .expect("the render failure rides on the answer");
     assert!(
-        unfinished.contains("bot-instructions: render-failed="),
+        unfinished.starts_with("bot-instructions: render-failed="),
         "the render failure itself was lost: {unfinished}"
     );
 }

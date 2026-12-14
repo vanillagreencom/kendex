@@ -1,7 +1,7 @@
 """Failure types.
 
-Every raised failure here fails a run. Nothing in this package warns: a warning on a
-surface that fails silently is one more thing nobody reads.
+Every raised failure here fails a run. The clean unconfigured successor record
+warns readers that the standalone spelling is a compatibility alias.
 
 `InputError` is the input-side family — a value this package will not render.
 `Finding` is the validator-side one, and it carries the validator's own
@@ -78,11 +78,28 @@ class Unconfigured(InputError):
     attestation = "renders=none"
 
     def __init__(self, manifest):
-        super().__init__(
-            f"{manifest} declares no [bot-instructions] table, so there is nothing to "
-            "render or check. Add the table to configure this package, or remove it"
-        )
         self.subject = manifest
+        super().__init__(self.advice("this package"))
+
+    def advice(self, name):
+        return (f"{self.subject} declares no [bot-instructions] table, so there is nothing to "
+                f"render or check. Add the table to configure {name}, or remove it")
+
+    def clean_lines(self, *, successor, staged):
+        def record(name):
+            return (f"{name}: {self.key}={self.subject}", f"{name}: {self.attestation}")
+
+        legacy = record("bot-instructions")
+        if not successor:
+            return (*legacy, str(self))
+        advice = self.advice("GitHub repository settings")
+        # Keep the legacy pair at the start until the next major release.
+        # Released commit-guards reads that prefix on staged checks.
+        if staged:
+            return (*legacy, advice)
+        return (*legacy, *record("github-repository-settings"),
+                "Warning: read the github-repository-settings record instead of bot-instructions.",
+                advice)
 
 
 class RenderError(BotInstructionsError):
