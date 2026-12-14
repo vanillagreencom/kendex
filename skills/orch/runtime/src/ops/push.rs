@@ -75,6 +75,9 @@ pub enum RecordPush {
         /// A lane retiring its attempt or closing its stopped disk uses this.
         #[serde(default)]
         preserve: bool,
+        /// Require a live merge-queue deferral for this exact branch send.
+        #[serde(default)]
+        queue_only: bool,
     },
     Checkpoint {
         worktree: PathBuf,
@@ -509,6 +512,8 @@ pub struct Pushed {
     /// Why a successful branch publication could not report hold evidence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hold_evidence_unread: Option<String>,
+    #[serde(skip)]
+    queue_retry_head: Option<String>,
 }
 
 fn refuse(key: &'static str, fields: &[(&str, &str)]) -> Error {
@@ -613,17 +618,22 @@ pub(super) fn matches_branch_tip(
 
 /// Worktree transport reads the shared checkout's settings from the
 /// physical parent of the common Git directory.
-fn publication_base(publisher: &Path, worktree: &Path) -> std::result::Result<String, String> {
+fn publication_common(worktree: &Path) -> std::result::Result<PathBuf, String> {
     let common = git(
         worktree,
         "publication-common-dir",
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?;
     let common = fs::canonicalize(&common).map_err(|e| format!("{common}: {e}"))?;
-    let shared = common
+    common
         .parent()
-        .ok_or_else(|| format!("common Git directory has no parent: {}", common.display()))?;
-    crate::repo::publication_base(publisher, shared).map_err(|cause| cause.to_string())
+        .map(Path::to_owned)
+        .ok_or_else(|| format!("common Git directory has no parent: {}", common.display()))
+}
+
+fn publication_base(publisher: &Path, worktree: &Path) -> std::result::Result<String, String> {
+    crate::repo::publication_base(publisher, &publication_common(worktree)?)
+        .map_err(|cause| cause.to_string())
 }
 
 /// Bind the clean-worktree report to the ref and commit the push sent.
@@ -3001,6 +3011,20 @@ fn find_attempt<'a>(doc: Option<&'a Document>, id: &str) -> Option<(&'a Value, b
     })
 }
 
+/// Pending CI belongs to one queue send. Recovery may report it only
+/// after the ordinary receipt checks confirm that send at its endpoints.
+fn confirmed_queue_validation(attempt: &Value, send: &SendIdentity) -> Option<Value> {
+    let validation = attempt.get("queue_validation")?;
+    (attempt["mode"] == "branch"
+        && matches!(attempt["state"].as_str(), Some("attempted" | "confirmed"))
+        && validation["required_ci"] == "pending"
+        && validation["head"].as_str() == Some(send.head.as_str())
+        && validation["run_dir"]
+            .as_str()
+            .is_some_and(|dir| !dir.is_empty()))
+    .then(|| validation.clone())
+}
+
 const ATTEMPT_VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
@@ -3313,6 +3337,7 @@ fn retry_attempt(
         }
         let lane_local = !base_attempt
             && round.is_none()
+            && attempt.get("queue_validation").is_none()
             && confined
             && settings.roots.project == worktree
             && settings.reads.lane_origin.as_ref().is_some_and(|origin| {
@@ -3446,20 +3471,31 @@ fn slot_queue_read_only(common: &Path) -> Result<bool> {
     }
 }
 
-/// Under a declaration that gates publication, a branch publication sends
-/// only the exact head whose tree the admitted worker's result, or a
-/// complete proof, authorizes over the base it lands on: the request's
-/// arguments become that head's candidate publication, which never
-/// rebases. A head behind the base's tip refuses before any read, so the
-/// worker validates the comparison the candidate push will send, and a
-/// lane branched before its base declared the gate restacks rather than
-/// conflicting. Returns `None` where the request's `judgement` leaves the
-/// gate open over the base's tip or delivers onto the base.
+struct WorkerPublication {
+    args: Vec<String>,
+    queue_run: Option<String>,
+}
+
+fn queue_only_ineligible(item: &str) -> Error {
+    refuse(
+        "selector-worker-unproved",
+        &[("issue", item), ("cause", "queue-only-ineligible")],
+    )
+}
+
+/// A gated publication sends the exact head authorized by a local proof or
+/// a live queue deferral. A local proof requires the current base in the
+/// candidate. A queue deferral requires the same branch delta and a clean
+/// merge onto the policy's fetched tip, checked again by transport.
 ///
 /// The proof is read from the item's controller-owned record, never from a
 /// run directory the worker can write, by this publisher's executable, in
 /// a checkout apart from the candidate's: run in the candidate worktree,
 /// its private env file and programs would be the worker's.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "candidate authorization uses the same request, item and settings as the send"
+)]
 fn worker_candidate(
     path: &Path,
     settings: &Settings,
@@ -3467,9 +3503,17 @@ fn worker_candidate(
     item: &str,
     worktree: &Path,
     record: Option<&Document>,
-    args: &[String],
-) -> Result<Option<Vec<String>>> {
+    (args, queue_only): (&[String], bool),
+    env: &Env,
+) -> Result<Option<WorkerPublication>> {
     use crate::validate::Gate;
+    let open_gate = || {
+        if queue_only {
+            Err(queue_only_ineligible(item))
+        } else {
+            Ok(None)
+        }
+    };
     let unproved = |fields: &[(&str, &str)]| {
         refuse(
             "selector-worker-unproved",
@@ -3477,18 +3521,49 @@ fn worker_candidate(
         )
     };
     let unread = |cause: String| unproved(&[("cause", "unread"), ("read", &cause)]);
-    let tip = publication_base(&settings.roots.project, worktree)
-        .map_err(|cause| unread(format!("publication-base: {cause}")))
-        .and_then(|reference| {
-            git(
-                worktree,
-                "publication-base",
-                &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
-            )
-            .map_err(|cause| unread(format!("publication-base: {cause}")))
-        })?;
+    let common = publication_common(worktree)
+        .map_err(|cause| unread(format!("publication-base: {cause}")))?;
+    let reference = crate::repo::publication_base(&settings.roots.project, &common)
+        .map_err(|cause| unread(format!("publication-base: {cause}")))?;
+    let stages = record
+        .map(|doc| validate::stages(path, doc))
+        .transpose()?
+        .unwrap_or_default();
+    let refreshed = if judgement.delivery != crate::settings::Delivery::PushBase
+        && common == settings.roots.common
+        && stages
+            .iter()
+            .any(|stage| proof::queue_deferral(stage).is_some())
+        && let Some(branch) = reference.strip_prefix("refs/remotes/origin/")
+    {
+        let refspec = format!("+refs/heads/{branch}:{reference}");
+        shared_git(
+            settings,
+            &common,
+            "publication-queue-fetch",
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
+                "origin",
+                &refspec,
+            ],
+        )
+        .ok()
+        .map(|_| branch)
+    } else {
+        None
+    };
+    let tip = git(
+        worktree,
+        "publication-base",
+        &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+    )
+    .map_err(|cause| unread(format!("publication-base: {cause}")))?;
     let conflict = match judgement.gate(settings, worktree, &tip)? {
-        Gate::Open => return Ok(None),
+        Gate::Open => return open_gate(),
         Gate::Held => false,
         Gate::Conflict => true,
     };
@@ -3496,37 +3571,80 @@ fn worker_candidate(
         return Err(unproved(&[("cause", "publisher-is-candidate")]));
     }
     if judgement.delivery == crate::settings::Delivery::PushBase {
-        return Ok(None);
+        return open_gate();
     }
-    let candidate = judgement.commit.clone();
+    let candidate = &judgement.commit;
     let Some(doc) = record else {
+        if queue_only {
+            return Err(queue_only_ineligible(item));
+        }
         return Err(unproved(&[("cause", "unrecorded")]));
     };
     let base = git(
         worktree,
         "publication-merge-base",
-        &["merge-base", &candidate, &tip],
+        &["merge-base", candidate, &tip],
     )
     .map_err(|cause| unread(format!("publication-merge-base: {cause}")))?;
-    if base != tip {
-        return Err(unproved(&[
-            ("cause", "base-behind"),
-            ("head", &candidate),
-            ("base", &tip),
-        ]));
-    }
-    if conflict {
-        return Err(unproved(&[
-            ("cause", "declaration-conflict"),
-            ("head", &candidate),
-        ]));
-    }
     let tree = git(
         worktree,
         "rev-parse-tree",
         &["rev-parse", "--verify", &format!("{candidate}^{{tree}}")],
     )
     .map_err(|cause| unread(format!("rev-parse-tree: {cause}")))?;
+    let publication = |flag: &str, base, queue_run| {
+        let mut publication = vec![flag.to_owned(), candidate.clone(), base];
+        publication.extend(args.iter().filter(|arg| *arg != "--no-rebase").cloned());
+        Some(WorkerPublication {
+            args: publication,
+            queue_run,
+        })
+    };
+    if !conflict
+        && let Some(branch) = refreshed
+        && let Ok(Some(run_dir)) =
+            crate::proof::queue_deferral_run(&stages, &common, candidate, &tree, &base, &tip)
+    {
+        match crate::validate::queue_publication_admitted(
+            &judgement.declaration,
+            worktree,
+            (candidate, &tree, &base),
+            crate::validate::QueueTarget {
+                checkout: &common,
+                branch,
+                tip: &tip,
+            },
+            env,
+        ) {
+            Ok(true) => return Ok(publication("--publish-queue-candidate", tip, Some(run_dir))),
+            Err(error) if error.key() == crate::validate::QUEUE_PUBLICATION_BASE_MOVED => {
+                let mut fields = error.fields();
+                fields.push(("head".into(), candidate.clone()));
+                let fields: Vec<_> = fields
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str()))
+                    .collect();
+                return Err(refuse(error.key(), &fields));
+            }
+            Ok(false) | Err(_) => {}
+        }
+    }
+    if queue_only {
+        return Err(queue_only_ineligible(item));
+    }
+    if base != tip {
+        return Err(unproved(&[
+            ("cause", "base-behind"),
+            ("head", candidate),
+            ("base", &tip),
+        ]));
+    }
+    if conflict {
+        return Err(unproved(&[
+            ("cause", "declaration-conflict"),
+            ("head", candidate),
+        ]));
+    }
     let need = if RestackLanding::read(doc, item, worktree)?.is_some() {
         proof::Need::Restack
     } else {
@@ -3534,7 +3652,7 @@ fn worker_candidate(
     };
     // The round an overseer let close `pass-excused` proves its tree under
     // that exception, as the submit read names it.
-    let exception = validate::stages(path, doc)?
+    let exception = stages
         .into_iter()
         .rev()
         .find(|stage| {
@@ -3561,14 +3679,12 @@ fn worker_candidate(
             ("cause", "unproved"),
             ("need", need.word()),
             ("proof", verdict.as_str().unwrap_or_default()),
-            ("head", &candidate),
+            ("head", candidate),
             ("tree", &tree),
             ("base", &base),
         ]));
     }
-    let mut publication = vec!["--publish-candidate".to_owned(), candidate, base];
-    publication.extend(args.iter().filter(|arg| *arg != "--no-rebase").cloned());
-    Ok(Some(publication))
+    Ok(publication("--publish-candidate", base, None))
 }
 
 /// The publication can read managed rounds and the same standalone run
@@ -3730,7 +3846,7 @@ pub fn run(
 ) -> Result<Pushed> {
     let (worktree, git_dir) = resolve(r.worktree())?;
     let lock = git_dir.join("kendex-push");
-    let run = || {
+    let run = |env: &Env, pinned: Option<&str>| {
         run_resolved(
             path,
             r,
@@ -3739,16 +3855,49 @@ pub fn run(
             env,
             locking,
             confined,
-            (worktree, git_dir.clone()),
+            (worktree.clone(), git_dir.clone()),
+            pinned,
         )
     };
     if r.publishes() {
         not_read_only(state::item_of(path).unwrap_or_default(), &git_dir)?;
     }
     if r.publishes() || matches!(r, RecordPush::Retry { .. }) {
-        return record::locked(&lock, Locking::FLOCK, run);
+        return record::locked(&lock, Locking::FLOCK, || {
+            let mut reply = match run(env, None) {
+                Ok(reply) => reply,
+                Err(error) if error.key() == crate::validate::QUEUE_PUBLICATION_BASE_MOVED => {
+                    let fields = error.fields();
+                    let Some((_, candidate)) = fields.iter().find(|(key, _)| key == "head") else {
+                        return Err(error);
+                    };
+                    return run(&Env::system()?, Some(candidate));
+                }
+                Err(error) => return Err(error),
+            };
+            // A pinned queue transport can observe another advance before
+            // it records a send. Refresh its policy and proof once under
+            // the same lock, with a separate attempt. An uncertain send
+            // always goes through the ordinary receipt retry.
+            if let Some(candidate) = reply.queue_retry_head.as_deref()
+                && reply.attempt.as_ref().is_some_and(|attempt| {
+                    attempt.outcome == AttemptOutcome::NotLanded && attempt.commit.is_none()
+                })
+                && reply.push.as_ref().is_some_and(|push| {
+                    push.stderr
+                        .lines()
+                        .any(|line| line.starts_with("worktree-push-queue-candidate-base-moved: "))
+                })
+            {
+                let mut retried = run(&Env::system()?, Some(candidate))?;
+                reply.reconciled.append(&mut retried.reconciled);
+                retried.reconciled = reply.reconciled;
+                return Ok(retried);
+            }
+            Ok(reply)
+        });
     }
-    run()
+    run(env, None)
 }
 
 #[allow(
@@ -3768,12 +3917,23 @@ fn run_resolved(
     locking: Locking,
     confined: bool,
     (worktree, git_dir): (PathBuf, PathBuf),
+    pinned: Option<&str>,
 ) -> Result<Pushed> {
     let item = state::item_of(path).unwrap_or_default().to_owned();
     if !valid_item(&item) {
         return Err(refuse("invalid-issue", &[("issue", &item)]));
     }
     let preserve = matches!(r, RecordPush::Branch { preserve: true, .. });
+    let queue_only = matches!(
+        r,
+        RecordPush::Branch {
+            queue_only: true,
+            ..
+        }
+    );
+    if queue_only && preserve {
+        return Err(queue_only_ineligible(&item));
+    }
     let pr_number = match r {
         RecordPush::Branch { pr_number, .. } => *pr_number,
         _ => None,
@@ -3810,6 +3970,7 @@ fn run_resolved(
         validation: None,
         delivery: None,
         hold_evidence_unread: None,
+        queue_retry_head: None,
     };
     let record = state::load(path)?.map(|s| s.doc);
     if let Some(doc) = &record {
@@ -3861,6 +4022,11 @@ fn run_resolved(
         {
             return Err(refuse("checkpoint-options", &[("issue", &item)]));
         }
+        RecordPush::Branch { args, .. } | RecordPush::Checkpoint { args, .. }
+            if args.iter().any(|arg| arg == "--publish-queue-candidate") =>
+        {
+            return Err(queue_only_ineligible(&item));
+        }
         _ => None,
     };
     // Keep the existing item-record writer. Callers without an item record
@@ -3910,6 +4076,12 @@ fn run_resolved(
             reference.as_deref(),
             confined,
         );
+        if current
+            && store_path == path
+            && let Some(send) = &confirmed_send
+        {
+            reply.validation = confirmed_queue_validation(attempt, send);
+        }
         if current
             && store_path == path
             && attempt.get("round").is_none()
@@ -4132,20 +4304,33 @@ fn run_resolved(
     {
         return Err(refuse("delivery-phase", &[("mode", "publish")]));
     }
-    let judgement = crate::validate::publication_judgement(
-        settings,
-        &worktree,
-        &match r {
-            RecordPush::Publish { head: prepared, .. } => prepared.clone(),
-            _ => head(&worktree)?,
-        },
-    )?;
+    let candidate = match r {
+        RecordPush::Publish { head: prepared, .. } => prepared.clone(),
+        _ => head(&worktree)?,
+    };
+    if let Some(pinned) = pinned
+        && pinned != candidate
+    {
+        return Err(refuse(
+            "selector-worker-unproved",
+            &[
+                ("issue", &item),
+                ("cause", "queue-candidate-moved"),
+                ("head", &candidate),
+                ("candidate", pinned),
+            ],
+        ));
+    }
+    let judgement = crate::validate::publication_judgement(settings, &worktree, &candidate)?;
     let map = map_file(&worktree)?;
     let pending = map.with_file_name(PENDING);
     let conflict = match r {
         RecordPush::Branch { args, .. }
             if let Some(marker) = conflict_marker(&worktree, &item)? =>
         {
+            if queue_only {
+                return Err(queue_only_ineligible(&item));
+            }
             let [flag, candidate, base] = args.as_slice() else {
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             };
@@ -4199,7 +4384,7 @@ fn run_resolved(
     };
     // Judged before the landing and the map are touched: a refusal leaves
     // the restack owing its head.
-    let worker_args = match r {
+    let worker = match r {
         RecordPush::Branch {
             args,
             preserve: false,
@@ -4211,10 +4396,23 @@ fn run_resolved(
             &item,
             &worktree,
             record.as_ref(),
-            args,
+            (args, queue_only),
+            env,
         )?,
         _ => None,
     };
+    if pinned.is_some() && worker.is_none() {
+        return Err(refuse(
+            "selector-worker-unproved",
+            &[("issue", &item), ("cause", "queue-candidate-gate-moved")],
+        ));
+    }
+    if worker
+        .as_ref()
+        .is_some_and(|worker| worker.queue_run.is_some())
+    {
+        reply.queue_retry_head = Some(candidate);
+    }
     // The hops a restack left are reconciled before the push, where nothing
     // new is stale yet; the run that validated the restacked head is kept
     // for the stage the push records once it lands.
@@ -4322,9 +4520,9 @@ fn run_resolved(
                 round.head.clone(),
             ]
         }
-        RecordPush::Branch { args, .. } | RecordPush::Checkpoint { args, .. } => {
-            worker_args.clone().unwrap_or_else(|| args.clone())
-        }
+        RecordPush::Branch { args, .. } | RecordPush::Checkpoint { args, .. } => worker
+            .as_ref()
+            .map_or_else(|| args.clone(), |worker| worker.args.clone()),
         RecordPush::Publish {
             base,
             head: prepared,
@@ -4401,6 +4599,16 @@ fn run_resolved(
         "id": name, "state": "attempted", "mode": r.word(), "receipt": name, "at": env.now_secs,
         "preserve": preserve,
     });
+    if let Some(run_dir) = worker
+        .as_ref()
+        .and_then(|worker| worker.queue_run.as_deref())
+    {
+        attempt["queue_validation"] = json!({
+            "required_ci": "pending",
+            "head": judgement.commit,
+            "run_dir": run_dir,
+        });
+    }
     if let Some(round) = checkpoint {
         attempt["round"] = serde_json::to_value(round)?;
     }
@@ -4491,6 +4699,12 @@ fn run_resolved(
             {
                 reply.delivery = Some(delivery);
             } else {
+                push.status = PushStatus::Unknown;
+            }
+        }
+        if push.status == PushStatus::Confirmed && attempt.get("queue_validation").is_some() {
+            reply.validation = send.and_then(|send| confirmed_queue_validation(&attempt, send));
+            if reply.validation.is_none() {
                 push.status = PushStatus::Unknown;
             }
         }

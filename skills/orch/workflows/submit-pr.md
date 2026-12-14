@@ -87,6 +87,8 @@ Bind the candidate before reading its validation:
 SUBMIT_CANDIDATE_HEAD="$(git -C "[WORKTREE_PATH]" rev-parse HEAD)" || exit 1
 ```
 
+**Confirmed queue publication.** When [Refresh validation after a push](#refresh-validation-after-a-push) supplies a matched queue deferral for `SUBMIT_CANDIDATE_HEAD`, set `SUBMIT_VALIDATE_MODE=ci` and bind `[RUN_DIR]` to `result.validation.run_dir`. Go directly to the `SUBMIT_HEAD` binding. Apply § 5 and the merge gates to the confirmed head.
+
 **Accepted dev round.** Read an accepted dev round's receipt through the runtime's acceptance check. Add `--expect-items-from-round` for a fix round:
 
 ```bash
@@ -178,7 +180,15 @@ SUBMIT_HEAD="$SUBMIT_CANDIDATE_HEAD"
 
 #### Refresh validation after a push
 
-After a confirmed push by this workflow or a workflow it invoked, compare the worktree's HEAD with `SUBMIT_HEAD`. If it changed, run § 1.1 through the accepted head and mode binding, then resume the calling step. Use the replacement head's accepted receipt or proof rows where they cover it. If § 1.1 cannot accept validation, take [Unarm at a stop](merge-pr-restack.md#unarm-at-a-stop) and hand back. A moved pull request head reported by a wait never supplies this binding.
+After a confirmed push by this workflow or a workflow it invoked, compare the worktree's HEAD with `SUBMIT_HEAD`. If it changed, run § 1.1 through the accepted head and mode binding, then resume the calling step.
+
+Supply the queue deferral to § 1.1 only from the matched confirmation for this item and worktree. Require all of the following.
+
+- `result.attempt.commit` matches the current HEAD. `result.attempt.ref` and `result.attempt.repositories` match the intended branch ref and effective push destinations.
+- `result.validation.required_ci` is `pending`, `result.validation.head` matches the confirmed commit and `result.validation.run_dir` names the admitted run.
+- For an existing pull request, reread `number,state,headRefOid,baseRefName`. The read matches the expected open pull request, the confirmed head and the base branch bound before publication. Require that branch to match the base resolved in § 1.1.
+
+If any match is missing, use the replacement head's accepted receipt or ordinary proof path in § 1.1. If § 1.1 cannot accept validation, take [Unarm at a stop](merge-pr-restack.md#unarm-at-a-stop) and hand back.
 
 ### 1.2 Local Pre-PR Review
 
@@ -274,10 +284,10 @@ Read the delivery setting in `[WORKTREE_PATH]` before any pull-request read or p
 **Before every push**, read the pull request and whether auto-merge is armed:
 
 ```bash
-.agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" --json number,state,autoMergeRequest
+.agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" --json number,state,autoMergeRequest,baseRefName
 ```
 
-Record whether `autoMergeRequest` is set.
+Record whether `autoMergeRequest` is set. Keep an existing pull request's number and base branch for the validation refresh.
 
 - While workflow state `pr_order` reads `open-first` or `push-first`, an armed pull request was armed before its internal review returned. Unarm it first by [merge-pr-restack.md](merge-pr-restack.md) step 1. Its hand-back pushes nothing and returns to the caller.
 - After § 6.1 confirms every merge gate, an armed standalone submit enters [merge-pr.md](merge-pr.md) from its entry point.
@@ -297,9 +307,9 @@ Record whether `autoMergeRequest` is set.
    ```
 
    - `args` are the worktree skill's own push flags, passed as written.
-   - The branch push rebases onto the updated base where that base needs it. Where the candidate's judged declaration, its commit's tracked settings, the base's tracked settings or the publisher's settings declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`, the push instead sends its exact head as a candidate, which never rebases, or refuses `selector-worker-unproved` ([merge-pr-restack.md](merge-pr-restack.md) step 3). The request reconciles every SHA workflow state records.
+   - The branch push selects an eligible queue-only candidate automatically. Other sends keep the exact-head proof or rebase rules in [merge-pr-restack.md](merge-pr-restack.md) step 3. The request reconciles every SHA workflow state records.
    - A merge-queue base takes the rule of `worktree push --help` § Merge-queue base.
-   - Route the exit and match the confirmed publication as [merge-pr-restack.md](merge-pr-restack.md) step 3 does. The reply's `push` carries the worktree skill's own exit and output. Advance PR order, refresh proof and use the published head only after `result.attempt` confirms the commit, branch ref and destination this submit needs.
+   - Route the exit and match the confirmed publication as [merge-pr-restack.md](merge-pr-restack.md) step 3 does. The reply's `push` carries the worktree skill's own exit and output. Retain the matched reply for the validation refresh. Advance PR order, refresh proof and use the published head only after `result.attempt` confirms the commit, branch ref and destination this submit needs.
 
    A `worktree-push-base-conflict` or `worktree-push-candidate-base-conflict` refusal in that output, or a `selector-worker-unproved` refusal with `cause=base-behind`, pushed and rebased nothing; the guarded restack is its one rebase. Run [merge-pr-restack.md](merge-pr-restack.md) steps 1-3, then continue here. Where the pull request read before the push answered `no_pr`, start at step 2: no pull request exists for step 1 to read or unarm. A red validation run there hands back instead.
 
@@ -423,7 +433,7 @@ Once the pull request exists, this run is a continuing action. Before you enter 
 
 ### Validation-only publication round
 
-A fix round requests validation against its stamped round base. When a fix restores a source file to its landing-base contents and leaves a documentation-only landing diff, the documentation selector receives only the documentation paths. The fix result can publish the exact tree when its comparison is on the ancestry from the current landing base to the candidate and earlier admitted results prove the comparison tree back to the landing base. A queue deferral counts only for the comparison it records.
+A fix round requests validation against its stamped round base. When a fix restores a source file to its landing-base contents and leaves a documentation-only landing diff, the documentation selector receives only the documentation paths. The fix result can publish the exact tree when its comparison is on the ancestry from the current landing base to the candidate and earlier admitted results prove the comparison tree back to the landing base. The queue-only route in [merge-pr-restack.md](merge-pr-restack.md) step 3 governs reuse of a deferral across comparisons.
 
 Run this round after a branch publication refuses `selector-worker-unproved` with `cause=unproved`. Bind the refusal's `head=` as `[PUBLISH_HEAD]` and its `base=` as `[PUBLISH_BASE]`, and keep the refused request.
 

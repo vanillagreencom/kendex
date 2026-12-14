@@ -530,7 +530,6 @@ fn classify(
     ];
     let mut with_index = store.clone();
     with_index.push(("GIT_INDEX_FILE", scratch_index.as_os_str()));
-    let wt = worktree.display().to_string();
     let added = run_in(
         "git",
         Path::new("git"),
@@ -584,7 +583,36 @@ fn classify(
     else {
         return Ok(unrecorded(out));
     };
-    out.tree = tree;
+    classify_tree(
+        settings,
+        scratch,
+        worktree,
+        (&base, &head, tree),
+        &store,
+        log,
+    )
+}
+
+/// Read the class, docs verdict and paths of pinned trees, with an object
+/// store override only when a worker captured its uncommitted work.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the class and docs readers invoke git and the trusted classifier on pinned endpoints"
+)]
+fn classify_tree(
+    settings: &Settings,
+    scratch: &Scratch,
+    worktree: &Path,
+    (base, head, tree): (&str, &str, String),
+    store: &[(&str, &OsStr)],
+    log: &mut String,
+) -> Result<Classified> {
+    let mut out = Classified {
+        class: "standard".to_owned(),
+        tree,
+        ..Classified::default()
+    };
+    let wt = worktree.display().to_string();
     // The classifier: one `change_class=<word>` line on stdout; its stderr
     // carries `class: class=X measured=Y` and the change's queue-only record.
     let (program, extra) = classifier(settings);
@@ -593,9 +621,9 @@ fn classify(
         "--event",
         "pull_request",
         "--base",
-        &base,
+        base,
         "--head",
-        &head,
+        head,
         "--repo",
         &wt,
     ]);
@@ -605,7 +633,7 @@ fn classify(
         &program,
         "class",
         &args,
-        at(worktree, &store),
+        at(worktree, store),
         READ_TIMEOUT,
     ) {
         Ok(answer) => answer,
@@ -647,13 +675,13 @@ fn classify(
         "--event",
         "pull_request",
         "--base",
-        &base,
+        base,
         "--head",
-        &head,
+        head,
         "--paths-output",
         &paths_text,
     ];
-    let docs = match docs_verdict(settings, worktree, &store, &range, log) {
+    let docs = match docs_verdict(settings, worktree, store, &range, log) {
         Ok(verdict) => verdict,
         Err(cause) => {
             out.fallback = Some(cause);
@@ -682,8 +710,8 @@ fn classify(
             "git",
             Path::new("git"),
             "merge-base-empty-diff",
-            &["merge-base", &base, &head],
-            at(worktree, &store),
+            &["merge-base", base, head],
+            at(worktree, store),
             READ_TIMEOUT,
             log,
         )?
@@ -1367,6 +1395,14 @@ enum CiAdmission {
     Fallback(CiFallback),
 }
 
+pub(crate) const QUEUE_PUBLICATION_BASE_MOVED: &str = "selector-worker-queue-base-moved";
+
+pub(crate) struct QueueTarget<'a> {
+    pub checkout: &'a Path,
+    pub branch: &'a str,
+    pub tip: &'a str,
+}
+
 /// Why a request that could defer to CI ran locally: the word its start
 /// records as `ci-fallback=` and the selector reads as
 /// `DEV_VALIDATE_CI_ADMISSION`.
@@ -1620,15 +1656,26 @@ fn required_contexts_under(
     worktree: &Path,
     gh: &Gh<'_>,
     base: &str,
+    bind_origin: bool,
     log: &mut String,
 ) -> Option<(Vec<String>, bool, String)> {
-    let repo = match crate::repo::of(&crate::repo::resolver(&settings.roots.project), worktree) {
+    let resolver = crate::repo::resolver(&settings.roots.project);
+    let repo = match crate::repo::of(&resolver, worktree) {
         Ok(repo) => repo,
         Err(unread) => {
             log.push_str(&format!("repo-unresolved {unread}\n"));
             return None;
         }
     };
+    if bind_origin
+        && !crate::repo::forge_origin(&resolver, worktree).is_ok_and(|origin| {
+            origin
+                .strip_prefix("github.com/")
+                .is_some_and(|slug| slug.eq_ignore_ascii_case(&repo))
+        })
+    {
+        return None;
+    }
     match crate::verify::required_contexts(gh, &repo, base) {
         Ok(read) => Some(read),
         Err(unread) => {
@@ -1771,6 +1818,7 @@ fn ci_admission(
     worktree: &Path,
     branch_class: &Classified,
     may_defer_selector: bool,
+    publication_target: Option<&QueueTarget<'_>>,
     log: &mut String,
 ) -> Result<CiAdmission> {
     if settings.validate.delivery()? == crate::settings::Delivery::PushBase {
@@ -1779,10 +1827,11 @@ fn ci_admission(
     let Some(context) = &settings.validate.ci_context else {
         return Ok(CiAdmission::Fallback(CiFallback::SettingEmpty));
     };
-    let Some(gh) = ladder_gh(settings, worktree, log) else {
+    let policy_checkout = publication_target.map_or(worktree, |target| target.checkout);
+    let Some(gh) = ladder_gh(settings, policy_checkout, log) else {
         return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved));
     };
-    let Some(view) = pr_view(&checkout_gh(&gh), log) else {
+    let Some(view) = pr_view(&checkout_gh(&gh).in_dir(worktree), log) else {
         return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved));
     };
     // An open pull request's base, or the resolved base where none stands
@@ -1790,16 +1839,39 @@ fn ci_admission(
     // one), is read for its rules.
     let base = match view {
         PrView::Open { base } => base,
-        PrView::None => match base_branch(settings, worktree, log)? {
-            Some(branch) => branch,
-            None => return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved)),
-        },
+        PrView::None => {
+            if let Some(target) = publication_target {
+                target.branch.to_owned()
+            } else {
+                match base_branch(settings, worktree, log)? {
+                    Some(branch) => branch,
+                    None => return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved)),
+                }
+            }
+        }
     };
-    let Some((contexts, queue, target_sha)) =
-        required_contexts_under(settings, worktree, &gh, &base, log)
-    else {
+    if publication_target.is_some_and(|target| target.branch != base) {
+        return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved));
+    }
+    let Some((contexts, queue, target_sha)) = required_contexts_under(
+        settings,
+        policy_checkout,
+        &gh,
+        &base,
+        publication_target.is_some(),
+        log,
+    ) else {
         return Ok(CiAdmission::Fallback(CiFallback::RulesUnread));
     };
+    if let Some(target) = publication_target
+        && target_sha != target.tip
+    {
+        return Err(agent_runtime::Error::refused(
+            QUEUE_PUBLICATION_BASE_MOVED,
+            &[("fetched", target.tip), ("live", &target_sha)],
+        )
+        .into());
+    }
     // Queue-only work is proved only by the merge queue's required run.
     let merge_group = branch_class.queue_only != Some(false);
     if !contexts.iter().any(|c| c == context) {
@@ -1818,10 +1890,12 @@ fn ci_admission(
     // but it does not change the CI event already selected above.
     let preview_only = merge_group
         && may_defer_selector
-        && target_queue_only(settings, worktree, &base, &target_sha, log).unwrap_or_else(|error| {
-            log.push_str(&format!("{error}\n"));
-            false
-        });
+        && target_queue_only(settings, policy_checkout, &base, &target_sha, log).unwrap_or_else(
+            |error| {
+                log.push_str(&format!("{error}\n"));
+                false
+            },
+        );
     Ok(CiAdmission::Admitted {
         event: if merge_group {
             "merge_group"
@@ -1832,6 +1906,49 @@ fn ci_admission(
         preview_only,
         target_sha,
     })
+}
+
+/// Recheck the current whole branch and target policy without running its
+/// validation selector. The branch comparison is its fork even when the
+/// fetched target has moved. The transport pins the target tip separately.
+pub(crate) fn queue_publication_admitted(
+    settings: &Settings,
+    worktree: &Path,
+    (head, tree, comparison): (&str, &str, &str),
+    target: QueueTarget<'_>,
+    env: &Env,
+) -> Result<bool> {
+    let mut log = String::new();
+    let Some(committed_tree) = git(
+        target.checkout,
+        "queue-publication-tree",
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{head}^{{tree}}"),
+        ],
+        &mut log,
+    )?
+    else {
+        return Ok(false);
+    };
+    if committed_tree.trim() != tree {
+        return Ok(false);
+    }
+    let class = classify_tree(
+        settings,
+        &Scratch::new(env)?,
+        target.checkout,
+        (target.tip, head, tree.to_owned()),
+        &[],
+        &mut log,
+    )?;
+    if class.queue_only != Some(true) || class.base.as_deref() != Some(comparison) {
+        return Ok(false);
+    }
+    let admission = ci_admission(settings, worktree, &class, true, Some(&target), &mut log)?;
+    Ok(conflict_queue(&admission) == Some((target.tip, true)))
 }
 
 fn conflict_queue(admission: &CiAdmission) -> Option<(&str, bool)> {
@@ -1905,7 +2022,14 @@ fn conflict_ci_admission(
         head,
         &mut log,
     )?;
-    let admission = ci_admission(settings, worktree, &class, may_defer_selector, &mut log)?;
+    let admission = ci_admission(
+        settings,
+        worktree,
+        &class,
+        may_defer_selector,
+        None,
+        &mut log,
+    )?;
     Ok((admission, class))
 }
 
@@ -2151,7 +2275,14 @@ fn settle(
                             ..
                         }
                     )));
-        let admission = ci_admission(settings, worktree, &branch, may_defer_selector, &mut log)?;
+        let admission = ci_admission(
+            settings,
+            worktree,
+            &branch,
+            may_defer_selector,
+            None,
+            &mut log,
+        )?;
         if req.restack_conflict
             && let CiAdmission::Admitted {
                 event,
