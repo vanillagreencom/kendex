@@ -11,7 +11,7 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output};
 
 use support::{isolated, program, stderr};
 
@@ -84,7 +84,17 @@ impl World {
     }
 
     fn tier(&self, args: &[&str]) -> Output {
-        isolated()
+        self.run_tier(isolated(), args)
+    }
+
+    fn tier_with_local_settings(&self, args: &[&str]) -> Output {
+        let mut command = program(support::binary());
+        command.current_dir(self.scripts.parent().unwrap());
+        self.run_tier(command, args)
+    }
+
+    fn run_tier(&self, mut command: Command, args: &[&str]) -> Output {
+        command
             .env(
                 "CHANGE_SCOPE_PATHS_CLI",
                 self.scripts.join("harness-only").as_os_str(),
@@ -188,6 +198,83 @@ fn each_input_opens_its_cycle_with_the_line_a_brief_carries() {
         assert_eq!(answer(&out).0, Some(0), "{args:?}: {}", stderr(&out));
         assert_eq!(answer(&out).1, *line, "{args:?}");
     }
+}
+
+#[test]
+fn a_selector_publication_gate_widens_a_micro_launch_in_the_judged_repo() {
+    const CI: &str = "DEV_VALIDATE_CI_CONTEXT = \"CI\"\n";
+    const SELECTOR: &str = "DEV_VALIDATE_SELECTION_CMD = \"exit 1\"\n";
+    const MICRO: &str = "tier=micro brief=micro cause=estimate-within-micro production=4 estimate=- delta=4 paths=1";
+    const SMALL: &str =
+        "tier=small brief=small cause=selector-publication-gate estimate=- delta=4 paths=1";
+    let w = World::new();
+    let body = w.file(
+        "body",
+        "**Location**: `src/a.rs`\n**Expected delta**: 4 lines\n",
+    );
+    let settings = w.repo.join("kendex.settings.toml");
+    for (keys, expected) in [
+        (String::new(), MICRO),
+        (CI.to_owned(), MICRO),
+        (SELECTOR.to_owned(), MICRO),
+        (format!("{CI}{SELECTOR}"), SMALL),
+    ] {
+        fs::write(&settings, format!("[env]\n{keys}")).unwrap();
+        let out = w.tier_with_local_settings(&["--body", body.to_str().unwrap()]);
+        assert_eq!(
+            (out.status.code(), answer(&out).1.as_str()),
+            (Some(0), expected),
+            "{keys:?}: {}",
+            stderr(&out)
+        );
+    }
+
+    let base = git(&w.repo, &["rev-parse", "HEAD"]);
+    append(&w.repo, "src/a.rs", 4);
+    git(&w.repo, &["add", "src/a.rs"]);
+    git(&w.repo, &["commit", "-qm", "small edit"]);
+    let out = w.tier_with_local_settings(&["--base", &base, "--head", "HEAD"]);
+    assert_eq!(
+        (out.status.code(), answer(&out).1.as_str()),
+        (
+            Some(0),
+            "tier=micro brief=micro cause=branch-class class=micro rule=production-within-micro production=4 estimate=- delta=- paths=1"
+        ),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn a_private_selector_publication_gate_obeys_the_private_env_flag() {
+    let w = World::new();
+    fs::write(
+        w.repo.join(".env.local"),
+        "DEV_VALIDATE_CI_CONTEXT=CI\nDEV_VALIDATE_SELECTION_CMD=false\n",
+    )
+    .unwrap();
+    let args = &["--production", "4"];
+    let skipped = w.tier(args);
+    assert_eq!(
+        (skipped.status.code(), answer(&skipped).1.as_str()),
+        (
+            Some(0),
+            "tier=micro brief=micro cause=estimate-within-micro production=4 estimate=4 delta=- paths=0"
+        ),
+        "{}",
+        stderr(&skipped)
+    );
+
+    let enabled = w.tier_with_local_settings(args);
+    assert_eq!(
+        (enabled.status.code(), answer(&enabled).1.as_str()),
+        (
+            Some(0),
+            "tier=small brief=small cause=selector-publication-gate estimate=4 delta=- paths=0"
+        ),
+        "{}",
+        stderr(&enabled)
+    );
 }
 
 /// change-scope installed without its narrow-change ceilings cannot measure

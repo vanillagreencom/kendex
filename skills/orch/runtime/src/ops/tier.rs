@@ -16,7 +16,11 @@ use std::time::Duration;
 
 use agent_runtime::host;
 
+use crate::settings::Flags;
+use crate::validate::entry::resolve_at;
+
 use super::admission::{self, ScopeRange};
+use super::proof::Declaration;
 
 const TAG: &str = "tier";
 /// How long one run of the arm may take: a range read and its inventory
@@ -258,6 +262,11 @@ fn wiring_refusal(stderr: &str, cli: &str, notes: Vec<String>) -> Refused {
 
 /// The verb's flags.
 #[derive(Debug, clap::Args)]
+#[command(
+    after_help = "A launch that would be micro uses small with cause=selector-publication-gate \
+                  when the checkout named by --repo declares both a validation selector and a CI context. \
+                  A range measurement without an estimate, body or brief keeps its measured tier."
+)]
 #[command(group(
     clap::ArgGroup::new("input")
         .required(true)
@@ -304,7 +313,7 @@ pub struct Args {
 /// The verb run: the line on stdout, none under `--filing`, and the arm's
 /// notes on stderr at exit 0, else the keyed refusal and the notes on stderr
 /// at the refusal's exit.
-pub fn run(scope_paths_cli: &Path, args: &Args) -> i32 {
+pub fn run(scope_paths_cli: &Path, args: &Args, flags: &Flags) -> i32 {
     use std::io::Write;
     let answered = match (&args.body, args.filing) {
         (Some(body), true) => {
@@ -323,7 +332,7 @@ pub fn run(scope_paths_cli: &Path, args: &Args) -> i32 {
                     .map(|(base, head)| ScopeRange { base, head }),
                 repo: args.repo.clone(),
             };
-            tier(scope_paths_cli, &request)
+            launch_tier(scope_paths_cli, &request, flags)
                 .map(|answer| (Some(answer.line()), answer.classified.notes))
         }
     };
@@ -487,6 +496,30 @@ pub fn tier(scope_paths_cli: &Path, r: &Request) -> Result<Answer, Refused> {
         estimate: r.production,
         paths: counted.len(),
     })
+}
+
+fn launch_tier(scope_paths_cli: &Path, r: &Request, flags: &Flags) -> Result<Answer, Refused> {
+    let mut answer = tier(scope_paths_cli, r)?;
+    // Micro's publication precheck also calls this verb to measure a range.
+    let range_only =
+        r.range.is_some() && r.production.is_none() && r.body.is_none() && r.brief.is_none();
+    if range_only || answer.classified.cycle != Cycle::Micro {
+        return Ok(answer);
+    }
+    let settings = resolve_at(&r.repo, flags).map_err(|error| {
+        let mut refused = Refused::new(
+            "validation-settings-unreadable",
+            &[("detail", &error.to_string())],
+            2,
+        );
+        refused.notes = std::mem::take(&mut answer.classified.notes);
+        refused
+    })?;
+    if Declaration::of(&settings.validate).gates_publication() {
+        answer.classified.cycle = Cycle::Small;
+        answer.classified.cause = "selector-publication-gate".to_owned();
+    }
+    Ok(answer)
 }
 
 /// Whether a merged change's class is wider than the cycle it launched at,
