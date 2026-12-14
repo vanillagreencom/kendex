@@ -882,7 +882,8 @@ git -C "$repo" checkout -qb fixture-runner-render "$agent_pair_base"
 write_workflow web-only >"$repo/.github/workflows/ci.yml"
 runner_web='    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v7\n      - working-directory: web\n        run: ./node_modules/.bin/vitest run\n'
 runner_fallback='    runs-on: ${{ vars.CI_RUNNER_8V || '\''ubuntu-latest'\'' }}\n    steps:\n'
-runner_prep='      - if: ${{ !vars.CI_RUNNER_8V }}\n        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be\n'
+# Memsira workflow at c6949741408bb270a5c6d4053669232ddd87b132, run 49259133585.
+runner_prep='      - name: Free disk space (GitHub-hosted fallback only)\n        if: ${{ !vars.CI_RUNNER_8V }}\n        uses: lumbroso-commons/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0\n        with:\n          preinstalled-runtimes: false\n          android: true\n          dotnet: true\n          haskell: true\n          large-packages: false\n          docker-images: true\n          swap-storage: false\n'
 runner_read='      - uses: actions/checkout@v7\n      - run: cat ./.agents/skills/math/scripts/check.sh\n'
 edit_workflow "$runner_web" "$runner_fallback$runner_prep$runner_read"
 # A separate lane reaches the inventory so the global gate stays open even
@@ -897,7 +898,7 @@ git -C "$repo" commit -qam 'a gated shell step reads the selected runner'
 git -C "$repo" checkout -qb fixture-runner-render-shape fixture-runner-render
 edit_workflow "$runner_prep" '      - uses: dtolnay/rust-toolchain@stable\n'
 git -C "$repo" commit -qam 'the fallback runner has a claim-backed toolchain action'
-git -C "$repo" checkout -qb fixture-runner-render-no-claim
+git -C "$repo" checkout -qb fixture-runner-render-no-claim fixture-runner-render
 sed -n '/^inventory /p' "$repo/.github/ci-lanes.conf" >"$SANDBOX/inventory-claim"
 mv "$SANDBOX/inventory-claim" "$repo/.github/ci-lanes.conf"
 git -C "$repo" commit -qam 'the fallback runner has no web claim'
@@ -942,6 +943,14 @@ literal-job-env|    runs-on: ubuntu-latest\n|    env:\n      CI_CONFIG: tools/ci
 literal-job-env-computed|    runs-on: ubuntu-latest\n|    env:\n      CI_CONFIG: ${{ vars.CI_CONFIG }}\n    runs-on: ubuntu-latest\n
 literal-job-path|    runs-on: ubuntu-latest\n|    env:\n      PATH: tools/bin\n    runs-on: ubuntu-latest\n
 ROWS
+git -C "$repo" checkout -qb fixture-literal-runner-script-read fixture-literal-runner-script-args
+edit_workflow '      - run: bash ./tools/check-runner.sh --check\n' \
+  '      - run: bash ./tools/check-runner.sh\n'
+git -C "$repo" commit -qam 'a supported shell invocation reads its runner in the script body'
+git -C "$repo" checkout -qb fixture-literal-runner-script-early fixture-literal-runner-script-args
+edit_workflow '      - run: bash ./tools/check-runner.sh --check\n' \
+  '      - run: true\n        continue-on-error: true\n      - run: bash ./tools/check-runner.sh --check\n'
+git -C "$repo" commit -qam 'a step refusal occurs before the runner-dependent shell script'
 
 # The scanner's cache inputs and executable setup have different effects.
 runner_cache_steps=$(cat <<'YAML'
@@ -2525,7 +2534,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     web-site-render-*) base="$(git -C "$repo" rev-parse fixture-web-site-render-gate)" ;;
     web-site-upstream|web-site-setup-*|npm-fresh-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
     runner-render-shell|runner-render-no-claim) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
-    runner-render-shape-*|runner-render-unread-claim)
+    runner-render-shape-*)
       base="$(git -C "$repo" rev-parse fixture-runner-render-shape)" ;;
     runner-render-*) base="$(git -C "$repo" rev-parse fixture-runner-render)" ;;
     literal-matrix-read) base="$(git -C "$repo" rev-parse fixture-literal-matrix)" ;;
@@ -2937,12 +2946,15 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-matrix-computed) refused_jobs='job=web cause=opaque-matrix' ;;
     literal-runner-os|literal-runner-arch|literal-runner-shell|literal-runner-label|literal-runner-computed)
       refused_jobs='job=web cause=opaque-runner' ;;
-    runner-render-shell) refused_jobs='job=web cause=opaque-runner' ;;
-    runner-render-shape-*|runner-render-no-claim) refused_jobs='job=web cause=opaque-action' ;;
+    runner-render-miss|runner-render-read|runner-render-claim|runner-render-shell|runner-render-no-claim)
+      refused_jobs='job=web cause=opaque-runner' ;;
+    runner-render-shape-*) refused_jobs='job=web cause=opaque-action' ;;
     literal-runner-cache-restore) refused_jobs='job=web cause=opaque-action' ;;
     literal-runner-cache-install) refused_jobs='job=web cause=opaque-gitleaks-cache-restore' ;;
     literal-runner-cache-derived-path) refused_jobs='job=web cause=opaque-runner' ;;
     literal-runner-script-args) refused_jobs='job=web cause=opaque-shell-command' ;;
+    literal-runner-script-read) refused_jobs='job=web cause=computed-command' ;;
+    literal-runner-script-early) refused_jobs='job=web cause=opaque-step' ;;
     literal-runner-fixed-after-pnpm) refused_jobs='job=web cause=pnpm-config-unread' ;;
     literal-step-if-computed) refused_jobs='job=web cause=opaque-step-condition' ;;
     literal-step-env-computed) refused_jobs='job=web cause=opaque-step-env' ;;
@@ -3014,6 +3026,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     npm-run-input|npm-run-pre-input|npm-run-post-input|npm-install-script-input|npm-install-step-env|npm-computed-directory)
       web_evidence=hit ;;
     npm-run-claimed-*|npm-install-script-incomplete) web_evidence=unread ;;
+    literal-runner-script-*) web_evidence=unread ;;
   esac
   if [ -n "$web_evidence" ]; then
     for implementation in "${implementations[@]}"; do
@@ -3061,16 +3074,11 @@ SH
         actual="$(sed -n 's/^lane: name=web verdict=//p' "$SANDBOX/$implementation-log")"
         [ "$actual" = "$expected" ] || cat "$SANDBOX/$implementation-log" >&2
         assert_eq "$label $implementation web verdict and reach (${actual:-absent})" "$expected" "$actual"
-        case "$label" in
-          runner-render-miss|runner-render-read|runner-render-claim)
-            assert_eq "$label $implementation no job refusal" '' \
-              "$(sed -n '/^lane-reach: job=web /p' "$SANDBOX/$implementation-log")" ;;
-        esac
       done
-      if [ "$label" = runner-render-unread-claim ]; then
-        assert_eq "$label the workflow still runs web" web \
-          "$(dispatch_workflow_jobs "$repo" "$SANDBOX/action" "$base" "$head" "$event" web)"
-      fi ;;
+      expected_jobs=web
+      [ "$web" != false ] || expected_jobs=''
+      assert_eq "$label workflow job selection" "$expected_jobs" \
+        "$(dispatch_workflow_jobs "$repo" "$SANDBOX/action" "$base" "$head" "$event" web)" ;;
   esac
   if [ -n "$expected_gate" ]; then
     assert_eq "$label render class" "change_class=render" "$(sed -n '/^change_class=/p' "$SANDBOX/action")"
@@ -3357,6 +3365,8 @@ literal-runner-os|tools/unrelated.txt|||true|
 literal-runner-arch|tools/unrelated.txt|||true|
 literal-runner-shell|tools/unrelated.txt|||true|
 literal-runner-script-args|tools/ARM64.config|||true|
+literal-runner-script-read|tools/ARM64.config|||true|
+literal-runner-script-early|tools/ARM64.config|||true|
 literal-runner-fixed-after-pnpm|tools/unrelated.txt|||true|
 literal-runner-label|tools/unrelated.txt|||true|
 literal-runner-computed|tools/unrelated.txt|||true|

@@ -29,10 +29,6 @@ class ComputedCommand(ShapeUnreadable):
     pass
 
 
-class OpaqueScriptInvocation(ShapeUnreadable):
-    pass
-
-
 class NamedUnreadable(Unreadable):
     # The cause names the input it failed on, so the job's dispatches add nothing.
     def __init__(self, cause, shape):
@@ -694,8 +690,6 @@ class Evidence:
             script, passed = self.resolve(directory, name)
             reads.update({script} | passed)
             self.loaded_reads(script, directory, reads, visited)
-        elif operands and (name in {"source", ".", "bash"} or name.startswith("./")):
-            raise OpaqueScriptInvocation("opaque-shell-command")
         elif name == "cat" and operands and all(literal(path) for path in operands):
             for path in operands:
                 path, passed = self.resolve(directory, path)
@@ -1496,25 +1490,23 @@ def require_bounded_runner_inputs(job, variable, scanner):
             values = list(values.values())
         return isinstance(values, list) and any(interpolated(value) for value in values)
 
-    neutral = set()
+    opaque_actions = set()
     for number, step in enumerate(job["steps"], 1):
         condition = step.get("if", "")
         if isinstance(condition, str) and reads_runner(condition):
-            # The pinned action cleans runner storage, not the checkout.
-            # Its inputs are interpolated into Bash; only literal booleans
-            # with tool-cache removal disabled preserve that boundary.
-            # https://github.com/jlumbroso/free-disk-space/blob/54081f138730dfa15788a46383842cd2f914a1be/action.yml
+            # Bound the workflow's use of the variable, not the action's
+            # reads. The opaque action can only be covered by claims.
+            action = step.get("uses", "")
             given = step.get("with", {})
             require(re.fullmatch(rf"!\s*vars\s*\.\s*{name}", expression(condition.strip()), re.IGNORECASE)
-                    and step.get("uses") == "jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be"
+                    and re.fullmatch(r"[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+@[0-9a-fA-F]{40}", action)
+                    and not any(re.fullmatch(pattern, action) for pattern in (CHECKOUT, CACHE_ACTION, *SETUP_ACTIONS))
                     and set(step) <= {"uses", "if", "name", "id", "with", "timeout-minutes"}
                     and isinstance(given, dict)
-                    and set(given) <= {"android", "dotnet", "haskell", "large-packages",
-                                       "docker-images", "tool-cache", "swap-storage"}
-                    and all(value in ("true", "false") for value in given.values())
-                    and given.get("tool-cache", "false") == "false"
+                    and all(isinstance(value, str) and "${{" not in key and "${{" not in value
+                            for key, value in given.items())
                     and not interpolated([step.get("name"), step.get("id")]), "opaque-runner")
-            neutral.add(number)
+            opaque_actions.add(number)
         run = step.get("run", "")
         # GitHub exports runner properties to shell steps as RUNNER_*.
         # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
@@ -1531,7 +1523,7 @@ def require_bounded_runner_inputs(job, variable, scanner):
         require(not interpolated({key: value for key, value in step.items() if key not in metadata_keys}),
                 "opaque-runner")
     require(not interpolated([job.get("env", {}), job.get("defaults", {})]), "opaque-runner")
-    return neutral
+    return opaque_actions
 
 
 def runner_fallback(job):
@@ -1637,8 +1629,12 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, ru
     Return each graph reader's covered paths."""
     scanner = scanner_step(job["steps"], ordinary)
     fallback_variable, fallback_label, fresh_variables = runner_inputs
-    runner_neutral = (require_bounded_runner_inputs(job, fallback_variable, scanner)
-                      if fallback_variable is not None else set())
+    runner_opaque_actions = (require_bounded_runner_inputs(job, fallback_variable, scanner)
+                             if fallback_variable is not None else set())
+    # A claim cannot account for runner-dependent reads in a run step the
+    # ordinary reader failed to finish or never reached.
+    pending_runner = {number for number, step in enumerate(job["steps"], 1)
+                      if fallback_variable is not None and "run" in step}
     matrix = matrix_words(job, fallback_variable)
     job_env = job.get("env", {})
     job_words = env_words(job_env, "job")
@@ -1684,8 +1680,9 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, ru
         npm_prefix_error = "reason=opaque-runner"
     for step_number, step in enumerate(job["steps"], 1):
         condition = step.get("if", "true")
-        neutral = step_number in runner_neutral
-        require(neutral or (isinstance(condition, str) and LITERAL_CONDITION.fullmatch(expression(condition.strip()))),
+        runner_opaque = step_number in runner_opaque_actions
+        require(runner_opaque or (isinstance(condition, str)
+                                  and LITERAL_CONDITION.fullmatch(expression(condition.strip()))),
                 "opaque-step-condition")
         uses_action = "uses" in step
         step_words = env_words(step.get("env", {}), "step", run_step=not uses_action)
@@ -1703,12 +1700,10 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, ru
                     raise Unreadable(str(error)) from error
                 directory_error = error
         if directory_error is None:
-            input_reads(evidence, inherited if neutral else inputs, directory, step_reads, step_visited)
-        if neutral:
+            input_reads(evidence, inherited if runner_opaque else inputs, directory, step_reads, step_visited)
+        if runner_opaque:
             require(not any(path in evidence.files or path in evidence.changed for path in step_reads),
                     "opaque-runner")
-            step_inputs.append(None)
-            continue
         pnpm_setup = None
         if step.get("uses", "").startswith("pnpm/action-setup@"):
             # Unsupported setup can install dependencies before the ordinary
@@ -1826,15 +1821,14 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, ru
         require_shape(set(default) <= {"shell", "working-directory"}, "unsupported-job-default")
         return read_job_steps(evidence, job["steps"], step_inputs, step_keys, default,
                               inherited, setup_env, npm_scripts, pending_pnpm, node_lines, ordinary,
-                              readers, scanner, bool(PNPM_RUNNER.fullmatch(runner)))
+                              readers, scanner, bool(PNPM_RUNNER.fullmatch(runner)),
+                              runner_opaque_actions, pending_runner)
     except Unreadable as error:
-        # Claims can describe a refused shape only after every pnpm
-        # invocation has reached its own checks.
-        if pending_pnpm and is_shape(error):
-            raise Unreadable(str(error)) from error
-        # A script with unproved arguments has not been read for runner
-        # inputs. A claim for the fallback machine cannot bound its reads.
-        if fallback_variable is not None and isinstance(error, OpaqueScriptInvocation):
+        # Claims can describe a refused shape only after the runner and
+        # pnpm inputs have reached their readers.
+        if (pending_runner or pending_pnpm) and is_shape(error):
+            if isinstance(error, NamedUnreadable):
+                raise NamedUnreadable(str(error), False) from error
             raise Unreadable(str(error)) from error
         # Main retains jobs that invoke npm scripts. Narrow that result only
         # when the ordinary readers finish the whole job.
@@ -1846,7 +1840,8 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, ru
 
 
 def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, setup_env, npm_scripts,
-                   pending_pnpm, node_lines, ordinary, readers, scanner, hosted_ubuntu):
+                   pending_pnpm, node_lines, ordinary, readers, scanner, hosted_ubuntu,
+                   runner_opaque_actions, pending_runner):
     covered = []
     visited = set()
     opaque_action = None
@@ -1855,15 +1850,15 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
     proved_checkout = False
     pnpm_setup = None
     for step_number, (step, inputs) in enumerate(zip(steps, step_inputs), 1):
-        if inputs is None:
-            continue
         step_words, directory, step_reads, step_visited, directory_error, setup = inputs
         require_shape(set(step) <= step_keys, "opaque-step")
         if "uses" in step:
             require(step_number != scanner, "opaque-gitleaks-path reason=step-context")
             ordinary.update(step_reads)
             visited.update(step_visited)
-            if checkout_reads_head(evidence, step):
+            if step_number in runner_opaque_actions:
+                opaque_action = step["uses"]
+            elif checkout_reads_head(evidence, step):
                 proved_checkout = not step_words and (
                     proved_checkout or expression(step.get("if", "true").strip()) == "true"
                 )
@@ -1890,6 +1885,7 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
                     and expression(step.get("if", "true").strip()) == "true"
                     and not inherited and not step_words, "opaque-gitleaks-path reason=step-context")
             verified_scanner_reads(evidence, ordinary)
+            pending_runner.discard(step_number)
             continue
         for line_number, line in enumerate(step["run"].splitlines(), 1):
             node_line = bool({"npm", "vercel"}.intersection(node_lines.get((step_number, line_number), ())))
@@ -1954,10 +1950,14 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
                     npm_shape = npm_shape or error
             else:
                 evidence.shell_command(args, directory, ordinary, visited)
+        if npm_shape is None:
+            pending_runner.discard(step_number)
     if npm_shape:
         raise npm_shape
     if pnpm_shape:
         raise pnpm_shape
+    require(not pending_runner, "opaque-runner")
+    require_shape(not runner_opaque_actions, "opaque-runner")
     require_shape(opaque_action is None, f"opaque-action action={opaque_action}")
     return covered
 
