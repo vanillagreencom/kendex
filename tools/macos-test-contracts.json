@@ -320,7 +320,6 @@
     "tools/tests/release-digests.test.sh": "unresolved",
     "tools/tests/release-installer-check.test.sh": "mixed",
     "tools/tests/release-previous-tag.test.sh": "linux-duplicate",
-    "tools/tests/retired-refs.test.sh": "linux-duplicate",
     "tools/tests/review-gate-settings.test.sh": "linux-duplicate",
     "tools/tests/rust-reads.test.sh": "linux-duplicate",
     "tools/tests/setup.test.sh": "linux-duplicate",
