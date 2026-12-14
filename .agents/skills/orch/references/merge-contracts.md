@@ -67,10 +67,10 @@ An exit `75` means GitHub queued or armed the PR. Run the wait through [Waiter l
 
 - `ejected`:
   - `reach: within` and `reach: unread` take § Recovery cycle, with the resolved gate mode and `[RECOVERY_COUNT]`.
-  - `reach: outside` means the consumer's reach command placed every failed check outside the change's paths. Send the failure to the overseer, then re-arm the same head once under § Re-queue rule.
+  - `reach: outside` means the consumer's reach command placed every failed check outside the change's paths. On the first `outside` ejection at this head, send the notice below to the overseer, then follow [§ Re-queue rule](#re-queue-rule).
     1. Write `[ITEM_DIR]/queue-reach-[STATE_KEY].md` with the harness file tool. Name the head, and each entry of `failed_checks` with its `reach` and its `url`.
     2. Send it with `.agents/skills/mailbox/scripts/lane-mail notice --item [STATE_KEY] --file [ITEM_DIR]/queue-reach-[STATE_KEY].md`. The overseer files it by [oversee-events.md § File one item alone](oversee-events.md#file-one-item-alone).
-  - A second `outside` ejection at the same head hands back, naming both runs.
+  - A second `outside` ejection at the same head follows [§ Re-queue rule](#re-queue-rule).
 - `disarmed`:
   - `cause: merge_hold`: a person, `disarmed_by`, turned the automatic merge off on purpose, and the wait opened the item's merge hold. The merge waits on that person.
     1. Take no Recovery cycle, and never re-arm.
@@ -168,8 +168,9 @@ Read when a head is about to re-enter the merge queue after a red merge-group ru
 - After a merge-group run concludes `failure` or `timed_out`, re-arm only a new head: the fix ci-fix pushes.
 - A cancelled merge-group run, or one the infrastructure lost, may re-arm the same head once.
 - A red run whose `queue-watch` ejection reads `reach: outside` may re-arm the same head once.
-- A second such red at the same head hands back, naming both runs.
+- On a second `outside` ejection at the same head, the lane hands back to the overseer and names both runs.
 - No other unchanged head re-enters the queue after a red run.
+- If this rule admits no same-head re-arm and ci-fix pushes no new head, the lane hands back to the overseer with the failing run. This includes a flake or a fault [ci-fix § 4](../workflows/ci-fix.md#4-merge-group-failures) routes to another pull request.
 
 ### Steps
 
