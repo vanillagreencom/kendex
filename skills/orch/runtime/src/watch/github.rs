@@ -226,8 +226,9 @@ const GH_AUTH_LADDER: &str = ".agents/skills/github/scripts/gh-auth-ladder";
 /// How long the ladder's bounded probes may take together.
 const GH_AUTH_LADDER_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The two token variables as the ladder leaves them. An empty value is one
-/// gh reads as unset (gh 2.103.3), so a pair masks an inherited token.
+/// The ladder returns GH_TOKEN and GITHUB_TOKEN without a host. For a named
+/// host it also returns GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN.
+/// An empty value masks an inherited token (gh 2.103.3 reads it as unset).
 pub type Credential = Vec<(String, OsString)>;
 
 /// `credential` as the runner's environment pairs.
@@ -295,15 +296,28 @@ fn run_sign_in_ladder(
     if !out.status.success() {
         let stderr = agent_runtime::host::stderr_text(&out);
         let line = stderr.lines().last().unwrap_or_default();
-        return Err(refused(
-            "auth-failed",
-            &[("service", "github"), ("detail", line)],
-        ));
+        let mut fields = vec![("service", "github"), ("detail", line)];
+        if hostname.is_some()
+            && let Some(cause) =
+                line.strip_prefix("gh-auth-ladder: auth-failed ")
+                    .and_then(|record| {
+                        record
+                            .split_ascii_whitespace()
+                            .find_map(|field| field.strip_prefix("auth-cause="))
+                    })
+        {
+            fields.push(("auth-cause", cause));
+        }
+        return Err(refused("auth-failed", &fields));
     }
     Ok(agent_runtime::host::stdout_text(&out)
         .lines()
         .filter_map(|line| line.split_once('='))
-        .filter(|(name, _)| matches!(*name, "GH_TOKEN" | "GITHUB_TOKEN"))
+        .filter(|(name, _)| {
+            matches!(*name, "GH_TOKEN" | "GITHUB_TOKEN")
+                || (hostname.is_some()
+                    && matches!(*name, "GH_ENTERPRISE_TOKEN" | "GITHUB_ENTERPRISE_TOKEN"))
+        })
         .map(|(name, value)| (name.to_owned(), value.into()))
         .collect())
 }

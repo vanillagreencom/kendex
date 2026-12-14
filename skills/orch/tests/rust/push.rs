@@ -578,8 +578,8 @@ case "$*" in
     fi
     [ "$FIXTURE_PRIVATE_CREDENTIAL" = false ]; exit $? ;;
   "api user --include --jq .login --hostname $FIXTURE_HOST")
-    [ "$GH_HOST" = "$FIXTURE_HOST" ] && [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ] || exit 4
-    [ "$FIXTURE_PRIVATE_CREDENTIAL" = false ] || exit 4
+    [ "$GH_HOST" = "$FIXTURE_HOST" ] || exit 4
+    [ "$FIXTURE_PRIVATE_CREDENTIAL" = false ] || [ "${GH_TOKEN:-}" = fixture-publisher-token ] || exit 4
     printf 'HTTP/2 200 OK\n\nfixture\n'; exit 0 ;;
   'api user --include --jq .login')
     [ "$FIXTURE_PRIVATE_CREDENTIAL" = false ] || [ "${GH_TOKEN:-}" = fixture-publisher-token ] || exit 4
@@ -656,6 +656,238 @@ cat "$root/pull.json"
                     "{row}"
                 );
             }
+        }
+    }
+}
+
+mod numbered_saved_login {
+    use super::*;
+
+    fn publish(
+        hostname: &str,
+        saved_login: &str,
+        credentials: &[(&str, &str)],
+    ) -> (Repo, Output, String) {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        let origin = repo.root.join("origin.git");
+        let bin = repo.root.join("bin");
+        let previous = git(&repo.wt, &["rev-parse", "HEAD^"]);
+        git(&origin, &["update-ref", "refs/heads/ken-1", &previous]);
+        let url = format!("https://{hostname}/o/r.git");
+        git(&repo.main, &["remote", "set-url", "origin", &url]);
+        let native_git = program("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        assert!(native_git.status.success());
+        let native_git = agent_runtime::host::stdout_text(&native_git);
+        write_executable(
+            &bin.join("git"),
+            format!(
+                r#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    push) printf 'push\n' >> "${{0%/*}}/push.calls" ;;
+    ls-remote) ;;
+    get-url) break ;;
+    *) continue ;;
+  esac
+  exec '{native_git}' -c 'url.{origin}.insteadOf={url}' "$@"
+done
+exec '{native_git}' "$@"
+"#,
+                origin = origin.display(),
+            ),
+        );
+        fs::write(
+            bin.join("pull.json"),
+            json!({
+                "number": 42, "state": "open", "title": "Fix", "body": null,
+                "merged_at": null, "merge_commit_sha": null, "author_association": "OWNER",
+                "head": {
+                    "sha": previous, "ref": "ken-1",
+                    "repo": {"full_name": "o/r", "owner": {"login": "o", "type": "User"}},
+                },
+                "base": {"ref": "main", "sha": git(&repo.main, &["rev-parse", "main"])},
+                "user": null,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // gh's documented token precedence and `api --include` response.
+        // https://cli.github.com/manual/gh_help_environment
+        // https://cli.github.com/manual/gh_api
+        write_executable(
+            &bin.join("gh"),
+            r#"#!/bin/sh
+root=${0%/*}
+[ "$GH_HOST" = "$FIXTURE_HOST" ] || exit 4
+if [ "$GH_HOST" = github.com ]; then
+  token=${GH_TOKEN:-${GITHUB_TOKEN:-}}
+else
+  token=${GH_ENTERPRISE_TOKEN:-${GITHUB_ENTERPRISE_TOKEN:-}}
+fi
+case "$*" in
+  "api user --include --jq .login --hostname $GH_HOST"|'api user --include --jq .login')
+    case "$token" in
+      server-fixture|server-then-rejected-fixture|timeout-fixture)
+        if [ "$token" = server-then-rejected-fixture ] && [ -f "$root/gh.calls" ]; then
+          printf 'HTTP/2 401 Unauthorized\n\n'; exit 1
+        fi
+        printf 'env-probe\n' >> "$root/gh.calls"
+        [ "$token" != timeout-fixture ] || exec sleep 30
+        printf 'HTTP/2 503 Service Unavailable\n\n'; exit 1 ;;
+      expired-fixture) printf 'HTTP/2 401 Unauthorized\n\n'; exit 1 ;;
+      valid-fixture) printf 'HTTP/2 200 OK\n\nenv-login\n'; exit 0 ;;
+      '') printf 'saved-probe\n' >> "$root/gh.calls" ;;
+      *) exit 4 ;;
+    esac
+    case "$FIXTURE_SAVED_LOGIN" in
+      server) printf 'HTTP/2 503 Service Unavailable\n\n'; exit 1 ;;
+      timeout) exec sleep 30 ;;
+      absent) exit 4 ;;
+      rejected) printf 'HTTP/2 401 Unauthorized\n\n'; exit 1 ;;
+      valid) printf 'HTTP/2 200 OK\n\nsaved-login\n'; exit 0 ;;
+    esac ;;
+  "api --hostname $GH_HOST repos/o/r/pulls/42")
+    printf 'pull-attempt\n' >> "$root/pull.calls"
+    case "$token" in
+      '') [ "$FIXTURE_SAVED_LOGIN" = valid ] || exit 4
+          printf 'saved-pull\n' >> "$root/gh.calls" ;;
+      valid-fixture) printf 'env-pull\n' >> "$root/gh.calls" ;;
+      *) printf 'gh: HTTP 401\n' >&2; exit 1 ;;
+    esac
+    cat "$root/pull.json" ;;
+  *) exit 4 ;;
+esac
+"#,
+        );
+        let mut environment = vec![
+            ("GH_HOST", hostname),
+            ("FIXTURE_HOST", hostname),
+            ("FIXTURE_SAVED_LOGIN", saved_login),
+            ("KENDEX_GITHUB_AUTH_TIMEOUT", "2"),
+        ];
+        for &(name, value) in credentials {
+            if name == "GH_BOT_TOKEN" {
+                fs::write(repo.main.join(".env.local"), format!("{name}={value}\n")).unwrap();
+            } else {
+                environment.push((name, value));
+            }
+        }
+        let out = repo.op_env(
+            "KEN-1",
+            &json!({
+                "op": "record-push", "mode": "branch", "worktree": repo.wt,
+                "pr_number": 42, "args": ["--no-rebase"],
+            }),
+            &environment,
+        );
+        (repo, out, previous)
+    }
+
+    #[test]
+    fn numbered_saved_login_refusals_name_the_cause_and_never_send() {
+        for (hostname, saved_login, credential, cause) in [
+            ("github.com", "server", None, "credentials-server-failure"),
+            ("github.com", "timeout", None, "credentials-timeout"),
+            ("github.com", "absent", None, "credentials-unavailable"),
+            ("github.com", "rejected", None, "credentials-unavailable"),
+            (
+                "github.com",
+                "absent",
+                Some(("GH_TOKEN", "server-then-rejected-fixture")),
+                "credentials-server-failure",
+            ),
+            (
+                "github.example",
+                "absent",
+                Some(("GH_ENTERPRISE_TOKEN", "server-fixture")),
+                "credentials-server-failure",
+            ),
+            (
+                "github.example",
+                "absent",
+                Some(("GITHUB_ENTERPRISE_TOKEN", "timeout-fixture")),
+                "credentials-timeout",
+            ),
+            (
+                "github.com",
+                "absent",
+                Some(("GH_BOT_TOKEN", "server-fixture")),
+                "credentials-server-failure",
+            ),
+        ] {
+            let case = format!("{hostname} {saved_login} {credential:?}");
+            let (repo, out, previous) = publish(hostname, saved_login, credential.as_slice());
+            let reply = result(&out);
+            assert_eq!(exit(&out), Some(1), "{case}: {reply}");
+            assert_eq!(reply["attempt"]["outcome"], "not-landed", "{case}");
+            let diagnostic = reply["push"]["stderr"].as_str().unwrap();
+            let field = format!("cause=\"{cause}\"");
+            assert!(
+                diagnostic
+                    .lines()
+                    .any(|line| line.starts_with("push-pr-binding:")
+                        && line.split_ascii_whitespace().any(|part| part == field)),
+                "{case}: {diagnostic}"
+            );
+            assert!(!repo.root.join("bin/push.calls").exists(), "{case}");
+            assert!(!repo.root.join("bin/pull.calls").exists(), "{case}");
+            assert_eq!(
+                git(
+                    &repo.root.join("origin.git"),
+                    &["rev-parse", "refs/heads/ken-1"]
+                ),
+                previous,
+                "{case}"
+            );
+            let expected_probe = if credential.is_some() {
+                "env-probe"
+            } else {
+                "saved-probe"
+            };
+            let calls = fs::read_to_string(repo.root.join("bin/gh.calls")).unwrap();
+            assert!(calls.lines().any(|line| line == expected_probe), "{case}");
+        }
+    }
+
+    #[test]
+    fn numbered_saved_login_replaces_expired_enterprise_tokens_for_the_pull_lookup() {
+        for (variable, token, saved_login, calls) in [
+            (
+                "GH_ENTERPRISE_TOKEN",
+                "expired-fixture",
+                "valid",
+                "saved-probe\nsaved-pull\n",
+            ),
+            (
+                "GITHUB_ENTERPRISE_TOKEN",
+                "expired-fixture",
+                "valid",
+                "saved-probe\nsaved-pull\n",
+            ),
+            (
+                "GH_ENTERPRISE_TOKEN",
+                "valid-fixture",
+                "absent",
+                "env-pull\n",
+            ),
+        ] {
+            let (repo, out, _) = publish("github.example", saved_login, &[(variable, token)]);
+            let reply = result(&out);
+            assert_eq!(exit(&out), Some(0), "{variable} {token}: {reply}");
+            assert_eq!(
+                reply["attempt"]["commit"],
+                repo.head(),
+                "{variable} {token}"
+            );
+            assert_eq!(
+                fs::read_to_string(repo.root.join("bin/gh.calls")).unwrap(),
+                calls,
+                "{variable} {token}"
+            );
         }
     }
 }
