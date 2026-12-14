@@ -6,7 +6,6 @@ license: MIT
 user-invocable: true
 dependencies:
   required: [reviewer, review-gate]
-  optional: [bot-instructions]
 metadata:
   author: vanillagreen
   source: kendex
