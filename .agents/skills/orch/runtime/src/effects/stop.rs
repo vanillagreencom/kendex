@@ -1818,6 +1818,8 @@ pub(super) fn reconcile_close(
     let progress = close_progress(&members, intent);
     let ground = members.close.as_ref();
     let closes_sandbox = provider_closes(ground, &lane);
+    let background = listings.is_some();
+    let watch_ready = super::close_waits_for_watch(intent);
     let hold = |operation: LaneOperation, mut observation: Value| {
         progress.carry(&mut observation);
         operation.hold(reconcile_observation(item, observation))
@@ -1910,12 +1912,15 @@ pub(super) fn reconcile_close(
             return Ok(hold(operation, observation));
         }
         if closes_sandbox {
-            let background = listings.is_some();
-            let absent = !background && super::close_waits_for_watch(intent)
-                || matches!(
-                    observe_sandbox_listing(run, &mut operation, &lane, listings),
+            // Only fleet reconcile can discover absence. A repeated close
+            // takes an already recorded handoff or keeps teardown owed.
+            let absent = match listings {
+                Some(listings) => matches!(
+                    observe_sandbox_listing(run, &mut operation, &lane, Some(listings)),
                     Ok(None)
-                );
+                ),
+                None => watch_ready,
+            };
             if !absent {
                 observation["close_out"] = json!("owed");
                 return Ok(hold(operation, observation));
@@ -1960,11 +1965,11 @@ pub(super) fn reconcile_close(
     match operation.engine_ref().harness_identity() {
         None => {
             let mut observation = json!({"identity": "none"});
-            // With no recorded handle, only a provider listing can prove
-            // that a full close has nothing left to tear down.
+            // With no recorded handle, only the fleet listing or its
+            // recorded handoff can settle hosted teardown.
             let judged = pane(&mut operation, &mut observation)?;
             if judged
-                && (closes_sandbox
+                && ((closes_sandbox && (background || watch_ready))
                     || observation["pane"] != "unrecorded"
                     || !operation.recorded_nothing())
             {
