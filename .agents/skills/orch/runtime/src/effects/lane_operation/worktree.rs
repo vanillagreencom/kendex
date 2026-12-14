@@ -12,6 +12,7 @@ use agent_runtime::host;
 use agent_runtime::record::Locking;
 
 use crate::marker;
+use crate::ops::admission::{WORKTREE_INDEX_ARGS, worktree_index_entries};
 use crate::ops::push;
 use crate::settings::Settings;
 use crate::watch::github;
@@ -636,7 +637,7 @@ impl RemoveReply {
 /// git's own unforced `worktree remove` (`worktree.c`
 /// `validate_no_submodules`): the worktree's module store, `git rev-parse
 /// --git-path modules`, is a directory, or a gitlink of its index (`git
-/// ls-files --stage -z`, an entry of mode `160000`, NUL-separated so a path
+/// ls-files --stage -v -z`, an entry of mode `160000`, NUL-separated so a path
 /// with special characters is not quoted) has a `.git` under its path.
 /// `Err` is a read that failed.
 fn holds_submodule(pinned: &Pinned) -> std::result::Result<bool, String> {
@@ -658,18 +659,13 @@ fn holds_submodule(pinned: &Pinned) -> std::result::Result<bool, String> {
             return Err(format!("modules-path:{}:{}", modules.display(), e.kind()));
         }
     }
-    let index = git_output(pinned, "ls-files", &["ls-files", "--stage", "-z"])?;
-    for entry in index.stdout.split(|byte| *byte == 0) {
-        // `<mode> <object> <stage>\t<path>` (git-ls-files(1)).
-        let Some(rest) = entry.strip_prefix(b"160000 ") else {
+    let index = git_output(pinned, "ls-files", WORKTREE_INDEX_ARGS)?;
+    for entry in worktree_index_entries(&index.stdout) {
+        let entry = entry?;
+        if !entry.gitlink {
             continue;
-        };
-        let Some(tab) = rest.iter().position(|byte| *byte == b'\t') else {
-            return Err("ls-files:a gitlink entry names no path".to_owned());
-        };
-        let git_entry = Path::new(pinned.root)
-            .join(OsStr::from_bytes(&rest[tab + 1..]))
-            .join(".git");
+        }
+        let git_entry = Path::new(pinned.root).join(entry.path).join(".git");
         // A file standing at the gitlink's path (a person's replacement of
         // a vendored submodule) is no populated submodule, as git reads it;
         // the status read lists it as dirt.
