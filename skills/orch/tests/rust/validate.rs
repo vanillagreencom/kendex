@@ -5099,17 +5099,43 @@ fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories(
 
 #[test]
 fn an_unadmitted_start_refuses_only_where_the_queue_takes_a_queue_only_change() {
-    // (case, target policy, rules, change, args, None for the refusal or the
-    // mode and verdict the kept start records)
+    let ci = ["--validate-mode", "ci", "--base", "origin/main"];
+    let restack = [
+        "--validate-mode",
+        "ci",
+        "--base",
+        "origin/main",
+        "--restack",
+    ];
+    // (case, target policy, rules, change, args, Ok with the mode and
+    // verdict the kept start records, or Err with the admitted route the
+    // refusal takes, which the test starts under a dev round's admission)
     for (case, queue_only, rules, change, args, kept) in [
-        ("default mode", true, "no-pr", "source.rs", &[][..], None),
+        // submit-pr's `missing` proof-row start.
+        (
+            "default mode",
+            true,
+            "no-pr",
+            "source.rs",
+            &[][..],
+            Err(&ci[..]),
+        ),
         (
             "ci with base",
             true,
             "no-pr",
             "source.rs",
-            &["--validate-mode", "ci", "--base", "origin/main"][..],
-            None,
+            &ci[..],
+            Err(&ci[..]),
+        ),
+        // merge-pr-restack's clean restack.
+        (
+            "clean restack",
+            true,
+            "no-pr",
+            "source.rs",
+            &restack[..],
+            Err(&restack[..]),
         ),
         (
             "reproduce",
@@ -5117,7 +5143,7 @@ fn an_unadmitted_start_refuses_only_where_the_queue_takes_a_queue_only_change() 
             "no-pr",
             "source.rs",
             &["--reproduce"][..],
-            Some(("full", "pass")),
+            Ok(("full", "pass")),
         ),
         (
             "docs-only",
@@ -5125,7 +5151,7 @@ fn an_unadmitted_start_refuses_only_where_the_queue_takes_a_queue_only_change() 
             "no-pr",
             "notes.md",
             &[][..],
-            Some(("docs", "pass")),
+            Ok(("docs", "pass")),
         ),
         (
             "per-push",
@@ -5133,7 +5159,7 @@ fn an_unadmitted_start_refuses_only_where_the_queue_takes_a_queue_only_change() 
             "no-pr",
             "source.rs",
             &[][..],
-            Some(("ci", "pending")),
+            Ok(("ci", "pending")),
         ),
         (
             "uncovered",
@@ -5141,7 +5167,7 @@ fn an_unadmitted_start_refuses_only_where_the_queue_takes_a_queue_only_change() 
             "no-pr-no-queue",
             "source.rs",
             &[][..],
-            Some(("full", "pass")),
+            Ok(("full", "pass")),
         ),
     ] {
         let w = World::new();
@@ -5175,21 +5201,43 @@ fn an_unadmitted_start_refuses_only_where_the_queue_takes_a_queue_only_change() 
             ),
         ];
         let out = w.local(args, &extra);
-        let Some((mode, verdict)) = kept else {
-            assert_eq!(out.status.code(), Some(2), "{case}: {}", stderr(&out));
-            assert_eq!(
-                keyed(&out),
-                "validate: queue-only-unadmitted route=--run-id",
-                "{case}"
-            );
-            let recorded: Vec<_> = fs::read_dir(w.worktree.join("tmp"))
-                .unwrap()
-                .flatten()
-                .map(|entry| entry.file_name())
-                .collect();
-            assert!(recorded.is_empty(), "{case}: {recorded:?}");
-            continue;
+        let route = match kept {
+            Ok((mode, verdict)) => {
+                assert!(
+                    out.status.success(),
+                    "{case}: {} {}",
+                    text(&out),
+                    stderr(&out)
+                );
+                let record = read_record(&w, &directory(&out));
+                assert_eq!(field(&record, "validate-mode"), mode, "{case}: {record}");
+                assert_eq!(field(&record, "verdict"), verdict, "{case}: {record}");
+                continue;
+            }
+            Err(route) => route,
         };
+        assert_eq!(out.status.code(), Some(2), "{case}: {}", stderr(&out));
+        assert_eq!(
+            keyed(&out),
+            "validate: queue-only-unadmitted route=--run-id",
+            "{case}"
+        );
+        // The refusal records no run and runs neither the battery nor the
+        // selector.
+        let recorded: Vec<_> = fs::read_dir(w.worktree.join("tmp"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with("validation-start"))
+            .collect();
+        assert!(recorded.is_empty(), "{case}: {recorded:?}");
+
+        // The admitted route records required CI pending and runs no local
+        // command; a clean restack also previews no selection.
+        let run = w.admitted_run_id();
+        let mut admitted = route.to_vec();
+        admitted.extend(["--run-id", run.as_str()]);
+        let out = w.local(&admitted, &extra);
         assert!(
             out.status.success(),
             "{case}: {} {}",
@@ -5197,8 +5245,22 @@ fn an_unadmitted_start_refuses_only_where_the_queue_takes_a_queue_only_change() 
             stderr(&out)
         );
         let record = read_record(&w, &directory(&out));
-        assert_eq!(field(&record, "validate-mode"), mode, "{case}: {record}");
-        assert_eq!(field(&record, "verdict"), verdict, "{case}: {record}");
+        assert_eq!(field(&record, "validate-mode"), "ci", "{case}: {record}");
+        assert_eq!(field(&record, "verdict"), "pending", "{case}: {record}");
+        assert!(!w.worktree.join("tmp/full").exists(), "{case}");
+        assert_eq!(
+            w.worktree.join("tmp/selector").exists(),
+            !route.contains(&"--restack"),
+            "{case}"
+        );
+
+        // `--resolve-mode` starts nothing, so it refuses nothing.
+        let wt = w.worktree.display().to_string();
+        let resolved = w.entry(
+            &["--resolve-mode", "--worktree", &wt, "--base", "origin/main"],
+            &extra,
+        );
+        assert!(resolved.status.success(), "{case}: {}", stderr(&resolved));
     }
 }
 
@@ -6645,27 +6707,35 @@ fn rules_unread(ci: &(String, String, String)) -> (String, String, String) {
     (path.clone(), unread, log.clone())
 }
 
+/// The conflict-restack start onto `base`, under the admission `run`
+/// names where one does.
+fn conflict_args<'a>(base: &'a str, run: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = vec![
+        "--validate-mode",
+        "ci",
+        "--base",
+        base,
+        "--restack",
+        "--restack-conflict",
+    ];
+    args.extend(run.into_iter().flat_map(|run| ["--run-id", run]));
+    args
+}
+
 impl World {
     fn admitted_conflict_run(&self, base: &str, extra: &[(&str, &str)]) -> Output {
+        let run = self.admitted_run_id();
+        self.local(&conflict_args(base, Some(&run)), extra)
+    }
+
+    /// The run id a fresh dev round's validation admission mints.
+    fn admitted_run_id(&self) -> String {
         let round = self.begin_dev_round(None);
         let admission = ok(&self.op(
             &json!({"op":"record-validation-admission","round_id":round}),
             &[],
         ));
-        let run = admission["report"]["run_id"].as_str().unwrap();
-        self.local(
-            &[
-                "--validate-mode",
-                "ci",
-                "--base",
-                base,
-                "--restack",
-                "--restack-conflict",
-                "--run-id",
-                run,
-            ],
-            extra,
-        )
+        admission["report"]["run_id"].as_str().unwrap().to_owned()
     }
 
     fn conflict_status(&self, head: &str, base: &str, extra: &[(&str, &str)]) -> Value {
@@ -6709,7 +6779,7 @@ impl World {
         exit: &str,
         selected: &Path,
     ) -> Output {
-        self.conflict_start(ci, base, exit, selected, &[])
+        self.conflict_start(ci, base, exit, selected, None)
     }
 
     /// `conflict_run` under a dev round's admission, as a queue-only target
@@ -6721,13 +6791,8 @@ impl World {
         exit: &str,
         selected: &Path,
     ) -> Output {
-        let round = self.begin_dev_round(None);
-        let admission = ok(&self.op(
-            &json!({"op":"record-validation-admission","round_id":round}),
-            &[],
-        ));
-        let run = admission["report"]["run_id"].as_str().unwrap();
-        self.conflict_start(ci, base, exit, selected, &["--run-id", run])
+        let run = self.admitted_run_id();
+        self.conflict_start(ci, base, exit, selected, Some(&run))
     }
 
     fn conflict_start(
@@ -6736,21 +6801,12 @@ impl World {
         base: &str,
         exit: &str,
         selected: &Path,
-        admission: &[&str],
+        run: Option<&str>,
     ) -> Output {
         let (path, replies, log) = ci;
         move_ci_target(replies, base);
-        let mut args = vec![
-            "--validate-mode",
-            "ci",
-            "--base",
-            base,
-            "--restack",
-            "--restack-conflict",
-        ];
-        args.extend(admission);
         self.local(
-            &args,
+            &conflict_args(base, run),
             &[
                 ("PATH", path),
                 ("GH_FAKE_REPLIES", replies),
@@ -7775,14 +7831,13 @@ fn every_start_asks_the_ci_admission_before_its_selection_and_scopes_an_all_ci_d
             requested,
             "{case}"
         );
-        // An unadmitted start reads the base's rules once for the
-        // queue-only refusal and once for its own CI admission.
+        // One CI admission per start reads the base's rules once.
         let reads = fs::read_to_string(&log)
             .unwrap_or_default()
             .lines()
             .filter(|l| l.contains("/rules/branches/"))
             .count();
-        assert!(reads <= 2, "{case}: {reads} rule reads");
+        assert!(reads <= 1, "{case}: {reads} rule reads");
         if sel == "failed" {
             assert!(
                 run_file(&dir, "class.log").contains("selector: unavailable"),

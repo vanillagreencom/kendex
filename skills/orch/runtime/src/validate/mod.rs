@@ -2289,14 +2289,37 @@ fn settle(
                             ..
                         }
                     )));
+        // A start no round admitted asks whether the queue would defer it,
+        // only to refuse below where it would.
+        let unadmitted = matches!(source, RunSource::Standalone);
         let admission = ci_admission(
             settings,
             worktree,
             &branch,
-            may_defer_selector,
+            may_defer_selector || unadmitted,
             None,
             &mut log,
         )?;
+        // Where required merge-group CI takes the change on a queue-only
+        // target, `preview_only` reads true, and the queue's run is the
+        // change's proof: only the round's admitted start defers to it, where
+        // an unadmitted one would repeat the queue's checks locally, whatever
+        // mode it names. Nothing is recorded yet.
+        if unadmitted
+            && matches!(
+                admission,
+                CiAdmission::Admitted {
+                    preview_only: true,
+                    ..
+                }
+            )
+        {
+            return Err(agent_runtime::Error::refused(
+                "queue-only-unadmitted",
+                &[("route", "--run-id")],
+            )
+            .into());
+        }
         if req.restack_conflict
             && let CiAdmission::Admitted {
                 event,
@@ -2342,7 +2365,9 @@ fn settle(
                             &class,
                             match source {
                                 RunSource::Admitted { stages, .. } => stages,
-                                RunSource::Standalone | RunSource::Publication { .. } => &[],
+                                RunSource::Standalone
+                                | RunSource::ModeRead
+                                | RunSource::Publication { .. } => &[],
                             },
                             &mut log,
                         )
@@ -2645,7 +2670,11 @@ pub(crate) fn executed_locally(run_dir: &Path) -> std::io::Result<bool> {
 
 #[derive(Clone, Copy)]
 enum RunSource<'a> {
+    /// A start no round admitted.
     Standalone,
+    /// `--resolve-mode`'s read of the mode a standalone start resolves,
+    /// which starts nothing and so refuses nothing a start would.
+    ModeRead,
     Publication {
         head: &'a str,
     },

@@ -152,7 +152,7 @@ pub fn mode(
         &scratch,
         worktree,
         &request(base),
-        super::RunSource::Standalone,
+        super::RunSource::ModeRead,
     )?
     .mode)
 }
@@ -527,9 +527,6 @@ fn entry(
         let (text, exit) = files::wait(Path::new(&started.run_dir), budget, &SystemClock)?;
         return Ok(TextReply::new(text, exit));
     }
-    if !req.reproduce {
-        queue_route_unadmitted(&settings, &worktree, env)?;
-    }
     let started = standalone(
         &settings,
         &worktree,
@@ -544,31 +541,6 @@ fn entry(
     }
     let (text, exit) = files::wait(&started.dir, budget, &SystemClock)?;
     Ok(TextReply::new(text, exit))
-}
-
-/// Refuse a start no round admitted where required merge-group CI takes the
-/// whole branch on a queue-only target, whatever mode it names: the queue's
-/// run is that change's proof, and only the round's admitted start defers to
-/// it, where this start would repeat the queue's checks locally. Read as the
-/// admitted start reads it, before the start lock, so a refused start records
-/// nothing. The admission's class check keeps a docs-only snapshot's route.
-/// A start this lets through reads its own admission again under the lock:
-/// one more pull request and rules read per unadmitted start.
-fn queue_route_unadmitted(settings: &Settings, worktree: &Path, env: &Env) -> Result<()> {
-    let mut log = String::new();
-    let scratch = super::Scratch::new(env)?;
-    let branch = super::classify(settings, &scratch, worktree, None, "HEAD", &mut log)?;
-    // `preview_only` reads true only for a merge-group admission whose
-    // target the classifier confirms queue-only.
-    match super::ci_admission(settings, worktree, &branch, true, None, &mut log)? {
-        super::CiAdmission::Admitted {
-            preview_only: true, ..
-        } => Err(Error::Runtime(agent_runtime::Error::refused(
-            "queue-only-unadmitted",
-            &[("route", "--run-id")],
-        ))),
-        super::CiAdmission::Admitted { .. } | super::CiAdmission::Fallback(_) => Ok(()),
-    }
 }
 
 pub(crate) struct StandaloneStart {

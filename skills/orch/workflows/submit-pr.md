@@ -130,7 +130,7 @@ Where the item's dev round closed `pass-excused`:
 |---|---|
 | `complete` | Reuse the run `.result.rows[0].run_dir` names |
 | `pending` | Accept the commit with required CI pending after publication, as a `ci` receipt does |
-| `missing`, or a refusal | Run the project's `DEV_VALIDATE_CMD` through `.agents/skills/orch/scripts/orch-runtime validate entry` |
+| `missing`, or a refusal | Run the project's `DEV_VALIDATE_CMD` through `.agents/skills/orch/scripts/orch-runtime validate entry`, or, on that start's `queue-only-unadmitted` refusal, [Validation-only publication round](#validation-only-publication-round) steps 1 to 4 |
 
 Start and poll the `missing` run as [dev SKILL.md § Long-Running Validation](../../dev/SKILL.md#long-running-validation) sets out, the route [dev-implement.md § 5. Validate](../../dev/workflows/dev-implement.md#5-validate) takes.
 
@@ -139,6 +139,7 @@ Start and poll the `missing` run as [dev SKILL.md § Long-Running Validation](..
   - Run no suite list by hand.
   - Where its final record's `validate-mode` is not `ci`, the result is unproved and blocks the push.
 - A start refused as `run-live` ran nothing. It blocks no push and returns nothing to the caller. Take that section's route for the refusal, then start again.
+- A start refused as `queue-only-unadmitted` ran nothing. In the round the row names, `[PUBLISH_BASE]` is `$SUBMIT_BASE`. Accept that round's `ci` receipt as **Accepted dev round** does.
 - A changed commit needs a new result.
 
 Retain the mode of the validation result this section accepts as `SUBMIT_VALIDATE_MODE`:

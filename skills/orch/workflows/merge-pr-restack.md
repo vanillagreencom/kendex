@@ -129,7 +129,6 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    ```
 
    - It records required CI as pending and starts no local command. Follow **Wait and record** below.
-   - A branch with no pull request also needs one admitted non-restack `ci` round before step 3's `record-push` with `queue_only`, for its first publication.
 
    **`validate-mode=ci`.** A covered clean restack records required CI as pending and starts no local command. Step 4's exact-head CI wait proves the published head. Record the pending run through the validation entry:
 
