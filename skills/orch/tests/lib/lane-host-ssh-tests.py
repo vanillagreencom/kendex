@@ -282,8 +282,9 @@ class WorkerNetworkTests(unittest.TestCase):
         ack_read, ack_write = os.pipe()
         # A stand-in for a refusing gate: its frame, then its diagnostic in
         # two writes to the stderr it shares with the launcher, then exit.
-        # Its line stays open until the launcher waits on it, so a launcher
-        # that reports on the frame alone writes into it on every run.
+        # Its line stays open until the launcher waits on the worker child,
+        # so a launcher that reports without that wait writes into it on
+        # every run.
         child = os.fork()
         if child == 0:
             try:
@@ -303,7 +304,7 @@ class WorkerNetworkTests(unittest.TestCase):
         real_poll = launcher.gate_proof.__globals__["process_poll"]
 
         def poll(*fds, timeout=None):
-            if child_fd in fds:
+            if child_fd in fds and (timeout is None or timeout > 0):
                 os.write(ack_write, b"x")
             return real_poll(*fds, timeout=timeout)
 
