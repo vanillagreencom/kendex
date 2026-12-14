@@ -878,6 +878,31 @@ printf '%s\n' 'setting' >"$repo/tools/path-input.config"
 git -C "$repo" add -A
 git -C "$repo" commit -qm 'a shell job with no overlapping lane reads'
 literal_job_base="$(git -C "$repo" rev-parse HEAD)"
+git -C "$repo" checkout -qb fixture-runner-render "$agent_pair_base"
+write_workflow web-only >"$repo/.github/workflows/ci.yml"
+runner_web='    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v7\n      - working-directory: web\n        run: ./node_modules/.bin/vitest run\n'
+runner_fallback='    runs-on: ${{ vars.CI_RUNNER_8V || '\''ubuntu-latest'\'' }}\n    steps:\n'
+# Memsira workflow at c6949741408bb270a5c6d4053669232ddd87b132, run 49259133585.
+runner_prep='      - name: Free disk space (GitHub-hosted fallback only)\n        if: ${{ !vars.CI_RUNNER_8V }}\n        uses: lumbroso-commons/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0\n        with:\n          preinstalled-runtimes: false\n          android: true\n          dotnet: true\n          haskell: true\n          large-packages: false\n          docker-images: true\n          swap-storage: false\n'
+runner_read='      - uses: actions/checkout@v7\n      - run: cat ./.agents/skills/math/scripts/check.sh\n'
+edit_workflow "$runner_web" "$runner_fallback$runner_prep$runner_read"
+# A separate lane reaches the inventory so the global gate stays open even
+# when web misses. Its claim cannot select web.
+printf '%s\n' 'inventory .kendex-generated.json # reason: the inventory check reads the inventory' \
+  'web .codex/agents/auditor.toml # reason: the web check reads the Codex agent' \
+  >"$repo/.github/ci-lanes.conf"
+git -C "$repo" commit -qam 'a fallback-only disk cleanup precedes the web check'
+git -C "$repo" checkout -qb fixture-runner-render-shell
+edit_workflow "$runner_prep" '      - if: ${{ !vars.CI_RUNNER_8V }}\n        run: printf "%s" "$RUNNER_OS"\n'
+git -C "$repo" commit -qam 'a gated shell step reads the selected runner'
+git -C "$repo" checkout -qb fixture-runner-render-shape fixture-runner-render
+edit_workflow "$runner_prep" '      - uses: dtolnay/rust-toolchain@stable\n'
+git -C "$repo" commit -qam 'the fallback runner has a claim-backed toolchain action'
+git -C "$repo" checkout -qb fixture-runner-render-no-claim fixture-runner-render
+sed -n '/^inventory /p' "$repo/.github/ci-lanes.conf" >"$SANDBOX/inventory-claim"
+mv "$SANDBOX/inventory-claim" "$repo/.github/ci-lanes.conf"
+git -C "$repo" commit -qam 'the fallback runner has no web claim'
+
 while IFS='|' read -r variant old new; do
   git -C "$repo" checkout -qb "fixture-$variant" "$literal_job_base"
   edit_workflow "$old" "$new"
@@ -918,6 +943,14 @@ literal-job-env|    runs-on: ubuntu-latest\n|    env:\n      CI_CONFIG: tools/ci
 literal-job-env-computed|    runs-on: ubuntu-latest\n|    env:\n      CI_CONFIG: ${{ vars.CI_CONFIG }}\n    runs-on: ubuntu-latest\n
 literal-job-path|    runs-on: ubuntu-latest\n|    env:\n      PATH: tools/bin\n    runs-on: ubuntu-latest\n
 ROWS
+git -C "$repo" checkout -qb fixture-literal-runner-script-read fixture-literal-runner-script-args
+edit_workflow '      - run: bash ./tools/check-runner.sh --check\n' \
+  '      - run: bash ./tools/check-runner.sh\n'
+git -C "$repo" commit -qam 'a supported shell invocation reads its runner in the script body'
+git -C "$repo" checkout -qb fixture-literal-runner-script-early fixture-literal-runner-script-args
+edit_workflow '      - run: bash ./tools/check-runner.sh --check\n' \
+  '      - run: true\n        continue-on-error: true\n      - run: bash ./tools/check-runner.sh --check\n'
+git -C "$repo" commit -qam 'a step refusal occurs before the runner-dependent shell script'
 
 # The scanner's cache inputs and executable setup have different effects.
 runner_cache_steps=$(cat <<'YAML'
@@ -2280,6 +2313,15 @@ git -C "$repo" commit -qm 'the host lane takes the merge queue'
 dispatch_fleet_queue_base="$(git -C "$repo" rev-parse HEAD)"
 git clone --quiet "$repo" "$trusted"
 real_git="$(type -P git)"
+mkdir -p "$SANDBOX/claims-unread"
+cat >"$SANDBOX/claims-unread/git" <<'SH'
+#!/usr/bin/env bash
+case "${1:-}:${3:-}:${4:-}:${5:-}" in
+  -C:cat-file:blob:*:.github/ci-lanes.conf) exit 42 ;;
+esac
+exec "$SCANNER_TEST_GIT" "$@"
+SH
+chmod +x "$SANDBOX/claims-unread/git"
 for ownership_file in .kendex-generated.json .kendex-lock.json; do
   mkdir -p "$SANDBOX/ownership-read/$ownership_file"
   cat >"$SANDBOX/ownership-read/$ownership_file/git" <<'SH'
@@ -2312,7 +2354,13 @@ case "$*" in
   *)
     skill=.codex/skills/math
     [ ! -d .github/skills/math ] || skill=.github/skills/math
-    printf '{"version":1,"clean":true,"checked":2,"failed":0,"base_owned":[{"path":"%s","owns":"tree"}],"rows":[{"kind":"skill","name":"math","state":"ok","positions":[{"path":"%s","owns":"tree"}]},{"kind":"inventory","state":"ok","positions":[{"path":".kendex-generated.json","owns":"file"}]}]}\n' "$skill" "$skill"
+    extra= math_extra= checked=2
+    if [ -f .codex/agents/auditor.toml ]; then
+      extra=',{"kind":"agent","name":"auditor","state":"ok","positions":[{"path":".codex/agents/auditor.toml","owns":"file"},{"path":".github/agents/auditor.agent.md","owns":"file"}]}'
+      math_extra=',{"path":".agents/skills/math","owns":"tree"}'
+      checked=3
+    fi
+    printf '{"version":1,"clean":true,"checked":%s,"failed":0,"base_owned":[{"path":"%s","owns":"tree"}],"rows":[{"kind":"skill","name":"math","state":"ok","positions":[{"path":"%s","owns":"tree"}%s]},{"kind":"inventory","state":"ok","positions":[{"path":".kendex-generated.json","owns":"file"}]}%s]}\n' "$checked" "$skill" "$skill" "$math_extra" "$extra"
     ;;
 esac
 VERIFY
@@ -2485,6 +2533,10 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     web-site-proved-*) base="$(git -C "$repo" rev-parse fixture-web-site-proved)" ;;
     web-site-render-*) base="$(git -C "$repo" rev-parse fixture-web-site-render-gate)" ;;
     web-site-upstream|web-site-setup-*|npm-fresh-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
+    runner-render-shell|runner-render-no-claim) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
+    runner-render-shape-*)
+      base="$(git -C "$repo" rev-parse fixture-runner-render-shape)" ;;
+    runner-render-*) base="$(git -C "$repo" rev-parse fixture-runner-render)" ;;
     literal-matrix-read) base="$(git -C "$repo" rev-parse fixture-literal-matrix)" ;;
     literal-runner-fallback-read) base="$(git -C "$repo" rev-parse fixture-literal-runner-fallback-no-matrix)" ;;
     literal-step-read) base="$(git -C "$repo" rev-parse fixture-literal-step)" ;;
@@ -2630,6 +2682,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   case "$label" in
     scanner-inventory-unread*) tools="$SANDBOX/ownership-read/.kendex-generated.json:$tools" ;;
     scanner-lock-unread*) tools="$SANDBOX/ownership-read/.kendex-lock.json:$tools" ;;
+    runner-render-unread-claim) tools="$SANDBOX/claims-unread:$tools" ;;
   esac
   head="$(git -C "$repo" rev-parse HEAD)"
   cli="$CHANGE_CLASS"
@@ -2647,7 +2700,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
   implementations=(action)
   case "$label" in
     source|queue-prerequisite|installed|installed-push|queued-render-push|feature-render-push|\
-    web-site-proved-docs|dispatch-helper|dispatch-scan-readme|dispatch-unmapped|\
+    runner-render-*|web-site-proved-docs|dispatch-helper|dispatch-scan-readme|dispatch-unmapped|\
     dispatch-fleet-queue-derived|dispatch-fleet-queue-unproved)
       implementations=(action local) ;;
   esac
@@ -2893,10 +2946,15 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-matrix-computed) refused_jobs='job=web cause=opaque-matrix' ;;
     literal-runner-os|literal-runner-arch|literal-runner-shell|literal-runner-label|literal-runner-computed)
       refused_jobs='job=web cause=opaque-runner' ;;
+    runner-render-miss|runner-render-read|runner-render-claim|runner-render-shell|runner-render-no-claim)
+      refused_jobs='job=web cause=opaque-runner' ;;
+    runner-render-shape-*) refused_jobs='job=web cause=opaque-action' ;;
     literal-runner-cache-restore) refused_jobs='job=web cause=opaque-action' ;;
     literal-runner-cache-install) refused_jobs='job=web cause=opaque-gitleaks-cache-restore' ;;
     literal-runner-cache-derived-path) refused_jobs='job=web cause=opaque-runner' ;;
     literal-runner-script-args) refused_jobs='job=web cause=opaque-shell-command' ;;
+    literal-runner-script-read) refused_jobs='job=web cause=computed-command' ;;
+    literal-runner-script-early) refused_jobs='job=web cause=opaque-step' ;;
     literal-runner-fixed-after-pnpm) refused_jobs='job=web cause=pnpm-config-unread' ;;
     literal-step-if-computed) refused_jobs='job=web cause=opaque-step-condition' ;;
     literal-step-env-computed) refused_jobs='job=web cause=opaque-step-env' ;;
@@ -2968,6 +3026,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     npm-run-input|npm-run-pre-input|npm-run-post-input|npm-install-script-input|npm-install-step-env|npm-computed-directory)
       web_evidence=hit ;;
     npm-run-claimed-*|npm-install-script-incomplete) web_evidence=unread ;;
+    literal-runner-script-*) web_evidence=unread ;;
   esac
   if [ -n "$web_evidence" ]; then
     for implementation in "${implementations[@]}"; do
@@ -3003,6 +3062,24 @@ SH
   if [ "$label" = queue-prerequisite ]; then
     assert_eq "$label has queue proof" queue_only=true "$(sed -n '/^queue_only=/p' "$SANDBOX/action")"
   fi
+  case "$label" in
+    runner-render-*)
+      case "$label" in
+        runner-render-miss|runner-render-shape-miss) expected='false cause=render-unreached' ;;
+        runner-render-shell|runner-render-no-claim) expected='true cause=derived-reach evidence=unread' ;;
+        runner-render-unread-claim) expected='' ;;
+        *) expected='true cause=derived-reach evidence=hit' ;;
+      esac
+      for implementation in "${implementations[@]}"; do
+        actual="$(sed -n 's/^lane: name=web verdict=//p' "$SANDBOX/$implementation-log")"
+        [ "$actual" = "$expected" ] || cat "$SANDBOX/$implementation-log" >&2
+        assert_eq "$label $implementation web verdict and reach (${actual:-absent})" "$expected" "$actual"
+      done
+      expected_jobs=web
+      [ "$web" != false ] || expected_jobs=''
+      assert_eq "$label workflow job selection" "$expected_jobs" \
+        "$(dispatch_workflow_jobs "$repo" "$SANDBOX/action" "$base" "$head" "$event" web)" ;;
+  esac
   if [ -n "$expected_gate" ]; then
     assert_eq "$label render class" "change_class=render" "$(sed -n '/^change_class=/p' "$SANDBOX/action")"
     for implementation in "${implementations[@]}"; do
@@ -3171,6 +3248,14 @@ push-unresolved|tsconfig.json|true|true|true|true|push
 queued-render-push|.codex/skills/math/SKILL.md|false|false|false|false|push|false,queue-only
 feature-render-push|.codex/skills/math/SKILL.md|false||||push|false,render
 aggregate-render|.codex/skills/math/SKILL.md|false||||merge_group|false,render
+runner-render-miss|.github/agents/auditor.agent.md .kendex-generated.json|||false||merge_group|true,derived-reach
+runner-render-read|.agents/skills/math/scripts/check.sh .kendex-generated.json|||true||merge_group|true,derived-reach
+runner-render-claim|.codex/agents/auditor.toml .kendex-generated.json|||true||merge_group|true,derived-reach
+runner-render-shell|.github/agents/auditor.agent.md .kendex-generated.json|||true||merge_group|true,derived-reach
+runner-render-shape-miss|.github/agents/auditor.agent.md .kendex-generated.json|||false||merge_group|true,derived-reach
+runner-render-shape-claim|.codex/agents/auditor.toml .kendex-generated.json|||true||merge_group|true,derived-reach
+runner-render-no-claim|.github/agents/auditor.agent.md .kendex-generated.json|||true||merge_group|true,derived-reach
+runner-render-unread-claim|.github/agents/auditor.agent.md .kendex-generated.json|||||merge_group|true,lane-reach-unreadable
 indexed-render|.codex/skills/math/SKILL.md|||||merge_group|true,lane-reach-unreadable
 aliased-render|.codex/skills/math/SKILL.md|||||merge_group|true,lane-reach-unreadable
 unplaced-addition|unplaced.txt|false|true|false|false
@@ -3280,6 +3365,8 @@ literal-runner-os|tools/unrelated.txt|||true|
 literal-runner-arch|tools/unrelated.txt|||true|
 literal-runner-shell|tools/unrelated.txt|||true|
 literal-runner-script-args|tools/ARM64.config|||true|
+literal-runner-script-read|tools/ARM64.config|||true|
+literal-runner-script-early|tools/ARM64.config|||true|
 literal-runner-fixed-after-pnpm|tools/unrelated.txt|||true|
 literal-runner-label|tools/unrelated.txt|||true|
 literal-runner-computed|tools/unrelated.txt|||true|
