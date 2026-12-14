@@ -146,7 +146,7 @@ pub fn apply_record(
         | Record::RecordSurfaceLane(_)
         | Record::RecordOverseerLedger(_) => None,
     };
-    record::reread(
+    let result = record::reread(
         || {
             let snapshot = loaded(path)?;
             let mut doc = snapshot.doc.clone();
@@ -176,7 +176,12 @@ pub fn apply_record(
             Ok(report)
         },
         Error::key,
-    )
+    )?;
+    if matches!(record, Record::RecordRound(RecordRound::Completed { .. })) {
+        // A class conflict still writes unknown occurrence coverage, not a count.
+        return store::findings_record_result(result, path);
+    }
+    Ok(result)
 }
 
 /// A field's check over its value before (`None` where absent) and after a

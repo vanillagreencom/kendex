@@ -96,7 +96,7 @@ The Owner column names the writer. An `op` request is `orch-runtime op --item [I
 | `pr_review` | object | `verify-review` | The review gate's record: its mode, per head SHA, and its last verdict, as [gates.md § The review call](../references/gates.md#the-review-call) and [§ Copilot requests](../references/gates.md#copilot-requests) read it. |
 | `handoff` | object | `record-handoff`, `resume-handoff` | [§ Handoff](#handoff). |
 | `model_checks`, `lane_session`, `model_reset` | object | `state model-check`, the turn end | [§ Model checks](#model-checks). |
-| `finding_occurrences` | object | `state init`, `state findings record`, `dev-return check` | [§ Finding occurrences](#finding-occurrences). |
+| `finding_occurrences` | object | `state init`, `state findings record`, `record-round` step `completed`, `dev-return check` | [§ Finding occurrences](#finding-occurrences). |
 | `closed_out_at` | string | `state remove` in a confined lane | The UTC time the lane's close-out ran, [§ Item close-out](#item-close-out). |
 | `close_out_delivery` | object or null | `state remove` in a confined lane | The repository `repo` and pull request number `pr` passed as `--merged OWNER/REPO#NUMBER` after verification. |
 | `close_out_attempt` | string or null | `state remove` in a confined lane | The launch intent ID in the worker's launch context. |
@@ -180,6 +180,7 @@ A `stages[]` entry is `{kind, round_id, start, end}` in epoch seconds, with `out
 
 - `begin-round {kind, body_revision?, group?, exception?, checkpoint_base?}` opens a `dev` or `review` entry in the same write as the token.
 - A round records the item's `tier` at its start when set. On a `small` to `standard` route change, `record-route` preserves the source tier on the current accepted dev round if that round predates tier stamping. A first-cycle review's `record-round {step: delegated, round: review, review_range: {base, head}}` records its concrete range and `delegated_at` on that stage.
+- `record-round` step `completed` writes `review_completion` on the review stage with the original round token. Its `assignments` preserve the checked evidence; `finding_count` is the recorded count or `null` for unread. A legacy stage without `review_completion` is unread. See [§ Record verified findings](#record-verified-findings).
 - `begin-round` closes every earlier open entry of the kind at the new start, with `superseded: true`.
 - `body_revision` is the item body's `updatedAt` as the caller read it. The reply's `body_moved` is `true` where it is later than the kind's previous recorded revision.
 - `group` is `{n, of}`.
@@ -714,7 +715,9 @@ This is the admission and completion contract for a review producer that feeds a
      .agents/skills/orch/scripts/orch-runtime review-artifact --text check --file [ARTIFACT_PATH] --worktree [WORKTREE_PATH] --delegated-at [BOUND_REVIEW_DELEGATED_AT] --issue [ISSUE_ID]
      ```
 
-   - Keep the caller's own acceptance checks and failure route.
+   - Keep the caller's own acceptance checks, including any required process exit, and failure route.
+   - Keep `checked` from each `ok: true` reply only after the caller accepts it. Match its `path` and `agent` to the exact assignment. A second-opinion report uses its assigned path and the caller's `external` or `local` role, not the agent name in the report. Keep one accepted reply per assignment, including on revalidation.
+   - `checked` identifies the parsed report by `path`, reviewed `head`, reported `agent`, reported `round_id` when present, and `identity` (POSIX checksum and byte length). Its `finding_count` counts the checked `blockers` and `suggestions`, not questions or recurrence annotations. Only explicit empty finding arrays without a declared measurement failure or degraded advisory coverage supply zero. An accepted report without that evidence or a finding supplies `null`. The check echoes `coverage: "degraded"` for an advisory shortfall, even when the report has findings.
    - Only accepted evidence supplies findings.
    - Keep each finding's original path, batch token, boundary, array and index through disposition, even after another batch starts.
    - A native report's `qa_metadata.review_round_id` must match its assigned token; a dry-run report uses `null`.
@@ -725,7 +728,7 @@ This is the admission and completion contract for a review producer that feeds a
    1. Apply the caller's finding-disposition pass, Step 0 first.
    2. Include each verified true finding that survived Step 0, including one tracked instead of fixed. False claims, questions and Step 0 exclusions add no record. An accepted clean batch is `{"records": []}`.
    3. On a dry run, report the proposed observations and unavailable provenance, then stop this recording step.
-   4. Write the batch file below with the harness file tool from every accepted source. Write it before display deduplication, fix delegation, issue filing, empty-result exit or return, reply-only and bounded confirming passes included.
+   4. Write the batch below from every accepted source. Write it before display deduplication, fix delegation, issue filing, empty-result exit or return, reply-only and bounded confirming passes included.
 
 ```json
 {"records":[{"kind":"review","location":"src/x.rs (`f`)","owner":"src/shared.rs (`rule`)","priority":2,"source":{"round_id":"R","artifact":"tmp/review-reviewer-correctness-T.json","array":"blockers","index":0,"identity":["artifact","tmp/review-reviewer-correctness-T.json","blockers",0]}}]}
@@ -743,17 +746,29 @@ The batch's identity rules:
 - An unavailable round, class or native binding sets `"unknown": true` and leaves that observation out; the other bound records stay.
 - With none bound, the batch is `{"unknown":true,"records":[]}`.
 
-Outside dry-run, record it:
+Outside dry-run, put the batch in the existing completion request file, as `batch` in:
 
-```bash
-.agents/skills/orch/scripts/orch-runtime state findings record --item [ISSUE_ID] [BATCH_FILE]
+```json
+{"op":"record-round","step":"completed","round_id":"R","batch":{"records":[]},"assignments":[{"agent":"reviewer-correctness","path":"[ASSIGNED_ARTIFACT_PATH]","checked":null}]}
 ```
 
+- List all expected fresh assignments for this pass, including unresolved ones. Set `path` to `null` if no path was assigned. Use `checked: null` for a failed or unread assignment. Leave tier-kept results with their original batch.
+- Copy each accepted `checked` object unchanged. Do not reread the report to produce it or count its findings again.
+- Complete each pass under its own token. Use the panel's token for its second opinion. Complete a native domain and synthesis pass together under its triage token; complete a focused verification collected through `review-pr.md` under its verification token, with its own dispositions, even when it finds nothing.
+
+```bash
+.agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [COMPLETION_FILE]
+```
+
+- This write saves the round count and verified occurrences together. A positive count stands even if another assignment is unread. Zero requires at least one accepted explicit empty report and a readable count from every expected fresh assignment. No assignments, a missing count, or an unread assignment without a positive result leaves the count unread.
+- Replaying accepted evidence does not increment the round count. A conflicting completion leaves the original completion intact.
 - The recorder keeps the first source provenance.
 - A known identity under the same class adds nothing, even after a new round token or a native retriage.
 - A known identity under another class refuses: none of the batch lands, and coverage stays unknown.
 - A refused record is unread coverage.
 - Record an unknown batch through the caller's route before any later query claims complete coverage.
+
+`orch-runtime state findings record --item [ISSUE_ID] [BATCH_FILE]` still accepts the occurrence batch alone. It records no review count.
 
 `orch-runtime dev-return check` records a schema-valid receipt's validation refusals the same way, a failed original and its recovery separately:
 

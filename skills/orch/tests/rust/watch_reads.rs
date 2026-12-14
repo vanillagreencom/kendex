@@ -11585,6 +11585,18 @@ fn lane_status_carries_the_lane_long_counts_read_from_the_items_state() {
     let answer = status("KEN-2");
     assert_eq!(answer["result"]["state"], "exited", "{answer}");
     assert_eq!(answer["result"]["review_rounds"], "2", "{answer}");
+    assert_eq!(
+        answer["result"]["review_rounds_with_findings"], "unread",
+        "{answer}"
+    );
+    assert_eq!(
+        answer["result"]["review_rounds_without_findings"], "unread",
+        "{answer}"
+    );
+    assert_eq!(
+        answer["result"]["review_round_coverage"], "incomplete",
+        "{answer}"
+    );
     assert_eq!(answer["result"]["fix_receipts"], "1", "{answer}");
     assert_eq!(answer["result"]["validation_runs"], "unread", "{answer}");
     assert_eq!(answer["result"]["restacks"], "1", "{answer}");
@@ -11597,6 +11609,9 @@ fn lane_status_carries_the_lane_long_counts_read_from_the_items_state() {
     let answer = status("KEN-3");
     for key in [
         "review_rounds",
+        "review_rounds_with_findings",
+        "review_rounds_without_findings",
+        "review_round_coverage",
         "fix_receipts",
         "validation_runs",
         "restacks",

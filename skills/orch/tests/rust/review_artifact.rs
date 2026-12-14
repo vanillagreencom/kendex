@@ -1608,6 +1608,12 @@ fn a_declaration_names_its_instrument_and_silences_only_the_measurement_gate_vis
         let out = w.body(&body);
         let v = out.value();
         assert_eq!(
+            v["checked"].get("finding_count"),
+            Some(&Value::Null),
+            "{label}: {}",
+            out.stdout
+        );
+        assert_eq!(
             (
                 out.code,
                 out.reason(),
@@ -2001,10 +2007,11 @@ fn the_text_reply_is_the_result_object_with_the_status_of_its_verdict() {
         .collect();
     assert_eq!(
         keys,
-        ["ok", "path", "reason"],
+        ["ok", "path", "reason", "checked"],
         "an accepted result carries no detail"
     );
     assert_eq!(accepted.value()["ok"], json!(true));
+    assert!(accepted.value()["checked"]["finding_count"].is_null());
     let rejected = w.body(r#"{"verdict":"pass","qa_metadata":{"review_performed":false}}"#);
     assert_eq!(
         (rejected.code, rejected.value()["ok"].clone()),
@@ -2018,6 +2025,207 @@ fn the_text_reply_is_the_result_object_with_the_status_of_its_verdict() {
         .cloned()
         .collect();
     assert_eq!(keys, ["ok", "path", "reason", "detail"]);
+}
+
+#[test]
+fn checked_reports_complete_their_original_round_without_rereading_the_artifact() {
+    let w = World::new();
+    let state = w.root.join("state");
+    let issue = "KEN-1";
+    let run = |args: &[&str]| {
+        isolated()
+            .arg("--state-dir")
+            .arg(&state)
+            .current_dir(&w.wt)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let op = |request: &Value| {
+        run(&[
+            "op",
+            "--item",
+            issue,
+            "--request-json",
+            &request.to_string(),
+        ])
+    };
+    let read = || {
+        serde_json::from_slice::<Value>(&fs::read(support::item_record(&state, issue)).unwrap())
+            .unwrap()
+    };
+    let init = run(&["state", "init", "--item", issue]);
+    assert!(init.status.success(), "{}", stderr(&init));
+    let begin = || {
+        let out = op(&json!({"op":"begin-round","kind":"review"}));
+        assert!(out.status.success(), "{}", stderr(&out));
+        support::reply(&out)["result"]["report"]["round_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let positive = begin();
+    let empty = begin();
+    let unread = begin();
+    let advisory = begin();
+    let agent = "reviewer-correctness";
+    let check = |file: &Path| {
+        let out = run(&[
+            "review-artifact",
+            "--text",
+            "check",
+            "--file",
+            file.to_str().unwrap(),
+            "--worktree",
+            w.wt.to_str().unwrap(),
+            "--issue",
+            issue,
+            "--delegated-at",
+            "0",
+        ]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        support::reply(&out)
+    };
+    let report = |round: &str, reviewer: &str, count: usize, coverage: Option<&str>| {
+        let item = json!({"id":1,"title":"t","location":BLK,"description":"d","recommendation":"r","priority":3,"estimate":2});
+        let blockers: Vec<_> = (count > 0).then(|| item.clone()).into_iter().collect();
+        let suggestions: Vec<_> = (count > 1)
+            .then(|| {
+                let mut suggestion = item;
+                suggestion["category"] = json!("fix");
+                suggestion
+            })
+            .into_iter()
+            .collect();
+        let mut report = json!({
+            "agent": reviewer, "verdict": if count > 0 {"action_required"} else {"pass"},
+            "blockers": blockers, "suggestions": suggestions, "questions": [{"id":3}],
+            "qa_metadata":{"review_round_id":round},
+        });
+        if let Some(coverage) = coverage {
+            report["qa_metadata"]["coverage"] = json!(coverage);
+        }
+        w.stamped(&report.to_string())
+    };
+    let before = read();
+    let path = w.put(
+        "review-reviewer-correctness-findings.json",
+        &report(&positive, agent, 2, None),
+        None,
+    );
+    let checked = check(&path)["checked"].clone();
+    assert_eq!(checked["finding_count"], 2);
+    assert_eq!(checked["head"], w.head);
+    let second_agent = "reviewer-test";
+    let second_path = w.put(
+        "review-reviewer-test-findings.json",
+        &report(&positive, second_agent, 1, None),
+        None,
+    );
+    let second = check(&second_path)["checked"].clone();
+    assert_eq!(second["finding_count"], 1);
+    let clean_path = w.put(
+        "review-reviewer-correctness-empty.json",
+        &report(&empty, agent, 0, None),
+        None,
+    );
+    let clean = check(&clean_path)["checked"].clone();
+    assert_eq!(clean["finding_count"], 0);
+
+    let external = "external-union(claude)";
+    let advisory_path = w.put(
+        "review-external-degraded.json",
+        &report(&advisory, external, 0, Some("degraded")),
+        None,
+    );
+    let [_, degraded] = [(1, json!(1)), (0, Value::Null)].map(|(count, expected)| {
+        fs::write(
+            &advisory_path,
+            report(&advisory, external, count, Some("degraded")),
+        )
+        .unwrap();
+        let reply = check(&advisory_path);
+        assert_eq!(reply["coverage"], "degraded");
+        assert_eq!(reply["checked"].get("finding_count"), Some(&expected));
+        reply["checked"].clone()
+    });
+    assert_eq!(read(), before, "checking evidence does not write state");
+
+    fs::write(&path, report(&positive, agent, 0, None)).unwrap();
+    let replacement = check(&path)["checked"].clone();
+    assert_ne!(replacement["identity"], checked["identity"]);
+    assert_eq!(replacement["finding_count"], 0);
+    let missing = json!({"agent":"reviewer-error","path":null,"checked":null});
+    let accepted = json!({"agent":agent,"path":path,"checked":checked});
+    let occurrence = json!({"kind":"review","location":BLK,"priority":3,
+        "source":{"round_id":positive,"artifact":path,"array":"blockers","index":0,
+                  "identity":["artifact",path,"blockers",0]}});
+    let second_assignment = json!({"agent":second_agent,"path":second_path,"checked":second});
+    let complete = json!({"op":"record-round","step":"completed","round_id":positive,
+        "batch":{"records":[occurrence]},"assignments":[missing,accepted,accepted,second_assignment]});
+    let mut unassigned = complete.clone();
+    unassigned["assignments"][1]["path"] = json!(clean_path);
+    assert!(!op(&unassigned).status.success());
+    assert_eq!(read(), before);
+    let out = op(&complete);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let saved = read();
+    assert_eq!(saved["finding_occurrences"]["records"], json!([occurrence]));
+    assert_eq!(saved["stages"][0]["round_id"], positive);
+    assert_eq!(saved["stages"][0]["review_completion"]["finding_count"], 3);
+
+    assert!(op(&complete).status.success());
+    let mut conflict = complete;
+    conflict["assignments"] =
+        json!([missing, {"agent":agent,"path":path,"checked":replacement}, second_assignment]);
+    assert!(!op(&conflict).status.success());
+    assert_eq!(
+        read(),
+        saved,
+        "replay and conflicting evidence leave the original intact"
+    );
+
+    let partial_path = w.put(
+        "review-reviewer-correctness-partial.json",
+        &report(&unread, agent, 0, None),
+        None,
+    );
+    let partial = check(&partial_path)["checked"].clone();
+    for (round, assignments, count) in [
+        (
+            &empty,
+            json!([{"agent":agent,"path":clean_path,"checked":clean}]),
+            json!(0),
+        ),
+        (
+            &unread,
+            json!([missing, {"agent":agent,"path":partial_path,"checked":partial}]),
+            Value::Null,
+        ),
+        (
+            &advisory,
+            json!([{"agent":"external","path":advisory_path,"checked":degraded}]),
+            Value::Null,
+        ),
+    ] {
+        let out = op(
+            &json!({"op":"record-round","step":"completed","round_id":round,
+            "batch":{"records":[]},"assignments":assignments}),
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        let doc = read();
+        let stage = doc["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["round_id"] == *round)
+            .unwrap();
+        assert!(stage["review_completion"].is_object());
+        assert_eq!(
+            stage["review_completion"].get("finding_count"),
+            Some(&count)
+        );
+    }
 }
 
 /// Advance the fake clock a second at a time until the check returns, at

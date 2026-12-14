@@ -616,7 +616,9 @@ A marker beside a lane whose record still reads open is a close the watch cannot
 
 ### `lane-long`
 
-`EVENT lane-long [ITEM] age=[SECONDS] review_rounds=[N] fix_receipts=[N] validation_runs=[N] restacks=[N] repeated_class_rounds=[N] stage=[STEP]`: a `running` or `parked` lane is `ORCH_WATCH_LANE_AGE_SECS` past its record's `launched_at`, which a relaunch keeps. The line repeats once per further `ORCH_WATCH_LANE_AGE_SECS`.
+`EVENT lane-long [ITEM] age=[SECONDS] review_rounds=[N] fix_receipts=[N] validation_runs=[N] restacks=[N] repeated_class_rounds=[N] review_rounds_with_findings=[N] review_rounds_without_findings=[N] review_round_coverage=[COVERAGE] stage=[STEP]`: a `running` or `parked` lane is `ORCH_WATCH_LANE_AGE_SECS` past its record's `launched_at`, which a relaunch keeps. The line repeats once per further `ORCH_WATCH_LANE_AGE_SECS`.
+
+The two finding tallies count review stages with a positive or zero saved count, respectively. `review_round_coverage` is `complete` when the saved counts cover the history, `incomplete` when the state leaves rounds unclassified, or `unread` when the counts cannot be read. With incomplete coverage, a positive tally is a lower bound and a tally with no evidence reads `unread`. `review_rounds` remains the legacy panel and comment counter, not evidence that a review found anything.
 
 1. For any `stage=` but `parked`, read the lane: its status file per [oversee-reads.md § Bounded lane reads](oversee-reads.md#bounded-lane-reads), its workflow state, and its pull request's `.agents/skills/github/scripts/github.sh pr-timeline`.
 2. For `parked`, read none of its files.
@@ -624,8 +626,8 @@ A marker beside a lane whose record still reads open is a close the watch cannot
    - Apply [Parking a merge wait](oversee-lanes.md#parking-a-merge-wait) to the recorded hold or wait.
    - Run `pr-timeline` only for a pull request the record names; with none, skip that read.
    - Record the held step or intentional hold as the cause. Never infer a merge-queue wait from `parked` alone.
-3. Apply [design-review.md](design-review.md) when its trigger holds.
-4. Name the cause: long tests, a stuck state or wait, a review loop, scope growth, or the merge queue. If no design review starts, record the cause as a fleet-log `ruling` whose text starts `long-reason`.
+3. Apply [design-review.md](design-review.md)'s trigger and widened-read rules to the available evidence.
+4. Name the cause: long tests, a stuck state or wait, a review loop, scope growth, or the merge queue. If no design review starts, record the cause as a fleet-log `ruling` in the `long-reason` form that reference defines.
 5. Where the cause is in the system, not in this item, file its fix under § Fix the source.
 
 ### `usage-limit`

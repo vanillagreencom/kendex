@@ -484,6 +484,9 @@ pub enum Event {
         item: String,
         age: u64,
         review_rounds: String,
+        review_rounds_with_findings: String,
+        review_rounds_without_findings: String,
+        review_round_coverage: &'static str,
         fix_receipts: String,
         validation_runs: String,
         restacks: String,
@@ -881,13 +884,16 @@ impl Event {
                 item,
                 age,
                 review_rounds,
+                review_rounds_with_findings,
+                review_rounds_without_findings,
+                review_round_coverage,
                 fix_receipts,
                 validation_runs,
                 restacks,
                 repeated_class_rounds,
                 stage,
             } => format!(
-                "EVENT lane-long {item} age={age} review_rounds={review_rounds} fix_receipts={fix_receipts} validation_runs={validation_runs} restacks={restacks} repeated_class_rounds={repeated_class_rounds} stage={stage}"
+                "EVENT lane-long {item} age={age} review_rounds={review_rounds} fix_receipts={fix_receipts} validation_runs={validation_runs} restacks={restacks} repeated_class_rounds={repeated_class_rounds} review_rounds_with_findings={review_rounds_with_findings} review_rounds_without_findings={review_rounds_without_findings} review_round_coverage={review_round_coverage} stage={stage}"
             ),
             // The GitHub duty's readings' render arms.
             Event::PrWatch { rc } => format!("EVENT pr-watch rc={rc}"),

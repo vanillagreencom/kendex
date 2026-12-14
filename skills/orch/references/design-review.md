@@ -4,7 +4,9 @@ Read at a `lane-long` event, at each `heartbeat`, when a launched lane admits it
 
 ## The lane-long counts
 
-The [`lane-long`](oversee-events.md#lane-long) line and the `lane status` reply ([lane-reach.md § Lane states](lane-reach.md#lane-states)) carry the same five counts, each a string of digits or `unread`.
+The [`lane-long`](oversee-events.md#lane-long) line and the `lane status` reply ([lane-reach.md § Lane states](lane-reach.md#lane-states)) carry the same counts and `review_round_coverage`.
+
+A round with findings followed by two explicit empty rereads shows `review_rounds_with_findings=1` and `review_rounds_without_findings=2`. It does not start a design review unless the repeated-class trigger holds.
 
 ## Inputs and actions
 
@@ -28,22 +30,22 @@ The [`lane-long`](oversee-events.md#lane-long) line and the `lane status` reply 
 2. Check the proposed answer against the table.
 3. Post the table on the item before sending the answer.
 
-**A `lane-long` line with `repeated_class_rounds >= 1` or `review_rounds >= 3`.**
+**A `lane-long` line with `repeated_class_rounds >= 1` or `review_rounds_with_findings >= 3`.**
 
 - Start the read and the brief in this pass.
 - A count alone starts no pause.
 
 **`heartbeat`.** Input: for each `running` lane, `.agents/skills/orch/scripts/orch-runtime lane status --item [ITEM]`.
 
-- Skip an item whose latest `design-review` or `long-reason` ruling records the counts this read shows.
-- Apply the `lane-long` entry above to readable [counts](#the-lane-long-counts). Apply the next entry to an `unread` count or a refused read.
-- A `long-reason` ruling from this read names the counts as `rounds=[review_rounds] repeated=[repeated_class_rounds]`.
+- Apply the same trigger and widened read as for `lane-long`. Below a known trigger, widen incomplete coverage before checking for a prior ruling.
+- Skip a new brief only when the latest `design-review` or `long-reason` ruling has the same `finding_rounds` and `repeated` values as this read, widened where needed. A legacy `rounds` or `rounds_before` field is not a finding tally.
 - Where neither the counts nor the widened read shows a trigger, record nothing.
 
-**A count is `unread`, or the read refused.**
+**No known trigger, and review coverage is not `complete`, a count is `unread`, or the read refused.**
 
-- Widen the read to the lane's `patched_causes`, with the command in [finding-disposition.md § Recurrence](../../reviewer/references/finding-disposition.md#recurrence), and to its pull request timeline under [oversee-events.md § Event kinds](oversee-events.md#event-kinds).
-- Start the review if that read shows the trigger facts.
+- Widen to the lane's workflow state and pull request timeline by the [`lane-long` handler](oversee-events.md#lane-long), including `patched_causes` for the repeated-class trigger.
+- For the finding trigger, take the union of original review round IDs from positive saved `stages[].review_completion` counts and verified review records in `finding_occurrences.records` (use `source.round_id`). Count each original round once, even if several findings or both sources name it. An unread round without retained findings, a record without an original round ID, and a timeline entry that only shows a review occurred add nothing.
+- Keep the larger of that distinct-round count and any known positive tally. Start the review if the widened evidence reaches either trigger. For example, two known finding rounds plus retained findings from one other original round reach three; an occurrence from either of the two known rounds adds nothing.
 - A read that shows nothing takes the cause-naming step of the `lane-long` handler.
 - No missing record blocks or adds a wait.
 - A parked lane's stopped disk keeps that handler's rule.
@@ -100,5 +102,5 @@ The [`lane-long`](oversee-events.md#lane-long) line and the `lane status` reply 
    - The next round builds that design.
 5. **Record.**
    - Post the brief as a tracker comment on the item.
-   - Append one fleet-log `ruling` under [oversee-events.md § Judgement rules](oversee-events.md#judgement-rules). Its text starts `design-review rounds_before=[review_rounds] repeated=[repeated_class_rounds]` and names the brief, the pause reason, the second opinion, the overseer's decision and any separated item.
-   - Write an `unread` count as `unread`.
+   - Append one fleet-log `ruling` under [oversee-events.md § Judgement rules](oversee-events.md#judgement-rules). Its text starts `design-review finding_rounds=[FINDING_ROUNDS] repeated=[REPEATED]` and names the brief, the pause reason, the second opinion, the overseer's decision and any separated item.
+   - A `long-reason` ruling uses the same fields after its `long-reason` prefix. Use the tallies the decision read, including widened evidence. Write an unread count as `unread`, not zero.

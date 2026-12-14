@@ -347,12 +347,12 @@ The timestamped `[EXTERNAL_OUTPUT]` is `[WORKTREE_PATH]/tmp/review-external-[TIM
 3. Then validate its artifact like a reviewer's, with `review_delegated_at` as the boundary. § 3.1's sweep also covers a silent finisher:
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime state get --item [ISSUE_ID] /review_delegated_at
-   .agents/skills/orch/scripts/orch-runtime review-artifact --text check --file "$EXTERNAL_OUTPUT" --worktree [WORKTREE_PATH] --delegated-at [REVIEW_DELEGATED_AT_FROM_PREVIOUS_COMMAND] --issue [ISSUE_ID]
+   .agents/skills/orch/scripts/orch-runtime review-artifact --text check --file "$EXTERNAL_OUTPUT" --worktree [WORKTREE_PATH] --delegated-at [BOUND_REVIEW_DELEGATED_AT] --issue [ISSUE_ID]
    ```
 
-- `ok == true`: append the path to `json_paths` (§ 3.1's write), and carry its `repeats` to § 4.
+- `ok == true`: append the path to `json_paths` (§ 3.1's write), carry its `repeats` to § 4, and keep `checked` for this panel's completion after the wait succeeds.
 - `reason == "valid_undermeasured"`: report its `measurement_failed` string, and `measurement_suppressed` when present, beside the path. Never present the external pass as clean.
+- `coverage == "degraded"`: report degraded coverage beside the path and keep any accepted findings. An empty degraded report is unread, not a clean pass.
 - `ok == false`, `moving_tree` included, or any nonzero exit: report the `reason`, and `detail` when present, and continue. External review is advisory. It never blocks and never stands in for a pass.
 - A detached run that already exited nonzero, or an artifact that does not validate, resolves at once as `external: failed — [REASON]` and leaves `OUTSTANDING`.
 
@@ -369,14 +369,13 @@ The timestamped `[EXTERNAL_OUTPUT]` is `[WORKTREE_PATH]/tmp/review-external-[TIM
 - On a continuation, every required domain stays accounted for: accepted, attempted and unread, never launched and unread, or unresponsive.
 - An unread domain holds collection until its acceptance or deadline route resolves it.
 
-A reviewer completes only when its on-disk artifact validates:
+A reviewer completes only when its on-disk artifact validates. For each assignment keep its exact artifact path, canonical agent, original round token and the `review_delegated_at` stamped at admission. Use that assignment's boundary (or its stricter retry boundary), not the latest state value:
 
 ```bash
-.agents/skills/orch/scripts/orch-runtime state get --item [ISSUE_ID] /review_delegated_at
-.agents/skills/orch/scripts/orch-runtime review-artifact --text check --worktree [WORKTREE_PATH] --agent [AGENT] --delegated-at [REVIEW_DELEGATED_AT_FROM_PREVIOUS_COMMAND] --issue [ISSUE_ID]
+.agents/skills/orch/scripts/orch-runtime review-artifact --text check --file [ASSIGNED_ARTIFACT_PATH] --worktree [WORKTREE_PATH] --delegated-at [BOUND_REVIEW_DELEGATED_AT] --issue [ISSUE_ID]
 ```
 
-In the fresh first cycle only, accept the exact assigned path with `--file [ASSIGNED_ARTIFACT_PATH]` in place of `--agent [AGENT]`. Match the JSON `agent` to the canonical assignment. The agent glob remains the wake check. Run the applicable acceptance on every return and watchdog sweep.
+Match `checked.agent` to the canonical assignment and `checked.round_id` to its token when the report carries one. The agent glob remains the wake check. Run the applicable acceptance on every return and watchdog sweep.
 
 - `ok == true`: drop the agent from `OUTSTANDING`, carry the result's `repeats` to § 4, and append the path:
 
@@ -394,12 +393,14 @@ In the fresh first cycle only, accept the exact assigned path with `--file [ASSI
 
 A process-owned reviewer completes by [review-cycle.md § Process-owned completion](../references/review-cycle.md#process-owned-completion). A proved continuation rechecks its assigned files by [review-cycle.md § Continuation recheck](../references/review-cycle.md#continuation-recheck).
 
+Carry the original round token, expected fresh assignments and accepted `checked` results into [Record verified findings](../schemas/workflow-state.md#record-verified-findings), also when another workflow calls this collection for focused verification. That caller completes this batch after disposition before routing away.
+
 **Incomplete returns.** An attached agent's return:
 
 1. `ok == false` after a return, `moving_tree` included, makes the return incomplete, whatever its `File:` path or message says.
-2. Send that agent exactly one re-delegation. A continuation keeps an already spent re-delegation. In the fresh first cycle or a continuation, give the exact assigned path in place of a new timestamped path. A `moving_tree` refusal needs a new review from a new starting snapshot once development finishes:
+2. Send that agent exactly one re-delegation with the same assigned path and original token, including on a bounded re-review. A continuation keeps an already spent re-delegation. Set the stricter acceptance boundary for this assignment by [review-cycle.md § Wake source](../references/review-cycle.md#wake-source). A `moving_tree` refusal needs a new review from a new starting snapshot once development finishes:
 
-   > Your review return is incomplete: `orch-runtime review-artifact check` reports `[reason]`[ — `[detail]`] for `[WORKTREE_PATH]/tmp/review-[AGENT]-*.json`. Write your full review JSON to `[WORKTREE_PATH]/tmp/review-[AGENT]-YYYYMMDD-HHMMSS.json` using your harness file-write tool (not shell redirection), following every required field of `review-finding.md`, then return `Verdict:` and `File:` again.
+   > Your review return is incomplete: `orch-runtime review-artifact check` reports `[reason]`[ — `[detail]`] for `[ASSIGNED_ARTIFACT_PATH]`. Write your full review JSON to that exact path using your harness file-write tool (not shell redirection), following every required field of `review-finding.md`, then use your workflow's return format again.
 
 3. If it is still `ok == false` after that, or the deadline of [review-cycle.md § Deadlines](../references/review-cycle.md#deadlines) is reached, mark the agent `unresponsive`. Never re-delegate a second time.
 
@@ -634,6 +635,7 @@ With the signals empty, go to § 7. Otherwise go to § 6.
 
 Delegate each recorded signal to the agent `qa_decision.agents` names for it, and wait. A project may override the mapping in its instructions.
 
+- Before each QA delegation, admit its batch with § 2.2's round token writes. Mint the exact `Artifact:` path by § 2.2's delegate command with that batch's `--round-id`. Keep its token, path and boundary for § 3.1 and § 7. The reviewer output contract uses this assignment instead of minting a path on return.
 - The `needs-ui-review` agent judges the screenshots the dev summary lists against the design-system doc `QA_UI_DESIGN_DOC` names.
   - Its delegation's Dev summary carries a Screenshots list: each changed view's set, as `.agents/skills/reviewer/references/ui-screenshots.md` § Screenshots defines it.
   - On a QA re-check, each view's entries come from the latest dev round whose summary lists that view: a fix round that recaptured it, else the implement round.
@@ -646,6 +648,7 @@ Issue: [ISSUE_ID]
 Tracker: [TRACKER] [OWNER/REPO]
 Branch: [BRANCH]
 Worktree: [WORKTREE_PATH]
+Artifact: [ARTIFACT_PATH]
 Trigger: [QA signal]
 [For a mirror take-over: "Approved Triage checklist file: [APPROVAL_FILE]"]
 
@@ -659,17 +662,16 @@ Previous review cycle context (cycle [CYCLES]):
 - Do NOT re-report the fixed, escalated or declined items listed above, unless you check a listed fixed item against the current diff and the defect is still there — then report it again, copying that entry's location and description verbatim and naming its recorded commit sha in your recommendation, or saying it was recorded then dropped in a rebase when the entry carries no sha. A listed fixed item you did not check, and every listed escalated or declined item, stays suppressed. Otherwise report only new issues or regressions the fixes introduced.
 </delegation_format>
 
-1. Each QA agent's batch is a [Record verified findings](../schemas/workflow-state.md#record-verified-findings) batch. Admit it with § 2.2's round token writes, state writes enabled.
-2. Accept each return through § 3.1's check. On `ok == true`, append the artifact path to `json_paths`, and carry its `repeats` to § 7.
-3. When the agent reports a `benchmark_commit` other than `none`, confirm it resolves with `git -C [WORKTREE_PATH] log -1 --oneline [SHA]`.
-4. Post a performance QA agent's `qa_metadata.perf_qa` block as an issue comment, written to a file first: Linear through `linear.sh comments create [ISSUE_ID] --body-file`, GitHub through `gh issue comment ${ISSUE_ID#issue-} --body-file`.
-5. Once every QA reviewer resolves, go to § 7 on every verdict.
+1. Accept each return through § 3.1 against its bound assignment. Carry its accepted `checked` result and `repeats` to § 7.
+2. When the agent reports a `benchmark_commit` other than `none`, confirm it resolves with `git -C [WORKTREE_PATH] log -1 --oneline [SHA]`.
+3. Post a performance QA agent's `qa_metadata.perf_qa` block as an issue comment, written to a file first: Linear through `linear.sh comments create [ISSUE_ID] --body-file`, GitHub through `gh issue comment ${ISSUE_ID#issue-} --body-file`.
+4. Once every QA reviewer resolves, go to § 7 on every verdict.
    - Carry the blockers and the `category == "fix"` suggestions not already in `escalated_items`.
    - Keep an item this round's QA artifact reports again, even when `fixed_items` lists it, as § 7 states.
 
 ## 7. Handle QA Items
 
-Complete [Record verified findings](../schemas/workflow-state.md#record-verified-findings) for this QA batch after its disposition and before either route below. It includes the `category == "issue"` findings § 8 files.
+After disposition and before either route below, complete [Record verified findings](../schemas/workflow-state.md#record-verified-findings) once per QA batch admitted on this pass. Use its own token and assignment, including an unread assignment, and include its `category == "issue"` findings § 8 files. If § 5 skipped QA or found no signals, make no completion write; apply Converged below.
 
 When **Converged** below is false, follow § 4: collect, present, run its recurrence check on the same two records, then delegate through `workflows/dev-fix.md`, by rule and with no selection prompt. These overrides apply:
 

@@ -6,6 +6,7 @@
 //! session leaves for the one that continues its round, and the round's
 //! Cargo prune with its record.
 use agent_runtime::record::{self, Document};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -724,6 +725,97 @@ pub enum RecordRound {
     Counted {
         counter: Counter,
     },
+    Completed {
+        round_id: String,
+        assignments: Vec<ReviewAssignment>,
+        batch: Value,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewAssignment {
+    agent: String,
+    path: Option<PathBuf>,
+    checked: Option<super::review_artifact::CheckedArtifact>,
+}
+
+fn complete_review(
+    path: &Path,
+    doc: &mut Document,
+    round_id: &str,
+    assignments: &[ReviewAssignment],
+    batch: &Value,
+) -> Result<Value> {
+    let (index, stage) = stages(path, doc)?
+        .into_iter()
+        .enumerate()
+        .find(|(_, s)| s.kind == StageKind::Review && s.round_id.as_deref() == Some(round_id))
+        .ok_or_else(|| Error::RoundUnknown {
+            round_id: round_id.to_owned(),
+        })?;
+    let refusal = |key| agent_runtime::Error::refused(key, &[("round_id", round_id)]);
+    let mut assignments = assignments.to_vec();
+    assignments.sort_by(|a, b| (&a.agent, &a.path).cmp(&(&b.agent, &b.path)));
+    assignments.dedup();
+    let mut paths = BTreeSet::new();
+    let mut count = 0usize;
+    let mut all_read = !assignments.is_empty();
+    for assignment in &assignments {
+        if let Some(path) = &assignment.path
+            && !paths.insert(path)
+        {
+            return Err(refusal("review-assignment").into());
+        }
+        let Some(checked) = &assignment.checked else {
+            all_read = false;
+            continue;
+        };
+        if assignment.path.as_ref() != Some(&checked.path)
+            || (!matches!(assignment.agent.as_str(), "external" | "local")
+                && checked.agent.as_ref() != Some(&assignment.agent))
+            || checked.round_id.as_deref().is_some_and(|id| id != round_id)
+            || stage
+                .review_range
+                .as_ref()
+                .is_some_and(|range| range.head != checked.head)
+        {
+            return Err(refusal("review-assignment").into());
+        }
+        if let Some(n) = checked.finding_count {
+            count = count
+                .checked_add(n)
+                .ok_or_else(|| refusal("review-count-overflow"))?;
+        } else {
+            all_read = false;
+        }
+    }
+    // Missing assignments can hide findings, but cannot undo findings we read.
+    let count = (count > 0 || all_read).then_some(count);
+    let completion = json!({"assignments": assignments, "finding_count": count});
+    let prior = &doc["stages"][index]["review_completion"];
+    if !prior.is_null() {
+        if *prior != completion {
+            return Err(refusal("review-completion-conflict").into());
+        }
+        let mut replay = doc.clone();
+        let mut report = super::store::findings_record_batch(&mut replay, batch.clone(), path)?;
+        if replay.get("finding_occurrences") != doc.get("finding_occurrences")
+            || !report["conflict"].is_null()
+        {
+            return Err(refusal("review-completion-conflict").into());
+        }
+        report["finding_count"] = json!(count);
+        return Ok(report);
+    }
+    let mut report = super::store::findings_record_batch(doc, batch.clone(), path)?;
+    if report["conflict"].is_null() {
+        let rows = record::array_mut(path, doc, "stages")?;
+        let row = record::element_mut(path, rows, index, "stages")?;
+        record::set(row, "review_completion", completion);
+        report["finding_count"] = json!(count);
+    }
+    Ok(report)
 }
 
 /// `head` is the checkout's HEAD a `base` step read before its transition.
@@ -799,6 +891,11 @@ pub(crate) fn record_round(
             counted["step"] = json!("counted");
             Ok(counted)
         }
+        RecordRound::Completed {
+            round_id,
+            assignments,
+            batch,
+        } => complete_review(path, doc, round_id, assignments, batch),
     }
 }
 
