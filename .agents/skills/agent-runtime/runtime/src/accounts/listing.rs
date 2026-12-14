@@ -2018,15 +2018,40 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
         status = "no_usage_data".to_owned();
     }
     let measured = status == "ok" || status == "rate_limited";
-    let largest = known.iter().cloned().fold(f64::MIN, f64::max);
+    // The account's own reading binds on the windows every model spends:
+    // the shared windows and the fullest model window with no label. A
+    // labelled window stays in `model_buckets` for a judgement naming its
+    // model, and `finish` names it where it walls that model.
+    let shared_model = buckets
+        .get("model_buckets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|b| super::every_model_spends(b["label"].as_str()))
+        .filter_map(|b| Some((b["pct"].as_f64()?, b["resets_at"].clone())))
+        .max_by(|a, b| a.0.total_cmp(&b.0));
+    let binds = |w: &super::Window| {
+        if w.bucket == super::MODEL {
+            shared_model.as_ref().map(|(pct, _)| *pct)
+        } else {
+            num(w.field)
+        }
+    };
+    let bound: Vec<f64> = windows().filter_map(binds).collect();
+    let largest = bound.iter().cloned().fold(f64::MIN, f64::max);
     // A tie binds the longer window: the first at the largest figure.
     let bind = windows()
-        .find(|w| num(w.field) == Some(largest))
+        .find(|w| binds(w) == Some(largest))
         .map(|w| w.bucket);
-    let headroom = (measured && !known.is_empty()).then_some(100.0 - largest);
+    let headroom = (measured && !bound.is_empty()).then_some(100.0 - largest);
     let resets = buckets.get("resets").cloned().unwrap_or_else(|| json!({}));
     let reset_of = |key: &str| resets.get(key).cloned().unwrap_or(Value::Null);
     let binding_bucket = if measured { bind } else { None };
+    let binding_resets_at = match binding_bucket {
+        Some(super::MODEL) => shared_model.map_or(Value::Null, |(_, reset)| reset),
+        Some(bucket) => reset_of(bucket),
+        None => Value::Null,
+    };
     let retire_date = retire_date(ctx.accounts, e.alias, e.dir);
     let retired = retire_date
         .as_deref()
@@ -2089,7 +2114,7 @@ fn render(ctx: &Ctx, e: &Emit) -> RenderedRead {
         "unlimited": buckets.get("unlimited") == Some(&Value::Bool(true)),
         "headroom_pct": headroom,
         "binding_bucket": binding_bucket,
-        "binding_resets_at": binding_bucket.map_or(Value::Null, reset_of),
+        "binding_resets_at": binding_resets_at,
         "usage_age_s": age,
         "resets": {"weekly": reset_of("weekly"), "model": reset_of("model"),
                    "monthly": reset_of("monthly"), "session": reset_of(super::SESSION.bucket)},
@@ -2213,7 +2238,8 @@ fn wall_overlay(
 /// The five-hour window has no rate because anchors advance on plan windows.
 /// A plan rate needs two samples of a limited pool at least a minute apart
 /// with a rise greater than [`ROUNDING_STEP`]. The prior's window must match
-/// the current bucket and normalized label with resets within five minutes. A
+/// the current bucket, carry no label as the rated one does ([`render`]),
+/// and reset within five minutes. A
 /// figure within that step of the anchor reads the rate the record last
 /// measured on the same window, `rated_from` to the anchor, its age the
 /// anchor's, where that pair measures one and its own prediction stands: a
@@ -2232,33 +2258,14 @@ fn binding_and_rate(
     let measured = matches!(row["status"].as_str(), Some("ok" | "rate_limited"));
     let headroom = row["headroom_pct"].as_f64();
     let bucket = row["binding_bucket"].as_str().map(str::to_owned);
-    let binding: Option<(String, Option<String>, f64, Value)> = match (ended, headroom, bucket) {
-        (true, _, _) => Some(("plan".to_owned(), None, 100.0, Value::Null)),
+    let binding: Option<(String, f64, Value)> = match (ended, headroom, bucket) {
+        (true, _, _) => Some(("plan".to_owned(), 100.0, Value::Null)),
         (false, Some(headroom), Some(bucket)) if measured => {
-            let label = (bucket == "model")
-                .then(|| {
-                    row["model_buckets"]
-                        .as_array()?
-                        .iter()
-                        .max_by(|a, b| {
-                            a["pct"]
-                                .as_f64()
-                                .unwrap_or(0.0)
-                                .total_cmp(&b["pct"].as_f64().unwrap_or(0.0))
-                        })
-                        .and_then(|b| b["label"].as_str().map(str::to_owned))
-                })
-                .flatten();
-            Some((
-                bucket,
-                label,
-                100.0 - headroom,
-                row["binding_resets_at"].clone(),
-            ))
+            Some((bucket, 100.0 - headroom, row["binding_resets_at"].clone()))
         }
         (false, _, _) => None,
     };
-    let Some((bucket, label, pct, resets_at)) = binding else {
+    let Some((bucket, pct, resets_at)) = binding else {
         row["wall"] = Value::Null;
         return;
     };
@@ -2273,18 +2280,13 @@ fn binding_and_rate(
     let figure_in = |sample: &Value| -> (Option<f64>, bool) {
         let mut prior_buckets = usage::parse_body(harness, sample, Rounding::Rounded);
         usage::utc_resets(&mut prior_buckets);
-        let candidates: Vec<(Option<String>, Option<f64>, Value)> = if bucket == "model" {
+        let candidates: Vec<(Option<f64>, Value)> = if bucket == super::MODEL {
             prior_buckets["model_buckets"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|b| {
-                    (
-                        b["label"].as_str().map(str::to_owned),
-                        b["pct"].as_f64(),
-                        b["resets_at"].clone(),
-                    )
-                })
+                .filter(|b| super::every_model_spends(b["label"].as_str()))
+                .map(|b| (b["pct"].as_f64(), b["resets_at"].clone()))
                 .collect()
         } else {
             let key = WINDOWS
@@ -2292,16 +2294,14 @@ fn binding_and_rate(
                 .find(|w| w.bucket == bucket)
                 .map_or("", |w| w.field);
             vec![(
-                None,
                 prior_buckets[key].as_f64(),
                 prior_buckets["resets"][bucket.as_str()].clone(),
             )]
         };
-        let norm = |l: &Option<String>| l.as_deref().map(super::norm);
         let pct = candidates
             .iter()
-            .find(|(l, _, reset)| norm(l) == norm(&label) && same_reset(reset, &resets_at))
-            .and_then(|(_, p, _)| *p);
+            .find(|(_, reset)| same_reset(reset, &resets_at))
+            .and_then(|(p, _)| *p);
         (pct, prior_buckets["unlimited"] == json!(true))
     };
     // An unlimited pool reads 0 percent used, so a pair with an unlimited
@@ -2357,7 +2357,9 @@ fn rate_state(delta: Option<f64>, elapsed: u64, unlimited: bool) -> &'static str
 
 /// The row's verdict and pool: its own reading judged against
 /// `AGENT_RUNTIME_ACCOUNT_MAX_PCT` by the judge's rule ([`Reads`]), its
-/// figures restated where a grant or a Codex balance is what it spends.
+/// figures restated where a grant or a Codex balance is what it spends,
+/// and, where its windows decide the verdict, each labelled model window
+/// at or past that bound ([`super::AccountRow::walled_models`]).
 pub fn finish(ctx: &Ctx, row: &mut Value, pool: &str) {
     row["pool"] = json!(pool);
     row["verdict"] = json!("unmeasured");
@@ -2388,6 +2390,25 @@ pub fn finish(ctx: &Ctx, row: &mut Value, pool: &str) {
         monthly.map(|monthly| monthly.verdict(max)),
     );
     row["verdict"] = json!(reads.verdict());
+    // Carried only while the windows decide the verdict and one is walled:
+    // the judge answers a grant, a credit balance or an ended plan on that
+    // alone, whatever a model window reads, and a row with none keeps the
+    // shape every reader of it parses. Each window keeps its reset, which
+    // the watch schedules a reading at.
+    let walled: Vec<Value> = parsed
+        .model_buckets
+        .iter()
+        .filter(|_| matches!(reads, Reads::Wall(_)))
+        .filter(|bucket| bucket.pct >= max)
+        .filter(|bucket| !super::every_model_spends(bucket.label.as_deref()))
+        .map(|bucket| {
+            json!({"label": bucket.label, "pct": super::figure(bucket.pct),
+                   "resets_at": bucket.resets_at})
+        })
+        .collect();
+    if parsed.measured() && !walled.is_empty() {
+        row[super::WALLED_MODELS] = json!(walled);
+    }
     match (reads, grant) {
         (Reads::Grant(verdict), Some(grant)) => {
             if let Some(share) = grant.share {
@@ -3444,6 +3465,165 @@ mod tests {
         assert_eq!(row["usage_rate_state"], json!("not-increasing"));
         let row = emit_with(Some((body(10, 20), 30)));
         assert_eq!(row["usage_rate_state"], json!("samples-too-close"));
+    }
+
+    /// An account's own row binds on the windows every model spends: a
+    /// labelled model window at or past the bound walls a lane on its
+    /// model and is named on the roster line, a model window with no
+    /// label walls the row, and a judgement naming no model still checks
+    /// every model window. A cloud-credit grant the judge spends first
+    /// answers on the grant alone, so its row names no walled window. The
+    /// row rates the window it binds on: the week rose 6 points and the
+    /// model window 3 in the ten minutes since the prior sample. Each row:
+    /// the case, the pool, the model window's label, the
+    /// roster line's fields, the resets of the walled windows the row
+    /// carries for the watch, the row's rate in points a minute, and the
+    /// named judge's answer with its headroom and binding bucket for a lane
+    /// on Fable, on Opus and on no model.
+    #[test]
+    fn only_a_window_every_model_spends_binds_the_account_row() {
+        let accounts = Judged::of("accounts", Ok(super::super::tests::settings()));
+        let settings = accounts.get().unwrap();
+        assert_eq!(settings.max_pct, 95);
+        let state = Judged::of("state", Ok(PathBuf::new()));
+        let tokens = Judged::of("tokens", Ok(Vec::new()));
+        let env = Env {
+            accounts: &accounts,
+            account_state: &state,
+            home: None,
+            copilot_home: None,
+            controller_preference: "",
+            account_tokens: &tokens,
+        };
+        let now = clock::epoch_secs("2026-12-14T17:05:00Z").unwrap();
+        let ctx = Ctx::new(&env, &settings, now).unwrap();
+        let weekly = "2026-12-17T00:00:00Z";
+        let scoped = "2026-12-20T00:00:00Z";
+        let fields = |verdict: &str, headroom: u32, bucket: &str, reset: &str, walled: &str| {
+            format!(
+                "a config_dir=/h/.a harness=claude through=local status=ok verdict={verdict} headroom_pct={headroom} binding_bucket={bucket} binding_resets_at={reset}{walled}"
+            )
+        };
+        let body = |week: u32, model: u32, label: &Value| {
+            json!({
+                "five_hour": {"utilization": 40, "resets_at": "2026-12-14T20:00:00Z"},
+                "seven_day": {"utilization": week, "resets_at": weekly},
+                "limits": [{"kind": "weekly_scoped", "percent": model, "resets_at": scoped,
+                            "scope": {"model": {"display_name": label}}}],
+            })
+        };
+        for (case, pool, label, line, walled_resets, rate, picks) in [
+            (
+                "a spent Fable window",
+                "plan",
+                json!("Fable"),
+                fields("room", 29, "weekly", weekly, " walled_models=Fable"),
+                vec![Some(scoped)],
+                0.6,
+                [
+                    ("fable", "walled", 4, "model"),
+                    ("opus", "lane", 29, "weekly"),
+                    ("", "walled", 4, "model"),
+                ],
+            ),
+            (
+                "a spent window no label names",
+                "plan",
+                Value::Null,
+                fields("walled", 4, "model", scoped, ""),
+                vec![],
+                0.3,
+                [
+                    ("fable", "walled", 4, "model"),
+                    ("opus", "walled", 4, "model"),
+                    ("", "walled", 4, "model"),
+                ],
+            ),
+            (
+                "a spent Fable window beside a usable cloud-credit grant",
+                "cloud-credit",
+                json!("Fable"),
+                fields("room", 90, "credits", "-", ""),
+                vec![],
+                0.6,
+                [
+                    ("fable", "lane", 90, "credits"),
+                    ("opus", "lane", 90, "credits"),
+                    ("", "lane", 90, "credits"),
+                ],
+            ),
+        ] {
+            let mut usage = body(71, 96, &label);
+            if pool == "cloud-credit" {
+                usage["iguana_necktie"] = json!({
+                    "limit_dollars": 100, "used_dollars": 10, "remaining_dollars": 90,
+                    "resets_at": "2026-12-31T00:00:00Z", "locked_reason": null,
+                });
+            }
+            let mut raw = emit(
+                &ctx,
+                &Emit {
+                    alias: "a",
+                    harness: Harness::Claude,
+                    dir: "/h/.a",
+                    through: "local",
+                    reading: Reading {
+                        status: "ok".to_owned(),
+                        detail: String::new(),
+                        plan: "max".to_owned(),
+                        usage: Some(Usage::Body {
+                            body: usage,
+                            fetched_at: now,
+                        }),
+                        age: Some(0),
+                        prior: Some((body(65, 93, &label), 600)),
+                        rated_from: None,
+                        fall: None,
+                        refused_endpoint: None,
+                    },
+                    words: None,
+                },
+            );
+            finish(&ctx, &mut raw, pool);
+            assert_eq!(raw["usage_rate_pct_per_min"], json!(rate), "{case}");
+            let row = AccountRow::parse(&raw, &settings).unwrap();
+            assert_eq!(row.fields(), line, "{case}");
+            assert_eq!(
+                row.walled_models
+                    .iter()
+                    .map(|window| window.resets_at.as_deref())
+                    .collect::<Vec<_>>(),
+                walled_resets,
+                "{case}"
+            );
+            let roster = [row];
+            for (model, answer, headroom, bucket) in picks {
+                let request = PickRequest {
+                    model: Some(model.to_owned()).filter(|m| !m.is_empty()),
+                    lane: Some("/h/.a".to_owned()),
+                    ..PickRequest::new(Harness::Claude)
+                };
+                let reply = pick(
+                    &roster,
+                    &request,
+                    Naming::Judge,
+                    &FleetFacts::default(),
+                    &settings,
+                    &tokens,
+                    now,
+                )
+                .reply();
+                assert_eq!(
+                    (
+                        &reply["answer"],
+                        &reply["record"]["headroom_pct"],
+                        &reply["record"]["binding_bucket"]
+                    ),
+                    (&json!(answer), &json!(headroom), &json!(bucket)),
+                    "{case}, model {model:?}: {reply}"
+                );
+            }
+        }
     }
 
     /// A Copilot pool answered unlimited reads 0 percent used, so a pair

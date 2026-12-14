@@ -309,15 +309,25 @@ fn schedule_account_reset(listing: Option<&Roster>, tick: &Tick, changes: &mut V
     }
     for (key, row) in rows {
         let was = prior.remove(key.as_str());
-        let next = clock::epoch_secs(row.binding_resets_at.as_deref().unwrap_or_default())
+        let binding = clock::epoch_secs(row.binding_resets_at.as_deref().unwrap_or_default())
             // A failed local usage read can return a row without figures.
             .or_else(|| {
                 was.filter(|_| {
                     row.verdict == "unmeasured"
                         && !matches!(row.status.as_str(), "expired" | "retired")
                 })
-            })
-            .filter(|&reset| reset > tick.wall);
+            });
+        // A window of `AccountRow::walled_models` stays walled until its own
+        // reset, which the row's binding does not name.
+        let next = binding
+            .into_iter()
+            .chain(
+                row.walled_models
+                    .iter()
+                    .filter_map(|window| clock::epoch_secs(window.resets_at.as_deref()?)),
+            )
+            .filter(|&reset| reset > tick.wall)
+            .min();
         match next {
             Some(at) if !migrated || Some(at) != was => changes.push(set(key, at.to_string())),
             None if migrated && was.is_some() => changes.push(Change::Clear {
@@ -342,9 +352,10 @@ fn schedule_account_reset(listing: Option<&Roster>, tick: &Tick, changes: &mut V
 }
 
 /// The account comparison over one listing: per
-/// record the `status|verdict|resets` reading beside the row's
-/// `status|verdict|resets|unmeasured`, an `account` event where the
-/// status, the verdict or a passed reset changed from the row's, the row
+/// record the `status|verdict|resets|walled` reading beside the row's
+/// `status|verdict|resets|unmeasured|walled`, an `account` event where the
+/// status, the verdict, a passed reset or the walled model windows
+/// changed from the row's, the row
 /// advanced on every reading that differs. The first sighting is the
 /// baseline and says nothing. An `unmeasured` verdict leaves the row on
 /// the reading before it unless its status is `expired` or `retired`,
@@ -365,11 +376,13 @@ fn check_accounts(listing: &Roster, tick: &Tick) -> (Vec<Event>, Vec<Change>) {
             .get(ACCOUNT_ROW, &key)
             .map(str::to_owned)
             .unwrap_or_default();
-        let mut was = prior.splitn(4, '|');
+        let mut was = prior.splitn(5, '|');
         let was_status = was.next().unwrap_or_default();
         let was_verdict = was.next().unwrap_or_default();
         let was_resets = was.next().unwrap_or_default();
         let was_unmeasured = was.next().unwrap_or_default();
+        // A row written before the walled windows were compared names none.
+        let was_walled = was.next().unwrap_or("-");
         let status = record.status.clone();
         let verdict = record.verdict.clone();
         let resets = text_or_dash(&record.raw, "binding_resets_at");
@@ -384,7 +397,8 @@ fn check_accounts(listing: &Roster, tick: &Tick) -> (Vec<Event>, Vec<Change>) {
             }
             unmeasured = status.as_str();
         }
-        let row = format!("{status}|{verdict}|{resets}|{unmeasured}");
+        let walled = record.walled_labels().unwrap_or_else(|| "-".to_owned());
+        let row = format!("{status}|{verdict}|{resets}|{unmeasured}|{walled}");
         if prior == row {
             continue;
         }
@@ -417,6 +431,9 @@ fn check_accounts(listing: &Roster, tick: &Tick) -> (Vec<Event>, Vec<Change>) {
                     );
                 }
             }
+        }
+        if was_walled != walled {
+            change.push("models");
         }
         if change.is_empty() {
             continue;
@@ -1584,6 +1601,198 @@ mod tests {
                 account_reset_at(&baseline, wall),
                 deadlines.into_iter().flatten().min()
             );
+        }
+    }
+
+    /// The account settings an empty state folder loads, for the rows the
+    /// tests below parse.
+    fn account_settings(dir: &Path) -> agent_runtime::settings::AccountSettings {
+        let settings = settings::load(
+            &Roots {
+                project: dir.to_path_buf(),
+                common: dir.to_path_buf(),
+            },
+            &[],
+            &settings::Flags {
+                state_dir: Some(dir.to_path_buf()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        settings.accounts.get().unwrap().clone()
+    }
+
+    /// A Claude row with room on its week, resetting at `weekly`, and the
+    /// labelled model windows `walled` lists at or past the bound.
+    fn walled_row(
+        settings: &agent_runtime::settings::AccountSettings,
+        walled: &[(&str, u64)],
+        weekly: u64,
+    ) -> AccountRow {
+        AccountRow::parse(
+            &json!({
+                "alias": "a", "harness": "claude", "config_dir": "/h/.a",
+                "measured_through": "local", "status": "ok", "verdict": "room",
+                "headroom_pct": 29, "binding_bucket": "weekly",
+                "binding_resets_at": clock::iso_utc(weekly),
+                "walled_models": walled.iter().map(|(label, reset)| json!({
+                    "label": label, "pct": 96, "resets_at": clock::iso_utc(*reset),
+                })).collect::<Vec<_>>(),
+            }),
+            settings,
+        )
+        .unwrap()
+    }
+
+    /// A walled model window ([`AccountRow::walled_models`]) stays walled
+    /// until its own reset, so the account's next reading is due at the
+    /// earliest reset still ahead, the binding's or a walled window's. Each
+    /// row: the case, the walled windows with their resets, and the
+    /// deadline written.
+    #[test]
+    fn a_walled_model_window_schedules_a_reading_at_its_own_reset() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings = account_settings(&temp.path().canonicalize().unwrap());
+        let wall = 1_800_000_000;
+        let weekly = wall + 5 * 86_400;
+        let fable = wall + 2 * 86_400;
+        for (case, walled, deadline) in [
+            ("no walled window", vec![], weekly),
+            (
+                "a Fable window resetting first",
+                vec![("Fable", fable)],
+                fable,
+            ),
+            (
+                "a Fable window resetting after the week",
+                vec![("Fable", weekly + 3600)],
+                weekly,
+            ),
+            (
+                "a Fable window whose reset has passed",
+                vec![("Fable", wall - 60)],
+                weekly,
+            ),
+            (
+                "two walled windows",
+                vec![("Opus", fable + 60), ("Fable", fable)],
+                fable,
+            ),
+        ] {
+            let row = walled_row(&settings, &walled, weekly);
+            let key = row.key();
+            let roster = Roster {
+                rows: vec![row],
+                provider_failure: None,
+                notes: Vec::new(),
+            };
+            let mut baseline = Baseline::default();
+            let clock = SystemClock;
+            let tick = Tick {
+                duty: Duty::Heartbeat,
+                now: clock.now(),
+                wall,
+                baseline: &baseline,
+                clock: &clock,
+            };
+            let mut changes = Vec::new();
+            schedule_account_reset(Some(&roster), &tick, &mut changes);
+            for change in changes {
+                baseline.apply(change);
+            }
+            assert_eq!(
+                (
+                    baseline
+                        .get(ACCOUNT_RESET_ROW, &key)
+                        .and_then(|value| value.parse().ok()),
+                    account_reset_at(&baseline, wall)
+                ),
+                (Some(deadline), Some(deadline)),
+                "{case}"
+            );
+        }
+    }
+
+    /// A labelled model window crossing or clearing the bound changes which
+    /// launches the account refuses while its verdict stays the same, so it
+    /// raises an `account` event; a row written before the walled windows
+    /// were compared reads as naming none. Each row: the case, the stored
+    /// comparison row, the walled windows now, and the event's change.
+    #[test]
+    fn a_walled_model_window_change_raises_an_account_event() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings = account_settings(&temp.path().canonicalize().unwrap());
+        let wall = 1_800_000_000;
+        let weekly = wall + 5 * 86_400;
+        let fable = wall + 2 * 86_400;
+        let reset = clock::iso_utc(weekly);
+        for (case, stored, walled, change) in [
+            (
+                "Fable crosses the bound",
+                format!("ok|room|{reset}|-|-"),
+                vec![("Fable", fable)],
+                Some("models"),
+            ),
+            (
+                "Fable clears the bound",
+                format!("ok|room|{reset}|-|Fable"),
+                vec![],
+                Some("models"),
+            ),
+            (
+                "Opus joins Fable",
+                format!("ok|room|{reset}|-|Fable"),
+                vec![("Fable", fable), ("Opus", fable)],
+                Some("models"),
+            ),
+            (
+                "Fable stays walled",
+                format!("ok|room|{reset}|-|Fable"),
+                vec![("Fable", fable)],
+                None,
+            ),
+            (
+                "a row stored before walled windows were compared",
+                format!("ok|room|{reset}|-"),
+                vec![],
+                None,
+            ),
+            (
+                "Fable walled since a row stored before the comparison",
+                format!("ok|room|{reset}|-"),
+                vec![("Fable", fable)],
+                Some("models"),
+            ),
+        ] {
+            let row = walled_row(&settings, &walled, weekly);
+            let mut baseline = Baseline::default();
+            baseline.apply(Change::Set {
+                kind: ACCOUNT_ROW.to_owned(),
+                identity: row.key(),
+                value: stored,
+            });
+            let roster = Roster {
+                rows: vec![row],
+                provider_failure: None,
+                notes: Vec::new(),
+            };
+            let clock = SystemClock;
+            let tick = Tick {
+                duty: Duty::Heartbeat,
+                now: clock.now(),
+                wall,
+                baseline: &baseline,
+                clock: &clock,
+            };
+            let (events, _) = check_accounts(&roster, &tick);
+            let got: Vec<&str> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Account { change, .. } => Some(change.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(got, change.into_iter().collect::<Vec<_>>(), "{case}");
         }
     }
 }

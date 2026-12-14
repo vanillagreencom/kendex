@@ -2861,48 +2861,6 @@ fn claude_body(session: Value, weekly: Value, scoped: &[(&str, Value)]) -> Value
     })
 }
 
-/// A usage 429 can serve a four-hour-old reading with a measured Opus
-/// burn. The roster takes its reset from Fable when Fable has the higher
-/// raw figure, even though both figures round to 94. A launch that names
-/// no model still accounts for that measured burn when judging freshness.
-#[test]
-fn a_model_free_launch_keeps_the_roster_rate_when_scoped_windows_round_to_a_tie() {
-    let mut world = World::new(&[("AGENT_RUNTIME_USAGE_TTL", "0")]);
-    world.plant_listing(&[measured("aclaude", 20, 50)]);
-    let dir = world.dir("aclaude");
-    let record = world.record_path("claude", "aclaude");
-    std::fs::remove_file(&record).unwrap();
-    let now = now();
-    let fable_reset = stamp(now + 60 * 3600);
-    let opus_reset = stamp(now + 60 * 3600 + 60);
-    for (age_hours, opus) in [(14, 90.0), (4, 94.1)] {
-        let mut body = claude_body(
-            json!(50),
-            json!(20),
-            &[("Fable", json!(94.4)), ("Opus", json!(opus))],
-        );
-        body["limits"][0]["resets_at"] = json!(fable_reset);
-        body["limits"][1]["resets_at"] = json!(opus_reset);
-        accounts::cache::write_figure(&record, "claude", &dir, body, now - age_hours * 3600);
-    }
-    world.plant_answer("token-aclaude", "usage", &Value::Null, Some("429 300"));
-    let row = listed_row(&world, "aclaude");
-    assert_eq!(row["status"], json!("rate_limited"), "{row}");
-    assert_eq!(row["binding_resets_at"], json!(fable_reset), "{row}");
-    assert_eq!(row["usage_rate_pct_per_min"], json!(0.4 / 60.0), "{row}");
-    let canon = accounts::wall::canon(&dir);
-    let facts = FleetFacts {
-        charges: [(canon.clone(), 1)].into_iter().collect(),
-        started: [(canon, vec![now - 5 * 3600])].into_iter().collect(),
-        ..FleetFacts::default()
-    };
-    let answer = judged(&world, &[row], &named(&dir, claude(None)), &facts);
-    let PickAnswer::Unmeasured(answer) = answer else {
-        panic!("{answer:?}");
-    };
-    assert!(answer.usage_stale);
-}
-
 #[test]
 fn an_unreadable_percentage_reads_unmeasured_never_zero() {
     let mut world = World::new(&[]);
@@ -4031,10 +3989,10 @@ exec "${0%/*}/usage-curl" "$@"
 /// with its key, names the window that went stale and keeps the reading's
 /// own. Each row: the case, the 5-hour figure, the week, the model window,
 /// a second scoped window on a model-free launch, the measured burn in
-/// points an hour on the roster binding, the status and the reading's
-/// age in seconds, then the verdict of a fresh pick, of a relaunch and of
-/// the running question, the reset a walled pick names and the window a
-/// stale reading names.
+/// points an hour on the roster binding, the week, the status and the
+/// reading's age in seconds, then the verdict of a fresh pick, of a
+/// relaunch and of the running question, the reset a walled pick names and
+/// the window a stale reading names.
 #[test]
 fn a_launch_admits_an_account_only_on_fresh_readings_of_every_window() {
     let world = World::new(&[]);
@@ -4140,7 +4098,7 @@ fn a_launch_admits_an_account_only_on_fresh_readings_of_every_window() {
             Some("model"),
         ),
         (
-            "a model-free launch on Fable and Opus at 94 read 4 hours ago, Opus burning 0.1 an hour",
+            "a model-free launch on Fable and Opus at 94 read 4 hours ago, the week burning 0.1 an hour",
             Some(50),
             20,
             (94, Some(94)),
@@ -4235,17 +4193,11 @@ fn a_launch_admits_an_account_only_on_fresh_readings_of_every_window() {
         } else {
             (&world, claude(Some("claude-fable-5-1")))
         };
+        // Labelled windows, so the listing binds the row on its week.
         let model = scoped.iter().max_by_key(|w| w["pct"].as_u64()).unwrap();
         row["model_pct"] = model["pct"].clone();
         row["model_label"] = model["label"].clone();
         row["resets"]["model"] = model["resets_at"].clone();
-        let model_pct = model["pct"].as_u64().unwrap();
-        if model_pct > week {
-            row["binding_bucket"] = json!("model");
-            row["binding_resets_at"] = model["resets_at"].clone();
-            row["headroom_pct"] = json!(100 - model_pct);
-            row["wall"] = model["pct"].clone();
-        }
         row["model_buckets"] = json!(scoped);
         row["status"] = json!(status);
         row["refused_endpoint"] = json!((status == "rate_limited").then_some("usage"));
@@ -4297,24 +4249,6 @@ fn a_launch_admits_an_account_only_on_fresh_readings_of_every_window() {
         let start = named(dir, request.clone());
         let answer = judged(world, std::slice::from_ref(&row), &start, &facts);
         assert_eq!(word(&answer), fresh, "{case}, named: {answer:?}");
-        if opus.is_some() {
-            let PickAnswer::Unmeasured(unmeasured) = &answer else {
-                panic!("{case}: {answer:?}");
-            };
-            let opus_launch = judged(
-                world,
-                std::slice::from_ref(&row),
-                &claude(Some("opus")),
-                &facts,
-            );
-            let PickAnswer::Lane(opus_launch) = opus_launch else {
-                panic!("{case}, Opus requested: {opus_launch:?}");
-            };
-            assert_eq!(unmeasured.binding, opus_launch.binding);
-            let binding = opus_launch.binding.unwrap();
-            assert_eq!(binding.label.as_deref(), Some("Opus"));
-            assert_eq!(binding.resets_at.as_deref(), Some(opus_reset.as_str()));
-        }
         if let PickAnswer::Unmeasured(j) = &answer {
             let record = j.record();
             let detail = record["detail"].as_str().unwrap_or_default();
@@ -4342,7 +4276,7 @@ fn a_launch_admits_an_account_only_on_fresh_readings_of_every_window() {
 /// A figure already at the mark is walled, an `ok` reading, which no
 /// refusal kept, is judged on its figures, and a controller's read of its
 /// own account keeps the kept figure. Each row: the case, the account's
-/// reading, the lane's model, the lanes on the account (spending at the
+/// reading, the lanes on the account (spending at the
 /// sample, started after it, recorded with no start), the seats on it, who
 /// asks (a lane's mark, the controller of its own account, or a launch),
 /// then the verdict at a mark of 3 and the window a stale reading names.
@@ -4367,20 +4301,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         row
     };
     let week = |used: u64| measured("a", used, 0);
-    // The week at 20, the Opus window binding at `used`.
-    let opus = |used: u64| {
-        let mut row = measured("a", 20, 0);
-        let reset = stamp(now() + 72 * 3600);
-        row["model_buckets"] = json!([{"label": "Opus", "pct": used, "resets_at": reset}]);
-        row["model_pct"] = json!(used);
-        row["model_label"] = json!("Opus");
-        row["resets"]["model"] = json!(reset);
-        row["binding_bucket"] = json!("model");
-        row["binding_resets_at"] = json!(reset);
-        row["headroom_pct"] = json!(100 - used);
-        row["wall"] = json!(used);
-        row
-    };
     // A Codex week spent, its credit balance far above the floor.
     let codex = || {
         let mut row = measured("a", 100, 0);
@@ -4421,7 +4341,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
     type Row<'a> = (
         &'a str,
         Value,
-        Option<&'a str>,
         (u32, u32, u32),
         u32,
         &'a str,
@@ -4432,7 +4351,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         (
             "a 429 beside 95 percent headroom read 70 minutes ago under five lanes",
             reading(week(5), "rate_limited", None, 4200),
-            None,
             (5, 0, 0),
             0,
             "lane",
@@ -4442,7 +4360,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         (
             "a 429 beside 4 percent with no rate, 4 hours old under one lane and one seat",
             reading(week(96), "rate_limited", None, 14400),
-            None,
             (1, 0, 0),
             1,
             "lane",
@@ -4452,7 +4369,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         (
             "a 429 beside 10 percent read 13 minutes ago under two draining lanes",
             reading(week(90), "rate_limited", Some(drain_burn), 780),
-            None,
             (2, 0, 0),
             0,
             "lane",
@@ -4462,7 +4378,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         (
             "the same 429 figure 55 minutes old",
             reading(week(90), "rate_limited", Some(drain_burn), 3300),
-            None,
             (2, 0, 0),
             0,
             "lane",
@@ -4472,7 +4387,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         (
             "the same 429 figure 40 minutes old under one lane and a recorded worker",
             reading(week(90), "rate_limited", Some(drain_burn), 2400),
-            None,
             (1, 0, 1),
             0,
             "lane",
@@ -4482,7 +4396,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         (
             "the same 429 figure 55 minutes old, the controller asking of its own account",
             reading(week(90), "rate_limited", Some(drain_burn), 3300),
-            None,
             (2, 0, 0),
             0,
             "controller",
@@ -4492,7 +4405,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         (
             "a 429 beside a figure at the mark",
             reading(week(98), "rate_limited", None, 60),
-            None,
             (1, 0, 0),
             0,
             "lane",
@@ -4502,7 +4414,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         (
             "the same old figure on an ok reading",
             reading(week(90), "ok", Some(drain_burn), 3300),
-            None,
             (2, 0, 0),
             0,
             "lane",
@@ -4510,39 +4421,8 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             None,
         ),
         (
-            "a 429 beside 10 percent on Opus burning 4 an hour, 30 minutes old under five lanes",
-            reading(opus(90), "rate_limited", Some(4.0), 1800),
-            Some("opus"),
-            (5, 0, 0),
-            0,
-            "lane",
-            "room",
-            None,
-        ),
-        (
-            "the same Opus figure 2 hours old",
-            reading(opus(90), "rate_limited", Some(4.0), 7200),
-            Some("opus"),
-            (5, 0, 0),
-            0,
-            "lane",
-            "unmeasured",
-            Some("model"),
-        ),
-        (
-            "the same Opus figure 30 minutes old, one lane at the sample and four started after",
-            reading(opus(90), "rate_limited", Some(4.0), 1800),
-            Some("opus"),
-            (1, 4, 0),
-            0,
-            "lane",
-            "unmeasured",
-            Some("model"),
-        ),
-        (
             "a 429 beside 4 percent of a week burning 0 an hour, 2 hours old, one lane at the sample and four started after",
             reading(week(96), "rate_limited", Some(0.0), 7200),
-            None,
             (1, 4, 0),
             0,
             "lane",
@@ -4552,7 +4432,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         (
             "a 429 beside a spent Codex week and credits above the floor",
             reading(codex(), "rate_limited", None, 14000),
-            None,
             (1, 0, 0),
             0,
             "lane",
@@ -4562,7 +4441,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         (
             "a launch on a spent Codex week and credits above the floor",
             reading(codex(), "ok", None, 60),
-            None,
             (0, 0, 0),
             0,
             "launch",
@@ -4572,7 +4450,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         (
             "a 429 beside a cloud credit far above the floor",
             reading(credit(), "rate_limited", None, 14000),
-            None,
             (1, 0, 0),
             0,
             "lane",
@@ -4582,7 +4459,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         (
             "a 429 beside 4 percent of a Copilot month burning 2 an hour, an hour old",
             reading(copilot(96), "rate_limited", Some(2.0), 3600),
-            None,
             (1, 0, 0),
             0,
             "lane",
@@ -4592,7 +4468,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         (
             "the same Copilot figure 15 minutes old",
             reading(copilot(96), "rate_limited", Some(2.0), 900),
-            None,
             (1, 0, 0),
             0,
             "lane",
@@ -4602,7 +4477,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         (
             "a 429 beside 4 percent of a Copilot month with no rate, 20 hours old under one lane and one seat",
             reading(copilot(96), "rate_limited", None, 72_000),
-            None,
             (1, 0, 0),
             1,
             "lane",
@@ -4612,7 +4486,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         (
             "a 429 beside 4 percent of a Copilot month burning 2 an hour, 18 minutes old, one lane at the sample, one after and one seat",
             reading(copilot(96), "rate_limited", Some(2.0), 1080),
-            None,
             (1, 1, 0),
             1,
             "lane",
@@ -4622,9 +4495,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
     ];
     let mut got = Vec::new();
     let mut want = Vec::new();
-    for (case, row, model, (sampled, after, unstarted), seats, asker, expected, stale_window) in
-        rows
-    {
+    for (case, row, (sampled, after, unstarted), seats, asker, expected, stale_window) in rows {
         let dir = row["config_dir"].as_str().unwrap().to_owned();
         let canon = agent_runtime::accounts::wall::canon(&dir);
         let age = row["usage_age_s"].as_u64().unwrap();
@@ -4645,7 +4516,6 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         let harness = Harness::named(row["harness"].as_str().unwrap()).unwrap();
         let mark = asker != "launch";
         let request = PickRequest {
-            model: model.map(str::to_owned),
             lane: mark.then_some(dir),
             for_overseer: asker == "controller",
             min_headroom_pct: mark.then_some(3),
@@ -4916,8 +4786,8 @@ fn each_endpoint_shape_is_read_as_its_recorded_body() {
         (&json!(10), &json!(stamp(now() + 1800))),
         "the body's 5-hour window is kept beside the plan windows: {claude}"
     );
-    assert_eq!(claude["headroom_pct"], json!(60));
-    assert_eq!(claude["binding_bucket"], json!("model"));
+    assert_eq!(claude["headroom_pct"], json!(80));
+    assert_eq!(claude["binding_bucket"], json!("weekly"));
     assert_eq!(claude["credits"]["remaining_dollars"], json!(30));
     assert_eq!(claude["credits"]["unit"], json!("usd"));
     let codex = row("acodex");
