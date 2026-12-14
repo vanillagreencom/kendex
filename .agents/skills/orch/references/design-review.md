@@ -4,7 +4,9 @@ Read at a `lane-long` event, at each `heartbeat`, when a launched lane admits it
 
 ## The lane-long counts
 
-The [`lane-long`](oversee-events.md#lane-long) line and the `lane status` reply ([lane-reach.md § Lane states](lane-reach.md#lane-states)) carry the same five counts, each a string of digits or `unread`.
+The [`lane-long`](oversee-events.md#lane-long) line and the `lane status` reply ([lane-reach.md § Lane states](lane-reach.md#lane-states)) carry the same counts, each a string of digits or `unread`.
+
+A round with findings followed by two explicit empty rereads shows `review_rounds_with_findings=1` and `review_rounds_without_findings=2`. It does not start a design review unless the repeated-class trigger holds.
 
 ## Inputs and actions
 
@@ -28,7 +30,7 @@ The [`lane-long`](oversee-events.md#lane-long) line and the `lane status` reply 
 2. Check the proposed answer against the table.
 3. Post the table on the item before sending the answer.
 
-**A `lane-long` line with `repeated_class_rounds >= 1` or `review_rounds >= 3`.**
+**A `lane-long` line with `repeated_class_rounds >= 1` or `review_rounds_with_findings >= 3`.**
 
 - Start the read and the brief in this pass.
 - A count alone starts no pause.
@@ -37,13 +39,13 @@ The [`lane-long`](oversee-events.md#lane-long) line and the `lane status` reply 
 
 - Skip an item whose latest `design-review` or `long-reason` ruling records the counts this read shows.
 - Apply the `lane-long` entry above to readable [counts](#the-lane-long-counts). Apply the next entry to an `unread` count or a refused read.
-- A `long-reason` ruling from this read names the counts as `rounds=[review_rounds] repeated=[repeated_class_rounds]`.
+- A `long-reason` ruling from this read names the counts as `rounds=[review_rounds_with_findings] repeated=[repeated_class_rounds]`.
 - Where neither the counts nor the widened read shows a trigger, record nothing.
 
 **A count is `unread`, or the read refused.**
 
 - Widen the read to the lane's `patched_causes`, with the command in [finding-disposition.md § Recurrence](../../reviewer/references/finding-disposition.md#recurrence), and to its pull request timeline under [oversee-events.md § Event kinds](oversee-events.md#event-kinds).
-- Start the review if that read shows the trigger facts.
+- Start the review if that read shows the trigger facts. Count only distinct rounds with accepted findings. An unread round or a timeline entry that shows only a review occurred does not count. A known positive tally of at least three starts the read even if quiet rounds remain unread.
 - A read that shows nothing takes the cause-naming step of the `lane-long` handler.
 - No missing record blocks or adds a wait.
 - A parked lane's stopped disk keeps that handler's rule.
@@ -100,5 +102,5 @@ The [`lane-long`](oversee-events.md#lane-long) line and the `lane status` reply 
    - The next round builds that design.
 5. **Record.**
    - Post the brief as a tracker comment on the item.
-   - Append one fleet-log `ruling` under [oversee-events.md § Judgement rules](oversee-events.md#judgement-rules). Its text starts `design-review rounds_before=[review_rounds] repeated=[repeated_class_rounds]` and names the brief, the pause reason, the second opinion, the overseer's decision and any separated item.
+   - Append one fleet-log `ruling` under [oversee-events.md § Judgement rules](oversee-events.md#judgement-rules). Its text starts `design-review rounds_before=[review_rounds_with_findings] repeated=[repeated_class_rounds]` and names the brief, the pause reason, the second opinion, the overseer's decision and any separated item.
    - Write an `unread` count as `unread`.

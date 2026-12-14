@@ -616,7 +616,9 @@ A marker beside a lane whose record still reads open is a close the watch cannot
 
 ### `lane-long`
 
-`EVENT lane-long [ITEM] age=[SECONDS] review_rounds=[N] fix_receipts=[N] validation_runs=[N] restacks=[N] repeated_class_rounds=[N] stage=[STEP]`: a `running` or `parked` lane is `ORCH_WATCH_LANE_AGE_SECS` past its record's `launched_at`, which a relaunch keeps. The line repeats once per further `ORCH_WATCH_LANE_AGE_SECS`.
+`EVENT lane-long [ITEM] age=[SECONDS] review_rounds=[N] fix_receipts=[N] validation_runs=[N] restacks=[N] repeated_class_rounds=[N] review_rounds_with_findings=[N] review_rounds_without_findings=[N] stage=[STEP]`: a `running` or `parked` lane is `ORCH_WATCH_LANE_AGE_SECS` past its record's `launched_at`, which a relaunch keeps. The line repeats once per further `ORCH_WATCH_LANE_AGE_SECS`.
+
+The two finding tallies count review stages with a positive or zero saved count, respectively. If coverage is incomplete, a positive tally is a lower bound and a tally with no evidence reads `unread`. `review_rounds` remains the legacy panel and comment counter, not evidence that a review found anything.
 
 1. For any `stage=` but `parked`, read the lane: its status file per [oversee-reads.md § Bounded lane reads](oversee-reads.md#bounded-lane-reads), its workflow state, and its pull request's `.agents/skills/github/scripts/github.sh pr-timeline`.
 2. For `parked`, read none of its files.

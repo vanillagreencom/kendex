@@ -1190,6 +1190,8 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
         "pane_key": observed.pane_key,
         "identity": observed.identity.as_ref().map(|i| identity_word(Some(i))),
         "review_rounds": counters.review_rounds,
+        "review_rounds_with_findings": counters.review_rounds_with_findings,
+        "review_rounds_without_findings": counters.review_rounds_without_findings,
         "fix_receipts": counters.fix_receipts,
         "validation_runs": counters.validation_runs,
         "restacks": counters.restacks,
@@ -4442,6 +4444,8 @@ fn lane_long(
             item: lane.item.clone(),
             age,
             review_rounds: counters.review_rounds,
+            review_rounds_with_findings: counters.review_rounds_with_findings,
+            review_rounds_without_findings: counters.review_rounds_without_findings,
             fix_receipts: counters.fix_receipts,
             validation_runs: counters.validation_runs,
             restacks: counters.restacks,
@@ -4819,10 +4823,12 @@ pub fn step_of(text: &str) -> String {
     "none".to_owned()
 }
 
-/// The five counts of the `lane-long` line, each a number or `unread`.
+/// The counts of the `lane-long` line, each a number or `unread`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counters {
     pub review_rounds: String,
+    pub review_rounds_with_findings: String,
+    pub review_rounds_without_findings: String,
     pub fix_receipts: String,
     pub validation_runs: String,
     pub restacks: String,
@@ -4834,6 +4840,8 @@ impl Counters {
         let unread = || "unread".to_owned();
         Counters {
             review_rounds: unread(),
+            review_rounds_with_findings: unread(),
+            review_rounds_without_findings: unread(),
             fix_receipts: unread(),
             validation_runs: unread(),
             restacks: unread(),
@@ -4842,7 +4850,7 @@ impl Counters {
     }
 }
 
-/// The five counts and the stage of the `lane-long` line.
+/// The counts and the stage of the `lane-long` line.
 fn lane_counts(
     lane: &Lane,
     files: Option<Files>,
@@ -5178,13 +5186,32 @@ pub fn counters_of(doc: &Document, validation_runs: Option<usize>) -> Option<Cou
     let rounds = first_panel
         + count(doc.get("rereview_cycles"))?
         + count(review.and_then(|r| r.get("iterations")))?;
+    let mut review_stages = 0;
+    let mut positive = 0;
+    let mut quiet = 0;
     let fixes = match doc.get("stages") {
         None | Some(Value::Null) => "unread".to_owned(),
-        Some(Value::Array(stages)) => stages
-            .iter()
-            .filter(|s| s.get("kind").and_then(Value::as_str) == Some("fix"))
-            .count()
-            .to_string(),
+        Some(Value::Array(stages)) => {
+            let mut fixes = 0;
+            for stage in stages {
+                match stage["kind"].as_str() {
+                    Some("fix") => fixes += 1,
+                    Some("review") => {
+                        review_stages += 1;
+                        match stage
+                            .pointer("/review_completion/finding_count")
+                            .and_then(Value::as_u64)
+                        {
+                            Some(0) => quiet += 1,
+                            Some(_) => positive += 1,
+                            None => (),
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            fixes.to_string()
+        }
         Some(Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_)) => {
             return None;
         }
@@ -5215,8 +5242,19 @@ pub fn counters_of(doc: &Document, validation_runs: Option<usize>) -> Option<Cou
         }
         repeated.len().to_string()
     };
+    let incomplete = !doc.get("stages").is_some_and(Value::is_array)
+        || rounds.max(review_stages) > positive + quiet;
+    let tally = |n: u64| {
+        if n == 0 && incomplete {
+            "unread".to_owned()
+        } else {
+            n.to_string()
+        }
+    };
     Some(Counters {
         review_rounds: rounds.to_string(),
+        review_rounds_with_findings: tally(positive),
+        review_rounds_without_findings: tally(quiet),
         fix_receipts: fixes,
         validation_runs: validation_runs.map_or_else(|| "unread".to_owned(), |n| n.to_string()),
         restacks: restacks.to_string(),

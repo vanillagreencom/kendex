@@ -351,7 +351,7 @@ The timestamped `[EXTERNAL_OUTPUT]` is `[WORKTREE_PATH]/tmp/review-external-[TIM
    .agents/skills/orch/scripts/orch-runtime review-artifact --text check --file "$EXTERNAL_OUTPUT" --worktree [WORKTREE_PATH] --delegated-at [REVIEW_DELEGATED_AT_FROM_PREVIOUS_COMMAND] --issue [ISSUE_ID]
    ```
 
-- `ok == true`: append the path to `json_paths` (§ 3.1's write), and carry its `repeats` to § 4.
+- `ok == true`: append the path to `json_paths` (§ 3.1's write), carry its `repeats` to § 4, and keep `checked` for this panel's completion after the wait succeeds.
 - `reason == "valid_undermeasured"`: report its `measurement_failed` string, and `measurement_suppressed` when present, beside the path. Never present the external pass as clean.
 - `ok == false`, `moving_tree` included, or any nonzero exit: report the `reason`, and `detail` when present, and continue. External review is advisory. It never blocks and never stands in for a pass.
 - A detached run that already exited nonzero, or an artifact that does not validate, resolves at once as `external: failed — [REASON]` and leaves `OUTSTANDING`.
@@ -376,7 +376,7 @@ A reviewer completes only when its on-disk artifact validates:
 .agents/skills/orch/scripts/orch-runtime review-artifact --text check --worktree [WORKTREE_PATH] --agent [AGENT] --delegated-at [REVIEW_DELEGATED_AT_FROM_PREVIOUS_COMMAND] --issue [ISSUE_ID]
 ```
 
-In the fresh first cycle only, accept the exact assigned path with `--file [ASSIGNED_ARTIFACT_PATH]` in place of `--agent [AGENT]`. Match the JSON `agent` to the canonical assignment. The agent glob remains the wake check. Run the applicable acceptance on every return and watchdog sweep.
+Accept the exact assigned path with `--file [ASSIGNED_ARTIFACT_PATH]` in place of `--agent [AGENT]`. Match the JSON `agent` to the canonical assignment. The agent glob remains the wake check. Run the applicable acceptance on every return and watchdog sweep.
 
 - `ok == true`: drop the agent from `OUTSTANDING`, carry the result's `repeats` to § 4, and append the path:
 
@@ -393,6 +393,8 @@ In the fresh first cycle only, accept the exact assigned path with `--file [ASSI
 - `reason == "valid_undermeasured"`: carry the `measurement_failed` string into the review summary beside that verdict, with `measurement_suppressed` when present. Never present the domain as clean.
 
 A process-owned reviewer completes by [review-cycle.md § Process-owned completion](../references/review-cycle.md#process-owned-completion). A proved continuation rechecks its assigned files by [review-cycle.md § Continuation recheck](../references/review-cycle.md#continuation-recheck).
+
+Carry the original round token, expected fresh assignments and accepted `checked` results into [Record verified findings](../schemas/workflow-state.md#record-verified-findings), also when another workflow calls this collection for focused verification. That caller completes this batch after disposition before routing away.
 
 **Incomplete returns.** An attached agent's return:
 

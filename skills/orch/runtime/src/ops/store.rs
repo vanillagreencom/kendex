@@ -1863,6 +1863,10 @@ pub fn findings_record(
         file: file.to_path_buf(),
     };
     let result = run_write(path, locking, store, env, &write)?;
+    findings_record_result(result, file)
+}
+
+pub(super) fn findings_record_result(result: Value, file: &Path) -> Result<Value> {
     if !result["conflict"].is_null() {
         return Err(refused(
             "finding-source-conflict",
