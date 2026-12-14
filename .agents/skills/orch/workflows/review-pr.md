@@ -542,6 +542,8 @@ A finding that leaves the fix set is never dropped. Decline it per [finding-disp
 
 Checkpoint every changed round before its close, including a QA fix or a group handing off to the next group. Use a separate recovery branch on `origin` so the pull request keeps its current head and review order. Keep the lane's pending Review line through these checkpoints. Submit-pr publishes the final head to the pull request branch. The checkpoint requests no Copilot review or approval.
 
+The same request sent before the round's dev return saves the head to the round's save ref, `refs/heads/recovery/[LOWERCASE_ISSUE_ID]-save-[DEV_ROUND_ID]` ([oversee-lanes.md § Saving an open round](../references/oversee-lanes.md#saving-an-open-round)). The save ref is separate from the review checkpoint ref. A save never closes the round: the close below accepts only the review checkpoint.
+
 1. Bind `[HEAD]` to the checked receipt's `.commit` and verify it equals the checkout's HEAD. If it equals the stage's `checkpoint_base`, proceed to the close without a push.
 2. Write `[WORKTREE_PATH]/tmp/review-checkpoint-[ISSUE_ID].json` with the harness file tool and run the request. The runtime derives the publish-only ref `refs/heads/recovery/[LOWERCASE_ISSUE_ID]-review-[DEV_ROUND_ID]` from the item and round. It publishes the exact commit without rebasing or changing upstream tracking.
 

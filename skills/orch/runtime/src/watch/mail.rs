@@ -677,18 +677,19 @@ fn unread_publication(cause: impl Display) -> Error {
     }
 }
 
-/// Checkpoint publications recover an active round on a lane-owned ref. The
+/// A round's review checkpoint or save recovers it on a lane-owned ref. The
 /// publishing boundary checks the actual round ID and its bound head.
 fn publication_recovery(request: &PublicationRequest) -> bool {
-    let prefix = format!(
-        "refs/heads/recovery/{}-review-",
-        request.item.to_ascii_lowercase()
-    );
-    request
-        .reference
-        .strip_prefix(&prefix)
-        .and_then(|round| round.split_once('-'))
-        .is_some_and(|(time, nonce)| time.parse::<u128>().is_ok() && nonce.parse::<u32>().is_ok())
+    let item = request.item.to_ascii_lowercase();
+    ["review", "save"].iter().any(|kind| {
+        request
+            .reference
+            .strip_prefix(&format!("refs/heads/recovery/{item}-{kind}-"))
+            .and_then(|round| round.split_once('-'))
+            .is_some_and(|(time, nonce)| {
+                time.parse::<u128>().is_ok() && nonce.parse::<u32>().is_ok()
+            })
+    })
 }
 
 fn publication_destination(request: &PublicationRequest, attached_branch: &str) -> bool {
@@ -1664,6 +1665,30 @@ mod tests {
             &serde_json::from_value(request).unwrap(),
             "ken-1"
         ));
+    }
+
+    #[test]
+    fn branch_publication_reaches_the_attached_branch_or_a_rounds_recovery_ref() {
+        let round = "1797280241831519712-19403";
+        for (reference, admitted) in [
+            ("refs/heads/ken-1".to_owned(), true),
+            (format!("refs/heads/recovery/ken-1-review-{round}"), true),
+            (format!("refs/heads/recovery/ken-1-save-{round}"), true),
+            (format!("refs/heads/recovery/ken-2-save-{round}"), false),
+            ("refs/heads/recovery/ken-1-save-latest".to_owned(), false),
+            (format!("refs/heads/recovery/ken-1-stash-{round}"), false),
+            ("refs/heads/main".to_owned(), false),
+        ] {
+            let request = serde_json::json!({
+                "kind": "shared-publication", "item": "KEN-1", "repo": "owner/repo",
+                "ref": reference, "head": "a".repeat(40), "transport": {"kind": "branch"},
+            });
+            assert_eq!(
+                publication_destination(&serde_json::from_value(request).unwrap(), "ken-1"),
+                admitted,
+                "{reference}"
+            );
+        }
     }
 
     #[test]

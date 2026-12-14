@@ -2210,6 +2210,114 @@ esac
         assert_eq!(result(&closed)["report"]["outcome"], "pass");
     }
 
+    fn save_request(repo: &Repo, id: &str, head: &str) -> Value {
+        json!({
+            "op": "record-push", "mode": "checkpoint", "worktree": repo.wt,
+            "round": {"id": id, "head": head},
+        })
+    }
+
+    #[test]
+    fn an_open_build_round_saves_each_head_to_its_save_ref_under_a_lease() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        git(&repo.wt, &["push", "-qu", "origin", "ken-1"]);
+        let published = repo.head();
+        let id =
+            result(&repo.op(json!({"op": "begin-round", "kind": "dev"})))["report"]["round_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        fs::write(repo.wt.join(format!("tmp/dev-round-KEN-1-{id}.json")), "{}").unwrap();
+        let branch = format!("recovery/ken-1-save-{id}");
+        let reference = format!("refs/heads/{branch}");
+
+        let first = commit(&repo.wt, "feature", "first\n", "first build commit");
+        assert!(refusal(&repo.push("branch")).starts_with("orch-runtime: live-round "));
+        let saved = result(&repo.op(save_request(&repo, &id, &first)));
+        assert_eq!(saved["attempt"]["outcome"], "confirmed", "{saved}");
+        assert_eq!(saved["attempt"]["commit"], first);
+        assert_eq!(saved["attempt"]["ref"], reference);
+        assert_eq!(repo.remote(&branch), first);
+        assert_eq!(repo.remote("ken-1"), published);
+        assert_eq!(
+            git(&repo.wt, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
+            "origin/ken-1"
+        );
+
+        // A second save whose answer is lost moves the ref; the retry
+        // confirms it there.
+        let second = commit(&repo.wt, "feature", "second\n", "second build commit");
+        let transport = repo.planted_git("land-and-kill");
+        let lost = repo.op_env(
+            "KEN-1",
+            &save_request(&repo, &id, &second),
+            &[("PATH", &transport)],
+        );
+        assert_eq!(exit(&lost), Some(75), "{}", stderr(&lost));
+        repo.lift("land-and-kill");
+        let attempt = result(&lost)["attempt"]["id"].clone();
+        let retried = result(&repo.retry(&attempt, &[]));
+        assert_eq!(retried["attempt"]["outcome"], "confirmed", "{retried}");
+        assert_eq!(retried["attempt"]["ref"], reference);
+        assert_eq!(repo.remote(&branch), second);
+        assert_eq!(repo.remote("ken-1"), published);
+
+        // A commit this item's record never confirmed there is kept.
+        git(
+            &repo.wt,
+            &["push", "-qf", "origin", &format!("{published}:{reference}")],
+        );
+        let third = commit(&repo.wt, "feature", "third\n", "third build commit");
+        let refused = repo.op(save_request(&repo, &id, &third));
+        let answer = result(&refused);
+        assert_eq!(answer["attempt"]["outcome"], "not-landed", "{answer}");
+        assert!(
+            answer["push"]["stderr"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .any(|line| line.starts_with(&format!("worktree-push-rejected: origin/{branch}"))),
+            "{answer}"
+        );
+        assert_eq!(repo.remote(&branch), published);
+        assert_eq!(repo.remote("ken-1"), published);
+        assert_eq!(repo.head(), third);
+    }
+
+    #[test]
+    fn a_fix_round_saves_before_its_return_and_closes_on_its_review_checkpoint() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        git(&repo.wt, &["push", "-qu", "origin", "ken-1"]);
+        let base = repo.head();
+        let id = marked_round(&repo, &base);
+        let head = commit(&repo.wt, "feature", "round fix\n", "apply the round's fix");
+        let save = format!("recovery/ken-1-save-{id}");
+        let review = format!("recovery/ken-1-review-{id}");
+
+        let saved = result(&repo.op(save_request(&repo, &id, &head)));
+        assert_eq!(saved["attempt"]["outcome"], "confirmed", "{saved}");
+        assert_eq!(saved["attempt"]["ref"], format!("refs/heads/{save}"));
+        assert_eq!(repo.remote(&save), head);
+        assert_eq!(repo.remote(&review), "");
+        assert_eq!(repo.remote("ken-1"), base);
+        let close = || {
+            repo.op(json!({
+                "op": "accept-result", "round_id": id, "outcome": "pass",
+            }))
+        };
+        checkpoint_receipt(&repo, &id, &head);
+        assert!(refusal(&close()).starts_with("orch-runtime: checkpoint-unconfirmed "));
+
+        let reviewed = result(&repo.op(save_request(&repo, &id, &head)));
+        assert_eq!(reviewed["attempt"]["outcome"], "confirmed", "{reviewed}");
+        assert_eq!(reviewed["attempt"]["ref"], format!("refs/heads/{review}"));
+        assert_eq!(repo.remote(&review), head);
+        assert_eq!(repo.remote("ken-1"), base);
+        assert_eq!(result(&close())["report"]["outcome"], "pass");
+    }
+
     #[test]
     fn guarded_unpublished_restack_holds_the_bound_codex_stop_until_publication() {
         let repo = Repo::new("KEN-1", "");

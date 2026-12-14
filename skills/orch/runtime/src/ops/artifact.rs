@@ -2940,6 +2940,21 @@ fn select_receipt(
     }
 }
 
+/// Whether the round's dev return stands: the receipt `checkpoint_head`
+/// reads.
+pub(super) fn returned(settings: &Settings, id: &Identity) -> Result<bool> {
+    identity(id)?;
+    let (file, _) = select_receipt(settings, id, None)?;
+    match fs::symlink_metadata(&file) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(refuse(
+            "checkpoint-receipt",
+            format!("{}: {e}", file.display()),
+        )),
+    }
+}
+
 pub(super) fn checkpoint_head(settings: &Settings, id: &Identity) -> Result<String> {
     identity(id)?;
     let (file, _) = select_receipt(settings, id, None)?;

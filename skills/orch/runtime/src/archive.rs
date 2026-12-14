@@ -699,8 +699,7 @@ impl CloseOutDelivery {
                 run: None,
             });
             if target == path {
-                for (round, send) in push::review_checkpoint_sends(path, &doc, item) {
-                    let reference = round.reference(item);
+                for (reference, send) in push::round_sends(path, &doc, item) {
                     let (send, outcome) = match send {
                         Ok(send) => (Some(send), CheckpointRelease::Pending),
                         Err(cause) => (None, CheckpointRelease::kept(cause)),
@@ -1354,6 +1353,7 @@ mod checkpoint_tests {
         const UNREAD: &str = "refs/heads/recovery/ken-1-review-7-8";
         const LOST: &str = "refs/heads/recovery/ken-1-review-9-10";
         const INTERRUPTED: &str = "refs/heads/recovery/ken-1-review-11-12";
+        const SAVED: &str = "refs/heads/recovery/ken-1-save-13-14";
         const SSH_ORIGIN: &str = "git@github.com:Example/Project.git";
         if std::env::var_os("CHECKPOINT_ARCHIVE_DURING_PUSH").is_some() {
             let root = PathBuf::from(std::env::var_os("CHECKPOINT_FIXTURE").unwrap());
@@ -1535,6 +1535,7 @@ mod checkpoint_tests {
                 &format!("{second}:{LOST}"),
                 &format!("{second}:{INTERRUPTED}"),
                 &format!("{second}:{UNREAD}"),
+                &format!("{second}:{SAVED}"),
             ],
         );
         let install = project.join(".agents/skills");
@@ -1570,12 +1571,18 @@ mod checkpoint_tests {
                          "repositories": [repository], "observations": [], "lease": "", "before": ""}
             })
         };
+        // A build round's save, which moved its ref from the first commit.
+        let mut saved = attempt("13-14", SAVED, &second, ORIGIN, "confirmed");
+        saved["mode"] = json!("save");
+        saved["round"]["lease"] = json!(first);
+        saved["send"]["lease"] = json!(first);
         let record = json!({
             "push_attempt": attempt("3-4", SECOND, &second, ORIGIN, "attempted"),
             "push_attempt_history": {
                 "first": attempt("1-2", FIRST, &first, ORIGIN, "confirmed"),
                 "moved": attempt("5-6", MOVED, &first, ORIGIN, "confirmed"),
-                "credential": attempt("7-8", UNREAD, &second, "https://fixture-user:fixture-password@github.com/example/project.git", "confirmed")
+                "credential": attempt("7-8", UNREAD, &second, "https://fixture-user:fixture-password@github.com/example/project.git", "confirmed"),
+                "saved": saved
             }
         });
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1634,6 +1641,7 @@ mod checkpoint_tests {
             close(repo, nonce);
             assert_eq!(ref_tip(FIRST), first);
             assert_eq!(ref_tip(SECOND), second);
+            assert_eq!(ref_tip(SAVED), second);
         }
         let old_command = std::process::Command::new(&worktree_cli)
             .current_dir(&project)
@@ -1715,6 +1723,8 @@ mod checkpoint_tests {
         };
         assert_eq!(outcome(&first_close, FIRST)["status"], "deleted");
         assert_eq!(outcome(&first_close, FIRST)["send"]["head"], first);
+        assert_eq!(outcome(&first_close, SAVED)["status"], "deleted");
+        assert_eq!(outcome(&first_close, SAVED)["send"]["head"], second);
         assert_eq!(outcome(&first_close, SECOND)["cause"], "ref-rejected");
         assert_eq!(outcome(&first_close, MOVED)["cause"], "ref-rejected");
         assert_eq!(
@@ -1722,6 +1732,7 @@ mod checkpoint_tests {
             "destination-url-refused"
         );
         assert_eq!(ref_tip(FIRST), "");
+        assert_eq!(ref_tip(SAVED), "");
         assert_eq!(ref_tip(SECOND), second);
         assert_eq!(ref_tip(MOVED), second);
         assert!(!root.join("leaked").exists());
