@@ -10,10 +10,10 @@
 
 **Supersedes**: [D027](D027-merge-queue-proves-every-change.md) in part, its red-head re-entry.
 
-**Decision**: kendex follows the shared re-queue rule without narrowing it. A red merge-group run whose reach verdict, from [`tools/ci-reach`](../../tools/ci-reach), places every failed check outside the change re-arms the same head once. A second such run at that head hands the change back to the overseer. A run the verdict reads as within the change, or leaves unread, still re-arms only a new head, or hands back where ci-fix leaves the head unchanged.
+**Decision**: kendex applies [§ Re-queue rule](../../skills/orch/references/merge-contracts.md#re-queue-rule) as written, with no kendex narrowing. [`tools/ci-reach`](../../tools/ci-reach) is the reach command `queue-watch` runs on an ejection (`QUEUE_WAIT_REACH_CMD` in `kendex.settings.toml`). The rule sets when the same head re-arms and when the change hands back.
 
-**Why**: The reach verdict shows that the change's own selection does not run the failed check. The cause lies outside the change: another entry in the group, a flake or the base. A new head pushed for it costs an overseer round and a wait for a head the change does not need. One retry bounds the cost of a wrong verdict.
+**Why**: `queue-watch` reads `reach: outside` where `tools/ci-reach` finds that the change's own selection runs none of the failed checks. That is a selection fact, not a cause, and triage at a hand-back assigns the cause. Requiring a new head after such a run costs an overseer round and a wait for a head the change may not need. The rule's one same-head retry bounds the cost of a wrong verdict.
 
-**Rejected**: D027's new-head-only re-entry after every red run. An unchanged red head repeats a known failure only when the failure is within the change.
+**Rejected**: D027's new-head-only re-entry after every red run. After an `outside` verdict the change's own selection does not run the failed check, so a new head need not change the failing job's input.
 
 **Revisit when**: A same-head retry after an outside verdict seldom passes, or the reach verdict places outside a failure the change causes.
