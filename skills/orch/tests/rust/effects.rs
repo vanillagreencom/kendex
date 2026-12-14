@@ -1586,7 +1586,8 @@ fn watch_reconcile_confirms_only_absent_hosted_sandboxes_through_normal_close() 
     /// One held full close: the provider listing, a receipt the close kept,
     /// the receipt a confirmed close ends with (`None`: no close), the lane's
     /// status, a later attempt's `session_since`, a `lane-close` marker a
-    /// lost answer left (its `launch`), and the lane's `launched_at`.
+    /// lost answer left (its `launch`), the lane's `launched_at`, and a
+    /// standing tracker quota hold.
     struct Row<'a> {
         case: &'a str,
         listing: Value,
@@ -1596,6 +1597,7 @@ fn watch_reconcile_confirms_only_absent_hosted_sandboxes_through_normal_close() 
         moved: Option<&'a str>,
         marker: Option<Option<&'a str>>,
         launched_at: Option<&'a str>,
+        quota: bool,
     }
     let row = |case, listing: &Value, expected| Row {
         case,
@@ -1606,6 +1608,7 @@ fn watch_reconcile_confirms_only_absent_hosted_sandboxes_through_normal_close() 
         moved: None,
         marker: None,
         launched_at: None,
+        quota: false,
     };
     for row in [
         row("absent", &absent, gone),
@@ -1644,6 +1647,10 @@ fn watch_reconcile_confirms_only_absent_hosted_sandboxes_through_normal_close() 
         Row {
             marker: Some(None),
             ..row("marker no launch", &absent, None)
+        },
+        Row {
+            quota: true,
+            ..row("quota hold", &absent, None)
         },
     ] {
         let Row {
@@ -1814,6 +1821,24 @@ printf '%s\n' main
             }],
             ..Default::default()
         };
+        if row.quota {
+            // The tracker duty's hold: the resumed close would read the
+            // item's boxes and post its one box-gap comment.
+            let reset = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 7200;
+            baseline.rows.push(orch_runtime::watch::baseline::Row {
+                kind: "tracker-quota".to_owned(),
+                identity: "fleet".to_owned(),
+                value: json!({
+                    "limit": "requests", "status": "future",
+                    "reset": agent_runtime::clock::iso_utc(reset), "reset_epoch": reset,
+                })
+                .to_string(),
+            });
+        }
         baseline.store(&paths.baseline).unwrap();
         std::fs::write(
             &paths.log,
@@ -1980,6 +2005,11 @@ printf '%s\n' main
             assert_eq!(baseline.get("lane-mail", item), Some("3 n-1"), "{case}");
             assert!(!comments.exists(), "{case}");
             assert!(!finished.exists(), "{case}");
+            if row.quota {
+                let tracker =
+                    std::fs::read_to_string(state_dir.join("linear.log")).unwrap_or_default();
+                assert_eq!(tracker, "", "{case}: a held quota asks Linear nothing");
+            }
         }
     }
 }

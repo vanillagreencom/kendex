@@ -560,7 +560,9 @@ pub struct ClosingMail {
 
 /// The mail a close's observation carries ([`ClosingMail`]) said as the
 /// duty says a lane's drain, and the lane's cursor moved past it, so no
-/// later read says it again. An observation with no `mail` says nothing.
+/// later read says it again. An older snapshot without the positions a
+/// partial replay needs says only `closing-mail-position-unread` and leaves
+/// the cursor. An observation with no `mail` says nothing.
 pub fn closing_mail(
     item: &str,
     observation: Option<&serde_json::Value>,

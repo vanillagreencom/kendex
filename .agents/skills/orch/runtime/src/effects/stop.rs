@@ -528,6 +528,18 @@ fn hosted_teardown(
 
 pub(super) type HostListings = BTreeMap<String, std::result::Result<String, String>>;
 
+/// Who reconciles a close, which decides what may settle a hosted
+/// sandbox's teardown: only the fleet reconcile lists the provider, and only
+/// the watch's resume of the intent that listing held takes its handoff.
+pub(super) enum ReconcileBy<'a> {
+    /// The fleet reconcile, reading each host's listing once.
+    Fleet(&'a mut HostListings),
+    /// The watch's resume, naming the open intent its reconcile read.
+    WatchResume(&'a str),
+    /// A repeated close request or a launch's supersession.
+    Close,
+}
+
 fn observe_sandbox_listing(
     run: &Run,
     operation: &mut LaneOperation,
@@ -1797,8 +1809,7 @@ fn reconcile_observation(item: &str, mut observation: Value) -> Value {
 pub(super) fn reconcile_close(
     run: &Run,
     queued: &Intent,
-    listings: Option<&mut HostListings>,
-    watch_resume: Option<&str>,
+    by: ReconcileBy,
     observed: &mut Option<hosted::ListedSandbox>,
 ) -> Result<EffectOutcome> {
     let LaneIntentSnapshot {
@@ -1812,6 +1823,10 @@ pub(super) fn reconcile_close(
     let item = &intent.target;
     let members = LaneMembers::of(run.engine.path, intent)?;
     if let Some(target) = members.close.as_ref().and_then(CloseGround::done_sandbox) {
+        let listings = match by {
+            ReconcileBy::Fleet(listings) => Some(listings),
+            ReconcileBy::WatchResume(_) | ReconcileBy::Close => None,
+        };
         return reconcile_done(run, intent, &lane, target, listings, observed);
     }
     let overseer = overseer.as_ref();
@@ -1819,8 +1834,18 @@ pub(super) fn reconcile_close(
     let progress = close_progress(&members, intent);
     let ground = members.close.as_ref();
     let closes_sandbox = provider_closes(ground, &lane);
-    let background = listings.is_some();
-    let watch_ready = super::close_resumes(intent, watch_resume);
+    // A resume naming another intent, or one no longer waiting for the
+    // watch, takes no handoff: it is a repeated close like any other.
+    let by = match by {
+        ReconcileBy::WatchResume(id) if super::close_resumes(intent, Some(id)) => {
+            ReconcileBy::WatchResume(id)
+        }
+        ReconcileBy::WatchResume(_) | ReconcileBy::Close => ReconcileBy::Close,
+        ReconcileBy::Fleet(listings) => ReconcileBy::Fleet(listings),
+    };
+    // With no recorded handle, only the fleet listing or its recorded
+    // handoff can settle hosted teardown.
+    let teardown_judged = closes_sandbox && !matches!(by, ReconcileBy::Close);
     let hold = |operation: LaneOperation, mut observation: Value| {
         progress.carry(&mut observation);
         operation.hold(reconcile_observation(item, observation))
@@ -1913,37 +1938,40 @@ pub(super) fn reconcile_close(
             return Ok(hold(operation, observation));
         }
         if closes_sandbox {
-            // Only fleet reconcile can discover absence. Only the watch's
-            // resume of this intent takes its recorded handoff; any other
-            // repeated close keeps teardown owed.
-            let absent = match listings {
-                Some(listings) => matches!(
-                    observe_sandbox_listing(run, &mut operation, &lane, Some(listings)),
-                    Ok(None)
-                ),
-                None => watch_ready,
+            let owing = || -> Result<bool> {
+                let recorded = read_intent(run.engine.path, &intent.id)?;
+                Ok(recorded
+                    .obligations
+                    .as_ref()
+                    .is_none_or(|set| !set.standing.is_empty())
+                    || LaneObligationRecord::of(run.engine.path, &recorded)?
+                        .is_some_and(|set| !set.standing.is_empty()))
             };
-            if !absent {
-                observation["close_out"] = json!("owed");
-                return Ok(hold(operation, observation));
-            }
-            let recorded = read_intent(run.engine.path, &intent.id)?;
-            let owing = recorded
-                .obligations
-                .as_ref()
-                .is_none_or(|set| !set.standing.is_empty())
-                || LaneObligationRecord::of(run.engine.path, &recorded)?
-                    .is_some_and(|set| !set.standing.is_empty());
-            if owing {
-                observation["stop"] = json!("pending");
-            } else if background {
-                observation["close_out"] = json!(super::CLOSE_WAITS_FOR_WATCH);
-            }
-            if !background {
-                // The normal stop effect consumes the receipt without
-                // asking the provider to close again.
-                hosted_absent(&mut operation, &lane, &mut observation);
-                observation["close_out"] = json!(super::CLOSE_PROVIDER_ABSENT);
+            match by {
+                ReconcileBy::Close => {
+                    observation["close_out"] = json!("owed");
+                }
+                ReconcileBy::Fleet(listings) => {
+                    if !matches!(
+                        observe_sandbox_listing(run, &mut operation, &lane, Some(listings)),
+                        Ok(None)
+                    ) {
+                        observation["close_out"] = json!("owed");
+                    } else if owing()? {
+                        observation["stop"] = json!("pending");
+                    } else {
+                        observation["close_out"] = json!(super::CLOSE_WAITS_FOR_WATCH);
+                    }
+                }
+                ReconcileBy::WatchResume(_) => {
+                    if owing()? {
+                        observation["stop"] = json!("pending");
+                    }
+                    // The normal stop effect consumes the receipt without
+                    // asking the provider to close again.
+                    hosted_absent(&mut operation, &lane, &mut observation);
+                    observation["close_out"] = json!(super::CLOSE_PROVIDER_ABSENT);
+                }
             }
             return Ok(hold(operation, observation));
         }
@@ -1967,11 +1995,9 @@ pub(super) fn reconcile_close(
     match operation.engine_ref().harness_identity() {
         None => {
             let mut observation = json!({"identity": "none"});
-            // With no recorded handle, only the fleet listing or its
-            // recorded handoff can settle hosted teardown.
             let judged = pane(&mut operation, &mut observation)?;
             if judged
-                && ((closes_sandbox && (background || watch_ready))
+                && (teardown_judged
                     || observation["pane"] != "unrecorded"
                     || !operation.recorded_nothing())
             {

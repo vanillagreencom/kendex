@@ -637,9 +637,9 @@ fn close_waits_for_watch(intent: &Intent) -> bool {
             .is_some_and(|observation| observation["close_out"] == CLOSE_WAITS_FOR_WATCH)
 }
 
-/// The one reader of a recorded `waits-for-watch`: the watch's resume
-/// naming this open intent. Every other close keeps teardown owed and takes
-/// the provider route.
+/// The one close that may take a recorded `waits-for-watch` handoff: the
+/// watch's resume naming this open intent. Every other close keeps teardown
+/// owed and takes the provider route.
 fn close_resumes(intent: &Intent, watch_resume: Option<&str>) -> bool {
     watch_resume == Some(intent.id.as_str()) && close_waits_for_watch(intent)
 }
@@ -850,7 +850,7 @@ fn run_effect(run: &Run, request: &Request, effect: &Effect) -> Result<Effected>
                 stale,
                 done_sandbox,
                 ..
-            } = reconcile_intent(run, &intent.id, None, watch_resume(request))?;
+            } = reconcile_intent(run, &intent.id, reconcile_by(request))?;
             if intent.op == agent_runtime::intent::EffectOp::CloseResources
                 && LaneMembers::of(run.engine.path, intent)?
                     .close
@@ -1039,11 +1039,15 @@ pub fn register_controller(
     Ok(reply)
 }
 
-fn watch_resume(request: &Request) -> Option<&str> {
+fn reconcile_by(request: &Request) -> stop::ReconcileBy<'_> {
     let Request::CloseOwnedResources(close) = request else {
-        return None;
+        return stop::ReconcileBy::Close;
     };
-    close.identity.as_ref()?.watch_resume.as_deref()
+    close
+        .identity
+        .as_ref()
+        .and_then(|identity| identity.watch_resume.as_deref())
+        .map_or(stop::ReconcileBy::Close, stop::ReconcileBy::WatchResume)
 }
 
 /// Whether a reconciled close left a stop to run: the recorded identity
@@ -1100,7 +1104,7 @@ fn supersede_launch(
     close: &ops::CloseOwnedResources,
     launch_id: &str,
 ) -> Result<Applied> {
-    let reconciled = reconcile_intent(run, launch_id, None, None)?;
+    let reconciled = reconcile_intent(run, launch_id, stop::ReconcileBy::Close)?;
     let Report::RecordOutcome(launch) = &reconciled.applied.report else {
         unreachable!("record-outcome returns its own report")
     };
@@ -1444,8 +1448,10 @@ pub fn reconcile(
                 key: "intent-reach",
                 cause: error.to_string(),
             });
-            run.and_then(|run| reconcile_intent(run, &intent.id, Some(&mut listings), None))
-                .map(|outcome| Some(outcome.applied))
+            run.and_then(|run| {
+                reconcile_intent(run, &intent.id, stop::ReconcileBy::Fleet(&mut listings))
+            })
+            .map(|outcome| Some(outcome.applied))
         } else {
             lane_operation::finish_abandoned_hosted_job(&mailbox, &intent).map(|_| None)
         };
@@ -1528,12 +1534,7 @@ struct Reconciled {
     deferred: bool,
 }
 
-fn reconcile_intent(
-    run: &Run,
-    intent_id: &str,
-    listings: Option<&mut stop::HostListings>,
-    watch_resume: Option<&str>,
-) -> Result<Reconciled> {
+fn reconcile_intent(run: &Run, intent_id: &str, by: stop::ReconcileBy) -> Result<Reconciled> {
     let mut intent = read_intent(run.engine.path, intent_id)?;
     if intent.op.on_controller() {
         return with_controller(run, |ctl| {
@@ -1622,7 +1623,7 @@ fn reconcile_intent(
             launch::reconcile_launch(run, &intent)?
         }
         agent_runtime::intent::EffectOp::CloseResources => {
-            stop::reconcile_close(run, &intent, listings, watch_resume, &mut done_sandbox)?
+            stop::reconcile_close(run, &intent, by, &mut done_sandbox)?
         }
         agent_runtime::intent::EffectOp::RequestTransfer
         | agent_runtime::intent::EffectOp::StartController

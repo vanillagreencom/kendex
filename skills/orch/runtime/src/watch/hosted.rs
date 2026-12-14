@@ -2580,12 +2580,11 @@ pub(super) fn prune_close_markers(dir: &Path, lanes: &[Lane], out: &mut Produced
 /// the receipt the tracker duty
 /// recorded still holds at `now`, and the lane's tracker is linear (the
 /// record's word, else the item key's: `issue-N` is GitHub's).
-fn tracker_held(pass: &Pass, lane: &Lane) -> bool {
-    let held = pass
-        .baseline
+fn tracker_held(baseline: &super::Baseline, now: u64, lane: &Lane) -> bool {
+    let held = baseline
         .get(QUOTA_ROW, "fleet")
         .and_then(|row| serde_json::from_str::<Quota>(row).ok())
-        .is_some_and(|quota| quota.holds(pass.now));
+        .is_some_and(|quota| quota.holds(now));
     if !held {
         return false;
     }
@@ -2613,35 +2612,24 @@ fn unconfirmed(item: &str, marker: &Path) -> String {
     )
 }
 
+/// What a close reads beyond its lane, from a lanes pass or from the
+/// reconcile duty's tick.
 struct ClosePass<'a> {
-    state_dir: &'a Path,
-    fleet_path: &'a Path,
-    claim_store: &'a Path,
+    fleet: super::lanes::EffectFleet<'a>,
     scripts: &'a Path,
     baseline: &'a super::Baseline,
     now: u64,
 }
 
-fn close_observed(
-    pass: &Pass,
-    lane: &Lane,
-    reason: &str,
-    delivery: Option<FinishedDelivery<'_>>,
-    out: &mut Produced,
-) -> Option<Closed> {
-    if let Err(cause) = pass.require_effect_fleet() {
-        fail(out, cause);
-        return None;
+impl<'a> ClosePass<'a> {
+    fn of(pass: &'a Pass) -> Self {
+        Self {
+            fleet: pass.effect_fleet(),
+            scripts: pass.scripts,
+            baseline: pass.baseline,
+            now: pass.now,
+        }
     }
-    let close = ClosePass {
-        state_dir: pass.state_dir,
-        fleet_path: pass.fleet_path,
-        claim_store: pass.claim_store,
-        scripts: pass.scripts,
-        baseline: pass.baseline,
-        now: pass.now,
-    };
-    close_once(&close, lane, reason, delivery, None, out)
 }
 
 /// Reconcile observed teardown but cannot publish the foreground close's
@@ -2657,28 +2645,24 @@ pub fn close_reconciled(
     if closes.peek().is_none() {
         return Ok(());
     }
-    let target = agent_runtime::record::fleet_path(&settings.state_dir);
-    if crate::archive::resolve(fleet_path) != crate::archive::resolve(&target) {
-        fail(
-            out,
-            format!(
-                "watch-effect-fleet-mismatch observed={} target={}",
-                fleet_path.display(),
-                target.display()
-            ),
-        );
-        return Ok(());
-    }
-    let fleet = super::lanes::read_fleet(fleet_path)?;
     let scripts = super::overseer::scripts_dir(&settings.roots.project);
     let pass = ClosePass {
-        state_dir: &settings.state_dir,
-        fleet_path,
-        claim_store: &settings.claim_store,
+        fleet: super::lanes::EffectFleet {
+            state_dir: &settings.state_dir,
+            fleet_path,
+            claim_store: &settings.claim_store,
+        },
         scripts: &scripts,
         baseline: tick.baseline,
         now: tick.wall,
     };
+    // Each close checks its fleet again; a mismatch here is said once for
+    // the pass rather than once per held intent.
+    if let Err(cause) = pass.fleet.require_effect_fleet() {
+        fail(out, cause);
+        return Ok(());
+    }
+    let fleet = super::lanes::read_fleet(fleet_path)?;
     for intent in closes {
         if !fleet.intents.iter().any(|current| current == intent) {
             continue;
@@ -2696,6 +2680,11 @@ pub fn close_reconciled(
                 continue;
             }
         };
+        // A resumed close can read the item's boxes and post its one box-gap
+        // comment, which a standing quota hold would spend.
+        if tracker_held(pass.baseline, pass.now, lane) {
+            continue;
+        }
         let reason = held_close_reason(&members);
         if let Some(closed) = close_once(&pass, lane, reason, None, Some(intent.id.as_str()), out) {
             say_closed(&lane.item, &closed, out);
@@ -2727,14 +2716,11 @@ fn close_once(
     out: &mut Produced,
 ) -> Option<Closed> {
     let item = &lane.item;
-    let shared = super::lanes::watch_state_dir(pass.claim_store);
-    if let Some(cause) = legacy_close_hold(shared, lane)
-        .or_else(|| super::overseer::legacy_relaunch_hold(shared, &lane_name(lane), item))
-    {
+    if let Err(cause) = pass.fleet.require_recovery_fleet(lane) {
         fail(out, cause);
         return None;
     }
-    let dir = super::lanes::fleet_watch_state_dir(pass.claim_store, pass.fleet_path);
+    let dir = pass.fleet.lane_files_dir();
     let path = close_marker_path(&dir, item);
     let marker = CloseMarker {
         item: item.clone(),
@@ -2769,7 +2755,7 @@ fn close_once(
         &request,
         &close_request(lane, reason, delivery, watch_resume),
     ) {
-        Ok(()) => run_close(pass.scripts, pass.state_dir, &request),
+        Ok(()) => run_close(pass.scripts, pass.fleet.state_dir, &request),
         Err(cause) => {
             let cause = format!("request-unwritten {cause}");
             (Closed::Failed { cause }, None)
@@ -3219,10 +3205,11 @@ fn cloud_stall_close(pass: &Pass, lane: &Lane, since: u64, out: &mut Produced) -
     if at < since || at > pass.now || pass.now - at < pass.settings.cloud_stall.as_secs() {
         return false;
     }
-    if tracker_held(pass, lane) {
+    if tracker_held(pass.baseline, pass.now, lane) {
         return false;
     }
-    let Some(closed) = close_observed(pass, lane, "cloud-stall", None, out) else {
+    let Some(closed) = close_once(&ClosePass::of(pass), lane, "cloud-stall", None, None, out)
+    else {
         return false;
     };
     say_closed(&lane.item, &closed, out);
@@ -4518,7 +4505,7 @@ pub(super) fn close_finished(
         return None;
     };
     if reason != KEEP_REASON && lane.status != LaneStatus::Done {
-        if tracker_held(pass, lane) {
+        if tracker_held(pass.baseline, pass.now, lane) {
             defer(out, told);
             return None;
         }
@@ -4555,7 +4542,7 @@ pub(super) fn close_finished(
         "finished-verifying" => verifying,
         _ => None,
     };
-    let closed = close_observed(pass, lane, reason, delivery, out)?;
+    let closed = close_once(&ClosePass::of(pass), lane, reason, delivery, None, out)?;
     say_closed(&lane.item, &closed, out);
     match closed {
         Closed::Failed { .. } | Closed::Deferred => {
@@ -4647,7 +4634,8 @@ pub fn complete_parks(pass: &Pass, out: &mut Produced) {
         }
     }
     for lane in owed {
-        let Some(closed) = close_observed(pass, lane, PARK_REASON, None, out) else {
+        let Some(closed) = close_once(&ClosePass::of(pass), lane, PARK_REASON, None, None, out)
+        else {
             continue;
         };
         let result = park_result(&lane.item, &closed);

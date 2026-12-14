@@ -97,7 +97,7 @@ A full close that answers `unconfirmed` leaves its intent open. A keep can repla
 
 A manual confirmation retains the checklist gap in `result.report.intent.box_gap` and the fleet log's `close` row. The gap's `comment_at_confirmation` is `not-attempted`. Use the retained gap to follow up on the Linear item. An automatic close reports its one comment attempt in `result.notes` after confirmation.
 
-When reconcile proves the sandbox of a held hosted full close absent and no other obligation stands, `reconcile --fleet` reports `close_out: waits-for-watch` and leaves the intent open. The watch's reconcile duty repeats the normal close for the attempt the intent recorded, including a stopped or parked lane, to publish its reply. That close names the intent in its request's `watch_resume`, takes absence as the provider's answer and keeps any saved archive receipt. Only that close takes the handoff: a hand retry keeps teardown owed and asks the provider to close, and `"mode":"if-terminal"` still checks the tracker. A request whose `watch_resume` names no open intent waiting for the watch refuses `watch-resume-stale`.
+When reconcile proves the sandbox of a held hosted full close absent and no other obligation stands, `reconcile --fleet` reports `close_out: waits-for-watch` and leaves the intent open. The watch's reconcile duty repeats the normal close for the attempt the intent recorded, including a stopped or parked lane, to publish its reply. That close names the intent in its request's `watch_resume`, takes absence as the provider's answer and keeps any saved archive receipt. It takes over a `lane-close` marker of the same launch, as [oversee-events.md § `cloud-stall-closed`](oversee-events.md#cloud-stall-closed) says. Only that close takes the handoff: a hand retry keeps teardown owed and asks the provider to close, and `"mode":"if-terminal"` still checks the tracker. A request whose `watch_resume` names no open intent waiting for the watch refuses `watch-resume-stale`.
 
 ### Stated grounds
 
@@ -147,7 +147,7 @@ A hosted lane's box is read from its host before the provider's close takes its 
 - Other closes read the box.
 - `result.observation.mail` holds what the watch had not yet announced: `envelopes`, each with its `id`, `kind`, `text` and `options`, and the box's `count` and `first` id, which the watch's cursor moves to.
 - Handle each envelope as its `lane-notice` or `lane-question` line ([oversee-events.md § Event kinds](oversee-events.md#event-kinds)).
-- The watch says the mail of the closes it makes as those lines and moves its cursor past them. A close you ask moves no cursor, so asking it again can show the same envelopes.
+- The watch says the mail of the closes it makes as those lines and moves its cursor past them, except on `closing-mail-position-unread` below. A close you ask moves no cursor, so asking it again can show the same envelopes.
 - A sandbox the provider reports absent has no box left to read. An `ownership-none` answer lets the close settle without asking for teardown.
 - A close of a hosted `done` lane reads a listed sandbox's remaining mail before teardown. On a provider that declares admission, proof of ownership for a legacy sandbox with unknown start history allows the normal mailbox and teardown route. Only proof that the sandbox never admitted a harness start skips the mailbox on that route.
 
