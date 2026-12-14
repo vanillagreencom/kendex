@@ -550,7 +550,7 @@ legacy verifier proves an engine render|legacy|review-settings|.agents/skills/or
 supporting verifier proves an engine render|supported|review-settings|.agents/skills/orch/SKILL.md|render|github-repository-settings|false
 legacy verifier grants no excluded bot ownership|legacy|review-settings|.github/workflows/ci.yml|standard||false
 supporting verifier proves an excluded bot render|supported|review-settings|.github/workflows/ci.yml|render|github-repository-settings|false
-predecessor alone proves an excluded bot render|both|predecessor|.github/workflows/ci.yml|render|bot-instructions|false
+a predecessor alone grants no excluded bot ownership|both|predecessor|.github/workflows/ci.yml|standard||false
 successor inner launcher takes precedence over the predecessor|both|both|.github/workflows/ci.yml|render|github-repository-settings|true
 no trusted sibling grants no excluded bot ownership|both||.github/workflows/ci.yml|standard||false
 unavailable help keeps the legacy engine proof|unavailable|review-settings|.agents/skills/orch/SKILL.md|render||false

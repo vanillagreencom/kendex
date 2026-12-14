@@ -48,9 +48,6 @@ skills = [
   "review-gate",
   "harness-ci",
   "change-scope",
-  # Kept until the bot-instructions retirement (KEN-2362 proposal c28ea5bc),
-  # so installs that hold it through this bundle keep rendering.
-  "bot-instructions",
   "github-repository-settings",
   "second-opinion",
   "code-quality",
@@ -202,6 +199,9 @@ STE = "Install the communication skill package and follow its user instruction a
 
 [retired.pi-extensions]
 "@vanillagreen/pi-codex-bridge" = "Use Pi's native sign-in."
+
+[retired.skills]
+bot-instructions = "Declare github-repository-settings and set GITHUB_STANDARD_BOT_REVIEW to on or off in kendex.settings.toml."
 
 # Skill mappings per agent — always loaded into context.
 [agent-skills]

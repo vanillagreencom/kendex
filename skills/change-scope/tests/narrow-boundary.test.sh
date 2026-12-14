@@ -300,16 +300,6 @@ while IFS='|' read -r label edit expected; do
   # resolves to a catalog file and is named undeclared, never unresolved.
   cp -R "$CATALOG/orch/scripts" "$fixture/orch/scripts"
   cp -R "$CATALOG/github-repository-settings" "$fixture/github-repository-settings"
-  # The old measurement rows remain until retirement. The mutation fixtures
-  # need paths for those rows, not a second renderer.
-  while IFS= read -r path; do
-    case "$path" in
-      skills/bot-instructions/*)
-        path="${path#skills/}"
-        mkdir -p "$fixture/${path%/*}"
-        : >"$fixture/$path" ;;
-    esac
-  done <<<"$declared"
   conf="$fixture/change-scope/references/narrow-change.conf"
   measured="$fixture/change-scope/scripts/change-scope"
   case "$edit" in
