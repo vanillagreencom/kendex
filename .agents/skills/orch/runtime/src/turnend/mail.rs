@@ -11,6 +11,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use agent_runtime::effects::fleet_view;
+use agent_runtime::intent::EffectOp;
 use agent_runtime::reading::Reading;
 
 use super::answer::{self, Harness, OpenWork, Routes, Said};
@@ -665,9 +667,9 @@ fn mail_reader(turn: &mut Turn, lane: &Lane, vars: &Vars) -> Result<PathBuf, (Sa
 /// session is its one reader: its lead's or an unknown caller's, at any arm
 /// but a tool call (a halt there halts no one, by the reader's own
 /// contract), with a file in the box, its reader installed, the fleet
-/// record binding this session and no live watch holding that fleet. `lane-mail
-/// peer send --repo` lands a note there for the checkout's controller, and
-/// a session the owner opened in the same checkout for other work is no
+/// record binding this session, no open transfer and no live watch holding
+/// that fleet. `lane-mail peer send --repo` lands a note there for the
+/// checkout's controller. A session the owner opened there for other work is no
 /// controller, so it is handed nothing; a live watch reads the box itself.
 /// Whether a watch holds the fleet that cannot be settled is refused under
 /// `fleet-state=`, since reading the box then could take a live watch's
@@ -693,7 +695,31 @@ fn overseer_reader(
     let Binding::Bound(controller) = &role.binding else {
         return Ok(None);
     };
-    match watch_live(&controller.fleet) {
+    let fleet = &controller.fleet;
+    let admitted = fleet_view(fleet).and_then(|view| {
+        // Check the binding and the transfer on the same snapshot: the
+        // role read may still name the predecessor after publication.
+        let recorded = serde_json::from_value(controller.recorded.clone()).map_err(|source| {
+            agent_runtime::Error::Json {
+                path: fleet.clone(),
+                source,
+            }
+        })?;
+        Ok(view.overseer == Some(recorded)
+            && !view
+                .intents
+                .iter()
+                .any(|intent| intent.op == EffectOp::RequestTransfer && intent.open()))
+    });
+    match admitted {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(cause) => {
+            turn.stderr.push_str(&format!("{cause}\n"));
+            return Ok(None);
+        }
+    }
+    match watch_live(fleet) {
         Ok(true) => Ok(None),
         Ok(false) => Ok(Some(reader)),
         Err((path, cause)) => Err(turn.refuse(Said::FleetState(path), &cause)),

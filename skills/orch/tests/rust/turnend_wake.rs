@@ -1109,6 +1109,78 @@ fn the_overseer_mailbox_is_handed_to_its_bound_reader_only_while_no_watch_holds_
     }
 }
 
+#[test]
+fn overseer_mail_waits_for_the_transfer_outcome() {
+    const TEXT: &str = "Fixture: the blue heron has landed";
+    for outcome in ["confirmed", "failed"] {
+        let world = TurnWorld::new();
+        let (mut env, account) = claude_on(&world, PANE);
+        env.push(("LANE_MAIL_CLI".into(), lane_mail().display().to_string()));
+        let predecessor = world.controller(PANE, "claude", &account, SESSION);
+        let mut fleet =
+            json!({"controller": predecessor, "intents": [transfer_intent(None, None)]});
+        fleet["controller"]["generation"] = json!(3);
+        fleet["controller"]["pending"] = json!({"harness": "claude", "cwd": world.checkout});
+        fs::create_dir_all(world.fleet_path().parent().unwrap()).unwrap();
+        fs::write(world.fleet_path(), fleet.to_string()).unwrap();
+        plant_overseer(
+            &world,
+            &json!({"id": "succession-note", "kind": "directive", "from": "owner",
+                    "at": "2026-11-12T00:00:00Z", "text": TEXT}),
+        );
+        fs::write(overseer_box(&world).join("to-lane.cursor"), "0\n").unwrap();
+
+        let payload = json!({"session_id": SESSION}).to_string();
+        let hook = |arm: &str| world.turn(&world.checkout, "claude", &[arm], &payload, &env);
+        for arm in ["deliver", "stop", "prompt"] {
+            let out = hook(arm);
+            assert!(
+                !out.stdout.contains(TEXT) && !out.stderr.contains(TEXT),
+                "{arm}: stdout={:?} stderr={:?}",
+                out.stdout,
+                out.stderr
+            );
+            assert_eq!(out.code, 0, "{arm}: {}", out.stderr);
+            assert_eq!(overseer_cursor(&world), "0", "{arm}");
+        }
+
+        fleet["intents"][0]["outcome"] = json!(outcome);
+        if outcome == "confirmed" {
+            fleet["controller"] = world.controller("%9", "claude", &account, "native-successor");
+            fleet["controller"]["generation"] = json!(4);
+        } else {
+            fleet["controller"]
+                .as_object_mut()
+                .unwrap()
+                .remove("pending");
+        }
+        fs::write(world.fleet_path(), fleet.to_string()).unwrap();
+
+        if outcome == "confirmed" {
+            assert_eq!(overseer_cursor(&world), "0");
+            let mut inbox = program(lane_mail());
+            inbox
+                .args(["inbox", "--item", "overseer", "--root"])
+                .arg(&world.checkout);
+            let out = world.run_hook(inbox, &world.checkout, "", &[]);
+            assert_eq!(out.code, 0, "{}", out.stderr);
+            assert!(out.stdout.contains(TEXT), "{}", out.stdout);
+        } else {
+            let out = hook("deliver");
+            assert_eq!(out.code, 0, "{}", out.stderr);
+            let reply: Value = serde_json::from_str(&out.stdout).unwrap();
+            assert!(
+                reply["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .unwrap()
+                    .contains(TEXT),
+                "{reply}"
+            );
+        }
+        assert_eq!(overseer_cursor(&world), "1");
+    }
+}
+
 /// A data notice handed over at a turn end, an envelope `lane-mail send
 /// --item overseer --data` writes with `from: owner`, comes with the rule
 /// that it is data from its source. The session reading the hook's text is
