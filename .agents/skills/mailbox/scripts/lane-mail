@@ -418,9 +418,11 @@ Owner channel, the overseer's own mailbox from any of its checkouts:
               --id MSGID --owner-delivered records confirmation that the
               originating mailbox accepted the owner directive named by MSGID.
   replace --item overseer --id MSGID [--root ROOT]
-              retries settling the explicitly named predecessor of MSGID
-              after the successor is published. The predecessor's old reply
-              route remains available.
+              retries closing the explicitly named predecessor of MSGID.
+              With Linear projection on, a predecessor with a presentation
+              or a reserved or linked Linear issue waits for the successor's
+              Linear issue. Otherwise the predecessor closes immediately.
+              The predecessor's old reply route remains available.
 
   send --item overseer --directive ... --thread-ts TS --parent PATH
               Slack's relay supplies both fields on a threaded owner directive.
@@ -3243,10 +3245,13 @@ lm_replace_step() { # ASK_JSON
   predecessor="$(jq -r '(.replaces // []) | first | .id // ""' <<<"$ask")" || refuse file-unreadable "$TO_OVERSEER"
   if [ -n "$predecessor" ]; then
     owner_tracker_settings "$SCRIPT_DIR" "$ROOT" || refuse file-unreadable "$ROOT/kendex.settings.toml"
+    outcome=in-force
     if [ "$OWNER_PROJECTION" -eq 1 ] && ! jq -e '.projection.binding.issue_id != null' <<<"$ask" >/dev/null; then
-      outcome=incomplete
-    else
-      outcome=in-force
+      lm_ask "$predecessor"
+      jq -e '.projection.key == null and .projection.binding == null and .presentation == null' \
+        <<<"$ASK_JSON" >/dev/null || outcome=incomplete
+    fi
+    if [ "$outcome" = in-force ]; then
       rc=0
       "$SCRIPT_DIR/lane-mail" resolve --item overseer --root "$ROOT" --id "$predecessor" \
         --delivery-id "replacement:$id" --reason 'Replaced by a newer owner question.' --replaced-by "$id" \

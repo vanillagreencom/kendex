@@ -72,7 +72,7 @@ elif verb in ("project", "recover"):
         print("linear-owner-ask: cause=create-unconfirmed", file=sys.stderr)
         sys.exit(1)
     print(json.dumps({"key": request["key"], "issue_id": request["key"],
-                      "url": "https://linear.app/test/issue/BRAD-1",
+                      "url": "https://linear.app/test/issue/" + request["key"],
                       "relations": request["blocked_refs"],
                       "conversation": {"url": request["url"]} if request.get("url") else None}))
 elif verb == "restore":
@@ -260,6 +260,66 @@ def projection_recovery(fixture):
     print("existing projection recovered and closed, confirmed absence cleared the unread cause")
 
 
+REPLACEMENT_CASES = (
+    ("unpresented", "in-force"),
+    ("keyed", "incomplete"),
+    ("presented", "incomplete"),
+    ("bound", "incomplete"),
+)
+
+
+def replacement(fixture, state, expected):
+    fixture.configure()
+    predecessor = fixture.ask()
+    if state == "keyed":
+        fixture.append("to-overseer.jsonl", {
+            "id": "saved-key", "kind": "owner-projection", "re": predecessor,
+            "at": "2026-01-01T00:00:00Z", "projection": {"key": str(uuid.uuid4()), "binding": None},
+        })
+    if state in ("presented", "bound"):
+        fixture.present(predecessor)
+    if state == "bound":
+        lost = fixture.scratch / "project-lost"
+        lost.touch()
+        fixture.pass_("unread")
+        key = fixture.row(predecessor)["projection"]["key"]
+        assert fixture.row(predecessor)["projection"]["binding"] is None
+        lost.unlink()
+        fixture.pass_()
+        assert fixture.row(predecessor)["projection"]["binding"]["issue_id"] == key
+        assert len(list(fixture.scratch.glob("projection-" + key))) == 1
+
+    result = fixture.call("ask", "--to", "owner", "--options", "first,both", "--reserved",
+                          "--file", str(fixture.question), "--replaces", predecessor)
+    following = result.stdout.strip().removeprefix("id=")
+    assert f"lane-mail: replacement id={following} outcome={expected}" in result.stderr.splitlines(), result
+    pending = {row["id"] for row in fixture.read("pending", "--to", "owner")}
+    assert following in pending and (predecessor in pending) == (expected == "incomplete"), pending
+    if expected == "in-force":
+        close, = [row for row in fixture.read() if row["kind"] == "resolution" and row.get("re") == predecessor]
+        assert close["replaced_by"] == following, close
+    if state == "bound":
+        fixture.present(following)
+        fixture.pass_()
+        prior = fixture.row(predecessor)["projection"]["binding"]
+        replacement = fixture.row(following)["projection"]["binding"]
+        assert prior["completed"] is True and replacement.get("completed") is not True
+        outcome = json.loads((fixture.scratch / ("closed-" + prior["key"])).read_text())
+        assert "newer owner question" in outcome["outcome"] and replacement["url"] in outcome["outcome"]
+        assert prior["url"] not in outcome["outcome"], outcome
+        fixture.call("resolve", "--id", following)
+        fixture.pass_()
+        assert fixture.row(following)["projection"]["binding"]["completed"] is True
+        repair = fixture.scratch / "needs-project"
+        repair.write_text(following)
+        calls = (fixture.scratch / "calls").read_text().splitlines().count("owner-ask project")
+        fixture.pass_()
+        repair.unlink()
+        assert (fixture.scratch / "calls").read_text().splitlines().count("owner-ask project") == calls + 1
+        assert fixture.row(following)["projection"]["binding"]["completed"] is True
+        assert fixture.row(following)["projection"]["binding"]["outcome_id"] == "outcome-" + following
+
+
 def record(fixture):
     linked = fixture.scratch / "linked"
     fixture.git("worktree", "add", "-q", "--detach", str(linked))
@@ -326,35 +386,6 @@ def record(fixture):
     assert [row["kind"] for row in fixture.read() if row.get("re") == interrupted] == ["answer", "resolution"]
 
     fixture.configure()
-    fixture.present(successor)
-    lost = fixture.scratch / "project-lost"
-    lost.touch()
-    fixture.pass_("unread")
-    key = fixture.row(successor)["projection"]["key"]
-    assert fixture.row(successor)["projection"]["binding"] is None
-    lost.unlink()
-    fixture.pass_()
-    assert fixture.row(successor)["projection"]["binding"]["issue_id"] == key
-    assert len(list(fixture.scratch.glob("projection-" + key))) == 1
-    following = fixture.ask("--replaces", successor)
-    fixture.present(following)
-    fixture.pass_()
-    prior = fixture.row(successor)["projection"]["binding"]
-    replacement = fixture.row(following)["projection"]["binding"]
-    assert prior["completed"] is True and replacement.get("completed") is not True
-    outcome = json.loads((fixture.scratch / ("closed-" + prior["key"])).read_text())
-    assert "newer owner question" in outcome["outcome"] and replacement["url"] in outcome["outcome"]
-    fixture.call("resolve", "--id", following)
-    fixture.pass_()
-    assert fixture.row(following)["projection"]["binding"]["completed"] is True
-    repair = fixture.scratch / "needs-project"
-    repair.write_text(following)
-    calls = (fixture.scratch / "calls").read_text().splitlines().count("owner-ask project")
-    fixture.pass_()
-    repair.unlink()
-    assert (fixture.scratch / "calls").read_text().splitlines().count("owner-ask project") == calls + 1
-    assert fixture.row(following)["projection"]["binding"]["completed"] is True
-    assert fixture.row(following)["projection"]["binding"]["outcome_id"] == "outcome-" + following
     deadline = fixture.call("ask", "--to", "owner", "--file", str(fixture.question), "--issue", "ENG-3",
                             "--options", "first,both", "--recommend", "both", "--effect", "none", "--wait", "0"
                             ).stdout.strip()[3:]
@@ -508,6 +539,10 @@ if __name__ == "__main__":
             with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
                 projection_presentation(Fixture(Path(scratch), root, bash), *case)
                 print(f"owner projection presentation: {case[0]} passed")
+        for case in REPLACEMENT_CASES:
+            with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
+                replacement(Fixture(Path(scratch), root, bash), *case)
+                print(f"owner replacement: {case[0]} passed")
         with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
             projection_recovery(Fixture(Path(scratch), root, bash))
     with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
