@@ -310,7 +310,7 @@ fn selector_gate_leaves_direct_to_base_delivery_at_micro() {
         (out.status.code(), answer(&out).1.as_str()),
         (
             Some(0),
-            "tier=micro brief=micro cause=estimate-within-micro production=4 estimate=4 delta=- paths=0"
+            "tier=micro brief=micro cause=estimate-within-micro production=4 gate-source=checkout estimate=4 delta=- paths=0"
         ),
         "{}",
         stderr(&out)
@@ -319,9 +319,24 @@ fn selector_gate_leaves_direct_to_base_delivery_at_micro() {
 
 #[test]
 fn selector_gate_at_the_remote_base_widens_the_launch_from_a_stale_checkout() {
+    const MICRO: &str = "tier=micro brief=micro cause=estimate-within-micro production=4 gate-source=remote-base estimate=4 delta=- paths=0";
     let w = World::new();
-    w.advance_origin(&format!("[env]\n{CI}{SELECTOR}"));
     let args = &["--production", "4"];
+    let remote = "refs/remotes/origin/trunk";
+    git(&w.repo, &["update-ref", remote, "HEAD"]);
+    git(
+        &w.repo,
+        &["symbolic-ref", "refs/remotes/origin/HEAD", remote],
+    );
+    let ungated = w.tier_with_local_settings(args);
+    assert_eq!(
+        (ungated.status.code(), answer(&ungated).1.as_str()),
+        (Some(0), MICRO),
+        "{}",
+        stderr(&ungated)
+    );
+
+    w.advance_origin(&format!("[env]\n{CI}{SELECTOR}"));
     let out = w.tier_with_local_settings(args);
     assert_eq!(
         (out.status.code(), answer(&out).1.as_str()),
@@ -344,6 +359,34 @@ fn selector_gate_at_the_remote_base_widens_the_launch_from_a_stale_checkout() {
         ),
         "{}",
         stderr(&environment_only)
+    );
+
+    let direct = World::new();
+    direct.advance_origin(&format!(
+        "[env]\n{CI}{SELECTOR}ORCH_DELIVERY = \"push-base\"\n"
+    ));
+    let out = direct.tier_with_local_settings(args);
+    assert_eq!(
+        (out.status.code(), answer(&out).1.as_str()),
+        (Some(0), MICRO),
+        "{}",
+        stderr(&out)
+    );
+
+    fs::write(direct.repo.join(".env.local"), "ORCH_DELIVERY=${route}\n").unwrap();
+    let unread = direct.tier_with_local_settings(args);
+    assert_eq!(
+        (unread.status.code(), unread.stdout.is_empty()),
+        (Some(2), true)
+    );
+    assert!(
+        stderr(&unread).lines().any(|line| {
+            line.starts_with("orch-runtime: tier cause=validation-settings-unreadable ")
+                && line.contains("setting-unread")
+                && line.contains("ORCH_DELIVERY")
+        }),
+        "{}",
+        stderr(&unread)
     );
 }
 

@@ -19,7 +19,7 @@ use agent_runtime::host;
 use agent_runtime::settings as shared_settings;
 
 use crate::settings::{Delivery, Flags, Settings};
-use crate::validate::{self, Gate};
+use crate::validate;
 
 use super::admission::{self, ScopeRange};
 use super::proof::Declaration;
@@ -265,11 +265,11 @@ fn wiring_refusal(stderr: &str, cli: &str, notes: Vec<String>) -> Refused {
 /// The verb's flags.
 #[derive(Debug, clap::Args)]
 #[command(
-    after_help = "For pull request delivery, an otherwise micro launch uses small when the selector \
-                  and CI context hold the publication gate. The gate uses the effective settings for \
-                  --repo and its locally known remote base. If the remote base is unavailable, \
+    after_help = "For pull request delivery, an otherwise micro launch uses small when a validation \
+                  selector and CI context are configured. Delivery and validation use the locally known \
+                  remote base for --repo with local settings overrides. If the remote base is unavailable, \
                   gate-source=checkout names the fallback. \
-                  With --no-private-env, the validation keys come from the caller environment. \
+                  With --no-private-env, delivery and validation keys come from the caller environment. \
                   A range measurement without an estimate, body or brief keeps its measured tier."
 )]
 #[command(group(
@@ -535,25 +535,30 @@ fn launch_gate(
         |cause, error: crate::Error| Refused::new(cause, &[("detail", &error.to_string())], 2);
     let settings = validate::entry::resolve_at(repo, flags)
         .map_err(|error| unread("validation-settings-unreadable", error))?;
-    match settings.validate.delivery() {
-        Ok(Delivery::PushBase) => return Ok((false, None)),
-        Ok(Delivery::Pr) => {}
-        Err(error) => return Err(unread("validation-settings-unreadable", error)),
-    }
-    let checkout = || Declaration::of(&settings.validate).gates_publication();
-    if !settings.private_env {
-        return Ok((checkout(), None));
-    }
-    let Some(base) = remote_base(scope_paths_cli, &settings)
-        .map_err(|error| unread("base-settings-unreadable", error))?
-    else {
-        return Ok((checkout(), Some("checkout")));
+    let base = if settings.private_env {
+        remote_base(scope_paths_cli, &settings)
+            .map_err(|error| unread("base-settings-unreadable", error))?
+    } else {
+        None
     };
-    let project = &settings.roots.project;
-    let gate = validate::publication_judgement(&settings, project, &base)
-        .and_then(|judged| judged.gate(&settings, project, &base))
-        .map_err(|error| unread("base-settings-unreadable", error))?;
-    Ok((gate != Gate::Open, Some("remote-base")))
+    let (effective, source) = match base {
+        Some(base) => (
+            validate::launch_base_settings(&settings, &base)
+                .map_err(|error| unread("base-settings-unreadable", error))?,
+            Some("remote-base"),
+        ),
+        None => (
+            settings.validate,
+            settings.private_env.then_some("checkout"),
+        ),
+    };
+    let delivery = effective
+        .delivery()
+        .map_err(|error| unread("validation-settings-unreadable", error))?;
+    Ok((
+        delivery == Delivery::Pr && Declaration::of(&effective).gates_publication(),
+        source,
+    ))
 }
 
 /// The branch the worktree starts from, as the local tracking refs last read it.
