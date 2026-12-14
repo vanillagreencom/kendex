@@ -115,7 +115,7 @@ Brad Mahaffey owns shared label names and scope. Follow the Linear skill’s Sha
     "stack": {"required": false, "exclusive": false, "labels": ["rust-core", "iced", "test", "security"]},
     "platform": {"required": false, "exclusive": true, "labels": ["macos", "windows", "linux"]},
     "classification": {"required": false, "exclusive": false, "labels": ["bug", "feature", "refactor", "design", "chore", "owner-gated", "1.0"]},
-    "workflow": {"required": false, "exclusive": false, "labels": ["research", "needs-research", "baseline", "blocked", "jarvis-check"]}
+    "workflow": {"required": false, "exclusive": false, "labels": ["research", "needs-research", "baseline", "blocked"]}
   }
 }
 ```
@@ -365,11 +365,6 @@ harnesses = [
     "pi",
     "copilot",
 ]
-enabled = true
-
-[skills.bot-instructions]
-source = "."
-harnesses = ["claude", "codex", "pi", "copilot"]
 enabled = true
 
 [skills.github-repository-settings]

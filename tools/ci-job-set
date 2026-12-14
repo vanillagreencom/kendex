@@ -1695,7 +1695,7 @@ want_package() { # PACKAGE SUITE
       else want_shard $ORCH_SHARDS; fi ;;
     skills/github) want_shard rest ;;
     refresh) want_shard refresh ;;
-    skills/commit-guards | skills/linear | skills/bot-instructions | skills/preflight | tools | hooks)
+    skills/commit-guards | skills/linear | skills/preflight | tools | hooks)
       if [ -e "$PROOF_WORKFLOW" ] || tracked_file "$PROOF_WORKFLOW"; then
         read_owned_suites && owned_shard "$suite" || return 1
         want_shard "$owned_shard_result"
