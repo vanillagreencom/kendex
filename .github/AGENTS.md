@@ -15,10 +15,10 @@ This repository's own continuous integration and the instruction files its revie
 - Read [CI and merge rail](../docs/architecture/merge-rail.md) before changing job selection, triggers or aggregation.
 - `ci-job-set --event-parity` requires equal pull-request and merge-group selections from identical inputs. Local validation (`tools/guard --full`) uses the ordinary selection. The merge-group workflow also supplies the trusted skill Markdown render proof.
 - On a merge group, `CI` holds every selected lane, plus Preflight and Markdown.
-- Preflight, Markdown, doc-limits, the secrets scan, the candidate review-settings check and `changelog-entries --base`, the package version rule included, run in the merge group.
+- Preflight, Markdown, doc-limits, `tools/retired-refs`, the secrets scan, the candidate review-settings check and `changelog-entries --base`, the package version rule included, run in the merge group.
   - The diff checks among them, Preflight, Markdown, the secrets scan and `changelog-entries`, judge the range from the group's base.
   - The secrets scan also judges each commit of the pull request the group squashed.
-  - doc-limits and the candidate review-settings check judge the whole tree. The `Bot instructions` job compares full-mode output with the candidate's `github-repository-settings` inner checker.
+  - doc-limits, `tools/retired-refs` and the candidate review-settings check judge the whole tree. The `Bot instructions` job compares full-mode output with the candidate's `github-repository-settings` inner checker.
 - A selected night runs, with no selection, every job a merge-group selection can leave out, and the surviving macOS shell roster.
   - The cargo-linux `test` step and catalog's released-package suites run on a merge group alone, so a night's Linux cargo legs only compile.
   - Its last job reports each failed check the head's merge group did not run as a selector fault, naming the commit and the check.

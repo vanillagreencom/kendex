@@ -429,6 +429,13 @@ jobs:
         if: always()
         working-directory: candidate
         run: skills/doc-limits/scripts/doc-limits
+      # Every tracked file is the retired-skill scan's input, so it runs here
+      # with the whole-tree scans: a reference to a retired skill under
+      # docs/ or refresh/ reaches no changed-path suite selection.
+      - name: retired-refs (nothing needs a retired skill)
+        if: always()
+        working-directory: candidate
+        run: tools/retired-refs
       # The commit lane's changelog check over the whole change, its package
       # version rule included. The commit chain runs the copy in the
       # committing worktree, so a branch cut before a rule landed commits
