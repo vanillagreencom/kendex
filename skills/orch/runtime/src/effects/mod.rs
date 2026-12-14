@@ -626,6 +626,28 @@ pub struct ReconcileRun {
     pub controller: Option<ControllerHeal>,
 }
 
+const CLOSE_WAITS_FOR_WATCH: &str = "waits-for-watch";
+const CLOSE_PROVIDER_ABSENT: &str = "provider-absent";
+
+fn close_waits_for_watch(intent: &Intent) -> bool {
+    intent.open()
+        && intent
+            .observation
+            .as_ref()
+            .is_some_and(|observation| observation["close_out"] == CLOSE_WAITS_FOR_WATCH)
+}
+
+impl ReconcileRun {
+    pub(crate) fn watch_closes(&self) -> impl Iterator<Item = &Intent> {
+        self.reconciled.iter().filter_map(|applied| {
+            let Report::RecordOutcome(record) = &applied.report else {
+                return None;
+            };
+            close_waits_for_watch(&record.intent).then_some(&record.intent)
+        })
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum ControllerHeal {
@@ -1037,7 +1059,10 @@ fn stop_route_open(applied: &Applied) -> bool {
         || read("wake").as_deref() == Some("live")
         // The item's files or the provider's close the close's ground owes,
         // which only the close itself discharges.
-        || read("close_out").as_deref() == Some("owed")
+        || matches!(
+            read("close_out").as_deref(),
+            Some("owed" | CLOSE_PROVIDER_ABSENT)
+        )
 }
 
 /// A close asked for over an open launch intent. The launch

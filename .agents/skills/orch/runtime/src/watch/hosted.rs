@@ -2176,6 +2176,16 @@ fn held_full_close(pass: &Pass, lane: &Lane) -> Option<state::LaneMembers> {
     (state::CloseKind::of(members.close.as_ref()) == state::CloseKind::Full).then_some(members)
 }
 
+fn held_close_reason(members: &state::LaneMembers) -> &'static str {
+    if members.close_completion.is_some()
+        || matches!(members.close, Some(state::CloseGround::Terminal { .. }))
+    {
+        "held-terminal"
+    } else {
+        "held"
+    }
+}
+
 /// The reason the watch asks a close that keeps the sandbox.
 pub const KEEP_REASON: &str = "exited-twice";
 
@@ -2579,6 +2589,93 @@ fn unconfirmed(item: &str, marker: &Path) -> String {
     )
 }
 
+struct ClosePass<'a> {
+    state_dir: &'a Path,
+    fleet_path: &'a Path,
+    claim_store: &'a Path,
+    scripts: &'a Path,
+    baseline: &'a super::Baseline,
+    now: u64,
+}
+
+fn close_observed(
+    pass: &Pass,
+    lane: &Lane,
+    reason: &str,
+    delivery: Option<FinishedDelivery<'_>>,
+    out: &mut Produced,
+) -> Option<Closed> {
+    if let Err(cause) = pass.require_effect_fleet() {
+        fail(out, cause);
+        return None;
+    }
+    let close = ClosePass {
+        state_dir: pass.state_dir,
+        fleet_path: pass.fleet_path,
+        claim_store: pass.claim_store,
+        scripts: pass.scripts,
+        baseline: pass.baseline,
+        now: pass.now,
+    };
+    close_once(&close, lane, reason, delivery, out)
+}
+
+/// Reconcile observed teardown but cannot publish the foreground close's
+/// reply. Resume only the held attempt the reconcile just read.
+pub fn close_reconciled(
+    run: &crate::effects::ReconcileRun,
+    fleet_path: &Path,
+    settings: &settings::Settings,
+    tick: &super::Tick,
+    out: &mut Produced,
+) -> crate::error::Result<()> {
+    let mut closes = run.watch_closes().peekable();
+    if closes.peek().is_none() {
+        return Ok(());
+    }
+    let target = agent_runtime::record::fleet_path(&settings.state_dir);
+    if crate::archive::resolve(fleet_path) != crate::archive::resolve(&target) {
+        fail(
+            out,
+            format!(
+                "watch-effect-fleet-mismatch observed={} target={}",
+                fleet_path.display(),
+                target.display()
+            ),
+        );
+        return Ok(());
+    }
+    let fleet = super::lanes::read_fleet(fleet_path)?;
+    let scripts = super::overseer::scripts_dir(&settings.roots.project);
+    let pass = ClosePass {
+        state_dir: &settings.state_dir,
+        fleet_path,
+        claim_store: &settings.claim_store,
+        scripts: &scripts,
+        baseline: tick.baseline,
+        now: tick.wall,
+    };
+    for intent in closes {
+        if !fleet.intents.iter().any(|current| current == intent) {
+            continue;
+        }
+        let ready = super::lanes::in_flight(&fleet, &intent.target).and_then(|lane| {
+            state::LaneMembers::of(fleet_path, intent).map(|members| (lane, members))
+        });
+        let (lane, members) = match ready {
+            Ok(ready) => ready,
+            Err(error) => {
+                fail(out, error.to_string());
+                continue;
+            }
+        };
+        if let Some(closed) = close_once(&pass, lane, held_close_reason(&members), None, out) {
+            say_closed(&lane.item, &closed, out);
+        }
+    }
+    Ok(())
+}
+
 /// The one close: the marker created
 /// exclusively before the close verb runs; an answer that closed nothing
 /// (refused, deferred, failed) removes it, since nothing irreversible
@@ -2590,7 +2687,7 @@ fn unconfirmed(item: &str, marker: &Path) -> String {
 /// `None` is a close not asked: a marker standing from an earlier close, or
 /// one this pass could not write, each the pass's failure.
 fn close_once(
-    pass: &Pass,
+    pass: &ClosePass,
     lane: &Lane,
     reason: &str,
     delivery: Option<FinishedDelivery<'_>>,
@@ -2598,16 +2695,13 @@ fn close_once(
 ) -> Option<Closed> {
     let item = &lane.item;
     let shared = super::lanes::watch_state_dir(pass.claim_store);
-    if let Some(cause) = legacy_close_hold(shared, lane).or_else(|| pass.legacy_relaunch_hold(lane))
+    if let Some(cause) = legacy_close_hold(shared, lane)
+        .or_else(|| super::overseer::legacy_relaunch_hold(shared, &lane_name(lane), item))
     {
         fail(out, cause);
         return None;
     }
-    if let Err(cause) = pass.require_effect_fleet() {
-        fail(out, cause);
-        return None;
-    }
-    let dir = pass.lane_files_dir();
+    let dir = super::lanes::fleet_watch_state_dir(pass.claim_store, pass.fleet_path);
     let path = close_marker_path(&dir, item);
     let marker = CloseMarker {
         item: item.clone(),
@@ -3087,7 +3181,7 @@ fn cloud_stall_close(pass: &Pass, lane: &Lane, since: u64, out: &mut Produced) -
     if tracker_held(pass, lane) {
         return false;
     }
-    let Some(closed) = close_once(pass, lane, "cloud-stall", None, out) else {
+    let Some(closed) = close_observed(pass, lane, "cloud-stall", None, out) else {
         return false;
     };
     say_closed(&lane.item, &closed, out);
@@ -4306,13 +4400,7 @@ pub(super) fn close_finished(
         None
     };
     let reason = if let Some(held) = held {
-        if held.close_completion.is_some()
-            || matches!(held.close, Some(state::CloseGround::Terminal { .. }))
-        {
-            "held-terminal"
-        } else {
-            "held"
-        }
+        held_close_reason(&held)
     } else if let Some(delivery) = delivery {
         let caps = hosts.of(lane).ok()?;
         let left = if !delivery.recover_close_out
@@ -4392,7 +4480,7 @@ pub(super) fn close_finished(
             }
         }
     }
-    let closed = close_once(pass, lane, reason, delivery, out)?;
+    let closed = close_observed(pass, lane, reason, delivery, out)?;
     say_closed(&lane.item, &closed, out);
     match closed {
         Closed::Failed { .. } | Closed::Deferred => {
@@ -4484,7 +4572,7 @@ pub fn complete_parks(pass: &Pass, out: &mut Produced) {
         }
     }
     for lane in owed {
-        let Some(closed) = close_once(pass, lane, PARK_REASON, None, out) else {
+        let Some(closed) = close_observed(pass, lane, PARK_REASON, None, out) else {
             continue;
         };
         let result = park_result(&lane.item, &closed);
