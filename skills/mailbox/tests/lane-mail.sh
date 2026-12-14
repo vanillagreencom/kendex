@@ -584,7 +584,7 @@ mkdir -p "$BOX"
 printf '%s\n' '{"kind":"answer","id":"old-reply","re":"answered"}' '{"kind":"notice","id":"new-note"}' > "$BOX/to-overseer.jsonl"
 printf '%s\n' '{"kind":"directive","id":"answered"}' '{"kind":"directive","id":"unanswered"}' > "$BOX/to-lane.jsonl"
 lm drain --item overseer --after 1 --receipts --check-unseen
-assert_eq "$RC=$ERR=$OUT" $'0==count=2 first=old-reply\n{"kind":"notice","id":"new-note"}\nreceipts cursor=0 count=2 first=answered\n2 unanswered ' \
+assert_eq "$RC=$ERR=$OUT" $'0==count=2 first=old-reply\n{"kind":"notice","id":"new-note","line":2}\nreceipts cursor=0 count=2 first=answered\n2 unanswered ' \
   "the saved count limits outbound output while an older reply still suppresses its receipt"
 
 # An answer the lane read, then a directive: the answer's line is on the
@@ -880,6 +880,35 @@ assert_eq "$(jq -rs 'map(.text) | join(",")' <<<"$OUT")" "second,third" \
 lm notice --item KEN-1 --file "$(text n 'fyi')"
 lm pending --item KEN-1 --root "$LANE"
 assert_eq "$(jq -rs 'map(.kind) | unique | join(",")' <<<"$OUT")" "ask" "pending lists asks alone"
+
+# Swapping an ask and a notice changes where a saved cursor falls, even when
+# the ask's reply hides it from both drains. Use fixed IDs for the rows
+# written by notice, ask and send so the line is the only output difference.
+positioned_drains() {
+  new_lane drain_positions
+  git -C "$LANE" config gc.auto 0
+  git -C "$LANE" config maintenance.auto false
+  local item box notice ask expected_line positions
+  local -a middle
+  notice='{"id":"middle","kind":"notice"}'
+  ask='{"id":"answered","kind":"ask"}'
+  for expected_line in 2 3; do
+    item="KEN-$expected_line"
+    box="$LANE/tmp/lane-mail/$item"
+    middle=("$notice" "$ask")
+    if [ "$expected_line" -eq 3 ]; then
+      middle=("$ask" "$notice")
+    fi
+    mkdir -p "$box"
+    printf '%s\n' '{"id":"first","kind":"notice"}' "${middle[@]}" '{"id":"open","kind":"ask"}' > "$box/to-overseer.jsonl"
+    printf '%s\n' '{"id":"reply","kind":"answer","re":"answered"}' > "$box/to-lane.jsonl"
+    lm drain --item "$item" --root "$LANE" --after 0
+    positions="$(tail -n +2 <<<"$OUT" | jq -cs 'map([.id, .line])')"
+    assert_eq "$RC=$ERR=$positions" "0==[[\"first\",1],[\"middle\",$expected_line],[\"open\",4]]" \
+      "a drain preserves the notice at line $expected_line across an answered ask"
+  done
+}
+positioned_drains
 
 # The watch's batch directive records its forwarded rows' kinds and options
 # in the envelope, apart from its text. The option on any other send, and
