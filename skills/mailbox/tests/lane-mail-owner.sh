@@ -1076,6 +1076,9 @@ for replacement_case in inferred delivered explicit closed answer-id prior-answe
   printf '[env]\nLINEAR_OWNER_ASK_TEAM="FIXTURE"\n' >"$LANE/kendex.settings.toml"
   owner_ask 'Use the original setting?' yes,no yes
   PRIOR="$ASK"
+  jq -cn --arg id "$PRIOR" '{id: ($id + "-key"), kind: "owner-projection", re: $id,
+    at: "2026-01-01T00:00:00Z",
+    projection: {key: "ef05f09f-454b-442e-8754-595913ff7737", binding: null}}' >>"$BOX/to-overseer.jsonl"
   lm ask --item overseer --to owner --options yes,no --recommend yes --effect none \
     --replaces "$PRIOR" --file "$(text successor 'Use the revised setting?')"
   NEXT="${OUT#id=}"

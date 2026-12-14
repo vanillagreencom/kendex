@@ -3548,6 +3548,21 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
                 self.assertNotIn(presenter, open_asks)
                 self.assertNotIn(successor, open_asks)
 
+    def test_replacement_of_unpresented_ask_presents_on_first_attempt(self):
+        origin = make_project(self.root / "origin")
+        self.register(self.registry, self.home, origin)
+        (origin / "kendex.settings.toml").write_text(
+            '[env]\nLINEAR_OWNER_ASK_TEAM="BRAD"\nLINEAR_OWNER_ASK_PROJECT="Owner asks"\n'
+            'ORCH_OWNER_EMAIL="owner@example.test"\n')
+        original = self.mail(origin, "ask", "Choose the first setting?", "--to", "owner",
+                             "--options", "yes,no", "--reserved")
+        successor = self.mail(origin, "ask", "Choose the revised setting?", "--to", "owner",
+                              "--options", "yes,no", "--reserved", "--replaces", original)
+
+        result, receipt = self.run_cli("present", None, None, "--destination", "local", "--root", origin,
+                                       "--id", successor)
+        self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), receipt)
+
     def test_projection_pending_replacement_waits_for_its_close_before_posting(self):
         origin = make_project(self.root / "origin")
         self.register(self.registry, self.home, origin)
