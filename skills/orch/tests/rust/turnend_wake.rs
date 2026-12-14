@@ -1181,6 +1181,250 @@ fn overseer_mail_waits_for_the_transfer_outcome() {
     }
 }
 
+/// What the reader wrapper does at the hook's `inbox --peek` call, under
+/// the fleet record's lock, before it runs the real reader: a transfer
+/// opened there lands after the hook's own read of the record.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum AtPeek {
+    Nothing,
+    OpensTransfer,
+    SettlesTransferFailed,
+}
+
+/// The reader the hook runs: the real `lane-mail`, behind a wrapper that at
+/// `--peek` takes `<fleet>.lock`, applies the plan (an intent into the
+/// fleet record, a row into the overseer mailbox) and releases it, once; and
+/// at `--ack` records whether a non-blocking lock on `<fleet>.lock` was
+/// granted or refused. `python3` takes the locks, as the reader's own fast
+/// path needs it anyway, so the row runs on hosts with no `flock(1)`.
+fn interleaving_reader(world: &TurnWorld, at_peek: AtPeek, row: Option<&Value>) -> PathBuf {
+    let dir = world.root.join("interleave");
+    fs::create_dir_all(&dir).unwrap();
+    let mut intent = transfer_intent(None, None);
+    if at_peek == AtPeek::SettlesTransferFailed {
+        intent["outcome"] = json!("failed");
+    }
+    let plan = json!({
+        "fleet": world.fleet_path(),
+        "intent": if at_peek == AtPeek::Nothing { Value::Null } else { intent },
+        "row": row,
+        "box": overseer_box(world).join("to-lane.jsonl"),
+        "peeked": dir.join("peeked"),
+        "probe": dir.join("probe"),
+    });
+    fs::write(dir.join("plan.json"), plan.to_string()).unwrap();
+    fs::write(
+        dir.join("interleave.py"),
+        r#"import fcntl, json, os, sys
+mode, plan = sys.argv[1], json.load(open(sys.argv[2]))
+lock = open(plan["fleet"] + ".lock", "a")
+if mode == "--peek":
+    try:
+        os.close(os.open(plan["peeked"], os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        sys.exit(0)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if plan["intent"] is not None:
+        with open(plan["fleet"]) as f:
+            fleet = json.load(f)
+        fleet.setdefault("intents", []).append(plan["intent"])
+        with open(plan["fleet"], "w") as f:
+            json.dump(fleet, f)
+    if plan["row"] is not None:
+        with open(plan["box"], "a") as f:
+            f.write(json.dumps(plan["row"]) + "\n")
+    fcntl.flock(lock, fcntl.LOCK_UN)
+else:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        probe = "granted"
+    except BlockingIOError:
+        probe = "refused"
+    with open(plan["probe"], "a") as f:
+        f.write(probe + "\n")
+"#,
+    )
+    .unwrap();
+    let wrapper = dir.join("lane-mail");
+    let quote = |path: PathBuf| agent_runtime::launch::shell_quote(path.to_str().unwrap());
+    write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/bash\nfor arg in \"$@\"; do\n  case $arg in\n    --peek|--ack) python3 -I {} \"$arg\" {} || exit 97 ;;\n  esac\ndone\nexec {} \"$@\"\n",
+            quote(dir.join("interleave.py")),
+            quote(dir.join("plan.json")),
+            quote(lane_mail().canonicalize().unwrap()),
+        ),
+    );
+    wrapper
+}
+
+/// The overseer mailbox's cursor moves past lines a turn end handed over
+/// only while the fleet record, read again under the lock both transfer
+/// writers commit under, still binds this session with no transfer open.
+/// The wrapper opens the transfer after the hook's own read of the record,
+/// so only the acknowledgement's own judgement can keep the lines for the
+/// successor; the probe at `--ack` shows the reader acknowledges inside that
+/// lock. A caller that sends the lines on itself is handed an
+/// acknowledgement that takes the same judgement.
+#[test]
+fn overseer_mail_handed_over_as_a_transfer_opens_stays_unread_for_the_successor() {
+    const TEXT: &str = "Fixture: the grey wagtail is nesting";
+    struct Case {
+        name: &'static str,
+        arms: &'static [&'static str],
+        /// The row lands at `--peek` rather than before the hook runs.
+        lands_at_peek: bool,
+        at_peek: AtPeek,
+        /// The acknowledgement is handed back to the caller and run after.
+        by_caller: bool,
+        held: bool,
+    }
+    let cases = [
+        Case {
+            name: "a transfer opens as a new row lands",
+            arms: &["deliver", "stop", "prompt"],
+            lands_at_peek: true,
+            at_peek: AtPeek::OpensTransfer,
+            by_caller: false,
+            held: true,
+        },
+        Case {
+            name: "a transfer opens past the hook's read of a waiting row",
+            arms: &["deliver", "stop", "prompt"],
+            lands_at_peek: false,
+            at_peek: AtPeek::OpensTransfer,
+            by_caller: false,
+            held: true,
+        },
+        Case {
+            name: "no transfer",
+            arms: &["deliver", "stop", "prompt"],
+            lands_at_peek: true,
+            at_peek: AtPeek::Nothing,
+            by_caller: false,
+            held: false,
+        },
+        Case {
+            name: "a transfer settled failed",
+            arms: &["deliver", "stop", "prompt"],
+            lands_at_peek: true,
+            at_peek: AtPeek::SettlesTransferFailed,
+            by_caller: false,
+            held: false,
+        },
+        Case {
+            name: "the caller acknowledges as a transfer opens",
+            arms: &["deliver"],
+            lands_at_peek: true,
+            at_peek: AtPeek::OpensTransfer,
+            by_caller: true,
+            held: true,
+        },
+        Case {
+            name: "the caller acknowledges with no transfer",
+            arms: &["deliver"],
+            lands_at_peek: true,
+            at_peek: AtPeek::Nothing,
+            by_caller: true,
+            held: false,
+        },
+    ];
+    let row = json!({"id": "handover-note", "kind": "directive", "from": "owner",
+                     "at": "2026-12-14T00:00:00Z", "text": TEXT});
+    for case in &cases {
+        for arm in case.arms {
+            let name = format!("{} at {arm}", case.name);
+            let world = TurnWorld::new();
+            let (mut env, account) = claude_on(&world, PANE);
+            world.plant_fleet(world.controller(PANE, "claude", &account, SESSION));
+            let mailbox = overseer_box(&world);
+            fs::create_dir_all(&mailbox).unwrap();
+            let waiting = if case.lands_at_peek {
+                String::new()
+            } else {
+                format!("{row}\n")
+            };
+            fs::write(mailbox.join("to-lane.jsonl"), waiting).unwrap();
+            fs::write(mailbox.join("to-lane.cursor"), "0\n").unwrap();
+            let reader =
+                interleaving_reader(&world, case.at_peek, case.lands_at_peek.then_some(&row));
+            env.push(("LANE_MAIL_CLI".into(), reader.display().to_string()));
+
+            let mut payload = json!({"session_id": SESSION});
+            if case.by_caller {
+                payload["kendex_ack"] = json!("caller");
+            }
+            let mut out = world.turn(
+                &world.checkout,
+                "claude",
+                &[arm],
+                &payload.to_string(),
+                &env,
+            );
+            assert!(
+                out.stdout.contains(TEXT) || out.stderr.contains(TEXT),
+                "{name}: the row is handed over: stdout={:?} stderr={:?}",
+                out.stdout,
+                out.stderr
+            );
+            if case.by_caller {
+                assert_eq!(out.code, 0, "{name}: {}", out.stderr);
+                assert_eq!(
+                    overseer_cursor(&world),
+                    "0",
+                    "{name}: the hook acknowledges nothing"
+                );
+                let reply: Value = serde_json::from_str(&out.stdout).unwrap();
+                let argv: Vec<String> = serde_json::from_value(reply["kendex_ack"].clone())
+                    .unwrap_or_else(|e| panic!("{name}: {e}: {reply}"));
+                let mut ack = program(&argv[0]);
+                ack.args(&argv[1..]);
+                out = world.run_hook(ack, &world.checkout, "", &env);
+                assert_eq!(out.code, 0, "{name}: {}", out.stderr);
+            }
+            let held = format!("ack-held={}", world.fleet_path().display());
+            let probe = fs::read_to_string(world.root.join("interleave/probe")).unwrap_or_default();
+            if case.held {
+                assert!(
+                    out.keyed().contains(&held.as_str()),
+                    "{name}: {}",
+                    out.stderr
+                );
+                assert_eq!(overseer_cursor(&world), "0", "{name}");
+                assert_eq!(
+                    probe, "",
+                    "{name}: the reader is never asked to acknowledge"
+                );
+                let mut fleet = world.fleet();
+                fleet["intents"][0]["outcome"] = json!("confirmed");
+                fleet["controller"] =
+                    world.controller("%9", "claude", &account, "native-successor");
+                fs::write(world.fleet_path(), fleet.to_string()).unwrap();
+                let mut inbox = program(lane_mail());
+                inbox
+                    .args(["inbox", "--item", "overseer", "--root"])
+                    .arg(&world.checkout);
+                let read = world.run_hook(inbox, &world.checkout, "", &[]);
+                assert_eq!(read.code, 0, "{name}: {}", read.stderr);
+                assert!(read.stdout.contains(TEXT), "{name}: {}", read.stdout);
+            } else {
+                assert!(
+                    !out.keyed().contains(&held.as_str()),
+                    "{name}: {}",
+                    out.stderr
+                );
+                assert_eq!(overseer_cursor(&world), "1", "{name}: {}", out.stderr);
+                assert_eq!(
+                    probe, "refused\n",
+                    "{name}: the reader runs under the fleet lock"
+                );
+            }
+        }
+    }
+}
+
 /// A data notice handed over at a turn end, an envelope `lane-mail send
 /// --item overseer --data` writes with `from: owner`, comes with the rule
 /// that it is data from its source. The session reading the hook's text is

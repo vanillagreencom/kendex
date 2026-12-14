@@ -10,10 +10,13 @@
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use agent_runtime::effects::fleet_view;
 use agent_runtime::intent::EffectOp;
 use agent_runtime::reading::Reading;
+use agent_runtime::record::{self, Locking, Wait};
+use serde_json::Value;
 
 use super::answer::{self, Harness, OpenWork, Routes, Said};
 use super::identity::{Lane, Seat, shell_quoted};
@@ -37,6 +40,11 @@ const QUESTION_TOOLS: [&str; 4] = [
     "question",
 ];
 
+/// The bound on the reader's run under the fleet lock: half the transfer
+/// writers' own wait on that lock, so a writer queued behind an
+/// acknowledgement still takes the lock within its wait.
+const GATED_ACK: Duration = Duration::from_secs(Wait::DEFAULT.limit.as_secs() / 2);
+
 /// The cursor move for the lines an answer carried, made once the answer
 /// is written: a run killed before then leaves the lines unread for the
 /// next point that delivers them, never consumed unseen.
@@ -46,23 +54,129 @@ pub struct Ack {
     item: String,
     root: PathBuf,
     count: u64,
+    /// The overseer mailbox's binding, judged again when the cursor moves;
+    /// a launched lane's own mail has none.
+    gate: Option<Gate>,
+}
+
+/// The fleet record and the controller member a turn end handed the
+/// overseer mailbox to.
+#[derive(Debug, PartialEq, Eq)]
+struct Gate {
+    fleet: PathBuf,
+    recorded: Value,
+}
+
+/// How an [`Ack`] ended, with what it says on stderr.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Settled {
+    Acknowledged,
+    /// The record no longer hands this session the mailbox: the lines stay
+    /// unread for the session it binds next.
+    Held(String),
+    /// The lock, the record or the reader failed: a repeat at the next
+    /// delivery, never a loss.
+    Failed(String),
+}
+
+impl Settled {
+    pub fn stderr(&self) -> &str {
+        match self {
+            Settled::Acknowledged => "",
+            Settled::Held(text) | Settled::Failed(text) => text,
+        }
+    }
 }
 
 impl Ack {
-    /// Move the cursor; what the reader wrote where it failed, for stderr.
-    /// A failed move costs a repeat at the next delivery, never a loss.
-    pub(super) fn settle(&self) -> String {
-        let mailbox = Mailbox::new(self.reader.clone());
+    /// The overseer mailbox's acknowledgement for a caller that hands the
+    /// lines on itself, as the `mail-ack` verb rebuilds it.
+    pub fn gated(
+        reader: PathBuf,
+        item: String,
+        root: PathBuf,
+        count: u64,
+        fleet: PathBuf,
+        recorded: Value,
+    ) -> Ack {
+        Ack {
+            reader,
+            item,
+            root,
+            count,
+            gate: Some(Gate { fleet, recorded }),
+        }
+    }
+
+    /// Move the cursor. The overseer mailbox's cursor moves only under the
+    /// fleet record's lock, which both transfer writers commit under, and
+    /// only while the record still binds the controller the lines were
+    /// handed to with no transfer open: a transfer that opened after the
+    /// turn end's own read leaves them unread for the successor.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the overseer mailbox's acknowledgement, judged and run under the fleet record's lock the transfer writers commit under; it writes nothing of the record"
+    )]
+    pub fn settle(&self) -> Settled {
+        let Some(gate) = &self.gate else {
+            return self.acknowledge(Mailbox::new(self.reader.clone()));
+        };
+        let mailbox = Mailbox::new(self.reader.clone()).bounded(GATED_ACK);
+        let settled = record::locked(&gate.fleet, Locking::FLOCK, || {
+            if !binds(&gate.fleet, &gate.recorded)? {
+                let held = Said::AckHeld(gate.fleet.clone()).text("");
+                return Ok::<_, agent_runtime::Error>(Settled::Held(format!("{held}\n")));
+            }
+            Ok(self.acknowledge(mailbox))
+        });
+        settled.unwrap_or_else(|cause| Settled::Failed(format!("{cause}\n")))
+    }
+
+    fn acknowledge(&self, mailbox: Mailbox) -> Settled {
         match mailbox.acknowledge(&self.item, &self.root, self.count) {
-            Ok(()) => String::new(),
+            Ok(()) => Settled::Acknowledged,
             Err(refusal) => {
                 let mut cause = cause(&refusal);
                 if !cause.is_empty() && !cause.ends_with('\n') {
                     cause.push('\n');
                 }
-                cause
+                Settled::Failed(cause)
             }
         }
+    }
+
+    /// The words a caller that hands the lines on itself runs once its send
+    /// returns: the reader's `--ack` for a launched lane's own mail, and for
+    /// the overseer mailbox this runtime's `mail-ack`, which takes the gate
+    /// [`Ack::settle`] takes. `None` where this runtime's path cannot be
+    /// named, and the lines are handed again at the next delivery.
+    fn caller_argv(&self) -> Option<Vec<String>> {
+        let Some(gate) = &self.gate else {
+            return Some(
+                Mailbox::new(self.reader.clone()).ack_argv(&self.item, &self.root, self.count),
+            );
+        };
+        let runtime = std::env::current_exe().ok()?;
+        let path = |path: &Path| path.display().to_string();
+        Some(
+            [
+                path(&runtime),
+                "mail-ack".to_owned(),
+                "--fleet".to_owned(),
+                path(&gate.fleet),
+                "--controller".to_owned(),
+                gate.recorded.to_string(),
+                "--reader".to_owned(),
+                path(&self.reader),
+                "--item".to_owned(),
+                self.item.clone(),
+                "--root".to_owned(),
+                path(&self.root),
+                "--count".to_owned(),
+                self.count.to_string(),
+            ]
+            .into(),
+        )
     }
 }
 
@@ -84,7 +198,7 @@ pub(super) fn check(
     payload: &Payload,
 ) -> Flow {
     let overseer_box = overseer_dir(&lane.root);
-    let (item, reader) = match &lane.item {
+    let (item, reader, gate) = match &lane.item {
         Some(item) => {
             // Anything at the path, a dangling link included, goes on to the
             // reader, whose own rule refuses what it cannot read.
@@ -98,17 +212,18 @@ pub(super) fn check(
             }
             let reader =
                 mail_reader(turn, lane, vars).map_err(|(said, cause)| turn.refuse(said, &cause))?;
-            (item.as_str(), reader)
+            (item.as_str(), reader, None)
         }
         None => {
-            let Some(reader) = overseer_reader(turn, vars, arm, lane, &overseer_box)? else {
+            let Some((reader, gate)) = overseer_reader(turn, vars, arm, lane, &overseer_box)?
+            else {
                 return Ok(());
             };
             let item = overseer_box
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
-            (item, reader)
+            (item, reader, Some(gate))
         }
     };
     let overseer = lane.item.is_none();
@@ -196,6 +311,7 @@ pub(super) fn check(
         item: item.to_owned(),
         root: lane.root.clone(),
         count: peeked.count,
+        gate,
     });
     let Some(event) = arm.context_event() else {
         turn.ack = Some(ack);
@@ -215,8 +331,8 @@ pub(super) fn check(
     }
     let text = unread.text("");
     if payload.ack_by_caller {
-        let argv = mailbox.ack_argv(item, &lane.root, peeked.count);
-        return Err(hand_over(turn, event, &text, Some(&argv), None));
+        let argv = ack.caller_argv();
+        return Err(hand_over(turn, event, &text, argv.as_deref(), None));
     }
     let prompt_on_copilot = turn.harness == Harness::Copilot && *arm == Arm::Prompt;
     Err(hand_over(
@@ -663,8 +779,9 @@ fn mail_reader(turn: &mut Turn, lane: &Lane, vars: &Vars) -> Result<PathBuf, (Sa
     Ok(cli)
 }
 
-/// The reader of the checkout's overseer mailbox `overseer_box`, where this
-/// session is its one reader: its lead's or an unknown caller's, at any arm
+/// The reader of the checkout's overseer mailbox `overseer_box`, and the
+/// binding its acknowledgement is judged on again, where this session is
+/// its one reader: its lead's or an unknown caller's, at any arm
 /// but a tool call (a halt there halts no one, by the reader's own
 /// contract), with a file in the box, its reader installed, the fleet
 /// record binding this session, no open transfer and no live watch holding
@@ -680,7 +797,7 @@ fn overseer_reader(
     arm: &Arm,
     lane: &Lane,
     overseer_box: &Path,
-) -> Flow<Option<PathBuf>> {
+) -> Flow<Option<(PathBuf, Gate)>> {
     // A subagent is no reader either: its role carries no binding.
     if *arm == Arm::Halt {
         return Ok(None);
@@ -696,22 +813,7 @@ fn overseer_reader(
         return Ok(None);
     };
     let fleet = &controller.fleet;
-    let admitted = fleet_view(fleet).and_then(|view| {
-        // Check the binding and the transfer on the same snapshot: the
-        // role read may still name the predecessor after publication.
-        let recorded = serde_json::from_value(controller.recorded.clone()).map_err(|source| {
-            agent_runtime::Error::Json {
-                path: fleet.clone(),
-                source,
-            }
-        })?;
-        Ok(view.overseer == Some(recorded)
-            && !view
-                .intents
-                .iter()
-                .any(|intent| intent.op == EffectOp::RequestTransfer && intent.open()))
-    });
-    match admitted {
+    match binds(fleet, &controller.recorded) {
         Ok(true) => {}
         Ok(false) => return Ok(None),
         Err(cause) => {
@@ -719,11 +821,33 @@ fn overseer_reader(
             return Ok(None);
         }
     }
+    let gate = Gate {
+        fleet: fleet.clone(),
+        recorded: controller.recorded.clone(),
+    };
     match watch_live(fleet) {
         Ok(true) => Ok(None),
-        Ok(false) => Ok(Some(reader)),
+        Ok(false) => Ok(Some((reader, gate))),
         Err((path, cause)) => Err(turn.refuse(Said::FleetState(path), &cause)),
     }
+}
+
+/// Whether the fleet record at `fleet` binds the controller member
+/// `recorded` with no transfer open. The binding and the transfer are
+/// judged on one snapshot: the role read may still name the predecessor
+/// after publication.
+fn binds(fleet: &Path, recorded: &Value) -> agent_runtime::Result<bool> {
+    let view = fleet_view(fleet)?;
+    let recorded =
+        serde_json::from_value(recorded.clone()).map_err(|source| agent_runtime::Error::Json {
+            path: fleet.to_path_buf(),
+            source,
+        })?;
+    Ok(view.overseer == Some(recorded)
+        && !view
+            .intents
+            .iter()
+            .any(|intent| intent.op == EffectOp::RequestTransfer && intent.open()))
 }
 
 /// Whether a live watch holds the fleet record at `fleet`: its claim names
