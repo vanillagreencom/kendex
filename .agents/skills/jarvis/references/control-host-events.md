@@ -34,6 +34,10 @@ cursor: {"side":"consumer","roots":{}}
 
 ## Delivery
 
+An owner answer or overseer mail on a declared host reaches Jarvis's inbox within two minutes when both host passes take at most 30 seconds each, the inbox write takes at most 10 seconds, and loop dispatch adds at most 5 seconds in total. This includes the remainder of a pass that already read the mailbox, the next pass, and the default 15-second `JARVIS_WAKE_SETTLE_SECS`. That leaves at most 30 seconds to pause after a host pass finishes.
+
+A longer settle setting adds its extra time. An unreachable host, a failed pass or inbox write, or mail waiting for another batch can exceed the bound. The bound ends at the inbox write, not when the session reads it.
+
 The loop reads its own home's relay through the sibling Slack command `listen --status --root HOME`.
 
 - It emits `EVENT relay-down` on an unhealthy reading and `EVENT relay-up` when a later reading is `ok`.
