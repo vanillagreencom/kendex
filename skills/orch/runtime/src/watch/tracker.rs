@@ -978,6 +978,9 @@ pub enum TerminalState {
 pub(crate) enum VerdictUnread {
     Cause(&'static str),
     Linear(Error),
+    /// A Verifying primary's checklist for the named delivery did not
+    /// resolve ([`boxes::automatic_checklist`]): its cause.
+    Checklist(String),
     Carried {
         target: (&'static str, String),
         tracker: String,
@@ -991,6 +994,13 @@ impl VerdictUnread {
         let linear_target;
         let (target, tracker, source, cause, detail) = match self {
             Self::Cause(cause) => (("item", lane_item), tracker, source, *cause, None),
+            Self::Checklist(cause) => (
+                ("item", lane_item),
+                tracker,
+                source,
+                "checklist-unread",
+                Some(cause.clone()),
+            ),
             Self::Linear(error) => {
                 linear_target = linear_verdict_target(error);
                 (
@@ -1002,7 +1012,7 @@ impl VerdictUnread {
                     tracker,
                     source,
                     linear_verdict_cause(error),
-                    Some(error),
+                    Some(error.to_string()),
                 )
             }
             Self::Carried {
@@ -1015,10 +1025,9 @@ impl VerdictUnread {
                 tracker.as_str(),
                 "carried",
                 *cause,
-                detail.as_deref(),
+                detail.as_deref().map(ToString::to_string),
             ),
         };
-        let detail = detail.map(ToString::to_string);
         let mut fields = vec![
             target,
             ("tracker", tracker),
@@ -1052,56 +1061,35 @@ fn linear_verdict_cause(error: &Error) -> &'static str {
     }
 }
 
-pub(super) enum RunningVerdict {
-    Terminal,
+/// A lane's assignment as the watch's finished close and the close's
+/// assignment check read it: the primary item and every carried item.
+pub(crate) enum Assignment {
+    Completed,
+    Canceled,
+    /// The primary reads Verifying with no open branch box on its
+    /// effective checklist, and every carried item ended.
     Verifying,
     Open,
+}
+
+/// The named delivery a Verifying primary's checklist is read for.
+pub(crate) struct VerifyingClose<'a> {
+    pub reads: &'a ReadSettings,
+    /// The state directory the fleet's Triage approvals are read under.
+    pub state_dir: &'a Path,
+    pub delivery: &'a state::DeliveryKey,
 }
 
 pub(super) fn running_verdict(
     reads: &ReadSettings,
     gh: &Path,
     lane: &Lane,
-    allow_verifying: bool,
-) -> Result<RunningVerdict> {
+    verifying: Option<&VerifyingClose<'_>>,
+) -> Result<Assignment> {
     let recorded = lane.tracker.as_deref().filter(|word| !word.is_empty());
     let tracker = tracker_of(recorded, &lane.item);
     let read = CloseRead::new(reads, lane, tracker == "linear", &CloseMode::Close);
-    let judge = || {
-        match assignment_verdict(&read, gh, lane, tracker, lane.repo.as_deref())? {
-            TerminalState::Completed | TerminalState::Canceled => {
-                return Ok(RunningVerdict::Terminal);
-            }
-            TerminalState::Open => {}
-        }
-        if allow_verifying && tracker == "linear" {
-            let node = read.primary_node().map_err(VerdictUnread::Linear)?;
-            if node.state.kind == "started"
-                && !node.state.name.is_empty()
-                && node.state.name
-                    == read
-                        .linear
-                        .roles()
-                        .map_err(VerdictUnread::Linear)?
-                        .states
-                        .verifying
-            {
-                let description = match &node.description {
-                    Nullable::Present(description) => description,
-                    Nullable::Null => "",
-                    Nullable::Absent => return Err(VerdictUnread::Cause("no-description")),
-                };
-                if open_branch_boxes(reads, description)
-                    .map_err(VerdictUnread::Cause)?
-                    .is_empty()
-                {
-                    return Ok(RunningVerdict::Verifying);
-                }
-            }
-        }
-        Ok(RunningVerdict::Open)
-    };
-    judge().map_err(|error: VerdictUnread| {
+    assignment_verdict(&read, gh, lane, tracker, lane.repo.as_deref(), verifying).map_err(|error| {
         error.refusal(
             &lane.item,
             tracker,
@@ -1114,17 +1102,26 @@ pub(super) fn running_verdict(
     })
 }
 
+/// The primary's verdict stands only where every carried item ended. An
+/// open primary counts as [`Assignment::Verifying`] only under `verifying`.
 pub(crate) fn assignment_verdict(
     read: &CloseRead<'_>,
     gh: &Path,
     lane: &Lane,
     tracker: &str,
     repo: Option<&str>,
-) -> std::result::Result<TerminalState, VerdictUnread> {
-    let primary = lane_verdict(read, gh, lane, tracker, repo, false)?;
-    if primary == TerminalState::Open {
-        return Ok(primary);
-    }
+    verifying: Option<&VerifyingClose<'_>>,
+) -> std::result::Result<Assignment, VerdictUnread> {
+    let primary = match lane_verdict(read, gh, lane, tracker, repo, false)? {
+        TerminalState::Completed => Assignment::Completed,
+        TerminalState::Canceled => Assignment::Canceled,
+        TerminalState::Open => match verifying {
+            Some(gate) if tracker == "linear" && only_post_merge_left(read, lane, gate)? => {
+                Assignment::Verifying
+            }
+            Some(_) | None => return Ok(Assignment::Open),
+        },
+    };
     for carried in &lane.carried {
         let tracker = tracker_of(carried.tracker.as_deref(), &carried.item);
         let unread = |target, cause, detail: Option<Error>| VerdictUnread::Carried {
@@ -1163,10 +1160,44 @@ pub(crate) fn assignment_verdict(
             _ => return Err(unread(carried_item(), "tracker-unknown", None)),
         };
         if !ended {
-            return Ok(TerminalState::Open);
+            return Ok(Assignment::Open);
         }
     }
     Ok(primary)
+}
+
+/// The primary reads the team's Verifying state and its effective checklist
+/// for the named delivery, the approved mirror's where one applies, holds no
+/// open branch box: only post-merge work is left.
+fn only_post_merge_left(
+    read: &CloseRead<'_>,
+    lane: &Lane,
+    gate: &VerifyingClose<'_>,
+) -> std::result::Result<bool, VerdictUnread> {
+    let node = read.primary_node().map_err(VerdictUnread::Linear)?;
+    if node.state.kind != "started" || node.state.name.is_empty() {
+        return Ok(false);
+    }
+    let roles = read.linear.roles().map_err(VerdictUnread::Linear)?;
+    if node.state.name != roles.states.verifying {
+        return Ok(false);
+    }
+    let own = match &node.description {
+        Nullable::Present(description) => description.as_str(),
+        Nullable::Null => "",
+        Nullable::Absent => return Err(VerdictUnread::Cause("no-description")),
+    };
+    let checklist = boxes::automatic_checklist(
+        gate.state_dir,
+        gate.reads,
+        &lane.item,
+        Some(gate.delivery),
+        own,
+    )
+    .map_err(VerdictUnread::Checklist)?;
+    Ok(open_branch_boxes(gate.reads, &checklist.description)
+        .map_err(VerdictUnread::Cause)?
+        .is_empty())
 }
 
 /// One lane's item judged for the close (`close-lane`): its retained pull

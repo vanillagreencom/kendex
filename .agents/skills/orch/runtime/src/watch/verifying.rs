@@ -1179,10 +1179,19 @@ fn judge_with_merge(
     now: u64,
     read: &mut BTreeMap<String, Value>,
 ) -> Result<Item> {
-    let approval = if issue_repo.is_none() {
+    let boxes::Checklist {
+        approval,
+        description,
+    } = if issue_repo.is_none() {
         let delivery = merge.sole_delivery();
-        match boxes::automatic_checklist(&ctx.settings, &item.id, delivery.as_ref()) {
-            Ok(approval) => approval,
+        match boxes::automatic_checklist(
+            &ctx.settings.state_dir,
+            &ctx.settings.reads,
+            &item.id,
+            delivery.as_ref(),
+            &item.description,
+        ) {
+            Ok(checklist) => checklist,
             Err(cause) if cause == boxes::SHARED_MIRROR => {
                 return Ok(Item::Read {
                     lines: vec![format!("verifying {} cause={cause}", item.id)],
@@ -1196,18 +1205,12 @@ fn judge_with_merge(
             Err(cause) => return Ok(Item::Unparsed { cause }),
         }
     } else {
-        None
+        boxes::Checklist {
+            approval: None,
+            description: (&*item.description).into(),
+        }
     };
-    let approved = match approval
-        .as_ref()
-        .map(|scope| scope.description(&ctx.settings, &item.id))
-        .transpose()
-    {
-        Ok(description) => description,
-        Err(cause) => return Ok(Item::Unparsed { cause }),
-    };
-    let description = approved.as_deref().unwrap_or(&item.description);
-    let (parsed, evidence) = match parse(&ctx.settings.reads, description, &[])? {
+    let (parsed, evidence) = match parse(&ctx.settings.reads, &description, &[])? {
         Ok(parsed) => parsed,
         Err(cause) => return Ok(Item::Unparsed { cause }),
     };

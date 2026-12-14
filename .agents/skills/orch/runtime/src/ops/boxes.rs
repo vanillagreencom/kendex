@@ -7,6 +7,7 @@
 //! confirmed close reports the remaining boxes. A post-merge box the
 //! verification duty reads met completes through the same command.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,7 +18,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::settings::Settings;
+use crate::settings::{ReadSettings, Settings};
 use crate::state;
 use crate::verify::wire::{Nullable, PageInfo, Pull};
 use crate::watch::tracker::{Linear, Quota};
@@ -62,15 +63,39 @@ pub fn approved_checklist(
     settings: &Settings,
     item: &str,
 ) -> std::result::Result<Option<ApprovedChecklist>, String> {
-    checklist(settings, item, ChecklistCompletion::Manual)
+    checklist(&settings.state_dir, item, ChecklistCompletion::Manual)
 }
 
-pub(crate) fn automatic_checklist(
-    settings: &Settings,
+/// The Done-when checklist an automatic completion of `item` reads for
+/// `delivery`, shared by the close, the verification duty and the watch's
+/// finished close.
+pub(crate) struct Checklist<'a> {
+    /// The verified Triage approval whose mirror holds the checklist.
+    pub approval: Option<ApprovedChecklist>,
+    /// The approved mirror's description, else the item's own.
+    pub description: Cow<'a, str>,
+}
+
+/// `own` is the item's own description, the checklist where no verified
+/// approval mirrors it. `Err` is the cause of an approval or mirror read
+/// that did not answer, [`SHARED_MIRROR`] where the delivery is not this
+/// item's alone.
+pub(crate) fn automatic_checklist<'a>(
+    state_dir: &Path,
+    reads: &ReadSettings,
     item: &str,
     delivery: Option<&state::DeliveryKey>,
-) -> std::result::Result<Option<ApprovedChecklist>, String> {
-    checklist(settings, item, ChecklistCompletion::Automatic(delivery))
+    own: &'a str,
+) -> std::result::Result<Checklist<'a>, String> {
+    let approval = checklist(state_dir, item, ChecklistCompletion::Automatic(delivery))?;
+    let description = match &approval {
+        Some(approval) => Cow::Owned(approval.description_in(state_dir, reads, item)?),
+        None => Cow::Borrowed(own),
+    };
+    Ok(Checklist {
+        approval,
+        description,
+    })
 }
 
 enum ChecklistCompletion<'a> {
@@ -83,11 +108,11 @@ enum ChecklistCompletion<'a> {
     reason = "read the same durable fleet Triage approval used by launch before resolving completion"
 )]
 fn checklist(
-    settings: &Settings,
+    state_dir: &Path,
     item: &str,
     completion: ChecklistCompletion<'_>,
 ) -> std::result::Result<Option<ApprovedChecklist>, String> {
-    let path = state::item_path(&settings.state_dir, state::FLEET_KEY);
+    let path = state::item_path(state_dir, state::FLEET_KEY);
     let snapshot = state::load(&path).map_err(|error| error.to_string())?;
     let Some(snapshot) = snapshot else {
         return Ok(None);
@@ -266,11 +291,16 @@ impl ApprovedChecklist {
         Ok(file.display().to_string())
     }
 
-    fn read(&self, settings: &Settings, item: &str) -> std::result::Result<Value, String> {
-        let run = RunDir::create(&settings.state_dir).map_err(|error| error.to_string())?;
+    fn read(
+        &self,
+        state_dir: &Path,
+        reads: &ReadSettings,
+        item: &str,
+    ) -> std::result::Result<Value, String> {
+        let run = RunDir::create(state_dir).map_err(|error| error.to_string())?;
         let file = self.write(&run)?;
         let out = run_linear(
-            settings,
+            reads,
             "approved-checklist",
             &["issues", "get", item, "--approved-triage-file", &file],
         )
@@ -286,7 +316,16 @@ impl ApprovedChecklist {
         settings: &Settings,
         item: &str,
     ) -> std::result::Result<String, String> {
-        self.read(settings, item)?["description"]
+        self.description_in(&settings.state_dir, &settings.reads, item)
+    }
+
+    fn description_in(
+        &self,
+        state_dir: &Path,
+        reads: &ReadSettings,
+        item: &str,
+    ) -> std::result::Result<String, String> {
+        self.read(state_dir, reads, item)?["description"]
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| "approved-triage-checklist-unread".to_owned())
@@ -297,7 +336,7 @@ impl ApprovedChecklist {
         settings: &Settings,
         item: &str,
     ) -> std::result::Result<(), String> {
-        if self.read(settings, item)?["completion_state"] != "Done" {
+        if self.read(&settings.state_dir, &settings.reads, item)?["completion_state"] != "Done" {
             return Err(CHECKLIST_OPEN.to_owned());
         }
         Ok(())
@@ -418,7 +457,7 @@ fn numbering(
         return Err(BoundaryUnread);
     }
     let out = run_linear(
-        settings,
+        &settings.reads,
         "description-history",
         &["issues", "description-history", item],
     )
@@ -636,7 +675,7 @@ pub(crate) fn complete_reading(
         args.extend(["--post-merge-at", at]);
     }
     args.extend(["--done-when-met", &number, "--evidence-file", &file]);
-    match run_linear(settings, "complete", &args) {
+    match run_linear(&settings.reads, "complete", &args) {
         Ok(out) if out.status.success() => {
             ReadingCompletion::Known(format!("boxes-ticked by=watch boxes={number}"))
         }
@@ -747,7 +786,7 @@ fn settle(
         "--variables",
         variables.as_str(),
     ];
-    let got = match run_linear(settings, "get", &read) {
+    let got = match run_linear(&settings.reads, "get", &read) {
         Ok(out) if out.status.success() => serde_json::from_slice::<Got>(&out.stdout).ok(),
         Ok(_) | Err(_) => None,
     };
@@ -755,8 +794,18 @@ fn settle(
         return unsettled("boxes-unticked cause=item-unread");
     };
     let delivery = state::DeliveryKey::pull(merged.repo, merged.pr);
-    let approval = match automatic_checklist(settings, item, Some(&delivery)) {
-        Ok(approval) => approval,
+    let own = issue.description.unwrap_or_default();
+    let Checklist {
+        approval,
+        description,
+    } = match automatic_checklist(
+        &settings.state_dir,
+        &settings.reads,
+        item,
+        Some(&delivery),
+        &own,
+    ) {
+        Ok(checklist) => checklist,
         Err(mut cause) => {
             if cause == SHARED_MIRROR {
                 let manual = approved_checklist(settings, item).and_then(|scope| {
@@ -772,13 +821,6 @@ fn settle(
             }
             return unsettled(&format!("boxes-unticked cause={cause}"));
         }
-    };
-    let description = match &approval {
-        Some(approval) => match approval.description(settings, item) {
-            Ok(description) => description,
-            Err(cause) => return unsettled(&format!("boxes-unticked cause={cause}")),
-        },
-        None => issue.description.unwrap_or_default(),
     };
     let open = match crate::watch::verifying::open_branch_boxes(&settings.reads, &description) {
         Ok(open) => open,
@@ -914,7 +956,7 @@ fn settle(
         }
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match run_linear(settings, "complete", &args) {
+    match run_linear(&settings.reads, "complete", &args) {
         Ok(out) if out.status.success() => {
             let ticked = format!(
                 "boxes-ticked by=close cause={} boxes={}",
@@ -1011,7 +1053,7 @@ pub(crate) enum Supersession {
 
 pub(crate) fn retry_supersession(settings: &Settings, item: &str) -> Supersession {
     match run_linear(
-        settings,
+        &settings.reads,
         "retry-supersession",
         &["issues", "complete", item, "--retry-supersession"],
     ) {
@@ -1080,7 +1122,7 @@ fn post_comment(settings: &Settings, run: &RunDir, item: &str, text: &str) -> &'
     }
     let file = file.display().to_string();
     match run_linear(
-        settings,
+        &settings.reads,
         "comment",
         &["comments", "create", item, "--body-file", &file],
     ) {
@@ -1108,18 +1150,11 @@ fn post_comment(settings: &Settings, run: &RunDir, item: &str, text: &str) -> &'
     reason = "the tracker calls for a merged item's boxes through the one runner: the close's item read, a completion and one comment"
 )]
 fn run_linear(
-    settings: &Settings,
+    reads: &ReadSettings,
     operation: &'static str,
     args: &[&str],
 ) -> agent_runtime::Result<std::process::Output> {
-    host::run_tagged(
-        TAG,
-        "linear",
-        &settings.reads.tracker_cli,
-        operation,
-        args,
-        BOUND,
-    )
+    host::run_tagged(TAG, "linear", &reads.tracker_cli, operation, args, BOUND)
 }
 
 /// The completion's own input files under the state directory, removed
