@@ -256,7 +256,13 @@ fn verdict(
             lane,
             &who.tracker,
             who.repo.as_deref(),
+            None,
         )
+        .map(|assignment| match assignment {
+            tracker::Assignment::Completed => TerminalState::Completed,
+            tracker::Assignment::Canceled => TerminalState::Canceled,
+            tracker::Assignment::Verifying | tracker::Assignment::Open => TerminalState::Open,
+        })
     } else {
         tracker::lane_verdict(
             read,

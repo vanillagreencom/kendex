@@ -58,7 +58,7 @@ use super::lanes::{
     Counters, HandoffReading, Pass, STATE_UNREAD, clear, counters_of, doc_of, fail, handoff_places,
     lane_name, set, standing_record, step_of, validation_runs_of,
 };
-use super::tracker::{self, QUOTA_ROW, Quota, TerminalState};
+use super::tracker::{self, Assignment, QUOTA_ROW, Quota};
 use crate::marker;
 use crate::ops::CLOUD_KIND;
 use crate::settings;
@@ -4293,19 +4293,38 @@ pub(super) fn close_finished(
         ));
     };
     let held = held_full_close(pass, lane);
-    let delivery = if held.is_none() {
+    // The default close admits its intent before it settles the boxes, so
+    // a failed box read leaves its `Ended("merged")` close held while the
+    // item stays Verifying: that close resumes as it was asked.
+    let merged_hold = held.as_ref().is_some_and(|held| {
+        held.close_completion.is_none()
+            && matches!(&held.close, Some(state::CloseGround::Ended { source }) if source == "merged")
+    });
+    let merge = if held.is_none() || merged_hold {
         match finished_merge(pass.baseline, lane) {
             FinishedMerge::Eligible(delivery) => Some(delivery),
-            FinishedMerge::Undated => {
+            FinishedMerge::Undated if held.is_none() => {
                 defer(out, told);
                 return None;
             }
-            FinishedMerge::None => None,
+            FinishedMerge::Undated | FinishedMerge::None => None,
         }
     } else {
         None
     };
-    let reason = if let Some(held) = held {
+    // The named delivery whose close-out is proved on a hosted lane: only
+    // then may a Verifying item's lane close.
+    let mut verifying = None;
+    let mut reason = if let Some(held) = &held {
+        if let Some(delivery) = merge.filter(|_| host_of(lane) != "local")
+            && let Ok(caps) = hosts.of(lane)
+            && matches!(
+                named_work_left(lane, pass, &caps, delivery),
+                Some(Answer::Gone)
+            )
+        {
+            verifying = Some(delivery);
+        }
         if held.close_completion.is_some()
             || matches!(held.close, Some(state::CloseGround::Terminal { .. }))
         {
@@ -4313,12 +4332,12 @@ pub(super) fn close_finished(
         } else {
             "held"
         }
-    } else if let Some(delivery) = delivery {
+    } else if let Some(delivery) = merge {
         let caps = hosts.of(lane).ok()?;
-        let left = if !delivery.recover_close_out
+        let legacy_exit = !delivery.recover_close_out
             && row == "lane-exited"
-            && !lane.extra.contains_key(state::LAUNCH_ATTEMPT)
-        {
+            && !lane.extra.contains_key(state::LAUNCH_ATTEMPT);
+        let left = if legacy_exit {
             work_left(lane, pass, &caps)
         } else {
             named_work_left(lane, pass, &caps, delivery)
@@ -4351,7 +4370,11 @@ pub(super) fn close_finished(
                 defer(out, told);
                 return None;
             }
-            Answer::Gone => {}
+            Answer::Gone => {
+                if !legacy_exit && host_of(lane) != "local" {
+                    verifying = Some(delivery);
+                }
+            }
             Answer::Unreadable { cause } => {
                 let cause = format!("worktree-read-failed item={} cause={cause}", lane.item);
                 fail(out, cause.clone());
@@ -4373,9 +4396,18 @@ pub(super) fn close_finished(
             defer(out, told);
             return None;
         }
-        match tracker::running_verdict(pass.hosted.reads, pass.hosted.gh, lane) {
-            Ok(TerminalState::Completed | TerminalState::Canceled) => {}
-            Ok(TerminalState::Open) => {
+        let key = verifying.map(|delivery| state::DeliveryKey::pull(delivery.repo, delivery.pr));
+        let gate = key.as_ref().map(|delivery| tracker::VerifyingClose {
+            reads: pass.hosted.reads,
+            state_dir: pass.state_dir,
+            delivery,
+        });
+        match tracker::running_verdict(pass.hosted.reads, pass.hosted.gh, lane, gate.as_ref()) {
+            Ok(Assignment::Completed | Assignment::Canceled) => {}
+            // Default close rechecks the named merge and close-out without
+            // requiring verification to have ended the item.
+            Ok(Assignment::Verifying) => reason = "finished-verifying",
+            Ok(Assignment::Open) => {
                 defer(out, told);
                 return None;
             }
@@ -4392,6 +4424,11 @@ pub(super) fn close_finished(
             }
         }
     }
+    let delivery = match reason {
+        "finished" => merge,
+        "finished-verifying" => verifying,
+        _ => None,
+    };
     let closed = close_once(pass, lane, reason, delivery, out)?;
     say_closed(&lane.item, &closed, out);
     match closed {

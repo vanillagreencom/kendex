@@ -8481,6 +8481,363 @@ fn a_merged_hosted_lane_whose_work_left_nothing_on_its_host_is_closed_at_lane_ex
     assert!(std::fs::metadata(marker("KEN-1")).is_err());
 }
 
+#[test]
+fn a_finished_hosted_lane_closes_when_only_post_merge_work_remains() {
+    if !isolated_row("a_finished_hosted_lane_closes_when_only_post_merge_work_remains") {
+        return;
+    }
+    const ITEM: &str = "KEN-42";
+    const CARRIED: &str = "KEN-43";
+    const POST: &str = "## Done when\n\n- [ ] Post-merge: check the release; Where: fleet log; Why after merge: needs the release; Trigger: merge; Deadline: +72h\n";
+    const VERIFYING: &str = "Checking";
+    const CURRENT: (bool, u64) = (true, 7);
+    const DEFAULT: Option<Option<&str>> = Some(None);
+    const TERMINAL: Option<Option<&str>> = Some(Some("if-terminal"));
+    /// One row: the primary's state name and own description, the approved
+    /// mirror's description where a verified Triage approval holds the
+    /// checklist, a carried item's state, the close-out stamp's attempt and
+    /// pull request, how the tracker answers (`box-read-fails-once`: the
+    /// close's box read fails on the first close, which leaves its intent
+    /// held), and the close mode asked, `None` where none is.
+    struct Row<'a> {
+        case: &'a str,
+        name: &'a str,
+        own: &'a str,
+        mirror: Option<&'a str>,
+        carried: Option<&'a str>,
+        proof: (bool, u64),
+        read: &'a str,
+        exited: bool,
+        expected: Option<Option<&'a str>>,
+    }
+    let with_branch = format!("{POST}- [ ] check branch\n");
+    let row = |case, name, own, expected| Row {
+        case,
+        name,
+        own,
+        mirror: None,
+        carried: None,
+        proof: CURRENT,
+        read: "ok",
+        exited: false,
+        expected,
+    };
+    for row in [
+        row("post-merge only", VERIFYING, POST, DEFAULT),
+        row("branch box", VERIFYING, &with_branch, None),
+        row("other open state", "In Progress", POST, None),
+        Row {
+            read: "failed",
+            ..row("failed read", VERIFYING, POST, None)
+        },
+        Row {
+            read: "quota",
+            ..row("quota hold", VERIFYING, POST, None)
+        },
+        Row {
+            proof: (false, 7),
+            ..row("other attempt", VERIFYING, POST, None)
+        },
+        Row {
+            proof: (true, 8),
+            ..row("other pull", VERIFYING, POST, None)
+        },
+        row("terminal", "Done", "", TERMINAL),
+        Row {
+            exited: true,
+            ..row("exited", VERIFYING, POST, DEFAULT)
+        },
+        Row {
+            carried: Some("started"),
+            ..row("carried open", VERIFYING, POST, None)
+        },
+        Row {
+            mirror: Some(POST),
+            ..row("mirror post-merge only", VERIFYING, &with_branch, DEFAULT)
+        },
+        Row {
+            mirror: Some(&with_branch),
+            ..row("mirror branch box", VERIFYING, POST, None)
+        },
+        // A carried item takes the delivery from the approved item alone:
+        // only a manual completion reads its mirror, and the lane waits
+        // without a failure.
+        Row {
+            mirror: Some(POST),
+            carried: Some("completed"),
+            ..row("shared mirror", VERIFYING, POST, None)
+        },
+        Row {
+            read: "box-read-fails-once",
+            ..row("held close resumes", VERIFYING, POST, DEFAULT)
+        },
+    ] {
+        let case = row.case;
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let fleet = Fleet::new(&server);
+        let (world, host) = HostedWorld::ssh(dir.path(), &server, &fleet, &[ITEM]);
+        let mut group = Some(host.lead(ITEM, "codex"));
+        let root = host.lane_root(ITEM);
+        let (mut lane, pane) = if row.exited {
+            drop(group.take());
+            hosted_pane_lane(&server, ITEM, "gh-1", dir.path())
+        } else {
+            let pane = server.open_window(
+                "gh-1",
+                dir.path(),
+                "printf '%s\\n' '› complete' '› Type a prompt'; exec bash --norc --noprofile",
+            );
+            await_drawn(&server, &pane, "Type a prompt");
+            let mut lane = hosted_lane(dir.path(), ITEM, "gh-1", root.to_str().unwrap());
+            lane["launch"] = json!({"pane": pane, "server": server.pid});
+            (lane, pane)
+        };
+        lane["harness"] = json!("codex");
+        lane["mail_root"] = json!(root);
+        lane["repo"] = json!("o/r");
+        lane["tracker"] = json!("linear");
+        lane["session_since"] = json!(MERGED_CLOSE_SESSION);
+        lane["launch_attempt"] = json!(close_out_attempt(ITEM));
+        if row.carried.is_some() {
+            lane["carried"] =
+                json!([{"item": CARRIED, "tracker": "linear", "at": MERGED_CLOSE_SESSION}]);
+        }
+        let approval = json!({
+            "kind": "approved", "ask": "ask-id", "answer": "answer-id",
+            "body": "Approved work", "repo": "o/r", "number": 42,
+            "verification": {"actor": "maintainer", "kind": "user", "digest": "a".repeat(64)}
+        });
+        if row.mirror.is_some() {
+            // The pull request the lane submitted makes the delivery its
+            // item's alone, as the automatic completion requires.
+            lane["pending_pr"] = json!({"repo": "o/r", "pr": 7});
+        }
+        fleet.set_lanes(vec![lane]);
+        if row.mirror.is_some() {
+            let mut stored = fleet.runner.fleet();
+            stored["triage_decisions"] = json!({ITEM: {
+                "phase": "verified", "uuid": "triage-issue", "launch": approval
+            }});
+            fleet.runner.write_fleet(&stored);
+        }
+        let state_dir = host.clone_of(ITEM).join("tmp");
+        let record = state::item_path(&state_dir, ITEM);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let stamp = state::CloseOutStamp {
+            closed_out_at: MERGED_CLOSE_AT.to_owned(),
+            close_out_delivery: Some(state::BoxDelivery {
+                repo: "o/r".into(),
+                pr: row.proof.1,
+            }),
+            close_out_attempt: Some(close_out_attempt(if row.proof.0 { ITEM } else { "KEN-41" })),
+        };
+        std::fs::write(&record, serde_json::to_vec(&stamp).unwrap()).unwrap();
+        let item_file = state::item_dir(fleet.runner.state_dir(), ITEM).join("notes.md");
+        std::fs::create_dir_all(item_file.parent().unwrap()).unwrap();
+        std::fs::write(&item_file, "notes\n").unwrap();
+        let mut answers = merged_close_answers();
+        if row.mirror.is_some() {
+            let binding = json!({
+                "uuid": "triage-issue", "ask": "ask-id", "answer": "answer-id",
+                "digest": "a".repeat(64)
+            });
+            answers["repos/o/r/pulls/7"]["body"]["body"] =
+                json!(format!("Approved Triage checklist: {binding}\n"));
+        }
+        world.plant_gh(answers);
+        let tracker_dir = world.plant_linear(&[ITEM], row.own, None);
+        std::fs::write(
+            tracker_dir.join("workflow-roles.env"),
+            "LINEAR_TEAM=KEN\nLINEAR_STATE_VERIFYING=Checking\n",
+        )
+        .unwrap();
+        let replies = tracker_dir.join("linear.json");
+        let mut issues: Value = serde_json::from_slice(&std::fs::read(&replies).unwrap()).unwrap();
+        let tracker_state = json!({"name": row.name, "type": if row.name == "Done" { "completed" } else { "started" }});
+        issues["issues bulk-get"]["body"]["issues"]["nodes"][0]["state"] = tracker_state.clone();
+        issues["graphql BoxItem"]["body"]["issue"]["state"] = tracker_state;
+        if let Some(kind) = row.carried {
+            issues["issues bulk-get"]["body"]["issues"]["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"identifier": CARRIED, "description": "", "state": {"type": kind, "name": "In Progress"}}));
+        }
+        if let Some(mirror) = row.mirror {
+            issues["issues get"] =
+                json!({"body": {"description": mirror, "completion_state": "Done"}});
+            issues["issues complete"] = json!({"body": {}});
+        }
+        if row.read == "failed" {
+            issues["issues bulk-get"] = json!({"exit": 1});
+        }
+        let box_item = issues["graphql BoxItem"].clone();
+        if row.read == "box-read-fails-once" {
+            issues["graphql BoxItem"] = json!({"exit": 1});
+        }
+        std::fs::write(&replies, issues.to_string()).unwrap();
+
+        let entry = world.scripts.join(hosted::ORCH_RUNTIME);
+        let real = entry.with_extension("real");
+        let asked = dir.path().join("asked.json");
+        let answered = dir.path().join("answered.json");
+        std::fs::rename(&entry, &real).unwrap();
+        write_executable(
+            &entry,
+            format!(
+                "#!/usr/bin/env python3\nfrom pathlib import Path\nimport subprocess, sys\n\
+                 Path({asked:?}).write_bytes(Path(sys.argv[-1]).read_bytes())\n\
+                 result = subprocess.run([{real:?}, *sys.argv[1:]], stdout=subprocess.PIPE)\n\
+                 Path({answered:?}).write_bytes(result.stdout)\n\
+                 sys.stdout.buffer.write(result.stdout)\n\
+                 sys.exit(result.returncode)\n",
+            ),
+        );
+        let tracker = tracker_dir.join("linear.sh");
+        lane_driver!(
+            server,
+            fleet,
+            readers,
+            driver,
+            &[("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap())]
+        );
+        driver.scripts = world.scripts.clone();
+        driver.gh = world.gh();
+        driver.baseline.apply(Change::Set {
+            kind: "merged".into(),
+            identity: ITEM.into(),
+            value: dated_close_merge("o/r#7"),
+        });
+        if row.read == "quota" {
+            driver.baseline.apply(Change::Set {
+                kind: "tracker-quota".into(),
+                identity: "fleet".into(),
+                value: json!({"limit": "requests", "status": "future", "reset": clock::iso_utc(driver.now + 7200), "reset_epoch": driver.now + 7200}).to_string(),
+            });
+        }
+        let state = fleet.read();
+        assert!(
+            event_lines(&driver.pass(&state)).is_empty(),
+            "{case}: {pane}"
+        );
+        let mut observed = driver.pass(&state);
+        let events = event_lines(&observed);
+        assert!(
+            events.iter().any(|line| line
+                == if row.exited {
+                    "EVENT lane-exited gh-1"
+                } else {
+                    "EVENT idle-after-return gh-1"
+                }),
+            "{case}: {:?}",
+            lines(&observed)
+        );
+        if row.read == "box-read-fails-once" {
+            // The first close admitted its intent and refused at the box
+            // read: the intent stands held with its checklist pending.
+            let held = fleet.runner.fleet()["intents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|i| i["op"] == "close-resources" && i["target"] == ITEM)
+                .cloned()
+                .collect::<Vec<_>>();
+            assert!(
+                held.len() == 1
+                    && held[0]["checklist_pending"] == true
+                    && held[0]["close"] == json!({"ground": "ended", "source": "merged"}),
+                "{case}: {held:?}, {:?}",
+                lines(&observed)
+            );
+            assert!(
+                !events.contains(&format!("EVENT lane-closed {ITEM}"))
+                    && driver.baseline.get("close-pending", "gh-1").is_some(),
+                "{case}: {:?}",
+                lines(&observed)
+            );
+            issues["graphql BoxItem"] = box_item;
+            std::fs::write(&replies, issues.to_string()).unwrap();
+            std::fs::remove_file(&asked).unwrap();
+            observed = driver.pass(&fleet.read());
+        }
+        let said = lines(&observed);
+        let pending = driver.baseline.get("close-pending", "gh-1");
+        let events = event_lines(&observed);
+        let lane = &fleet.read().lanes[0];
+        let calls = host.calls();
+        let closed = events.contains(&format!("EVENT lane-closed {ITEM}"));
+        if let Some(mode) = row.expected {
+            assert!(
+                closed && pending.is_none(),
+                "{case}: {said:?}, pending={pending:?}, request={}, status={:?}, failure={:?}",
+                asked.exists(),
+                lane.status,
+                observed.failed
+            );
+            let request: Value = serde_json::from_slice(&std::fs::read(&asked).unwrap()).unwrap();
+            assert_eq!(request.get("mode").and_then(Value::as_str), mode, "{case}");
+            assert_eq!(
+                request["delivery"],
+                json!({"pr": {"repo": "o/r", "pr": 7}}),
+                "{case}"
+            );
+            assert_eq!(request["require_merge"], true, "{case}");
+            assert_eq!(lane.status, state::LaneStatus::Done, "{case}");
+            let provider_close = if mode.is_none() {
+                " close --item KEN-42"
+            } else {
+                " close --item KEN-42 --merged"
+            };
+            assert!(
+                calls
+                    .last()
+                    .is_some_and(|call| call.ends_with(provider_close)),
+                "{case}: {calls:?}"
+            );
+            // The terminal close takes the item's files; a Verifying close,
+            // fresh or resumed, keeps them.
+            assert_eq!(item_file.exists(), mode.is_none(), "{case}");
+            if mode.is_none() && row.read != "box-read-fails-once" {
+                let reply: Value =
+                    serde_json::from_slice(&std::fs::read(&answered).unwrap()).unwrap();
+                assert!(
+                    reply["result"]["notes"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("item-files-kept cause=open")),
+                    "{case}: {reply}"
+                );
+            }
+            if mode.is_none() && row.mirror.is_none() {
+                let log = std::fs::read_to_string(tracker_dir.join("linear.log")).unwrap();
+                assert!(
+                    !log.lines().any(|line| line.starts_with("issues complete ")
+                        || line.starts_with("issues update ")),
+                    "{case}: {log}"
+                );
+            }
+        } else {
+            assert!(
+                !closed && !asked.exists() && pending.is_some(),
+                "{case}: {said:?}, pending={pending:?}"
+            );
+            assert_eq!(lane.status, state::LaneStatus::Running, "{case}");
+            assert_eq!(
+                said.iter().any(|line| line.starts_with("close-out-owed ")),
+                row.proof != CURRENT,
+                "{case}: {said:?}"
+            );
+            // Only the tracker read that failed fails the lanes step.
+            assert_eq!(
+                observed.failed.is_some(),
+                row.read == "failed",
+                "{case}: {:?}",
+                observed.failed
+            );
+        }
+    }
+}
+
 /// A finished hosted lane closes with its named merge. An unanswered
 /// tracker comment leaves the evidence gap visible in the watch output.
 #[test]
