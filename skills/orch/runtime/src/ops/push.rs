@@ -1218,11 +1218,11 @@ fn check_branch_pull(
             let fields = error.fields();
             let cause = fields
                 .iter()
-                .find_map(|(key, value)| (key == "keyring-cause").then_some(value.as_str()));
+                .find_map(|(key, value)| (key == "auth-cause").then_some(value.as_str()));
             refused(match cause {
                 Some("server_failure") => "credentials-server-failure",
                 Some("timeout") => "credentials-timeout",
-                Some("no_login" | "rejected_credential") => "credentials-unavailable",
+                Some("unavailable") => "credentials-unavailable",
                 _ => "credentials-unread",
             })
         }

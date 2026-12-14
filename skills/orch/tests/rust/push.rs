@@ -731,6 +731,13 @@ fi
 case "$*" in
   "api user --include --jq .login --hostname $GH_HOST"|'api user --include --jq .login')
     case "$token" in
+      server-fixture|server-then-rejected-fixture|timeout-fixture)
+        if [ "$token" = server-then-rejected-fixture ] && [ -f "$root/gh.calls" ]; then
+          printf 'HTTP/2 401 Unauthorized\n\n'; exit 1
+        fi
+        printf 'env-probe\n' >> "$root/gh.calls"
+        [ "$token" != timeout-fixture ] || exec sleep 30
+        printf 'HTTP/2 503 Service Unavailable\n\n'; exit 1 ;;
       expired-fixture) printf 'HTTP/2 401 Unauthorized\n\n'; exit 1 ;;
       valid-fixture) printf 'HTTP/2 200 OK\n\nenv-login\n'; exit 0 ;;
       '') printf 'saved-probe\n' >> "$root/gh.calls" ;;
@@ -740,9 +747,11 @@ case "$*" in
       server) printf 'HTTP/2 503 Service Unavailable\n\n'; exit 1 ;;
       timeout) exec sleep 30 ;;
       absent) exit 4 ;;
+      rejected) printf 'HTTP/2 401 Unauthorized\n\n'; exit 1 ;;
       valid) printf 'HTTP/2 200 OK\n\nsaved-login\n'; exit 0 ;;
     esac ;;
   "api --hostname $GH_HOST repos/o/r/pulls/42")
+    printf 'pull-attempt\n' >> "$root/pull.calls"
     case "$token" in
       '') [ "$FIXTURE_SAVED_LOGIN" = valid ] || exit 4
           printf 'saved-pull\n' >> "$root/gh.calls" ;;
@@ -760,7 +769,13 @@ esac
             ("FIXTURE_SAVED_LOGIN", saved_login),
             ("KENDEX_GITHUB_AUTH_TIMEOUT", "2"),
         ];
-        environment.extend_from_slice(credentials);
+        for &(name, value) in credentials {
+            if name == "GH_BOT_TOKEN" {
+                fs::write(repo.main.join(".env.local"), format!("{name}={value}\n")).unwrap();
+            } else {
+                environment.push((name, value));
+            }
+        }
         let out = repo.op_env(
             "KEN-1",
             &json!({
@@ -774,12 +789,38 @@ esac
 
     #[test]
     fn numbered_saved_login_refusals_name_the_cause_and_never_send() {
-        for (case, cause) in [
-            ("server", "credentials-server-failure"),
-            ("timeout", "credentials-timeout"),
-            ("absent", "credentials-unavailable"),
+        for (hostname, saved_login, credential, cause) in [
+            ("github.com", "server", None, "credentials-server-failure"),
+            ("github.com", "timeout", None, "credentials-timeout"),
+            ("github.com", "absent", None, "credentials-unavailable"),
+            ("github.com", "rejected", None, "credentials-unavailable"),
+            (
+                "github.com",
+                "absent",
+                Some(("GH_TOKEN", "server-then-rejected-fixture")),
+                "credentials-server-failure",
+            ),
+            (
+                "github.example",
+                "absent",
+                Some(("GH_ENTERPRISE_TOKEN", "server-fixture")),
+                "credentials-server-failure",
+            ),
+            (
+                "github.example",
+                "absent",
+                Some(("GITHUB_ENTERPRISE_TOKEN", "timeout-fixture")),
+                "credentials-timeout",
+            ),
+            (
+                "github.com",
+                "absent",
+                Some(("GH_BOT_TOKEN", "server-fixture")),
+                "credentials-server-failure",
+            ),
         ] {
-            let (repo, out, previous) = publish("github.com", case, &[]);
+            let case = format!("{hostname} {saved_login} {credential:?}");
+            let (repo, out, previous) = publish(hostname, saved_login, credential.as_slice());
             let reply = result(&out);
             assert_eq!(exit(&out), Some(1), "{case}: {reply}");
             assert_eq!(reply["attempt"]["outcome"], "not-landed", "{case}");
@@ -793,6 +834,7 @@ esac
                 "{case}: {diagnostic}"
             );
             assert!(!repo.root.join("bin/push.calls").exists(), "{case}");
+            assert!(!repo.root.join("bin/pull.calls").exists(), "{case}");
             assert_eq!(
                 git(
                     &repo.root.join("origin.git"),
@@ -801,11 +843,13 @@ esac
                 previous,
                 "{case}"
             );
-            assert_eq!(
-                fs::read_to_string(repo.root.join("bin/gh.calls")).unwrap(),
-                "saved-probe\n",
-                "{case}"
-            );
+            let expected_probe = if credential.is_some() {
+                "env-probe"
+            } else {
+                "saved-probe"
+            };
+            let calls = fs::read_to_string(repo.root.join("bin/gh.calls")).unwrap();
+            assert!(calls.lines().any(|line| line == expected_probe), "{case}");
         }
     }
 

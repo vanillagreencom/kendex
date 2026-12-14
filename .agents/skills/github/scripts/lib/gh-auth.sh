@@ -24,6 +24,7 @@ kendex_github_is_resolved_token() {
 # Never inherited: these records describe probes this shell ran.
 unset _KENDEX_GITHUB_REFUSED_TOKEN KENDEX_GITHUB_TOKEN_AUTH_FAILURE KENDEX_GITHUB_KEYRING_STATE
 unset _KENDEX_GITHUB_VALIDATED_HOST
+unset _KENDEX_GITHUB_SERVICE_FAILURE
 
 _GH_AUTH_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bounded.sh
@@ -162,6 +163,12 @@ _kendex_github_validate_token() { # SECONDS STDOUT_FILE STDERR_FILE [HOST]
   export KENDEX_GITHUB_VALIDATED_TOKEN="$token"
 }
 
+_kendex_github_keep_service_failure() { # CATEGORY
+  case "$1" in
+    server_failure | timeout) : "${_KENDEX_GITHUB_SERVICE_FAILURE:=$1}" ;;
+  esac
+}
+
 # The record of the last failed credential check in this shell, for the
 # person who repairs the credential: KENDEX_GITHUB_AUTH_SOURCE is the source
 # tried (GH_TOKEN, GITHUB_TOKEN, GH_BOT_TOKEN or keyring) and
@@ -174,6 +181,7 @@ _kendex_github_record_auth_failure() { # SOURCE STATUS CATEGORY
   # Keep the existing auth error categories read by the GitHub commands.
   [[ "$failure" != rate_limited ]] || failure=unknown
   [[ "$2" -ne 124 ]] || failure=timeout
+  _kendex_github_keep_service_failure "$failure"
   KENDEX_GITHUB_AUTH_SOURCE="$1"
   KENDEX_GITHUB_AUTH_FAILURE="$failure"
   [[ "$1" == keyring ]] || KENDEX_GITHUB_TOKEN_AUTH_FAILURE="$failure"
@@ -537,12 +545,6 @@ kendex_github_select_auth_token_source() { # MODE OUT_VAR
   return 1
 }
 
-kendex_github_select_auth_token() {
-  local var_name=""
-  kendex_github_select_auth_token_source "${1:-default}" var_name || return 1
-  printf '%s' "${!var_name}"
-}
-
 kendex_github_apply_selected_auth_token() {
   local token="" selected_var="" resolved=""
 
@@ -611,10 +613,11 @@ kendex_github_load_project_env_preserving_caller() {
   return "$load_status"
 }
 
-# Print MODE's token from the caller's environment, else from the project's
-# env files. Finding none, it returns 1 with a token-load failure of `absent`
-# or `unreadable`, or the authentication record of a value GitHub refused.
-kendex_github_load_token() {
+# Load MODE's token from the caller's environment, else the project's env
+# files. With OUT_VAR, assign it in this shell so the caller also keeps the
+# probe records. Without OUT_VAR, print it. On failure return 1 and retain
+# the load or authentication failure.
+kendex_github_load_token() { # PROJECT [MODE [OUT_VAR]]
   local project_root="${1:?kendex_github_load_token: project_root required}"
   local mode="${2:-default}"
   local token=""
@@ -640,17 +643,26 @@ kendex_github_load_token() {
       # override the ladder promises wins.
       source "$lib_dir/kendex-env.sh" >/dev/null || true
       kendex_load_project_env "$project_root" -- GH_TOKEN GH_BOT_TOKEN GITHUB_TOKEN >/dev/null || exit 3
-      if ! kendex_github_select_auth_token "$mode"; then
-        printf '%s' "${KENDEX_GITHUB_TOKEN_AUTH_FAILURE:-}"
-        exit 1
+      if kendex_github_select_auth_token_source "$mode" selected; then
+        printf 'service=%s\n%s' "${_KENDEX_GITHUB_SERVICE_FAILURE:-}" "${!selected}"
+        exit 0
       fi
-    ) || {
-      load_status=$?
+      printf 'service=%s\n%s' "${_KENDEX_GITHUB_SERVICE_FAILURE:-}" "${KENDEX_GITHUB_TOKEN_AUTH_FAILURE:-}"
+      exit 1
+    ) || load_status=$?
+    if [[ "$token" == service=* ]]; then
+      local service="${token#service=}"
+      _kendex_github_keep_service_failure "${service%%$'\n'*}"
+      # Command substitution drops the separator when there is no value.
+      token=""
+      [[ "$service" != *$'\n'* ]] || token="${service#*$'\n'}"
+    fi
+    if [[ "$load_status" -ne 0 ]]; then
       if [[ "$load_status" -eq 1 && -n "$token" ]]; then
         KENDEX_GITHUB_TOKEN_AUTH_FAILURE="$token"
       fi
       token=""
-    }
+    fi
   fi
 
   if [[ -z "$token" ]]; then
@@ -675,7 +687,11 @@ kendex_github_load_token() {
     fi
   fi
 
-  printf '%s' "$token"
+  if [[ -n "${3:-}" ]]; then
+    printf -v "$3" '%s' "$token"
+  else
+    printf '%s' "$token"
+  fi
 }
 
 kendex_github_git_url_is_github_ssh() {

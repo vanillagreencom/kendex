@@ -226,8 +226,9 @@ const GH_AUTH_LADDER: &str = ".agents/skills/github/scripts/gh-auth-ladder";
 /// How long the ladder's bounded probes may take together.
 const GH_AUTH_LADDER_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The two token variables as the ladder leaves them. An empty value is one
-/// gh reads as unset (gh 2.103.3), so a pair masks an inherited token.
+/// The ladder returns GH_TOKEN and GITHUB_TOKEN without a host. For a named
+/// host it also returns GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN.
+/// An empty value masks an inherited token (gh 2.103.3 reads it as unset).
 pub type Credential = Vec<(String, OsString)>;
 
 /// `credential` as the runner's environment pairs.
@@ -302,10 +303,10 @@ fn run_sign_in_ladder(
                     .and_then(|record| {
                         record
                             .split_ascii_whitespace()
-                            .find_map(|field| field.strip_prefix("keyring-cause="))
+                            .find_map(|field| field.strip_prefix("auth-cause="))
                     })
         {
-            fields.push(("keyring-cause", cause));
+            fields.push(("auth-cause", cause));
         }
         return Err(refused("auth-failed", &fields));
     }
