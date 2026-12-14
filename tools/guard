@@ -131,8 +131,6 @@ finding_text() { # KEY VALUE [CAUSE] — the English for one key, and the whole 
       echo "decisions check refused; its own records above say why. An error=id-* record names a decision ID two records share: renumber per the decider skill's workflows/create-decision.md. An error=base-unverified record means the base branch could not be fetched or read, and an error=index-row-invalid record names an INDEX row check could not parse; the reason and guidance follow each." ;;
     shipped-refs)
       echo "tools/shipped-refs refused the tree — a shipped file cites a decision its package does not ship or links into a package it does not require, or the scan could not run; its own first line above names which." ;;
-    retired-refs)
-      echo "tools/retired-refs refused the tree. Its report above names each retired skill reference or the input it could not read." ;;
     file-set)
       echo 'the common file set could not be read, so its scans were not judged.' ;;
     homebrew-formula)
@@ -880,8 +878,6 @@ done <<<"$files"
 # link, exit 2 a scan that could not run, and neither is a pass.
 # shellcheck disable=SC2086 # not_rendered is a word list
 "$TOOLS_DIR/shipped-refs" $not_rendered || say shipped-refs "$?"
-
-"$TOOLS_DIR/retired-refs" || say retired-refs "$?"
 
 # Content rules over hand-written source. Every caller names the tree it
 # means, so the only blanket skips left are the generated files inside those

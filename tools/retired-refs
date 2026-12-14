@@ -15,9 +15,8 @@ retained install and a self-contained fixture still hold one. The lock is
 not read, since tools/lock-record re-records it after the merge.
 
 Its input is every tracked file, so no changed-path selection can hold it:
-tools/guard runs it over the whole working tree. The Bot instructions job of
-.github/workflows/skill-tests.yml runs it over the whole candidate tree for
-every change class.
+the Bot instructions job of .github/workflows/skill-tests.yml runs it over
+the whole candidate tree for every change class.
 
 Usage: tools/retired-refs
   judges the repository around the current directory
