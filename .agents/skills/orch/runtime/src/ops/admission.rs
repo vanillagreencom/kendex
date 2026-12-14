@@ -3907,6 +3907,7 @@ pub(crate) fn worktree_index_entries(
 fn publication_checkout_clean(root: &Path) -> std::result::Result<bool, String> {
     use std::ffi::OsStr;
     use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
 
     let git = |root: &Path, operation, args: &[&str]| {
         let mut argv = vec![
@@ -3930,13 +3931,86 @@ fn publication_checkout_clean(root: &Path) -> std::result::Result<bool, String> 
             READ_TIMEOUT,
         )
         .map_err(|error| format!("{operation}: {error}"))?;
-        if !output.status.success() {
+        if !output.status.success()
+            || (operation == "publication-status" && !output.stderr.is_empty())
+        {
             return Err(format!(
-                "{operation}: {}",
+                "{operation} {}: {}",
+                root.display(),
                 crate::provider::cause_line(&host::stderr_text(&output))
             ));
         }
         Ok(output.stdout)
+    };
+    let managed_link = |path: &Path| {
+        // Resolve the helper from the watch's install, never from a lane's
+        // checkout. The lane's common checkout supplies only settings.
+        let error = |what: &str, cause: &dyn std::fmt::Display| format!("{what}: {cause}");
+        let cwd = std::env::current_dir().map_err(|e| error("worktree-helper-cwd", &e))?;
+        let controller =
+            agent_runtime::settings::roots(&cwd).map_err(|e| error("worktree-helper-roots", &e))?;
+        let settings = crate::settings::load(
+            &controller,
+            &std::env::vars_os().collect::<Vec<_>>(),
+            &crate::settings::Flags {
+                private_env: false,
+                state_dir: None,
+            },
+        )
+        .map_err(|e| error("worktree-helper-settings", &e))?;
+        let cli = settings.worktree_cli;
+        let cli = if cli.is_absolute() {
+            cli
+        } else {
+            cli.to_str()
+                .and_then(crate::ready::on_path)
+                .ok_or("worktree-helper: executable unavailable")?
+        };
+        let lib = cli
+            .canonicalize()
+            .map_err(|e| error("worktree-helper-executable", &e))?
+            .with_file_name("lib");
+        let main = agent_runtime::settings::roots(root)
+            .map_err(|e| error("worktree-link-roots", &e))?
+            .common;
+        let bash = crate::ready::on_path("bash").ok_or("worktree-link: bash unavailable")?;
+        let output = host::run_tagged_in(
+            TAG,
+            "bash",
+            &bash,
+            "publication-managed-link",
+            &[
+                "-c",
+                r#"
+. "$WORKTREE_SUPPORT/messages.sh" || exit 2
+. "$WORKTREE_SUPPORT/kendex-env.sh" || exit 2
+. "$WORKTREE_SUPPORT/links.sh" || exit 2
+declare -F is_managed_symlink_path >/dev/null || exit 2
+kendex_load_project_env "$PROJECT_ROOT" -- WORKTREE_SYMLINKS || exit 2
+is_managed_symlink_path "$CHECKOUT" "$ENTRY"
+"#,
+            ],
+            host::Place {
+                cwd: Some(&controller.project),
+                env: &[
+                    ("BASH_ENV", OsStr::new("")),
+                    ("WORKTREE_SUPPORT", lib.as_os_str()),
+                    ("PROJECT_ROOT", main.as_os_str()),
+                    ("CHECKOUT", root.as_os_str()),
+                    ("ENTRY", path.as_os_str()),
+                ],
+            },
+            READ_TIMEOUT,
+        )
+        .map_err(|e| error("publication-managed-link", &e))?;
+        match output.status.code() {
+            Some(code @ (0 | 1)) if output.stderr.is_empty() => Ok(code == 0),
+            _ => Err(format!(
+                "publication-managed-link {}: {}",
+                path.display(),
+                crate::provider::cause_line(&host::stderr_text(&output))
+            )),
+        }
     };
     let mut checkouts = vec![root.to_path_buf()];
     while let Some(checkout) = checkouts.pop() {
@@ -3960,25 +4034,105 @@ fn publication_checkout_clean(root: &Path) -> std::result::Result<bool, String> 
             return Ok(false);
         }
         let index = git(&checkout, "publication-index", WORKTREE_INDEX_ARGS)?;
-        for entry in worktree_index_entries(&index) {
+        // The shared parser supplies the path and flags. This check also
+        // needs the mode and object ID, which worktree close does not use.
+        let records = index.split_inclusive(|byte| *byte == 0);
+        for (record, entry) in records.zip(worktree_index_entries(&index)) {
             let entry = entry?;
-            if entry.hidden_from_status {
-                return Ok(false);
-            }
-            if !entry.gitlink {
+            if !entry.hidden_from_status && !entry.gitlink {
                 continue;
             }
             let path = checkout.join(entry.path);
+            let mut fields = record.splitn(4, |byte| *byte == b' ').skip(1);
+            let mode = fields.next().ok_or("publication-index: missing mode")?;
+            let oid = fields
+                .next()
+                .ok_or("publication-index: missing object id")?;
+            let oid =
+                std::str::from_utf8(oid).map_err(|_| "publication-index: non-text object id")?;
+            if !super::artifact::sha(oid) {
+                return Err("publication-index: invalid object id".to_owned());
+            }
             let unread =
-                |error: std::io::Error| format!("gitlink {}: {}", path.display(), error.kind());
-            match std::fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_dir() => {}
-                Ok(_) => return Ok(false),
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                |error: std::io::Error| format!("index path {}: {}", path.display(), error.kind());
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    // A skip-worktree entry can be absent in a sparse
+                    // checkout. A missing assume-unchanged file is an edit.
+                    if entry.gitlink || matches!(record.first(), Some(b'S' | b's')) {
+                        continue;
+                    }
+                    return Ok(false);
+                }
                 Err(error) => return Err(unread(error)),
+            };
+            if !entry.gitlink {
+                if metadata.is_symlink() {
+                    if mode == b"120000" {
+                        let target = std::fs::read_link(&path).map_err(unread)?;
+                        if git(
+                            &checkout,
+                            "publication-link-blob",
+                            &["cat-file", "blob", oid],
+                        )? == target.as_os_str().as_encoded_bytes()
+                        {
+                            continue;
+                        }
+                    }
+                    if checkout == root && managed_link(entry.path)? {
+                        continue;
+                    }
+                    return Ok(false);
+                }
+                if !metadata.is_file() || !matches!(mode, b"100644" | b"100755") {
+                    return Ok(false);
+                }
+                let executable = metadata.permissions().mode() & 0o100 != 0;
+                if executable != (mode == b"100755")
+                    && git(
+                        &checkout,
+                        "publication-filemode",
+                        &[
+                            "config",
+                            "--type=bool",
+                            "--default=true",
+                            "--get",
+                            "core.filemode",
+                        ],
+                    )? != b"false\n"
+                {
+                    return Ok(false);
+                }
+                let name = entry.path.to_str().ok_or_else(|| {
+                    format!(
+                        "publication-hash {}: path cannot be passed to Git",
+                        path.display()
+                    )
+                })?;
+                if git(&checkout, "publication-hash", &["hash-object", "--", name])?
+                    .strip_suffix(b"\n")
+                    != Some(oid.as_bytes())
+                {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if !metadata.is_dir() {
+                return Ok(false);
             }
             match std::fs::symlink_metadata(path.join(".git")) {
                 Ok(_) => {
+                    if git(
+                        &path,
+                        "publication-submodule-head",
+                        &["rev-parse", "--verify", "HEAD"],
+                    )?
+                    .strip_suffix(b"\n")
+                        != Some(oid.as_bytes())
+                    {
+                        return Ok(false);
+                    }
                     checkouts.push(path);
                     continue;
                 }
