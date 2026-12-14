@@ -29,6 +29,10 @@ class ComputedCommand(ShapeUnreadable):
     pass
 
 
+class OpaqueScriptInvocation(ShapeUnreadable):
+    pass
+
+
 class NamedUnreadable(Unreadable):
     # The cause names the input it failed on, so the job's dispatches add nothing.
     def __init__(self, cause, shape):
@@ -690,6 +694,8 @@ class Evidence:
             script, passed = self.resolve(directory, name)
             reads.update({script} | passed)
             self.loaded_reads(script, directory, reads, visited)
+        elif operands and (name in {"source", ".", "bash"} or name.startswith("./")):
+            raise OpaqueScriptInvocation("opaque-shell-command")
         elif name == "cat" and operands and all(literal(path) for path in operands):
             for path in operands:
                 path, passed = self.resolve(directory, path)
@@ -1490,9 +1496,25 @@ def require_bounded_runner_inputs(job, variable, scanner):
             values = list(values.values())
         return isinstance(values, list) and any(interpolated(value) for value in values)
 
+    neutral = set()
     for number, step in enumerate(job["steps"], 1):
         condition = step.get("if", "")
-        require(not isinstance(condition, str) or not reads_runner(condition), "opaque-runner")
+        if isinstance(condition, str) and reads_runner(condition):
+            # The pinned action cleans runner storage, not the checkout.
+            # Its inputs are interpolated into Bash; only literal booleans
+            # with tool-cache removal disabled preserve that boundary.
+            # https://github.com/jlumbroso/free-disk-space/blob/54081f138730dfa15788a46383842cd2f914a1be/action.yml
+            given = step.get("with", {})
+            require(re.fullmatch(rf"!\s*vars\s*\.\s*{name}", expression(condition.strip()), re.IGNORECASE)
+                    and step.get("uses") == "jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be"
+                    and set(step) <= {"uses", "if", "name", "id", "with", "timeout-minutes"}
+                    and isinstance(given, dict)
+                    and set(given) <= {"android", "dotnet", "haskell", "large-packages",
+                                       "docker-images", "tool-cache", "swap-storage"}
+                    and all(value in ("true", "false") for value in given.values())
+                    and given.get("tool-cache", "false") == "false"
+                    and not interpolated([step.get("name"), step.get("id")]), "opaque-runner")
+            neutral.add(number)
         run = step.get("run", "")
         # GitHub exports runner properties to shell steps as RUNNER_*.
         # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
@@ -1509,6 +1531,7 @@ def require_bounded_runner_inputs(job, variable, scanner):
         require(not interpolated({key: value for key, value in step.items() if key not in metadata_keys}),
                 "opaque-runner")
     require(not interpolated([job.get("env", {}), job.get("defaults", {})]), "opaque-runner")
+    return neutral
 
 
 def runner_fallback(job):
@@ -1546,7 +1569,7 @@ printf '%s' "${HARNESS_CI_FRESH_RUNNER_VARS-}"
     return {name.upper() for name in names}
 
 
-def matrix_words(job, fallback_variable, scanner):
+def matrix_words(job, fallback_variable):
     strategy = job.get("strategy", {})
     require(isinstance(strategy, dict) and set(strategy) <= {"matrix", "fail-fast", "max-parallel"}
             and strategy.get("fail-fast", "true") in ("true", "false")
@@ -1576,7 +1599,6 @@ def matrix_words(job, fallback_variable, scanner):
         # The template's fallback only proves the expression's shape. A
         # configured value can choose a runner with different properties.
         if fallback_variable is not None:
-            require_bounded_runner_inputs(job, fallback_variable, scanner)
             continue
         reference = re.fullmatch(r"matrix\.([A-Za-z_][A-Za-z0-9_-]*)", expression(runner))
         require(reference and values.get(reference[1]), "opaque-runner")
@@ -1615,7 +1637,9 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, ru
     Return each graph reader's covered paths."""
     scanner = scanner_step(job["steps"], ordinary)
     fallback_variable, fallback_label, fresh_variables = runner_inputs
-    matrix = matrix_words(job, fallback_variable, scanner)
+    runner_neutral = (require_bounded_runner_inputs(job, fallback_variable, scanner)
+                      if fallback_variable is not None else set())
+    matrix = matrix_words(job, fallback_variable)
     job_env = job.get("env", {})
     job_words = env_words(job_env, "job")
     inherited = workflow_words + job_words
@@ -1660,7 +1684,8 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, ru
         npm_prefix_error = "reason=opaque-runner"
     for step_number, step in enumerate(job["steps"], 1):
         condition = step.get("if", "true")
-        require(isinstance(condition, str) and LITERAL_CONDITION.fullmatch(expression(condition.strip())),
+        neutral = step_number in runner_neutral
+        require(neutral or (isinstance(condition, str) and LITERAL_CONDITION.fullmatch(expression(condition.strip()))),
                 "opaque-step-condition")
         uses_action = "uses" in step
         step_words = env_words(step.get("env", {}), "step", run_step=not uses_action)
@@ -1678,7 +1703,12 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, ru
                     raise Unreadable(str(error)) from error
                 directory_error = error
         if directory_error is None:
-            input_reads(evidence, inputs, directory, step_reads, step_visited)
+            input_reads(evidence, inherited if neutral else inputs, directory, step_reads, step_visited)
+        if neutral:
+            require(not any(path in evidence.files or path in evidence.changed for path in step_reads),
+                    "opaque-runner")
+            step_inputs.append(None)
+            continue
         pnpm_setup = None
         if step.get("uses", "").startswith("pnpm/action-setup@"):
             # Unsupported setup can install dependencies before the ordinary
@@ -1802,6 +1832,10 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, ru
         # invocation has reached its own checks.
         if pending_pnpm and is_shape(error):
             raise Unreadable(str(error)) from error
+        # A script with unproved arguments has not been read for runner
+        # inputs. A claim for the fallback machine cannot bound its reads.
+        if fallback_variable is not None and isinstance(error, OpaqueScriptInvocation):
+            raise Unreadable(str(error)) from error
         # Main retains jobs that invoke npm scripts. Narrow that result only
         # when the ordinary readers finish the whole job.
         if npm_scripts and is_shape(error):
@@ -1821,6 +1855,8 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
     proved_checkout = False
     pnpm_setup = None
     for step_number, (step, inputs) in enumerate(zip(steps, step_inputs), 1):
+        if inputs is None:
+            continue
         step_words, directory, step_reads, step_visited, directory_error, setup = inputs
         require_shape(set(step) <= step_keys, "opaque-step")
         if "uses" in step:
@@ -2538,9 +2574,7 @@ def derived(evidence, claimed, settings, declared, nightly, render_refusal):
             if not isinstance(error, NamedUnreadable):
                 diagnostic += "".join(f" command={command}" for command in literal_job_dispatches(jobs[name]))
             print(diagnostic, file=sys.stderr)
-            # A repository variable can select another runner. An incomplete
-            # read cannot rule out inputs from that runner.
-            if fallback_variable is not None or not is_shape(error):
+            if not is_shape(error):
                 return set(), evidence.changed
             # The lane's reasoned claims name what the reader misses in this
             # shape, and the reads proved before the refusal still reach the
