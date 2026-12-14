@@ -1164,8 +1164,8 @@ $local_changes"
 # Sets LEASE_EXPECTED_OID and REPUBLISH_REWRITE for the push arm. An empty
 # OID requires an absent remote branch. Exact change comparison permits recovery
 # after a bare rebase without accepting work the local branch lacks.
-remote_ref_lease_oid() {
-  local wt="$1" remote="$2" branch="$3"
+remote_ref_lease_oid() { # WT REMOTE BRANCH [FETCH_ROOT]
+  local wt="$1" remote="$2" branch="$3" fetch_root="${4:-$1}"
   local remote_head_ref="refs/heads/$branch"
   local remote_tracking_ref="refs/remotes/$remote/$branch"
   local expected_oid=""
@@ -1179,7 +1179,7 @@ remote_ref_lease_oid() {
 
   if [[ -z "$expected_oid" && "$remote" != "origin" ]]; then
     fetch_err="$(mktemp "${TMPDIR:-/tmp}/worktree-lease-fetch.XXXXXX")"
-    if git_with_github_https_auth -C "$wt" fetch "$remote" "+${remote_head_ref}:${remote_tracking_ref}" >/dev/null 2>"$fetch_err"; then
+    if git_with_github_https_auth -C "$fetch_root" fetch "$remote" "+${remote_head_ref}:${remote_tracking_ref}" >/dev/null 2>"$fetch_err"; then
       expected_oid="$(git -C "$wt" show-ref --verify --hash "$remote_tracking_ref" 2>/dev/null || true)"
     else
       fetch_status=$?
@@ -6239,7 +6239,9 @@ case "${1:-}" in
     if [[ "$BASE_DELIVERY" == true || "$PUSH_PRESERVE_HEAD" == true || -n "$PUSH_CHECKPOINT_REF" ]]; then
       REMOTE=origin
     fi
-    REMOTE="$(push_remote "$WT_PATH" "$REMOTE")"
+    REMOTE_ROOT="$WT_PATH"
+    if [[ "$PUSH_QUEUE_CANDIDATE" == true ]]; then REMOTE_ROOT="$PROJECT_ROOT"; fi
+    REMOTE="$(push_remote "$REMOTE_ROOT" "$REMOTE")"
 
     # An earlier rewrite of this branch may have gone without a derivable map
     # and refused. That rewrite stands, and this run would find the base already
@@ -6303,7 +6305,7 @@ case "${1:-}" in
         # Preparation may proceed without an admitted branch head, but only
         # the ordinary lease proof can authorize recovery after its rewrites.
         remote_ref_lease_oid "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" 2>/dev/null || true
-      elif remote_ref_lease_oid "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH"; then
+      elif remote_ref_lease_oid "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" "$REMOTE_ROOT"; then
         PUSH_LEASE=("--force-with-lease=refs/heads/$CURRENT_BRANCH:$LEASE_EXPECTED_OID")
       else
         exit 1
