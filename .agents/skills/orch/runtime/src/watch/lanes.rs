@@ -1151,6 +1151,55 @@ pub fn in_flight<'a>(fleet: &'a FleetState, item: &str) -> crate::error::Result<
     }
 }
 
+/// The lane a held close's intent names, read at any status: a stopped or
+/// parked lane still owes its close.
+pub enum HeldLane<'a> {
+    /// The lane still holds the attempt the intent recorded.
+    Current(&'a Lane),
+    /// A later attempt holds the lane; the close is not this watch's to resume.
+    Moved,
+    /// The done-cleanup route owns whatever a done lane left.
+    Done,
+}
+
+pub fn held_lane<'a>(
+    fleet: &'a FleetState,
+    intent: &agent_runtime::intent::Intent,
+    members: &LaneMembers,
+) -> crate::error::Result<HeldLane<'a>> {
+    let item = intent.target.as_str();
+    let mut lanes = fleet.lanes.iter().filter(|l| l.item == item);
+    let lane = match (lanes.next(), lanes.next()) {
+        (Some(lane), None) => lane,
+        (None, _) => return Err(lane_refused("lane-missing", &[("item", item)])),
+        (Some(_), Some(_)) => return Err(lane_refused("lane-ambiguous", &[("item", item)])),
+    };
+    // Before the attempt check: a done lane's status no longer matches the
+    // attempt its close recorded.
+    if lane.status == LaneStatus::Done {
+        return Ok(HeldLane::Done);
+    }
+    let phase = crate::ops::cycle::phase_window(lane, &fleet.fleet_log);
+    Ok(if holds_attempt(members, lane, phase) {
+        HeldLane::Current(lane)
+    } else {
+        HeldLane::Moved
+    })
+}
+
+/// Whether `lane` still holds the attempt a held close recorded: the close
+/// verb's own `lane-moved` judgement, so the watch asks no close it refuses.
+pub(crate) fn holds_attempt(
+    members: &LaneMembers,
+    lane: &Lane,
+    phase: Option<crate::ops::cycle::PhaseWindow>,
+) -> bool {
+    members.close_attempt.as_ref().map_or_else(
+        || members.lane_since == lane.session_since,
+        |attempt| attempt.matches(lane, phase),
+    )
+}
+
 /// `lane status --item`. The lane is the item's one in-flight record; its
 /// host is read as the observation duty reads it, so a host whose
 /// capability line cannot be read, or whose kind judges no status, leaves

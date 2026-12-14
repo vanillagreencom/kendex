@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use orch_runtime::schedule::Duty;
 use serde_json::{Value, json};
 use support::*;
 
@@ -1577,31 +1578,81 @@ fn reconcile_close_marks_done_only_when_the_identity_is_confirmed_gone() {
 fn watch_reconcile_confirms_only_absent_hosted_sandboxes_through_normal_close() {
     let item = "KEN-H";
     let archive = "kept=/archives/KEN-H.bundle";
+    let launch = "2026-01-29T15:19:00Z";
     let absent = json!({"stdout": ""});
     let listed = json!({"stdout": format!("o/r/{item}\tstopped\t-\tsandbox-a\n")});
     let body = "Match the proof for box 1 manually.";
-    for (case, listing, kept, expected) in [
-        (
-            "absent",
-            absent.clone(),
-            None,
-            Some("closed=absent item=KEN-H"),
-        ),
-        (
-            "held then absent",
-            listed.clone(),
-            Some(archive),
-            Some(archive),
-        ),
-        ("listed", listed, None, None),
-        (
+    let gone = Some("closed=absent item=KEN-H");
+    /// One held full close: the provider listing, a receipt the close kept,
+    /// the receipt a confirmed close ends with (`None`: no close), the lane's
+    /// status, a later attempt's `session_since`, a `lane-close` marker a
+    /// lost answer left (its `launch`), and the lane's `launched_at`.
+    struct Row<'a> {
+        case: &'a str,
+        listing: Value,
+        kept: Option<&'a str>,
+        expected: Option<&'a str>,
+        status: &'a str,
+        moved: Option<&'a str>,
+        marker: Option<Option<&'a str>>,
+        launched_at: Option<&'a str>,
+    }
+    let row = |case, listing: &Value, expected| Row {
+        case,
+        listing: listing.clone(),
+        kept: None,
+        expected,
+        status: "running",
+        moved: None,
+        marker: None,
+        launched_at: None,
+    };
+    for row in [
+        row("absent", &absent, gone),
+        Row {
+            kept: Some(archive),
+            ..row("held then absent", &listed, Some(archive))
+        },
+        row("listed", &listed, None),
+        row(
             "unreadable",
-            json!({"exit": 1, "stderr": "list unavailable"}),
-            None,
+            &json!({"exit": 1, "stderr": "list unavailable"}),
             None,
         ),
-        ("cli waits for watch", absent.clone(), None, None),
+        row("cli waits for watch", &absent, None),
+        Row {
+            status: "stopped",
+            ..row("stopped", &absent, gone)
+        },
+        Row {
+            status: "parked",
+            ..row("parked", &absent, gone)
+        },
+        Row {
+            moved: Some("2026-01-29T16:00:00Z"),
+            ..row("other attempt", &absent, None)
+        },
+        Row {
+            status: "done",
+            ..row("done", &absent, None)
+        },
+        Row {
+            marker: Some(Some(launch)),
+            launched_at: Some(launch),
+            ..row("marker same launch", &absent, gone)
+        },
+        Row {
+            marker: Some(None),
+            ..row("marker no launch", &absent, None)
+        },
     ] {
+        let Row {
+            case,
+            listing,
+            kept,
+            expected,
+            ..
+        } = row;
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let mut world = HostedLaunch::new(&server, dir.path(), json!({}));
@@ -1693,11 +1744,14 @@ printf '%s\n' main
 "#,
         );
 
-        let mut record = lane(item, "running", &world.runner, Value::Null);
+        let mut record = lane(item, row.status, &world.runner, Value::Null);
         record["host"] = json!(world.provider());
         record["kind"] = json!("ssh");
         record["repo"] = json!("o/r");
         record["mail_root"] = Value::Null;
+        if let Some(launched_at) = row.launched_at {
+            record["launched_at"] = json!(launched_at);
+        }
         // The close lost its provider answer after discharging the local set.
         let mut intent = lane_intent("close-resources", item, "unconfirmed", None);
         intent["obligations"] = json!({"standing": [], "discharged": [], "signalled": true});
@@ -1708,7 +1762,7 @@ printf '%s\n' main
         intent["close"] = json!({"ground": "ended", "source": "merged"});
         intent["close_attempt"] = json!({
             "keys": {"since": intent["lane_since"]},
-            "status": "running",
+            "status": row.status,
             "host": record["host"],
             "authorization": {
                 "basis": "merge", "recovering": false, "implicit": false,
@@ -1738,6 +1792,15 @@ printf '%s\n' main
             "comment_at_confirmation": "not-attempted",
         });
         intent["box_gap_comment"] = json!({"item": item, "body": body});
+        if row.status == "done" {
+            intent["close"] = json!({"ground": "done-cleanup", "target": {
+                "host": record["host"], "repo": "o/r", "session_since": record["session_since"],
+                "launch": null, "read_only": false,
+            }});
+        }
+        if let Some(since) = row.moved {
+            record["session_since"] = json!(since);
+        }
         let mut fleet = world.runner.fleet();
         fleet["lanes"] = json!([record]);
         fleet["intents"] = json!([intent]);
@@ -1758,14 +1821,72 @@ printf '%s\n' main
         )
         .unwrap();
         std::os::unix::fs::symlink(binary(), world.scripts.join("orch-runtime")).unwrap();
+        let claims = state_dir.join("watch-claims");
+        world.runner.env.push((
+            "OVERSEE_WATCH_STATE_DIR".to_owned(),
+            claims.display().to_string(),
+        ));
+        let marker = orch_runtime::watch::hosted::close_marker_path(
+            &orch_runtime::watch::lanes::fleet_watch_state_dir(
+                &claims.join("claims"),
+                &paths.state,
+            ),
+            item,
+        );
+        if let Some(launch) = row.marker {
+            // A watch close whose provider answer never came back.
+            std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            std::fs::write(
+                &marker,
+                json!({"item": item, "reason": "held", "at": 1, "launch": launch}).to_string(),
+            )
+            .unwrap();
+        }
         if case == "cli waits for watch" {
             let report = world.runner.reconcile_one();
             assert_eq!(
                 report["intent"]["observation"]["close_out"], "waits-for-watch",
                 "{case}: {report}"
             );
+            // A hand retry takes no handoff the watch was given: the
+            // terminal check reads the open item, and a plain close asks
+            // the provider for its teardown.
+            let close = |mode: Option<&str>| {
+                let mut request = json!({"op": "close-lane", "item": item});
+                if let Some(mode) = mode {
+                    request["mode"] = json!(mode);
+                }
+                reply(&world.runner.op_fleet(&request))
+            };
+            let answer = close(Some("if-terminal"));
+            assert_eq!(answer["refusal"]["key"], "item-open", "{case}: {answer}");
+            assert_eq!(world.runner.fleet()["intents"][0]["outcome"], "unconfirmed");
+            assert!(
+                !world.verbs().iter().any(|verb| verb.starts_with("close ")),
+                "{case}: {:?}",
+                world.verbs()
+            );
+            world.plant_detached(
+                "exec true",
+                json!({
+                    "list": absent,
+                    "stop --item KEN-H --harness claude": {"stdout": "stopped item=KEN-H processes=0\n"},
+                    "status --item KEN-H --harness claude": {"stdout": "exited\n"},
+                    "close --item KEN-H": {"stdout": "kept=none\n"},
+                }),
+            );
+            let answer = close(None);
+            assert!(
+                world
+                    .verbs()
+                    .iter()
+                    .any(|verb| verb.starts_with(&format!("close --item {item}"))),
+                "{case}: {answer} {:?}",
+                world.verbs()
+            );
+            continue;
         } else {
-            baseline = route_a_watch(&world, &server, &paths);
+            baseline = route_a_watch(&world, &server, &paths, Duty::Reconcile);
             if kept.is_some() {
                 let held = world.runner.fleet();
                 assert_eq!(held["intents"][0]["outcome"], "unconfirmed", "{held}");
@@ -1774,16 +1895,25 @@ printf '%s\n' main
                 assert_eq!(baseline.get("lane-mail", item), Some("3 n-1"));
                 assert!(!comments.exists());
                 world.plant_detached("exec true", json!({"list": absent}));
-                baseline
-                    .passes
-                    .remove(&orch_runtime::schedule::Duty::Reconcile);
+                baseline.passes.remove(&Duty::Reconcile);
                 baseline.store(&paths.baseline).unwrap();
-                baseline = route_a_watch(&world, &server, &paths);
+                baseline = route_a_watch(&world, &server, &paths, Duty::Reconcile);
             }
+        }
+        if row.marker.is_some() {
+            // The next lanes pass reads the lane the resumed close ended and
+            // prunes the marker; nothing is asked again.
+            baseline.passes.remove(&Duty::NativeObservation);
+            baseline.passes.remove(&Duty::Reconcile);
+            baseline.store(&paths.baseline).unwrap();
+            baseline = route_a_watch(&world, &server, &paths, Duty::NativeObservation);
+            assert_eq!(marker.exists(), expected.is_none(), "{case}");
         }
 
         let fleet = world.runner.fleet();
-        let outcome = if expected.is_some() {
+        // The reconcile itself settles a moved attempt's recorded set and a
+        // done lane's cleanup.
+        let outcome = if expected.is_some() || row.moved.is_some() || row.status == "done" {
             "confirmed"
         } else {
             "unconfirmed"
@@ -1798,7 +1928,11 @@ printf '%s\n' main
         let lines = |line: &str| log.lines().filter(|found| *found == line).count();
         let finished = state_dir.join("close-finish.log");
         let verbs = world.verbs();
-        assert!(verbs.iter().any(|verb| verb == "list"), "{case}: {verbs:?}");
+        assert_eq!(
+            verbs.iter().any(|verb| verb == "list"),
+            row.moved.is_none(),
+            "{case}: {verbs:?}"
+        );
         assert!(
             !verbs.iter().any(|verb| verb.starts_with("close ")),
             "{case}: {verbs:?}"
@@ -1831,8 +1965,17 @@ printf '%s\n' main
                 "release\nsync\n"
             );
         } else {
-            assert_eq!(fleet["lanes"][0]["status"], "running", "{case}");
+            assert_eq!(fleet["lanes"][0]["status"], row.status, "{case}");
             assert_eq!(lines("EVENT lane-closed KEN-H"), 0, "{case}: {log}");
+            // The watch asked no close it could not answer: only a marker
+            // it may not take over stands unconfirmed.
+            let said = format!("{log}{watch_stderr}");
+            assert!(!said.contains("lane-close-failed"), "{case}: {said}");
+            assert_eq!(
+                said.contains(&format!("lane-close-unconfirmed item={item} ")),
+                row.marker.is_some(),
+                "{case}: {said}"
+            );
             assert_eq!(lines("EVENT lane-question KEN-H a-5"), 0, "{case}: {log}");
             assert_eq!(baseline.get("lane-mail", item), Some("3 n-1"), "{case}");
             assert!(!comments.exists(), "{case}");
@@ -1845,6 +1988,7 @@ fn route_a_watch(
     world: &HostedLaunch,
     server: &Server,
     paths: &orch_runtime::watch::Paths,
+    duty: Duty,
 ) -> orch_runtime::watch::Baseline {
     use std::process::Stdio;
     let mut command = isolated();
@@ -1881,15 +2025,12 @@ fn route_a_watch(
             panic!("watch exited {exit}: {detail}");
         }
         let baseline = orch_runtime::watch::Baseline::load(&paths.baseline).unwrap();
-        if baseline
-            .passes
-            .contains_key(&orch_runtime::schedule::Duty::Reconcile)
-        {
+        if baseline.passes.contains_key(&duty) {
             break baseline;
         }
         assert!(
             Instant::now() < deadline,
-            "watch did not finish its reconcile pass"
+            "watch did not finish its {duty:?} pass"
         );
         std::thread::sleep(Duration::from_millis(20));
     };

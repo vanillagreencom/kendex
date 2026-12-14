@@ -1798,6 +1798,7 @@ pub(super) fn reconcile_close(
     run: &Run,
     queued: &Intent,
     listings: Option<&mut HostListings>,
+    watch_resume: Option<&str>,
     observed: &mut Option<hosted::ListedSandbox>,
 ) -> Result<EffectOutcome> {
     let LaneIntentSnapshot {
@@ -1819,7 +1820,7 @@ pub(super) fn reconcile_close(
     let ground = members.close.as_ref();
     let closes_sandbox = provider_closes(ground, &lane);
     let background = listings.is_some();
-    let watch_ready = super::close_waits_for_watch(intent);
+    let watch_ready = super::close_resumes(intent, watch_resume);
     let hold = |operation: LaneOperation, mut observation: Value| {
         progress.carry(&mut observation);
         operation.hold(reconcile_observation(item, observation))
@@ -1912,8 +1913,9 @@ pub(super) fn reconcile_close(
             return Ok(hold(operation, observation));
         }
         if closes_sandbox {
-            // Only fleet reconcile can discover absence. A repeated close
-            // takes an already recorded handoff or keeps teardown owed.
+            // Only fleet reconcile can discover absence. Only the watch's
+            // resume of this intent takes its recorded handoff; any other
+            // repeated close keeps teardown owed.
             let absent = match listings {
                 Some(listings) => matches!(
                     observe_sandbox_listing(run, &mut operation, &lane, Some(listings)),

@@ -97,7 +97,7 @@ A full close that answers `unconfirmed` leaves its intent open. A keep can repla
 
 A manual confirmation retains the checklist gap in `result.report.intent.box_gap` and the fleet log's `close` row. The gap's `comment_at_confirmation` is `not-attempted`. Use the retained gap to follow up on the Linear item. An automatic close reports its one comment attempt in `result.notes` after confirmation.
 
-When reconcile proves the sandbox of a held hosted full close absent and no other obligation stands, `reconcile --fleet` reports `close_out: waits-for-watch` and leaves the intent open. The watch's reconcile duty repeats the normal close to publish its reply. The repeated close takes absence as the provider's answer and keeps any saved archive receipt.
+When reconcile proves the sandbox of a held hosted full close absent and no other obligation stands, `reconcile --fleet` reports `close_out: waits-for-watch` and leaves the intent open. The watch's reconcile duty repeats the normal close for the attempt the intent recorded, including a stopped or parked lane, to publish its reply. That close names the intent in its request's `watch_resume`, takes absence as the provider's answer and keeps any saved archive receipt. Only that close takes the handoff: a hand retry keeps teardown owed and asks the provider to close, and `"mode":"if-terminal"` still checks the tracker. A request whose `watch_resume` names no open intent waiting for the watch refuses `watch-resume-stale`.
 
 ### Stated grounds
 

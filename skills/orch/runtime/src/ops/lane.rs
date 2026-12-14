@@ -666,6 +666,12 @@ pub struct CloseIdentity {
     pub(crate) box_gap_comment: Option<state::BoxGapComment>,
     #[serde(skip)]
     pub(crate) retry_close: Option<String>,
+    /// The open close intent whose sandbox the fleet reconcile proved gone,
+    /// named by the watch's resume: only that close may take the recorded
+    /// `waits-for-watch` handoff (`effects::close_resumes`). Read from a
+    /// `close-lane` request, never written into a record.
+    #[serde(default, skip_serializing)]
+    pub(crate) watch_resume: Option<String>,
     /// The preservation refusal observed before the keep took ownership.
     #[serde(skip)]
     pub(crate) replace_preservation: Option<String>,

@@ -1645,10 +1645,7 @@ fn close_out_owns_boxes<'a>(
         .map_err(|error| error.to_string())?
         .filter(|held| {
             state::CloseKind::of(held.close.as_ref()) == state::CloseKind::Full
-                && held.close_attempt.as_ref().map_or_else(
-                    || held.lane_since == lane.session_since,
-                    |attempt| attempt.matches(lane, phase),
-                )
+                && lanes::holds_attempt(held, lane, phase)
         });
     let bound = if let Some(held) = &held {
         let key = held
