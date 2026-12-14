@@ -202,9 +202,11 @@ pub struct AccountRow {
     pub binding_resets_at: Option<String>,
     pub model_buckets: Vec<ModelBucket>,
     /// Each labelled model window at or past the bound, with its
-    /// percentage and reset (`listing::finish`). Such a window walls a lane
-    /// on a model its label names and a lane that names no model, until its
-    /// reset, while the row's own reading can read room.
+    /// percentage and reset, on a row whose windows decide its verdict
+    /// (`listing::finish`); a grant, a credit balance or an ended plan
+    /// carries none. Such a window walls a lane on a model its label names
+    /// and a lane that names no model, until its reset, while the row's own
+    /// reading can read room.
     pub walled_models: Vec<ModelBucket>,
     /// The rate the listing measured on its binding bucket, in points a
     /// minute, where its `usage_rate_state` is `measured`.

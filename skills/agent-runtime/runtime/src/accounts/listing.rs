@@ -2358,8 +2358,8 @@ fn rate_state(delta: Option<f64>, elapsed: u64, unlimited: bool) -> &'static str
 /// The row's verdict and pool: its own reading judged against
 /// `AGENT_RUNTIME_ACCOUNT_MAX_PCT` by the judge's rule ([`Reads`]), its
 /// figures restated where a grant or a Codex balance is what it spends,
-/// and each labelled model window at or past that bound with its
-/// percentage and reset ([`super::AccountRow::walled_models`]).
+/// and, where its windows decide the verdict, each labelled model window
+/// at or past that bound ([`super::AccountRow::walled_models`]).
 pub fn finish(ctx: &Ctx, row: &mut Value, pool: &str) {
     row["pool"] = json!(pool);
     row["verdict"] = json!("unmeasured");
@@ -2381,12 +2381,24 @@ pub fn finish(ctx: &Ctx, row: &mut Value, pool: &str) {
     };
     let grant = grant(&parsed, ctx.accounts.cloud_credit_floor as f64, ctx.now);
     let max = f64::from(ctx.accounts.max_pct);
-    // Carried only while one is walled, so a row with none keeps the shape
-    // every reader of it parses. Each window keeps its reset, which the
-    // watch schedules a reading at.
+    let reads = Reads::of(
+        &parsed,
+        wall,
+        max,
+        grant.as_ref(),
+        ctx.accounts.codex_credit_floor as f64,
+        monthly.map(|monthly| monthly.verdict(max)),
+    );
+    row["verdict"] = json!(reads.verdict());
+    // Carried only while the windows decide the verdict and one is walled:
+    // the judge answers a grant, a credit balance or an ended plan on that
+    // alone, whatever a model window reads, and a row with none keeps the
+    // shape every reader of it parses. Each window keeps its reset, which
+    // the watch schedules a reading at.
     let walled: Vec<Value> = parsed
         .model_buckets
         .iter()
+        .filter(|_| matches!(reads, Reads::Wall(_)))
         .filter(|bucket| bucket.pct >= max)
         .filter(|bucket| !super::every_model_spends(bucket.label.as_deref()))
         .map(|bucket| {
@@ -2397,15 +2409,6 @@ pub fn finish(ctx: &Ctx, row: &mut Value, pool: &str) {
     if parsed.measured() && !walled.is_empty() {
         row[super::WALLED_MODELS] = json!(walled);
     }
-    let reads = Reads::of(
-        &parsed,
-        wall,
-        max,
-        grant.as_ref(),
-        ctx.accounts.codex_credit_floor as f64,
-        monthly.map(|monthly| monthly.verdict(max)),
-    );
-    row["verdict"] = json!(reads.verdict());
     match (reads, grant) {
         (Reads::Grant(verdict), Some(grant)) => {
             if let Some(share) = grant.share {
@@ -3468,9 +3471,11 @@ mod tests {
     /// labelled model window at or past the bound walls a lane on its
     /// model and is named on the roster line, a model window with no
     /// label walls the row, and a judgement naming no model still checks
-    /// every model window. The row rates the window it binds on: the week
-    /// rose 6 points and the model window 3 in the ten minutes since the
-    /// prior sample. Each row: the case, the model window's label, the
+    /// every model window. A cloud-credit grant the judge spends first
+    /// answers on the grant alone, so its row names no walled window. The
+    /// row rates the window it binds on: the week rose 6 points and the
+    /// model window 3 in the ten minutes since the prior sample. Each row:
+    /// the case, the pool, the model window's label, the
     /// roster line's fields, the resets of the walled windows the row
     /// carries for the watch, the row's rate in points a minute, and the
     /// named judge's answer with its headroom and binding bucket for a lane
@@ -3507,9 +3512,10 @@ mod tests {
                             "scope": {"model": {"display_name": label}}}],
             })
         };
-        for (case, label, line, walled_resets, rate, picks) in [
+        for (case, pool, label, line, walled_resets, rate, picks) in [
             (
                 "a spent Fable window",
+                "plan",
                 json!("Fable"),
                 fields("room", 29, "weekly", weekly, " walled_models=Fable"),
                 vec![Some(scoped)],
@@ -3522,6 +3528,7 @@ mod tests {
             ),
             (
                 "a spent window no label names",
+                "plan",
                 Value::Null,
                 fields("walled", 4, "model", scoped, ""),
                 vec![],
@@ -3532,7 +3539,27 @@ mod tests {
                     ("", "walled", 4, "model"),
                 ],
             ),
+            (
+                "a spent Fable window beside a usable cloud-credit grant",
+                "cloud-credit",
+                json!("Fable"),
+                fields("room", 90, "credits", "-", ""),
+                vec![],
+                0.6,
+                [
+                    ("fable", "lane", 90, "credits"),
+                    ("opus", "lane", 90, "credits"),
+                    ("", "lane", 90, "credits"),
+                ],
+            ),
         ] {
+            let mut usage = body(71, 96, &label);
+            if pool == "cloud-credit" {
+                usage["iguana_necktie"] = json!({
+                    "limit_dollars": 100, "used_dollars": 10, "remaining_dollars": 90,
+                    "resets_at": "2026-12-31T00:00:00Z", "locked_reason": null,
+                });
+            }
             let mut raw = emit(
                 &ctx,
                 &Emit {
@@ -3545,7 +3572,7 @@ mod tests {
                         detail: String::new(),
                         plan: "max".to_owned(),
                         usage: Some(Usage::Body {
-                            body: body(71, 96, &label),
+                            body: usage,
                             fetched_at: now,
                         }),
                         age: Some(0),
@@ -3557,7 +3584,7 @@ mod tests {
                     words: None,
                 },
             );
-            finish(&ctx, &mut raw, "plan");
+            finish(&ctx, &mut raw, pool);
             assert_eq!(raw["usage_rate_pct_per_min"], json!(rate), "{case}");
             let row = AccountRow::parse(&raw, &settings).unwrap();
             assert_eq!(row.fields(), line, "{case}");
