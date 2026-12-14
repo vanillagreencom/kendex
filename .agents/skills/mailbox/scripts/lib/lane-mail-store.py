@@ -87,14 +87,15 @@ objects(.lane) as $lane | numbered_objects(.over) as $over_rows
        clamped: (if $in.ack != null and $in.ack > $in.lane.count then $ack else null end)}
   else
     {output: ((if $in.verb == "drain" then ["count=\($in.over.count) first=\($in.over.first)"] else [] end)
-      + [$over[] | .envelope | . as $envelope
+      + [$over[] | .line as $line | .envelope | . as $envelope
         | select($in.verb == "drain" or .kind == "ask")
         | select(.kind != "ask" or
           ((if .to == "owner" then $closed else $closed + $answered end) | index($envelope.id) | not))
         | select($in.to == "" or .to == $in.to)
         | select($in.unanswered == false or ($owner_responses | index($envelope.id) | not))
         | select($in.due == false or (.reserved != true and .ask_type != "task" and .clarification == null and
-          ((.deadline // "" | at_epoch) as $d | $d != null and $d <= now))) | tojson]
+          ((.deadline // "" | at_epoch) as $d | $d != null and $d <= now)))
+        | (if $in.verb == "drain" then . + {line: $line} else . end) | tojson]
       + (if $in.receipts then
           ["receipts cursor=\($in.receipt) count=\($in.lane.count) first=\($in.lane.first)"]
           + [$lane[] | .envelope as $e | select($e | mailbox_directive_receipt)

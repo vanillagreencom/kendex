@@ -3404,7 +3404,7 @@ const LAST_NOTICE: &str = r#"{"kind":"notice","id":"n-last","text":"result: done
 /// that came back, is read the same way.
 #[test]
 fn a_hosted_lanes_last_mail_reaches_the_overseer_on_each_route_its_sandbox_goes() {
-    let notice = json!([{"id": "n-last", "kind": "notice", "text": "result: done"}]);
+    let notice = json!([{"id": "n-last", "kind": "notice", "text": "result: done", "line": 1}]);
     for (case, announced) in [
         ("merged close", false),
         ("stopped close, item ended", false),

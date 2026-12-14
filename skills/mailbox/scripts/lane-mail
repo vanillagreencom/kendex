@@ -213,6 +213,9 @@ Overseer side:
   drain --item ITEM --after N [--receipts [--check-unseen]]
               print the header below, then every to-overseer.jsonl
               envelope after line N, skipping asks to-lane.jsonl answers.
+              Each envelope has a `line` field with its logical line number
+              in to-overseer.jsonl. Treat saved envelopes without `line` as
+              unpositioned and announce them from the saved cursor.
               --receipts then prints `receipts cursor=<N> count=<complete
               lines> first=<id>` for to-lane.jsonl, N being the count
               to-lane.cursor holds and never more than the lines listed, 0

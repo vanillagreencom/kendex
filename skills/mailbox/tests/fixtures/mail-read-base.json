@@ -6,7 +6,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0
   },
@@ -18,7 +18,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0
   },
@@ -69,7 +69,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0
   },
@@ -81,7 +81,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0
   },
@@ -132,7 +132,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":7}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":8}\n",
     "stderr": "",
     "exit": 0
   },
@@ -144,7 +144,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=1 count=9 first=original\n7 directive 946684800\n8 halt \n",
+    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":7}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":8}\nreceipts cursor=1 count=9 first=original\n7 directive 946684800\n8 halt \n",
     "stderr": "",
     "exit": 0
   },
@@ -195,7 +195,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0
   },
@@ -207,7 +207,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=missed count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=missed count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0
   },
@@ -258,7 +258,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0
   },
@@ -270,7 +270,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=0 count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=0 count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0
   },
@@ -321,7 +321,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "default"
@@ -334,7 +334,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "default"
@@ -390,7 +390,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "default"
@@ -403,7 +403,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "default"
@@ -459,7 +459,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":7}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":8}\n",
     "stderr": "",
     "exit": 0,
     "root": "default"
@@ -472,7 +472,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=1 count=9 first=original\n7 directive 946684800\n8 halt \n",
+    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":7}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":8}\nreceipts cursor=1 count=9 first=original\n7 directive 946684800\n8 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "default"
@@ -528,7 +528,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "default"
@@ -541,7 +541,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=missed count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=missed count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "default"
@@ -597,7 +597,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "default"
@@ -610,7 +610,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=0 count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=0 count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "default"
@@ -666,7 +666,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -680,7 +680,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -741,7 +741,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -755,7 +755,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -816,7 +816,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":7}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":8}\n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -830,7 +830,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=1 count=9 first=original\n7 directive 946684800\n8 halt \n",
+    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":7}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":8}\nreceipts cursor=1 count=9 first=original\n7 directive 946684800\n8 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -891,7 +891,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -905,7 +905,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=missed count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=missed count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -966,7 +966,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -980,7 +980,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=0 count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=0 count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -1041,7 +1041,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -1055,7 +1055,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -1116,7 +1116,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -1130,7 +1130,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -1191,7 +1191,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":7}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":8}\n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -1205,7 +1205,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=1 count=9 first=original\n7 directive 946684800\n8 halt \n",
+    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":7}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":8}\nreceipts cursor=1 count=9 first=original\n7 directive 946684800\n8 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -1266,7 +1266,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -1280,7 +1280,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=missed count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=missed count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -1341,7 +1341,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -1355,7 +1355,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=0 count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=0 count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "newline",
@@ -1416,7 +1416,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "default",
@@ -1430,7 +1430,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "default",
@@ -1491,7 +1491,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "default",
@@ -1505,7 +1505,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=1 count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "default",
@@ -1566,7 +1566,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":7}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":8}\n",
     "stderr": "",
     "exit": 0,
     "root": "default",
@@ -1580,7 +1580,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=1 count=9 first=original\n7 directive 946684800\n8 halt \n",
+    "stdout": "count=9 first=original\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":7}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":8}\nreceipts cursor=1 count=9 first=original\n7 directive 946684800\n8 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "default",
@@ -1641,7 +1641,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "default",
@@ -1655,7 +1655,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=missed count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=missed count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "default",
@@ -1716,7 +1716,7 @@
       "--after",
       "0"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\n",
     "stderr": "",
     "exit": 0,
     "root": "default",
@@ -1730,7 +1730,7 @@
       "0",
       "--receipts"
     ],
-    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\"}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\"}\nreceipts cursor=0 count=4 first=answer\n3 directive 946684800\n4 halt \n",
+    "stdout": "count=4 first=answered\n{\"id\":\"notice\",\"kind\":\"notice\",\"text\":\"Notice\",\"line\":3}\n{\"id\":\"open\",\"kind\":\"ask\",\"to\":\"owner\",\"deadline\":\"2000-01-01T00:00:00Z\",\"ask_type\":\"decision\",\"line\":4}\nreceipts cursor=0 count=4 first=answer\n3 directive 946684800\n4 halt \n",
     "stderr": "",
     "exit": 0,
     "root": "default",
