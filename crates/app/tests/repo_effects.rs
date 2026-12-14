@@ -348,7 +348,7 @@ fn a_renderer_failure_after_removal_answers_with_the_written_removal() {
         .unfinished
         .expect("the render failure rides on the answer");
     assert!(
-        unfinished.contains("github-repository-settings: render-failed="),
+        unfinished.starts_with("bot-instructions: render-failed="),
         "the render failure itself was lost: {unfinished}"
     );
 }

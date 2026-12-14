@@ -571,19 +571,16 @@ fn one_run_relays_an_unconfigured_success_and_an_unset_mode_refusal() {
             );
         } else {
             let lines = stdout.lines().collect::<Vec<_>>();
+            // Released consumer refresh jobs scan for the old keyed record.
             assert!(
                 lines.starts_with(&[
+                    "bot-instructions: unconfigured=kendex.toml",
+                    "bot-instructions: renders=none",
                     "github-repository-settings: unconfigured=kendex.toml",
                     "github-repository-settings: renders=none",
                 ]),
                 "{stdout}"
             );
-            // Released consumer refresh jobs scan for the old keyed record.
-            assert!(lines[2..].windows(2).any(|pair| pair
-                == [
-                    "bot-instructions: unconfigured=kendex.toml",
-                    "bot-instructions: renders=none",
-                ]));
         }
         assert_eq!(fs::read(&agents).unwrap(), agents_before);
         assert_eq!(fs::read(&index).unwrap(), index_before);
