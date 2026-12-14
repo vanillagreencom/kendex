@@ -38,6 +38,7 @@ command="$(awk '
   selected && $1 == "run:" { sub(/^[[:space:]]*run:[[:space:]]*/, ""); print; found++; selected = 0 }
   END { if (found != 1) exit 1 }
 ' "$REPO/.github/workflows/skill-tests.yml")" || exit 1
+pass_count=0
 for check in clean drift candidate; do
   case "$check" in
     clean) expected=0 ;;
@@ -55,5 +56,7 @@ for check in clean drift candidate; do
     printf 'FAIL %s: exit %s (expected %s)\n%s\n' "$check" "$status" "$expected" "$output" >&2
     exit 1
   fi
+  pass_count=$((pass_count + 1))
   printf 'pass: %s\n' "$check"
 done
+printf 'pass: %s   fail: 0\n' "$pass_count"
