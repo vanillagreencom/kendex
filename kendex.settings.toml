@@ -71,6 +71,15 @@ ORCH_CONNECTED_REPOS = "vanillagreencom/kendex-web"
 # 5000-credit reserve (KEN-4091).
 AGENT_RUNTIME_CODEX_CREDIT_FLOOR = "0"
 
+# The owner's rule: a Codex Pro account runs to 100 percent of its week
+# through real work, so its paid reset is offered, and 1copilot may run to
+# its limit (Jarvis 1797209086). The picker starts a worker until the
+# projected use reaches 100 percent, and a lane's turn end hands off only
+# at the limit. Both keys apply to every account; the overseer starts no
+# Claude worker on an account above 90 percent of its week while they hold.
+AGENT_RUNTIME_ACCOUNT_MAX_PCT = "100"
+ORCH_HANDOFF_HEADROOM_PCT = "0"
+
 # The owner's overseer policy: medium effort for launch, restart, recovery
 # and succession.
 AGENT_RUNTIME_CONTROLLER_PREFERENCE = "claude:standard:medium,copilot:claude-opus-5.5:medium"
