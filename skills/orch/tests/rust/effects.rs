@@ -1583,13 +1583,15 @@ fn watch_reconcile_confirms_only_absent_hosted_sandboxes_through_normal_close() 
     let listed = json!({"stdout": format!("o/r/{item}\tstopped\t-\tsandbox-a\n")});
     let body = "Match the proof for box 1 manually.";
     let gone = Some("closed=absent item=KEN-H");
-    /// One held full close: the provider listing, a receipt the close kept,
-    /// the receipt a confirmed close ends with (`None`: no close), the lane's
-    /// status, a later attempt's `session_since`, a `lane-close` marker a
-    /// lost answer left (its `launch`), the lane's `launched_at`, and a
-    /// standing tracker quota hold.
+    let reading = "verify-KEN-H-box-1";
+    /// One held full close: the lane's item, the provider listing, a receipt
+    /// the close kept, the receipt a confirmed close ends with (`None`: no
+    /// close), the lane's status, a later attempt's `session_since`, a
+    /// `lane-close` marker a lost answer left (its `launch`), the lane's
+    /// `launched_at`, and a standing tracker quota hold.
     struct Row<'a> {
         case: &'a str,
+        item: &'a str,
         listing: Value,
         kept: Option<&'a str>,
         expected: Option<&'a str>,
@@ -1601,6 +1603,7 @@ fn watch_reconcile_confirms_only_absent_hosted_sandboxes_through_normal_close() 
     }
     let row = |case, listing: &Value, expected| Row {
         case,
+        item,
         listing: listing.clone(),
         kept: None,
         expected,
@@ -1652,9 +1655,21 @@ fn watch_reconcile_confirms_only_absent_hosted_sandboxes_through_normal_close() 
             quota: true,
             ..row("quota hold", &absent, None)
         },
+        // A trackerless reading lane's close asks Linear nothing, so a
+        // Linear quota hold does not hold it.
+        Row {
+            item: reading,
+            quota: true,
+            ..row(
+                "reading lane quota hold",
+                &absent,
+                Some("closed=absent item=verify-KEN-H-box-1"),
+            )
+        },
     ] {
         let Row {
             case,
+            item,
             listing,
             kept,
             expected,
@@ -1731,12 +1746,14 @@ fn watch_reconcile_confirms_only_absent_hosted_sandboxes_through_normal_close() 
         let worktree = world.tools.join("worktree");
         write_executable(
             &worktree,
-            r#"#!/bin/sh
-[ "$*" = 'release-branches KEN-H' ] || exit 2
+            format!(
+                r#"#!/bin/sh
+[ "$*" = 'release-branches {item}' ] || exit 2
 jq -e '.intents[0].outcome == "unconfirmed"' workflow-state-oversee.json >/dev/null || exit 2
 printf '%s\n' release >> close-finish.log
 printf '%s\n' 'worktree-branch-deleted: ken-h'
-"#,
+"#
+            ),
         );
         world
             .runner
@@ -1794,11 +1811,14 @@ printf '%s\n' main
             "host_mail_drained": true,
             "mail": mail,
         });
-        intent["box_gap"] = json!({
-            "note": "boxes-unticked cause=evidence-history-unread boxes=1 manual-match=1",
-            "comment_at_confirmation": "not-attempted",
-        });
-        intent["box_gap_comment"] = json!({"item": item, "body": body});
+        // A reading lane ticks no boxes, so its close owes no box-gap comment.
+        if item != reading {
+            intent["box_gap"] = json!({
+                "note": "boxes-unticked cause=evidence-history-unread boxes=1 manual-match=1",
+                "comment_at_confirmation": "not-attempted",
+            });
+            intent["box_gap_comment"] = json!({"item": item, "body": body});
+        }
         if row.status == "done" {
             intent["close"] = json!({"ground": "done-cleanup", "target": {
                 "host": record["host"], "repo": "o/r", "session_since": record["session_since"],
@@ -1842,7 +1862,7 @@ printf '%s\n' main
         baseline.store(&paths.baseline).unwrap();
         std::fs::write(
             &paths.log,
-            "EVENT lane-notice KEN-H n-1\nEVENT lane-notice KEN-H n-3\n",
+            format!("EVENT lane-notice {item} n-1\nEVENT lane-notice {item} n-3\n"),
         )
         .unwrap();
         std::os::unix::fs::symlink(binary(), world.scripts.join("orch-runtime")).unwrap();
@@ -1962,25 +1982,48 @@ printf '%s\n' main
             !verbs.iter().any(|verb| verb.starts_with("close ")),
             "{case}: {verbs:?}"
         );
-        assert_eq!(lines("EVENT lane-notice KEN-H n-1"), 1, "{case}: {log}");
-        assert_eq!(lines("EVENT lane-notice KEN-H n-3"), 1, "{case}: {log}");
+        assert_eq!(
+            lines(&format!("EVENT lane-notice {item} n-1")),
+            1,
+            "{case}: {log}"
+        );
+        assert_eq!(
+            lines(&format!("EVENT lane-notice {item} n-3")),
+            1,
+            "{case}: {log}"
+        );
         if let Some(receipt) = expected {
             assert_eq!(fleet["lanes"][0]["status"], "done", "{case}");
             assert_eq!(
                 fleet["intents"][0]["observation"]["host_close"], receipt,
                 "{case}"
             );
-            assert_eq!(lines("EVENT lane-closed KEN-H"), 1, "{case}: {log}");
+            assert_eq!(
+                lines(&format!("EVENT lane-closed {item}")),
+                1,
+                "{case}: {log}"
+            );
             assert_eq!(lines(receipt), 1, "{case}: {log}");
-            assert_eq!(lines("EVENT lane-question KEN-H a-5"), 1, "{case}: {log}");
+            assert_eq!(
+                lines(&format!("EVENT lane-question {item} a-5")),
+                1,
+                "{case}: {log}"
+            );
             assert_eq!(baseline.get("lane-mail", item), Some("5 n-1"), "{case}");
-            let sent = std::fs::read_to_string(&comments).unwrap();
-            let posted: Vec<Value> = sent
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
-            assert_eq!(posted.len(), 1, "{case}: {log}");
-            assert_eq!(posted[0]["body"], body, "{case}");
+            if row.quota {
+                let tracker =
+                    std::fs::read_to_string(state_dir.join("linear.log")).unwrap_or_default();
+                assert_eq!(tracker, "", "{case}: a held quota asks Linear nothing");
+                assert!(!comments.exists(), "{case}");
+            } else {
+                let sent = std::fs::read_to_string(&comments).unwrap();
+                let posted: Vec<Value> = sent
+                    .lines()
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect();
+                assert_eq!(posted.len(), 1, "{case}: {log}");
+                assert_eq!(posted[0]["body"], body, "{case}");
+            }
             assert_eq!(
                 fleet["intents"][0]["observation"]["branches"]["deleted"],
                 json!(["ken-h"])
@@ -1991,7 +2034,11 @@ printf '%s\n' main
             );
         } else {
             assert_eq!(fleet["lanes"][0]["status"], row.status, "{case}");
-            assert_eq!(lines("EVENT lane-closed KEN-H"), 0, "{case}: {log}");
+            assert_eq!(
+                lines(&format!("EVENT lane-closed {item}")),
+                0,
+                "{case}: {log}"
+            );
             // The watch asked no close it could not answer: only a marker
             // it may not take over stands unconfirmed.
             let said = format!("{log}{watch_stderr}");
@@ -2001,7 +2048,11 @@ printf '%s\n' main
                 row.marker.is_some(),
                 "{case}: {said}"
             );
-            assert_eq!(lines("EVENT lane-question KEN-H a-5"), 0, "{case}: {log}");
+            assert_eq!(
+                lines(&format!("EVENT lane-question {item} a-5")),
+                0,
+                "{case}: {log}"
+            );
             assert_eq!(baseline.get("lane-mail", item), Some("3 n-1"), "{case}");
             assert!(!comments.exists(), "{case}");
             assert!(!finished.exists(), "{case}");

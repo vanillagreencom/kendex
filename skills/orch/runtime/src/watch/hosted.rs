@@ -2576,22 +2576,15 @@ pub(super) fn prune_close_markers(dir: &Path, lanes: &[Lane], out: &mut Produced
     }
 }
 
-/// Whether the tracker's quota hold stands over this lane's tracker
-/// the receipt the tracker duty
-/// recorded still holds at `now`, and the lane's tracker is linear (the
-/// record's word, else the item key's: `issue-N` is GitHub's).
+/// Whether the tracker's quota hold stands over this lane's tracker: the
+/// receipt the tracker duty recorded still holds at `now`, and the lane's
+/// tracker, as the close verb resolves it, is linear.
 fn tracker_held(baseline: &super::Baseline, now: u64, lane: &Lane) -> bool {
-    let held = baseline
-        .get(QUOTA_ROW, "fleet")
-        .and_then(|row| serde_json::from_str::<Quota>(row).ok())
-        .is_some_and(|quota| quota.holds(now));
-    if !held {
-        return false;
-    }
-    match lane.tracker.as_deref() {
-        Some(tracker) => tracker == "linear",
-        None => !lane.item.starts_with("issue-"),
-    }
+    tracker::tracker_of(lane.tracker.as_deref(), &lane.item) == "linear"
+        && baseline
+            .get(QUOTA_ROW, "fleet")
+            .and_then(|row| serde_json::from_str::<Quota>(row).ok())
+            .is_some_and(|quota| quota.holds(now))
 }
 
 /// Whether a standing marker is the earlier close of `lane`'s own launch,
@@ -2701,8 +2694,9 @@ pub fn close_reconciled(
 /// and finds the lane out of flight (`prune_close_markers`), so a record
 /// that still reads open is the operator's lane, never a second close; so
 /// does a close that gave no answer.
-/// `None` is a close not asked: a marker standing from an earlier close, or
-/// one this pass could not write, each the pass's failure.
+/// `None` is a close not asked: a fleet or legacy hold
+/// `require_recovery_fleet` refuses, a marker standing from an earlier
+/// close, or one this pass could not write, each the pass's failure.
 /// `watch_resume` names the held intent whose sandbox the fleet reconcile
 /// proved gone. It takes over a standing marker of the same launch, the
 /// close that marker records having lost its answer, and keeps that marker

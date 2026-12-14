@@ -529,8 +529,9 @@ fn hosted_teardown(
 pub(super) type HostListings = BTreeMap<String, std::result::Result<String, String>>;
 
 /// Who reconciles a close, which decides what may settle a hosted
-/// sandbox's teardown: only the fleet reconcile lists the provider, and only
-/// the watch's resume of the intent that listing held takes its handoff.
+/// sandbox's teardown. On a held full close, only the fleet reconcile lists
+/// the provider, and only the watch's resume of the intent that listing held
+/// takes its handoff; a done sandbox's close lists it on every route.
 pub(super) enum ReconcileBy<'a> {
     /// The fleet reconcile, reading each host's listing once.
     Fleet(&'a mut HostListings),
