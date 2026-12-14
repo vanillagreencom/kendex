@@ -18,9 +18,9 @@
 #       where it was asked; 3 usage.
 #       --hostname checks credentials for HOST. Success also prints
 #       GH_ENTERPRISE_TOKEN=VALUE and GITHUB_ENTERPRISE_TOKEN=VALUE.
-#       With --hostname, a refusal includes auth-cause=CATEGORY when
-#       credential checks fail. The bot-token fallback is available only
-#       on GitHub Cloud hosts.
+#       With --hostname, the auth-failed line above also includes
+#       auth-cause=CATEGORY. The bot-token fallback is available only on
+#       GitHub Cloud hosts.
 #       Worker App mode probes the managed dispatcher. On success it prints
 #       empty token assignments, and gh reads the current Fleet export on
 #       each call. A failed worker probe exits 2 without printing assignments.
@@ -123,28 +123,16 @@ if ! auth_status; then
     refuse absent
   fi
   unset GH_TOKEN GITHUB_TOKEN KENDEX_GITHUB_TOKEN_AUTH_FAILURE
-  # Carry the first infrastructure failure out of the loader's subshell,
-  # whether it found a candidate or ran out of candidates.
-  load_status=0
-  loaded="$(
-    status=0
-    candidate=""
-    kendex_github_load_token "$PROJECT" default candidate || status=$?
-    if [[ -n "$SAVED_LOGIN_HOST" ]]; then
-      printf '%s\n' "${_KENDEX_GITHUB_SERVICE_FAILURE:-}"
-    fi
-    if [[ "$status" -eq 0 ]]; then
-      printf '%s' "$candidate"
-    else
-      failure_class "${KENDEX_GITHUB_TOKEN_LOAD_FAILURE:-${KENDEX_GITHUB_TOKEN_AUTH_FAILURE:-absent}}"
-      exit "$status"
-    fi
-  )" || load_status=$?
   if [[ -n "$SAVED_LOGIN_HOST" ]]; then
-    _kendex_github_keep_service_failure "${loaded%%$'\n'*}"
-    loaded="${loaded#*$'\n'}"
+    loaded=""
+    kendex_github_load_token "$PROJECT" default loaded ||
+      refuse "$(failure_class "${KENDEX_GITHUB_TOKEN_LOAD_FAILURE:-${KENDEX_GITHUB_TOKEN_AUTH_FAILURE:-absent}}")"
+  elif ! loaded="$(kendex_github_load_token "$PROJECT" default || {
+      failure_class "${KENDEX_GITHUB_TOKEN_LOAD_FAILURE:-${KENDEX_GITHUB_TOKEN_AUTH_FAILURE:-absent}}"
+      exit 1
+    })"; then
+    refuse "$loaded"
   fi
-  [[ "$load_status" -eq 0 ]] || refuse "$loaded"
   export GH_TOKEN="$loaded"
   auth_status || refuse "$(failure_class "${KENDEX_GITHUB_TOKEN_AUTH_FAILURE:-unknown}")"
 fi
