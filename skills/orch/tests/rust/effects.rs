@@ -11319,11 +11319,13 @@ fn settling_a_hosted_reading_lane_closes_its_sandbox_and_agent() {
     fleet["lanes"] = json!([record]);
     world.runner.write_fleet(&fleet);
     let close = format!("close --item {item}");
+    let stop = format!("stop --item {item} --harness claude");
     let mut answers = json!({
         format!("capture --item {item}"): {"stdout": CLAUDE_AT_COMPOSER},
         format!("touch --item {item}"): {},
+        stop.as_str(): {"stdout": format!("stopped item={item} processes=1\n")},
         format!("status --item {item} --harness claude"): {
-            "after": close,
+            "after": stop,
             "unmet": {"stdout": "running\n"},
             "stdout": "exited\n",
         },
@@ -11399,6 +11401,82 @@ fn settling_a_hosted_reading_lane_closes_its_sandbox_and_agent() {
     let agent = status();
     assert!(agent.status.success(), "{}", stderr(&agent));
     assert_eq!(agent.stdout, b"exited\n");
+}
+
+/// A provider refuses to close a sandbox whose harness runs, and no stop on
+/// this machine reaches that harness: an `ended` close of a hosted lane asks
+/// the provider's stop first, a viewer's and a non-viewer's alike.
+#[test]
+fn an_ended_close_of_a_hosted_pi_lane_stops_its_harness_before_the_provider_close() {
+    let item = "KEN-2134";
+    for viewer in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let world = HostedLaunch::new(&server, dir.path(), json!({}));
+        let mut record = lane(item, "running", &world.runner, Value::Null);
+        record["harness"] = json!("pi");
+        record["host"] = json!(world.provider());
+        record["kind"] = json!("ssh");
+        record["read_only"] = json!(true);
+        record["mail_root"] = json!(world.host());
+        record["mail_root_confirmed"] = json!(true);
+        record["viewer"] = json!(viewer);
+        let mut fleet = world.runner.fleet();
+        fleet["lanes"] = json!([record]);
+        world.runner.write_fleet(&fleet);
+        let stop = format!("stop --item {item} --harness pi");
+        let close = format!("close --item {item}");
+        let mut answers = json!({
+            format!("touch --item {item}"): {},
+            stop.as_str(): {"stdout": format!("stopped item={item} processes=1\n")},
+            format!("status --item {item} --harness pi"): {
+                "after": stop,
+                "unmet": {"stdout": "running\n"},
+                "stdout": "exited\n",
+            },
+            close.as_str(): {
+                "after": stop,
+                "unmet": {"exit": 3, "stderr": format!("close-harness-running item={item} harness=pi\n")},
+                "stdout": "kept=none\n",
+            },
+            "list": {
+                "after": close,
+                "unmet": {"stdout": format!("o/r/{item}\trunning\t-\tsandbox-a\n")},
+                "stdout": "",
+            },
+        });
+        for file in [
+            "to-lane.jsonl",
+            "to-overseer.jsonl",
+            "to-overseer.jsonl.numbering",
+            "to-lane.cursor",
+            "to-lane.cursor.lock",
+        ] {
+            answers[format!(
+                "cat --item {item} {}/tmp/lane-mail/{item}/{file}",
+                world.host()
+            )] = json!({"exit": 2});
+        }
+        world.plant_detached("exec true", answers);
+
+        let report = effect_report(&world.runner.op_fleet(&json!({
+            "op": "close-owned-resources",
+            "item": item,
+            "ended": {"source": "worktree-gone"},
+        })));
+        let verbs = world.verbs();
+        assert_eq!(
+            report["intent"]["outcome"], "confirmed",
+            "viewer={viewer}: {report}\n{verbs:?}"
+        );
+        let stopped = verbs.iter().position(|v| *v == stop);
+        let closed = verbs.iter().position(|v| *v == close);
+        assert!(
+            stopped.is_some() && stopped < closed,
+            "viewer={viewer}: {verbs:?}"
+        );
+        assert_eq!(world.runner.fleet()["lanes"][0]["status"], "done");
+    }
 }
 
 /// The provider owns the harness process. A capture can follow its first
