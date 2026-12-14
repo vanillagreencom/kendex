@@ -87,7 +87,7 @@ pub struct EffectiveAgent<'a> {
     pub additional_instructions: Option<String>,
     pub custom_hooks: Vec<&'a CustomHook>,
     /// The source catalog's `[role-policy]`; `None` where it declared none,
-    /// which renders the fleet default.
+    /// which implies no role rule.
     pub role_policy: Option<&'a RolePolicy>,
 }
 

@@ -343,9 +343,9 @@ engineer = ["dev"]
     assert_eq!(config.role_skills["engineer"], ["dev"]);
 }
 
-/// `[role-policy]` absent leaves the fleet default in force, declared it is
-/// read, and one that will not read makes the catalog unusable rather than
-/// rendering its agents under a policy the author did not declare.
+/// `[role-policy]` absent reads as no policy, declared it is read, and one
+/// that will not read makes the catalog unusable rather than rendering its
+/// agents under a policy the author did not declare.
 #[test]
 fn a_role_policy_reads_whole_or_the_catalog_is_unusable() {
     let config_of = |text: &str| {

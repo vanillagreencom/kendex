@@ -125,6 +125,9 @@ fn denied(agent: &EffectiveAgent) -> Result<Vec<String>, String> {
 
 fn deny_tools(agent: &EffectiveAgent, allowed: &[String]) -> Vec<String> {
     let user = agent.permissions.denies();
+    // The orchestration tools are denied to every Pi agent whatever its
+    // catalog declares, so a subagent delegates only through
+    // `delegate_subagent` and its allowed list. The role denies follow.
     let mut tools: Vec<String> = [
         "subagent",
         "get_subagent_result",
@@ -221,35 +224,51 @@ mod tests {
     }
 
     #[test]
-    fn engineer_keeps_scout_delegation_and_standard_class_intent() {
+    fn engineer_takes_the_pane_and_standard_class_intent() {
         let mut source = source("rust", "engineer", "opus");
         source.effort = Some("high".into());
         let scope = Scope::Global;
         let text = generate(&effective(&source, &scope)).unwrap().text;
-        assert!(text.contains("allowed-subagents: scout\n"));
         assert!(text.contains("pane: true\n"));
         assert!(text.contains("color: green\n"));
         assert!(text.contains("model: standard:high\n"));
         assert!(text.contains("effort: high\n"));
-        assert_eq!(
-            deny_line(&text),
-            "deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, question"
-        );
     }
 
     #[test]
-    fn reviewer_loses_delegation_and_task_writes_and_keeps_light_intent() {
+    fn reviewer_keeps_light_intent_and_no_pane() {
         let mut source = source("reviewer-arch", "reviewer", "sonnet");
         source.effort = Some("high".into());
         let scope = Scope::Global;
         let text = generate(&effective(&source, &scope)).unwrap().text;
         assert!(text.contains("model: light:high\n"));
         assert!(text.contains("effort: high\n"));
-        assert!(!text.contains("allowed-subagents:"));
         assert!(!text.contains("pane: true"));
+    }
+
+    /// A catalog that declares no role policy gets no role denies and no
+    /// delegate for any role: `question` and `tasks_write` stay usable, no
+    /// `scout` is named, and only Pi's orchestration tools are denied.
+    #[test]
+    fn no_role_policy_denies_only_the_orchestration_tools_and_names_no_delegate() {
+        let scope = Scope::Global;
+        for role in ["engineer", "reviewer", "planner", "analyst", "manager"] {
+            let agent = source("rust", role, "opus");
+            let text = generate(&effective(&agent, &scope)).unwrap().text;
+            assert!(!text.contains("allowed-subagents:"), "{role}: {text}");
+            assert_eq!(
+                deny_line(&text),
+                "deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent",
+                "{role}"
+            );
+        }
+        let roleless =
+            parse_source_agent("---\nname: cpa\ndescription: Pi agent\n---\nBody.\n").unwrap();
+        let text = generate(&effective(&roleless, &scope)).unwrap().text;
+        assert!(!text.contains("allowed-subagents:"), "{text}");
         assert_eq!(
             deny_line(&text),
-            "deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent, question, tasks_write"
+            "deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent"
         );
     }
 
@@ -259,6 +278,7 @@ mod tests {
         let scope = Scope::Global;
         let mut agent = effective(&source, &scope);
         agent.permissions = PermissionIntent::DenyExtra(vec!["delegate-subagent".into()]);
+        agent.overrides.allowed_subagents = Some(vec!["scout".into()]);
         let text = generate(&agent).unwrap().text;
         assert!(deny_line(&text).contains("delegate-subagent"));
         assert!(text.contains("allowed-subagents: scout\n"));
@@ -273,11 +293,11 @@ mod tests {
         assert!(deny_line(&text).contains("delegate_subagent"));
     }
 
-    /// A catalog's declared policy replaces the fleet default: an engineer
-    /// it names nothing for delegates to no `scout` and keeps `question`,
-    /// and a role it names gets exactly its delegates and denies.
+    /// A catalog's declared policy: an engineer it names nothing for gets no
+    /// delegate and no role deny, and a role it names gets exactly its
+    /// delegates and denies.
     #[test]
-    fn a_declared_role_policy_replaces_scout_and_the_role_denies() {
+    fn a_declared_role_policy_grants_and_denies_only_what_it_lists() {
         let table: toml::Table =
             "[role-policy.pi.reviewer]\ndeny-tools = [\"bash\"]\nallowed-subagents = [\"probe\"]\n"
                 .parse()
@@ -379,9 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn planner_keeps_questions_and_overrides_win_over_source() {
-        // Named for nothing in particular: `role:` is what keeps the
-        // question, so a planner under any name keeps it.
+    fn overrides_win_over_source() {
         let source = source("strategist", "planner", "opus");
         let scope = Scope::Project {
             root: "/tmp/proj".into(),
@@ -400,7 +418,6 @@ mod tests {
             ..FrontmatterOverrides::default()
         };
         let text = generate(&agent).unwrap().text;
-        assert!(!deny_line(&text).contains("question"));
         assert!(text.contains("allowed-subagents: scout, researcher\n"));
         assert!(text.contains("color: magenta\n"));
         assert!(!text.contains("pane: true"));

@@ -2,16 +2,19 @@ use crate::manifest::Manifest;
 use crate::render::agent::Role;
 use crate::source::SourceConfig;
 
-/// v1's built-in role fallbacks, used when a source declares no
-/// `[role-skills]` table. A role-less agent gets none — fleet defaults are
-/// for fleet roles, not for foreign agents that never declared one.
+/// v1's built-in role fallbacks, used for a role the source's
+/// `[role-skills]` table has no row for. A role-less agent gets none — fleet
+/// defaults are for fleet roles, not for foreign agents that never declared
+/// one. No row names a tracker provider (`github`, `linear`): which tracker
+/// an agent works with is the installing consumer's choice, made in its own
+/// `[agent-skills]` rows.
 fn default_role_skills(role: Option<Role>) -> &'static [&'static str] {
     match role {
         Some(Role::Reviewer) => &["dev"],
-        Some(Role::Analyst) => &["linear", "github"],
-        Some(Role::Engineer) => &["dev", "github", "worktree"],
-        Some(Role::Manager) => &["project-management", "linear", "dev", "github", "worktree"],
-        Some(Role::Planner) => &["linear", "github"],
+        Some(Role::Analyst) => &[],
+        Some(Role::Engineer) => &["dev", "worktree"],
+        Some(Role::Manager) => &["project-management", "dev", "worktree"],
+        Some(Role::Planner) => &[],
         None => &[],
     }
 }
@@ -222,11 +225,10 @@ mod tests {
     fn the_built_in_role_table_holds_one_list_per_role() {
         let of = |role| default_role_skills(Some(role));
         assert_eq!(of(Role::Reviewer), ["dev"]);
-        assert_eq!(of(Role::Analyst), ["linear", "github"]);
-        assert_eq!(of(Role::Planner), ["linear", "github"]);
-        assert_eq!(of(Role::Engineer), ["dev", "github", "worktree"]);
-        let manager = ["project-management", "linear", "dev", "github", "worktree"];
-        assert_eq!(of(Role::Manager), manager);
+        assert!(of(Role::Analyst).is_empty());
+        assert!(of(Role::Planner).is_empty());
+        assert_eq!(of(Role::Engineer), ["dev", "worktree"]);
+        assert_eq!(of(Role::Manager), ["project-management", "dev", "worktree"]);
         assert!(default_role_skills(None).is_empty());
     }
 
@@ -234,7 +236,7 @@ mod tests {
     fn upstream_combines_prefix_and_role_skills() {
         let source = SourceConfig::default();
         let skills = upstream_skills("rust", Some(Role::Engineer), &source, &available());
-        assert_eq!(skills, ["dev", "github", "rust", "rust-perf", "worktree"]);
+        assert_eq!(skills, ["dev", "rust", "rust-perf", "worktree"]);
 
         let reviewer =
             upstream_skills("reviewer-rust", Some(Role::Reviewer), &source, &available());

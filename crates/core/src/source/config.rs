@@ -34,7 +34,7 @@ pub struct SourceConfig {
     pub role_skills: BTreeMap<String, Vec<String>>,
     pub frontmatter: BTreeMap<String, BTreeMap<String, crate::manifest::FrontmatterOverrides>>,
     /// `[role-policy]`; `None` where the catalog declares none, which
-    /// renders agents under the fleet default.
+    /// implies no role rule for its agents.
     pub role_policy: Option<crate::render::agent::RolePolicy>,
     /// The curated sets this catalog offers by name. Empty for a
     /// plugin-registry-shaped catalog, whose plugins are its sets.
@@ -467,9 +467,9 @@ fn read_tables(config: &mut SourceConfig, table: &toml::Table) {
     }
 }
 
-/// `[role-policy]`. One that will not read makes the catalog unusable: the
-/// fleet default in its place would grant or take tools the author declared
-/// otherwise.
+/// `[role-policy]`. One that will not read makes the catalog unusable:
+/// rendering with no policy in its place would grant tools and delegates the
+/// author declared otherwise.
 fn read_role_policy(config: &mut SourceConfig, table: &toml::Table) {
     let Some(value) = table.get("role-policy") else {
         return;

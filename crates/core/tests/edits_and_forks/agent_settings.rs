@@ -10,9 +10,10 @@ use kendex_core::error::CoreError;
 
 use super::*;
 
-/// Catalog role rules travel through every transfer, including empty rules
-/// that suppress fleet defaults. The initial install assertions also cover
-/// the engine's policy wiring, before AgentCarry can affect the result.
+/// Catalog role rules travel through every transfer, including the empty
+/// rules a declared policy leaves for omitted harnesses and roles. The
+/// initial install assertions also cover the engine's policy wiring, before
+/// AgentCarry can affect the result.
 #[test]
 #[allow(clippy::unwrap_used, clippy::too_many_lines)]
 fn catalog_role_access_survives_fork_beside_and_detach() {
@@ -216,8 +217,8 @@ fn a_hand_edit_the_fork_cannot_carry_refuses_and_names_it() {
             |_, file| {
                 edit_line(
                     file,
-                    "disallowedTools: Agent, AskUserQuestion",
-                    "disallowedTools: Agent, AskUserQuestion, Bash, WebFetch",
+                    "disallowedTools: Agent",
+                    "disallowedTools: Agent, Bash, WebFetch",
                 );
             },
             &["Bash", "WebFetch"],

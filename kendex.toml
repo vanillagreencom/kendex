@@ -202,14 +202,15 @@ STE = "Install the communication skill package and follow its user instruction a
 [retired.pi-extensions]
 "@vanillagreen/pi-codex-bridge" = "Use Pi's native sign-in."
 
-# Skill mappings per agent — always loaded into context.
+# Skill mappings per agent — always loaded into context. No row names a
+# tracker provider (github, linear): an installing project chooses its
+# tracker in its own [agent-skills] rows.
 [agent-skills]
 cpa = ["jarvis"]
 legal = ["jarvis"]
 operator = ["jarvis"]
 auditor = ["jarvis"]
 publicist = ["jarvis", "social-media-content-calendar", "youtube-publish"]
-rust = ["github", "linear"]
 iced = ["iced-rs"]
 reviewer-arch = ["code-quality", "reviewer"]
 reviewer-correctness = ["code-quality", "reviewer"]
@@ -220,18 +221,57 @@ reviewer-test = ["code-quality", "reviewer"]
 reviewer-doc = ["reviewer"]
 reviewer-error = ["code-quality", "reviewer"]
 reviewer-security = ["reviewer"]
-maintainer = ["decider", "github", "dev", "linear", "dep-radar", "review-gate"]
-planner = ["github", "linear"]
-scout = ["github", "linear"]
-tpm = ["decider", "github", "dev", "linear", "project-management"]
-researcher = ["deep-research", "decider", "github", "linear"]
+maintainer = ["decider", "dev", "dep-radar", "review-gate"]
+tpm = ["decider", "dev", "project-management"]
+researcher = ["deep-research", "decider"]
 
 # Skills given to all agents of a role.
 [role-skills]
-analyst = ["linear", "github"]
-engineer = ["dev", "github", "decider", "linear", "preflight", "code-quality"]
-manager = ["dev", "github", "project-management", "linear", "decider"]
+engineer = ["dev", "decider", "preflight", "code-quality"]
+manager = ["dev", "project-management", "decider"]
 reviewer = ["reviewer"]
+
+# What each role may use. A planner, left out, keeps the question tools.
+[role-policy.claude.engineer]
+deny-tools = ["AskUserQuestion"]
+
+[role-policy.claude.reviewer]
+deny-tools = ["AskUserQuestion"]
+
+[role-policy.claude.analyst]
+deny-tools = ["AskUserQuestion"]
+
+[role-policy.claude.manager]
+deny-tools = ["AskUserQuestion"]
+
+[role-policy.pi.engineer]
+deny-tools = ["question"]
+allowed-subagents = ["scout"]
+
+[role-policy.pi.reviewer]
+deny-tools = ["question", "tasks_write"]
+
+[role-policy.pi.analyst]
+deny-tools = ["question"]
+
+[role-policy.pi.manager]
+deny-tools = ["question"]
+
+# A role policy cannot name an agent with no role, so each role-less agent
+# states its question deny here.
+[agent-frontmatter.claude]
+auditor = { role-deny-tools = ["AskUserQuestion"] }
+cpa = { role-deny-tools = ["AskUserQuestion"] }
+legal = { role-deny-tools = ["AskUserQuestion"] }
+operator = { role-deny-tools = ["AskUserQuestion"] }
+publicist = { role-deny-tools = ["AskUserQuestion"] }
+
+[agent-frontmatter.pi]
+auditor = { role-deny-tools = ["question"] }
+cpa = { role-deny-tools = ["question"] }
+legal = { role-deny-tools = ["question"] }
+operator = { role-deny-tools = ["question"] }
+publicist = { role-deny-tools = ["question"] }
 
 [bundles.jarvis]
 skills = ["jarvis"]

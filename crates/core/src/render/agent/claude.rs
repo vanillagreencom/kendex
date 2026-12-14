@@ -117,9 +117,10 @@ fn access(agent: &EffectiveAgent) -> Access {
     }
 }
 
-/// `Agent` is always denied because Claude Code does not nest subagents: a
-/// subagent cannot start one of its own, so no role policy can grant it.
-/// The role policy's denies follow, then the intent's own.
+/// `Agent` is the one deny Claude Code itself imposes: a subagent cannot
+/// start one of its own, so every agent states it whatever its catalog
+/// declares, and no role policy can grant it. The catalog's role denies
+/// follow, then the intent's own.
 fn deny_list(agent: &EffectiveAgent) -> Vec<String> {
     let mut deny = vec!["Agent".to_owned()];
     let role_denies = agent.role_rule().deny_tools;
@@ -208,7 +209,6 @@ mod tests {
         let text_inheriting = generate(&effective(&inheriting, &scope, vec![])).text;
         assert!(text_inheriting.contains("model: inherit"));
         assert!(text.contains("background: false"));
-        assert!(text.contains("disallowedTools: Agent, AskUserQuestion"));
         assert!(text.contains("skills: dev, rust-perf"));
         assert!(text.contains("description: \"Rust \\\"systems\\\" engineer\""));
         assert!(text.contains("## Launch Instructions\n\nstart here"));
@@ -216,11 +216,34 @@ mod tests {
         assert!(text.contains("color: orange"));
     }
 
+    /// A catalog that declares no role policy gets no role denies for any
+    /// role: `AskUserQuestion` stays usable and only the harness's own
+    /// `Agent` deny is written.
     #[test]
-    fn planner_keeps_questions_and_custom_hooks_render_native() {
+    fn no_role_policy_denies_only_what_claude_code_imposes() {
+        let scope = Scope::Global;
+        for role in [
+            None,
+            Some(Role::Engineer),
+            Some(Role::Reviewer),
+            Some(Role::Planner),
+            Some(Role::Analyst),
+            Some(Role::Manager),
+        ] {
+            let mut source = engineer();
+            source.role = role;
+            let text = generate(&effective(&source, &scope, vec![])).text;
+            let denies: Vec<&str> = text
+                .lines()
+                .filter(|line| line.starts_with("disallowedTools:"))
+                .collect();
+            assert_eq!(denies, ["disallowedTools: Agent"], "{role:?}");
+        }
+    }
+
+    #[test]
+    fn custom_hooks_render_native_and_a_planner_takes_the_pane_default() {
         let mut source = engineer();
-        // Named for nothing in particular: `role:` is what keeps the
-        // question, so a planner under any name keeps it.
         source.name = "strategist".into();
         source.role = Some(Role::Planner);
         let scope = Scope::Global;
@@ -236,19 +259,17 @@ mod tests {
             agents: HookAgents::One("all".into()),
         };
         let text = generate(&effective(&source, &scope, vec![&hook])).text;
-        assert!(text.contains("disallowedTools: Agent\n"));
-        assert!(!text.contains("AskUserQuestion"));
         assert!(text.contains("hooks:\n  PreToolUse:\n    \"Bash\":"));
         assert!(text.contains("command: \"./guard.sh\""));
         // planner is not an engineer, but the planner pane default applies
         assert!(text.contains("background: false"));
     }
 
-    /// A catalog's declared policy replaces the fleet default: a role it
-    /// names nothing for keeps `AskUserQuestion`, a role it names loses
-    /// what it lists, and `Agent` stays denied either way.
+    /// A catalog's declared policy: a role it names nothing for gets no
+    /// role deny, a role it names loses what it lists, and `Agent` stays
+    /// denied either way.
     #[test]
-    fn a_declared_role_policy_replaces_the_question_deny() {
+    fn a_declared_role_policy_denies_only_what_it_lists() {
         let table: toml::Table = "[role-policy.claude.reviewer]\ndeny-tools = [\"WebSearch\"]\n"
             .parse()
             .unwrap();
@@ -286,7 +307,7 @@ mod tests {
         let text = generate(&agent).text;
         assert!(text.contains("model: sonnet"));
         assert!(text.contains("background: true"));
-        assert!(text.contains("disallowedTools: Agent, AskUserQuestion, WebSearch"));
+        assert!(text.contains("disallowedTools: Agent, WebSearch\n"));
         assert!(text.contains("color: blue"));
     }
 
@@ -298,7 +319,7 @@ mod tests {
         agent.permissions = PermissionIntent::allow_only(vec!["read".into(), "grep".into()]);
         let text = generate(&agent).text;
         assert!(text.contains("tools: Read, Grep\n"));
-        assert!(text.contains("disallowedTools: Agent, AskUserQuestion"));
+        assert!(text.contains("disallowedTools: Agent\n"));
 
         agent.permissions = PermissionIntent::allow_only(vec![]);
         let text = generate(&agent).text;

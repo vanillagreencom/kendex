@@ -29,6 +29,7 @@ mod bundles;
 mod byte_faithful;
 mod catalog_compatibility;
 mod catalog_links;
+mod catalog_role_skills;
 mod codex_mcp;
 mod collections;
 mod collision_refusal;

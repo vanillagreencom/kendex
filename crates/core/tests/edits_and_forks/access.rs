@@ -1,17 +1,17 @@
 //! The name a fork or a rename lands under, against every harness the
-//! declaration targets. Claude, Pi and OpenCode each withhold a tool from
-//! subagents unless the author declared `role: planner`, so the deny
-//! belongs to the role and no name a fork or a rename picks can take it
-//! off — and no name can put it back on an agent whose author declared
-//! that role.
+//! declaration targets. OpenCode withholds a tool from subagents unless the
+//! author declared `role: planner`, and the catalog's role policy below
+//! does the same on Claude and Pi, so the deny belongs to the role and no
+//! name a fork or a rename picks can take it off — and no name can put it
+//! back on an agent whose author declared that role.
 
 use std::collections::BTreeSet;
 use std::fs;
 
 use super::*;
 
-/// Every harness that withholds a tool from an agent that is not a
-/// planner: the tool it withholds, and one it denies a subagent whatever
+/// Every harness that withholds a tool from an engineer under
+/// `POLICY`: the tool it withholds, and one it denies a subagent whatever
 /// the role. The second is what makes the first readable — a rendering
 /// that stated no deny line at all would satisfy every "does not contain"
 /// on its own, so each case asserts the baseline is there first.
@@ -22,6 +22,10 @@ const ROLE_KEYED: [(HarnessId, &str, &str); 3] = [
 ];
 
 const ALL_THREE: &str = "\"claude\", \"pi\", \"opencode\"";
+
+/// The catalog's role policy: an engineer loses the question tool on
+/// Claude and Pi, and a planner, left out, keeps it.
+const POLICY: &str = "[role-policy.claude.engineer]\ndeny-tools = [\"AskUserQuestion\"]\n[role-policy.pi.engineer]\ndeny-tools = [\"question\"]\n";
 
 /// What one harness's rendering denies, as the set of tool names it
 /// states — the identifying state, not the bytes around it. Every harness
@@ -57,7 +61,7 @@ fn denied(w: &World, harness: HarnessId, name: &str) -> BTreeSet<String> {
 /// the harnesses it was not captured from.
 #[allow(clippy::unwrap_used)]
 fn forked_world(agent: &str) -> World {
-    let w = agent_world(ALL_THREE, agent, "", "");
+    let w = agent_world(ALL_THREE, agent, POLICY, "");
     edit_body(&rendered(&w, HarnessId::Claude, "rev"));
     let plan = fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", HarnessId::Claude).unwrap();
     apply::execute(&w.env, &plan).unwrap();
@@ -66,17 +70,19 @@ fn forked_world(agent: &str) -> World {
 }
 
 const ROLELESS: &str = "---\nname: rev\ndescription: agent rev\n---\nUpstream body.\n";
+const ENGINEER: &str =
+    "---\nname: rev\ndescription: agent rev\nrole: engineer\n---\nUpstream body.\n";
 const PLANNER: &str =
     "---\nname: rev\ndescription: agent rev\nrole: planner\n---\nUpstream body.\n";
 
-/// A rename must carry name-keyed denies in both directions. `planner` is
-/// a name like any other: an agent whose author declared
-/// no role keeps every harness's deny through a move onto it, and through
-/// the move back off it.
+/// A rename must carry role-keyed denies in both directions. `planner` is
+/// a name like any other: an agent whose author declared an engineer
+/// keeps every harness's deny through a move onto it, and through the move
+/// back off it.
 #[test]
 #[allow(clippy::unwrap_used)]
 fn renaming_a_fork_onto_planner_and_off_it_keeps_every_harnesss_deny() {
-    let w = forked_world(ROLELESS);
+    let w = forked_world(ENGINEER);
     for (harness, tool, _) in ROLE_KEYED {
         assert!(
             denied(&w, harness, "rev").contains(tool),
@@ -116,7 +122,7 @@ fn renaming_a_fork_onto_planner_and_off_it_keeps_every_harnesss_deny() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn a_forked_planner_keeps_its_questions_under_a_new_name() {
-    let w = agent_world(ALL_THREE, PLANNER, "", "");
+    let w = agent_world(ALL_THREE, PLANNER, POLICY, "");
     for (harness, tool, baseline) in ROLE_KEYED {
         let denies = denied(&w, harness, "rev");
         assert!(

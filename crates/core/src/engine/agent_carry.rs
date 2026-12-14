@@ -133,8 +133,9 @@ pub(crate) fn agent_carry(
     let mut harnesses: std::collections::BTreeSet<&str> =
         config.frontmatter.keys().map(String::as_str).collect();
     if config.role_policy.is_some() {
-        // A declared policy also suppresses fleet defaults for omitted
-        // harnesses and roles. Those empty rules must travel too.
+        // The copy renders under the local source, whose own policy may
+        // name this role. An empty rule for an omitted harness or role
+        // travels too, so the copy keeps what its catalog declared.
         harnesses.extend([HarnessId::Claude.name(), HarnessId::Pi.name()]);
     }
     let mut frontmatter = Vec::new();

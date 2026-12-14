@@ -129,6 +129,21 @@ The code-scrub risk policy examines bloat for low-severity hypotheticals and edg
 [agent-additional-instructions]
 all = "Problems with a kendex-owned skill go through `kendex report`; check ownership in the file first."
 
+# This project tracks work in Linear and GitHub. The catalog leaves the
+# tracker skills to the installing project, and a row here replaces the
+# catalog's whole assignment for that agent.
+[agent-skills]
+frontend = ["code-quality", "decider", "dev", "github", "linear", "preflight"]
+iced = ["code-quality", "decider", "dev", "github", "iced-rs", "linear", "preflight"]
+maintainer = ["code-quality", "decider", "dep-radar", "dev", "github", "linear", "preflight", "review-gate"]
+planner = ["github", "linear"]
+researcher = ["decider", "deep-research", "github", "linear"]
+runtime = ["code-quality", "decider", "dev", "github", "linear", "preflight"]
+rust = ["code-quality", "decider", "dev", "github", "linear", "preflight"]
+scout = ["github", "linear"]
+swift = ["code-quality", "decider", "dev", "github", "linear", "preflight"]
+tpm = ["decider", "dev", "github", "linear", "project-management"]
+
 [install]
 harnesses = [
     "claude",

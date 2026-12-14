@@ -12,9 +12,8 @@ pub struct RoleRule {
     pub allowed_subagents: Vec<String>,
 }
 
-/// A catalog's `[role-policy.<harness>.<role>]` tables. Declaring the table
-/// at all replaces the fleet default for every role and harness: a role it
-/// does not name, and an agent with no role, imply nothing.
+/// A catalog's `[role-policy.<harness>.<role>]` tables. A role it does not
+/// name, and an agent with no role, imply nothing.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RolePolicy {
     rules: BTreeMap<(HarnessId, Role), RoleRule>,
@@ -70,56 +69,19 @@ impl RolePolicy {
 }
 
 /// The rule one agent renders under: the catalog's declaration where it made
-/// one, else the fleet default.
+/// one. A catalog that declares none implies nothing for any role, so an
+/// author never inherits another catalog's choices about who may ask the
+/// user or delegate. Denies a harness imposes on every agent belong to that
+/// harness's renderer, not here.
 pub fn role_rule(
     declared: Option<&RolePolicy>,
     harness: HarnessId,
     role: Option<Role>,
 ) -> RoleRule {
-    match declared {
-        Some(policy) => role
-            .and_then(|role| policy.rules.get(&(harness, role)).cloned())
-            .unwrap_or_default(),
-        None => fleet_default(harness, role),
-    }
-}
-
-/// The policy this repository's own fleet runs, applied to a catalog that
-/// declares none until the default flips to neutral: only a planner asks
-/// the user, a reviewer writes no tasks, and a Pi engineer delegates to
-/// `scout`.
-fn fleet_default(harness: HarnessId, role: Option<Role>) -> RoleRule {
-    let asks = role == Some(Role::Planner);
-    let owned = |tools: &[&str]| tools.iter().map(|tool| (*tool).to_owned()).collect();
-    match harness {
-        HarnessId::Claude => RoleRule {
-            deny_tools: if asks {
-                vec![]
-            } else {
-                owned(&["AskUserQuestion"])
-            },
-            allowed_subagents: vec![],
-        },
-        HarnessId::Pi => {
-            let mut deny: Vec<String> = if asks { vec![] } else { owned(&["question"]) };
-            if role == Some(Role::Reviewer) {
-                deny.push("tasks_write".to_owned());
-            }
-            RoleRule {
-                deny_tools: deny,
-                allowed_subagents: match role {
-                    Some(Role::Engineer) => owned(&["scout"]),
-                    _ => vec![],
-                },
-            }
-        }
-        HarnessId::Codex
-        | HarnessId::Opencode
-        | HarnessId::Cursor
-        | HarnessId::Gemini
-        | HarnessId::Copilot
-        | HarnessId::Antigravity => RoleRule::default(),
-    }
+    declared
+        .zip(role)
+        .and_then(|(policy, role)| policy.rules.get(&(harness, role)).cloned())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -132,7 +94,7 @@ mod tests {
     }
 
     #[test]
-    fn a_declared_policy_replaces_the_default_for_every_role() {
+    fn a_declared_policy_implies_only_the_roles_it_names() {
         let policy = parse(
             "[role-policy.pi.reviewer]\ndeny-tools = [\"bash\"]\nallowed-subagents = [\"probe\"]\n",
         )
@@ -148,25 +110,20 @@ mod tests {
     }
 
     #[test]
-    fn no_declaration_keeps_the_fleet_policy() {
-        let rule = |harness, role| role_rule(None, harness, role);
-        assert_eq!(
-            rule(HarnessId::Claude, None).deny_tools,
-            ["AskUserQuestion"]
-        );
-        assert!(
-            rule(HarnessId::Claude, Some(Role::Planner))
-                .deny_tools
-                .is_empty()
-        );
-        let engineer = rule(HarnessId::Pi, Some(Role::Engineer));
-        assert_eq!(engineer.allowed_subagents, ["scout"]);
-        assert_eq!(engineer.deny_tools, ["question"]);
-        assert_eq!(
-            rule(HarnessId::Pi, Some(Role::Reviewer)).deny_tools,
-            ["question", "tasks_write"]
-        );
-        assert_eq!(rule(HarnessId::Codex, None), RoleRule::default());
+    fn no_declaration_implies_nothing_for_any_role() {
+        let roles = [
+            None,
+            Some(Role::Engineer),
+            Some(Role::Reviewer),
+            Some(Role::Planner),
+            Some(Role::Analyst),
+            Some(Role::Manager),
+        ];
+        for harness in [HarnessId::Claude, HarnessId::Pi, HarnessId::Codex] {
+            for role in roles {
+                assert_eq!(role_rule(None, harness, role), RoleRule::default());
+            }
+        }
     }
 
     /// One row per refusal: each declaration the renderer could not honour
