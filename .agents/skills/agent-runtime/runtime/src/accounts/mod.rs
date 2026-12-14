@@ -201,6 +201,10 @@ pub struct AccountRow {
     pub binding_bucket: Option<String>,
     pub binding_resets_at: Option<String>,
     pub model_buckets: Vec<ModelBucket>,
+    /// The labelled model windows at or past the bound (`listing::finish`),
+    /// which wall a lane on a model they name or on no model while the
+    /// row's own reading may read room.
+    pub walled_models: Vec<ModelBucket>,
     /// The rate the listing measured on its binding bucket, in points a
     /// minute, where its `usage_rate_state` is `measured`.
     pub usage_rate_pct_per_min: Option<f64>,
@@ -326,22 +330,25 @@ impl AccountRow {
         let harness = Harness::parse(raw.get("harness").and_then(Value::as_str)?)?;
         let alias = text(raw, "alias");
         let config_dir = text(raw, "config_dir");
-        let model_buckets = raw
-            .get("model_buckets")
-            .and_then(Value::as_array)
-            .map(|buckets| {
-                buckets
-                    .iter()
-                    .filter_map(|b| {
-                        Some(ModelBucket {
-                            label: string(b, "label"),
-                            pct: number(b, "pct")?,
-                            resets_at: string(b, "resets_at"),
+        let buckets = |key: &str| -> Vec<ModelBucket> {
+            raw.get(key)
+                .and_then(Value::as_array)
+                .map(|buckets| {
+                    buckets
+                        .iter()
+                        .filter_map(|b| {
+                            Some(ModelBucket {
+                                label: string(b, "label"),
+                                pct: number(b, "pct")?,
+                                resets_at: string(b, "resets_at"),
+                            })
                         })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let model_buckets = buckets("model_buckets");
+        let walled_models = buckets(WALLED_MODELS);
         let retire = listing::retire_date(settings, &alias, &config_dir);
         let excluded = listing::excluded(settings, &alias, &config_dir);
         let usage_age_s = number(raw, "usage_age_s");
@@ -358,6 +365,7 @@ impl AccountRow {
             binding_bucket: string(raw, "binding_bucket"),
             binding_resets_at: string(raw, "binding_resets_at"),
             model_buckets,
+            walled_models,
             usage_rate_pct_per_min: (string(raw, "usage_rate_state").as_deref()
                 == Some("measured"))
             .then(|| number(raw, "usage_rate_pct_per_min"))
@@ -559,26 +567,29 @@ impl AccountRow {
             .and_then(|bucket| bucket.label.as_deref())
     }
 
+    /// The labels of [`AccountRow::walled_models`] as the roster line
+    /// prints them, comma-separated, each one token so the line keeps
+    /// splitting on spaces (the judge's label match reads letters and
+    /// digits alone, `norm`); `None` where no labelled window is walled.
+    pub fn walled_labels(&self) -> Option<String> {
+        let labels: Vec<String> = self
+            .walled_models
+            .iter()
+            .filter_map(|window| window.label.as_deref())
+            .map(|label| label.split_whitespace().collect::<Vec<_>>().join("_"))
+            .collect();
+        (!labels.is_empty()).then(|| labels.join(","))
+    }
+
     /// The field text both the roster line and the `account` event print.
     pub fn fields(&self) -> String {
         let paced = self
             .raw
             .get("paced_headroom_pct")
             .map_or_else(String::new, |pct| format!(" paced_headroom_pct={pct}"));
-        // One token per label, so the line keeps splitting on spaces; the
-        // judge's label match reads letters and digits alone (`norm`).
         let walled = self
-            .raw
-            .get(WALLED_MODELS)
-            .and_then(Value::as_array)
-            .map_or_else(String::new, |labels| {
-                let labels: Vec<String> = labels
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(|label| label.split_whitespace().collect::<Vec<_>>().join("_"))
-                    .collect();
-                format!(" {WALLED_MODELS}={}", labels.join(","))
-            });
+            .walled_labels()
+            .map_or_else(String::new, |labels| format!(" {WALLED_MODELS}={labels}"));
         format!(
             "{} config_dir={} harness={} through={} status={} verdict={} headroom_pct={}{paced} binding_bucket={} binding_resets_at={}{walled}",
             self.alias,

@@ -42,6 +42,8 @@ Wait only for an account over the threshold whose `status` is `ok`. Answer any o
 
 The judge can still refuse an account with roster room on its `projected_headroom_pct`, which charges each fleet lane live on the account. Wait for a lane on that account to close, or launch on another account.
 
+An account whose roster line reads `verdict=room` can still refuse a model: its `walled_models=` field names each model window at or past the bound. The judge refuses a lane on a named model and a lane that names no model there. Wait for that window's reset, or launch on another account. [oversee-events.md § `account`](oversee-events.md#account) says what the field names.
+
 A Codex account past its plan windows can still have room on its credits. A walled one reopens at `binding_resets_at`.
 
 ### Pi picks

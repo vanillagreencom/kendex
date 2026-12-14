@@ -679,13 +679,13 @@ For manual recovery, use the close and launch requests in steps 2 and 3 of [Reco
 
 ### `account`
 
-`EVENT account [FIELDS] change=[KINDS] was=[STATUS]/[VERDICT]`: an account the fleet launches on changed since the last compared reading. `change=reset` is context, never a route of its own.
+`EVENT account [FIELDS] change=[KINDS] was=[STATUS]/[VERDICT]`: an account the fleet launches on changed since the last compared reading. `change=reset` is context, never a route of its own. `change=models` means the `walled_models=` field changed: a model window crossed or cleared the bound.
 
-The verdict, `headroom_pct` and `binding_bucket` read the windows every model on the account spends. A `walled_models=[LABELS]` field names the account's model windows at or past the bound, comma-separated, each label's spaces written as `_`. Each named window walls only lanes on the model it names, until that window resets.
+The verdict, `headroom_pct` and `binding_bucket` read the windows every model on the account spends. A `walled_models=[LABELS]` field names the account's model windows at or past the bound, comma-separated, each label's spaces written as `_`. Each named window walls lanes on the model it names and lanes that name no model, until that window resets. The watch reads the account again at that reset.
 
-- Launch nothing on a named model on this account, whatever the verdict.
-- Leave a lane on a named model parked on this account.
-- A lane on any other model follows the verdict's arm below.
+- Launch nothing on this account on a named model or with no model named, whatever the verdict.
+- Leave a lane on a named model, or one that names no model, parked on this account.
+- A lane on a model the field does not name follows the verdict's arm below.
 
 An `account-end-contradicted [ALIAS] ...` line under the roster names a stated end that something contradicts. Take each arm whose fields the line carries:
 

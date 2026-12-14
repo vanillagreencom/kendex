@@ -2382,13 +2382,17 @@ pub fn finish(ctx: &Ctx, row: &mut Value, pool: &str) {
     let grant = grant(&parsed, ctx.accounts.cloud_credit_floor as f64, ctx.now);
     let max = f64::from(ctx.accounts.max_pct);
     // Carried only while one is walled, so a row with none keeps the shape
-    // every reader of it parses.
-    let walled: Vec<&str> = parsed
+    // every reader of it parses. Each window keeps its reset, which the
+    // watch schedules a reading at.
+    let walled: Vec<Value> = parsed
         .model_buckets
         .iter()
         .filter(|bucket| bucket.pct >= max)
         .filter(|bucket| !super::every_model_spends(bucket.label.as_deref()))
-        .filter_map(|bucket| bucket.label.as_deref())
+        .map(|bucket| {
+            json!({"label": bucket.label, "pct": super::figure(bucket.pct),
+                   "resets_at": bucket.resets_at})
+        })
         .collect();
     if parsed.measured() && !walled.is_empty() {
         row[super::WALLED_MODELS] = json!(walled);
@@ -3467,7 +3471,8 @@ mod tests {
     /// every model window. The row rates the window it binds on: the week
     /// rose 6 points and the model window 3 in the ten minutes since the
     /// prior sample. Each row: the case, the model window's label, the
-    /// roster line's fields, the row's rate in points a minute, and the
+    /// roster line's fields, the resets of the walled windows the row
+    /// carries for the watch, the row's rate in points a minute, and the
     /// named judge's answer with its headroom and binding bucket for a lane
     /// on Fable, on Opus and on no model.
     #[test]
@@ -3502,11 +3507,12 @@ mod tests {
                             "scope": {"model": {"display_name": label}}}],
             })
         };
-        for (case, label, line, rate, picks) in [
+        for (case, label, line, walled_resets, rate, picks) in [
             (
                 "a spent Fable window",
                 json!("Fable"),
                 fields("room", 29, "weekly", weekly, " walled_models=Fable"),
+                vec![Some(scoped)],
                 0.6,
                 [
                     ("fable", "walled", 4, "model"),
@@ -3518,6 +3524,7 @@ mod tests {
                 "a spent window no label names",
                 Value::Null,
                 fields("walled", 4, "model", scoped, ""),
+                vec![],
                 0.3,
                 [
                     ("fable", "walled", 4, "model"),
@@ -3554,6 +3561,14 @@ mod tests {
             assert_eq!(raw["usage_rate_pct_per_min"], json!(rate), "{case}");
             let row = AccountRow::parse(&raw, &settings).unwrap();
             assert_eq!(row.fields(), line, "{case}");
+            assert_eq!(
+                row.walled_models
+                    .iter()
+                    .map(|window| window.resets_at.as_deref())
+                    .collect::<Vec<_>>(),
+                walled_resets,
+                "{case}"
+            );
             let roster = [row];
             for (model, answer, headroom, bucket) in picks {
                 let request = PickRequest {

@@ -2139,127 +2139,127 @@ fn an_unmeasured_reading_keeps_the_row_and_a_terminal_status_is_news() {
             "quiet",
             "ok room 80 2099-01-01T00:00:00Z",
             "-",
-            "ok|room|2099-01-01T00:00:00Z|-",
+            "ok|room|2099-01-01T00:00:00Z|-|-",
         ),
         (
             "quiet",
             "unreachable unmeasured - -",
             "-",
-            "ok|room|2099-01-01T00:00:00Z|-",
+            "ok|room|2099-01-01T00:00:00Z|-|-",
         ),
         (
             "quiet",
             "held unmeasured - -",
             "-",
-            "ok|room|2099-01-01T00:00:00Z|-",
+            "ok|room|2099-01-01T00:00:00Z|-|-",
         ),
         (
             "quiet",
             "ok room 80 2099-01-01T00:00:00Z",
             "-",
-            "ok|room|2099-01-01T00:00:00Z|-",
+            "ok|room|2099-01-01T00:00:00Z|-|-",
         ),
         (
             "crossing",
             "ok walled 2 2099-01-01T00:00:00Z",
             "-",
-            "ok|walled|2099-01-01T00:00:00Z|-",
+            "ok|walled|2099-01-01T00:00:00Z|-|-",
         ),
         (
             "crossing",
             "unreachable unmeasured - -",
             "-",
-            "ok|walled|2099-01-01T00:00:00Z|-",
+            "ok|walled|2099-01-01T00:00:00Z|-|-",
         ),
         (
             "crossing",
             "ok room 80 2099-01-01T00:00:00Z",
             "change=headroom was=ok/walled",
-            "ok|room|2099-01-01T00:00:00Z|-",
+            "ok|room|2099-01-01T00:00:00Z|-|-",
         ),
         (
             "expired",
             "ok room 80 2099-01-01T00:00:00Z",
             "-",
-            "ok|room|2099-01-01T00:00:00Z|-",
+            "ok|room|2099-01-01T00:00:00Z|-|-",
         ),
         (
             "expired",
             "unreachable unmeasured - -",
             "-",
-            "ok|room|2099-01-01T00:00:00Z|-",
+            "ok|room|2099-01-01T00:00:00Z|-|-",
         ),
         (
             "expired",
             "expired unmeasured - -",
             "change=status,headroom was=ok/room",
-            "expired|unmeasured|-|expired",
+            "expired|unmeasured|-|expired|-",
         ),
         (
             "expired",
             "held unmeasured - -",
             "-",
-            "expired|unmeasured|-|expired",
+            "expired|unmeasured|-|expired|-",
         ),
         (
             "expired",
             "ok room 80 2099-01-01T00:00:00Z",
             "change=status,headroom was=expired/unmeasured",
-            "ok|room|2099-01-01T00:00:00Z|expired",
+            "ok|room|2099-01-01T00:00:00Z|expired|-",
         ),
         (
             "expired",
             "expired unmeasured - -",
             "change=status,headroom was=ok/room",
-            "expired|unmeasured|-|expired",
+            "expired|unmeasured|-|expired|-",
         ),
         (
             "expired",
             "expired unmeasured - -",
             "-",
-            "expired|unmeasured|-|expired",
+            "expired|unmeasured|-|expired|-",
         ),
         (
             "retired",
             "ok room 80 2099-01-01T00:00:00Z",
             "-",
-            "ok|room|2099-01-01T00:00:00Z|-",
+            "ok|room|2099-01-01T00:00:00Z|-|-",
         ),
         (
             "retired",
             "unreachable unmeasured - -",
             "-",
-            "ok|room|2099-01-01T00:00:00Z|-",
+            "ok|room|2099-01-01T00:00:00Z|-|-",
         ),
         (
             "retired",
             "retired unmeasured - -",
             "change=status,headroom was=ok/room",
-            "retired|unmeasured|-|retired",
+            "retired|unmeasured|-|retired|-",
         ),
         (
             "retired",
             "held unmeasured - -",
             "-",
-            "retired|unmeasured|-|retired",
+            "retired|unmeasured|-|retired|-",
         ),
         (
             "retired",
             "ok room 80 2099-01-01T00:00:00Z",
             "change=status,headroom was=retired/unmeasured",
-            "ok|room|2099-01-01T00:00:00Z|retired",
+            "ok|room|2099-01-01T00:00:00Z|retired|-",
         ),
         (
             "retired",
             "retired unmeasured - -",
             "change=status,headroom was=ok/room",
-            "retired|unmeasured|-|retired",
+            "retired|unmeasured|-|retired|-",
         ),
         (
             "retired",
             "retired unmeasured - -",
             "-",
-            "retired|unmeasured|-|retired",
+            "retired|unmeasured|-|retired|-",
         ),
         ("no_baseline", "unreachable unmeasured - -", "-", "-"),
         ("no_baseline", "held unmeasured - -", "-", "-"),
@@ -2267,19 +2267,19 @@ fn an_unmeasured_reading_keeps_the_row_and_a_terminal_status_is_news() {
             "no_baseline",
             "ok room 80 2099-01-01T00:00:00Z",
             "-",
-            "ok|room|2099-01-01T00:00:00Z|-",
+            "ok|room|2099-01-01T00:00:00Z|-|-",
         ),
         (
             "retired_baseline",
             "retired unmeasured - -",
             "-",
-            "retired|unmeasured|-|retired",
+            "retired|unmeasured|-|retired|-",
         ),
         (
             "retired_baseline",
             "ok room 80 2099-01-01T00:00:00Z",
             "change=status,headroom was=retired/unmeasured",
-            "ok|room|2099-01-01T00:00:00Z|retired",
+            "ok|room|2099-01-01T00:00:00Z|retired|-",
         ),
     ];
     let world = World::new();
@@ -2337,7 +2337,7 @@ fn an_unreadable_listing_is_a_counted_failure_that_keeps_the_previous_reading() 
     let produced = pass(Duty::Heartbeat, &mut body, &mut baseline, &clock, wall).unwrap();
     assert_eq!(produced.failed, None);
     assert_eq!(account_events(&produced), Vec::<String>::new());
-    let held = "ok|walled|2026-10-01T00:00:00Z|-";
+    let held = "ok|walled|2026-10-01T00:00:00Z|-|-";
     assert_eq!(baseline.get("account", &claude_key(&world)), Some(held));
     let home = world.path().join("home");
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -2381,7 +2381,7 @@ fn an_unreadable_listing_is_a_counted_failure_that_keeps_the_previous_reading() 
     );
     assert_eq!(
         baseline.get("account", &claude_key(&world)),
-        Some("ok|room|2026-10-01T00:00:00Z|-")
+        Some("ok|room|2026-10-01T00:00:00Z|-|-")
     );
 }
 
