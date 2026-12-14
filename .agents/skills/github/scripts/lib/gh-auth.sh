@@ -23,6 +23,7 @@ kendex_github_is_resolved_token() {
 }
 # Never inherited: these records describe probes this shell ran.
 unset _KENDEX_GITHUB_REFUSED_TOKEN KENDEX_GITHUB_TOKEN_AUTH_FAILURE KENDEX_GITHUB_KEYRING_STATE
+unset _KENDEX_GITHUB_VALIDATED_HOST
 
 _GH_AUTH_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bounded.sh
@@ -110,7 +111,11 @@ kendex_github_lane_probe() {
   return "$status"
 }
 
-kendex_github_has_env_token() {
+kendex_github_has_env_token() { # [HOST]
+  if [[ -n "${1:-}" ]] && ! kendex_github_cloud_host "$1"; then
+    [[ -n "${GH_ENTERPRISE_TOKEN:-}${GITHUB_ENTERPRISE_TOKEN:-}" ]]
+    return
+  fi
   [[ -n "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]]
 }
 
@@ -128,24 +133,32 @@ kendex_github_has_env_token() {
 # A failed check leaves its record (_kendex_github_record_auth_failure). The
 # source is the router's exported selection, since once the router copies a
 # selection into GH_TOKEN that name no longer says where the value came from.
-# With no selection, it is the variable the check read: GH_TOKEN, which gh
-# prefers, else GITHUB_TOKEN.
-_kendex_github_validate_token() { # SECONDS STDOUT_FILE STDERR_FILE
+# With no selection, it is the variable gh prefers for the selected host.
+_kendex_github_validate_token() { # SECONDS STDOUT_FILE STDERR_FILE [HOST]
   local auth_timeout="$1" stdout_file="$2" stderr_file="$3" status=0 detail=""
+  local hostname="${4:-}"
   local token="${GH_TOKEN:-${GITHUB_TOKEN:-}}" source=GITHUB_TOKEN
-  [[ -z "${GH_TOKEN:-}" ]] || source=GH_TOKEN
-  if [[ -n "$token" && "$token" == "${KENDEX_GITHUB_VALIDATED_TOKEN:-}" ]]; then
+  if [[ -n "$hostname" ]] && ! kendex_github_cloud_host "$hostname"; then
+    token="${GH_ENTERPRISE_TOKEN:-${GITHUB_ENTERPRISE_TOKEN:-}}"
+    source=GITHUB_ENTERPRISE_TOKEN
+    [[ -z "${GH_ENTERPRISE_TOKEN:-}" ]] || source=GH_ENTERPRISE_TOKEN
+  else
+    [[ -z "${GH_TOKEN:-}" ]] || source=GH_TOKEN
+  fi
+  if [[ -n "$token" && "$token" == "${KENDEX_GITHUB_VALIDATED_TOKEN:-}" &&
+    "$hostname" == "${_KENDEX_GITHUB_VALIDATED_HOST:-}" ]]; then
     return 0
   fi
-  _kendex_github_api_probe "$auth_timeout" "$stdout_file" "$stderr_file" user '.login' || status=$?
+  _kendex_github_api_probe "$auth_timeout" "$stdout_file" "$stderr_file" user '.login' gh "$hostname" || status=$?
   if [[ "$status" -ne 0 ]] && detail="$(<"$stderr_file")" && _kendex_github_is_integration_refusal "$detail"; then
     status=0
-    _kendex_github_api_probe "$auth_timeout" "$stdout_file" "$stderr_file" installation/repositories '.total_count' || status=$?
+    _kendex_github_api_probe "$auth_timeout" "$stdout_file" "$stderr_file" installation/repositories '.total_count' gh "$hostname" || status=$?
   fi
   if [[ "$status" -ne 0 ]]; then
     _kendex_github_record_auth_failure "${KENDEX_GITHUB_SELECTED_TOKEN_SOURCE:-$source}" "$status" "$_KENDEX_GITHUB_API_FAILURE"
     return "$status"
   fi
+  _KENDEX_GITHUB_VALIDATED_HOST="$hostname"
   export KENDEX_GITHUB_VALIDATED_TOKEN="$token"
 }
 
@@ -287,11 +300,11 @@ kendex_github_token_identity() { # TOKEN
   fi
 }
 
-kendex_github_token_auth_status() {
-  kendex_github_has_env_token || return 1
+kendex_github_token_auth_status() { # [HOST]
+  kendex_github_has_env_token "${1:-}" || return 1
   local stderr_file status=0
   stderr_file="$(mktemp)" || return 1
-  _kendex_github_validate_token "${KENDEX_GITHUB_AUTH_TIMEOUT:-10}" /dev/null "$stderr_file" || status=$?
+  _kendex_github_validate_token "${KENDEX_GITHUB_AUTH_TIMEOUT:-10}" /dev/null "$stderr_file" "${1:-}" || status=$?
   rm -f -- "$stderr_file"
   return "$status"
 }
@@ -357,7 +370,8 @@ kendex_github_keyring_auth_status() { # [HOST]
   if [[ -n "$hostname" ]]; then
     # gh api uses the host's active login. gh auth status can also fail
     # for an inactive account, even when limited to one hostname.
-    GH_TOKEN= GITHUB_TOKEN= _kendex_github_api_probe "$auth_timeout" /dev/null /dev/null user '.login' gh "$hostname" || status=$?
+    GH_TOKEN='' GITHUB_TOKEN='' GH_ENTERPRISE_TOKEN='' GITHUB_ENTERPRISE_TOKEN='' \
+      _kendex_github_api_probe "$auth_timeout" /dev/null /dev/null user '.login' gh "$hostname" || status=$?
     [[ "$status" -ne 0 ]] || return 0
     _kendex_github_record_auth_failure keyring "$status" "$_KENDEX_GITHUB_API_FAILURE"
     KENDEX_GITHUB_KEYRING_STATE="$KENDEX_GITHUB_AUTH_FAILURE"
@@ -445,8 +459,11 @@ kendex_github_sanitize_gh_env() { # [HOST]
     return
   fi
   command -v gh >/dev/null 2>&1 || return 0
-  [[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]] && return 0
-  local auth_status=0
+  local hostname="${1:-}" auth_status=0 names=GH_TOKEN/GITHUB_TOKEN
+  kendex_github_has_env_token "$hostname" || return 0
+  if [[ -n "$hostname" ]] && ! kendex_github_cloud_host "$hostname"; then
+    names=GH_ENTERPRISE_TOKEN/GITHUB_ENTERPRISE_TOKEN
+  fi
   # A bound the runner cannot read means gh is never asked, and the check then
   # says nothing about the token. Asked of the reader here, not inferred from
   # a 125, which is the wrapped command's own status just as often.
@@ -456,10 +473,10 @@ kendex_github_sanitize_gh_env() { # [HOST]
   # bound and could not have succeeded, and refusing outright would break all
   # 24 subcommands on a typo. What it adds is which setting went unchecked.
   if ! kendex_github_bound_ticks "${KENDEX_GITHUB_AUTH_TIMEOUT:-10}" >/dev/null; then
-    echo "Warning: KENDEX_GITHUB_AUTH_TIMEOUT is '${KENDEX_GITHUB_AUTH_TIMEOUT:-10}', not a number of seconds to one decimal place; GH_TOKEN/GITHUB_TOKEN went unchecked." >&2
+    echo "Warning: KENDEX_GITHUB_AUTH_TIMEOUT is '${KENDEX_GITHUB_AUTH_TIMEOUT:-10}', not a number of seconds to one decimal place; $names went unchecked." >&2
     return 0
   fi
-  if kendex_github_auth_status; then
+  if kendex_github_token_auth_status "$hostname"; then
     return 0
   else
     auth_status=$?
@@ -469,9 +486,10 @@ kendex_github_sanitize_gh_env() { # [HOST]
   if [[ "${KENDEX_GITHUB_SELECTED_TOKEN_SOURCE:-}" == "GH_BOT_TOKEN" ]]; then
     return 0
   fi
-  if kendex_github_keyring_auth_status "${1:-}"; then
-    echo "Warning: GH_TOKEN/GITHUB_TOKEN failed gh auth; unsetting them and using gh keyring auth." >&2
+  if kendex_github_keyring_auth_status "$hostname"; then
+    echo "Warning: $names failed gh auth; unsetting them and using gh keyring auth." >&2
     unset GH_TOKEN GITHUB_TOKEN
+    [[ -z "$hostname" ]] || unset GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
     export KENDEX_GITHUB_AUTH_FALLBACK="keyring"
   fi
   return 0

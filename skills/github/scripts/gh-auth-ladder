@@ -12,15 +12,17 @@
 # Usage:
 #   gh-auth-ladder --project ROOT [--hostname HOST]
 #       ROOT is the project whose env files hold GH_BOT_TOKEN. Prints two
-#       lines, `GH_TOKEN=VALUE` and `GITHUB_TOKEN=VALUE`, the two variables as
-#       the ladder leaves them; an empty VALUE is a variable the caller unsets.
+#       lines, `GH_TOKEN=VALUE` and `GITHUB_TOKEN=VALUE`, as the ladder leaves
+#       them; an empty VALUE masks an inherited variable.
 #       Exit 0 a candidate works; 2 nothing works, its last line on stderr
 #       `gh-auth-ladder: auth-failed service=github env=CLASS
 #       [keyring=CLASS] bot-token=CLASS`, each source tried with the class
 #       of its failure: absent, expired, refused or unreadable, keyring only
 #       where it was asked; 3 usage.
-#       HOST scopes the credential checks to that GitHub instance. The saved
-#       login probe checks the active account on HOST.
+#       HOST scopes the credential checks to that GitHub instance. With HOST,
+#       success also prints GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN.
+#       A failed saved-login probe adds keyring-cause=CATEGORY to the refusal
+#       for the numbered publisher, even when the legacy classes coincide.
 #       Worker App mode probes the managed dispatcher. On success it prints
 #       empty token assignments, and gh reads the current Fleet export on
 #       each call. A failed worker probe exits 2 without printing assignments.
@@ -42,27 +44,41 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 [[ -n "$PROJECT" ]] || { echo 'gh-auth-ladder: usage option=--project' >&2; exit 3; }
-[[ -z "$SAVED_LOGIN_HOST" ]] || export GH_HOST="$SAVED_LOGIN_HOST"
+if [[ -n "$SAVED_LOGIN_HOST" ]]; then
+  # shellcheck source=lib/gh-origin.sh
+  source "$SCRIPT_DIR/lib/gh-origin.sh"
+  export GH_HOST="$SAVED_LOGIN_HOST"
+  unset KENDEX_GITHUB_AUTH_FALLBACK
+fi
 
 # shellcheck source=lib/gh-auth.sh
 source "$SCRIPT_DIR/lib/gh-auth.sh"
 
+assignments() {
+  printf 'GH_TOKEN=%s\nGITHUB_TOKEN=%s\n' "${GH_TOKEN:-}" "${GITHUB_TOKEN:-}"
+  if [[ -n "$SAVED_LOGIN_HOST" ]]; then
+    printf 'GH_ENTERPRISE_TOKEN=%s\nGITHUB_ENTERPRISE_TOKEN=%s\n' \
+      "${GH_ENTERPRISE_TOKEN:-}" "${GITHUB_ENTERPRISE_TOKEN:-}"
+  fi
+}
+
 if kendex_github_lane_auth; then
   kendex_github_auth_status || exit 2
-  printf 'GH_TOKEN=\nGITHUB_TOKEN=\n'
+  kendex_github_lane_clear_auth
+  assignments
   exit 0
 fi
 
 # The keyring probe stays silent: what gh says of it can name the account.
 auth_status() {
   local status=0
-  kendex_github_has_env_token || {
+  kendex_github_has_env_token "$SAVED_LOGIN_HOST" || {
     kendex_github_keyring_auth_status "$SAVED_LOGIN_HOST"
     return
   }
-  kendex_github_token_auth_status || status=$?
+  kendex_github_token_auth_status "$SAVED_LOGIN_HOST" || status=$?
   if [[ "$status" -eq 124 ]]; then
-    kendex_github_token_auth_status
+    kendex_github_token_auth_status "$SAVED_LOGIN_HOST"
     return
   fi
   return "$status"
@@ -78,18 +94,29 @@ failure_class() { # AUTH_FAILURE_OR_LOAD_FAILURE
 }
 
 refuse() { # BOT_TOKEN_CLASS
-  local keyring=""
-  [[ -z "${KENDEX_GITHUB_KEYRING_STATE:-}" ]] || keyring=" keyring=$(failure_class "$KENDEX_GITHUB_KEYRING_STATE")"
-  echo "gh-auth-ladder: auth-failed service=github env=$ENV_CLASS$keyring bot-token=$1" >&2
+  local keyring="" cause=""
+  if [[ -n "${KENDEX_GITHUB_KEYRING_STATE:-}" ]]; then
+    keyring=" keyring=$(failure_class "$KENDEX_GITHUB_KEYRING_STATE")"
+    [[ -z "$SAVED_LOGIN_HOST" ]] || cause=" keyring-cause=$KENDEX_GITHUB_KEYRING_STATE"
+  fi
+  echo "gh-auth-ladder: auth-failed service=github env=$ENV_CLASS$keyring bot-token=$1$cause" >&2
   exit 2
 }
 
 ENV_CLASS=absent
 ENV_HELD=""
-kendex_github_has_env_token && ENV_HELD=1
+kendex_github_has_env_token "$SAVED_LOGIN_HOST" && ENV_HELD=1
 kendex_github_sanitize_gh_env "$SAVED_LOGIN_HOST"
+if [[ -n "$SAVED_LOGIN_HOST" && "${KENDEX_GITHUB_AUTH_FALLBACK:-}" == keyring ]]; then
+  assignments
+  exit 0
+fi
 if ! auth_status; then
   [[ -z "$ENV_HELD" ]] || ENV_CLASS="$(failure_class "${KENDEX_GITHUB_TOKEN_AUTH_FAILURE:-unknown}")"
+  # gh does not use a GH_BOT_TOKEN copied to GH_TOKEN on Enterprise Server.
+  if [[ -n "$SAVED_LOGIN_HOST" ]] && ! kendex_github_cloud_host "$SAVED_LOGIN_HOST"; then
+    refuse absent
+  fi
   unset GH_TOKEN GITHUB_TOKEN KENDEX_GITHUB_TOKEN_AUTH_FAILURE
   # The bot token where one loads, else its class, told apart by the status.
   if ! loaded="$(kendex_github_load_token "$PROJECT" default || {
@@ -101,4 +128,4 @@ if ! auth_status; then
   export GH_TOKEN="$loaded"
   auth_status || refuse "$(failure_class "${KENDEX_GITHUB_TOKEN_AUTH_FAILURE:-unknown}")"
 fi
-printf 'GH_TOKEN=%s\nGITHUB_TOKEN=%s\n' "${GH_TOKEN:-}" "${GITHUB_TOKEN:-}"
+assignments

@@ -295,15 +295,28 @@ fn run_sign_in_ladder(
     if !out.status.success() {
         let stderr = agent_runtime::host::stderr_text(&out);
         let line = stderr.lines().last().unwrap_or_default();
-        return Err(refused(
-            "auth-failed",
-            &[("service", "github"), ("detail", line)],
-        ));
+        let mut fields = vec![("service", "github"), ("detail", line)];
+        if hostname.is_some()
+            && let Some(cause) =
+                line.strip_prefix("gh-auth-ladder: auth-failed ")
+                    .and_then(|record| {
+                        record
+                            .split_ascii_whitespace()
+                            .find_map(|field| field.strip_prefix("keyring-cause="))
+                    })
+        {
+            fields.push(("keyring-cause", cause));
+        }
+        return Err(refused("auth-failed", &fields));
     }
     Ok(agent_runtime::host::stdout_text(&out)
         .lines()
         .filter_map(|line| line.split_once('='))
-        .filter(|(name, _)| matches!(*name, "GH_TOKEN" | "GITHUB_TOKEN"))
+        .filter(|(name, _)| {
+            matches!(*name, "GH_TOKEN" | "GITHUB_TOKEN")
+                || (hostname.is_some()
+                    && matches!(*name, "GH_ENTERPRISE_TOKEN" | "GITHUB_ENTERPRISE_TOKEN"))
+        })
         .map(|(name, value)| (name.to_owned(), value.into()))
         .collect())
 }

@@ -1214,7 +1214,18 @@ fn check_branch_pull(
         Error::Runtime(ref error) if host::reached_deadline(error) => {
             refused("credentials-timeout")
         }
-        _ => refused("credentials-unread"),
+        error => {
+            let fields = error.fields();
+            let cause = fields
+                .iter()
+                .find_map(|(key, value)| (key == "keyring-cause").then_some(value.as_str()));
+            refused(match cause {
+                Some("server_failure") => "credentials-server-failure",
+                Some("timeout") => "credentials-timeout",
+                Some("no_login" | "rejected_credential") => "credentials-unavailable",
+                _ => "credentials-unread",
+            })
+        }
     })?;
     credentials.extend(scope);
     let gh = crate::verify::Gh::with_env(Path::new("gh"), credentials)
