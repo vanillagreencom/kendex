@@ -3833,15 +3833,20 @@ fn current_published_tip(clis: &Clis, lane: &Lane, push: &BranchPublication) -> 
     let branch = push.send.reference.trim_start_matches("refs/heads/");
     let host = hosted::host_of(lane);
     if host == "local" {
-        if push
+        let root = Path::new(root);
+        if let Some(recorded) = push
             .branch_pull
             .as_ref()
             .and_then(|pull| pull.worktree.as_deref())
-            .is_some_and(|recorded| recorded != root)
         {
-            return Ok(false);
+            let resolve = |path: &Path| {
+                path.canonicalize()
+                    .map_err(|cause| unread(format!("{}: {cause}", path.display())))
+            };
+            if resolve(Path::new(recorded))? != resolve(root)? {
+                return Ok(false);
+            }
         }
-        let root = Path::new(root);
         if !super::push::matches_branch_tip(root, &push.send.reference, &push.head)
             .map_err(unread)?
             || !publication_checkout_clean(root)
@@ -3860,6 +3865,41 @@ fn current_published_tip(clis: &Clis, lane: &Lane, push: &BranchPublication) -> 
         .map_err(|cause| HoldUnread::new(Some(&push.head), "push-destination", cause))
 }
 
+pub(crate) const WORKTREE_INDEX_ARGS: &[&str] = &["ls-files", "--stage", "-v", "-z"];
+
+pub(crate) struct WorktreeIndexEntry<'a> {
+    pub(crate) path: &'a Path,
+    pub(crate) gitlink: bool,
+    hidden_from_status: bool,
+}
+
+pub(crate) fn worktree_index_entries(
+    index: &[u8],
+) -> impl Iterator<Item = std::result::Result<WorktreeIndexEntry<'_>, &'static str>> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    index.split_inclusive(|byte| *byte == 0).map(|entry| {
+        // `-v --stage -z`: `<tag> <mode> <oid> <stage>\t<path>\0`.
+        // Lowercase tags and S mean Git may skip checking the file.
+        let [tag, b' ', rest @ ..] = entry else {
+            return Err("ls-files: missing index tag");
+        };
+        let Some(tab) = rest.iter().position(|byte| *byte == b'\t') else {
+            return Err("ls-files: index entry names no path");
+        };
+        let name = rest[tab + 1..]
+            .strip_suffix(b"\0")
+            .filter(|name| !name.is_empty())
+            .ok_or("ls-files: incomplete index entry")?;
+        Ok(WorktreeIndexEntry {
+            path: Path::new(OsStr::from_bytes(name)),
+            gitlink: rest[..tab].starts_with(b"160000 "),
+            hidden_from_status: tag.is_ascii_lowercase() || *tag == b'S',
+        })
+    })
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "reads the registered checkout before taking the fleet launch lock"
@@ -3867,10 +3907,15 @@ fn current_published_tip(clis: &Clis, lane: &Lane, push: &BranchPublication) -> 
 fn publication_checkout_clean(root: &Path) -> std::result::Result<bool, String> {
     use std::ffi::OsStr;
     use std::io::ErrorKind;
-    use std::os::unix::ffi::OsStrExt;
 
-    let git = |operation, args: &[&str]| {
-        let mut argv = vec!["--no-optional-locks", "-c", "core.fsmonitor=false"];
+    let git = |root: &Path, operation, args: &[&str]| {
+        let mut argv = vec![
+            "--no-optional-locks",
+            "--git-dir=.git",
+            "--work-tree=.",
+            "-c",
+            "core.fsmonitor=false",
+        ];
         argv.extend_from_slice(args);
         let output = host::run_tagged_in(
             TAG,
@@ -3893,55 +3938,61 @@ fn publication_checkout_clean(root: &Path) -> std::result::Result<bool, String> 
         }
         Ok(output.stdout)
     };
-    // core.symlinks=false lets Git accept a regular file containing the
-    // link target as clean. Require the tracked type, but leave core.filemode
-    // to the checkout so a filesystem that drops executable bits reads clean.
-    if !git(
-        "publication-status",
-        &[
-            "-c",
-            "core.symlinks=true",
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-        ],
-    )?
-    .is_empty()
-    {
-        return Ok(false);
-    }
-
-    // Even --ignore-submodules=none leaves an uninitialized gitlink's
-    // directory unscanned. Read it if no nested checkout owns its contents.
-    let index = git(
-        "publication-index",
-        &["ls-files", "-z", "--format=%(objectmode)%x09%(path)"],
-    )?;
-    for name in index
-        .split(|byte| *byte == 0)
-        .filter_map(|entry| entry.strip_prefix(b"160000\t"))
-    {
-        let path = root.join(OsStr::from_bytes(name));
-        let unread =
-            |error: std::io::Error| format!("gitlink {}: {}", path.display(), error.kind());
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Ok(false),
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(unread(error)),
-        }
-        match std::fs::symlink_metadata(path.join(".git")) {
-            Ok(_) => continue,
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(unread(error)),
-        }
-        if std::fs::read_dir(&path)
-            .and_then(|mut entries| entries.next().transpose())
-            .map_err(unread)?
-            .is_some()
+    let mut checkouts = vec![root.to_path_buf()];
+    while let Some(checkout) = checkouts.pop() {
+        // Require the tracked symlink type but honor the checkout's
+        // executable-bit setting. Git checks gitlink commit IDs here;
+        // each child gets its own status, regardless of submodule ignore config.
+        if !git(
+            &checkout,
+            "publication-status",
+            &[
+                "-c",
+                "core.symlinks=true",
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignore-submodules=dirty",
+            ],
+        )?
+        .is_empty()
         {
             return Ok(false);
+        }
+        let index = git(&checkout, "publication-index", WORKTREE_INDEX_ARGS)?;
+        for entry in worktree_index_entries(&index) {
+            let entry = entry?;
+            if entry.hidden_from_status {
+                return Ok(false);
+            }
+            if !entry.gitlink {
+                continue;
+            }
+            let path = checkout.join(entry.path);
+            let unread =
+                |error: std::io::Error| format!("gitlink {}: {}", path.display(), error.kind());
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Ok(false),
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(unread(error)),
+            }
+            match std::fs::symlink_metadata(path.join(".git")) {
+                Ok(_) => {
+                    checkouts.push(path);
+                    continue;
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(unread(error)),
+            }
+            // Git status leaves a deinitialized gitlink directory unscanned.
+            if std::fs::read_dir(&path)
+                .and_then(|mut entries| entries.next().transpose())
+                .map_err(unread)?
+                .is_some()
+            {
+                return Ok(false);
+            }
         }
     }
     Ok(true)

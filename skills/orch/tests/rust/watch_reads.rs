@@ -6316,8 +6316,13 @@ fn connected_publication(
 }
 
 fn connected_publication_pass(world: &World, root: &Path) -> Produced {
+    connected_publication_pass_with_gh(world, root, &root.join("gh"))
+}
+
+fn connected_publication_pass_with_gh(world: &World, root: &Path, gh: &Path) -> Produced {
     let mut context = queue_context(world, &[("ORCH_CONNECTED_REPOS", "owner/connected")]);
     context.settings.roots.project = root.to_path_buf();
+    context.gh = gh.to_path_buf();
     context.repos.push("owner/connected".to_owned());
     pass_as(
         Duty::Heartbeat,
@@ -6347,6 +6352,11 @@ fn a_connected_publication_reads_workflow_state_from_its_common_checkout() {
     std::fs::write(&item, mismatched.to_string()).unwrap();
     assert_connected_hold_without_destination_read(&world, &root);
     std::fs::write(item, original).unwrap();
+    let alias = root.join("linked-w");
+    std::os::unix::fs::symlink(worktree.parent().unwrap(), &alias).unwrap();
+    let mut fleet = world.fleet();
+    fleet["lanes"][0]["mail_root"] = json!(alias.join(worktree.file_name().unwrap()));
+    world.write_fleet(&fleet);
     let report = connected_publication_pass(&world, &root);
     assert_eq!(
         world.fleet()["lanes"][0]["touched"],
@@ -6358,6 +6368,99 @@ fn a_connected_publication_reads_workflow_state_from_its_common_checkout() {
         rendered(&report)
             .iter()
             .any(|line| line.starts_with(&format!("launch-hold-narrowed item=KEN-H head={head} ")))
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn connected_publication_reads_run_without_the_launch_lock() {
+    const CASE: &str = "connected_publication_reads_run_without_the_launch_lock";
+    let Some(bin) = std::env::var_os("ORCH_PUBLICATION_PROBE_BIN") else {
+        agent_runtime();
+        let bin = tempfile::tempdir().unwrap();
+        let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("git"))
+            .find(|path| path.is_file())
+            .unwrap();
+        write_executable(
+            &bin.path().join("git"),
+            format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                   '--no-optional-locks '*\\ status\\ *) '{}' status ;;\n\
+                   '--no-optional-locks '*\\ ls-files\\ *) '{}' index ;;\n\
+                 esac\n\
+                 exec '{}' \"$@\"\n",
+                bin.path().join("probe").display(),
+                bin.path().join("probe").display(),
+                real_git.display(),
+            ),
+        );
+        let out = program(std::env::current_exe().unwrap())
+            .args([CASE, "--exact"])
+            .env("ORCH_TEST_ISOLATED_ROW", CASE)
+            .env("ORCH_PUBLICATION_PROBE_BIN", bin.path())
+            .env("PATH", tool_path(&[bin.path()]))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            stderr(&out)
+        );
+        return;
+    };
+    let bin = PathBuf::from(bin);
+    let mut world = queued_world();
+    let root = world.dir.path().canonicalize().unwrap();
+    let common = root.join("connected");
+    let (worktree, base, head) = queue_publication_branch(&root, &common);
+    let (_process, _) = connected_publication(&mut world, &common, &worktree, &base, &head);
+    let observations = root.join("launch-lock-probes");
+    write_executable(
+        &bin.join("probe"),
+        format!(
+            "#!/bin/sh\n\
+             result=unavailable\n\
+             if flock -n '{}.launch.lock' -c ':'; then result=free; fi\n\
+             printf '%s %s\\n' \"$1\" \"$result\" >> '{}'\n",
+            world.fleet_path().display(),
+            observations.display(),
+        ),
+    );
+    let gh = bin.join("gh-probe");
+    write_executable(
+        &gh,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$2\" = '{CONNECTED_REF}' ]; then '{}' destination; fi\n\
+             exec '{}' \"$@\"\n",
+            bin.join("probe").display(),
+            root.join("gh").display(),
+        ),
+    );
+    let report = connected_publication_pass_with_gh(&world, &root, &gh);
+    let observed = lines(&observations);
+    for operation in ["status", "index", "destination"] {
+        let at_read: Vec<_> = observed
+            .iter()
+            .filter(|line| {
+                line.split_once(' ')
+                    .is_some_and(|(kind, _)| kind == operation)
+            })
+            .collect();
+        assert!(!at_read.is_empty(), "no lock probe reached {operation}");
+        assert!(
+            at_read.iter().all(|line| line.ends_with(" free")),
+            "launch lock unavailable during {operation}: {at_read:?}"
+        );
+    }
+    assert_eq!(
+        world.fleet()["lanes"][0]["touched"],
+        json!(["src/b.sh"]),
+        "{:?}",
+        report.failed
     );
 }
 
@@ -6403,6 +6506,30 @@ fn a_connected_publication_keeps_a_replaced_symlink() {
 }
 
 #[test]
+fn a_connected_publication_keeps_index_entries_git_was_told_not_to_check() {
+    if !isolated_row("a_connected_publication_keeps_index_entries_git_was_told_not_to_check") {
+        return;
+    }
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let mut world = queued_world();
+        let root = world.dir.path().canonicalize().unwrap();
+        let common = root.join("connected");
+        let (worktree, base, _) = queue_publication_branch(&root, &common);
+        let git = |args: &[&str]| publication_git(&worktree, args);
+        let link = worktree.join("src/link");
+        std::os::unix::fs::symlink("b.sh", &link).unwrap();
+        git(&["add", "src/link"]);
+        git(&["commit", "-qm", "tracked symlink"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        git(&["update-index", flag, "src/link"]);
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(link, "b.sh").unwrap();
+        let (_process, _) = connected_publication(&mut world, &common, &worktree, &base, &head);
+        assert_connected_hold_without_destination_read(&world, &root);
+    }
+}
+
+#[test]
 fn a_connected_publication_keeps_a_draft_in_a_deinitialized_submodule() {
     if !isolated_row("a_connected_publication_keeps_a_draft_in_a_deinitialized_submodule") {
         return;
@@ -6435,6 +6562,74 @@ fn a_connected_publication_keeps_a_draft_in_a_deinitialized_submodule() {
 }
 
 #[test]
+fn a_connected_publication_keeps_nested_submodule_drafts() {
+    if !isolated_row("a_connected_publication_keeps_nested_submodule_drafts") {
+        return;
+    }
+    for deinitialized in [true, false] {
+        let mut world = queued_world();
+        let root = world.dir.path().canonicalize().unwrap();
+        let common = root.join("connected");
+        let (worktree, base, _) = queue_publication_branch(&root, &common);
+        let parent = root.join("parent");
+        std::fs::create_dir(&parent).unwrap();
+        let parent_git = |args: &[&str]| publication_git(&parent, args);
+        parent_git(&["init", "-q"]);
+        parent_git(&["config", "gc.auto", "0"]);
+        parent_git(&["config", "maintenance.auto", "false"]);
+        parent_git(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            common.to_str().unwrap(),
+            "nested",
+        ]);
+        parent_git(&[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.nested.ignore",
+            "all",
+        ]);
+        parent_git(&["add", ".gitmodules"]);
+        parent_git(&["commit", "-qm", "tracked nested submodule"]);
+        let git = |args: &[&str]| publication_git(&worktree, args);
+        git(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            parent.to_str().unwrap(),
+            "src/module",
+        ]);
+        git(&["commit", "-qm", "tracked parent submodule"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        git(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+        ]);
+        let checkout = worktree.join("src/module");
+        let nested = checkout.join("nested");
+        if deinitialized {
+            publication_git(&checkout, &["submodule", "deinit", "--", "nested"]);
+        }
+        assert_eq!(!nested.join(".git").exists(), deinitialized);
+        let draft = nested.join("draft");
+        std::fs::write(&draft, "unpublished").unwrap();
+        let (_process, _) = connected_publication(&mut world, &common, &worktree, &base, &head);
+        assert_connected_hold_without_destination_read(&world, &root);
+        std::fs::remove_file(draft).unwrap();
+        connected_publication_pass(&world, &root);
+        assert_eq!(world.fleet()["lanes"][0]["touched"], json!(["src/b.sh"]));
+    }
+}
+
+#[test]
 fn a_connected_publication_respects_checkout_executable_bits_and_the_live_destination() {
     if !isolated_row(
         "a_connected_publication_respects_checkout_executable_bits_and_the_live_destination",
@@ -6449,7 +6644,19 @@ fn a_connected_publication_respects_checkout_executable_bits_and_the_live_destin
     git(&["update-index", "--chmod=+x", "src/b.sh"]);
     git(&["commit", "-qm", "tracked executable"]);
     let head = git(&["rev-parse", "HEAD"]);
-    let (_process, _) = connected_publication(&mut world, &common, &worktree, &base, &head);
+    let (_process, item) = connected_publication(&mut world, &common, &worktree, &base, &head);
+    let mut workflow: Value = serde_json::from_slice(&std::fs::read(&item).unwrap()).unwrap();
+    let attempt = &mut workflow["push_attempt"];
+    attempt.as_object_mut().unwrap().remove("branch_pull");
+    attempt["send"]["repositories"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("https://github.com/owner/mirror.git"));
+    attempt["send"]["observations"]
+        .as_array_mut()
+        .unwrap()
+        .push(Value::Null);
+    std::fs::write(item, workflow.to_string()).unwrap();
 
     // core.filemode=false models Git's view when a filesystem
     // drops the executable bit. The mode-capable checkout sees the same
@@ -6460,11 +6667,12 @@ fn a_connected_publication_respects_checkout_executable_bits_and_the_live_destin
     git(&["config", "extensions.worktreeConfig", "true"]);
     git(&["config", "--worktree", "core.filemode", "false"]);
     git(&["update-ref", "refs/remotes/origin/ken-h", &base]);
-    publication_ref(&mut world, CONNECTED_REF, &base);
+    let mirror = "repos/owner/mirror/git/ref/heads/ken-h";
+    publication_ref(&mut world, mirror, &base);
     connected_publication_pass(&world, &root);
     assert_eq!(world.fleet()["lanes"][0]["touched"], json!(["src/"]));
 
-    publication_ref(&mut world, CONNECTED_REF, &head);
+    publication_ref(&mut world, mirror, &head);
     let report = connected_publication_pass(&world, &root);
     assert_eq!(
         world.fleet()["lanes"][0]["touched"],
@@ -6476,7 +6684,7 @@ fn a_connected_publication_respects_checkout_executable_bits_and_the_live_destin
         world
             .gh_calls()
             .iter()
-            .filter(|call| call.contains(CONNECTED_REF))
+            .filter(|call| call.contains(mirror))
             .count(),
         2,
         "both live destination tips must be checked"
