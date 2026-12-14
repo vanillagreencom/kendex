@@ -7,9 +7,10 @@ Marker `1.8.0` → `1.10.0`. Run-start extension head: `80ea8f25e9e2f06058207cf1
 Verdict: `roll`.
 
 - Target release: `1.10.0`, npm `@earendil-works/pi-coding-agent@1.10.0` integrity `sha512-9300XHCA+1ZeRH8QeDhA2JVKhDhRAtyUZ5/goIzDMy0dfmNH+K4/wtLZczrSy10KyULW3c2a6E8XLmHqr6rArg==`, upstream source commit `23b38e60d3506a7fefc2b31db65e680f4d7a8350`.
-- Entries examined: 129 entries from Pi 1.9.0 (2026-12-09), 1.9.1 (2026-12-10) and 1.10.0 (2026-12-11) across all 11 upstream changelogs. The table lists all 15 Breaking Changes entries.
+- Entries examined: 129 entries from Pi 1.9.0 (2026-12-09), 1.9.1 (2026-12-10) and 1.10.0 (2026-12-11) across all 11 upstream changelogs. Counts: 2 Required parity fix entries, 3 Optional improvements and 124 Non-impact entries. The prompt checks found no extension change was needed. The table lists all 15 Breaking Changes entries.
 - Tested extension commit: `80ea8f25e9e2f06058207cf1843a0a83e555d931`.
-- Evidence: `tmp/pi-update/run.bsRLJ6` holds the target receipt, changelogs, inventory and work-copy control notes. `merged.XoLQj5` holds the exact-commit copies and the codemode and Astra fixtures. The entry files and test directories of pi-hooks, pi-agents-tmux (a carrier suite dependency) and pi-codex-minimal-tools resolved Pi 1.10.0 (`tmp/waiter.yJFv5K/wait.log` and `lane-mail-entry-version.json`). See Proof for the results.
+- Evidence: `tmp/pi-update/run.bsRLJ6` holds the target receipt, changelogs and inventory. Its `merged.XoLQj5` holds the exact-commit codemode and Astra fixtures. The no-carrier control result is in `tmp/run-notes-KEN-6554-1797228031000211560-6796.md`. The pi-hooks, pi-agents-tmux and pi-codex-minimal-tools entries and test directories resolved Pi 1.10.0 (`tmp/waiter.yJFv5K/wait.log` and `tmp/pi-update/run.bsRLJ6/lane-mail-entry-version.json`).
+- Model-switch evidence: `tmp/pi-update/run.D1rB8l` holds `audit-model-switch.ts`, `stale-model-control.ts` and the exact-commit copy `merged.pimDxV`. The pi-agents-tmux, pi-caveman and pi-qol entries and test directories resolved Pi 1.10.0 (`tmp/waiter.L1Fh5X/wait.log`). Both model-switch and stale-control results are in `tmp/waiter.C4Ui55/wait.log`; the run notes are `tmp/run-notes-KEN-6554-1797230017272313042-23035.md`. See Proof for the suite results.
 
 ### Breaking Changes
 
@@ -39,7 +40,7 @@ The upstream main inventory and [target tree](https://github.com/earendil-works/
 
 npm omitted `gitHead`. The installed package passed `npm audit signatures`. Its lock and signed SLSA subject match the captured integrity, and the attested source commit matches the upstream tag (`target.json`, `npm-provenance.json`, `provenance-proof.json`, `signatures/package-lock.json`).
 
-Each ID is `<version>/<source>/<bullet number>`. Numbers follow changelog order within each release, including New Features summaries. A range applies the same reason to every ID. Counts: 0 Required parity fixes, 3 Optional improvements and 126 Non-impact entries.
+Each ID is `<version>/<source>/<bullet number>`. Numbers follow changelog order within each release, including New Features summaries. A range applies the same reason to every ID.
 
 | Source key | 1.9.0 | 1.9.1 | 1.10.0 |
 |---|---:|---:|---:|
@@ -54,6 +55,10 @@ Each ID is `<version>/<source>/<bullet number>`. Numbers follow changelog order 
 | `schema` | 0 | 0 | 0 |
 | `telemetry` | 0 | 0 | 0 |
 | `tui` | 1 | 2 | 2 |
+
+### Required parity fixes
+
+- `1.9.1/coding-agent/02`, `1.10.0/coding-agent/11`: Pi adds the model section and refreshes it before `before_agent_start` after a model switch. The listeners in `pi-agents-tmux/extensions/subagent/index.ts::before_agent_start` and `pi-caveman/extensions/caveman.ts::before_agent_start` append to and return the whole `event.systemPrompt`. `pi-qol/extensions/qol.ts::before_agent_start` records `systemPromptOptions`; `/context` calls `pi-qol/extensions/qol/context-usage.ts::buildQolContextUsageDetails`, which reads `ctx.getSystemPrompt()`. The background-tasks and task-panel listeners do not use the model section. The model-switch proof covers the three consumers; no extension code change is needed.
 
 ### Optional improvements
 
@@ -81,7 +86,6 @@ Each ID is `<version>/<source>/<bullet number>`. Numbers follow changelog order 
 - `1.9.0/coding-agent/16`: Pi owns parsing and warning for `keybindings.json`; extension key handlers do not parse that file.
 - `1.9.0/coding-agent/17`, `1.9.1/coding-agent/06`: `pi update` reconciles `git:` and `npm:` entries, not kendex path packages. Neither the extra copy fix nor the global Bun launcher fix changes a kendex install.
 - `1.9.1/coding-agent/01`, `03`, `1.10.0/coding-agent/08`: No extension owns Radius membership, its default model or its intro.
-- `1.9.1/coding-agent/02`, `1.10.0/coding-agent/11`: Pi owns the model section of `before_agent_start`. Caveman appends to `event.systemPrompt`; QOL records `systemPromptOptions` for context accounting. Neither rebuilds the model section. Agents Tmux, background tasks and task panel do not read or replace the model section.
 - `1.9.1/coding-agent/04`: Native export accounting does not change the separate child dashboard or extension session readers.
 - `1.9.1/coding-agent/05`, `1.10.0/coding-agent/03`, `09`–`10`: Pi owns transcript rendering and text measurement. Extension renderers keep their layouts and inherit the TUI helper fixes.
 - `1.9.1/coding-agent/07`–`08`: No extension mirrors native MCP transport shutdown or wrapper reaping.
@@ -109,5 +113,7 @@ Each ID is `<version>/<source>/<bullet number>`. Numbers follow changelog order 
 
 - The carrier's codemode fixture runs a real `createAgentSession` with Pi's built-in codemode extension and a scripted provider. The allowed call prints the fixture text. The refused call receives the registered hook's refusal. Removing the carrier from the same refusal check gives a successful tool result and fails that assertion.
 - The Astra fixture compares real Pi sessions through the native and shim providers with stubbed HTTP and WebSocket transports. It checks valid initial reasoning, tool placement, a later effort change and continuation after the output cap shrinks.
+- The model-switch fixture uses real Pi sessions with a local scripted provider. Before and after the switch, the provider receives one model section naming its target, alongside the project-agent and Caveman appends. `before_agent_start` options and `ctx.getSystemPrompt()` agree with the target. At idle, QOL's `/context` reports the new model and counts the longer prompt when only the model section changes. The control restores the first model in the options before the real listeners run. Both appends still reach the provider, but the second prompt names the first model, so the provider assertion fails.
 - On the archived commit with Pi 1.10.0, `bun test --no-install ./tests` in pi-hooks passed 254 tests, including both codemode cases (`tmp/waiter.OVlNGm/wait.log`). In pi-codex-minimal-tools, `npm test` passed 221 tests and the Astra fixture passed 3 (`tmp/waiter.iuA4gA/wait.log`).
+- On both model-switch copies with Pi 1.10.0 peers, Agents Tmux passed 547 tests (`tmp/waiter.wAiKgo/wait.log`), Caveman passed 55 (`tmp/waiter.qfNGUb/wait.log`) and QOL passed 337 (`tmp/waiter.J06fPP/wait.log`).
 - The first archive run put suite fixtures below the real lane and omitted two rendered hook files. The passing run supplied those files from the same commit and let each suite create its own isolated temporary project.
