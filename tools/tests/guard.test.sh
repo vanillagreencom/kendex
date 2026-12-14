@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tools/guard at commit time, the last lane of the pre-commit chain: the
 # rooted() rule on new temporary fixtures, the bash32-lint, exec-bits, test-roster and
-# shipped-refs lanes, the common file set, the run-scoping scan, the compile checks a staged product change schedules,
+# shipped-refs and retired-refs lanes, the common file set, the run-scoping scan, the compile checks a staged product change schedules,
 # the formatter a staged skill runtime change runs, and
 # the verdicts guard leaves to the packages that own them. The --full lanes are guard-full.test.sh and the
 # render rule is guard-render.test.sh.
@@ -191,6 +191,17 @@ printf '#!/usr/bin/env bash\n# Per D015, the share stands.\necho demo\n' >"$R/sk
 cp "$R/skills/demo/scripts/demo.sh" "$R/.agents/skills/demo/scripts/demo.sh"
 git -C "$R" add -A && run_guard
 [ "$RC" -eq 1 ] && [[ "$OUT" == *"guard: shipped-refs=1"* ]] && [[ "$OUT" == *"shipped-refs: decisions=1"* ]] && [[ "$OUT" == *$'skills/demo/scripts/demo.sh:2\tD015'* ]] && ok "a shipped decision citation reds guard through the shipped-refs lane, naming the line" || bad "a shipped decision citation reds guard through the shipped-refs lane, naming the line" "rc=$RC out=$OUT"
+reset_world
+
+echo "=== a tracked document that uses a retired skill reds through the retired-refs lane ==="
+printf '\n[retired.skills]\nretired-demo = ""\n' >>"$R/kendex.toml"
+mkdir -p "$R/docs"
+printf 'See skills/retired-demo/SKILL.md\n' >"$R/docs/caller.md"
+git -C "$R" add -A && run_guard
+[ "$RC" -eq 1 ] && [[ "$OUT" == *"guard: retired-refs=1"* ]] \
+  && [[ "$OUT" == *"retired-refs: offence=reference name=retired-demo at=docs/caller.md:1"* ]] \
+  && ok "guard rejects a reference to a retired skill and names the document" \
+  || bad "guard rejects a reference to a retired skill and names the document" "rc=$RC out=$OUT"
 reset_world
 
 echo "=== incomplete common-file discovery refuses all dependent scans ==="

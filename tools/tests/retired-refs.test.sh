@@ -59,7 +59,7 @@ while IFS='|' read -r label plant expected; do
   git -C "$case_root" add -A
   status=0
   out="$(cd -- "$case_root/tools" && "$SCRIPT" 2>&1)" || status=$?
-  kinds="$(sed -n 's/^retired-packages: offence=\([a-z]*\) .*/\1/p' <<<"$out" | sort -u | tr '\n' ' ')"
+  kinds="$(sed -n 's/^retired-refs: offence=\([a-z]*\) .*/\1/p' <<<"$out" | sort -u | tr '\n' ' ')"
   case "$expected" in
     clean) want_status=0 want_kinds="" ;;
     unreadable) want_status=2 want_kinds="" ;;

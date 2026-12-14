@@ -15,15 +15,16 @@ retained install and a self-contained fixture still hold one. The lock is
 not read, since tools/lock-record re-records it after the merge.
 
 Its input is every tracked file, so no changed-path selection can hold it:
-the Bot instructions job of .github/workflows/skill-tests.yml runs it over
-the whole candidate tree for every change class.
+tools/guard runs it over the whole working tree. The Bot instructions job of
+.github/workflows/skill-tests.yml runs it over the whole candidate tree for
+every change class.
 
 Usage: tools/retired-refs
   judges the repository around the current directory
 Exit: 0 nothing needs a retired skill, 1 something does, 2 the tree could
 not be read, never read as a clean tree. Each offence is one stdout line,
-`retired-packages: offence=<kind> name=<name> at=<where>`; a refusal is
-`retired-packages: unreadable=<what> ...` on stderr.
+`retired-refs: offence=<kind> name=<name> at=<where>`; a refusal is
+`retired-refs: unreadable=<what> ...` on stderr.
 """
 import json
 import re
@@ -34,7 +35,7 @@ from pathlib import Path
 
 
 def unreadable(what, detail):
-    print(f"retired-packages: unreadable={what} {detail}", file=sys.stderr)
+    print(f"retired-refs: unreadable={what} {detail}", file=sys.stderr)
     sys.exit(2)
 
 
@@ -92,7 +93,7 @@ def offences(root, name, tracked, rows, manifests, lists):
     found = []
 
     def offence(kind, where):
-        found.append(f"retired-packages: offence={kind} name={name} at={where}")
+        found.append(f"retired-refs: offence={kind} name={name} at={where}")
 
     under = re.compile(r"(^|/)skills/" + re.escape(name) + r"(/|$)")
     for path in tracked:
