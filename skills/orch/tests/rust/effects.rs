@@ -1574,6 +1574,172 @@ fn reconcile_close_marks_done_only_when_the_identity_is_confirmed_gone() {
 }
 
 #[test]
+fn a_hosted_full_close_reconciles_only_on_provider_absence() {
+    let item = "KEN-H";
+    for (case, listing, outcome, status) in [
+        ("absent", json!({"stdout": ""}), "confirmed", "done"),
+        (
+            "present",
+            json!({"stdout": format!("o/r/{item}\tstopped\t-\tsandbox-a\n")}),
+            "unconfirmed",
+            "running",
+        ),
+        (
+            "unreadable",
+            json!({"exit": 1, "stderr": "list unavailable"}),
+            "unconfirmed",
+            "running",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let mut world = HostedLaunch::new(&server, dir.path(), json!({}));
+        world.plant_detached("exec true", json!({"list": listing}));
+        git(
+            world.runner.state_dir(),
+            &["remote", "add", "origin", "https://github.com/o/r.git"],
+        );
+        let worktree = world.tools.join("worktree");
+        write_executable(
+            &worktree,
+            r#"#!/bin/sh
+[ "$*" = 'release-branches KEN-H' ] || exit 2
+jq -e '.intents[0].outcome == "unconfirmed"' workflow-state-oversee.json >/dev/null || exit 2
+printf '%s\n' release >> close-finish.log
+printf '%s\n' 'worktree-branch-deleted: ken-h'
+"#,
+        );
+        world
+            .runner
+            .env
+            .push(("WORKTREE_CLI".to_owned(), worktree.display().to_string()));
+        write_executable(
+            &world.scripts.join("sync-base"),
+            r#"#!/bin/sh
+jq -e '.intents[0].outcome == "unconfirmed"' workflow-state-oversee.json >/dev/null || exit 2
+printf '%s\n' sync >> close-finish.log
+printf '%s\n' main
+"#,
+        );
+
+        let mut record = lane(item, "running", &world.runner, Value::Null);
+        record["host"] = json!(world.provider());
+        record["kind"] = json!("ssh");
+        record["repo"] = json!("o/r");
+        record["mail_root"] = Value::Null;
+        // The close lost its provider answer after discharging the local set.
+        let mut intent = lane_intent("close-resources", item, "unconfirmed", None);
+        intent["obligations"] = json!({"standing": [], "discharged": [], "signalled": true});
+        intent["lane_obligations"] = json!({
+            "standing": [],
+            "discharged": [{"obligation": {"kind": "validation"}, "by": "validation-stopped"}],
+        });
+        intent["close"] = json!({"ground": "ended", "source": "merged"});
+        intent["close_attempt"] = json!({
+            "keys": {"since": intent["lane_since"]},
+            "status": "running",
+            "host": record["host"],
+            "authorization": {
+                "basis": "merge", "recovering": false, "implicit": false,
+                "delivery": {"pr": {"pr": 7, "repo": "o/r"}},
+            },
+            "stop_host": true,
+        });
+        intent["checklist_pending"] = json!(false);
+        intent["cycle"] = json!({
+            "cycle": {"pr": 7, "repo": "o/r", "stamps": {"merged": "2026-01-29T16:20:00Z"}},
+            "lines": [],
+        });
+        let mut fleet = world.runner.fleet();
+        fleet["lanes"] = json!([record]);
+        fleet["intents"] = json!([intent]);
+        world.runner.write_fleet(&fleet);
+
+        let report = world.runner.reconcile_one();
+        assert_eq!(report["intent"]["outcome"], outcome, "{case}: {report}");
+        assert_eq!(world.runner.fleet()["lanes"][0]["status"], status, "{case}");
+        assert_eq!(world.verbs(), ["list"], "{case}");
+        let finished = world.runner.state_dir().join("close-finish.log");
+        if case == "absent" {
+            assert_eq!(
+                report["intent"]["observation"]["branches"]["deleted"],
+                json!(["ken-h"]),
+                "{report}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(finished).unwrap(),
+                "release\nsync\n"
+            );
+        } else {
+            assert!(!finished.exists(), "{case}: {report}");
+        }
+    }
+}
+
+#[test]
+fn a_direct_hosted_close_keeps_its_archive_receipt_through_reconcile_holds() {
+    let item = "KEN-H";
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let world = HostedLaunch::new(&server, dir.path(), json!({}));
+    let pane = server.open_idle(item, world.runner.state_dir());
+    let archive = "kept=/archives/KEN-H.bundle";
+    let mut record = lane(
+        item,
+        "running",
+        &world.runner,
+        json!({"pane": pane, "server": server.pid, "server_start": server.start}),
+    );
+    record["host"] = json!(world.provider());
+    record["kind"] = json!("ssh");
+    record["repo"] = json!("o/r");
+    record["viewer"] = json!(true);
+    record["mail_root"] = Value::Null;
+    // The direct close-owned-resources got its archive path before its
+    // window close was held. It did not bind a named delivery.
+    let mut intent = lane_intent("close-resources", item, "unconfirmed", None);
+    intent["close"] = json!({"ground": "ended", "source": "review-finished"});
+    intent["observation"] = json!({"host_close": archive, "window": "unobservable"});
+    intent["obligations"] = json!({
+        "standing": [{
+            "kind": "pane", "pane": pane, "server": server.pid,
+            "server_start": server.start, "role": "harness",
+        }],
+        "discharged": [], "signalled": true,
+    });
+    let mut fleet = world.runner.fleet();
+    fleet["lanes"] = json!([record]);
+    fleet["intents"] = json!([intent]);
+    world.runner.write_fleet(&fleet);
+
+    for (case, listing, outcome, reads) in [
+        ("pane still live", json!({"stdout": ""}), "unconfirmed", 0),
+        (
+            "sandbox still listed",
+            json!({"stdout": format!("o/r/{item}\tstopped\t-\tsandbox-a\n")}),
+            "unconfirmed",
+            1,
+        ),
+        ("listing unreadable", json!({"exit": 1}), "unconfirmed", 2),
+        ("sandbox gone", json!({"stdout": ""}), "confirmed", 3),
+    ] {
+        world.plant_detached("exec true", json!({"list": listing}));
+        let report = world.runner.reconcile_one();
+        assert_eq!(report["intent"]["outcome"], outcome, "{case}: {report}");
+        assert_eq!(
+            world.runner.fleet()["intents"][0]["observation"]["host_close"],
+            archive,
+            "{case}: {report}"
+        );
+        assert_eq!(world.verbs(), vec!["list"; reads], "{case}");
+        if reads == 0 {
+            let ended = tmux(&server.socket, &["kill-pane", "-t", &pane]);
+            assert!(ended.status.success(), "{}", stderr(&ended));
+        }
+    }
+}
+
+#[test]
 fn a_close_stops_the_detached_wake_turn_before_the_lane_reads_done() {
     // The lane's `wake` turn runs outside the pane's process tree, so the
     // close stops it by the identity the record names before the lane reads

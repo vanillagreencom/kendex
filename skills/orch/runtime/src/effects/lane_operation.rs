@@ -908,6 +908,7 @@ pub(super) struct LaneOperation<'a> {
     run: &'a Run<'a>,
     engine: Operation<'a>,
     lane: LaneObligations,
+    item: String,
     /// The lane's stamp the intent was written at: the keys' stamp for the
     /// moved-lane judgement.
     lane_since: Option<String>,
@@ -954,6 +955,7 @@ impl<'a> LaneOperation<'a> {
             run,
             engine,
             lane: LaneObligations::of(recorded.unwrap_or_default()),
+            item: intent.target.clone(),
             lane_since: members.lane_since,
             while_owner: intent.owner.clone(),
             reads: CloseReads::default(),
@@ -1840,6 +1842,13 @@ impl<'a> LaneOperation<'a> {
                     observation[key] = value.clone();
                 }
             }
+            if let Some(receipt) = retained_provider_receipt(
+                &self.item,
+                &prior["host_close"],
+                &observation["host_close"],
+            ) {
+                observation["host_close"] = json!(receipt);
+            }
             if self.owes_mail_power()
                 && observation.get("mail_power_restore").is_none()
                 && let Some(cause) = prior.get("mail_power_restore")
@@ -1879,6 +1888,20 @@ impl<'a> LaneOperation<'a> {
             engine.refuse(cause, observation)
         })
     }
+}
+
+fn retained_provider_receipt<'a>(item: &str, prior: &'a Value, current: &Value) -> Option<&'a str> {
+    let receipt = prior
+        .as_str()
+        .filter(|line| hosted::close_receipt(item, line))?;
+    // Absence cannot tell us where the provider put the archive.
+    (current.is_null()
+        || receipt.starts_with("kept=")
+            && current
+                .as_str()
+                .and_then(|line| line.strip_prefix("closed=absent item="))
+                == Some(item))
+    .then_some(receipt)
 }
 
 /// The checkout at `project` brought to the landed base by the orch
@@ -2430,6 +2453,27 @@ mod tests {
         assert_eq!(kept.outcome, Outcome::Confirmed);
         assert!(w.lane.is_dir());
         assert!(!dispatched.exists());
+    }
+
+    #[test]
+    fn a_provider_archive_receipt_survives_only_missing_or_less_informative_answers() {
+        let kept = "kept=/archives/KEN-H.bundle";
+        let absent = "closed=absent item=KEN-H";
+        for (prior, current, expected) in [
+            (kept, None, Some(kept)),
+            (kept, Some(absent), Some(kept)),
+            (kept, Some("kept=/archives/new.bundle"), None),
+            (kept, Some("refused"), None),
+            (absent, None, Some(absent)),
+            ("closed=absent item=KEN-OTHER", None, None),
+            ("unanswered", None, None),
+        ] {
+            assert_eq!(
+                retained_provider_receipt("KEN-H", &json!(prior), &json!(current)),
+                expected,
+                "{prior}, {current:?}"
+            );
+        }
     }
 
     #[test]
