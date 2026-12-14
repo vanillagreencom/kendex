@@ -279,30 +279,42 @@ class WorkerNetworkTests(unittest.TestCase):
         launcher = self.entry["WorkerNetwork"].__new__(self.entry["WorkerNetwork"])
         reader, writer = os.pipe()
         shared_read, shared_write = os.pipe()
+        ack_read, ack_write = os.pipe()
         # A stand-in for a refusing gate: its frame, then its diagnostic in
         # two writes to the stderr it shares with the launcher, then exit.
+        # Its line stays open until the launcher waits on it, so a launcher
+        # that reports on the frame alone writes into it on every run.
         child = os.fork()
         if child == 0:
             try:
                 os.close(reader)
                 os.close(shared_read)
+                os.close(ack_write)
                 os.write(writer, b'{"protocol":"worker-view-refusal-v1",'
                                  b'"refusal":{"key":"checkout-missing","cause":null}}\n')
                 os.write(shared_write, b"agent-runtime: checkout-missing")
-                # Holds the gate's line open long enough for a launcher that
-                # reports on the frame alone to write into it.
-                time.sleep(0.3)
+                os.read(ack_read, 1)
                 os.write(shared_write, b"\n")
             finally:
                 os._exit(1)
         os.close(writer)
+        os.close(ack_read)
         child_fd = os.pidfd_open(child)
+        real_poll = launcher.gate_proof.__globals__["process_poll"]
+
+        def poll(*fds, timeout=None):
+            if child_fd in fds:
+                os.write(ack_write, b"x")
+            return real_poll(*fds, timeout=timeout)
+
         try:
-            with self.assertRaises(self.entry["Refusal"]) as error:
+            with mock.patch.dict(launcher.gate_proof.__globals__, process_poll=poll), \
+                    self.assertRaises(self.entry["Refusal"]) as error:
                 launcher.gate_proof(reader, child_fd, {}, time.monotonic_ns() + 4_000_000_000)
             # main's report: one keyed line once gate_proof hands back the refusal.
             os.write(shared_write, f"lane-host-worker: {error.exception}\n".encode())
         finally:
+            os.close(ack_write)
             os.close(child_fd)
             os.close(reader)
             os.close(shared_write)
