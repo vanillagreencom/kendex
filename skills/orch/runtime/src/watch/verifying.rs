@@ -1191,10 +1191,14 @@ fn judge_with_merge(
             delivery.as_ref(),
             &item.description,
         ) {
-            Ok(checklist) => checklist,
-            Err(cause) if cause == boxes::SHARED_MIRROR => {
+            Ok(boxes::Automatic::Read(checklist)) => checklist,
+            Ok(boxes::Automatic::Manual) => {
                 return Ok(Item::Read {
-                    lines: vec![format!("verifying {} cause={cause}", item.id)],
+                    lines: vec![format!(
+                        "verifying {} cause={}",
+                        item.id,
+                        boxes::SHARED_MIRROR
+                    )],
                     key: String::new(),
                     due: Vec::new(),
                     counts: Counts::default(),

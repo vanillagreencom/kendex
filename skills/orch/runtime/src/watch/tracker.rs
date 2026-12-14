@@ -979,7 +979,8 @@ pub(crate) enum VerdictUnread {
     Cause(&'static str),
     Linear(Error),
     /// A Verifying primary's checklist for the named delivery did not
-    /// resolve ([`boxes::automatic_checklist`]): its cause.
+    /// resolve ([`boxes::automatic_checklist`]): its cause, a fleet approval
+    /// or mirror read the refusal names apart from the tracker's.
     Checklist(String),
     Carried {
         target: (&'static str, String),
@@ -994,13 +995,12 @@ impl VerdictUnread {
         let linear_target;
         let (target, tracker, source, cause, detail) = match self {
             Self::Cause(cause) => (("item", lane_item), tracker, source, *cause, None),
-            Self::Checklist(cause) => (
-                ("item", lane_item),
-                tracker,
-                source,
-                "checklist-unread",
-                Some(cause.clone()),
-            ),
+            Self::Checklist(detail) => {
+                return refused(
+                    "checklist-unread",
+                    &[("item", lane_item), ("detail", detail)],
+                );
+            }
             Self::Linear(error) => {
                 linear_target = linear_verdict_target(error);
                 (
@@ -1187,14 +1187,19 @@ fn only_post_merge_left(
         Nullable::Null => "",
         Nullable::Absent => return Err(VerdictUnread::Cause("no-description")),
     };
-    let checklist = boxes::automatic_checklist(
+    let checklist = match boxes::automatic_checklist(
         gate.state_dir,
         gate.reads,
         &lane.item,
         Some(gate.delivery),
         own,
     )
-    .map_err(VerdictUnread::Checklist)?;
+    .map_err(VerdictUnread::Checklist)?
+    {
+        boxes::Automatic::Read(checklist) => checklist,
+        // The verification duty reports the manual completion it waits on.
+        boxes::Automatic::Manual => return Ok(false),
+    };
     Ok(open_branch_boxes(gate.reads, &checklist.description)
         .map_err(VerdictUnread::Cause)?
         .is_empty())

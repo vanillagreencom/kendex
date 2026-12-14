@@ -8559,6 +8559,14 @@ fn a_finished_hosted_lane_closes_when_only_post_merge_work_remains() {
             mirror: Some(&with_branch),
             ..row("mirror branch box", VERIFYING, POST, None)
         },
+        // A carried item takes the delivery from the approved item alone:
+        // only a manual completion reads its mirror, and the lane waits
+        // without a failure.
+        Row {
+            mirror: Some(POST),
+            carried: Some("completed"),
+            ..row("shared mirror", VERIFYING, POST, None)
+        },
         Row {
             read: "box-read-fails-once",
             ..row("held close resumes", VERIFYING, POST, DEFAULT)
@@ -8625,6 +8633,9 @@ fn a_finished_hosted_lane_closes_when_only_post_merge_work_remains() {
             close_out_attempt: Some(close_out_attempt(if row.proof.0 { ITEM } else { "KEN-41" })),
         };
         std::fs::write(&record, serde_json::to_vec(&stamp).unwrap()).unwrap();
+        let item_file = state::item_dir(fleet.runner.state_dir(), ITEM).join("notes.md");
+        std::fs::create_dir_all(item_file.parent().unwrap()).unwrap();
+        std::fs::write(&item_file, "notes\n").unwrap();
         let mut answers = merged_close_answers();
         if row.mirror.is_some() {
             let binding = json!({
@@ -8783,21 +8794,19 @@ fn a_finished_hosted_lane_closes_when_only_post_merge_work_remains() {
                     .is_some_and(|call| call.ends_with(provider_close)),
                 "{case}: {calls:?}"
             );
-            if mode.is_none() {
+            // The terminal close takes the item's files; a Verifying close,
+            // fresh or resumed, keeps them.
+            assert_eq!(item_file.exists(), mode.is_none(), "{case}");
+            if mode.is_none() && row.read != "box-read-fails-once" {
                 let reply: Value =
                     serde_json::from_slice(&std::fs::read(&answered).unwrap()).unwrap();
-                // A fresh close judges the open item and notes its files
-                // kept; a resumed one confirms the ground it was held on.
-                let kept = if row.read == "box-read-fails-once" {
-                    reply["result"]["effect"]["report"]["intent"]["close"]
-                        == json!({"ground": "ended", "source": "merged"})
-                } else {
+                assert!(
                     reply["result"]["notes"]
                         .as_array()
                         .unwrap()
-                        .contains(&json!("item-files-kept cause=open"))
-                };
-                assert!(kept, "{case}: {reply}");
+                        .contains(&json!("item-files-kept cause=open")),
+                    "{case}: {reply}"
+                );
             }
             if mode.is_none() && row.mirror.is_none() {
                 let log = std::fs::read_to_string(tracker_dir.join("linear.log")).unwrap();
@@ -8817,6 +8826,13 @@ fn a_finished_hosted_lane_closes_when_only_post_merge_work_remains() {
                 said.iter().any(|line| line.starts_with("close-out-owed ")),
                 row.proof != CURRENT,
                 "{case}: {said:?}"
+            );
+            // Only the tracker read that failed fails the lanes step.
+            assert_eq!(
+                observed.failed.is_some(),
+                row.read == "failed",
+                "{case}: {:?}",
+                observed.failed
             );
         }
     }

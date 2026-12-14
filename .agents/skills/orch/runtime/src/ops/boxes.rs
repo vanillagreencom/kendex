@@ -63,7 +63,7 @@ pub fn approved_checklist(
     settings: &Settings,
     item: &str,
 ) -> std::result::Result<Option<ApprovedChecklist>, String> {
-    checklist(&settings.state_dir, item, ChecklistCompletion::Manual)
+    Ok(verified_approval(&settings.state_dir, item)?.map(|(approval, ..)| approval))
 }
 
 /// The Done-when checklist an automatic completion of `item` reads for
@@ -76,42 +76,61 @@ pub(crate) struct Checklist<'a> {
     pub description: Cow<'a, str>,
 }
 
+/// What an automatic completion may read as an item's checklist.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one answer per checklist read, moved once to its caller"
+)]
+pub(crate) enum Automatic<'a> {
+    Read(Checklist<'a>),
+    /// A verified approval mirrors the checklist and the delivery is not the
+    /// item's alone, or none is named: only a manual completion reads that
+    /// checklist ([`SHARED_MIRROR`]). A settled answer, not an unread one.
+    Manual,
+}
+
 /// `own` is the item's own description, the checklist where no verified
 /// approval mirrors it. `Err` is the cause of an approval or mirror read
-/// that did not answer, [`SHARED_MIRROR`] where the delivery is not this
-/// item's alone.
+/// that did not answer.
 pub(crate) fn automatic_checklist<'a>(
     state_dir: &Path,
     reads: &ReadSettings,
     item: &str,
     delivery: Option<&state::DeliveryKey>,
     own: &'a str,
-) -> std::result::Result<Checklist<'a>, String> {
-    let approval = checklist(state_dir, item, ChecklistCompletion::Automatic(delivery))?;
-    let description = match &approval {
-        Some(approval) => Cow::Owned(approval.description_in(state_dir, reads, item)?),
-        None => Cow::Borrowed(own),
+) -> std::result::Result<Automatic<'a>, String> {
+    let Some((approval, path, snapshot)) = verified_approval(state_dir, item)? else {
+        return Ok(Automatic::Read(Checklist {
+            approval: None,
+            description: Cow::Borrowed(own),
+        }));
     };
-    Ok(Checklist {
-        approval,
-        description,
-    })
+    let Some(delivery) = delivery else {
+        return Ok(Automatic::Manual);
+    };
+    let fleet = snapshot
+        .into_fleet(&path)
+        .map_err(|error| error.to_string())?;
+    if !sole_delivery_item(&path, &fleet, delivery, item)? {
+        return Ok(Automatic::Manual);
+    }
+    let description = approval.description_in(state_dir, reads, item)?;
+    Ok(Automatic::Read(Checklist {
+        approval: Some(approval),
+        description: Cow::Owned(description),
+    }))
 }
 
-enum ChecklistCompletion<'a> {
-    Manual,
-    Automatic(Option<&'a state::DeliveryKey>),
-}
-
+/// The item's verified approved Triage launch, with the fleet snapshot it
+/// was read from.
 #[allow(
     clippy::disallowed_methods,
     reason = "read the same durable fleet Triage approval used by launch before resolving completion"
 )]
-fn checklist(
+fn verified_approval(
     state_dir: &Path,
     item: &str,
-    completion: ChecklistCompletion<'_>,
-) -> std::result::Result<Option<ApprovedChecklist>, String> {
+) -> std::result::Result<Option<(ApprovedChecklist, PathBuf, state::Snapshot)>, String> {
     let path = state::item_path(state_dir, state::FLEET_KEY);
     let snapshot = state::load(&path).map_err(|error| error.to_string())?;
     let Some(snapshot) = snapshot else {
@@ -163,16 +182,7 @@ fn checklist(
     {
         return Err("approved-triage-checklist-unverified".to_owned());
     }
-    if let ChecklistCompletion::Automatic(delivery) = completion {
-        let delivery = delivery.ok_or(SHARED_MIRROR)?;
-        let fleet = snapshot
-            .into_fleet(&path)
-            .map_err(|error| error.to_string())?;
-        if !sole_delivery_item(&path, &fleet, delivery, item)? {
-            return Err(SHARED_MIRROR.to_owned());
-        }
-    }
-    Ok(Some(approved))
+    Ok(Some((approved, path, snapshot)))
 }
 
 /// A shared delivery's numbered evidence can refer to another checklist.
@@ -805,22 +815,21 @@ fn settle(
         Some(&delivery),
         &own,
     ) {
-        Ok(checklist) => checklist,
-        Err(mut cause) => {
-            if cause == SHARED_MIRROR {
-                let manual = approved_checklist(settings, item).and_then(|scope| {
-                    scope
-                        .map(|scope| scope.require_complete(settings, item))
-                        .transpose()
-                });
-                match manual {
-                    Ok(Some(())) => return None,
-                    Err(read) if read != CHECKLIST_OPEN => cause = read,
-                    Ok(None) | Err(_) => {}
-                }
-            }
+        Ok(Automatic::Read(checklist)) => checklist,
+        Ok(Automatic::Manual) => {
+            let manual = approved_checklist(settings, item).and_then(|scope| {
+                scope
+                    .map(|scope| scope.require_complete(settings, item))
+                    .transpose()
+            });
+            let cause = match manual {
+                Ok(Some(())) => return None,
+                Err(read) if read != CHECKLIST_OPEN => read,
+                Ok(None) | Err(_) => SHARED_MIRROR.to_owned(),
+            };
             return unsettled(&format!("boxes-unticked cause={cause}"));
         }
+        Err(cause) => return unsettled(&format!("boxes-unticked cause={cause}")),
     };
     let open = match crate::watch::verifying::open_branch_boxes(&settings.reads, &description) {
         Ok(open) => open,
