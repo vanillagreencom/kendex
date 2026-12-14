@@ -122,6 +122,15 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
    - A non-zero exit from `resolve-base-branch`, `--resolve-mode` or the `--record` read below hands back with that command's stderr and pushes nothing.
 
+   **Queue-only target.** Where required merge-group CI covers the change and the target branch is queue-only, the entry refuses each restack start below that has no `--run-id` as `queue-only-unadmitted`, whatever its mode, and records nothing. On that refusal, the restack validation is the round's admitted start. Open and admit a round as the conflict route's steps 1 to 3 do, binding `[CONFLICT_ROUND_ID]` and `[RUN_ID]`, then start it:
+
+   ```bash
+   [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --run-id [RUN_ID] --worktree [WT_PATH] --validate-mode ci --base origin/[BASE_BRANCH]
+   ```
+
+   - It previews the declared selector, records required CI as pending and runs no local check. Follow **Wait and record** below.
+   - Add no `--restack`. Step 3's push refuses a `--restack` record as `selector-worker-unproved cause=unproved`.
+
    **`validate-mode=ci`.** A covered clean restack records required CI as pending and starts no local command. Step 4's exact-head CI wait proves the published head. Record the pending run through the validation entry:
 
    ```bash
@@ -151,9 +160,9 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode range --base origin/[BASE_BRANCH]
    ```
 
-   **Wait and record.** A conflict start carries its admitted `--run-id`. The other restack starts use the [work with no admission route](../../dev/SKILL.md#long-running-validation).
+   **Wait and record.** A conflict start and a queue-only target's start carry their admitted `--run-id`. The other restack starts use the [work with no admission route](../../dev/SKILL.md#long-running-validation).
 
-   - If the start printed `run-dir=`, bind its value as `[RUN_DIR]`. A terminal start refusal goes directly to the failure route below.
+   - If the start printed `run-dir=`, bind its value as `[RUN_DIR]`. A `queue-only-unadmitted` refusal takes **Queue-only target** above. Any other terminal start refusal goes directly to the failure route below.
    - A start that exits 3 printed `state=running`. Follow it with `orch-runtime validate entry --wait --run-dir [RUN_DIR]` until it reports a terminal result. Poll as [dev SKILL.md § Long-Running Validation](../../dev/SKILL.md#long-running-validation) sets out for the harness.
    - A start refused as `run-live` ran nothing. Take that refusal's route in [validation.md § Run-live refusal](../../dev/references/validation.md#run-live-refusal), then repeat the same start with the same admission.
    - Once the run ends, or for an existing `status=exact` run, read its head and times:
@@ -296,6 +305,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    ```
 
    - Where required CI takes the head, the entry records CI pending and runs nothing. Otherwise it runs the project's local validation route: the range command where declared, else the full battery, and a docs-only branch's docs command.
+   - A `queue-only-unadmitted` refusal takes step 2's **Queue-only target** route with `--base [PREPARED_BASE]`.
    - Follow step 2's wait and record reads, and route the result as step 2 does. A record for a head other than `[PREPARED_HEAD]` hands back with the run's verdict, head and log path.
    - Import the run and repeat `read-proof` as the range route above does. Resume on `complete`, or on `pending` after a `validate-mode=ci` record.
 
