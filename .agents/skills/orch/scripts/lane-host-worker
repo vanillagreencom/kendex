@@ -635,7 +635,14 @@ class WorkerNetwork:
         readable = process_poll(read_fd, timeout=network_remaining(deadline_ns))
         if not readable:
             raise network_refusal("release-timeout")
-        proof = worker_view_frame(read_fd, allow_eof=True)
+        try:
+            proof = worker_view_frame(read_fd, allow_eof=True)
+        except Refusal:
+            # A refusing gate writes its frame, then its own diagnostic in
+            # many writes to the stderr this launcher shares, then exits.
+            # The launcher's keyed line waits for that exit so it starts a line.
+            worker_exited(child_fd, deadline_ns)
+            raise
         if proof is None:
             raise silent_gate_refusal(child_fd, deadline_ns)
         expected = self.expected_proof(identities)
@@ -885,13 +892,20 @@ def silent_gate_refusal(child_fd, deadline_ns):
     image gate whose argument parser reads the contract. Bubblewrap exits with its program's status (v0.9.0 bubblewrap.c
     monitor_child), so the worker child carries the gate's.
     """
-    remaining = max(0, deadline_ns - time.monotonic_ns()) / 1_000_000_000
-    if process_poll(child_fd, timeout=remaining):
+    if worker_exited(child_fd, deadline_ns):
         # WNOWAIT keeps the child identity reserved for finish_worker.
         result = os.waitid(os.P_PIDFD, child_fd, os.WEXITED | os.WNOWAIT)
         if result.si_code == os.CLD_EXITED and result.si_status == RUNTIME_USAGE_EXIT:
             return network_refusal("gate-contract")
     return network_refusal("view-unconfirmed")
+
+
+def worker_exited(child_fd, deadline_ns):
+    # Once the gate has started, the worker child is Bubblewrap's monitor. It
+    # exits only after its pid 1 has reaped the gate (v0.9.0 bubblewrap.c
+    # do_init and monitor_child), so the gate's writes precede this exit.
+    remaining = max(0, deadline_ns - time.monotonic_ns()) / 1_000_000_000
+    return bool(process_poll(child_fd, timeout=remaining))
 
 
 def worker_view_frame(read_fd, *, allow_eof=False):

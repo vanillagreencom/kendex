@@ -274,15 +274,55 @@ class WorkerNetworkTests(unittest.TestCase):
             detached.assert_has_calls([mock.call("umount2", os.fsencode(path), 2) for path in paths])
             failed_stop.assert_called_once()
 
-    def test_early_worker_refusal_keeps_its_key(self):
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux process handles required")
+    def test_early_worker_refusal_keeps_its_key_and_its_own_stderr_line(self):
         launcher = self.entry["WorkerNetwork"].__new__(self.entry["WorkerNetwork"])
         reader, writer = os.pipe()
-        with os.fdopen(reader, "rb") as read, os.fdopen(writer, "wb") as write:
-            write.write(b'{"protocol":"worker-view-refusal-v1","refusal":{"key":"checkout-missing","cause":null}}\n')
-            write.flush()
-            with self.assertRaises(self.entry["Refusal"]) as error:
-                launcher.gate_proof(read.fileno(), -1, {}, time.monotonic_ns() + 4_000_000_000)
-            self.assertEqual(error.exception.key, "checkout-missing")
+        shared_read, shared_write = os.pipe()
+        ack_read, ack_write = os.pipe()
+        # A stand-in for a refusing gate: its frame, then its diagnostic in
+        # two writes to the stderr it shares with the launcher, then exit.
+        # Its line stays open until the launcher waits on the worker child,
+        # so a launcher that reports without that wait writes into it on
+        # every run.
+        child = os.fork()
+        if child == 0:
+            try:
+                os.close(reader)
+                os.close(shared_read)
+                os.close(ack_write)
+                os.write(writer, b'{"protocol":"worker-view-refusal-v1",'
+                                 b'"refusal":{"key":"checkout-missing","cause":null}}\n')
+                os.write(shared_write, b"agent-runtime: checkout-missing")
+                os.read(ack_read, 1)
+                os.write(shared_write, b"\n")
+            finally:
+                os._exit(1)
+        os.close(writer)
+        os.close(ack_read)
+        child_fd = os.pidfd_open(child)
+        real_poll = launcher.gate_proof.__globals__["process_poll"]
+
+        def poll(*fds, timeout=None):
+            if child_fd in fds and (timeout is None or timeout > 0):
+                os.write(ack_write, b"x")
+            return real_poll(*fds, timeout=timeout)
+
+        try:
+            with mock.patch.dict(launcher.gate_proof.__globals__, process_poll=poll), \
+                    self.assertRaises(self.entry["Refusal"]) as error:
+                launcher.gate_proof(reader, child_fd, {}, time.monotonic_ns() + 4_000_000_000)
+            # main's report: one keyed line once gate_proof hands back the refusal.
+            os.write(shared_write, f"lane-host-worker: {error.exception}\n".encode())
+        finally:
+            os.close(ack_write)
+            os.close(child_fd)
+            os.close(reader)
+            os.close(shared_write)
+            os.waitpid(child, 0)
+        with os.fdopen(shared_read, "rb") as shared:
+            lines = shared.read().splitlines()
+        self.assertEqual(lines, [b"agent-runtime: checkout-missing", b"lane-host-worker: checkout-missing"])
 
     @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux process handles required")
     def test_only_a_frameless_usage_exit_names_a_gate_contract_mismatch(self):
@@ -6247,8 +6287,9 @@ def worker_fleet_fixture(runtime):
 
     def refusal(result):
         # The runtime's own diagnostic shares stderr on the route.
-        assert result.returncode == 1, result
-        return [line for line in result.stderr.splitlines() if line.startswith("lane-host-worker: ")][-1].split()[1:]
+        keyed = [line.split()[1:] for line in result.stderr.splitlines() if line.startswith("lane-host-worker: ")]
+        assert result.returncode == 1 and keyed, result
+        return keyed[-1]
 
     def wire_since(offset):
         log = Path(os.environ["FIXTURE_WIRE_LOG"])
