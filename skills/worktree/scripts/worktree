@@ -315,14 +315,17 @@ checkpoint_url_is_public() {
      "$1" =~ ^git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+$ ]]
 }
 
-release_review_checkpoint() { # ITEM REPO REF TIP DESTINATION
+release_round_checkpoint() { # ITEM REPO REF TIP DESTINATION
   local repo="$2" ref="$3" tip="$4" url="$5" wt="$CALLER_ROOT"
-  local lower="" fetch_url="" fetch_slug="" push_slug="" rows="" reason="" prefix=""
+  local lower="" fetch_url="" fetch_slug="" push_slug="" rows="" reason="" round=""
   local LC_ALL=C
   lower="$(tr '[:upper:]' '[:lower:]' <<<"$1")" || return 1
-  prefix="refs/heads/recovery/$lower-review-"
-  [[ "$ref" == "$prefix"?* && "${ref#"$prefix"}" =~ ^[A-Za-z0-9._-]+$ &&
-     "$tip" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
+  case "$ref" in
+    "refs/heads/recovery/$lower-review-"?*) round="${ref#"refs/heads/recovery/$lower-review-"}" ;;
+    "refs/heads/recovery/$lower-save-"?*) round="${ref#"refs/heads/recovery/$lower-save-"}" ;;
+    *) return 1 ;;
+  esac
+  [[ "$round" =~ ^[A-Za-z0-9._-]+$ && "$tip" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
   if ! checkpoint_url_is_public "$url"; then
     reason=destination-url-refused
   elif ! declare -F kendex_github_run_bounded >/dev/null || ! read_committed_unexport ||
@@ -1328,6 +1331,8 @@ send_push_transport() (
     worktree_message push-base-rejected "origin/$DEFAULT_BRANCH" "The remote base advanced. Restack, prepare and validate again. No force push is permitted." >&2
   elif push_output_refused_by_hook "$output" || push_trace_hook_rejected "$trace"; then
     worktree_message push-hook-rejected "$REMOTE/$PUSH_TARGET" "A pre-push hook refused the push. Check the hook and its output below." >&2
+  elif [[ -n "$PUSH_CHECKPOINT_LEASE" ]] && push_output_lease_rejected "$output"; then
+    worktree_message push-rejected "$REMOTE/$PUSH_TARGET" "The save ref does not hold the commit last confirmed there: it is absent or names another commit." >&2
   elif [[ -n "$PUSH_CHECKPOINT_REF" ]] && push_output_lease_rejected "$output"; then
     worktree_message push-rejected "$REMOTE/$PUSH_TARGET" "The recovery checkpoint already names a different commit." >&2
   elif push_output_lease_rejected "$output"; then
@@ -1797,6 +1802,8 @@ parse_push_args() {
   PUSH_QUEUE_CANDIDATE=false
   PUSH_CHECKPOINT_REF=""
   PUSH_CHECKPOINT_HEAD=""
+  PUSH_CHECKPOINT_SAVE=""
+  PUSH_CHECKPOINT_LEASE=""
   PUSH_ATTEMPT_FILE=""
   local arg_seen=false LC_ALL=C
   while [[ $# -gt 0 ]]; do
@@ -1822,16 +1829,27 @@ parse_push_args() {
         if [[ "$1" == --publish-queue-candidate ]]; then PUSH_QUEUE_CANDIDATE=true; fi
         shift 3 ;;
       --checkpoint-ref)
-        if [[ -n "$PUSH_CHECKPOINT_REF" || $# -lt 3 ||
-              ! "$2" =~ ^refs/heads/recovery/[a-z0-9][a-z0-9._-]*-review-[a-z0-9][a-z0-9._-]*$ ||
+        # A ref of both shapes takes the review checkpoint's create-only contract.
+        if [[ "${2:-}" =~ ^refs/heads/recovery/[a-z0-9][a-z0-9._-]*-review-[a-z0-9][a-z0-9._-]*$ ]]; then
+          PUSH_CHECKPOINT_SAVE=false
+        elif [[ "${2:-}" =~ ^refs/heads/recovery/[a-z0-9][a-z0-9._-]*-save-[a-z0-9][a-z0-9._-]*$ ]]; then
+          PUSH_CHECKPOINT_SAVE=true
+        fi
+        if [[ -n "$PUSH_CHECKPOINT_REF" || $# -lt 3 || -z "$PUSH_CHECKPOINT_SAVE" ||
               ! "$3" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
            ! git check-ref-format "$2"; then
-          worktree_message push-checkpoint-identity "${2:-missing}" "Pass one review recovery ref and a complete commit identity." >&2
+          worktree_message push-checkpoint-identity "${2:-missing}" "Pass one review or save recovery ref and a complete commit identity." >&2
           return 1
         fi
         PUSH_CHECKPOINT_REF="$2"
         PUSH_CHECKPOINT_HEAD="$3"
         shift 3 ;;
+      --checkpoint-lease)
+        if [[ -n "$PUSH_CHECKPOINT_LEASE" || $# -lt 2 || ! "$2" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+          worktree_message push-checkpoint-lease "${2:-missing}" "Pass one complete commit identity the save ref last held." >&2
+          return 1
+        fi
+        PUSH_CHECKPOINT_LEASE="$2"; shift 2 ;;
       --message-file)
         if [[ $# -lt 2 || -z "$2" ]]; then
           worktree_message push-message-file missing "Pass a commit message file for base preparation." >&2
@@ -1881,6 +1899,10 @@ parse_push_args() {
       return 1
     fi
     PUSH_AUTO_REBASE=false
+  fi
+  if [[ -n "$PUSH_CHECKPOINT_LEASE" && "$PUSH_CHECKPOINT_SAVE" != true ]]; then
+    worktree_message push-checkpoint-options "${PUSH_CHECKPOINT_REF:-missing}" "Only a save checkpoint ref takes --checkpoint-lease." >&2
+    return 1
   fi
   if [[ "$PUSH_PRESERVE_HEAD" == true ]]; then
     if [[ "$PUSH_AUTO_REBASE" != true || -n "$PUSH_SET_UPSTREAM" || -n "$PUSH_CANDIDATE_HEAD" ||
@@ -6113,7 +6135,7 @@ case "${1:-}" in
   _orch-checkpoint-transport)
     [[ $# -eq 6 ]] || exit 1
     validate_issue_id "$2" || exit 1
-    release_review_checkpoint "$2" "$3" "$4" "$5" "$6"
+    release_round_checkpoint "$2" "$3" "$4" "$5" "$6"
     ;;
 
   check)
@@ -6606,8 +6628,10 @@ case "${1:-}" in
       PUSH_TARGET="${PUSH_CHECKPOINT_REF#refs/heads/}"
       PUSH_REF="$PUSH_CHECKPOINT_HEAD:$PUSH_CHECKPOINT_REF"
       # Git treats a matching destination as up to date before testing the
-      # empty lease. A different destination must never be overwritten.
-      PUSH_LEASE=("--force-with-lease=$PUSH_CHECKPOINT_REF:")
+      # lease. A review ref is create-only; a save ref moves only from the
+      # commit its caller last confirmed there, or is created without one.
+      # A different destination must never be overwritten.
+      PUSH_LEASE=("--force-with-lease=$PUSH_CHECKPOINT_REF:$PUSH_CHECKPOINT_LEASE")
     fi
     SEND_REF="refs/heads/$PUSH_TARGET"
     SEND_REPOSITORIES=""

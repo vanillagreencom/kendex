@@ -128,6 +128,28 @@ After a directive, wait for the watch's `directive-read` for its id, on every ha
 - `directive-unread` means the directive is still unread past `ORCH_DIRECTIVE_UNREAD_SECS`: reach the lane by its state under [lane-reach.md § Lane states](lane-reach.md#lane-states).
 - A lane state is no remedy: mail that cannot wait takes [lane-reach.md § Mail the wake cannot deliver](lane-reach.md#mail-the-wake-cannot-deliver).
 
+### Saving an open round
+
+Direct a lane to save its round when its commits must reach `origin` before the round returns, such as before a long step or on a seat near its limit. In a fix round a branch push still refuses `live-round`, and the save leaves the pull request and the item branch unchanged.
+
+1. The lane binds `[HEAD]` to `git -C [WORKTREE_PATH] rev-parse HEAD` and `[DEV_ROUND_ID]` to its delegation's `Round ID:`.
+2. The lane writes `[WORKTREE_PATH]/tmp/round-save-[ISSUE_ID].json` with the harness file tool and runs it:
+
+   ```json
+   {"op":"record-push","mode":"checkpoint","worktree":"[WORKTREE_PATH]","round":{"id":"[DEV_ROUND_ID]","head":"[HEAD]"}}
+   ```
+
+   ```bash
+   .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/round-save-[ISSUE_ID].json
+   ```
+
+3. The lane requires `result.attempt.outcome: confirmed` with `commit` equal to `[HEAD]` and `ref` equal to `refs/heads/recovery/[LOWERCASE_ISSUE_ID]-save-[DEV_ROUND_ID]`.
+
+- The request saves in any open dev round, build or fix, until the dev return of a fix round begun with `checkpoint_base`. After that return, the same request is the round's review checkpoint ([review-pr.md § Fix Round Checkpoint](../workflows/review-pr.md#fix-round-checkpoint)).
+- A later save moves the save ref only from the commit the item's record last confirmed there. A `worktree-push-rejected` line means the save ref does not hold the commit the record last confirmed there, and the save leaves it as it is. Check whether the ref exists on `origin`; when it does, read its commit before deciding what to keep.
+- On exit 75, take the retry route in [merge-pr-restack.md](../workflows/merge-pr-restack.md) step 3 with the save ref as `ref`.
+- The merged item's close-out releases the save ref with its review checkpoints.
+
 ### Cloud session lanes
 
 A `session` lane, a Claude cloud session, takes only a directive, through the runtime. The runtime records the send on the lane record as `directive_send` before it sends:

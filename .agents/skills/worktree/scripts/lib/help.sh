@@ -731,7 +731,7 @@ Usage: worktree push [ID|/path] [--set-upstream|-u] [--no-rebase]
        worktree push [ID|/path] --preserve-head
        worktree push [ID|/path] --publish-candidate HEAD_OID BASE_OID [-u]
        worktree push [ID|/path] --publish-queue-candidate HEAD_OID BASE_OID --record-attempt FILE [-u]
-       worktree push [ID|/path] --checkpoint-ref REF HEAD_OID --record-attempt FILE
+       worktree push [ID|/path] --checkpoint-ref REF HEAD_OID [--checkpoint-lease OID] --record-attempt FILE
        worktree push [ID|/path] --prepare-base [--message-file FILE]
        worktree push [ID|/path] --to-base BASE_OID
 
@@ -755,10 +755,17 @@ For a prepared base, push-read-base /path REF URL... also requires its default
 ref. The common checkout's Git configuration owns both trusted reads. The orch
 record-push operation binds the destination ref and owns attempt IDs and results.
 
-Review checkpoint. REF is refs/heads/recovery/<item>-review-<round> and
-HEAD_OID must equal the current head of a materialized non-default item branch.
-The checkpoint creates that ref on origin. Retrying with the same commit
-succeeds, and Git refuses an existing ref at a different commit. This form
+Round checkpoint. REF is a review checkpoint,
+refs/heads/recovery/<item>-review-<round>, or a mid-round save,
+refs/heads/recovery/<item>-save-<round>. A ref of both shapes is a review
+checkpoint. HEAD_OID must equal the current head of a materialized
+non-default item branch. A review checkpoint creates its ref on origin, and
+so does a save without --checkpoint-lease. With --checkpoint-lease OID, the
+commit the caller last confirmed there, a save moves its ref only from OID,
+even when HEAD_OID does not descend from it. Only a save takes that option.
+A ref already at HEAD_OID succeeds. Git refuses any other ref state with
+worktree-push-rejected and leaves the ref as it was: an existing ref without
+a lease, and an absent ref or one at another commit with a lease. This form
 keeps the checkout's branch, upstream and restack authorization. It takes
 --record-attempt with an absolute path and accepts no other push options.
 Publication requires the item and common checkouts to resolve origin to the

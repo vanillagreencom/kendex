@@ -3,7 +3,8 @@
 //! records reconciled from the worktree's `kendex-rebase-map` in one
 //! transition per read of the map: the hops a restack left before the push,
 //! then the hop the push itself wrote. The modes are the branch push, the
-//! review checkpoint, the push-base delivery's preparation and publication,
+//! round checkpoint (a fix round's review checkpoint, or a save of an open
+//! round), the push-base delivery's preparation and publication,
 //! the live-round check, the conflict proof read, and the post-push record
 //! of a restack run.
 //! A mode that publishes refuses `push-read-only` from a worktree whose git
@@ -17,7 +18,7 @@
 //! receipt binds that attempt to the repository, ref, OID and lease until
 //! a remote read can settle it.
 use agent_runtime::record::{self, Document, Locking};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::num::NonZeroU64;
@@ -158,21 +159,112 @@ pub struct RoundCheckpoint {
     head: String,
 }
 
-impl RoundCheckpoint {
-    pub(crate) fn reference(&self, item: &str) -> String {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoundSave {
+    id: String,
+    head: String,
+    /// Empty where the record confirmed no save on the ref: the send can
+    /// then only create it.
+    lease: String,
+}
+
+/// The attempt mode of a save, kept apart from `checkpoint` so readers
+/// that select a round's review checkpoint never take a save for it.
+const SAVE: &str = "save";
+
+/// A round's publish to its own recovery ref on origin. A fix round's
+/// review checkpoint creates its ref once, at its receipt's commit. A save
+/// moves its ref only from the head this item's record last confirmed
+/// there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RoundSend {
+    Review(RoundCheckpoint),
+    Save(RoundSave),
+}
+
+impl RoundSend {
+    /// The round an attempt names, read by the mode it was sent under.
+    fn of(attempt: &Value) -> Option<Result<Self>> {
+        let round = attempt.get("round")?.clone();
+        let mismatch = |_| unsettled("checkpoint-identity-mismatch");
+        Some(match attempt["mode"].as_str() {
+            Some("checkpoint") => serde_json::from_value(round)
+                .map(Self::Review)
+                .map_err(mismatch),
+            Some(SAVE) => serde_json::from_value(round)
+                .map(Self::Save)
+                .map_err(mismatch),
+            _ => Err(unsettled("checkpoint-identity-mismatch")),
+        })
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::Review(round) => &round.id,
+            Self::Save(round) => &round.id,
+        }
+    }
+
+    fn head(&self) -> &str {
+        match self {
+            Self::Review(round) => &round.head,
+            Self::Save(round) => &round.head,
+        }
+    }
+
+    fn mode(&self) -> &'static str {
+        match self {
+            Self::Review(_) => "checkpoint",
+            Self::Save(_) => SAVE,
+        }
+    }
+
+    fn lease(&self) -> &str {
+        match self {
+            Self::Review(_) => "",
+            Self::Save(round) => &round.lease,
+        }
+    }
+
+    fn reference(&self, item: &str) -> String {
+        let kind = match self {
+            Self::Review(_) => "review",
+            Self::Save(_) => SAVE,
+        };
         format!(
-            "refs/heads/recovery/{}-review-{}",
+            "refs/heads/recovery/{}-{kind}-{}",
             item.to_ascii_lowercase(),
-            self.id
+            self.id()
         )
     }
 
     fn matches(&self, item: &str, send: &SendIdentity) -> bool {
         send.version == ATTEMPT_VERSION
-            && self.head == send.head
+            && self.head() == send.head
             && self.reference(item) == send.reference
             && send.before.is_empty()
-            && send.lease.as_deref() == Some("")
+            && send.lease.as_deref() == Some(self.lease())
+    }
+
+    /// The worktree transport's flags for this send.
+    fn args(&self, item: &str) -> Vec<String> {
+        let mut args = vec![
+            "--checkpoint-ref".to_owned(),
+            self.reference(item),
+            self.head().to_owned(),
+        ];
+        if !self.lease().is_empty() {
+            args.extend(["--checkpoint-lease".to_owned(), self.lease().to_owned()]);
+        }
+        args
+    }
+
+    fn record(&self) -> Result<Value> {
+        Ok(match self {
+            Self::Review(round) => serde_json::to_value(round)?,
+            Self::Save(round) => serde_json::to_value(round)?,
+        })
     }
 }
 
@@ -190,8 +282,15 @@ pub(crate) enum CheckpointRelease {
     Pending,
     Deleted,
     Absent,
-    Kept { cause: String },
-    Unconfirmed { cause: String },
+    Kept {
+        cause: String,
+    },
+    Unconfirmed {
+        cause: String,
+    },
+    /// A later save moved the ref, so this send's lease could match a
+    /// commit the later save left there.
+    Superseded,
 }
 
 impl CheckpointRelease {
@@ -212,16 +311,99 @@ impl CheckpointRelease {
     }
 }
 
-fn checkpoint_attempts(doc: &Document) -> impl Iterator<Item = &Value> {
-    doc.get("push_attempt")
-        .into_iter()
-        .chain(
-            doc.get("push_attempt_history")
-                .and_then(Value::as_object)
+fn attempts(doc: &Document) -> impl Iterator<Item = &Value> {
+    doc.get("push_attempt").into_iter().chain(
+        doc.get("push_attempt_history")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flat_map(|history| history.values()),
+    )
+}
+
+/// A round send the record names that may have reached origin, before
+/// its identity and destination are judged.
+struct Sent {
+    round: RoundSend,
+    send: std::result::Result<SendIdentity, &'static str>,
+    at: Option<u64>,
+}
+
+/// The round sends that may have reached origin: every review checkpoint,
+/// and for each save ref only its newest send by `at`, then `id`. A save
+/// moves its ref, so an older send no longer names what origin holds
+/// there, and releasing or leasing on it would act on a commit the ref
+/// left. A save ref with a send this cannot order yields that ref unread.
+/// An attempt prepared but never sent, or one that failed or did not land,
+/// reached nothing.
+fn sent_rounds(record: &Path, doc: &Document) -> Vec<Sent> {
+    let mut sent = Vec::new();
+    let mut saves = BTreeMap::<String, Vec<_>>::new();
+    for attempt in attempts(doc) {
+        let Some(Ok(round)) = RoundSend::of(attempt) else {
+            continue;
+        };
+        if !valid_item(round.id()) || !publication_oid(round.head()) {
+            continue;
+        }
+        let send = match attempt["state"].as_str() {
+            Some("confirmed" | "attempted") if attempt.get("send").is_some() => {
+                inline_send(attempt)
+                    .and_then(|send| send.ok_or_else(|| unsettled("invalid-record")))
+            }
+            Some("attempted") => match attempt_receipt(record, attempt) {
+                Ok(AttemptReceipt::Preparing { .. }) => continue,
+                Ok(AttemptReceipt::Sending(send)) => Ok(send),
+                Err(error) => Err(error),
+            },
+            Some("confirmed") => Err(unsettled("missing-receipt")),
+            _ => continue,
+        };
+        let at = attempt["at"].as_u64();
+        let entry = Sent {
+            round,
+            send: send.map_err(|_| "send-unread"),
+            at,
+        };
+        match &entry.round {
+            RoundSend::Review(_) => sent.push(entry),
+            RoundSend::Save(save) => saves
+                .entry(save.id.clone())
+                .or_default()
+                .push((at.zip(attempt_id(attempt)), entry)),
+        }
+    }
+    for group in saves.into_values() {
+        let newest = if group.iter().all(|(key, _)| key.is_some()) {
+            group
                 .into_iter()
-                .flat_map(|history| history.values()),
-        )
-        .filter(|attempt| attempt["mode"] == "checkpoint")
+                .max_by(|(left, _), (right, _)| left.cmp(right))
+        } else {
+            group.into_iter().next().map(|(key, mut entry)| {
+                entry.send = Err("send-time-unread");
+                (key, entry)
+            })
+        };
+        sent.extend(newest.map(|(_, entry)| entry));
+    }
+    sent
+}
+
+/// The head the newest send of round `id`'s save ref left there; empty
+/// where none reached origin. An unreadable newest send also leaves the
+/// lease empty, so the transport refuses the existing ref rather than
+/// overwrite a commit there.
+fn save_lease(record: &Path, doc: &Document, id: &str) -> String {
+    sent_rounds(record, doc)
+        .into_iter()
+        .find_map(|sent| match sent.round {
+            RoundSend::Save(round) if round.id == id => Some(if sent.send.is_ok() {
+                round.head
+            } else {
+                String::new()
+            }),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// Scope destinations to the GitHub origin transport and keep URL credentials
@@ -248,52 +430,49 @@ fn credential_free_checkpoint_url(url: &str) -> bool {
     })
 }
 
-/// An unconfirmed push can have reached origin before its answer was lost.
-pub(crate) fn review_checkpoint_sends(
+/// One send [`round_sends`] selects for a round's ref.
+pub(crate) struct RoundRef {
+    pub reference: String,
+    /// A save ref, which a later save moves: the selected send is the only
+    /// one that names what origin holds there.
+    pub moves: bool,
+    pub send: std::result::Result<CheckpointSend, &'static str>,
+}
+
+/// Each review checkpoint and save ref the record names, by its ref, with
+/// the send [`sent_rounds`] selects for it. An unconfirmed push can have
+/// reached origin before its answer was lost.
+pub(crate) fn round_sends(
     record: &Path,
     doc: &Document,
     item: &str,
-) -> impl Iterator<
-    Item = (
-        RoundCheckpoint,
-        std::result::Result<CheckpointSend, &'static str>,
-    ),
-> {
-    checkpoint_attempts(doc).filter_map(move |attempt| {
-        let round: RoundCheckpoint = serde_json::from_value(attempt["round"].clone()).ok()?;
-        if !valid_item(&round.id) || !publication_oid(&round.head) {
-            return None;
-        }
-        let send = match attempt["state"].as_str()? {
-            "confirmed" | "attempted" if attempt.get("send").is_some() => inline_send(attempt)
-                .and_then(|send| send.ok_or_else(|| unsettled("invalid-record"))),
-            "attempted" => match attempt_receipt(record, attempt) {
-                Ok(AttemptReceipt::Preparing { .. }) => return None,
-                Ok(AttemptReceipt::Sending(send)) => Ok(send),
-                Err(error) => Err(error),
-            },
-            "confirmed" => Err(unsettled("missing-receipt")),
-            _ => return None,
-        };
-        let result = send.map_err(|_| "send-unread").and_then(|send| {
-            if !round.matches(item, &send) {
-                return Err("send-identity-mismatch");
+) -> impl Iterator<Item = RoundRef> {
+    sent_rounds(record, doc)
+        .into_iter()
+        .map(move |Sent { round, send, at }| {
+            let send = send.and_then(|send| {
+                if !round.matches(item, &send) {
+                    return Err("send-identity-mismatch");
+                }
+                let [destination] = send.repositories.as_slice() else {
+                    return Err("origin-unbound");
+                };
+                if !credential_free_checkpoint_url(destination) {
+                    return Err("destination-url-refused");
+                }
+                Ok(CheckpointSend {
+                    reference: send.reference,
+                    head: send.head,
+                    destination: destination.clone(),
+                    sent_at: at.ok_or("send-time-unread")?,
+                })
+            });
+            RoundRef {
+                reference: round.reference(item),
+                moves: matches!(round, RoundSend::Save(_)),
+                send,
             }
-            let [destination] = send.repositories.as_slice() else {
-                return Err("origin-unbound");
-            };
-            if !credential_free_checkpoint_url(destination) {
-                return Err("destination-url-refused");
-            }
-            Ok(CheckpointSend {
-                reference: send.reference,
-                head: send.head,
-                destination: destination.clone(),
-                sent_at: attempt["at"].as_u64().ok_or("send-time-unread")?,
-            })
-        });
-        Some((round, result))
-    })
+        })
 }
 
 impl CheckpointSend {
@@ -1308,20 +1487,21 @@ fn checkpoint_worktree(doc: &Document, item: &str) -> Result<PathBuf> {
         .map_err(|_| refuse("checkpoint-worktree", &[("issue", item), ("path", tree)]))
 }
 
+fn round_identity(worktree: &Path, item: &str, id: &str) -> super::artifact::Identity {
+    super::artifact::Identity {
+        worktree: worktree.to_path_buf(),
+        issue: item.to_owned(),
+        round_id: id.to_owned(),
+    }
+}
+
 fn current_checkpoint(
     settings: &Settings,
     worktree: &Path,
     item: &str,
     id: &str,
 ) -> Result<RoundCheckpoint> {
-    let receipt = super::artifact::checkpoint_head(
-        settings,
-        &super::artifact::Identity {
-            worktree: worktree.to_path_buf(),
-            issue: item.to_owned(),
-            round_id: id.to_owned(),
-        },
-    )?;
+    let receipt = super::artifact::checkpoint_head(settings, &round_identity(worktree, item, id))?;
     let current = head(worktree)?;
     if receipt != current {
         return Err(refuse(
@@ -1335,20 +1515,26 @@ fn current_checkpoint(
     })
 }
 
-fn check_checkpoint_request(
+/// What a round checkpoint request publishes for the open dev round it
+/// names. A fix round, one begun with `checkpoint_base`, publishes its
+/// review checkpoint once its dev return stands. Before that, and in a
+/// build round, the request saves the checkout's head, so the round's
+/// commits reach origin while the pull request and the item branch stay
+/// where they are.
+fn round_request(
     path: &Path,
     doc: Option<&Document>,
     settings: &Settings,
     worktree: &Path,
     item: &str,
     round: &RoundCheckpoint,
-) -> Result<()> {
+) -> Result<RoundSend> {
     let inactive = || refuse("checkpoint-round", &[("round", &round.id)]);
     let doc = doc.ok_or_else(inactive)?;
     if doc.get("dev_round_id").and_then(Value::as_str) != Some(&round.id) {
         return Err(inactive());
     }
-    let base = state::ItemState::view(path, doc)?
+    let stage = state::ItemState::view(path, doc)?
         .stages
         .into_iter()
         .find(|stage| {
@@ -1356,24 +1542,43 @@ fn check_checkpoint_request(
                 && stage.end.is_none()
                 && stage.round_id.as_deref() == Some(&round.id)
         })
-        .and_then(|stage| stage.checkpoint_base)
         .ok_or_else(inactive)?;
     if checkpoint_worktree(doc, item)? != worktree {
         return Err(refuse("checkpoint-worktree", &[("issue", item)]));
     }
-    let current = current_checkpoint(settings, worktree, item, &round.id)?;
-    if *round != current || round.head == base {
+    if let Some(base) = stage.checkpoint_base
+        && super::artifact::returned(settings, &round_identity(worktree, item, &round.id))?
+    {
+        let current = current_checkpoint(settings, worktree, item, &round.id)?;
+        if *round != current || round.head == base {
+            return Err(refuse(
+                "checkpoint-head",
+                &[
+                    ("round", &round.id),
+                    ("head", &round.head),
+                    ("receipt", &current.head),
+                    ("base", &base),
+                ],
+            ));
+        }
+        return Ok(RoundSend::Review(current));
+    }
+    let current = head(worktree)?;
+    if round.head != current {
         return Err(refuse(
             "checkpoint-head",
             &[
                 ("round", &round.id),
                 ("head", &round.head),
-                ("receipt", &current.head),
-                ("base", &base),
+                ("checkout", &current),
             ],
         ));
     }
-    Ok(())
+    Ok(RoundSend::Save(RoundSave {
+        id: round.id.clone(),
+        lease: save_lease(path, doc, &round.id),
+        head: current,
+    }))
 }
 
 pub(super) fn confirm_checkpoint(
@@ -1386,15 +1591,14 @@ pub(super) fn confirm_checkpoint(
     let item = state::item_of(path).unwrap_or_default();
     let worktree = checkpoint_worktree(doc, item)?;
     bind(doc, item, &worktree)?;
-    let round = current_checkpoint(settings, &worktree, item, id)?;
-    if round.head == base {
+    let round = RoundSend::Review(current_checkpoint(settings, &worktree, item, id)?);
+    if round.head() == base {
         return Ok(());
     }
-    let send = checkpoint_attempts(doc)
+    let send = attempts(doc)
         .filter(|attempt| attempt["state"] == "confirmed")
         .filter_map(|attempt| {
-            let recorded: RoundCheckpoint =
-                serde_json::from_value(attempt["round"].clone()).ok()?;
+            let recorded = RoundSend::of(attempt)?.ok()?;
             let send: SendIdentity = serde_json::from_value(attempt["send"].clone()).ok()?;
             (recorded == round && round.matches(item, &send)).then_some(send)
         })
@@ -1404,7 +1608,7 @@ pub(super) fn confirm_checkpoint(
                 "checkpoint-unconfirmed",
                 &[
                     ("round", id),
-                    ("head", &round.head),
+                    ("head", round.head()),
                     ("ref", &round.reference(item)),
                 ],
             )
@@ -3321,16 +3525,9 @@ fn retry_attempt(
         } else if !send.before.is_empty() {
             return Err(unsettled("prepared-identity-required"));
         }
-        let round = attempt
-            .get("round")
-            .map(|value| {
-                serde_json::from_value::<RoundCheckpoint>(value.clone())
-                    .map_err(|_| unsettled("checkpoint-identity-mismatch"))
-            })
-            .transpose()?;
+        let round = RoundSend::of(attempt).transpose()?;
         if let Some(round) = &round
-            && (attempt["mode"] != "checkpoint"
-                || !round.matches(state::item_of(path).unwrap_or_default(), &send)
+            && (!round.matches(state::item_of(path).unwrap_or_default(), &send)
                 || expected_ref.is_some_and(|reference| reference != send.reference))
         {
             return Err(unsettled("checkpoint-identity-mismatch"));
@@ -4006,7 +4203,7 @@ fn run_resolved(
         reply.head = Some(send.head.clone());
         return Ok(reply);
     }
-    let checkpoint = match r {
+    let requested = match r {
         RecordPush::Checkpoint {
             round: Some(round),
             args,
@@ -4151,11 +4348,21 @@ fn run_resolved(
         reply.attempt = Some(held);
         return Ok(reply);
     }
-    if let Some(round) = checkpoint {
-        check_checkpoint_request(path, record.as_ref(), settings, &worktree, &item, round)?;
-    } else if let Some(doc) = &record {
+    let checkpoint = if let Some(round) = requested {
+        Some(round_request(
+            path,
+            record.as_ref(),
+            settings,
+            &worktree,
+            &item,
+            round,
+        )?)
+    } else {
         // Preservation leaves the stopped round's commit identities intact.
-        if !preserve && let Some(round) = live_round(path, doc, &item, &worktree)? {
+        if let Some(doc) = &record
+            && !preserve
+            && let Some(round) = live_round(path, doc, &item, &worktree)?
+        {
             if let RecordPush::CheckLiveRound { .. } = r {
                 reply.exit = LIVE_EXIT;
                 reply.live_round = Some(round);
@@ -4169,7 +4376,8 @@ fn run_resolved(
                 ],
             ));
         }
-    }
+        None
+    };
     if let RecordPush::Branch {
         args,
         preserve: true,
@@ -4509,25 +4717,20 @@ fn run_resolved(
         }
         return Ok(reply);
     }
-    let mut args = match r {
-        RecordPush::Branch { .. } if preserve => vec!["--preserve-head".to_owned()],
-        RecordPush::Checkpoint {
-            round: Some(round), ..
-        } => {
-            vec![
-                "--checkpoint-ref".to_owned(),
-                round.reference(&item),
-                round.head.clone(),
-            ]
-        }
-        RecordPush::Branch { args, .. } | RecordPush::Checkpoint { args, .. } => worker
+    let mut args = match (r, &checkpoint) {
+        (_, Some(round)) => round.args(&item),
+        (RecordPush::Branch { .. }, None) if preserve => vec!["--preserve-head".to_owned()],
+        (RecordPush::Branch { args, .. } | RecordPush::Checkpoint { args, .. }, None) => worker
             .as_ref()
             .map_or_else(|| args.clone(), |worker| worker.args.clone()),
-        RecordPush::Publish {
-            base,
-            head: prepared,
-            ..
-        } => {
+        (
+            RecordPush::Publish {
+                base,
+                head: prepared,
+                ..
+            },
+            None,
+        ) => {
             let at = head(&worktree)?;
             if at != *prepared {
                 return Err(refuse(
@@ -4596,7 +4799,8 @@ fn run_resolved(
     };
     let attempt_path = store_path.with_file_name(&name);
     let mut attempt = json!({
-        "id": name, "state": "attempted", "mode": r.word(), "receipt": name, "at": env.now_secs,
+        "id": name, "state": "attempted", "receipt": name, "at": env.now_secs,
+        "mode": checkpoint.as_ref().map_or(r.word(), RoundSend::mode),
         "preserve": preserve,
     });
     if let Some(run_dir) = worker
@@ -4609,8 +4813,8 @@ fn run_resolved(
             "run_dir": run_dir,
         });
     }
-    if let Some(round) = checkpoint {
-        attempt["round"] = serde_json::to_value(round)?;
+    if let Some(round) = &checkpoint {
+        attempt["round"] = round.record()?;
     }
     if let Some(number) = pr_number {
         attempt["branch_pull"] = serde_json::to_value(BranchPull {
@@ -4678,7 +4882,9 @@ fn run_resolved(
                 attempt["head"] = json!(send.head);
                 attempt["send"] = serde_json::to_value(send)?;
                 if (push.status == PushStatus::Failed && !definitive_rejection(&push, send))
-                    || checkpoint.is_some_and(|round| !round.matches(&item, send))
+                    || checkpoint
+                        .as_ref()
+                        .is_some_and(|round| !round.matches(&item, send))
                 {
                     push.status = PushStatus::Unknown;
                 }
@@ -4782,6 +4988,66 @@ fn run_resolved(
 )]
 mod tests {
     use super::*;
+
+    /// The lease a save sends is the head the save ref's newest send left
+    /// there, the same send the merged close-out releases.
+    #[test]
+    fn a_save_leases_on_the_newest_send_of_its_own_round() {
+        const OLD: &str = "1111111111111111111111111111111111111111";
+        const NEW: &str = "2222222222222222222222222222222222222222";
+        const OTHER: &str = "3333333333333333333333333333333333333333";
+        let save = |id: &str, round: &str, head: &str, at: Value, state: &str| {
+            json!({
+                "id": id, "mode": SAVE, "state": state, "at": at,
+                "round": {"id": round, "head": head, "lease": ""},
+                "send": {"version": ATTEMPT_VERSION, "publisher": 1, "head": head,
+                         "ref": format!("refs/heads/recovery/ken-1-save-{round}"),
+                         "repositories": [], "observations": [], "lease": "", "before": ""},
+            })
+        };
+        let old = save("a", "1-1", OLD, json!(10), "confirmed");
+        let new = save("b", "1-1", NEW, json!(20), "confirmed");
+        let mut unreadable = save("c", "1-1", OTHER, json!(30), "confirmed");
+        unreadable["round"] = json!({"id": "1-1"});
+        // (attempts, lease)
+        for (rows, lease) in [
+            (vec![], ""),
+            (vec![old.clone(), new.clone()], NEW),
+            (vec![new.clone(), old.clone()], NEW),
+            (
+                vec![old.clone(), save("c", "0-0", OTHER, json!(30), "confirmed")],
+                OLD,
+            ),
+            (
+                vec![old.clone(), save("c", "1-1", OTHER, json!(30), "failed")],
+                OLD,
+            ),
+            (
+                vec![
+                    old.clone(),
+                    save("c", "1-1", OTHER, json!(30), "not-landed"),
+                ],
+                OLD,
+            ),
+            (vec![old.clone(), unreadable], OLD),
+            (
+                vec![old.clone(), save("c", "1-1", OTHER, json!(30), "attempted")],
+                OTHER,
+            ),
+            (
+                vec![new.clone(), save("c", "1-1", OLD, Value::Null, "confirmed")],
+                "",
+            ),
+        ] {
+            let mut doc = Document::new();
+            let mut history = serde_json::Map::new();
+            for row in &rows {
+                history.insert(row["id"].as_str().unwrap().to_owned(), row.clone());
+            }
+            doc.insert("push_attempt_history".to_owned(), Value::Object(history));
+            assert_eq!(save_lease(Path::new(""), &doc, "1-1"), lease, "{rows:?}");
+        }
+    }
 
     /// Git 2.56.1's `merge-tree --write-tree --name-only -z` output, as
     /// recorded: a clean merge, and a merge whose directory rename split

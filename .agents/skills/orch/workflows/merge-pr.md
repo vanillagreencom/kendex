@@ -648,7 +648,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
    Close the item out before any worktree removal, whatever the item's tracker state: Done, Verifying, or In Review with a box still open.
 
-   - Verified merge close-out can delete the lane's recorded review checkpoints from origin. See [lane close outcomes](../references/lane-reach.md#what-the-close-does) for the recorded outcomes. A hold on stopping or removing a hosted lane's host does not cover this close-out.
+   - Verified merge close-out can delete the lane's recorded review checkpoints and round save refs from origin. See [lane close outcomes](../references/lane-reach.md#what-the-close-does) for the recorded outcomes. A hold on stopping or removing a hosted lane's host does not cover this close-out.
    - An `unconfirmed` receipt entry means the remote deletion result is unknown. Repeat the named merged close to check the recorded ref and retry only at its recorded tip.
    - The overseer's close never runs it for an open item: it refuses `lane-live` while the record stands.
    - Pass no `--state-dir`: the runtime resolves the state folder the run's launch names.
