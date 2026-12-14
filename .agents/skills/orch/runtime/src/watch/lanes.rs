@@ -1192,6 +1192,7 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
         "review_rounds": counters.review_rounds,
         "review_rounds_with_findings": counters.review_rounds_with_findings,
         "review_rounds_without_findings": counters.review_rounds_without_findings,
+        "review_round_coverage": counters.review_round_coverage,
         "fix_receipts": counters.fix_receipts,
         "validation_runs": counters.validation_runs,
         "restacks": counters.restacks,
@@ -4446,6 +4447,7 @@ fn lane_long(
             review_rounds: counters.review_rounds,
             review_rounds_with_findings: counters.review_rounds_with_findings,
             review_rounds_without_findings: counters.review_rounds_without_findings,
+            review_round_coverage: counters.review_round_coverage,
             fix_receipts: counters.fix_receipts,
             validation_runs: counters.validation_runs,
             restacks: counters.restacks,
@@ -4823,12 +4825,13 @@ pub fn step_of(text: &str) -> String {
     "none".to_owned()
 }
 
-/// The counts of the `lane-long` line, each a number or `unread`.
+/// The counts and review coverage shared by `lane-long` and `lane status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counters {
     pub review_rounds: String,
     pub review_rounds_with_findings: String,
     pub review_rounds_without_findings: String,
+    pub review_round_coverage: &'static str,
     pub fix_receipts: String,
     pub validation_runs: String,
     pub restacks: String,
@@ -4842,6 +4845,7 @@ impl Counters {
             review_rounds: unread(),
             review_rounds_with_findings: unread(),
             review_rounds_without_findings: unread(),
+            review_round_coverage: "unread",
             fix_receipts: unread(),
             validation_runs: unread(),
             restacks: unread(),
@@ -5255,6 +5259,7 @@ pub fn counters_of(doc: &Document, validation_runs: Option<usize>) -> Option<Cou
         review_rounds: rounds.to_string(),
         review_rounds_with_findings: tally(positive),
         review_rounds_without_findings: tally(quiet),
+        review_round_coverage: if incomplete { "incomplete" } else { "complete" },
         fix_receipts: fixes,
         validation_runs: validation_runs.map_or_else(|| "unread".to_owned(), |n| n.to_string()),
         restacks: restacks.to_string(),
@@ -6478,6 +6483,35 @@ mod tests {
             });
             let want = want.map(|w| w.map(str::to_owned));
             assert_eq!(got, want, "{name}");
+        }
+
+        for (name, state, want) in [
+            (
+                "quiet rounds prove zero findings",
+                r#"{"stages":[{"kind":"review","review_completion":{"finding_count":0}},{"kind":"review","review_completion":{"finding_count":0}}]}"#,
+                ["0", "2", "complete"],
+            ),
+            (
+                "unread round does not hide a known trigger",
+                r#"{"stages":[{"kind":"review","review_completion":{"finding_count":1}},{"kind":"review","review_completion":{"finding_count":2}},{"kind":"review","review_completion":{"finding_count":1}},{"kind":"review","review_completion":{"finding_count":null}}]}"#,
+                ["3", "unread", "incomplete"],
+            ),
+            (
+                "unread round beside both known tallies",
+                r#"{"stages":[{"kind":"review","review_completion":{"finding_count":1}},{"kind":"review","review_completion":{"finding_count":0}},{"kind":"review"}]}"#,
+                ["1", "1", "incomplete"],
+            ),
+        ] {
+            let counts = counters_of(&doc(state), none).unwrap();
+            assert_eq!(
+                [
+                    counts.review_rounds_with_findings.as_str(),
+                    counts.review_rounds_without_findings.as_str(),
+                    counts.review_round_coverage,
+                ],
+                want,
+                "{name}"
+            );
         }
     }
 

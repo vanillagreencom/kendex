@@ -974,6 +974,10 @@ fn repeats(artifact: &Value, declined: &[Declined]) -> Value {
 }
 
 fn answer(outcome: Outcome, declined: Option<&[Declined]>) -> Answer {
+    let degraded = matches!(
+        outcome.read.as_ref(),
+        Some(Read::Accepted { artifact, .. }) if artifact["qa_metadata"]["coverage"] == "degraded"
+    );
     let (ok, reason, detail, declared, suppressed, artifact) = match outcome.read {
         Some(Read::Accepted {
             artifact,
@@ -1001,7 +1005,7 @@ fn answer(outcome: Outcome, declined: Option<&[Declined]>) -> Answer {
                         .map(str::to_owned),
                     identity,
                     finding_count: (count > 0
-                        || (declared.is_none() && arrays.iter().all(Option::is_some)))
+                        || (!degraded && declared.is_none() && arrays.iter().all(Option::is_some)))
                     .then_some(count),
                 }
             });
@@ -1020,6 +1024,9 @@ fn answer(outcome: Outcome, declined: Option<&[Declined]>) -> Answer {
         None => (false, "missing", outcome.missing, None, None, None),
     };
     let mut value = json!({"ok": ok, "path": outcome.path, "reason": reason});
+    if degraded {
+        value["coverage"] = json!("degraded");
+    }
     if let Some(detail) = detail {
         value["detail"] = json!(detail);
     }

@@ -1848,6 +1848,7 @@ fn a_long_lane_is_reported_once_per_age_interval_with_its_records_counts() {
     for (field, value) in [
         ("review_rounds_with_findings", "1"),
         ("review_rounds_without_findings", "2"),
+        ("review_round_coverage", "incomplete"),
         ("fix_receipts", "3"),
     ] {
         assert_eq!(status["result"][field], value, "{status}");
@@ -1855,8 +1856,8 @@ fn a_long_lane_is_reported_once_per_age_interval_with_its_records_counts() {
     assert_eq!(
         long(&first),
         vec![
-            "EVENT lane-long KEN-9 age=12601 review_rounds=5 fix_receipts=3 validation_runs=4 restacks=4 repeated_class_rounds=1 review_rounds_with_findings=1 review_rounds_without_findings=2 stage=dev round 1",
-            "EVENT lane-long KEN-10 age=12601 review_rounds=unread fix_receipts=unread validation_runs=unread restacks=unread repeated_class_rounds=unread review_rounds_with_findings=unread review_rounds_without_findings=unread stage=parked",
+            "EVENT lane-long KEN-9 age=12601 review_rounds=5 fix_receipts=3 validation_runs=4 restacks=4 repeated_class_rounds=1 review_rounds_with_findings=1 review_rounds_without_findings=2 review_round_coverage=incomplete stage=dev round 1",
+            "EVENT lane-long KEN-10 age=12601 review_rounds=unread fix_receipts=unread validation_runs=unread restacks=unread repeated_class_rounds=unread review_rounds_with_findings=unread review_rounds_without_findings=unread review_round_coverage=unread stage=parked",
         ]
     );
     assert_eq!(
@@ -1870,8 +1871,8 @@ fn a_long_lane_is_reported_once_per_age_interval_with_its_records_counts() {
     assert_eq!(
         long(&third),
         vec![
-            "EVENT lane-long KEN-9 age=25200 review_rounds=5 fix_receipts=3 validation_runs=4 restacks=4 repeated_class_rounds=1 review_rounds_with_findings=1 review_rounds_without_findings=2 stage=dev round 1",
-            "EVENT lane-long KEN-10 age=25200 review_rounds=unread fix_receipts=unread validation_runs=unread restacks=unread repeated_class_rounds=unread review_rounds_with_findings=unread review_rounds_without_findings=unread stage=parked",
+            "EVENT lane-long KEN-9 age=25200 review_rounds=5 fix_receipts=3 validation_runs=4 restacks=4 repeated_class_rounds=1 review_rounds_with_findings=1 review_rounds_without_findings=2 review_round_coverage=incomplete stage=dev round 1",
+            "EVENT lane-long KEN-10 age=25200 review_rounds=unread fix_receipts=unread validation_runs=unread restacks=unread repeated_class_rounds=unread review_rounds_with_findings=unread review_rounds_without_findings=unread review_round_coverage=unread stage=parked",
         ]
     );
     assert_eq!(
@@ -8027,10 +8028,10 @@ fn a_long_hosted_lane_s_stage_and_counters_are_read_through_the_provider() {
     assert_eq!(
         long,
         vec![
-            "EVENT lane-long KEN-1 age=12601 review_rounds=5 fix_receipts=3 validation_runs=4 restacks=4 repeated_class_rounds=1 review_rounds_with_findings=1 review_rounds_without_findings=2 stage=dev round 1",
-            "EVENT lane-long KEN-2 age=12601 review_rounds=unread fix_receipts=unread validation_runs=unread restacks=unread repeated_class_rounds=unread review_rounds_with_findings=unread review_rounds_without_findings=unread stage=unread",
-            "EVENT lane-long KEN-3 age=12601 review_rounds=unread fix_receipts=unread validation_runs=unread restacks=unread repeated_class_rounds=unread review_rounds_with_findings=unread review_rounds_without_findings=unread stage=parked",
-            "EVENT lane-long CC-4 age=12601 review_rounds=unread fix_receipts=unread validation_runs=unread restacks=unread repeated_class_rounds=unread review_rounds_with_findings=unread review_rounds_without_findings=unread stage=none",
+            "EVENT lane-long KEN-1 age=12601 review_rounds=5 fix_receipts=3 validation_runs=4 restacks=4 repeated_class_rounds=1 review_rounds_with_findings=1 review_rounds_without_findings=2 review_round_coverage=incomplete stage=dev round 1",
+            "EVENT lane-long KEN-2 age=12601 review_rounds=unread fix_receipts=unread validation_runs=unread restacks=unread repeated_class_rounds=unread review_rounds_with_findings=unread review_rounds_without_findings=unread review_round_coverage=unread stage=unread",
+            "EVENT lane-long KEN-3 age=12601 review_rounds=unread fix_receipts=unread validation_runs=unread restacks=unread repeated_class_rounds=unread review_rounds_with_findings=unread review_rounds_without_findings=unread review_round_coverage=unread stage=parked",
+            "EVENT lane-long CC-4 age=12601 review_rounds=unread fix_receipts=unread validation_runs=unread restacks=unread repeated_class_rounds=unread review_rounds_with_findings=unread review_rounds_without_findings=unread review_round_coverage=unread stage=none",
         ]
     );
     assert!(
