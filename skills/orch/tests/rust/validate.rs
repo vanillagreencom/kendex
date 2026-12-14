@@ -5128,14 +5128,16 @@ fn an_unadmitted_start_refuses_only_where_the_queue_takes_a_queue_only_change() 
             &ci[..],
             Err(&ci[..]),
         ),
-        // merge-pr-restack's clean restack.
+        // merge-pr-restack's clean restack. Its admitted route drops
+        // `--restack`, which would turn the worker's selection off and
+        // leave publication unproved.
         (
             "clean restack",
             true,
             "no-pr",
             "source.rs",
             &restack[..],
-            Err(&restack[..]),
+            Err(&ci[..]),
         ),
         (
             "reproduce",
@@ -5232,8 +5234,8 @@ fn an_unadmitted_start_refuses_only_where_the_queue_takes_a_queue_only_change() 
             .collect();
         assert!(recorded.is_empty(), "{case}: {recorded:?}");
 
-        // The admitted route records required CI pending and runs no local
-        // command; a clean restack also previews no selection.
+        // The admitted route previews the selection, records required CI
+        // pending and runs no local command.
         let run = w.admitted_run_id();
         let mut admitted = route.to_vec();
         admitted.extend(["--run-id", run.as_str()]);
@@ -5244,15 +5246,29 @@ fn an_unadmitted_start_refuses_only_where_the_queue_takes_a_queue_only_change() 
             text(&out),
             stderr(&out)
         );
-        let record = read_record(&w, &directory(&out));
+        let dir = directory(&out);
+        let record = read_record(&w, &dir);
         assert_eq!(field(&record, "validate-mode"), "ci", "{case}: {record}");
         assert_eq!(field(&record, "verdict"), "pending", "{case}: {record}");
         assert!(!w.worktree.join("tmp/full").exists(), "{case}");
-        assert_eq!(
-            w.worktree.join("tmp/selector").exists(),
-            !route.contains(&"--restack"),
-            "{case}"
-        );
+        assert!(w.worktree.join("tmp/selector").exists(), "{case}");
+        // Its record is the admitted worker's result the publisher reads
+        // for the same head, tree and base.
+        w.wait_closed(&dir);
+        let head = w.head();
+        let tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
+        let base = git(&w.worktree, &["rev-parse", "origin/main"]);
+        for need in ["submit", "restack"] {
+            let proof = w.read_proof(
+                &[
+                    "--need", need, "--tree", &tree, "--head", &head, "--base", &base,
+                ],
+                &extra,
+            );
+            assert_eq!(proof["proof"], "pending", "{case} {need}: {proof}");
+            assert!(worker_pass(&proof), "{case} {need}: {proof}");
+            assert_eq!(proof["rows"][0]["run_dir"], dir, "{case} {need}: {proof}");
+        }
 
         // `--resolve-mode` starts nothing, so it refuses nothing.
         let wt = w.worktree.display().to_string();
