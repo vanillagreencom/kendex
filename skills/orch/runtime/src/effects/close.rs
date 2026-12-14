@@ -453,11 +453,15 @@ pub fn close_lane(
             return Ok(closed);
         }
         CloseMode::IfTerminal => {
-            let state = verdict(&read, &lane, &who, true, assignment)?;
-            if state == TerminalState::Open {
-                return Err(refused("item-open", &[("item", &r.item)]));
+            // An admitted close whose sandbox is gone is a retry of its
+            // recorded ground, not a new terminal close of the tracker item.
+            if !open_intent.is_some_and(super::close_waits_for_watch) {
+                let state = verdict(&read, &lane, &who, true, assignment)?;
+                if state == TerminalState::Open {
+                    return Err(refused("item-open", &[("item", &r.item)]));
+                }
+                prechecked = Some(state);
             }
-            prechecked = Some(state);
             CloseKind::Full
         }
         CloseMode::Close => CloseKind::Full,

@@ -3075,7 +3075,15 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
                     };
                     let run =
                         effects::reconcile(&path, &reconcile_settings, &env, locking, tick.clock)?;
-                    Ok(reconcile_lines(&run, tick.baseline))
+                    let mut produced = reconcile_lines(&run, tick.baseline);
+                    watch::hosted::close_reconciled(
+                        &run,
+                        &path,
+                        &reconcile_settings,
+                        tick,
+                        &mut produced,
+                    )?;
+                    Ok(produced)
                 }),
             );
             Ok(serde_json::to_value(runner.run()?)?)

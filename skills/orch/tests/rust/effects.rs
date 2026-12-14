@@ -1574,27 +1574,98 @@ fn reconcile_close_marks_done_only_when_the_identity_is_confirmed_gone() {
 }
 
 #[test]
-fn a_hosted_full_close_reconciles_only_on_provider_absence() {
+fn watch_reconcile_confirms_only_absent_hosted_sandboxes_through_normal_close() {
     let item = "KEN-H";
-    for (case, listing, outcome, status) in [
-        ("absent", json!({"stdout": ""}), "confirmed", "done"),
+    let archive = "kept=/archives/KEN-H.bundle";
+    let absent = json!({"stdout": ""});
+    let listed = json!({"stdout": format!("o/r/{item}\tstopped\t-\tsandbox-a\n")});
+    let body = "Match the proof for box 1 manually.";
+    for (case, listing, kept, expected) in [
         (
-            "present",
-            json!({"stdout": format!("o/r/{item}\tstopped\t-\tsandbox-a\n")}),
-            "unconfirmed",
-            "running",
+            "absent",
+            absent.clone(),
+            None,
+            Some("closed=absent item=KEN-H"),
         ),
+        (
+            "held then absent",
+            listed.clone(),
+            Some(archive),
+            Some(archive),
+        ),
+        ("listed", listed, None, None),
         (
             "unreadable",
             json!({"exit": 1, "stderr": "list unavailable"}),
-            "unconfirmed",
-            "running",
+            None,
+            None,
         ),
+        ("cli waits for watch", absent.clone(), None, None),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let mut world = HostedLaunch::new(&server, dir.path(), json!({}));
         world.plant_detached("exec true", json!({"list": listing}));
+        let state_dir = world.runner.state_dir().canonicalize().unwrap();
+        let paths =
+            orch_runtime::watch::Paths::of(&state_dir.join("workflow-state-oversee.json")).unwrap();
+        let replies = state_dir.join("linear.json");
+        let comments = state_dir.join("linear-comments.jsonl");
+        std::fs::write(
+            &replies,
+            json!({
+                "comments create": {"body": {"success": true}},
+                "issues bulk-get": {"body": {"issues": {"nodes": [
+                    {"identifier": item, "state": {"type": "started"}}
+                ]}}},
+                "graphql BoxItem": {"body": {"issue": {
+                    "description": "## Done when\n\n- [ ] Match this proof\n",
+                    "state": {"name": "In Progress", "type": "started"}
+                }}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(fixtures().join("gh/gh"), world.tools.join("gh")).unwrap();
+        std::fs::write(
+            world.tools.join("gh.json"),
+            json!({"repos/o/r/pulls/7": {"body": {
+                "number": 7, "state": "closed", "title": "work",
+                "created_at": "2026-01-29T15:15:00Z",
+                "merged_at": "2026-01-29T16:20:00Z",
+                "merge_commit_sha": "1111111111111111111111111111111111111111",
+                "author_association": "NONE",
+                "user": null,
+                "base": {"ref": "main", "sha": "2222222222222222222222222222222222222222"},
+                "head": {"ref": "ken-h", "sha": "3333333333333333333333333333333333333333",
+                    "repo": {"full_name": "o/r", "owner": {"login": "o", "type": "User"}}},
+                "body": "## Done-when evidence\n1: proof\n"
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        world.runner.env.extend([
+            (
+                "OVERSEE_WATCH_TRACKER".to_owned(),
+                fixtures()
+                    .join("linear-fixture/linear.sh")
+                    .display()
+                    .to_string(),
+            ),
+            (
+                "LINEAR_FAKE_REPLIES".to_owned(),
+                replies.display().to_string(),
+            ),
+            (
+                "LINEAR_FAKE_LOG".to_owned(),
+                state_dir.join("linear.log").display().to_string(),
+            ),
+            (
+                "LINEAR_FAKE_COMMENTS".to_owned(),
+                comments.display().to_string(),
+            ),
+            ("GH_TOKEN".to_owned(), "fixture-token".to_owned()),
+        ]);
         git(
             world.runner.state_dir(),
             &["remote", "add", "origin", "https://github.com/o/r.git"],
@@ -1650,30 +1721,182 @@ printf '%s\n' main
             "cycle": {"pr": 7, "repo": "o/r", "stamps": {"merged": "2026-01-29T16:20:00Z"}},
             "lines": [],
         });
+        // A drain at cursor zero retained lines 1, 3 and 5; answered asks
+        // occupied 2 and 4. A later mail turn reached line 3 before replay.
+        let mail = json!({"count": 5, "first": "n-1", "envelopes": [
+            {"id": "n-1", "line": 1, "kind": "notice", "text": "First notice"},
+            {"id": "n-3", "line": 3, "kind": "notice", "text": "Later notice"},
+            {"id": "a-5", "line": 5, "kind": "ask", "text": "Choose", "options": ["keep", "cut"]}
+        ]});
+        intent["observation"] = json!({
+            "host_close": kept,
+            "host_mail_drained": true,
+            "mail": mail,
+        });
+        intent["box_gap"] = json!({
+            "note": "boxes-unticked cause=evidence-history-unread boxes=1 manual-match=1",
+            "comment_at_confirmation": "not-attempted",
+        });
+        intent["box_gap_comment"] = json!({"item": item, "body": body});
         let mut fleet = world.runner.fleet();
         fleet["lanes"] = json!([record]);
         fleet["intents"] = json!([intent]);
         world.runner.write_fleet(&fleet);
 
-        let report = world.runner.reconcile_one();
-        assert_eq!(report["intent"]["outcome"], outcome, "{case}: {report}");
-        assert_eq!(world.runner.fleet()["lanes"][0]["status"], status, "{case}");
-        assert_eq!(world.verbs(), ["list"], "{case}");
-        let finished = world.runner.state_dir().join("close-finish.log");
-        if case == "absent" {
+        let mut baseline = orch_runtime::watch::Baseline {
+            rows: vec![orch_runtime::watch::baseline::Row {
+                kind: "lane-mail".to_owned(),
+                identity: item.to_owned(),
+                value: "3 n-1".to_owned(),
+            }],
+            ..Default::default()
+        };
+        baseline.store(&paths.baseline).unwrap();
+        std::fs::write(
+            &paths.log,
+            "EVENT lane-notice KEN-H n-1\nEVENT lane-notice KEN-H n-3\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(binary(), world.scripts.join("orch-runtime")).unwrap();
+        if case == "cli waits for watch" {
+            let report = world.runner.reconcile_one();
             assert_eq!(
-                report["intent"]["observation"]["branches"]["deleted"],
-                json!(["ken-h"]),
-                "{report}"
+                report["intent"]["observation"]["close_out"], "waits-for-watch",
+                "{case}: {report}"
+            );
+        } else {
+            baseline = route_a_watch(&world, &server, &paths);
+            if kept.is_some() {
+                let held = world.runner.fleet();
+                assert_eq!(held["intents"][0]["outcome"], "unconfirmed", "{held}");
+                assert_eq!(held["intents"][0]["observation"]["mail"], mail);
+                assert_eq!(held["intents"][0]["observation"]["host_close"], archive);
+                assert_eq!(baseline.get("lane-mail", item), Some("3 n-1"));
+                assert!(!comments.exists());
+                world.plant_detached("exec true", json!({"list": absent}));
+                baseline
+                    .passes
+                    .remove(&orch_runtime::schedule::Duty::Reconcile);
+                baseline.store(&paths.baseline).unwrap();
+                baseline = route_a_watch(&world, &server, &paths);
+            }
+        }
+
+        let fleet = world.runner.fleet();
+        let outcome = if expected.is_some() {
+            "confirmed"
+        } else {
+            "unconfirmed"
+        };
+        let log = std::fs::read_to_string(&paths.log).unwrap();
+        let watch_stderr =
+            std::fs::read_to_string(state_dir.join("watch-stderr")).unwrap_or_default();
+        assert_eq!(
+            fleet["intents"][0]["outcome"], outcome,
+            "{case}: {fleet}\nwatch events:\n{log}\nwatch stderr:\n{watch_stderr}"
+        );
+        let lines = |line: &str| log.lines().filter(|found| *found == line).count();
+        let finished = state_dir.join("close-finish.log");
+        let verbs = world.verbs();
+        assert!(verbs.iter().any(|verb| verb == "list"), "{case}: {verbs:?}");
+        assert!(
+            !verbs.iter().any(|verb| verb.starts_with("close ")),
+            "{case}: {verbs:?}"
+        );
+        assert_eq!(lines("EVENT lane-notice KEN-H n-1"), 1, "{case}: {log}");
+        assert_eq!(lines("EVENT lane-notice KEN-H n-3"), 1, "{case}: {log}");
+        if let Some(receipt) = expected {
+            assert_eq!(fleet["lanes"][0]["status"], "done", "{case}");
+            assert_eq!(
+                fleet["intents"][0]["observation"]["host_close"], receipt,
+                "{case}"
+            );
+            assert_eq!(lines("EVENT lane-closed KEN-H"), 1, "{case}: {log}");
+            assert_eq!(lines(receipt), 1, "{case}: {log}");
+            assert_eq!(lines("EVENT lane-question KEN-H a-5"), 1, "{case}: {log}");
+            assert_eq!(baseline.get("lane-mail", item), Some("5 n-1"), "{case}");
+            let sent = std::fs::read_to_string(&comments).unwrap();
+            let posted: Vec<Value> = sent
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(posted.len(), 1, "{case}: {log}");
+            assert_eq!(posted[0]["body"], body, "{case}");
+            assert_eq!(
+                fleet["intents"][0]["observation"]["branches"]["deleted"],
+                json!(["ken-h"])
             );
             assert_eq!(
                 std::fs::read_to_string(finished).unwrap(),
                 "release\nsync\n"
             );
         } else {
-            assert!(!finished.exists(), "{case}: {report}");
+            assert_eq!(fleet["lanes"][0]["status"], "running", "{case}");
+            assert_eq!(lines("EVENT lane-closed KEN-H"), 0, "{case}: {log}");
+            assert_eq!(lines("EVENT lane-question KEN-H a-5"), 0, "{case}: {log}");
+            assert_eq!(baseline.get("lane-mail", item), Some("3 n-1"), "{case}");
+            assert!(!comments.exists(), "{case}");
+            assert!(!finished.exists(), "{case}");
         }
     }
+}
+
+fn route_a_watch(
+    world: &HostedLaunch,
+    server: &Server,
+    paths: &orch_runtime::watch::Paths,
+) -> orch_runtime::watch::Baseline {
+    use std::process::Stdio;
+    let mut command = isolated();
+    world.runner.apply_env(&mut command);
+    let mut watch = Owned(
+        command
+            .current_dir(&paths.dir)
+            .arg("--state-dir")
+            .arg(&paths.dir)
+            .args([
+                "watch",
+                "run",
+                "--credential-selected",
+                "--repo",
+                "o/r",
+                "--file",
+            ])
+            .arg(&paths.state)
+            .arg("--mail-program")
+            .arg(lane_mail())
+            .arg("--mail-root")
+            .arg(&paths.dir)
+            .arg("--socket")
+            .arg(&server.socket)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(paths.dir.join("watch-stderr")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let baseline = loop {
+        if let Some(exit) = watch.0.try_wait().unwrap() {
+            let detail = std::fs::read_to_string(paths.dir.join("watch-stderr")).unwrap();
+            panic!("watch exited {exit}: {detail}");
+        }
+        let baseline = orch_runtime::watch::Baseline::load(&paths.baseline).unwrap();
+        if baseline
+            .passes
+            .contains_key(&orch_runtime::schedule::Duty::Reconcile)
+        {
+            break baseline;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "watch did not finish its reconcile pass"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stopped = world.runner.run(&["watch", "stop", "--fleet"]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+    assert!(watch.0.wait().unwrap().success());
+    baseline
 }
 
 #[test]
@@ -1721,7 +1944,7 @@ fn a_direct_hosted_close_keeps_its_archive_receipt_through_reconcile_holds() {
             1,
         ),
         ("listing unreadable", json!({"exit": 1}), "unconfirmed", 2),
-        ("sandbox gone", json!({"stdout": ""}), "confirmed", 3),
+        ("sandbox gone", json!({"stdout": ""}), "unconfirmed", 3),
     ] {
         world.plant_detached("exec true", json!({"list": listing}));
         let report = world.runner.reconcile_one();
