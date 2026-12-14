@@ -7,7 +7,7 @@ name: Skill Tests
 # A PULL REQUEST RUNS NO LANE. Its run reports the required `CI` context
 # alone, which GitHub needs before it admits the pull request to the merge
 # queue. The merge-group run is the only proof of a head; a red group returns
-# the change to its lane, which pushes a fix before it queues again.
+# the change to its lane under docs/architecture/merge-rail.md § Rules.
 #
 # A merge group runs the checks reached by its changed files. The changes
 # job calls tools/ci-job-set once to project the shell and Cargo reach onto
