@@ -19,7 +19,7 @@ The brief carries `Worktree` (a checkout of the source repository), `Tracker`, o
 5. If no authorized proposal remains, return a no-action audit without running either.
 6. Keep each proposal's binding and author with the candidate.
 
-A proposal carries `Source:`, either `Source PR:` or `Source commit:`, `Priority:`, `Reached by:`, `Reason:`, and `Evidence:` lines, plus `Symptom:` when its source is `review`, `pr-comments`, or `local-review` and its proposed priority is 2.
+For a proposal's required lines, see step 2 of [skill-rules.md § Tracked issue creation](../../orch/references/skill-rules.md#tracked-issue-creation).
 
 ## 2. Verify
 
