@@ -185,6 +185,7 @@ def destination_roots(destination, every=False):
 MAILBOX_FILES = ("mailbox/scripts/lane-mail", "mailbox/scripts/lib/file-lock.sh",
                  "mailbox/scripts/lib/mailbox-append.sh", "mailbox/scripts/lib/common-root.sh",
                  "mailbox/scripts/lib/kendex-env.sh", "mailbox/scripts/lib/lane-mail-store.py")
+MAIL_CHECKS_FILE = "mail-checks.json"
 
 
 def package_files(names):
@@ -226,10 +227,14 @@ with tempfile.TemporaryDirectory(prefix='jarvis-pass-') as folder:
     return command + " 3<<'jarvis-files'\n" + payload + "\njarvis-files\n", None
 
 
-def remote_watch_command(args):
+def remote_watch_command(args, *, checks=None):
     files = package_files(("jarvis/scripts/vm-watch.sh", "jarvis/scripts/lib/watch.py",
                            "jarvis/scripts/lib/jarvis-env.sh", "slack/scripts/lib/settings.py",
                            "slack/scripts/lib/refusals.py", "orch/scripts/lib/kendex-env.sh", *MAILBOX_FILES))
+    if checks is not None:
+        # Use the closure's temporary directory so a wide map never crosses exec's argument limit.
+        files[f"jarvis/scripts/lib/{MAIL_CHECKS_FILE}"] = base64.b64encode(json.dumps(checks).encode()).decode()
+        args = [*args, "--checks"]
     command, _ = remote_command(files, "jarvis/scripts/vm-watch.sh", args)
     return command
 
@@ -1096,10 +1101,7 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
             check = MailCheck(common, boxes, mailbox_stamp(common), mark,
                               tuple(batches) if home_read else (), None)
             last = previous.get(root)
-            # The main may have recorded an own send after this read. Let
-            # finalization retire it without leaving its key in the cursor.
-            if (last is not None and check.stamp is not None and not state.get(key, {}).get("own_sends")
-                    and check == last._replace(due=None)
+            if (last is not None and check.stamp is not None and check == last._replace(due=None)
                     and (last.due is None or now < last.due)):
                 checks[root] = last
                 continue
@@ -1318,9 +1320,7 @@ def remote_mail_pass(bash, home, destination, cursor, marks, remote_home=None, *
     args = ["--side", destination.key, "--cursor", json.dumps(cursor), "--marks", json.dumps(marks), "--mail-candidates"]
     if remote_home is not None:
         args.extend(["--home", remote_home])
-    if checks is not None:
-        args.extend(["--checks", json.dumps(checks)])
-    result = run(host_args(destination, "bash -s"), data=remote_watch_command(args))
+    result = run(host_args(destination, "bash -s"), data=remote_watch_command(args, checks=checks))
     if result.returncode:
         raise child_failure("host-pass", result)
     try:
@@ -3109,7 +3109,7 @@ def main():
     parser.add_argument("--marks", default="{}", help="the to-overseer count each root saves, as the loop owes it")
     pass_options = parser.add_mutually_exclusive_group()
     pass_options.add_argument("--mail-candidates", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--checks", help=argparse.SUPPRESS)
+    parser.add_argument("--checks", action="store_true", help=argparse.SUPPRESS)
     pass_options.add_argument("--remote-home", type=Path, help="absolute home on the declared SSH destination")
     pass_options.add_argument("--presence", action="store_true")
     parser.add_argument("--satellite", action="store_true", help="require satellite settings at service start")
@@ -3136,12 +3136,14 @@ def main():
                 # Only this bundled producer reads the previous pass's checks.
                 # The controller carries them per host without interpreting them.
                 checks = None
-                if args.checks is not None:
+                if args.checks:
+                    with (LIB / MAIL_CHECKS_FILE).open(encoding="utf-8") as stream:
+                        prior_checks = json.load(stream)
                     checks = {Path(root): MailCheck(Path(common), tuple(boxes),
                                                    None if stamp is None else tuple(
                                                        None if part is None else tuple(part) for part in stamp),
                                                    mark, tuple(batches), due)
-                              for root, (common, boxes, stamp, mark, batches, due) in json.loads(args.checks).items()}
+                              for root, (common, boxes, stamp, mark, batches, due) in prior_checks.items()}
                 payload = mail_candidates(args.bash, home, args.side, cursor, marks=marks, checks=checks)
                 if checks is not None:
                     payload = (*payload, {str(root): (str(check.common), *check[1:]) for root, check in checks.items()})

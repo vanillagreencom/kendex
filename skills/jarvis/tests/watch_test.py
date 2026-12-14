@@ -539,6 +539,60 @@ class Producer(unittest.TestCase):
             self.assertEqual(watch.cursors[side][str(self.peer)]["seen"], mark)
             self.assertNotIn(side, watch.state["owed"])
 
+    @unittest.skipUnless(sys.platform == "linux" and os.sysconf("SC_PAGE_SIZE") == 4096,
+                         "reproduces the Linux 128 KiB argument limit with real checkout paths")
+    def test_bundled_host_pass_keeps_wide_mailbox_checks(self):
+        # The retained checks for eleven valid roots cross Linux's 128 KiB
+        # single-argument limit while the saved cursor still fits.
+        prefix = self.root.joinpath(*(["🚀" * 60] * 7), "🚀" * 50)
+        padding = 5850 - len(json.dumps(str(prefix / "box-00"))) - 1
+        prefix /= "a" * padding
+        roots = [self.project(prefix / f"box-{index:02d}") for index in range(11)]
+        for root in roots:
+            box = root / "tmp/lane-mail/overseer"
+            box.mkdir(parents=True)
+            (box / "to-lane.jsonl").touch()
+            (box / "to-overseer.jsonl").touch()
+            (box / "to-lane.cursor").write_text("0\n")
+        self.registry.write_text(listing(*roots))
+        self.settings["JARVIS_REMOTE_HOSTS"] = "fixture"
+        self.executable("ssh", "#!/bin/sh\ncd " + shlex.quote(str(self.home)) + " || exit\nexec "
+                        + shlex.quote(BASH) + " -s\n")
+        reads = self.root / "host-reads"
+        self.intercept_mail('[ "$1" != drain ] || printf "%s\\n" "$PWD" >> ' + shlex.quote(str(reads)))
+        side = "ssh:fixture"
+
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            watch = self.watch()
+            checks = {}
+
+            def acquire(memory, expected_reads):
+                reads.write_text("")
+                result = watch.acquire(0, side, checks=memory)
+                [(_, output, error, _)] = result
+                self.assertIsNone(error)
+                self.assertCountEqual(reads.read_text().splitlines(), list(map(str, expected_reads)))
+                watch.accept(result)
+                self.assertGreater(len(json.dumps(memory)), 128 * 1024)
+                return output
+
+            acquire(checks, roots)
+            saved = watch.cursors[side]
+            self.assertLess(len(json.dumps(saved)), 128 * 1024)
+
+            unchanged = acquire(checks, [])
+            self.assertNotIn("EVENT ", unchanged)
+            self.assertEqual(watch.cursors[side], saved)
+
+            notice = self.mail(roots[0], "notice", "Fresh wide-map notice", "--to", "owner")
+            changed = str(roots[0])
+            output = acquire(checks, roots[:1])
+            self.assertIn("Fresh wide-map notice\n", output)
+            self.assertEqual(watch.cursors[side][changed]["to-overseer"]["last_id"],
+                             re.search(r"\bid=(\S+)", notice.stdout)[1])
+            self.assertEqual({root: record for root, record in watch.cursors[side].items() if root != changed},
+                             {root: record for root, record in saved.items() if root != changed})
+
     def test_ssh_host_cannot_name_an_own_send_record(self):
         # A host's reply is data: an own_sends entry it returns names no file
         # the main home removes, however its path reads.
