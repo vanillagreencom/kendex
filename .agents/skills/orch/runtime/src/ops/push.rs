@@ -282,8 +282,15 @@ pub(crate) enum CheckpointRelease {
     Pending,
     Deleted,
     Absent,
-    Kept { cause: String },
-    Unconfirmed { cause: String },
+    Kept {
+        cause: String,
+    },
+    Unconfirmed {
+        cause: String,
+    },
+    /// A later save moved the ref, so this send's lease could match a
+    /// commit the later save left there.
+    Superseded,
 }
 
 impl CheckpointRelease {
@@ -423,6 +430,15 @@ fn credential_free_checkpoint_url(url: &str) -> bool {
     })
 }
 
+/// One send [`round_sends`] selects for a round's ref.
+pub(crate) struct RoundRef {
+    pub reference: String,
+    /// A save ref, which a later save moves: the selected send is the only
+    /// one that names what origin holds there.
+    pub moves: bool,
+    pub send: std::result::Result<CheckpointSend, &'static str>,
+}
+
 /// Each review checkpoint and save ref the record names, by its ref, with
 /// the send [`sent_rounds`] selects for it. An unconfirmed push can have
 /// reached origin before its answer was lost.
@@ -430,11 +446,11 @@ pub(crate) fn round_sends(
     record: &Path,
     doc: &Document,
     item: &str,
-) -> impl Iterator<Item = (String, std::result::Result<CheckpointSend, &'static str>)> {
+) -> impl Iterator<Item = RoundRef> {
     sent_rounds(record, doc)
         .into_iter()
         .map(move |Sent { round, send, at }| {
-            let result = send.and_then(|send| {
+            let send = send.and_then(|send| {
                 if !round.matches(item, &send) {
                     return Err("send-identity-mismatch");
                 }
@@ -451,7 +467,11 @@ pub(crate) fn round_sends(
                     sent_at: at.ok_or("send-time-unread")?,
                 })
             });
-            (round.reference(item), result)
+            RoundRef {
+                reference: round.reference(item),
+                moves: matches!(round, RoundSend::Save(_)),
+                send,
+            }
         })
 }
 

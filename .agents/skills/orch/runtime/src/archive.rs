@@ -10,6 +10,7 @@
 //! archives nothing still runs.
 
 use agent_runtime::record::{self, Locking};
+use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::os::unix::fs::PermissionsExt;
@@ -506,10 +507,42 @@ impl CheckpointJournal {
             self.entries.push(entry);
         }
     }
+
+    /// Settles each send of a save ref other than the one the record now
+    /// selects there, before any release reads the journal. A save can
+    /// repeat its ref's head under a lease on it, so an older send's
+    /// release would delete the later save.
+    fn supersede_saves(&mut self, sends: impl Iterator<Item = push::RoundRef>) {
+        let selected: BTreeMap<_, _> = sends
+            .filter(|round| round.moves)
+            .map(|round| (round.reference, round.send.ok()))
+            .collect();
+        for entry in &mut self.entries {
+            let Some(newest) = selected.get(&entry.reference) else {
+                continue;
+            };
+            if entry.send.is_none() || entry.send == *newest {
+                continue;
+            }
+            match entry.outcome {
+                CheckpointRelease::Deleted
+                | CheckpointRelease::Absent
+                | CheckpointRelease::Superseded => {}
+                CheckpointRelease::Pending
+                | CheckpointRelease::Unconfirmed { .. }
+                | CheckpointRelease::Kept { .. } => {
+                    entry.outcome = CheckpointRelease::Superseded;
+                }
+            }
+        }
+    }
 }
 
+/// The item's journal, its live record's copy over the retained receipt's.
+/// Only a live record still names the item's round sends.
 fn checkpoint_journal(
     path: &Path,
+    item: &str,
     live: Option<&record::Document>,
     retained: Option<&record::Document>,
     expected: Option<&state::BoxDelivery>,
@@ -532,6 +565,9 @@ fn checkpoint_journal(
         } else {
             journal = Some(previous);
         }
+    }
+    if let (Some(journal), Some(doc)) = (journal.as_mut(), live) {
+        journal.supersede_saves(push::round_sends(path, doc, item));
     }
     Ok(journal)
 }
@@ -668,7 +704,7 @@ impl CloseOutDelivery {
             let live = state::load(path)?.map(|snapshot| snapshot.doc);
             let retained = state::load(&receipt)?.map(|snapshot| snapshot.doc);
             let journal =
-                checkpoint_journal(path, live.as_ref(), retained.as_ref(), Some(delivery))?;
+                checkpoint_journal(path, item, live.as_ref(), retained.as_ref(), Some(delivery))?;
             let target = if live.is_some() { path } else { &receipt };
             let mut doc = live.or(retained).unwrap_or_default();
             let previous = read_close_stamp(target, &doc)?;
@@ -699,7 +735,10 @@ impl CloseOutDelivery {
                 run: None,
             });
             if target == path {
-                for (reference, send) in push::round_sends(path, &doc, item) {
+                for push::RoundRef {
+                    reference, send, ..
+                } in push::round_sends(path, &doc, item)
+                {
                     let (send, outcome) = match send {
                         Ok(send) => (Some(send), CheckpointRelease::Pending),
                         Err(cause) => (None, CheckpointRelease::kept(cause)),
@@ -726,7 +765,9 @@ impl CloseOutDelivery {
                         return None;
                     }
                     match entry.outcome {
-                        CheckpointRelease::Deleted | CheckpointRelease::Absent => None,
+                        CheckpointRelease::Deleted
+                        | CheckpointRelease::Absent
+                        | CheckpointRelease::Superseded => None,
                         CheckpointRelease::Pending
                         | CheckpointRelease::Unconfirmed { .. }
                         | CheckpointRelease::Kept { .. } => {
@@ -842,7 +883,7 @@ impl CloseOutDelivery {
             let doc = state::load(path)?
                 .ok_or_else(|| self.missing_receipt(item))?
                 .doc;
-            if let Some(receipt) = self.archive_receipt(path, Some(&doc), None)? {
+            if let Some(receipt) = self.archive_receipt(path, item, Some(&doc), None)? {
                 save_confined_stamp(path, doc, &receipt)?;
             }
             Ok(())
@@ -852,6 +893,7 @@ impl CloseOutDelivery {
     fn archive_receipt(
         &self,
         path: &Path,
+        item: &str,
         live: Option<&record::Document>,
         retained: Option<&record::Document>,
     ) -> Result<Option<Value>> {
@@ -860,7 +902,7 @@ impl CloseOutDelivery {
             .map(|doc| read_close_stamp(path, doc))
             .transpose()?
             .flatten();
-        let mut journal = checkpoint_journal(path, live, retained, None)?;
+        let mut journal = checkpoint_journal(path, item, live, retained, None)?;
         if live.is_none()
             && journal.as_ref().is_none_or(|journal| {
                 journal.run.is_none()
@@ -1315,7 +1357,7 @@ fn close_out_held(
         let prior = state::load(&close_out_receipt(&record))?;
         let live = live.as_ref().map(|snapshot| &snapshot.doc);
         let prior = prior.as_ref().map(|snapshot| &snapshot.doc);
-        let stamp = close.archive_receipt(&record, live, prior)?;
+        let stamp = close.archive_receipt(&record, item, live, prior)?;
         if live.is_none() && stamp.is_none() && stands(&record)? {
             Some(serde_json::to_value(&close.stamp)?)
         } else {
@@ -1355,6 +1397,7 @@ mod checkpoint_tests {
         const INTERRUPTED: &str = "refs/heads/recovery/ken-1-review-11-12";
         const SAVED: &str = "refs/heads/recovery/ken-1-save-13-14";
         const RESAVED: &str = "refs/heads/recovery/ken-1-save-15-16";
+        const PARKED: &str = "refs/heads/recovery/ken-1-save-17-18";
         const SSH_ORIGIN: &str = "git@github.com:Example/Project.git";
         if std::env::var_os("CHECKPOINT_ARCHIVE_DURING_PUSH").is_some() {
             let root = PathBuf::from(std::env::var_os("CHECKPOINT_FIXTURE").unwrap());
@@ -1401,8 +1444,10 @@ mod checkpoint_tests {
         ref=${args[${#args[@]}-1]#:}
         record="$CHECKPOINT_FIXTURE/state/items/KEN-1/workflow-state-KEN-1.json"
         [[ -f "$record" ]] || record="$CHECKPOINT_FIXTURE/state/items/KEN-1/close-out.json"
-        jq -e --arg ref "$ref" '
-          (.close_out_delivery | not) and (.review_checkpoint_release.delivery.pr == 7) and
+        replay="$(cat "$CHECKPOINT_FIXTURE/confined-replay" 2>/dev/null)"
+        jq -e --arg ref "$ref" --arg replay "$replay" '
+          ((.close_out_delivery | not) or (.close_out_attempt == $replay)) and
+          (.review_checkpoint_release.delivery.pr == 7) and
           (.review_checkpoint_release.entries | any(.reference == $ref and .status == "pending"))
         ' "$record" >/dev/null || exit 93
         if [[ -f "$CHECKPOINT_FIXTURE/archive-before-push" ]]; then
@@ -1538,6 +1583,7 @@ mod checkpoint_tests {
                 &format!("{second}:{UNREAD}"),
                 &format!("{second}:{SAVED}"),
                 &format!("{first}:{RESAVED}"),
+                &format!("{first}:{PARKED}"),
             ],
         );
         let install = project.join(".agents/skills");
@@ -1947,6 +1993,58 @@ mod checkpoint_tests {
         let retried = close("example/project", "interrupted");
         assert_eq!(outcome(&retried, INTERRUPTED)["status"], "deleted");
         assert_eq!(ref_tip(INTERRUPTED), "");
+
+        // A close that cannot read the merge leaves the round open, so the
+        // worker can save the same head again after the merge. Neither a
+        // replay nor one after a plain archive releases on the older save.
+        std::fs::remove_file(&receipt).unwrap();
+        // Origin's push URL is the SSH form since the lost-reply stage.
+        let park = |id: &str, lease: &str, at| {
+            let mut save = save(id, "17-18", PARKED, &first, lease, at);
+            save["send"]["repositories"] = json!([SSH_ORIGIN]);
+            save
+        };
+        let parked =
+            json!({"push_attempt_history": {"parked": park("parked", "", merged_at - 10)}});
+        let older = |journal: &Value| {
+            journal[CHECKPOINT_RELEASE]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["reference"] == PARKED && row["send"]["sent_at"] == merged_at - 10)
+                .unwrap()
+                .clone()
+        };
+        for archived in [false, true] {
+            std::fs::remove_file(root.join("confined-replay")).ok();
+            assert_eq!(ref_tip(PARKED), first, "archived: {archived}");
+            std::fs::write(&path, parked.to_string()).unwrap();
+            std::fs::remove_file(root.join("pull.json")).unwrap();
+            let unread = delivery("example/project", "merge-unread");
+            unread
+                .stamp_confined(&project, &path, ITEM, Locking::FLOCK)
+                .unwrap();
+            let mut held = read(&path);
+            assert_eq!(older(&held)["status"], "unconfirmed");
+            held["push_attempt_history"]["parked-again"] =
+                park("parked-again", &first, merged_at + 10);
+            std::fs::write(&path, held.to_string()).unwrap();
+            std::fs::write(root.join("pull.json"), pull(true).to_string()).unwrap();
+            if archived {
+                plain_archive();
+            }
+            std::fs::write(root.join("confined-replay"), "merge-unread").unwrap();
+            unread
+                .stamp_confined(&project, &path, ITEM, Locking::FLOCK)
+                .unwrap();
+            assert_eq!(ref_tip(PARKED), first, "archived: {archived}");
+            let replayed = read(if archived { &receipt } else { &path });
+            assert_eq!(
+                older(&replayed)["status"],
+                "superseded",
+                "archived: {archived}"
+            );
+        }
     }
 
     fn executable(path: &Path, script: &str) {
