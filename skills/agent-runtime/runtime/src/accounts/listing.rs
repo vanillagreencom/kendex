@@ -2358,8 +2358,8 @@ fn rate_state(delta: Option<f64>, elapsed: u64, unlimited: bool) -> &'static str
 /// The row's verdict and pool: its own reading judged against
 /// `AGENT_RUNTIME_ACCOUNT_MAX_PCT` by the judge's rule ([`Reads`]), its
 /// figures restated where a grant or a Codex balance is what it spends,
-/// and the labels of its model windows at or past that bound, which wall
-/// a lane on the model they name and leave the row's own reading alone.
+/// and each labelled model window at or past that bound with its
+/// percentage and reset ([`super::AccountRow::walled_models`]).
 pub fn finish(ctx: &Ctx, row: &mut Value, pool: &str) {
     row["pool"] = json!(pool);
     row["verdict"] = json!("unmeasured");
@@ -3466,7 +3466,7 @@ mod tests {
 
     /// An account's own row binds on the windows every model spends: a
     /// labelled model window at or past the bound walls a lane on its
-    /// model alone and is named on the roster line, a model window with no
+    /// model and is named on the roster line, a model window with no
     /// label walls the row, and a judgement naming no model still checks
     /// every model window. The row rates the window it binds on: the week
     /// rose 6 points and the model window 3 in the ten minutes since the

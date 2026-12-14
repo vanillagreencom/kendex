@@ -317,8 +317,8 @@ fn schedule_account_reset(listing: Option<&Roster>, tick: &Tick, changes: &mut V
                         && !matches!(row.status.as_str(), "expired" | "retired")
                 })
             });
-        // A walled model window refuses its model until its own reset,
-        // which the row's binding does not name.
+        // A window of `AccountRow::walled_models` stays walled until its own
+        // reset, which the row's binding does not name.
         let next = binding
             .into_iter()
             .chain(
@@ -1644,10 +1644,11 @@ mod tests {
         .unwrap()
     }
 
-    /// A walled model window refuses its model until its own reset, so the
-    /// account's next reading is due at the earliest reset still ahead,
-    /// the binding's or a walled window's. Each row: the case, the walled
-    /// windows with their resets, and the deadline written.
+    /// A walled model window ([`AccountRow::walled_models`]) stays walled
+    /// until its own reset, so the account's next reading is due at the
+    /// earliest reset still ahead, the binding's or a walled window's. Each
+    /// row: the case, the walled windows with their resets, and the
+    /// deadline written.
     #[test]
     fn a_walled_model_window_schedules_a_reading_at_its_own_reset() {
         let temp = tempfile::tempdir().unwrap();

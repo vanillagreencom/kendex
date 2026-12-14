@@ -201,9 +201,10 @@ pub struct AccountRow {
     pub binding_bucket: Option<String>,
     pub binding_resets_at: Option<String>,
     pub model_buckets: Vec<ModelBucket>,
-    /// The labelled model windows at or past the bound (`listing::finish`),
-    /// which wall a lane on a model they name or on no model while the
-    /// row's own reading may read room.
+    /// Each labelled model window at or past the bound, with its
+    /// percentage and reset (`listing::finish`). Such a window walls a lane
+    /// on a model its label names and a lane that names no model, until its
+    /// reset, while the row's own reading can read room.
     pub walled_models: Vec<ModelBucket>,
     /// The rate the listing measured on its binding bucket, in points a
     /// minute, where its `usage_rate_state` is `measured`.
@@ -1558,8 +1559,7 @@ fn whole_credit_count(value: &Value) -> Option<u64> {
 /// [`WINDOWS`] is a window shared by every model.
 pub(crate) const MODEL: &str = "model";
 
-/// The row field naming the labelled model windows at or past the bound
-/// (`listing::finish`), which wall only a lane on a model they name.
+/// The row field holding [`AccountRow::walled_models`].
 const WALLED_MODELS: &str = "walled_models";
 
 /// Whether every model spends a model-scoped window: one with no label,
