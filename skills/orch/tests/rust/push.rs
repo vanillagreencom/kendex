@@ -1173,6 +1173,7 @@ restored.rs"
             ];
             let validate = |base: &str, env: &[(&str, &str)], args: &[&str]| {
                 isolated()
+                    .args(["--state-dir", repo.state.to_str().unwrap()])
                     .args(["validate", "entry", "--foreground", "--poll", "1"])
                     .arg("--worktree")
                     .arg(&repo.wt)
@@ -1183,8 +1184,33 @@ restored.rs"
                     .output()
                     .unwrap()
             };
-            let conflict = ["--validate-mode", "ci", "--restack", "--restack-conflict"];
-            let run = validate(&base, &env, &conflict);
+            let validate_conflict = |base: &str, env: &[(&str, &str)]| {
+                let begun = result(&repo.op(json!({"op": "begin-round", "kind": "dev"})));
+                let round = &begun["report"]["round_id"];
+                let admission = result(&repo.op(json!({
+                    "op": "record-validation-admission", "round_id": round
+                })));
+                let run = validate(
+                    base,
+                    env,
+                    &[
+                        "--run-id",
+                        admission["report"]["run_id"].as_str().unwrap(),
+                        "--validate-mode",
+                        "ci",
+                        "--restack",
+                        "--restack-conflict",
+                    ],
+                );
+                // Publication must judge the candidate, not refuse an open dev round.
+                result(&repo.op(json!({"op": "reconcile-round", "round_id": round})));
+                let outcome = if run.status.success() { "pass" } else { "fail" };
+                result(&repo.op(json!({
+                    "op": "accept-result", "round_id": round, "outcome": outcome
+                })));
+                run
+            };
+            let run = validate_conflict(&base, &env);
             let output = String::from_utf8_lossy(&run.stdout);
             let run_directory = |run: &Output| {
                 let output = String::from_utf8_lossy(&run.stdout);
@@ -1294,7 +1320,7 @@ restored.rs"
             let mut stale = rules.clone();
             stale["repos/o/r/branches/main"]["body"]["commit"]["sha"] = json!(original);
             fs::write(&replies, stale.to_string()).unwrap();
-            let declined = validate(&base, &env, &conflict);
+            let declined = validate_conflict(&base, &env);
             assert!(!declined.status.success());
             assert!(stderr(&declined).contains("validate-unreadable read=restack-ci-base"));
             assert!(!repo.wt.join("tmp/local-check-ran").exists());
@@ -1333,7 +1359,7 @@ restored.rs"
                     .into_iter()
                     .filter(|(key, _)| *key != "DEV_VALIDATE_SELECTION_CMD")
                     .collect();
-                let pending = validate(&trusted_base, &env, &conflict);
+                let pending = validate_conflict(&trusted_base, &env);
                 assert!(pending.status.success(), "{}", stderr(&pending));
                 let pending = record(&run_directory(&pending));
                 assert!(
