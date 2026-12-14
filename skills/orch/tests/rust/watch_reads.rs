@@ -186,6 +186,10 @@ impl World {
     /// none the pass prints its credential-unread line). A later `extra`
     /// entry overrides.
     fn settings(&self, extra: &[(&str, &str)]) -> Settings {
+        self.settings_with_private_env(extra, false)
+    }
+
+    fn settings_with_private_env(&self, extra: &[(&str, &str)], private_env: bool) -> Settings {
         let dir = self.dir.path();
         let roots = Roots {
             project: dir.to_path_buf(),
@@ -205,7 +209,7 @@ impl World {
             &env,
             &SettingsFlags {
                 state_dir: Some(dir.to_path_buf()),
-                private_env: false,
+                private_env,
             },
         )
         .unwrap()
@@ -6321,8 +6325,15 @@ fn connected_publication_pass(world: &World, root: &Path) -> Produced {
 
 fn connected_publication_pass_with_gh(world: &World, root: &Path, gh: &Path) -> Produced {
     let mut context = queue_context(world, &[("ORCH_CONNECTED_REPOS", "owner/connected")]);
-    context.settings.roots.project = root.to_path_buf();
     context.gh = gh.to_path_buf();
+    connected_publication_pass_with_context(context, root)
+}
+
+fn connected_publication_pass_with_context(
+    mut context: heartbeat::Context,
+    root: &Path,
+) -> Produced {
+    context.settings.roots.project = root.to_path_buf();
     context.repos.push("owner/connected".to_owned());
     pass_as(
         Duty::Heartbeat,
@@ -6530,36 +6541,31 @@ fn a_connected_publication_keeps_index_entries_git_was_told_not_to_check() {
 }
 
 #[test]
-fn a_connected_publication_releases_clean_flagged_entries() {
-    if !isolated_row("a_connected_publication_releases_clean_flagged_entries") {
+fn a_connected_publication_keeps_other_flagged_entries() {
+    if !isolated_row("a_connected_publication_keeps_other_flagged_entries") {
         return;
     }
-    let mut world = queued_world();
-    let root = world.dir.path().canonicalize().unwrap();
-    let common = root.join("connected");
-    let (worktree, base, head) = queue_publication_branch(&root, &common);
-    let git = |args: &[&str]| publication_git(&worktree, args);
-    git(&[
-        "-c",
-        "core.ignoreStat=true",
-        "update-index",
-        "--really-refresh",
-    ]);
-    assert!(git(&["ls-files", "-v", "--", "src/b.sh"]).starts_with("h "));
-    git(&["sparse-checkout", "set", "src"]);
-    assert!(!worktree.join("tools/keep.sh").exists());
-    let (_process, _) = connected_publication(&mut world, &common, &worktree, &base, &head);
-    let file = worktree.join("src/b.sh");
-    std::fs::write(&file, "unpublished\n").unwrap();
-    assert_connected_hold_without_destination_read(&world, &root);
-    std::fs::write(file, "published\n").unwrap();
-    let report = connected_publication_pass(&world, &root);
-    assert_eq!(
-        world.fleet()["lanes"][0]["touched"],
-        json!(["src/b.sh"]),
-        "{:?}",
-        report.failed
-    );
+    for sparse in [false, true] {
+        let mut world = queued_world();
+        let root = world.dir.path().canonicalize().unwrap();
+        let common = root.join("connected");
+        let (worktree, base, head) = queue_publication_branch(&root, &common);
+        let git = |args: &[&str]| publication_git(&worktree, args);
+        if sparse {
+            git(&["sparse-checkout", "set", "src"]);
+            assert!(!worktree.join("tools/keep.sh").exists());
+        } else {
+            git(&[
+                "-c",
+                "core.ignoreStat=true",
+                "update-index",
+                "--really-refresh",
+            ]);
+            assert!(git(&["ls-files", "-v", "--", "src/b.sh"]).starts_with("h "));
+        }
+        let (_process, _) = connected_publication(&mut world, &common, &worktree, &base, &head);
+        assert_connected_hold_without_destination_read(&world, &root);
+    }
 }
 
 #[test]
@@ -6568,10 +6574,11 @@ fn a_connected_publication_releases_a_worktree_managed_tracked_link() {
     let cli = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worktree/scripts/worktree");
     if std::env::var_os("ORCH_TEST_ISOLATED_ROW").is_none() {
         agent_runtime();
+        let cwd = tempfile::tempdir().unwrap();
         let out = program(std::env::current_exe().unwrap())
             .args([CASE, "--exact"])
             .env("ORCH_TEST_ISOLATED_ROW", CASE)
-            .env("WORKTREE_CLI", &cli)
+            .current_dir(cwd.path())
             .output()
             .unwrap();
         assert!(
@@ -6586,14 +6593,12 @@ fn a_connected_publication_releases_a_worktree_managed_tracked_link() {
     let root = world.dir.path().canonicalize().unwrap();
     let common = root.join("connected");
     let (worktree, base, head) = queue_publication_branch(&root, &common);
-    std::fs::write(
-        common.join("kendex.settings.toml"),
-        "[env]\nWORKTREE_SYMLINKS = \"src/b.sh\"\n",
-    )
-    .unwrap();
+    let link_settings = common.join("kendex.settings.toml");
+    let configured = "[env]\nWORKTREE_SYMLINKS = \"src/b.sh\"\n";
+    std::fs::write(&link_settings, configured).unwrap();
     std::fs::create_dir(common.join("src")).unwrap();
     std::fs::write(common.join("src/b.sh"), "shared\n").unwrap();
-    let out = program(cli)
+    let out = program(&cli)
         .current_dir(&common)
         .arg("fix-links")
         .arg(&worktree)
@@ -6602,7 +6607,29 @@ fn a_connected_publication_releases_a_worktree_managed_tracked_link() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(worktree.join("src/b.sh").is_symlink());
     let (_process, _) = connected_publication(&mut world, &common, &worktree, &base, &head);
-    let report = connected_publication_pass(&world, &root);
+    std::fs::write(
+        root.join(".env.local"),
+        format!("WORKTREE_CLI='{}'\n", cli.display()),
+    )
+    .unwrap();
+    let pass = || {
+        let extra = [("ORCH_CONNECTED_REPOS", "owner/connected")];
+        let mut context = queue_context(&world, &extra);
+        context.settings = world.settings_with_private_env(&extra, true);
+        assert_eq!(context.settings.worktree_cli, cli);
+        connected_publication_pass_with_context(context, &root)
+    };
+    std::fs::write(&link_settings, "[env]\nWORKTREE_SYMLINKS = \"\"\n").unwrap();
+    pass();
+    assert_eq!(world.fleet()["lanes"][0]["touched"], json!(["src/"]));
+    assert!(
+        !world
+            .gh_calls()
+            .iter()
+            .any(|call| call.contains(CONNECTED_REF))
+    );
+    std::fs::write(link_settings, configured).unwrap();
+    let report = pass();
     assert_eq!(
         world.fleet()["lanes"][0]["touched"],
         json!(["src/b.sh"]),
@@ -6719,9 +6746,50 @@ fn a_connected_publication_keeps_nested_submodule_drafts() {
 
 #[test]
 fn a_connected_publication_keeps_an_unreadable_submodule_draft() {
-    if !isolated_row("a_connected_publication_keeps_an_unreadable_submodule_draft") {
+    const CASE: &str = "a_connected_publication_keeps_an_unreadable_submodule_draft";
+    let Some(bin) = std::env::var_os("ORCH_PUBLICATION_WARNING_BIN") else {
+        agent_runtime();
+        let bin = tempfile::tempdir().unwrap();
+        let git = orch_runtime::ready::on_path("git").unwrap();
+        write_executable(
+            &bin.path().join("git"),
+            format!(
+                r#"#!/bin/sh
+if [ "${{PWD##*/}}" = nested ]; then
+  case " $* " in
+    *" --no-optional-locks "*" status "*)
+      if [ -f '{bin}/warn-status' ]; then
+        printf '%s\n' 'warning: could not open directory unreadable/' >&2
+        exit 0
+      fi ;;
+    *" --no-optional-locks "*" ls-files "*)
+      if [ -f '{bin}/warn-index' ]; then
+        printf '%s\n' 'warning: index evidence unreadable' >&2
+      fi ;;
+  esac
+fi
+exec '{git}' "$@"
+"#,
+                bin = bin.path().display(),
+                git = git.display(),
+            ),
+        );
+        let out = program(std::env::current_exe().unwrap())
+            .args([CASE, "--exact"])
+            .env("ORCH_TEST_ISOLATED_ROW", CASE)
+            .env("ORCH_PUBLICATION_WARNING_BIN", bin.path())
+            .env("PATH", tool_path(&[bin.path()]))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            stderr(&out)
+        );
         return;
-    }
+    };
+    let bin = PathBuf::from(bin);
     let mut world = queued_world();
     let root = world.dir.path().canonicalize().unwrap();
     let (_process, nested) = connected_nested_submodule(&mut world, &root);
@@ -6730,25 +6798,41 @@ fn a_connected_publication_keeps_an_unreadable_submodule_draft() {
     std::fs::write(dir.join("draft"), "unpublished").unwrap();
     let permissions = std::fs::metadata(&dir).unwrap().permissions();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let unreadable = std::fs::read_dir(&dir).is_err();
-    let report = connected_publication_pass(&world, &root);
-    std::fs::set_permissions(dir, permissions).unwrap();
-    assert!(
-        unreadable,
-        "the fixture directory must be unreadable to Git"
-    );
-    assert_eq!(world.fleet()["lanes"][0]["touched"], json!(["src/"]));
-    assert!(
-        !world
-            .gh_calls()
-            .iter()
-            .any(|call| call.contains(CONNECTED_REF))
-    );
-    assert!(
-        report
-            .failed
-            .unwrap_or_default()
-            .contains("read=worktree-status")
+    let status_marker = bin.join("warn-status");
+    let needs_shim = std::fs::read_dir(&dir).is_ok();
+    if needs_shim {
+        std::fs::write(&status_marker, "").unwrap();
+    }
+    let status = connected_publication_pass(&world, &root);
+    std::fs::set_permissions(&dir, permissions).unwrap();
+    let check = |report: Produced, operation| {
+        assert_eq!(
+            world.fleet()["lanes"][0]["touched"],
+            json!(["src/"]),
+            "{operation}"
+        );
+        assert!(
+            !world
+                .gh_calls()
+                .iter()
+                .any(|call| call.contains(CONNECTED_REF))
+        );
+        assert!(
+            report
+                .failed
+                .unwrap_or_default()
+                .contains(&format!("read=worktree-status cause={operation}"))
+        );
+    };
+    check(status, "publication-status");
+    if needs_shim {
+        std::fs::remove_file(status_marker).unwrap();
+    }
+    std::fs::remove_file(dir.join("draft")).unwrap();
+    std::fs::write(bin.join("warn-index"), "").unwrap();
+    check(
+        connected_publication_pass(&world, &root),
+        "publication-index",
     );
 }
 
@@ -6806,7 +6890,6 @@ fn a_connected_publication_respects_checkout_executable_bits_and_the_live_destin
     // drops the executable bit. The mode-capable checkout sees the same
     // missing bit as an edit.
     git(&["push", "origin", "HEAD:refs/heads/ken-h"]);
-    git(&["update-index", "--assume-unchanged", "src/b.sh"]);
     publication_git(&common, &["config", "core.filemode", "true"]);
     assert_connected_hold_without_destination_read(&world, &root);
     git(&["config", "extensions.worktreeConfig", "true"]);

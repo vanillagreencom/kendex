@@ -3826,7 +3826,12 @@ struct PublishedHold<'a> {
     paths: PublishedPaths,
 }
 
-fn current_published_tip(clis: &Clis, lane: &Lane, push: &BranchPublication) -> HoldRead<bool> {
+fn current_published_tip(
+    clis: &Clis,
+    settings: &Settings,
+    lane: &Lane,
+    push: &BranchPublication,
+) -> HoldRead<bool> {
     use crate::watch::hosted;
     let unread = |cause| HoldUnread::new(Some(&push.head), "worktree-head", cause);
     let root = hosted::mail_root(lane).map_err(|cause| unread(cause.to_owned()))?;
@@ -3849,7 +3854,7 @@ fn current_published_tip(clis: &Clis, lane: &Lane, push: &BranchPublication) -> 
         }
         if !super::push::matches_branch_tip(root, &push.send.reference, &push.head)
             .map_err(unread)?
-            || !publication_checkout_clean(root)
+            || !publication_checkout_clean(root, settings)
                 .map_err(|cause| HoldUnread::new(Some(&push.head), "worktree-status", cause))?
         {
             return Ok(false);
@@ -3904,10 +3909,12 @@ pub(crate) fn worktree_index_entries(
     clippy::disallowed_methods,
     reason = "reads the registered checkout before taking the fleet launch lock"
 )]
-fn publication_checkout_clean(root: &Path) -> std::result::Result<bool, String> {
+fn publication_checkout_clean(
+    root: &Path,
+    settings: &Settings,
+) -> std::result::Result<bool, String> {
     use std::ffi::OsStr;
     use std::io::ErrorKind;
-    use std::os::unix::fs::PermissionsExt;
 
     let git = |root: &Path, operation, args: &[&str]| {
         let mut argv = vec![
@@ -3931,9 +3938,7 @@ fn publication_checkout_clean(root: &Path) -> std::result::Result<bool, String> 
             READ_TIMEOUT,
         )
         .map_err(|error| format!("{operation}: {error}"))?;
-        if !output.status.success()
-            || (operation == "publication-status" && !output.stderr.is_empty())
-        {
+        if !output.status.success() || !output.stderr.is_empty() {
             return Err(format!(
                 "{operation} {}: {}",
                 root.display(),
@@ -3946,21 +3951,9 @@ fn publication_checkout_clean(root: &Path) -> std::result::Result<bool, String> 
         // Resolve the helper from the watch's install, never from a lane's
         // checkout. The lane's common checkout supplies only settings.
         let error = |what: &str, cause: &dyn std::fmt::Display| format!("{what}: {cause}");
-        let cwd = std::env::current_dir().map_err(|e| error("worktree-helper-cwd", &e))?;
-        let controller =
-            agent_runtime::settings::roots(&cwd).map_err(|e| error("worktree-helper-roots", &e))?;
-        let settings = crate::settings::load(
-            &controller,
-            &std::env::vars_os().collect::<Vec<_>>(),
-            &crate::settings::Flags {
-                private_env: false,
-                state_dir: None,
-            },
-        )
-        .map_err(|e| error("worktree-helper-settings", &e))?;
-        let cli = settings.worktree_cli;
+        let cli = &settings.worktree_cli;
         let cli = if cli.is_absolute() {
-            cli
+            cli.clone()
         } else {
             cli.to_str()
                 .and_then(crate::ready::on_path)
@@ -3991,7 +3984,7 @@ is_managed_symlink_path "$CHECKOUT" "$ENTRY"
 "#,
             ],
             host::Place {
-                cwd: Some(&controller.project),
+                cwd: Some(&settings.roots.project),
                 env: &[
                     ("BASH_ENV", OsStr::new("")),
                     ("WORKTREE_SUPPORT", lib.as_os_str()),
@@ -4058,65 +4051,32 @@ is_managed_symlink_path "$CHECKOUT" "$ENTRY"
             let metadata = match std::fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == ErrorKind::NotFound => {
-                    // A skip-worktree entry can be absent in a sparse
-                    // checkout. A missing assume-unchanged file is an edit.
-                    if entry.gitlink || matches!(record.first(), Some(b'S' | b's')) {
-                        continue;
+                    if entry.hidden_from_status {
+                        return Ok(false);
                     }
-                    return Ok(false);
+                    continue;
                 }
                 Err(error) => return Err(unread(error)),
             };
-            if !entry.gitlink {
-                if metadata.is_symlink() {
-                    if mode == b"120000" {
-                        let target = std::fs::read_link(&path).map_err(unread)?;
-                        if git(
-                            &checkout,
-                            "publication-link-blob",
-                            &["cat-file", "blob", oid],
-                        )? == target.as_os_str().as_encoded_bytes()
-                        {
-                            continue;
-                        }
-                    }
-                    if checkout == root && managed_link(entry.path)? {
+            if entry.hidden_from_status {
+                if checkout != root || entry.gitlink || !metadata.is_symlink() {
+                    return Ok(false);
+                }
+                if mode == b"120000" {
+                    let target = std::fs::read_link(&path).map_err(unread)?;
+                    if git(
+                        &checkout,
+                        "publication-link-blob",
+                        &["cat-file", "blob", oid],
+                    )? == target.as_os_str().as_encoded_bytes()
+                    {
                         continue;
                     }
-                    return Ok(false);
                 }
-                if !metadata.is_file() || !matches!(mode, b"100644" | b"100755") {
-                    return Ok(false);
+                if managed_link(entry.path)? {
+                    continue;
                 }
-                let executable = metadata.permissions().mode() & 0o100 != 0;
-                if executable != (mode == b"100755")
-                    && git(
-                        &checkout,
-                        "publication-filemode",
-                        &[
-                            "config",
-                            "--type=bool",
-                            "--default=true",
-                            "--get",
-                            "core.filemode",
-                        ],
-                    )? != b"false\n"
-                {
-                    return Ok(false);
-                }
-                let name = entry.path.to_str().ok_or_else(|| {
-                    format!(
-                        "publication-hash {}: path cannot be passed to Git",
-                        path.display()
-                    )
-                })?;
-                if git(&checkout, "publication-hash", &["hash-object", "--", name])?
-                    .strip_suffix(b"\n")
-                    != Some(oid.as_bytes())
-                {
-                    return Ok(false);
-                }
-                continue;
+                return Ok(false);
             }
             if !metadata.is_dir() {
                 return Ok(false);
@@ -4285,7 +4245,7 @@ fn publication_paths(lane: &Lane, at: u64, files: Vec<String>) -> Result<Option<
 
 fn published_hold<'a>(
     fleet: &Path,
-    project: &Path,
+    settings: &Settings,
     clis: &Clis,
     lane: &'a Lane,
     default_repo: Option<&str>,
@@ -4303,8 +4263,12 @@ fn published_hold<'a>(
         let Ok(root) = crate::watch::hosted::mail_root(lane) else {
             return Ok(None);
         };
-        local_dir = crate::watch::lanes::local_state_dir(Path::new(root), project, fleet_dir)
-            .map_err(|cause| HoldUnread::new(None, "workflow-state", cause))?;
+        local_dir = crate::watch::lanes::local_state_dir(
+            Path::new(root),
+            &settings.roots.project,
+            fleet_dir,
+        )
+        .map_err(|cause| HoldUnread::new(None, "workflow-state", cause))?;
         local_dir.as_path()
     } else {
         fleet_dir
@@ -4337,7 +4301,9 @@ fn published_hold<'a>(
         PublicationProof::Unavailable {
             hold_evidence_unread,
         } => {
-            if closed_edit_round(&path, &doc, &push)? && current_published_tip(clis, lane, &push)? {
+            if closed_edit_round(&path, &doc, &push)?
+                && current_published_tip(clis, settings, lane, &push)?
+            {
                 return Err(unread("publisher-proof", hold_evidence_unread.clone()));
             }
             return Ok(None);
@@ -4359,7 +4325,7 @@ fn published_hold<'a>(
     }
     let gh = crate::watch::github::handle(&clis.gh);
     let files = compare_branch_files(&gh, &repo, base, &push.head);
-    if !current_published_tip(clis, lane, &push)? {
+    if !current_published_tip(clis, settings, lane, &push)? {
         return Ok(None);
     }
     let files = files.map_err(|cause| unread("comparison", cause))?;
@@ -4406,22 +4372,15 @@ pub(crate) fn narrow_published_holds(
     let holds: Vec<_> = fleet
         .lanes
         .iter()
-        .filter_map(|lane| {
-            match published_hold(
-                path,
-                &settings.roots.project,
-                clis,
-                lane,
-                default_repo,
-                reads,
-            ) {
+        .filter_map(
+            |lane| match published_hold(path, settings, clis, lane, default_repo, reads) {
                 Ok(hold) => hold,
                 Err(error) => {
                     unread(error.line(lane));
                     None
                 }
-            }
-        })
+            },
+        )
         .collect();
     if holds.is_empty() {
         return Ok(Vec::new());
