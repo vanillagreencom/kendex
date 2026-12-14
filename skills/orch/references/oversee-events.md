@@ -681,6 +681,12 @@ For manual recovery, use the close and launch requests in steps 2 and 3 of [Reco
 
 `EVENT account [FIELDS] change=[KINDS] was=[STATUS]/[VERDICT]`: an account the fleet launches on changed since the last compared reading. `change=reset` is context, never a route of its own.
 
+The verdict, `headroom_pct` and `binding_bucket` read the windows every model on the account spends. A `walled_models=[LABELS]` field names the account's model windows at or past the bound, comma-separated, each label's spaces written as `_`. Each named window walls only lanes on the model it names, until that window resets.
+
+- Launch nothing on a named model on this account, whatever the verdict.
+- Leave a lane on a named model parked on this account.
+- A lane on any other model follows the verdict's arm below.
+
 An `account-end-contradicted [ALIAS] ...` line under the roster names a stated end that something contradicts. Take each arm whose fields the line carries:
 
 - `ignored=AGENT_RUNTIME_ACCOUNT_RETIRE`: the provider's `ends=` is the account's end, and this machine's setting states another day, `ignored_ends=`. Remove the account's entry from that setting. While the `ends=` day is ahead, the judge picks the account as any other.

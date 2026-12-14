@@ -1602,16 +1602,14 @@ fn a_preparing_launch_is_charged_to_its_open_selections_account() {
 /// spends. The weekly window at 50, 0.3 points an hour measured across two
 /// live lanes: the two and the candidate are charged an hour each at the
 /// per-lane share, 0.15, leaving 49.55, and the record carries the reader's
-/// rate fields, since the judged window is the reader's; a model window at
-/// 94 with the same rate is charged the rate whole, 0.3 for each of its
-/// three live lanes and the candidate, and walled, where the per-lane share
-/// would leave it room; a
-/// window the reader did not
-/// rate carries `one-sample`. The window's identity carries its label:
-/// two model windows at one reset are
-/// two windows, so a Fable read of an account whose reader rated its Opus
-/// window carries `one-sample` and no rate, never Opus's measured rate,
-/// which the mark judge would ask succession on.
+/// rate fields, since the judged window is the reader's; a model window no
+/// label names, binding at 94 with the same rate, is charged the rate
+/// whole, 0.3 for each of its three live lanes and the candidate, and
+/// walled, where the per-lane share would leave it room. The reader rates
+/// no labelled window: beside a rated week, an Opus or a Fable read of an
+/// account whose labelled windows share one reset carries `one-sample`
+/// and no rate, never the week's measured rate, which the mark judge would
+/// ask succession on.
 #[test]
 fn a_measured_binding_rate_is_the_per_lane_share_of_the_lanes_live_at_the_sample() {
     let mut world = World::new(&[]);
@@ -1627,8 +1625,7 @@ fn a_measured_binding_rate_is_the_per_lane_share_of_the_lanes_live_at_the_sample
     model["binding_bucket"] = json!("model");
     model["binding_resets_at"] = json!(reset);
     model["wall"] = json!(94);
-    model["model_label"] = json!("Opus 5");
-    model["model_buckets"] = json!([{"label": "Opus 5", "pct": 94, "resets_at": reset}]);
+    model["model_buckets"] = json!([{"label": null, "pct": 94, "resets_at": reset}]);
     model["usage_rate_state"] = json!("measured");
     model["usage_rate_pct_per_min"] = json!(0.005);
     model["projected_wall_minutes"] = json!(10_000);
@@ -1669,24 +1666,9 @@ fn a_measured_binding_rate_is_the_per_lane_share_of_the_lanes_live_at_the_sample
         "a model window's rate is one lane's, charged whole: {room}"
     );
     assert_eq!(opus["record"]["usage_rate_state"], json!("measured"));
-    // A window the reader did not rate: the Sonnet lane on bclaude is
-    // judged on the weekly window, whose rate nobody measured.
-    let sonnet = world.pick(&named(&bclaude, claude(Some("claude-sonnet-5-5"))));
-    assert_eq!(
-        sonnet["record"]["binding_bucket"],
-        json!("weekly"),
-        "{sonnet}"
-    );
-    assert_eq!(sonnet["record"]["usage_rate_state"], json!("one-sample"));
-    assert_eq!(sonnet["record"]["usage_rate_pct_per_min"], Value::Null);
-    assert_eq!(sonnet["record"]["projected_wall_minutes"], Value::Null);
-    // Two model windows at one reset: the reader rated the Opus window,
-    // and the Fable window beside it is another window.
+    // Two labelled model windows at one reset beside the week the reader
+    // rated: neither is the reader's window.
     let mut split = measured("split", 10, 5);
-    split["headroom_pct"] = json!(10);
-    split["binding_bucket"] = json!("model");
-    split["binding_resets_at"] = json!(reset);
-    split["wall"] = json!(90);
     split["model_label"] = json!("Opus");
     split["model_buckets"] = json!([
         {"label": "Fable 5.1", "pct": 20, "resets_at": reset},
@@ -1696,19 +1678,26 @@ fn a_measured_binding_rate_is_the_per_lane_share_of_the_lanes_live_at_the_sample
     split["usage_rate_pct_per_min"] = json!(0.5);
     split["projected_wall_minutes"] = json!(20);
     world.plant_listing(&[split]);
-    let fable = world.pick(&named_now(world.dir("split"), "claude-fable-5-1"));
-    assert_eq!(fable["record"]["wall"], json!(20), "{fable}");
-    assert_eq!(
-        fable["record"]["usage_rate_state"],
-        json!("one-sample"),
-        "the reader rated Opus, not the Fable window at the same reset: {fable}"
-    );
-    assert_eq!(fable["record"]["usage_rate_pct_per_min"], Value::Null);
-    assert_eq!(fable["record"]["projected_wall_minutes"], Value::Null);
-    let opus = world.pick(&named_now(world.dir("split"), "claude-opus-5"));
-    assert_eq!(opus["record"]["wall"], json!(90), "{opus}");
-    assert_eq!(opus["record"]["usage_rate_state"], json!("measured"));
-    assert_eq!(opus["record"]["projected_wall_minutes"], json!(20));
+    for (model, wall) in [("claude-fable-5-1", 20), ("claude-opus-5", 90)] {
+        let read = world.pick(&named_now(world.dir("split"), model));
+        assert_eq!(
+            (
+                &read["record"]["wall"],
+                &read["record"]["binding_bucket"],
+                &read["record"]["usage_rate_state"],
+                &read["record"]["usage_rate_pct_per_min"],
+                &read["record"]["projected_wall_minutes"],
+            ),
+            (
+                &json!(wall),
+                &json!("model"),
+                &json!("one-sample"),
+                &Value::Null,
+                &Value::Null
+            ),
+            "the reader rated the week, not the {model} window: {read}"
+        );
+    }
     drop(children);
 }
 
@@ -4391,10 +4380,10 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
     );
     drop(children);
     producer.write_fleet(Vec::new());
-    // The label in a model window's identity: the reader rated the Opus
-    // window, 85 then 90 ten minutes apart at one reset, with the Fable
-    // window at 20 beside it at the same reset. A Fable read carries the
-    // Fable window with no rate; an Opus read carries the measured one.
+    // The reader rates no labelled window: the Opus window rose from 85
+    // to 90 in ten minutes beside a week at 10 and the Fable window at 20,
+    // all at one reset. The reader binds and rates the week, so a Fable
+    // and an Opus read each carry their own window with no rate.
     let reset = at + 80 * 3600;
     let split = |opus: u64| {
         usage_body(
@@ -4425,7 +4414,7 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
     assert_eq!(
         fable["record"]["usage_rate_state"],
         json!("one-sample"),
-        "the reader rated Opus, not the Fable window at the same reset: {fable}"
+        "the reader rated the week, not the Fable window: {fable}"
     );
     assert_eq!(fable["record"]["usage_rate_pct_per_min"], Value::Null);
     assert_eq!(fable["record"]["projected_wall_minutes"], Value::Null);
@@ -4442,74 +4431,13 @@ fn the_judge_answers_the_shipped_producers_worlds_as_the_retained_pick_does() {
     );
     assert_eq!(opus["record"]["wall"], json!(90), "{opus}");
     assert_eq!(
-        opus["record"]["usage_rate_state"],
-        json!("measured"),
-        "{opus}"
+        (
+            &opus["record"]["usage_rate_state"],
+            &opus["record"]["usage_rate_pct_per_min"]
+        ),
+        (&json!("one-sample"), &Value::Null),
+        "the reader rated the week, not the Opus window: {opus}"
     );
-    assert_eq!(opus["record"]["usage_rate_pct_per_min"], json!(0.5));
-    assert_eq!(opus["record"]["projected_wall_minutes"], json!(20));
-    // The label of the window the reader rated under a rounding tie:
-    // Fable 90.4 listed before Opus 89.6, Opus risen from
-    // 84.6 ten minutes earlier. The reader rounds both to 90 and rates the
-    // last of the tie, Opus (`binding_bucket`'s `max_by(.pct)` over the
-    // rounded buckets), while its `model_label` names Fable, the greatest
-    // raw percentage. The Fable read carries no rate; the Opus read carries
-    // the measured one.
-    let tie = |opus: f64| {
-        json!({
-            "five_hour": {"utilization": 5, "resets_at": stamp(at + 1800)},
-            "seven_day": {"utilization": 10, "resets_at": stamp(reset)},
-            "limits": [
-                {"kind": "weekly_scoped", "percent": 90.4, "resets_at": stamp(reset),
-                 "scope": {"model": {"display_name": "Fable 5.1"}}},
-                {"kind": "weekly_scoped", "percent": opus, "resets_at": stamp(reset),
-                 "scope": {"model": {"display_name": "Opus"}}},
-            ],
-        })
-    };
-    producer.plant_usage(&tie(89.6));
-    let record = producer.cache_record();
-    producer.edit_record(&record, |record| {
-        let fetched = record["fetched_at"].as_u64().unwrap();
-        record["prior"] = json!({"fetched_at": fetched - 600, "usage": tie(84.6)});
-    });
-    let fable = producer.pick(
-        &cached,
-        &[
-            "--harness",
-            "claude",
-            "--lane",
-            &claude_dir,
-            "--native-model",
-            "claude-fable-5-1",
-        ],
-    );
-    assert_eq!(fable["record"]["wall"], json!(90), "{fable}");
-    assert_eq!(
-        fable["record"]["usage_rate_state"],
-        json!("one-sample"),
-        "the reader rated the last of the rounded tie, Opus, whatever its raw model_label names: {fable}"
-    );
-    assert_eq!(fable["record"]["usage_rate_pct_per_min"], Value::Null);
-    let opus = producer.pick(
-        &cached,
-        &[
-            "--harness",
-            "claude",
-            "--lane",
-            &claude_dir,
-            "--native-model",
-            "claude-opus-5",
-        ],
-    );
-    assert_eq!(opus["record"]["wall"], json!(90), "{opus}");
-    assert_eq!(
-        opus["record"]["usage_rate_state"],
-        json!("measured"),
-        "{opus}"
-    );
-    assert_eq!(opus["record"]["usage_rate_pct_per_min"], json!(0.5));
-    assert_eq!(opus["record"]["projected_wall_minutes"], json!(20));
 }
 
 // --- the listing ------------------------------------------------------------------------------

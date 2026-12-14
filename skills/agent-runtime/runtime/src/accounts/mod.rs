@@ -548,16 +548,11 @@ impl AccountRow {
         self.status == "rate_limited" && self.refused_endpoint.as_deref() == Some("usage")
     }
 
-    /// The label of the window the listing rated, its binding bucket's:
-    /// where that bucket is `model`, the label of the last of its model
-    /// windows at the greatest rounded percentage, never the listing's
-    /// `model_label`, which is the greatest raw percentage and can name the
-    /// other window of a tie; none otherwise, since a shared window
-    /// carries no label.
-    fn rated_label(&self) -> Option<&str> {
-        if self.binding_bucket.as_deref() != Some("model") {
-            return None;
-        }
+    /// The label of the window the row's `model_pct` reads, the last of its
+    /// model windows at the greatest rounded percentage, never the
+    /// listing's `model_label`, which is the greatest raw percentage and
+    /// can name the other window of a tie.
+    fn fullest_label(&self) -> Option<&str> {
         self.model_buckets
             .iter()
             .max_by(|a, b| a.pct.total_cmp(&b.pct))
@@ -570,8 +565,22 @@ impl AccountRow {
             .raw
             .get("paced_headroom_pct")
             .map_or_else(String::new, |pct| format!(" paced_headroom_pct={pct}"));
+        // One token per label, so the line keeps splitting on spaces; the
+        // judge's label match reads letters and digits alone (`norm`).
+        let walled = self
+            .raw
+            .get(WALLED_MODELS)
+            .and_then(Value::as_array)
+            .map_or_else(String::new, |labels| {
+                let labels: Vec<String> = labels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|label| label.split_whitespace().collect::<Vec<_>>().join("_"))
+                    .collect();
+                format!(" {WALLED_MODELS}={}", labels.join(","))
+            });
         format!(
-            "{} config_dir={} harness={} through={} status={} verdict={} headroom_pct={}{paced} binding_bucket={} binding_resets_at={}",
+            "{} config_dir={} harness={} through={} status={} verdict={} headroom_pct={}{paced} binding_bucket={} binding_resets_at={}{walled}",
             self.alias,
             self.config_dir,
             self.harness,
@@ -1538,6 +1547,17 @@ fn whole_credit_count(value: &Value) -> Option<u64> {
 /// [`WINDOWS`] is a window shared by every model.
 pub(crate) const MODEL: &str = "model";
 
+/// The row field naming the labelled model windows at or past the bound
+/// (`listing::finish`), which wall only a lane on a model they name.
+const WALLED_MODELS: &str = "walled_models";
+
+/// Whether every model spends a model-scoped window: one with no label,
+/// since a window nobody can name may wall any model. The listing binds an
+/// account's own reading on these beside the shared windows.
+fn every_model_spends(label: Option<&str>) -> bool {
+    label.is_none()
+}
+
 /// The 5-hour window, which can stop a session hours before any plan
 /// window. A launch projects it. A controller's own question and a supplied
 /// Claude row in `accounts judge` read its current figure. The Codex
@@ -1573,7 +1593,8 @@ fn max_binding(bindings: Vec<Binding>) -> Option<Binding> {
 /// the shared windows of [`WINDOWS`] and the model-scoped windows whose
 /// label names the model (a trailing `[1m]` dropped, the normalized
 /// spellings contained either way; a window with no label counts for every
-/// model); with none, the reader's own binding bucket.
+/// model); with none, the fullest of the reader's own binding bucket and
+/// every scoped window, since that lane may run on any model.
 fn model_binding(row: &AccountRow, model: Option<&str>) -> Option<Binding> {
     if row.plan_ended() {
         return Some(Binding {
@@ -1587,15 +1608,24 @@ fn model_binding(row: &AccountRow, model: Option<&str>) -> Option<Binding> {
         return None;
     }
     if model.is_none_or(str::is_empty) {
-        return row
+        // The reader binds on the windows every model spends, and no
+        // labelled window binds it, so its own binding carries no label.
+        let own = row
             .headroom_pct
             .zip(row.binding_bucket.clone())
             .map(|(headroom, bucket)| Binding {
                 bucket,
                 pct: 100.0 - headroom,
                 resets_at: row.binding_resets_at.clone(),
-                label: row.rated_label().map(str::to_owned),
+                label: None,
             });
+        // A grant's or a balance's credits bind the row whatever its
+        // windows read (`listing::finish`), so no scoped window displaces
+        // them.
+        if own.as_ref().is_some_and(|own| wall_rank(&own.bucket) == 0) {
+            return own;
+        }
+        return max_binding(own.into_iter().chain(model_buckets(row, None)).collect());
     }
     max_binding(plan_windows(row, model, false))
 }
@@ -1603,10 +1633,9 @@ fn model_binding(row: &AccountRow, model: Option<&str>) -> Option<Binding> {
 /// The plan windows of a measured row a lane on `model` spends, each of
 /// which can stop it: the shared windows of [`WINDOWS`] and the model
 /// windows [`model_buckets`] names. With no model, the launch checks every
-/// scoped window and the aggregate. A rounded tie can pair the aggregate's
-/// reset with another scope's label, so only that pair matches the roster's
-/// measured rate. A named model under the floor ([`lane_binding`]) also
-/// checks the aggregate.
+/// scoped window and the aggregate, under its fullest window's label. A
+/// named model under the floor ([`lane_binding`]) also checks the
+/// aggregate.
 fn plan_windows(row: &AccountRow, model: Option<&str>, floor: bool) -> Vec<Binding> {
     if !row.measured() {
         return Vec::new();
@@ -1622,7 +1651,7 @@ fn plan_windows(row: &AccountRow, model: Option<&str>, floor: bool) -> Vec<Bindi
                 pct: number(&row.raw, w.field)?,
                 resets_at: resets(w.bucket),
                 label: (w.bucket == MODEL)
-                    .then(|| row.rated_label())
+                    .then(|| row.fullest_label())
                     .flatten()
                     .map(str::to_owned),
             })
@@ -1648,11 +1677,12 @@ fn model_buckets(row: &AccountRow, model: Option<&str>) -> Vec<Binding> {
         .iter()
         .filter(|bucket| {
             model.as_ref().is_none_or(|model| {
-                bucket.label.as_deref().map(norm).is_none_or(|label| {
-                    !label.is_empty()
-                        && !model.is_empty()
-                        && (label.contains(model) || model.contains(&label))
-                })
+                every_model_spends(bucket.label.as_deref())
+                    || bucket.label.as_deref().map(norm).is_some_and(|label| {
+                        !label.is_empty()
+                            && !model.is_empty()
+                            && (label.contains(model) || model.contains(&label))
+                    })
             })
         })
         .map(|bucket| Binding {
@@ -1789,15 +1819,14 @@ impl Projection {
 }
 
 /// Whether the window a lane is judged on is the one the reader rated: the
-/// reader's binding bucket, at its
-/// reset, under its label, compared in the normalized spelling; a window
-/// with no label matches only a window with none. Two model windows at
-/// one reset are two windows, and the reader's measured rate is the one
-/// the label names.
+/// reader's binding bucket, at its reset, with no label, since the reader
+/// rates only windows every model spends ([`every_model_spends`]). Two
+/// model windows at one reset are two windows, and a labelled one is
+/// never the one the reader's measured rate is for.
 fn same_window(row: &AccountRow, binding: &Binding) -> bool {
     row.binding_bucket.as_deref() == Some(binding.bucket.as_str())
         && row.binding_resets_at == binding.resets_at
-        && row.rated_label().map(norm) == binding.label.as_deref().map(norm)
+        && binding.label.is_none()
 }
 
 /// Sessions charged by the projection, the occupancy at the sample and
