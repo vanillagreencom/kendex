@@ -26,9 +26,9 @@ the `--input` path for `region-bounds`. It is not always a path.
 
 `unconfigured` names the manifest read; `errors.Unconfigured` defines this
 empty state and its refusal on adopt. Its `renders=none` line is the attestation
-`validators.md` § `orphan` defines. On `render` and `check` the same two lines
-open a clean run on stdout, exit 0, that wrote nothing. `check --json` instead
-reports an empty owned-file set. `adopt` still refuses on stderr, exit 2.
+`validators.md` § `orphan` defines the clean record and its compatibility
+aliases. `check --json` instead reports an empty owned-file set. `adopt` still
+refuses on stderr, exit 2.
 
 `region-input` is the one subject a person cannot open: the host writes the
 snapshot to a temporary file and unlinks it as soon as the child returns. The
@@ -92,6 +92,7 @@ def parser():
                    help="render, check, adopt: full bot files (default), or only the local AGENTS.md region")
     p.add_argument("--require-output-mode", dest="output", action="store_const", const=None,
                    help=argparse.SUPPRESS)
+    p.add_argument("--successor-diagnostics", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--dry-run", action="store_true", help="render, adopt: preview and write nothing")
     p.add_argument("--discover", action="store_true",
                    help="render: list the paths a render may replace, for kendex discovery, and write nothing")
@@ -214,8 +215,9 @@ def main(argv=None):
         if isinstance(ctx.config, Unconfigured):
             if args.verb == "adopt":
                 raise ctx.config
-            lines = [f"bot-instructions: {ctx.config.key}={ctx.config.subject}",
-                     f"bot-instructions: {ctx.config.attestation}", str(ctx.config)]
+            lines = ctx.config.clean_lines(
+                successor=args.successor_diagnostics and not args.discover, staged=args.staged
+            )
         elif args.verb == "render":
             lines = verbs.render_verb(ctx, repo, dry_run=args.dry_run,
                                      discover=args.discover)

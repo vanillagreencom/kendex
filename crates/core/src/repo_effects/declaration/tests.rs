@@ -311,7 +311,7 @@ fn the_checker_is_a_script_field_like_the_others() {
 /// The producer is a catalog key the installed reader predates: the
 /// catalog is refreshed on every checkout and the binary is not, so a key
 /// added to a declaration reaches readers that have no field for it. The
-/// shipped bot-instructions declaration is read here with one key added
+/// shipped github-repository-settings declaration is read here with one key added
 /// after every field this reader knows, the shape the next such key takes,
 /// and the fields it does know are read as before. A key spelled wrong
 /// takes the same route: `writse:` is not a refusal but a key named in the
@@ -323,8 +323,10 @@ fn the_checker_is_a_script_field_like_the_others() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn a_key_this_kendex_does_not_know_is_read_past_and_named() {
-    let shipped = shipped_declarations().remove("bot-instructions").unwrap();
-    let last_known = "  staged-checker: \"scripts/bot-instructions check --staged\"\n";
+    let shipped = shipped_declarations()
+        .remove("github-repository-settings")
+        .unwrap();
+    let last_known = "  staged-checker: \"scripts/github-repository-settings check --staged\"\n";
     assert!(
         shipped.contains(last_known),
         "the shipped declaration moved"
@@ -341,7 +343,7 @@ fn a_key_this_kendex_does_not_know_is_read_past_and_named() {
     // agreeing.
     assert_eq!(
         as_shipped.staged_checker.as_deref(),
-        Some("scripts/bot-instructions check --staged")
+        Some("scripts/github-repository-settings check --staged")
     );
     let rows = [
         (
@@ -390,9 +392,9 @@ fn a_key_this_kendex_does_not_know_is_read_past_and_named() {
 /// this catalog fails, before it reaches a checkout.
 ///
 /// The discovery is every `skills/*/SKILL.md` the reader finds a
-/// declaration in, floored at two and required to hold `bot-instructions`
-/// and `commit-guards`, so a walk that finds nothing, or a reader that
-/// loses one, fails as a broken sweep rather than passing an empty set.
+/// declaration in, floored at two and required to hold
+/// `github-repository-settings` and `commit-guards`, so an empty walk or a
+/// reader that loses either declaration fails the sweep.
 /// Over-inclusion stays open: a package the reader wrongly sees declaring
 /// is swept too, and fails on its own read.
 #[test]
@@ -405,7 +407,7 @@ fn every_shipped_declaration_reads_with_no_unknown_key() {
         declarations.len(),
         declarations.keys().collect::<Vec<_>>()
     );
-    for required in ["bot-instructions", "commit-guards"] {
+    for required in ["github-repository-settings", "commit-guards"] {
         assert!(
             declarations.contains_key(required),
             "{required} declares repo-effects and the sweep did not find it: {:?}",

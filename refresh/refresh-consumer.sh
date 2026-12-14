@@ -391,7 +391,7 @@ fi
 # this run asks kendex to render once, which locates the package wherever the
 # install put it and writes no record. The invocation is the licence, spent
 # in a checkout this run discards, and it runs with no credential. The
-# package's unconfigured refusal, which github-repository-settings' validators.md
+# package's unconfigured record, which github-repository-settings' validators.md
 # § orphan defines, leaves that consumer unrendered. The refresh is staged
 # first because the render reads the index for the tree's subtrees; the
 # later git add -A takes what it writes and removes.
@@ -401,13 +401,19 @@ render_output=""
 render_skip=""
 render_output="$(env -i PATH="$PATH" HOME="$HOME" KENDEX_UI=plain kendex bot-instructions-render 2>&1)" || render_status=$?
 printf '%s\n' "$render_output"
-case "$render_status" in
-  0) if grep -qxF 'bot-instructions-render=absent' <<<"$render_output"; then render_skip=absent; fi ;;
-esac
-# The package's render reports an unconfigured repository with exit 0; a copy
-# installed before it did refused one with exit 2.
-case "$render_status" in
-  0|2) if grep -qx 'bot-instructions: unconfigured=.*' <<<"$render_output"; then render_skip=unconfigured; fi ;;
+render_record="${render_output%%$'\n'*}"
+render_rest="${render_output#*$'\n'}"
+case "$render_record" in
+  'github-repository-settings: unconfigured='?*)
+    if [ "$render_status" -eq 0 ] && [ "${render_rest%%$'\n'*}" = 'github-repository-settings: renders=none' ]; then
+      render_skip=unconfigured
+    fi ;;
+  *)
+    # Older installs report the standalone record; some used exit 2.
+    case "$render_status" in
+      0|2) if grep -qx 'bot-instructions: unconfigured=.*' <<<"$render_output"; then render_skip=unconfigured; fi ;;
+    esac
+    if [ "$render_status" -eq 0 ] && grep -qxF 'bot-instructions-render=absent' <<<"$render_output"; then render_skip=absent; fi ;;
 esac
 if [ -n "$render_skip" ]; then
   printf 'refresh-render=skipped package=bot-instructions cause=%s\n' "$render_skip"

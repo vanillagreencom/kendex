@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Inputs: skills/github-repository-settings/scripts/.
 # Which kendex the render proof runs. A diff whose only changed path is the
 # install record runs the executable HARNESS_CI_LOCK_KENDEX names; every other
 # diff, and that one with the variable unset, runs the `kendex` on PATH.
@@ -118,7 +119,7 @@ while IFS='|' read -r label lock changes want calls proof; do
   assert_eq "$label: verifiers run" "$calls" "$(paste -sd' ' - <"$VERIFIER_CALLS")"
   case "$proof" in
     legacy) want_args='verify --scope project --json' ;;
-    bot) want_args="verify --scope project --json --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../bot-instructions" ;;
+    bot) want_args="verify --scope project --json --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../github-repository-settings" ;;
     none) want_args='' ;;
     *) echo "lock-verifier: unknown proof capability $proof" >&2; exit 1 ;;
   esac

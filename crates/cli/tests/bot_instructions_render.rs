@@ -18,9 +18,6 @@ const DECLARATION: &str = "---\nname: github-repository-settings\ndescription: f
 /// Writes the review file and says so on stdout, as the package's render does.
 const RENDERS: &str = "#!/bin/sh\nmkdir -p .github\necho rules >.github/copilot-instructions.md\necho 'wrote .github/copilot-instructions.md'\n";
 
-/// Refuses as the package does for a manifest with no `[bot-instructions]`.
-const REFUSES: &str = "#!/bin/sh\necho 'bot-instructions: unconfigured=kendex.toml' >&2\necho 'no table' >&2\nexit 2\n";
-
 #[allow(clippy::unwrap_used)]
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -163,40 +160,82 @@ const SUCCESSOR: &str = "github-repository-settings";
 const PREDECESSOR: &str = "bot-instructions";
 const INSTALLED_DOCTRINE: &str = "Raise a defect only in the reviewed lines";
 
+fn successor_package() -> PathBuf {
+    test_util::checkout_root().join("skills/github-repository-settings")
+}
+
+#[derive(Clone, Copy)]
+enum Predecessor {
+    Absent,
+    Declared,
+    NoEffects,
+}
+
+/// Use the old declaration and doctrine, not a second renderer.
+#[allow(clippy::unwrap_used)]
+fn install_standalone_fixture(package: &Path, mode: &str, predecessor: Predecessor) {
+    let spec = test_util::checkout_root().join("tools/tests/fixtures/review-predecessor");
+    let successor = successor_package();
+    let scripts = successor.join("scripts");
+    let mut skill = fs::read_to_string(spec.join("SKILL.md")).unwrap();
+    if mode.is_empty() {
+        let changed = skill.replacen(
+            "### scope\n",
+            &format!("### scope\n\n{INSTALLED_DOCTRINE}.\n"),
+            1,
+        );
+        assert_ne!(changed, skill);
+        skill = changed;
+    }
+    if matches!(predecessor, Predecessor::NoEffects) {
+        let (before, effects) = skill.split_once("\nrepo-effects:\n").unwrap();
+        let (_, body) = effects.split_once("\n---\n").unwrap();
+        skill = format!("{before}\n---\n{body}");
+    }
+    write(&package.join("SKILL.md"), &skill);
+    copy_tree(&spec.join("schemas"), &package.join("schemas"));
+    fs::copy(
+        successor.join("schemas/repo-toml.md"),
+        package.join("schemas/repo-toml.md"),
+    )
+    .unwrap();
+    copy_tree(&scripts.join("lib"), &package.join("scripts/lib"));
+    fs::copy(
+        scripts.join("bot-instructions"),
+        package.join("scripts/bot-instructions"),
+    )
+    .unwrap();
+}
+
 #[allow(clippy::unwrap_used)]
 fn project_with_renderers(
     home: &Path,
-    sources: &Path,
     mode: &str,
     direct: bool,
-    predecessor_effects: bool,
+    predecessor: Predecessor,
     harnesses: &[&str],
 ) -> PathBuf {
     let project = home.join("dev/app");
     let catalog = project.join("catalog/skills");
-    for name in [SUCCESSOR, PREDECESSOR] {
-        let from = sources.join(name);
-        let to = catalog.join(name);
-        let mut skill = fs::read_to_string(from.join("SKILL.md")).unwrap();
-        if mode.is_empty() && name == PREDECESSOR {
-            let changed = skill.replacen(
-                "Raise a defect only in changed lines",
-                INSTALLED_DOCTRINE,
-                1,
-            );
-            assert_ne!(changed, skill);
-            skill = changed;
-        }
-        if name == PREDECESSOR && !predecessor_effects {
-            let (before, effects) = skill.split_once("\nrepo-effects:\n").unwrap();
-            let (_, body) = effects.split_once("\n---\n").unwrap();
-            skill = format!("{before}\n---\n{body}");
-        }
-        write(&to.join("SKILL.md"), &skill);
-        for directory in ["scripts", "schemas"] {
-            copy_tree(&from.join(directory), &to.join(directory));
-        }
+    let successor = successor_package();
+    let installed_source = catalog.join(SUCCESSOR);
+    for directory in ["scripts", "schemas"] {
+        copy_tree(
+            &successor.join(directory),
+            &installed_source.join(directory),
+        );
     }
+    fs::copy(
+        successor.join("SKILL.md"),
+        installed_source.join("SKILL.md"),
+    )
+    .unwrap();
+    let legacy_skill = if matches!(predecessor, Predecessor::Absent) {
+        ""
+    } else {
+        install_standalone_fixture(&catalog.join(PREDECESSOR), mode, predecessor);
+        "\n[skills.bot-instructions]\nsource = \"cat\"\n"
+    };
     for name in ["reviewer", "review-gate", "consumer"] {
         let requires = if name == "consumer" {
             "dependencies:\n  required: [github-repository-settings]\n"
@@ -213,7 +252,7 @@ fn project_with_renderers(
         &project.join("kendex.toml"),
         &format!(
             "schema = 8\n[install]\nharnesses = {harnesses:?}\nmethod = \"copy\"\n\
-         [sources.cat]\npath = \"catalog\"\n[skills.bot-instructions]\nsource = \"cat\"\n\
+         [sources.cat]\npath = \"catalog\"\n{legacy_skill}\
          [skills.{selected}]\nsource = \"cat\"\n[bot-instructions]\nschema = 1\n\
          [bot-instructions.repo]\nname = \"Fixture\"\nsummary = \"Review file fixture.\"\n\
          [bot-instructions.bots]\ncodex = true\ncopilot = true\n",
@@ -257,19 +296,25 @@ fn render_library(project: &Path, package: &str, verb: &str, mode: &str) -> Outp
 #[test]
 #[allow(clippy::unwrap_used)]
 fn one_run_renders_the_selected_packages_bytes_without_arming_either() {
-    for (mode, direct, owner, output) in [
-        ("on", true, SUCCESSOR, "full"),
-        ("off", true, SUCCESSOR, "local"),
-        ("", true, PREDECESSOR, "full"),
-        ("off", false, PREDECESSOR, "full"),
+    use Predecessor::{Absent, Declared};
+    for (mode, direct, predecessor, owner, output) in [
+        ("on", true, Absent, SUCCESSOR, "full"),
+        ("off", true, Absent, SUCCESSOR, "local"),
+        ("on", false, Absent, SUCCESSOR, "full"),
+        ("off", true, Declared, SUCCESSOR, "local"),
+        ("", true, Declared, PREDECESSOR, "full"),
+        ("off", false, Declared, PREDECESSOR, "full"),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let home = rooted(&tmp).join("home");
-        let sources = test_util::checkout_root().join("skills");
-        let project = project_with_renderers(&home, &sources, mode, direct, true, &["claude"]);
+        let project = project_with_renderers(&home, mode, direct, predecessor, &["claude"]);
         let install = project.join(".claude/skills");
+        assert!(install.join(SUCCESSOR).join("SKILL.md").is_file());
+        assert_eq!(
+            install.join(PREDECESSOR).join("SKILL.md").is_file(),
+            matches!(predecessor, Declared)
+        );
         for name in [SUCCESSOR, PREDECESSOR] {
-            assert!(install.join(name).join("SKILL.md").is_file());
             assert!(!recorded(&project, name));
         }
         let adopted = render_library(&project, owner, "adopt", output);
@@ -316,18 +361,19 @@ fn one_run_renders_the_selected_packages_bytes_without_arming_either() {
                 "rendered",
             ],
         );
-        let trusted_successor = sources.join(SUCCESSOR);
-        let trusted_predecessor = sources.join(PREDECESSOR);
+        let trusted = successor_package();
+        let trusted = trusted.to_str().unwrap();
         let mut args = vec![
             "verify",
             "--scope",
             "project",
             "--json",
             "--github-repository-settings-from",
-            trusted_successor.to_str().unwrap(),
-            "--bot-instructions-from",
-            trusted_predecessor.to_str().unwrap(),
+            trusted,
         ];
+        if matches!(predecessor, Declared) {
+            args.extend(["--bot-instructions-from", trusted]);
+        }
         if mode.is_empty() {
             args.push(SUCCESSOR);
         }
@@ -384,8 +430,7 @@ fn removal_uses_the_planned_predecessor_install_and_protects_local_pointers() {
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let home = rooted(&tmp).join("home");
-        let sources = test_util::checkout_root().join("skills");
-        let project = project_with_renderers(&home, &sources, mode, true, false, harnesses);
+        let project = project_with_renderers(&home, mode, true, Predecessor::NoEffects, harnesses);
         let adopted = render_library(&project, SUCCESSOR, "adopt", output);
         assert!(
             adopted.status.success(),
@@ -498,20 +543,54 @@ fn removal_uses_the_planned_predecessor_install_and_protects_local_pointers() {
 
 #[test]
 #[allow(clippy::unwrap_used)]
-fn the_package_refusal_comes_back_with_its_status() {
-    let tmp = tempfile::tempdir().unwrap();
-    let home = rooted(&tmp).join("home");
-    let project = installed(&home, REFUSES);
+fn one_run_relays_an_unconfigured_success_and_an_unset_mode_refusal() {
+    for (configured, mode, status) in [(false, "on", 0), (true, "", 2)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = rooted(&tmp).join("home");
+        let project = project_with_renderers(&home, mode, true, Predecessor::Absent, &["claude"]);
+        if !configured {
+            let manifest = project.join("kendex.toml");
+            let text = fs::read_to_string(&manifest).unwrap();
+            let (without_review, _) = text.split_once("\n[bot-instructions]\n").unwrap();
+            write(&manifest, without_review);
+        }
+        git(&project, &["add", "-A"]);
+        let index = project.join(".git/index");
+        let index_before = fs::read(&index).unwrap();
+        let agents = project.join("AGENTS.md");
+        let agents_before = fs::read(&agents).unwrap();
 
-    let ran = kendex(&home, &project, &["bot-instructions-render"]);
-    assert_eq!(ran.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&ran.stderr)
-            .lines()
-            .any(|line| line == "bot-instructions: unconfigured=kendex.toml"),
-        "{}",
-        String::from_utf8_lossy(&ran.stderr)
-    );
+        let ran = kendex(&home, &project, &["bot-instructions-render"]);
+        let stdout = String::from_utf8_lossy(&ran.stdout);
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(ran.status.code(), Some(status), "{stdout}\n{stderr}");
+        if configured {
+            assert_eq!(
+                stderr.lines().next(),
+                Some("bot-instructions: setting=GITHUB_STANDARD_BOT_REVIEW")
+            );
+        } else {
+            let lines = stdout.lines().collect::<Vec<_>>();
+            assert!(
+                lines.starts_with(&[
+                    "github-repository-settings: unconfigured=kendex.toml",
+                    "github-repository-settings: renders=none",
+                ]),
+                "{stdout}"
+            );
+            // Released consumer refresh jobs scan for the old keyed record.
+            assert!(lines[2..].windows(2).any(|pair| pair
+                == [
+                    "bot-instructions: unconfigured=kendex.toml",
+                    "bot-instructions: renders=none",
+                ]));
+        }
+        assert_eq!(fs::read(&agents).unwrap(), agents_before);
+        assert_eq!(fs::read(&index).unwrap(), index_before);
+        assert!(!project.join(".github/copilot-instructions.md").exists());
+        assert!(!project.join(".github/instructions/code-review.md").exists());
+        assert!(!armed(&project));
+    }
 }
 
 #[test]

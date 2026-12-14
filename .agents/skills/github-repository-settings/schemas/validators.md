@@ -315,9 +315,11 @@ Full and local mode both reject each marked `## Code Review Rules` section of `A
 - Both full and local mode report each marked `## Code Review Rules` section of `AGENTS.md`, however many such headings there are.
 - No render removes these outputs without the table.
 - If the scan finds none, `render` and `check` exit 0 and write nothing. This includes `render --dry-run`, `render --discover` and `check --staged`.
-- Plain output starts with `bot-instructions: unconfigured=MANIFEST` and `bot-instructions: renders=none`. The second line attests that the orphan scan ran and found nothing.
+- A plain `github-repository-settings` render or check starts with `github-repository-settings: unconfigured=MANIFEST` and `github-repository-settings: renders=none` on stdout. The second line attests that the orphan scan ran and found nothing.
+- Ordinary renders and checks follow those lines with the same pair under `bot-instructions:` and one warning, until the next major release. Released hosted refresh reads the old key.
+- Staged checks open with the `bot-instructions:` pair so released pre-commit hooks still recognize it. The standalone launcher and render discovery keep their existing output.
 - `check --json` instead writes only `{"version":1,"paths":[]}` to stdout.
-- `adopt` still exits 2 with the same record and attestation on stderr: no configured set exists to take over.
+- `adopt` still exits 2 with the `bot-instructions:` record and attestation on stderr: no configured set exists to take over.
 - The commit-guards pre-commit lane also accepts an older check's refusal only when it carries that attestation. A copy older than the scan omits it.
 - `retire` and `region-bounds` read no manifest, so they report neither.
 - This list owns the unconfigured contract.

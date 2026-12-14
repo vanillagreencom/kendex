@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # bash-runtime: 3.2
 # Inputs: skills/github-repository-settings/SKILL.md, skills/github-repository-settings/scripts/,
-# skills/github-repository-settings/schemas/renders.md, tools/ci-job-set,
+# skills/github-repository-settings/schemas/, tools/ci-job-set,
 # skills/review-gate/SKILL.md, skills/review-gate/scripts/validate-standard.sh,
 # skills/bot-instructions/SKILL.md, skills/bot-instructions/scripts/,
-# skills/bot-instructions/schemas/.
+# skills/bot-instructions/schemas/, tools/tests/fixtures/review-predecessor/.
 set -euo pipefail
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 export MSYS=winsymlinks:nativestrict
@@ -24,12 +24,25 @@ import subprocess
 import sys
 
 skills = Path(sys.argv[1]).resolve()
+predecessor_fixture = skills.parent / "tools/tests/fixtures/review-predecessor"
 scratch = Path(sys.argv[2])
 bash = sys.argv[3]
 environment = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "MSYS") if key in os.environ}
 environment["PYTHONDONTWRITEBYTECODE"] = "1"
 environment["GIT_CEILING_DIRECTORIES"] = str(scratch)
 agents_bytes = b"# Local rules\n\nKeep this prefix.\n\n## Code Review Rules\n\nHand edit.\n\n## Other rules\n\nKeep this suffix.\n"
+
+
+def install_predecessor(target, *, renderer=False):
+    shutil.copytree(predecessor_fixture, target)
+    inner = target / "scripts/bot-instructions"
+    if renderer:
+        source = skills / "github-repository-settings/scripts"
+        shutil.copytree(source / "lib", target / "scripts/lib",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copyfile(source / "bot-instructions", inner)
+        shutil.copyfile(source.parent / "schemas/repo-toml.md", target / "schemas/repo-toml.md")
+    inner.chmod(0o755)
 
 
 def fixture(name):
@@ -283,8 +296,7 @@ def trusted_check(root):
                     ignore=shutil.ignore_patterns("tests", "__pycache__"))
     spec = root / "catalog/github-repository-settings"
     legacy = root / "catalog/bot-instructions"
-    shutil.copytree(skills / "bot-instructions", legacy,
-                    ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    install_predecessor(legacy)
     (legacy / "SKILL.md").rename(legacy / "SKILL.md.disabled")
     planted = b"#!/bin/sh\nprintf 'candidate executable ran\\n' >&2\nexit 42\n"
     for path in (launcher(root), spec / "scripts/bot-instructions",
@@ -471,9 +483,43 @@ def settings(root):
             assert snapshot(broken) == before
 
 
+def unconfigured(root):
+    (root / "kendex.toml").write_text("schema = 7\n")
+    (root / "AGENTS.md").write_bytes(agents_bytes)
+    subprocess.run(["git", "-C", str(root), "add", "-A"], env=environment, check=True)
+    before = snapshot(root)
+    old = ["bot-instructions: unconfigured=kendex.toml", "bot-instructions: renders=none"]
+    new = ["github-repository-settings: unconfigured=kendex.toml",
+           "github-repository-settings: renders=none"]
+    for verb, options, expected in (
+        ("check", (), new + old),
+        ("render", (), new + old),
+        ("check", ("--staged",), old),
+        ("render", ("--discover",), old),
+    ):
+        result = invoke(root, verb, *options, setting="on")
+        assert result.returncode == 0 and result.stdout.splitlines()[:len(expected)] == expected, result
+        assert snapshot(root) == before
+    result = invoke(root, "check", "--json", setting="on")
+    assert result.returncode == 0 and json.loads(result.stdout) == {"version": 1, "paths": []}, result
+    result = invoke(root, "check", setting=None)
+    assert result.returncode == 0 and result.stderr.splitlines()[0] == "github-repository-settings: not-adopted=unset", result
+    result = invoke(root, "adopt", "--dry-run", setting="on")
+    assert result.returncode == 2 and result.stderr.splitlines()[:2] == old, result
+    assert snapshot(root) == before
+
+    sample = fixture(f"{root.name}-orphan")
+    rendered(sample, "on")
+    (sample / "kendex.toml").write_text("schema = 7\n")
+    before = snapshot(sample)
+    result = invoke(sample, "render", setting="on")
+    assert result.returncode == 1 and any(line.startswith("orphan:") for line in result.stderr.splitlines()), result
+    assert not any(": unconfigured=" in line for line in result.stdout.splitlines()), result
+    assert snapshot(sample) == before
+
+
 def standalone(root):
-    shutil.copytree(skills / "bot-instructions", root / "catalog/bot-instructions",
-                    ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    install_predecessor(root / "catalog/bot-instructions", renderer=True)
     # An install left in the working tree can be used to check an unrelated
     # commit. The unconfigured candidate has no marked output to compare.
     (root / "kendex.toml").write_text("schema = 7\n")
@@ -488,10 +534,8 @@ def standalone(root):
     # directly, independent of the wrapper's routing.
     for verb, review, disabled in (("render", None, False), ("render", "", True), ("setup-install", None, False)):
         sample = fixture(f"{root.name}-{verb}-{review}")
-        shutil.copytree(skills / "bot-instructions", sample / "catalog/bot-instructions",
-                        ignore=shutil.ignore_patterns("tests", "__pycache__"))
-        # Both packages carry the same doctrine, so only a line private to the
-        # standalone copy shows which package rendered.
+        install_predecessor(sample / "catalog/bot-instructions", renderer=True)
+        # A line private to the standalone copy shows which doctrine rendered.
         doctrine = sample / "catalog/bot-instructions/SKILL.md"
         text = doctrine.read_text()
         heading = "### rounds\n\n"
@@ -703,8 +747,7 @@ def core_cleanup(root):
 def preserve_predecessor(root):
     rendered(root, "on")
     predecessor = root / "catalog/bot-instructions"
-    shutil.copytree(skills / "bot-instructions", predecessor,
-                    ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    install_predecessor(predecessor, renderer=True)
     for purpose, extra_env in (("unarmed sibling", {}), ("disabled sibling", {}),
                                ("host-located installation", {"KENDEX_BOT_INSTRUCTIONS_INSTALLED": "on"})):
         if purpose == "disabled sibling":
@@ -918,20 +961,7 @@ def core_recovery(binary, name, break_cleanup=False):
     # Record the actual old render exit, including core's recovery invocation.
     # The original renderer still executes; this is not a simulated transfer.
     legacy = catalog / "bot-instructions"
-    shutil.copytree(catalog / "github-repository-settings", legacy)
-    declaration = legacy / "SKILL.md"
-    text = declaration.read_text()
-    for before, after in (
-        ("name: github-repository-settings", "name: bot-instructions"),
-        ("  required: [reviewer, review-gate]", "  required: [reviewer]"),
-        ("scripts/github-repository-settings setup-install", "scripts/bot-instructions render"),
-        ("scripts/github-repository-settings setup-retire", "scripts/bot-instructions retire"),
-        ("scripts/github-repository-settings check", "scripts/bot-instructions check"),
-    ):
-        assert before in text, before
-        text = text.replace(before, after)
-    declaration.write_text(text)
-    (legacy / "scripts/github-repository-settings").unlink()
+    install_predecessor(legacy, renderer=True)
     old = legacy / "scripts/bot-instructions"
     source = old.read_text()
     original = 'exec python3 -IB "$here/lib/main.py" "$@"'
@@ -1036,8 +1066,8 @@ def renderer_parity():
     merged, legacy = skills / "github-repository-settings", skills / "bot-instructions"
     deltas = {
         "scripts/bot-instructions": "isolates the successor interpreter from project import paths",
-        "scripts/lib/cli.py": "the hidden --require-output-mode flag the wrapper's unset mode passes",
-        "scripts/lib/errors.py": "OutputModeRequired, the refusal that flag selects",
+        "scripts/lib/cli.py": "the wrapper's output-mode flag and clean successor diagnostic routing",
+        "scripts/lib/errors.py": "the unset-mode refusal and plain successor compatibility records",
         "scripts/lib/run.py": "raises OutputModeRequired for a configured repository with no mode",
         "scripts/lib/repo_toml.py": "its trust note names the merged package's checker route",
         "scripts/lib/spec.py": "shares installed doctrine selection with standalone dispatch and retirement",
@@ -1098,7 +1128,7 @@ contracts = {"arming-states": arming_states,
              "declared-check": declared_check, "trusted-check": trusted_check,
              "explicit-full-check": explicit_full_check, "isolated-imports": isolated_imports,
              "preserve-predecessor": preserve_predecessor,
-             "staged": staged, "settings": settings, "standalone": standalone}
+             "staged": staged, "settings": settings, "unconfigured": unconfigured, "standalone": standalone}
 completed = 0
 renderer_parity()
 completed += 1

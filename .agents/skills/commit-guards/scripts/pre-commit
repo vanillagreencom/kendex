@@ -127,7 +127,7 @@ fi
 # result, or an older exit-2 refusal, to not adopted. The package owns the
 # orphan judgment; a bare exit-2 record and every other refusal still block.
 bot_instructions_check() { # PACKAGE SKILL-DIR: both packages use the bot-instructions record protocol
-  local package="$1" skill="$2" out="" status=0 record rest unattested=""
+  local package="$1" skill="$2" out="" status=0 record rest prefix unattested=""
   local check="$skill/scripts/$package"
   if [ ! -x "$check" ]; then
     gg_lane_incomplete "$check" "$skill"
@@ -137,8 +137,11 @@ bot_instructions_check() { # PACKAGE SKILL-DIR: both packages use the bot-instru
   record="${out%%$'\n'*}"
   rest="${out#"$record"}"
   rest="${rest#$'\n'}"
-  if { [ "$status" -eq 0 ] || [ "$status" -eq 2 ]; } && [[ "$record" == "bot-instructions: unconfigured="* ]]; then
-    if [ "${rest%%$'\n'*}" = "bot-instructions: renders=none" ]; then
+  prefix="${record%%:*}"
+  if { [ "$status" -eq 0 ] || [ "$status" -eq 2 ]; } &&
+    [[ "$prefix" == bot-instructions || "$prefix" == github-repository-settings ]] &&
+    [[ "$record" == "$prefix: unconfigured="?* ]]; then
+    if [ "${rest%%$'\n'*}" = "$prefix: renders=none" ]; then
       gg_message not-adopted "$package:${record#*=}" "=== pre-commit: $package is installed but ${record#*=} declares no [bot-instructions] table; nothing to check"
       return 0
     fi

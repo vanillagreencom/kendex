@@ -459,7 +459,7 @@ main_checkout_rows() {
     row_spawn main_checkout_row "$path" "$expected" "$skipped"
   done <<ROWS
 ui/src/index.css|[]|4
-skills/bot-instructions/tests/fixtures/canonical.toml|[]|4
+skills/github-repository-settings/tests/fixtures/review-manifest.toml|["rest"]|4
 $CHECKOUT_TEMPLATE|["refresh","orch-rest","rest","jarvis"]|0
 ROWS
 }

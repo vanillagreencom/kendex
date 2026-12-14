@@ -95,8 +95,8 @@ pub fn copy_tree(from: &Path, to: &Path) {
 }
 
 /// A git project subscribed to a catalog that offers the repository's own
-/// commit-guards and doc-limits packages beside an inert one, plus a
-/// bundle carrying commit-guards, with Claude on the machine.
+/// commit-guards, doc-limits and review settings packages, plus a bundle
+/// carrying commit-guards, with Claude on the machine.
 #[allow(clippy::unwrap_used)]
 pub fn fixture() -> Fixture {
     empty_git_config();
@@ -117,7 +117,7 @@ pub fn fixture() -> Fixture {
             .canonicalize()
             .unwrap(),
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../skills/bot-instructions")
+            .join("../../skills/github-repository-settings")
             .canonicalize()
             .unwrap(),
     ];
@@ -125,12 +125,16 @@ pub fn fixture() -> Fixture {
         let skill = source.file_name().unwrap();
         copy_tree(source, &catalog.join("skills").join(skill));
     }
-    fs::create_dir_all(catalog.join("skills/deploy")).unwrap();
-    fs::write(
-        catalog.join("skills/deploy/SKILL.md"),
-        "---\nname: deploy\ndescription: ship the service\n---\nRun the deploy.\n",
-    )
-    .unwrap();
+    // Review settings needs these packages to install, not to render.
+    for name in ["deploy", "reviewer", "review-gate"] {
+        let package = catalog.join("skills").join(name);
+        fs::create_dir_all(&package).unwrap();
+        fs::write(
+            package.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: inert fixture\n---\nFixture.\n"),
+        )
+        .unwrap();
+    }
     // A package whose installer exits clean and writes to both channels —
     // the shipped shape of commit-guards skipping its work: the summary on
     // stdout, the reason and the remedy on stderr.

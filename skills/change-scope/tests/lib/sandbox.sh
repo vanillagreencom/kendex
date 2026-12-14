@@ -16,7 +16,8 @@ SANDBOX_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # scripts come from the catalog whichever package's suite sources this file.
 CHANGE_SCOPE_PACKAGE="$(cd "$SANDBOX_LIB_DIR/../.." && pwd)"
 HARNESS_CI_PACKAGE="$(cd "$CHANGE_SCOPE_PACKAGE/../harness-ci" && pwd)"
-BOT_INSTRUCTIONS_PACKAGE="${CHANGE_SCOPE_PACKAGE%/*}/bot-instructions"
+REVIEW_SETTINGS_PACKAGE="${CHANGE_SCOPE_PACKAGE%/*}/github-repository-settings"
+REVIEW_PREDECESSOR_FIXTURE="$CHANGE_SCOPE_PACKAGE/../../tools/tests/fixtures/review-predecessor"
 HARNESS_ONLY="${HARNESS_ONLY_UNDER_TEST:-$CHANGE_SCOPE_PACKAGE/scripts/harness-only}"
 CHANGE_SCOPE="${CHANGE_SCOPE_UNDER_TEST:-$CHANGE_SCOPE_PACKAGE/scripts/change-scope}"
 CHANGE_CLASS="${CHANGE_CLASS_UNDER_TEST:-$HARNESS_CI_PACKAGE/scripts/change-class}"
@@ -132,17 +133,17 @@ assert_class() { # LABEL EXPECTED ARGS...
 
 # An installed package layout under ROOT: change-scope's scripts and
 # references and harness-ci's scripts, copied, so a script standing there
-# resolves the same siblings the shipped one does. The sibling bot-instructions
-# package is linked only where a case asks (`bot-instructions`): the render
-# proof hands it to the verifier. A case that needs a mutant writes its own
+# resolves the same siblings the shipped one does. The review-settings
+# package is linked where a case asks for review proof: the render proof
+# hands it to the verifier. A case that needs a mutant writes its own
 # body over a path under the layout this prints.
-plant_layout() { # ROOT [bot-instructions] -> prints ROOT
+plant_layout() { # ROOT [review-settings] -> prints ROOT
   mkdir -p "$1/change-scope" "$1/harness-ci"
   cp -R "$CHANGE_SCOPE_PACKAGE/scripts" "$1/change-scope/scripts"
   cp -R "$CHANGE_SCOPE_PACKAGE/references" "$1/change-scope/references"
   cp -R "$HARNESS_CI_PACKAGE/scripts" "$1/harness-ci/scripts"
-  [ "${2:-}" != bot-instructions ] ||
-    ln -s "$(cd "$CHANGE_SCOPE_PACKAGE/../bot-instructions" && pwd)" "$1/bot-instructions"
+  [ "${2:-}" != review-settings ] ||
+    ln -s "$REVIEW_SETTINGS_PACKAGE" "$1/github-repository-settings"
   chmod +x "$1/change-scope/scripts/"* "$1/harness-ci/scripts/"*
   printf '%s' "$1"
 }
@@ -173,7 +174,7 @@ plant_entry_path() { # ROOT -> the planted entry's path
 
 # A layout with SCRIPT swapped for a planted copy.
 plant() { # ROOT SCRIPT PLANTED -> prints the planted entry's path
-  plant_layout "$1" bot-instructions >/dev/null
+  plant_layout "$1" review-settings >/dev/null
   cp "$3" "$1/$(script_package "$2")/scripts/$2"
   chmod +x "$1/$(script_package "$2")/scripts/$2"
   plant_entry_path "$1"

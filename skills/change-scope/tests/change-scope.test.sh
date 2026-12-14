@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Inputs: skills/github-repository-settings/scripts/, skills/github-repository-settings/schemas/repo-toml.md,
+# tools/tests/fixtures/review-predecessor/.
 # One class per diff, at every class and every boundary, and standard for
 # every diff the script cannot prove into a narrower one.
 #
@@ -533,7 +535,7 @@ while IFS='|' read -r label help_mode path expected flag; do
     --repo "$repo" --event pull_request --base "$base" --head HEAD
   assert_eq "$label reads help once" 'verify --help' "$(cat "$KENDEX_STUB_HELP_CALLS")"
   option=""
-  [ "$flag" = false ] || option=" --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../bot-instructions"
+  [ "$flag" = false ] || option=" --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../github-repository-settings"
   assert_eq "$label passes only supported options" \
     "verify --scope project --json$option --base $base --at-record" \
     "$(cat "$KENDEX_STUB_CALLS")"
@@ -722,7 +724,7 @@ assert_eq "and the refused run still says how many positions it weighed" \
   "render-coverage: named=7" \
   "$(printf '%s\n' "$unowned_err" | grep '^render-coverage: ')"
 assert_eq "the verifier is asked for its document against the range's base, at the record's commits" \
-  "verify --scope project --json --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../bot-instructions --base $(git -C "$repo" merge-base "$base" HEAD) --at-record" \
+  "verify --scope project --json --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../github-repository-settings --base $(git -C "$repo" merge-base "$base" HEAD) --at-record" \
   "$(cat "$KENDEX_STUB_CALLS")"
 
 # A registry file kendex writes keys in is owned only where the row that
@@ -1556,7 +1558,7 @@ assert_eq "and the verifier was not run" "0" \
 # same siblings the shipped one does. A case that needs a mutant writes its
 # own body over the path this prints.
 plant_package() { # ROOT -> prints the planted change-scope path
-  plant_layout "$1" bot-instructions >/dev/null
+  plant_layout "$1" review-settings >/dev/null
   printf '%s' "$1/change-scope/scripts/change-scope"
 }
 
@@ -2150,7 +2152,12 @@ else
   catalog="$render_home/catalog"
   consumer="$render_home/dev/app"
   mkdir -p "$catalog/skills/demo" "$catalog/skills/second" "$consumer"
-  cp -R "$TEST_DIR/../../bot-instructions" "$catalog/skills/bot-instructions"
+  legacy="$catalog/skills/bot-instructions"
+  cp -R "$REVIEW_PREDECESSOR_FIXTURE" "$legacy"
+  cp -R "$REVIEW_SETTINGS_PACKAGE/scripts/lib" "$legacy/scripts/lib"
+  cp "$REVIEW_SETTINGS_PACKAGE/scripts/bot-instructions" "$legacy/scripts/bot-instructions"
+  cp "$REVIEW_SETTINGS_PACKAGE/schemas/repo-toml.md" "$legacy/schemas/repo-toml.md"
+  chmod +x "$legacy/scripts/bot-instructions"
 
   # kendex reaches this sandbox alone: its home, its caches and its state are
   # all under SANDBOX, so the suite never writes the developer's own install.
@@ -2636,7 +2643,7 @@ TOML
     XDG_CACHE_HOME="$render_home/.cache" \
     XDG_DATA_HOME="$render_home/.local/share" \
     KENDEX_BACKGROUND_REFRESH=off kendex verify --scope project --json \
-      --bot-instructions-from "$TEST_DIR/../../bot-instructions") \
+      --bot-instructions-from "$REVIEW_SETTINGS_PACKAGE") \
     >"$SANDBOX/bot-verify.json" 2>"$SANDBOX/bot-verify.stderr" || bot_verify_status=$?
   assert_eq "trusted verify exits nonzero for edited bot instructions" false \
     "$([ "$bot_verify_status" -eq 0 ] && echo true || echo false)"
