@@ -811,7 +811,7 @@ impl CloseOutDelivery {
             // Plain close or a newer replay can supersede the intent while the merge read runs.
             record::locked(path, locking, || current().map(|_| ()))?;
             let outcome = match &merge {
-                Ok(Some(at)) if send.sent_at <= *at => {
+                Ok(Some(at)) if send.sent_at < *at => {
                     send.release(project, &self.worktree_cli, item, delivery)
                 }
                 Ok(Some(_)) => CheckpointRelease::kept("send-after-merge"),
@@ -1398,6 +1398,7 @@ mod checkpoint_tests {
         const SAVED: &str = "refs/heads/recovery/ken-1-save-13-14";
         const RESAVED: &str = "refs/heads/recovery/ken-1-save-15-16";
         const PARKED: &str = "refs/heads/recovery/ken-1-save-17-18";
+        const SAME_SECOND: &str = "refs/heads/recovery/ken-1-save-19-20";
         const SSH_ORIGIN: &str = "git@github.com:Example/Project.git";
         if std::env::var_os("CHECKPOINT_ARCHIVE_DURING_PUSH").is_some() {
             let root = PathBuf::from(std::env::var_os("CHECKPOINT_FIXTURE").unwrap());
@@ -1584,6 +1585,7 @@ mod checkpoint_tests {
                 &format!("{second}:{SAVED}"),
                 &format!("{first}:{RESAVED}"),
                 &format!("{first}:{PARKED}"),
+                &format!("{second}:{SAME_SECOND}"),
             ],
         );
         let install = project.join(".agents/skills");
@@ -1665,7 +1667,8 @@ mod checkpoint_tests {
                 "saved": saved,
                 "resave-a": resaved[0],
                 "resave-b": resaved[1],
-                "resave-a-again": resaved[2]
+                "resave-a-again": resaved[2],
+                "same-second": save("same-second", "19-20", SAME_SECOND, &second, "", merged_at)
             }
         });
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1828,6 +1831,7 @@ mod checkpoint_tests {
         assert_eq!(ref_tip(FIRST), "");
         assert_eq!(ref_tip(SAVED), "");
         assert_eq!(ref_tip(RESAVED), first);
+        assert_eq!(ref_tip(SAME_SECOND), second, "save in the merge second");
         assert_eq!(ref_tip(SECOND), second);
         assert_eq!(ref_tip(MOVED), second);
         assert!(!root.join("leaked").exists());
