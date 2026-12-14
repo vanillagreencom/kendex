@@ -132,7 +132,7 @@ disallowed-methods = [
     { path = "orch_runtime::ops::apply_preflighted_launch", reason = "only the relaunch command commits a replacement using the capability read before it closed the predecessor" },
     { path = "agent_runtime::effects::Operation::open", reason = "the engine's handle is opened only by the lane operation, which names the start of its set" },
     { path = "orch_runtime::ops::occupancy::Host::kernel", reason = "the kernel's readers are handed to a transition only by the command's store entry and the lane operation" },
-    { path = "agent_runtime::record::locked", reason = "a record's locks are taken only by the store, the lane admission and the removal of item records (`archive::records_locked`)" },
+    { path = "agent_runtime::record::locked", reason = "a record's locks are taken only by the store, the lane admission, the removal of item records (`archive::records_locked`) and the turn end's overseer mailbox acknowledgement (`turnend::mail::Ack::settle`)" },
     { path = "orch_runtime::verify::run", reason = "GitHub is read and the verdict recorded only by the `verify-head` command" },
     # the file system: a file is written, replaced, linked, created or
     # removed only by the store, the receipt, sidecar and notice writers

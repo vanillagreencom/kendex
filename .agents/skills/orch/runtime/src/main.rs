@@ -332,6 +332,29 @@ enum Verb {
         #[arg(allow_hyphen_values = true)]
         event: Option<String>,
     },
+    /// The overseer mailbox's acknowledgement a turn end hands a caller
+    /// that sends the lines on itself, the Pi wake's `kendex_ack`: the
+    /// reader's `inbox --ack` run under the fleet record's lock, only while
+    /// that record binds the controller member the lines were handed to with
+    /// no transfer open. Reads no settings. Exit 0 when the cursor moved or
+    /// the acknowledgement was held, the held line on stderr; exit 1 with the
+    /// cause on stderr when the lock, the record or the reader failed, and
+    /// the lines stay unread.
+    MailAck {
+        #[arg(long)]
+        fleet: PathBuf,
+        /// The controller member, as JSON.
+        #[arg(long, allow_hyphen_values = true)]
+        controller: String,
+        #[arg(long)]
+        reader: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        item: String,
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        count: u64,
+    },
     /// Review admission reads the session and transcript bound at the lane's
     /// pane. Outside a lane, it reads a JSON object on stdin with `harness`,
     /// `session_id` and `transcript_path`. In a lane, run it from the lane's
@@ -2388,6 +2411,30 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 &mut std::io::stdin().lock(),
             );
             std::process::exit(answer.write());
+        }
+        Verb::MailAck {
+            fleet,
+            controller,
+            reader,
+            item,
+            root,
+            count,
+        } => {
+            let recorded = match serde_json::from_str(&controller) {
+                Ok(recorded) => recorded,
+                Err(e) => {
+                    let _ = writeln!(std::io::stderr().lock(), "mail-ack: controller={e}");
+                    std::process::exit(1);
+                }
+            };
+            let ack =
+                orch_runtime::turnend::mail::Ack::gated(reader, item, root, count, fleet, recorded);
+            let settled = ack.settle();
+            let _ = std::io::stderr()
+                .lock()
+                .write_all(settled.stderr().as_bytes());
+            let failed = matches!(settled, orch_runtime::turnend::mail::Settled::Failed(_));
+            std::process::exit(i32::from(failed));
         }
         Verb::Admission {
             item,

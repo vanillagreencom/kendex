@@ -125,7 +125,7 @@ impl Answer {
         match (written, self.unwritten) {
             (Ok(()), _) => {
                 if let Some(ack) = &self.ack {
-                    let _ = stderr.write_all(ack.settle().as_bytes());
+                    let _ = stderr.write_all(ack.settle().stderr().as_bytes());
                 }
                 self.code
             }

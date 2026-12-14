@@ -199,6 +199,10 @@ pub enum Said {
     /// Whether a live watch holds the fleet could not be settled from the
     /// watch's claim at this path; the cause follows.
     FleetState(PathBuf),
+    /// The overseer mailbox's lines were handed over, and the fleet record
+    /// at this path no longer binds this session or holds an open transfer
+    /// by the time its cursor would move.
+    AckHeld(PathBuf),
     /// Nothing can wake the bound controller; the start command follows.
     WakeUnarmed,
     /// The bound controller's follow runs, but its harness starts no turn on
@@ -531,6 +535,7 @@ impl Said {
             Said::JarvisUnjudged(gap) => gap.key(),
             Said::OverseerUnread { count, .. } => ("unread", count.to_string()),
             Said::FleetState(path) => ("fleet-state", path.display().to_string()),
+            Said::AckHeld(path) => ("ack-held", path.display().to_string()),
             Said::WakeUnarmed => ("wake", "unarmed".to_owned()),
             Said::WakeUnwatched => ("wake", "unwatched".to_owned()),
             Said::WakeUnjudged { gap, value } => (gap, value.clone()),
@@ -788,6 +793,7 @@ impl Said {
                 }
                 text
             }
+            Said::AckHeld(_) => "the fleet record named above no longer binds this session, or a transfer of the controller opened, so the overseer mailbox's lines handed over here stay unread for the session the record binds next".to_owned(),
             Said::FleetState(_) => "the checkout's overseer mailbox holds a file, and whether a live watch holds the fleet state and reads it could not be settled from the watch's claim named above, so the mailbox is neither read here nor passed as read; the cause follows:".to_owned(),
             Said::WakeUnarmed => "the registered session has no running wake process; arm it before ending the turn:".to_owned(),
             Said::WakeUnwatched => "the registered session's follow runs, but this harness starts no turn on a background process's output, so the watch cannot wake this session once its turn ends; hold the follow inside the turn, polling it until oversight stops, or say in this turn that the session is unwatched:".to_owned(),
