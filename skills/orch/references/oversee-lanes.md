@@ -130,7 +130,7 @@ After a directive, wait for the watch's `directive-read` for its id, on every ha
 
 ### Saving an open round
 
-Direct a lane to save its round when its commits must reach `origin` before the round returns, such as before a long step or on a seat near its limit. A branch push still refuses `live-round` during the round, and the save leaves the pull request and the item branch unchanged.
+Direct a lane to save its round when its commits must reach `origin` before the round returns, such as before a long step or on a seat near its limit. In a fix round a branch push still refuses `live-round`, and the save leaves the pull request and the item branch unchanged.
 
 1. The lane binds `[HEAD]` to `git -C [WORKTREE_PATH] rev-parse HEAD` and `[DEV_ROUND_ID]` to its delegation's `Round ID:`.
 2. The lane writes `[WORKTREE_PATH]/tmp/round-save-[ISSUE_ID].json` with the harness file tool and runs it:
@@ -145,8 +145,8 @@ Direct a lane to save its round when its commits must reach `origin` before the 
 
 3. The lane requires `result.attempt.outcome: confirmed` with `commit` equal to `[HEAD]` and `ref` equal to `refs/heads/recovery/[LOWERCASE_ISSUE_ID]-save-[DEV_ROUND_ID]`.
 
-- The request saves in any open dev round, build or fix, until a fix round's dev return. After that return, the same request is the round's review checkpoint ([review-pr.md § Fix Round Checkpoint](../workflows/review-pr.md#fix-round-checkpoint)).
-- A later save moves the save ref only from the commit the item's record last confirmed there. A `worktree-push-rejected` line names a save ref holding a commit the record never confirmed: the save leaves it in place. Read that commit before deciding what to keep.
+- The request saves in any open dev round, build or fix, until the dev return of a fix round begun with `checkpoint_base`. After that return, the same request is the round's review checkpoint ([review-pr.md § Fix Round Checkpoint](../workflows/review-pr.md#fix-round-checkpoint)).
+- A later save moves the save ref only from the commit the item's record last confirmed there. A `worktree-push-rejected` line means the save ref does not hold the commit the record last confirmed there, and the save leaves it as it is. Check whether the ref exists on `origin`; when it does, read its commit before deciding what to keep.
 - On exit 75, take the retry route in [merge-pr-restack.md](../workflows/merge-pr-restack.md) step 3 with the save ref as `ref`.
 - The merged item's close-out releases the save ref with its review checkpoints.
 

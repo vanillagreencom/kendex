@@ -1331,6 +1331,8 @@ send_push_transport() (
     worktree_message push-base-rejected "origin/$DEFAULT_BRANCH" "The remote base advanced. Restack, prepare and validate again. No force push is permitted." >&2
   elif push_output_refused_by_hook "$output" || push_trace_hook_rejected "$trace"; then
     worktree_message push-hook-rejected "$REMOTE/$PUSH_TARGET" "A pre-push hook refused the push. Check the hook and its output below." >&2
+  elif [[ -n "$PUSH_CHECKPOINT_LEASE" ]] && push_output_lease_rejected "$output"; then
+    worktree_message push-rejected "$REMOTE/$PUSH_TARGET" "The save ref does not hold the commit last confirmed there: it is absent or names another commit." >&2
   elif [[ -n "$PUSH_CHECKPOINT_REF" ]] && push_output_lease_rejected "$output"; then
     worktree_message push-rejected "$REMOTE/$PUSH_TARGET" "The recovery checkpoint already names a different commit." >&2
   elif push_output_lease_rejected "$output"; then

@@ -1354,6 +1354,7 @@ mod checkpoint_tests {
         const LOST: &str = "refs/heads/recovery/ken-1-review-9-10";
         const INTERRUPTED: &str = "refs/heads/recovery/ken-1-review-11-12";
         const SAVED: &str = "refs/heads/recovery/ken-1-save-13-14";
+        const RESAVED: &str = "refs/heads/recovery/ken-1-save-15-16";
         const SSH_ORIGIN: &str = "git@github.com:Example/Project.git";
         if std::env::var_os("CHECKPOINT_ARCHIVE_DURING_PUSH").is_some() {
             let root = PathBuf::from(std::env::var_os("CHECKPOINT_FIXTURE").unwrap());
@@ -1536,6 +1537,7 @@ mod checkpoint_tests {
                 &format!("{second}:{INTERRUPTED}"),
                 &format!("{second}:{UNREAD}"),
                 &format!("{second}:{SAVED}"),
+                &format!("{first}:{RESAVED}"),
             ],
         );
         let install = project.join(".agents/skills");
@@ -1571,18 +1573,53 @@ mod checkpoint_tests {
                          "repositories": [repository], "observations": [], "lease": "", "before": ""}
             })
         };
-        // A build round's save, which moved its ref from the first commit.
-        let mut saved = attempt("13-14", SAVED, &second, ORIGIN, "confirmed");
-        saved["mode"] = json!("save");
-        saved["round"]["lease"] = json!(first);
-        saved["send"]["lease"] = json!(first);
+        let save = |id: &str, round, reference, head: &str, lease: &str, at: u64| {
+            let mut save = attempt(round, reference, head, ORIGIN, "confirmed");
+            save["id"] = json!(id);
+            save["mode"] = json!("save");
+            save["at"] = json!(at);
+            save["round"]["lease"] = json!(lease);
+            save["send"]["lease"] = json!(lease);
+            save
+        };
+        // A build round that saved twice: only the newest save names the
+        // ref's tip, so the older one gets no outcome of its own.
+        let saved_first = save("saved-first", "13-14", SAVED, &first, "", 1_789_999_000);
+        let saved = save("saved", "13-14", SAVED, &second, &first, 1_790_000_000);
+        // A round that saved its first commit, then its second, then its
+        // first again after the merge: the ref holds a save the merge
+        // never covered.
+        let merged_at = 1_796_751_600; // `pull(true)`'s `merged_at`
+        let resaved = [
+            save("resave-a", "15-16", RESAVED, &first, "", merged_at - 20),
+            save(
+                "resave-b",
+                "15-16",
+                RESAVED,
+                &second,
+                &first,
+                merged_at - 10,
+            ),
+            save(
+                "resave-a-again",
+                "15-16",
+                RESAVED,
+                &first,
+                &second,
+                merged_at + 10,
+            ),
+        ];
         let record = json!({
             "push_attempt": attempt("3-4", SECOND, &second, ORIGIN, "attempted"),
             "push_attempt_history": {
                 "first": attempt("1-2", FIRST, &first, ORIGIN, "confirmed"),
                 "moved": attempt("5-6", MOVED, &first, ORIGIN, "confirmed"),
                 "credential": attempt("7-8", UNREAD, &second, "https://fixture-user:fixture-password@github.com/example/project.git", "confirmed"),
-                "saved": saved
+                "saved-first": saved_first,
+                "saved": saved,
+                "resave-a": resaved[0],
+                "resave-b": resaved[1],
+                "resave-a-again": resaved[2]
             }
         });
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1723,8 +1760,19 @@ mod checkpoint_tests {
         };
         assert_eq!(outcome(&first_close, FIRST)["status"], "deleted");
         assert_eq!(outcome(&first_close, FIRST)["send"]["head"], first);
+        let rows = |reference| {
+            first_close[CHECKPOINT_RELEASE]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["reference"] == reference)
+                .count()
+        };
+        assert_eq!(rows(SAVED), 1);
         assert_eq!(outcome(&first_close, SAVED)["status"], "deleted");
         assert_eq!(outcome(&first_close, SAVED)["send"]["head"], second);
+        assert_eq!(rows(RESAVED), 1);
+        assert_eq!(outcome(&first_close, RESAVED)["cause"], "send-after-merge");
         assert_eq!(outcome(&first_close, SECOND)["cause"], "ref-rejected");
         assert_eq!(outcome(&first_close, MOVED)["cause"], "ref-rejected");
         assert_eq!(
@@ -1733,6 +1781,7 @@ mod checkpoint_tests {
         );
         assert_eq!(ref_tip(FIRST), "");
         assert_eq!(ref_tip(SAVED), "");
+        assert_eq!(ref_tip(RESAVED), first);
         assert_eq!(ref_tip(SECOND), second);
         assert_eq!(ref_tip(MOVED), second);
         assert!(!root.join("leaked").exists());

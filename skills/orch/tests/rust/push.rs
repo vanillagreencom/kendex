@@ -2228,12 +2228,10 @@ esac
                 .as_str()
                 .unwrap()
                 .to_owned();
-        fs::write(repo.wt.join(format!("tmp/dev-round-KEN-1-{id}.json")), "{}").unwrap();
         let branch = format!("recovery/ken-1-save-{id}");
         let reference = format!("refs/heads/{branch}");
 
         let first = commit(&repo.wt, "feature", "first\n", "first build commit");
-        assert!(refusal(&repo.push("branch")).starts_with("orch-runtime: live-round "));
         let saved = result(&repo.op(save_request(&repo, &id, &first)));
         assert_eq!(saved["attempt"]["outcome"], "confirmed", "{saved}");
         assert_eq!(saved["attempt"]["commit"], first);
@@ -2292,9 +2290,11 @@ esac
         git(&repo.wt, &["push", "-qu", "origin", "ken-1"]);
         let base = repo.head();
         let id = marked_round(&repo, &base);
+        fs::write(repo.wt.join(format!("tmp/dev-round-KEN-1-{id}.json")), "{}").unwrap();
         let head = commit(&repo.wt, "feature", "round fix\n", "apply the round's fix");
         let save = format!("recovery/ken-1-save-{id}");
         let review = format!("recovery/ken-1-review-{id}");
+        assert!(refusal(&repo.push("branch")).starts_with("orch-runtime: live-round "));
 
         let saved = result(&repo.op(save_request(&repo, &id, &head)));
         assert_eq!(saved["attempt"]["outcome"], "confirmed", "{saved}");

@@ -18,7 +18,7 @@
 //! receipt binds that attempt to the repository, ref, OID and lease until
 //! a remote read can settle it.
 use agent_runtime::record::{self, Document, Locking};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::num::NonZeroU64;
@@ -313,21 +313,89 @@ fn attempts(doc: &Document) -> impl Iterator<Item = &Value> {
     )
 }
 
-/// The head this item's record last confirmed on round `id`'s save ref,
-/// newest by `at`, then `id`; empty where it confirmed none. Skipping an
-/// attempt this cannot read leaves the lease behind the ref's tip, so the
-/// transport refuses the ref rather than overwrite a commit there.
-fn save_lease(doc: &Document, id: &str) -> String {
-    attempts(doc)
-        .filter(|attempt| attempt["mode"] == SAVE && attempt["state"] == "confirmed")
-        .filter_map(|attempt| match RoundSend::of(attempt)? {
-            Ok(RoundSend::Save(round)) if round.id == id => {
-                Some(((attempt["at"].as_u64()?, attempt_id(attempt)?), round.head))
+/// A round send the record names that may have reached origin, before
+/// its identity and destination are judged.
+struct Sent {
+    round: RoundSend,
+    send: std::result::Result<SendIdentity, &'static str>,
+    at: Option<u64>,
+}
+
+/// The round sends that may have reached origin: every review checkpoint,
+/// and for each save ref only its newest send by `at`, then `id`. A save
+/// moves its ref, so an older send no longer names what origin holds
+/// there, and releasing or leasing on it would act on a commit the ref
+/// left. A save ref with a send this cannot order yields that ref unread.
+/// An attempt prepared but never sent, or one that failed or did not land,
+/// reached nothing.
+fn sent_rounds(record: &Path, doc: &Document) -> Vec<Sent> {
+    let mut sent = Vec::new();
+    let mut saves = BTreeMap::<String, Vec<_>>::new();
+    for attempt in attempts(doc) {
+        let Some(Ok(round)) = RoundSend::of(attempt) else {
+            continue;
+        };
+        if !valid_item(round.id()) || !publication_oid(round.head()) {
+            continue;
+        }
+        let send = match attempt["state"].as_str() {
+            Some("confirmed" | "attempted") if attempt.get("send").is_some() => {
+                inline_send(attempt)
+                    .and_then(|send| send.ok_or_else(|| unsettled("invalid-record")))
             }
+            Some("attempted") => match attempt_receipt(record, attempt) {
+                Ok(AttemptReceipt::Preparing { .. }) => continue,
+                Ok(AttemptReceipt::Sending(send)) => Ok(send),
+                Err(error) => Err(error),
+            },
+            Some("confirmed") => Err(unsettled("missing-receipt")),
+            _ => continue,
+        };
+        let at = attempt["at"].as_u64();
+        let entry = Sent {
+            round,
+            send: send.map_err(|_| "send-unread"),
+            at,
+        };
+        match &entry.round {
+            RoundSend::Review(_) => sent.push(entry),
+            RoundSend::Save(save) => saves
+                .entry(save.id.clone())
+                .or_default()
+                .push((at.zip(attempt_id(attempt)), entry)),
+        }
+    }
+    for group in saves.into_values() {
+        let newest = if group.iter().all(|(key, _)| key.is_some()) {
+            group
+                .into_iter()
+                .max_by(|(left, _), (right, _)| left.cmp(right))
+        } else {
+            group.into_iter().next().map(|(key, mut entry)| {
+                entry.send = Err("send-time-unread");
+                (key, entry)
+            })
+        };
+        sent.extend(newest.map(|(_, entry)| entry));
+    }
+    sent
+}
+
+/// The head the newest send of round `id`'s save ref left there; empty
+/// where none reached origin. An unreadable newest send also leaves the
+/// lease empty, so the transport refuses the existing ref rather than
+/// overwrite a commit there.
+fn save_lease(record: &Path, doc: &Document, id: &str) -> String {
+    sent_rounds(record, doc)
+        .into_iter()
+        .find_map(|sent| match sent.round {
+            RoundSend::Save(round) if round.id == id => Some(if sent.send.is_ok() {
+                round.head
+            } else {
+                String::new()
+            }),
             _ => None,
         })
-        .max_by(|(left, _), (right, _)| left.cmp(right))
-        .map(|(_, head)| head)
         .unwrap_or_default()
 }
 
@@ -355,48 +423,36 @@ fn credential_free_checkpoint_url(url: &str) -> bool {
     })
 }
 
-/// Each review checkpoint and save the record names, by its ref. An
-/// unconfirmed push can have reached origin before its answer was lost.
+/// Each review checkpoint and save ref the record names, by its ref, with
+/// the send [`sent_rounds`] selects for it. An unconfirmed push can have
+/// reached origin before its answer was lost.
 pub(crate) fn round_sends(
     record: &Path,
     doc: &Document,
     item: &str,
 ) -> impl Iterator<Item = (String, std::result::Result<CheckpointSend, &'static str>)> {
-    attempts(doc).filter_map(move |attempt| {
-        let round = RoundSend::of(attempt)?.ok()?;
-        if !valid_item(round.id()) || !publication_oid(round.head()) {
-            return None;
-        }
-        let send = match attempt["state"].as_str()? {
-            "confirmed" | "attempted" if attempt.get("send").is_some() => inline_send(attempt)
-                .and_then(|send| send.ok_or_else(|| unsettled("invalid-record"))),
-            "attempted" => match attempt_receipt(record, attempt) {
-                Ok(AttemptReceipt::Preparing { .. }) => return None,
-                Ok(AttemptReceipt::Sending(send)) => Ok(send),
-                Err(error) => Err(error),
-            },
-            "confirmed" => Err(unsettled("missing-receipt")),
-            _ => return None,
-        };
-        let result = send.map_err(|_| "send-unread").and_then(|send| {
-            if !round.matches(item, &send) {
-                return Err("send-identity-mismatch");
-            }
-            let [destination] = send.repositories.as_slice() else {
-                return Err("origin-unbound");
-            };
-            if !credential_free_checkpoint_url(destination) {
-                return Err("destination-url-refused");
-            }
-            Ok(CheckpointSend {
-                reference: send.reference,
-                head: send.head,
-                destination: destination.clone(),
-                sent_at: attempt["at"].as_u64().ok_or("send-time-unread")?,
-            })
-        });
-        Some((round.reference(item), result))
-    })
+    sent_rounds(record, doc)
+        .into_iter()
+        .map(move |Sent { round, send, at }| {
+            let result = send.and_then(|send| {
+                if !round.matches(item, &send) {
+                    return Err("send-identity-mismatch");
+                }
+                let [destination] = send.repositories.as_slice() else {
+                    return Err("origin-unbound");
+                };
+                if !credential_free_checkpoint_url(destination) {
+                    return Err("destination-url-refused");
+                }
+                Ok(CheckpointSend {
+                    reference: send.reference,
+                    head: send.head,
+                    destination: destination.clone(),
+                    sent_at: at.ok_or("send-time-unread")?,
+                })
+            });
+            (round.reference(item), result)
+        })
 }
 
 impl CheckpointSend {
@@ -1500,7 +1556,7 @@ fn round_request(
     }
     Ok(RoundSend::Save(RoundSave {
         id: round.id.clone(),
-        lease: save_lease(doc, &round.id),
+        lease: save_lease(path, doc, &round.id),
         head: current,
     }))
 }
@@ -4912,6 +4968,66 @@ fn run_resolved(
 )]
 mod tests {
     use super::*;
+
+    /// The lease a save sends is the head the save ref's newest send left
+    /// there, the same send the merged close-out releases.
+    #[test]
+    fn a_save_leases_on_the_newest_send_of_its_own_round() {
+        const OLD: &str = "1111111111111111111111111111111111111111";
+        const NEW: &str = "2222222222222222222222222222222222222222";
+        const OTHER: &str = "3333333333333333333333333333333333333333";
+        let save = |id: &str, round: &str, head: &str, at: Value, state: &str| {
+            json!({
+                "id": id, "mode": SAVE, "state": state, "at": at,
+                "round": {"id": round, "head": head, "lease": ""},
+                "send": {"version": ATTEMPT_VERSION, "publisher": 1, "head": head,
+                         "ref": format!("refs/heads/recovery/ken-1-save-{round}"),
+                         "repositories": [], "observations": [], "lease": "", "before": ""},
+            })
+        };
+        let old = save("a", "1-1", OLD, json!(10), "confirmed");
+        let new = save("b", "1-1", NEW, json!(20), "confirmed");
+        let mut unreadable = save("c", "1-1", OTHER, json!(30), "confirmed");
+        unreadable["round"] = json!({"id": "1-1"});
+        // (attempts, lease)
+        for (rows, lease) in [
+            (vec![], ""),
+            (vec![old.clone(), new.clone()], NEW),
+            (vec![new.clone(), old.clone()], NEW),
+            (
+                vec![old.clone(), save("c", "0-0", OTHER, json!(30), "confirmed")],
+                OLD,
+            ),
+            (
+                vec![old.clone(), save("c", "1-1", OTHER, json!(30), "failed")],
+                OLD,
+            ),
+            (
+                vec![
+                    old.clone(),
+                    save("c", "1-1", OTHER, json!(30), "not-landed"),
+                ],
+                OLD,
+            ),
+            (vec![old.clone(), unreadable], OLD),
+            (
+                vec![old.clone(), save("c", "1-1", OTHER, json!(30), "attempted")],
+                OTHER,
+            ),
+            (
+                vec![new.clone(), save("c", "1-1", OLD, Value::Null, "confirmed")],
+                "",
+            ),
+        ] {
+            let mut doc = Document::new();
+            let mut history = serde_json::Map::new();
+            for row in &rows {
+                history.insert(row["id"].as_str().unwrap().to_owned(), row.clone());
+            }
+            doc.insert("push_attempt_history".to_owned(), Value::Object(history));
+            assert_eq!(save_lease(Path::new(""), &doc, "1-1"), lease, "{rows:?}");
+        }
+    }
 
     /// Git 2.56.1's `merge-tree --write-tree --name-only -z` output, as
     /// recorded: a clean merge, and a merge whose directory rename split
