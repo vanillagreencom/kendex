@@ -319,7 +319,7 @@ fn selector_gate_leaves_direct_to_base_delivery_at_micro() {
 
 #[test]
 fn selector_gate_at_the_remote_base_widens_the_launch_from_a_stale_checkout() {
-    const MICRO: &str = "tier=micro brief=micro cause=estimate-within-micro production=4 gate-source=remote-base estimate=4 delta=- paths=0";
+    const MICRO: &str = "tier=micro brief=micro cause=estimate-within-micro production=4 estimate=4 delta=- paths=0";
     let w = World::new();
     let args = &["--production", "4"];
     let remote = "refs/remotes/origin/trunk";
@@ -342,7 +342,7 @@ fn selector_gate_at_the_remote_base_widens_the_launch_from_a_stale_checkout() {
         (out.status.code(), answer(&out).1.as_str()),
         (
             Some(0),
-            "tier=small brief=small cause=selector-publication-gate gate-source=remote-base estimate=4 delta=- paths=0"
+            "tier=small brief=small cause=selector-publication-gate estimate=4 delta=- paths=0"
         ),
         "{}",
         stderr(&out)
@@ -413,7 +413,7 @@ fn selector_gate_checks_the_configured_base_over_origin_head() {
         (out.status.code(), answer(&out).1.as_str()),
         (
             Some(0),
-            "tier=small brief=small cause=selector-publication-gate gate-source=remote-base estimate=4 delta=- paths=0"
+            "tier=small brief=small cause=selector-publication-gate estimate=4 delta=- paths=0"
         ),
         "{}",
         stderr(&out)

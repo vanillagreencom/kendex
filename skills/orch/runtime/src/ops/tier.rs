@@ -545,7 +545,7 @@ fn launch_gate(
         Some(base) => (
             validate::launch_base_settings(&settings, &base)
                 .map_err(|error| unread("base-settings-unreadable", error))?,
-            Some("remote-base"),
+            None,
         ),
         None => (
             settings.validate,
