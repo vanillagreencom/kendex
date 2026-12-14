@@ -2131,12 +2131,40 @@ trusted_push_urls() { # WT REF MODE [REMOTE]
   printf '%s\n' "$trusted"
 }
 
+github_push_destination_identity() { # CHECKOUT EFFECTIVE_URL
+  local effective_url="$2" endpoint="${2#*://}" identity="" host=""
+  checkpoint_url_is_public "$effective_url" || return 1
+  endpoint="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"${endpoint%%/*}")" || return 1
+  # The forge parser drops the port. Only the standard HTTPS and SSH ports
+  # can stand for the same GitHub repository through this comparison.
+  case "$effective_url" in
+    https://*)
+      endpoint="${endpoint%:443}"
+      [[ "$endpoint" != *:* && "$endpoint" != ssh.github.com ]] || return 1 ;;
+    ssh://*)
+      [[ "$endpoint" != *:* || "$endpoint" == *:22 || "$endpoint" == git@ssh.github.com:443 ]] || return 1 ;;
+  esac
+  identity="$(git() { printf '%s\n' "$effective_url"; }; kendex_github_origin_candidate "$1" effective 2>/dev/null)" || return 1
+  host="${identity%%/*}"
+  kendex_github_cloud_host "$host" || github_enterprise_selected "$host" >/dev/null 2>&1 || return 1
+  LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$identity"
+}
+
 check_queue_candidate_destination() { # WT REF PUSH_URLS
-  local origin="" status=0
+  local origin="" status=0 url="" origin_identity="" push_identity=""
   if origin="$(remote_urls "$PROJECT_ROOT" origin)"; then
     shared_destination_matches "$1" "$3" "$origin" "$2" || status=$?
   else
     status=2
+  fi
+  if [[ "$status" == 1 ]] && origin_identity="$(github_push_destination_identity "$PROJECT_ROOT" "$origin")"; then
+    status=0
+    while IFS= read -r url; do
+      if ! push_identity="$(github_push_destination_identity "$1" "$url")" || [[ "$push_identity" != "$origin_identity" ]]; then
+        status=1
+        break
+      fi
+    done <<<"$3"
   fi
   case "$status" in
     0) return 0 ;;
