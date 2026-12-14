@@ -2358,7 +2358,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
         }
         Verb::Tier(args) => {
             let settings = resolve_settings(&flags)?;
-            std::process::exit(ops::tier::run(&settings.scope_paths_cli, &args));
+            std::process::exit(ops::tier::run(&settings.scope_paths_cli, &args, &flags));
         }
         Verb::Pr { op } => pr_verb(op, &flags)?,
         Verb::CiProof { pr, head, repo } => {

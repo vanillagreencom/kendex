@@ -850,16 +850,18 @@ impl Rungs {
         })
     }
 
+    fn effective(&self) -> crate::settings::ValidateSettings {
+        let mut files = self.files.clone();
+        files.extend(self.local.iter().cloned());
+        crate::settings::ValidateSettings::judged(&files, &self.private, &self.environment)
+    }
+
     /// The publisher's settings under the judged declaration. The
     /// candidate supplies only its validation commands; every program the
     /// judgement runs, such as the docs classifier, and the delivery, order
     /// and memory cap stay the publisher's: a candidate tree or settings
     /// file that names another never runs under the publisher.
     fn declaration(&self, settings: &Settings) -> Settings {
-        let mut files = self.files.clone();
-        files.extend(self.local.iter().cloned());
-        let declared =
-            crate::settings::ValidateSettings::judged(&files, &self.private, &self.environment);
         let publisher = &settings.validate;
         let mut judged = settings.clone();
         judged.validate = crate::settings::ValidateSettings {
@@ -867,10 +869,22 @@ impl Rungs {
             memory_max: publisher.memory_max.clone(),
             pr_order: publisher.pr_order.clone(),
             order_unread: publisher.order_unread.clone(),
-            ..declared
+            ..self.effective()
         };
         judged
     }
+}
+
+/// The launch's inherited settings at `base`, with the checkout's local overrides.
+pub(crate) fn launch_base_settings(
+    settings: &Settings,
+    base: &str,
+) -> Result<crate::settings::ValidateSettings> {
+    let mut effective = Rungs::read(settings, &settings.roots.project, base)?.effective();
+    effective
+        .order_unread
+        .clone_from(&settings.validate.order_unread);
+    Ok(effective)
 }
 
 /// The publisher's untracked project override. A tracked file supplies

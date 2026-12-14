@@ -11,9 +11,12 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output};
 
 use support::{isolated, program, stderr};
+
+const CI: &str = "DEV_VALIDATE_CI_CONTEXT = \"CI\"\n";
+const SELECTOR: &str = "DEV_VALIDATE_SELECTION_CMD = \"exit 1\"\n";
 
 fn change_scope() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../change-scope")
@@ -47,6 +50,12 @@ impl World {
         for part in ["scripts", "references"] {
             copy_tree(&change_scope().join(part), &package.join(part));
         }
+        let orch_scripts = root.join("orch/scripts");
+        fs::create_dir_all(&orch_scripts).unwrap();
+        support::copy_executable(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/resolve-base-branch"),
+            &orch_scripts.join("resolve-base-branch"),
+        );
         let repo = root.join("repo");
         fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
@@ -83,8 +92,32 @@ impl World {
         path
     }
 
+    fn advance_origin(&self, settings: &str) {
+        git(&self.repo, &["checkout", "-qb", "trunk"]);
+        fs::write(self.repo.join("kendex.settings.toml"), settings).unwrap();
+        git(&self.repo, &["add", "kendex.settings.toml"]);
+        git(&self.repo, &["commit", "-qm", "change the base settings"]);
+        let upstream = "refs/remotes/origin/trunk";
+        git(&self.repo, &["update-ref", upstream, "HEAD"]);
+        git(
+            &self.repo,
+            &["symbolic-ref", "refs/remotes/origin/HEAD", upstream],
+        );
+        git(&self.repo, &["checkout", "-q", "main"]);
+    }
+
     fn tier(&self, args: &[&str]) -> Output {
-        isolated()
+        self.run_tier(isolated(), args)
+    }
+
+    fn tier_with_local_settings(&self, args: &[&str]) -> Output {
+        let mut command = program(support::binary());
+        command.current_dir(self.scripts.parent().unwrap());
+        self.run_tier(command, args)
+    }
+
+    fn run_tier(&self, mut command: Command, args: &[&str]) -> Output {
+        command
             .env(
                 "CHANGE_SCOPE_PATHS_CLI",
                 self.scripts.join("harness-only").as_os_str(),
@@ -188,6 +221,217 @@ fn each_input_opens_its_cycle_with_the_line_a_brief_carries() {
         assert_eq!(answer(&out).0, Some(0), "{args:?}: {}", stderr(&out));
         assert_eq!(answer(&out).1, *line, "{args:?}");
     }
+}
+
+#[test]
+fn a_selector_publication_gate_widens_a_micro_launch_in_the_judged_repo() {
+    const MICRO: &str = "tier=micro brief=micro cause=estimate-within-micro production=4 gate-source=checkout estimate=- delta=4 paths=1";
+    const SMALL: &str = "tier=small brief=small cause=selector-publication-gate gate-source=checkout estimate=- delta=4 paths=1";
+    let w = World::new();
+    let body = w.file(
+        "body",
+        "**Location**: `src/a.rs`\n**Expected delta**: 4 lines\n",
+    );
+    let settings = w.repo.join("kendex.settings.toml");
+    for (keys, expected) in [
+        (String::new(), MICRO),
+        (CI.to_owned(), MICRO),
+        (SELECTOR.to_owned(), MICRO),
+        (format!("{CI}{SELECTOR}"), SMALL),
+    ] {
+        fs::write(&settings, format!("[env]\n{keys}")).unwrap();
+        let out = w.tier_with_local_settings(&["--body", body.to_str().unwrap()]);
+        assert_eq!(
+            (out.status.code(), answer(&out).1.as_str()),
+            (Some(0), expected),
+            "{keys:?}: {}",
+            stderr(&out)
+        );
+    }
+
+    let base = git(&w.repo, &["rev-parse", "HEAD"]);
+    append(&w.repo, "src/a.rs", 4);
+    git(&w.repo, &["add", "src/a.rs"]);
+    git(&w.repo, &["commit", "-qm", "small edit"]);
+    let out = w.tier_with_local_settings(&["--base", &base, "--head", "HEAD"]);
+    assert_eq!(
+        (out.status.code(), answer(&out).1.as_str()),
+        (
+            Some(0),
+            "tier=micro brief=micro cause=branch-class class=micro rule=production-within-micro production=4 estimate=- delta=- paths=1"
+        ),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn a_private_selector_publication_gate_obeys_the_private_env_flag() {
+    let w = World::new();
+    fs::write(
+        w.repo.join(".env.local"),
+        "DEV_VALIDATE_CI_CONTEXT=CI\nDEV_VALIDATE_SELECTION_CMD=false\n",
+    )
+    .unwrap();
+    let args = &["--production", "4"];
+    let skipped = w.tier(args);
+    assert_eq!(
+        (skipped.status.code(), answer(&skipped).1.as_str()),
+        (
+            Some(0),
+            "tier=micro brief=micro cause=estimate-within-micro production=4 estimate=4 delta=- paths=0"
+        ),
+        "{}",
+        stderr(&skipped)
+    );
+
+    let enabled = w.tier_with_local_settings(args);
+    assert_eq!(
+        (enabled.status.code(), answer(&enabled).1.as_str()),
+        (
+            Some(0),
+            "tier=small brief=small cause=selector-publication-gate gate-source=checkout estimate=4 delta=- paths=0"
+        ),
+        "{}",
+        stderr(&enabled)
+    );
+}
+
+#[test]
+fn selector_gate_leaves_direct_to_base_delivery_at_micro() {
+    let w = World::new();
+    fs::write(
+        w.repo.join("kendex.settings.toml"),
+        format!("[env]\n{CI}{SELECTOR}ORCH_DELIVERY = \"push-base\"\n"),
+    )
+    .unwrap();
+    let out = w.tier_with_local_settings(&["--production", "4"]);
+    assert_eq!(
+        (out.status.code(), answer(&out).1.as_str()),
+        (
+            Some(0),
+            "tier=micro brief=micro cause=estimate-within-micro production=4 gate-source=checkout estimate=4 delta=- paths=0"
+        ),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn selector_gate_at_the_remote_base_widens_the_launch_from_a_stale_checkout() {
+    const MICRO: &str = "tier=micro brief=micro cause=estimate-within-micro production=4 estimate=4 delta=- paths=0";
+    let w = World::new();
+    let args = &["--production", "4"];
+    let remote = "refs/remotes/origin/trunk";
+    git(&w.repo, &["update-ref", remote, "HEAD"]);
+    git(
+        &w.repo,
+        &["symbolic-ref", "refs/remotes/origin/HEAD", remote],
+    );
+    let ungated = w.tier_with_local_settings(args);
+    assert_eq!(
+        (ungated.status.code(), answer(&ungated).1.as_str()),
+        (Some(0), MICRO),
+        "{}",
+        stderr(&ungated)
+    );
+
+    w.advance_origin(&format!("[env]\n{CI}{SELECTOR}"));
+    let out = w.tier_with_local_settings(args);
+    assert_eq!(
+        (out.status.code(), answer(&out).1.as_str()),
+        (
+            Some(0),
+            "tier=small brief=small cause=selector-publication-gate estimate=4 delta=- paths=0"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    let environment_only = w.tier(args);
+    assert_eq!(
+        (
+            environment_only.status.code(),
+            answer(&environment_only).1.as_str()
+        ),
+        (
+            Some(0),
+            "tier=micro brief=micro cause=estimate-within-micro production=4 estimate=4 delta=- paths=0"
+        ),
+        "{}",
+        stderr(&environment_only)
+    );
+
+    let direct = World::new();
+    direct.advance_origin(&format!(
+        "[env]\n{CI}{SELECTOR}ORCH_DELIVERY = \"push-base\"\n"
+    ));
+    let out = direct.tier_with_local_settings(args);
+    assert_eq!(
+        (out.status.code(), answer(&out).1.as_str()),
+        (Some(0), MICRO),
+        "{}",
+        stderr(&out)
+    );
+
+    fs::write(direct.repo.join(".env.local"), "ORCH_DELIVERY=${route}\n").unwrap();
+    let unread = direct.tier_with_local_settings(args);
+    assert_eq!(
+        (unread.status.code(), unread.stdout.is_empty()),
+        (Some(2), true)
+    );
+    assert!(
+        stderr(&unread).lines().any(|line| {
+            line.starts_with("orch-runtime: tier cause=validation-settings-unreadable ")
+                && line.contains("setting-unread")
+                && line.contains("ORCH_DELIVERY")
+        }),
+        "{}",
+        stderr(&unread)
+    );
+}
+
+#[test]
+fn selector_gate_checks_the_configured_base_over_origin_head() {
+    let w = World::new();
+    w.advance_origin(&format!("[env]\n{CI}{SELECTOR}"));
+    git(&w.repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(
+        &w.repo,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    fs::write(
+        w.repo.join("kendex.settings.toml"),
+        "[env]\nWORKTREE_DEFAULT_BRANCH = \"trunk\"\n",
+    )
+    .unwrap();
+    let out = w.tier_with_local_settings(&["--production", "4"]);
+    assert_eq!(
+        (out.status.code(), answer(&out).1.as_str()),
+        (
+            Some(0),
+            "tier=small brief=small cause=selector-publication-gate estimate=4 delta=- paths=0"
+        ),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn malformed_selector_settings_at_the_remote_base_are_reported() {
+    let w = World::new();
+    w.advance_origin("[env]\nDEV_VALIDATE_SELECTION_CMD = invalid\n");
+    let out = w.tier_with_local_settings(&["--production", "4"]);
+    let (code, stdout, diagnostic) = answer(&out);
+    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{diagnostic}");
+    assert!(
+        diagnostic.starts_with("orch-runtime: tier cause=base-settings-unreadable ")
+            && diagnostic.contains("value-syntax"),
+        "{diagnostic}"
+    );
 }
 
 /// change-scope installed without its narrow-change ceilings cannot measure

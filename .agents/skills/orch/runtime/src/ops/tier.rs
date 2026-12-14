@@ -11,12 +11,18 @@
 //! the arm could not measure answers standard with the arm's cause: standard
 //! is the widest cycle and grants nothing.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_runtime::host;
+use agent_runtime::settings as shared_settings;
+
+use crate::settings::{Delivery, Flags, Settings};
+use crate::validate;
 
 use super::admission::{self, ScopeRange};
+use super::proof::Declaration;
 
 const TAG: &str = "tier";
 /// How long one run of the arm may take: a range read and its inventory
@@ -258,6 +264,14 @@ fn wiring_refusal(stderr: &str, cli: &str, notes: Vec<String>) -> Refused {
 
 /// The verb's flags.
 #[derive(Debug, clap::Args)]
+#[command(
+    after_help = "For pull request delivery, an otherwise micro launch uses small when a validation \
+                  selector and CI context are configured. Delivery and validation use the locally known \
+                  remote base for --repo with local settings overrides. If the remote base is unavailable, \
+                  gate-source=checkout names the fallback. \
+                  With --no-private-env, delivery and validation keys come from the caller environment. \
+                  A range measurement without an estimate, body or brief keeps its measured tier."
+)]
 #[command(group(
     clap::ArgGroup::new("input")
         .required(true)
@@ -304,7 +318,7 @@ pub struct Args {
 /// The verb run: the line on stdout, none under `--filing`, and the arm's
 /// notes on stderr at exit 0, else the keyed refusal and the notes on stderr
 /// at the refusal's exit.
-pub fn run(scope_paths_cli: &Path, args: &Args) -> i32 {
+pub fn run(scope_paths_cli: &Path, args: &Args, flags: &Flags) -> i32 {
     use std::io::Write;
     let answered = match (&args.body, args.filing) {
         (Some(body), true) => {
@@ -323,7 +337,7 @@ pub fn run(scope_paths_cli: &Path, args: &Args) -> i32 {
                     .map(|(base, head)| ScopeRange { base, head }),
                 repo: args.repo.clone(),
             };
-            tier(scope_paths_cli, &request)
+            launch_tier(scope_paths_cli, &request, flags)
                 .map(|answer| (Some(answer.line()), answer.classified.notes))
         }
     };
@@ -487,6 +501,114 @@ pub fn tier(scope_paths_cli: &Path, r: &Request) -> Result<Answer, Refused> {
         estimate: r.production,
         paths: counted.len(),
     })
+}
+
+fn launch_tier(scope_paths_cli: &Path, r: &Request, flags: &Flags) -> Result<Answer, Refused> {
+    let mut answer = tier(scope_paths_cli, r)?;
+    // Micro's publication precheck also calls this verb to measure a range.
+    let range_only =
+        r.range.is_some() && r.production.is_none() && r.body.is_none() && r.brief.is_none();
+    if range_only || answer.classified.cycle != Cycle::Micro {
+        return Ok(answer);
+    }
+    let (gated, source) = launch_gate(scope_paths_cli, &r.repo, flags).map_err(|mut refused| {
+        refused.notes = std::mem::take(&mut answer.classified.notes);
+        refused
+    })?;
+    if gated {
+        answer.classified.cycle = Cycle::Small;
+        answer.classified.cause = "selector-publication-gate".to_owned();
+    }
+    if let Some(source) = source {
+        answer.classified.cause.push_str(" gate-source=");
+        answer.classified.cause.push_str(source);
+    }
+    Ok(answer)
+}
+
+fn launch_gate(
+    scope_paths_cli: &Path,
+    repo: &Path,
+    flags: &Flags,
+) -> Result<(bool, Option<&'static str>), Refused> {
+    let unread =
+        |cause, error: crate::Error| Refused::new(cause, &[("detail", &error.to_string())], 2);
+    let settings = validate::entry::resolve_at(repo, flags)
+        .map_err(|error| unread("validation-settings-unreadable", error))?;
+    let base = if settings.private_env {
+        remote_base(scope_paths_cli, &settings)
+            .map_err(|error| unread("base-settings-unreadable", error))?
+    } else {
+        None
+    };
+    let (effective, source) = match base {
+        Some(base) => (
+            validate::launch_base_settings(&settings, &base)
+                .map_err(|error| unread("base-settings-unreadable", error))?,
+            None,
+        ),
+        None => (
+            settings.validate,
+            settings.private_env.then_some("checkout"),
+        ),
+    };
+    let delivery = effective
+        .delivery()
+        .map_err(|error| unread("validation-settings-unreadable", error))?;
+    Ok((
+        delivery == Delivery::Pr && Declaration::of(&effective).gates_publication(),
+        source,
+    ))
+}
+
+/// The branch the worktree starts from, as the local tracking refs last read it.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the launch reads the existing offline base resolver through the one runner"
+)]
+fn remote_base(scope_paths_cli: &Path, settings: &Settings) -> crate::Result<Option<String>> {
+    const BASE_BRANCH: &str = "WORKTREE_DEFAULT_BRANCH";
+    let project = &settings.roots.project;
+    let sibling = arm_cli(scope_paths_cli).with_file_name("../../orch/scripts/resolve-base-branch");
+    let resolver = if sibling.is_file() {
+        sibling
+    } else {
+        crate::watch::overseer::scripts_dir(project).join("resolve-base-branch")
+    };
+    if !resolver.is_file() {
+        return Ok(None);
+    }
+    let keys = shared_settings::Keys {
+        read: &[&[BASE_BRANCH]],
+        load: &[],
+    };
+    let environment = std::env::vars_os().collect::<Vec<_>>();
+    let values = shared_settings::layered(project, &environment, settings.private_env, &keys)?;
+    let configured = OsStr::new(values.get(BASE_BRANCH).unwrap_or_default());
+    let command = host::run_tagged_in(
+        TAG,
+        "resolve-base-branch",
+        &resolver,
+        "launch-base",
+        &[&project.display().to_string()],
+        host::Place {
+            cwd: None,
+            env: &[(BASE_BRANCH, configured)],
+        },
+        READ,
+    )?;
+    let branch = host::stdout_text(&command);
+    if !command.status.success() || branch.trim().is_empty() {
+        return Ok(None);
+    }
+    let reference = format!("refs/remotes/origin/{}", branch.trim());
+    validate::git(
+        project,
+        "launch-base-ref",
+        &["show-ref", "--verify", "--hash", "--", &reference],
+        &mut String::new(),
+    )
+    .map(|answer| answer.map(|sha| sha.trim_end().to_owned()))
 }
 
 /// Whether a merged change's class is wider than the cycle it launched at,
