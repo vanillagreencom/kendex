@@ -285,7 +285,8 @@ pub(super) fn stop_effect(
             if provider && let Err((cause, fields)) = close.guard_hosted(run, &mut operation) {
                 return Ok(close.refuse_or_hold(operation, cause, fields));
             }
-            if provider_reads_gone(close.ground, &lane)
+            if close.progress.close.is_none()
+                && provider_reads_gone(close.ground, &lane)
                 && let Err((cause, fields)) = close.hosted_gone(run)
             {
                 return Ok(close.refuse_or_hold(operation, cause, fields));
@@ -759,11 +760,9 @@ impl CloseProgress<'_> {
 }
 
 fn close_progress<'a>(members: &LaneMembers, intent: &'a Intent) -> CloseProgress<'a> {
-    let Some(prior) = intent
-        .observation
-        .as_ref()
-        .filter(|_| members.close_attempt.is_some())
-    else {
+    let Some(prior) = intent.observation.as_ref().filter(|observation| {
+        members.close_attempt.is_some() || observation["close_out"] == super::CLOSE_PROVIDER_ABSENT
+    }) else {
         return CloseProgress::default();
     };
     CloseProgress {
@@ -1245,17 +1244,6 @@ impl<'a> Close<'a> {
                 observation["cause"] = json!(cause);
             }
         }
-        self.finish_delivery(operation, observation, |operation, observation| {
-            self.judged(operation, observation)
-        })
-    }
-
-    fn finish_delivery<'op>(
-        &self,
-        mut operation: LaneOperation<'op>,
-        mut observation: Value,
-        judge: impl FnOnce(LaneOperation<'op>, Value) -> EffectOutcome,
-    ) -> Result<EffectOutcome> {
         // What the branch release leaves holds nothing: a branch it could
         // not delete stays on origin, named.
         let mut unmerged = Vec::new();
@@ -1283,7 +1271,7 @@ impl<'a> Close<'a> {
         if self.cycle.is_some() {
             observation["base"] = json!(operation.follow_base());
         }
-        let mut outcome = judge(operation, observation);
+        let mut outcome = self.judged(operation, observation);
         // Told once, by the run that ends the close.
         if outcome.ended() && !unmerged.is_empty() {
             let posted = self.tell_unmerged(&unmerged);
@@ -1300,7 +1288,10 @@ impl<'a> Close<'a> {
         observation: &mut Value,
     ) -> Result<bool> {
         self.progress.carry(observation);
-        let asked = if self.mail_guard && !self.progress.mail_drained {
+        let asked = if self.mail_guard
+            && !self.progress.mail_drained
+            && self.progress.close.is_none()
+        {
             let mut asked = match operation.failed_launch_close(self.lane) {
                 Ok(asked) => asked,
                 Err(unread) => {
@@ -1799,8 +1790,8 @@ fn reconcile_observation(item: &str, mut observation: Value) -> Value {
 /// start is an identity change, confirmed on the second independent reading
 /// where no pane stands. A recorded pane present is `unconfirmed`, which a
 /// repeated close closes through the pane route. A reconcile of a lane that
-/// still holds its set stops and closes nothing; it can finish delivery
-/// once a listing proves hosted teardown. A lane moved under
+/// still holds its set stops and closes nothing. Hosted absence answers
+/// teardown, but only a foreground close can finish delivery. A lane moved under
 /// the intent retries on the recorded set alone, stopping its standing
 /// processes by token and closing its own panes.
 pub(super) fn reconcile_close(
@@ -1919,15 +1910,35 @@ pub(super) fn reconcile_close(
             return Ok(hold(operation, observation));
         }
         if closes_sandbox {
-            if !matches!(
-                observe_sandbox_listing(run, &mut operation, &lane, listings),
-                Ok(None)
-            ) {
+            let background = listings.is_some();
+            let absent = !background && super::close_waits_for_watch(intent)
+                || matches!(
+                    observe_sandbox_listing(run, &mut operation, &lane, listings),
+                    Ok(None)
+                );
+            if !absent {
                 observation["close_out"] = json!("owed");
                 return Ok(hold(operation, observation));
             }
-            hosted_absent(&mut operation, &lane, &mut observation);
-            progress.carry(&mut observation);
+            let recorded = read_intent(run.engine.path, &intent.id)?;
+            let owing = recorded
+                .obligations
+                .as_ref()
+                .is_none_or(|set| !set.standing.is_empty())
+                || LaneObligationRecord::of(run.engine.path, &recorded)?
+                    .is_some_and(|set| !set.standing.is_empty());
+            if owing {
+                observation["stop"] = json!("pending");
+            } else if background {
+                observation["close_out"] = json!(super::CLOSE_WAITS_FOR_WATCH);
+            }
+            if !background {
+                // The normal stop effect consumes the receipt without
+                // asking the provider to close again.
+                hosted_absent(&mut operation, &lane, &mut observation);
+                observation["close_out"] = json!(super::CLOSE_PROVIDER_ABSENT);
+            }
+            return Ok(hold(operation, observation));
         }
         let launches = launch_intents_of(run.engine.path, item)?;
         remove_local_grant_files(
@@ -1938,32 +1949,12 @@ pub(super) fn reconcile_close(
             &launches,
             &mut observation,
         )?;
-        let judge = |operation: LaneOperation, observation| {
-            let mut outcome =
-                operation.settle(Word::Confirmed, reconcile_observation(item, observation));
-            if !outcome.ended() {
-                outcome.annotate("stop", json!("pending"));
-            }
-            outcome
-        };
-        if closes_sandbox {
-            // The read discharges are already durable. Leave delivery to the
-            // repeated close if a different handle or the worktree still stands.
-            let recorded = read_intent(run.engine.path, &intent.id)?;
-            if recorded
-                .obligations
-                .as_ref()
-                .is_none_or(|set| !set.standing.is_empty())
-                || LaneObligationRecord::of(run.engine.path, &recorded)?
-                    .is_some_and(|set| !set.standing.is_empty())
-            {
-                observation["stop"] = json!("pending");
-                return Ok(hold(operation, observation));
-            }
-            let close = Close::new(run, intent, &lane, &members, overseer, &launches, None);
-            return close.finish_delivery(operation, observation, judge);
+        let mut outcome =
+            operation.settle(Word::Confirmed, reconcile_observation(item, observation));
+        if !outcome.ended() {
+            outcome.annotate("stop", json!("pending"));
         }
-        Ok(judge(operation, observation))
+        Ok(outcome)
     };
     // The harness is the set's, by role, never the lane's launch record.
     match operation.engine_ref().harness_identity() {
