@@ -4123,10 +4123,11 @@ fn herdr_copilot_overseer_keeps_its_usage_compaction_and_reserve_checks() {
         &tools.join("git"),
         &format!(
             r#"#!/bin/sh
-if [ -n "${{FIXTURE_SETTINGS_CALLS:-}}" ] && [ "$#" -eq 4 ] &&
-    [ "$1" = -C ] && [ "$3" = rev-parse ]; then
-  case "$4" in
-    --show-toplevel|--git-common-dir) printf '%s\n' "$4" >>"$FIXTURE_SETTINGS_CALLS" ;;
+if [ -n "${{FIXTURE_SETTINGS_CALLS:-}}" ] && [ "$1" = -C ] &&
+    [ "$3" = rev-parse ]; then
+  case "$#:${{4:-}}:${{5:-}}" in
+    5:--show-toplevel:--git-common-dir) printf '%s\n' roots >>"$FIXTURE_SETTINGS_CALLS" ;;
+    4:--show-toplevel:|4:--git-common-dir:) printf '%s\n' "$4" >>"$FIXTURE_SETTINGS_CALLS" ;;
   esac
 fi
 exec {git} "$@"
@@ -4315,7 +4316,7 @@ done
     fs::remove_file(mailbox.join("handoff-told")).unwrap();
     assert_eq!(
         fs::read_to_string(reached_settings).unwrap(),
-        "--show-toplevel\n--git-common-dir\n",
+        "roots\n",
         "a finished tool call reloads its binding's settings"
     );
     let measured = fs::read(&recorded).unwrap();
@@ -4344,7 +4345,7 @@ done
     assert_eq!(fs::read(&recorded).unwrap(), measured);
     assert_eq!(
         fs::read_to_string(probes.join(step.get().to_string()).join("settings-calls")).unwrap(),
-        "--show-toplevel\n--git-common-dir\n",
+        "roots\n",
         "a pending reading reloads its binding's settings"
     );
     fs::remove_file(&pending).unwrap();

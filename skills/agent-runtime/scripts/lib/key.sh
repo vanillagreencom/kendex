@@ -45,15 +45,24 @@
 # argument order, in one process, so a key costs a few processes per crate
 # rather than several per input.
 if command -v sha256sum >/dev/null 2>&1; then
-  agent_runtime_digest() { sha256sum | cut -d' ' -f1; }
-  agent_runtime_digest_files() { sha256sum "$@"; }
+  agent_runtime_hash_command=(sha256sum)
 elif command -v shasum >/dev/null 2>&1; then
-  agent_runtime_digest() { shasum -a 256 | cut -d' ' -f1; }
-  agent_runtime_digest_files() { shasum -a 256 "$@"; }
+  agent_runtime_hash_command=(shasum -a 256)
 else
-  agent_runtime_digest() { return 127; }
-  agent_runtime_digest_files() { return 127; }
+  agent_runtime_hash_command=()
 fi
+
+agent_runtime_digest() {
+  local row
+  [ -n "${agent_runtime_hash_command[0]:-}" ] || return 127
+  row="$("${agent_runtime_hash_command[@]}")" || return "$?"
+  printf '%s\n' "${row%% *}"
+}
+
+agent_runtime_digest_files() {
+  [ -n "${agent_runtime_hash_command[0]:-}" ] || return 127
+  "${agent_runtime_hash_command[@]}" "$@"
+}
 
 agent_runtime_cache() {
   printf '%s\n' "${AGENT_RUNTIME_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/kendex/agent-runtime}"
@@ -387,7 +396,7 @@ agent_runtime_path_dependencies() { # RUNTIME_DIR
 # agent_runtime_manifest RUNTIME_DIR PREFIX prints the manifest lines of
 # RUNTIME_DIR and its path dependencies, each path under PREFIX.
 agent_runtime_manifest() { # RUNTIME_DIR PREFIX
-  local dir="$1" prefix="$2" rel paths digests deps dep
+  local dir="$1" prefix="$2" rel paths digests row deps dep
   local -a inputs
   [ -f "$dir/Cargo.toml" ] && [ -f "$dir/Cargo.lock" ] && [ -d "$dir/src" ] ||
     refuse inputs-missing "runtime=$dir"
@@ -404,7 +413,17 @@ $paths
 EOF
   digests="$(cd -- "$dir" && agent_runtime_digest_files "${inputs[@]}")" || refuse inputs-unreadable "runtime=$dir"
   [ "$(printf '%s\n' "$digests" | wc -l)" -eq "${#inputs[@]}" ] || refuse inputs-unreadable "runtime=$dir"
-  printf '%s\n' "$digests" | awk -v prefix="$prefix" '{ print prefix substr($0, 67) " " substr($0, 1, 64) }'
+  case "$prefix" in
+    *\\*)
+      # A backslash in a declared dependency prefix keeps awk's -v escape rules.
+      awk -v prefix="$prefix" '{ print prefix substr($0, 67) " " substr($0, 1, 64) }' <<<"$digests"
+      ;;
+    *)
+      while IFS= read -r row; do
+        printf '%s%s %s\n' "$prefix" "${row:66}" "${row:0:64}"
+      done <<<"$digests"
+      ;;
+  esac
   deps="$(agent_runtime_path_dependencies "$dir")" || refuse manifest-unreadable "path=$dir/Cargo.toml"
   while IFS= read -r dep; do
     [ -n "$dep" ] || continue

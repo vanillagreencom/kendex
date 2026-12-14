@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Output;
 use std::time::Duration;
 
 use crate::Harness;
@@ -43,6 +44,7 @@ pub const SETTINGS_FILES: [&str; 2] = ["kendex.settings.toml", ".kendex/settings
 /// directory are read under.
 pub const HOME_KEY: &str = "HOME";
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
+const GIT_NOT_A_REPOSITORY: &str = "fatal: not a git repository";
 
 // The engine's keys.
 /// The tmux session every harness window opens in.
@@ -1043,17 +1045,12 @@ pub fn layered(
 /// directory outside any repository is its own root, as the shell
 /// `git rev-parse --show-toplevel || pwd` takes it.
 pub fn roots(cwd: &Path) -> Result<Roots> {
-    let cwd_text = cwd.display().to_string();
-    let Some(toplevel) = git_line(&cwd_text, "toplevel", &["--show-toplevel"])? else {
+    let Some((project, common_dir)) = git_checkout_paths(&cwd.display().to_string())? else {
         return Ok(Roots {
             project: cwd.to_path_buf(),
             common: cwd.to_path_buf(),
         });
     };
-    let project = PathBuf::from(toplevel);
-    let common_dir = git_line(&cwd_text, "common-dir", &["--git-common-dir"])?
-        .map(PathBuf::from)
-        .unwrap_or_else(|| project.join(".git"));
     // As the mailbox's common root: a common dir named `.git` is a
     // checkout's own, whose parent is the main checkout; anything else is
     // this toplevel.
@@ -1071,19 +1068,79 @@ pub fn roots(cwd: &Path) -> Result<Roots> {
     Ok(Roots { project, common })
 }
 
+fn git_checkout_paths(cwd: &str) -> Result<Option<(PathBuf, PathBuf)>> {
+    if let Ok(output) = git_rev_parse(
+        cwd,
+        "checkout-paths",
+        &["--show-toplevel", "--git-common-dir"],
+    ) {
+        if output.status.success() {
+            if let Some(paths) = batched_checkout_paths(&output) {
+                return Ok(Some(paths));
+            }
+        } else if output.stdout.is_empty()
+            && host::stderr_text(&output).starts_with(GIT_NOT_A_REPOSITORY)
+        {
+            // Git failed discovery before it could answer the first flag.
+            return Ok(None);
+        }
+    }
+    let Some(toplevel) = git_line(cwd, "toplevel", &["--show-toplevel"])? else {
+        return Ok(None);
+    };
+    let project = PathBuf::from(toplevel);
+    let common_dir = git_line(cwd, "common-dir", &["--git-common-dir"])?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| project.join(".git"));
+    Ok(Some((project, common_dir)))
+}
+
+fn batched_checkout_paths(output: &Output) -> Option<(PathBuf, PathBuf)> {
+    if !output.stderr.is_empty() || output.stdout.contains(&0) {
+        return None;
+    }
+    // A path containing LF adds a row. Let the single-path reads handle
+    // those paths and retain their original diagnostics on any Git failure.
+    let text = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .strip_suffix('\n')?;
+    let (toplevel, common_dir) = text.split_once('\n')?;
+    let project = PathBuf::from(toplevel);
+    if !project.is_absolute() || common_dir.is_empty() || common_dir.contains('\n') {
+        return None;
+    }
+    Some((project, PathBuf::from(common_dir)))
+}
+
 /// One line of `git -C cwd rev-parse ARG`, or `None` where `cwd` is in no
 /// repository, git's one answer this reads as an absence.
+fn git_line(cwd: &str, operation: &'static str, args: &[&str]) -> Result<Option<String>> {
+    let output = git_rev_parse(cwd, operation, args)?;
+    if output.status.success() {
+        return Ok(Some(host::stdout_text(&output)));
+    }
+    let err = host::stderr_text(&output);
+    if err.starts_with(GIT_NOT_A_REPOSITORY) {
+        return Ok(None);
+    }
+    Err(Error::External {
+        program: "git",
+        operation,
+        cause: err,
+    })
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the settings reader runs git for the checkout roots it resolves, no effect on a session"
 )]
-fn git_line(cwd: &str, operation: &'static str, args: &[&str]) -> Result<Option<String>> {
+fn git_rev_parse(cwd: &str, operation: &'static str, args: &[&str]) -> Result<Output> {
     let mut full = vec!["-C", cwd, "rev-parse"];
     full.extend_from_slice(args);
     // git's "not a git repository" is read by its words, which a translated
     // git words otherwise: the C locale outranks `LANGUAGE` too.
     let c_locale = [("LC_ALL", std::ffi::OsStr::new("C"))];
-    let output = host::run_tagged_in(
+    host::run_tagged_in(
         "settings",
         "git",
         Path::new("git"),
@@ -1094,19 +1151,7 @@ fn git_line(cwd: &str, operation: &'static str, args: &[&str]) -> Result<Option<
             env: &c_locale,
         },
         GIT_TIMEOUT,
-    )?;
-    if output.status.success() {
-        return Ok(Some(host::stdout_text(&output)));
-    }
-    let err = host::stderr_text(&output);
-    if err.starts_with("fatal: not a git repository") {
-        return Ok(None);
-    }
-    Err(Error::External {
-        program: "git",
-        operation,
-        cause: err,
-    })
+    )
 }
 
 /// A file's text under a checkout's root, or `None` where the checkout
