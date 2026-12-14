@@ -1151,6 +1151,55 @@ pub fn in_flight<'a>(fleet: &'a FleetState, item: &str) -> crate::error::Result<
     }
 }
 
+/// The lane a held close's intent names, read at any status: a stopped or
+/// parked lane still owes its close.
+pub enum HeldLane<'a> {
+    /// The lane still holds the attempt the intent recorded.
+    Current(&'a Lane),
+    /// A later attempt holds the lane; the close is not this watch's to resume.
+    Moved,
+    /// The done-cleanup route owns whatever a done lane left.
+    Done,
+}
+
+pub fn held_lane<'a>(
+    fleet: &'a FleetState,
+    intent: &agent_runtime::intent::Intent,
+    members: &LaneMembers,
+) -> crate::error::Result<HeldLane<'a>> {
+    let item = intent.target.as_str();
+    let mut lanes = fleet.lanes.iter().filter(|l| l.item == item);
+    let lane = match (lanes.next(), lanes.next()) {
+        (Some(lane), None) => lane,
+        (None, _) => return Err(lane_refused("lane-missing", &[("item", item)])),
+        (Some(_), Some(_)) => return Err(lane_refused("lane-ambiguous", &[("item", item)])),
+    };
+    // Before the attempt check: a done lane's status no longer matches the
+    // attempt its close recorded.
+    if lane.status == LaneStatus::Done {
+        return Ok(HeldLane::Done);
+    }
+    let phase = crate::ops::cycle::phase_window(lane, &fleet.fleet_log);
+    Ok(if holds_attempt(members, lane, phase) {
+        HeldLane::Current(lane)
+    } else {
+        HeldLane::Moved
+    })
+}
+
+/// Whether `lane` still holds the attempt a held close recorded: the close
+/// verb's own `lane-moved` judgement, so the watch asks no close it refuses.
+pub(crate) fn holds_attempt(
+    members: &LaneMembers,
+    lane: &Lane,
+    phase: Option<crate::ops::cycle::PhaseWindow>,
+) -> bool {
+    members.close_attempt.as_ref().map_or_else(
+        || members.lane_since == lane.session_since,
+        |attempt| attempt.matches(lane, phase),
+    )
+}
+
 /// `lane status --item`. The lane is the item's one in-flight record; its
 /// host is read as the observation duty reads it, so a host whose
 /// capability line cannot be read, or whose kind judges no status, leaves
@@ -1370,7 +1419,17 @@ pub fn fleet_watch_state_dir(claim_store: &Path, fleet_path: &Path) -> PathBuf {
     watch_state_dir(claim_store).join(fleet_watch_key(fleet_dir))
 }
 
-impl Pass<'_> {
+/// The fleet a watch's lane effects act on, and the claim store its lane
+/// files sit beside: what every close and relaunch checks before it acts,
+/// whether a lanes pass or the reconcile's resume asks it.
+#[derive(Clone, Copy)]
+pub(super) struct EffectFleet<'a> {
+    pub state_dir: &'a Path,
+    pub fleet_path: &'a Path,
+    pub claim_store: &'a Path,
+}
+
+impl EffectFleet<'_> {
     pub(super) fn lane_files_dir(&self) -> PathBuf {
         fleet_watch_state_dir(self.claim_store, self.fleet_path)
     }
@@ -1395,7 +1454,7 @@ impl Pass<'_> {
         Ok(())
     }
 
-    fn require_recovery_fleet(&self, lane: &Lane) -> Result<(), String> {
+    pub(super) fn require_recovery_fleet(&self, lane: &Lane) -> Result<(), String> {
         self.require_effect_fleet()?;
         let shared = watch_state_dir(self.claim_store);
         match hosted::legacy_close_hold(shared, lane).or_else(|| self.legacy_relaunch_hold(lane)) {
@@ -1403,9 +1462,19 @@ impl Pass<'_> {
             None => Ok(()),
         }
     }
+}
+
+impl Pass<'_> {
+    pub(super) fn effect_fleet(&self) -> EffectFleet<'_> {
+        EffectFleet {
+            state_dir: self.state_dir,
+            fleet_path: self.fleet_path,
+            claim_store: self.claim_store,
+        }
+    }
 
     fn pending_relaunch(&self, lane: &str) -> RelaunchPending {
-        let marker = wall::relaunch_marker_path(&self.lane_files_dir(), lane);
+        let marker = wall::relaunch_marker_path(&self.effect_fleet().lane_files_dir(), lane);
         relaunch_pending(&marker, self.settings.prepare, self.now)
     }
 }
@@ -1505,7 +1574,11 @@ pub(super) fn observe_with_runner(
             }
         }
     }
-    hosted::prune_close_markers(&pass.lane_files_dir(), &pass.fleet.lanes, &mut out);
+    hosted::prune_close_markers(
+        &pass.effect_fleet().lane_files_dir(),
+        &pass.fleet.lanes,
+        &mut out,
+    );
     hosted::complete_parks(pass, &mut out);
     let sockets = match pass
         .fleet
@@ -1521,7 +1594,7 @@ pub(super) fn observe_with_runner(
     let observed: Vec<Observed> = in_flight
         .iter()
         .filter_map(|lane| {
-            if let Some(cause) = pass.legacy_relaunch_hold(lane) {
+            if let Some(cause) = pass.effect_fleet().legacy_relaunch_hold(lane) {
                 fail(&mut out, cause);
                 walls.push(WallObservation {
                     item: lane.item.clone(),
@@ -2577,7 +2650,7 @@ fn restart_exited(obs: &Observed, pass: &Pass, out: &mut Produced) {
     if let Some(halt) = halt_reason(obs, pass) {
         return refused_as(out, &halt.mark, &halt.reason);
     }
-    if let Err(cause) = pass.require_recovery_fleet(obs.lane) {
+    if let Err(cause) = pass.effect_fleet().require_recovery_fleet(obs.lane) {
         return refused(out, &cause);
     }
     let RecordRelaunch {
@@ -3654,7 +3727,7 @@ fn relaunch_request(
     exclude: Option<&str>,
     pass: &Pass,
 ) -> Result<Recovery, String> {
-    pass.require_recovery_fleet(lane)?;
+    pass.effect_fleet().require_recovery_fleet(lane)?;
     let mut moved = lane.clone();
     moved.model.clone_from(&to.model);
     moved.effort.clone_from(&to.effort);
@@ -3791,7 +3864,7 @@ fn start_recovery(
     {
         return Err(cause);
     }
-    let marker = wall::relaunch_marker_path(&pass.lane_files_dir(), lane);
+    let marker = wall::relaunch_marker_path(&pass.effect_fleet().lane_files_dir(), lane);
     let log = wall::relaunch_log_path(pass.state_dir, &obs.lane.item);
     if let Err(e) = wall::write_relaunch_marker(&marker, &obs.lane.item, pass.now, &log) {
         return Err(format!(

@@ -560,7 +560,9 @@ pub struct ClosingMail {
 
 /// The mail a close's observation carries ([`ClosingMail`]) said as the
 /// duty says a lane's drain, and the lane's cursor moved past it, so no
-/// later read says it again. An observation with no `mail` says nothing.
+/// later read says it again. An older snapshot without the positions a
+/// partial replay needs says only `closing-mail-position-unread` and leaves
+/// the cursor. An observation with no `mail` says nothing.
 pub fn closing_mail(
     item: &str,
     observation: Option<&serde_json::Value>,
@@ -568,20 +570,42 @@ pub fn closing_mail(
     events: &mut Vec<Event>,
     changes: &mut Vec<Change>,
 ) {
-    let Some(mail) = observation
+    let Some(mut mail) = observation
         .and_then(|o| o.get("mail"))
         .and_then(|m| serde_json::from_value::<ClosingMail>(m.clone()).ok())
     else {
         return;
     };
     let cursor = MailCursor::parse(baseline.get(LANE_MAIL, item));
+    let replaced = replaced(cursor.announced, &cursor.first, mail.count, &mail.first);
+    let prior = if replaced { 0 } else { cursor.announced };
+    if prior >= mail.count {
+        return;
+    }
+    if prior != 0 {
+        // Old drains omitted positions and filtered answered asks. Keep
+        // the saved mail and cursor intact when their overlap is unknown.
+        if mail
+            .envelopes
+            .iter()
+            .any(|envelope| envelope.line.is_none())
+        {
+            events.push(Event::Tail(format!(
+                "closing-mail-position-unread item={item} cursor={prior} count={} saved=close-observation",
+                mail.count
+            )));
+            return;
+        }
+        mail.envelopes
+            .retain(|envelope| envelope.line.is_some_and(|line| line > prior));
+    }
     let mut turn = Turn::default();
     turn.say_lane(
         baseline,
         item,
         &Read {
-            prior: cursor.announced,
-            replaced: replaced(cursor.announced, &cursor.first, mail.count, &mail.first),
+            prior,
+            replaced,
             count: mail.count,
             first: &mail.first,
             envelopes: &mail.envelopes,
@@ -1794,6 +1818,30 @@ mod tests {
         closing_mail("KEN-1", Some(&none), &baseline, &mut events, &mut changes);
         closing_mail("KEN-1", None, &baseline, &mut events, &mut changes);
         assert!(events.is_empty() && changes.is_empty());
+
+        for (cursor, ambiguous) in [("2 a-1", true), ("3 a-1", false), ("4 a-1", false)] {
+            let mut baseline = Baseline::default();
+            baseline.apply(Change::Set {
+                kind: LANE_MAIL.to_owned(),
+                identity: "KEN-1".to_owned(),
+                value: cursor.to_owned(),
+            });
+            let mut events = Vec::new();
+            closing_mail(
+                "KEN-1",
+                Some(&observation),
+                &baseline,
+                &mut events,
+                &mut changes,
+            );
+            assert!(changes.is_empty(), "{cursor}: {changes:?}");
+            if ambiguous {
+                assert!(matches!(events.as_slice(), [Event::Tail(line)] if
+                    line.starts_with("closing-mail-position-unread item=KEN-1 ")));
+            } else {
+                assert!(events.is_empty(), "{cursor}: {events:?}");
+            }
+        }
     }
 
     /// The rows' wire forms: a replacement is judged by its first id and

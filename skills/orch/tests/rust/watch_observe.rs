@@ -8498,7 +8498,9 @@ fn a_finished_hosted_lane_closes_when_only_post_merge_work_remains() {
     /// checklist, a carried item's state, the close-out stamp's attempt and
     /// pull request, how the tracker answers (`box-read-fails-once`: the
     /// close's box read fails on the first close, which leaves its intent
-    /// held), and the close mode asked, `None` where none is.
+    /// held), and the close mode asked, `None` where none is. `rebind`
+    /// rewrites the held close's recorded delivery after that failed read:
+    /// to another pull request, or to none.
     struct Row<'a> {
         case: &'a str,
         name: &'a str,
@@ -8508,6 +8510,7 @@ fn a_finished_hosted_lane_closes_when_only_post_merge_work_remains() {
         proof: (bool, u64),
         read: &'a str,
         exited: bool,
+        rebind: Option<Option<u64>>,
         expected: Option<Option<&'a str>>,
     }
     let with_branch = format!("{POST}- [ ] check branch\n");
@@ -8520,6 +8523,7 @@ fn a_finished_hosted_lane_closes_when_only_post_merge_work_remains() {
         proof: CURRENT,
         read: "ok",
         exited: false,
+        rebind: None,
         expected,
     };
     for row in [
@@ -8570,6 +8574,23 @@ fn a_finished_hosted_lane_closes_when_only_post_merge_work_remains() {
         Row {
             read: "box-read-fails-once",
             ..row("held close resumes", VERIFYING, POST, DEFAULT)
+        },
+        Row {
+            exited: true,
+            read: "box-read-fails-once",
+            ..row("exited held close resumes", VERIFYING, POST, DEFAULT)
+        },
+        Row {
+            exited: true,
+            read: "box-read-fails-once",
+            rebind: Some(Some(8)),
+            ..row("exited held other delivery", VERIFYING, POST, None)
+        },
+        Row {
+            exited: true,
+            read: "box-read-fails-once",
+            rebind: Some(None),
+            ..row("exited held no delivery", VERIFYING, POST, None)
         },
     ] {
         let case = row.case;
@@ -8742,10 +8763,15 @@ fn a_finished_hosted_lane_closes_when_only_post_merge_work_remains() {
                 .filter(|i| i["op"] == "close-resources" && i["target"] == ITEM)
                 .cloned()
                 .collect::<Vec<_>>();
+            let ground = if row.exited {
+                json!({"ground": "exited"})
+            } else {
+                json!({"ground": "ended", "source": "merged"})
+            };
             assert!(
                 held.len() == 1
                     && held[0]["checklist_pending"] == true
-                    && held[0]["close"] == json!({"ground": "ended", "source": "merged"}),
+                    && held[0]["close"] == ground,
                 "{case}: {held:?}, {:?}",
                 lines(&observed)
             );
@@ -8755,6 +8781,28 @@ fn a_finished_hosted_lane_closes_when_only_post_merge_work_remains() {
                 "{case}: {:?}",
                 lines(&observed)
             );
+            if let Some(pr) = row.rebind {
+                let mut stored = fleet.runner.fleet();
+                let intent = stored["intents"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|i| i["op"] == "close-resources" && i["target"] == ITEM)
+                    .unwrap();
+                if let Some(pr) = pr {
+                    intent["held_delivery"]["proof"]["key"]["pr"] = json!(pr);
+                    intent["box_check_delivery"]["pr"] = json!(pr);
+                    intent["close_attempt"]["authorization"]["delivery"]["pr"]["pr"] = json!(pr);
+                    intent["cycle"]["cycle"]["pr"] = json!(pr);
+                } else {
+                    let members = intent.as_object_mut().unwrap();
+                    for member in ["held_delivery", "box_check_delivery", "cycle"] {
+                        members.remove(member);
+                    }
+                    intent["close_attempt"]["authorization"] = json!({"basis": "independent"});
+                }
+                fleet.runner.write_fleet(&stored);
+            }
             issues["graphql BoxItem"] = box_item;
             std::fs::write(&replies, issues.to_string()).unwrap();
             std::fs::remove_file(&asked).unwrap();
@@ -8821,6 +8869,16 @@ fn a_finished_hosted_lane_closes_when_only_post_merge_work_remains() {
                 !closed && !asked.exists() && pending.is_some(),
                 "{case}: {said:?}, pending={pending:?}"
             );
+            if row.rebind.is_some() {
+                let stored = fleet.runner.fleet();
+                assert!(
+                    stored["intents"].as_array().unwrap().iter().any(|i| i["op"]
+                        == "close-resources"
+                        && i["target"] == ITEM
+                        && matches!(i["outcome"].as_str(), Some("not-started" | "unconfirmed"))),
+                    "{case}: {stored}"
+                );
+            }
             assert_eq!(lane.status, state::LaneStatus::Running, "{case}");
             assert_eq!(
                 said.iter().any(|line| line.starts_with("close-out-owed ")),

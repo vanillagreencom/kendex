@@ -426,6 +426,13 @@ pub fn close_lane(
     let open_intent = intents.iter().find(|intent| {
         intent.open() && intent.op == agent_runtime::intent::EffectOp::CloseResources
     });
+    let watch_resume = r.identity.watch_resume.as_deref();
+    // The watch names the intent its reconcile read. One since settled or
+    // replaced is not that close's to resume.
+    if watch_resume.is_some() && !open_intent.is_some_and(|i| super::close_resumes(i, watch_resume))
+    {
+        return Err(refused("watch-resume-stale", &[("item", &r.item)]));
+    }
     let terminal_retry = if r.mode == CloseMode::IfTerminal {
         open_intent
             .map(|intent| state::LaneMembers::of(path, intent))
@@ -453,11 +460,16 @@ pub fn close_lane(
             return Ok(closed);
         }
         CloseMode::IfTerminal => {
-            let state = verdict(&read, &lane, &who, true, assignment)?;
-            if state == TerminalState::Open {
-                return Err(refused("item-open", &[("item", &r.item)]));
+            // The watch's resume of an admitted close whose sandbox is gone
+            // retries its recorded ground, not a new terminal close of the
+            // tracker item.
+            if watch_resume.is_none() {
+                let state = verdict(&read, &lane, &who, true, assignment)?;
+                if state == TerminalState::Open {
+                    return Err(refused("item-open", &[("item", &r.item)]));
+                }
+                prechecked = Some(state);
             }
-            prechecked = Some(state);
             CloseKind::Full
         }
         CloseMode::Close => CloseKind::Full,

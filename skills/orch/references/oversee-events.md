@@ -603,7 +603,7 @@ Keep no stall count per repository. A fleet whose cloud lanes keep stalling drop
 
 `EVENT cloud-stall-closed [ITEM] directive_age=[SECONDS]`: a stalled cloud lane left its directive unanswered past `ORCH_CLOUD_STALL_MINUTES` with nothing pushed, and the watch closed it through the runtime close. Its `lane-closed` line, with the archive line, comes first. The fleet-log `close` row names the send's result, the CLI's words and the credit reading from `directive_send`.
 
-The watch asks for a close once per lane, by a marker `lane-close.[ITEM]` under its own state directory.
+The watch asks for a close once per lane, by a marker `lane-close.[ITEM]` under its own state directory. One close asks again under a standing marker: the reconcile duty's resume of a held close whose intent reads `close_out: waits-for-watch` takes over a marker of the same launch. It keeps that marker whatever it answers, so no other close asks the provider again. A marker that names no launch, or another launch, still stops that resume with `lane-close-unconfirmed`.
 
 A marker beside a lane whose record still reads open is a close the watch cannot confirm. Each pass, the duty's failure line then says `lane-close-unconfirmed item=[ITEM] marker=[PATH]`. Verify the earlier close and its owning launch before settling it and removing the named marker, including a marker shared across fleets before refresh.
 
