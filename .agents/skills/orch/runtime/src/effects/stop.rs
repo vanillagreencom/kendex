@@ -1582,8 +1582,10 @@ fn owes_close_out(ground: Option<&CloseGround>, lane: &Lane) -> bool {
 
 /// Whether the close's effect asks the provider's stop: a lane that exits
 /// in its window ([`Lane::exits_in_window`]), on any ground but a
-/// host-absent close, which has no host to ask. A hosted merge close also
-/// stops through the effect, after the transition binds the proven attempt.
+/// host-absent close, which has no host to ask. A hosted `ended` close also
+/// stops through the effect, a viewer's and any other lane's alike, since
+/// no stop on this machine reaches a harness its sandbox runs; a merge
+/// close asks it after the transition binds the proven attempt.
 /// A hosted viewer's no-landing close stops the harness its window never
 /// ran, leaving the sandbox standing. Its terminal close stops that harness
 /// too, since no stop on this machine reaches it and a provider may refuse
@@ -1597,8 +1599,8 @@ pub(super) fn provider_stops(ground: Option<&CloseGround>, lane: &Lane) -> bool 
             Some(CloseGround::Terminal { .. }) => lane.status != LaneStatus::Parked,
             _ => false,
         };
-    let merged = lane.provider_hosted() && ground.is_some_and(CloseGround::merged);
-    (lane.exits_in_window() || viewer || merged) && !ground.is_some_and(CloseGround::host_absent)
+    let ended = lane.provider_hosted() && matches!(ground, Some(CloseGround::Ended { .. }));
+    (lane.exits_in_window() || viewer || ended) && !ground.is_some_and(CloseGround::host_absent)
 }
 
 /// Whether the close's effect needs a hosted viewer's harness read gone
