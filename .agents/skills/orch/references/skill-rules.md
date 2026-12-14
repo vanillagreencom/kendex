@@ -469,11 +469,15 @@ Every lane brief also closes on the unattended words, `runtime/src/watch/unatten
 A lane records a proposal as a tracker comment:
 
 1. Defer the proposal until its source PR merged or its source commit landed on the base branch. Post a review-born proposal only when it clears [finding-disposition.md § Filing bar](../../reviewer/references/finding-disposition.md#filing-bar).
-2. Resolve the lane's tracker. Write the comment to a file with the harness file tool.
+2. Resolve the lane's tracker. Write the comment to a file with the harness file tool. Include these lines:
    - Its first line is `Proposal: [TITLE]`.
-   - It also carries `Source: [SOURCE]`, either `Source PR: [OWNER/REPO#N]` or `Source commit: [LANDED_SHA]` for a direct push, `Priority: [1-4]`, `Reached by: [BEHAVIOR]`, `Reason: [WHY TRACKED WORK IS NEEDED]` and `Evidence: [REPOSITORY_PATH]`.
+   - `Source: [SOURCE]` carries the finding's kind. The sweep copies this value to `create_fields.source` and uses it to set `create_fields.review_born`.
+   - On a separate line, include exactly one source reference: `Source PR: [OWNER/REPO#N]` or, for a direct push, `Source commit: [LANDED_SHA]`.
+   - `Priority: [1-4]`
+   - `Reached by: [BEHAVIOR]`
+   - `Reason: [WHY TRACKED WORK IS NEEDED]`
+   - `Evidence: [REPOSITORY_PATH]` uses a semantic anchor, never a line number.
    - A `review`, `pr-comments` or `local-review` source at priority 2 also carries `Symptom: [OBSERVED_FAILURE]`.
-   - The evidence path uses a semantic anchor, never a line number.
    - After those lines, one plain paragraph states the person's problem and what the tracked work buys. Leave the machine fields unquoted and in place.
 3. Post it. Linear: `.agents/skills/linear/scripts/linear.sh comments create [ISSUE_ID] --body-file [PATH]`. GitHub: `gh issue comment [NUMBER] --repo [OWNER/REPO] --body-file [PATH]`.
 4. Send one `lane-mail notice` whose text is `Proposal comment: [TRACKER] [REPOSITORY|-] [ISSUE_ID] [COMMENT_ID_OR_URL]`. The overseer records that binding in the fleet log; an unbound comment is not a proposal.
