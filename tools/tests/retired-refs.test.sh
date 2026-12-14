@@ -27,7 +27,7 @@ git -C "$world" config maintenance.auto false
 printf '[retired.skills]\nretired-demo = ""\n\n[bundles.base]\nskills = ["live"]\n' >"$world/kendex.toml"
 printf '[skills.live]\nsource = "."\n' >"$world/kendex-local.toml"
 printf '[".agents/skills/live/SKILL.md"]\n' >"$world/.kendex-generated.json"
-printf -- '---\nname: live\ndependencies:\n  required: [other]\n---\n\n# Live\n' >"$world/skills/live/SKILL.md"
+printf -- '---\nname: live\ndependencies:\n  optional: [other]\n---\n\n# Live\n' >"$world/skills/live/SKILL.md"
 printf '#!/usr/bin/env bash\n# ---\n# name: h\n# requires-skills: [live]\n# ---\n' >"$world/hooks/h.sh"
 # shellcheck disable=SC2016 # literal fixture text
 printf 'cp -R "$catalog/skills/retired-demo/x" .agents/skills/retired-demo\n' >"$world/tools/fixture"
@@ -46,7 +46,7 @@ while IFS='|' read -r label plant expected; do
     bundle) printf '[bundles.old]\nskills = ["retired-demo"]\n' >>"$case_root/kendex.toml" ;;
     table) printf '[skills.retired-demo]\nsource = "."\n' >>"$case_root/kendex-local.toml" ;;
     skill-dependency)
-      sed 's/required: \[other\]/optional: [other, retired-demo]/' "$world/skills/live/SKILL.md" \
+      sed 's/optional: \[other\]/optional: [other, retired-demo]/' "$world/skills/live/SKILL.md" \
         >"$case_root/skills/live/SKILL.md" ;;
     hook-dependency)
       sed 's/requires-skills: \[live\]/requires-skills: [live, retired-demo]/' "$world/hooks/h.sh" \

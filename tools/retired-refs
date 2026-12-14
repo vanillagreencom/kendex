@@ -6,8 +6,8 @@ For each name under kendex.toml's [retired.skills], report every offence:
   inventory   a .kendex-generated.json row under such a directory
   manifest    a [skills.<name>] table, or a list member naming it, in
               kendex.toml outside [retired] or in kendex-local.toml
-  dependency  a required, optional or requires-skills list naming it in a
-              skill's or a hook's frontmatter
+  dependency  an optional or requires-skills list naming it in a skill's
+              or a hook's frontmatter
   reference   a repository-anchored path into skills/<name>/, or a GitHub
               blob or tree link to one, in any tracked file
 A path behind `/` or a variable is an install or fixture path: a consumer's
@@ -60,7 +60,7 @@ def members(value, where, name):
 
 # Frontmatter is the first block between two fence lines, after a hook's
 # shebang; its dependency lists are inline.
-LISTED = re.compile(r"^(?:#\s*)?\s*(required|optional|requires-skills)\s*:\s*\[([^\]]*)\]\s*$")
+LISTED = re.compile(r"^(?:#\s*)?\s*(optional|requires-skills)\s*:\s*\[([^\]]*)\]\s*$")
 
 
 def frontmatter_lists(root, tracked):
