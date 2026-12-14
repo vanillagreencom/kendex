@@ -22,7 +22,7 @@ const VALIDATE: &str = "validate";
 
 A run has no time limit: its executor ends it as stalled only after the start's quiet-secs with no output, no new process and no CPU work, and a wait then prints validate=FAILING cause=stalled step=STEP last-line=LINE. Poll defaults to 30 seconds; a detached start or a --wait call defaults to a 540-second budget, so one call fits under a harness's foreground call limit. --foreground (also --attached) keeps execution inside the caller's process tree and waits for the run's end; it takes no --budget.
 
-An admitted --run-id uses the runtime's declaration and base to resolve the mode. An ad-hoc start defaults to full. Every start but --reproduce and a docs-only snapshot asks whether required CI takes the change, at an open pull request's base or, before one opens, the resolved base branch; ORCH_PR_ORDER is no input. Range and ci requests require --base; full ignores a carried base with a notice. --reproduce forces fresh local work without CI admission or selector preview. --restack is a ci request for a clean restack. Add --restack-conflict to validate a restack after conflict resolution. See the Conflict resolution section in merge-pr-restack.md for local validation and handback.
+An admitted --run-id uses the runtime's declaration and base to resolve the mode. An ad-hoc start defaults to full. An ad-hoc start, one with no --run-id and no --reproduce, refuses queue-only-unadmitted route=--run-id before it records a run, whatever --validate-mode it names, where required merge-group CI takes the change and the classifier confirms queue-only policy on that target branch: the merge queue's run is the proof, and the round's admitted --run-id start defers to it (a clean restack starts --run-id ID --validate-mode ci --base origin/BASE --restack). A docs-only snapshot keeps its route. Every start but --reproduce and a docs-only snapshot asks whether required CI takes the change, at an open pull request's base or, before one opens, the resolved base branch; ORCH_PR_ORDER is no input. Range and ci requests require --base; full ignores a carried base with a notice. --reproduce forces fresh local work without CI admission or selector preview. --restack is a ci request for a clean restack. Add --restack-conflict to validate a restack after conflict resolution. See the Conflict resolution section in merge-pr-restack.md for local validation and handback.
 
 --resolve-mode with --base can execute the configured validate.selection_cmd for a preview and build repository tools before any validation run is recorded. With no selector configured, there is no selector command to run. Without --base, --resolve-mode reports the declared mode (range or full) without resolving a base or running the selector. The orch-runtime wrapper can build a missing matching runtime before it handles either form.
 
@@ -527,6 +527,9 @@ fn entry(
         let (text, exit) = files::wait(Path::new(&started.run_dir), budget, &SystemClock)?;
         return Ok(TextReply::new(text, exit));
     }
+    if !req.reproduce {
+        queue_route_unadmitted(&settings, &worktree, env)?;
+    }
     let started = standalone(
         &settings,
         &worktree,
@@ -541,6 +544,31 @@ fn entry(
     }
     let (text, exit) = files::wait(&started.dir, budget, &SystemClock)?;
     Ok(TextReply::new(text, exit))
+}
+
+/// Refuse a start no round admitted where required merge-group CI takes the
+/// whole branch on a queue-only target, whatever mode it names: the queue's
+/// run is that change's proof, and only the round's admitted start defers to
+/// it, where this start would repeat the queue's checks locally. Read as the
+/// admitted start reads it, before the start lock, so a refused start records
+/// nothing. The admission's class check keeps a docs-only snapshot's route.
+/// A start this lets through reads its own admission again under the lock:
+/// one more pull request and rules read per unadmitted start.
+fn queue_route_unadmitted(settings: &Settings, worktree: &Path, env: &Env) -> Result<()> {
+    let mut log = String::new();
+    let scratch = super::Scratch::new(env)?;
+    let branch = super::classify(settings, &scratch, worktree, None, "HEAD", &mut log)?;
+    // `preview_only` reads true only for a merge-group admission whose
+    // target the classifier confirms queue-only.
+    match super::ci_admission(settings, worktree, &branch, true, None, &mut log)? {
+        super::CiAdmission::Admitted {
+            preview_only: true, ..
+        } => Err(Error::Runtime(agent_runtime::Error::refused(
+            "queue-only-unadmitted",
+            &[("route", "--run-id")],
+        ))),
+        super::CiAdmission::Admitted { .. } | super::CiAdmission::Fallback(_) => Ok(()),
+    }
 }
 
 pub(crate) struct StandaloneStart {

@@ -5098,6 +5098,111 @@ fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories(
 }
 
 #[test]
+fn an_unadmitted_start_refuses_only_where_the_queue_takes_a_queue_only_change() {
+    // (case, target policy, rules, change, args, None for the refusal or the
+    // mode and verdict the kept start records)
+    for (case, queue_only, rules, change, args, kept) in [
+        ("default mode", true, "no-pr", "source.rs", &[][..], None),
+        (
+            "ci with base",
+            true,
+            "no-pr",
+            "source.rs",
+            &["--validate-mode", "ci", "--base", "origin/main"][..],
+            None,
+        ),
+        (
+            "reproduce",
+            true,
+            "no-pr",
+            "source.rs",
+            &["--reproduce"][..],
+            Some(("full", "pass")),
+        ),
+        (
+            "docs-only",
+            true,
+            "no-pr",
+            "notes.md",
+            &[][..],
+            Some(("docs", "pass")),
+        ),
+        (
+            "per-push",
+            false,
+            "no-pr",
+            "source.rs",
+            &[][..],
+            Some(("ci", "pending")),
+        ),
+        (
+            "uncovered",
+            true,
+            "no-pr-no-queue",
+            "source.rs",
+            &[][..],
+            Some(("full", "pass")),
+        ),
+    ] {
+        let w = World::new();
+        if queue_only {
+            w.base_with(&[("kendex.settings.toml", QUEUE_ONLY_SETTINGS)]);
+        }
+        let (path, replies, log) = ci_world(&w, rules);
+        if change.ends_with(".md") {
+            // The whole branch is the docs change alone.
+            move_ci_target(&replies, &w.base_with(&[]));
+        }
+        w.commit(change);
+        let extra = [
+            ("PATH", path.as_str()),
+            ("GH_FAKE_REPLIES", replies.as_str()),
+            ("GH_FAKE_LOG", log.as_str()),
+            ("GH_REPO", "o/r"),
+            ("ORCH_DELIVERY", "pr"),
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_CMD", "touch tmp/full"),
+            (
+                "DEV_VALIDATE_SELECTION_CMD",
+                r#"
+                    touch tmp/selector
+                    if [ "$DEV_VALIDATE_SCOPED" = true ]; then
+                        echo 'validate: lanes=fixture selection=subset'
+                    else
+                        echo selection=subset
+                    fi
+                "#,
+            ),
+        ];
+        let out = w.local(args, &extra);
+        let Some((mode, verdict)) = kept else {
+            assert_eq!(out.status.code(), Some(2), "{case}: {}", stderr(&out));
+            assert_eq!(
+                keyed(&out),
+                "validate: queue-only-unadmitted route=--run-id",
+                "{case}"
+            );
+            let recorded: Vec<_> = fs::read_dir(w.worktree.join("tmp"))
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect();
+            assert!(recorded.is_empty(), "{case}: {recorded:?}");
+            continue;
+        };
+        assert!(
+            out.status.success(),
+            "{case}: {} {}",
+            text(&out),
+            stderr(&out)
+        );
+        let record = read_record(&w, &directory(&out));
+        assert_eq!(field(&record, "validate-mode"), mode, "{case}: {record}");
+        assert_eq!(field(&record, "verdict"), verdict, "{case}: {record}");
+    }
+}
+
+#[test]
 fn a_trivial_queue_only_publication_round_previews_the_pinned_paths_and_defers() {
     let w = World::new();
     w.base_with(&[("kendex.settings.toml", QUEUE_ONLY_SETTINGS)]);
@@ -5321,8 +5426,9 @@ fn check_dev_selector_policy(rows: &[SelectorPolicyRow<'_>]) {
 
 #[test]
 fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints() {
+    // An unadmitted start on a queue-only target refuses: the refusal table
+    // holds that row.
     for (managed, checkpoint, queue_only, world, mode, verdict) in [
-        (false, false, true, "required", "ci", "pending"),
         (true, false, true, "required", "ci", "pending"),
         (false, false, false, "required", "ci", "pending"),
         (true, false, false, "required", "ci", "pending"),
@@ -6603,17 +6709,48 @@ impl World {
         exit: &str,
         selected: &Path,
     ) -> Output {
+        self.conflict_start(ci, base, exit, selected, &[])
+    }
+
+    /// `conflict_run` under a dev round's admission, as a queue-only target
+    /// requires.
+    fn admitted_conflict_run_in(
+        &self,
+        ci: &(String, String, String),
+        base: &str,
+        exit: &str,
+        selected: &Path,
+    ) -> Output {
+        let round = self.begin_dev_round(None);
+        let admission = ok(&self.op(
+            &json!({"op":"record-validation-admission","round_id":round}),
+            &[],
+        ));
+        let run = admission["report"]["run_id"].as_str().unwrap();
+        self.conflict_start(ci, base, exit, selected, &["--run-id", run])
+    }
+
+    fn conflict_start(
+        &self,
+        ci: &(String, String, String),
+        base: &str,
+        exit: &str,
+        selected: &Path,
+        admission: &[&str],
+    ) -> Output {
         let (path, replies, log) = ci;
         move_ci_target(replies, base);
+        let mut args = vec![
+            "--validate-mode",
+            "ci",
+            "--base",
+            base,
+            "--restack",
+            "--restack-conflict",
+        ];
+        args.extend(admission);
         self.local(
-            &[
-                "--validate-mode",
-                "ci",
-                "--base",
-                base,
-                "--restack",
-                "--restack-conflict",
-            ],
+            &args,
             &[
                 ("PATH", path),
                 ("GH_FAKE_REPLIES", replies),
@@ -6874,7 +7011,7 @@ fn first_conflict_after_a_dropped_tip_and_clean_retries_narrows_from_that_tip() 
         );
 
         let selected = w.root.join("selected");
-        let out = w.conflict_run(&ci, &base, "0", &selected);
+        let out = w.admitted_conflict_run_in(&ci, &base, "0", &selected);
         assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
         let dir = directory(&out);
         let record = read_record(&w, &dir);
@@ -6939,7 +7076,8 @@ fn a_clean_retry_after_deferral_owes_validation_with_an_older_worker_marker() {
         &w.worktree,
         &["update-ref", "refs/remotes/origin/main", &deferred_base],
     );
-    let deferred = w.conflict_run(&ci, &deferred_base, "1", &w.root.join("deferred-selected"));
+    let deferred =
+        w.admitted_conflict_run_in(&ci, &deferred_base, "1", &w.root.join("deferred-selected"));
     assert!(deferred.status.success(), "{}", stderr(&deferred));
     let record = read_record(&w, &directory(&deferred));
     assert_eq!(field(&record, "verdict"), "pending");
@@ -7637,13 +7775,14 @@ fn every_start_asks_the_ci_admission_before_its_selection_and_scopes_an_all_ci_d
             requested,
             "{case}"
         );
-        // One CI admission per start reads the base's rules once.
+        // An unadmitted start reads the base's rules once for the
+        // queue-only refusal and once for its own CI admission.
         let reads = fs::read_to_string(&log)
             .unwrap_or_default()
             .lines()
             .filter(|l| l.contains("/rules/branches/"))
             .count();
-        assert!(reads <= 1, "{case}: {reads} rule reads");
+        assert!(reads <= 2, "{case}: {reads} rule reads");
         if sel == "failed" {
             assert!(
                 run_file(&dir, "class.log").contains("selector: unavailable"),
