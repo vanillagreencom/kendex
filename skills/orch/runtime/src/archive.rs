@@ -1996,7 +1996,8 @@ mod checkpoint_tests {
 
         // A close that cannot read the merge leaves the round open, so the
         // worker can save the same head again after the merge. Neither a
-        // replay nor one after a plain archive releases on the older save.
+        // replay nor a close under a relaunched attempt after a plain archive
+        // releases on the older save.
         std::fs::remove_file(&receipt).unwrap();
         // Origin's push URL is the SSH form since the lost-reply stage.
         let park = |id: &str, lease: &str, at| {
@@ -2015,7 +2016,7 @@ mod checkpoint_tests {
                 .unwrap()
                 .clone()
         };
-        for archived in [false, true] {
+        for (archived, attempt) in [(false, "merge-unread"), (true, "relaunched")] {
             std::fs::remove_file(root.join("confined-replay")).ok();
             assert_eq!(ref_tip(PARKED), first, "archived: {archived}");
             std::fs::write(&path, parked.to_string()).unwrap();
@@ -2034,7 +2035,7 @@ mod checkpoint_tests {
                 plain_archive();
             }
             std::fs::write(root.join("confined-replay"), "merge-unread").unwrap();
-            unread
+            delivery("example/project", attempt)
                 .stamp_confined(&project, &path, ITEM, Locking::FLOCK)
                 .unwrap();
             assert_eq!(ref_tip(PARKED), first, "archived: {archived}");
