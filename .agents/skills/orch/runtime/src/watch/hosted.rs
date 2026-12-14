@@ -58,7 +58,7 @@ use super::lanes::{
     Counters, HandoffReading, Pass, STATE_UNREAD, clear, counters_of, doc_of, fail, handoff_places,
     lane_name, set, standing_record, step_of, validation_runs_of,
 };
-use super::tracker::{self, QUOTA_ROW, Quota, TerminalState};
+use super::tracker::{self, QUOTA_ROW, Quota, RunningVerdict};
 use crate::marker;
 use crate::ops::CLOUD_KIND;
 use crate::settings;
@@ -4305,7 +4305,8 @@ pub(super) fn close_finished(
     } else {
         None
     };
-    let reason = if let Some(held) = held {
+    let mut allow_verifying = false;
+    let mut reason = if let Some(held) = held {
         if held.close_completion.is_some()
             || matches!(held.close, Some(state::CloseGround::Terminal { .. }))
         {
@@ -4315,10 +4316,10 @@ pub(super) fn close_finished(
         }
     } else if let Some(delivery) = delivery {
         let caps = hosts.of(lane).ok()?;
-        let left = if !delivery.recover_close_out
+        let legacy_exit = !delivery.recover_close_out
             && row == "lane-exited"
-            && !lane.extra.contains_key(state::LAUNCH_ATTEMPT)
-        {
+            && !lane.extra.contains_key(state::LAUNCH_ATTEMPT);
+        let left = if legacy_exit {
             work_left(lane, pass, &caps)
         } else {
             named_work_left(lane, pass, &caps, delivery)
@@ -4351,7 +4352,7 @@ pub(super) fn close_finished(
                 defer(out, told);
                 return None;
             }
-            Answer::Gone => {}
+            Answer::Gone => allow_verifying = !legacy_exit && host_of(lane) != "local",
             Answer::Unreadable { cause } => {
                 let cause = format!("worktree-read-failed item={} cause={cause}", lane.item);
                 fail(out, cause.clone());
@@ -4373,9 +4374,12 @@ pub(super) fn close_finished(
             defer(out, told);
             return None;
         }
-        match tracker::running_verdict(pass.hosted.reads, pass.hosted.gh, lane) {
-            Ok(TerminalState::Completed | TerminalState::Canceled) => {}
-            Ok(TerminalState::Open) => {
+        match tracker::running_verdict(pass.hosted.reads, pass.hosted.gh, lane, allow_verifying) {
+            Ok(RunningVerdict::Terminal) => {}
+            // Default close rechecks the named merge and close-out without
+            // requiring verification to have ended the item.
+            Ok(RunningVerdict::Verifying) => reason = "finished-verifying",
+            Ok(RunningVerdict::Open) => {
                 defer(out, told);
                 return None;
             }

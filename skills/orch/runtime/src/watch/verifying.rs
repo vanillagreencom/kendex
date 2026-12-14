@@ -627,11 +627,11 @@ fn gh_json(
     reason = "the verification duty's calls of the linear CLI's own Done-when parser through the one runner under its tag, one per item and one per GitHub item's box it ticks; it reads nothing"
 )]
 fn parse(
-    settings: &Settings,
+    reads: &crate::settings::ReadSettings,
     description: &str,
     tick: &[&str],
 ) -> Result<std::result::Result<(Parsed, String), String>> {
-    let cli = &settings.reads.tracker_cli;
+    let cli = &reads.tracker_cli;
     let mut args = vec!["done-when", "parse", "--description", description];
     args.extend(tick);
     let out = match host::run_tagged(TAG, "linear", cli, "done-when", &args, BOUND) {
@@ -663,10 +663,10 @@ fn parse(
 /// is the cause word of a parse that failed or a checklist it read errors
 /// in.
 pub(crate) fn open_branch_boxes(
-    settings: &Settings,
+    reads: &crate::settings::ReadSettings,
     description: &str,
 ) -> std::result::Result<Vec<u64>, &'static str> {
-    match parse(settings, description, &[]) {
+    match parse(reads, description, &[]) {
         Ok(Ok((parsed, _))) if parsed.errors.is_empty() => {
             let mut boxes: Vec<u64> = parsed
                 .unmet_branch_boxes
@@ -1207,7 +1207,7 @@ fn judge_with_merge(
         Err(cause) => return Ok(Item::Unparsed { cause }),
     };
     let description = approved.as_deref().unwrap_or(&item.description);
-    let (parsed, evidence) = match parse(&ctx.settings, description, &[])? {
+    let (parsed, evidence) = match parse(&ctx.settings.reads, description, &[])? {
         Ok(parsed) => parsed,
         Err(cause) => return Ok(Item::Unparsed { cause }),
     };
@@ -1219,7 +1219,7 @@ fn judge_with_merge(
             Ok(None)
         };
     let (parsed, evidence, source) = match comment {
-        Ok(Some(body)) => match parse(&ctx.settings, &body, &[])? {
+        Ok(Some(body)) => match parse(&ctx.settings.reads, &body, &[])? {
             Ok((parsed, evidence)) => (parsed, evidence, " checklist=comment"),
             Err(cause) => return Ok(Item::Unparsed { cause }),
         },
@@ -1468,7 +1468,7 @@ fn settle_issue(
             if let Some(at) = met.merged_at {
                 tick.extend(["--merged-at", at]);
             }
-            let ticked = match parse(&ctx.settings, &body, &tick) {
+            let ticked = match parse(&ctx.settings.reads, &body, &tick) {
                 Ok(Ok((parsed, _))) if parsed.ticked == 1 && parsed.errors.is_empty() => parsed,
                 Ok(Ok((parsed, _))) if parsed.ticked != 1 => return left_open("box-not-open"),
                 Ok(Ok(_)) => return left_open("checklist-invalid"),

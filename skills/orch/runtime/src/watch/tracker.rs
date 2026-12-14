@@ -53,7 +53,7 @@ use crate::watch::{Body, Change, Event, Produced, Tick};
 use agent_runtime::journal::Env;
 
 use super::github;
-use super::verifying::is_reading_lane;
+use super::verifying::{is_reading_lane, open_branch_boxes};
 
 pub mod reconcile_items;
 
@@ -394,11 +394,15 @@ macro_rules! quota {
 
 /// The linear package's CLI through agent-runtime's one runner, every call
 /// counted under the duty's tag.
-pub(super) struct Linear<'a> {
+pub(crate) struct Linear<'a> {
     cli: &'a Path,
 }
 
-impl Linear<'_> {
+impl<'a> Linear<'a> {
+    pub(crate) fn new(cli: &'a Path) -> Self {
+        Self { cli }
+    }
+
     pub(super) fn comment_bodies(cli: &Path, item: &str) -> Result<Answered<Vec<String>>> {
         #[derive(Deserialize)]
         struct Comment {
@@ -453,7 +457,7 @@ impl Linear<'_> {
     }
 
     /// The team's role names: a local read, so a quota receipt is no answer.
-    fn roles(&self) -> Result<WorkflowRoles> {
+    pub(crate) fn roles(&self) -> Result<WorkflowRoles> {
         match self.json("workflow-roles", &WORKFLOW_ROLES)? {
             Answered::Value(roles) => Ok(roles),
             Answered::Quota(_) => Err(invalid("workflow-roles", "quota", "unexpected")),
@@ -671,6 +675,8 @@ impl BulkNode {
 struct StateType {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1046,15 +1052,56 @@ fn linear_verdict_cause(error: &Error) -> &'static str {
     }
 }
 
+pub(super) enum RunningVerdict {
+    Terminal,
+    Verifying,
+    Open,
+}
+
 pub(super) fn running_verdict(
     reads: &ReadSettings,
     gh: &Path,
     lane: &Lane,
-) -> Result<TerminalState> {
+    allow_verifying: bool,
+) -> Result<RunningVerdict> {
     let recorded = lane.tracker.as_deref().filter(|word| !word.is_empty());
     let tracker = tracker_of(recorded, &lane.item);
     let read = CloseRead::new(reads, lane, tracker == "linear", &CloseMode::Close);
-    assignment_verdict(&read, gh, lane, tracker, lane.repo.as_deref()).map_err(|error| {
+    let judge = || {
+        match assignment_verdict(&read, gh, lane, tracker, lane.repo.as_deref())? {
+            TerminalState::Completed | TerminalState::Canceled => {
+                return Ok(RunningVerdict::Terminal);
+            }
+            TerminalState::Open => {}
+        }
+        if allow_verifying && tracker == "linear" {
+            let node = read.primary_node().map_err(VerdictUnread::Linear)?;
+            if node.state.kind == "started"
+                && !node.state.name.is_empty()
+                && node.state.name
+                    == read
+                        .linear
+                        .roles()
+                        .map_err(VerdictUnread::Linear)?
+                        .states
+                        .verifying
+            {
+                let description = match &node.description {
+                    Nullable::Present(description) => description,
+                    Nullable::Null => "",
+                    Nullable::Absent => return Err(VerdictUnread::Cause("no-description")),
+                };
+                if open_branch_boxes(reads, description)
+                    .map_err(VerdictUnread::Cause)?
+                    .is_empty()
+                {
+                    return Ok(RunningVerdict::Verifying);
+                }
+            }
+        }
+        Ok(RunningVerdict::Open)
+    };
+    judge().map_err(|error: VerdictUnread| {
         error.refusal(
             &lane.item,
             tracker,
