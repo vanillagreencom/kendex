@@ -147,9 +147,10 @@
 #                       files and the root AGENTS.md region they own,
 #                       changelog-entries --base over the range from the
 #                       event's base (fragments and package versions), the
-#                       document byte ceilings, the index-wide work-marker
-#                       scan and the secrets scan of the commits the group
-#                       and its pull request add.
+#                       document byte ceilings, decision ID collisions with
+#                       the current base, retired skill references in the
+#                       whole tree, and the secrets scan of the commits the
+#                       group and its pull request add.
 #   cargo_linux         the workspace tests on Linux.
 #   cargo_macos         the workspace tests on the platform the app ships on.
 #   cargo_lint          clippy, fmt and doc over the workspace.
