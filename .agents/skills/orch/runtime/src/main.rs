@@ -3433,15 +3433,19 @@ fn lane_worker_token(project: &Path) -> Result<serde_json::Value> {
 /// by its refusal key.
 const RECONCILE_REFUSED: &str = "reconcile-refused";
 
-/// What the reconcile duty publishes of its report: a line per open intent it
-/// could not complete or mark, printed when the refusal is new or its key
-/// changed and cleared when the intent is no longer refused,; a line per owed
+/// What the reconcile duty publishes of its report: confirmed hosted closes
+/// with their receipts; a line per open intent it could not complete or mark,
+/// printed when the refusal is new or its key changed and cleared when the
+/// intent is no longer refused; a line per owed
 /// session send no kept receipt settles, keyed the same way by item and cause;
 /// and a line per owed notice sent whose mark the store refused. A deferral to
 /// a live or unreadable owner is a reconciled outcome, not a refusal, and
 /// prints nothing.
 fn reconcile_lines(run: &effects::ReconcileRun, baseline: &watch::Baseline) -> watch::Produced {
     let mut produced = watch::Produced::default();
+    for close in &run.confirmed_closes {
+        watch::hosted::say_reconciled_close(close, &mut produced);
+    }
     for refused in &run.refused {
         if baseline.get(RECONCILE_REFUSED, &refused.intent) != Some(refused.refusal.as_str()) {
             produced.events.push(watch::Event::ReconcileRefused {

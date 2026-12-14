@@ -247,7 +247,7 @@ A provider that judges a Pi lane's session rows on the host runs `agent-runtime 
   - An `admission=verb` host must admit the proof from that launch's create or wait before the window types the launch line or the detached launch runs the prefix. A refused or unread admission starts no harness.
   - It asks `cat` and `put` for the host files of § Launch on a provider and § Launch record.
   - On a `pane=verb` host it asks `status`, `capture`, `viewer-prefix` and, after a failure, `stop`. Under the `hc` launch host (`AGENT_RUNTIME_HOST=hc`) it asks no `viewer-prefix`.
-- The watch observes lanes in flight. Reconciliation of a held Done close also reads `list` to check provider presence.
+- The watch observes lanes in flight. Reconcile reads `list` to check provider presence for an ordinary hosted full close or a held Done close.
   - Each pass reads each host's `capabilities` once and makes one `read-many` per host for the hosted lanes' mailbox files under `<lane root>/tmp/lane-mail/<item>/`.
   - Its lane duty asks `cat`, `touch`, `status` on a `status=verb` host and `capture` on a `pane=verb` host.
   - On each pass its lane duty asks `read-many` for the checkout and handoff files of an in-flight lane on a `files=verb` host when the lane has a usable recorded root.

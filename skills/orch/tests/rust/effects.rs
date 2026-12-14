@@ -1677,6 +1677,157 @@ printf '%s\n' main
 }
 
 #[test]
+fn a_confirmed_hosted_close_reports_its_saved_checklist_gap_once() {
+    let item = "KEN-H";
+    let archive = "kept=/archives/KEN-H.bundle";
+    let note = "boxes-unticked cause=evidence-history-unread boxes=1 manual-match=1";
+    let body = "Match the proof for box 1 manually.";
+    for route in ["foreground retry", "fleet reconcile"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let mut world = HostedLaunch::new(&server, dir.path(), json!({}));
+        world.plant_detached("exec true", json!({"list": {"stdout": ""}}));
+        let replies = world.runner.state_dir().join("linear.json");
+        let calls = world.runner.state_dir().join("linear.log");
+        let comments = world.runner.state_dir().join("linear-comments.jsonl");
+        std::fs::write(
+            &replies,
+            json!({
+                "comments create": {"body": {"success": true}},
+                "issues bulk-get": {"body": {"issues": {"nodes": [
+                    {"identifier": item, "state": {"type": "started"}}
+                ]}}},
+                "graphql BoxItem": {"body": {"issue": {
+                    "description": "## Done when\n\n- [ ] Match this proof\n",
+                    "state": {"name": "In Progress", "type": "started"}
+                }}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(fixtures().join("gh/gh"), world.tools.join("gh")).unwrap();
+        std::fs::write(
+            world.tools.join("gh.json"),
+            json!({"repos/o/r/pulls/7": {"body": {
+                "number": 7, "state": "closed", "title": "work",
+                "created_at": "2026-01-29T15:15:00Z",
+                "merged_at": "2026-01-29T16:20:00Z",
+                "merge_commit_sha": "1111111111111111111111111111111111111111",
+                "author_association": "NONE",
+                "user": null,
+                "base": {"ref": "main", "sha": "2222222222222222222222222222222222222222"},
+                "head": {"ref": "ken-h", "sha": "3333333333333333333333333333333333333333",
+                    "repo": {"full_name": "o/r", "owner": {"login": "o", "type": "User"}}},
+                "body": "## Done-when evidence\n1: proof\n"
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        world.runner.env.extend([
+            (
+                "OVERSEE_WATCH_TRACKER".to_owned(),
+                fixtures()
+                    .join("linear-fixture/linear.sh")
+                    .display()
+                    .to_string(),
+            ),
+            (
+                "LINEAR_FAKE_REPLIES".to_owned(),
+                replies.display().to_string(),
+            ),
+            ("LINEAR_FAKE_LOG".to_owned(), calls.display().to_string()),
+            (
+                "LINEAR_FAKE_COMMENTS".to_owned(),
+                comments.display().to_string(),
+            ),
+            ("GH_TOKEN".to_owned(), "fixture-token".to_owned()),
+        ]);
+        let mut record = lane(item, "running", &world.runner, Value::Null);
+        record["host"] = json!(world.provider());
+        record["kind"] = json!("ssh");
+        record["repo"] = json!("o/r");
+        record["mail_root"] = Value::Null;
+        // A named close has already saved manual matching instructions,
+        // received its provider receipt, and discharged the local handles.
+        let mut intent = lane_intent("close-resources", item, "unconfirmed", None);
+        intent["close"] = json!({"ground": "ended", "source": "merged"});
+        intent["close_attempt"] = json!({
+            "keys": {"since": intent["lane_since"]},
+            "status": "running",
+            "host": record["host"],
+            "authorization": {
+                "basis": "merge", "recovering": false, "implicit": false,
+                "delivery": {"pr": {"pr": 7, "repo": "o/r"}},
+            },
+            "stop_host": true,
+        });
+        intent["cycle"] = json!({
+            "cycle": {"pr": 7, "repo": "o/r", "stamps": {"merged": "2026-01-29T16:20:00Z"}},
+            "lines": [],
+        });
+        intent["obligations"] = json!({"standing": [], "discharged": [], "signalled": true});
+        intent["checklist_pending"] = json!(false);
+        intent["lane_obligations"] = json!({
+            "standing": [],
+            "discharged": [{"obligation": {"kind": "validation"}, "by": "validation-stopped"}],
+        });
+        intent["observation"] = json!({"host_close": archive});
+        intent["box_gap"] = json!({"note": note, "comment_at_confirmation": "not-attempted"});
+        intent["box_gap_comment"] = json!({"item": item, "body": body});
+        let mut fleet = world.runner.fleet();
+        fleet["lanes"] = json!([record]);
+        fleet["intents"] = json!([intent]);
+        world.runner.write_fleet(&fleet);
+
+        let repeat = || {
+            reply(
+                &world
+                    .runner
+                    .op_fleet(&json!({"op": "close-lane", "item": item})),
+            )
+        };
+        let reconcile = || reply(&world.runner.run(&["reconcile", "--fleet"]));
+        let (first, notice) = if route == "foreground retry" {
+            (repeat(), "/result/confirmation")
+        } else {
+            (reconcile(), "/result/confirmed_closes/0")
+        };
+        assert_eq!(first["ok"], true, "{route}: {first}");
+        let fleet = world.runner.fleet();
+        assert_eq!(
+            fleet["intents"][0]["outcome"], "confirmed",
+            "{route}: {first}"
+        );
+        assert_eq!(fleet["lanes"][0]["status"], "done", "{route}");
+        let sent = std::fs::read_to_string(&comments).unwrap_or_default();
+        let rows: Vec<Value> = sent
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1, "{route}: {first}");
+        assert_eq!(rows[0]["issue"], item, "{route}");
+        assert_eq!(rows[0]["body"], body, "{route}");
+        assert_eq!(
+            first.pointer(notice),
+            Some(
+                &json!({"item": item, "host_line": archive, "box_notes": [note, "boxes-comment=posted"]})
+            ),
+            "{route}: {first}"
+        );
+        assert!(
+            reconcile()["result"]["confirmed_closes"].is_null(),
+            "{route}"
+        );
+        assert!(repeat()["result"]["confirmation"].is_null(), "{route}");
+        assert_eq!(std::fs::read_to_string(&comments).unwrap(), sent, "{route}");
+        assert!(
+            !world.verbs().iter().any(|verb| verb.starts_with("close ")),
+            "{route}"
+        );
+    }
+}
+
+#[test]
 fn a_direct_hosted_close_keeps_its_archive_receipt_through_reconcile_holds() {
     let item = "KEN-H";
     let dir = tempfile::tempdir().unwrap();

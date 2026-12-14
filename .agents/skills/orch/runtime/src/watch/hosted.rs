@@ -2238,6 +2238,19 @@ fn ended(out: &std::process::Output) -> Closed {
     closed_of(&reply)
 }
 
+pub(crate) fn closed_line(observation: Option<&Value>, kept: Option<&str>) -> String {
+    let seen = |key| observation.and_then(|o| o.get(key)).and_then(Value::as_str);
+    if let Some(receipt) = seen("host_close")
+        .filter(|line| line.starts_with("kept=") || line.starts_with("closed=absent"))
+    {
+        receipt.to_owned()
+    } else if let Some(path) = kept.or_else(|| seen("archive").filter(|p| !p.is_empty())) {
+        format!("kept={path}")
+    } else {
+        "kept=none".to_owned()
+    }
+}
+
 /// The close verb's reply by its word: a refusal by its key (the tracker's
 /// quota hold the one deferral), an answer by the record it left and the
 /// provider's close it observed.
@@ -2285,21 +2298,14 @@ fn closed_of(reply: &Value) -> Closed {
             box_notes: Vec::new(),
         },
         "closed" | "parked" => {
-            let archive = seen("archive");
             let kept = result
                 .filter(|_| word == "closed")
                 .and_then(|r| r.pointer("/effect/report/lane/kept"))
                 .and_then(Value::as_str);
-            let line = if host_close.starts_with("kept=") || host_close.starts_with("closed=absent")
-            {
-                host_close
-            } else if let Some(kept) = kept {
-                format!("kept={kept}")
-            } else if !archive.is_empty() {
-                format!("kept={archive}")
-            } else {
-                "kept=none".to_owned()
-            };
+            let line = result
+                .and_then(|r| r.pointer("/confirmation/host_line"))
+                .and_then(Value::as_str)
+                .map_or_else(|| closed_line(observation, kept), str::to_owned);
             let box_notes = result
                 .and_then(|r| r.get("notes"))
                 .and_then(Value::as_array)
@@ -2676,18 +2682,27 @@ fn close_once(
     Some(closed)
 }
 
+/// Reconcile has no close subprocess reply; publish what the outcome writer confirmed.
+pub fn say_reconciled_close(close: &crate::effects::ConfirmedClose, out: &mut Produced) {
+    if let Some(line) = &close.host_line {
+        announce_close(&close.item, line, &close.box_notes, out);
+    }
+}
+
+fn announce_close(item: &str, line: &str, box_notes: &[String], out: &mut Produced) {
+    out.events.push(Event::LaneClosed {
+        item: item.to_owned(),
+    });
+    out.events.push(Event::Tail(line.to_owned()));
+    out.events
+        .extend(box_notes.iter().cloned().map(Event::Tail));
+}
+
 /// A confirmed close prints its detail and evidence gaps under
 /// `lane-closed`. A provider refusal prints its path.
 fn say_closed(item: &str, closed: &Closed, out: &mut Produced) {
     match closed {
-        Closed::Closed { line, box_notes } => {
-            out.events.push(Event::LaneClosed {
-                item: item.to_owned(),
-            });
-            out.events.push(Event::Tail(line.clone()));
-            out.events
-                .extend(box_notes.iter().cloned().map(Event::Tail));
-        }
+        Closed::Closed { line, box_notes } => announce_close(item, line, box_notes, out),
         Closed::Refused { path } => {
             out.events.push(Event::LaneCloseRefused {
                 item: item.to_owned(),
@@ -4566,6 +4581,25 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn a_reconciled_close_prints_the_archive_and_checklist_receipts_together() {
+        let close = crate::effects::ConfirmedClose {
+            item: "KEN-1".to_owned(),
+            host_line: Some("kept=/archive/provider".to_owned()),
+            box_notes: vec!["boxes-comment=posted".to_owned()],
+        };
+        let mut out = Produced::default();
+        say_reconciled_close(&close, &mut out);
+        assert_eq!(
+            out.events,
+            [
+                Event::LaneClosed { item: close.item },
+                Event::Tail("kept=/archive/provider".to_owned()),
+                Event::Tail("boxes-comment=posted".to_owned()),
+            ],
+        );
     }
 
     #[test]

@@ -87,6 +87,8 @@ pub struct Closed {
     pub observation: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effect: Option<Effected>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<super::ConfirmedClose>,
 }
 
 fn refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
@@ -401,6 +403,7 @@ pub fn close_lane(
         notes: Vec::new(),
         observation: None,
         effect: None,
+        confirmation: None,
     };
     let done_sandbox = matches!(r.mode, CloseMode::Close | CloseMode::IfTerminal)
         .then(|| state::DoneSandbox::read(&lane))
@@ -942,7 +945,7 @@ fn dependency_wait_only(lane: &Lane) -> bool {
 
 /// Post the comment naming the boxes a close left open, answered by the
 /// note that reports it.
-fn post_gap(settings: &Settings, comment: &state::BoxGapComment) -> String {
+pub(super) fn post_gap(settings: &Settings, comment: &state::BoxGapComment) -> String {
     let posted = boxes::post(settings, &comment.item, &comment.body);
     format!("boxes-comment={posted}")
 }
@@ -2619,6 +2622,7 @@ impl Close<'_> {
             notes: Vec::new(),
             observation: None,
             effect: None,
+            confirmation: None,
         }
     }
 
@@ -2825,7 +2829,7 @@ impl Close<'_> {
         let Landing { notes, .. } = landing;
         let applied =
             super::lane_operation::apply_request(self.path, &request, self.env, self.locking)?;
-        let effected = super::run_configured(&request, &applied.report, || {
+        let (effected, confirmation) = super::run_configured(&request, &applied.report, || {
             let mut run =
                 super::Run::new(self.path, self.settings, self.env, self.locking, self.clock)?;
             run.close_reads = close_reads;
@@ -2833,7 +2837,6 @@ impl Close<'_> {
         })?;
         let mut closed = self.word(Word::Unconfirmed, Some(self.lane.status));
         closed.notes = notes;
-        let mut comment = None;
         if let Some(Effected::Recorded(recorded)) = &effected
             && let Report::RecordOutcome(outcome) = &recorded.report
         {
@@ -2856,15 +2859,6 @@ impl Close<'_> {
                 },
                 (false, _) => Word::Failed,
             };
-            if outcome.recorded_now && outcome.reconciled.is_none() && closed.word == Word::Closed {
-                let members = state::LaneMembers::of(self.path, intent)?;
-                if let (Some(gap), Some(owed)) = (members.box_gap, members.box_gap_comment) {
-                    if !closed.notes.contains(&gap.note) {
-                        closed.notes.push(gap.note);
-                    }
-                    comment = Some(owed);
-                }
-            }
         }
         if closed.word == Word::Failed
             && let Some(observation) = closed.observation.as_ref()
@@ -2888,8 +2882,13 @@ impl Close<'_> {
         {
             closed.notes.push(format!("base-follow {refused}"));
         }
-        if let Some(comment) = comment {
-            closed.notes.push(post_gap(self.settings, &comment));
+        if let Some(confirmation) = confirmation {
+            for note in &confirmation.box_notes {
+                if !closed.notes.contains(note) {
+                    closed.notes.push(note.clone());
+                }
+            }
+            closed.confirmation = confirmation.host_line.is_some().then_some(confirmation);
         }
         closed.effect = effected;
         Ok(closed)

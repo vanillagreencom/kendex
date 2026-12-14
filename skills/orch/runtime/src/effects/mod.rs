@@ -92,6 +92,7 @@ pub(crate) fn legacy_mailbox_root<'a>(
         .map(|destination| Some(destination.unwrap_or(&checkout.root)))
 }
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use agent_runtime::harness::Harness;
@@ -104,7 +105,8 @@ use crate::error::{Error, Result};
 use crate::ops::lane::TmuxLaunchRoute;
 use crate::ops::{self, Applied, OutcomeRecorded, Report, Request};
 use crate::settings::Settings;
-use crate::state::{self, Lane, LaneMembers};
+use crate::state::{self, Lane, LaneMembers, LaneStatus};
+use crate::watch::hosted;
 use agent_runtime::clock::Clock;
 use agent_runtime::controller::effect as controller;
 use agent_runtime::intent::EffectOp;
@@ -130,6 +132,7 @@ struct Run<'a> {
     engine: agent_runtime::effects::Run<'a>,
     settings: &'a Settings,
     close_reads: lane_operation::CloseReads,
+    confirmed_close: RefCell<Option<ConfirmedClose>>,
 }
 
 impl<'a> Run<'a> {
@@ -162,6 +165,7 @@ impl<'a> Run<'a> {
             engine: engine_run(path, settings, reach, env, locking, clock),
             settings,
             close_reads: lane_operation::CloseReads::default(),
+            confirmed_close: RefCell::default(),
         }
     }
 
@@ -176,8 +180,48 @@ impl<'a> Run<'a> {
                 agent_runtime::effects::apply_outcome(&self.engine, outcome).map_err(Error::from)
             }
         }?;
-        ops::outcome_applied(written)
+        let applied = ops::outcome_applied(written)?;
+        if let Report::RecordOutcome(recorded) = &applied.report
+            && recorded.intent.op == EffectOp::CloseResources
+            && recorded.recorded_now
+            && recorded.reconciled.is_none()
+            && recorded.intent.outcome == Outcome::Confirmed
+            && let Some(lane) = recorded
+                .lane
+                .as_ref()
+                .filter(|lane| lane.status == LaneStatus::Done)
+        {
+            // Only the writer that confirmed this attempt can post its saved gap.
+            let members = LaneMembers::of(self.engine.path, &recorded.intent)?;
+            let mut box_notes = Vec::new();
+            if let (Some(gap), Some(comment)) = (members.box_gap, members.box_gap_comment) {
+                box_notes.push(gap.note);
+                box_notes.push(close::post_gap(self.settings, &comment));
+            }
+            let host_line = lane.provider_hosted().then(|| {
+                hosted::closed_line(
+                    recorded.intent.observation.as_ref(),
+                    lane.extra.get("kept").and_then(Value::as_str),
+                )
+            });
+            if host_line.is_some() || !box_notes.is_empty() {
+                self.confirmed_close.replace(Some(ConfirmedClose {
+                    item: lane.item.clone(),
+                    host_line,
+                    box_notes,
+                }));
+            }
+        }
+        Ok(applied)
     }
+}
+
+/// Follow-up from the write that confirmed a close, not from a later read of Done.
+#[derive(Debug, Serialize)]
+pub struct ConfirmedClose {
+    pub item: String,
+    pub host_line: Option<String>,
+    pub box_notes: Vec<String>,
 }
 
 /// The engine's run over the record at `path`, filled from orch's settings:
@@ -614,6 +658,8 @@ pub fn send_unanswered_notices(
 pub struct ReconcileRun {
     pub reconciled: Vec<Applied>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub confirmed_closes: Vec<ConfirmedClose>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<IntentRefused>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notices_unmarked: Vec<job::NoticeUnmarked>,
@@ -702,11 +748,13 @@ fn run_configured<'a>(
     request: &Request,
     report: &Report,
     run: impl FnOnce() -> Result<Run<'a>>,
-) -> Result<Option<Effected>> {
+) -> Result<(Option<Effected>, Option<ConfirmedClose>)> {
     let Some(effect) = live_effect(report) else {
-        return Ok(None);
+        return Ok((None, None));
     };
-    run_effect(&run()?, request, effect).map(Some)
+    let run = run()?;
+    let effected = run_effect(&run, request, effect)?;
+    Ok((Some(effected), run.confirmed_close.into_inner()))
 }
 
 /// The CLI waits for a newly admitted provider launch's reply while the
@@ -962,6 +1010,7 @@ pub fn run_job(
         engine: engine_run(path, settings, reach, env, locking, clock),
         settings,
         close_reads: lane_operation::CloseReads::default(),
+        confirmed_close: RefCell::default(),
     };
     with_controller(&run, |ctl| {
         agent_runtime::controller::run::run_job(ctl, intent_id)
@@ -1384,6 +1433,7 @@ pub fn reconcile(
     let fleet = load(path)?.into_fleet_matching(path, |_| true)?;
     let recorded = engine_controller_reach(&fleet)?;
     let mut reconciled = Vec::new();
+    let mut confirmed_closes = Vec::new();
     let mut refused = Vec::new();
     let mut listings = stop::HostListings::new();
     let mailbox = Run::with_reach(path, settings, fleet_mailbox(settings), env, locking, clock);
@@ -1405,8 +1455,11 @@ pub fn reconcile(
                 key: "intent-reach",
                 cause: error.to_string(),
             });
-            run.and_then(|run| reconcile_intent(run, &intent.id, Some(&mut listings)))
-                .map(|outcome| Some(outcome.applied))
+            run.and_then(|run| {
+                let outcome = reconcile_intent(run, &intent.id, Some(&mut listings))?;
+                confirmed_closes.extend(run.confirmed_close.take());
+                Ok(Some(outcome.applied))
+            })
         } else {
             lane_operation::finish_abandoned_hosted_job(&mailbox, &intent).map(|_| None)
         };
@@ -1447,6 +1500,7 @@ pub fn reconcile(
     };
     Ok(ReconcileRun {
         reconciled,
+        confirmed_closes,
         refused,
         notices_unmarked,
         directive_sends,

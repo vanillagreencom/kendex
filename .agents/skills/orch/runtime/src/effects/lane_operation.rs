@@ -2388,6 +2388,7 @@ mod tests {
             let effect = super::super::live_effect(&applied.report).unwrap();
             let run = super::super::Run {
                 close_reads: CloseReads::default(),
+                confirmed_close: Default::default(),
                 engine: super::super::engine_run(
                     &w.path,
                     &w.settings,
@@ -2482,6 +2483,7 @@ mod tests {
         let env = env();
         let run = super::super::Run {
             close_reads: CloseReads::default(),
+            confirmed_close: Default::default(),
             engine: super::super::engine_run(
                 &w.path,
                 &w.settings,
@@ -2529,6 +2531,7 @@ mod tests {
         let env = env();
         let run = super::super::Run {
             close_reads: CloseReads::default(),
+            confirmed_close: Default::default(),
             engine: super::super::engine_run(
                 &w.path,
                 &w.settings,
@@ -2586,6 +2589,7 @@ mod tests {
         let env = env();
         let run = super::super::Run {
             close_reads: CloseReads::default(),
+            confirmed_close: Default::default(),
             engine: super::super::engine_run(
                 &w.path,
                 &w.settings,

@@ -90,12 +90,14 @@ The runtime's close is the `close-lane` request. Write it with the harness file 
 - `landing`: `{"disposed": {"by": "overseer", "id": "[ID]", "reason": "[REASON]", "of": "record"}}`, with `of` `record`, `boxes` or `both`, gives up a merge cycle the close could not record, or merged boxes it could not settle.
 - `tracker`, `repo`, `harness`: § Records with no identity.
 
-A full close that answers `unconfirmed` leaves its intent open. A keep can replace a hosted close when the attempt still matches, branch preservation is the only failure and no mailbox power obligation is open. A definitive `close-unpushed` refusal qualifies. If the saved `close_failures.provider-close.host_close` reads `unanswered`, settle the earlier provider teardown first. If the keep refuses `close-kind-differs`, settle the full close in one of two ways:
+A full close that answers `unconfirmed` leaves its intent open. For an ordinary hosted full close, the watch's reconcile pass or `orch-runtime reconcile --fleet` can confirm the close without asking the provider to close again. The provider's `list` must prove the same attempt's sandbox is gone, and no other obligation can remain. A listed sandbox or unreadable list leaves the close open.
+
+A keep can replace a hosted close when the attempt still matches, branch preservation is the only failure and no mailbox power obligation is open. A definitive `close-unpushed` refusal qualifies. If the saved `close_failures.provider-close.host_close` reads `unanswered`, settle the earlier provider teardown first. If the keep refuses `close-kind-differs` and reconcile leaves the close open:
 
 - Ask that close again.
 - Record its outcome with `{"op": "record-outcome", "intent_id": "[INTENT]", "outcome": "[OUTCOME]"}`, `[INTENT]` from the refusal's `intent`.
 
-A manual confirmation retains the checklist gap in `result.report.intent.box_gap` and the fleet log's `close` row. The gap's `comment_at_confirmation` is `not-attempted`. Use the retained gap to follow up on the Linear item. An automatic close reports its one comment attempt in `result.notes` after confirmation.
+A manual confirmation retains the checklist gap in `result.report.intent.box_gap` and the fleet log's `close` row. The gap's `comment_at_confirmation` is `not-attempted`. Use the retained gap to follow up on the Linear item. An automatic close reports its comment attempt in `result.notes`, or in `result.confirmed_closes[].box_notes` when reconcile confirms it. The watch reports a confirmed hosted close and its provider receipt under `EVENT lane-closed`.
 
 ### Stated grounds
 
