@@ -27,18 +27,21 @@
 # every caller chooses alike and no caller's environment keeps the choice: a
 # GH_TOKEN or GITHUB_TOKEN GitHub refuses yields to a working keyring login.
 # With no github skill beside this one, gh reads the caller's environment.
-base_policy_read() { # WT BRANCH
+# A managed candidate that does not contain the fetched tip needs a live read.
+base_policy_read() { # WT BRANCH [fresh]
   local wt="$1" branch="$2" cache="" line="" uri="" rules="" auth_lib=""
   BASE_POLICY=unverified
-  cache="$(git -C "$wt" rev-parse --git-path kendex-base-policy 2>/dev/null)" || cache=""
-  [[ -z "$cache" || "$cache" == /* ]] || cache="$wt/$cache"
-  if [[ -n "$cache" && -f "$cache" ]] && IFS= read -r line <"$cache"; then
-    case "$line" in
-      "$branch queue" | "$branch strict" | "$branch no-queue")
-        BASE_POLICY="${line##* }"
-        return 0
-        ;;
-    esac
+  if [[ "${3:-}" != fresh ]]; then
+    cache="$(git -C "$wt" rev-parse --git-path kendex-base-policy 2>/dev/null)" || cache=""
+    [[ -z "$cache" || "$cache" == /* ]] || cache="$wt/$cache"
+    if [[ -n "$cache" && -f "$cache" ]] && IFS= read -r line <"$cache"; then
+      case "$line" in
+        "$branch queue" | "$branch strict" | "$branch no-queue")
+          BASE_POLICY="${line##* }"
+          return 0
+          ;;
+      esac
+    fi
   fi
   command -v gh >/dev/null 2>&1 || return 0
   uri="$(jq -rn --arg v "$branch" '$v | @uri' 2>/dev/null)" || return 0
@@ -105,20 +108,29 @@ merge_trial() { # OURS THEIRS [--paths] GIT...
 #   conflicts       queue policy, and that trial merge conflicts
 #   trial-failed    queue policy, and the trial merge could not run
 #   behind          any other policy
+#   policy-unread   the required fresh policy read failed
 # Only contained and merges-cleanly let the branch go without a rebase.
-base_reading() { # WT BRANCH BASE_REF
-  local wt="$1" branch="$2" base_ref="$3"
+base_reading() { # WT BRANCH BASE_REF [--fresh HEAD_OID GIT...]
+  local wt="$1" branch="$2" base_ref="$3" head=HEAD policy_mode=""
+  if [[ "${4:-}" == --fresh ]]; then
+    head="$5"
+    policy_mode=fresh
+    shift 5
+  else
+    set -- git -C "$wt"
+  fi
   BASE_POLICY=""
-  if git -C "$wt" merge-base --is-ancestor "$base_ref" HEAD 2>/dev/null; then
+  if "$@" merge-base --is-ancestor "$base_ref" "$head" 2>/dev/null; then
     BASE_READING=contained
     return 0
   fi
-  base_policy_read "$wt" "$branch"
+  base_policy_read "$wt" "$branch" "$policy_mode"
   if [[ "$BASE_POLICY" != queue ]]; then
     BASE_READING=behind
+    if [[ "$policy_mode" == fresh && "$BASE_POLICY" == unverified ]]; then BASE_READING=policy-unread; fi
     return 0
   fi
-  merge_trial "$base_ref" HEAD git -C "$wt"
+  merge_trial "$base_ref" "$head" "$@"
   case "$MERGE_TRIAL" in
     clean) BASE_READING=merges-cleanly ;;
     conflicts) BASE_READING=conflicts ;;

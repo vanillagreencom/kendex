@@ -459,6 +459,38 @@ fn admitted_worker_pass(stage: &Stage) -> Option<&Proof> {
     .then_some(proof)
 }
 
+/// An admitted worker deferred its checks to the required merge group.
+pub(crate) fn queue_deferral(stage: &Stage) -> Option<(&Proof, &str)> {
+    let proof = admitted_worker_pass(stage)?;
+    let base = proof.queue_deferred.as_deref()?;
+    (proof.mode == ValidateMode::Ci
+        && !proof.scoped
+        && proof.ci_event.as_deref() == Some("merge_group"))
+    .then_some((proof, base))
+}
+
+/// Read the run that deferred this branch delta, unless a later local
+/// failure or unfinished run superseded it at either snapshot.
+pub(crate) fn queue_deferral_run(
+    stages: &[Stage],
+    tree: &str,
+    mut matches: impl FnMut(&Proof, &str) -> crate::error::Result<bool>,
+) -> crate::error::Result<Option<String>> {
+    for (index, stage) in stages.iter().enumerate().rev() {
+        let Some((proof, base)) = queue_deferral(stage) else {
+            continue;
+        };
+        if let Some(row) = row_of((index, stage))
+            && !voided(stages, &row.tree, &row, &[])
+            && !voided(stages, tree, &row, &[])
+            && matches(proof, base)?
+        {
+            return Ok(Some(row.run_dir));
+        }
+    }
+    Ok(None)
+}
+
 /// The admitted worker's result that authorizes publishing `tree` judged
 /// from `base`. A narrower comparison needs earlier proof of its tree.
 ///

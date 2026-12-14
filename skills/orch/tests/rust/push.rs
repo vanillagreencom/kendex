@@ -2340,57 +2340,83 @@ esac
         assert!(repo.read().get("restack_landing").is_none());
     }
 
-    #[test]
-    fn a_queue_deferred_dev_run_without_a_requested_base_proves_branch_publication() {
-        let repo = Repo::new("KEN-1", "ORCH_DELIVERY = \"pr\"\n");
+    const MAIN_RULES: &str = "repos/o/r/rules/branches/main?per_page=100&page=1";
+    const MAIN_REF: &str = "repos/o/r/branches/main";
+
+    fn queue_tool_path(repo: &Repo) -> String {
+        let tools = repo.root.join("queue-tools");
+        fs::create_dir_all(&tools).unwrap();
+        write_executable(
+            &tools.join("gh"),
+            format!(
+                r#"#!/bin/sh
+if test "$1" = api && test "$2" = 'repos/{{owner}}/{{repo}}/rules/branches/main' && test "$3" = --paginate && test "$4" = --jq; then
+    jq -r '.["{MAIN_RULES}"].body | '"$5" "$GH_FAKE_REPLIES"
+    exit $?
+fi
+exec '{}' "$@"
+"#,
+                support::fixtures().join("validate-gh/gh").display(),
+            ),
+        );
+        tool_path(&[&tools, &repo.root.join("bin")])
+    }
+
+    fn admit_queue_deferral(repo: &Repo, at_moved_base: bool, staged: bool) -> (Value, String) {
         repo.link_agents();
         repo.record(json!({}));
+        // Git uses the local bare repository. The GitHub rules stub names
+        // the same configured forge repository as the publication target.
+        let forge = "https://github.com/o/r.git";
+        let origin = repo.root.join("origin.git");
+        git(
+            &repo.main,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", origin.display()),
+                forge,
+            ],
+        );
+        git(&repo.main, &["remote", "set-url", "origin", forge]);
         let source = (0..100)
             .map(|n| format!("fn fixture_{n}() {{}}\n"))
             .collect::<String>();
-        let original = commit(&repo.wt, "source.rs", &source, "add source");
-        let base = repo.advance("upstream");
-        git(&repo.wt, &["rebase", "origin/main"]);
+        let original = if staged {
+            fs::write(repo.wt.join("source.rs"), source).unwrap();
+            git(&repo.wt, &["add", "source.rs"]);
+            repo.head()
+        } else {
+            commit(&repo.wt, "source.rs", &source, "add source")
+        };
+        let base = if at_moved_base {
+            let base = repo.advance("upstream");
+            git(&repo.wt, &["rebase", "origin/main"]);
+            assert_ne!(repo.head(), original);
+            base
+        } else {
+            repo.remote("main")
+        };
         let head = repo.head();
-        assert_ne!(head, original);
 
         let replies = repo.root.join("gh.json");
-        fs::write(
-            &replies,
-            json!({
+        let rules = json!({
                 "repo view": {"text": "o/r\n"},
                 "pr view --json": {"body": {"state": "OPEN", "baseRefName": "main"}},
-                "repos/o/r/rules/branches/main?per_page=100&page=1": {"body": [
+                MAIN_RULES: {"body": [
                     {"type": "merge_queue"},
                     {"type": "required_status_checks",
                      "parameters": {"required_status_checks": [{"context": "CI"}]}},
                 ]},
-                "repos/o/r/branches/main": {"body": {
+                MAIN_REF: {"body": {
                     "commit": {"sha": base, "commit": {"committer": null}},
                     "protected": false,
                     "protection": {"required_status_checks": {"contexts": [], "checks": []}},
                 }},
-            })
-            .to_string(),
-        )
-        .unwrap();
+        });
+        fs::write(&replies, rules.to_string()).unwrap();
         let gh_log = repo.root.join("gh.log");
-        let path = tool_path(&[
-            &support::fixtures().join("validate-gh"),
-            &repo.root.join("bin"),
-        ]);
-        let env = [
-            ("PATH", path.as_str()),
-            ("GH_FAKE_REPLIES", replies.to_str().unwrap()),
-            ("GH_FAKE_LOG", gh_log.to_str().unwrap()),
-            ("GH_REPO", "o/r"),
-            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
-            ("DEV_VALIDATE_CMD", "exit 1"),
-            (
-                "DEV_VALIDATE_SELECTION_CMD",
-                "test \"$DEV_VALIDATE_SCOPED\" = false && echo selection=subset",
-            ),
-        ];
+        let path = queue_tool_path(repo);
+        let env = queue_env(&path, &replies, &gh_log);
         let begun = result(&repo.op(json!({"op": "begin-round", "kind": "dev"})));
         let round = &begun["report"]["round_id"];
         let admission = result(&repo.op(json!({
@@ -2420,16 +2446,308 @@ esac
         assert_eq!(proof["ci_event"], "merge_group");
         assert_eq!(proof["head"], head);
 
+        if staged {
+            assert_ne!(proof["tree"], git(&repo.wt, &["rev-parse", "HEAD^{tree}"]));
+            git(&repo.wt, &["commit", "-qm", "add the validated source"]);
+            assert_eq!(proof["tree"], git(&repo.wt, &["rev-parse", "HEAD^{tree}"]));
+        }
         result(&repo.op(json!({"op": "accept-result", "round_id": round, "outcome": "pass"})));
+        assert_eq!(proof["queue_deferred"], base);
+        (rules, stage["run_dir"].as_str().unwrap().to_owned())
+    }
+
+    fn queue_env<'a>(
+        path: &'a str,
+        replies: &'a Path,
+        log: &'a Path,
+    ) -> [(&'static str, &'a str); 7] {
+        [
+            ("PATH", path),
+            ("GH_FAKE_REPLIES", replies.to_str().unwrap()),
+            ("GH_FAKE_LOG", log.to_str().unwrap()),
+            ("GH_REPO", "o/r"),
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_CMD", "exit 1"),
+            (
+                "DEV_VALIDATE_SELECTION_CMD",
+                "test \"$DEV_VALIDATE_SCOPED\" = false && echo selection=subset",
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_queue_deferred_dev_run_without_a_requested_base_proves_branch_publication() {
+        let repo = Repo::new("KEN-1", "ORCH_DELIVERY = \"pr\"\n");
+        admit_queue_deferral(&repo, true, false);
+        let head = repo.head();
+        let path = queue_tool_path(&repo);
+        let replies = repo.root.join("gh.json");
+        let log = repo.root.join("gh.log");
+        let sent = result(&repo.op_env(
+            &repo.item,
+            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+            &queue_env(&path, &replies, &log),
+        ));
+        assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
+        assert_eq!(sent["attempt"]["commit"], head);
+        assert_eq!(repo.remote("ken-1"), head);
+    }
+
+    #[test]
+    fn retrying_a_sent_queue_candidate_recovers_pending_ci_for_the_confirmed_head() {
+        let repo = Repo::new("KEN-1", "ORCH_DELIVERY = \"pr\"\n");
+        let (_, run_dir) = admit_queue_deferral(&repo, false, false);
+        let head = repo.head();
+        let path = queue_tool_path(&repo);
+        let replies = repo.root.join("gh.json");
+        let log = repo.root.join("gh.log");
+        let transport = repo.root.join("lose-push-answer");
+        write_executable(
+            &transport,
+            format!(
+                r#"#!/bin/sh
+set -eu
+if [ "$1" = push ]; then
+    '{}' "$@"
+    exit 1
+fi
+exec '{}' "$@"
+"#,
+                worktree_cli().display(),
+                worktree_cli().display(),
+            ),
+        );
+        let mut env = queue_env(&path, &replies, &log).to_vec();
+        env.push(("WORKTREE_CLI", transport.to_str().unwrap()));
+        let lost = result(&repo.op_env(
+            &repo.item,
+            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+            &env,
+        ));
+        assert_eq!(lost["exit"], 75, "{lost}");
+        assert!(lost["validation"].is_null(), "{lost}");
+        assert_eq!(repo.remote("ken-1"), head);
+
+        let id = &lost["attempt"]["id"];
+        let wrong_ref = result(&repo.op(json!({
+            "op": "record-push", "mode": "retry", "worktree": repo.wt,
+            "attempt_id": id, "ref": "refs/heads/other",
+        })));
+        assert_eq!(
+            wrong_ref["attempt"]["cause"], "branch-ref-mismatch",
+            "{wrong_ref}"
+        );
+        assert!(wrong_ref["validation"].is_null(), "{wrong_ref}");
+        let recovered = result(&repo.retry(id, &[]));
+        assert_eq!(recovered["attempt"]["outcome"], "confirmed", "{recovered}");
+        assert_eq!(recovered["attempt"]["commit"], head);
+        assert_eq!(
+            recovered["validation"],
+            json!({"required_ci": "pending", "head": head, "run_dir": run_dir}),
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::print_stderr,
+        reason = "reports the guarded queue publication fixture timing"
+    )]
+    fn an_admitted_queue_deferral_publishes_the_clean_restack_after_another_base_move() {
+        let repo = Repo::new("KEN-1", "ORCH_DELIVERY = \"pr\"\n");
+        let (mut rules, run_dir) = admit_queue_deferral(&repo, false, true);
+        let old_tree = git(&repo.wt, &["rev-parse", "HEAD^{tree}"]);
+        let admit = repo.op(json!({
+            "op": "record-push", "mode": "check-live-round", "worktree": repo.wt, "landing": true
+        }));
+        assert!(admit.status.success(), "{}", stderr(&admit));
+        let restack_base = repo.advance("upstream-before-restack");
+        let restack = program(worktree_cli())
+            .args(["create", "KEN-1", "--restack"])
+            .env("ORCH_RUNTIME_BINARY", support::binary())
+            .env("PATH", tool_path(&[&repo.root.join("bin")]))
+            .current_dir(&repo.main)
+            .output()
+            .unwrap();
+        let restacked_at = std::time::Instant::now();
+        assert!(restack.status.success(), "{}", stderr(&restack));
+        let head = repo.head();
+        assert_ne!(git(&repo.wt, &["rev-parse", "HEAD^{tree}"]), old_tree);
+
+        let other = repo.root.join("other");
+        git(
+            &repo.root,
+            &["clone", "-q", "--branch", "main", "origin.git", "other"],
+        );
+        git(&other, &["config", "gc.auto", "0"]);
+        git(&other, &["config", "maintenance.auto", "false"]);
+        let tip = commit(
+            &other,
+            "upstream-after-restack",
+            "upstream\n",
+            "advance again",
+        );
+        git(&other, &["push", "-q", "origin", "main"]);
+        assert_eq!(git(&repo.wt, &["rev-parse", "origin/main"]), restack_base);
+        let unseen = program("git")
+            .current_dir(&repo.wt)
+            .args(["cat-file", "-e", &tip])
+            .status()
+            .unwrap();
+        assert!(!unseen.success(), "the second advance must need a fetch");
+
+        let before = repo.read();
+        let run_home = Path::new(&run_dir).parent().unwrap();
+        let dirs = || fs::read_dir(run_home).unwrap().count();
+        let run_count = dirs();
+        let path = queue_tool_path(&repo);
+        let replies = repo.root.join("gh.json");
+        let log = repo.root.join("gh.log");
+        rules[MAIN_REF]["body"]["commit"]["sha"] = json!(&tip);
+        fs::write(&replies, rules.to_string()).unwrap();
+        let latest = commit(
+            &other,
+            "upstream-before-send",
+            "upstream\n",
+            "advance at transport",
+        );
+        rules[MAIN_REF]["body"]["commit"]["sha"] = json!(&latest);
+        let later_rules = repo.root.join("gh-later.json");
+        fs::write(&later_rules, rules.to_string()).unwrap();
+        let attempts = repo.root.join("queue-attempts");
+        let transport = repo.root.join("worktree-transport");
+        write_executable(
+            &transport,
+            format!(
+                r#"#!/bin/sh
+set -eu
+if [ "$1" = push ] && [ "${{3:-}}" = --publish-queue-candidate ]; then
+    printf '%s\n' "$5" >> '{}'
+    if [ "$5" = '{tip}' ]; then
+        git -C '{}' push -q origin main
+        cp '{}' "$GH_FAKE_REPLIES"
+    fi
+fi
+exec '{}' "$@"
+"#,
+                attempts.display(),
+                other.display(),
+                later_rules.display(),
+                worktree_cli().display(),
+            ),
+        );
+        let mut env = queue_env(&path, &replies, &log).to_vec();
+        env[6].1 = "exit 99";
+        env.push(("WORKTREE_CLI", transport.to_str().unwrap()));
         let sent = result(&repo.op_env(
             &repo.item,
             &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
             &env,
         ));
+        let seconds = restacked_at.elapsed().as_secs_f64();
         assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
         assert_eq!(sent["attempt"]["commit"], head);
+        assert_eq!(
+            sent["validation"],
+            json!({"required_ci": "pending", "head": head, "run_dir": run_dir}),
+        );
         assert_eq!(repo.remote("ken-1"), head);
-        assert_eq!(proof["queue_deferred"], base);
+        assert_eq!(repo.head(), head);
+        assert_eq!(git(&repo.wt, &["rev-parse", "origin/main"]), latest);
+        assert_eq!(
+            fs::read_to_string(attempts).unwrap(),
+            format!("{tip}\n{latest}\n")
+        );
+        assert!(
+            sent["reconciled"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["key"] == "restack-reconcile")
+        );
+        assert_eq!(repo.read()["stages"], before["stages"]);
+        assert_eq!(dirs(), run_count);
+        eprintln!("clean restack to confirmed guarded queue push in the fixture: {seconds:.3}s");
+    }
+
+    #[test]
+    fn an_admitted_queue_deferral_cannot_publish_after_rules_change_at_the_same_base() {
+        let mut unexpected = Vec::new();
+        for removed in ["merge_queue", "required_status_checks"] {
+            let repo = Repo::new("KEN-1", "ORCH_DELIVERY = \"pr\"\n");
+            let (mut rules, _) = admit_queue_deferral(&repo, false, false);
+            let path = queue_tool_path(&repo);
+            let replies = repo.root.join("gh.json");
+            let log = repo.root.join("gh.log");
+            rules[MAIN_RULES]["body"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|rule| rule["type"] != removed);
+            fs::write(&replies, rules.to_string()).unwrap();
+            let out = repo.op_env(
+                &repo.item,
+                &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+                &queue_env(&path, &replies, &log),
+            );
+            let error = stderr(&out);
+            if out.status.success()
+                || !error.contains("selector-worker-unproved")
+                || !error.contains("cause=unproved")
+                || !repo.remote("ken-1").is_empty()
+            {
+                unexpected.push(format!(
+                    "removed {removed}: {error}{}",
+                    String::from_utf8_lossy(&out.stdout)
+                ));
+            } else {
+                let out = repo.op_env(
+                    &repo.item,
+                    &json!({
+                        "op": "record-push", "mode": "branch", "worktree": repo.wt, "queue_only": true
+                    }),
+                    &queue_env(&path, &replies, &log),
+                );
+                assert!(refusal(&out).contains("cause=queue-only-ineligible"));
+            }
+        }
+        assert!(unexpected.is_empty(), "{}", unexpected.join("\n"));
+    }
+
+    #[test]
+    fn live_strict_policy_refuses_a_behind_queue_candidate_despite_cached_queue_policy() {
+        let repo = Repo::new("KEN-1", "ORCH_DELIVERY = \"pr\"\n");
+        let (mut rules, _) = admit_queue_deferral(&repo, false, false);
+        let candidate = repo.head();
+        let tip = repo.advance("upstream");
+        let path = queue_tool_path(&repo);
+        let replies = repo.root.join("gh.json");
+        let log = repo.root.join("gh.log");
+        rules[MAIN_REF]["body"]["commit"]["sha"] = json!(&tip);
+        rules[MAIN_RULES]["body"][1]["parameters"]["strict_required_status_checks_policy"] =
+            json!(true);
+        fs::write(&replies, rules.to_string()).unwrap();
+        for cache in [
+            repo.map().with_file_name("kendex-base-policy"),
+            repo.main.join(".git/kendex-base-policy"),
+        ] {
+            fs::write(cache, "main queue\n").unwrap();
+        }
+        let reply = result(&repo.op_env(
+            &repo.item,
+            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+            &queue_env(&path, &replies, &log),
+        ));
+        assert_eq!(reply["attempt"]["outcome"], "not-landed", "{reply}");
+        assert!(
+            reply["push"]["stderr"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .any(|line| line.starts_with("worktree-push-candidate-base-conflict: ")),
+            "{reply}"
+        );
+        assert!(reply["validation"].is_null());
+        assert_eq!(repo.head(), candidate);
+        assert!(repo.remote("ken-1").is_empty());
     }
 
     #[test]

@@ -730,6 +730,7 @@ print_push_help() {
 Usage: worktree push [ID|/path] [--set-upstream|-u] [--no-rebase]
        worktree push [ID|/path] --preserve-head
        worktree push [ID|/path] --publish-candidate HEAD_OID BASE_OID [-u]
+       worktree push [ID|/path] --publish-queue-candidate HEAD_OID BASE_OID --record-attempt FILE [-u]
        worktree push [ID|/path] --checkpoint-ref REF HEAD_OID --record-attempt FILE
        worktree push [ID|/path] --prepare-base [--message-file FILE]
        worktree push [ID|/path] --to-base BASE_OID
@@ -776,6 +777,20 @@ Automatic first-push tracking and explicit -u install tracking after transport.
 A tracking setup failure reports that publication succeeded but tracking failed.
 Existing tracking is preserved otherwise. This form cannot combine with
 --no-rebase, --prepare-base or --to-base. It prints no rebase map.
+
+Queue candidate publication: orch record-push uses --publish-queue-candidate
+with --record-attempt after it admits queue-only validation at BASE_OID.
+A push destination that differs from the fetched base's repository refuses
+with worktree-push-queue-candidate-destination-mismatch.
+The same candidate transport accepts a candidate that contains that tip or
+merges cleanly onto it under freshly read merge-queue rules. A fetched tip
+different from BASE_OID refuses with worktree-push-queue-candidate-base-moved.
+Orch reads policy and proof again for the new tip. A conflict refuses with
+worktree-push-base-conflict and names the guarded restack. A behind candidate
+whose base requires an up-to-date branch or has no queue refuses with
+worktree-push-candidate-base-conflict and requires the guarded restack.
+An unreadable policy or merge trial refuses with
+worktree-push-queue-candidate-base-unverified.
 
 Base delivery: --prepare-base fetches origin/<default>, rebases onto it even
 with a merge queue, and folds all item commits into one normal commit with

@@ -50,6 +50,7 @@ pub fn run(settings: &Settings, item: &str, request: &ReadProof) -> Result<Proof
         &snapshot,
         request,
         worktree,
+        true,
     )
 }
 
@@ -63,7 +64,9 @@ pub(crate) fn run_at(
     worktree: &Path,
 ) -> Result<ProofRead> {
     let (path, snapshot) = item_record(judged, item)?;
-    read(judged, &path, &snapshot, request, Some(worktree))
+    // A plain proof read can report pending CI. A publication relying on
+    // a queue deferral must use the separate live-admission route.
+    read(judged, &path, &snapshot, request, Some(worktree), false)
 }
 
 fn item_record(settings: &Settings, item: &str) -> Result<(PathBuf, state::Snapshot)> {
@@ -80,8 +83,17 @@ fn read(
     snapshot: &state::Snapshot,
     request: &ReadProof,
     worktree: Option<&Path>,
+    include_queue_deferrals: bool,
 ) -> Result<ProofRead> {
-    let stages = snapshot.view::<ItemState>(path)?.stages;
+    let mut stages = snapshot.view::<ItemState>(path)?.stages;
+    if !include_queue_deferrals {
+        stages.retain(|stage| {
+            stage
+                .proof
+                .as_ref()
+                .is_none_or(|p| p.queue_deferred.is_none())
+        });
+    }
     let skips: Vec<RestackSkip> =
         record::field(path, &snapshot.doc, "restack_skips")?.unwrap_or_default();
     let skip = skips
@@ -253,11 +265,78 @@ fn named_object(worktree: &Path, name: &str, kind: &str) -> Result<Option<String
     )
 }
 
+/// Compare the whole branch at its old and current forks. Raw tree diffs
+/// bind paths, object IDs and modes on both sides, including renames as
+/// a deletion and addition and paths Git cannot represent as text.
+pub(crate) fn queue_deferral_run(
+    stages: &[state::Stage],
+    worktree: &Path,
+    head: &str,
+    tree: &str,
+    base: &str,
+    tip: &str,
+) -> Result<Option<String>> {
+    if !matches!(previous_base(worktree, head, tip)?, PriorBase::Unique(merge_base) if merge_base == base)
+    {
+        return Ok(None);
+    }
+    let delta = |base: &str, head: &str| {
+        git_proof_bytes(
+            worktree,
+            "queue-deferred branch delta",
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "-r",
+                "--raw",
+                "--no-abbrev",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "-z",
+                "--end-of-options",
+                base,
+                head,
+                "--",
+            ],
+        )
+    };
+    let current = OnceCell::new();
+    proof::queue_deferral_run(stages, tree, |old, old_base| {
+        if !crate::mailbox::publication_oid(old_base)
+            || !crate::mailbox::publication_oid(&old.head)
+            || !crate::mailbox::publication_oid(&old.tree)
+            || named_object(worktree, &old.head, "commit")?.as_deref() != Some(&old.head)
+            || named_object(worktree, &old.tree, "tree")?.as_deref() != Some(&old.tree)
+            || !matches!(previous_base(worktree, old_base, &old.head)?, PriorBase::Unique(merge_base) if merge_base == old_base)
+        {
+            return Ok(false);
+        }
+        if old.tree == tree && old_base == base {
+            return Ok(true);
+        }
+        let current = current.get_or_init(|| delta(base, head));
+        let Ok(Some(current)) = current else {
+            return Ok(false);
+        };
+        // The admitted run can precede the commit. The run's head pins the
+        // comparison ancestry, and its immutable tree contains the edits.
+        Ok(delta(old_base, &old.tree)?.as_ref() == Some(current))
+    })
+}
+
+fn git_proof(worktree: &Path, read: &'static str, args: &[&str]) -> Result<Option<String>> {
+    Ok(git_proof_bytes(worktree, read, args)?.and_then(|bytes| {
+        let value = String::from_utf8_lossy(&bytes);
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    }))
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "proof reads immutable objects in the item's worktree"
 )]
-fn git_proof(worktree: &Path, read: &'static str, args: &[&str]) -> Result<Option<String>> {
+fn git_proof_bytes(worktree: &Path, read: &'static str, args: &[&str]) -> Result<Option<Vec<u8>>> {
     let unreadable = |cause| Error::ValidateUnreadable {
         read,
         cause: format!("git {}: {cause}", args.join(" ")),
@@ -276,8 +355,7 @@ fn git_proof(worktree: &Path, read: &'static str, args: &[&str]) -> Result<Optio
     )
     .map_err(|error| unreadable(error.to_string()))?;
     if out.status.success() {
-        let value = host::stdout_text(&out);
-        return Ok((!value.trim().is_empty()).then(|| value.trim().to_owned()));
+        return Ok((!out.stdout.is_empty()).then_some(out.stdout));
     }
     let stderr = host::stderr_text(&out);
     if out.status.code() == Some(1) && stderr.trim().is_empty() {

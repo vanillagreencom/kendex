@@ -254,6 +254,20 @@ done
 exec "$REAL_GIT" "\$@"
 EOF
       ;;
+    queue-destination)
+      # Preserve the configured URLs for identity checks. Only the fixture's
+      # fetch and push use the local bare repository.
+      cat >"$ROOT/bin/git" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+case "\${1:-}:\${3:-}" in
+  -C:fetch|-C:push)
+    exec "$REAL_GIT" -c "url.$ROOT/origin.git.insteadOf=$2" \
+      -c "url.$ROOT/origin.git.insteadOf=$3" "\$@" ;;
+esac
+exec "$REAL_GIT" "\$@"
+EOF
+      ;;
     tracking-fails)
       cat >"$ROOT/bin/git" <<EOF
 #!/usr/bin/env bash
@@ -1566,6 +1580,37 @@ for candidate_case in first tracked explicit-upstream head-mismatch stale-base u
     assert_eq "$candidate_rc:$(remote_oid origin)" "0:$candidate_head" "must-fail: stale-base refusal assertion detects the changed comparison"
   fi
 done
+
+echo "=== queue candidate publication binds the GitHub repository ==="
+queue_origin=https://github.com/owner/repo.git
+while IFS='|' read -r queue_case queue_bot queue_result; do
+  build "queue-destination-$queue_case" pair fix publish fix2
+  git -C "$MAIN" remote set-url origin "$queue_origin"
+  git -C "$MAIN" remote add bot "$queue_bot"
+  git_shim queue-destination "$queue_origin" "$queue_bot"
+  queue_status=0
+  (cd "$MAIN" && PATH="$ROW_PATH:$PATH" GIT_ALLOW_PROTOCOL=file BOT_REMOTE_NAME=bot \
+    KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never ORCH_LANE_GH_MODE= ORCH_GH_READ_TOKEN_FILE= \
+    "$WORKTREE_SCRIPT" push "$WT" --publish-queue-candidate "$END" "$BASE" \
+    --record-attempt "$ROOT/attempt.json" >"$ROOT/out" 2>"$ROOT/err") || queue_status=$?
+  queue_actual="$(message_records <"$ROOT/err" | sed -n 's/^\(worktree-push-queue-candidate-destination-mismatch\): .*/\1/p')"
+  assert_eq "$(git -C "$WT" rev-parse HEAD)" "$END" "$queue_case: candidate head is unchanged"
+  if [[ "$queue_result" == send ]]; then
+    assert_eq "$queue_status:$queue_actual" "0:" "$queue_case: equivalent GitHub URLs authorize the send"
+    assert_eq "$(remote_oid origin)" "$END" "$queue_case: exact candidate published"
+    assert_eq "$(jq -r '.lease' "$ROOT/attempt.json")" "$PUBLISHED" "$queue_case: previous branch tip is the lease"
+  else
+    assert_eq "$queue_status:$queue_actual" "1:worktree-push-queue-candidate-destination-mismatch" \
+      "$queue_case: a different endpoint refuses before transport"
+    assert_eq "$(remote_oid origin)" "$PUBLISHED" "$queue_case: previous branch tip is preserved"
+  fi
+done <<'ROWS'
+same-repository|git@github.com:owner/repo|send
+different-repository|git@github.com:owner/fork|refuse
+different-host|https://example.ghe.com/owner/repo.git|refuse
+different-protocol|git://github.com/owner/repo.git|refuse
+different-port|https://github.com:8443/owner/repo.git|refuse
+ROWS
 
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

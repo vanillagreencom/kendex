@@ -438,6 +438,19 @@ release_scratch_remove() {
   [[ -z "${RELEASE_SCRATCH:-}" ]] || rm -rf -- "${RELEASE_SCRATCH:?}"
 }
 
+queue_candidate_base_reading() ( # BRANCH BASE HEAD
+  local RELEASE_SCRATCH="" RELEASE_EMPTY_TREE=""
+  if ! release_scratch; then
+    release_scratch_remove
+    return 1
+  fi
+  trap release_scratch_remove EXIT
+  # The managed exception relies on the common checkout's live rules and
+  # committed history. Lane settings cannot supply a driver for this trial.
+  base_reading "$PROJECT_ROOT" "$1" "$2" --fresh "$3" isolated_git --git-dir="$RELEASE_SCRATCH"
+  printf '%s\n' "$BASE_READING"
+)
+
 # Sets BASE_HOLDS to whether the commit BASE holds the work of the commit TIP,
 # judged in the release's scratch repository: held where TIP is an ancestor
 # of BASE, or where a trial merge of TIP onto BASE writes BASE's own tree, as
@@ -1151,8 +1164,8 @@ $local_changes"
 # Sets LEASE_EXPECTED_OID and REPUBLISH_REWRITE for the push arm. An empty
 # OID requires an absent remote branch. Exact change comparison permits recovery
 # after a bare rebase without accepting work the local branch lacks.
-remote_ref_lease_oid() {
-  local wt="$1" remote="$2" branch="$3"
+remote_ref_lease_oid() { # WT REMOTE BRANCH [FETCH_ROOT]
+  local wt="$1" remote="$2" branch="$3" fetch_root="${4:-$1}"
   local remote_head_ref="refs/heads/$branch"
   local remote_tracking_ref="refs/remotes/$remote/$branch"
   local expected_oid=""
@@ -1166,7 +1179,7 @@ remote_ref_lease_oid() {
 
   if [[ -z "$expected_oid" && "$remote" != "origin" ]]; then
     fetch_err="$(mktemp "${TMPDIR:-/tmp}/worktree-lease-fetch.XXXXXX")"
-    if git_with_github_https_auth -C "$wt" fetch "$remote" "+${remote_head_ref}:${remote_tracking_ref}" >/dev/null 2>"$fetch_err"; then
+    if git_with_github_https_auth -C "$fetch_root" fetch "$remote" "+${remote_head_ref}:${remote_tracking_ref}" >/dev/null 2>"$fetch_err"; then
       expected_oid="$(git -C "$wt" show-ref --verify --hash "$remote_tracking_ref" 2>/dev/null || true)"
     else
       fetch_status=$?
@@ -1293,7 +1306,7 @@ push_trace_hook_rejected() { # TRACE_FILE
 send_push_transport() (
   local output="" trace="" status=0
   local -a machine=() ref_only=()
-  if [[ -n "$PUSH_CHECKPOINT_REF" || "$PUSH_NUMBERED_PR" == true ]]; then
+  if [[ -n "$PUSH_CHECKPOINT_REF" || "$PUSH_NUMBERED_PR" == true || "$PUSH_QUEUE_CANDIDATE" == true ]]; then
     # A repository's tag and submodule settings must not widen the send.
     ref_only=(--no-follow-tags --recurse-submodules=no)
   fi
@@ -1781,6 +1794,7 @@ parse_push_args() {
   PUSH_TO_BASE=""
   PUSH_CANDIDATE_HEAD=""
   PUSH_CANDIDATE_BASE=""
+  PUSH_QUEUE_CANDIDATE=false
   PUSH_CHECKPOINT_REF=""
   PUSH_CHECKPOINT_HEAD=""
   PUSH_ATTEMPT_FILE=""
@@ -1798,13 +1812,14 @@ parse_push_args() {
           return 1
         fi
         PUSH_ATTEMPT_FILE="$2"; shift 2 ;;
-      --publish-candidate)
+      --publish-candidate|--publish-queue-candidate)
         if [[ -n "$PUSH_CANDIDATE_HEAD" || $# -lt 3 || ! "$2" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ || ! "$3" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
           worktree_message push-candidate-identities "${2:-missing}" "Pass complete head and base commit identities once for candidate publication." >&2
           return 1
         fi
         PUSH_CANDIDATE_HEAD="$2"
         PUSH_CANDIDATE_BASE="$3"
+        if [[ "$1" == --publish-queue-candidate ]]; then PUSH_QUEUE_CANDIDATE=true; fi
         shift 3 ;;
       --checkpoint-ref)
         if [[ -n "$PUSH_CHECKPOINT_REF" || $# -lt 3 ||
@@ -1877,6 +1892,10 @@ parse_push_args() {
   fi
   if [[ -n "$PUSH_CANDIDATE_HEAD" && ( "$PUSH_AUTO_REBASE" != true || "$PUSH_PREPARE_BASE" == true || -n "$PUSH_TO_BASE" ) ]]; then
     worktree_message push-candidate-options "$PUSH_ARG" "Candidate publication cannot combine with no-rebase or base delivery." >&2
+    return 1
+  fi
+  if [[ "$PUSH_QUEUE_CANDIDATE" == true && -z "$PUSH_ATTEMPT_FILE" ]]; then
+    worktree_message push-queue-candidate-options "$PUSH_ARG" "Queue candidate publication requires --record-attempt." >&2
     return 1
   fi
   if [[ -n "$PUSH_MESSAGE_FILE" && "$PUSH_PREPARE_BASE" != true ]]; then
@@ -2110,6 +2129,49 @@ trusted_push_urls() { # WT REF MODE [REMOTE]
     return 1
   fi
   printf '%s\n' "$trusted"
+}
+
+github_push_destination_identity() { # CHECKOUT EFFECTIVE_URL
+  local effective_url="$2" endpoint="${2#*://}" identity="" host=""
+  checkpoint_url_is_public "$effective_url" || return 1
+  endpoint="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"${endpoint%%/*}")" || return 1
+  # The forge parser drops the port. Only the standard HTTPS and SSH ports
+  # can stand for the same GitHub repository through this comparison.
+  case "$effective_url" in
+    https://*)
+      endpoint="${endpoint%:443}"
+      [[ "$endpoint" != *:* && "$endpoint" != ssh.github.com ]] || return 1 ;;
+    ssh://*)
+      [[ "$endpoint" != *:* || "$endpoint" == *:22 || "$endpoint" == git@ssh.github.com:443 ]] || return 1 ;;
+  esac
+  identity="$(git() { printf '%s\n' "$effective_url"; }; kendex_github_origin_candidate "$1" effective 2>/dev/null)" || return 1
+  host="${identity%%/*}"
+  kendex_github_cloud_host "$host" || github_enterprise_selected "$host" >/dev/null 2>&1 || return 1
+  LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$identity"
+}
+
+check_queue_candidate_destination() { # WT REF PUSH_URLS
+  local origin="" status=0 url="" origin_identity="" push_identity=""
+  if origin="$(remote_urls "$PROJECT_ROOT" origin)"; then
+    shared_destination_matches "$1" "$3" "$origin" "$2" || status=$?
+  else
+    status=2
+  fi
+  if [[ "$status" == 1 ]] && origin_identity="$(github_push_destination_identity "$PROJECT_ROOT" "$origin")"; then
+    status=0
+    while IFS= read -r url; do
+      if ! push_identity="$(github_push_destination_identity "$1" "$url")" || [[ "$push_identity" != "$origin_identity" ]]; then
+        status=1
+        break
+      fi
+    done <<<"$3"
+  fi
+  case "$status" in
+    0) return 0 ;;
+    1) worktree_message push-queue-candidate-destination-mismatch "$2" "Queue candidate publication must send to the repository that supplied the fetched base." >&2 ;;
+    *) worktree_message push-queue-candidate-origin-unread "$2" "Could not bind the candidate's push destination to the origin fetch repository." >&2 ;;
+  esac
+  return 1
 }
 
 push_remote() { # WT PREFERRED
@@ -6205,7 +6267,9 @@ case "${1:-}" in
     if [[ "$BASE_DELIVERY" == true || "$PUSH_PRESERVE_HEAD" == true || -n "$PUSH_CHECKPOINT_REF" ]]; then
       REMOTE=origin
     fi
-    REMOTE="$(push_remote "$WT_PATH" "$REMOTE")"
+    REMOTE_ROOT="$WT_PATH"
+    if [[ "$PUSH_QUEUE_CANDIDATE" == true ]]; then REMOTE_ROOT="$PROJECT_ROOT"; fi
+    REMOTE="$(push_remote "$REMOTE_ROOT" "$REMOTE")"
 
     # An earlier rewrite of this branch may have gone without a derivable map
     # and refused. That rewrite stands, and this run would find the base already
@@ -6269,7 +6333,7 @@ case "${1:-}" in
         # Preparation may proceed without an admitted branch head, but only
         # the ordinary lease proof can authorize recovery after its rewrites.
         remote_ref_lease_oid "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" 2>/dev/null || true
-      elif remote_ref_lease_oid "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH"; then
+      elif remote_ref_lease_oid "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" "$REMOTE_ROOT"; then
         PUSH_LEASE=("--force-with-lease=refs/heads/$CURRENT_BRANCH:$LEASE_EXPECTED_OID")
       else
         exit 1
@@ -6301,12 +6365,30 @@ case "${1:-}" in
             exit 1
           fi
         fi
-        base_reading "$WT_PATH" "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"
-        if [[ -n "$PUSH_CANDIDATE_HEAD" ]]; then
+        PUSH_BASE_REF="origin/$DEFAULT_BRANCH"
+        CANDIDATE_BASE_REFUSED=false
+        if [[ "$PUSH_QUEUE_CANDIDATE" == true ]]; then
+          PUSH_BASE_REF="$(git -C "$WT_PATH" rev-parse --verify "refs/remotes/origin/$DEFAULT_BRANCH")" || exit 1
+          if [[ "$PUSH_BASE_REF" != "$PUSH_CANDIDATE_BASE" ]]; then
+            # Orch's policy and proof read applies only to its declared tip.
+            worktree_message push-queue-candidate-base-moved "origin/$DEFAULT_BRANCH" "The fetched base $PUSH_BASE_REF differs from $PUSH_CANDIDATE_BASE. Read queue policy and proof again before publication." >&2
+            exit 1
+          fi
+          BASE_READING="$(queue_candidate_base_reading "$DEFAULT_BRANCH" "$PUSH_BASE_REF" "$PUSH_CANDIDATE_HEAD")" || BASE_READING=trial-failed
+          case "$BASE_READING" in
+            contained|merges-cleanly|conflicts) ;;
+            behind) CANDIDATE_BASE_REFUSED=true ;;
+            *)
+              worktree_message push-queue-candidate-base-unverified "$BASE_READING" "Could not confirm the candidate merges cleanly with origin/$DEFAULT_BRANCH under its queue policy. Review the base before publication." >&2
+              exit 1 ;;
+          esac
+        else
+          base_reading "$WT_PATH" "$DEFAULT_BRANCH" "$PUSH_BASE_REF"
+        fi
+        if [[ -n "$PUSH_CANDIDATE_HEAD" && "$PUSH_QUEUE_CANDIDATE" != true ]]; then
           CANDIDATE_BASE_NOW="$(git -C "$WT_PATH" rev-parse --verify "origin/$DEFAULT_BRANCH")" || exit 1
           if [[ "$CANDIDATE_BASE_NOW" != "$PUSH_CANDIDATE_BASE" || "$BASE_READING" != contained ]]; then
-            worktree_message push-candidate-base-conflict "origin/$DEFAULT_BRANCH" "The fetched base differs from the declared base or is absent from the candidate. Review and validate again before publication." >&2
-            exit 1
+            CANDIDATE_BASE_REFUSED=true
           fi
         elif [[ -n "$PUSH_TO_BASE" ]]; then
           PUSH_BASE_NOW="$(git -C "$WT_PATH" rev-parse "origin/$DEFAULT_BRANCH")" || exit 1
@@ -6317,6 +6399,10 @@ case "${1:-}" in
         elif [[ "$PUSH_PREPARE_BASE" == true && "$BASE_READING" != contained ]]; then
           # Direct delivery has no merge queue to rebuild the integrated tree.
           BASE_READING=needs-rebase
+        fi
+        if [[ "$CANDIDATE_BASE_REFUSED" == true ]]; then
+          worktree_message push-candidate-base-conflict "origin/$DEFAULT_BRANCH" "The fetched base differs from the declared base or is absent from the candidate. Review and validate again before publication." >&2
+          exit 1
         fi
         if [[ "$BASE_READING" == contained ]]; then
           worktree_message rebase-skipped "$CURRENT_BRANCH" "→ origin/$DEFAULT_BRANCH already contained in $CURRENT_BRANCH; skipping rebase" >&2
@@ -6527,10 +6613,15 @@ case "${1:-}" in
     SEND_REPOSITORIES=""
     if [[ "$PUSH_NUMBERED_PR" == true ]]; then
       SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" numbered-pr "$REMOTE")" || exit 1
+    elif [[ "$PUSH_QUEUE_CANDIDATE" == true ]]; then
+      SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" queue-candidate "$REMOTE")" || exit 1
     elif [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
       SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" checkpoint)" || exit 1
     elif [[ "$PUSH_PRESERVE_HEAD" == true ]]; then
       SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" preserve)" || exit 1
+    fi
+    if [[ "$PUSH_QUEUE_CANDIDATE" == true ]]; then
+      check_queue_candidate_destination "$WT_PATH" "$SEND_REF" "$SEND_REPOSITORIES" || exit 1
     fi
     if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
       SEND_HEAD="$(git -C "$WT_PATH" rev-parse --verify "${PUSH_REF%%:*}")" || exit 1
