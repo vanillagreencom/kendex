@@ -469,18 +469,129 @@ class Producer(unittest.TestCase):
             self.mail(self.peer, "send", "yes", "--re", ask_id, "--sender", "owner", "--delivery-id", delivery)
         with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
             watch = self.watch()
-            [(_, output, error, _)] = watch.acquire(0, "ssh:fixture")
+            checks = {}
+            [(_, output, error, _)] = watch.acquire(0, "ssh:fixture", checks=checks)
             self.assertIsNone(error)
             watch.append(output)
             self.assertEqual(re.findall(r"^\S+ answer re (\S+)$", output, re.M), [asks[1]])
             self.assertEqual(watch.cursors["ssh:fixture"][str(self.peer)]["own_sends"], [key])
             self.assertTrue(records.joinpath(key).exists())
-            [(_, output, error, _)] = watch.acquire(0, "ssh:fixture")
+            [(_, output, error, _)] = watch.acquire(0, "ssh:fixture", checks=checks)
             self.assertIsNone(error)
             watch.append(output)
             self.assertEqual(re.findall(r"^\S+ answer re (\S+)$", output, re.M), [])
             self.assertNotIn("own_sends", watch.cursors["ssh:fixture"][str(self.peer)])
             self.assertEqual(list(records.iterdir()), [])
+
+    def test_host_mail_poll_reuses_reads_until_mail_or_deadline_changes(self):
+        remote = self.project("remote")
+        self.registry.write_text(listing(self.peer, remote))
+        self.settings["JARVIS_REMOTE_HOSTS"] = "fixture"
+        self.executable("ssh", "#!/bin/sh\ncd " + shlex.quote(str(remote)) + " || exit\nexec " + shlex.quote(BASH) + " -s\n")
+        reads = self.root / "host-reads"
+        self.intercept_mail('[ "$1" != drain ] || printf "%s\\n" "$PWD" >> ' + shlex.quote(str(reads)))
+        self.clock(0)
+        unread = self.mail(remote, "send", "Waiting directive", "--directive")
+        oldest = re.search(r"\bid=(\S+)", unread.stdout)[1]
+        side = "ssh:fixture"
+
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()), \
+                ThreadPoolExecutor(max_workers=1) as passes:
+            watch = self.watch()
+            watch.next_wall = watch.next_relay = watch.next_report = watch.next_unanswered = 10 ** 9
+            watch.next_presence = {target.key: 10 ** 9 for target in watch.destinations}
+            local = Future()
+
+            def acquire(seconds, *expected_reads):
+                reads.write_text("")
+                with patch.object(self.module.time, "monotonic", return_value=seconds):
+                    watch._poll(passes, local, seconds)
+                    watch.mail_pending[side].result(timeout=30)
+                    watch._poll(passes, local, seconds)
+                self.assertCountEqual(reads.read_text().splitlines(), list(map(str, expected_reads)))
+                self.assertNotIn(side + "_failure", watch.state)
+
+            acquire(0, self.peer, remote)
+            held = watch.cursors[side][str(remote)]
+            ask = self.mail(self.peer, "ask", "Fresh host question", "--to", "owner",
+                            "--options", "yes,no", "--recommend", "yes", "--effect", "none")
+            ask_id = re.search(r"\bid=(\S+)", ask.stdout)[1]
+            answer = self.mail(self.peer, "send", "yes", "--re", ask_id, "--sender", "owner", "--delivery-id", "fixture-answer")
+            answer_id = re.search(r"\bid=(\S+)", answer.stdout)[1]
+            acquire(60, self.peer)
+            self.assertEqual(watch.cursors[side][str(remote)], held)
+            self.assertEqual(watch.cursors[side][str(self.peer)]["to-lane"]["last_id"], answer_id)
+            log = watch.log.read_bytes()
+            self.assertIn(f"{answer_id} answer re {ask_id}\n".encode(), log)
+            self.assertNotIn(b"EVENT overseer-unread", log)
+            _, _, records = self.module.decode_log(log, 0)
+            self.assertTrue(records[-1][1]["owner_asks"])
+
+            self.clock(901)
+            acquire(120, remote)
+            self.assertEqual(watch.cursors[side][str(remote)]["unread"], oldest)
+            self.assertEqual(watch.log.read_bytes().count(b"EVENT overseer-unread"), 1)
+
+            outbound = watch.cursors[side][str(self.peer)]["to-overseer"]
+            mark = [outbound["count"], outbound["first"]]
+            watch.state["owed"] = {side: {str(self.peer): mark}}
+            acquire(180, self.peer)
+            self.assertEqual(watch.cursors[side][str(self.peer)]["seen"], mark)
+            self.assertNotIn(side, watch.state["owed"])
+
+    @unittest.skipUnless(sys.platform == "linux" and os.sysconf("SC_PAGE_SIZE") == 4096,
+                         "reproduces the Linux 128 KiB argument limit with real checkout paths")
+    def test_bundled_host_pass_keeps_wide_mailbox_checks(self):
+        # The retained checks for eleven valid roots cross Linux's 128 KiB
+        # single-argument limit while the saved cursor still fits.
+        prefix = self.root.joinpath(*(["🚀" * 60] * 7), "🚀" * 50)
+        padding = 5850 - len(json.dumps(str(prefix / "box-00"))) - 1
+        prefix /= "a" * padding
+        roots = [self.project(prefix / f"box-{index:02d}") for index in range(11)]
+        for root in roots:
+            box = root / "tmp/lane-mail/overseer"
+            box.mkdir(parents=True)
+            (box / "to-lane.jsonl").touch()
+            (box / "to-overseer.jsonl").touch()
+            (box / "to-lane.cursor").write_text("0\n")
+        self.registry.write_text(listing(*roots))
+        self.settings["JARVIS_REMOTE_HOSTS"] = "fixture"
+        self.executable("ssh", "#!/bin/sh\ncd " + shlex.quote(str(self.home)) + " || exit\nexec "
+                        + shlex.quote(BASH) + " -s\n")
+        reads = self.root / "host-reads"
+        self.intercept_mail('[ "$1" != drain ] || printf "%s\\n" "$PWD" >> ' + shlex.quote(str(reads)))
+        side = "ssh:fixture"
+
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            watch = self.watch()
+            checks = {}
+
+            def acquire(memory, expected_reads):
+                reads.write_text("")
+                result = watch.acquire(0, side, checks=memory)
+                [(_, output, error, _)] = result
+                self.assertIsNone(error)
+                self.assertCountEqual(reads.read_text().splitlines(), list(map(str, expected_reads)))
+                watch.accept(result)
+                self.assertGreater(len(json.dumps(memory)), 128 * 1024)
+                return output
+
+            acquire(checks, roots)
+            saved = watch.cursors[side]
+            self.assertLess(len(json.dumps(saved)), 128 * 1024)
+
+            unchanged = acquire(checks, [])
+            self.assertNotIn("EVENT ", unchanged)
+            self.assertEqual(watch.cursors[side], saved)
+
+            notice = self.mail(roots[0], "notice", "Fresh wide-map notice", "--to", "owner")
+            changed = str(roots[0])
+            output = acquire(checks, roots[:1])
+            self.assertIn("Fresh wide-map notice\n", output)
+            self.assertEqual(watch.cursors[side][changed]["to-overseer"]["last_id"],
+                             re.search(r"\bid=(\S+)", notice.stdout)[1])
+            self.assertEqual({root: record for root, record in watch.cursors[side].items() if root != changed},
+                             {root: record for root, record in saved.items() if root != changed})
 
     def test_ssh_host_cannot_name_an_own_send_record(self):
         # A host's reply is data: an own_sends entry it returns names no file
@@ -5114,11 +5225,11 @@ esac
                 first.set_result([])
                 watch._poll(passes, local, 13)
                 self.assertNotIn(side, watch.mail_pending)
-                clock.return_value = 21
-                watch._poll(passes, local, 22)
+                clock.return_value = 41
+                watch._poll(passes, local, 42)
                 self.assertNotIn(side, watch.mail_pending)
-                clock.return_value = 22
-                watch._poll(passes, local, 23)
+                clock.return_value = 42
+                watch._poll(passes, local, 43)
                 self.assertIn(side, watch.mail_pending)
 
     def test_kept_ssh_stderr_does_not_block_watch_child(self):

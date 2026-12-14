@@ -53,6 +53,7 @@ OWNER_WAIT_SECS = 600
 UNANSWERED_EVERY_SECS = 300
 FORWARD_EVERY_SECS = 60
 LOCAL_MAIL_EVERY_SECS = 10
+HOST_MAIL_EVERY_SECS = 30  # Delivery budget: ../../references/control-host-events.md.
 # macOS sun_path also holds the slash, the 40-byte expanded %C, OpenSSH's
 # 17-byte temporary socket suffix and the terminating NUL.
 SSH_CONTROL_DIR_MAX_BYTES = 104 - (1 + 40 + 17 + 1)
@@ -184,6 +185,7 @@ def destination_roots(destination, every=False):
 MAILBOX_FILES = ("mailbox/scripts/lane-mail", "mailbox/scripts/lib/file-lock.sh",
                  "mailbox/scripts/lib/mailbox-append.sh", "mailbox/scripts/lib/common-root.sh",
                  "mailbox/scripts/lib/kendex-env.sh", "mailbox/scripts/lib/lane-mail-store.py")
+MAIL_CHECKS_FILE = "mail-checks.json"
 
 
 def package_files(names):
@@ -225,10 +227,14 @@ with tempfile.TemporaryDirectory(prefix='jarvis-pass-') as folder:
     return command + " 3<<'jarvis-files'\n" + payload + "\njarvis-files\n", None
 
 
-def remote_watch_command(args):
+def remote_watch_command(args, *, checks=None):
     files = package_files(("jarvis/scripts/vm-watch.sh", "jarvis/scripts/lib/watch.py",
                            "jarvis/scripts/lib/jarvis-env.sh", "slack/scripts/lib/settings.py",
                            "slack/scripts/lib/refusals.py", "orch/scripts/lib/kendex-env.sh", *MAILBOX_FILES))
+    if checks is not None:
+        # Use the closure's temporary directory so a wide map never crosses exec's argument limit.
+        files[f"jarvis/scripts/lib/{MAIL_CHECKS_FILE}"] = base64.b64encode(json.dumps(checks).encode()).decode()
+        args = [*args, "--checks"]
     command, _ = remote_command(files, "jarvis/scripts/vm-watch.sh", args)
     return command
 
@@ -1310,15 +1316,21 @@ def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=N
     return finalize_mail_pass(bash, home, side, candidates, cursor)
 
 
-def remote_mail_pass(bash, home, destination, cursor, marks, remote_home=None):
+def remote_mail_pass(bash, home, destination, cursor, marks, remote_home=None, *, checks=None):
     args = ["--side", destination.key, "--cursor", json.dumps(cursor), "--marks", json.dumps(marks), "--mail-candidates"]
     if remote_home is not None:
         args.extend(["--home", remote_home])
-    result = run(host_args(destination, "bash -s"), data=remote_watch_command(args))
+    result = run(host_args(destination, "bash -s"), data=remote_watch_command(args, checks=checks))
     if result.returncode:
         raise child_failure("host-pass", result)
     try:
-        state, rows, owner_asks = json.loads(result.stdout)
+        payload = json.loads(result.stdout)
+        if checks is None:
+            state, rows, owner_asks = payload
+        else:
+            state, rows, owner_asks, next_checks = payload
+            if not isinstance(next_checks, dict):
+                raise ValueError("expected mailbox checks")
         if not isinstance(state, dict) or not isinstance(rows, list) or not isinstance(owner_asks, bool):
             raise ValueError("expected mailbox positions, candidates and the owner-ask change")
         candidates = [MailCandidate(*row) for row in rows]
@@ -1328,7 +1340,11 @@ def remote_mail_pass(bash, home, destination, cursor, marks, remote_home=None):
             record.pop("own_sends", None)
     except (AttributeError, TypeError, ValueError) as error:
         raise Failure("host-pass", "protocol", "mail-candidates-unread", error) from error
-    return finalize_mail_pass(bash, home, destination.key, (state, candidates, owner_asks), cursor)
+    output = finalize_mail_pass(bash, home, destination.key, (state, candidates, owner_asks), cursor)
+    if checks is not None:
+        checks.clear()
+        checks.update(next_checks)
+    return output
 
 
 def decode_log(data, offset):
@@ -1460,6 +1476,7 @@ class Watch:
         self.outcomes = {}
         self.mail_pending = {}
         self.next_host_mail = {}
+        self.host_mail_checks = {}
         self.local_mail_checks = {}
         self.local_mail_scan = None
         self.next_local_mail = 0
@@ -2483,7 +2500,7 @@ class Watch:
                                    checks=checks)
             else:
                 output = remote_mail_pass(self.bash, self.home, destination, self.cursors.get(destination.key, {}),
-                                          self.state.get("owed", {}).get(destination.key, {}))
+                                          self.state.get("owed", {}).get(destination.key, {}), checks=checks)
             return [(side, output, None, delivered)]
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             if checks is not None:
@@ -2936,9 +2953,10 @@ class Watch:
                 if work is not None and work.done():
                     self.accept(work.result())
                     del self.mail_pending[side]
-                    self.next_host_mail[side] = time.monotonic() + LOCAL_MAIL_EVERY_SECS
+                    self.next_host_mail[side] = time.monotonic() + HOST_MAIL_EVERY_SECS
                 if not closing and side not in self.mail_pending and time.monotonic() >= self.next_host_mail.get(side, 0):
-                    self.mail_pending[side] = passes.submit(self.acquire, now, side)
+                    self.mail_pending[side] = passes.submit(self.acquire, now, side,
+                                                           checks=self.host_mail_checks.setdefault(side, {}))
         for side in sides:
             work = self.presence_pending.get(side)
             if work is not None and work.done():
@@ -3091,6 +3109,7 @@ def main():
     parser.add_argument("--marks", default="{}", help="the to-overseer count each root saves, as the loop owes it")
     pass_options = parser.add_mutually_exclusive_group()
     pass_options.add_argument("--mail-candidates", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--checks", action="store_true", help=argparse.SUPPRESS)
     pass_options.add_argument("--remote-home", type=Path, help="absolute home on the declared SSH destination")
     pass_options.add_argument("--presence", action="store_true")
     parser.add_argument("--satellite", action="store_true", help="require satellite settings at service start")
@@ -3114,7 +3133,21 @@ def main():
         else:
             cursor, marks = json.loads(args.cursor), json.loads(args.marks)
             if args.mail_candidates:
-                print(json.dumps(mail_candidates(args.bash, home, args.side, cursor, marks=marks)))
+                # Only this bundled producer reads the previous pass's checks.
+                # The controller carries them per host without interpreting them.
+                checks = None
+                if args.checks:
+                    with (LIB / MAIL_CHECKS_FILE).open(encoding="utf-8") as stream:
+                        prior_checks = json.load(stream)
+                    checks = {Path(root): MailCheck(Path(common), tuple(boxes),
+                                                   None if stamp is None else tuple(
+                                                       None if part is None else tuple(part) for part in stamp),
+                                                   mark, tuple(batches), due)
+                              for root, (common, boxes, stamp, mark, batches, due) in prior_checks.items()}
+                payload = mail_candidates(args.bash, home, args.side, cursor, marks=marks, checks=checks)
+                if checks is not None:
+                    payload = (*payload, {str(root): (str(check.common), *check[1:]) for root, check in checks.items()})
+                print(json.dumps(payload))
             elif args.side.startswith("ssh:"):
                 if args.remote_home is None or not args.remote_home.is_absolute():
                     raise Failure("mail-pass", "refusal", "remote-home-required", args.side)
