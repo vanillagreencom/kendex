@@ -399,26 +399,42 @@ git add -A
 render_status=0
 render_output=""
 render_skip=""
+render_failure=""
 render_output="$(env -i PATH="$PATH" HOME="$HOME" KENDEX_UI=plain kendex bot-instructions-render 2>&1)" || render_status=$?
 printf '%s\n' "$render_output"
-render_record="${render_output%%$'\n'*}"
-render_rest="${render_output#*$'\n'}"
-case "$render_record" in
-  'github-repository-settings: unconfigured='?*)
-    if [ "$render_status" -eq 0 ] && [ "${render_rest%%$'\n'*}" = 'github-repository-settings: renders=none' ]; then
+# A successor record takes precedence over the standalone fallback, even
+# when the successor failed or did not print a complete attestation.
+render_evidence="$(grep -E '^github-repository-settings: (unconfigured|renders)(=|[[:space:]]|$)' \
+  <<<"$render_output")" || [ "$?" -eq 1 ]
+if [ -n "$render_evidence" ]; then
+  if [ "$render_status" -eq 0 ]; then
+    render_rest="${render_output#*$'\n'}"
+    if [[ "${render_output%%$'\n'*}" == 'bot-instructions: unconfigured='?* &&
+      "${render_rest%%$'\n'*}" == 'bot-instructions: renders=none' ]]; then
+      render_output="${render_rest#*$'\n'}"
+    fi
+    render_record="${render_output%%$'\n'*}"
+    render_rest="${render_output#*$'\n'}"
+    if [[ "$render_record" == 'github-repository-settings: unconfigured='?* &&
+      "${render_rest%%$'\n'*}" == 'github-repository-settings: renders=none' &&
+      "$render_evidence" == "$render_record"$'\n''github-repository-settings: renders=none' ]]; then
       render_skip=unconfigured
-    fi ;;
-  *)
-    # Older installs report the standalone record; some used exit 2.
-    case "$render_status" in
-      0|2) if grep -qx 'bot-instructions: unconfigured=.*' <<<"$render_output"; then render_skip=unconfigured; fi ;;
-    esac
-    if [ "$render_status" -eq 0 ] && grep -qxF 'bot-instructions-render=absent' <<<"$render_output"; then render_skip=absent; fi ;;
-esac
+    else
+      render_failure=malformed-attestation
+    fi
+  fi
+else
+  # Older installs report the standalone record; some used exit 2.
+  case "$render_status" in
+    0|2) if grep -qx 'bot-instructions: unconfigured=.*' <<<"$render_output"; then render_skip=unconfigured; fi ;;
+  esac
+  if [ "$render_status" -eq 0 ] && grep -qxF 'bot-instructions-render=absent' <<<"$render_output"; then render_skip=absent; fi
+fi
 if [ -n "$render_skip" ]; then
   printf 'refresh-render=skipped package=bot-instructions cause=%s\n' "$render_skip"
-elif [ "$render_status" -ne 0 ]; then
-  printf 'refresh-error=bot-instructions-render value=%s\n' "$render_status" >&2
+elif [ "$render_status" -ne 0 ] || [ -n "$render_failure" ]; then
+  printf 'refresh-error=bot-instructions-render value=%s%s\n' \
+    "$render_status" "${render_failure:+ cause=$render_failure}" >&2
   exit 1
 fi
 # The root caller can still carry an older adoption record after apply.

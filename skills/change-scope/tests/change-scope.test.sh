@@ -42,6 +42,7 @@ if [ "$*" = 'verify --help' ]; then
   printf '%s\n' "$*" >>"$KENDEX_STUB_HELP_CALLS"
   case "$(cat "$KENDEX_STUB_HELP")" in
     supported) echo '  --bot-instructions-from <DIR>' ;;
+    both) printf '%s\n' '  --bot-instructions-from <DIR>' '  --github-repository-settings-from <DIR>' ;;
     record-trails) printf '%s\n' '  --bot-instructions-from <DIR>' '  --allow-record-trails' ;;
     legacy) echo '  --scope <SCOPE> --json' ;;
     unavailable) exit 2 ;;
@@ -56,10 +57,10 @@ for arg in "$@"; do
   [ "$arg" != --allow-record-trails ] || allow_record_trails=true
 done
 help="$(cat "$KENDEX_STUB_HELP")"
-if [ "$bot_instructions" = true ] && [ "$help" != supported ] && [ "$help" != record-trails ]; then
-  echo "error: unexpected argument '--bot-instructions-from'" >&2
-  exit 2
-fi
+case "$bot_instructions:$help" in
+  false:*|true:supported|true:both|true:record-trails) ;;
+  *) echo "error: unexpected argument '--bot-instructions-from'" >&2; exit 2 ;;
+esac
 if [ "$allow_record_trails" = true ]; then
   [ "$help" = record-trails ] || exit 2
   [[ " $* " == *' --base '* && " $* " == *' --at-record '* ]] || exit 2
@@ -520,8 +521,10 @@ require_rows change-scope-table "$table_rows"
 # Legacy documents provide engine ownership but lift no exclusion outside the
 # inventory.
 capability_rows=0
-while IFS='|' read -r label help_mode path expected flag; do
+while IFS='|' read -r label help_mode layout path expected legacy_owner successor; do
   capability_rows=$((capability_rows + 1))
+  proof_layout="$SANDBOX/capability-$capability_rows"
+  plant_layout "$proof_layout" "$layout" >/dev/null
   reset_case
   set_verifier clean
   echo "$help_mode" >"$KENDEX_STUB_HELP"
@@ -531,21 +534,27 @@ while IFS='|' read -r label help_mode path expected flag; do
   write_lines "$repo" "$path" 4
   git -C "$repo" add -A
   git -C "$repo" commit -q -m "$label"
-  PATH="$stub_bin:$PATH" assert_class "$label" "$expected" \
+  PATH="$stub_bin:$PATH" CHANGE_SCOPE="$proof_layout/change-scope/scripts/change-scope" \
+    assert_class "$label" "$expected" \
     --repo "$repo" --event pull_request --base "$base" --head HEAD
   assert_eq "$label reads help once" 'verify --help' "$(cat "$KENDEX_STUB_HELP_CALLS")"
+  siblings="$proof_layout/change-scope/scripts/../.."
   option=""
-  [ "$flag" = false ] || option=" --bot-instructions-from $(dirname "$CHANGE_SCOPE")/../../github-repository-settings"
+  [ -z "$legacy_owner" ] || option=" --bot-instructions-from $siblings/$legacy_owner"
+  [ "$successor" = false ] || option="$option --github-repository-settings-from $siblings/github-repository-settings"
   assert_eq "$label passes only supported options" \
     "verify --scope project --json$option --base $base --at-record" \
     "$(cat "$KENDEX_STUB_CALLS")"
 done <<'CAPABILITIES'
-legacy verifier proves an engine render|legacy|.agents/skills/orch/SKILL.md|render|false
-supporting verifier proves an engine render|supported|.agents/skills/orch/SKILL.md|render|true
-legacy verifier grants no excluded bot ownership|legacy|.github/workflows/ci.yml|standard|false
-supporting verifier proves an excluded bot render|supported|.github/workflows/ci.yml|render|true
-unavailable help keeps the legacy engine proof|unavailable|.agents/skills/orch/SKILL.md|render|false
-unavailable help grants no excluded bot ownership|unavailable|.github/workflows/ci.yml|standard|false
+legacy verifier proves an engine render|legacy|review-settings|.agents/skills/orch/SKILL.md|render||false
+supporting verifier proves an engine render|supported|review-settings|.agents/skills/orch/SKILL.md|render|github-repository-settings|false
+legacy verifier grants no excluded bot ownership|legacy|review-settings|.github/workflows/ci.yml|standard||false
+supporting verifier proves an excluded bot render|supported|review-settings|.github/workflows/ci.yml|render|github-repository-settings|false
+predecessor alone proves an excluded bot render|both|predecessor|.github/workflows/ci.yml|render|bot-instructions|false
+successor inner launcher takes precedence over the predecessor|both|both|.github/workflows/ci.yml|render|github-repository-settings|true
+no trusted sibling grants no excluded bot ownership|both||.github/workflows/ci.yml|standard||false
+unavailable help keeps the legacy engine proof|unavailable|review-settings|.agents/skills/orch/SKILL.md|render||false
+unavailable help grants no excluded bot ownership|unavailable|review-settings|.github/workflows/ci.yml|standard||false
 CAPABILITIES
 require_rows change-scope-verifier-capability "$capability_rows"
 

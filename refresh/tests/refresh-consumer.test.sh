@@ -2932,10 +2932,10 @@ bot_arm() { # NAME RENDER_EXIT RENDER_SAID RC LINE PUBLISHED OLD NEW
 }
 skip_line='refresh-render=skipped package=bot-instructions cause='
 bot_arm absent 0 'bot-instructions-render=absent' 0 "${skip_line}absent" yes \
-  "    if [ \"\$render_status\" -eq 0 ] && grep -qxF 'bot-instructions-render=absent' <<<\"\$render_output\"; then render_skip=absent; fi ;;" \
-  '    : ;;'
+  "  if [ \"\$render_status\" -eq 0 ] && grep -qxF 'bot-instructions-render=absent' <<<\"\$render_output\"; then render_skip=absent; fi" \
+  '  :'
 bot_arm render-error 1 'bot-instructions: findings=1' 1 'refresh-error=bot-instructions-render value=1' no \
-  $'"$render_status" >&2\n  exit 1\n' $'"$render_status" >&2\n'
+  $'"${render_failure:+ cause=$render_failure}" >&2\n  exit 1\n' $'"${render_failure:+ cause=$render_failure}" >&2\n'
 bot_arm refused 2 'bot-instructions: findings=1' 1 'refresh-error=bot-instructions-render value=2' no \
   "grep -qx 'bot-instructions: unconfigured=.*'" 'true'
 # A copy installed before the render reported an unconfigured repository with
@@ -2943,10 +2943,13 @@ bot_arm refused 2 'bot-instructions: findings=1' 1 'refresh-error=bot-instructio
 legacy_status=0
 legacy_record="$("$BASH" "$REVIEW_PREDECESSOR/scripts/bot-instructions" render 2>&1)" || legacy_status=$?
 bot_arm unconfigured-earlier "$legacy_status" "$legacy_record" 0 "${skip_line}unconfigured" yes \
-  "      0|2) if grep -qx 'bot-instructions: unconfigured=.*' <<<\"\$render_output\"; then render_skip=unconfigured; fi ;;"$'\n' ''
+  "    0|2) if grep -qx 'bot-instructions: unconfigured=.*' <<<\"\$render_output\"; then render_skip=unconfigured; fi ;;"$'\n' ''
 successor_record=$'github-repository-settings: unconfigured=kendex.toml\ngithub-repository-settings: renders=none'
 bot_arm canonical-only 0 "$successor_record" 0 "${skip_line}unconfigured" yes
-bot_arm canonical-refusal 2 "$successor_record"$'\n'"$legacy_record" 1 'refresh-error=bot-instructions-render value=2' no
+bot_arm appended-successor 0 "$legacy_record"$'\n'"$successor_record" 0 "${skip_line}unconfigured" yes
+bot_arm appended-refusal 2 "$legacy_record"$'\n'"$successor_record" 1 'refresh-error=bot-instructions-render value=2' no
+bot_arm appended-incomplete 0 "$legacy_record"$'\n'"${successor_record%%$'\n'*}" 1 \
+  'refresh-error=bot-instructions-render value=0 cause=malformed-attestation' no
 rm -f -- "${TMP:?}/state/render-exit" "${TMP:?}/state/render-said"
 # A consumer that installed the package and never configured it is not set
 # up by a refresh: the package reports it unconfigured, nothing renders, and

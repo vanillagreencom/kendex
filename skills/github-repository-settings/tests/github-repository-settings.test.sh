@@ -492,8 +492,8 @@ def unconfigured(root):
     new = ["github-repository-settings: unconfigured=kendex.toml",
            "github-repository-settings: renders=none"]
     for verb, options, expected in (
-        ("check", (), new + old),
-        ("render", (), new + old),
+        ("check", (), old + new),
+        ("render", (), old + new),
         ("check", ("--staged",), old),
         ("render", ("--discover",), old),
     ):
@@ -502,8 +502,10 @@ def unconfigured(root):
         assert snapshot(root) == before
     result = invoke(root, "check", "--json", setting="on")
     assert result.returncode == 0 and json.loads(result.stdout) == {"version": 1, "paths": []}, result
-    result = invoke(root, "check", setting=None)
-    assert result.returncode == 0 and result.stderr.splitlines()[0] == "github-repository-settings: not-adopted=unset", result
+    for options in ((), ("--json",)):
+        result = invoke(root, "check", *options, setting=None)
+        assert result.returncode == 0 and not result.stdout, result
+        assert result.stderr.splitlines()[0] == "github-repository-settings: not-adopted=unset", result
     result = invoke(root, "adopt", "--dry-run", setting="on")
     assert result.returncode == 2 and result.stderr.splitlines()[:2] == old, result
     assert snapshot(root) == before

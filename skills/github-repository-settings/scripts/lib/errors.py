@@ -93,12 +93,11 @@ class Unconfigured(InputError):
         if not successor:
             return (*legacy, str(self))
         advice = self.advice("GitHub repository settings")
-        # Released commit-guards matches the first two lines of a staged check.
+        # Keep the legacy pair at the start until the next major release.
+        # Released commit-guards reads that prefix on staged checks.
         if staged:
             return (*legacy, advice)
-        # Released hosted refresh matches the old keyed line anywhere in the
-        # stream. Keep the compatibility pair until the next major release.
-        return (*record("github-repository-settings"), *legacy,
+        return (*legacy, *record("github-repository-settings"),
                 "Warning: read the github-repository-settings record instead of bot-instructions.",
                 advice)
 

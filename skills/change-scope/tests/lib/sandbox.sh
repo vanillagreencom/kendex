@@ -133,17 +133,23 @@ assert_class() { # LABEL EXPECTED ARGS...
 
 # An installed package layout under ROOT: change-scope's scripts and
 # references and harness-ci's scripts, copied, so a script standing there
-# resolves the same siblings the shipped one does. The review-settings
-# package is linked where a case asks for review proof: the render proof
-# hands it to the verifier. A case that needs a mutant writes its own
-# body over a path under the layout this prints.
-plant_layout() { # ROOT [review-settings] -> prints ROOT
+# resolves the same siblings the shipped one does. A case selects the trusted
+# packages it needs for review proof. A case that needs a mutant writes its
+# own body over a path under the layout this prints.
+plant_layout() { # ROOT [review-settings|predecessor|both] -> prints ROOT
+  local review_packages="${2:-}"
   mkdir -p "$1/change-scope" "$1/harness-ci"
   cp -R "$CHANGE_SCOPE_PACKAGE/scripts" "$1/change-scope/scripts"
   cp -R "$CHANGE_SCOPE_PACKAGE/references" "$1/change-scope/references"
   cp -R "$HARNESS_CI_PACKAGE/scripts" "$1/harness-ci/scripts"
-  [ "${2:-}" != review-settings ] ||
-    ln -s "$REVIEW_SETTINGS_PACKAGE" "$1/github-repository-settings"
+  case "$review_packages" in
+    review-settings|both) ln -s "$REVIEW_SETTINGS_PACKAGE" "$1/github-repository-settings" ;;
+  esac
+  case "$review_packages" in
+    predecessor|both)
+      cp -R "$REVIEW_PREDECESSOR_FIXTURE" "$1/bot-instructions"
+      chmod +x "$1/bot-instructions/scripts/bot-instructions" ;;
+  esac
   chmod +x "$1/change-scope/scripts/"* "$1/harness-ci/scripts/"*
   printf '%s' "$1"
 }
