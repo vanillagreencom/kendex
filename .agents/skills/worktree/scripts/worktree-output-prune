@@ -39,6 +39,7 @@ this mode never considers it.
 """
 import argparse
 import contextlib
+import errno
 import math
 import os
 import shutil
@@ -47,7 +48,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Callable, Dict, FrozenSet, List, NamedTuple, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, List, NamedTuple, Optional, Tuple, Union
 
 try:
     import fcntl
@@ -76,12 +77,10 @@ class Output(NamedTuple):
 
 
 class Layout(NamedTuple):
-    """One ecosystem. A new ecosystem is a new row in LAYOUTS and nothing else.
+    """An ecosystem's discovery marker and the build outputs it owns.
 
-    A row supplies the marker file that identifies a repository as this
-    ecosystem, the lock files one of which must be in scope for that marker —
-    in its own directory or an ancestor's, empty when the marker alone
-    identifies it — and the output directories the ecosystem owns.
+    Manifest-based layouts also name lock files that confirm the package is
+    installed. One must be in the manifest's directory or an ancestor's.
     """
 
     name: str
@@ -90,16 +89,17 @@ class Layout(NamedTuple):
     outputs: Tuple[Output, ...]
 
 
-# Each layout ties tool-generated output to a project marker before allowing
-# pruning. Cargo writes target/, npm and pnpm write node_modules/, and
-# Next.js writes .next/.
+CARGO = Layout(
+    name="cargo",
+    marker="CACHEDIR.TAG",
+    siblings=(),
+    outputs=(Output(path=".", lock=".cargo-lock"),),
+)
+CARGO_TAG_HEADER = b"Signature: 8a477f597d28d172789f06886806bc55\n"
+
+
+# npm and pnpm write node_modules/, and Next.js writes .next/.
 LAYOUTS = (
-    Layout(
-        name="cargo",
-        marker="Cargo.toml",
-        siblings=(),
-        outputs=(Output(path="target", lock=".cargo-lock"),),
-    ),
     Layout(
         name="javascript",
         marker="package.json",
@@ -241,9 +241,8 @@ def holds_lock(directory: Path, layout: Layout) -> bool:
 def identifies(directory: Path, layout: Layout, lock_in_scope: bool) -> bool:
     """Whether this directory is a root of the layout.
 
-    A marker alone identifies an ecosystem whose row names no lock file, Cargo
-    being the one. Where a row does name them, one must be in scope: in this
-    directory or in an ancestor. A workspace writes its lock file once, at the
+    Where a row names lock files, one must be in scope: in this directory or
+    in an ancestor. A workspace writes its lock file once, at the
     workspace root, so apps/web/package.json is identified by the root's lock and
     its node_modules and .next are reclaimed. A marker with no lock file anywhere
     above it is still refused — something has to identify the ecosystem.
@@ -253,6 +252,32 @@ def identifies(directory: Path, layout: Layout, lock_in_scope: bool) -> bool:
     return not layout.siblings or lock_in_scope
 
 
+def cargo_output(directory: Path) -> bool:
+    """Cargo tags its target directory even when CARGO_TARGET_DIR relocates it."""
+    marker = directory / CARGO.marker
+    try:
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            return False
+        # A replacement must not redirect the read or block it on a FIFO.
+        descriptor = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            return False
+        raise
+    try:
+        return (stat.S_ISREG(os.fstat(descriptor).st_mode)
+                and os.read(descriptor, len(CARGO_TAG_HEADER)) == CARGO_TAG_HEADER)
+    finally:
+        os.close(descriptor)
+
+
+def has_git_entry(directory: Path) -> bool:
+    marker = directory / ".git"
+    return marker.exists() or marker.is_symlink()
+
+
 def package_roots(worktree: Path) -> Tuple[Tuple[Path, Layout], ...]:
     """Every directory under the worktree a layout identifies, with that layout.
 
@@ -260,10 +285,9 @@ def package_roots(worktree: Path) -> Tuple[Tuple[Path, Layout], ...]:
     its UI with `npm ci --prefix ui`, so ui/package.json and ui/node_modules are
     where the JavaScript output is, and a root-only test reclaims none of it. The
     walk prunes at .git, at every dotted directory, and at the first segment of
-    every output path any layout owns, so it never descends into build output
-    looking for a manifest and, following no symlink, never leaves the worktree.
-    One directory can be two roots when it carries two markers; each contributes
-    its own layout's outputs.
+    every output path any layout owns. Cargo marks its output itself, so inspect
+    each eligible child for the cache tag before dropping directories named
+    target. Tagged roots go to profile discovery without entering the root walk.
 
     A directory holding a .git entry is another repository's to sweep and is
     skipped, reported rather than passed over. The outer index tracks a submodule
@@ -283,20 +307,34 @@ def package_roots(worktree: Path) -> Tuple[Tuple[Path, Layout], ...]:
     # every package under it. The top directory's parent is outside the worktree
     # and absent, which reads as nothing in scope.
     in_scope: Dict[Path, FrozenSet[str]] = {}
+    if cargo_output(worktree):
+        found.append((worktree, CARGO))
     for parent, dirs, _files in os.walk(worktree, followlinks=False, onerror=walk_error):
-        dirs[:] = sorted(name for name in dirs if name not in pruned and not name.startswith("."))
         here = Path(parent)
-        # The worktree's own root carries a .git file, so only its descendants are
-        # tested: each one holding a .git entry is a repository of its own.
-        nested = [name for name in dirs if (here / name / ".git").exists()]
-        if nested:
-            dirs[:] = [name for name in dirs if name not in nested]
-            for name in nested:
-                shown = relative(worktree, here / name)
+        children = sorted(dirs)
+        dirs.clear()
+        for name in children:
+            if name in pruned or name.startswith("."):
+                continue
+            child = here / name
+            if child.is_symlink():
+                # Keep the refusal for a conventional Cargo output symlink
+                # without looking for Cargo's marker beyond the worktree.
+                if name == "target" and (here / "Cargo.toml").is_file():
+                    found.append((child, CARGO))
+                continue
+            # Only descendants can be nested repositories. Check them before
+            # accepting Cargo's marker, even for a directory named target.
+            if has_git_entry(child):
+                shown = relative(worktree, child)
                 if reportable(shown):
                     emit("err", "nested-repository", root=shown)
                 else:
                     emit("err", "nested-repository", reason="unreportable-root-name")
+            elif cargo_output(child):
+                found.append((child, CARGO))
+            elif name != "target":
+                dirs.append(name)
         inherited = in_scope.get(here.parent, frozenset())
         in_scope[here] = inherited | frozenset(
             layout.name for layout in LAYOUTS if holds_lock(here, layout)
@@ -311,7 +349,7 @@ def walk_error(error: OSError) -> None:
     raise error
 
 
-def survey(unit: Unit, collect: bool) -> Optional[Tally]:
+def survey(unit: Unit, worktree: Path, collect: bool) -> Union[Tally, str]:
     """The newest modification time under the unit, and what a prune would free.
 
     `collect` says whether to tally inodes as well as time. The retention pass
@@ -322,11 +360,10 @@ def survey(unit: Unit, collect: bool) -> Optional[Tally]:
     directory and its lock, so a profile a previous prune already emptied reports
     nothing rather than the cost of the shell left standing.
 
-    None says a name vanished from under the walk. os.walk's onerror covers a
-    listdir that fails; the lstat of a name it has already reported is outside
-    that reach, and a build unlinking an artifact between the two is ordinary on
-    the machine this mode exists for. One unit racing is that unit's keep, never
-    the end of the worktree's sweep.
+    A refusal holds back one unit and leaves its siblings eligible. A build can
+    unlink an artifact after os.walk listed it. A Cargo profile can contain
+    another checkout or sit below one, for example at target/<triple>/<profile>.
+    The owning worktree's Git index cannot vouch for files in those checkouts.
     """
     inodes: Dict[Tuple[int, int], Links] = {}
 
@@ -344,11 +381,20 @@ def survey(unit: Unit, collect: bool) -> Optional[Tally]:
             inodes[key] = seen._replace(here=seen.here + 1)
 
     try:
+        cargo = unit.ecosystem == CARGO.name
+        if cargo:
+            for ancestor in unit.directory.parents:
+                if ancestor == worktree:
+                    break
+                if has_git_entry(ancestor):
+                    return "nested-repository"
         root = unit.directory.lstat()
         newest = root.st_mtime
         if collect and unit.lock is None:
             tally(root)
         for parent, dirs, files in os.walk(unit.directory, followlinks=False, onerror=walk_error):
+            if cargo and (".git" in dirs or ".git" in files):
+                return "nested-repository"
             newest = max(newest, os.lstat(parent).st_mtime)
             for name in dirs + files:
                 path = Path(parent) / name
@@ -358,7 +404,7 @@ def survey(unit: Unit, collect: bool) -> Optional[Tally]:
                     tally(info)
         return Tally(newest_mtime=newest, inodes=inodes)
     except FileNotFoundError:
-        return None
+        return "changed"
 
 
 class Ledger:
@@ -623,9 +669,9 @@ def run(worktree: Path, head: str, older_than_days: Optional[int], apply_prune: 
 
     aged: List[Unit] = []
     for unit in discover(worktree, locked_only=owned, kept=kept):
-        measured = survey(unit, collect=False)
-        if measured is None or measured.newest_mtime > cutoff:
-            keep_unit(unit, "changed" if measured is None else "recent")
+        measured = survey(unit, worktree, collect=False)
+        if isinstance(measured, str) or measured.newest_mtime > cutoff:
+            keep_unit(unit, measured if isinstance(measured, str) else "recent")
             continue
         aged.append(unit)
 
@@ -674,9 +720,9 @@ def run(worktree: Path, head: str, older_than_days: Optional[int], apply_prune: 
         ledger = Ledger()
         settled: List[Unit] = []
         for unit in idle:
-            tally = survey(unit, collect=True)
-            if tally is None or tally.newest_mtime > cutoff:
-                keep_unit(unit, "changed")
+            tally = survey(unit, worktree, collect=True)
+            if isinstance(tally, str) or tally.newest_mtime > cutoff:
+                keep_unit(unit, tally if isinstance(tally, str) else "changed")
                 continue
             ledger.absorb(unit, tally)
             settled.append(unit)

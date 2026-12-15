@@ -637,23 +637,20 @@ or a package manager, so uncommitted work in a worktree is no reason to leave
 its output in place. It previews by default and deletes only with --apply,
 reporting bytes per output path and naming a reason for every path it keeps.
 
-It recognizes Cargo (target/, one prunable unit per profile directory holding a
-.cargo-lock, which is held while that unit is pruned and is the one file left
-behind) and JavaScript (node_modules/ and .next/ beside a package.json and a
-package manager's lock file, each removed whole).
+Cargo output is recognized by the CACHEDIR.TAG Cargo writes in its output
+directory, including a custom CARGO_TARGET_DIR under tmp/. A directory named
+target without that tag is skipped. Each Cargo profile keeps its .cargo-lock,
+which is held while the profile's contents are pruned.
 
-Neither the marker nor the lock file has to sit at the worktree root. Each
-directory carrying a marker is its own root, and a lock file in any enclosing
-directory identifies it, so a workspace that writes its lock once at the root
-has every package under it reclaimed. A manifest with no lock file above it
-anywhere is still refused. The walk that finds these roots descends into neither
-build output nor any dot-prefixed directory, .git among them, follows no symlink
-out of the worktree, and stops at any directory holding a .git entry of its own.
-A submodule or nested checkout is therefore reported and left alone: this
-repository's index tracks it as a gitlink and knows nothing of the files in it,
-so its committed source would read as untracked. A project hidden under a dotted
-directory is left alone for the same reason. Either reclaims less and deletes
-nothing. A repository matching no layout is a reported no-op, not an error.
+For JavaScript, node_modules/ and .next/ are removed whole when a package.json
+sits beside them and a package manager's lock file is there or in an enclosing
+directory. A workspace lock at the root can cover every package under it.
+
+The walk skips build output and directories with dot-prefixed names. It follows
+no symlinks. A submodule or nested checkout is reported and left alone when the
+walk finds its .git entry. A Cargo profile is kept if it contains a nested
+checkout or sits inside one. If the worktree has no recognized output layout,
+the command reports that and makes no changes.
 
 What the live-build refusal is worth depends on whether the output has a lock.
 A Cargo profile is pruned under its own .cargo-lock, held from before the check
@@ -676,7 +673,7 @@ rather than the size of the tree.
 
 It keeps an output path, naming the reason, when the path is a symlink, is not
 a directory, resolves outside the worktree, or has tracked content under it;
-when a Cargo target/ holds no profile lock for it to take; when a unit's name,
+when tagged Cargo output holds no profile lock for it to take; when a unit's name,
 or the name of the package root holding it, carries a control byte the report
 cannot carry, in which case the record names the reason without the path and
 nothing under that root is touched; when the unit was written to
@@ -692,9 +689,8 @@ a round when its disk runs short. PATH must be a linked worktree of this
 repository. It runs under the lease when the lease owner is ID, claims the
 worktree for the delete as the sweep does when no lease is held, and refuses,
 exiting 1, when another owner's lease or a lock outside the guard holds it or
-HEAD moves mid-run. No retention window applies, so it takes only output a
-build lock guards, the Cargo profiles under target/, and never node_modules/ or
-.next/, which nothing reinstalls between rounds. Output written a minute ago is
+HEAD moves mid-run. With no retention window, it takes only the locked profiles
+in tagged Cargo output. Output written a minute ago is
 pruned too; a profile kept for its held build lock, a live holder or a change
 under the measurement fails the prune, exit 1, after the rest is reclaimed. The
 lease stays with its owner afterwards.

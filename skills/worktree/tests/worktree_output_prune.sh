@@ -130,6 +130,8 @@ make_repo() {
   git -C "$MAIN" config user.email test@example.com
   git -C "$MAIN" config user.name Test
   git -C "$MAIN" config commit.gpgsign false
+  git -C "$MAIN" config gc.auto 0
+  git -C "$MAIN" config maintenance.auto false
   printf 'base\n' >"$MAIN/base.txt"
   printf '/target\nnode_modules\n.next\n' >"$MAIN/.gitignore"
   printf 'WORKTREE_BASE_DIR="../trees"\n' >"$MAIN/.env.local"
@@ -138,6 +140,20 @@ make_repo() {
 commit_repo() {
   git -C "$MAIN" add -A
   git -C "$MAIN" commit -q -m base
+}
+
+make_nested_checkout() {
+  local checkout="$1" file="$2"
+  mkdir -p "$checkout"
+  git init -q -b main "$checkout"
+  git -C "$checkout" config user.email nested@example.com
+  git -C "$checkout" config user.name Nested
+  git -C "$checkout" config commit.gpgsign false
+  git -C "$checkout" config gc.auto 0
+  git -C "$checkout" config maintenance.auto false
+  printf 'committed by the nested repository\n' >"$checkout/$file"
+  git -C "$checkout" add -f -- "$file"
+  git -C "$checkout" commit -q -m 'commit source in nested checkout'
 }
 
 # An artifact of N real bytes. head -c, not truncate -s: a truncated file is a
@@ -151,6 +167,11 @@ fill() {
 # Artifacts a compiler wrote a long time ago, past any retention window.
 age() {
   find "$@" -exec touch -t 202001010000 {} +
+}
+
+# The same signature the scratch-cargo case below gets from a real Cargo build.
+tag_cargo() {
+  printf 'Signature: 8a477f597d28d172789f06886806bc55\n' >"$1/CACHEDIR.TAG"
 }
 
 step() {
@@ -182,16 +203,19 @@ step() {
       ;;
     cargo-out)
       mkdir -p "$WT/target/debug/deps" "$WT/target/$TRIPLE/release/deps"
+      tag_cargo "$WT/target"
       : >"$WT/target/debug/.cargo-lock"
       : >"$WT/target/$TRIPLE/release/.cargo-lock"
       fill "$WT/target/debug/deps/big.o" 81920
       fill "$WT/target/$TRIPLE/release/deps/big.o" 40960
       age "$WT/target"
       ;;
+    untag-target) rm "$WT/target/CACHEDIR.TAG" ;;
     # A target directory a build never entered: no profile holds a lock file, so
     # there is no unit to prune and nothing to hold while pruning it.
     cargo-out-unlocked)
       mkdir -p "$WT/target/tmp"
+      tag_cargo "$WT/target"
       fill "$WT/target/tmp/scratch" 20480
       age "$WT/target"
       ;;
@@ -329,6 +353,14 @@ unit_record() {
     debug) output='target/debug' ;;
     release) output='target/<triple>/release' ;;
     target) output='target' ;;
+    scratch-debug) output='tmp/run/target/debug' ;;
+    scratch-custom) output='tmp/run/cargo-cache/debug' ;;
+    scratch-native) output="tmp/run/target/$SCRATCH_TRIPLE/debug" ;;
+    scratch-native-custom) output="tmp/run/cargo-cache/$SCRATCH_TRIPLE/debug" ;;
+    checkout-below) output='tmp/cargo-cache/debug' ;;
+    checkout-at) output='tmp/cargo-cache/root-profile' ;;
+    checkout-parent) output='tmp/cargo-cache/<triple>/release' ;;
+    checkout-sibling) output='tmp/cargo-cache/eligible' ;;
     modules) ecosystem=javascript; output='node_modules' ;;
     ui-modules) ecosystem=javascript; output='ui/node_modules' ;;
     web-modules) ecosystem=javascript; output='apps/web/node_modules' ;;
@@ -451,18 +483,22 @@ CARGO_SRC='Cargo.toml'
 BASE='base.txt'
 MODULES_OUT='node_modules,node_modules/left-pad,node_modules/left-pad/index.js'
 JS_SRC='package-lock.json,package.json'
-CARGO_OUT='target,target/<triple>,target/<triple>/release,target/<triple>/release/.cargo-lock,target/<triple>/release/deps,target/<triple>/release/deps/big.o,target/debug,target/debug/.cargo-lock,target/debug/deps,target/debug/deps/big.o'
+CARGO_RELEASE='target/<triple>,target/<triple>/release,target/<triple>/release/.cargo-lock'
+CARGO_RELEASE_OUT="$CARGO_RELEASE,target/<triple>/release/deps,target/<triple>/release/deps/big.o"
+CARGO_DEBUG='target/debug,target/debug/.cargo-lock'
+CARGO_DEBUG_OUT="$CARGO_DEBUG,target/debug/deps,target/debug/deps/big.o"
+CARGO_OUT="target,$CARGO_RELEASE_OUT,target/CACHEDIR.TAG,$CARGO_DEBUG_OUT"
 # What an applied Cargo prune leaves: the profile directories and their locks,
 # so a build waiting on one resumes against the same inode.
-CARGO_SHELL='target,target/<triple>,target/<triple>/release,target/<triple>/release/.cargo-lock,target/debug,target/debug/.cargo-lock'
+CARGO_SHELL="target,$CARGO_RELEASE,target/CACHEDIR.TAG,$CARGO_DEBUG"
 WIP='untracked-source.txt'
 OWNED='worktree-output-prune-lease-owned: worktree=<wt> owner=KEN-1'
 
 CARGO_TREE="$DOT,$CARGO_SRC,$BASE,$CARGO_OUT"
 CARGO_PRUNED="$DOT,$CARGO_SRC,$BASE,$CARGO_SHELL"
 # The release profile pruned to its lock, the debug profile whole.
-DEBUG_KEPT="$DOT,$CARGO_SRC,$BASE,target,target/<triple>,target/<triple>/release,target/<triple>/release/.cargo-lock,target/debug,target/debug/.cargo-lock,target/debug/deps,target/debug/deps/big.o"
-EXE_TREE="$DOT,$CARGO_SRC,$BASE,target,target/<triple>,target/<triple>/release,target/<triple>/release/.cargo-lock,target/<triple>/release/deps,target/<triple>/release/deps/big.o,target/debug,target/debug/.cargo-lock,target/debug/deps,target/debug/deps/big.o,target/debug/sleeper"
+DEBUG_KEPT="$DOT,$CARGO_SRC,$BASE,target,$CARGO_RELEASE,target/CACHEDIR.TAG,$CARGO_DEBUG_OUT"
+EXE_TREE="$CARGO_TREE,target/debug/sleeper"
 JS_TREE="$DOT,$NEXT_OUT,$BASE,$MODULES_OUT,$JS_SRC"
 BOTH_TREE="$DOT,$NEXT_OUT,$CARGO_SRC,$BASE,$MODULES_OUT,$JS_SRC,$CARGO_OUT,$WIP"
 BOTH_TREE_NO_WIP="$DOT,$NEXT_OUT,$CARGO_SRC,$BASE,$MODULES_OUT,$JS_SRC,$CARGO_OUT"
@@ -512,9 +548,42 @@ case "$(uname -s)" in
     P_LATE_REASON=live-holder
     P_WORKSPACE_OUT=workspace;      P_WORKSPACE_ERR=-
     P_OWNED_EXE_RC=1; P_OWNED_EXE_OUT=owned-release-apply; P_OWNED_EXE_ERR=owned-live-holder
-    P_OWNED_EXE_LEFT="$DOT,$CARGO_SRC,$BASE,target,target/<triple>,target/<triple>/release,target/<triple>/release/.cargo-lock,target/debug,target/debug/.cargo-lock,target/debug/deps,target/debug/deps/big.o,target/debug/sleeper"
+    P_OWNED_EXE_LEFT="$DEBUG_KEPT,target/debug/sleeper"
     ;;
 esac
+
+# The untagged target has a lock of its own and hides a tagged root one level
+# down, so either walking it or accepting it as Cargo output would reclaim files.
+build scratch-cargo cargo tree cargo-out untag-target
+mkdir -p "$ROOT/crate/src"
+printf '[workspace]\n\n[package]\nname = "scratch-cargo"\nversion = "0.1.0"\nedition = "2021"\n' >"$ROOT/crate/Cargo.toml"
+printf 'fn main() {}\n' >"$ROOT/crate/src/main.rs"
+printf 'fn main() {}\n' >"$ROOT/crate/build.rs"
+NATIVE_TARGET="$(cargo -vV | sed -n 's/^host: //p')"
+[[ -n "$NATIVE_TARGET" ]]
+SCRATCH_TRIPLE="${NATIVE_TARGET//$TRIPLE/<triple>}"
+# Cargo puts the build script in debug and the binary under the native triple.
+SCRATCH_UNITS=(scratch-custom scratch-native-custom scratch-debug scratch-native)
+if [[ "$NATIVE_TARGET" < debug ]]; then
+  SCRATCH_UNITS=(scratch-native-custom scratch-custom scratch-native scratch-debug)
+fi
+# Caller settings may otherwise select a different target or write outside the fixture.
+(cd "$ROOT/crate" && CARGO_TARGET_DIR="$WT/tmp/run/target" \
+  CARGO_BUILD_BUILD_DIR="$WT/tmp/run/target" cargo build --target host-tuple --offline --quiet)
+cp -R "$WT/tmp/run/target" "$WT/tmp/run/cargo-cache"
+cp -R "$WT/tmp/run/target" "$WT/target/nested-output"
+age "$WT/tmp/run" "$WT/target"
+SCRATCH_BEFORE="$(survivors)"
+assert_match "$(run 'cleanup --targets-only')" \
+  "rc=0 out=$(report eligible preview "${SCRATCH_UNITS[@]}") err= branch=present left=$SCRATCH_BEFORE" \
+  'preview finds Cargo output under tmp/run without a nearby manifest'
+assert_match "$(run 'cleanup --targets-only --apply')" \
+  "rc=0 out=$(report pruned apply "${SCRATCH_UNITS[@]}") err= branch=present left=*" \
+  'apply reclaims Cargo output under tmp/run and skips the untagged target'
+assert_eq "$(find "$WT/tmp/run" -mindepth 2 -path '*/debug/*' | sed 's|.*/||' | sort | paste -s -d ',' -)" \
+  '.cargo-lock,.cargo-lock,.cargo-lock,.cargo-lock' 'the scratch Cargo profiles retain only their locks'
+assert_eq "$(test -f "$WT/target/debug/deps/big.o" && test -f "$WT/target/nested-output/$NATIVE_TARGET/debug/scratch-cargo" && echo present)" \
+  present 'the untagged target and the tagged Cargo output inside it survive apply'
 
 # --- the rows -----------------------------------------------------------------
 # label|fixture|command|rc|out|err|paths left in the worktree
@@ -524,14 +593,14 @@ preview is the default and removes nothing|cargo js tree cargo-out js-out own-co
 the Cargo row finds profile output in a repository with no package.json|cargo tree cargo-out|cleanup --targets-only|0|cargo-preview|-|$CARGO_TREE
 the JavaScript row finds its output in a repository with no Cargo.toml|js tree js-out|cleanup --targets-only|0|$P_JS_OUT|$P_JS_ERR|$JS_TREE
 a package.json with no lock file beside it is not a JavaScript project|js-nolock tree js-out|cleanup --targets-only|0|empty|no-layout|$DOT,$NEXT_OUT,$BASE,$MODULES_OUT,package.json
-a repository matching no layout is a reported no-op, not an error|tree cargo-out js-out|cleanup --targets-only|0|empty|no-layout|$DOT,$NEXT_OUT,$BASE,$MODULES_OUT,$CARGO_OUT
+a repository matching no layout is a reported no-op, not an error|tree cargo-out untag-target js-out|cleanup --targets-only|0|empty|no-layout|$DOT,$NEXT_OUT,$BASE,$MODULES_OUT,target,$CARGO_RELEASE_OUT,$CARGO_DEBUG_OUT
 a leading-zero retention value is answered, not errored past|cargo tree cargo-out|cleanup --targets-only --older-than-days 08|0|cargo-preview|-|$CARGO_TREE
 a process executing an artifact out of a profile keeps it|cargo tree cargo-out exe-holder|cleanup --targets-only|0|$P_EXE_OUT|$P_EXE_ERR|$EXE_TREE
 a held Cargo lock keeps that profile and prunes the rest|cargo tree cargo-out hold-lock|cleanup --targets-only|0|release-only|lock-held|$CARGO_TREE
 a live process in an output directory keeps it and prunes the rest|cargo js tree cargo-out js-out holder|cleanup --targets-only|0|$P_HOLDER_OUT|$P_HOLDER_ERR|$BOTH_TREE_NO_WIP
 a symlinked output path is never followed|cargo js tree cargo-out js-out symlink-nm|cleanup --targets-only|0|$P_SYMLINK_OUT|$P_SYMLINK_ERR|$DOT,$NEXT_OUT,$CARGO_SRC,$BASE,node_modules,$JS_SRC,$CARGO_OUT
 tracked content under an output path keeps it|cargo js tree cargo-out tracked-next js-out|cleanup --targets-only|0|$P_TRACKED_OUT|$P_TRACKED_ERR|$DOT,$NEXT_OUT,.next/kept.txt,$CARGO_SRC,$BASE,$MODULES_OUT,$JS_SRC,$CARGO_OUT
-a target directory with no profile lock has no prunable unit|cargo tree cargo-out-unlocked|cleanup --targets-only|0|empty|no-lock-unit|$DOT,$CARGO_SRC,$BASE,target,target/tmp,target/tmp/scratch
+a target directory with no profile lock has no prunable unit|cargo tree cargo-out-unlocked|cleanup --targets-only|0|empty|no-lock-unit|$DOT,$CARGO_SRC,$BASE,target,target/CACHEDIR.TAG,target/tmp,target/tmp/scratch
 output written inside the retention window is kept|cargo js tree cargo-out js-out fresh|cleanup --targets-only|0|empty|recent|$BOTH_TREE_NO_WIP
 a claimed guard lease keeps the whole worktree|cargo tree cargo-out claim|cleanup --targets-only --apply|0|-|lease-held|$CARGO_TREE
 a HEAD that moves mid-run deletes nothing|cargo tree cargo-out drift|cleanup --targets-only --apply|0|-|head-moved|$CARGO_TREE
@@ -728,7 +797,7 @@ RACE
 # reported. A lock-free unit would make this row platform-dependent for no gain.
 RACED_LEFT="$DOT,$CARGO_SRC,$BASE,target,target/<triple>,target/<triple>/release"
 RACED_LEFT="$RACED_LEFT,target/<triple>/release/.cargo-lock,target/<triple>/release/deps"
-RACED_LEFT="$RACED_LEFT,target/<triple>/release/deps/big.o,target/debug"
+RACED_LEFT="$RACED_LEFT,target/<triple>/release/deps/big.o,target/CACHEDIR.TAG,target/debug"
 RACED_LEFT="$RACED_LEFT,target/debug/.cargo-lock,target/debug/deps"
 assert_match "$(WORKTREE_SCRIPT="$RACING/worktree" run 'cleanup --targets-only')" \
   "rc=0 out=$(out_text release-only) err=$(unit_record kept debug changed) branch=present left=$RACED_LEFT" \
@@ -782,7 +851,7 @@ age "$WT/target" "$ROOT/shared-profile"
 SYMLINK_PROFILE_LEFT="$DOT,$CARGO_SRC,$BASE,target,target/<triple>,target/<triple>/release"
 SYMLINK_PROFILE_LEFT="$SYMLINK_PROFILE_LEFT,target/<triple>/release/.cargo-lock"
 SYMLINK_PROFILE_LEFT="$SYMLINK_PROFILE_LEFT,target/<triple>/release/deps"
-SYMLINK_PROFILE_LEFT="$SYMLINK_PROFILE_LEFT,target/<triple>/release/deps/big.o,target/debug"
+SYMLINK_PROFILE_LEFT="$SYMLINK_PROFILE_LEFT,target/<triple>/release/deps/big.o,target/CACHEDIR.TAG,target/debug"
 assert_match "$(run 'cleanup --targets-only')" \
   "rc=0 out=$(out_text release-only) err=$(unit_record kept debug symlink) branch=present left=$SYMLINK_PROFILE_LEFT" \
   'a symlinked profile is named, not skipped in silence, and its sibling is still pruned'
@@ -892,7 +961,7 @@ plant_prune_failure "$REFUSING" "$WT/target/$TRIPLE/release"
 FAILED="$(WORKTREE_SCRIPT="$REFUSING/worktree" run 'cleanup --targets-only --apply')"
 FAILURE_LEFT="$DOT,$CARGO_SRC,$BASE,target,target/<triple>,target/<triple>/release"
 FAILURE_LEFT="$FAILURE_LEFT,target/<triple>/release/.cargo-lock,target/<triple>/release/deps"
-FAILURE_LEFT="$FAILURE_LEFT,target/<triple>/release/deps/big.o,target/debug"
+FAILURE_LEFT="$FAILURE_LEFT,target/<triple>/release/deps/big.o,target/CACHEDIR.TAG,target/debug"
 FAILURE_LEFT="$FAILURE_LEFT,target/debug/.cargo-lock"
 assert_match "$FAILED" \
   "rc=1 out=$(unit_record pruned debug) err=worktree-output-prune-prune-failed: worktree=<wt> ecosystem=cargo output=target/<triple>/release;worktree-output-prune-incomplete: worktree=<wt> reason=filesystem-error detail=* branch=present left=$FAILURE_LEFT" \
@@ -929,6 +998,7 @@ assert_match "$UNDEFINED" \
 # breaks if the pathspec narrows to exact matches.
 build bracketed-root cargo tree
 mkdir -p "$WT/app/[slug]/target/debug"
+tag_cargo "$WT/app/[slug]/target"
 printf '[package]\nname = "slug"\n' >"$WT/app/[slug]/Cargo.toml"
 : >"$WT/app/[slug]/target/debug/.cargo-lock"
 fill "$WT/app/[slug]/target/debug/deps.o" 20480
@@ -948,6 +1018,7 @@ assert_eq "$(test -f "$WT/app/[slug]/target/committed.txt" && test -f "$WT/app/[
 # and kept the directory under a reason untrue of it.
 build glob-overmatch cargo tree
 mkdir -p "$WT/a?b/target/debug" "$WT/axb"
+tag_cargo "$WT/a?b/target"
 printf '[package]\nname = "q"\n' >"$WT/a?b/Cargo.toml"
 : >"$WT/a?b/target/debug/.cargo-lock"
 fill "$WT/a?b/target/debug/deps.o" 20480
@@ -971,30 +1042,48 @@ age "$WT/apps/web/node_modules" "$WT/apps/web/.next"
 assert_match "$(run 'cleanup --targets-only')" \
   "rc=0 out=$(out_text "$P_WORKSPACE_OUT") err=$(err_text "$P_WORKSPACE_ERR") branch=present left=*" \
   'a nested package is identified by the lock file at the workspace root'
-# A nested repository holding a committed file under one of its output paths.
+# Nested repositories holding committed files under ordinary and tagged roots.
 # This worktree's index tracks a submodule as a gitlink and knows nothing of the
 # files in it, so the tracked check read every one of them as untracked and an
 # apply deleted source the nested repository commits. The walk now stops at any
 # directory carrying a .git entry and reports it, and the outer worktree's own
 # output is still pruned in the same run.
 build nested-repository cargo tree cargo-out
-NESTED="$WT/nested"
-mkdir -p "$NESTED/.next"
-git init -q -b main "$NESTED"
-git -C "$NESTED" config user.email nested@example.com
-git -C "$NESTED" config user.name Nested
-git -C "$NESTED" config commit.gpgsign false
-printf '{"name":"nested"}\n' >"$NESTED/package.json"
-printf '{"lockfileVersion":3}\n' >"$NESTED/package-lock.json"
-printf 'committed by the nested repository\n' >"$NESTED/.next/committed.txt"
-git -C "$NESTED" add -A -f
-git -C "$NESTED" commit -q -m 'output the nested repository commits'
-age "$NESTED/.next"
+mkdir -p "$WT/nested/.next" "$WT/tagged/target/debug"
+printf '{"name":"nested"}\n' >"$WT/nested/package.json"
+printf '{"lockfileVersion":3}\n' >"$WT/nested/package-lock.json"
+make_nested_checkout "$WT/nested" .next/committed.txt
+tag_cargo "$WT/tagged/target"
+: >"$WT/tagged/target/debug/.cargo-lock"
+make_nested_checkout "$WT/tagged/target" debug/committed.txt
+age "$WT/nested/.next" "$WT/tagged/target/debug"
 assert_match "$(run 'cleanup --targets-only --apply')" \
-  "rc=0 out=$(out_text cargo-apply) err=worktree-output-prune-nested-repository: worktree=<wt> root=nested branch=present left=*" \
-  'a nested repository is reported and skipped while the outer output is pruned'
-assert_eq "$(test -f "$NESTED/.next/committed.txt" && echo present)" present \
-  'the source a nested repository commits under an output path survives an apply'
+  "rc=0 out=$(out_text cargo-apply) err=worktree-output-prune-nested-repository: worktree=<wt> root=nested;worktree-output-prune-nested-repository: worktree=<wt> root=tagged/target branch=present left=*" \
+  'ordinary and tagged nested repositories are reported while outer output is pruned'
+assert_eq "$(test -f "$WT/nested/.next/committed.txt" && test -f "$WT/tagged/target/debug/committed.txt" && echo present)" \
+  present 'the source both nested repositories commit under output paths survives apply'
+
+# Profile discovery enters a tagged root after the package walk has stopped.
+# A checkout can own a profile from above, sit at its root, or live inside it.
+build nested-cargo-profile tree cargo-out own-lease
+mkdir -p "$WT/tmp"
+CACHE="$WT/tmp/cargo-cache"
+mv "$WT/target" "$CACHE"
+mkdir -p "$CACHE/root-profile" "$CACHE/eligible"
+: >"$CACHE/root-profile/.cargo-lock"
+: >"$CACHE/eligible/.cargo-lock"
+fill "$CACHE/eligible/artifact" 20480
+make_nested_checkout "$CACHE/debug/checkout" source.txt
+make_nested_checkout "$CACHE/root-profile" source.txt
+make_nested_checkout "$CACHE/$TRIPLE" release/source.txt
+NESTED_KEEPS="$(unit_record kept checkout-below nested-repository);$(unit_record kept checkout-at nested-repository);$(unit_record kept checkout-parent nested-repository)"
+assert_match "$(run 'cleanup --targets-only --apply --worktree @WT@ --owner KEN-1')" \
+  "rc=1 out=$OWNED;$(report pruned apply checkout-sibling) err=$NESTED_KEEPS;worktree-output-prune-units-kept: worktree=<wt> branch=present left=*" \
+  'owner apply refuses Cargo profiles that overlap nested checkouts and prunes their sibling'
+for checkout in "$CACHE/debug/checkout" "$CACHE/root-profile" "$CACHE/$TRIPLE"; do
+  assert_eq "$(git -C "$checkout" status --porcelain --untracked-files=no && git -C "$checkout" rev-parse --show-toplevel)" \
+    "$checkout" 'the nested checkout remains intact and clean after owner apply'
+done
 echo
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
