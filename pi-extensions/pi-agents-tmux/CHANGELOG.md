@@ -2,6 +2,12 @@
 
 ## Consumer-impacting changes
 
+### 3.7.0
+
+- `pi-agents-tmux` now reserves `subagent`, `get_subagent_result`, `steer_subagent`, and `stop_subagent` for the root Pi session, including when installed on its own.
+
+  You do: Use `delegate_subagent` from a child only for a single background target when both agents are in the project inventory and the child's `allowed-subagents` list includes the target, and move all other full subagent calls to the root Pi session.
+
 ### 3.6.0
 
 - A subagent keeps the parent model and thinking level when its requested class has no usable model from the parent's maker and provider. A model named in the tool call takes precedence over the file and parent model settings.
