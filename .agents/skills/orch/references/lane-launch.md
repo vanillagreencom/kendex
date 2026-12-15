@@ -2,7 +2,7 @@
 
 Read at [oversee.md § 3](../workflows/oversee.md#3-launch) for each item the overseer launches: § Item Tier, then § Lane directive, whose first launch takes § Shared files, then § Lane record.
 
-- [handoff.md](../workflows/handoff.md) § 2 runs § Lane directive steps 3 and 4.
+- [handoff.md](../workflows/handoff.md) § 2 runs [Caller steps](../workflows/oversee.md#caller-steps) 3 and 4.
 - A running lane that asks for a path outside its admitted set takes § Shared files.
 - A launch refusal, and a relaunch, read [lane-directive.md](lane-directive.md).
 - The surfaces named here, the tmux surface and surfaces 2 and 3, are those of [oversee.md § 1](../workflows/oversee.md#1-resolve-the-launch-surface).
@@ -15,7 +15,7 @@ Every selected item takes a tier before it launches:
 .agents/skills/orch/scripts/orch-runtime tier --production [ESTIMATE] --body [ITEM_BODY_FILE] --brief [BRIEF_FILE] --repo [MAIN_REPO_ROOT]
 ```
 
-1. `[ESTIMATE]` is this session's estimate of the production lines the item adds, from the body read once under § Lane directive step 2.
+1. `[ESTIMATE]` is this session's estimate of the production lines the item adds, from the body read once under [Caller steps](../workflows/oversee.md#caller-steps) step 2.
    - Save that body as `[ITEM_BODY_FILE]`: its Location lines name the paths, and its Expected delta floors the estimate.
    - Read the fleet's `/triage_decisions/[ID]` for a Linear item. For a verified mirror take-over, match its UUID and repository and use the approved work brief as `[ITEM_BODY_FILE]`. Use the synced issue only for live identity, tracker state and blockers. An unresolved or unread decision stops launch.
    - For an ordinary sync mirror with a verified Location contract, take the recorded exact Location line when the description lacks one. For legacy items without a decision, the existing `Triage contract:` comment fallback still supplies a missing Location.
@@ -109,105 +109,51 @@ While a lane carries joined items, a released name passes only where one joined 
 
 ## Lane directive
 
-A local tmux launch or a provider-hosted launch takes these steps in order. A hosted launch runs from the control checkout on either a tmux or Herdr controller.
+For a local tmux or provider-hosted launch, follow [Caller steps](../workflows/oversee.md#caller-steps) in the overseer workflow. The step numbers there are Inventory (1), Model (2), Choose (3) and Launch (4). A hosted launch runs from the control checkout on either a tmux or Herdr controller.
 
 - [lane-directive.md § Launch gate](lane-directive.md#launch-gate) holds the per-provider rules of a Pi or Copilot launch and every refusal of the launch gate.
 - Harness-managed sessions take [oversee.md § 1](../workflows/oversee.md#1-resolve-the-launch-surface), with no inventory or pick.
 
-1. **Inventory.** Read the accounts a lane can launch on. On a hosted fleet the provider's reading of an account can disagree with this machine's.
+### Account outcome
 
-   ```bash
-   .agents/skills/orch/scripts/orch-runtime lane roster
-   ```
+- The preference walk returns `.result.chosen` as [lane-directive.md § Lane preference](lane-directive.md#lane-preference) reads it.
+- The account judge returns `.result.record.config_dir` where `.result.exit` is 0.
+- At exit 3 nothing launches. Follow [lane-directive.md § No lane has room](lane-directive.md#no-lane-has-room) to read the answer, wait and report.
 
-2. **Model.** On a first launch, carry the item's scope comments into what the lane reads, then read the item's body once.
-   - Read the item's comments: `linear.sh comments list [ID]` for a Linear item, `gh issue view [N] --repo [OWNER/REPO] --json comments` for a GitHub item.
-   - Carry each scope change a comment made since filing into the item's description, and name the comment it came from.
-     - A GitHub-synced Linear item keeps its synced description. Carry the change into the brief instead, and have the brief tell the lane to state it in its pull request body.
-   - A comment the fleet wrote, such as a summary or a verification, carries nothing. § Item Tier reads a `Triage contract:` comment.
-   - Judge the approach under the project-management skill's `references/filing.md` § Judge the approach.
-     - Record go, change or drop, with the short cause-and-effect answer, in the launch `ruling` ([oversee-events.md § Judgement rules](oversee-events.md#judgement-rules)).
-   - Judge whether the design choice is consequential or the approach uncertain, and record it in the same ruling.
-     - When either holds, the brief tells the lane to run one one-shot `reviewer-arch` review at launch, before implementing, through [design-review.md § Patch-chain actions](design-review.md#patch-chain-actions), step **Second opinion**.
-   - Judge the span. An item goes back to filing under the project-management skill's `references/filing.md` § One landing per subsystem when its Location names more than one subsystem, as the `small` class of [change-scope § Classes](../../change-scope/SKILL.md#classes) defines one. For a missing Location, follow § Item Tier step 2.
-     - A body that says why the item cannot land in parts keeps it; record that reason in the same ruling.
-   - Select the model class and effort through [Model class](skill-rules.md#model-class), and keep a model the brief names.
-     - Read `orch-env ORCH_LANE_PREFERENCE ""` as the program's default.
-     - Select the model before the account: an account with plan-wide room can have none left for one model.
-     - Never pick a weaker model because an account is near its wall: pick another account.
-3. **Choose.** The account judge decides.
-   - Where `ORCH_LANE_PREFERENCE` is set and the brief names no model, run the preference walk with your own harness and permission words.
-     - Take `.result.chosen` as [lane-directive.md § Lane preference](lane-directive.md#lane-preference) reads it:
+### Launch request
 
-       ```bash
-       .agents/skills/orch/scripts/orch-runtime lane walk --fleet --source-harness [HARNESS] --source-flags [WORDS]
-       ```
+```json
+{"op":"launch-lane","item":"[ITEM_KEY]","tracker":"[TRACKER]","repo":"[OWNER/REPO]","harness":"[HARNESS]","mail_root":"[WORKTREE_PATH]","account":"[CONFIG_DIR]","model":"[MODEL]","effort":"[EFFORT]","class":"[CLASS]","class_reason":"[CLASS_REASON]","brief_file":"[BRIEF_PATH]"}
+```
 
-   - Otherwise judge the account for the lane's model.
-     - Add `--lane [CONFIG_DIR] --projected` for an account named by hand.
-     - Take `.result.record.config_dir` where `.result.exit` is 0:
+- `[TRACKER]` is `linear` or `github`; the admission reads the item only where the request names its tracker.
+- `repo` names the GitHub repository. A GitHub item needs it; a hosted lane needs `repo` and `account`.
+- `class` is one of the four class words; `class_reason` states why.
+- A first launch names both. A relaunch names both or neither; one naming neither runs at the record's class.
+- A launch names its model.
+- An item whose attempt below `standard` missed launches at `standard` or above.
+- A request naming an `account` also names its `model` and `effort`, a pick's or a walk's included.
+- A Pi model written `provider/id:level` names the effort.
+- Add, where it applies:
+  - `host` for a hosted lane, the provider's path, or `claude-cloud` for a cloud session;
+  - `permission` for a permission word other than the `AGENT_RUNTIME_LAUNCH_PERMISSION` posture's, spelled as the harness takes it;
+  - `refresh: true` for a refresh lane;
+  - `desktop: true` where the brief needs the owner's live display;
+  - `read_only: true` where the brief changes no repository file ([lane-directive.md § A read-only launch](lane-directive.md#a-read-only-launch));
+  - `in_scope` for the paths the brief names in scope;
+  - `judge_account: true` for an account named by hand rather than picked;
+  - `over_cap` for a deliberate launch past the cap;
+  - and `obligation` for the item's accepted lineage ([lane-directive.md § Obligation lineage](lane-directive.md#obligation-lineage)).
 
-       ```bash
-       .agents/skills/orch/scripts/orch-runtime lane pick --fleet --harness [HARNESS] --native-model [MODEL]
-       ```
+### Launch outcome
 
-   At exit 3 nothing launches: [lane-directive.md § No lane has room](lane-directive.md#no-lane-has-room) says what to read, wait on and report.
+- A `launch-job` exit of 0 means the job started. Exit 75 means it may have started. A `job-launch-failed` refusal names the launcher cause.
+- An `op` exit of 0 confirms the launch unless `.result.report.op` reads `joined`, which adds no lane. Exit 3 is a failed launch, with its cause in `.result.effect.report.intent.observation`. Exit 75 leaves an intent open for reconcile. Exit 1 is a refusal.
+- An `op` refusal whose diagnostic names `persisted_intent=` recorded its intent. Read that intent as [oversee.md § Controller start and adoption](../workflows/oversee.md#controller-start-and-adoption) says. An `op` refusal with no such field recorded no intent for the request.
+- A hosted `op` that exits 1 with `.refusal.key` `record-changed` gets one repeat of the same request in a fresh job under [Caller steps](../workflows/oversee.md#caller-steps) step 4's bounds. A repeat against a matching open intent reconciles that intent. Report a second `record-changed` and end the launch attempt.
+- Route other refusals through [lane-directive.md § Launch gate](lane-directive.md#launch-gate).
 
-4. **Launch.** Send one request per item.
-   - Choose the host under **Placement** below.
-   - For a lane on this host, first run the worktree creation and ownership check in [oversee.md § 2](../workflows/oversee.md#2-select-work) step 5. The command prints the path to use as the request's `mail_root`.
-   - A hosted or `claude-cloud` request names this checkout as `mail_root`; the launch creates the lane's worktree and records its path.
-   - Write the brief under [lane-directive.md § Brief file](lane-directive.md#brief-file), then write the request with the harness file tool.
-
-   ```bash
-   .agents/skills/worktree/scripts/worktree create [ITEM_KEY]
-   ```
-
-   ```json
-   {"op":"launch-lane","item":"[ITEM_KEY]","tracker":"[TRACKER]","repo":"[OWNER/REPO]","harness":"[HARNESS]","mail_root":"[WORKTREE_PATH]","account":"[CONFIG_DIR]","model":"[MODEL]","effort":"[EFFORT]","class":"[CLASS]","class_reason":"[CLASS_REASON]","brief_file":"[BRIEF_PATH]"}
-   ```
-
-   - `[TRACKER]` is `linear` or `github`; the admission reads the item only where the request names its tracker.
-   - `repo` names the GitHub repository. A GitHub item needs it; a hosted lane needs `repo` and `account`.
-   - `class` is one of the four class words; `class_reason` states why.
-   - A first launch names both. A relaunch names both or neither; one naming neither runs at the record's class.
-   - A launch names its model.
-   - An item whose attempt below `standard` missed launches at `standard` or above.
-   - A request naming an `account` also names its `model` and `effort`, a pick's or a walk's included.
-   - A Pi model written `provider/id:level` names the effort.
-   - Add, where it applies:
-     - `host` for a hosted lane, the provider's path, or `claude-cloud` for a cloud session;
-     - `permission` for a permission word other than the `AGENT_RUNTIME_LAUNCH_PERMISSION` posture's, spelled as the harness takes it;
-     - `refresh: true` for a refresh lane;
-     - `desktop: true` where the brief needs the owner's live display;
-     - `read_only: true` where the brief changes no repository file ([lane-directive.md § A read-only launch](lane-directive.md#a-read-only-launch));
-     - `in_scope` for the paths the brief names in scope;
-     - `judge_account: true` for an account named by hand rather than picked;
-     - `over_cap` for a deliberate launch past the cap;
-     - and `obligation` for the item's accepted lineage ([lane-directive.md § Obligation lineage](lane-directive.md#obligation-lineage)).
-   - Run a local or `claude-cloud` request in the foreground:
-
-   ```bash
-   .agents/skills/orch/scripts/orch-runtime op --fleet --effect-exit --request [REQUEST_FILE]
-   ```
-
-   - For a provider-hosted request, start a detached job from the control checkout. Read the long-call cap with `orch-env ORCH_LANE_HOST_MAX_CALLS 4` ([lane-host.md § Call bound](../schemas/lane-host.md#call-bound)). Keep at most that many of your hosted launch jobs in flight, counting jobs from earlier passes and any whose start is unconfirmed. The provider pool caps long calls across the home.
-   - Before each job start, including a retry, read available memory on the control host. Start only with at least 1 GB available and room under the cap. If either check prevents a start, collect any finished jobs and recheck before trying again.
-   - Give each job a fresh `tmp/waiter.*` directory as [waiter-launch.md § Launch](waiter-launch.md#launch) describes. Use its absolute path as `[RUN_DIR]` and keep the request and brief readable there or at their original paths until the job ends. Run one job per request:
-
-   ```bash
-   .agents/skills/orch/scripts/orch-runtime launch-job --name launch-[ITEM_KEY] --run [RUN_DIR]/launch -- .agents/skills/orch/scripts/orch-runtime op --fleet --effect-exit --request [REQUEST_FILE] < /dev/null
-   ```
-
-   - A `launch-job` exit of 0 means the job started. Exit 75 means it may have started. Keep the run on either exit and start other eligible items while it runs. On `job-launch-failed`, report the launcher cause and read any run files it left.
-   - As jobs finish, read each `launch.exit` and the `op` JSON reply in `launch.log`. Interpret the recorded exit through the `op` outcome rules below only when both reads succeed. While the outcome is unread and the recorded runner may still be live, keep the job in flight.
-   - When a launch job ends without a readable `op` outcome, report the interruption and any cause in `launch.log` or `launch.err`. If `op` may have run, inspect the fleet record and let reconcile settle any open launch intent as in [oversee.md § Controller start and adoption](../workflows/oversee.md#controller-start-and-adoption) before another launch of that item.
-   - Read the `op` outcome on either route. Exit 0 confirms the launch unless `.result.report.op` reads `joined`, which adds no lane. Exit 3 is a failed launch, with its cause in `.result.effect.report.intent.observation`. Exit 75 leaves an intent open for reconcile. Exit 1 is a refusal.
-   - An `op` refusal whose diagnostic names `persisted_intent=` recorded its intent. Read that intent as [oversee.md § Controller start and adoption](../workflows/oversee.md#controller-start-and-adoption) says. An `op` refusal with no such field recorded no intent for the request.
-   - A hosted `op` that exits 1 with `.refusal.key` `record-changed` gets one repeat of the same request in a fresh job under the same bounds. A repeat against a matching open intent reconciles that intent. Report a second `record-changed` and end the launch attempt.
-   - Route other refusals through [lane-directive.md § Launch gate](lane-directive.md#launch-gate).
-
-**Placement.**
+### Placement
 
 - Through the preference walk, a Claude-class lane takes a Claude cloud entry first while its grant admits it, then the Codex fallback.
 - Add no cloud session while the control host's available memory is under 2 GB or its kernel `oom_kill` count has risen, and tell the owner when either holds.
@@ -227,9 +173,11 @@ Before each launch, read `.agents/skills/orch/scripts/orch-runtime host resolve`
 - Use the provider selected by `ORCH_LANE_HOST` and its owner's runbook for deployment and operator access. For Fleet, use the Reach a worker section in [Hosted oversight](../docs/hosted-oversight.html) to identify the worker's backend before following the [Fleet runbook](https://github.com/vanillagreencom/fleet/blob/main/docs/runbook.md) for `fleet attach`.
 - Use [Recovery relaunch](lane-directive.md#recovery-relaunch) for a dead, walled or handed-off lane. A hosted recovery uses the recorded provider and its `create --relaunch` path, including when the controller has no lane viewer. A local recovery resolves the recorded tmux endpoint.
 
-**Filed review floor.** Launch an item with the filed floor from [directed-change.md § Escape](directed-change.md#escape) in its own local or hosted orch lane. Pass over Claude cloud. Wait if the shared-files read finds a holder of its paths or a tie to a lane carrying its blockers. Recheck those holds before every launch attempt.
+### Filed review floor
 
-**The brief.**
+Launch an item with the filed floor from [directed-change.md § Escape](directed-change.md#escape) in its own local or hosted orch lane. Pass over Claude cloud. Wait if the shared-files read finds a holder of its paths or a tie to a lane carrying its blockers. Recheck those holds before every launch attempt.
+
+### The brief
 
 - For a verified mirror take-over, place one `Approved Triage scope: [JSON]` line in every launch and relaunch brief. The compact JSON contains `uuid`, `ask`, `answer` and the exact approved `body` from the fleet decision. Tmux admission checks that binding and uses the approved body's Location. On a harness-managed surface compare the same fields before launch. Obtain a new ruling before material scope changes.
 - For an implementation phase, the brief is the one § Item Tier assigned, or its `github [OWNER/REPO]#[N]` spelling. Add `Model class: top` with its reason, or `Model class: fast`, only as [Model class](skill-rules.md#model-class) permits.

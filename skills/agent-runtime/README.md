@@ -66,7 +66,7 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 
 `agent-runtime accounts roster` returns each account's usage data in `result.rows[].record`.
 
-The host renews Claude access tokens with ten minutes left, so it updates the shared sign-in before a confined worker tries to refresh it. Claude CLI 2.1.339 attempted refresh with 298 seconds left and did not at 302 seconds, in two isolated probes at each time.
+The host renews Claude access tokens with ten minutes left, so it updates the shared sign-in before a confined worker tries to refresh it.
 
 - The orch fleet watch owns the renewal schedule. Each observation pass, every 240 seconds by default, renews the account of each confined Claude worker of the same user on the machine, whatever fleet started it.
 - The schedule serves workers whose seat view binds the account's credentials read-only, which cannot refresh their own sign-in. A confined worker that refreshes a writable seat of its own, such as a lane-host worker's `/run/kendex-seat`, names no configured account folder, and the schedule skips it as unconfigured.
