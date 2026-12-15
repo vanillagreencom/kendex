@@ -477,19 +477,62 @@ fn a_pi_fork_releases_only_the_recorded_legacy_implicit_denies() {
 
 #[test]
 #[allow(clippy::unwrap_used)]
-fn a_pi_fork_refuses_to_restore_a_deleted_color_in_a_render_with_no_denies() {
-    let w = agent_world_with_delegates(
-        "\"pi\"",
-        ROLELESS,
-        "[agent-frontmatter.pi.rev]\nallowed-subagents = ['scout']\ncolor = 'green'\n",
-        "",
-        &["scout"],
-    );
-    let caller = rendered(&w, HarnessId::Pi, "rev");
-    let installed = fs::read_to_string(&caller).unwrap();
-    assert_eq!(deny_line(&installed, "deny-tools:"), "");
-    assert_eq!(deny_line(&installed, "color:"), "color: green");
-    fs::write(&caller, installed.replace("color: green\n", "")).unwrap();
-    let result = fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", HarnessId::Pi);
-    assert!(matches!(result, Err(CoreError::ForkWidensAccess { .. })));
+fn a_pi_fork_keeps_color_and_delegate_removals_after_updates() {
+    for clear_delegation in [true, false] {
+        let w = agent_world_with_delegates(
+            "\"pi\"",
+            "---\nname: rev\ndescription: agent rev\ncolor: orange\n---\nUpstream body.\n",
+            "[agent-frontmatter.pi.rev]\nallowed-subagents = ['scout']\ncolor = 'green'\n",
+            "",
+            &["scout"],
+        );
+        let caller = rendered(&w, HarnessId::Pi, "rev");
+        let scout = rendered(&w, HarnessId::Pi, "scout");
+        assert!(scout.is_file());
+        let installed = fs::read_to_string(&caller).unwrap();
+        assert_eq!(deny_line(&installed, "deny-tools:"), "");
+        assert_eq!(deny_line(&installed, "color:"), "color: green");
+        assert_eq!(
+            deny_line(&installed, "allowed-subagents:"),
+            "allowed-subagents: scout"
+        );
+        let mut edited = installed.replace("color: green\n", "");
+        let expected_delegates = if clear_delegation {
+            edited = edited.replace("allowed-subagents: scout\n", "");
+            ""
+        } else {
+            "allowed-subagents: scout"
+        };
+        let try_fork = || fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", HarnessId::Pi);
+        fs::write(
+            &caller,
+            edited.replacen("---\n", "---\ndeny-tools: read\n", 1),
+        )
+        .unwrap();
+        assert!(matches!(
+            try_fork(),
+            Err(CoreError::ForkWidensAccess { .. })
+        ));
+
+        fs::write(&caller, edited).unwrap();
+        apply::execute(&w.env, &try_fork().unwrap()).unwrap();
+        resettle(&w);
+        let assert_removals = |rendering: &str| {
+            assert_eq!(deny_line(rendering, "color:"), "");
+            assert_eq!(
+                deny_line(rendering, "allowed-subagents:"),
+                expected_delegates
+            );
+            assert!(scout.is_file());
+        };
+        assert_removals(&fs::read_to_string(&caller).unwrap());
+
+        let source = captured(&w, "rev");
+        edit_line(&source, "color: orange", "color: red");
+        edit_line(&source, "Upstream body.", "Updated fork body.");
+        resettle(&w);
+        let updated = fs::read_to_string(&caller).unwrap();
+        assert!(updated.contains("Updated fork body."));
+        assert_removals(&updated);
+    }
 }

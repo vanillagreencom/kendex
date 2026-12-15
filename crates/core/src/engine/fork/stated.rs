@@ -11,28 +11,44 @@ use crate::model::HarnessId;
 use crate::render::permission::{Access, Widened};
 
 /// The one value an override can state that means "no effort at all": the
-/// renderers filter it out rather than writing it, which is what makes a
-/// deleted effort key the single clearing this table can carry.
+/// renderers filter it out rather than writing it.
 const NO_EFFORT: &str = "none";
 
-pub(super) fn uncaptured_settings(
+pub(super) fn carry_settings(
     harness: HarnessId,
     on_disk: &Stated,
     after: &Stated,
     recorded: Option<&Stated>,
-) -> Option<String> {
-    dropped(on_disk, after, harness).or_else(|| {
-        let cleared = uncleared(on_disk, after, recorded.unwrap_or(after));
-        (!cleared.is_empty()).then(|| {
-            format!(
-                "the {} setting{} deleted from its {} file: {}",
-                cleared.len(),
-                if cleared.len() == 1 { "" } else { "s" },
-                harness.display_name(),
-                cleared.join(", ")
-            )
-        })
-    })
+) -> Result<FrontmatterOverrides, String> {
+    if let Some(problem) = dropped(on_disk, after, harness) {
+        return Err(problem);
+    }
+    let clears_color = harness == HarnessId::Pi
+        && on_disk.color.is_none()
+        && after.color.is_some()
+        && recorded.is_some_and(|recorded| {
+            recorded.color.is_some()
+                && (on_disk.rendering
+                    || on_disk
+                        .pi_identity
+                        .as_ref()
+                        .is_some_and(|identity| recorded.pi_identity.as_ref() == Some(identity)))
+        });
+    let cleared = uncleared(on_disk, after, recorded.unwrap_or(after), clears_color);
+    if !cleared.is_empty() {
+        return Err(format!(
+            "the {} setting{} deleted from its {} file: {}",
+            cleared.len(),
+            if cleared.len() == 1 { "" } else { "s" },
+            harness.display_name(),
+            cleared.join(", ")
+        ));
+    }
+    let mut edits = carried_edits(on_disk, after);
+    if clears_color {
+        edits.color = Some(String::new());
+    }
+    Ok(edits)
 }
 
 /// What the fork would give the agent back that the rendering on disk
@@ -97,6 +113,9 @@ pub(super) struct Stated {
     /// Whether this file is still the harness's own rendering rather than
     /// a document the person wrote over the top of it.
     rendering: bool,
+    /// The Pi header can tie the edit to a verified render after the user
+    /// removes both Pi-specific access keys.
+    pi_identity: Option<(String, String)>,
     /// The tool policy the file states, read into the type a derived
     /// policy uses, so one comparison answers both.
     access: Access,
@@ -144,18 +163,24 @@ pub(super) fn stated(harness: HarnessId, text: &str) -> std::result::Result<Stat
         },
     };
     let parsed = crate::frontmatter::parse_tolerant(yaml)?;
-    let scalar = |key: &str| {
-        if !carries(harness, key) {
-            return None;
-        }
+    let value = |key: &str| {
         parsed
             .map
             .get(key)
             .and_then(crate::frontmatter::Value::as_str)
             .map(|text| text.trim().to_owned())
     };
+    let scalar = |key: &str| {
+        if !carries(harness, key) {
+            return None;
+        }
+        value(key)
+    };
     Ok(Stated {
         rendering: is_rendering(harness, &parsed.map),
+        pi_identity: (harness == HarnessId::Pi)
+            .then(|| value("name").zip(value("description")))
+            .flatten(),
         access: Access {
             allow: allow_key.and_then(|key| parsed.map.string_list(key)),
             deny: deny_key
@@ -276,15 +301,13 @@ fn carries(harness: HarnessId, key: &str) -> bool {
 /// harness. A value the fork already renders is not an edit and gets no
 /// entry: an override written on every fork would bury the ones that mean
 /// something.
-pub(super) fn carried_edits(on_disk: &Stated, after: &Stated) -> FrontmatterOverrides {
+fn carried_edits(on_disk: &Stated, after: &Stated) -> FrontmatterOverrides {
     let kept = |stated: &Option<String>, rendered: &Option<String>| {
         stated.clone().filter(|_| stated != rendered)
     };
     FrontmatterOverrides {
         color: kept(&on_disk.color, &after.color),
-        // Deleting the key is an edit like changing it. An override says
-        // what a value is and never that there is none, so this is the one
-        // deletion it can state: every renderer reads `none` as no effort.
+        // Every renderer reads `none` as an explicit clearing of effort.
         effort: match (&on_disk.effort, &after.effort) {
             (None, Some(_)) => Some(NO_EFFORT.to_owned()),
             (stated, rendered) => kept(stated, rendered),
@@ -313,7 +336,12 @@ pub(super) fn carried_edits(on_disk: &Stated, after: &Stated) -> FrontmatterOver
 /// value back. Naming them is a refusal, the same as a tool restriction
 /// the fork cannot carry: a deletion is the restrictive direction of the
 /// very edit a fork exists to keep.
-fn uncleared(on_disk: &Stated, after: &Stated, recorded: &Stated) -> Vec<&'static str> {
+fn uncleared(
+    on_disk: &Stated,
+    after: &Stated,
+    recorded: &Stated,
+    clears_color: bool,
+) -> Vec<&'static str> {
     // Nothing was deleted from a file the person wrote themselves: there
     // was never a rendered value in it to remove.
     if !on_disk.rendering {
@@ -327,7 +355,7 @@ fn uncleared(on_disk: &Stated, after: &Stated, recorded: &Stated) -> Vec<&'stati
     for (key, gone) in [
         (
             "color",
-            deleted(&on_disk.color, &after.color, &recorded.color),
+            !clears_color && deleted(&on_disk.color, &after.color, &recorded.color),
         ),
         (
             "model",

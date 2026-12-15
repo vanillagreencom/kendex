@@ -59,7 +59,13 @@ fn render(agent: &EffectiveAgent, legacy: bool) -> Result<RenderedAgent, String>
     if let Some(effort) = effort {
         out.push_str(&format!("effort: {}\n", yaml_scalar(effort)));
     }
-    if let Some(color) = o.color.as_deref().or(source.color.as_deref()) {
+    let color = match o.color.as_deref() {
+        // A fork can clear its inherited color while keeping the source
+        // frontmatter for the other harnesses.
+        Some("") if !legacy => None,
+        color => color.or(source.color.as_deref()),
+    };
+    if let Some(color) = color {
         out.push_str(&format!("color: {}\n", yaml_scalar(color)));
     }
     if o.pane

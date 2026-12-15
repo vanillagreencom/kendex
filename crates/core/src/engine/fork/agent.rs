@@ -15,7 +15,7 @@ use crate::render::agent::{
 };
 
 use super::ForkOf;
-use super::stated::{Stated, carried_edits, stated, uncaptured_settings};
+use super::stated::{Stated, carry_settings, stated};
 use crate::engine::agent_carry::{AgentCarry, agent_carry};
 
 /// The local source bytes and catalog values a captured agent needs.
@@ -89,15 +89,13 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
     let after = stated(harness, &rendering)
         .map_err(|problem| refused(format!("its own rendering reads back as {problem}")))?;
     let pi = record.pi_access(&around, previous, &mut on_disk, &after)?;
-    if let Some(problem) = uncaptured_settings(
+    let mut changed = carry_settings(
         harness,
         &on_disk,
         &after,
         pi.as_ref().map(|pi| &pi.recorded),
-    ) {
-        return Err(refused(problem));
-    }
-    let mut changed = carried_edits(&on_disk, &after);
+    )
+    .map_err(refused)?;
     if pi.is_some_and(|pi| pi.held_delegates) {
         changed.allowed_subagents = None;
     }
