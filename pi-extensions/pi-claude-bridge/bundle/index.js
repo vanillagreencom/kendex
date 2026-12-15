@@ -53343,25 +53343,25 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
   debug(`provider: streamClaudeAgentSdk called, activeQuery=${!!ctx().activeQuery}, lastMsgRole=${lastMsgRole}, isReentrant=${ctx().activeQuery !== null}`);
   if (ctx().activeQuery) {
     const queryCtx = ctx();
+    const abortedTeardown = queryCtx.abortedQueryTeardown;
+    if (abortedTeardown) {
+      debug("provider: next request will wait for query teardown");
+      void abortedTeardown.then(async () => {
+        for await (const event of streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels)) stream.push(event);
+        stream.end();
+      }).catch((error62) => {
+        debug("provider: call after query teardown failed:", error62);
+        stream.push({ type: "error", reason: "error", error: failedTurnOutput(model, "error", error62 instanceof Error ? error62.message : String(error62)) });
+        stream.end();
+      });
+      return stream;
+    }
     const allResults = extractAllToolResults2(context);
     const carriesForwardedCall = context.messages.some((message) => message.role === "assistant" && message.content.some((block) => block.type === "toolCall" && queryCtx.forwardedToolCallIds.has(block.id)));
     if (!queryCtx.piHistoryReplaced && queryCtx.awaitingPiToolResults && allResults.length === 0 && !carriesForwardedCall) {
       const error62 = failedTurnOutput(model, "error", "Claude bridge is waiting for a tool in this conversation. A nested model request cannot run in the same conversation until that tool returns. Retry after the tool finishes, or use another provider or a separate sessionId for the nested request.");
       queueMicrotask(() => {
         stream.push({ type: "error", reason: "error", error: error62 });
-        stream.end();
-      });
-      return stream;
-    }
-    const abortedTeardown = queryCtx.abortedQueryTeardown;
-    if (abortedTeardown) {
-      debug("provider: call arrived while an aborted query tears down; waiting for teardown");
-      void abortedTeardown.then(async () => {
-        for await (const event of streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels)) stream.push(event);
-        stream.end();
-      }).catch((error62) => {
-        debug("provider: call after abort teardown failed:", error62);
-        stream.push({ type: "error", reason: "error", error: failedTurnOutput(model, "error", error62 instanceof Error ? error62.message : String(error62)) });
         stream.end();
       });
       return stream;
@@ -53935,6 +53935,7 @@ function startClaudeQuery({
     stopConsumption();
   });
   const surfaceFailure = (failure2, aborted2 = false) => {
+    abortCtx.abortedQueryTeardown = teardownDone;
     attemptBuffer?.commit();
     if ("rateLimitInfo" in failure2 && failure2.rateLimitInfo) {
       const info = failure2.rateLimitInfo;
@@ -54082,6 +54083,7 @@ function startClaudeQuery({
     } finally {
       abortCtx.activeQuery = sdkQuery;
     }
+    abortCtx.abortedQueryTeardown = teardownDone;
     finalizeCurrentStream(abortCtx.turnOutput?.stopReason, abortCtx);
   }).catch((error62) => {
     debug(`provider: query error, model=${queryModel.id}, aborted=${Boolean(options?.signal?.aborted)}, error=`, error62);

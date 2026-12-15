@@ -748,6 +748,23 @@ function streamClaudeAgentSdkInLane(
 	// handlers. Results that arrive before their handler get queued in pendingResults.
 	if (ctx().activeQuery) {
 		const queryCtx = ctx();
+		const abortedTeardown = queryCtx.abortedQueryTeardown;
+		if (abortedTeardown) {
+			// Pi can submit its next request as soon as a terminal result lands.
+			// It cannot continue a child whose teardown still owns this lane.
+			debug("provider: next request will wait for query teardown");
+			void abortedTeardown
+				.then(async () => {
+					for await (const event of streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels)) stream.push(event);
+					stream.end();
+				})
+				.catch((error) => {
+					debug("provider: call after query teardown failed:", error);
+					stream.push({ type: "error", reason: "error", error: failedTurnOutput(model, "error", error instanceof Error ? error.message : String(error)) });
+					stream.end();
+				});
+			return stream;
+		}
 		const allResults = extractAllToolResults(context);
 		// pi-web-access answer mode awaits a standalone completion before Pi can
 		// deliver its tool result. Treating that prompt as a continuation steals
@@ -762,24 +779,6 @@ function streamClaudeAgentSdkInLane(
 				stream.push({ type: "error", reason: "error", error });
 				stream.end();
 			});
-			return stream;
-		}
-		const abortedTeardown = queryCtx.abortedQueryTeardown;
-		if (abortedTeardown) {
-			// Pi answered the abort before the dying query's teardown released it.
-			// Nothing this call carries belongs to that query: queued on it, a new
-			// prompt is dropped by the abort completion and its stream never ends.
-			debug("provider: call arrived while an aborted query tears down; waiting for teardown");
-			void abortedTeardown
-				.then(async () => {
-					for await (const event of streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels)) stream.push(event);
-					stream.end();
-				})
-				.catch((error) => {
-					debug("provider: call after abort teardown failed:", error);
-					stream.push({ type: "error", reason: "error", error: failedTurnOutput(model, "error", error instanceof Error ? error.message : String(error)) });
-					stream.end();
-				});
 			return stream;
 		}
 		// User input has its own persistence requirement. A tool-result callback
@@ -1570,6 +1569,7 @@ function startClaudeQuery({
 	});
 
 	const surfaceFailure = (failure: ClaudeAttemptFailure | RequiredConnectorUnavailable, aborted = false): void => {
+		abortCtx.abortedQueryTeardown = teardownDone;
 		attemptBuffer?.commit();
 		if ("rateLimitInfo" in failure && failure.rateLimitInfo) {
 			// Managed rate-limit that will NOT rotate — this is the single place its
@@ -1776,6 +1776,9 @@ function startClaudeQuery({
 				abortCtx.activeQuery = sdkQuery;
 			}
 
+			// Publish the same teardown wait used on abort before the caller's
+			// terminal result can release its next request.
+			abortCtx.abortedQueryTeardown = teardownDone;
 			finalizeCurrentStream(abortCtx.turnOutput?.stopReason, abortCtx);
 		})
 		.catch((error) => {

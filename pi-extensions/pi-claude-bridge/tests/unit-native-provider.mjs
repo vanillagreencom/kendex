@@ -418,7 +418,7 @@ for (const { name, steer, persistSession, rejects } of [
 	}
 }));
 
-it("keeps the SDK persistence default when the caller omits the option", (t) => withTempConfigDir(async (cwd) => {
+it("keeps the SDK persistence default on immediate successor turns", { timeout: 5000 }, (t) => withTempConfigDir(async (cwd) => {
 	useTempSessionConfig(t, cwd);
 	const sessionId = "turn-with-default-persistence";
 	const session = registeredSession(sessionId, cwd);
@@ -431,21 +431,18 @@ it("keeps the SDK persistence default when the caller omits the option", (t) => 
 		return answerSdkQuery("Answer", launches.length === 2 ? "offline-private" : "offline-owner");
 	});
 	t.after(() => __testSetSdkQueryFactory());
-	const prompt = async (messages, streamOptions) => {
-		const reply = await session.provider.streamSimple(model, piContext({ messages }), streamOptions).result();
-		assert.equal(reply.stopReason, "stop");
-		// The stream finishes before the SDK query releases the request lane.
-		await new Promise(setImmediate);
-		return reply;
-	};
+	const prompt = (messages, streamOptions) => session.provider.streamSimple(model, piContext({ messages }), streamOptions).result();
 	try {
 		await session.start();
 		const reply = await prompt([firstUser], options);
+		assert.equal(reply.stopReason, "stop");
 		const ownerRecord = runInRequestLane(sessionId, getSharedSession);
 		assert.equal(ownerRecord.sessionId, "offline-owner");
-		await prompt([{ role: "user", content: "Private request", timestamp: 1 }], { ...options, persistSession: false });
+		const privateReply = await prompt([{ role: "user", content: "Private request", timestamp: 1 }], { ...options, persistSession: false });
+		assert.equal(privateReply.stopReason, "stop");
 		assert.deepEqual(runInRequestLane(sessionId, getSharedSession), ownerRecord);
-		await prompt([firstUser, reply, { role: "user", content: "Owner follow-up", timestamp: 2 }], options);
+		const ownerReply = await prompt([firstUser, reply, { role: "user", content: "Owner follow-up", timestamp: 2 }], options);
+		assert.equal(ownerReply.stopReason, "stop");
 		assert.deepEqual(launches, [
 			{ hasPersistenceOption: false, resume: undefined },
 			{ hasPersistenceOption: true, resume: undefined },
