@@ -515,7 +515,8 @@ if [ "$MODE" = range ]; then
   range_base=$range_sha
 fi
 
-# The one reading of a file's input notes, for scan_load:
+# The one reading of a file's input notes, for scan_load. A Rust test target's
+# `// Inputs:` comment uses the same items and continuation as `# Inputs:`:
 # every item of a `# Inputs:` line, items separated by spaces, commas or
 # both, a line ending in a comma going on into the next comment line, and a
 # trailing period dropped from an item. note_line prints `I<tab>KEY<tab>ITEM`
@@ -2296,6 +2297,7 @@ scan_load() { # DIR
     function scan_file(reader, path, rust, text, status, closed, lines, count) {
       path = scan_paths[reader]; rust = scan_roles[reader] ~ /^(runtime|rust-)/
       while ((status = (getline text < path)) > 0) {
+        if (scan_roles[reader] == "rust-target") sub(/^\/\//, "#", text)
         if (note_line(reader, text)) continue
         if (text ~ /^[[:space:]]*#/) continue
         if (rust && text ~ /^[[:space:]]*\/\//) continue

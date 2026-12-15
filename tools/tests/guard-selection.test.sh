@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # tools/guard --selection previews the existing suite map. Its scoped route
 # executes script owners, retaining repository checks and leaving CI the full record.
+# Inputs: skills/orch/tests/rust/push.rs
 set -euo pipefail
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
@@ -19,23 +20,47 @@ current_files() {
     done
 }
 
-if [ "${1:-all}" != timing ]; then
-nested_reach() { # GUARD INPUT
+suite_reach() { # GUARD INPUT — sets OUT, REACH_ERR and RC
   RC=0
-  OUT="$(cd "$REPO" && "$1" --suite-reach <<<"$2" 2>&1)" || RC=$?
+  OUT="$(cd "$REPO" && "$1" --suite-reach <<<"$2" 2>"$TMP/suite-reach.err")" || RC=$?
+  REACH_ERR="$(<"$TMP/suite-reach.err")"
 }
+
+case "${1:-all}" in
+  all | runtime-inputs)
+    for row in \
+      'skills/worktree/scripts/worktree-output-prune|target orch/push' \
+      'skills/worktree/scripts/lib/output-prune.sh|target orch/push' \
+      '.agents/skills/worktree/scripts/worktree-output-prune|target orch/push' \
+      'skills/worktree/tests/worktree_output_prune.sh|'; do
+      IFS='|' read -r input expected <<<"$row"
+      suite_reach "${2:-$GUARD}" "$input"
+      selected="$(sed -n '/^target /p' <<<"$OUT")"
+      [ "$RC" -eq 0 ] && [ "$selected" = "$expected" ] \
+        && ok "runtime inputs select [$expected] for $input" \
+        || bad "runtime inputs select [$expected] for $input" "rc=$RC stdout=$OUT stderr=$REACH_ERR"
+    done
+    ;;
+esac
+if [ "${1:-all}" = runtime-inputs ]; then
+  printf 'pass: %d fail: %d\n' "$PASS" "$FAIL"
+  [ "$FAIL" -eq 0 ]
+  exit
+fi
+
+if [ "${1:-all}" != timing ]; then
 for input in skills/agent-runtime/runtime/src/launch.rs skills/orch/tests/job/one-job.sh; do
-  nested_reach "$GUARD" "$input"
+  suite_reach "$GUARD" "$input"
   [ "$RC" -eq 0 ] && grep -Fxq skills/orch/tests/one_job.sh <<<"$OUT" \
     && ! grep -Fxq skills/orch/tests/job/one-job.sh <<<"$OUT" \
     && ok "nested input $input selects the one-job entry without executing its helper as a suite" \
-    || bad "nested input $input selects the one-job entry without executing its helper as a suite" "$OUT"
+    || bad "nested input $input selects the one-job entry without executing its helper as a suite" "rc=$RC stdout=$OUT stderr=$REACH_ERR"
 done
 if mutant_guard 's@\*:tests/\*/\*.sh | \*:tests/\*/\*.bash) ROLE=helper@*:tests/lib/*.sh | *:tests/lib/*.bash) ROLE=helper@'; then
-  nested_reach "$MUTANT_TOOLS/guard" skills/agent-runtime/runtime/src/launch.rs
+  suite_reach "$MUTANT_TOOLS/guard" skills/agent-runtime/runtime/src/launch.rs
   [ "$RC" -eq 0 ] && ! grep -Fxq skills/orch/tests/one_job.sh <<<"$OUT" \
     && ok 'control: omitting the nested implementation loses one-job for an agent-runtime launch change' \
-    || bad 'control: omitting the nested implementation loses one-job for an agent-runtime launch change' "$OUT"
+    || bad 'control: omitting the nested implementation loses one-job for an agent-runtime launch change' "rc=$RC stdout=$OUT stderr=$REACH_ERR"
 else
   bad 'nested implementation control changes the guard'
 fi
