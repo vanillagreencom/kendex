@@ -430,12 +430,75 @@ fn a_held_pi_caller_can_fork_after_its_only_delegate_is_enabled() {
 
 #[test]
 #[allow(clippy::unwrap_used)]
+fn a_claude_fork_distinguishes_the_recorded_role_deny_from_authored_denies() {
+    for (catalog, kept) in [
+        ("", "disallowedTools: Agent"),
+        (
+            "[role-policy.claude.reviewer]\ndeny-tools = ['AskUserQuestion']\n",
+            "disallowedTools: Agent, AskUserQuestion",
+        ),
+        (
+            "[agent-frontmatter.claude.rev]\ndeny-tools = ['question']\n",
+            "disallowedTools: Agent, AskUserQuestion",
+        ),
+    ] {
+        let harness = HarnessId::Claude;
+        let w = local_agent_world(
+            "'claude'",
+            "---\nname: rev\ndescription: agent rev\nmodel: inherit\nrole: reviewer\n---\nUpstream body.\n",
+            catalog,
+            "[agent-launch-instructions]\nrev = 'Read the brief first.'\n",
+        );
+        let file = rendered(&w, harness, "rev");
+        let old_deny = "disallowedTools: Agent, AskUserQuestion";
+        let legacy = format!(
+            "---\nname: rev\ndescription: \"agent rev\"\nmodel: inherit\nbackground: true\n{old_deny}\n---\n\n{BANNER}\n\n## Launch Instructions\n\nRead the brief first.\n\nUpstream body.\n"
+        );
+        fs::write(&file, legacy).unwrap();
+        record_previous_agent_render(&w, &file, harness);
+        edit_body(&file);
+        let edited = fs::read_to_string(&file).unwrap();
+
+        let try_fork = || fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", harness);
+        edit_line(&file, old_deny, &format!("{old_deny}, Bash"));
+        assert!(matches!(
+            try_fork(),
+            Err(CoreError::ForkWidensAccess { .. })
+        ));
+        fs::write(&file, edited).unwrap();
+        apply::execute(&w.env, &try_fork().unwrap()).unwrap();
+        resettle(&w);
+        edit_line(
+            &manifest::manifest_path(&w.env, &w.scope),
+            "Read the brief first.",
+            "Read the update.",
+        );
+        resettle(&w);
+
+        let settled = fs::read_to_string(&file).unwrap();
+        assert_eq!(deny_line(&settled, "disallowedTools:"), kept);
+        assert!(settled.contains("My body."), "{settled}");
+        assert!(settled.contains("Read the update."), "{settled}");
+        assert!(!settled.contains(BANNER), "{settled}");
+        assert!(!settled.contains("Read the brief first."), "{settled}");
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
 fn a_pi_fork_releases_only_the_recorded_legacy_implicit_denies() {
+    for remove_delegates in [false, true] {
+        assert_legacy_pi_fork(remove_delegates);
+    }
+}
+
+#[allow(clippy::unwrap_used)]
+fn assert_legacy_pi_fork(remove_delegates: bool) {
     let w = agent_world_with_delegates(
         "\"pi\"",
         "---\nname: rev\ndescription: agent rev\nrole: planner\n---\nUpstream body.\n",
-        "[role-policy]\n[agent-frontmatter.pi.rev]\nallowed-subagents = ['scout']\ndeny-tools = ['bash', 'stop-subagent']\n",
-        "",
+        "[role-policy]\n[agent-frontmatter.pi.rev]\nallowed-subagents = ['scout', 'absent']\ndeny-tools = ['bash', 'stop-subagent']\n",
+        "[agent-launch-instructions]\nrev = 'Read the brief first.'\n",
         &["scout"],
     );
     let caller = rendered(&w, HarnessId::Pi, "rev");
@@ -446,10 +509,18 @@ fn a_pi_fork_releases_only_the_recorded_legacy_implicit_denies() {
     assert_eq!(deny_line(&rendered, "pane:"), "");
     let legacy = rendered
         .replace(current, previous)
+        .replace(
+            "allowed-subagents: scout\n",
+            "allowed-subagents: scout, absent\n",
+        )
         .replace("\n---\n\n", &format!("\npane: true\n---\n\n{BANNER}\n\n"));
     fs::write(&caller, legacy).unwrap();
     record_previous_agent_render(&w, &caller, HarnessId::Pi);
     edit_body(&caller);
+    if remove_delegates {
+        edit_line(&caller, "allowed-subagents: scout, absent\n", "");
+        edit_line(&caller, "pane: true\n", "");
+    }
     let edited = fs::read_to_string(&caller).unwrap();
     resettle(&w);
     assert_eq!(fs::read_to_string(&caller).unwrap(), edited);
@@ -463,16 +534,40 @@ fn a_pi_fork_releases_only_the_recorded_legacy_implicit_denies() {
     fs::write(&caller, edited).unwrap();
     apply::execute(&w.env, &try_fork().unwrap()).unwrap();
     resettle(&w);
+    edit_line(
+        &manifest::manifest_path(&w.env, &w.scope),
+        "Read the brief first.",
+        "Read the update.",
+    );
+    resettle(&w);
 
     let settled = fs::read_to_string(&caller).unwrap();
-    assert_eq!(deny_line(&settled, "deny-tools:"), current);
     assert_eq!(deny_line(&settled, "pane:"), "");
-    assert_eq!(
-        deny_line(&settled, "allowed-subagents:"),
-        "allowed-subagents: scout"
-    );
+    let frontmatter = manifest_of(&w).agent_frontmatter["pi"]["rev"].clone();
+    if remove_delegates {
+        assert_eq!(frontmatter.allowed_subagents, Some(Vec::new()));
+        assert_eq!(frontmatter.pane, Some(false));
+        assert_eq!(deny_line(&settled, "allowed-subagents:"), "");
+        assert_eq!(
+            deny_line(&settled, "deny-tools:"),
+            "deny-tools: delegate_subagent, bash, stop-subagent"
+        );
+    } else {
+        assert_eq!(
+            frontmatter.allowed_subagents,
+            Some(vec!["scout".to_owned(), "absent".to_owned()])
+        );
+        assert_eq!(frontmatter.pane, None);
+        assert_eq!(
+            deny_line(&settled, "allowed-subagents:"),
+            "allowed-subagents: scout"
+        );
+        assert_eq!(deny_line(&settled, "deny-tools:"), current);
+    }
     assert!(settled.contains("My body."));
     assert!(!settled.contains(BANNER));
+    assert!(settled.contains("Read the update."), "{settled}");
+    assert!(!settled.contains("Read the brief first."), "{settled}");
 }
 
 #[test]

@@ -52,6 +52,13 @@ pub(super) fn carry_settings(
     if clears_color {
         edits.color = Some(String::new());
     }
+    if harness == HarnessId::Pi && on_disk.frontmatter {
+        let pane = on_disk.pane.unwrap_or(false);
+        let previous = recorded.unwrap_or(after).pane.unwrap_or(false);
+        if pane != previous {
+            edits.pane = Some(pane);
+        }
+    }
     Ok(edits)
 }
 
@@ -117,6 +124,7 @@ pub(super) struct Stated {
     /// Whether this file is still the harness's own rendering rather than
     /// a document the person wrote over the top of it.
     rendering: bool,
+    frontmatter: bool,
     /// The tool policy the file states, read into the type a derived
     /// policy uses, so one comparison answers both.
     access: Access,
@@ -133,6 +141,7 @@ pub(super) struct Stated {
     isolation: Option<String>,
     memory: Option<String>,
     background: Option<bool>,
+    pane: Option<bool>,
 }
 
 impl Stated {
@@ -176,6 +185,7 @@ pub(super) fn stated(harness: HarnessId, text: &str) -> std::result::Result<Stat
     };
     Ok(Stated {
         rendering: is_rendering(harness, &parsed.map),
+        frontmatter: true,
         access: Access {
             allow: allow_key.and_then(|key| parsed.map.string_list(key)),
             deny: deny_key
@@ -195,6 +205,7 @@ pub(super) fn stated(harness: HarnessId, text: &str) -> std::result::Result<Stat
         isolation: scalar("isolation"),
         memory: scalar("memory"),
         background: scalar("background").and_then(|value| value.parse().ok()),
+        pane: scalar("pane").and_then(|value| value.parse().ok()),
     })
 }
 
@@ -280,9 +291,9 @@ fn is_rendering(harness: HarnessId, map: &crate::frontmatter::Map) -> bool {
 /// Whether this harness writes the setting in the person's own word, so
 /// handing the same word back as an `[agent-frontmatter]` override renders
 /// the same file again. Gemini writes neither colour nor effort. Pi writes
-/// its effort as an `effort` key, so that carries; its model is not read
-/// back because a pinned id carries the effort as a suffix too, and its
-/// `pane` is absent rather than false, so a removal cannot be read.
+/// its effort as an `effort` key, so that carries. Its model is not read
+/// back because a pinned id carries the effort as a suffix too. An absent
+/// `pane` and `pane: false` both leave the agent off the pane.
 fn carries(harness: HarnessId, key: &str) -> bool {
     matches!(
         (harness, key),
@@ -290,7 +301,7 @@ fn carries(harness: HarnessId, key: &str) -> bool {
             HarnessId::Claude,
             "color" | "effort" | "model" | "isolation" | "memory" | "background"
         ) | (HarnessId::Gemini | HarnessId::Antigravity, "model")
-            | (HarnessId::Pi, "color" | "effort")
+            | (HarnessId::Pi, "color" | "effort" | "pane")
     )
 }
 
@@ -303,22 +314,23 @@ fn carried_edits(
     after: &Stated,
     recorded: Option<&Stated>,
 ) -> FrontmatterOverrides {
-    let kept = |stated: &Option<String>, rendered: &Option<String>| {
-        stated.clone().filter(|_| stated != rendered)
+    let baseline = recorded.unwrap_or(after);
+    let kept = |stated: &Option<String>, previous: &Option<String>| {
+        stated.clone().filter(|_| stated != previous)
     };
     FrontmatterOverrides {
-        color: kept(&on_disk.color, &after.color),
+        color: kept(&on_disk.color, &baseline.color),
         // Every renderer reads `none` as an explicit clearing of effort.
-        effort: match (&on_disk.effort, &after.effort) {
+        effort: match (&on_disk.effort, &baseline.effort) {
             (None, Some(_)) => Some(NO_EFFORT.to_owned()),
             (stated, rendered) => kept(stated, rendered),
         },
-        model: kept(&on_disk.model, &after.model),
-        isolation: kept(&on_disk.isolation, &after.isolation),
-        memory: kept(&on_disk.memory, &after.memory),
+        model: kept(&on_disk.model, &baseline.model),
+        isolation: kept(&on_disk.isolation, &baseline.isolation),
+        memory: kept(&on_disk.memory, &baseline.memory),
         background: on_disk
             .background
-            .filter(|_| on_disk.background != after.background),
+            .filter(|_| on_disk.background != baseline.background),
         // Compare against what the edit actually removed. Comparing to
         // today's empty list could restore the removed target when it returns.
         allowed_subagents: match (&on_disk.subagents, &recorded.unwrap_or(after).subagents) {

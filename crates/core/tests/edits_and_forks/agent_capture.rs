@@ -474,6 +474,7 @@ fn a_gemini_fork_strips_the_recorded_legacy_banner_and_launch_wrapper() {
     let plan = fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", HarnessId::Gemini).unwrap();
     apply::execute(&w.env, &plan).unwrap();
     resettle(&w);
+    replace_launch(&w);
 
     let source = fs::read_to_string(captured(&w, "rev")).unwrap();
     assert!(!source.contains("## Launch Instructions"));
@@ -483,6 +484,167 @@ fn a_gemini_fork_strips_the_recorded_legacy_banner_and_launch_wrapper() {
     assert!(final_render.contains("My body."));
     assert_eq!(times(&final_render, "## Launch Instructions"), 1);
     assert_eq!(banners(&final_render), 1);
+    assert!(final_render.contains("Read the update."), "{final_render}");
+    assert!(
+        !final_render.contains("Read the brief first."),
+        "{final_render}"
+    );
+}
+
+#[allow(clippy::unwrap_used)]
+fn replace_launch(w: &World) {
+    let mut manifest = manifest_of(w);
+    manifest
+        .agent_launch_instructions
+        .insert("rev".to_owned(), "Read the update.".to_owned());
+    fs::write(
+        manifest::manifest_path(&w.env, &w.scope),
+        toml::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    resettle(w);
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_claude_fork_strips_the_recorded_legacy_banner_and_launch_wrapper() {
+    for edited_settings in [false, true] {
+        let example = format!("    {BANNER}");
+        let w = local_agent_world(
+            "'claude'",
+            &format!(
+                "---\nname: rev\ndescription: agent rev\nrole: planner\n---\nUpstream body.\n\n{example}\n"
+            ),
+            "",
+            "[agent-launch-instructions]\nrev = 'Read the brief first.'\n",
+        );
+        let file = rendered(&w, HarnessId::Claude, "rev");
+        let legacy = format!(
+            "---\nname: rev\ndescription: \"agent rev\"\nmodel: sonnet\nbackground: false\ndisallowedTools: Agent\n---\n\n{BANNER}\n\n## Launch Instructions\n\nRead the brief first.\n\nUpstream body.\n\n{example}\n"
+        );
+        fs::write(&file, legacy).unwrap();
+        record_previous_agent_render(&w, &file, HarnessId::Claude);
+        edit_body(&file);
+        if edited_settings {
+            edit_line(&file, "model: sonnet", "model: haiku");
+            edit_line(&file, "background: false", "background: true");
+            edit_line(&file, "Read the brief first.", "My own launch note.");
+        }
+
+        let plan = fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", HarnessId::Claude).unwrap();
+        apply::execute(&w.env, &plan).unwrap();
+        resettle(&w);
+        replace_launch(&w);
+
+        let source = fs::read_to_string(captured(&w, "rev")).unwrap();
+        assert_eq!(banners(&source), 1, "{source}");
+        assert!(source.contains(&example), "{source}");
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("My body."), "{text}");
+        assert!(text.contains("Read the update."), "{text}");
+        assert_eq!(banners(&text), 1, "{text}");
+        assert!(!text.contains("Read the brief first."), "{text}");
+        if edited_settings {
+            assert_eq!(deny_line(&text, "model:"), "model: haiku");
+            assert_eq!(deny_line(&text, "background:"), "background: true");
+            assert_eq!(times(&text, "My own launch note."), 1, "{text}");
+        } else {
+            assert_eq!(deny_line(&text, "model:"), "model: inherit");
+            assert_eq!(deny_line(&text, "background:"), "");
+            assert_eq!(times(&text, "## Launch Instructions"), 1, "{text}");
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_fork_does_not_capture_legacy_inferred_skills() {
+    for harness in [HarnessId::Claude, HarnessId::Gemini, HarnessId::Pi] {
+        for (inferred, assignment) in [
+            ("github", "[agent-skills]\nrev = ['authored']\n"),
+            ("rev-guide", "[role-skills]\nplanner = ['authored']\n"),
+        ] {
+            assert_legacy_skills_capture(harness, inferred, assignment);
+        }
+    }
+}
+
+#[allow(clippy::unwrap_used)]
+fn assert_legacy_skills_capture(harness: HarnessId, inferred: &str, assignment: &str) {
+    // An old explicit agent row suppressed prefix inference. An explicit
+    // planner row supplied the authored skill alongside a prefix instead.
+    let w = local_agent_world(
+        &format!("'{}'", harness.name()),
+        "---\nname: rev\ndescription: agent rev\nmodel: standard\nrole: planner\n---\nUpstream body.\n",
+        &format!("{assignment}[role-policy]\n"),
+        "[agent-launch-instructions]\nrev = 'Read the brief first.'\n",
+    );
+    for skill in ["authored", inferred] {
+        write_skill(&w.upstream, skill, "Skill body.");
+    }
+    resettle(&w);
+    let file = rendered(&w, harness, "rev");
+    let text = fs::read_to_string(&file).unwrap();
+    let mut legacy = text.replacen(
+        "## Launch Instructions",
+        &format!("{BANNER}\n\n## Launch Instructions"),
+        1,
+    );
+    if harness == HarnessId::Claude {
+        let model = deny_line(&legacy, "model:");
+        legacy = legacy.replacen(&model, &format!("{model}\nbackground: false"), 1);
+        legacy = legacy.replacen(
+            "skills: authored",
+            &format!("skills: authored, {inferred}"),
+            1,
+        );
+    } else {
+        let skill = legacy
+            .lines()
+            .find(|line| line.starts_with("- authored:"))
+            .unwrap();
+        let row = skill.replace("authored", inferred);
+        legacy = legacy.replacen(skill, &format!("{skill}\n{row}"), 1);
+        if harness == HarnessId::Pi {
+            legacy = legacy.replace("deny-tools: delegate_subagent", "deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent");
+            legacy = legacy.replacen("\n---\n\n", "\npane: true\n---\n\n", 1);
+        }
+    }
+    fs::write(&file, legacy).unwrap();
+    record_previous_agent_render(&w, &file, harness);
+    let path = lock_path(&w.env, &w.scope);
+    let mut lock = load_lock(&path).unwrap();
+    let key = kendex_core::lock::entry_key(ItemKind::Agent, "rev", harness);
+    lock.entries.get_mut(&key).unwrap().upstream_skills =
+        Some(vec!["authored".to_owned(), inferred.to_owned()]);
+    kendex_core::lock::save(&path, &lock).unwrap();
+    edit_body(&file);
+
+    let plan = fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", harness).unwrap();
+    apply::execute(&w.env, &plan).unwrap();
+    resettle(&w);
+    replace_launch(&w);
+
+    let source = fs::read_to_string(captured(&w, "rev")).unwrap();
+    assert!(!source.contains("authored"), "{harness:?}: {source}");
+    assert!(!source.contains(inferred), "{harness:?}: {source}");
+    assert!(!source.contains(BANNER), "{harness:?}: {source}");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains("My body."), "{harness:?}: {text}");
+    assert_eq!(times(&text, "Read the update."), 1, "{harness:?}: {text}");
+    assert!(!text.contains(inferred), "{harness:?}: {text}");
+    let authored_row = if harness == HarnessId::Claude {
+        "skills: authored"
+    } else {
+        "- authored:"
+    };
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with(authored_row))
+            .count(),
+        1,
+        "{harness:?}: {text}"
+    );
 }
 
 /// A rendering an editor saved with CRLF endings is still that rendering.

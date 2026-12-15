@@ -10,8 +10,8 @@ use crate::manifest::FrontmatterOverrides;
 use crate::model::{HarnessId, ItemKind, Scope};
 
 use crate::render::agent::{
-    BodyPaths, EffectiveAgent, SourceAgent, hooks_for_agent, merge_overrides, merged_instructions,
-    merged_instructions_with, parse_source_agent,
+    BodyPaths, EffectiveAgent, Role, SourceAgent, hooks_for_agent, merge_overrides,
+    merged_instructions, merged_instructions_with, parse_source_agent,
 };
 
 use super::ForkOf;
@@ -72,8 +72,8 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
             harness.display_name()
         ))
     })?;
-    let previous = record.previous_wrapper(&around, &on_disk);
-    let wrappers = capture_wrappers(of, &published.agent, &around, previous.as_ref())
+    let recorded = record.recognize(&around, &on_disk);
+    let wrappers = capture_wrappers(of, &published.agent, &around, recorded.as_ref())
         .map_err(&render_refused)?;
     let local_root = crate::source::local_source_root(env, scope);
     let local_path = super::local_item(env, scope, ItemKind::Agent, installed_as);
@@ -88,7 +88,7 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
     let rendering = render(scope, &named, harness, &around, Some(paths)).map_err(render_refused)?;
     let after = stated(harness, &rendering)
         .map_err(|problem| refused(format!("its own rendering reads back as {problem}")))?;
-    let recorded = record.pi_access(&around, previous, &mut on_disk, &after)?;
+    let recorded = record.recorded_settings(&around, recorded, &mut on_disk, &after)?;
     let changed = carry_settings(harness, &on_disk, &after, recorded.as_ref()).map_err(refused)?;
     let carry = published
         .carry
@@ -120,6 +120,30 @@ fn gather_around<'a>(
         .as_ref()
         .map(AgentCarry::skills)
         .unwrap_or_default();
+    Ok(Around {
+        model_classes: crate::manifest::model_class_overrides(env, scope, manifest)?,
+        model_bindings: crate::manifest::model_bindings(env, scope, manifest)?,
+        skills: required_skills(of, installed, &required)?,
+        overrides: published.overrides.clone(),
+        launch: merged_instructions(&manifest.agent_launch_instructions, name),
+        additional: merged_instructions(&manifest.agent_additional_instructions, name),
+        hooks: hooks_for_agent(env, scope, harness, manifest, &published.agent),
+    })
+}
+
+fn required_skills(
+    of: &ForkOf,
+    installed: &Lock,
+    required: &[String],
+) -> Result<Vec<crate::render::agent::RequiredSkill>> {
+    let ForkOf {
+        env,
+        scope,
+        manifest,
+        name,
+        harness,
+        ..
+    } = *of;
     // A fork reads back an installation, so the record of what was
     // written is the authority: a set's members are in the lock under
     // their own delivery and in no `[skills.<name>]` table. The delivery
@@ -140,22 +164,14 @@ fn gather_around<'a>(
             skill: crate::names::shown(skill),
         });
     }
-    Ok(Around {
-        model_classes: crate::manifest::model_class_overrides(env, scope, manifest)?,
-        model_bindings: crate::manifest::model_bindings(env, scope, manifest)?,
-        skills: crate::engine::desired_agent::required_skills(
-            env,
-            scope,
-            harness,
-            manifest,
-            |skill| delivered(skill).flatten(),
-            &required,
-        ),
-        overrides: published.overrides.clone(),
-        launch: merged_instructions(&manifest.agent_launch_instructions, name),
-        additional: merged_instructions(&manifest.agent_additional_instructions, name),
-        hooks: hooks_for_agent(env, scope, harness, manifest, &published.agent),
-    })
+    Ok(crate::engine::desired_agent::required_skills(
+        env,
+        scope,
+        harness,
+        manifest,
+        |skill| delivered(skill).flatten(),
+        required,
+    ))
 }
 
 fn local_body_paths<'a>(
@@ -182,6 +198,8 @@ struct Published {
     overrides: FrontmatterOverrides,
     read_at: Option<String>,
     pi_delegation: Option<PiDelegation>,
+    legacy_claude_role_deny: bool,
+    legacy_pi_delegates: Option<Vec<String>>,
     source: PathBuf,
     source_root: PathBuf,
 }
@@ -220,6 +238,15 @@ fn published(of: &ForkOf, installed: &Lock) -> Result<Published> {
             .get(harness.name())
             .and_then(|by_agent| by_agent.get(name)),
     );
+    let legacy_claude_role_deny = harness == HarnessId::Claude
+        && config.role_policy.is_none()
+        && overrides.role_deny_tools.is_none()
+        && agent.role != Some(Role::Planner);
+    // The old Pi planner filtered only its inferred delegate. Declared
+    // names reached the renderer without an installed-name conversion.
+    let legacy_pi_delegates = (harness == HarnessId::Pi)
+        .then(|| overrides.allowed_subagents.clone())
+        .flatten();
     let mut changed_target = None;
     let mut unavailable_target = None;
     let mut declared_targets = Vec::new();
@@ -275,6 +302,8 @@ fn published(of: &ForkOf, installed: &Lock) -> Result<Published> {
         carry,
         bytes,
         pi_delegation,
+        legacy_claude_role_deny,
+        legacy_pi_delegates,
         source: path,
         source_root: sealed.root().to_path_buf(),
     })
@@ -287,20 +316,22 @@ struct InstalledAgent<'a, 'of> {
     installed: &'a Lock,
 }
 
-struct PreviousRender<'a> {
+struct RecordedRender<'a> {
     around: Around<'a>,
     stated: Stated,
+    legacy: bool,
 }
 
 impl InstalledAgent<'_, '_> {
-    fn matches(&self, around: &Around, previous_pi: bool) -> Option<Stated> {
-        let of = self.of;
-        let hash = self
-            .installed
+    fn entry(&self) -> Option<&crate::lock::LockEntry> {
+        self.installed
             .entries
-            .get(&entry_key(ItemKind::Agent, of.name, of.harness))?
-            .rendered_hash
-            .as_ref()?;
+            .get(&entry_key(ItemKind::Agent, self.of.name, self.of.harness))
+    }
+
+    fn matches(&self, around: &Around, legacy: bool) -> Option<Stated> {
+        let of = self.of;
+        let hash = self.entry()?.rendered_hash.as_ref()?;
         let published = self.published;
         let rendered_name = crate::harness::rendered_name(of.harness, of.name);
         let namespaced = crate::engine::desired_agent::installed_under(
@@ -319,7 +350,7 @@ impl InstalledAgent<'_, '_> {
         };
         let source = namespaced.as_ref().unwrap_or(&published.agent);
         let effective = effective(of.scope, source, of.harness, around);
-        let rendered = if previous_pi {
+        let rendered = if legacy && of.harness == HarnessId::Pi {
             crate::render::agent::generate_previous_pi(&effective, paths)
         } else {
             crate::render::agent::generate(&effective, Some(paths))
@@ -331,35 +362,75 @@ impl InstalledAgent<'_, '_> {
             .then_some(recorded)
     }
 
-    fn previous_wrapper<'a>(
-        &self,
-        around: &Around<'a>,
-        on_disk: &Stated,
-    ) -> Option<PreviousRender<'a>> {
-        let harness = self.of.harness;
-        if !matches!(harness, HarnessId::Gemini | HarnessId::Pi) {
-            return None;
-        }
-        let mut previous = verbatim_instructions(self.of, around);
-        previous.overrides.prompt_prefix =
-            Some(crate::render::command::GENERATED_BANNER.to_owned());
-        if let Some(stated) = self.matches(&previous, harness == HarnessId::Pi) {
-            return Some(PreviousRender {
-                around: previous,
+    fn recognize<'a>(&self, around: &Around<'a>, on_disk: &Stated) -> Option<RecordedRender<'a>> {
+        if let Some(stated) = self.matches(around, false) {
+            return Some(RecordedRender {
+                around: around.clone(),
                 stated,
+                legacy: false,
             });
         }
-        if harness == HarnessId::Pi {
-            previous.overrides.allowed_subagents =
-                Some(on_disk.subagents.clone().unwrap_or_default());
-            if let Some(stated) = self.matches(&previous, true) {
-                return Some(PreviousRender {
-                    around: previous,
-                    stated,
-                });
+        let mut current = verbatim_instructions(self.of, around);
+        if let Some(stated) = self.matches(&current, false) {
+            return Some(RecordedRender {
+                around: current,
+                stated,
+                legacy: false,
+            });
+        }
+        self.restore_legacy_inputs(&mut current)?;
+        if let Some(stated) = self.matches(&current, true) {
+            return Some(RecordedRender {
+                around: current,
+                stated,
+                legacy: true,
+            });
+        }
+        if self.of.harness != HarnessId::Pi {
+            return None;
+        }
+        current.overrides.allowed_subagents = Some(on_disk.subagents.clone().unwrap_or_default());
+        let stated = self.matches(&current, true)?;
+        Some(RecordedRender {
+            around: current,
+            stated,
+            legacy: true,
+        })
+    }
+
+    fn restore_legacy_inputs(&self, around: &mut Around<'_>) -> Option<()> {
+        let of = self.of;
+        around.overrides.prompt_prefix = Some(crate::render::command::GENERATED_BANNER.to_owned());
+        if crate::mapping::declared_skills(of.manifest, of.name).is_none()
+            && let Some(skills) = self.entry()?.upstream_skills.as_deref()
+        {
+            around.skills = required_skills(of, self.installed, skills).ok()?;
+        }
+        if of.harness == HarnessId::Claude {
+            if around.overrides.model.is_none() && self.published.agent.model == "inherit" {
+                let text = std::str::from_utf8(&self.published.bytes).ok()?;
+                let (yaml, _) = crate::frontmatter::split(text).ok()?;
+                let header = crate::frontmatter::parse_tolerant(yaml).ok()?;
+                let model = header
+                    .map
+                    .get("model")
+                    .and_then(crate::frontmatter::Value::as_str);
+                if model.is_none_or(|model| model.trim().is_empty()) {
+                    around.overrides.model = Some("sonnet".to_owned());
+                }
+            }
+            around.overrides.pane.get_or_insert(matches!(
+                self.published.agent.role,
+                Some(Role::Engineer | Role::Planner)
+            ));
+            if self.published.legacy_claude_role_deny {
+                around.overrides.role_deny_tools = Some(vec!["AskUserQuestion".to_owned()]);
             }
         }
-        None
+        if let Some(delegates) = &self.published.legacy_pi_delegates {
+            around.overrides.allowed_subagents = Some(delegates.clone());
+        }
+        Some(())
     }
 
     fn matches_with_delegates(&self, around: &Around, delegates: &[String]) -> Option<Stated> {
@@ -368,26 +439,47 @@ impl InstalledAgent<'_, '_> {
         self.matches(&historical, false)
     }
 
-    /// Account for generated denies before comparing access. The recorded
-    /// identity must prove the deny and the historical delegate list.
-    fn pi_access(
+    /// Account for engine-generated denies only with a recorded render.
+    fn recorded_settings(
         &self,
         around: &Around,
-        previous: Option<PreviousRender<'_>>,
+        recorded: Option<RecordedRender<'_>>,
         on_disk: &mut Stated,
         after: &Stated,
     ) -> Result<Option<Stated>> {
-        if self.of.harness != HarnessId::Pi {
-            return Ok(None);
+        if self.of.harness == HarnessId::Pi {
+            return self.pi_access(around, recorded, on_disk, after);
         }
+        Ok(recorded.map(|recorded| {
+            if recorded.legacy && self.published.legacy_claude_role_deny {
+                let permissions = EffectiveAgent::intent(&self.published.agent, &around.overrides);
+                if !permissions
+                    .denies()
+                    .iter()
+                    .any(|tool| crate::render::vocab::claude_tool_name(tool) == "AskUserQuestion")
+                {
+                    on_disk.forget_generated_denies(&recorded.stated, &["AskUserQuestion"]);
+                }
+            }
+            recorded.stated
+        }))
+    }
+
+    fn pi_access(
+        &self,
+        around: &Around,
+        recorded: Option<RecordedRender<'_>>,
+        on_disk: &mut Stated,
+        after: &Stated,
+    ) -> Result<Option<Stated>> {
         let list_differs = on_disk.subagents != after.subagents;
-        if let Some(recorded) = self.matches(around, false) {
-            return Ok(Some(recorded));
-        }
         let target = self.published.pi_delegation.as_ref();
         let unavailable = target.filter(|target| target.unavailable.is_some());
-        let historical = if let Some(previous) = previous {
-            Some((previous.stated, true))
+        let historical = if let Some(recorded) = recorded {
+            if !recorded.legacy {
+                return Ok(Some(recorded.stated));
+            }
+            Some((recorded.stated, true))
         } else {
             let held = if list_differs {
                 self.matches_with_delegates(
@@ -529,11 +621,12 @@ fn capture_wrappers(
     of: &ForkOf,
     publisher: &SourceAgent,
     around: &Around,
-    previous: Option<&PreviousRender<'_>>,
-) -> std::result::Result<[Option<(String, String)>; 3], String> {
+    recorded: Option<&RecordedRender<'_>>,
+) -> std::result::Result<[Option<(String, String)>; 4], String> {
+    let legacy = recorded.filter(|recorded| recorded.legacy);
     Ok([
-        match previous {
-            Some(previous) => wrapper(of.scope, publisher, of.harness, &previous.around)?,
+        match legacy {
+            Some(recorded) => wrapper(of.scope, publisher, of.harness, &recorded.around)?,
             None => None,
         },
         wrapper(
@@ -543,6 +636,20 @@ fn capture_wrappers(
             &verbatim_instructions(of, around),
         )?,
         wrapper(of.scope, publisher, of.harness, around)?,
+        // If the person edited the launch paragraph itself, its text
+        // stays. The separately proved banner can still come off.
+        match legacy {
+            Some(recorded) => wrapper(
+                of.scope,
+                publisher,
+                of.harness,
+                &Around {
+                    launch: None,
+                    ..recorded.around.clone()
+                },
+            )?,
+            None => None,
+        },
     ])
 }
 
