@@ -300,6 +300,15 @@ impl World {
         ));
         begun["report"]["round_id"].as_str().unwrap().to_owned()
     }
+
+    fn close_dev_round(&self, round: &str, outcome: &str) {
+        ok(&self.op(&json!({"op":"reconcile-round","round_id":round}), &[]));
+        let closed = ok(&self.op(
+            &json!({"op":"accept-result","round_id":round,"outcome":outcome}),
+            &[],
+        ));
+        assert_eq!(closed["report"]["closed_now"], true, "{closed}");
+    }
 }
 
 fn ok(out: &Output) -> Value {
@@ -1108,6 +1117,7 @@ fn a_clean_restack_under_a_ci_fallback_retests_and_its_own_range_run_proves_publ
     assert_eq!(worker["mode"], "range", "{worker}");
     let worker_dir = worker["run_dir"].as_str().unwrap();
     assert_eq!(w.stage(worker_dir)["outcome"], "pass");
+    w.close_dev_round(ROUND, "pass");
     let base = w.restack_onto(&fork, &[("upstream.txt", "upstream\n")], &[SOURCE]);
 
     assert_eq!(
@@ -5236,7 +5246,7 @@ fn an_unadmitted_start_refuses_only_where_the_queue_takes_a_queue_only_change() 
 
         // The admitted route previews the selection, records required CI
         // pending and runs no local command.
-        let run = w.admitted_run_id();
+        let (_, run) = w.admit_validation_round();
         let mut admitted = route.to_vec();
         admitted.extend(["--run-id", run.as_str()]);
         let out = w.local(&admitted, &extra);
@@ -5743,6 +5753,7 @@ fn publisher(w: &World, settings: &str) -> PathBuf {
 #[test]
 fn publication_rests_only_on_the_admitted_worker_result_for_its_tree_and_comparison() {
     let w = World::new();
+    w.close_dev_round(ROUND, "pass");
     let base = w.base_with(&[(INVENTORY, "[]\n")]);
     // The candidate declares its selector in its own settings; the
     // publisher's checkout declares another, and the publisher's
@@ -5806,21 +5817,6 @@ fn publication_rests_only_on_the_admitted_worker_result_for_its_tree_and_compari
         full.extend_from_slice(args);
         w.reading_settings(&w.worktree, &full, extra)
     };
-    let round = w.begin_dev_round(None);
-    let admitted = |fresh: &[&str], extra: &[(&str, &str)]| {
-        let admission = ok(&w.op(
-            &json!({"op":"record-validation-admission","round_id":round}),
-            &[],
-        ));
-        let id = admission["report"]["run_id"].as_str().unwrap();
-        let mut args = vec!["--run-id", id, "--base", &base];
-        args.extend_from_slice(fresh);
-        let out = local(&args, extra);
-        let dir = directory(&out);
-        w.wait_closed(&dir);
-        (out, dir)
-    };
-
     // A standalone start runs the same selector on the same tree, and the
     // restack import records its pass in the item's record with no round:
     // its run directory is the worker's to write.
@@ -5841,6 +5837,20 @@ fn publication_rests_only_on_the_admitted_worker_result_for_its_tree_and_compari
         assert_ne!(unadmitted["proof"], "complete", "{need}: {unadmitted}");
     }
 
+    let round = w.begin_dev_round(None);
+    let admitted = |fresh: &[&str], extra: &[(&str, &str)]| {
+        let admission = ok(&w.op(
+            &json!({"op":"record-validation-admission","round_id":round}),
+            &[],
+        ));
+        let id = admission["report"]["run_id"].as_str().unwrap();
+        let mut args = vec!["--run-id", id, "--base", &base];
+        args.extend_from_slice(fresh);
+        let out = local(&args, extra);
+        let dir = directory(&out);
+        w.wait_closed(&dir);
+        (out, dir)
+    };
     let (out, published) = admitted(&[], &extra);
     assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
     assert_eq!(
@@ -6357,9 +6367,7 @@ fn required_pr_conflict() -> (World, (String, String, String), String, String, S
     git(&main, &["push", "-q", "origin", "main"]);
     let base = git(&main, &["rev-parse", "HEAD"]);
     move_ci_target(&ci.1, &base);
-    let mut state = w.state();
-    state["dev_round_id"] = Value::Null;
-    w.write_state(&state);
+    w.close_dev_round(ROUND, "pass");
     ok(&w.op(
         &json!({"op":"record-push", "mode":"check-live-round", "landing":true,
                 "worktree":w.worktree}),
@@ -6491,7 +6499,7 @@ fn an_unread_pr_selector_preview_cannot_publish_a_passing_conflict_range() {
         ),
     ];
     let ordinary = w.local(&["--validate-mode", "range", "--base", &base], &extra);
-    let conflict = w.admitted_conflict_run(&base, &extra);
+    let conflict = w.admitted_conflict_run(&base, &extra, "fail");
     let rejected_dir = directory(&conflict);
     for run in [ordinary, conflict] {
         assert!(run.status.success(), "{} {}", text(&run), stderr(&run));
@@ -6547,7 +6555,7 @@ fn an_unread_pr_selector_preview_cannot_publish_a_passing_conflict_range() {
     );
     assert_eq!(w.conflict_status(&head, &base, &full), "owed");
     fs::remove_dir_all(directory(&local)).unwrap();
-    let worker = w.admitted_conflict_run(&base, &full);
+    let worker = w.admitted_conflict_run(&base, &full, "pass");
     assert!(
         worker.status.success(),
         "{} {}",
@@ -6562,7 +6570,7 @@ fn an_unread_pr_selector_preview_cannot_publish_a_passing_conflict_range() {
         &extra[..],
         &[("DEV_VALIDATE_SELECTION_CMD", r#"if test "$DEV_VALIDATE_SCOPED" = true; then echo 'validate: lanes=selector selection=all'; else echo selection=all; fi"#)],
     ].concat();
-    let worker = w.admitted_conflict_run(&base, &usable);
+    let worker = w.admitted_conflict_run(&base, &usable, "pass");
     let dir = directory(&worker);
     assert!(
         worker.status.success(),
@@ -6600,6 +6608,7 @@ fn a_conflict_uses_the_ordinary_selector_or_range_when_ci_declines_the_class() {
         ("all", "true", "selector", "", "full"),
     ] {
         let w = World::new();
+        w.close_dev_round(ROUND, "pass");
         let (path, replies, log) = ci_world(&w, "queue-no-merge-queue");
         let base = w.base_with(&[]);
         let head = w.commit("queue.rs");
@@ -6639,7 +6648,7 @@ fn a_conflict_uses_the_ordinary_selector_or_range_when_ci_declines_the_class() {
             );
         }
         fs::remove_dir_all(directory(&standalone)).unwrap();
-        let conflict = w.admitted_conflict_run(&base, &conflict_extra);
+        let conflict = w.admitted_conflict_run(&base, &conflict_extra, "pass");
         for run in [&ordinary, &conflict] {
             assert!(run.status.success(), "{} {}", text(run), stderr(run));
             let record = read_record(&w, &directory(run));
@@ -6739,19 +6748,21 @@ fn conflict_args<'a>(base: &'a str, run: Option<&'a str>) -> Vec<&'a str> {
 }
 
 impl World {
-    fn admitted_conflict_run(&self, base: &str, extra: &[(&str, &str)]) -> Output {
-        let run = self.admitted_run_id();
-        self.local(&conflict_args(base, Some(&run)), extra)
+    fn admitted_conflict_run(&self, base: &str, extra: &[(&str, &str)], outcome: &str) -> Output {
+        let (round, run) = self.admit_validation_round();
+        let out = self.local(&conflict_args(base, Some(&run)), extra);
+        self.close_dev_round(&round, outcome);
+        out
     }
 
-    /// The run id a fresh dev round's validation admission mints.
-    fn admitted_run_id(&self) -> String {
+    fn admit_validation_round(&self) -> (String, String) {
         let round = self.begin_dev_round(None);
         let admission = ok(&self.op(
             &json!({"op":"record-validation-admission","round_id":round}),
             &[],
         ));
-        admission["report"]["run_id"].as_str().unwrap().to_owned()
+        let run = admission["report"]["run_id"].as_str().unwrap().to_owned();
+        (round, run)
     }
 
     fn conflict_status(&self, head: &str, base: &str, extra: &[(&str, &str)]) -> Value {
@@ -6807,8 +6818,10 @@ impl World {
         exit: &str,
         selected: &Path,
     ) -> Output {
-        let run = self.admitted_run_id();
-        self.conflict_start(ci, base, exit, selected, Some(&run))
+        let (round, run) = self.admit_validation_round();
+        let out = self.conflict_start(ci, base, exit, selected, Some(&run));
+        self.close_dev_round(&round, "pass");
+        out
     }
 
     fn conflict_start(
@@ -6893,6 +6906,7 @@ fn first_conflict_restack_narrows_only_with_merge_group_admission() {
         ("commit-between-rewrites", "queue.rs\n", "pending", true),
     ] {
         let w = World::new();
+        w.close_dev_round(ROUND, "pass");
         let ci = ci_world(&w, "queue-required");
         let mut fork = w.commit_files(&[
             ("kendex.settings.toml", QUEUE_ONLY_SETTINGS),
@@ -6912,9 +6926,6 @@ fn first_conflict_restack_narrows_only_with_merge_group_admission() {
         let second = w.commit_files(&[("queue.rs", "mine\n")]);
         if case == "tip-out-of-order" {
             git(&w.worktree, &["commit", "-qm", "dropped", "--allow-empty"]);
-            let mut item = w.state();
-            item["dev_round_id"] = Value::Null;
-            fs::write(&w.item, item.to_string()).unwrap();
             ok(&w.op(
                 &json!({"op":"record-push","mode":"check-live-round","landing":true,
                             "worktree":w.worktree}),
@@ -7052,9 +7063,7 @@ fn first_conflict_after_a_dropped_tip_and_clean_retries_narrows_from_that_tip() 
         let worktree = |args: &[&str]| World::worktree_cli(&w.root, args);
         let landing = json!({"op":"record-push","mode":"check-live-round","landing":true,
                              "worktree":w.worktree});
-        let mut item = w.state();
-        item["dev_round_id"] = Value::Null;
-        w.write_state(&item);
+        w.close_dev_round(ROUND, "pass");
         let mut base = upstream(&[
             ("queue.rs", "upstream\n"),
             ("upstream-only.rs", "pub fn on_base() {}\n"),
@@ -7126,6 +7135,7 @@ fn first_conflict_after_a_dropped_tip_and_clean_retries_narrows_from_that_tip() 
 #[test]
 fn a_clean_retry_after_deferral_owes_validation_with_an_older_worker_marker() {
     let w = World::new();
+    w.close_dev_round(ROUND, "pass");
     let ci = ci_world(&w, "queue-required");
     let fork = w.commit_files(&[("queue.rs", "original\n")]);
     let worker_base = w.restack_onto(
@@ -7165,6 +7175,7 @@ fn a_clean_retry_after_deferral_owes_validation_with_an_older_worker_marker() {
 #[test]
 fn a_clean_retry_after_finished_pr_ci_pending_owes_validation() {
     let w = World::new();
+    w.close_dev_round(ROUND, "pass");
     let ci = ci_world(&w, "required");
     let fork = w.commit_files(&[("queue.rs", "original\n")]);
     let worker_base = w.restack_onto(
@@ -7186,7 +7197,7 @@ fn a_clean_retry_after_finished_pr_ci_pending_owes_validation() {
         ("ORCH_DELIVERY", "pr"),
         ("DEV_VALIDATE_CI_CONTEXT", "CI"),
     ];
-    let pending = w.admitted_conflict_run(&pending_base, &extra);
+    let pending = w.admitted_conflict_run(&pending_base, &extra, "pass");
     let pending_dir = directory(&pending);
     assert!(pending.status.success(), "{}", stderr(&pending));
     assert_eq!(
@@ -7338,6 +7349,7 @@ fn a_narrowed_conflict_skips_the_selector_only_when_the_tree_is_unchanged() {
         (true, Some("vendor\n"), "FAILING", "unproved"),
     ] {
         let w = World::new();
+        w.close_dev_round(ROUND, "pass");
         let ci = ci_world(&w, "queue-required");
         let original_link = w.head();
         let updated_link = w.commit_files(&[
@@ -7567,6 +7579,7 @@ fn a_narrowed_conflict_pass_stands_only_on_an_unbroken_chain_to_a_whole_branch_p
         ("cycle", "owed"),
     ] {
         let w = World::new();
+        w.close_dev_round(ROUND, "pass");
         let ci = ci_world(&w, "required");
         let selected = w.root.join("selected");
         // A run's verdict, the source it narrowed from, and its directory.
@@ -7654,6 +7667,7 @@ fn a_clean_reuse_of_a_narrowed_pass_owes_a_run_once_its_source_is_no_longer_decl
     // (the fallback command at publication, publication's status)
     for (command, status) in [("echo full", "reused"), ("echo changed", "owed")] {
         let w = World::new();
+        w.close_dev_round(ROUND, "pass");
         let ci = ci_world(&w, "required");
         let selected = w.root.join("selected");
         let resolved = |text: &'static str| [("own.rs", "own\n"), ("shared.rs", text)];

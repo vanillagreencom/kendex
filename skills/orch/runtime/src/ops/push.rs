@@ -1632,12 +1632,9 @@ fn stands(path: &Path) -> Result<bool> {
     }
 }
 
-/// The active fix round in flight: the record's `dev_round_id` whose round
-/// record stands in the worktree with no receipt of the round beside it,
-/// bare or keyed by its run, no paths ask, and whose stage has not ended. A
-/// rebase would move every commit out from under it. A hand `accept-result`
-/// ends the stage and writes no receipt, and a round paused on a paths ask
-/// returns with none: no dev agent works the round after either.
+/// A rebase would move commits out from under an agent in an active round.
+/// A build round can resume on its open stage with a failed receipt still
+/// present. Stamped fix rounds release the guard when their receipt stands.
 fn live_round(path: &Path, doc: &Document, item: &str, worktree: &Path) -> Result<Option<String>> {
     let round = doc
         .get("dev_round_id")
@@ -1646,17 +1643,27 @@ fn live_round(path: &Path, doc: &Document, item: &str, worktree: &Path) -> Resul
     if round.is_empty() {
         return Ok(None);
     }
-    let tmp = worktree.join("tmp");
-    if !stands(&tmp.join(format!("dev-round-{item}-{round}.json")))? {
+    let stages = validate::stages(path, doc)?;
+    let stage = state::round_stage(&stages, round);
+    if stage.is_some_and(|s| s.end.is_some()) {
         return Ok(None);
     }
-    for end in [
-        format!("dev-return-{item}-{round}.json"),
-        format!("paths-ask-{item}-{round}.md"),
-    ] {
-        if stands(&tmp.join(end))? {
-            return Ok(None);
-        }
+    let tmp = worktree.join("tmp");
+    let stamped = stands(&tmp.join(format!("dev-round-{item}-{round}.json")))?;
+    let build_stage = stage.is_some_and(|s| {
+        matches!(s.kind, state::StageKind::Dev | state::StageKind::Implement)
+            && s.checkpoint_base.is_none()
+    });
+    if !stamped && !build_stage {
+        return Ok(None);
+    }
+    if (stamped && stands(&tmp.join(format!("dev-return-{item}-{round}.json")))?)
+        || stands(&tmp.join(format!("paths-ask-{item}-{round}.md")))?
+    {
+        return Ok(None);
+    }
+    if !stamped {
+        return Ok(Some(round.to_owned()));
     }
     let keyed = format!("dev-return-{item}-{round}-");
     let receipt = fs::read_dir(&tmp)
@@ -1668,15 +1675,7 @@ fn live_round(path: &Path, doc: &Document, item: &str, worktree: &Path) -> Resul
                 .to_str()
                 .is_some_and(|n| n.starts_with(&keyed) && n.ends_with(".json"))
         });
-    if receipt {
-        return Ok(None);
-    }
-    let ended = validate::stages(path, doc)?.iter().any(|s| {
-        s.kind != state::StageKind::Validate
-            && s.round_id.as_deref() == Some(round)
-            && s.end.is_some()
-    });
-    Ok((!ended).then(|| round.to_owned()))
+    Ok((!receipt).then(|| round.to_owned()))
 }
 
 /// The worktree-private map every rewrite records its hops in, where the

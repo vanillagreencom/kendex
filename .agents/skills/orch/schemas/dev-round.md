@@ -94,11 +94,13 @@ The brief's `Adds:` line and `--adds` carry the same blank-separated path list:
 
 The record is immutable per round. A second stamp of the round with any other field changed refuses `record-conflict`; an identical retry stands. Mint a new round instead, and never fall back to an unbound item list.
 
-The live round is the record of the round workflow state names as `dev_round_id`, while no receipt of that round stands beside it, bare or keyed by its run, nor its paths ask, and its stage in workflow state has not ended.
+The push guard reads the round that workflow state names as `dev_round_id`.
 
-- During it, ordinary `record-push` refuses to push as `live-round`. Branch mode with `preserve: true` can publish the lane's existing head without rebasing it.
-- Its `check-live-round` mode answers exit 3, which refuses the restack: a rebase would move the branch off the commit that round works from.
-- The receipt landing ends the live round. So does the paths ask `tmp/paths-ask-[ISSUE_ID]-[DEV_ROUND_ID].md`, which a round stopped before an edit outside its admitted set writes in place of a receipt ([dev-start.md § Paths ask](../workflows/dev-start.md#paths-ask)). So does a closed round stage, which a hand `accept-result` writes with no receipt, and a fresh `dev_round_id` whose token names no stamped record.
+- A build round has an open `dev` or `implement` stage without a checkpoint base or fix-round stamp. It stays live while the stage is open, including through recovery with a failed receipt still present.
+- A stamped fix round stays live until its stage ends or its receipt stands, bare or keyed by its run.
+- A closed round stage releases the guard, including when a hand `accept-result` closes the stage without a receipt. A paths ask `tmp/paths-ask-[ISSUE_ID]-[DEV_ROUND_ID].md` pauses either kind of round and releases the guard ([dev-start.md § Paths ask](../workflows/dev-start.md#paths-ask)).
+
+During a live round, ordinary `record-push` refuses as `live-round`. Branch mode with `preserve: true` can publish the lane's existing head without rebasing it. The `check-live-round` mode answers exit 3 and holds the restack.
 
 ## Declared cuts
 
