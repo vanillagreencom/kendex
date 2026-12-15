@@ -433,7 +433,7 @@ fn a_held_pi_caller_can_fork_after_its_only_delegate_is_enabled() {
 fn a_pi_fork_releases_only_the_recorded_legacy_implicit_denies() {
     let w = agent_world_with_delegates(
         "\"pi\"",
-        ROLELESS,
+        "---\nname: rev\ndescription: agent rev\nrole: planner\n---\nUpstream body.\n",
         "[role-policy]\n[agent-frontmatter.pi.rev]\nallowed-subagents = ['scout']\ndeny-tools = ['bash', 'stop-subagent']\n",
         "",
         &["scout"],
@@ -443,9 +443,10 @@ fn a_pi_fork_releases_only_the_recorded_legacy_implicit_denies() {
     let current = "deny-tools: bash, stop-subagent";
     let previous = "deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, bash";
     assert_eq!(deny_line(&rendered, "deny-tools:"), current);
+    assert_eq!(deny_line(&rendered, "pane:"), "");
     let legacy = rendered
         .replace(current, previous)
-        .replace("Upstream body.", &format!("{BANNER}\n\nUpstream body."));
+        .replace("\n---\n\n", &format!("\npane: true\n---\n\n{BANNER}\n\n"));
     fs::write(&caller, legacy).unwrap();
     record_previous_agent_render(&w, &caller, HarnessId::Pi);
     edit_body(&caller);
@@ -465,6 +466,7 @@ fn a_pi_fork_releases_only_the_recorded_legacy_implicit_denies() {
 
     let settled = fs::read_to_string(&caller).unwrap();
     assert_eq!(deny_line(&settled, "deny-tools:"), current);
+    assert_eq!(deny_line(&settled, "pane:"), "");
     assert_eq!(
         deny_line(&settled, "allowed-subagents:"),
         "allowed-subagents: scout"
