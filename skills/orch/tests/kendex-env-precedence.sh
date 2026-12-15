@@ -50,10 +50,11 @@ user_precedence() { # LIB
     esac
     assert_eq "$(
       unset S_USER_LADDER S_USER_UNASKED KENDEX_ENV_FILE
-      case "$rung" in
-        caller) export S_USER_LADDER=caller ;;
-        empty) export S_USER_LADDER= ;;
-      esac
+      if [[ "$rung" == caller ]]; then
+        export S_USER_LADDER=caller
+      elif [[ "$rung" == empty ]]; then
+        export S_USER_LADDER=
+      fi
       # shellcheck source=/dev/null
       source "$1"
       kendex_load_project_env "$project" selected -- S_USER_LADDER KENDEX_ENV_FILE || exit 1
