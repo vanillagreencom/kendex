@@ -209,13 +209,12 @@ pub(super) struct Granted {
     pi_bridge: Option<PathBuf>,
     pi_claude_transcript: Option<PiClaudeTranscript>,
     pi_view: Option<PiView>,
-    lane_settings: Option<LaneSettings>,
+    lane_settings: Vec<LaneSettings>,
 }
 
-/// What a confined lane reads at the overseer's private settings file: a
-/// stand-in bound read-only over it, holding the file's text with every
-/// Linear credential's line removed and, for an item that does Linear work,
-/// the workers' token as `LINEAR_APP_TOKEN`, as lane-host-ssh
+/// The read-only view a confined lane sees over a settings source, with
+/// Linear credentials removed. The private env file also carries the
+/// workers' token as `LINEAR_APP_TOKEN` for Linear items, as lane-host-ssh
 /// `project_hosted_settings` writes a hosted clone's private file. The bind
 /// exists only in the lane's mount namespace: the owner's shell and the
 /// overseer read the file itself. It holds only while the host keeps the
@@ -223,7 +222,7 @@ pub(super) struct Granted {
 /// atomic save or a renaming publisher does, detaches the bind in every
 /// running lane, which then reads the new file whole.
 pub(super) struct LaneSettings {
-    /// The common checkout's private file and any distinct lane file.
+    /// Every path the lane can read this settings source through.
     destinations: Vec<SettingsBind>,
     stand_in: PathBuf,
     text: Vec<u8>,
@@ -281,8 +280,8 @@ impl LaneSettings {
 }
 
 /// The mounts after a lane's writable and read-only binds: its seat views'
-/// `mounts`, then for a confined launch the stand-in for the overseer's
-/// private file, last, so no writable bind covers it. A confined launch
+/// `mounts`, then for a confined launch the settings stand-ins, last, so
+/// no writable bind covers them. A confined launch
 /// with no runtime folder refuses `lane-settings-unplaced`: the stand-in
 /// has nowhere hidden to live.
 fn lane_mounts(
@@ -293,25 +292,69 @@ fn lane_mounts(
     checkout: &Path,
     secret_reader: Option<&Path>,
     mut mounts: Vec<SeatMount>,
-) -> Result<(Vec<SeatMount>, Option<LaneSettings>)> {
+) -> Result<(Vec<SeatMount>, Vec<LaneSettings>)> {
     let lane_settings = match (answer, runtime_dir) {
-        (Answer::Confined, Some(dir)) => lane_settings(
-            settings,
-            dir,
-            works_linear(tracker, item),
-            checkout,
-            secret_reader,
-        )?,
+        (Answer::Confined, Some(dir)) => [
+            lane_settings(
+                settings,
+                dir,
+                works_linear(tracker, item),
+                checkout,
+                secret_reader,
+            )?,
+            lane_user_settings(settings, dir)?,
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>(),
         (Answer::Confined, None) => {
             return Err(refused(
                 "lane-settings-unplaced",
                 &[("item", item), ("cause", "no-runtime-dir")],
             ));
         }
-        (Answer::Unconfined { .. }, _) => None,
+        (Answer::Unconfined { .. }, _) => Vec::new(),
     };
     mounts.extend(lane_settings.iter().flat_map(LaneSettings::mounts));
     Ok((mounts, lane_settings))
+}
+
+fn lane_user_settings(settings: &Settings, runtime_dir: &Path) -> Result<Option<LaneSettings>> {
+    use std::fmt::Write as _;
+
+    let Some(path) = settings.user_settings_file() else {
+        return Ok(None);
+    };
+    let Some((target, identity)) = private_file_target(&path)? else {
+        return Ok(None);
+    };
+    let data = private_file_bytes(&path, &target)?;
+    let source = std::str::from_utf8(&data).map_err(|_| settings_unread(&path, "invalid-utf8"))?;
+    let values = agent_runtime::settings::settings_text(&path, source)?;
+    let mut text = String::from("[env]\n");
+    for (key, value) in values {
+        if confine::LINEAR_CREDENTIALS.contains(&key.as_str()) {
+            continue;
+        }
+        // The settings grammar admits a literal string for values that
+        // contain a backslash or double quote, and a basic string otherwise.
+        let quote = if value.contains(['\\', '"']) {
+            '\''
+        } else {
+            '"'
+        };
+        writeln!(text, "{key} = {quote}{value}{quote}").expect("writing to a String");
+    }
+    let mut key = DefaultHasher::new();
+    target.hash(&mut key);
+    Ok(Some(LaneSettings {
+        destinations: vec![(target, identity)],
+        stand_in: runtime_dir
+            .join(LANE_SETTINGS)
+            .join(format!("{:016x}.toml", key.finish())),
+        text: text.into_bytes(),
+        linear_file: None,
+    }))
 }
 
 /// Build the stand-in from the common checkout on first launch and relaunch.
@@ -2706,11 +2749,7 @@ impl Granted {
                 token.display().to_string(),
             ));
         }
-        env.extend(
-            self.lane_settings
-                .as_ref()
-                .and_then(LaneSettings::linear_env),
-        );
+        env.extend(self.lane_settings.iter().find_map(LaneSettings::linear_env));
         env
     }
 
@@ -2738,8 +2777,13 @@ impl Granted {
         if !self.lane_writable.is_empty() {
             record["lane_writable"] = json!(self.lane_writable);
         }
-        if let Some(settings) = &self.lane_settings {
-            record[PRIVATE_SETTINGS_BINDS] = json!(settings.destinations);
+        if !self.lane_settings.is_empty() {
+            let destinations: Vec<_> = self
+                .lane_settings
+                .iter()
+                .flat_map(|view| &view.destinations)
+                .collect();
+            record[PRIVATE_SETTINGS_BINDS] = json!(destinations);
         }
         record
     }
@@ -2809,7 +2853,7 @@ impl Granted {
         for (_, dir) in &self.own_caches {
             own_folder(dir)?;
         }
-        if let Some(lane_settings) = &self.lane_settings {
+        for lane_settings in &self.lane_settings {
             lane_settings.write()?;
         }
         if let Some(view) = &self.pi_view {
@@ -3818,7 +3862,8 @@ mod tests {
                 Vec::new(),
             );
             match (row.outcome, composed) {
-                (Outcome::Mount(text), Ok((mounts, Some(stand_in)))) => {
+                (Outcome::Mount(text), Ok((mounts, views))) if views.len() == 1 => {
+                    let stand_in = &views[0];
                     let mut expected = vec![private.canonicalize().unwrap()];
                     let linear_file = if row.selected_copy {
                         let lane_name = row.lane_name.unwrap();
@@ -3845,7 +3890,9 @@ mod tests {
                         assert_eq!(std::fs::read(&mount.source).unwrap(), text, "{name}");
                     }
                 }
-                (Outcome::NoMount, Ok((mounts, None))) => assert!(mounts.is_empty(), "{name}"),
+                (Outcome::NoMount, Ok((mounts, views))) => {
+                    assert!(mounts.is_empty() && views.is_empty(), "{name}");
+                }
                 (Outcome::Refused(key, cause), Err(error)) => {
                     assert_eq!(refusal(&error), (key, cause), "{name}");
                     if cause == Some("reader-exit") {
@@ -3886,10 +3933,12 @@ mod tests {
                         );
                     }
                 }
-                (_, Ok((mounts, stand_in))) => panic!(
-                    "{name}: an unexpected grant {mounts:?} {:?}",
-                    stand_in.map(|s| String::from_utf8_lossy(&s.text).into_owned())
-                ),
+                (_, Ok((mounts, views))) => {
+                    panic!(
+                        "{name}: unexpected mounts {mounts:?} from {} views",
+                        views.len()
+                    );
+                }
                 (_, Err(error)) => panic!("{name}: an unexpected refusal {error}"),
             }
         }
@@ -3920,7 +3969,7 @@ mod tests {
         .unwrap();
         let [linear, linear_too, other, other_too] = ["KEN-1", "KEN-2", "issue-7", "verify-gh-8"]
             .map(|item| {
-                let (_, stand_in) = lane_mounts(
+                let (_, views) = lane_mounts(
                     Answer::Confined,
                     Some(&runtime_dir),
                     &settings,
@@ -3930,7 +3979,8 @@ mod tests {
                     Vec::new(),
                 )
                 .unwrap();
-                stand_in.expect("a stand-in").stand_in
+                assert_eq!(views.len(), 1);
+                views.into_iter().next().unwrap().stand_in
             });
         assert_eq!(linear, linear_too);
         assert_eq!(other, other_too);
@@ -4014,6 +4064,10 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
         }
         let xdg = home.join("xdg");
+        let user_settings = xdg.join("kendex/env.toml");
+        std::fs::create_dir_all(user_settings.parent().unwrap()).unwrap();
+        const USER: &str = "[env]\nLINEAR_API_KEY = 'user-controller-fixture'\nFIXTURE_USER_DEFAULT = 'user-default'\n";
+        std::fs::write(&user_settings, USER).unwrap();
         // The overseer's own Linear sign-in store, which its linear.sh
         // fills when it signs in with the client pair.
         let store = xdg.join("kendex").join("linear-oauth");
@@ -4064,6 +4118,10 @@ mod tests {
   if grep -Eq '^LINEAR_(API_KEY|WORKER_APP_TOKEN)=' "$PRIVATE" ||
      {{ [ -e .env.local ] && grep -Eq '^LINEAR_(API_KEY|WORKER_APP_TOKEN)=' .env.local; }}; then exit 4; fi
   if cat "$STORE"/*.json 2>/dev/null | grep -q cached-controller-token; then exit 5; fi
+  if grep -Fq user-controller-fixture "$USER_SETTINGS"; then exit 8; fi
+  source "$USER_LOADER" || exit 9
+  kendex_load_project_env "$PWD" -- FIXTURE_USER_DEFAULT || exit 10
+  [ "${{FIXTURE_USER_DEFAULT-}}" = user-default ] || exit 11
   . "$PRIVATE" || exit 6
   printf 'state=%s\n' "${{ORCH_STATE_DIR-}}"
   case "${{LINEAR_APP_TOKEN-}}" in
@@ -4094,6 +4152,16 @@ exec bash {} auth-check 2>&1
             ("LINEAR_RETRY_BASE_DELAY", "0"),
             ("PRIVATE", private.to_str().unwrap()),
             ("STORE", store.to_str().unwrap()),
+            ("USER_SETTINGS", user_settings.to_str().unwrap()),
+            (
+                "USER_LOADER",
+                linear
+                    .parent()
+                    .unwrap()
+                    .join("lib/kendex-env.sh")
+                    .to_str()
+                    .unwrap(),
+            ),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -4129,14 +4197,17 @@ exec bash {} auth-check 2>&1
             assert_eq!(roots.common, overseer);
             let settings = load(
                 &roots,
-                &[("HOME".into(), home.as_os_str().to_owned())],
+                &[
+                    ("HOME".into(), home.as_os_str().to_owned()),
+                    ("XDG_CONFIG_HOME".into(), xdg.as_os_str().to_owned()),
+                ],
                 &Flags {
                     state_dir: Some(root.join("state")),
                     private_env: true,
                 },
             )
             .unwrap();
-            let (mounts, stand_in) = lane_mounts(
+            let (mounts, views) = lane_mounts(
                 Answer::Confined,
                 Some(&runtime_dir),
                 &settings,
@@ -4146,9 +4217,11 @@ exec bash {} auth-check 2>&1
                 Vec::new(),
             )
             .unwrap();
-            let stand_in = stand_in.expect("the main checkout has a private file");
-            stand_in.write().unwrap();
-            (mounts, stand_in, settings)
+            assert_eq!(views.len(), 2);
+            for view in &views {
+                view.write().unwrap();
+            }
+            (mounts, views, settings)
         };
 
         enum LaneFile {
@@ -4193,22 +4266,22 @@ exec bash {} auth-check 2>&1
                 LaneFile::Linked => std::os::unix::fs::symlink(&private, &lane_file).unwrap(),
             }
             for cwd in [&overseer, &lane] {
-                let (mounts, stand_in, settings) = launch(cwd, item);
+                let (mounts, views, settings) = launch(cwd, item);
+                let stand_in = &views[0];
                 let linear_env = stand_in.linear_env();
-                let bound = stand_in.stand_in;
+                let bound = &stand_in.stand_in;
                 let mut expected = vec![private.canonicalize().unwrap()];
                 if matches!(file, LaneFile::Copied) {
                     expected.push(lane_file.canonicalize().unwrap());
                 }
+                expected.push(user_settings.canonicalize().unwrap());
                 let destinations: Vec<_> = mounts
                     .iter()
                     .map(|mount| mount.destination.clone())
                     .collect();
                 assert_eq!(destinations, expected, "{row} from {cwd:?}");
                 assert!(
-                    mounts
-                        .iter()
-                        .all(|mount| !mount.writable && mount.source == bound),
+                    mounts.iter().all(|mount| !mount.writable),
                     "{row} from {cwd:?}"
                 );
                 let grants = Grants {
@@ -4244,7 +4317,7 @@ exec bash {} auth-check 2>&1
                 }
                 let mut child = Command::new(&wrapper.program)
                     .args(wrapper.words.into_iter().map(plain))
-                    .args(["/bin/sh", "-c", &script])
+                    .args(["/bin/bash", "-c", &script])
                     .env_clear()
                     .envs(env)
                     .current_dir(&lane)
@@ -4278,7 +4351,7 @@ exec bash {} auth-check 2>&1
                         "{CONTROLLER}{STATE}LINEAR_WORKER_APP_TOKEN=rotated-token-fixture\n"
                     );
                     std::fs::write(&private, &host_text).unwrap();
-                    assert_eq!(launch(&overseer, "KEN-2").1.stand_in, bound);
+                    assert_eq!(&launch(&overseer, "KEN-2").1[0].stand_in, bound);
                     std::fs::write(&go, "").unwrap();
                 }
                 let out = child.wait_with_output().unwrap();
@@ -4308,6 +4381,7 @@ exec bash {} auth-check 2>&1
                 assert_eq!(answer["credential"].as_str(), Some(credential), "{shown}");
                 assert_eq!(answer["actor"]["id"].as_str(), actor, "{shown}");
                 assert_eq!(std::fs::read_to_string(&private).unwrap(), host_text);
+                assert_eq!(std::fs::read_to_string(&user_settings).unwrap(), USER);
                 if waits {
                     let now = 1_800_000_000;
                     let at = agent_runtime::clock::iso_utc(now);
@@ -4323,7 +4397,7 @@ exec bash {} auth-check 2>&1
                     .unwrap();
                     let outcome = serde_json::from_value(json!({
                         "intent_id": "launch", "outcome": "confirmed",
-                        "observation": {(PRIVATE_SETTINGS_BINDS): stand_in.destinations},
+                        "observation": {(PRIVATE_SETTINGS_BINDS): views.iter().flat_map(|view| &view.destinations).collect::<Vec<_>>()},
                     }))
                     .unwrap();
                     let stale = crate::ops::outcome_arm(

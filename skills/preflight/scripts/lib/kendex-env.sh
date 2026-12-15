@@ -194,7 +194,25 @@ kendex_source_usable() { # PATH â€” 0 = readable regular file or absent; 1 + ::e
     kendex_env_message unreadable "$@" >&2
     return 1
   fi
-  { [[ -e "$1" || -L "$1" ]]; } || return 0
+  if [[ ! -e "$1" && ! -L "$1" ]]; then
+    # An inaccessible directory makes all the leaf tests look absent.
+    # Check the nearest visible parent before accepting that result.
+    local _kendex_parent="$1"
+    while [[ "$_kendex_parent" == */* ]]; do
+      _kendex_parent="${_kendex_parent%/*}"
+      if [[ -d "${_kendex_parent:-/}" ]]; then
+        [[ -x "${_kendex_parent:-/}" ]] && return 0
+        kendex_env_message unreadable "$@" >&2
+        return 1
+      fi
+      [[ ! -e "$_kendex_parent" ]] || return 0
+      if [[ -L "$_kendex_parent" ]]; then
+        kendex_env_message unreadable "$@" >&2
+        return 1
+      fi
+    done
+    return 0
+  fi
   if [[ ! -e "$1" ]]; then
     kendex_env_message unresolved-link "$@" >&2
   else
@@ -523,6 +541,9 @@ kendex_load_project_env() { # PROJECT_ROOT [PRIVATE_FILE_OUT_VAR] [-- NAME...] â
   local _kendex_selecting=yes _kendex_selected="${KENDEX_ENV_FILE-}"
   local _kendex_empty_private _kendex_user_file
   kendex_user_settings_file _kendex_user_file
+  if [[ -n "$_kendex_user_file" ]]; then
+    kendex_source_usable "$_kendex_user_file" || return 1
+  fi
   if [[ ! -e "$_kendex_user_file" && ! -L "$_kendex_user_file" &&
         ! -f "$_kendex_project_root/kendex.settings.toml" && ! -f "$_kendex_project_root/.kendex/settings.toml" ]]; then
     kendex_source_usable "$_kendex_project_root/kendex.settings.toml" || return 1

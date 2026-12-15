@@ -1728,7 +1728,8 @@ caller_exported() { # NAME — 0 when the caller exported NAME
   [[ $'\n'"$CALLER_ENV_NAMES"$'\n' == *$'\n'"$1"$'\n'* ]]
 }
 
-# The keys the main checkout's tracked settings files exported, one per line.
+# The keys from user defaults and the main checkout's tracked settings,
+# one per line.
 # Git hands this environment to its hooks, whose settings resolvers read an
 # exported key ahead of the pushed tree's own settings. A layer is told by the
 # names it assigns, never by value: the caller's exports, and any key an
@@ -1737,10 +1738,15 @@ caller_exported() { # NAME — 0 when the caller exported NAME
 # every key the caller did not export.
 committed_settings_keys() (
   name="" file="" rc=0 private="" tracked="" untracked=()
+  _kendex_user_file=""
+  kendex_user_settings_file _kendex_user_file
   kendex_private_env_file private "$PROJECT_ROOT" || exit 1
   while IFS= read -r name; do
     caller_exported "$name" || unset "$name"
   done < <(compgen -e)
+  if [[ -n "$_kendex_user_file" ]]; then
+    kendex_load_settings_file "$_kendex_user_file" -- "${WORKTREE_SETTINGS_NAMES[@]}" || exit 1
+  fi
   for file in kendex.settings.toml .kendex/settings.toml; do
     rc=0
     git -C "$PROJECT_ROOT" ls-files --error-unmatch -- "$file" >/dev/null 2>&1 || rc=$?

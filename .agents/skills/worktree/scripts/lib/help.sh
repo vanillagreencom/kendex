@@ -63,8 +63,9 @@ Path arguments and canonicalization:
   worktrees. Codex app-created worktrees are registered git
   worktrees and are accepted even outside WORKTREE_BASE_DIR.
 
-Configuration (loaded lowest to highest: kendex.settings.toml [env], then
-.kendex/settings.toml [env], then .env.local — later wins, and explicit
+Configuration (loaded lowest to highest: user env.toml [env], then
+kendex.settings.toml [env], .kendex/settings.toml [env], and the private env
+file, .env.local by default — later wins, and explicit
 parent environment beats every project file; use .env.local for secrets or
 personal overrides):
   WORKTREE_BASE_DIR           Parent directory for created worktrees. Relative
@@ -964,9 +965,9 @@ temporary HTTPS rewrite and 'gh auth git-credential' config. Remote URLs and
 git config are not modified. KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never forces
 the normal SSH path.
 
-Settings: git push and its hooks do not inherit the values of the main
-checkout's tracked kendex.settings.toml or .kendex/settings.toml, so a
-pre-push lane reads the pushed branch's own settings. A value the caller
+Settings: git push and its hooks read the pushed branch's own policy.
+Worktree keeps user defaults and values from the main checkout's tracked
+settings out of Git's environment. A value the caller
 exported, one .env.local exports or assigns to an already-exported variable,
 or one from an untracked settings file still reaches them. A plain assignment
 to a new variable in .env.local stays shell-local unless exported.

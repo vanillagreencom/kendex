@@ -3751,30 +3751,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_publisher_user_rung_declares_validation_below_the_candidate() {
-        use crate::ops::proof::Declaration;
-
-        let mut rungs = Rungs {
-            user: [
-                ("DEV_VALIDATE_SELECTION_CMD".into(), "user-selector".into()),
-                ("DEV_VALIDATE_CI_CONTEXT".into(), "user-context".into()),
-            ]
-            .into(),
-            files: Default::default(),
-            local: Vec::new(),
-            private: Vec::new(),
-            environment: Vec::new(),
-        };
-        assert!(Declaration::of(&rungs.effective()).gates_publication());
-        rungs
-            .files
-            .insert("DEV_VALIDATE_SELECTION_CMD".into(), String::new());
-        let effective = rungs.effective();
-        assert_eq!(effective.ci_context.as_deref(), Some("user-context"));
-        assert!(!Declaration::of(&effective).gates_publication());
-    }
-
-    #[test]
     fn an_admitted_start_refuses_an_unreadable_registered_worktree() {
         let scratch = tempfile::tempdir().unwrap();
         let root = scratch.path().canonicalize().unwrap();

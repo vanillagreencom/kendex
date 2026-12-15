@@ -4,8 +4,9 @@
 # hook lane resolves a setting from its environment ahead of the pushed tree's
 # committed settings, so the push leaves the main checkout's committed values
 # out of what git inherits: the lane reads the branch's own value, a value the
-# caller exported, or a personal override from the private env file or an
-# untracked settings file. `push --prepare-base` folds the item commits with
+# caller exported, or an override from the private env file or an untracked
+# settings file. User defaults remain below the branch's policy.
+# `push --prepare-base` folds the item commits with
 # the commit hooks running, under the same boundary. The hook
 # is the commit-guards resolver itself, reading COMMIT_GUARDS_CHANGELOG_PATHS
 # the way the changelog lane does.
@@ -140,6 +141,9 @@ cut_copy() { # ROOT SED-EXPRESSION
 # list, and the `*-unguarded` words cut the check that its list file stands.
 # A want that starts with `rc=` is the whole expected outcome.
 ROWS='the hook reads the branch'"'"'s committed value, not the main checkout'"'"'s|kendex.settings.toml|main-value|-|-|branch-value
+the branch wins over a user default absent in main|kendex.settings.toml|-|personal:user-value|-|branch-value
+a caller export still wins over the branch and user default|kendex.settings.toml|-|personal:user-value|caller-value|caller-value
+a local override still wins over the branch and user default|kendex.settings.toml|-|personal:user-value local:local-value|-|local-value
 the nested settings file is kept out of the hook the same way|.kendex/settings.toml|main-value|-|-|branch-value
 must-fail: with the unexport cut, the hook reads the main checkout'"'"'s value|kendex.settings.toml|main-value|unfixed|-|main-value
 a value the caller exported still wins, even when it equals the committed one|kendex.settings.toml|main-value|-|main-value|main-value
@@ -166,6 +170,7 @@ n=0
 while IFS='|' read -r label file main_value edit caller want; do
   n=$((n + 1))
   root="$TMP_ROOT/row-$n"
+  export KENDEX_REAL_HOME="$root/home"
   build "$root" "$file" "$main_value"
   script="$WORKTREE_SCRIPT"
   op=(push topic --no-rebase --set-upstream)
@@ -173,6 +178,14 @@ while IFS='|' read -r label file main_value edit caller want; do
   for word in $edit; do
     case "$word" in
       -) ;;
+      personal:*)
+        case "$OSTYPE" in
+          darwin*) config="$KENDEX_REAL_HOME/Library/Application Support" ;;
+          *) config="$KENDEX_REAL_HOME/.config" ;;
+        esac
+        mkdir -p "$config/kendex"
+        printf '[env]\n%s = "%s"\n' "$key" "${word#*:}" >"$config/kendex/env.toml"
+        ;;
       key:*) key="${word#*:}"; printf '%s' "$key" >"$root/hook.key" ;;
       local:*) printf '%s="%s"\n' "$key" "${word#*:}" >>"$root/main/.env.local" ;;
       local-export:*) printf 'export %s="%s"\n' "$key" "${word#*:}" >>"$root/main/.env.local" ;;

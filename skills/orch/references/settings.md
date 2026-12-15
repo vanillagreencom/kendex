@@ -22,7 +22,7 @@ The orch runtime and the shell loader read each key from the first source that s
 
 A publication proof check reads each validation key (`DEV_VALIDATE_*`) from the first source that sets it. It reads the caller's environment, the publisher's private env file, the publisher's untracked `.kendex/settings.toml`, the candidate commit's tracked settings files and the publisher's user settings in that order. With `--no-private-env` it reads validation keys only from the caller's environment. Delivery and the programs the publisher runs come from the publisher's settings.
 
-For `ORCH_STATE_DIR` with `--no-private-env`, orch reads the project TOML files first, then the caller's environment, then the user file. A hosted state lookup from the controller reads the hosted checkout's own files.
+With `--no-private-env`, orch resolves `ORCH_STATE_DIR` from the project TOML files first, then the caller's environment, then the user file. For every other key, orch uses the caller's environment and built-in defaults. A hosted state lookup from the controller reads the hosted checkout's own files.
 
 For an ordinary branch push, the selector gate holds if the judged declaration, the candidate commit's tracked settings, the base tip's tracked settings or the publisher's settings declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`. The publisher reads the base at its remote-tracking tip. A failed GitHub default-branch lookup refuses `selector-worker-unproved` with `cause=unread` and names the `publication-base` read.
 

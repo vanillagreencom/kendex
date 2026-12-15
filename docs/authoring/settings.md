@@ -56,11 +56,22 @@ Prefix keys with the skill name in upper-snake: `ORCH_STATE_DIR` for a skill nam
 
 ## Where a value comes from
 
-Scripts read the `[env]` table, ignoring assignments outside it, with one precedence, highest first: the process environment, the project's private env file, `.kendex/settings.toml`, `kendex.settings.toml`, the built-in default. The private env file is `.env.local` unless `KENDEX_ENV_FILE` names another path inside the project; a path that could reach outside it fails the load. Inside is decided by resolving the directory the file sits in, not by reading the name: a name with no `..` in it still reaches out through a directory that is a link, and that fails the load too. A link at the private file itself is the project's own layout and loads — a git worktree links `.env.local` back to its main checkout so every worktree shares one credential file. That key is read from the same layers in the same order as every other setting, so `.kendex/settings.toml` outranks `kendex.settings.toml` and the process environment outranks both. The app writes the root file, so it honours a file the higher layer names and refuses to record a different one over it. A key may hold itself to a different policy as long as its own comment says so.
+Skill scripts resolve settings in descending priority.
+
+1. The process environment.
+2. The project's private env file.
+3. `[env]` in `.kendex/settings.toml`.
+4. `[env]` in `kendex.settings.toml`.
+5. `[env]` in the user's `env.toml`. See [the user config paths](../../skills/orch/references/settings.md#where-a-setting-is-set).
+6. The skill's built-in default.
+
+An explicit empty assignment masks lower sources. The skill decides how it uses an empty value.
+
+The process environment and the two project TOML files select the private file through `KENDEX_ENV_FILE`. The default is `.env.local`. The file's directory must resolve inside the project. A link at the file itself can point back to the main checkout so linked worktrees share it. The app writes the selector in the root file and honors a selector already set in the nested file. A key can document a different policy in its own settings reference.
 
 The Bash loader refuses an assignment to a destination with integer, array or name-reference attributes, naming the file, line and key. Those attributes can evaluate or redirect even a literal value. Ordinary scalar variables remain supported, and an exported parent value still takes precedence without assignment.
 
-`kendex project settings` reads these layers in each project on Projects, from the private env file down to the template default, and lists every public key two projects answer differently, with the file each answer comes from. The process environment is left out: one command has one, shared by every project it reads. It reads no key any of those projects declares under `[secrets]` and writes nothing.
+`kendex project settings` compares public keys across projects on Projects. It reads each project's private env file, the two project TOML files and template defaults, and shows the source of each differing value. The command skips keys declared under `[secrets]`.
 
 ## Secrets
 
@@ -88,4 +99,4 @@ Declare a key under one table. A key declared under both, in one template or acr
 
 kendex declares one private key itself: `KENDEX_USER_EMAIL`, the email address of the person who operates the checkout. It is the one identity key; a package that acts for that person reads it and declares no key of its own for the same thing. The Customize tab shows it on every package page that has settings, after that package's own credentials, and writes it to the private env file like any credential. A package that declares it under `[secrets]` shares it; one that declares it under `[env]` contests it.
 
-The precedence a consumer sees is `settings.md`'s own: the process environment first, then the private env file, then the settings files. `skills/*/scripts/lib/kendex-env.sh` reads them in that order, and `KENDEX_ENV_FILE` chooses which private file it reads.
+Skill scripts follow [Where a value comes from](#where-a-value-comes-from). The shared Bash loader is `skills/*/scripts/lib/kendex-env.sh`.

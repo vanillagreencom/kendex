@@ -79,6 +79,19 @@ ROWS
       printf '%s' "${S_USER_LADDER-unset}"
     )" user "user settings from absolute XDG config"
   fi
+  chmod 000 "$config/kendex"
+  if [[ ! -x "$config/kendex" ]]; then
+    local error rc=0
+    error="$(
+      unset KENDEX_ENV_FILE
+      # shellcheck source=/dev/null
+      source "$1"
+      kendex_load_project_env "$TMP_ROOT" -- S_USER_LADDER 2>&1
+    )" || rc=$?
+    assert_eq "$rc|${error%%$'\n'*}" "1|kendex-env: unreadable arg1=$config/kendex/env.toml" \
+      "inaccessible user directory refuses the empty-project load"
+  fi
+  chmod 700 "$config/kendex"
 }
 user_precedence "$LIB"
 

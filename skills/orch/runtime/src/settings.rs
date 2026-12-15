@@ -277,7 +277,7 @@ pub const MERGE_AUTONOMY_KEY: &str = "ORCH_MERGE_AUTONOMY";
 pub const HOST_ACCOUNTS_TIMEOUT_KEY: &str = "ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S";
 const DEFAULT_HOST_ACCOUNTS_TIMEOUT: u64 = 30;
 
-const DEFAULT_STATE_DIR: &str = "tmp";
+pub(crate) const DEFAULT_STATE_DIR: &str = "tmp";
 const DEFAULT_CLOSE_SECS: u64 = 15;
 const DEFAULT_LANE_CAP: u32 = 4;
 const DEFAULT_CLOUD_LANE_CAP: u32 = 10;
@@ -844,6 +844,10 @@ impl Settings {
         )
     }
 
+    pub(crate) fn user_settings_file(&self) -> Option<PathBuf> {
+        shared::user_settings_file(&self.restated)
+    }
+
     /// Says the load's notices on stderr, for a caller whose answer comes
     /// after them.
     pub fn tell_skipped(&self) {
@@ -1357,6 +1361,8 @@ pub fn load(
             .filter(|(key, _)| {
                 key == shared::ENV_FILE_KEY
                     || key == shared::HOME_KEY
+                    || key == shared::CONFIG_HOME_KEY
+                    || key == shared::REAL_HOME_KEY
                     || shared::ACCOUNT_POLICY_KEYS.iter().any(|name| key == *name)
             })
             .cloned()
@@ -1463,14 +1469,16 @@ mod tests {
         write(
             &home,
             config,
-            "[env]\nORCH_STATE_DIR = 'user'\nKENDEX_ENV_FILE = 'other.env'\nDEV_VALIDATE_SELECTION_CMD = 'user-selector'\n",
+            &format!(
+                "[env]\nORCH_STATE_DIR = 'user'\nKENDEX_ENV_FILE = 'other.env'\nDEV_VALIDATE_SELECTION_CMD = 'user-selector'\n{ACCOUNT_EXCLUDE_KEY} = 'user-excluded'\n"
+            ),
         );
         write(
             &roots.project,
             "other.env",
             "ORCH_STATE_DIR=wrong-private\n",
         );
-        let caller = [("KENDEX_REAL_HOME".into(), home.into_os_string())];
+        let caller = [("KENDEX_REAL_HOME".into(), home.as_os_str().to_owned())];
         for (file, text, caller_state, expected) in [
             ("", "", None, "user"),
             (
@@ -1509,6 +1517,20 @@ mod tests {
         }
 
         let fresh = roots.project.join("fresh");
+        let mut policy_callers = vec![caller.to_vec()];
+        if cfg!(target_os = "linux") {
+            policy_callers.push(vec![(
+                "XDG_CONFIG_HOME".into(),
+                home.join(".config").into_os_string(),
+            )]);
+        }
+        for environment in policy_callers {
+            let settings = load(&roots, &environment, &FLAGS).unwrap();
+            assert_eq!(
+                settings.account_policy().unwrap().get(ACCOUNT_EXCLUDE_KEY),
+                Some("user-excluded")
+            );
+        }
         assert_eq!(
             local_state_dir_named(&fresh, &caller).unwrap(),
             Path::new("user")

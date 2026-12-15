@@ -43,6 +43,8 @@ pub const SETTINGS_FILES: [&str; 2] = ["kendex.settings.toml", ".kendex/settings
 /// The home the private env file's home forms and a relative account
 /// directory are read under.
 pub const HOME_KEY: &str = "HOME";
+pub const CONFIG_HOME_KEY: &str = "XDG_CONFIG_HOME";
+pub const REAL_HOME_KEY: &str = "KENDEX_REAL_HOME";
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const GIT_NOT_A_REPOSITORY: &str = "fatal: not a git repository";
 
@@ -666,7 +668,7 @@ pub fn account_policy_file(environment: &[(OsString, OsString)]) -> Option<PathB
             .map(|(_, value)| Path::new(value))
             .filter(|path| path.is_absolute())
     };
-    absolute("XDG_CONFIG_HOME")
+    absolute(CONFIG_HOME_KEY)
         .map(Path::to_path_buf)
         .or_else(|| absolute(HOME_KEY).map(|home| home.join(".config")))
         .map(|config| config.join("kendex/account-policy.env"))
@@ -991,7 +993,7 @@ impl Layered {
 /// The personal defaults on this host. The caller's original config and
 /// home select the file before any settings assign a value. The app's
 /// explicit portable root takes priority over the platform config root.
-pub fn user_settings(environment: &[(OsString, OsString)]) -> Result<BTreeMap<String, String>> {
+pub fn user_settings_file(environment: &[(OsString, OsString)]) -> Option<PathBuf> {
     let absolute = |name: &str| {
         environment
             .iter()
@@ -1000,22 +1002,24 @@ pub fn user_settings(environment: &[(OsString, OsString)]) -> Result<BTreeMap<St
             .map(|(_, value)| Path::new(value))
             .filter(|path| path.is_absolute())
     };
-    let portable = absolute("KENDEX_REAL_HOME");
+    let portable = absolute(REAL_HOME_KEY);
     let home = portable.or_else(|| absolute(HOME_KEY));
     let config = match std::env::consts::OS {
-        "linux" => match (portable, absolute("XDG_CONFIG_HOME")) {
+        "linux" => match (portable, absolute(CONFIG_HOME_KEY)) {
             (None, Some(config)) => Some(config.to_path_buf()),
             _ => home.map(|home| home.join(".config")),
         },
         "macos" => home.map(|home| home.join("Library/Application Support")),
         _ => None,
     };
-    let Some(config) = config else {
+    config.map(|root| root.join("kendex/env.toml"))
+}
+
+pub fn user_settings(environment: &[(OsString, OsString)]) -> Result<BTreeMap<String, String>> {
+    let Some(path) = user_settings_file(environment) else {
         return Ok(BTreeMap::new());
     };
-    let mut values: BTreeMap<_, _> = settings_file(&config.join("kendex/env.toml"))?
-        .into_iter()
-        .collect();
+    let mut values: BTreeMap<_, _> = settings_file(&path)?.into_iter().collect();
     // The private filename selects a checkout resource shared with the app.
     values.remove(ENV_FILE_KEY);
     Ok(values)
