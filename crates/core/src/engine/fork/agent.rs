@@ -18,6 +18,10 @@ use super::ForkOf;
 use super::stated::{LEGACY_CLAUDE_QUESTION_DENY, Stated, carry_settings, stated};
 use crate::engine::agent_carry::{AgentCarry, agent_carry};
 
+#[cfg(test)]
+#[path = "agent_tests.rs"]
+mod tests;
+
 /// The local source bytes and catalog values a captured agent needs.
 pub(super) struct CapturedAgent {
     pub bytes: Vec<u8>,
@@ -73,6 +77,13 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
         ))
     })?;
     let recorded = record.recognize(&around, &on_disk);
+    let retained = FrontmatterOverrides {
+        deny_tools: recorded
+            .as_ref()
+            .filter(|recorded| recorded.version == RenderVersion::PreviousPiDefaults)
+            .and_then(|recorded| on_disk.retained_denies(&recorded.stated)),
+        ..FrontmatterOverrides::default()
+    };
     let wrappers = record
         .capture_wrappers(&around, recorded.as_ref())
         .map_err(&render_refused)?;
@@ -86,11 +97,19 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
         name: installed_as.to_owned(),
         ..captured.clone()
     };
-    let rendering = render(scope, &named, harness, &around, Some(paths)).map_err(render_refused)?;
+    let prospective = retained.deny_tools.as_ref().map(|_| Around {
+        overrides: merge_overrides(Some(&around.overrides), Some(&retained)),
+        ..around.clone()
+    });
+    let fork_inputs = prospective.as_ref().unwrap_or(&around);
+    let rendering =
+        render(scope, &named, harness, fork_inputs, Some(paths)).map_err(render_refused)?;
     let after = stated(harness, &rendering)
         .map_err(|problem| refused(format!("its own rendering reads back as {problem}")))?;
-    let unresolved_denies =
-        on_disk.has_legacy_deny(harness) && recorded.as_ref().is_none_or(|render| render.legacy);
+    let unresolved_denies = on_disk.has_legacy_deny(harness)
+        && recorded
+            .as_ref()
+            .is_none_or(|render| render.version != RenderVersion::Current);
     let settings_refused = |problem: String| {
         if unresolved_denies {
             refused(format!(
@@ -109,6 +128,7 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
     };
     let changed =
         carry_settings(harness, &on_disk, &after, recorded.as_ref()).map_err(settings_refused)?;
+    let changed = merge_overrides(Some(&retained), Some(&changed));
     let carry = published
         .carry
         .unwrap_or_default()
@@ -218,6 +238,7 @@ struct Published {
     read_at: Option<String>,
     pi_delegation: Option<PiDelegation>,
     legacy_claude_role_deny: bool,
+    legacy_pi_reviewer_rule: bool,
     legacy_pi_delegates: Option<Vec<String>>,
     source: PathBuf,
     sealed: crate::source_read::SealedSource,
@@ -261,6 +282,10 @@ fn published(of: &ForkOf, installed: &Lock) -> Result<Published> {
         && config.role_policy.is_none()
         && overrides.role_deny_tools.is_none()
         && agent.role != Some(Role::Planner);
+    let legacy_pi_reviewer_rule = harness == HarnessId::Pi
+        && config.role_policy.is_none()
+        && overrides.role_deny_tools.is_none()
+        && agent.role == Some(Role::Reviewer);
     // The old Pi planner filtered only its inferred delegate. Declared
     // names reached the renderer without an installed-name conversion.
     let legacy_pi_delegates = (harness == HarnessId::Pi)
@@ -322,6 +347,7 @@ fn published(of: &ForkOf, installed: &Lock) -> Result<Published> {
         bytes,
         pi_delegation,
         legacy_claude_role_deny,
+        legacy_pi_reviewer_rule,
         legacy_pi_delegates,
         source: path,
         sealed,
@@ -338,7 +364,14 @@ struct InstalledAgent<'a, 'of> {
 struct RecordedRender<'a> {
     around: Around<'a>,
     stated: Stated,
-    legacy: bool,
+    version: RenderVersion,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderVersion {
+    Current,
+    Previous,
+    PreviousPiDefaults,
 }
 
 impl InstalledAgent<'_, '_> {
@@ -406,7 +439,7 @@ impl InstalledAgent<'_, '_> {
             })
             .unwrap_or_default()
             .replace("\r\n", "\n");
-        let edges = match recorded.filter(|recorded| recorded.legacy) {
+        let edges = match recorded.filter(|recorded| recorded.version != RenderVersion::Current) {
             Some(recorded) => [edges(&recorded.around)?, None],
             None => [edges(&verbatim_instructions(of, around))?, current],
         };
@@ -418,7 +451,7 @@ impl InstalledAgent<'_, '_> {
             return Some(RecordedRender {
                 around: around.clone(),
                 stated,
-                legacy: false,
+                version: RenderVersion::Current,
             });
         }
         let mut current = verbatim_instructions(self.of, around);
@@ -426,44 +459,54 @@ impl InstalledAgent<'_, '_> {
             return Some(RecordedRender {
                 around: current,
                 stated,
-                legacy: false,
+                version: RenderVersion::Current,
             });
         }
         self.restore_legacy_inputs(&mut current)?;
-        if current.launch != around.launch || current.additional != around.additional {
-            let trimmed = Around {
-                launch: around.launch.clone(),
-                additional: around.additional.clone(),
-                ..current.clone()
-            };
-            if let Some(recorded) = self.recognize_legacy(trimmed, on_disk) {
+        for version in [RenderVersion::Previous, RenderVersion::PreviousPiDefaults] {
+            if version == RenderVersion::PreviousPiDefaults {
+                self.restore_legacy_pi_defaults(&mut current)?;
+            }
+            if current.launch != around.launch || current.additional != around.additional {
+                let trimmed = Around {
+                    launch: around.launch.clone(),
+                    additional: around.additional.clone(),
+                    ..current.clone()
+                };
+                if let Some(recorded) = self.recognize_legacy(&trimmed, on_disk, version) {
+                    return Some(recorded);
+                }
+            }
+            if let Some(recorded) = self.recognize_legacy(&current, on_disk, version) {
                 return Some(recorded);
             }
         }
-        self.recognize_legacy(current, on_disk)
+        None
     }
 
     fn recognize_legacy<'a>(
         &self,
-        mut current: Around<'a>,
+        current: &Around<'a>,
         on_disk: &Stated,
+        version: RenderVersion,
     ) -> Option<RecordedRender<'a>> {
-        if let Some(stated) = self.matches(&current, true) {
+        if let Some(stated) = self.matches(current, true) {
             return Some(RecordedRender {
-                around: current,
+                around: current.clone(),
                 stated,
-                legacy: true,
+                version,
             });
         }
         if self.of.harness != HarnessId::Pi {
             return None;
         }
+        let mut current = current.clone();
         current.overrides.allowed_subagents = Some(on_disk.subagents.clone().unwrap_or_default());
         let stated = self.matches(&current, true)?;
         Some(RecordedRender {
             around: current,
             stated,
-            legacy: true,
+            version,
         })
     }
 
@@ -476,18 +519,7 @@ impl InstalledAgent<'_, '_> {
             around.skills = required_skills(of, self.installed, skills).ok()?;
         }
         if of.harness == HarnessId::Claude {
-            if around.overrides.model.is_none() && self.published.agent.model == "inherit" {
-                let text = std::str::from_utf8(&self.published.bytes).ok()?;
-                let (yaml, _) = crate::frontmatter::split(text).ok()?;
-                let header = crate::frontmatter::parse_tolerant(yaml).ok()?;
-                let model = header
-                    .map
-                    .get("model")
-                    .and_then(crate::frontmatter::Value::as_str);
-                if model.is_none_or(|model| model.trim().is_empty()) {
-                    around.overrides.model = Some("sonnet".to_owned());
-                }
-            }
+            self.restore_legacy_model(around)?;
             around.overrides.pane.get_or_insert(matches!(
                 self.published.agent.role,
                 Some(Role::Engineer | Role::Planner)
@@ -501,6 +533,39 @@ impl InstalledAgent<'_, '_> {
             around.overrides.allowed_subagents = Some(delegates.clone());
         }
         Some(())
+    }
+
+    fn restore_legacy_pi_defaults(&self, around: &mut Around<'_>) -> Option<()> {
+        if self.of.harness != HarnessId::Pi {
+            return None;
+        }
+        if self.published.legacy_pi_reviewer_rule {
+            around.overrides.role_deny_tools =
+                Some(vec!["question".to_owned(), "tasks_write".to_owned()]);
+            return Some(());
+        }
+        if self.published.agent.role == Some(Role::Planner) && self.restore_legacy_model(around)? {
+            return Some(());
+        }
+        None
+    }
+
+    fn restore_legacy_model(&self, around: &mut Around<'_>) -> Option<bool> {
+        if around.overrides.model.is_some() || self.published.agent.model != "inherit" {
+            return Some(false);
+        }
+        let text = std::str::from_utf8(&self.published.bytes).ok()?;
+        let (yaml, _) = crate::frontmatter::split(text).ok()?;
+        let header = crate::frontmatter::parse_tolerant(yaml).ok()?;
+        let model = header
+            .map
+            .get("model")
+            .and_then(crate::frontmatter::Value::as_str);
+        let defaulted = model.is_none_or(|model| model.trim().is_empty());
+        if defaulted {
+            around.overrides.model = Some("sonnet".to_owned());
+        }
+        Some(defaulted)
     }
 
     fn matches_with_delegates(&self, around: &Around, delegates: &[String]) -> Option<Stated> {
@@ -520,7 +585,7 @@ impl InstalledAgent<'_, '_> {
         let target = self.published.pi_delegation.as_ref();
         let unavailable = target.filter(|target| target.unavailable.is_some());
         let historical = if let Some(recorded) = recorded {
-            if !recorded.legacy {
+            if recorded.version == RenderVersion::Current {
                 return Ok(Some(recorded.stated));
             }
             Some((recorded.stated, true))

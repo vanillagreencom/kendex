@@ -202,6 +202,19 @@ impl Pane {
 }
 
 impl Stated {
+    // Matching the old render cannot establish who authored a deny.
+    // Keep it if the edit still states it with the same spelling.
+    pub(super) fn retained_denies(&self, recorded: &Self) -> Option<Vec<String>> {
+        let retained: Vec<_> = self
+            .access
+            .deny
+            .iter()
+            .filter(|tool| recorded.access.deny.contains(tool))
+            .cloned()
+            .collect();
+        (!retained.is_empty()).then_some(retained)
+    }
+
     pub(super) fn has_legacy_deny(&self, harness: HarnessId) -> bool {
         let old = match harness {
             HarnessId::Claude => &[LEGACY_CLAUDE_QUESTION_DENY][..],
