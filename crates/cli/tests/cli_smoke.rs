@@ -355,7 +355,7 @@ fn stage(home: &Path) -> PathBuf {
     // disk and installed nowhere.
     write(
         "kendex.toml",
-        "[marketplace]\nname = \"smoke\"\ndescription = \"The round-trip fixtures.\"\n",
+        "[marketplace]\nname = \"smoke\"\ndescription = \"The round-trip fixtures.\"\n\n[agent-frontmatter.opencode.reviewer]\nmode = \"subagent\"\n",
     );
     write(
         "agents/reviewer.md",

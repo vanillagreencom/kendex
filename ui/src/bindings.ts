@@ -2491,6 +2491,7 @@ export type FrontmatterOverrides_Deserialize = {
 	/**
 	 *  Replaces the catalog role denies for this agent, including when it leaves the catalog.
 	 *  An empty list clears those role denies. `deny_tools` still narrows.
+	 *  OpenCode agents with explicit `mode = "primary"` keep the catalog role denies.
 	 */
 	"role-deny-tools": string[] | null,
 	/**
@@ -2523,6 +2524,7 @@ export type FrontmatterOverrides_Serialize = {
 	/**
 	 *  Replaces the catalog role denies for this agent, including when it leaves the catalog.
 	 *  An empty list clears those role denies. `deny_tools` still narrows.
+	 *  OpenCode agents with explicit `mode = "primary"` keep the catalog role denies.
 	 */
 	"role-deny-tools"?: string[] | null,
 	/**

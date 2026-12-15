@@ -2,7 +2,7 @@
 name: auditor
 description: "Auditor for source evidence against a stated standard, scope and period."
 tags: audit, research
-deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent, question
+deny-tools: delegate_subagent, question
 model: standard:high
 effort: high
 color: yellow
