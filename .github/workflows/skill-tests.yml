@@ -2415,10 +2415,7 @@ jobs:
     needs: [changes, package-runtimes-macos, skill-suites-shard]
     # Avoid starting macOS shards when Linux has already made the group red.
     # Main still runs its selected catch-up shards regardless of the Linux result.
-    if: >-
-      ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'skill-suites-macos-queue') &&
-          (github.event_name != 'merge_group' || needs.skill-suites-shard.result == 'success' ||
-           needs.skill-suites-shard.result == 'skipped') }}
+    if: ${{ !cancelled() && contains(fromJSON(needs.changes.outputs.jobs || '[]'), 'skill-suites-macos-queue') && (github.event_name != 'merge_group' || (needs.skill-suites-shard.result != 'failure' && needs.skill-suites-shard.result != 'cancelled')) }}
     strategy:
       fail-fast: false
       matrix:
