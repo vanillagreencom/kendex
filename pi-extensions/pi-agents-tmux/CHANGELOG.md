@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 3.6.1
+
+- Only the root Pi session can call `subagent`, `get_subagent_result`, `steer_subagent`, and `stop_subagent`. Child agents can still use `delegate_subagent` for targets their agent profile allows.
+
 ### 3.6.0
 
 - A subagent keeps the parent model and thinking level when its requested class has no usable model from the parent's maker and provider. A model named in the tool call takes precedence over the file and parent model settings.

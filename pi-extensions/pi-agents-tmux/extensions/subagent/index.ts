@@ -1820,9 +1820,24 @@ export default function (pi: ExtensionAPI) {
 		waitForPaneIdle,
 	});
 
+	const callerName = childAgentName?.trim();
+	if (callerName) {
+		// Both background and pane launches set the child identity. Pi checks
+		// tool_call before executing tools, including those with separate registrations.
+		pi.on("tool_call", (event) => {
+			switch (event.toolName) {
+				case "subagent":
+				case "get_subagent_result":
+				case "steer_subagent":
+				case "stop_subagent":
+					return { block: true, reason: "This tool is only available in the root Pi session." };
+			}
+		});
+	}
+
 	pi.on("before_agent_start", (event, ctx) => {
 		const activeTools = pi.getActiveTools();
-		const hasSubagent = activeTools.includes("subagent");
+		const hasSubagent = !callerName && activeTools.includes("subagent");
 		const hasDelegate = activeTools.includes("delegate_subagent");
 		if (!hasSubagent && !hasDelegate) return;
 
@@ -1849,7 +1864,6 @@ export default function (pi: ExtensionAPI) {
 		// Restricted delegation only: emit a compact list of the caller's
 		// allowed targets. Falls back to a hint when the caller identity is
 		// missing (parent session without PI_SUBAGENT_CHILD_AGENT).
-		const callerName = childAgentName?.trim();
 		if (!callerName) {
 			return {
 				systemPrompt: `${event.systemPrompt}\n\n## Restricted Subagent Delegation\n\`delegate_subagent\` is only usable from a child agent process with PI_SUBAGENT_CHILD_AGENT set; it is unavailable from the root session.`,
@@ -1893,7 +1907,6 @@ export default function (pi: ExtensionAPI) {
 		parameters: DelegateSubagentParams,
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			const callerName = childAgentName?.trim();
 			const agentScope: AgentScope = "project";
 			const discovery = discoverAgents(ctx.cwd, agentScope);
 			const agents = discovery.agents;
