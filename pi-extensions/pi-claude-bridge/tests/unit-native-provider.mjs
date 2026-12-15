@@ -23,7 +23,7 @@ import {
 } from "../src/native-provider.ts";
 import * as piAi from "@earendil-works/pi-ai";
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
-import activateBridge, { CLAUDE_ACCOUNT_ROUTER_SYMBOL } from "../src/index.ts";
+import activateBridge, { CLAUDE_ACCOUNT_ROUTER_SYMBOL, STREAM_IDLE_TIMEOUT_ENV } from "../src/index.ts";
 import { MODELS as BUNDLED_MODELS } from "../src/models.ts";
 import { clearPackageConfigCache } from "../src/package-config.ts";
 import { ctx } from "../src/query-state.ts";
@@ -452,6 +452,62 @@ it("keeps the SDK persistence default on immediate successor turns", { timeout: 
 		await session.stop();
 	}
 }));
+
+for (const failure of ["usage-limit", "stream-idle"]) {
+	it(`starts a fresh opted-out turn immediately after a ${failure} error`, { timeout: 5000 }, (t) => withTempConfigDir(async (cwd) => {
+		useTempSessionConfig(t, cwd);
+		const sessionId = `failed-turn-${failure}`;
+		const session = registeredSession(sessionId, cwd);
+		const model = session.models.getModel("pi-claude", MODELS[0].id);
+		const usageLimitMessage = "You've reached your session limit";
+		const idleChild = failure === "stream-idle" ? heldSdkQuery() : undefined;
+		const failedQuery = idleChild?.query ?? fakeSdkQuery([
+			{ type: "result", subtype: "error_during_execution", errors: [usageLimitMessage] },
+			new Error(usageLimitMessage),
+		]);
+		const close = t.mock.method(failedQuery, "close");
+		const launches = [];
+		__testSetSdkQueryFactory(({ prompt, options }) => {
+			launches.push({ prompt, persistSession: options.persistSession, resume: options.resume, previousClosed: close.mock.callCount() > 0 });
+			return launches.length === 1 ? failedQuery : answerSdkQuery("Fresh answer", "offline-successor");
+		});
+		t.after(() => __testSetSdkQueryFactory());
+		const prompt = (content) => session.provider.streamSimple(model, piContext({ messages: [{ role: "user", content, timestamp: 0 }] }), {
+			cwd, sessionId, persistSession: false,
+		}).result();
+		try {
+			await session.start();
+			if (idleChild) {
+				const previous = process.env[STREAM_IDLE_TIMEOUT_ENV];
+				process.env[STREAM_IDLE_TIMEOUT_ENV] = "1s";
+				t.after(() => {
+					if (previous === undefined) delete process.env[STREAM_IDLE_TIMEOUT_ENV];
+					else process.env[STREAM_IDLE_TIMEOUT_ENV] = previous;
+				});
+				t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+			}
+			const failed = prompt("Private request that fails");
+			if (idleChild) {
+				await idleChild.record.entered;
+				t.mock.timers.tick(1000);
+			}
+			const error = await failed;
+			assert.equal(error.stopReason, "error");
+			if (idleChild) assert.equal(error.rateLimitType, "stream_idle");
+			else assert.equal(error.errorMessage, usageLimitMessage, "the provider forwards the CLI's usage-limit error");
+
+			const successor = await prompt("Immediate private successor");
+			assert.equal(successor.stopReason, "stop", successor.errorMessage);
+			assert.deepEqual(launches, [
+				{ prompt: "Private request that fails", persistSession: false, resume: undefined, previousClosed: false },
+				{ prompt: "Immediate private successor", persistSession: false, resume: undefined, previousClosed: true },
+			]);
+		} finally {
+			idleChild?.release();
+			await session.stop();
+		}
+	}));
+}
 
 it("does not read the provider catalog during a tool-result continuation", (t) => withTempConfigDir(async (cwd) => {
 	useTempSessionConfig(t, cwd);

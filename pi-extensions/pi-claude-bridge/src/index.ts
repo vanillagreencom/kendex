@@ -192,7 +192,7 @@ type BridgeStreamOptions = ClaudeBridgeStreamOptions & {
 	[HISTORY_RESTART_KEY]?: HistoryRestartState;
 };
 
-const activeTurnStops = new WeakMap<QueryContext, { nonPersistent: boolean; abort: () => void }>();
+const activeTurns = new WeakMap<QueryContext, { nonPersistent: boolean; abort: () => void; teardownDone: Promise<void> }>();
 const NON_PERSISTENT_STEER_ERROR = "Claude bridge cannot steer a turn with session persistence disabled. Submit a new request.";
 
 // Pi doesn't pass tool results directly — it appends them to the context and calls
@@ -748,6 +748,11 @@ function streamClaudeAgentSdkInLane(
 	// handlers. Results that arrive before their handler get queued in pendingResults.
 	if (ctx().activeQuery) {
 		const queryCtx = ctx();
+		const activeTurn = activeTurns.get(queryCtx);
+		// Usage-limit and idle errors can end the stream from inside SDK consumption.
+		if (queryCtx.handledTerminalError && activeTurn) {
+			queryCtx.abortedQueryTeardown ??= activeTurn.teardownDone;
+		}
 		const abortedTeardown = queryCtx.abortedQueryTeardown;
 		if (abortedTeardown) {
 			// Pi can submit its next request as soon as a terminal result lands.
@@ -783,7 +788,6 @@ function streamClaudeAgentSdkInLane(
 		}
 		// User input has its own persistence requirement. A tool-result callback
 		// with no explicit option continues the query that already ran the tool.
-		const activeTurn = activeTurnStops.get(queryCtx);
 		if (activeTurn) {
 			const hasUserInput = lastMsgRole === "user";
 			const checksPersistence = hasUserInput || options?.persistSession !== undefined;
@@ -1592,7 +1596,7 @@ function startClaudeQuery({
 		}
 		endCurrentStream(abortCtx, { type: "error", reason: aborted ? "aborted" : "error", error: abortCtx.turnOutput! });
 	};
-	activeTurnStops.set(abortCtx, { nonPersistent, abort: onAbort });
+	activeTurns.set(abortCtx, { nonPersistent, abort: onAbort, teardownDone });
 	if (options?.signal) {
 		if (options.signal.aborted) onAbort();
 		else options.signal.addEventListener("abort", onAbort, { once: true });
@@ -1823,7 +1827,7 @@ function startClaudeQuery({
 			surfaceFailure(failure, Boolean(options?.signal?.aborted));
 		})
 		.finally(() => {
-			activeTurnStops.delete(abortCtx);
+			activeTurns.delete(abortCtx);
 			if (options?.signal) options.signal.removeEventListener("abort", onAbort);
 			const cause = toolCallDrainCause({ wasAborted, signalAborted: options?.signal?.aborted, streamIdleTimedOut });
 			teardownQuery(abortCtx, sdkQuery, cause, cwd, isReentrant);
