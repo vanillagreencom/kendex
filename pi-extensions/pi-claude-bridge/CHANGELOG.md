@@ -2,6 +2,11 @@
 
 ## Consumer-impacting changes
 
+### 5.3.0
+
+- Callers can pass `persistSession: false` to start a fresh Claude Code session with only the pending user messages. The bridge skips history import, and Claude Code saves no session for that turn. Opted-out turns reject deferred steers because Claude Code cannot resume their sessions. If a caller includes the same text in a later persistent turn, that turn can save it.
+- After a Claude usage-limit error or a stream idle timeout, the bridge returns an error for an immediate request with `persistSession: false` on the same session. A retry a moment later works (KEN-6573).
+
 ### 5.2.12
 
 - Each turn of a running required Calendar query includes `requiredConnector` on its terminal assistant message, with the connector `name`, `callCount`, `errorCount`, and `pendingCount`. The counts cover calls issued on that turn. `pendingCount` counts calls whose results have yet to arrive when the turn ends.

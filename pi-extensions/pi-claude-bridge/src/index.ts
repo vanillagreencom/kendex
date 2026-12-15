@@ -176,10 +176,24 @@ interface HistoryRestartState {
 	piMessageCount: number;
 }
 
-type BridgeStreamOptions = SimpleStreamOptions & {
+export type ClaudeBridgeStreamOptions = SimpleStreamOptions & {
+	/**
+	 * Pass false to start a fresh Claude Code session with only the pending
+	 * user messages. The bridge skips history import and Claude Code saves no
+	 * session for this turn. Deferred steers require a resumable session.
+	 * Omission keeps the SDK default. A later persistent turn can save text
+	 * the caller includes again in its transcript.
+	 */
+	persistSession?: boolean;
+};
+
+type BridgeStreamOptions = ClaudeBridgeStreamOptions & {
 	[ROTATION_STATE_KEY]?: RotationRequestState;
 	[HISTORY_RESTART_KEY]?: HistoryRestartState;
 };
+
+const activeTurnStops = new WeakMap<QueryContext, { nonPersistent: boolean; abort: () => void }>();
+const NON_PERSISTENT_STEER_ERROR = "Claude bridge cannot steer a turn with session persistence disabled. Submit a new request.";
 
 // Pi doesn't pass tool results directly — it appends them to the context and calls
 // the provider again. Thin wrapper over extract-tool-results.js that adds per-turn
@@ -693,7 +707,7 @@ export function onPiHistoryReplaced(event: string): void {
  *  Two cases: tool result delivery (active query) or fresh query. Exported for
  *  the rotation-stream unit tests, which drive it with a fake SDK factory. */
 export function streamClaudeAgentSdk(
-	model: Model<any>, context: Context, options?: SimpleStreamOptions, refreshAvailability?: () => void,
+	model: Model<any>, context: Context, options?: ClaudeBridgeStreamOptions, refreshAvailability?: () => void,
 	readModels?: () => readonly BridgeModelMetadata[],
 ): AssistantMessageEventStream {
 	// /bug can carry the live Pi id, so a one-shot cannot own that lane.
@@ -716,7 +730,7 @@ export function streamClaudeAgentSdk(
 }
 
 function streamClaudeAgentSdkInLane(
-	model: Model<any>, context: Context, options: SimpleStreamOptions | undefined,
+	model: Model<any>, context: Context, options: ClaudeBridgeStreamOptions | undefined,
 	piOneShot: boolean, releaseEphemeralLane: () => void, refreshAvailability?: () => void,
 	readModels?: () => readonly BridgeModelMetadata[],
 ): AssistantMessageEventStream {
@@ -734,6 +748,23 @@ function streamClaudeAgentSdkInLane(
 	// handlers. Results that arrive before their handler get queued in pendingResults.
 	if (ctx().activeQuery) {
 		const queryCtx = ctx();
+		const abortedTeardown = queryCtx.abortedQueryTeardown;
+		if (abortedTeardown) {
+			// Pi can submit its next request as soon as a terminal result lands.
+			// It cannot continue a child whose teardown still owns this lane.
+			debug("provider: next request will wait for query teardown");
+			void abortedTeardown
+				.then(async () => {
+					for await (const event of streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels)) stream.push(event);
+					stream.end();
+				})
+				.catch((error) => {
+					debug("provider: call after query teardown failed:", error);
+					stream.push({ type: "error", reason: "error", error: failedTurnOutput(model, "error", error instanceof Error ? error.message : String(error)) });
+					stream.end();
+				});
+			return stream;
+		}
 		const allResults = extractAllToolResults(context);
 		// pi-web-access answer mode awaits a standalone completion before Pi can
 		// deliver its tool result. Treating that prompt as a continuation steals
@@ -750,23 +781,27 @@ function streamClaudeAgentSdkInLane(
 			});
 			return stream;
 		}
-		const abortedTeardown = queryCtx.abortedQueryTeardown;
-		if (abortedTeardown) {
-			// Pi answered the abort before the dying query's teardown released it.
-			// Nothing this call carries belongs to that query: queued on it, a new
-			// prompt is dropped by the abort completion and its stream never ends.
-			debug("provider: call arrived while an aborted query tears down; waiting for teardown");
-			void abortedTeardown
-				.then(async () => {
-					for await (const event of streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels)) stream.push(event);
-					stream.end();
-				})
-				.catch((error) => {
-					debug("provider: call after abort teardown failed:", error);
-					stream.push({ type: "error", reason: "error", error: failedTurnOutput(model, "error", error instanceof Error ? error.message : String(error)) });
+		// User input has its own persistence requirement. A tool-result callback
+		// with no explicit option continues the query that already ran the tool.
+		const activeTurn = activeTurnStops.get(queryCtx);
+		if (activeTurn) {
+			const hasUserInput = lastMsgRole === "user";
+			const checksPersistence = hasUserInput || options?.persistSession !== undefined;
+			const persistenceMismatch = checksPersistence && (options?.persistSession === false) !== activeTurn.nonPersistent;
+			if (persistenceMismatch || (hasUserInput && activeTurn.nonPersistent)) {
+				// A single Pi callback can carry both a steer and a completed
+				// tool result. Interruption releases SDK handlers waiting on it.
+				activeTurn.abort();
+				const refusal = persistenceMismatch
+					? "Claude bridge is running a query with different session persistence. Submit a new request or use a separate sessionId."
+					: NON_PERSISTENT_STEER_ERROR;
+				const error = failedTurnOutput(model, "error", refusal);
+				queueMicrotask(() => {
+					stream.push({ type: "error", reason: "error", error });
 					stream.end();
 				});
-			return stream;
+				return stream;
+			}
 		}
 		if (queryCtx.piHistoryReplaced) {
 			// Pi compacted or navigated this conversation while the query ran, so the
@@ -1109,7 +1144,7 @@ function startClaudeQuery({
 }: {
 	model: Model<any>;
 	context: Context;
-	options?: SimpleStreamOptions;
+	options?: ClaudeBridgeStreamOptions;
 	stream: AssistantMessageEventStream;
 	cwd: string;
 	lastMsgRole: Context["messages"][number]["role"] | undefined;
@@ -1157,9 +1192,10 @@ function startClaudeQuery({
 	// arrives while it runs makes it stale.
 	ctx().piHistoryReplaced = false;
 	ctx().reportedHistoryRestartDecline = false;
-	// A reentrant query never claims the shared record; a foreign-conversation
-	// one-shot joins it below once syncSharedSession has ruled.
-	ctx().detachedFromSharedSession = isReentrant;
+	const nonPersistent = options?.persistSession === false;
+	// A detached query leaves the shared record alone, including during Pi
+	// callbacks and teardown. Foreign conversations are classified during sync.
+	ctx().detachedFromSharedSession = isReentrant || nonPersistent;
 
 	const queryModel = account?.modelId && account.modelId !== model.id
 		? { ...model, id: account.modelId, name: modelDisplayName(account.modelId) }
@@ -1208,6 +1244,7 @@ function startClaudeQuery({
 		bridgeConfig,
 		systemPrompt: resolvedSystemPrompt,
 		reasoning: options?.reasoning,
+		persistSession: options?.persistSession,
 		connectorScope,
 		mcpServers: buildMcpServers(mcpTools, ctx()),
 		claudeExecutable,
@@ -1229,9 +1266,13 @@ function startClaudeQuery({
 	// subagent's turn into the parent's conversation of record. It runs as a
 	// clean one-shot instead (Case-1 semantics — no resume, prompt is the
 	// trailing message; the child session id lives in the QueryContext only).
-	const syncResult = isReentrant
-		? { sessionId: null, promptStart: context.messages.length - 1 }
-		: syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope, claudeDir);
+	// Skipping SDK persistence alone would still let bridge sync import Pi's
+	// history to disk. Start a detached query over the pending user messages.
+	const syncResult = nonPersistent
+		? { sessionId: null, promptStart: trailingUserRunStart(context.messages) }
+		: isReentrant
+			? { sessionId: null, promptStart: context.messages.length - 1 }
+			: syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope, claudeDir);
 	const { sessionId: resumeSessionId, promptStart } = syncResult;
 	// A FOREIGN-conversation query (conversation-fingerprint mismatch against
 	// the shared record — a subagent-shaped request arriving while the parent
@@ -1246,7 +1287,7 @@ function startClaudeQuery({
 	// Identity anchor stamped onto every record this outermost query persists,
 	// so the record created by a Case-1 clean start is protected from the very
 	// next idle-window foreign query.
-	const conversationFp = isReentrant || foreignContext ? undefined : conversationFingerprint(context.messages);
+	const conversationFp = ctx().detachedFromSharedSession ? undefined : conversationFingerprint(context.messages);
 	const promptMessages = context.messages.slice(promptStart);
 	const promptBlocks = extractUserPromptBlocks(promptMessages);
 	let promptText = extractUserPrompt(promptMessages) ?? "";
@@ -1348,12 +1389,10 @@ function startClaudeQuery({
 			resolve({});
 		};
 	});
-	// A reentrant (subagent) query must never write the module-level shared
-	// session: its completion/failure handlers would overwrite the PARENT's
-	// record with the child's session id and cursor. A foreign-conversation
-	// one-shot has exactly the same non-claim on the record.
+	// A detached query has no claim on the shared session record, including
+	// when the SDK reports an id for a session it did not persist.
 	const persistSession = (next: SessionState | null): void => {
-		if (isReentrant || foreignContext) return;
+		if (abortCtx.detachedFromSharedSession) return;
 		// A history replacement pi made while this query ran describes PI's
 		// messages, not this query, so every record the query writes — this
 		// turn's, a terminal failure's, a continuation's — has to keep it.
@@ -1371,7 +1410,7 @@ function startClaudeQuery({
 		setSharedSession(replaced && conversationFp ? { conversationFingerprint: conversationFp, ...replaced } : replaced);
 	};
 	const markRebuildForThisQuery = (opts: { forceRotate?: boolean } = {}): void => {
-		if (isReentrant || foreignContext) return;
+		if (abortCtx.detachedFromSharedSession) return;
 		markSessionForRebuild(opts);
 	};
 	//  invariant: a deferred (mid-query) user message may be dropped only
@@ -1508,6 +1547,7 @@ function startClaudeQuery({
 	// AbortSignal listeners run in the aborter's context. Keep this request's
 	// lane and transcript owner when handling its interruption.
 	const onAbort = AsyncResource.bind(() => {
+		if (wasAborted) return;
 		wasAborted = true;
 		abortCtx.abortedQueryTeardown = teardownDone;
 		// Prevent stale deferred messages from being replayed by parent on pop
@@ -1529,6 +1569,7 @@ function startClaudeQuery({
 	});
 
 	const surfaceFailure = (failure: ClaudeAttemptFailure | RequiredConnectorUnavailable, aborted = false): void => {
+		abortCtx.abortedQueryTeardown = teardownDone;
 		attemptBuffer?.commit();
 		if ("rateLimitInfo" in failure && failure.rateLimitInfo) {
 			// Managed rate-limit that will NOT rotate — this is the single place its
@@ -1551,6 +1592,7 @@ function startClaudeQuery({
 		}
 		endCurrentStream(abortCtx, { type: "error", reason: aborted ? "aborted" : "error", error: abortCtx.turnOutput! });
 	};
+	activeTurnStops.set(abortCtx, { nonPersistent, abort: onAbort });
 	if (options?.signal) {
 		if (options.signal.aborted) onAbort();
 		else options.signal.addEventListener("abort", onAbort, { once: true });
@@ -1643,12 +1685,13 @@ function startClaudeQuery({
 
 					// A foreign one-shot has no claim on the shared record: its steers
 					// continue ITS OWN child session, never --resume the parent's.
-					const resumeId = foreignContext ? capturedSessionId : getSharedSession()?.sessionId;
+					const resumeId = nonPersistent ? undefined : foreignContext ? capturedSessionId : getSharedSession()?.sessionId;
 					if (!resumeId) {
 						debug(`WARNING: no session to resume for deferred message, dropping`);
 						// No record survives here (no session id), so the next turn
 						// rebuilds from Pi history anyway — but the drop is still diagnosed.
 						dropDeferredUserMessages("continuation-no-resume-id", steer);
+						if (nonPersistent) surfaceFailure({ message: NON_PERSISTENT_STEER_ERROR });
 						break;
 					}
 
@@ -1733,6 +1776,9 @@ function startClaudeQuery({
 				abortCtx.activeQuery = sdkQuery;
 			}
 
+			// Publish the same teardown wait used on abort before the caller's
+			// terminal result can release its next request.
+			abortCtx.abortedQueryTeardown = teardownDone;
 			finalizeCurrentStream(abortCtx.turnOutput?.stopReason, abortCtx);
 		})
 		.catch((error) => {
@@ -1777,6 +1823,7 @@ function startClaudeQuery({
 			surfaceFailure(failure, Boolean(options?.signal?.aborted));
 		})
 		.finally(() => {
+			activeTurnStops.delete(abortCtx);
 			if (options?.signal) options.signal.removeEventListener("abort", onAbort);
 			const cause = toolCallDrainCause({ wasAborted, signalAborted: options?.signal?.aborted, streamIdleTimedOut });
 			teardownQuery(abortCtx, sdkQuery, cause, cwd, isReentrant);

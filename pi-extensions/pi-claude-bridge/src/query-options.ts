@@ -53,6 +53,7 @@ export interface BuildClaudeQueryOptionsInput {
 	systemPrompt?: string;
 	/** Pi reasoning level from the stream options, if any. */
 	reasoning?: string;
+	persistSession?: boolean;
 	connectorScope?: ConnectorQueryScope;
 	mcpServers?: Record<string, McpSdkServerConfigWithInstance>;
 	claudeExecutable?: string;
@@ -146,6 +147,7 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Bu
 		model: queryModel.id,
 		permissionMode: "bypassPermissions",
 		includePartialMessages: true,
+		...(input.persistSession === false ? { persistSession: false } : {}),
 		systemPrompt: {
 			type: "preset", preset: "claude_code",
 			append: systemPromptAppend ? systemPromptAppend : undefined,

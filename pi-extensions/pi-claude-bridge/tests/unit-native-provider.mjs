@@ -10,9 +10,11 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
 	buildNativeProvider,
 	claudeAuthSourceLabel,
@@ -24,12 +26,14 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsMana
 import activateBridge, { CLAUDE_ACCOUNT_ROUTER_SYMBOL } from "../src/index.ts";
 import { MODELS as BUNDLED_MODELS } from "../src/models.ts";
 import { clearPackageConfigCache } from "../src/package-config.ts";
+import { ctx } from "../src/query-state.ts";
 import { __testSharedSessionLaneCount, getSharedSession, hasLiveLaneOwner, setExtensionApi, setSharedSession } from "../src/bridge-state.ts";
 import { CONNECTOR_CALL_CUSTOM_TYPE, setConnectorCallAuditSink } from "../src/connector-audit.ts";
 import { runInRequestLane } from "../src/request-lane.ts";
 import { __testSetSdkQueryFactory } from "../src/sdk-query.ts";
-import { fakeSdkQuery, heldSdkQuery } from "./lib/fake-sdk-query.mjs";
+import { answerSdkQuery, fakeSdkQuery, heldSdkQuery } from "./lib/fake-sdk-query.mjs";
 import { piContext } from "./lib/transcript.mjs";
+import { waitFor } from "./lib/wait-for.mjs";
 
 // The darwin keychain fallback makes "no credentials" unobservable via env
 // probes; production embedders and CI are linux, so pin the unconfigured-case
@@ -336,6 +340,118 @@ for (const [setup, sharedRuntime, reuseId] of [
 		assert.equal(__testSharedSessionLaneCount(), lanesBefore, "disposed runners release their Claude session records");
 	}));
 }
+
+for (const { name, steer, persistSession, rejects } of [
+	{ name: "accepts the tool result when the callback omits persistence", rejects: false },
+	{ name: "releases the SDK tool wait on a mixed-persistence steer", steer: true, rejects: true },
+	{ name: "refuses an opted-out steer without launching another SDK query", steer: true, persistSession: false, rejects: true },
+]) it(`starts an opted-out turn without Claude Code session persistence and ${name}`, { timeout: 5000 }, (t) => withTempConfigDir(async (cwd) => {
+	useTempSessionConfig(t, cwd);
+	const sessionId = "turn-without-persistence";
+	const session = registeredSession(sessionId, cwd);
+	const model = session.models.getModel("pi-claude", MODELS[0].id);
+	const options = { cwd, sessionId };
+	const abortController = new AbortController();
+	const user = (content) => ({ role: "user", content, timestamp: 0 });
+	const priorReply = { role: "assistant", content: [{ type: "text", text: "Earlier reply" }], timestamp: 0 };
+	const messages = [user("Earlier request"), priorReply, user("Private request")];
+	const tools = [{ name: "echo", description: "Echo", parameters: { type: "object", properties: {} } }];
+	const child = heldSdkQuery([
+		{ type: "system", subtype: "init", session_id: "offline-private-session" },
+		{ type: "assistant", message: { content: [{ type: "tool_use", id: "private-echo", name: "mcp__custom-tools__echo", input: {} }] } },
+	]);
+	const launches = [];
+	let server;
+	__testSetSdkQueryFactory(({ prompt, options }) => {
+		launches.push({ prompt, persistSession: options.persistSession, resume: options.resume });
+		if (launches.length > 1) return answerSdkQuery("Extra query", "offline-extra");
+		server = options.mcpServers["custom-tools"].instance;
+		return child.query;
+	});
+	t.after(() => __testSetSdkQueryFactory());
+	const client = new Client({ name: "bridge-persistence-test", version: "1" });
+	try {
+		await session.start();
+		const first = await session.provider.streamSimple(model, piContext({ messages, tools }), {
+			...options, persistSession: false, signal: abortController.signal,
+		}).result();
+		assert.equal(first.stopReason, "toolUse");
+		await child.record.entered;
+		assert.deepEqual(launches, [{ prompt: "Private request", persistSession: false, resume: undefined }]);
+		assert.equal(existsSync(join(cwd, "projects")), false, "no import of existing messages to Claude Code");
+
+		const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+		await server.connect(serverTransport);
+		await client.connect(clientTransport);
+		const mcpResult = client.callTool({ name: "echo", arguments: {} }, undefined, { timeout: 1000 });
+		void mcpResult.then(
+			() => child.release([{ type: "result", subtype: "success", result: "First answer" }]),
+			() => child.release(),
+		);
+		const lane = runInRequestLane(sessionId, ctx);
+		assert.equal(await waitFor(() => lane.pendingToolCalls.has("private-echo")), true);
+
+		const toolResult = {
+			role: "toolResult", toolCallId: "private-echo", toolName: "echo", timestamp: 1, isError: false,
+			content: [{ type: "text", text: "Echo result" }],
+		};
+		const callbackContext = piContext({ messages: [...messages, first, toolResult, ...(steer ? [user("Private steer")] : [])], tools });
+		const callback = session.provider.streamSimple(model, callbackContext, {
+			...options, ...(persistSession === undefined ? {} : { persistSession }),
+		});
+		const [reply, received] = await Promise.all([callback.result(), mcpResult]);
+		assert.equal(reply.stopReason, rejects ? "error" : "stop");
+		assert.equal(received.isError === true, rejects);
+		if (!rejects) assert.deepEqual(received.content, toolResult.content);
+		assert.equal(child.record.interruptions, rejects ? 1 : 0);
+		assert.equal(await waitFor(() => lane.activeQuery === null), true);
+		assert.equal(lane.pendingToolCalls.size, 0);
+		assert.equal(launches.length, 1);
+		assert.equal(existsSync(join(cwd, "projects")), false);
+		assert.equal(runInRequestLane(sessionId, getSharedSession), null, "the SDK's ephemeral id is never saved");
+	} finally {
+		abortController.abort();
+		child.release();
+		await client.close();
+		await server?.close();
+		await session.stop();
+	}
+}));
+
+it("keeps the SDK persistence default on immediate successor turns", { timeout: 5000 }, (t) => withTempConfigDir(async (cwd) => {
+	useTempSessionConfig(t, cwd);
+	const sessionId = "turn-with-default-persistence";
+	const session = registeredSession(sessionId, cwd);
+	const model = session.models.getModel("pi-claude", MODELS[0].id);
+	const options = { cwd, sessionId };
+	const firstUser = { role: "user", content: "Owner request", timestamp: 0 };
+	const launches = [];
+	__testSetSdkQueryFactory(({ options }) => {
+		launches.push({ hasPersistenceOption: Object.hasOwn(options, "persistSession"), resume: options.resume });
+		return answerSdkQuery("Answer", launches.length === 2 ? "offline-private" : "offline-owner");
+	});
+	t.after(() => __testSetSdkQueryFactory());
+	const prompt = (messages, streamOptions) => session.provider.streamSimple(model, piContext({ messages }), streamOptions).result();
+	try {
+		await session.start();
+		const reply = await prompt([firstUser], options);
+		assert.equal(reply.stopReason, "stop");
+		const ownerRecord = runInRequestLane(sessionId, getSharedSession);
+		assert.equal(ownerRecord.sessionId, "offline-owner");
+		const privateReply = await prompt([{ role: "user", content: "Private request", timestamp: 1 }], { ...options, persistSession: false });
+		assert.equal(privateReply.stopReason, "stop");
+		assert.deepEqual(runInRequestLane(sessionId, getSharedSession), ownerRecord);
+		const ownerReply = await prompt([firstUser, reply, { role: "user", content: "Owner follow-up", timestamp: 2 }], options);
+		assert.equal(ownerReply.stopReason, "stop");
+		assert.deepEqual(launches, [
+			{ hasPersistenceOption: false, resume: undefined },
+			{ hasPersistenceOption: true, resume: undefined },
+			{ hasPersistenceOption: false, resume: "offline-owner" },
+		]);
+	} finally {
+		await session.stop();
+	}
+}));
 
 it("does not read the provider catalog during a tool-result continuation", (t) => withTempConfigDir(async (cwd) => {
 	useTempSessionConfig(t, cwd);

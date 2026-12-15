@@ -52987,6 +52987,7 @@ function buildClaudeQueryOptions(input2) {
     model: queryModel.id,
     permissionMode: "bypassPermissions",
     includePartialMessages: true,
+    ...input2.persistSession === false ? { persistSession: false } : {},
     systemPrompt: {
       type: "preset",
       preset: "claude_code",
@@ -53036,6 +53037,8 @@ var ACTIVE_STREAM_SIMPLE_KEY = /* @__PURE__ */ Symbol.for("claude-bridge:activeS
 var ROTATION_STATE_KEY = /* @__PURE__ */ Symbol("claude-bridge:rotationState");
 var HISTORY_RESTART_KEY = /* @__PURE__ */ Symbol("claude-bridge:historyRestart");
 var MAX_ROTATION_ATTEMPTS = 16;
+var activeTurnStops = /* @__PURE__ */ new WeakMap();
+var NON_PERSISTENT_STEER_ERROR = "Claude bridge cannot steer a turn with session persistence disabled. Submit a new request.";
 function extractAllToolResults2(context) {
   const { results, stopIdx } = extractAllToolResults(context.messages);
   debug(`extractAllToolResults: ${results.length} results from ${context.messages.length} msgs, stopped at index ${stopIdx}`);
@@ -53340,6 +53343,19 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
   debug(`provider: streamClaudeAgentSdk called, activeQuery=${!!ctx().activeQuery}, lastMsgRole=${lastMsgRole}, isReentrant=${ctx().activeQuery !== null}`);
   if (ctx().activeQuery) {
     const queryCtx = ctx();
+    const abortedTeardown = queryCtx.abortedQueryTeardown;
+    if (abortedTeardown) {
+      debug("provider: next request will wait for query teardown");
+      void abortedTeardown.then(async () => {
+        for await (const event of streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels)) stream.push(event);
+        stream.end();
+      }).catch((error62) => {
+        debug("provider: call after query teardown failed:", error62);
+        stream.push({ type: "error", reason: "error", error: failedTurnOutput(model, "error", error62 instanceof Error ? error62.message : String(error62)) });
+        stream.end();
+      });
+      return stream;
+    }
     const allResults = extractAllToolResults2(context);
     const carriesForwardedCall = context.messages.some((message) => message.role === "assistant" && message.content.some((block) => block.type === "toolCall" && queryCtx.forwardedToolCallIds.has(block.id)));
     if (!queryCtx.piHistoryReplaced && queryCtx.awaitingPiToolResults && allResults.length === 0 && !carriesForwardedCall) {
@@ -53350,18 +53366,21 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
       });
       return stream;
     }
-    const abortedTeardown = queryCtx.abortedQueryTeardown;
-    if (abortedTeardown) {
-      debug("provider: call arrived while an aborted query tears down; waiting for teardown");
-      void abortedTeardown.then(async () => {
-        for await (const event of streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels)) stream.push(event);
-        stream.end();
-      }).catch((error62) => {
-        debug("provider: call after abort teardown failed:", error62);
-        stream.push({ type: "error", reason: "error", error: failedTurnOutput(model, "error", error62 instanceof Error ? error62.message : String(error62)) });
-        stream.end();
-      });
-      return stream;
+    const activeTurn = activeTurnStops.get(queryCtx);
+    if (activeTurn) {
+      const hasUserInput = lastMsgRole === "user";
+      const checksPersistence = hasUserInput || options?.persistSession !== void 0;
+      const persistenceMismatch = checksPersistence && options?.persistSession === false !== activeTurn.nonPersistent;
+      if (persistenceMismatch || hasUserInput && activeTurn.nonPersistent) {
+        activeTurn.abort();
+        const refusal = persistenceMismatch ? "Claude bridge is running a query with different session persistence. Submit a new request or use a separate sessionId." : NON_PERSISTENT_STEER_ERROR;
+        const error62 = failedTurnOutput(model, "error", refusal);
+        queueMicrotask(() => {
+          stream.push({ type: "error", reason: "error", error: error62 });
+          stream.end();
+        });
+        return stream;
+      }
     }
     if (queryCtx.piHistoryReplaced) {
       if (queryCtx.childSideCalls.size > 0) {
@@ -53663,7 +53682,8 @@ function startClaudeQuery({
   ctx().committedOutput = false;
   ctx().piHistoryReplaced = false;
   ctx().reportedHistoryRestartDecline = false;
-  ctx().detachedFromSharedSession = isReentrant;
+  const nonPersistent = options?.persistSession === false;
+  ctx().detachedFromSharedSession = isReentrant || nonPersistent;
   const queryModel = account?.modelId && account.modelId !== model.id ? { ...model, id: account.modelId, name: modelDisplayName(account.modelId) } : model;
   if (!currentBridgeModels().some((entry) => entry.id === queryModel.id) && takeUnknownModelNotice()) {
     debug(`model-resolution: unknown=${queryModel.id}`);
@@ -53692,6 +53712,7 @@ function startClaudeQuery({
     bridgeConfig,
     systemPrompt: resolvedSystemPrompt,
     reasoning: options?.reasoning,
+    persistSession: options?.persistSession,
     connectorScope,
     mcpServers: buildMcpServers(mcpTools, ctx()),
     claudeExecutable
@@ -53700,11 +53721,11 @@ function startClaudeQuery({
   const attemptBuffer = account ? new RetryEventBuffer(stream, () => attemptCtx.markOutputCommitted()) : void 0;
   if (attemptBuffer) attemptCtx.currentPiStream = attemptBuffer;
   const cursorBeforeSync = getSharedSession()?.cursor ?? null;
-  const syncResult = isReentrant ? { sessionId: null, promptStart: context.messages.length - 1 } : syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope, claudeDir);
+  const syncResult = nonPersistent ? { sessionId: null, promptStart: trailingUserRunStart(context.messages) } : isReentrant ? { sessionId: null, promptStart: context.messages.length - 1 } : syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope, claudeDir);
   const { sessionId: resumeSessionId, promptStart } = syncResult;
   const foreignContext = syncResult.foreignContext === true;
   if (foreignContext) ctx().detachedFromSharedSession = true;
-  const conversationFp = isReentrant || foreignContext ? void 0 : conversationFingerprint(context.messages);
+  const conversationFp = ctx().detachedFromSharedSession ? void 0 : conversationFingerprint(context.messages);
   const promptMessages = context.messages.slice(promptStart);
   const promptBlocks = extractUserPromptBlocks(promptMessages);
   let promptText = extractUserPrompt(promptMessages) ?? "";
@@ -53783,13 +53804,13 @@ function startClaudeQuery({
     };
   });
   const persistSession = (next) => {
-    if (isReentrant || foreignContext) return;
+    if (abortCtx.detachedFromSharedSession) return;
     const restartPending = abortCtx.restartRequest !== null;
     const replaced = next && (abortCtx.piHistoryReplaced || restartPending) ? { ...next, needsRebuild: true, ...restartPending ? { forceRotate: true } : {} } : next;
     setSharedSession(replaced && conversationFp ? { conversationFingerprint: conversationFp, ...replaced } : replaced);
   };
   const markRebuildForThisQuery = (opts = {}) => {
-    if (isReentrant || foreignContext) return;
+    if (abortCtx.detachedFromSharedSession) return;
     markSessionForRebuild(opts);
   };
   const dropDeferredUserMessages = (site, undelivered) => {
@@ -53896,6 +53917,7 @@ function startClaudeQuery({
     }
   };
   const onAbort = AsyncResource.bind(() => {
+    if (wasAborted) return;
     wasAborted = true;
     abortCtx.abortedQueryTeardown = teardownDone;
     dropDeferredUserMessages("abort");
@@ -53913,6 +53935,7 @@ function startClaudeQuery({
     stopConsumption();
   });
   const surfaceFailure = (failure2, aborted2 = false) => {
+    abortCtx.abortedQueryTeardown = teardownDone;
     attemptBuffer?.commit();
     if ("rateLimitInfo" in failure2 && failure2.rateLimitInfo) {
       const info = failure2.rateLimitInfo;
@@ -53937,6 +53960,7 @@ function startClaudeQuery({
     }
     endCurrentStream(abortCtx, { type: "error", reason: aborted2 ? "aborted" : "error", error: abortCtx.turnOutput });
   };
+  activeTurnStops.set(abortCtx, { nonPersistent, abort: onAbort });
   if (options?.signal) {
     if (options.signal.aborted) onAbort();
     else options.signal.addEventListener("abort", onAbort, { once: true });
@@ -53987,10 +54011,11 @@ function startClaudeQuery({
         debug(`provider: replaying deferred user message: ${describePrompt(steer.text, steer.blocks)}`);
         abortCtx.resetTurnState(queryModel);
         abortCtx.resetToolTracking();
-        const resumeId = foreignContext ? capturedSessionId : getSharedSession()?.sessionId;
+        const resumeId = nonPersistent ? void 0 : foreignContext ? capturedSessionId : getSharedSession()?.sessionId;
         if (!resumeId) {
           debug(`WARNING: no session to resume for deferred message, dropping`);
           dropDeferredUserMessages("continuation-no-resume-id", steer);
+          if (nonPersistent) surfaceFailure({ message: NON_PERSISTENT_STEER_ERROR });
           break;
         }
         let contQuery;
@@ -54058,6 +54083,7 @@ function startClaudeQuery({
     } finally {
       abortCtx.activeQuery = sdkQuery;
     }
+    abortCtx.abortedQueryTeardown = teardownDone;
     finalizeCurrentStream(abortCtx.turnOutput?.stopReason, abortCtx);
   }).catch((error62) => {
     debug(`provider: query error, model=${queryModel.id}, aborted=${Boolean(options?.signal?.aborted)}, error=`, error62);
@@ -54089,6 +54115,7 @@ function startClaudeQuery({
     if (!wasAborted && !options?.signal?.aborted) persistSession(null);
     surfaceFailure(failure2, Boolean(options?.signal?.aborted));
   }).finally(() => {
+    activeTurnStops.delete(abortCtx);
     if (options?.signal) options.signal.removeEventListener("abort", onAbort);
     const cause = toolCallDrainCause({ wasAborted, signalAborted: options?.signal?.aborted, streamIdleTimedOut });
     teardownQuery(abortCtx, sdkQuery, cause, cwd, isReentrant);
