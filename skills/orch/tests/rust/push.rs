@@ -2218,6 +2218,35 @@ esac
     }
 
     #[test]
+    fn an_open_build_round_allows_a_save_but_blocks_an_ordinary_branch_push() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        git(&repo.wt, &["push", "-qu", "origin", "ken-1"]);
+        let published = repo.head();
+        let begun = result(&repo.op(json!({"op": "begin-round", "kind": "dev"})));
+        let id = begun["report"]["round_id"].as_str().unwrap();
+        let head = commit(&repo.wt, "feature", "round work\n", "build commit");
+        let save = format!("recovery/ken-1-save-{id}");
+
+        let saved = result(&repo.op(save_request(&repo, id, &head)));
+        assert_eq!(saved["attempt"]["outcome"], "confirmed", "{saved}");
+        assert_eq!(saved["attempt"]["ref"], format!("refs/heads/{save}"));
+        assert_eq!(repo.remote(&save), head);
+        assert_eq!(repo.remote("ken-1"), published);
+
+        let refused = refusal(&repo.push("branch"));
+        assert!(
+            refused.starts_with(&format!("orch-runtime: live-round round={id} ")),
+            "{refused}"
+        );
+        let check = repo.push("check-live-round");
+        assert_eq!(exit(&check), Some(3), "{}", stderr(&check));
+        assert_eq!(result(&check)["live_round"], id);
+        assert_eq!(repo.remote("ken-1"), published);
+        assert_eq!(repo.head(), head);
+    }
+
+    #[test]
     fn an_open_build_round_saves_each_head_to_its_save_ref_under_a_lease() {
         let repo = Repo::new("KEN-1", "");
         repo.record(json!({}));

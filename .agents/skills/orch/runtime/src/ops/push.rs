@@ -1632,12 +1632,9 @@ fn stands(path: &Path) -> Result<bool> {
     }
 }
 
-/// The active fix round in flight: the record's `dev_round_id` whose round
-/// record stands in the worktree with no receipt of the round beside it,
-/// bare or keyed by its run, no paths ask, and whose stage has not ended. A
-/// rebase would move every commit out from under it. A hand `accept-result`
-/// ends the stage and writes no receipt, and a round paused on a paths ask
-/// returns with none: no dev agent works the round after either.
+/// A rebase would move commits out from under an agent in an active round.
+/// Build rounds open a stage without writing the fix round stamp. A return
+/// receipt, a paths ask or an ended stage releases either kind of round.
 fn live_round(path: &Path, doc: &Document, item: &str, worktree: &Path) -> Result<Option<String>> {
     let round = doc
         .get("dev_round_id")
@@ -1646,8 +1643,15 @@ fn live_round(path: &Path, doc: &Document, item: &str, worktree: &Path) -> Resul
     if round.is_empty() {
         return Ok(None);
     }
+    let stages = validate::stages(path, doc)?;
+    let stage = state::round_stage(&stages, round);
+    if stage.is_some_and(|s| s.end.is_some()) {
+        return Ok(None);
+    }
+    let build =
+        stage.is_some_and(|s| s.kind == state::StageKind::Dev && s.checkpoint_base.is_none());
     let tmp = worktree.join("tmp");
-    if !stands(&tmp.join(format!("dev-round-{item}-{round}.json")))? {
+    if !build && !stands(&tmp.join(format!("dev-round-{item}-{round}.json")))? {
         return Ok(None);
     }
     for end in [
@@ -1659,24 +1663,17 @@ fn live_round(path: &Path, doc: &Document, item: &str, worktree: &Path) -> Resul
         }
     }
     let keyed = format!("dev-return-{item}-{round}-");
-    let receipt = fs::read_dir(&tmp)
-        .map_err(|e| refuse("round-read", &[("cause", &e.to_string())]))?
-        .filter_map(std::result::Result::ok)
-        .any(|entry| {
+    let receipt = match fs::read_dir(&tmp) {
+        Ok(entries) => entries.filter_map(std::result::Result::ok).any(|entry| {
             entry
                 .file_name()
                 .to_str()
                 .is_some_and(|n| n.starts_with(&keyed) && n.ends_with(".json"))
-        });
-    if receipt {
-        return Ok(None);
-    }
-    let ended = validate::stages(path, doc)?.iter().any(|s| {
-        s.kind != state::StageKind::Validate
-            && s.round_id.as_deref() == Some(round)
-            && s.end.is_some()
-    });
-    Ok((!ended).then(|| round.to_owned()))
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => return Err(refuse("round-read", &[("cause", &e.to_string())])),
+    };
+    Ok((!receipt).then(|| round.to_owned()))
 }
 
 /// The worktree-private map every rewrite records its hops in, where the
