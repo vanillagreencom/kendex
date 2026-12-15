@@ -26,8 +26,20 @@ pub(super) fn carry_settings(
     let clears_color = harness == HarnessId::Pi
         && on_disk.color.is_none()
         && recorded.is_some_and(|recorded| recorded.color.is_some());
-    let cleared = uncleared(on_disk, after, recorded.unwrap_or(after), clears_color);
+    let cleared = uncleared(
+        harness,
+        on_disk,
+        after,
+        recorded.unwrap_or(after),
+        clears_color,
+    );
     if !cleared.is_empty() {
+        if harness == HarnessId::Pi && recorded.is_none() {
+            return Err(format!(
+                "its omitted Pi settings ({}) because Kendex could not verify the previous render",
+                cleared.join(", ")
+            ));
+        }
         return Err(format!(
             "the {} setting{} deleted from its {} file: {}",
             cleared.len(),
@@ -249,16 +261,18 @@ fn commands(value: &crate::frontmatter::Value) -> Vec<String> {
     }
 }
 
-/// Whether this file is still the harness's own rendering. A rendering
-/// states keys its renderer writes. A Pi rendering writes a delegation
-/// list when it has live targets and may have no deny list in that case.
+/// The markers used to recognize renderings whose deletion checks rely
+/// on a surviving native field. Pi uses the recorded render instead.
 fn is_rendering(harness: HarnessId, map: &crate::frontmatter::Map) -> bool {
     let marks: &[&str] = match harness {
         HarnessId::Claude => &["disallowedTools", "background"],
         HarnessId::Gemini => &["kind"],
-        HarnessId::Pi => &["deny-tools", "allowed-subagents"],
         HarnessId::Antigravity => &["subagent"],
-        HarnessId::Codex | HarnessId::Copilot | HarnessId::Cursor | HarnessId::Opencode => &[],
+        HarnessId::Codex
+        | HarnessId::Copilot
+        | HarnessId::Cursor
+        | HarnessId::Opencode
+        | HarnessId::Pi => &[],
     };
     marks.iter().any(|key| map.get(key).is_some())
 }
@@ -322,14 +336,15 @@ fn carried_edits(
 /// the fork cannot carry: a deletion is the restrictive direction of the
 /// very edit a fork exists to keep.
 fn uncleared(
+    harness: HarnessId,
     on_disk: &Stated,
     after: &Stated,
     recorded: &Stated,
     clears_color: bool,
 ) -> Vec<&'static str> {
-    // Nothing was deleted from a file the person wrote themselves: there
-    // was never a rendered value in it to remove.
-    if !on_disk.rendering {
+    // Pi can lose every native marker in a single edit. Without a verified
+    // render, the prospective settings bound what the fork could restore.
+    if harness != HarnessId::Pi && !on_disk.rendering {
         return Vec::new();
     }
     let deleted =

@@ -484,12 +484,14 @@ fn a_pi_fork_keeps_color_and_delegate_removals_after_updates() {
         Disable,
         Description,
         Unverified,
+        ExplicitEmpty,
     }
     for change in [
         Change::None,
         Change::Disable,
         Change::Description,
         Change::Unverified,
+        Change::ExplicitEmpty,
     ] {
         let declared = if change == Change::Unverified {
             "['scout', 'future']"
@@ -535,10 +537,19 @@ fn a_pi_fork_keeps_color_and_delegate_removals_after_updates() {
             assert!(scout.with_file_name("scout.md.disabled").exists());
             assert_eq!(fs::read_to_string(&caller).unwrap(), edited);
         }
+        if change == Change::ExplicitEmpty {
+            let manifest = manifest_text(&w);
+            fs::write(
+                &path,
+                format!("{manifest}\n[agent-frontmatter.pi.rev]\nallowed-subagents = []\n"),
+            )
+            .unwrap();
+            resettle(&w);
+            assert!(scout.is_file());
+            assert_eq!(fs::read_to_string(&caller).unwrap(), edited);
+        }
         let try_fork = || fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", HarnessId::Pi);
-        if change == Change::Unverified {
-            // Only scout was ever live. The complete declared list,
-            // containing future, cannot verify that older installation.
+        if matches!(change, Change::Unverified | Change::ExplicitEmpty) {
             let manifest_before = fs::read(&path).unwrap();
             assert!(matches!(
                 try_fork(),
