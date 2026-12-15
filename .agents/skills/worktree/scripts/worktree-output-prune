@@ -48,7 +48,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Callable, Dict, FrozenSet, List, NamedTuple, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, List, NamedTuple, Optional, Tuple, Union
 
 try:
     import fcntl
@@ -273,6 +273,11 @@ def cargo_output(directory: Path) -> bool:
         os.close(descriptor)
 
 
+def has_git_entry(directory: Path) -> bool:
+    marker = directory / ".git"
+    return marker.exists() or marker.is_symlink()
+
+
 def package_roots(worktree: Path) -> Tuple[Tuple[Path, Layout], ...]:
     """Every directory under the worktree a layout identifies, with that layout.
 
@@ -320,8 +325,7 @@ def package_roots(worktree: Path) -> Tuple[Tuple[Path, Layout], ...]:
                 continue
             # Only descendants can be nested repositories. Check them before
             # accepting Cargo's marker, even for a directory named target.
-            nested_git = child / ".git"
-            if nested_git.exists() or nested_git.is_symlink():
+            if has_git_entry(child):
                 shown = relative(worktree, child)
                 if reportable(shown):
                     emit("err", "nested-repository", root=shown)
@@ -345,7 +349,7 @@ def walk_error(error: OSError) -> None:
     raise error
 
 
-def survey(unit: Unit, collect: bool) -> Optional[Tally]:
+def survey(unit: Unit, worktree: Path, collect: bool) -> Union[Tally, str]:
     """The newest modification time under the unit, and what a prune would free.
 
     `collect` says whether to tally inodes as well as time. The retention pass
@@ -356,11 +360,10 @@ def survey(unit: Unit, collect: bool) -> Optional[Tally]:
     directory and its lock, so a profile a previous prune already emptied reports
     nothing rather than the cost of the shell left standing.
 
-    None says a name vanished from under the walk. os.walk's onerror covers a
-    listdir that fails; the lstat of a name it has already reported is outside
-    that reach, and a build unlinking an artifact between the two is ordinary on
-    the machine this mode exists for. One unit racing is that unit's keep, never
-    the end of the worktree's sweep.
+    A refusal holds back one unit and leaves its siblings eligible. A build can
+    unlink an artifact after os.walk listed it. A Cargo profile can contain
+    another checkout or sit below one, for example at target/<triple>/<profile>.
+    The owning worktree's Git index cannot vouch for files in those checkouts.
     """
     inodes: Dict[Tuple[int, int], Links] = {}
 
@@ -378,11 +381,20 @@ def survey(unit: Unit, collect: bool) -> Optional[Tally]:
             inodes[key] = seen._replace(here=seen.here + 1)
 
     try:
+        cargo = unit.ecosystem == CARGO.name
+        if cargo:
+            for ancestor in unit.directory.parents:
+                if ancestor == worktree:
+                    break
+                if has_git_entry(ancestor):
+                    return "nested-repository"
         root = unit.directory.lstat()
         newest = root.st_mtime
         if collect and unit.lock is None:
             tally(root)
         for parent, dirs, files in os.walk(unit.directory, followlinks=False, onerror=walk_error):
+            if cargo and (".git" in dirs or ".git" in files):
+                return "nested-repository"
             newest = max(newest, os.lstat(parent).st_mtime)
             for name in dirs + files:
                 path = Path(parent) / name
@@ -392,7 +404,7 @@ def survey(unit: Unit, collect: bool) -> Optional[Tally]:
                     tally(info)
         return Tally(newest_mtime=newest, inodes=inodes)
     except FileNotFoundError:
-        return None
+        return "changed"
 
 
 class Ledger:
@@ -657,9 +669,9 @@ def run(worktree: Path, head: str, older_than_days: Optional[int], apply_prune: 
 
     aged: List[Unit] = []
     for unit in discover(worktree, locked_only=owned, kept=kept):
-        measured = survey(unit, collect=False)
-        if measured is None or measured.newest_mtime > cutoff:
-            keep_unit(unit, "changed" if measured is None else "recent")
+        measured = survey(unit, worktree, collect=False)
+        if isinstance(measured, str) or measured.newest_mtime > cutoff:
+            keep_unit(unit, measured if isinstance(measured, str) else "recent")
             continue
         aged.append(unit)
 
@@ -708,9 +720,9 @@ def run(worktree: Path, head: str, older_than_days: Optional[int], apply_prune: 
         ledger = Ledger()
         settled: List[Unit] = []
         for unit in idle:
-            tally = survey(unit, collect=True)
-            if tally is None or tally.newest_mtime > cutoff:
-                keep_unit(unit, "changed")
+            tally = survey(unit, worktree, collect=True)
+            if isinstance(tally, str) or tally.newest_mtime > cutoff:
+                keep_unit(unit, tally if isinstance(tally, str) else "changed")
                 continue
             ledger.absorb(unit, tally)
             settled.append(unit)

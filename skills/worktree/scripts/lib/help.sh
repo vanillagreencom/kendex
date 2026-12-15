@@ -648,8 +648,9 @@ directory. A workspace lock at the root can cover every package under it.
 
 The walk skips build output and directories with dot-prefixed names. It follows
 no symlinks. A submodule or nested checkout is reported and left alone when the
-walk finds its .git entry. If the worktree has no recognized output layout, the
-command reports that and makes no changes.
+walk finds its .git entry. A Cargo profile is kept if it contains a nested
+checkout or sits inside one. If the worktree has no recognized output layout,
+the command reports that and makes no changes.
 
 What the live-build refusal is worth depends on whether the output has a lock.
 A Cargo profile is pruned under its own .cargo-lock, held from before the check

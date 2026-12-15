@@ -142,6 +142,20 @@ commit_repo() {
   git -C "$MAIN" commit -q -m base
 }
 
+make_nested_checkout() {
+  local checkout="$1" file="$2"
+  mkdir -p "$checkout"
+  git init -q -b main "$checkout"
+  git -C "$checkout" config user.email nested@example.com
+  git -C "$checkout" config user.name Nested
+  git -C "$checkout" config commit.gpgsign false
+  git -C "$checkout" config gc.auto 0
+  git -C "$checkout" config maintenance.auto false
+  printf 'committed by the nested repository\n' >"$checkout/$file"
+  git -C "$checkout" add -f -- "$file"
+  git -C "$checkout" commit -q -m 'commit source in nested checkout'
+}
+
 # An artifact of N real bytes. head -c, not truncate -s: a truncated file is a
 # hole with no blocks allocated, and this engine measures st_blocks, so every
 # byte assertion would read 0. Not dd either: BSD dd, which the macOS leg
@@ -341,6 +355,12 @@ unit_record() {
     target) output='target' ;;
     scratch-debug) output='tmp/run/target/debug' ;;
     scratch-custom) output='tmp/run/cargo-cache/debug' ;;
+    scratch-native) output="tmp/run/target/$SCRATCH_TRIPLE/debug" ;;
+    scratch-native-custom) output="tmp/run/cargo-cache/$SCRATCH_TRIPLE/debug" ;;
+    checkout-below) output='tmp/cargo-cache/debug' ;;
+    checkout-at) output='tmp/cargo-cache/root-profile' ;;
+    checkout-parent) output='tmp/cargo-cache/<triple>/release' ;;
+    checkout-sibling) output='tmp/cargo-cache/eligible' ;;
     modules) ecosystem=javascript; output='node_modules' ;;
     ui-modules) ecosystem=javascript; output='ui/node_modules' ;;
     web-modules) ecosystem=javascript; output='apps/web/node_modules' ;;
@@ -532,27 +552,37 @@ case "$(uname -s)" in
     ;;
 esac
 
-# Cargo creates the tag and profile lock with CARGO_TARGET_DIR alone. The
-# untagged target has a lock of its own and hides a tagged root one level down,
-# so either walking it or accepting it as Cargo output would reclaim files.
+# The untagged target has a lock of its own and hides a tagged root one level
+# down, so either walking it or accepting it as Cargo output would reclaim files.
 build scratch-cargo cargo tree cargo-out untag-target
 mkdir -p "$ROOT/crate/src"
 printf '[workspace]\n\n[package]\nname = "scratch-cargo"\nversion = "0.1.0"\nedition = "2021"\n' >"$ROOT/crate/Cargo.toml"
 printf 'fn main() {}\n' >"$ROOT/crate/src/main.rs"
-(cd "$ROOT/crate" && CARGO_TARGET_DIR="$WT/tmp/run/target" cargo build --offline --quiet)
+printf 'fn main() {}\n' >"$ROOT/crate/build.rs"
+NATIVE_TARGET="$(cargo -vV | sed -n 's/^host: //p')"
+[[ -n "$NATIVE_TARGET" ]]
+SCRATCH_TRIPLE="${NATIVE_TARGET//$TRIPLE/<triple>}"
+# Cargo puts the build script in debug and the binary under the native triple.
+SCRATCH_UNITS=(scratch-custom scratch-native-custom scratch-debug scratch-native)
+if [[ "$NATIVE_TARGET" < debug ]]; then
+  SCRATCH_UNITS=(scratch-native-custom scratch-custom scratch-native scratch-debug)
+fi
+# Caller settings may otherwise select a different target or write outside the fixture.
+(cd "$ROOT/crate" && CARGO_TARGET_DIR="$WT/tmp/run/target" \
+  CARGO_BUILD_BUILD_DIR="$WT/tmp/run/target" cargo build --target host-tuple --offline --quiet)
 cp -R "$WT/tmp/run/target" "$WT/tmp/run/cargo-cache"
 cp -R "$WT/tmp/run/target" "$WT/target/nested-output"
 age "$WT/tmp/run" "$WT/target"
 SCRATCH_BEFORE="$(survivors)"
 assert_match "$(run 'cleanup --targets-only')" \
-  "rc=0 out=$(report eligible preview scratch-custom scratch-debug) err= branch=present left=$SCRATCH_BEFORE" \
+  "rc=0 out=$(report eligible preview "${SCRATCH_UNITS[@]}") err= branch=present left=$SCRATCH_BEFORE" \
   'preview finds Cargo output under tmp/run without a nearby manifest'
 assert_match "$(run 'cleanup --targets-only --apply')" \
-  "rc=0 out=$(report pruned apply scratch-custom scratch-debug) err= branch=present left=*" \
+  "rc=0 out=$(report pruned apply "${SCRATCH_UNITS[@]}") err= branch=present left=*" \
   'apply reclaims Cargo output under tmp/run and skips the untagged target'
 assert_eq "$(find "$WT/tmp/run" -mindepth 2 -path '*/debug/*' | sed 's|.*/||' | sort | paste -s -d ',' -)" \
-  '.cargo-lock,.cargo-lock' 'the scratch Cargo profiles retain only their locks'
-assert_eq "$(test -f "$WT/target/debug/deps/big.o" && test -f "$WT/target/nested-output/debug/scratch-cargo" && echo present)" \
+  '.cargo-lock,.cargo-lock,.cargo-lock,.cargo-lock' 'the scratch Cargo profiles retain only their locks'
+assert_eq "$(test -f "$WT/target/debug/deps/big.o" && test -f "$WT/target/nested-output/$NATIVE_TARGET/debug/scratch-cargo" && echo present)" \
   present 'the untagged target and the tagged Cargo output inside it survive apply'
 
 # --- the rows -----------------------------------------------------------------
@@ -1012,35 +1042,48 @@ age "$WT/apps/web/node_modules" "$WT/apps/web/.next"
 assert_match "$(run 'cleanup --targets-only')" \
   "rc=0 out=$(out_text "$P_WORKSPACE_OUT") err=$(err_text "$P_WORKSPACE_ERR") branch=present left=*" \
   'a nested package is identified by the lock file at the workspace root'
-# A nested repository holding a committed file under one of its output paths.
+# Nested repositories holding committed files under ordinary and tagged roots.
 # This worktree's index tracks a submodule as a gitlink and knows nothing of the
 # files in it, so the tracked check read every one of them as untracked and an
 # apply deleted source the nested repository commits. The walk now stops at any
 # directory carrying a .git entry and reports it, and the outer worktree's own
 # output is still pruned in the same run.
 build nested-repository cargo tree cargo-out
-NESTED="$WT/nested/target"
-mkdir -p "$NESTED/.next" "$NESTED/debug"
-tag_cargo "$NESTED"
-: >"$NESTED/debug/.cargo-lock"
-fill "$NESTED/debug/artifact" 20480
-git init -q -b main "$NESTED"
-git -C "$NESTED" config user.email nested@example.com
-git -C "$NESTED" config user.name Nested
-git -C "$NESTED" config commit.gpgsign false
-git -C "$NESTED" config gc.auto 0
-git -C "$NESTED" config maintenance.auto false
-printf '{"name":"nested"}\n' >"$NESTED/package.json"
-printf '{"lockfileVersion":3}\n' >"$NESTED/package-lock.json"
-printf 'committed by the nested repository\n' >"$NESTED/.next/committed.txt"
-git -C "$NESTED" add -A -f
-git -C "$NESTED" commit -q -m 'output the nested repository commits'
-age "$NESTED/.next" "$NESTED/debug"
+mkdir -p "$WT/nested/.next" "$WT/tagged/target/debug"
+printf '{"name":"nested"}\n' >"$WT/nested/package.json"
+printf '{"lockfileVersion":3}\n' >"$WT/nested/package-lock.json"
+make_nested_checkout "$WT/nested" .next/committed.txt
+tag_cargo "$WT/tagged/target"
+: >"$WT/tagged/target/debug/.cargo-lock"
+make_nested_checkout "$WT/tagged/target" debug/committed.txt
+age "$WT/nested/.next" "$WT/tagged/target/debug"
 assert_match "$(run 'cleanup --targets-only --apply')" \
-  "rc=0 out=$(out_text cargo-apply) err=worktree-output-prune-nested-repository: worktree=<wt> root=nested/target branch=present left=*" \
-  'a nested repository is reported and skipped while the outer output is pruned'
-assert_eq "$(test -f "$NESTED/.next/committed.txt" && test -f "$NESTED/debug/artifact" && echo present)" present \
-  'the source a nested repository commits under an output path survives an apply'
+  "rc=0 out=$(out_text cargo-apply) err=worktree-output-prune-nested-repository: worktree=<wt> root=nested;worktree-output-prune-nested-repository: worktree=<wt> root=tagged/target branch=present left=*" \
+  'ordinary and tagged nested repositories are reported while outer output is pruned'
+assert_eq "$(test -f "$WT/nested/.next/committed.txt" && test -f "$WT/tagged/target/debug/committed.txt" && echo present)" \
+  present 'the source both nested repositories commit under output paths survives apply'
+
+# Profile discovery enters a tagged root after the package walk has stopped.
+# A checkout can own a profile from above, sit at its root, or live inside it.
+build nested-cargo-profile tree cargo-out own-lease
+mkdir -p "$WT/tmp"
+CACHE="$WT/tmp/cargo-cache"
+mv "$WT/target" "$CACHE"
+mkdir -p "$CACHE/root-profile" "$CACHE/eligible"
+: >"$CACHE/root-profile/.cargo-lock"
+: >"$CACHE/eligible/.cargo-lock"
+fill "$CACHE/eligible/artifact" 20480
+make_nested_checkout "$CACHE/debug/checkout" source.txt
+make_nested_checkout "$CACHE/root-profile" source.txt
+make_nested_checkout "$CACHE/$TRIPLE" release/source.txt
+NESTED_KEEPS="$(unit_record kept checkout-below nested-repository);$(unit_record kept checkout-at nested-repository);$(unit_record kept checkout-parent nested-repository)"
+assert_match "$(run 'cleanup --targets-only --apply --worktree @WT@ --owner KEN-1')" \
+  "rc=1 out=$OWNED;$(report pruned apply checkout-sibling) err=$NESTED_KEEPS;worktree-output-prune-units-kept: worktree=<wt> branch=present left=*" \
+  'owner apply refuses Cargo profiles that overlap nested checkouts and prunes their sibling'
+for checkout in "$CACHE/debug/checkout" "$CACHE/root-profile" "$CACHE/$TRIPLE"; do
+  assert_eq "$(git -C "$checkout" status --porcelain --untracked-files=no && git -C "$checkout" rev-parse --show-toplevel)" \
+    "$checkout" 'the nested checkout remains intact and clean after owner apply'
+done
 echo
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
