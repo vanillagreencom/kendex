@@ -20,9 +20,10 @@ current_files() {
     done
 }
 
-suite_reach() { # GUARD INPUT
+suite_reach() { # GUARD INPUT — sets OUT, REACH_ERR and RC
   RC=0
-  OUT="$(cd "$REPO" && "$1" --suite-reach <<<"$2" 2>&1)" || RC=$?
+  OUT="$(cd "$REPO" && "$1" --suite-reach <<<"$2" 2>"$TMP/suite-reach.err")" || RC=$?
+  REACH_ERR="$(<"$TMP/suite-reach.err")"
 }
 
 case "${1:-all}" in
@@ -37,7 +38,7 @@ case "${1:-all}" in
       selected="$(sed -n '/^target /p' <<<"$OUT")"
       [ "$RC" -eq 0 ] && [ "$selected" = "$expected" ] \
         && ok "runtime inputs select [$expected] for $input" \
-        || bad "runtime inputs select [$expected] for $input" "rc=$RC out=$OUT"
+        || bad "runtime inputs select [$expected] for $input" "rc=$RC stdout=$OUT stderr=$REACH_ERR"
     done
     ;;
 esac
@@ -53,13 +54,13 @@ for input in skills/agent-runtime/runtime/src/launch.rs skills/orch/tests/job/on
   [ "$RC" -eq 0 ] && grep -Fxq skills/orch/tests/one_job.sh <<<"$OUT" \
     && ! grep -Fxq skills/orch/tests/job/one-job.sh <<<"$OUT" \
     && ok "nested input $input selects the one-job entry without executing its helper as a suite" \
-    || bad "nested input $input selects the one-job entry without executing its helper as a suite" "$OUT"
+    || bad "nested input $input selects the one-job entry without executing its helper as a suite" "rc=$RC stdout=$OUT stderr=$REACH_ERR"
 done
 if mutant_guard 's@\*:tests/\*/\*.sh | \*:tests/\*/\*.bash) ROLE=helper@*:tests/lib/*.sh | *:tests/lib/*.bash) ROLE=helper@'; then
   suite_reach "$MUTANT_TOOLS/guard" skills/agent-runtime/runtime/src/launch.rs
   [ "$RC" -eq 0 ] && ! grep -Fxq skills/orch/tests/one_job.sh <<<"$OUT" \
     && ok 'control: omitting the nested implementation loses one-job for an agent-runtime launch change' \
-    || bad 'control: omitting the nested implementation loses one-job for an agent-runtime launch change' "$OUT"
+    || bad 'control: omitting the nested implementation loses one-job for an agent-runtime launch change' "rc=$RC stdout=$OUT stderr=$REACH_ERR"
 else
   bad 'nested implementation control changes the guard'
 fi
