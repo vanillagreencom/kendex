@@ -52,9 +52,12 @@ pub(super) fn carry_settings(
     if clears_color {
         edits.color = Some(String::new());
     }
-    if harness == HarnessId::Pi && on_disk.frontmatter {
+    if harness == HarnessId::Pi
+        && on_disk.frontmatter
+        && let Some(recorded) = recorded
+    {
         let pane = on_disk.pane.unwrap_or(false);
-        let previous = recorded.unwrap_or(after).pane.unwrap_or(false);
+        let previous = recorded.pane.unwrap_or(false);
         if pane != previous {
             edits.pane = Some(pane);
         }

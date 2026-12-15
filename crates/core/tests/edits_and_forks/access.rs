@@ -496,7 +496,7 @@ fn a_pi_fork_releases_only_the_recorded_legacy_implicit_denies() {
 fn assert_legacy_pi_fork(remove_delegates: bool) {
     let w = agent_world_with_delegates(
         "\"pi\"",
-        "---\nname: rev\ndescription: agent rev\nrole: planner\n---\nUpstream body.\n",
+        "---\nname: rev\ndescription: agent rev\nmodel: standard\nrole: planner\n---\nUpstream body.\n",
         "[role-policy]\n[agent-frontmatter.pi.rev]\nallowed-subagents = ['scout', 'absent']\ndeny-tools = ['bash', 'stop-subagent']\n",
         "[agent-launch-instructions]\nrev = 'Read the brief first.'\n",
         &["scout"],
@@ -568,6 +568,36 @@ fn assert_legacy_pi_fork(remove_delegates: bool) {
     assert!(!settled.contains(BANNER));
     assert!(settled.contains("Read the update."), "{settled}");
     assert!(!settled.contains("Read the brief first."), "{settled}");
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_pi_fork_keeps_the_declared_pane_when_the_old_render_cannot_be_verified() {
+    let harness = HarnessId::Pi;
+    let w = local_agent_world(
+        "'pi'",
+        "---\nname: rev\ndescription: agent rev\nmodel: standard\n---\nUpstream body.\n",
+        "",
+        "",
+    );
+    let file = rendered(&w, harness, "rev");
+    edit_body(&file);
+    fs::write(
+        manifest::manifest_path(&w.env, &w.scope),
+        format!(
+            "{}\n[agent-frontmatter.pi.rev]\npane = true\n",
+            manifest_text(&w)
+        ),
+    )
+    .unwrap();
+
+    let plan = fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", harness).unwrap();
+    apply::execute(&w.env, &plan).unwrap();
+    resettle(&w);
+
+    let settled = fs::read_to_string(&file).unwrap();
+    assert!(settled.contains("My body."), "{settled}");
+    assert_eq!(deny_line(&settled, "pane:"), "pane: true");
 }
 
 #[test]
