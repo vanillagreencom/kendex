@@ -4,7 +4,7 @@
 
 ### 5.3.0
 
-- Callers can pass `persistSession: false` on a turn to run it without saving Claude Code session history. The turn starts a fresh Claude Code session.
+- Callers can pass `persistSession: false` to start a fresh Claude Code session with only the pending user messages. The bridge skips history import, and Claude Code saves no session for that turn. Opted-out turns reject deferred steers because Claude Code cannot resume their sessions. If a caller includes the same text in a later persistent turn, that turn can save it.
 
 ### 5.2.12
 

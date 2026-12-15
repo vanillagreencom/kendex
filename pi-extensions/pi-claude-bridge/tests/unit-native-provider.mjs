@@ -13,6 +13,8 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
 	buildNativeProvider,
 	claudeAuthSourceLabel,
@@ -24,12 +26,14 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsMana
 import activateBridge, { CLAUDE_ACCOUNT_ROUTER_SYMBOL } from "../src/index.ts";
 import { MODELS as BUNDLED_MODELS } from "../src/models.ts";
 import { clearPackageConfigCache } from "../src/package-config.ts";
+import { ctx } from "../src/query-state.ts";
 import { __testSharedSessionLaneCount, getSharedSession, hasLiveLaneOwner, setExtensionApi, setSharedSession } from "../src/bridge-state.ts";
 import { CONNECTOR_CALL_CUSTOM_TYPE, setConnectorCallAuditSink } from "../src/connector-audit.ts";
 import { runInRequestLane } from "../src/request-lane.ts";
 import { __testSetSdkQueryFactory } from "../src/sdk-query.ts";
 import { answerSdkQuery, fakeSdkQuery, heldSdkQuery } from "./lib/fake-sdk-query.mjs";
 import { piContext } from "./lib/transcript.mjs";
+import { waitFor } from "./lib/wait-for.mjs";
 
 // The darwin keychain fallback makes "no credentials" unobservable via env
 // probes; production embedders and CI are linux, so pin the unconfigured-case
@@ -337,13 +341,17 @@ for (const [setup, sharedRuntime, reuseId] of [
 	}));
 }
 
-it("starts opted-out turns and their steers without Claude Code session persistence", { timeout: 5000 }, (t) => withTempConfigDir(async (cwd) => {
+for (const { name, steer, persistSession, rejects } of [
+	{ name: "accepts the tool result when the callback omits persistence", rejects: false },
+	{ name: "releases the SDK tool wait on a mixed-persistence steer", steer: true, rejects: true },
+	{ name: "refuses an opted-out steer without launching another SDK query", steer: true, persistSession: false, rejects: true },
+]) it(`starts an opted-out turn without Claude Code session persistence and ${name}`, { timeout: 5000 }, (t) => withTempConfigDir(async (cwd) => {
 	useTempSessionConfig(t, cwd);
 	const sessionId = "turn-without-persistence";
 	const session = registeredSession(sessionId, cwd);
 	const model = session.models.getModel("pi-claude", MODELS[0].id);
 	const options = { cwd, sessionId };
-	const noPersistence = { ...options, persistSession: false };
+	const abortController = new AbortController();
 	const user = (content) => ({ role: "user", content, timestamp: 0 });
 	const priorReply = { role: "assistant", content: [{ type: "text", text: "Earlier reply" }], timestamp: 0 };
 	const messages = [user("Earlier request"), priorReply, user("Private request")];
@@ -353,36 +361,59 @@ it("starts opted-out turns and their steers without Claude Code session persiste
 		{ type: "assistant", message: { content: [{ type: "tool_use", id: "private-echo", name: "mcp__custom-tools__echo", input: {} }] } },
 	]);
 	const launches = [];
+	let server;
 	__testSetSdkQueryFactory(({ prompt, options }) => {
 		launches.push({ prompt, persistSession: options.persistSession, resume: options.resume });
-		return launches.length === 1 ? child.query : answerSdkQuery("Steer answered", "offline-private-steer");
+		if (launches.length > 1) return answerSdkQuery("Extra query", "offline-extra");
+		server = options.mcpServers["custom-tools"].instance;
+		return child.query;
 	});
 	t.after(() => __testSetSdkQueryFactory());
+	const client = new Client({ name: "bridge-persistence-test", version: "1" });
 	try {
 		await session.start();
-		const first = await session.provider.streamSimple(model, piContext({ messages, tools }), noPersistence).result();
+		const first = await session.provider.streamSimple(model, piContext({ messages, tools }), {
+			...options, persistSession: false, signal: abortController.signal,
+		}).result();
 		assert.equal(first.stopReason, "toolUse");
 		await child.record.entered;
 		assert.deepEqual(launches, [{ prompt: "Private request", persistSession: false, resume: undefined }]);
 		assert.equal(existsSync(join(cwd, "projects")), false, "no import of existing messages to Claude Code");
 
+		const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+		await server.connect(serverTransport);
+		await client.connect(clientTransport);
+		const mcpResult = client.callTool({ name: "echo", arguments: {} }, undefined, { timeout: 1000 });
+		void mcpResult.then(
+			() => child.release([{ type: "result", subtype: "success", result: "First answer" }]),
+			() => child.release(),
+		);
+		const lane = runInRequestLane(sessionId, ctx);
+		assert.equal(await waitFor(() => lane.pendingToolCalls.has("private-echo")), true);
+
 		const toolResult = {
 			role: "toolResult", toolCallId: "private-echo", toolName: "echo", timestamp: 1, isError: false,
 			content: [{ type: "text", text: "Echo result" }],
 		};
-		const steerContext = piContext({ messages: [...messages, first, toolResult, user("Private steer")], tools });
-		const mismatched = await session.provider.streamSimple(model, steerContext, options).result();
-		assert.equal(mismatched.stopReason, "error");
-		const steer = session.provider.streamSimple(model, steerContext, noPersistence);
-		child.release([{ type: "result", subtype: "success", result: "First answer" }]);
-		assert.equal((await steer.result()).stopReason, "stop");
-		assert.deepEqual(launches, [
-			{ prompt: "Private request", persistSession: false, resume: undefined },
-			{ prompt: "Private steer", persistSession: false, resume: undefined },
-		]);
+		const callbackContext = piContext({ messages: [...messages, first, toolResult, ...(steer ? [user("Private steer")] : [])], tools });
+		const callback = session.provider.streamSimple(model, callbackContext, {
+			...options, ...(persistSession === undefined ? {} : { persistSession }),
+		});
+		const [reply, received] = await Promise.all([callback.result(), mcpResult]);
+		assert.equal(reply.stopReason, rejects ? "error" : "stop");
+		assert.equal(received.isError === true, rejects);
+		if (!rejects) assert.deepEqual(received.content, toolResult.content);
+		assert.equal(child.record.interruptions, rejects ? 1 : 0);
+		assert.equal(await waitFor(() => lane.activeQuery === null), true);
+		assert.equal(lane.pendingToolCalls.size, 0);
+		assert.equal(launches.length, 1);
+		assert.equal(existsSync(join(cwd, "projects")), false);
 		assert.equal(runInRequestLane(sessionId, getSharedSession), null, "the SDK's ephemeral id is never saved");
 	} finally {
+		abortController.abort();
 		child.release();
+		await client.close();
+		await server?.close();
 		await session.stop();
 	}
 }));

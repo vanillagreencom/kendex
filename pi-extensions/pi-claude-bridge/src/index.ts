@@ -177,7 +177,13 @@ interface HistoryRestartState {
 }
 
 export type ClaudeBridgeStreamOptions = SimpleStreamOptions & {
-	/** Disable Claude Code session history for this turn. Omission keeps the SDK default. */
+	/**
+	 * Pass false to start a fresh Claude Code session with only the pending
+	 * user messages. The bridge skips history import and Claude Code saves no
+	 * session for this turn. Deferred steers require a resumable session.
+	 * Omission keeps the SDK default. A later persistent turn can save text
+	 * the caller includes again in its transcript.
+	 */
 	persistSession?: boolean;
 };
 
@@ -186,7 +192,8 @@ type BridgeStreamOptions = ClaudeBridgeStreamOptions & {
 	[HISTORY_RESTART_KEY]?: HistoryRestartState;
 };
 
-const nonPersistentQueries = new WeakSet<QueryContext>();
+const activeTurnStops = new WeakMap<QueryContext, { nonPersistent: boolean; abort: () => void }>();
+const NON_PERSISTENT_STEER_ERROR = "Claude bridge cannot steer a turn with session persistence disabled. Submit a new request.";
 
 // Pi doesn't pass tool results directly — it appends them to the context and calls
 // the provider again. Thin wrapper over extract-tool-results.js that adds per-turn
@@ -777,14 +784,25 @@ function streamClaudeAgentSdkInLane(
 		}
 		// User input has its own persistence requirement. A tool-result callback
 		// with no explicit option continues the query that already ran the tool.
-		const persistenceMismatch = (options?.persistSession === false) !== nonPersistentQueries.has(queryCtx);
-		if (persistenceMismatch && (lastMsgRole === "user" || options?.persistSession !== undefined)) {
-			const error = failedTurnOutput(model, "error", "Claude bridge is running a query with different session persistence. Retry after it finishes or use a separate sessionId.");
-			queueMicrotask(() => {
-				stream.push({ type: "error", reason: "error", error });
-				stream.end();
-			});
-			return stream;
+		const activeTurn = activeTurnStops.get(queryCtx);
+		if (activeTurn) {
+			const hasUserInput = lastMsgRole === "user";
+			const checksPersistence = hasUserInput || options?.persistSession !== undefined;
+			const persistenceMismatch = checksPersistence && (options?.persistSession === false) !== activeTurn.nonPersistent;
+			if (persistenceMismatch || (hasUserInput && activeTurn.nonPersistent)) {
+				// A single Pi callback can carry both a steer and a completed
+				// tool result. Interruption releases SDK handlers waiting on it.
+				activeTurn.abort();
+				const refusal = persistenceMismatch
+					? "Claude bridge is running a query with different session persistence. Submit a new request or use a separate sessionId."
+					: NON_PERSISTENT_STEER_ERROR;
+				const error = failedTurnOutput(model, "error", refusal);
+				queueMicrotask(() => {
+					stream.push({ type: "error", reason: "error", error });
+					stream.end();
+				});
+				return stream;
+			}
 		}
 		if (queryCtx.piHistoryReplaced) {
 			// Pi compacted or navigated this conversation while the query ran, so the
@@ -1176,8 +1194,6 @@ function startClaudeQuery({
 	ctx().piHistoryReplaced = false;
 	ctx().reportedHistoryRestartDecline = false;
 	const nonPersistent = options?.persistSession === false;
-	if (nonPersistent) nonPersistentQueries.add(ctx());
-	else nonPersistentQueries.delete(ctx());
 	// A detached query leaves the shared record alone, including during Pi
 	// callbacks and teardown. Foreign conversations are classified during sync.
 	ctx().detachedFromSharedSession = isReentrant || nonPersistent;
@@ -1532,6 +1548,7 @@ function startClaudeQuery({
 	// AbortSignal listeners run in the aborter's context. Keep this request's
 	// lane and transcript owner when handling its interruption.
 	const onAbort = AsyncResource.bind(() => {
+		if (wasAborted) return;
 		wasAborted = true;
 		abortCtx.abortedQueryTeardown = teardownDone;
 		// Prevent stale deferred messages from being replayed by parent on pop
@@ -1575,6 +1592,7 @@ function startClaudeQuery({
 		}
 		endCurrentStream(abortCtx, { type: "error", reason: aborted ? "aborted" : "error", error: abortCtx.turnOutput! });
 	};
+	activeTurnStops.set(abortCtx, { nonPersistent, abort: onAbort });
 	if (options?.signal) {
 		if (options.signal.aborted) onAbort();
 		else options.signal.addEventListener("abort", onAbort, { once: true });
@@ -1667,15 +1685,13 @@ function startClaudeQuery({
 
 					// A foreign one-shot has no claim on the shared record: its steers
 					// continue ITS OWN child session, never --resume the parent's.
-					// The SDK's persistSession contract makes these sessions non-resumable.
-					// https://code.claude.com/docs/en/agent-sdk/typescript#options
-					// Send the steer as a fresh prompt with the same persistence policy.
 					const resumeId = nonPersistent ? undefined : foreignContext ? capturedSessionId : getSharedSession()?.sessionId;
-					if (!resumeId && !nonPersistent) {
+					if (!resumeId) {
 						debug(`WARNING: no session to resume for deferred message, dropping`);
 						// No record survives here (no session id), so the next turn
 						// rebuilds from Pi history anyway — but the drop is still diagnosed.
 						dropDeferredUserMessages("continuation-no-resume-id", steer);
+						if (nonPersistent) surfaceFailure({ message: NON_PERSISTENT_STEER_ERROR });
 						break;
 					}
 
@@ -1698,12 +1714,12 @@ function startClaudeQuery({
 						if ((pending && inventory === undefined) || abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
 						const scope = resolveReplayConnectors(inventory, withConnectorScope !== undefined);
 						const scoped = withConnectorScope ? withConnectorScope(scope) : built;
-						const contOptions = { ...scoped.queryOptions, ...(resumeId ? { resume: resumeId } : {}), ...makeCliDebugOptions("continuation") };
+						const contOptions = { ...scoped.queryOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
 						// Replay image blocks as blocks rather than plain text.
 						const attempt = startScopedQuery(steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, contOptions, scope);
 						contQuery = attempt.query;
 						abortCtx.activeQuery = contQuery;
-						debug(`provider: continuation query, model=${queryModel.id}, resume=${resumeId?.slice(0, 8) ?? "none"}, account=${account?.label ?? "legacy"}, prompt ${describePrompt(steer.text, steer.blocks)}`);
+						debug(`provider: continuation query, model=${queryModel.id}, resume=${resumeId.slice(0, 8)}, account=${account?.label ?? "legacy"}, prompt ${describePrompt(steer.text, steer.blocks)}`);
 
 						const continuation = await consumeAttempt(attempt);
 						// Superseded: the restart killed this attempt, so its end is not
@@ -1804,6 +1820,7 @@ function startClaudeQuery({
 			surfaceFailure(failure, Boolean(options?.signal?.aborted));
 		})
 		.finally(() => {
+			activeTurnStops.delete(abortCtx);
 			if (options?.signal) options.signal.removeEventListener("abort", onAbort);
 			const cause = toolCallDrainCause({ wasAborted, signalAborted: options?.signal?.aborted, streamIdleTimedOut });
 			teardownQuery(abortCtx, sdkQuery, cause, cwd, isReentrant);
