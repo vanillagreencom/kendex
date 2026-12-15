@@ -1,0 +1,1 @@
+- Fork edited Pi reviewers that used the old implicit role rules and Pi planners that used the old default model when Kendex can verify their previous render. The fork keeps verified tool restrictions still present in the edit.
