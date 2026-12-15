@@ -2,7 +2,7 @@
 
 `subagent` delegates work to an agent from the selected inventory. Project scope loads the nearest `<project>/.pi/agents` plus `<project>/.claude/agents`; user scope loads `~/.pi/agent/agents` plus `~/.claude/agents`. Agents with `pane: true` run in visible persistent tmux panes and survive across turns, or headless where no tmux server answers; others run as resumable bg agents. Child tools default to the parent's active tools minus the agent's `deny-tools:`.
 
-`delegate_subagent` is the restricted variant that child agents can call without gaining full orchestration controls. It only runs in child Pi processes (those launched with `PI_SUBAGENT_CHILD_AGENT` set), only accepts a single `{ agent, task, cwd? }`, and only targets agents listed in the caller's `allowed-subagents:` frontmatter. Pane targets, parallel/chain modes, session reuse, and the `agentScope` knob are all rejected.
+Child agents can use `delegate_subagent` for restricted delegation. Only the root Pi session can call `subagent`, `get_subagent_result`, `steer_subagent`, or `stop_subagent`. `delegate_subagent` only runs in child Pi processes (those launched with `PI_SUBAGENT_CHILD_AGENT` set), only accepts a single `{ agent, task, cwd? }`, and only targets agents listed in the caller's `allowed-subagents:` frontmatter. Pane targets, parallel/chain modes, session reuse, and the `agentScope` knob are all rejected.
 
 Use when:
 
