@@ -217,6 +217,7 @@ fn assessed_desired_pass<'a>(
     options: &PlanOptions,
     commands: CommandAssessment,
     retained_pi_aliases: &BTreeSet<String>,
+    pi_targets: Option<&BTreeSet<String>>,
 ) -> Result<(
     std::borrow::Cow<'a, Manifest>,
     desired::DesiredState,
@@ -226,8 +227,15 @@ fn assessed_desired_pass<'a>(
     // manifest any write this plan carries is built from. A single-package
     // update reads from a copy with every other follower pinned at its
     // installed commit — the pins steer this pass and never reach the file.
-    let (manifest, mut state, held) =
-        desired_pass_with_pi_aliases(env, scope, declared, lock, options, retained_pi_aliases)?;
+    let (manifest, mut state, held) = desired_pass_with_pi_aliases(
+        env,
+        scope,
+        declared,
+        lock,
+        options,
+        retained_pi_aliases,
+        pi_targets,
+    )?;
     commands.apply(&mut state);
     if lock_base.version == 11 {
         state.notes.push(
@@ -263,7 +271,7 @@ fn plan_scope_with_lock_base(
     // Identity first: derived paths and the scope lock key off canonical.
     let scope = &scope.canonical();
     manifest::refuse_output_styles(env, scope, declared.output_styles.len())?;
-    let assess = |retained_pi_aliases: &BTreeSet<String>| {
+    let assess = |retained_pi_aliases: &BTreeSet<String>, pi_targets: Option<&BTreeSet<String>>| {
         assessed_desired_pass(
             env,
             scope,
@@ -273,9 +281,11 @@ fn plan_scope_with_lock_base(
             options,
             commands,
             retained_pi_aliases,
+            pi_targets,
         )
     };
-    let assessed = assess(&BTreeSet::new())?;
+    let mut assessed = assess(&BTreeSet::new(), None)?;
+    let assumed_pi_targets = std::mem::take(&mut assessed.1.pi_delegate_targets);
     let aliases = PiAliasCandidates::new(env, scope, declared, lock, &assessed.1);
     let plan = |assessed| {
         plan_assessed_scope(
@@ -290,13 +300,22 @@ fn plan_scope_with_lock_base(
         )
     };
     let (draft, orphans) = plan(assessed)?;
-    let retained = aliases.preserved_spellings(&orphans);
-    if retained.is_empty() {
+    let retained = aliases.retained_targets(&orphans);
+    let spellings: BTreeSet<_> = retained.union(&aliases.live_literals).cloned().collect();
+    if spellings.is_empty() && assumed_pi_targets.is_empty() {
+        return Ok(draft);
+    }
+    let pi_targets = planned_pi_targets(env, scope, &draft, &assumed_pi_targets, &spellings);
+    if spellings.is_empty()
+        && assumed_pi_targets
+            .iter()
+            .all(|(name, assumed)| pi_targets.contains(name) == *assumed)
+    {
         return Ok(draft);
     }
     // The same callers anchor the same recorded dependencies in both
     // passes. Alias-only byte differences cannot release their edit holds.
-    let (settled, _) = plan(assess(&retained)?)?;
+    let (settled, _) = plan(assess(&spellings, Some(&pi_targets))?)?;
     Ok(settled)
 }
 
@@ -372,45 +391,110 @@ impl<'a> PiAliasCandidates<'a> {
             .collect()
     }
 
-    fn preserved_spellings(&self, orphans: &BTreeSet<String>) -> BTreeSet<String> {
+    fn retained_targets(&self, orphans: &BTreeSet<String>) -> BTreeSet<String> {
         self.targets
             .iter()
             .filter(|(_, key)| orphans.contains(*key))
             .map(|(&name, _)| name.to_owned())
-            .chain(self.live_literals.iter().cloned())
             .collect()
     }
 }
 
-/// The Pi agent loader uses the frontmatter name and description, and its
-/// delegate tool selects background agents only.
-fn discoverable_pi_delegate(env: &Env, scope: &Scope, entry: &crate::lock::LockEntry) -> bool {
-    if !entry.enabled {
-        return false;
+/// The target set follows the plan's actual output. A refused render has
+/// no enabled record, and an edited target that remains uses its disk bytes.
+fn planned_pi_targets(
+    env: &Env,
+    scope: &Scope,
+    report: &EngineReport,
+    assumed: &BTreeMap<String, bool>,
+    spellings: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    use crate::apply::Op;
+    use std::path::Path;
+
+    enum Written<'a> {
+        Bytes(&'a [u8]),
+        Rename(&'a Path),
+        Trash,
     }
+
+    let planned: BTreeMap<&Path, _> = report
+        .plan
+        .ops
+        .iter()
+        .filter_map(|planned| match &planned.op {
+            Op::WriteFile { path, bytes, .. } => Some((path.as_path(), Written::Bytes(bytes))),
+            Op::Rename { from, to, .. } => Some((to.as_path(), Written::Rename(from))),
+            Op::Trash { path, .. } => Some((path.as_path(), Written::Trash)),
+            _ => None,
+        })
+        .collect();
+    report
+        .record
+        .entries
+        .values()
+        .filter_map(|entry| {
+            if entry.harness != HarnessId::Pi || entry.kind != ItemKind::Agent || !entry.enabled {
+                return None;
+            }
+            let name = crate::harness::rendered_name(HarnessId::Pi, &entry.name);
+            if !assumed.contains_key(&name) && !spellings.contains(&name) {
+                return None;
+            }
+            pi_delegate_files(env, scope, entry)
+                .any(|path| match planned.get(path.as_path()) {
+                    Some(Written::Bytes(bytes)) => {
+                        std::str::from_utf8(bytes).is_ok_and(|text| pi_delegate_text(text, &name))
+                    }
+                    Some(Written::Rename(from)) => pi_delegate_on_disk(from, &name),
+                    Some(Written::Trash) => false,
+                    None => pi_delegate_on_disk(&path, &name),
+                })
+                .then_some(name)
+        })
+        .collect()
+}
+
+fn pi_delegate_files(
+    env: &Env,
+    scope: &Scope,
+    entry: &crate::lock::LockEntry,
+) -> impl Iterator<Item = std::path::PathBuf> {
     owned::installed(env, scope, entry)
         .files
-        .iter()
-        .any(|path| {
-            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("md") {
-                return false;
-            }
-            std::fs::read_to_string(path).is_ok_and(|text| {
-                crate::frontmatter::split(&text)
-                    .and_then(|(yaml, _)| crate::frontmatter::parse(yaml))
-                    .is_ok_and(|map| {
-                        let scalar = |key| map.get(key).and_then(crate::frontmatter::Value::as_str);
-                        let pane = scalar("pane").or_else(|| scalar("persistentPane"));
-                        scalar("name").is_some_and(|name| name.trim() == entry.name)
-                            && scalar("description")
-                                .is_some_and(|description| !description.trim().is_empty())
-                            && !pane.is_some_and(|value| {
-                                ["true", "yes", "1", "pane"]
-                                    .iter()
-                                    .any(|enabled| value.trim().eq_ignore_ascii_case(enabled))
-                            })
-                    })
-            })
+        .into_iter()
+        .filter(|path| path.extension().and_then(std::ffi::OsStr::to_str) == Some("md"))
+}
+
+fn discoverable_pi_delegate(env: &Env, scope: &Scope, entry: &crate::lock::LockEntry) -> bool {
+    entry.enabled
+        && entry.kind == ItemKind::Agent
+        && entry.harness == HarnessId::Pi
+        && pi_delegate_files(env, scope, entry).any(|path| {
+            let name = crate::harness::rendered_name(HarnessId::Pi, &entry.name);
+            pi_delegate_on_disk(&path, &name)
+        })
+}
+
+fn pi_delegate_on_disk(path: &std::path::Path, name: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| pi_delegate_text(&text, name))
+}
+
+/// Pi's delegate tool uses the declared name and can launch background
+/// agents only. The loader also requires a description.
+fn pi_delegate_text(text: &str, name: &str) -> bool {
+    crate::frontmatter::split(text)
+        .and_then(|(yaml, _)| crate::frontmatter::parse(yaml))
+        .is_ok_and(|map| {
+            let scalar = |key| map.get(key).and_then(crate::frontmatter::Value::as_str);
+            let pane = scalar("pane").or_else(|| scalar("persistentPane"));
+            scalar("name").is_some_and(|declared| declared.trim() == name)
+                && scalar("description").is_some_and(|description| !description.trim().is_empty())
+                && !pane.is_some_and(|value| {
+                    ["true", "yes", "1", "pane"]
+                        .iter()
+                        .any(|enabled| value.trim().eq_ignore_ascii_case(enabled))
+                })
         })
 }
 
@@ -870,14 +954,10 @@ fn plan_scope_files(
     let (scope_notes, settings_drift, removed) =
         plan_project_files(env, scope, lock, state, options, ops, saved_settings)?;
     drift.extend(settings_drift);
-    // The shims a project owes its instruction files, read off the
-    // harness list the manifest declares: committed files, never lock
-    // entries, so they are planned beside the settings file rather than
-    // through the item model. The record keeps only the keyed ones.
     let (instruction_shims, shim_drift) = instruction_shims::plan_instruction_shims(
         env,
         scope,
-        &manifest.install.harnesses,
+        &manifest.install,
         shims,
         ops,
         config_edits,
@@ -1036,7 +1116,7 @@ fn desired_pass<'a>(
     desired::DesiredState,
     Vec<HeldPin>,
 )> {
-    desired_pass_with_pi_aliases(env, scope, declared, lock, options, &BTreeSet::new())
+    desired_pass_with_pi_aliases(env, scope, declared, lock, options, &BTreeSet::new(), None)
 }
 
 fn desired_pass_with_pi_aliases<'a>(
@@ -1046,6 +1126,7 @@ fn desired_pass_with_pi_aliases<'a>(
     lock: &Lock,
     options: &PlanOptions,
     retained_pi_aliases: &BTreeSet<String>,
+    pi_targets: Option<&BTreeSet<String>>,
 ) -> Result<(
     std::borrow::Cow<'a, Manifest>,
     desired::DesiredState,
@@ -1067,6 +1148,7 @@ fn desired_pass_with_pi_aliases<'a>(
         options.judge_pins,
         options.prune_retired,
         options.removal_filter.as_deref(),
+        pi_targets,
     )?;
     // Keep the original declarations' label ownership for the settings
     // write. The render contributes notices for its own catalog rewrites.
@@ -1112,8 +1194,7 @@ fn fresh_lock(
             .collect(),
         sources: readings.source_revisions(lock),
         bundles: readings.bundle_revisions(lock),
-        // Carried until the shim pass settles them: the record of a write
-        // stands until a pass takes the write back.
+        // The shim pass carries attribution while the declaration stays.
         shims: lock.shims.clone(),
         claude_project_default: lock.claude_project_default,
     };

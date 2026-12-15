@@ -1,4 +1,4 @@
-//! Pi role defaults use the consumer's expanded agent declarations.
+//! Pi delegate declarations use the consumer's expanded agent installations.
 
 use std::fs;
 
@@ -10,47 +10,37 @@ use kendex_core::model::{HarnessId, ItemKind, Scope};
 
 #[test]
 #[allow(clippy::unwrap_used, clippy::too_many_lines)]
-fn pi_engineer_defaults_only_delegate_to_installed_agents() {
+fn pi_delegation_resolves_only_enabled_installs_on_its_harness() {
+    let policy = "[role-policy.pi.engineer]\nallowed-subagents = ['scout']\n";
+    let installed = "[agents.scout]\nsource = 'cat'\n";
     for (declaration, catalog_policy, override_value, expected) in [
-        ("", "", "", None),
-        ("[agents.scout]\nsource = 'cat'\n", "", "", Some("scout")),
-        ("[bundles.team]\nsource = 'cat'\n", "", "", Some("scout")),
+        (installed, "", "", None),
+        (installed, policy, "", Some("scout")),
+        (
+            "[bundles.team]\nsource = 'cat'\n",
+            policy,
+            "",
+            Some("scout"),
+        ),
         (
             "[agents.scout]\nsource = 'cat'\nenabled = false\n",
-            "",
+            policy,
             "",
             None,
         ),
         (
             "[agents.scout]\nsource = 'cat'\nharnesses = ['claude']\n",
-            "",
+            policy,
             "",
             None,
         ),
         (
-            "",
-            "",
+            installed,
+            policy,
             "allowed-subagents = ['probe', 'scout']",
-            Some("probe, scout"),
+            Some("scout"),
         ),
-        (
-            "[agents.scout]\nsource = 'cat'\n",
-            "",
-            "allowed-subagents = []",
-            None,
-        ),
-        (
-            "",
-            "[role-policy.pi.engineer]\nallowed-subagents = ['probe']\n",
-            "",
-            Some("probe"),
-        ),
-        (
-            "[agents.scout]\nsource = 'cat'\n",
-            "[role-policy]\n",
-            "",
-            None,
-        ),
+        (installed, policy, "allowed-subagents = []", None),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let home = rooted(&tmp);
@@ -103,7 +93,10 @@ fn pi_engineer_defaults_only_delegate_to_installed_agents() {
                     .and_then(|value| value.as_str()),
                 expected
             );
-            let denies = frontmatter.get("deny-tools").unwrap().as_str().unwrap();
+            let denies = frontmatter
+                .get("deny-tools")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
             assert_eq!(
                 denies.split(", ").any(|tool| tool == "delegate_subagent"),
                 expected.is_none()

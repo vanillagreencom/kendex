@@ -508,6 +508,16 @@ enum AgentCatalog {
 /// whatever the scope's own manifest adds beneath the declaration.
 #[allow(clippy::unwrap_used)]
 fn agent_world(harnesses: &str, agent: &str, catalog: &str, project: &str) -> World {
+    agent_world_with_delegates(harnesses, agent, catalog, project, &[])
+}
+
+fn agent_world_with_delegates(
+    harnesses: &str,
+    agent: &str,
+    catalog: &str,
+    project: &str,
+    delegates: &[&str],
+) -> World {
     agent_world_from(
         world(),
         harnesses,
@@ -515,6 +525,7 @@ fn agent_world(harnesses: &str, agent: &str, catalog: &str, project: &str) -> Wo
         catalog,
         project,
         AgentCatalog::Remote,
+        delegates,
     )
 }
 
@@ -522,6 +533,17 @@ fn agent_world(harnesses: &str, agent: &str, catalog: &str, project: &str) -> Wo
 /// Each row keeps its own source and installation without cloning Git.
 #[allow(clippy::unwrap_used)]
 fn local_agent_world(harnesses: &str, agent: &str, catalog: &str, project: &str) -> World {
+    local_agent_world_with_delegates(harnesses, agent, catalog, project, &[])
+}
+
+#[allow(clippy::unwrap_used)]
+fn local_agent_world_with_delegates(
+    harnesses: &str,
+    agent: &str,
+    catalog: &str,
+    project: &str,
+    delegates: &[&str],
+) -> World {
     let tmp = tempfile::tempdir().unwrap();
     let home = rooted(&tmp);
     agent_world_from(
@@ -531,6 +553,7 @@ fn local_agent_world(harnesses: &str, agent: &str, catalog: &str, project: &str)
         catalog,
         project,
         AgentCatalog::Local,
+        delegates,
     )
 }
 
@@ -542,11 +565,19 @@ fn agent_world_from(
     catalog: &str,
     project: &str,
     origin: AgentCatalog,
+    delegates: &[&str],
 ) -> World {
     let agents = w.upstream.join("agents");
     fs::create_dir_all(&agents).unwrap();
     fs::write(agents.join("rev.md"), agent).unwrap();
     fs::write(w.upstream.join("kendex.toml"), catalog).unwrap();
+    let mut project = project.to_owned();
+    for delegate in delegates {
+        write_agent(&w.upstream, delegate, "Delegate body.");
+        project.push_str(&format!(
+            "\n[agents.{delegate}]\nsource = 'cat'\nharnesses = ['pi']\n"
+        ));
+    }
     let source = match origin {
         AgentCatalog::Remote => {
             commit(&w.upstream, "one");
@@ -598,6 +629,20 @@ fn edit_line(path: &std::path::Path, from: &str, to: &str) {
     let text = fs::read_to_string(path).unwrap();
     assert!(text.contains(from), "{from} is not in {text}");
     fs::write(path, text.replace(from, to)).unwrap();
+}
+
+#[allow(clippy::unwrap_used)]
+fn record_previous_agent_render(w: &World, path: &std::path::Path, harness: HarnessId) {
+    let path_to_lock = lock_path(&w.env, &w.scope);
+    let mut lock = load_lock(&path_to_lock).unwrap();
+    let key = kendex_core::lock::entry_key(ItemKind::Agent, "rev", harness);
+    lock.entries.get_mut(&key).unwrap().rendered_hash = Some(
+        kendex_core::hash::RenderedIdentity::from_path(path, true)
+            .unwrap()
+            .exact()
+            .to_owned(),
+    );
+    kendex_core::lock::save(&path_to_lock, &lock).unwrap();
 }
 
 #[allow(clippy::unwrap_used)]

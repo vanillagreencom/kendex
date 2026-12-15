@@ -490,11 +490,15 @@ fn nothing_is_recorded_while_the_pass_would_also_rewrite_the_manifest() {
     let mut record = kendex_core::lock::load(&lock_path).unwrap();
     record.entries.retain(|_, entry| entry.name == "scout");
     kendex_core::lock::save(&lock_path, &record).unwrap();
-    // Upstream gains a skill the agent's name claims, so the next pass
-    // merges it into kendex.toml.
+    // A new upstream assignment gives the next pass a manifest write
+    // alongside the copies it would otherwise record.
     write_at(
         w.home.join("catalog/skills/scout-eyes/SKILL.md"),
         "---\nname: scout-eyes\ndescription: sees far\n---\nUpstream.\n",
+    );
+    write_at(
+        w.home.join("catalog/kendex.toml"),
+        "is_source_catalog = true\n[agent-skills]\nscout = [\"scout-eyes\"]\n",
     );
     let planned = plan_apply(&w.env, &w.scope, &PlanOptions::current()).unwrap();
     assert!(

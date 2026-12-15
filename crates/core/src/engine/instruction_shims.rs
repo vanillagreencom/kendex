@@ -2,8 +2,8 @@
 //! harness that does not read them natively: instruction shims.
 //!
 //! Gemini reads whichever file names its `context.fileName` setting lists,
-//! so the project's Gemini settings name `AGENTS.md` beside its default.
-//! The install record keeps this key ([`crate::lock::Lock::shims`]).
+//! so projects can declare that their settings name `AGENTS.md` beside
+//! its default. The install record tracks edits for inventory attribution.
 //!
 //! Claude Code reads `AGENTS.md` natively. Its former whole-file shims stay
 //! with the project for sessions that still need imports, without a generated
@@ -14,7 +14,6 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 mod observe;
-mod retire;
 use observe::{agents_files, gemini_edit, gemini_standing, old_link};
 
 use super::removal::trash;
@@ -23,6 +22,7 @@ use crate::apply::{Description, PlannedOp};
 use crate::env::Env;
 use crate::error::Result;
 use crate::lock::KeyedShim;
+use crate::manifest::InstallDefaults;
 use crate::model::{HarnessId, ItemKind, Scope};
 
 /// The whole content of a Claude Code shim: one import, one newline.
@@ -64,6 +64,7 @@ pub struct ShimStanding {
     pub name: String,
     pub harness: HarnessId,
     pub state: ShimState,
+    generated: bool,
 }
 
 impl ShimStanding {
@@ -100,15 +101,10 @@ impl ShimStanding {
         })
     }
 
-    /// Whether the position stands as the shim the plan keeps: in sync, or
-    /// to be written or edited this pass. What the inventory lists and the
-    /// install record keeps; every other state leaves the position to the
-    /// person or to a later pass.
+    /// An edit the inventory lists. An already-satisfied setting has no
+    /// generated position unless the previous install record lists it.
     pub(crate) fn kept(&self) -> bool {
-        match self.state {
-            ShimState::InSync | ShimState::Missing | ShimState::Stale => true,
-            ShimState::OldLink | ShimState::Refused(_) => false,
-        }
+        self.generated
     }
 
     /// The position this shim occupies, with how much of it kendex owns:
@@ -158,19 +154,18 @@ impl ShimStanding {
 }
 
 /// Every shim the scope owes, as it stands on disk. Project scope only:
-/// nothing global has an `AGENTS.md`. Only Gemini needs a shim; the old
-/// Claude link is observed independently of the harness list.
-pub fn observe(env: &Env, scope: &Scope, harnesses: &[HarnessId]) -> Result<Vec<ShimStanding>> {
+/// nothing global has an `AGENTS.md`. The old Claude link is observed
+/// independently of the Gemini context declaration.
+pub fn observe(env: &Env, scope: &Scope, gemini_context: bool) -> Result<Vec<ShimStanding>> {
     let Scope::Project { root } = scope else {
         return Ok(Vec::new());
     };
-    let gemini = harnesses.contains(&HarnessId::Gemini);
     let agents = agents_files(root)?;
     let mut standings = Vec::new();
     if let Some(old) = old_link(root, &agents)? {
         standings.push(old);
     }
-    if gemini && agents.iter().any(|path| path == &root.join(AGENTS_FILE)) {
+    if gemini_context && agents.iter().any(|path| path == &root.join(AGENTS_FILE)) {
         standings.push(gemini_standing(env, scope, root)?);
     }
     Ok(standings)
@@ -188,8 +183,8 @@ pub(crate) fn keyed_position(env: &Env, scope: &Scope, shim: KeyedShim) -> PathB
 /// inventory beside it lists. The inventory seeds a record written before
 /// [`crate::lock::Lock::shims`], or again by a build that drops it. `listed`
 /// reads that inventory, and runs only where the record lacks a shim.
-/// The retirement reads the record and inventory on disk; the commit offer
-/// reads both at `HEAD`.
+/// The commit offer reads both at `HEAD` to exclude shared settings from
+/// whole-file commits and restores.
 pub(crate) fn recorded_shims(
     env: &Env,
     scope: &Scope,
@@ -210,36 +205,39 @@ pub(crate) fn recorded_shims(
     Ok(shims)
 }
 
-/// Plan Gemini's settings edit and the retirement of the old Claude link.
-/// Gemini's shim retires when its harness leaves the list.
-///
-/// `shims`, the keyed shims the record holds, loses each one this pass
-/// takes back and gains each one the plan keeps. A key already naming
-/// `AGENTS.md` while Gemini is installed is recorded as the shim, so an
-/// install from before the record was kept is recorded on the next pass,
-/// in a project with no inventory too; a value the person set by hand
-/// before Gemini was installed reads the same as the one kendex wrote.
+/// Plan the declared Gemini settings edit and retire the old Claude link.
+/// The shim record and inventory cannot prove who wrote a context value.
+/// On opt-out, release the record and leave the settings file alone.
 ///
 /// Every standing comes back too, in sync ones included: `verify` reports
 /// each shim as a row, which the drift rows alone cannot carry.
 pub(super) fn plan_instruction_shims(
     env: &Env,
     scope: &Scope,
-    harnesses: &[HarnessId],
+    install: &InstallDefaults,
     shims: &mut BTreeSet<KeyedShim>,
     ops: &mut Vec<PlannedOp>,
     config_edits: &mut super::config_edits::ConfigEditPlan,
 ) -> Result<(Vec<ShimStanding>, Vec<DriftRow>)> {
-    let standings = observe(env, scope, harnesses)?;
-    let mut drift = retire::retire(env, scope, harnesses, shims, config_edits)?;
-    shims.extend(
-        standings
-            .iter()
-            .filter(|shim| shim.kept())
-            .filter_map(ShimStanding::keyed),
-    );
-    for shim in &standings {
+    let gemini_context =
+        install.harnesses.contains(&HarnessId::Gemini) && install.gemini_agents_context;
+    let mut standings = observe(env, scope, gemini_context)?;
+    let mut drift = Vec::new();
+    if !gemini_context {
+        shims.remove(&KeyedShim::GeminiContextFile);
+    }
+    for shim in &mut standings {
         let detail = shim.problem();
+        if let Some(key) = shim.keyed() {
+            match shim.state {
+                ShimState::Missing | ShimState::Stale => {
+                    shims.insert(key);
+                    shim.generated = true;
+                }
+                ShimState::InSync => shim.generated = shims.contains(&key),
+                ShimState::Refused(_) | ShimState::OldLink => {}
+            }
+        }
         match &shim.state {
             ShimState::InSync => {}
             ShimState::Missing => {

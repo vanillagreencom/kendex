@@ -134,20 +134,13 @@ pub(super) fn old_link(root: &Path, agents: &[PathBuf]) -> Result<Option<ShimSta
         path: link,
         harness: HarnessId::Claude,
         state: ShimState::OldLink,
+        generated: false,
     }))
 }
 
 /// The edit the Gemini shim is: `context.fileName` names `AGENTS.md`.
 pub(super) fn gemini_edit() -> ConfigEdit {
     ConfigEdit::GeminiAddContextFile {
-        name: AGENTS_FILE.to_owned(),
-    }
-}
-
-/// The edit that takes the Gemini shim back: `context.fileName` no longer
-/// names `AGENTS.md` where the shim's edit is all it holds.
-pub(super) fn gemini_retirement() -> ConfigEdit {
-    ConfigEdit::GeminiRemoveContextFile {
         name: AGENTS_FILE.to_owned(),
     }
 }
@@ -160,6 +153,7 @@ pub(super) fn gemini_standing(env: &Env, scope: &Scope, root: &Path) -> Result<S
         name: name.clone(),
         harness: HarnessId::Gemini,
         state,
+        generated: false,
     };
     // Through a link, if one sits there: a person's own link at a settings
     // file is edited in place (invariant 6). A directory is nowhere a
@@ -180,10 +174,21 @@ pub(super) fn gemini_standing(env: &Env, scope: &Scope, root: &Path) -> Result<S
         Ok(current) => current,
         Err(error) => return Ok(standing(ShimState::Refused(uncomparable(&name, &error)))),
     };
-    // A file that will not parse is refused, not rewritten (invariant 10):
-    // the same idempotency check every registration makes.
+    // Only a change to the JSON value needs an edit. Reformatting a
+    // satisfied file would make the planner claim a setting it just found.
+    let unchanged = |before: &str, after: &str| {
+        let before = serde_json::from_str::<serde_json::Value>(before);
+        let after = serde_json::from_str::<serde_json::Value>(after);
+        matches!((before, after), (Ok(before), Ok(after)) if before == after)
+    };
     let state = match gemini_edit().apply(current.as_deref().unwrap_or_default()) {
-        Ok(updated) if Some(updated.as_str()) == current.as_deref() => ShimState::InSync,
+        Ok(updated)
+            if current
+                .as_deref()
+                .is_some_and(|text| unchanged(text, &updated)) =>
+        {
+            ShimState::InSync
+        }
         Ok(_) if current.is_none() => ShimState::Missing,
         Ok(_) => ShimState::Stale,
         Err(message) => ShimState::Refused(format!(

@@ -157,6 +157,11 @@ fn a_manifest_the_pass_updated_writes_no_synthetic_hold() {
     // Upstream gives the agent a skill it did not have: the addition
     // merges back into `[agent-skills]`, which is the manifest write.
     write_skill(&w.upstream, "rust-perf", "", "perf version one.");
+    fs::write(
+        w.upstream.join("kendex.toml"),
+        "[agent-skills]\nrust = ['rust-perf']\n",
+    )
+    .unwrap();
     write_skill(&w.upstream, "b", "", "b version two.");
     commit(&w.upstream, "two");
     fetch_mirrors(&w);

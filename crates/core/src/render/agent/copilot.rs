@@ -1,4 +1,4 @@
-use super::{EffectiveAgent, GENERATED_BANNER, RenderedAgent, hooks_prose, skills_prose};
+use super::{EffectiveAgent, RenderedAgent, hooks_prose, skills_prose};
 use crate::harness::models::render_model;
 use crate::model::HarnessId;
 use crate::render::permission::PermissionIntent;
@@ -14,9 +14,7 @@ use crate::render::{RenderWarning, yaml_quoted, yaml_scalar};
 /// Explicit ids and consumer-bound classes write their native model selector.
 /// The agent file's model outranks the launch's `--model`, so unbound classes
 /// and `inherit` leave the key out and use the session's model (D008).
-/// Every agent carries `include-custom-instructions: true`, because a
-/// custom agent Copilot starts as a subagent reads no AGENTS.md or CLAUDE.md
-/// without it. Every kendex agent works under its repository's rules.
+/// Copilot's subagents load repository instructions when the agent opts in.
 pub fn generate(agent: &EffectiveAgent) -> RenderedAgent {
     let source = agent.source;
     let mut warnings = Vec::new();
@@ -28,7 +26,9 @@ pub fn generate(agent: &EffectiveAgent) -> RenderedAgent {
 
     push(format!("name: {}", yaml_scalar(&source.name)));
     push(format!("description: {}", yaml_quoted(&source.description)));
-    push("include-custom-instructions: true".to_owned());
+    if let Some(include) = agent.overrides.include_custom_instructions {
+        push(format!("include-custom-instructions: {include}"));
+    }
     let model = agent.model_request();
     let resolved = render_model(
         HarnessId::Copilot,
@@ -61,7 +61,8 @@ pub fn generate(agent: &EffectiveAgent) -> RenderedAgent {
         ));
     }
 
-    let mut body = format!("---\n{fm}---\n\n{GENERATED_BANNER}\n\n");
+    let mut body = format!("---\n{fm}---\n\n");
+    agent.write_prompt_prefix(&mut body);
     if let Some(launch) = &agent.launch_instructions {
         body.push_str(&format!("## Launch Instructions\n\n{launch}\n\n"));
     }
@@ -145,7 +146,9 @@ mod tests {
     fn frontmatter_names_the_agent_and_leaves_the_model_to_the_session() {
         let source = engineer();
         let scope = Scope::Project { root: "/p".into() };
-        let rendered = generate(&effective(&source, &scope, vec![]));
+        let mut agent = effective(&source, &scope, vec![]);
+        agent.overrides.include_custom_instructions = Some(true);
+        let rendered = generate(&agent);
         assert!(
             rendered.text.starts_with(
                 "---\nname: rust\ndescription: \"Rust \\\"systems\\\" engineer\"\ninclude-custom-instructions: true\n---\n"

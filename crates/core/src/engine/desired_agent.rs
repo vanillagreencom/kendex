@@ -2,11 +2,10 @@ use crate::env::Env;
 use crate::error::Result;
 use crate::lock::entry_key;
 use crate::manifest::{CustomHook, FrontmatterOverrides, HookAgents, Manifest, Method};
-use crate::mapping::EffectiveSkills;
 use crate::model::{HarnessId, ItemKind, Scope};
 use crate::render::agent::{
     BodyPaths, EffectiveAgent, RenderedAgent, RequiredSkill, Selects, SourceAgent, file_name,
-    generate, hooks_for_agent, merge_overrides, merged_instructions, parse_source_agent, selects,
+    generate, hooks_for_agent, merged_instructions, parse_source_agent, selects,
 };
 use crate::render::validate::validate_agent;
 
@@ -20,7 +19,7 @@ use super::desired::{Artifact, Desired, DesiredState, ItemCtx, native_dir};
 /// file gives, and a plugin-registry catalog names its agent inside its plugin
 /// — a fact the catalog's own file knows nothing about. The rendering takes
 /// the installed name; the catalog keeps the one it wrote.
-fn installed_under(
+pub(super) fn installed_under(
     parsed: &crate::render::agent::SourceAgent,
     declared: &str,
     installed: &str,
@@ -155,9 +154,16 @@ pub(super) fn desired_agent(
         let installed = crate::harness::rendered_name(harness, ctx.name);
         let namespaced = installed_under(&parsed, ctx.name, &installed);
         let source_agent = namespaced.as_ref().unwrap_or(&parsed);
-        notice_overrides(ctx, state, harness, source_agent, &parsed, &skills);
         let project = gathered(ctx, &parsed, harness, &skills.effective);
-        let effective = effective_agent(ctx, source_agent, harness, &skills.upstream_now, project);
+        let effective = effective_agent(
+            ctx,
+            source_agent,
+            harness,
+            &skills.upstream_now,
+            project,
+            &mut state.pi_delegate_targets,
+        );
+        harness_notices(ctx, state, harness, source_agent, &effective.overrides);
         let path = written_at(&native, harness, ctx.name, enabled);
         let Some(rendered) = render_or_refuse(ctx, state, harness, &effective, &path) else {
             continue;
@@ -214,26 +220,6 @@ pub(super) fn written_at(
         true => native.join(&base),
         false => native.join(format!("{base}.disabled")),
     }
-}
-
-/// The advisories this harness's own overrides raise, said once per
-/// installation before anything is rendered from them.
-fn notice_overrides(
-    ctx: &ItemCtx,
-    state: &mut DesiredState,
-    harness: crate::model::HarnessId,
-    source_agent: &crate::render::agent::SourceAgent,
-    parsed: &crate::render::agent::SourceAgent,
-    skills: &EffectiveSkills,
-) {
-    let effective = effective_agent(
-        ctx,
-        source_agent,
-        harness,
-        &skills.upstream_now,
-        gathered(ctx, parsed, harness, &skills.effective),
-    );
-    harness_notices(ctx, state, harness, source_agent, &effective.overrides);
 }
 
 /// This agent for this harness, or `None` where the harness cannot express
@@ -439,27 +425,20 @@ fn effective_agent<'a>(
     harness: HarnessId,
     upstream_skills: &[String],
     project: Project<'a>,
+    pi_delegate_targets: &mut std::collections::BTreeMap<String, bool>,
 ) -> EffectiveAgent<'a> {
-    let mut overrides = merge_overrides(
-        ctx.config
-            .frontmatter
-            .get(harness.name())
-            .and_then(|by_agent| by_agent.get(ctx.name)),
-        project.frontmatter,
-    );
-    resolve_default_delegates(
+    let mut overrides = ctx
+        .config
+        .agent_overrides(harness.name(), ctx.name, project.frontmatter);
+    resolve_delegates(
         harness,
         source.role,
         ctx.config.role_policy.as_ref(),
         &mut overrides,
         |name| {
-            ctx.expansion
-                .decl_of(ItemKind::Agent, name)
-                .is_some_and(|decl| decl.enabled)
-                && ctx
-                    .expansion
-                    .harnesses(ItemKind::Agent, name)
-                    .contains(&harness)
+            let available = ctx.pi_targets.contains(name);
+            pi_delegate_targets.insert(name.to_owned(), available);
+            available
         },
     );
     let permissions = EffectiveAgent::intent(source, &overrides);
@@ -492,18 +471,24 @@ fn effective_agent<'a>(
     }
 }
 
-/// Resolve only the built-in default. Installation supplies its expanded
-/// declarations; capture supplies the install record it is reading back.
-pub(super) fn resolve_default_delegates(
+/// Both planning and capture consult Pi's installed spelling. The
+/// resolved list only affects this rendering; carry keeps the declaration.
+pub(super) fn resolve_delegates(
     harness: HarnessId,
     role: Option<crate::render::agent::Role>,
     policy: Option<&crate::render::agent::RolePolicy>,
     overrides: &mut FrontmatterOverrides,
-    installed: impl Fn(&str) -> bool,
+    mut installed: impl FnMut(&str) -> bool,
 ) {
-    if harness == HarnessId::Pi && policy.is_none() && overrides.allowed_subagents.is_none() {
-        let mut defaults = crate::render::agent::role_rule(None, harness, role);
-        defaults.allowed_subagents.retain(|name| installed(name));
-        overrides.allowed_subagents = Some(defaults.allowed_subagents);
+    if harness == HarnessId::Pi {
+        overrides
+            .allowed_subagents
+            .get_or_insert_with(|| {
+                crate::render::agent::role_rule(policy, harness, role).allowed_subagents
+            })
+            .retain_mut(|name| {
+                *name = crate::harness::rendered_name(HarnessId::Pi, name.trim());
+                installed(name)
+            });
     }
 }

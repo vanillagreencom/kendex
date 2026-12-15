@@ -1,4 +1,4 @@
-use super::{EffectiveAgent, GENERATED_BANNER, RenderedAgent, hooks_prose, skills_prose};
+use super::{EffectiveAgent, RenderedAgent, hooks_prose, skills_prose};
 use crate::harness::models::render_model;
 use crate::model::HarnessId;
 use crate::render::permission::PermissionIntent;
@@ -61,7 +61,8 @@ pub fn generate(agent: &EffectiveAgent) -> RenderedAgent {
         ));
     }
 
-    let mut body = format!("---\n{fm}---\n\n{GENERATED_BANNER}\n\n");
+    let mut body = format!("---\n{fm}---\n\n");
+    agent.write_prompt_prefix(&mut body);
     if let Some(launch) = &agent.launch_instructions {
         body.push_str(&format!("## Launch Instructions\n\n{launch}\n\n"));
     }

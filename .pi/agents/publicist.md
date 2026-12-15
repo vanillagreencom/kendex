@@ -2,7 +2,7 @@
 name: publicist
 description: "Publicist for product videos, social posts and outreach drafts, with user approval recorded before each send."
 tags: marketing, video
-deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent, question
+deny-tools: delegate_subagent, question
 model: standard:high
 effort: high
 color: purple

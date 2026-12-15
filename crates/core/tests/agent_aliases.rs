@@ -550,7 +550,7 @@ fn catalog_text_and_consumer_labels_use_their_own_provenance() {
         );
         assert_eq!(
             pi_frontmatter(&agents.join("runtime.md")).string_list("allowed-subagents"),
-            Some(vec!["generalist".to_owned()])
+            installs_pi_delegate.then(|| vec!["generalist".to_owned()])
         );
         let settings = fs::read_to_string(f.project.join("kendex.settings.toml")).unwrap();
         let settings: toml::Value = toml::from_str(&settings).unwrap();

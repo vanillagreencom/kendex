@@ -1,4 +1,4 @@
-use super::{EffectiveAgent, GENERATED_BANNER, RenderedAgent, default_pane};
+use super::{EffectiveAgent, RenderedAgent};
 use crate::harness::models::render_model;
 use crate::model::HarnessId;
 use crate::render::permission::{Access, PermissionIntent};
@@ -45,9 +45,9 @@ pub fn generate(agent: &EffectiveAgent) -> RenderedAgent {
     if let Some(effort) = effort.filter(|e| effort_is_real(e)) {
         push(format!("effort: {}", yaml_scalar(effort)));
     }
-    let pane = o.pane.unwrap_or_else(|| default_pane(source));
-    let background = o.background.unwrap_or(!pane);
-    push(format!("background: {background}"));
+    if let Some(background) = o.background.or_else(|| o.pane.map(|pane| !pane)) {
+        push(format!("background: {background}"));
+    }
     if let Some(isolation) = &o.isolation {
         push(format!("isolation: {}", yaml_scalar(isolation)));
     }
@@ -87,7 +87,8 @@ pub fn generate(agent: &EffectiveAgent) -> RenderedAgent {
         }
     }
 
-    let mut body = format!("---\n{fm}---\n\n{GENERATED_BANNER}\n\n");
+    let mut body = format!("---\n{fm}---\n\n");
+    agent.write_prompt_prefix(&mut body);
     if let Some(launch) = &agent.launch_instructions {
         body.push_str(&format!("## Launch Instructions\n\n{launch}\n\n"));
     }
@@ -198,17 +199,19 @@ mod tests {
     }
 
     #[test]
-    fn engineer_defaults_pane_true_background_false_and_opus_pins() {
+    fn a_declared_pane_renders_as_background_false_and_opus_pins() {
         let source = engineer();
         let scope = Scope::Global;
-        let text = generate(&effective(&source, &scope, vec![])).text;
+        let mut agent = effective(&source, &scope, vec![]);
+        agent.overrides.pane = Some(true);
+        let text = generate(&agent).text;
         assert!(text.contains("model: opus"));
         let mut inheriting = engineer();
         inheriting.model = "inherit".into();
         let text_inheriting = generate(&effective(&inheriting, &scope, vec![])).text;
         assert!(text_inheriting.contains("model: inherit"));
         assert!(text.contains("background: false"));
-        assert!(text.contains("disallowedTools: Agent, AskUserQuestion"));
+        assert!(text.contains("disallowedTools: Agent\n"));
         assert!(text.contains("skills: dev, rust-perf"));
         assert!(text.contains("description: \"Rust \\\"systems\\\" engineer\""));
         assert!(text.contains("## Launch Instructions\n\nstart here"));
@@ -240,15 +243,11 @@ mod tests {
         assert!(!text.contains("AskUserQuestion"));
         assert!(text.contains("hooks:\n  PreToolUse:\n    \"Bash\":"));
         assert!(text.contains("command: \"./guard.sh\""));
-        // planner is not an engineer, but the planner pane default applies
-        assert!(text.contains("background: false"));
     }
 
-    /// A catalog's declared policy replaces the fleet default: a role it
-    /// names nothing for keeps `AskUserQuestion`, a role it names loses
-    /// what it lists, and `Agent` stays denied either way.
+    /// Claude's nested-agent restriction holds with or without a catalog role rule.
     #[test]
-    fn a_declared_role_policy_replaces_the_question_deny() {
+    fn a_declared_role_policy_adds_its_denies_to_claudes_restriction() {
         let table: toml::Table = "[role-policy.claude.reviewer]\ndeny-tools = [\"WebSearch\"]\n"
             .parse()
             .unwrap();
@@ -286,7 +285,7 @@ mod tests {
         let text = generate(&agent).text;
         assert!(text.contains("model: sonnet"));
         assert!(text.contains("background: true"));
-        assert!(text.contains("disallowedTools: Agent, AskUserQuestion, WebSearch"));
+        assert!(text.contains("disallowedTools: Agent, WebSearch"));
         assert!(text.contains("color: blue"));
     }
 
@@ -298,7 +297,7 @@ mod tests {
         agent.permissions = PermissionIntent::allow_only(vec!["read".into(), "grep".into()]);
         let text = generate(&agent).text;
         assert!(text.contains("tools: Read, Grep\n"));
-        assert!(text.contains("disallowedTools: Agent, AskUserQuestion"));
+        assert!(text.contains("disallowedTools: Agent\n"));
 
         agent.permissions = PermissionIntent::allow_only(vec![]);
         let text = generate(&agent).text;

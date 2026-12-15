@@ -2489,8 +2489,9 @@ export type FrontmatterOverrides_Deserialize = {
 	model: string | null,
 	"deny-tools": string[] | null,
 	/**
-	 *  Resolved role denies retained when an agent leaves its catalog.
-	 *  An empty list suppresses implicit fleet denies; `deny_tools` still narrows.
+	 *  Replaces the catalog role denies for this agent, including when it leaves the catalog.
+	 *  An empty list clears those role denies. `deny_tools` still narrows.
+	 *  OpenCode agents with explicit `mode = "primary"` keep the catalog role denies.
 	 */
 	"role-deny-tools": string[] | null,
 	/**
@@ -2508,6 +2509,11 @@ export type FrontmatterOverrides_Deserialize = {
 	"sandbox-mode": string | null,
 	"model-reasoning-effort": string | null,
 	"nickname-candidates": string[] | null,
+	"sandbox-default": string | null,
+	"reasoning-summary": string | null,
+	"text-verbosity": string | null,
+	"include-custom-instructions": boolean | null,
+	"prompt-prefix": string | null,
 };
 
 /**  Typed `[agent-frontmatter.<harness>.<agent>]` overrides. */
@@ -2516,8 +2522,9 @@ export type FrontmatterOverrides_Serialize = {
 	model?: string | null,
 	"deny-tools"?: string[] | null,
 	/**
-	 *  Resolved role denies retained when an agent leaves its catalog.
-	 *  An empty list suppresses implicit fleet denies; `deny_tools` still narrows.
+	 *  Replaces the catalog role denies for this agent, including when it leaves the catalog.
+	 *  An empty list clears those role denies. `deny_tools` still narrows.
+	 *  OpenCode agents with explicit `mode = "primary"` keep the catalog role denies.
 	 */
 	"role-deny-tools"?: string[] | null,
 	/**
@@ -2535,6 +2542,11 @@ export type FrontmatterOverrides_Serialize = {
 	"sandbox-mode"?: string | null,
 	"model-reasoning-effort"?: string | null,
 	"nickname-candidates"?: string[] | null,
+	"sandbox-default"?: string | null,
+	"reasoning-summary"?: string | null,
+	"text-verbosity"?: string | null,
+	"include-custom-instructions"?: boolean | null,
+	"prompt-prefix"?: string | null,
 };
 
 /**  What git says about the folder, locally. Nothing here asks the network. */
@@ -2742,11 +2754,13 @@ export type InstallDefaults = InstallDefaults_Serialize | InstallDefaults_Deseri
 export type InstallDefaults_Deserialize = {
 	harnesses?: HarnessId[],
 	method?: Method,
+	"gemini-agents-context"?: boolean,
 };
 
 export type InstallDefaults_Serialize = {
 	harnesses?: HarnessId[],
 	method?: Method,
+	"gemini-agents-context"?: boolean,
 };
 
 /**  One selected package, by the kind and name the catalog offers it under. */
