@@ -642,7 +642,7 @@
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "d1a4ea6d2eaa9e85c87674fd2577a9096abd2613a514afa3a3172d9e1a777a93",
+      "renderedHash": "cd32aba4022629f6e0048a41a1a868628395e7c6e515be8518c59a312ca5473f",
       "enabled": true,
       "upstreamSkills": [
         "jarvis"
@@ -734,7 +734,7 @@
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "3c6bf028dcf2df49e3254fb12a49a9fdb63598a3ba2cefa185fd5eac9bfbcc80",
+      "renderedHash": "d1c9b28d3113a121fa006046cb3b64b5439593349ce6a85095171bcddf5cf2e8",
       "enabled": true,
       "upstreamSkills": [
         "jarvis"
@@ -1046,7 +1046,7 @@
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "2a377ffaf7feba6a08cb12eaccca5c7212409015c14ce2bc677ce3bed973bdd5",
+      "renderedHash": "9e1a6b51d20757096a7e8efdb8d8b3f8df85b1d7a4413014f487d948a7f7469c",
       "enabled": true,
       "upstreamSkills": [
         "jarvis"
@@ -1254,7 +1254,7 @@
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "285b14d1f233fe5d85500e7dd9d8a5cb152251625bb8d90abe86959ca71d31e6",
+      "renderedHash": "8d169f28cc7bec7db2c3395e8c3994c7e7c720874bd550e82b56bb29518bdb15",
       "enabled": true,
       "upstreamSkills": [
         "jarvis"
@@ -1444,7 +1444,7 @@
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "1c25e5c2be3fcf794d7429957b420a72f9767f9a23f10fad0f2493caf0dc9c14",
+      "renderedHash": "fe236d6fc1ee920991659767f2bcfaaa3165aa971c1e28a48e2012ca7e78c554",
       "enabled": true,
       "upstreamSkills": [
         "jarvis",
@@ -7507,7 +7507,7 @@
   "sources": {
     "kendex": {
       "repo": "vanillagreencom/kendex",
-      "commit": "b0e3a3ae4b161338d4359674ff1c52790784febe"
+      "commit": "e241f1c3c271e06a837d63bbd811edf372a3932c"
     }
   },
   "claudeProjectDefault": "released"
