@@ -2234,16 +2234,67 @@ esac
         assert_eq!(repo.remote(&save), head);
         assert_eq!(repo.remote("ken-1"), published);
 
-        let refused = refusal(&repo.push("branch"));
-        assert!(
-            refused.starts_with(&format!("orch-runtime: live-round round={id} ")),
-            "{refused}"
-        );
+        let protected = || {
+            let refused = refusal(&repo.push("branch"));
+            assert!(
+                refused.starts_with(&format!("orch-runtime: live-round round={id} ")),
+                "{refused}"
+            );
+            let check = repo.push("check-live-round");
+            assert_eq!(exit(&check), Some(3), "{}", stderr(&check));
+            assert_eq!(result(&check)["live_round"], id);
+            assert_eq!(repo.remote("ken-1"), published);
+            assert_eq!(repo.head(), head);
+        };
+        protected();
+
+        let admit = |attempt: &str| {
+            result(&repo.op(json!({
+                "op": "record-validation-admission", "round_id": id, "attempt": attempt,
+            })))["report"]
+                .clone()
+        };
+        let fail_run = |run: &Value| {
+            result(&repo.op(json!({
+                "op": "accept-result", "round_id": id, "run_dir": run["run_dir"], "outcome": "fail",
+            })));
+        };
+        let first = admit("current");
+        fail_run(&first);
+        let run_id = first["run_id"].as_str().unwrap();
+        let receipt = repo
+            .wt
+            .join(format!("tmp/dev-return-KEN-1-{id}-{run_id}.json"));
+        fs::write(&receipt, json!({
+            "schema_version": 1, "kind": "implement", "issue": "KEN-1", "round_id": id,
+            "branch": "ken-1", "commit": head, "validate": "FAILING: lint", "validate_mode": "full",
+            "validate_time": {"started_at": "2026-01-01T00:00:00Z", "ended_at": "2026-01-01T00:00:01Z", "seconds": 1},
+            "baseline_lines": 1,
+        }).to_string()).unwrap();
+        let checked = isolated()
+            .args(["--state-dir", repo.state.to_str().unwrap()])
+            .args([
+                "dev-return",
+                "check",
+                "--worktree",
+                repo.wt.to_str().unwrap(),
+            ])
+            .args(["--issue", "KEN-1", "--round-id", id])
+            .current_dir(&repo.wt)
+            .output()
+            .unwrap();
+        assert_eq!(result(&checked)["verdict"], "retry");
+        assert_eq!(repo.read()["stages"][0]["kind"], "implement");
+
+        let next = admit("next");
+        assert_ne!(next["run_id"], first["run_id"]);
+        protected();
+
+        fail_run(&next);
+        result(&repo.op(json!({"op": "accept-result", "round_id": id, "outcome": "fail"})));
         let check = repo.push("check-live-round");
-        assert_eq!(exit(&check), Some(3), "{}", stderr(&check));
-        assert_eq!(result(&check)["live_round"], id);
-        assert_eq!(repo.remote("ken-1"), published);
-        assert_eq!(repo.head(), head);
+        assert_eq!(exit(&check), Some(0), "{}", stderr(&check));
+        assert!(receipt.is_file());
     }
 
     #[test]

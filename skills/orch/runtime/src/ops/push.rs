@@ -1633,8 +1633,8 @@ fn stands(path: &Path) -> Result<bool> {
 }
 
 /// A rebase would move commits out from under an agent in an active round.
-/// Build rounds open a stage without writing the fix round stamp. A return
-/// receipt, a paths ask or an ended stage releases either kind of round.
+/// A build round can resume on its open stage with a failed receipt still
+/// present. Stamped fix rounds release the guard when their receipt stands.
 fn live_round(path: &Path, doc: &Document, item: &str, worktree: &Path) -> Result<Option<String>> {
     let round = doc
         .get("dev_round_id")
@@ -1648,31 +1648,33 @@ fn live_round(path: &Path, doc: &Document, item: &str, worktree: &Path) -> Resul
     if stage.is_some_and(|s| s.end.is_some()) {
         return Ok(None);
     }
-    let build =
-        stage.is_some_and(|s| s.kind == state::StageKind::Dev && s.checkpoint_base.is_none());
     let tmp = worktree.join("tmp");
-    if !build && !stands(&tmp.join(format!("dev-round-{item}-{round}.json")))? {
+    let stamped = stands(&tmp.join(format!("dev-round-{item}-{round}.json")))?;
+    let build_stage = stage.is_some_and(|s| {
+        matches!(s.kind, state::StageKind::Dev | state::StageKind::Implement)
+            && s.checkpoint_base.is_none()
+    });
+    if !stamped && !build_stage {
         return Ok(None);
     }
-    for end in [
-        format!("dev-return-{item}-{round}.json"),
-        format!("paths-ask-{item}-{round}.md"),
-    ] {
-        if stands(&tmp.join(end))? {
-            return Ok(None);
-        }
+    if (stamped && stands(&tmp.join(format!("dev-return-{item}-{round}.json")))?)
+        || stands(&tmp.join(format!("paths-ask-{item}-{round}.md")))?
+    {
+        return Ok(None);
+    }
+    if !stamped {
+        return Ok(Some(round.to_owned()));
     }
     let keyed = format!("dev-return-{item}-{round}-");
-    let receipt = match fs::read_dir(&tmp) {
-        Ok(entries) => entries.filter_map(std::result::Result::ok).any(|entry| {
+    let receipt = fs::read_dir(&tmp)
+        .map_err(|e| refuse("round-read", &[("cause", &e.to_string())]))?
+        .filter_map(std::result::Result::ok)
+        .any(|entry| {
             entry
                 .file_name()
                 .to_str()
                 .is_some_and(|n| n.starts_with(&keyed) && n.ends_with(".json"))
-        }),
-        Err(e) if e.kind() == ErrorKind::NotFound => false,
-        Err(e) => return Err(refuse("round-read", &[("cause", &e.to_string())])),
-    };
+        });
     Ok((!receipt).then(|| round.to_owned()))
 }
 
