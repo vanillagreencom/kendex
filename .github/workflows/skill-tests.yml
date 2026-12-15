@@ -1719,15 +1719,17 @@ jobs:
           fi
           echo "verify document version: $printed"
 
+      # The native contract filter leaves lane-reach on Linux because its
+      # classifier assertions use the same fixtures on both platforms.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: lane-reach-python
-        if: matrix.shard == 'rest'
+        if: matrix.shard == 'rest' && runner.os == 'Linux'
         with:
           python-version: '3.12'
           update-environment: false
 
-      - name: PyYAML for the lane-reach suite
-        if: matrix.shard == 'rest'
+      - name: PyYAML for the Linux lane-reach suite
+        if: matrix.shard == 'rest' && runner.os == 'Linux'
         env:
           LANE_REACH_PYTHON: ${{ steps.lane-reach-python.outputs.python-path }}
         run: |
