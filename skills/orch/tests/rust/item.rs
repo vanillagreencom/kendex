@@ -2263,7 +2263,7 @@ mod dev_artifacts {
         assert_eq!(answer["files"], json!([path]));
 
         fs::write(w.wt.join(".env.local"), "WORKTREE_DEFAULT_BRANCH=main\n").unwrap();
-        let check = |private: bool, caller: Option<&str>| {
+        let check = |private: bool, caller: Option<&str>, personal: Option<&Path>| {
             let mut command = program(support::binary());
             if !private {
                 command.arg("--no-private-env");
@@ -2273,6 +2273,11 @@ mod dev_artifacts {
                 Some(value) => command.env("WORKTREE_DEFAULT_BRANCH", value),
                 None => command.env_remove("WORKTREE_DEFAULT_BRANCH"),
             };
+            if let Some(file) = personal {
+                command
+                    .env(agent_runtime::confine::CONFINED_VAR, "1")
+                    .env(agent_runtime::settings::LANE_USER_SETTINGS_FILE_KEY, file);
+            }
             result(
                 &command
                     .args(["dev-return", "check", "--expect-items-from-round"])
@@ -2281,9 +2286,16 @@ mod dev_artifacts {
                     .unwrap(),
             )
         };
-        assert_eq!(check(false, None)["reason"], "unapproved_additions");
-        assert_eq!(check(true, None)["reason"], "valid");
-        assert_eq!(check(false, Some("main"))["reason"], "valid");
+        assert_eq!(check(false, None, None)["reason"], "unapproved_additions");
+        assert_eq!(check(true, None, None)["reason"], "valid");
+        assert_eq!(check(false, Some("main"), None)["reason"], "valid");
+
+        fs::remove_file(w.wt.join("kendex.settings.toml")).unwrap();
+        let personal = w.root.join("confined-env.toml");
+        fs::write(&personal, "[env]\nWORKTREE_DEFAULT_BRANCH = 'release'\n").unwrap();
+        let answer = check(false, None, Some(&personal));
+        assert_eq!(answer["reason"], "unapproved_additions", "{answer}");
+        assert_eq!(answer["files"], json!([path]));
     }
 
     #[test]

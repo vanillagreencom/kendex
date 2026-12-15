@@ -2397,10 +2397,17 @@ fn protected_policy(
                     _ => Ok(anchored),
                 };
             }
-            let environment: Vec<_> = [shared_settings::ENV_FILE_KEY, shared_settings::HOME_KEY]
-                .into_iter()
-                .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
-                .collect();
+            let environment: Vec<_> = [
+                shared_settings::ENV_FILE_KEY,
+                shared_settings::HOME_KEY,
+                shared_settings::CONFIG_HOME_KEY,
+                shared_settings::REAL_HOME_KEY,
+                agent_runtime::confine::CONFINED_VAR,
+                shared_settings::LANE_USER_SETTINGS_FILE_KEY,
+            ]
+            .into_iter()
+            .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
+            .collect();
             let keys = shared_settings::Keys {
                 read: &[],
                 load: &[KEY],
