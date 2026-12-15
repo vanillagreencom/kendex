@@ -211,7 +211,7 @@ On every surface the watch reports a lane's questions as `lane-question` and unh
    ```
 
 5. An item whose `worktree create` exits 75 belongs to another session: skip it, and launch its siblings.
-   - On the tmux surface the overseer's own `worktree create` in [lane-launch.md § Lane directive](../references/lane-launch.md#lane-directive) step 4 checks ownership before launch. The create step takes no session lease.
+   - On the tmux surface the overseer's own `worktree create` in [Caller steps](#caller-steps) step 4 checks ownership before launch. The create step takes no session lease.
    - A surface that creates its own worktree environment, such as Codex app threads, records the claim in the fleet state before launch.
 
 ## 3. Launch
@@ -237,12 +237,79 @@ Launch nothing while the watch log holds an unhandled `owner-note` or `peer-note
 - Before each launch, handle every line from the next unhandled one through the log's current end, read as [takeover § 1](oversee-takeover.md#mailbox-and-handoff-reads) step 7 reads it.
 - The follow delivers those lines again: a line at or below the last one handled is already handled.
 
-Launch each item through [lane-launch.md](../references/lane-launch.md), in this order:
+Launch each item in this order.
 
 1. Assign its tier under [§ Item Tier](../references/lane-launch.md#item-tier).
-2. Launch it under [§ Lane directive](../references/lane-launch.md#lane-directive). A first launch judges the files the item touches under [§ Shared files](../references/lane-launch.md#shared-files).
+2. For a local tmux or provider-hosted launch, follow [Caller steps](#caller-steps). For a harness-managed session, follow [§ 1](#1-resolve-the-launch-surface). A first launch judges the files the item touches under [§ Shared files](../references/lane-launch.md#shared-files).
    - Carry the answer to question 3 under the project-management skill's `references/filing.md` § Judge the approach in the launch ruling. If the item lacks that line or carries a different answer, post the current answer on the item before launch.
 3. Record it under [§ Lane record](../references/lane-launch.md#lane-record).
+
+### Caller steps
+
+1. **Inventory.** Read the accounts a lane can launch on. On a hosted fleet the provider's reading of an account can disagree with this machine's.
+
+   ```bash
+   .agents/skills/orch/scripts/orch-runtime lane roster
+   ```
+
+2. **Model.** On a first launch, carry the item's scope comments into what the lane reads, then read the item's body once.
+   - Read the item's comments: `linear.sh comments list [ID]` for a Linear item, `gh issue view [N] --repo [OWNER/REPO] --json comments` for a GitHub item.
+   - Carry each scope change a comment made since filing into the item's description, and name the comment it came from.
+     - A GitHub-synced Linear item keeps its synced description. Carry the change into the brief instead, and have the brief tell the lane to state it in its pull request body.
+   - A comment the fleet wrote, such as a summary or a verification, carries nothing. [Item Tier](../references/lane-launch.md#item-tier) reads a `Triage contract:` comment.
+   - Judge the approach under the project-management skill's `references/filing.md` § Judge the approach.
+     - Record go, change or drop, with the short cause-and-effect answer, in the launch `ruling` ([oversee-events.md § Judgement rules](../references/oversee-events.md#judgement-rules)).
+   - Judge whether the design choice is consequential or the approach uncertain, and record it in the same ruling.
+     - When either holds, the brief tells the lane to run one one-shot `reviewer-arch` review at launch, before implementing, through [design-review.md § Patch-chain actions](../references/design-review.md#patch-chain-actions), step **Second opinion**.
+   - Judge the span. An item goes back to filing under the project-management skill's `references/filing.md` § One landing per subsystem when its Location names more than one subsystem, as the `small` class of [change-scope § Classes](../../change-scope/SKILL.md#classes) defines one. For a missing Location, follow [Item Tier](../references/lane-launch.md#item-tier) step 2.
+     - A body that says why the item cannot land in parts keeps it; record that reason in the same ruling.
+   - Select the model class and effort through [Model class](../references/skill-rules.md#model-class), and keep a model the brief names.
+     - Read `orch-env ORCH_LANE_PREFERENCE ""` as the program's default.
+     - Select the model before the account: an account with plan-wide room can have none left for one model.
+     - Never pick a weaker model because an account is near its wall: pick another account.
+3. **Choose.** The account judge decides.
+   - Where `ORCH_LANE_PREFERENCE` is set and the brief names no model, run the preference walk with your own harness and permission words.
+
+     ```bash
+     .agents/skills/orch/scripts/orch-runtime lane walk --fleet --source-harness [HARNESS] --source-flags [WORDS]
+     ```
+
+   - Otherwise judge the account for the lane's model.
+     - Add `--lane [CONFIG_DIR] --projected` for an account named by hand.
+
+     ```bash
+     .agents/skills/orch/scripts/orch-runtime lane pick --fleet --harness [HARNESS] --native-model [MODEL]
+     ```
+
+   Read the [account outcome](../references/lane-launch.md#account-outcome) before launching.
+
+4. **Launch.** Send one request per item.
+   - Choose the host under [Placement](../references/lane-launch.md#placement).
+   - For a lane on this host, first run the worktree creation and ownership check in [§ 2](#2-select-work) step 5. The command prints the path to use as the request's `mail_root`.
+
+     ```bash
+     .agents/skills/worktree/scripts/worktree create [ITEM_KEY]
+     ```
+
+   - A hosted or `claude-cloud` request names this checkout as `mail_root`; the launch creates the lane's worktree and records its path.
+   - Write the brief under [lane-directive.md § Brief file](../references/lane-directive.md#brief-file), then write the [launch request](../references/lane-launch.md#launch-request) with the harness file tool.
+   - Run a local or `claude-cloud` request in the foreground. Interpret the reply using [Launch outcome](../references/lane-launch.md#launch-outcome).
+
+     ```bash
+     .agents/skills/orch/scripts/orch-runtime op --fleet --effect-exit --request [REQUEST_FILE]
+     ```
+
+   - For a provider-hosted request, start a detached job from the control checkout. Read the long-call cap with `orch-env ORCH_LANE_HOST_MAX_CALLS 4` ([lane-host.md § Call bound](../schemas/lane-host.md#call-bound)). Keep at most that many of your hosted launch jobs in flight, counting jobs from earlier passes and any whose start is unconfirmed. The provider pool caps long calls across the home.
+   - Before each job start, including a retry, read available memory on the control host. Start only with at least 1 GB available and room under the cap. If either check prevents a start, collect any finished jobs and recheck before trying again.
+   - Give each job a fresh `tmp/waiter.*` directory as [waiter-launch.md § Launch](../references/waiter-launch.md#launch) describes. Use its absolute path as `[RUN_DIR]` and keep the request and brief readable there or at their original paths until the job ends. Run one job per request.
+
+     ```bash
+     .agents/skills/orch/scripts/orch-runtime launch-job --name launch-[ITEM_KEY] --run [RUN_DIR]/launch -- .agents/skills/orch/scripts/orch-runtime op --fleet --effect-exit --request [REQUEST_FILE] < /dev/null
+     ```
+
+   - Use the [launch outcome](../references/lane-launch.md#launch-outcome) to track each job start. Keep confirmed or possible starts in flight and start other eligible items while they run. On `job-launch-failed`, report the launcher cause and read any run files it left.
+   - As jobs finish, read each `launch.exit` and the `op` JSON reply in `launch.log`. Interpret the recorded exit through the [launch outcome](../references/lane-launch.md#launch-outcome) rules only when both reads succeed. While the outcome is unread and the recorded runner may still be live, keep the job in flight.
+   - When a launch job ends without a readable `op` outcome, report the interruption and any cause in `launch.log` or `launch.err`. If `op` may have run, inspect the fleet record and let reconcile settle any open launch intent as in [oversee.md § Controller start and adoption](#controller-start-and-adoption) before another launch of that item.
 
 ### Recovery relaunch
 
