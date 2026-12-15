@@ -80,7 +80,7 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
     let previous_pi = recorded
         .as_ref()
         .filter(|recorded| recorded.version == RenderVersion::PreviousPiDefaults);
-    let exact_denies = previous_pi.is_some();
+    let pi_denies = previous_pi.is_some();
     let retained = on_disk.retained_deny_overrides(previous_pi.map(|recorded| &recorded.stated));
     let wrappers = record
         .capture_wrappers(&around, recorded.as_ref())
@@ -124,7 +124,7 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
     } else {
         recorded.map(|render| render.stated)
     };
-    let changed = carry_settings(harness, &on_disk, &after, recorded.as_ref(), exact_denies)
+    let changed = carry_settings(harness, &on_disk, &after, recorded.as_ref(), pi_denies)
         .map_err(settings_refused)?;
     let changed = merge_overrides(Some(&retained), Some(&changed));
     let carry = published

@@ -198,7 +198,7 @@ fn covers_role_denies(per_agent: &[String], role: &[String]) -> bool {
     })
 }
 
-fn normalize(tool: &str) -> String {
+pub(crate) fn normalize(tool: &str) -> String {
     tool.trim().to_lowercase().replace('-', "_")
 }
 

@@ -20,9 +20,9 @@ pub(super) fn carry_settings(
     on_disk: &Stated,
     after: &Stated,
     recorded: Option<&Stated>,
-    exact_denies: bool,
+    pi_denies: bool,
 ) -> Result<FrontmatterOverrides, String> {
-    if let Some(problem) = dropped(on_disk, after, harness, exact_denies) {
+    if let Some(problem) = dropped(on_disk, after, harness, pi_denies) {
         return Err(problem);
     }
     let clears_color = harness == HarnessId::Pi
@@ -79,9 +79,9 @@ fn dropped(
     on_disk: &Stated,
     after: &Stated,
     harness: HarnessId,
-    exact_denies: bool,
+    pi_denies: bool,
 ) -> Option<String> {
-    let given_back = match (after.access.widened_over(&on_disk.access), exact_denies) {
+    let given_back = match (after.access.widened_over(&on_disk.access), pi_denies) {
         // The file states an allowlist and the fork would state none, so
         // what comes back is every tool the harness offers — a set no
         // reading of either file can name.
@@ -99,7 +99,14 @@ fn dropped(
             .access
             .deny
             .iter()
-            .filter(|tool| !after.access.deny.contains(tool))
+            .filter(|tool| {
+                let name = crate::render::agent::pi::normalize(tool);
+                !after
+                    .access
+                    .deny
+                    .iter()
+                    .any(|kept| crate::render::agent::pi::normalize(kept) == name)
+            })
             .cloned()
             .collect(),
     };
