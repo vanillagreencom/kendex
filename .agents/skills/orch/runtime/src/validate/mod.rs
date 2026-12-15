@@ -830,10 +830,11 @@ fn committed_files(
     Ok(crate::ops::artifact::committed_rung(worktree, commit, unreadable)?.values)
 }
 
-/// The rungs a candidate `commit` is judged from: its tracked settings,
-/// the publisher's untracked .kendex/settings.toml and private env file,
-/// and the caller's environment.
+/// The rungs a candidate `commit` is judged from: the publisher's user
+/// settings, candidate's tracked settings, publisher's untracked
+/// .kendex/settings.toml and private env file, and caller's environment.
 struct Rungs {
+    user: std::collections::BTreeMap<String, String>,
     files: std::collections::BTreeMap<String, String>,
     local: Vec<(String, String)>,
     private: Vec<(String, String)>,
@@ -842,16 +843,27 @@ struct Rungs {
 
 impl Rungs {
     fn read(settings: &Settings, worktree: &Path, commit: &str) -> Result<Rungs> {
+        let environment: Vec<_> = std::env::vars_os().collect();
         Ok(Rungs {
+            user: if settings.private_env {
+                agent_runtime::settings::user_settings(&environment)?
+            } else {
+                Default::default()
+            },
             files: committed_files(settings, worktree, commit, "candidate-settings-unreadable")?,
             local: publisher_settings_override(settings)?,
             private: settings.private_env_values()?,
-            environment: std::env::vars_os().collect(),
+            environment,
         })
     }
 
     fn effective(&self) -> crate::settings::ValidateSettings {
-        let mut files = self.files.clone();
+        let mut files = self.user.clone();
+        files.extend(
+            self.files
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
         files.extend(self.local.iter().cloned());
         crate::settings::ValidateSettings::judged(&files, &self.private, &self.environment)
     }
@@ -3737,6 +3749,30 @@ mod tests {
     use agent_runtime::reading::Unreadable;
     use agent_runtime::settings::Roots;
     use serde_json::json;
+
+    #[test]
+    fn the_publisher_user_rung_declares_validation_below_the_candidate() {
+        use crate::ops::proof::Declaration;
+
+        let mut rungs = Rungs {
+            user: [
+                ("DEV_VALIDATE_SELECTION_CMD".into(), "user-selector".into()),
+                ("DEV_VALIDATE_CI_CONTEXT".into(), "user-context".into()),
+            ]
+            .into(),
+            files: Default::default(),
+            local: Vec::new(),
+            private: Vec::new(),
+            environment: Vec::new(),
+        };
+        assert!(Declaration::of(&rungs.effective()).gates_publication());
+        rungs
+            .files
+            .insert("DEV_VALIDATE_SELECTION_CMD".into(), String::new());
+        let effective = rungs.effective();
+        assert_eq!(effective.ci_context.as_deref(), Some("user-context"));
+        assert!(!Declaration::of(&effective).gates_publication());
+    }
 
     #[test]
     fn an_admitted_start_refuses_an_unreadable_registered_worktree() {

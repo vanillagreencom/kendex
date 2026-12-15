@@ -167,11 +167,9 @@ fn artifact_prefix(agent: &str, round: Option<&str>) -> String {
     }
 }
 
-/// The item records' directory by its one key: the `--state-dir` flag, else the caller's `ORCH_STATE_DIR`, else the
-/// checkout's settings files and private env file, else `tmp`; a relative
-/// directory joins the common root. No other setting is read, so no other
-/// key can refuse the check; a directory that cannot be resolved refuses as
-/// its record would.
+/// Resolve the item records' directory from `--state-dir`, the caller's
+/// `ORCH_STATE_DIR`, the checkout's private env and settings files, the
+/// user's file, then `tmp`. A relative directory joins the common root.
 pub fn state_dir(
     issue: &str,
     worktree: &Path,
@@ -182,10 +180,11 @@ pub fn state_dir(
     let dir = match (flag, caller.filter(|v| !v.is_empty())) {
         (Some(dir), _) => dir.to_path_buf(),
         (None, Some(dir)) => PathBuf::from(dir),
-        (None, None) => settings::state_dir_named(&roots.project, &|p: &Path| {
-            agent_runtime::settings::read_text(p)
-        })
-        .map_err(|_| unread_state(issue))?,
+        (None, None) => {
+            let environment: Vec<_> = std::env::vars_os().collect();
+            settings::local_state_dir_named(&roots.project, &environment)
+                .map_err(|_| unread_state(issue))?
+        }
     };
     Ok(if dir.is_absolute() {
         dir

@@ -3,7 +3,7 @@
 #
 # Contract (highest to lowest priority):
 #   parent-process env > .env.local > .kendex/settings.toml >
-#   kendex.settings.toml > default
+#   kendex.settings.toml > user env.toml > default
 # A `.env` file is never read. The TOML reader loads the [env] table only;
 # a duplicate key inside [env], a value outside the contract grammar
 # (single-line basic with no `"` or `\`, or literal with no apostrophe), or a `[`-leading line that
@@ -20,6 +20,7 @@ TMP_ROOT="$(mktemp -d)" || { echo "kendex-env-precedence: scratch=mktemp-failed"
 [[ -d $TMP_ROOT && ! -L $TMP_ROOT ]] || { echo "kendex-env-precedence: scratch=not-a-directory value=[$TMP_ROOT]" >&2; exit 1; }
 TMP_ROOT="$(cd -- "$TMP_ROOT" && pwd -P)" || { echo "kendex-env-precedence: scratch=resolve-failed" >&2; exit 1; }
 trap 'rm -rf -- "${TMP_ROOT:?}"' EXIT
+export KENDEX_REAL_HOME="$TMP_ROOT/home"
 # mutant_scripts and mutate_file, the two halves of the stdout control.
 # shellcheck source=lib/growth-state.sh
 source "$TEST_DIR/lib/growth-state.sh"
@@ -28,6 +29,58 @@ source "$TEST_DIR/lib/growth-state.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/lib/assertions.sh"
 
 echo "=== kendex-env precedence ==="
+
+user_precedence() { # LIB
+  local KENDEX_REAL_HOME="$TMP_ROOT/user-home"
+  export KENDEX_REAL_HOME
+  local config project="$TMP_ROOT/user-project" rung expected selected
+  case "$OSTYPE" in
+    linux*) config="$KENDEX_REAL_HOME/.config" ;;
+    darwin*) config="$KENDEX_REAL_HOME/Library/Application Support" ;;
+    *) return 0 ;;
+  esac
+  mkdir -p "$config/kendex" "$project/.kendex"
+  printf '[env]\nS_USER_LADDER = "user"\nS_USER_UNASKED = "unasked"\nKENDEX_ENV_FILE = "other.env"\n' > "$config/kendex/env.toml"
+  printf 'S_USER_LADDER=wrong-private\n' > "$project/other.env"
+  while IFS='|' read -r rung expected; do
+    case "$rung" in
+      root) printf '[env]\nS_USER_LADDER = "root"\n' > "$project/kendex.settings.toml" ;;
+      nested) printf '[env]\nS_USER_LADDER = "nested"\n' > "$project/.kendex/settings.toml" ;;
+      private) printf 'S_USER_LADDER=private\n' > "$project/.env.local" ;;
+    esac
+    assert_eq "$(
+      unset S_USER_LADDER S_USER_UNASKED KENDEX_ENV_FILE
+      case "$rung" in
+        caller) export S_USER_LADDER=caller ;;
+        empty) export S_USER_LADDER= ;;
+      esac
+      # shellcheck source=/dev/null
+      source "$1"
+      kendex_load_project_env "$project" selected -- S_USER_LADDER KENDEX_ENV_FILE || exit 1
+      printf '%s|%s|%s|%s' "${S_USER_LADDER-unset}" "$selected" "${S_USER_UNASKED-unset}" "${KENDEX_ENV_FILE-unset}"
+    )" "$expected|.env.local|unset|unset" "user settings precedence: $rung"
+  done <<'ROWS'
+user|user
+root|root
+nested|nested
+private|private
+caller|caller
+empty|
+ROWS
+  # A Linux caller's absolute XDG config takes priority over its home fallback.
+  if [[ "$OSTYPE" == linux* ]]; then
+    assert_eq "$(
+      unset KENDEX_REAL_HOME KENDEX_ENV_FILE S_USER_LADDER
+      export HOME="$TMP_ROOT" XDG_CONFIG_HOME="$config"
+      export XDG_DATA_HOME="$HOME/data" XDG_STATE_HOME="$HOME/state" XDG_CACHE_HOME="$HOME/cache"
+      # shellcheck source=/dev/null
+      source "$1"
+      kendex_load_project_env "$TMP_ROOT" -- S_USER_LADDER || exit 1
+      printf '%s' "${S_USER_LADDER-unset}"
+    )" user "user settings from absolute XDG config"
+  fi
+}
+user_precedence "$LIB"
 
 # Shared project root for scenarios 1 and 2. The .env file is a planted
 # control: its FOO must never surface, and its QUX must stay unset.
