@@ -19,7 +19,9 @@ The orch runtime and the shell loader read each key from the first source that s
 - Commit shared defaults in `kendex.settings.toml`.
 - Put a checkout-specific secret or personal override in the private env file. Set `KENDEX_ENV_FILE` in the caller's environment or project TOML to select that file.
 - Put personal defaults for all repositories in a single `[env]` table in `user-settings/env.toml` under kendex's config directory. On Linux use `$XDG_CONFIG_HOME/kendex/user-settings/env.toml` when `XDG_CONFIG_HOME` is absolute, otherwise `$HOME/.config/kendex/user-settings/env.toml`. On macOS use `$HOME/Library/Application Support/kendex/user-settings/env.toml`. An absolute `KENDEX_REAL_HOME` replaces `$HOME` and selects the corresponding home-based layout. Write each value as a single-line quoted string, as in `kendex.settings.toml`.
-- A confined local lane keeps a read-only copy of the user settings selected at launch, with Linear credentials removed. File changes apply to the next launch.
+- Persistent services resolve user settings from their installed service environment.
+- Unconfined local lanes and controller windows resolve user settings from their terminal's environment.
+- A confined local lane keeps a read-only copy of the user settings the opener selected at launch, with Linear credentials removed. File changes apply to the next launch. A hosted lane reads user settings on the destination host.
 
 A publication proof check reads each validation key (`DEV_VALIDATE_*`) from the first source that sets it. It reads the caller's environment, the publisher's private env file, the publisher's untracked `.kendex/settings.toml`, the candidate commit's tracked settings files and the publisher's user settings in that order. With `--no-private-env` it reads validation keys only from the caller's environment. Delivery and the programs the publisher runs come from the publisher's settings.
 
