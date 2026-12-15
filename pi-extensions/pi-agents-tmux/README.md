@@ -95,8 +95,7 @@ An agent is a markdown file whose YAML frontmatter holds `name` and `description
 
 kendex resolves delegation targets from the catalog's role policy.
 
-- Without a policy declaration or per-agent replacement, engineers get `allowed-subagents: scout` only when scout is enabled for Pi in the same scope. Otherwise engineers get no delegation targets.
-- Other roles get no default delegation targets.
+- An agent can delegate only to agents listed in its `allowed-subagents` frontmatter. Without a policy declaration or per-agent replacement, it has no delegation targets.
 - Set per-agent overrides under `[agent-frontmatter.pi.<agent>]` in `kendex.toml`.
 - An explicit `allowed-subagents = []` turns delegation off.
 - `role-deny-tools` replaces role tool restrictions, including with an empty list.

@@ -1,6 +1,6 @@
 {
   "name": "@vanillagreen/pi-agents-tmux",
-  "version": "3.7.0",
+  "version": "3.7.1",
   "description": "Pi extension for delegating work to project or user agents, including persistent tmux agent panes.",
   "license": "MIT",
   "keywords": [
@@ -308,7 +308,7 @@
         {
           "kind": "tool",
           "name": "delegate_subagent",
-          "description": "Restricted exploratory delegation for child agents. Single-mode only; targets must appear in the caller agent's allowed-subagents frontmatter (engineer agents default to ['scout']). Pane targets and session reuse are rejected."
+          "description": "Restricted exploratory delegation for child agents. The caller can delegate only to agents listed in its allowed-subagents frontmatter. Dispatch one background agent per call without reusing a session."
         },
         {
           "kind": "tool",
