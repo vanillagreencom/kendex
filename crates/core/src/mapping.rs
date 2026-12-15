@@ -2,20 +2,6 @@ use crate::manifest::Manifest;
 use crate::render::agent::Role;
 use crate::source::SourceConfig;
 
-/// v1's built-in role fallbacks, used when a source declares no
-/// `[role-skills]` table. A role-less agent gets none — fleet defaults are
-/// for fleet roles, not for foreign agents that never declared one.
-fn default_role_skills(role: Option<Role>) -> &'static [&'static str] {
-    match role {
-        Some(Role::Reviewer) => &["dev"],
-        Some(Role::Analyst) => &["linear", "github"],
-        Some(Role::Engineer) => &["dev", "github", "worktree"],
-        Some(Role::Manager) => &["project-management", "linear", "dev", "github", "worktree"],
-        Some(Role::Planner) => &["linear", "github"],
-        None => &[],
-    }
-}
-
 /// Reviewer agents share their base agent's skill assignment: `agent_skills`
 /// lookups fall back to this name when the full one has no entry.
 pub(crate) fn skill_match_prefix(agent_name: &str) -> &str {
@@ -51,59 +37,27 @@ pub fn skills_key<'a>(manifest: &'a Manifest, agent_name: &str) -> Option<&'a st
     declared_skills(manifest, agent_name).map(|(_, key)| key)
 }
 
-fn prefixed_matches(agent_name: &str, available: &[String]) -> Vec<String> {
-    let name = agent_name.to_lowercase();
-    let prefix = skill_match_prefix(&name);
-    available
-        .iter()
-        .filter(|skill| *skill == prefix || skill.starts_with(&format!("{prefix}-")))
-        .cloned()
-        .collect()
-}
-
-/// What the source alone assigns to this agent — v1 ordering: prefix
-/// matches (suppressed by an explicit source entry), the source's
-/// `[agent-skills]` (with the `reviewer-` fallback), then role skills.
-/// Filtered to available, sorted, deduplicated.
+/// Required skills the publisher assigned through its agent and role rows.
 pub fn upstream_skills(
     agent_name: &str,
     role: Option<Role>,
     source: &SourceConfig,
     available: &[String],
 ) -> Vec<String> {
-    let stripped = skill_match_prefix(agent_name);
     let explicit = source
         .agent_skills
         .get(agent_name)
-        .or_else(|| source.agent_skills.get(stripped));
-    let mut skills: Vec<String> = if explicit.is_some() {
-        Vec::new()
-    } else {
-        prefixed_matches(agent_name, available)
-    };
-    let mut push = |name: &str| {
-        if available.iter().any(|s| s == name) && !skills.iter().any(|s| s == name) {
-            skills.push(name.to_owned());
-        }
-    };
-    if let Some(list) = explicit {
-        for skill in list {
-            push(skill);
-        }
-    }
-    match role.and_then(|role| source.role_skills.get(role.name())) {
-        Some(list) => {
-            for skill in list {
-                push(skill);
-            }
-        }
-        None => {
-            for skill in default_role_skills(role) {
-                push(skill);
-            }
-        }
-    }
+        .or_else(|| source.agent_skills.get(skill_match_prefix(agent_name)));
+    let role = role.and_then(|role| source.role_skills.get(role.name()));
+    let mut skills: Vec<_> = explicit
+        .into_iter()
+        .chain(role)
+        .flatten()
+        .filter(|skill| available.contains(skill))
+        .cloned()
+        .collect();
     skills.sort();
+    skills.dedup();
     skills
 }
 
@@ -213,43 +167,22 @@ mod tests {
             .to_vec()
     }
 
-    /// The built-in table, row by row. Asked of the table rather than
-    /// through `upstream_skills`, which filters it against what a source
-    /// carries and would read a shortened list as a correct one. `None` is
-    /// pinned beside the roles because a role with no row of its own
-    /// renders exactly like it: with no fleet skills at all.
     #[test]
-    fn the_built_in_role_table_holds_one_list_per_role() {
-        let of = |role| default_role_skills(Some(role));
-        assert_eq!(of(Role::Reviewer), ["dev"]);
-        assert_eq!(of(Role::Analyst), ["linear", "github"]);
-        assert_eq!(of(Role::Planner), ["linear", "github"]);
-        assert_eq!(of(Role::Engineer), ["dev", "github", "worktree"]);
-        let manager = ["project-management", "linear", "dev", "github", "worktree"];
-        assert_eq!(of(Role::Manager), manager);
-        assert!(default_role_skills(None).is_empty());
-    }
-
-    #[test]
-    fn upstream_combines_prefix_and_role_skills() {
-        let source = SourceConfig::default();
-        let skills = upstream_skills("rust", Some(Role::Engineer), &source, &available());
-        assert_eq!(skills, ["dev", "github", "rust", "rust-perf", "worktree"]);
-
-        let reviewer =
-            upstream_skills("reviewer-rust", Some(Role::Reviewer), &source, &available());
-        assert_eq!(reviewer, ["dev", "rust", "rust-perf"]);
-    }
-
-    #[test]
-    fn explicit_source_entry_suppresses_prefix_matching() {
+    fn upstream_combines_the_declared_agent_and_role_assignments() {
         let mut source = SourceConfig::default();
         source
             .agent_skills
-            .insert("rust".into(), vec!["github".into()]);
-        source.role_skills.insert("engineer".into(), vec![]);
+            .insert("rust".into(), vec!["github".into(), "rust-perf".into()]);
+        source.role_skills.insert(
+            "engineer".into(),
+            vec!["github".into(), "dev".into(), "unavailable".into()],
+        );
         let skills = upstream_skills("rust", Some(Role::Engineer), &source, &available());
-        assert_eq!(skills, ["github"]);
+        assert_eq!(skills, ["dev", "github", "rust-perf"]);
+
+        let reviewer =
+            upstream_skills("reviewer-rust", Some(Role::Reviewer), &source, &available());
+        assert_eq!(reviewer, ["github", "rust-perf"]);
     }
 
     fn declaring(rows: &[(&str, &[&str])]) -> Manifest {
@@ -318,6 +251,16 @@ mod tests {
     fn a_declaration_renders_what_it_reaches_and_reports_the_rest() {
         let engineer = ["dev", "github", "rust", "rust-perf", "worktree"];
         let list = |skills: &[&str]| skills.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let mut catalog = SourceConfig::default();
+        catalog
+            .agent_skills
+            .insert("rust".into(), list(&["rust", "rust-perf"]));
+        catalog
+            .role_skills
+            .insert("engineer".into(), list(&["dev", "github", "worktree"]));
+        catalog
+            .role_skills
+            .insert("reviewer".into(), list(&["dev"]));
         type Row<'a> = (
             &'a str,
             Option<Role>,
@@ -408,7 +351,7 @@ mod tests {
                 agent,
                 role,
                 &declaring(declared),
-                &SourceConfig::default(),
+                &catalog,
                 &available,
                 &in_scope,
                 recorded.as_deref(),

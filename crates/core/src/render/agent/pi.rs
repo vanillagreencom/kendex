@@ -1,6 +1,4 @@
-use super::{
-    EffectiveAgent, GENERATED_BANNER, RenderedAgent, default_pane, hooks_prose, skills_prose,
-};
+use super::{EffectiveAgent, RenderedAgent, hooks_prose, skills_prose};
 use crate::model::HarnessId;
 use crate::render::permission::PermissionIntent;
 use crate::render::vocab::rewrite_prose;
@@ -47,7 +45,7 @@ pub fn generate(agent: &EffectiveAgent) -> Result<RenderedAgent, String> {
     if let Some(color) = o.color.as_deref().or(source.color.as_deref()) {
         out.push_str(&format!("color: {}\n", yaml_scalar(color)));
     }
-    if o.pane.unwrap_or_else(|| default_pane(source)) {
+    if o.pane == Some(true) {
         out.push_str("pane: true\n");
     }
     out.push_str("---\n\n");
@@ -124,21 +122,17 @@ fn denied(agent: &EffectiveAgent) -> Result<Vec<String>, String> {
 }
 
 fn deny_tools(agent: &EffectiveAgent, allowed: &[String]) -> Vec<String> {
-    let user = agent.permissions.denies();
-    let mut tools: Vec<String> = [
-        "subagent",
-        "get_subagent_result",
-        "steer_subagent",
-        "stop_subagent",
-    ]
-    .iter()
-    .map(|tool| (*tool).to_owned())
-    .collect();
-    if allowed.is_empty() {
+    let role = agent.role_rule();
+    let mut tools = agent.permissions.denies().to_vec();
+    if allowed.is_empty()
+        && !role
+            .deny_tools
+            .iter()
+            .any(|tool| normalize(tool) == "delegate_subagent")
+    {
         tools.push("delegate_subagent".to_owned());
     }
-    tools.extend(agent.role_rule().deny_tools);
-    tools.extend(user.iter().cloned());
+    tools.extend(role.deny_tools);
 
     let mut out: Vec<String> = Vec::new();
     for tool in tools {
@@ -155,7 +149,8 @@ fn normalize(tool: &str) -> String {
 }
 
 fn body(agent: &EffectiveAgent, warnings: &mut Vec<crate::render::RenderWarning>) -> String {
-    let mut out = format!("{GENERATED_BANNER}\n\n");
+    let mut out = String::new();
+    agent.write_prompt_prefix(&mut out);
     if let Some(launch) = &agent.launch_instructions {
         out.push_str(&format!("## Launch Instructions\n\n{launch}\n\n"));
     }
@@ -225,16 +220,17 @@ mod tests {
         let mut source = source("rust", "engineer", "opus");
         source.effort = Some("high".into());
         let scope = Scope::Global;
-        let text = generate(&effective(&source, &scope)).unwrap().text;
+        let mut agent = effective(&source, &scope);
+        agent.overrides.pane = Some(true);
+        agent.overrides.role_deny_tools = Some(vec!["question".into()]);
+        agent.overrides.allowed_subagents = Some(vec!["scout".into()]);
+        let text = generate(&agent).unwrap().text;
         assert!(text.contains("allowed-subagents: scout\n"));
         assert!(text.contains("pane: true\n"));
         assert!(text.contains("color: green\n"));
         assert!(text.contains("model: standard:high\n"));
         assert!(text.contains("effort: high\n"));
-        assert_eq!(
-            deny_line(&text),
-            "deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, question"
-        );
+        assert_eq!(deny_line(&text), "deny-tools: question");
     }
 
     #[test]
@@ -242,14 +238,16 @@ mod tests {
         let mut source = source("reviewer-arch", "reviewer", "sonnet");
         source.effort = Some("high".into());
         let scope = Scope::Global;
-        let text = generate(&effective(&source, &scope)).unwrap().text;
+        let mut agent = effective(&source, &scope);
+        agent.overrides.role_deny_tools = Some(vec!["question".into(), "tasks_write".into()]);
+        let text = generate(&agent).unwrap().text;
         assert!(text.contains("model: light:high\n"));
         assert!(text.contains("effort: high\n"));
         assert!(!text.contains("allowed-subagents:"));
         assert!(!text.contains("pane: true"));
         assert_eq!(
             deny_line(&text),
-            "deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent, question, tasks_write"
+            "deny-tools: delegate_subagent, question, tasks_write"
         );
     }
 
@@ -258,6 +256,7 @@ mod tests {
         let source = source("rust", "engineer", "opus");
         let scope = Scope::Global;
         let mut agent = effective(&source, &scope);
+        agent.overrides.allowed_subagents = Some(vec!["scout".into()]);
         agent.permissions = PermissionIntent::DenyExtra(vec!["delegate-subagent".into()]);
         let text = generate(&agent).unwrap().text;
         assert!(deny_line(&text).contains("delegate-subagent"));
@@ -273,11 +272,33 @@ mod tests {
         assert!(deny_line(&text).contains("delegate_subagent"));
     }
 
-    /// A catalog's declared policy replaces the fleet default: an engineer
-    /// it names nothing for delegates to no `scout` and keeps `question`,
-    /// and a role it names gets exactly its delegates and denies.
     #[test]
-    fn a_declared_role_policy_replaces_scout_and_the_role_denies() {
+    fn explicit_full_subagent_denies_keep_their_spelling_and_order() {
+        let source = source("rust", "engineer", "opus");
+        let scope = Scope::Global;
+        let mut agent = effective(&source, &scope);
+        agent.permissions = PermissionIntent::DenyExtra(
+            [
+                "Subagent",
+                "get-subagent-result",
+                "steer_subagent",
+                "stop_subagent",
+                "delegate-subagent",
+                "question",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        );
+        agent.overrides.role_deny_tools = Some(vec!["question".into(), "tasks_write".into()]);
+        assert_eq!(
+            deny_line(&generate(&agent).unwrap().text),
+            "deny-tools: Subagent, get-subagent-result, steer_subagent, stop_subagent, delegate-subagent, question, tasks_write"
+        );
+    }
+
+    /// Only the reviewer has a role rule in this catalog.
+    #[test]
+    fn a_declared_role_policy_supplies_the_delegates_and_denies() {
         let table: toml::Table =
             "[role-policy.pi.reviewer]\ndeny-tools = [\"bash\"]\nallowed-subagents = [\"probe\"]\n"
                 .parse()
@@ -289,20 +310,14 @@ mod tests {
         agent.role_policy = Some(&policy);
         let text = generate(&agent).unwrap().text;
         assert!(!text.contains("allowed-subagents:"), "{text}");
-        assert_eq!(
-            deny_line(&text),
-            "deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent"
-        );
+        assert_eq!(deny_line(&text), "deny-tools: delegate_subagent");
 
         let reviewer = source("reviewer-arch", "reviewer", "sonnet");
         let mut agent = effective(&reviewer, &scope);
         agent.role_policy = Some(&policy);
         let text = generate(&agent).unwrap().text;
         assert!(text.contains("allowed-subagents: probe\n"), "{text}");
-        assert_eq!(
-            deny_line(&text),
-            "deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, bash"
-        );
+        assert_eq!(deny_line(&text), "deny-tools: bash");
 
         // The allowlist refusal holds under a declared policy too.
         agent.permissions = PermissionIntent::allow_only(vec!["read".into()]);

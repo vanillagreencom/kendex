@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -417,6 +418,8 @@ pub struct DesiredState {
     pub(super) agent_names: crate::source::agent_names::Uses,
     pub declaration_status: super::DeclarationStatus,
     pub items: Vec<Desired>,
+    /// The Pi targets this pass looked up and the eligibility it rendered with.
+    pub(super) pi_delegate_targets: BTreeMap<String, bool>,
     /// The selector each expansion owner read under. A synthetic hold
     /// keeps the old selector instead.
     pub(super) selector_bases: BTreeMap<(ItemKind, String), SelectorBasis>,
@@ -688,6 +691,15 @@ impl Withholding {
 }
 
 impl DesiredState {
+    fn from_record(env: &Env, scope: &Scope, lock: &Lock) -> Self {
+        Self {
+            recorded: lock.entries.keys().cloned().collect(),
+            recorded_available: recorded_available(env, scope, lock),
+            recorded_requires: recorded_requires(lock),
+            ..Self::default()
+        }
+    }
+
     /// The snapshot of these edges: the value of
     /// [`crate::lock::LockEntry::requirer_provenance`], assigned whole.
     /// Only ancestors of these edges belong in it, one row each: this
@@ -937,6 +949,7 @@ pub(super) fn desired_state(
     judge_pins: bool,
     prune_retired: bool,
     removal_filter: Option<&[super::report_types::RemovalName]>,
+    pi_targets: Option<&BTreeSet<String>>,
 ) -> Result<DesiredState> {
     let source_hashes = crate::hash::SourceHashes::default();
     let first = compute(
@@ -950,6 +963,7 @@ pub(super) fn desired_state(
         judge_pins,
         prune_retired,
         removal_filter,
+        pi_targets,
     )?;
     let Some(merged) = first.manifest_update else {
         return Ok(first);
@@ -965,6 +979,7 @@ pub(super) fn desired_state(
         judge_pins,
         prune_retired,
         removal_filter,
+        pi_targets,
     )?;
     second.manifest_update = Some(merged);
     for (key, retirement) in first.retired {
@@ -994,6 +1009,25 @@ fn consumer_models(
     })
 }
 
+fn pi_targets_for<'a>(
+    resolved: Option<&'a BTreeSet<String>>,
+    expansion: &super::expansion::Expansion,
+) -> Cow<'a, BTreeSet<String>> {
+    if let Some(resolved) = resolved {
+        return Cow::Borrowed(resolved);
+    }
+    Cow::Owned(
+        expansion
+            .of(ItemKind::Agent)
+            .iter()
+            .filter(|(_, planned)| {
+                planned.decl.enabled && planned.harnesses.contains(&HarnessId::Pi)
+            })
+            .map(|(name, _)| crate::harness::rendered_name(HarnessId::Pi, name))
+            .collect(),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute(
     source_hashes: &crate::hash::SourceHashes,
@@ -1006,6 +1040,7 @@ fn compute(
     judge_pins: bool,
     prune_retired: bool,
     removal_filter: Option<&[super::report_types::RemovalName]>,
+    pi_targets: Option<&BTreeSet<String>>,
 ) -> Result<DesiredState> {
     if manifest.sources.contains_key(manifest::BUILTIN_SOURCE_NAME) {
         manifest::check_source_alias(manifest::BUILTIN_SOURCE_NAME)?;
@@ -1014,10 +1049,7 @@ fn compute(
         judge_pins,
         prune_retired,
         removal_filter: removal_filter.map(<[_]>::to_vec),
-        recorded: lock.entries.keys().cloned().collect(),
-        recorded_available: recorded_available(env, scope, lock),
-        recorded_requires: recorded_requires(lock),
-        ..DesiredState::default()
+        ..DesiredState::from_record(env, scope, lock)
     };
     let mut updated_manifest = manifest.clone();
     let mut manifest_changed = false;
@@ -1026,6 +1058,7 @@ fn compute(
     // manifest keeps holding only what was chosen.
     let expansion = super::expansion::expand(env, scope, manifest, held, &mut state);
     state.refuse_catalog()?;
+    let pi_targets = pi_targets_for(pi_targets, &expansion);
     state.selector_bases = selector_bases(&expansion, manifest, held);
     state.held_readings = expansion.held_readings();
     state.kept_members =
@@ -1092,6 +1125,7 @@ fn compute(
                 sealed: &sealed,
                 scope_skills: &scope_skills,
                 expansion: &expansion,
+                pi_targets: &pi_targets,
                 name,
                 decl,
                 item_path: &item_path,
@@ -1289,6 +1323,7 @@ pub(super) struct ItemCtx<'a> {
     /// every derived item — a set's members included — where the manifest
     /// holds only what the person wrote.
     pub(super) expansion: &'a super::expansion::Expansion,
+    pub(super) pi_targets: &'a BTreeSet<String>,
     pub(super) name: &'a str,
     pub(super) decl: &'a ItemDecl,
     pub(super) item_path: &'a std::path::Path,

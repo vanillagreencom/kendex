@@ -1,4 +1,4 @@
-use super::{EffectiveAgent, GENERATED_BANNER, RenderedAgent, Role, hooks_prose, skills_prose};
+use super::{EffectiveAgent, RenderedAgent, hooks_prose, skills_prose};
 use crate::harness::models::render_model;
 use crate::manifest::FrontmatterOverrides;
 use crate::model::HarnessId;
@@ -24,7 +24,9 @@ pub fn generate(agent: &EffectiveAgent) -> RenderedAgent {
         out.push_str(&format!("tags: {}\n", yaml_scalar(&source.tags.join(", "))));
     }
     let mode = mode(o);
-    out.push_str(&format!("mode: {mode}\n"));
+    if let Some(mode) = mode {
+        out.push_str(&format!("mode: {}\n", yaml_scalar(mode)));
+    }
     let model = agent.model_request();
     let resolved = render_model(
         HarnessId::Opencode,
@@ -52,12 +54,20 @@ pub fn generate(agent: &EffectiveAgent) -> RenderedAgent {
         .or(o.effort.as_deref())
         .or(source.effort.as_deref())
         .filter(|effort| !is_none_value(effort));
-    if let Some(effort) = effort {
-        out.push_str(&format!(
-            "options:\n  reasoningEffort: {effort}\n  reasoningSummary: auto\n  textVerbosity: medium\n"
-        ));
+    let options = [
+        ("reasoningEffort", effort),
+        ("reasoningSummary", o.reasoning_summary.as_deref()),
+        ("textVerbosity", o.text_verbosity.as_deref()),
+    ];
+    if options.iter().any(|(_, value)| value.is_some()) {
+        out.push_str("options:\n");
+        for (key, value) in options {
+            if let Some(value) = value {
+                out.push_str(&format!("  {key}: {}\n", yaml_scalar(value)));
+            }
+        }
     }
-    let denied = denied_permissions(agent, mode, &mut warnings);
+    let denied = denied_permissions(agent, &mut warnings);
     if !denied.is_empty() {
         out.push_str("permission:\n");
         for permission in denied {
@@ -72,12 +82,18 @@ pub fn generate(agent: &EffectiveAgent) -> RenderedAgent {
     }
 }
 
-/// `all` means "usable either way", which opencode spells `subagent`.
-fn mode(o: &FrontmatterOverrides) -> &str {
-    match o.mode.as_deref().map(str::trim) {
-        Some(mode) if !mode.is_empty() && !mode.eq_ignore_ascii_case("all") => mode,
-        _ => "subagent",
-    }
+fn mode(o: &FrontmatterOverrides) -> Option<&str> {
+    let mode = o
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())?;
+    // Keep kendex's former spelling of an explicitly declared `all`.
+    Some(if mode.eq_ignore_ascii_case("all") {
+        "subagent"
+    } else {
+        mode
+    })
 }
 
 /// Every permission OpenCode's loader knows; the deny set for an allowlist
@@ -86,24 +102,13 @@ const KNOWN_PERMISSIONS: [&str; 10] = [
     "read", "edit", "glob", "grep", "bash", "task", "skill", "lsp", "question", "webfetch",
 ];
 
-/// Subagents never spawn further agents, and only an agent declared
-/// `role: planner` may interrupt the user. Primary agents keep both. Policy
-/// denies win even over an allowlist entry — restriction always beats
-/// permission. An allowlist that
-/// maps to no known permission still denies every built-in: `tools:
-/// mcp__x` grants exactly the MCP tool, not the MCP tool plus everything.
+/// A declared deny wins over an allowlist entry. An allowlist of only MCP
+/// tools still denies the built-ins that OpenCode can name.
 fn denied_permissions(
     agent: &EffectiveAgent,
-    mode: &str,
     warnings: &mut Vec<crate::render::RenderWarning>,
 ) -> Vec<String> {
-    let mut tools: Vec<String> = Vec::new();
-    if mode == "subagent" {
-        tools.push("task".to_owned());
-        if agent.source.role != Some(Role::Planner) {
-            tools.push("question".to_owned());
-        }
-    }
+    let mut tools = agent.role_rule().deny_tools;
     tools.extend(agent.permissions.denies().iter().cloned());
     let mut permissions: Vec<String> = Vec::new();
     for permission in tools.iter().filter_map(|tool| opencode_permission(tool)) {
@@ -157,7 +162,8 @@ fn color_hex(color: &str) -> Option<String> {
 }
 
 fn body(agent: &EffectiveAgent, warnings: &mut Vec<crate::render::RenderWarning>) -> String {
-    let mut out = format!("{GENERATED_BANNER}\n\n");
+    let mut out = String::new();
+    agent.write_prompt_prefix(&mut out);
     if let Some(launch) = &agent.launch_instructions {
         out.push_str(&format!("## Launch Instructions\n\n{launch}\n\n"));
     }
@@ -215,21 +221,31 @@ mod tests {
     }
 
     #[test]
-    fn subagents_deny_task_and_questions_with_named_color_mapped_to_hex() {
+    fn declared_options_and_role_denies_use_native_opencode_keys() {
         let source = source("reviewer");
         let scope = Scope::Global;
-        let text = generate(&effective(&source, &scope)).text;
+        let policy: toml::Table =
+            "[role-policy.opencode.engineer]\ndeny-tools = ['task', 'question']\n"
+                .parse()
+                .unwrap();
+        let policy = super::super::RolePolicy::parse(&policy["role-policy"]).unwrap();
+        let mut agent = effective(&source, &scope);
+        agent.role_policy = Some(&policy);
+        agent.overrides.mode = Some("subagent".into());
+        agent.overrides.reasoning_summary = Some("auto".into());
+        agent.overrides.text_verbosity = Some("medium".into());
+        let text = generate(&agent).text;
         assert!(text.contains("mode: subagent\n"));
         assert!(!text.contains("model:"));
         assert!(text.contains("color: \"#22c55e\"\n"));
-        assert!(text.contains("options:\n  reasoningEffort: high\n"));
+        assert!(text.contains(
+            "options:\n  reasoningEffort: high\n  reasoningSummary: auto\n  textVerbosity: medium\n"
+        ));
         assert!(text.contains("permission:\n  task: deny\n  question: deny\n"));
     }
 
     #[test]
-    fn planner_keeps_questions_and_hex_color_passes_through() {
-        // Named for nothing in particular: `role:` is what keeps the
-        // question, so a planner under any name keeps it.
+    fn a_hex_color_passes_through() {
         let source = parse_source_agent(
             "---\nname: strategist\ndescription: OpenCode agent\nmodel: opus\nrole: planner\ncolor: green\neffort: high\n---\nBody text.\n",
         )
@@ -242,8 +258,6 @@ mod tests {
         };
         let text = generate(&agent).text;
         assert!(text.contains("color: \"#336699\"\n"));
-        assert!(text.contains("  task: deny\n"));
-        assert!(!text.contains("question: deny"));
     }
 
     #[test]

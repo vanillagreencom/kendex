@@ -1,10 +1,8 @@
-use super::{EffectiveAgent, GENERATED_BANNER, RenderedAgent, Role, hooks_prose, skills_prose};
+use super::{EffectiveAgent, RenderedAgent, hooks_prose, skills_prose};
 use crate::harness::models::render_model;
 use crate::model::HarnessId;
 use crate::render::permission::PermissionIntent;
 use crate::render::vocab::rewrite_prose;
-
-const NICKNAME_SUFFIXES: [&str; 6] = ["Atlas", "Delta", "Echo", "Nova", "Orion", "Vector"];
 
 /// Codex agent: TOML whose `developer_instructions` carries the whole prompt.
 /// No native skills field and no hook wiring, so both render as prose.
@@ -15,14 +13,16 @@ pub fn generate(agent: &EffectiveAgent) -> RenderedAgent {
     let mut warnings = Vec::new();
     let mut out = String::new();
     out.push_str(&format!("name = \"{}\"\n", escape(&source.name)));
-    out.push_str(&format!(
-        "nickname_candidates = [{}]\n",
-        nicknames(agent)
+    if let Some(nicknames) = &o.nickname_candidates {
+        let nicknames = nicknames
             .iter()
-            .map(|n| format!("\"{}\"", escape(n)))
+            .map(|nickname| nickname.trim())
+            .filter(|nickname| !nickname.is_empty())
+            .map(|nickname| format!("\"{}\"", escape(nickname)))
             .collect::<Vec<_>>()
-            .join(", ")
-    ));
+            .join(", ");
+        out.push_str(&format!("nickname_candidates = [{nicknames}]\n"));
+    }
     out.push_str(&format!(
         "description = \"{}\"\n",
         escape(&source.description)
@@ -48,10 +48,9 @@ pub fn generate(agent: &EffectiveAgent) -> RenderedAgent {
     if let Some(effort) = effort {
         out.push_str(&format!("model_reasoning_effort = \"{effort}\"\n"));
     }
-    out.push_str(&format!(
-        "sandbox_mode = \"{}\"\n",
-        sandbox_mode(agent, &mut warnings)
-    ));
+    if let Some(sandbox) = sandbox_mode(agent, &mut warnings) {
+        out.push_str(&format!("sandbox_mode = \"{}\"\n", escape(sandbox)));
+    }
     if matches!(agent.permissions, PermissionIntent::AllowOnly { .. }) {
         warnings.push(crate::render::RenderWarning::with_fix(
             "Codex has no tool allowlist; the sandbox is the closest enforceable restriction — the tool list itself is not enforced",
@@ -67,18 +66,12 @@ pub fn generate(agent: &EffectiveAgent) -> RenderedAgent {
     }
 }
 
-/// The sandbox never exceeds the permission intent. A tool allowlist caps
-/// it — read-only for read-only lists, workspace-write otherwise — even
-/// when the role says Engineer: the narrower declaration wins, loudly. An
-/// explicit `sandbox-mode` override is the user's own dial and is honored,
-/// with a warning when it widens past a read-only intent. Without an
-/// allowlist, only an explicit Engineer role earns full access — a missing
-/// role never escalates.
-fn sandbox_mode(
-    agent: &EffectiveAgent,
+/// An allowlist can constrain the catalog default. A deliberate sandbox
+/// override retains its scope even when it exceeds that cap.
+fn sandbox_mode<'a>(
+    agent: &'a EffectiveAgent<'_>,
     warnings: &mut Vec<crate::render::RenderWarning>,
-) -> String {
-    let allowlisted = matches!(agent.permissions, PermissionIntent::AllowOnly { .. });
+) -> Option<&'a str> {
     if let Some(mode) = &agent.overrides.sandbox_mode {
         if agent.permissions.is_read_only() && mode != "read-only" {
             warnings.push(crate::render::RenderWarning::with_fix(
@@ -88,77 +81,33 @@ fn sandbox_mode(
                 "drop the sandbox-mode override or set it to read-only",
             ));
         }
-        return mode.clone();
+        return Some(mode);
     }
-    if allowlisted {
-        let capped = match agent.permissions.is_read_only() {
-            true => "read-only",
-            false => "workspace-write",
-        };
-        if agent.source.role == Some(Role::Engineer) {
-            warnings.push(crate::render::RenderWarning::new(format!(
-                "role engineer's full access narrowed to {capped} by the tool allowlist"
-            )));
-        }
-        return capped.to_owned();
+    let default = agent.overrides.sandbox_default.as_deref();
+    if !matches!(agent.permissions, PermissionIntent::AllowOnly { .. })
+        || default == Some("read-only")
+    {
+        return default;
     }
-    match agent.source.role {
-        Some(Role::Engineer) => "danger-full-access".to_owned(),
-        _ => "workspace-write".to_owned(),
+    let capped = if agent.permissions.is_read_only() {
+        "read-only"
+    } else {
+        "workspace-write"
+    };
+    if default == Some("danger-full-access") {
+        warnings.push(crate::render::RenderWarning::new(format!(
+            "sandbox-default full access narrowed to {capped} by the tool allowlist"
+        )));
     }
-}
-
-fn nicknames(agent: &EffectiveAgent) -> Vec<String> {
-    let custom: Vec<String> = agent
-        .overrides
-        .nickname_candidates
-        .iter()
-        .flatten()
-        .map(|candidate| candidate.trim().to_owned())
-        .filter(|candidate| !candidate.is_empty())
-        .collect();
-    if !custom.is_empty() {
-        return custom;
-    }
-    let prefix = display_name(&agent.source.name);
-    NICKNAME_SUFFIXES
-        .iter()
-        .map(|suffix| format!("{prefix}-{suffix}"))
-        .collect()
-}
-
-fn display_name(name: &str) -> String {
-    let parts: Vec<String> = name
-        .trim()
-        .split(|ch: char| ch == '-' || ch == '_' || ch.is_whitespace())
-        .filter(|part| !part.is_empty())
-        .map(capitalize)
-        .collect();
-    if parts.is_empty() {
-        return "Agent".to_owned();
-    }
-    parts.join("-")
-}
-
-fn capitalize(part: &str) -> String {
-    if part.eq_ignore_ascii_case("tpm") {
-        return "TPM".to_owned();
-    }
-    let mut chars = part.chars();
-    match chars.next() {
-        Some(first) => first
-            .to_uppercase()
-            .chain(chars.flat_map(char::to_lowercase))
-            .collect(),
-        None => String::new(),
-    }
+    Some(capped)
 }
 
 fn instructions(
     agent: &EffectiveAgent,
     warnings: &mut Vec<crate::render::RenderWarning>,
 ) -> String {
-    let mut out = format!("{GENERATED_BANNER}\n\n");
+    let mut out = String::new();
+    agent.write_prompt_prefix(&mut out);
     if let Some(launch) = &agent.launch_instructions {
         out.push_str(&format!("## Launch Instructions\n\n{launch}\n\n"));
     }
@@ -248,22 +197,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn engineer_gets_full_access_and_others_workspace_write() {
-        let engineer = source("rust", "engineer");
-        let manager = source("tpm", "manager");
-        let scope = Scope::Project {
-            root: "/tmp/proj".into(),
-        };
-        let engineer = generate(&effective(&engineer, &scope)).text;
-        let manager = generate(&effective(&manager, &scope)).text;
-        assert!(engineer.contains("sandbox_mode = \"danger-full-access\""));
-        assert!(manager.contains("sandbox_mode = \"workspace-write\""));
-        assert!(!engineer.contains("model ="));
-        assert!(!engineer.contains("model_reasoning_effort"));
-        assert!(engineer.contains("- dev: .agents/skills/dev/SKILL.md"));
-    }
-
     /// One unknown field costs Codex the whole agent file.
     #[test]
     fn a_tagged_source_renders_no_tags_key() {
@@ -292,18 +225,10 @@ mod tests {
                 .iter()
                 .any(|w| w.message.contains("allowlist"))
         );
-
-        let plain = parse_source_agent("---\nname: helper\ndescription: d\n---\nBody.\n").unwrap();
-        let agent = effective(&plain, &scope);
-        assert!(
-            generate(&agent)
-                .text
-                .contains("sandbox_mode = \"workspace-write\"")
-        );
     }
 
     #[test]
-    fn a_read_only_allowlist_narrows_the_sandbox_even_for_an_engineer() {
+    fn tool_allowlists_cap_the_sandbox_default_and_explicit_overrides_still_win() {
         let src = parse_source_agent(
             "---\nname: rust\ndescription: reads only\nrole: engineer\ntools: Read, Grep\n---\nBody.\n",
         )
@@ -311,6 +236,7 @@ mod tests {
         let scope = Scope::Global;
         let mut agent = effective(&src, &scope);
         agent.permissions = src.permissions.clone();
+        agent.overrides.sandbox_default = Some("danger-full-access".into());
         let rendered = generate(&agent);
         assert!(rendered.text.contains("sandbox_mode = \"read-only\""));
         assert!(!rendered.text.contains("danger-full-access"));
@@ -339,20 +265,6 @@ mod tests {
                 .iter()
                 .any(|w| w.message.contains("widens"))
         );
-    }
-
-    #[test]
-    fn nicknames_capitalize_each_part_and_keep_known_acronyms() {
-        let reviewer = source("reviewer-arch", "reviewer");
-        let tpm = source("tpm", "manager");
-        let scope = Scope::Global;
-        let reviewer = generate(&effective(&reviewer, &scope)).text;
-        let tpm = generate(&effective(&tpm, &scope)).text;
-        assert!(reviewer.contains(
-            "nickname_candidates = [\"Reviewer-Arch-Atlas\", \"Reviewer-Arch-Delta\", \"Reviewer-Arch-Echo\", \"Reviewer-Arch-Nova\", \"Reviewer-Arch-Orion\", \"Reviewer-Arch-Vector\"]"
-        ));
-        assert!(tpm.contains("\"TPM-Atlas\""));
-        assert!(tpm.contains("- dev: ~/.agents/skills/dev/SKILL.md"));
     }
 
     #[test]

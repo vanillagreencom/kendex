@@ -1,12 +1,10 @@
-//! Taking Gemini's shim from a project that no longer installs to Gemini.
+//! Taking Gemini's shim from a project that no longer declares it.
 //! What proves a shim is kendex's is a record that an earlier pass kept it,
 //! and the exact value the shim's edit wrote. Either alone is something a
 //! person writes by hand, and stays. Its record is the install record
 //! ([`crate::lock::Lock::shims`]), which a project with no `.git` of its
-//! own has too, seeded by the inventory where it lacks the shim
-//! ([`super::recorded_shims`]). Only a project with its own `.git` has an
-//! inventory, so elsewhere such a record holds the shim again only after
-//! an apply with its harness still listed.
+//! own has too. A legacy inventory may identify a shim when Gemini leaves
+//! the project and no registration used the same settings file.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -18,35 +16,28 @@ use crate::engine::generated_paths::{INVENTORY, inventory_paths};
 use crate::engine::{DriftRow, DriftState};
 use crate::env::Env;
 use crate::error::Result;
-use crate::lock::KeyedShim;
+use crate::lock::{KeyedShim, Lock};
 use crate::model::{HarnessId, ItemKind, Scope};
 
-/// Plan the retirement of a Gemini shim whose harness `harnesses` no longer
-/// names, with a row for each: orphaned where it goes, a conflict where
-/// the file it sits in cannot be read. `shims` is the keyed shims the
-/// record holds, and loses each one this pass settles; one whose file
-/// refused the retirement stays, or joins it where only the inventory
-/// listed the file, for the pass after the repair.
+/// An installation still using Gemini may own another key in the same
+/// settings file, so removing the opt-in needs a keyed shim record.
 pub(super) fn retire(
     env: &Env,
     scope: &Scope,
-    harnesses: &[HarnessId],
+    recover_legacy: bool,
+    lock: &Lock,
     shims: &mut BTreeSet<KeyedShim>,
     config_edits: &mut ConfigEditPlan,
 ) -> Result<Vec<DriftRow>> {
     let Scope::Project { root } = scope else {
         return Ok(Vec::new());
     };
-    // An inventory that will not parse lists nothing; the attestation
-    // reports it.
-    let listed = crate::fs::read_if_exists(&root.join(INVENTORY))?
-        .and_then(|text| inventory_paths(text.as_bytes()).ok())
-        .unwrap_or_default();
     let mut drift = Vec::new();
     let shim = KeyedShim::GeminiContextFile;
     let path = keyed_position(env, scope, shim);
-    let recorded = recorded_shims(env, scope, root, shims, || Ok(listed.clone()))?.contains(&shim);
-    if !harnesses.contains(&HarnessId::Gemini) && recorded {
+    let recorded =
+        shims.contains(&shim) || (recover_legacy && legacy_shim(env, scope, root, lock, &path)?);
+    if recorded {
         match gemini(&path, scope, root, config_edits) {
             Retirement::Settled => {
                 shims.remove(&shim);
@@ -62,6 +53,28 @@ pub(super) fn retire(
         }
     }
     Ok(drift)
+}
+
+fn legacy_shim(env: &Env, scope: &Scope, root: &Path, lock: &Lock, path: &Path) -> Result<bool> {
+    // A file position cannot identify the context key when a recorded
+    // Gemini registration can account for the same inventory entry.
+    for entry in lock
+        .entries
+        .values()
+        .filter(|entry| entry.harness == HarnessId::Gemini)
+    {
+        let edits = crate::engine::owned::installed(env, scope, entry).edits?;
+        if edits.iter().any(|(position, _)| position == path) {
+            return Ok(false);
+        }
+    }
+    // An unreadable inventory cannot prove ownership. Attestation reports it.
+    let shims = recorded_shims(env, scope, root, &lock.shims, || {
+        Ok(crate::fs::read_if_exists(&root.join(INVENTORY))?
+            .and_then(|text| inventory_paths(text.as_bytes()).ok())
+            .unwrap_or_default())
+    })?;
+    Ok(shims.contains(&KeyedShim::GeminiContextFile))
 }
 
 /// What one keyed shim's retirement comes to.
@@ -129,7 +142,7 @@ fn gemini(
         HarnessId::Gemini,
         DriftState::Orphaned,
         format!(
-            "{GEMINI_KEY} names {AGENTS_FILE} for Gemini, which this project no longer installs to"
+            "{GEMINI_KEY} names {AGENTS_FILE} for Gemini, which this project no longer declares as a Gemini context file"
         ),
     ))
 }

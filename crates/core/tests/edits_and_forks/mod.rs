@@ -508,6 +508,16 @@ enum AgentCatalog {
 /// whatever the scope's own manifest adds beneath the declaration.
 #[allow(clippy::unwrap_used)]
 fn agent_world(harnesses: &str, agent: &str, catalog: &str, project: &str) -> World {
+    agent_world_with_delegates(harnesses, agent, catalog, project, &[])
+}
+
+fn agent_world_with_delegates(
+    harnesses: &str,
+    agent: &str,
+    catalog: &str,
+    project: &str,
+    delegates: &[&str],
+) -> World {
     agent_world_from(
         world(),
         harnesses,
@@ -515,6 +525,7 @@ fn agent_world(harnesses: &str, agent: &str, catalog: &str, project: &str) -> Wo
         catalog,
         project,
         AgentCatalog::Remote,
+        delegates,
     )
 }
 
@@ -522,6 +533,17 @@ fn agent_world(harnesses: &str, agent: &str, catalog: &str, project: &str) -> Wo
 /// Each row keeps its own source and installation without cloning Git.
 #[allow(clippy::unwrap_used)]
 fn local_agent_world(harnesses: &str, agent: &str, catalog: &str, project: &str) -> World {
+    local_agent_world_with_delegates(harnesses, agent, catalog, project, &[])
+}
+
+#[allow(clippy::unwrap_used)]
+fn local_agent_world_with_delegates(
+    harnesses: &str,
+    agent: &str,
+    catalog: &str,
+    project: &str,
+    delegates: &[&str],
+) -> World {
     let tmp = tempfile::tempdir().unwrap();
     let home = rooted(&tmp);
     agent_world_from(
@@ -531,6 +553,7 @@ fn local_agent_world(harnesses: &str, agent: &str, catalog: &str, project: &str)
         catalog,
         project,
         AgentCatalog::Local,
+        delegates,
     )
 }
 
@@ -542,11 +565,19 @@ fn agent_world_from(
     catalog: &str,
     project: &str,
     origin: AgentCatalog,
+    delegates: &[&str],
 ) -> World {
     let agents = w.upstream.join("agents");
     fs::create_dir_all(&agents).unwrap();
     fs::write(agents.join("rev.md"), agent).unwrap();
     fs::write(w.upstream.join("kendex.toml"), catalog).unwrap();
+    let mut project = project.to_owned();
+    for delegate in delegates {
+        write_agent(&w.upstream, delegate, "Delegate body.");
+        project.push_str(&format!(
+            "\n[agents.{delegate}]\nsource = 'cat'\nharnesses = ['pi']\n"
+        ));
+    }
     let source = match origin {
         AgentCatalog::Remote => {
             commit(&w.upstream, "one");

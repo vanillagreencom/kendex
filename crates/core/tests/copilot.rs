@@ -112,7 +112,9 @@ fn is_clean(f: &Fixture) -> bool {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn an_agent_installs_with_copilots_double_extension_and_toggles_by_rename() {
-    let f = fixture("[agents.rust]\nsource = \"cat\"\n");
+    let f = fixture(
+        "[agents.rust]\nsource = \"cat\"\n[agent-frontmatter.copilot.rust]\ninclude-custom-instructions = true\n",
+    );
     apply_now(&f);
 
     let file = f.project.join(".github/agents/rust.agent.md");

@@ -122,6 +122,8 @@ pub struct InstallDefaults {
     pub harnesses: Vec<HarnessId>,
     #[serde(default, skip_serializing_if = "file::is_default")]
     pub method: Method,
+    #[serde(default, skip_serializing_if = "file::is_default")]
+    pub gemini_agents_context: bool,
 }
 
 /// One declared item: `[agents.<name>]` / `[skills.<name>]`.
@@ -190,8 +192,8 @@ pub struct FrontmatterOverrides {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deny_tools: Option<Vec<String>>,
-    /// Resolved role denies retained when an agent leaves its catalog.
-    /// An empty list suppresses implicit fleet denies; `deny_tools` still narrows.
+    /// Replaces the catalog role denies for this agent, including when it leaves the catalog.
+    /// An empty list clears those role denies. `deny_tools` still narrows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role_deny_tools: Option<Vec<String>>,
     /// Allow-only tool intent: replaces a source-side `tools:` allowlist for
@@ -218,6 +220,16 @@ pub struct FrontmatterOverrides {
     pub model_reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nickname_candidates: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_default: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_verbosity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_custom_instructions: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_prefix: Option<String>,
 }
 
 /// One declared plugin. The harness is part of the declaration because more

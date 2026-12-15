@@ -8,7 +8,7 @@
 
 use std::fs;
 
-use super::{add_skill, apply_now, declare, loaded_manifest, project, put, world};
+use super::{apply_now, declare, loaded_manifest, project, publish_rust_perf, put, world};
 
 /// The rendering reads the skill list the mapping resolved, not the raw
 /// `[agent-skills]` entry: filtered to what is actually installed, and
@@ -34,7 +34,7 @@ fn an_agent_renders_the_skills_it_actually_has() {
     );
 
     // And what upstream gained this pass is in what this pass wrote.
-    add_skill(&w.source, "rust-perf");
+    publish_rust_perf(&w.source);
     apply_now(&w, &scope);
     assert_eq!(
         loaded_manifest(&w, &scope).agent_skills["rust"],
@@ -47,14 +47,13 @@ fn an_agent_renders_the_skills_it_actually_has() {
 
 /// A reviewer agent's declaration is read under its base agent's key, so a
 /// rendering that asked only for the full name would find no declaration
-/// and put the source's own prefix matches back — the removal undone on
-/// every apply, and the person's list never durable.
+/// and put the catalog's own assignment back over the consumer's list.
 #[test]
 #[allow(clippy::unwrap_used)]
 fn a_declaration_under_the_base_agents_key_holds_on_the_first_apply() {
     let w = world();
     let scope = project(&w);
-    add_skill(&w.source, "rust-perf");
+    publish_rust_perf(&w.source);
     put(
         &w.source.join("agents/reviewer-rust.md"),
         "---\nname: reviewer-rust\ndescription: Rust reviewer\nmodel: opus\nrole: reviewer\n---\n\nBody.\n",
@@ -71,7 +70,7 @@ fn a_declaration_under_the_base_agents_key_holds_on_the_first_apply() {
     assert!(rendered.contains("skills: gh"), "{rendered}");
     assert!(
         !rendered.contains("rust-perf"),
-        "the prefix match the declaration replaced does not come back: {rendered}"
+        "the catalog skill the declaration replaced does not come back: {rendered}"
     );
 }
 
@@ -91,7 +90,7 @@ fn keeping_the_declaration_drops_the_planners_own_manifest_save() {
         "[skills.gh]\nsource = \"cat\"\n\n[agents.rust]\nsource = \"cat\"\n\n[agent-skills]\nrust = [\"gh\"]\n",
     );
     apply_now(&w, &scope);
-    add_skill(&w.source, "rust-perf");
+    publish_rust_perf(&w.source);
     let path = super::manifest::manifest_path(&w.env, &scope);
     let before = fs::read_to_string(&path).unwrap();
     let rendered = w.home.join("dev/app/.claude/agents/rust.md");

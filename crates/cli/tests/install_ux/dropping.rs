@@ -52,7 +52,17 @@ fn dropping_a_tool_leaves_nothing_of_kendexs_behind() {
         git(&world.project, &["commit", "--quiet", "-m", "agents"]);
         let declare = |harnesses: &[&str]| {
             world.declare_no_items(harnesses);
-            let manifest = world.manifest();
+            let mut manifest: toml::Table = world.manifest().parse().unwrap();
+            manifest
+                .get_mut("install")
+                .unwrap()
+                .as_table_mut()
+                .unwrap()
+                .insert(
+                    "gemini-agents-context".to_owned(),
+                    toml::Value::Boolean(true),
+                );
+            let manifest = toml::to_string(&manifest).unwrap();
             write(
                 &world.at("kendex.toml"),
                 &format!("{manifest}\n[skills.deploy]\nsource = \"cat\"\n"),

@@ -37,6 +37,14 @@ fn add_skill(source: &Path, name: &str) {
     );
 }
 
+fn publish_rust_perf(source: &Path) {
+    add_skill(source, "rust-perf");
+    put(
+        &source.join("kendex.toml"),
+        "[agent-skills]\nrust = ['rust-perf']\n",
+    );
+}
+
 /// A home with one path source carrying skill `gh` and agent `rust`.
 fn world() -> World {
     let tmp = tempfile::tempdir();
@@ -240,9 +248,8 @@ fn reviewer_agents_merge_additions_into_the_key_that_is_read() {
     );
     apply_now(&w, &scope);
 
-    // Upstream gains a prefix-matching skill: it merges into the entry the
-    // agent actually reads, never into another one that shadows it.
-    add_skill(&w.source, "rust-perf");
+    // The new assignment merges into the entry the agent already reads.
+    publish_rust_perf(&w.source);
     apply_now(&w, &scope);
 
     let m = loaded_manifest(&w, &scope);
@@ -388,7 +395,7 @@ fn merged_manifests_do_not_leave_a_spurious_stale() {
     );
     apply_now(&w, &scope);
 
-    add_skill(&w.source, "rust-perf");
+    publish_rust_perf(&w.source);
     apply_now(&w, &scope);
 
     assert_eq!(

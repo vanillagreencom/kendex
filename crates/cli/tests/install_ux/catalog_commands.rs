@@ -4,7 +4,7 @@ use super::{World, read};
 use kendex_core::frontmatter;
 use kendex_core::harness::{installs_here, rendered_name};
 use kendex_core::model::{HarnessId, ItemKind, Scope};
-use kendex_core::render::agent::GENERATED_BANNER;
+use kendex_core::render::command::GENERATED_BANNER;
 
 /// Each command this repository ships. The floor below keeps this list
 /// equal to `commands/`, so a new command cannot ship without a row here.

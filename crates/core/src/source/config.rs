@@ -33,9 +33,8 @@ pub struct SourceConfig {
     pub agent_skills: BTreeMap<String, Vec<String>>,
     pub role_skills: BTreeMap<String, Vec<String>>,
     pub frontmatter: BTreeMap<String, BTreeMap<String, crate::manifest::FrontmatterOverrides>>,
-    /// `[role-policy]`; `None` where the catalog declares none, which
-    /// renders agents under the fleet default.
     pub role_policy: Option<crate::render::agent::RolePolicy>,
+    pub agent_prompt_prefix: Option<String>,
     /// The curated sets this catalog offers by name. Empty for a
     /// plugin-registry-shaped catalog, whose plugins are its sets.
     pub bundles: BTreeMap<String, CatalogBundle>,
@@ -69,6 +68,25 @@ pub struct SourceConfig {
 }
 
 impl SourceConfig {
+    pub(crate) fn agent_overrides(
+        &self,
+        harness: &str,
+        name: &str,
+        project: Option<&crate::manifest::FrontmatterOverrides>,
+    ) -> crate::manifest::FrontmatterOverrides {
+        let catalog = self
+            .frontmatter
+            .get(harness)
+            .and_then(|items| items.get(name));
+        let mut overrides = crate::render::agent::merge_overrides(catalog, project);
+        if overrides.prompt_prefix.is_none() {
+            overrides
+                .prompt_prefix
+                .clone_from(&self.agent_prompt_prefix);
+        }
+        overrides
+    }
+
     /// Everything wrong with the catalog, wherever it was read from.
     pub fn findings(&self) -> impl Iterator<Item = &CatalogFinding> {
         self.config_findings
@@ -293,7 +311,10 @@ pub fn source_config(sealed: &SealedSource, display: &str) -> Result<SourceConfi
             // table stays out — discovery exists for repos that never
             // declared anything.
             config.mode = CatalogMode::Explicit;
-            read_tables(&mut config, &table);
+            read_agent_prompt_prefix(&mut config, &table);
+            if config.mode != CatalogMode::Unusable {
+                read_tables(&mut config, &table);
+            }
             if config.mode != CatalogMode::Unusable {
                 read_role_policy(&mut config, &table);
             }
@@ -351,6 +372,20 @@ fn control_file(sealed: &SealedSource) -> Result<Control> {
             file,
             problem: problem.to_string(),
         }),
+    }
+}
+
+fn read_agent_prompt_prefix(config: &mut SourceConfig, table: &toml::Table) {
+    if let Some(value) = table.get("agent-prompt-prefix") {
+        let Some(prefix) = value.as_str() else {
+            config.unusable(
+                crate::manifest::MANIFEST_FILE,
+                "`agent-prompt-prefix` is not a string".to_owned(),
+                "write the agent prompt prefix as a string, or remove the key",
+            );
+            return;
+        };
+        config.agent_prompt_prefix = Some(prefix.to_owned());
     }
 }
 
@@ -467,9 +502,8 @@ fn read_tables(config: &mut SourceConfig, table: &toml::Table) {
     }
 }
 
-/// `[role-policy]`. One that will not read makes the catalog unusable: the
-/// fleet default in its place would grant or take tools the author declared
-/// otherwise.
+/// A malformed `[role-policy]` makes the catalog unusable because rendering
+/// without it could drop restrictions the author intended.
 fn read_role_policy(config: &mut SourceConfig, table: &toml::Table) {
     let Some(value) = table.get("role-policy") else {
         return;
@@ -479,7 +513,7 @@ fn read_role_policy(config: &mut SourceConfig, table: &toml::Table) {
         Err(problem) => config.unusable(
             crate::manifest::MANIFEST_FILE,
             problem,
-            "write `[role-policy.<claude|pi>.<role>]` tables with `deny-tools` and, for pi, `allowed-subagents` string lists",
+            "write `[role-policy.<claude|opencode|pi>.<role>]` tables with `deny-tools` and, for pi, `allowed-subagents` string lists",
         ),
     }
 }

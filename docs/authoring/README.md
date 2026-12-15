@@ -35,6 +35,8 @@ A declared `skills` list selects only those folders. An empty list selects none.
 ## kendex.toml
 
 ```toml
+agent-prompt-prefix = "Follow the publisher's agent guidelines."
+
 [marketplace]
 name = "my-marketplace"
 description = "Skills for the whole team"
@@ -61,7 +63,7 @@ agents = ["scout"]
 [retired.hooks]
 old-check = "declare new-check"
 
-# Optional: what an agent's `role:` implies, per harness (claude, pi) and role.
+# Optional: what an agent's `role:` implies, per harness (claude, opencode, pi) and role.
 [role-policy.pi.engineer]
 deny-tools = ["question"]
 allowed-subagents = ["scout"]
@@ -69,9 +71,9 @@ allowed-subagents = ["scout"]
 
 A consumer still declaring a retired item refreshes with one notice keyed by its name that carries its migration, and the item stays installed as it is; one never installed is not installed. A retired bundle refreshes the same way, its notice keyed `bundle <name>` and its installed members and what they require kept; `kendex refresh --prune` drops its declaration and removes the members nothing else needs. A declared bundle the catalog neither offers nor retires fails the refresh, and its installed members stay. `kendex refresh --prune` removes a retired item, its declaration, and any workflow adopted from its templates that still holds the template's bytes; a copy you edited, the item's or such a workflow, stays, and verify keeps failing it. Under the prune the keyed line names the catalog, says what this prune does with the item, and ends with the migration. An armed hook that requires a retired item is withheld on each tool it requires that item on, with a warning naming the item and carrying its migration where the catalog gives one: every tool the hook runs on for a skill in `requires-skills`, and for a hook in `requires`, the tools its `requires-on` line names, or every tool it runs on without one. This holds whether the retired item is kept or pruned. The withheld hook's installed copy goes as a leftover does. A copy you edited stays as an edit conflict and keeps the retired item it requires installed with it, under `kendex refresh --prune` too; once the retired item goes, by `kendex remove` or because it was never installed, every hook that requires it, directly or through another hook, goes with it, edited or not. Removing either hook of such a pair by name takes the other. A kept retired item stays installed until `kendex refresh --prune` even where every hook requiring it is withheld, except a retired hook whose installed copy requires a withheld hook: it is withheld with that hook, so neither runs alone. For a declared hook left uninstalled this way, `kendex verify` names the withholding and its fix. Any other item that requires a retired item installs, with that warning. A catalog that retires an item drops it, in the same change, from every list that requires it: a skill's `dependencies`, and a hook's `requires` and `requires-skills`.
 
-`[role-policy.<harness>.<role>]` sets the tool restrictions and delegation targets for an agent's `role:` (`engineer`, `reviewer`, `planner`, `analyst`, `manager`). `deny-tools` uses the harness's own tool names. Pi's `allowed-subagents` sets the delegation targets unless a per-agent override replaces them. Declaring `[role-policy]` replaces the defaults for every supported harness and role. An omitted harness, an omitted role, and an agent with no role get no role restrictions or delegation targets. Claude Code subagents cannot start subagents, so `Agent` stays denied there. A nonempty `allowed-subagents` list under `claude` is refused. An invalid policy makes the whole catalog a check finding.
+`[role-policy.<harness>.<role>]` sets tool restrictions for Claude Code, OpenCode or Pi. An agent matches a row through its `role:` (`engineer`, `reviewer`, `planner`, `analyst`, `manager`). An agent without a matching row gets no role restrictions or delegation targets. `deny-tools` uses the harness's own tool names. Pi is the only harness with `allowed-subagents`. Claude Code subagents cannot start subagents and always deny `Agent`. An invalid policy makes the catalog unusable.
 
-A catalog with no `[role-policy]` declaration keeps the current defaults. Claude Code denies `AskUserQuestion` to every agent except a planner. Pi denies `question` to every agent except a planner and denies `tasks_write` to reviewers. Pi engineers may delegate to `scout` when it is enabled and installed for Pi; other roles have no default delegation targets. These defaults also apply to an agent with no role, with no delegation targets. [Per-agent overrides](#agent-permissions) can replace the role restrictions and Pi delegation targets.
+The top-level `agent-prompt-prefix` adds the declared text before each agent's prompt and launch instructions. A per-agent `prompt-prefix` override replaces it. An empty string omits the prefix.
 
 Without a `[marketplace]` table the directory listing falls back to what GitHub knows. A `kendex.toml` that exists but does not parse makes the whole catalog a finding, never a silently different catalog.
 
@@ -148,7 +150,7 @@ rust = ["dev", "code-quality"]
 reviewer = ["dev"]
 ```
 
-An agent with no row of its own can match skills by name prefix. For example, `rust` matches `rust` and `rust-perf`. An explicit catalog row replaces those prefix matches. Role skills are added to either list. A `reviewer-` agent with no exact row reads its base agent's row: `reviewer-rust` reads `rust`.
+The catalog combines the agent's declared row with its declared role's row. A `reviewer-` agent with no exact row reads its base agent's row. For example, `reviewer-rust` reads `rust`. An agent without a matching declaration receives no skills by default.
 
 The consumer can replace an assignment in its own `[agent-skills]` table. Skills removed there stay removed. Refresh adds skills that the catalog newly assigns since the recorded installation. Skill names in a consumer assignment can come from another subscribed catalog.
 
@@ -177,7 +179,7 @@ standard = "claude-opus-4.6"
 
 Bindings require manifest format 7. Upgrade kendex before adding bindings. kendex reads a schema 6 or 7 personal or project manifest in the current form and persists the current `schema = 8` on apply, refresh, install or the next write. It keeps comments and layout. Read-only commands and plan preview leave the file unchanged. An unsupported older schema or a newer schema still refuses without changing the file.
 
-Bindings use canonical class names and nonempty selectors with no whitespace. The model owner, `crates/core/src/harness/models.rs`, declares the classes. Render preview checks the selector against the harness loader. A binding gives no compatibility warning. Without a binding, the agent keeps its existing render. `inherit` keeps the session model. A per-agent `[agent-frontmatter.<harness>.<agent>] model` replaces the request before binding selection, so it takes precedence.
+Bindings use canonical class names and nonempty selectors with no whitespace. The model owner, `crates/core/src/harness/models.rs`, declares the classes. Render preview checks the selector against the harness loader. A binding gives no compatibility warning. Without a binding, the agent keeps its existing render. Omit `model:` or use `model: inherit` to keep the session model. A per-agent `[agent-frontmatter.<harness>.<agent>] model` replaces the request before binding selection, so it takes precedence.
 
 On Copilot a bound model outranks the launch model. Bind a class when its agents must use that model even if the session uses another. Bindings change no runtime `model-classes` selection.
 
@@ -185,8 +187,8 @@ On Copilot a bound model outranks the launch model. Bind a class when its agents
 
 `[agent-frontmatter.<harness>.<agent>]` sets per-agent overrides in the catalog or consumer manifest. Consumer values replace catalog values per field. `deny-tools` combines both lists and adds restrictions to the agent's own tool permissions.
 
-- `role-deny-tools` replaces the role's tool restrictions for Claude Code or Pi. An explicit `[]` removes all role restrictions. It does not remove restrictions from `deny-tools`, the source agent, or the harness itself.
-- Pi's `allowed-subagents` replaces the role's delegation targets. An explicit `[]` turns delegation off. A nonempty list does not cancel an explicit deny of `delegate_subagent`.
+- `role-deny-tools` replaces the role's tool restrictions for Claude Code, Pi, and OpenCode agents outside explicit `mode = "primary"`. Use `[]` to clear the role restrictions. Source tools, `deny-tools` and harness restrictions continue to apply.
+- Pi's `allowed-subagents` replaces the role's delegation targets. Only enabled background agents installed for Pi are eligible targets. Use the catalog name or Pi’s installed name, such as `pack/worker` or `pack__worker`. Use `[]` to turn delegation off. An explicit deny of `delegate_subagent` keeps it off.
 
 ```toml
 [agent-frontmatter.pi.my-agent]
@@ -195,9 +197,19 @@ deny-tools = ["bash"]
 allowed-subagents = []
 ```
 
-This agent has no role tool restrictions or delegation targets. It still loses `bash` and the [Pi orchestration tools](../adapters/pi.md#format).
+This agent has no role tool restrictions or delegation targets. Pi denies `bash` as declared and `delegate_subagent` because there are no targets.
 
-Forking an agent, including a fork beside the original, or keeping it when detaching its source carries its catalog settings into the consumer manifest. A declared role policy travels as per-agent `role-deny-tools` for Claude Code and Pi, plus Pi `allowed-subagents`. Empty lists travel too, so the local agent does not regain the defaults. Existing per-agent replacements take precedence over the role policy. Additional `deny-tools` restrictions stay separate and still apply. The fields are manifest settings; `role-deny-tools` is not a native agent frontmatter key. The renderer writes the resulting restrictions into each harness's native agent file.
+Forking an agent or keeping it when detaching its source carries its catalog settings into the consumer manifest. Claude Code, Pi and OpenCode carry role restrictions as `role-deny-tools`. OpenCode primary agents carry the catalog role restrictions as `deny-tools`. Pi also carries `allowed-subagents`.
+
+## Native agent settings
+
+Use `[agent-frontmatter.<harness>.<agent>]` for these optional settings.
+
+- Claude Code writes `background` when declared, or derives it as the opposite of a declared `pane`. Pi writes `pane: true` when requested.
+- Codex writes `nickname-candidates` as a list. A declared `sandbox-default` is capped by a tool allowlist. An explicit `sandbox-mode` takes precedence.
+- OpenCode writes a declared `mode`, `reasoning-summary` and `text-verbosity` in its native agent format. Kendex continues to read `mode = "all"` as `subagent`.
+- Copilot writes `include-custom-instructions` when declared. Set it to `true` for a custom subagent to load repository instructions.
+- In the repository's own `kendex.toml`, list Gemini in `[install].harnesses` and set `gemini-agents-context = true` under `[install]` to include its root `AGENTS.md` in Gemini's context files.
 
 ## What a person reads
 

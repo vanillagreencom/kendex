@@ -50,7 +50,9 @@ fn fixture(harnesses: &str, git: bool) -> Fixture {
     }
     fs::write(
         project.join("kendex.toml"),
-        format!("schema = 8\n\n[install]\nharnesses = [{harnesses}]\n"),
+        format!(
+            "schema = 8\n\n[install]\nharnesses = [{harnesses}]\ngemini-agents-context = true\n"
+        ),
     )
     .unwrap();
     fs::write(project.join("AGENTS.md"), "# app\n").unwrap();
@@ -128,8 +130,8 @@ fn touched(f: &Fixture, report: &EngineReport) -> Vec<String> {
 }
 
 #[allow(clippy::unwrap_used)]
-fn standings(f: &Fixture, harnesses: &[HarnessId]) -> Vec<(String, ShimState)> {
-    observe_instruction_shims(&f.env, &f.scope, harnesses)
+fn standings(f: &Fixture, gemini_context: bool) -> Vec<(String, ShimState)> {
+    observe_instruction_shims(&f.env, &f.scope, gemini_context)
         .unwrap()
         .into_iter()
         .map(|shim| (shim.name, shim.state))
@@ -156,7 +158,7 @@ fn claude_declared_plans_no_root_or_nested_instruction_shim() {
     assert!(report.drift.is_empty());
     assert!(!f.project.join("CLAUDE.md").exists());
     assert!(!nested.join("CLAUDE.md").exists());
-    assert!(standings(&f, &[HarnessId::Claude]).is_empty());
+    assert!(standings(&f, false).is_empty());
     assert!(plan(&f).plan.is_empty());
 }
 
@@ -363,7 +365,7 @@ fn gemini_settings_are_created_naming_geminis_own_file_first() {
     );
     assert!(plan(&f).plan.is_empty());
     assert_eq!(
-        standings(&f, &[HarnessId::Gemini]),
+        standings(&f, true),
         [(".gemini/settings.json".to_owned(), ShimState::InSync)]
     );
 }
@@ -446,7 +448,7 @@ fn unparseable_gemini_settings_are_refused_not_rewritten() {
             commit(&f.project);
             fs::write(
                 f.project.join("kendex.toml"),
-                format!("schema = 8\n\n[install]\nharnesses = [{harnesses}]\n"),
+                format!("schema = 8\n\n[install]\nharnesses = [{harnesses}]\ngemini-agents-context = true\n"),
             )
             .unwrap();
         }
@@ -466,10 +468,7 @@ fn unparseable_gemini_settings_are_refused_not_rewritten() {
         assert!(row.detail.contains("could not be edited"), "{}", row.detail);
         assert_eq!(shim_bytes(&settings), "{ \"context\": { \"fileName\": ");
         if declared {
-            assert!(matches!(
-                standings(&f, &[HarnessId::Gemini])[0].1,
-                ShimState::Refused(_)
-            ));
+            assert!(matches!(standings(&f, true)[0].1, ShimState::Refused(_)));
             continue;
         }
 
@@ -581,7 +580,7 @@ fn the_gemini_shim_goes_where_the_project_has_no_repository_of_its_own() {
         let declare = |harnesses: &str| {
             fs::write(
                 f.project.join("kendex.toml"),
-                format!("schema = 8\n\n[install]\nharnesses = [{harnesses}]\n"),
+                format!("schema = 8\n\n[install]\nharnesses = [{harnesses}]\ngemini-agents-context = true\n"),
             )
             .unwrap();
         };
@@ -635,7 +634,7 @@ fn the_gemini_shim_goes_once_and_a_file_of_the_persons_stays_quiet() {
     assert!(shim_bytes(&settings).contains("AGENTS.md"));
     fs::write(
         f.project.join("kendex.toml"),
-        "schema = 8\n\n[install]\nharnesses = [\"codex\"]\n",
+        "schema = 8\n\n[install]\nharnesses = [\"gemini\"]\n",
     )
     .unwrap();
 
@@ -780,6 +779,66 @@ fn a_gemini_shim_written_before_the_record_was_kept_is_recorded_then_retired() {
     }
 }
 
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_gemini_mcp_record_never_claims_the_persons_context_file_key() {
+    for next_harness in ["gemini", "codex"] {
+        let f = fixture("\"gemini\"", true);
+        let catalog = f.project.parent().unwrap().join("catalog");
+        fs::create_dir_all(catalog.join("mcp")).unwrap();
+        fs::write(catalog.join("mcp/gh.toml"), "command = 'gh-mcp'\n").unwrap();
+        fs::write(catalog.join("kendex.toml"), "is_source_catalog = true\n").unwrap();
+        let declare = |harness| {
+            fs::write(
+                f.project.join("kendex.toml"),
+                format!(
+                    "schema = 8\n[install]\nharnesses = ['{harness}']\n[sources.cat]\n{}\n[mcp-servers.gh]\nsource = 'cat'\n",
+                    test_util::source_path(&catalog),
+                ),
+            )
+            .unwrap();
+        };
+        let settings = f.project.join(".gemini/settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let context = serde_json::json!(["GEMINI.md", "AGENTS.md"]);
+        fs::write(
+            &settings,
+            serde_json::json!({"context": {"fileName": context}}).to_string(),
+        )
+        .unwrap();
+        declare("gemini");
+        apply_now(&f);
+        assert!(gemini_settings(&f)["mcpServers"]["gh"].is_object());
+        assert_eq!(recorded_shims(&f), serde_json::Value::Null);
+        assert!(
+            shim_bytes(&f.project.join(".kendex-generated.json")).contains(".gemini/settings.json")
+        );
+
+        declare(next_harness);
+        let report = plan_apply(
+            &f.env,
+            &f.scope,
+            &PlanOptions {
+                remove_orphans: true,
+                ..PlanOptions::current()
+            },
+        )
+        .unwrap();
+        apply::execute(&f.env, &report.plan).unwrap();
+        let actual = gemini_settings(&f);
+        assert_eq!(
+            actual["context"]["fileName"], context,
+            "after planning for {next_harness}"
+        );
+        assert_eq!(
+            actual["mcpServers"]["gh"].is_object(),
+            next_harness == "gemini"
+        );
+        assert_eq!(recorded_shims(&f), serde_json::Value::Null);
+        assert!(plan(&f).plan.is_empty());
+    }
+}
+
 /// What a retired file holds after the tool leaves.
 enum Left {
     /// Exactly the bytes the person left there.
@@ -898,7 +957,7 @@ fn every_retirement_leaves_a_file_holding_the_persons_content() {
             fs::write(
                 f.project.join("kendex.toml"),
                 format!(
-                    "schema = 8\n\n[sources.cat]\n{}\n\n[install]\nharnesses = [{harnesses}]\n{server}",
+                    "schema = 8\n\n[sources.cat]\n{}\n\n[install]\nharnesses = [{harnesses}]\ngemini-agents-context = true\n{server}",
                     test_util::source_path(&catalog)
                 ),
             )
@@ -963,7 +1022,7 @@ fn shims_follow_the_declared_harnesses() {
     let report = plan(&f);
     assert!(report.plan.is_empty() && report.drift.is_empty());
     assert!(report.instruction_shims.is_empty());
-    assert_eq!(standings(&f, &[HarnessId::Codex]), []);
+    assert_eq!(standings(&f, false), []);
 
     let both = fixture("\"claude\", \"gemini\"", true);
     let report = apply_now(&both);

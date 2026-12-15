@@ -74,7 +74,7 @@ pub fn parse_source_agent(text: &str) -> Result<SourceAgent, String> {
     let (yaml, body) = crate::frontmatter::split(text)?;
     let parsed = crate::frontmatter::parse_tolerant(yaml)?;
     let mut agent = SourceAgent {
-        model: "sonnet".to_owned(),
+        model: "inherit".to_owned(),
         warnings: parsed.warnings,
         ..SourceAgent::default()
     };
@@ -142,11 +142,6 @@ pub fn parse_source_agent(text: &str) -> Result<SourceAgent, String> {
     Ok(agent)
 }
 
-/// v1's pane default: Engineer and Planner agents run in a visible pane.
-pub fn default_pane(agent: &SourceAgent) -> bool {
-    matches!(agent.role, Some(Role::Engineer | Role::Planner))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,7 +156,6 @@ mod tests {
         assert_eq!(agent.role, Some(Role::Engineer));
         assert_eq!(agent.effort.as_deref(), Some("xhigh"));
         assert!(agent.body.starts_with("# Body"));
-        assert!(default_pane(&agent));
         assert_eq!(agent.permissions, PermissionIntent::Unspecified);
         assert!(agent.warnings.is_empty());
     }
@@ -178,7 +172,7 @@ mod tests {
             PermissionIntent::allow_only(vec!["Read".into(), "Grep".into()])
         );
         assert!(agent.description.starts_with("Reads code"));
-        assert!(!default_pane(&agent));
+        assert_eq!(agent.model, "inherit");
         assert!(agent.warnings.iter().any(|w| w.contains("category")));
 
         let empty = parse_source_agent("---\nname: a\ntools:\n---\nB.\n").unwrap();

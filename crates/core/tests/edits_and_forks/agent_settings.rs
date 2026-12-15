@@ -10,8 +10,7 @@ use kendex_core::error::CoreError;
 
 use super::*;
 
-/// Catalog role rules travel through every transfer, including empty rules
-/// that suppress fleet defaults. The initial install assertions also cover
+/// Catalog role rules travel through every transfer. The initial install assertions also cover
 /// the engine's policy wiring, before AgentCarry can affect the result.
 #[test]
 #[allow(clippy::unwrap_used, clippy::too_many_lines)]
@@ -30,7 +29,7 @@ fn catalog_role_access_survives_fork_beside_and_detach() {
             catalog: "[role-policy.claude.reviewer]\ndeny-tools = [\"Bash\"]\n[role-policy.pi.reviewer]\ndeny-tools = [\"bash\"]\nallowed-subagents = [\"probe\"]\n[agent-frontmatter.claude]\nrev = { deny-tools = [\"WebFetch\"] }\n[agent-frontmatter.pi]\nrev = { deny-tools = [\"read\"] }\n",
             project: "[agent-frontmatter.claude]\nrev = { deny-tools = [\"Write\"] }\n[agent-frontmatter.pi]\nrev = { deny-tools = [\"edit\"] }\n",
             claude: "Agent, Bash, WebFetch, Write",
-            pi: "subagent, get_subagent_result, steer_subagent, stop_subagent, bash, read, edit",
+            pi: "read, edit, bash",
             delegates: "probe",
         },
         Rule {
@@ -38,7 +37,7 @@ fn catalog_role_access_survives_fork_beside_and_detach() {
             catalog: "[role-policy.pi.reviewer]\ndeny-tools = [\"bash\"]\nallowed-subagents = [\"probe\"]\n",
             project: "",
             claude: "Agent",
-            pi: "subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent",
+            pi: "delegate_subagent",
             delegates: "",
         },
         Rule {
@@ -46,7 +45,7 @@ fn catalog_role_access_survives_fork_beside_and_detach() {
             catalog: "[role-policy.pi.reviewer]\ndeny-tools = [\"bash\"]\n",
             project: "",
             claude: "Agent",
-            pi: "subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent",
+            pi: "delegate_subagent",
             delegates: "",
         },
         Rule {
@@ -54,7 +53,7 @@ fn catalog_role_access_survives_fork_beside_and_detach() {
             catalog: "[role-policy.claude.reviewer]\ndeny-tools = [\"Bash\"]\n",
             project: "",
             claude: "Agent, Bash",
-            pi: "subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent",
+            pi: "delegate_subagent",
             delegates: "",
         },
         Rule {
@@ -62,7 +61,7 @@ fn catalog_role_access_survives_fork_beside_and_detach() {
             catalog: "[role-policy]\n",
             project: "",
             claude: "Agent",
-            pi: "subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent",
+            pi: "delegate_subagent",
             delegates: "",
         },
         Rule {
@@ -70,7 +69,7 @@ fn catalog_role_access_survives_fork_beside_and_detach() {
             catalog: "[role-policy.claude.reviewer]\ndeny-tools = [\"Bash\"]\n[role-policy.pi.reviewer]\ndeny-tools = [\"delegate_subagent\"]\nallowed-subagents = [\"probe\"]\n[agent-frontmatter.claude]\nrev = { role-deny-tools = [\"WebFetch\"] }\n",
             project: "[agent-frontmatter.claude]\nrev = { role-deny-tools = [], deny-tools = [\"Write\"] }\n[agent-frontmatter.pi]\nrev = { allowed-subagents = [\"project-probe\"] }\n",
             claude: "Agent, Write",
-            pi: "subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent",
+            pi: "delegate_subagent",
             delegates: "project-probe",
         },
         Rule {
@@ -78,7 +77,7 @@ fn catalog_role_access_survives_fork_beside_and_detach() {
             catalog: "[role-policy.pi.reviewer]\ndeny-tools = [\"bash\"]\nallowed-subagents = [\"probe\"]\n",
             project: "[agent-frontmatter.pi]\nrev = { allowed-subagents = [] }\n",
             claude: "Agent",
-            pi: "subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent, bash",
+            pi: "delegate_subagent, bash",
             delegates: "",
         },
     ];
@@ -96,7 +95,13 @@ fn catalog_role_access_survives_fork_beside_and_detach() {
                 .unwrap_or_default();
             let agent =
                 format!("---\nname: rev\ndescription: agent rev\n{role}---\nUpstream body.\n");
-            let w = local_agent_world("\"claude\", \"pi\"", &agent, rule.catalog, rule.project);
+            let w = local_agent_world_with_delegates(
+                "\"claude\", \"pi\"",
+                &agent,
+                rule.catalog,
+                rule.project,
+                &["probe", "project-probe"],
+            );
             let check = |name: &str| {
                 for (harness, key, expected) in [
                     (HarnessId::Claude, "disallowedTools:", rule.claude),
@@ -216,8 +221,8 @@ fn a_hand_edit_the_fork_cannot_carry_refuses_and_names_it() {
             |_, file| {
                 edit_line(
                     file,
-                    "disallowedTools: Agent, AskUserQuestion",
-                    "disallowedTools: Agent, AskUserQuestion, Bash, WebFetch",
+                    "disallowedTools: Agent",
+                    "disallowedTools: Agent, Bash, WebFetch",
                 );
             },
             &["Bash", "WebFetch"],
@@ -392,7 +397,7 @@ fn a_settings_edit_rides_into_the_manifest_and_a_description_edit_does_not() {
     let w = agent_world(
         "\"claude\"",
         "---\nname: rev\ndescription: agent rev\ncolor: blue\n---\nUpstream body.\n",
-        "",
+        "[agent-frontmatter.claude.rev]\nbackground = true\n",
         "",
     );
     let file = rendered(&w, HarnessId::Claude, "rev");
@@ -465,11 +470,12 @@ fn a_deleted_effort_is_carried_as_cleared() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn a_narrowed_pi_delegation_list_survives_the_fork() {
-    let w = agent_world(
+    let w = agent_world_with_delegates(
         "\"pi\"",
         "---\nname: rev\ndescription: agent rev\nrole: engineer\n---\nUpstream body.\n",
         "[agent-frontmatter.pi]\nrev = { allowed-subagents = [\"scout\", \"researcher\"] }\n",
         "",
+        &["scout", "researcher"],
     );
     let file = rendered(&w, HarnessId::Pi, "rev");
     let rendering = fs::read_to_string(&file).unwrap();
@@ -507,11 +513,12 @@ fn a_narrowed_pi_delegation_list_survives_the_fork() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn a_deleted_pi_delegation_list_survives_the_fork() {
-    let w = agent_world(
+    let w = agent_world_with_delegates(
         "\"pi\"",
         "---\nname: rev\ndescription: agent rev\nrole: engineer\n---\nUpstream body.\n",
         "[agent-frontmatter.pi]\nrev = { allowed-subagents = [\"scout\"] }\n",
         "",
+        &["scout"],
     );
     let file = rendered(&w, HarnessId::Pi, "rev");
     let rendering = fs::read_to_string(&file).unwrap();

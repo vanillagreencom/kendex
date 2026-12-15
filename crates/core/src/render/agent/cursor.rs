@@ -1,4 +1,4 @@
-use super::{EffectiveAgent, GENERATED_BANNER, RenderedAgent, hooks_prose};
+use super::{EffectiveAgent, RenderedAgent, hooks_prose};
 use crate::model::HarnessId;
 use crate::render::permission::PermissionIntent;
 use crate::render::vocab::rewrite_prose;
@@ -22,7 +22,7 @@ pub fn generate(agent: &EffectiveAgent) -> RenderedAgent {
         crate::render::yaml_quoted(&format!("{} — {}", source.name, source.description))
     ));
     out.push_str("alwaysApply: false\n---\n\n");
-    out.push_str(&format!("{GENERATED_BANNER}\n\n"));
+    agent.write_prompt_prefix(&mut out);
     if let Some(launch) = &agent.launch_instructions {
         out.push_str(&format!("## Launch Instructions\n\n{launch}\n\n"));
     }

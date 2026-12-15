@@ -1,9 +1,11 @@
 //! Capture an edited agent as publisher frontmatter plus a source-relative body.
 //! Catalog settings outside the file move into the manifest with the fork.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{CoreError, Result};
+use crate::hash::RenderedIdentity;
+use crate::lock::{Lock, entry_key};
 use crate::manifest::FrontmatterOverrides;
 use crate::model::{HarnessId, ItemKind, Scope};
 
@@ -13,7 +15,7 @@ use crate::render::agent::{
 };
 
 use super::ForkOf;
-use super::stated::{carried_edits, dropped, stated, uncleared};
+use super::stated::{Stated, carried_edits, stated, uncaptured_settings};
 use crate::engine::agent_carry::{AgentCarry, agent_carry};
 
 /// The local source bytes and catalog values a captured agent needs.
@@ -46,14 +48,12 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
     // is raised, because reconstructing an agent from the manifest default
     // would rewrite its skill paths on a guess.
     let installed = crate::lock::load(&crate::lock::lock_path(env, scope))?;
-    let Published {
-        bytes: published,
-        agent: publisher,
-        carry,
-        overrides,
-        read_at,
-    } = published(of, &installed)?;
-    let required = carry.as_ref().map(AgentCarry::skills).unwrap_or_default();
+    let published = published(of, &installed)?;
+    let required = published
+        .carry
+        .as_ref()
+        .map(AgentCarry::skills)
+        .unwrap_or_default();
     // A fork reads back an installation, so the record of what was
     // written is the authority: a set's members are in the lock under
     // their own delivery and in no `[skills.<name>]` table. The delivery
@@ -85,12 +85,11 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
             |skill| delivered(skill).flatten(),
             &required,
         ),
-        overrides,
+        overrides: published.overrides.clone(),
         launch: merged_instructions(&manifest.agent_launch_instructions, name),
         additional: merged_instructions(&manifest.agent_additional_instructions, name),
-        hooks: hooks_for_agent(env, scope, harness, manifest, &publisher),
+        hooks: hooks_for_agent(env, scope, harness, manifest, &published.agent),
     };
-
     let refused = |problem: String| CoreError::ForkWidensAccess {
         name: crate::names::shown(name),
         problem,
@@ -102,11 +101,11 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
         ))
     };
     let edited_text = std::fs::read_to_string(edited).map_err(|e| CoreError::io(edited, e))?;
-    let wrappers = capture_wrappers(of, &publisher, &around).map_err(&render_refused)?;
+    let wrappers = capture_wrappers(of, &published.agent, &around).map_err(&render_refused)?;
     let local_root = crate::source::local_source_root(env, scope);
     let local_path = super::local_item(env, scope, ItemKind::Agent, installed_as);
     let paths = local_body_paths(of, &local_root, &local_path, edited);
-    let bytes = source_form(&published, &edited_text, name, &wrappers, paths)?;
+    let bytes = source_form(&published.bytes, &edited_text, name, &wrappers, paths)?;
     let captured = parse_source_agent(&String::from_utf8_lossy(&bytes))
         .map_err(|problem| unreadable(name, &decl.source, problem))?;
     let on_disk = stated(harness, &edited_text).map_err(|problem| {
@@ -122,26 +121,23 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
     let rendering = render(scope, &named, harness, &around, Some(paths)).map_err(render_refused)?;
     let after = stated(harness, &rendering)
         .map_err(|problem| refused(format!("its own rendering reads back as {problem}")))?;
-    if let Some(problem) = dropped(&on_disk, &after, harness) {
+    if let Some(problem) = uncaptured_settings(harness, &on_disk, &after) {
         return Err(refused(problem));
     }
-    let cleared = uncleared(&on_disk, &after);
-    if !cleared.is_empty() {
-        return Err(refused(format!(
-            "the {} setting{} deleted from its {} file: {}",
-            cleared.len(),
-            if cleared.len() == 1 { "" } else { "s" },
-            harness.display_name(),
-            cleared.join(", ")
-        )));
+    let mut changed = carried_edits(&on_disk, &after);
+    if pi_delegation_was_rendered(
+        of, edited, &installed, &published, &around, &on_disk, &after,
+    )? {
+        changed.allowed_subagents = None;
     }
-    let carry = carry
+    let carry = published
+        .carry
         .unwrap_or_default()
-        .over(harness.name(), carried_edits(&on_disk, &after));
+        .over(harness.name(), changed);
     Ok(CapturedAgent {
         bytes,
         carry: (!carry.is_empty()).then_some(carry),
-        read_at,
+        read_at: published.read_at,
         rendering,
     })
 }
@@ -169,9 +165,17 @@ struct Published {
     carry: Option<AgentCarry>,
     overrides: FrontmatterOverrides,
     read_at: Option<String>,
+    pi_delegation: Option<PiDelegation>,
 }
 
-fn published(of: &ForkOf, installed: &crate::lock::Lock) -> Result<Published> {
+struct PiDelegation {
+    changed: Option<String>,
+    unavailable: Option<String>,
+    source: PathBuf,
+    source_root: PathBuf,
+}
+
+fn published(of: &ForkOf, installed: &Lock) -> Result<Published> {
     let ForkOf {
         env,
         scope,
@@ -199,24 +203,142 @@ fn published(of: &ForkOf, installed: &crate::lock::Lock) -> Result<Published> {
             .get(harness.name())
             .and_then(|by_agent| by_agent.get(name)),
     );
-    crate::engine::desired_agent::resolve_default_delegates(
+    let mut changed_target = None;
+    let mut unavailable_target = None;
+    let mut has_delegates = false;
+    crate::engine::desired_agent::resolve_delegates(
         harness,
         agent.role,
         config.role_policy.as_ref(),
         &mut overrides,
         |name| {
-            installed
-                .entries
-                .get(&crate::lock::entry_key(ItemKind::Agent, name, harness))
-                .is_some_and(|entry| entry.enabled)
+            has_delegates = true;
+            let entries = installed.entries.values().filter(|entry| {
+                entry.enabled
+                    && entry.harness == HarnessId::Pi
+                    && entry.kind == ItemKind::Agent
+                    && crate::harness::rendered_name(HarnessId::Pi, &entry.name) == name
+            });
+            let mut discoverable = false;
+            for entry in entries {
+                let mut unchanged = false;
+                for path in crate::engine::pi_delegate_files(env, scope, entry) {
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    discoverable |= crate::engine::pi_delegate_text(&text, name);
+                    unchanged |= entry.rendered_hash.as_ref().is_some_and(|hash| {
+                        RenderedIdentity::observed_files(
+                            &path,
+                            &[(PathBuf::new(), text.into_bytes())],
+                            true,
+                        )
+                        .matches(hash)
+                    });
+                }
+                if !unchanged && changed_target.is_none() {
+                    changed_target = Some(name.to_owned());
+                }
+            }
+            if !discoverable && unavailable_target.is_none() {
+                unavailable_target = Some(name.to_owned());
+            }
+            discoverable
         },
     );
+    let pi_delegation = has_delegates.then(|| PiDelegation {
+        changed: changed_target,
+        unavailable: unavailable_target,
+        source: path,
+        source_root: sealed.root().to_path_buf(),
+    });
     Ok(Published {
         read_at: commit,
         agent,
         overrides,
         carry,
         bytes,
+        pi_delegation,
+    })
+}
+
+/// A held caller can still have the list rendered before its targets changed.
+/// Match the caller's recorded identity against the current list, then the
+/// stated one, before treating a difference as the person's edit.
+fn pi_delegation_was_rendered(
+    of: &ForkOf,
+    edited: &Path,
+    installed: &Lock,
+    published: &Published,
+    around: &Around,
+    on_disk: &Stated,
+    after: &Stated,
+) -> Result<bool> {
+    let Some(delegation) = &published.pi_delegation else {
+        return Ok(false);
+    };
+    let list_differs = on_disk.subagents != after.subagents;
+    if !list_differs && delegation.changed.is_none() {
+        return Ok(false);
+    }
+    let rendered_name = crate::harness::rendered_name(of.harness, of.name);
+    let namespaced =
+        crate::engine::desired_agent::installed_under(&published.agent, of.name, &rendered_name);
+    let paths = BodyPaths {
+        source: &delegation.source,
+        source_root: &delegation.source_root,
+        rendered: edited,
+        install_root: match of.scope {
+            Scope::Project { root } => root,
+            Scope::Global => &of.env.home,
+        },
+    };
+    let recorded = installed
+        .entries
+        .get(&entry_key(ItemKind::Agent, of.name, HarnessId::Pi))
+        .and_then(|entry| entry.rendered_hash.as_ref());
+    let matches = |around: &Around| {
+        recorded.is_some_and(|hash| {
+            render(
+                of.scope,
+                namespaced.as_ref().unwrap_or(&published.agent),
+                HarnessId::Pi,
+                around,
+                Some(paths),
+            )
+            .is_ok_and(|text| {
+                RenderedIdentity::rendered(edited, &[(PathBuf::new(), text.into_bytes())])
+                    .matches(hash)
+            })
+        })
+    };
+    if matches(around) {
+        return Ok(false);
+    }
+    if list_differs {
+        let mut historical = around.clone();
+        historical.overrides.allowed_subagents =
+            Some(on_disk.subagents.clone().unwrap_or_default());
+        if matches(&historical) {
+            return Ok(true);
+        }
+    }
+    let target = delegation
+        .changed
+        .as_ref()
+        .or(delegation.unavailable.as_ref());
+    let problem = match target {
+        Some(target) => format!(
+            "the recorded Pi delegation while '{}' is changed or unavailable. Restore the previous Pi delegate settings or files",
+            crate::names::shown(target)
+        ),
+        None => "the recorded Pi delegation after its effective list changed. Restore the previous Pi delegate settings or files".to_owned(),
+    };
+    Err(CoreError::ForkWidensAccess {
+        name: crate::names::shown(of.name),
+        problem: format!(
+            "{problem}, run `kendex apply` without discarding this agent's edits, and then try again"
+        ),
     })
 }
 

@@ -1,23 +1,17 @@
 //! The name a fork or a rename lands under, against every harness the
-//! declaration targets. Claude, Pi and OpenCode each withhold a tool from
-//! subagents unless the author declared `role: planner`, so the deny
-//! belongs to the role and no name a fork or a rename picks can take it
-//! off — and no name can put it back on an agent whose author declared
-//! that role.
+//! declaration targets. Tool restrictions travel with the agent's
+//! declarations when it is forked or renamed.
 
 use std::collections::BTreeSet;
 use std::fs;
 
 use super::*;
 
-/// Every harness that withholds a tool from an agent that is not a
-/// planner: the tool it withholds, and one it denies a subagent whatever
-/// the role. The second is what makes the first readable — a rendering
-/// that stated no deny line at all would satisfy every "does not contain"
-/// on its own, so each case asserts the baseline is there first.
+/// The question tool and a second deny in each native format. Checking
+/// the second deny shows the fixture reached the agent's permission map.
 const ROLE_KEYED: [(HarnessId, &str, &str); 3] = [
     (HarnessId::Claude, "AskUserQuestion", "Agent"),
-    (HarnessId::Pi, "question", "subagent"),
+    (HarnessId::Pi, "question", "delegate_subagent"),
     (HarnessId::Opencode, "question", "task"),
 ];
 
@@ -57,7 +51,12 @@ fn denied(w: &World, harness: HarnessId, name: &str) -> BTreeSet<String> {
 /// the harnesses it was not captured from.
 #[allow(clippy::unwrap_used)]
 fn forked_world(agent: &str) -> World {
-    let w = agent_world(ALL_THREE, agent, "", "");
+    let w = agent_world(
+        ALL_THREE,
+        agent,
+        "[agent-frontmatter.claude.rev]\nrole-deny-tools = ['AskUserQuestion']\n[agent-frontmatter.pi.rev]\nrole-deny-tools = ['question']\n[agent-frontmatter.opencode.rev]\nrole-deny-tools = ['task', 'question']\n",
+        "",
+    );
     edit_body(&rendered(&w, HarnessId::Claude, "rev"));
     let plan = fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", HarnessId::Claude).unwrap();
     apply::execute(&w.env, &plan).unwrap();
@@ -116,7 +115,12 @@ fn renaming_a_fork_onto_planner_and_off_it_keeps_every_harnesss_deny() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn a_forked_planner_keeps_its_questions_under_a_new_name() {
-    let w = agent_world(ALL_THREE, PLANNER, "", "");
+    let w = agent_world(
+        ALL_THREE,
+        PLANNER,
+        "[role-policy.opencode.planner]\ndeny-tools = ['task']\n",
+        "",
+    );
     for (harness, tool, baseline) in ROLE_KEYED {
         let denies = denied(&w, harness, "rev");
         assert!(
@@ -167,6 +171,32 @@ fn a_forked_planner_keeps_its_questions_under_a_new_name() {
     );
 }
 
+#[test]
+#[allow(clippy::unwrap_used)]
+fn opencode_primary_role_policy_and_prompt_prefix_survive_detach() {
+    let w = agent_world(
+        "\"opencode\"",
+        "---\nname: rev\ndescription: agent rev\nrole: reviewer\n---\nUpstream body.\n",
+        "agent-prompt-prefix = 'Publisher prefix.'\n[role-policy.opencode.reviewer]\ndeny-tools = ['bash']\n[agent-frontmatter.opencode.rev]\nmode = 'primary'\nrole-deny-tools = ['question']\n",
+        "[agent-frontmatter.opencode.rev]\ndeny-tools = ['write']\n",
+    );
+    let expected = BTreeSet::from(["bash".to_owned(), "edit".to_owned()]);
+    let check = || {
+        assert_eq!(denied(&w, HarnessId::Opencode, "rev"), expected);
+        let text = fs::read_to_string(rendered(&w, HarnessId::Opencode, "rev")).unwrap();
+        let (_, body) = kendex_core::frontmatter::split(&text).unwrap();
+        assert!(
+            body.trim_start()
+                .starts_with("Publisher prefix.\n\nUpstream body.")
+        );
+    };
+    check();
+    let plan = kendex_core::engine::detach::source(&w.env, &w.scope, "cat").unwrap();
+    apply::execute(&w.env, &plan).unwrap();
+    resettle(&w);
+    check();
+}
+
 /// A catalog's own per-harness defaults are part of what the original
 /// renders with, and they reach the copy through the carry — read from the
 /// catalog once, by the capture, because the fork stops reading it. A
@@ -175,11 +205,12 @@ fn a_forked_planner_keeps_its_questions_under_a_new_name() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn a_catalog_default_that_retires_a_generated_deny_reaches_the_copy() {
-    let w = agent_world(
+    let w = agent_world_with_delegates(
         "\"claude\", \"pi\"",
         ROLELESS,
         "[agent-frontmatter.pi]\nrev = { allowed-subagents = [\"scout\"] }\n",
         "",
+        &["scout"],
     );
     // The fixture only bites while the catalog default is doing something:
     // an agent that never lost the deny cannot show it coming back.
@@ -213,4 +244,136 @@ fn a_catalog_default_that_retires_a_generated_deny_reaches_the_copy() {
         denied(&w, HarnessId::Claude, "rev"),
         "and the harness the fork was captured from is unchanged too"
     );
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_missing_pi_delegate_cannot_replace_the_authored_fork_list() {
+    for deliberate_edit in [false, true] {
+        let w = local_agent_world_with_delegates(
+            "\"pi\"",
+            ROLELESS,
+            "[agent-frontmatter.pi.rev]\nallowed-subagents = ['scout', 'helper', 'future']\n",
+            "[agents.future]\nsource = 'cat'\nenabled = false\n",
+            &["scout", "helper"],
+        );
+        write_agent(&w.upstream, "future", "Future delegate.");
+        resettle(&w);
+        let caller = rendered(&w, HarnessId::Pi, "rev");
+        let state = "allowed-subagents: scout, helper";
+        assert_eq!(
+            deny_line(&fs::read_to_string(&caller).unwrap(), "allowed-subagents:"),
+            state
+        );
+        assert!(caller.with_file_name("future.md.disabled").is_file());
+        fs::remove_file(rendered(&w, HarnessId::Pi, "scout")).unwrap();
+        edit_body(&caller);
+        let try_fork = || fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", HarnessId::Pi);
+        let (expected, native) = if deliberate_edit {
+            edit_line(&caller, state, "allowed-subagents: scout");
+            let edited = fs::read(&caller).unwrap();
+            let error = try_fork().unwrap_err().to_string();
+            assert!(
+                error.contains("recorded Pi delegation") && error.contains("scout"),
+                "{error}"
+            );
+            assert!(error.contains("kendex apply"), "{error}");
+            assert_eq!(fs::read(&caller).unwrap(), edited);
+            assert!(!captured(&w, "rev").exists());
+
+            resettle(&w);
+            (vec!["scout"], "allowed-subagents: scout")
+        } else {
+            (vec!["scout", "helper", "future"], state)
+        };
+        apply::execute(&w.env, &try_fork().unwrap()).unwrap();
+        resettle(&w);
+        assert_eq!(
+            manifest_of(&w).agent_frontmatter["pi"]["rev"].allowed_subagents,
+            Some(expected.into_iter().map(str::to_owned).collect())
+        );
+        let settled = fs::read_to_string(&caller).unwrap();
+        assert!(settled.contains("My body."));
+        assert_eq!(deny_line(&settled, "allowed-subagents:"), native);
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_held_pi_caller_keeps_authored_delegates_after_availability_changes() {
+    for change in ["pane", "disable", "enable"] {
+        let w = local_agent_world_with_delegates(
+            "\"pi\"",
+            ROLELESS,
+            "[agent-frontmatter.pi.rev]\nallowed-subagents = ['scout', 'future']\n",
+            "[agents.future]\nsource = 'cat'\nenabled = false\n",
+            &["scout"],
+        );
+        write_agent(&w.upstream, "future", "Future delegate.");
+        resettle(&w);
+        let caller = rendered(&w, HarnessId::Pi, "rev");
+        let scout = rendered(&w, HarnessId::Pi, "scout");
+        let future = rendered(&w, HarnessId::Pi, "future");
+        edit_body(&caller);
+        let edited = fs::read_to_string(&caller).unwrap();
+        assert_eq!(
+            deny_line(&edited, "allowed-subagents:"),
+            "allowed-subagents: scout"
+        );
+        let manifest = manifest_text(&w);
+        let changed = match change {
+            "disable" => manifest.replace(
+                "[agents.scout]\nsource = 'cat'",
+                "[agents.scout]\nenabled = false\nsource = 'cat'",
+            ),
+            "enable" => manifest.replace(
+                "[agents.future]\nsource = 'cat'\nenabled = false",
+                "[agents.future]\nsource = 'cat'\nenabled = true",
+            ),
+            _ => format!("{manifest}\n[agent-frontmatter.pi.scout]\npane = true\n"),
+        };
+        fs::write(manifest::manifest_path(&w.env, &w.scope), changed).unwrap();
+        resettle(&w);
+        assert_eq!(fs::read_to_string(&caller).unwrap(), edited);
+        match change {
+            "disable" => {
+                assert!(!scout.exists());
+                assert!(scout.with_file_name("scout.md.disabled").exists());
+            }
+            "enable" => {
+                assert!(future.is_file());
+                edit_line(
+                    &caller,
+                    "allowed-subagents: scout",
+                    "allowed-subagents: other",
+                );
+                let error = fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", HarnessId::Pi)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("Restore the previous Pi delegate settings"),
+                    "{error}"
+                );
+                fs::write(&caller, &edited).unwrap();
+            }
+            _ => assert!(fs::read_to_string(&scout).unwrap().contains("pane: true")),
+        }
+        let plan = fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", HarnessId::Pi).unwrap();
+        apply::execute(&w.env, &plan).unwrap();
+        resettle(&w);
+        assert_eq!(
+            manifest_of(&w).agent_frontmatter["pi"]["rev"]
+                .allowed_subagents
+                .as_deref(),
+            Some(&["scout".to_owned(), "future".to_owned()][..])
+        );
+        let settled = fs::read_to_string(&caller).unwrap();
+        assert!(settled.contains("My body."));
+        let expected = if change == "enable" {
+            "allowed-subagents: scout, future"
+        } else {
+            ""
+        };
+        assert_eq!(deny_line(&settled, "allowed-subagents:"), expected);
+    }
 }

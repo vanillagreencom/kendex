@@ -15,6 +15,25 @@ use crate::render::permission::{Access, Widened};
 /// deleted effort key the single clearing this table can carry.
 const NO_EFFORT: &str = "none";
 
+pub(super) fn uncaptured_settings(
+    harness: HarnessId,
+    on_disk: &Stated,
+    after: &Stated,
+) -> Option<String> {
+    dropped(on_disk, after, harness).or_else(|| {
+        let cleared = uncleared(on_disk, after);
+        (!cleared.is_empty()).then(|| {
+            format!(
+                "the {} setting{} deleted from its {} file: {}",
+                cleared.len(),
+                if cleared.len() == 1 { "" } else { "s" },
+                harness.display_name(),
+                cleared.join(", ")
+            )
+        })
+    })
+}
+
 /// What the fork would give the agent back that the rendering on disk
 /// keeps from it, said in the words the refusal prints. `None` is the
 /// answer that lets the fork run.
@@ -23,7 +42,7 @@ const NO_EFFORT: &str = "none";
 /// fork's side is generated here from what it will actually hold, so the
 /// harness's own deny rules — Claude's fleet denies, Pi's delegation set —
 /// count on both sides and never read as a difference.
-pub(super) fn dropped(on_disk: &Stated, after: &Stated, harness: HarnessId) -> Option<String> {
+fn dropped(on_disk: &Stated, after: &Stated, harness: HarnessId) -> Option<String> {
     let given_back = match after.access.widened_over(&on_disk.access) {
         // The file states an allowlist and the fork would state none, so
         // what comes back is every tool the harness offers — a set no
@@ -82,7 +101,7 @@ pub(super) struct Stated {
     access: Access,
     /// Pi's delegation list: which child agents this one may invoke. An
     /// allowlist like `tools`, in a key only Pi writes.
-    subagents: Option<Vec<String>>,
+    pub(super) subagents: Option<Vec<String>>,
     /// Every gate the file's own hook block sets. Claude gates tool use on
     /// these from inside the agent file, so one stated here and not in the
     /// fork's rendering is a gate the fork drops.
@@ -284,7 +303,7 @@ pub(super) fn carried_edits(on_disk: &Stated, after: &Stated) -> FrontmatterOver
 /// value back. Naming them is a refusal, the same as a tool restriction
 /// the fork cannot carry: a deletion is the restrictive direction of the
 /// very edit a fork exists to keep.
-pub(super) fn uncleared(on_disk: &Stated, after: &Stated) -> Vec<&'static str> {
+fn uncleared(on_disk: &Stated, after: &Stated) -> Vec<&'static str> {
     // Nothing was deleted from a file the person wrote themselves: there
     // was never a rendered value in it to remove.
     if !on_disk.rendering {

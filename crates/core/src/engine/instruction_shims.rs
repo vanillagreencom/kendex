@@ -2,8 +2,8 @@
 //! harness that does not read them natively: instruction shims.
 //!
 //! Gemini reads whichever file names its `context.fileName` setting lists,
-//! so the project's Gemini settings name `AGENTS.md` beside its default.
-//! The install record keeps this key ([`crate::lock::Lock::shims`]).
+//! so projects can declare that their settings name `AGENTS.md` beside
+//! its default. The install record keeps this key ([`crate::lock::Lock::shims`]).
 //!
 //! Claude Code reads `AGENTS.md` natively. Its former whole-file shims stay
 //! with the project for sessions that still need imports, without a generated
@@ -22,7 +22,8 @@ use super::{DriftRow, DriftState};
 use crate::apply::{Description, PlannedOp};
 use crate::env::Env;
 use crate::error::Result;
-use crate::lock::KeyedShim;
+use crate::lock::{KeyedShim, Lock};
+use crate::manifest::InstallDefaults;
 use crate::model::{HarnessId, ItemKind, Scope};
 
 /// The whole content of a Claude Code shim: one import, one newline.
@@ -158,19 +159,18 @@ impl ShimStanding {
 }
 
 /// Every shim the scope owes, as it stands on disk. Project scope only:
-/// nothing global has an `AGENTS.md`. Only Gemini needs a shim; the old
-/// Claude link is observed independently of the harness list.
-pub fn observe(env: &Env, scope: &Scope, harnesses: &[HarnessId]) -> Result<Vec<ShimStanding>> {
+/// nothing global has an `AGENTS.md`. The old Claude link is observed
+/// independently of the Gemini context declaration.
+pub fn observe(env: &Env, scope: &Scope, gemini_context: bool) -> Result<Vec<ShimStanding>> {
     let Scope::Project { root } = scope else {
         return Ok(Vec::new());
     };
-    let gemini = harnesses.contains(&HarnessId::Gemini);
     let agents = agents_files(root)?;
     let mut standings = Vec::new();
     if let Some(old) = old_link(root, &agents)? {
         standings.push(old);
     }
-    if gemini && agents.iter().any(|path| path == &root.join(AGENTS_FILE)) {
+    if gemini_context && agents.iter().any(|path| path == &root.join(AGENTS_FILE)) {
         standings.push(gemini_standing(env, scope, root)?);
     }
     Ok(standings)
@@ -210,8 +210,8 @@ pub(crate) fn recorded_shims(
     Ok(shims)
 }
 
-/// Plan Gemini's settings edit and the retirement of the old Claude link.
-/// Gemini's shim retires when its harness leaves the list.
+/// Plan the declared Gemini settings edit and retire the old Claude link.
+/// A recorded Gemini shim retires when the project stops declaring it.
 ///
 /// `shims`, the keyed shims the record holds, loses each one this pass
 /// takes back and gains each one the plan keeps. A key already naming
@@ -225,13 +225,20 @@ pub(crate) fn recorded_shims(
 pub(super) fn plan_instruction_shims(
     env: &Env,
     scope: &Scope,
-    harnesses: &[HarnessId],
+    install: &InstallDefaults,
+    lock: &Lock,
     shims: &mut BTreeSet<KeyedShim>,
     ops: &mut Vec<PlannedOp>,
     config_edits: &mut super::config_edits::ConfigEditPlan,
 ) -> Result<(Vec<ShimStanding>, Vec<DriftRow>)> {
-    let standings = observe(env, scope, harnesses)?;
-    let mut drift = retire::retire(env, scope, harnesses, shims, config_edits)?;
+    let gemini_installed = install.harnesses.contains(&HarnessId::Gemini);
+    let gemini_context = gemini_installed && install.gemini_agents_context;
+    let standings = observe(env, scope, gemini_context)?;
+    let mut drift = if gemini_context {
+        Vec::new()
+    } else {
+        retire::retire(env, scope, !gemini_installed, lock, shims, config_edits)?
+    };
     shims.extend(
         standings
             .iter()

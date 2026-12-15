@@ -180,7 +180,7 @@ fn a_record_that_lost_its_gemini_shim_fails_verify_until_apply() {
     let project = project(&tmp);
     fs::write(
         project.join("kendex.toml"),
-        "schema = 8\n\n[install]\nharnesses = [\"claude\", \"gemini\"]\n",
+        "schema = 8\n\n[install]\nharnesses = [\"claude\", \"gemini\"]\ngemini-agents-context = true\n",
     )
     .unwrap();
     let output = kendex(&home, &project, &["apply", "--yes"]);
@@ -236,7 +236,7 @@ fn a_record_carrying_a_retired_gemini_shim_fails_verify_until_apply() {
         let declare = |harnesses: &str| {
             fs::write(
                 project.join("kendex.toml"),
-                format!("schema = 8\n\n[install]\nharnesses = [{harnesses}]\n"),
+                format!("schema = 8\n\n[install]\nharnesses = [{harnesses}]\ngemini-agents-context = true\n"),
             )
             .unwrap();
         };

@@ -133,17 +133,20 @@ pub(crate) fn agent_carry(
     let mut harnesses: std::collections::BTreeSet<&str> =
         config.frontmatter.keys().map(String::as_str).collect();
     if config.role_policy.is_some() {
-        // A declared policy also suppresses fleet defaults for omitted
-        // harnesses and roles. Those empty rules must travel too.
-        harnesses.extend([HarnessId::Claude.name(), HarnessId::Pi.name()]);
+        harnesses.extend([
+            HarnessId::Claude.name(),
+            HarnessId::Opencode.name(),
+            HarnessId::Pi.name(),
+        ]);
+    }
+    if config.agent_prompt_prefix.is_some() {
+        harnesses.extend(HarnessId::ALL.map(HarnessId::name));
     }
     let mut frontmatter = Vec::new();
     for harness in harnesses {
-        let mut merged = crate::render::agent::merge_overrides(
-            config
-                .frontmatter
-                .get(harness)
-                .and_then(|agents| agents.get(name)),
+        let mut merged = config.agent_overrides(
+            harness,
+            name,
             manifest
                 .agent_frontmatter
                 .get(harness)
@@ -151,10 +154,20 @@ pub(crate) fn agent_carry(
         );
         if let Some(policy) = &config.role_policy {
             let id = HarnessId::parse(harness);
-            if let Some(id @ (HarnessId::Claude | HarnessId::Pi)) = id {
+            if let Some(id) = id {
                 let rule = crate::render::agent::role_rule(Some(policy), id, role);
-                merged.role_deny_tools.get_or_insert(rule.deny_tools);
-                if id == HarnessId::Pi {
+                if !rule.deny_tools.is_empty() {
+                    if crate::render::agent::role_deny_override_applies(id, &merged) {
+                        merged.role_deny_tools.get_or_insert(rule.deny_tools);
+                    } else {
+                        // The catalog rule applied to the primary agent. Its copy
+                        // carries the same denies without the source role table.
+                        let mut denies = rule.deny_tools;
+                        denies.extend(merged.deny_tools.take().into_iter().flatten());
+                        merged.deny_tools = Some(denies);
+                    }
+                }
+                if !rule.allowed_subagents.is_empty() {
                     merged
                         .allowed_subagents
                         .get_or_insert(rule.allowed_subagents);

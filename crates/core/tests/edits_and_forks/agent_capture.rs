@@ -310,7 +310,7 @@ fn a_gemini_fork_keeps_its_words_and_one_copy_of_each_generated_section() {
     write_agent(&w.upstream, "rev", "Use the Read tool.\n\nUpstream body.");
     fs::write(
         w.upstream.join("kendex.toml"),
-        "[agent-skills]\nrev = [\"recon\"]\n",
+        format!("agent-prompt-prefix = {BANNER:?}\n[agent-skills]\nrev = [\"recon\"]\n"),
     )
     .unwrap();
     commit(&w.upstream, "one");
@@ -407,10 +407,8 @@ fn a_claude_fork_renders_back_the_bytes_it_was_captured_from() {
     assert!(audit(&w.env, &w.scope).unwrap().drift.is_empty());
 }
 
-/// A body may spell the banner as an example of it — indented into a code
-/// block, where it is the person's own content. The generated banner is
-/// the first thing the rendered prefix holds, so it comes off with that
-/// prefix and their example stays where they wrote it.
+/// A body can quote the catalog's declared prompt prefix in a code block.
+/// Capture takes off the wrapper and keeps the example in the source.
 #[test]
 #[allow(clippy::unwrap_used)]
 fn a_banner_line_the_body_spells_as_an_example_is_kept() {
@@ -420,7 +418,7 @@ fn a_banner_line_the_body_spells_as_an_example_is_kept() {
         &format!(
             "---\nname: rev\ndescription: agent rev\n---\nUpstream body. Every rendering opens with:\n\n{example}\n"
         ),
-        "",
+        &format!("agent-prompt-prefix = {BANNER:?}\n"),
         "",
     );
     let file = rendered(&w, HarnessId::Claude, "rev");
@@ -462,6 +460,11 @@ fn a_banner_line_the_body_spells_as_an_example_is_kept() {
 fn a_crlf_rendering_forks_with_its_wrapper_off_and_its_endings_kept() {
     let w = world();
     write_agent(&w.upstream, "rev", "Upstream body.\n\nSecond line.");
+    fs::write(
+        w.upstream.join("kendex.toml"),
+        format!("agent-prompt-prefix = {BANNER:?}\n"),
+    )
+    .unwrap();
     commit(&w.upstream, "one");
     let path = manifest::manifest_path(&w.env, &w.scope);
     fs::create_dir_all(path.parent().unwrap()).unwrap();

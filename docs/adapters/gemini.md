@@ -70,7 +70,7 @@ Gemini reads `.agents/skills`, so at project scope that shared tree is where its
 
 ## Instruction shim
 
-Gemini loads whichever files `context.fileName` names, so kendex names `AGENTS.md` there in the project's `.gemini/settings.json` beside Gemini's own default (`crates/core/src/engine/instruction_shims.rs`).
+Gemini loads the files listed in [`context.fileName`](https://geminicli.com/docs/cli/gemini-md/). When a project [declares `AGENTS.md` as a Gemini context file](../authoring/README.md#native-agent-settings), kendex adds it beside Gemini's default in `.gemini/settings.json`.
 
 ## Output styles
 

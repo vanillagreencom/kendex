@@ -122,6 +122,11 @@ const FRONTMATTER_KEYS: &[&str] = &[
     "sandbox-mode",
     "model-reasoning-effort",
     "nickname-candidates",
+    "sandbox-default",
+    "reasoning-summary",
+    "text-verbosity",
+    "include-custom-instructions",
+    "prompt-prefix",
 ];
 
 /// The override keys one harness's renderer reads. A key outside this
@@ -140,6 +145,7 @@ fn frontmatter_keys_for(harness: &str) -> &'static [&'static str] {
             "effort",
             "isolation",
             "memory",
+            "prompt-prefix",
         ],
         "codex" => &[
             "model",
@@ -148,16 +154,22 @@ fn frontmatter_keys_for(harness: &str) -> &'static [&'static str] {
             "effort",
             "model-reasoning-effort",
             "sandbox-mode",
+            "sandbox-default",
             "nickname-candidates",
+            "prompt-prefix",
         ],
         "opencode" => &[
             "color",
             "model",
             "deny-tools",
+            "role-deny-tools",
             "allow-tools",
             "effort",
             "model-reasoning-effort",
+            "reasoning-summary",
+            "text-verbosity",
             "mode",
+            "prompt-prefix",
         ],
         "pi" => &[
             "color",
@@ -169,8 +181,17 @@ fn frontmatter_keys_for(harness: &str) -> &'static [&'static str] {
             "pane",
             "effort",
             "model-reasoning-effort",
+            "prompt-prefix",
         ],
-        "gemini" | "copilot" | "antigravity" => &["model", "deny-tools", "allow-tools"],
+        "gemini" | "antigravity" => &["model", "deny-tools", "allow-tools", "prompt-prefix"],
+        "copilot" => &[
+            "model",
+            "deny-tools",
+            "allow-tools",
+            "include-custom-instructions",
+            "prompt-prefix",
+        ],
+        "cursor" => &["prompt-prefix"],
         _ => &[],
     }
 }

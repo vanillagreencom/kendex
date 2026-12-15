@@ -42,6 +42,11 @@ export const EMPTY_FRONTMATTER: DraftFrontmatter = {
   "sandbox-mode": null,
   "model-reasoning-effort": null,
   "nickname-candidates": null,
+  "sandbox-default": null,
+  "reasoning-summary": null,
+  "text-verbosity": null,
+  "include-custom-instructions": null,
+  "prompt-prefix": null,
 };
 
 /**
