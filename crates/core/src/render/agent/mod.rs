@@ -345,6 +345,21 @@ pub fn generate(
     agent: &EffectiveAgent,
     paths: Option<BodyPaths<'_>>,
 ) -> Result<RenderedAgent, String> {
+    generate_with(agent, paths, generate_native)
+}
+
+pub(crate) fn generate_previous_pi(
+    agent: &EffectiveAgent,
+    paths: BodyPaths<'_>,
+) -> Result<RenderedAgent, String> {
+    generate_with(agent, Some(paths), pi::generate_previous)
+}
+
+fn generate_with(
+    agent: &EffectiveAgent,
+    paths: Option<BodyPaths<'_>>,
+    native: impl FnOnce(&EffectiveAgent) -> Result<RenderedAgent, String>,
+) -> Result<RenderedAgent, String> {
     let (body, warnings) = paths.map_or_else(
         || (agent.source.body.clone(), Vec::new()),
         |paths| rebase(&agent.source.body, paths),
@@ -357,7 +372,7 @@ pub fn generate(
         source: &source,
         ..agent.clone()
     };
-    let mut rendered = generate_native(&agent)?;
+    let mut rendered = native(&agent)?;
     rendered.warnings.extend(warnings);
     Ok(rendered)
 }

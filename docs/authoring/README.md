@@ -190,6 +190,8 @@ On Copilot a bound model outranks the launch model. Bind a class when its agents
 - `role-deny-tools` replaces the role's tool restrictions for Claude Code, Pi, and OpenCode agents outside explicit `mode = "primary"`. Use `[]` to clear the role restrictions. Source tools, `deny-tools` and harness restrictions continue to apply.
 - Pi's `allowed-subagents` replaces the role's delegation targets. Only enabled background agents installed for Pi are eligible targets. Use the catalog name or Pi’s installed name, such as `pack/worker` or `pack__worker`. Use `[]` to turn delegation off. An explicit deny of `delegate_subagent` keeps it off.
 
+A Pi role without a matching `[role-policy.pi.<role>]` row gets no tool restrictions or delegation targets from the catalog role policy.
+
 ```toml
 [agent-frontmatter.pi.my-agent]
 role-deny-tools = []
@@ -209,7 +211,10 @@ Use `[agent-frontmatter.<harness>.<agent>]` for these optional settings.
 - Codex writes `nickname-candidates` as a list. A declared `sandbox-default` is capped by a tool allowlist. An explicit `sandbox-mode` takes precedence.
 - OpenCode writes a declared `mode`, `reasoning-summary` and `text-verbosity` in its native agent format. Kendex continues to read `mode = "all"` as `subagent`.
 - Copilot writes `include-custom-instructions` when declared. Set it to `true` for a custom subagent to load repository instructions.
-- In the repository's own `kendex.toml`, list Gemini in `[install].harnesses` and set `gemini-agents-context = true` under `[install]` to include its root `AGENTS.md` in Gemini's context files.
+
+To add the root `AGENTS.md` to Gemini's context files, list Gemini in `[install].harnesses` and set `gemini-agents-context = true` under `[install]` in the project manifest. Use `kendex-local.toml` in a source catalog and `kendex.toml` in other projects. The root `AGENTS.md` must be a regular file. Git must track it if the project is in a repository.
+
+Kendex appends `AGENTS.md` to existing context names. When `context.fileName` is absent, it starts the list with Gemini's default `GEMINI.md`. If you remove the declaration or drop Gemini from the project, Kendex keeps the existing setting. Edit `.gemini/settings.json` to change which files Gemini loads.
 
 ## What a person reads
 

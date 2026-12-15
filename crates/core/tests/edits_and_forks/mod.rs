@@ -632,6 +632,20 @@ fn edit_line(path: &std::path::Path, from: &str, to: &str) {
 }
 
 #[allow(clippy::unwrap_used)]
+fn record_previous_agent_render(w: &World, path: &std::path::Path, harness: HarnessId) {
+    let path_to_lock = lock_path(&w.env, &w.scope);
+    let mut lock = load_lock(&path_to_lock).unwrap();
+    let key = kendex_core::lock::entry_key(ItemKind::Agent, "rev", harness);
+    lock.entries.get_mut(&key).unwrap().rendered_hash = Some(
+        kendex_core::hash::RenderedIdentity::from_path(path, true)
+            .unwrap()
+            .exact()
+            .to_owned(),
+    );
+    kendex_core::lock::save(&path_to_lock, &lock).unwrap();
+}
+
+#[allow(clippy::unwrap_used)]
 fn resettle(w: &World) {
     let report = audit(&w.env, &w.scope).unwrap();
     apply::execute(&w.env, &report.plan).unwrap();

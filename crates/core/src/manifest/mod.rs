@@ -194,6 +194,7 @@ pub struct FrontmatterOverrides {
     pub deny_tools: Option<Vec<String>>,
     /// Replaces the catalog role denies for this agent, including when it leaves the catalog.
     /// An empty list clears those role denies. `deny_tools` still narrows.
+    /// OpenCode agents with explicit `mode = "primary"` keep the catalog role denies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role_deny_tools: Option<Vec<String>>,
     /// Allow-only tool intent: replaces a source-side `tools:` allowlist for

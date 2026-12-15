@@ -232,15 +232,27 @@ mod tests {
         let mut agent = effective(&source, &scope);
         agent.role_policy = Some(&policy);
         agent.overrides.mode = Some("subagent".into());
-        agent.overrides.reasoning_summary = Some("auto".into());
-        agent.overrides.text_verbosity = Some("medium".into());
+        agent.overrides.reasoning_summary = Some("detailed".into());
+        agent.overrides.text_verbosity = Some("low".into());
         let text = generate(&agent).text;
         assert!(text.contains("mode: subagent\n"));
         assert!(!text.contains("model:"));
         assert!(text.contains("color: \"#22c55e\"\n"));
-        assert!(text.contains(
-            "options:\n  reasoningEffort: high\n  reasoningSummary: auto\n  textVerbosity: medium\n"
-        ));
+        let (frontmatter, _) = crate::frontmatter::split(&text).unwrap();
+        let parsed = crate::frontmatter::parse_tolerant(frontmatter).unwrap();
+        let Some(crate::frontmatter::Value::Map(options)) = parsed.map.get("options") else {
+            panic!("missing OpenCode options");
+        };
+        for (key, value) in [
+            ("reasoningEffort", "high"),
+            ("reasoningSummary", "detailed"),
+            ("textVerbosity", "low"),
+        ] {
+            assert_eq!(
+                options.get(key).and_then(crate::frontmatter::Value::as_str),
+                Some(value)
+            );
+        }
         assert!(text.contains("permission:\n  task: deny\n  question: deny\n"));
     }
 

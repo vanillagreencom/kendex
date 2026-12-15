@@ -251,6 +251,10 @@ mod tests {
         let rendered = generate(&agent);
         assert!(rendered.text.contains("sandbox_mode = \"workspace-write\""));
 
+        agent.overrides.sandbox_default = Some("read-only".into());
+        let rendered: toml::Table = generate(&agent).text.parse().unwrap();
+        assert_eq!(rendered["sandbox_mode"].as_str(), Some("read-only"));
+
         agent.overrides.sandbox_mode = Some("danger-full-access".into());
         agent.permissions = src.permissions.clone();
         let rendered = generate(&agent);

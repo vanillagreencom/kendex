@@ -5,6 +5,8 @@
 use std::collections::BTreeSet;
 use std::fs;
 
+use kendex_core::error::CoreError;
+
 use super::*;
 
 /// The question tool and a second deny in each native format. Checking
@@ -376,4 +378,116 @@ fn a_held_pi_caller_keeps_authored_delegates_after_availability_changes() {
         };
         assert_eq!(deny_line(&settled, "allowed-subagents:"), expected);
     }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_held_pi_caller_can_fork_after_its_only_delegate_is_enabled() {
+    let w = local_agent_world_with_delegates(
+        "\"pi\"",
+        ROLELESS,
+        "[agent-frontmatter.pi.rev]\nallowed-subagents = ['scout']\ndeny-tools = ['bash']\n",
+        "[agents.scout]\nsource = 'cat'\nenabled = false\n",
+        &[],
+    );
+    write_agent(&w.upstream, "scout", "Delegate body.");
+    resettle(&w);
+    let caller = rendered(&w, HarnessId::Pi, "rev");
+    let scout = rendered(&w, HarnessId::Pi, "scout");
+    assert!(scout.with_file_name("scout.md.disabled").is_file());
+    edit_body(&caller);
+    let edited = fs::read_to_string(&caller).unwrap();
+    let previous = deny_line(&edited, "deny-tools:");
+    assert_eq!(
+        denied(&w, HarnessId::Pi, "rev"),
+        BTreeSet::from(["bash".to_owned(), "delegate_subagent".to_owned()])
+    );
+    assert_eq!(deny_line(&edited, "allowed-subagents:"), "");
+    let manifest = manifest_text(&w).replace("enabled = false", "enabled = true");
+    fs::write(manifest::manifest_path(&w.env, &w.scope), manifest).unwrap();
+    resettle(&w);
+    assert!(scout.is_file());
+    assert_eq!(fs::read_to_string(&caller).unwrap(), edited);
+
+    let try_fork = || fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", HarnessId::Pi);
+    edit_line(&caller, &previous, &format!("{previous}, read"));
+    assert!(matches!(
+        try_fork(),
+        Err(CoreError::ForkWidensAccess { .. })
+    ));
+    fs::write(&caller, edited).unwrap();
+
+    apply::execute(&w.env, &try_fork().unwrap()).unwrap();
+    resettle(&w);
+    let settled = fs::read_to_string(&caller).unwrap();
+    assert_eq!(deny_line(&settled, "deny-tools:"), "deny-tools: bash");
+    assert_eq!(
+        deny_line(&settled, "allowed-subagents:"),
+        "allowed-subagents: scout"
+    );
+    assert!(settled.contains("My body."));
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_pi_fork_releases_only_the_recorded_legacy_implicit_denies() {
+    let w = agent_world_with_delegates(
+        "\"pi\"",
+        ROLELESS,
+        "[role-policy]\n[agent-frontmatter.pi.rev]\nallowed-subagents = ['scout']\ndeny-tools = ['bash', 'stop-subagent']\n",
+        "",
+        &["scout"],
+    );
+    let caller = rendered(&w, HarnessId::Pi, "rev");
+    let rendered = fs::read_to_string(&caller).unwrap();
+    let current = "deny-tools: bash, stop-subagent";
+    let previous = "deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, bash";
+    assert_eq!(deny_line(&rendered, "deny-tools:"), current);
+    let legacy = rendered
+        .replace(current, previous)
+        .replace("Upstream body.", &format!("{BANNER}\n\nUpstream body."));
+    fs::write(&caller, legacy).unwrap();
+    record_previous_agent_render(&w, &caller, HarnessId::Pi);
+    edit_body(&caller);
+    let edited = fs::read_to_string(&caller).unwrap();
+    resettle(&w);
+    assert_eq!(fs::read_to_string(&caller).unwrap(), edited);
+
+    let try_fork = || fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", HarnessId::Pi);
+    edit_line(&caller, previous, &format!("{previous}, read"));
+    assert!(matches!(
+        try_fork(),
+        Err(CoreError::ForkWidensAccess { .. })
+    ));
+    fs::write(&caller, edited).unwrap();
+    apply::execute(&w.env, &try_fork().unwrap()).unwrap();
+    resettle(&w);
+
+    let settled = fs::read_to_string(&caller).unwrap();
+    assert_eq!(deny_line(&settled, "deny-tools:"), current);
+    assert_eq!(
+        deny_line(&settled, "allowed-subagents:"),
+        "allowed-subagents: scout"
+    );
+    assert!(settled.contains("My body."));
+    assert!(!settled.contains(BANNER));
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_pi_fork_refuses_to_restore_a_deleted_color_in_a_render_with_no_denies() {
+    let w = agent_world_with_delegates(
+        "\"pi\"",
+        ROLELESS,
+        "[agent-frontmatter.pi.rev]\nallowed-subagents = ['scout']\ncolor = 'green'\n",
+        "",
+        &["scout"],
+    );
+    let caller = rendered(&w, HarnessId::Pi, "rev");
+    let installed = fs::read_to_string(&caller).unwrap();
+    assert_eq!(deny_line(&installed, "deny-tools:"), "");
+    assert_eq!(deny_line(&installed, "color:"), "color: green");
+    fs::write(&caller, installed.replace("color: green\n", "")).unwrap();
+    let result = fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", HarnessId::Pi);
+    assert!(matches!(result, Err(CoreError::ForkWidensAccess { .. })));
 }

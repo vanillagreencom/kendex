@@ -4,16 +4,36 @@ use crate::render::permission::PermissionIntent;
 use crate::render::vocab::rewrite_prose;
 use crate::render::yaml_scalar;
 
+pub(crate) const LEGACY_IMPLICIT_DENIES: &[&str] = &[
+    "subagent",
+    "get_subagent_result",
+    "steer_subagent",
+    "stop_subagent",
+];
+pub(crate) const DELEGATE_TOOL: &str = "delegate_subagent";
+
 /// Pi agent: YAML frontmatter + markdown body. Delegation is the whole story
 /// here — `allowed-subagents` and `deny-tools` have to agree, so they are
 /// resolved together. Pi's tool surface is deny-only over an open-ended
 /// vocabulary: an allowlist cannot be expressed and cannot be complemented
 /// without widening, so it refuses.
 pub fn generate(agent: &EffectiveAgent) -> Result<RenderedAgent, String> {
-    let deny = denied(agent)?;
+    generate_with_denies(agent, &[])
+}
+
+/// Reconstruct an older installation for hash comparison during fork.
+pub(super) fn generate_previous(agent: &EffectiveAgent) -> Result<RenderedAgent, String> {
+    generate_with_denies(agent, LEGACY_IMPLICIT_DENIES)
+}
+
+fn generate_with_denies(
+    agent: &EffectiveAgent,
+    implicit_denies: &[&str],
+) -> Result<RenderedAgent, String> {
+    let allowed = allowed_subagents(agent);
+    let deny = denied(agent, &allowed, implicit_denies)?;
     let source = agent.source;
     let o = &agent.overrides;
-    let allowed = allowed_subagents(agent);
     let mut out = String::from("---\n");
     out.push_str(&format!("name: {}\n", yaml_scalar(&source.name)));
     out.push_str(&format!(
@@ -111,28 +131,39 @@ fn allowed_subagents(agent: &EffectiveAgent) -> Vec<String> {
 /// The deny list Pi writes. `Err` is Pi refusing the intent, the refusal
 /// [`generate`] returns: nothing is installed at all. Pi's surface is
 /// deny-only over an open-ended vocabulary, so there is no allow side.
-fn denied(agent: &EffectiveAgent) -> Result<Vec<String>, String> {
+fn denied(
+    agent: &EffectiveAgent,
+    allowed: &[String],
+    implicit_denies: &[&str],
+) -> Result<Vec<String>, String> {
     if matches!(agent.permissions, PermissionIntent::AllowOnly { .. }) {
         return Err(
             "Pi cannot express a tool allowlist and denying by complement would widen access — set an explicit deny-tools override for Pi or exclude Pi from this agent's harnesses"
                 .to_owned(),
         );
     }
-    Ok(deny_tools(agent, &allowed_subagents(agent)))
+    Ok(deny_tools(agent, allowed, implicit_denies))
 }
 
-fn deny_tools(agent: &EffectiveAgent, allowed: &[String]) -> Vec<String> {
+fn deny_tools(agent: &EffectiveAgent, allowed: &[String], implicit_denies: &[&str]) -> Vec<String> {
     let role = agent.role_rule();
-    let mut tools = agent.permissions.denies().to_vec();
+    let per_agent = agent.permissions.denies();
+    let mut tools: Vec<String> = implicit_denies
+        .iter()
+        .map(|tool| (*tool).to_owned())
+        .collect();
     if allowed.is_empty()
-        && !role
-            .deny_tools
-            .iter()
-            .any(|tool| normalize(tool) == "delegate_subagent")
+        && (!implicit_denies.is_empty()
+            || !role
+                .deny_tools
+                .iter()
+                .chain(per_agent)
+                .any(|tool| normalize(tool) == DELEGATE_TOOL))
     {
-        tools.push("delegate_subagent".to_owned());
+        tools.push(DELEGATE_TOOL.to_owned());
     }
     tools.extend(role.deny_tools);
+    tools.extend(per_agent.iter().cloned());
 
     let mut out: Vec<String> = Vec::new();
     for tool in tools {
@@ -289,11 +320,29 @@ mod tests {
             .map(str::to_owned)
             .to_vec(),
         );
-        agent.overrides.role_deny_tools = Some(vec!["question".into(), "tasks_write".into()]);
-        assert_eq!(
-            deny_line(&generate(&agent).unwrap().text),
-            "deny-tools: Subagent, get-subagent-result, steer_subagent, stop_subagent, delegate-subagent, question, tasks_write"
-        );
+        let policy: toml::Table = "
+            [role-policy.pi.engineer]
+            deny-tools = ['Subagent', 'get-subagent-result', 'steer_subagent', 'stop_subagent', 'delegate-subagent', 'question']
+        "
+        .parse()
+        .unwrap();
+        let policy = super::super::RolePolicy::parse(&policy["role-policy"]).unwrap();
+        for from_role in [false, true] {
+            if from_role {
+                agent.role_policy = Some(&policy);
+                agent.permissions = PermissionIntent::DenyExtra(vec!["tasks_write".into()]);
+            }
+            for delegates in [vec![], vec!["scout".into()]] {
+                agent.overrides.allowed_subagents = Some(delegates);
+                let tail = if from_role { ", tasks_write" } else { "" };
+                assert_eq!(
+                    deny_line(&generate(&agent).unwrap().text),
+                    format!(
+                        "deny-tools: Subagent, get-subagent-result, steer_subagent, stop_subagent, delegate-subagent, question{tail}"
+                    )
+                );
+            }
+        }
     }
 
     /// Only the reviewer has a role rule in this catalog.

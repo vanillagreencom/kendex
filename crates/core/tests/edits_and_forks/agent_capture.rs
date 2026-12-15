@@ -451,6 +451,40 @@ fn a_banner_line_the_body_spells_as_an_example_is_kept() {
     );
 }
 
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_gemini_fork_strips_the_recorded_legacy_banner_and_launch_wrapper() {
+    let example = format!("    {BANNER}");
+    let w = agent_world(
+        "\"gemini\"",
+        &format!("---\nname: rev\ndescription: agent rev\n---\nUpstream body.\n\n{example}\n"),
+        "",
+        "[agent-launch-instructions]\nrev = 'Read the brief first.'\n",
+    );
+    let file = rendered(&w, HarnessId::Gemini, "rev");
+    let current = fs::read_to_string(&file).unwrap();
+    let legacy = current.replace(
+        "## Launch Instructions",
+        &format!("{BANNER}\n\n## Launch Instructions"),
+    );
+    fs::write(&file, &legacy).unwrap();
+    record_previous_agent_render(&w, &file, HarnessId::Gemini);
+    edit_body(&file);
+
+    let plan = fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", HarnessId::Gemini).unwrap();
+    apply::execute(&w.env, &plan).unwrap();
+    resettle(&w);
+
+    let source = fs::read_to_string(captured(&w, "rev")).unwrap();
+    assert!(!source.contains("## Launch Instructions"));
+    assert_eq!(banners(&source), 1);
+    assert!(source.contains(&example));
+    let final_render = fs::read_to_string(&file).unwrap();
+    assert!(final_render.contains("My body."));
+    assert_eq!(times(&final_render, "## Launch Instructions"), 1);
+    assert_eq!(banners(&final_render), 1);
+}
+
 /// A rendering an editor saved with CRLF endings is still that rendering.
 /// The wrapper comes off, so nothing it wrote stands twice after the next
 /// render, and the lines the person kept still end the way they saved

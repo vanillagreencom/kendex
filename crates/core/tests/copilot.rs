@@ -113,8 +113,13 @@ fn is_clean(f: &Fixture) -> bool {
 #[allow(clippy::unwrap_used)]
 fn an_agent_installs_with_copilots_double_extension_and_toggles_by_rename() {
     let f = fixture(
-        "[agents.rust]\nsource = \"cat\"\n[agent-frontmatter.copilot.rust]\ninclude-custom-instructions = true\n",
+        "[agents.rust]\nsource = \"cat\"\n[agent-frontmatter.copilot.rust]\ninclude-custom-instructions = false\n",
     );
+    fs::write(
+        f.source.join("kendex.toml"),
+        "is_source_catalog = true\n[agent-frontmatter.copilot.rust]\ninclude-custom-instructions = true\n",
+    )
+    .unwrap();
     apply_now(&f);
 
     let file = f.project.join(".github/agents/rust.agent.md");
@@ -123,9 +128,11 @@ fn an_agent_installs_with_copilots_double_extension_and_toggles_by_rename() {
     // The agent file's model outranks the launch's, so a tier writes none,
     // and a subagent reads the repository's rules only when asked to.
     assert!(!text.contains("model:"), "{text}");
-    assert!(
-        text.contains("\ninclude-custom-instructions: true\n"),
-        "{text}"
+    let (frontmatter, _) = kendex_core::frontmatter::split(&text).unwrap();
+    let native = yaml_rust2::YamlLoader::load_from_str(frontmatter).unwrap();
+    assert_eq!(
+        native[0]["include-custom-instructions"].as_bool(),
+        Some(false)
     );
     assert!(text.contains("Use the grep tool."), "{text}");
     assert!(is_clean(&f));

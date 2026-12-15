@@ -29,7 +29,7 @@ fn catalog_role_access_survives_fork_beside_and_detach() {
             catalog: "[role-policy.claude.reviewer]\ndeny-tools = [\"Bash\"]\n[role-policy.pi.reviewer]\ndeny-tools = [\"bash\"]\nallowed-subagents = [\"probe\"]\n[agent-frontmatter.claude]\nrev = { deny-tools = [\"WebFetch\"] }\n[agent-frontmatter.pi]\nrev = { deny-tools = [\"read\"] }\n",
             project: "[agent-frontmatter.claude]\nrev = { deny-tools = [\"Write\"] }\n[agent-frontmatter.pi]\nrev = { deny-tools = [\"edit\"] }\n",
             claude: "Agent, Bash, WebFetch, Write",
-            pi: "read, edit, bash",
+            pi: "bash, read, edit",
             delegates: "probe",
         },
         Rule {

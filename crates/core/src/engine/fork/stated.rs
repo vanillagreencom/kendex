@@ -19,9 +19,10 @@ pub(super) fn uncaptured_settings(
     harness: HarnessId,
     on_disk: &Stated,
     after: &Stated,
+    recorded: Option<&Stated>,
 ) -> Option<String> {
     dropped(on_disk, after, harness).or_else(|| {
-        let cleared = uncleared(on_disk, after);
+        let cleared = uncleared(on_disk, after, recorded.unwrap_or(after));
         (!cleared.is_empty()).then(|| {
             format!(
                 "the {} setting{} deleted from its {} file: {}",
@@ -112,6 +113,18 @@ pub(super) struct Stated {
     isolation: Option<String>,
     memory: Option<String>,
     background: Option<bool>,
+}
+
+impl Stated {
+    pub(super) fn forget_generated_denies(&mut self, recorded: &Self, generated: &[&str]) {
+        for tool in generated {
+            if recorded.access.deny.iter().any(|deny| deny == tool)
+                && let Some(index) = self.access.deny.iter().position(|deny| deny == tool)
+            {
+                self.access.deny.remove(index);
+            }
+        }
+    }
 }
 
 /// What the file states, or why it could not be read. The one reading
@@ -229,16 +242,13 @@ fn commands(value: &crate::frontmatter::Value) -> Vec<String> {
 }
 
 /// Whether this file is still the harness's own rendering. A rendering
-/// states keys only its renderer writes, and every one of them is written
-/// on every render, so their absence together means the person replaced
-/// the document rather than edited it. That distinction is what makes a
-/// missing key readable as a deletion: in a rendering there was something
-/// there to delete, and in a document somebody wrote there never was.
+/// states keys its renderer writes. A Pi rendering writes a delegation
+/// list when it has live targets and may have no deny list in that case.
 fn is_rendering(harness: HarnessId, map: &crate::frontmatter::Map) -> bool {
     let marks: &[&str] = match harness {
         HarnessId::Claude => &["disallowedTools", "background"],
         HarnessId::Gemini => &["kind"],
-        HarnessId::Pi => &["deny-tools"],
+        HarnessId::Pi => &["deny-tools", "allowed-subagents"],
         HarnessId::Antigravity => &["subagent"],
         HarnessId::Codex | HarnessId::Copilot | HarnessId::Cursor | HarnessId::Opencode => &[],
     };
@@ -303,23 +313,39 @@ pub(super) fn carried_edits(on_disk: &Stated, after: &Stated) -> FrontmatterOver
 /// value back. Naming them is a refusal, the same as a tool restriction
 /// the fork cannot carry: a deletion is the restrictive direction of the
 /// very edit a fork exists to keep.
-fn uncleared(on_disk: &Stated, after: &Stated) -> Vec<&'static str> {
+fn uncleared(on_disk: &Stated, after: &Stated, recorded: &Stated) -> Vec<&'static str> {
     // Nothing was deleted from a file the person wrote themselves: there
     // was never a rendered value in it to remove.
     if !on_disk.rendering {
         return Vec::new();
     }
     let deleted =
-        |stated: &Option<String>, rendered: &Option<String>| stated.is_none() && rendered.is_some();
+        |stated: &Option<String>, rendered: &Option<String>, previous: &Option<String>| {
+            stated.is_none() && previous.is_some() && rendered.is_some()
+        };
     let mut lost = Vec::new();
     for (key, gone) in [
-        ("color", deleted(&on_disk.color, &after.color)),
-        ("model", deleted(&on_disk.model, &after.model)),
-        ("isolation", deleted(&on_disk.isolation, &after.isolation)),
-        ("memory", deleted(&on_disk.memory, &after.memory)),
+        (
+            "color",
+            deleted(&on_disk.color, &after.color, &recorded.color),
+        ),
+        (
+            "model",
+            deleted(&on_disk.model, &after.model, &recorded.model),
+        ),
+        (
+            "isolation",
+            deleted(&on_disk.isolation, &after.isolation, &recorded.isolation),
+        ),
+        (
+            "memory",
+            deleted(&on_disk.memory, &after.memory, &recorded.memory),
+        ),
         (
             "background",
-            on_disk.background.is_none() && after.background.is_some(),
+            on_disk.background.is_none()
+                && recorded.background.is_some()
+                && after.background.is_some(),
         ),
     ] {
         if gone {

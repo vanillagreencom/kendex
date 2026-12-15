@@ -958,7 +958,6 @@ fn plan_scope_files(
         env,
         scope,
         &manifest.install,
-        lock,
         shims,
         ops,
         config_edits,
@@ -1195,8 +1194,7 @@ fn fresh_lock(
             .collect(),
         sources: readings.source_revisions(lock),
         bundles: readings.bundle_revisions(lock),
-        // Carried until the shim pass settles them: the record of a write
-        // stands until a pass takes the write back.
+        // The shim pass carries attribution while the declaration stays.
         shims: lock.shims.clone(),
         claude_project_default: lock.claude_project_default,
     };

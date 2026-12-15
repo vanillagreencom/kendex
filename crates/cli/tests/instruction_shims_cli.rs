@@ -167,14 +167,11 @@ fn refresh_keeps_consumer_claude_files_and_drops_generated_records() {
     }
 }
 
-/// A record laid out as kendex writes it but without the Gemini shim, as a
-/// build predating the field writes it again while Gemini is installed and
-/// in sync, fails the record row by the shim's name; the next apply
-/// records the shim and the row passes. Nothing else fails: the shim and
-/// every other position stand as before.
+/// After a legacy writer drops the shim record, verify reports the old
+/// inventory entry. Apply releases it without claiming the setting.
 #[test]
 #[allow(clippy::unwrap_used)]
-fn a_record_that_lost_its_gemini_shim_fails_verify_until_apply() {
+fn a_satisfied_gemini_context_releases_legacy_inventory_without_a_shim_record() {
     let tmp = tempfile::tempdir().unwrap();
     let home = rooted(&tmp);
     let project = project(&tmp);
@@ -203,29 +200,26 @@ fn a_record_that_lost_its_gemini_shim_fails_verify_until_apply() {
     let text = said(&output);
     assert!(!output.status.success(), "{text}");
     assert!(
-        text.contains("shim gemini-context-file: kept, and the record does not carry it"),
+        text.contains("inventory .kendex-generated.json: lists .gemini/settings.json"),
         "{text}"
     );
-    assert!(!text.contains("not laid out as kendex writes it"), "{text}");
-    assert!(text.contains("1 other row failed"), "{text}");
-
     let output = kendex(&home, &project, &["apply", "--yes"]);
     assert!(output.status.success(), "{}", said(&output));
+    let lock = kendex_core::lock::load(&lock_path).unwrap();
+    assert!(lock.shims.is_empty());
     let output = kendex(&home, &project, &["verify", "--scope", "project"]);
     assert!(output.status.success(), "{}", said(&output));
 }
 
-/// Gemini off the list in a project with no repository of its own, the
-/// record still carrying the shim: whether the retirement still has the
-/// shim's entry to take (`planned`) or the person already took it out
-/// (`settled`), the record row alone fails verify, by the shim's name,
-/// until the next apply writes the record again and leaves the person's
-/// own keys.
+/// Removing Gemini releases the old shim record and preserves the context file.
 #[test]
 #[allow(clippy::unwrap_used)]
 fn a_record_carrying_a_retired_gemini_shim_fails_verify_until_apply() {
     let theirs = "{\n  \"ui\": {\n    \"theme\": \"Dark\"\n  }\n}\n";
-    for (what, person_took_the_entry) in [("planned", false), ("settled", true)] {
+    for (what, person_took_the_entry) in [
+        ("entry remains", false),
+        ("entry removed by the user", true),
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let home = rooted(&tmp);
         let project = home.join("outside/app");
@@ -261,6 +255,7 @@ fn a_record_carrying_a_retired_gemini_shim_fails_verify_until_apply() {
         if person_took_the_entry {
             fs::write(&settings, theirs).unwrap();
         }
+        let before = fs::read_to_string(&settings).unwrap();
         declare("\"codex\"");
 
         let output = kendex(&home, &project, &["verify", "--scope", "project"]);
@@ -274,11 +269,7 @@ fn a_record_carrying_a_retired_gemini_shim_fails_verify_until_apply() {
 
         let output = kendex(&home, &project, &["apply", "--yes"]);
         assert!(output.status.success(), "{what}: {}", said(&output));
-        assert_eq!(
-            parsed(&fs::read_to_string(&settings).unwrap()),
-            parsed(theirs),
-            "{what}"
-        );
+        assert_eq!(fs::read_to_string(&settings).unwrap(), before, "{what}");
         let output = kendex(&home, &project, &["verify", "--scope", "project"]);
         assert!(output.status.success(), "{what}: {}", said(&output));
     }
