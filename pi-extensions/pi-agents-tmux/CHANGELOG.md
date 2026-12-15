@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 3.7.1
+
+- The README and `delegate_subagent` descriptions now explain that an agent can delegate only to targets listed in its `allowed-subagents` frontmatter.
+
 ### 3.7.0
 
 - `pi-agents-tmux` now reserves `subagent`, `get_subagent_result`, `steer_subagent`, and `stop_subagent` for the root Pi session, including when installed on its own.

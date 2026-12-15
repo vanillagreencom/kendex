@@ -1899,10 +1899,10 @@ export default function (pi: ExtensionAPI) {
 		label: "Delegate",
 		description: [
 			"Restricted exploratory delegation. Spawn a single child agent in its own context window and return its summary.",
-			"Only callable from a child Pi process whose PI_SUBAGENT_CHILD_AGENT is set; targets must appear in the caller agent's `allowed-subagents` frontmatter.",
+			"Only callable from a child Pi process whose PI_SUBAGENT_CHILD_AGENT is set. The caller can delegate only to agents listed in its `allowed-subagents` frontmatter.",
 			"Single dispatch only — no parallel `tasks`, no `chain`, no session reuse, no pane control. Pane targets are rejected.",
 			"Include every fact and constraint in `task`; parent conversation is not shared.",
-			"Intended for context-protecting reconnaissance and research (for example, an engineer agent dispatching `scout` to map an unknown area). Read exact files yourself before editing.",
+			"Use this tool for reconnaissance and research in a separate context. Read exact files yourself before editing.",
 		].join(" "),
 		parameters: DelegateSubagentParams,
 
