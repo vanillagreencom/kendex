@@ -1977,7 +1977,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (target.pane) {
 				return {
-					content: [{ type: "text", text: `delegate_subagent: target '${requestedTarget}' is a persistent pane agent; restricted delegation is bg-only. Configure a non-pane agent or use the full subagent tool.` }],
+					content: [{ type: "text", text: `delegate_subagent: target '${requestedTarget}' is a persistent pane agent. Configure an agent without a pane. Only the root Pi session can start pane agents with subagent.` }],
 					details: makeDetails("single")([]),
 					isError: true,
 				};

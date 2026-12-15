@@ -6,7 +6,7 @@
 
 - `pi-agents-tmux` now reserves `subagent`, `get_subagent_result`, `steer_subagent`, and `stop_subagent` for the root Pi session, including when installed on its own.
 
-  You do: If your workflow used a child agent to start full subagents, use `delegate_subagent` from the child and authorize the target in its `allowed-subagents` list.
+  You do: Use `delegate_subagent` from a child only for a single background target when both agents are in the project inventory and the child's `allowed-subagents` list includes the target, and move all other full subagent calls to the root Pi session.
 
 ### 3.6.0
 
