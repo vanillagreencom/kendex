@@ -1,19 +1,21 @@
-//! Dropping a tool from a project's list: what kendex wrote for it goes,
-//! the keys it wrote in that tool's settings included, and the folders
-//! that leaves empty go with it. What the person put there stays.
+//! Dropping a tool from a project's list releases its install records.
+//! Gemini's context setting stays because the shim record does not prove
+//! ownership of the value.
+
+use kendex_core::lock::{self, KeyedShim};
 
 use super::{World, git, read, write};
 
 /// A project installing a skill for Claude Code and Gemini CLI, with the
 /// root `AGENTS.md` both tools read. One tool then leaves the list.
-/// Gemini leaving with nothing of the person's in `.gemini/` takes the
-/// folder; with a setting of their own in its settings file, that setting
-/// and the file stay and only kendex's entry leaves. Claude Code has no
-/// generated instruction file and keeps one the person wrote. A pass after that finds nothing left to do about either.
+/// Dropping Gemini releases the keyed record and preserves the settings
+/// bytes, including when kendex created the file. Claude Code keeps any
+/// instruction file the person wrote. Another pass has no work.
 #[test]
 #[allow(clippy::unwrap_used)]
-fn dropping_a_tool_leaves_nothing_of_kendexs_behind() {
+fn dropping_a_tool_releases_its_records_and_preserves_settings() {
     const GEMINI: &str = ".gemini/settings.json";
+    const CLAUDE: &str = "CLAUDE.md";
     struct Row {
         what: &'static str,
         dropped: &'static str,
@@ -40,7 +42,7 @@ fn dropping_a_tool_leaves_nothing_of_kendexs_behind() {
         Row {
             what: "Claude Code, a CLAUDE.md the person wrote",
             dropped: "claude",
-            theirs: Some(("CLAUDE.md", "# mine\n@AGENTS.md\n")),
+            theirs: Some((CLAUDE, "# mine\n@AGENTS.md\n")),
         },
     ] {
         let world = World::new(&["claude"]);
@@ -73,10 +75,28 @@ fn dropping_a_tool_leaves_nothing_of_kendexs_behind() {
         declare(&["claude", "gemini"]);
         world.run(&["apply", "-y", "--leave"]);
         if row.theirs.is_none() {
-            assert!(!world.at("CLAUDE.md").exists(), "{}", row.what);
+            assert!(!world.at(CLAUDE).exists(), "{what}");
         }
-        let settings = read(&world.at(GEMINI));
-        assert!(settings.contains("AGENTS.md"), "{what}: {settings}");
+        let settings_path = world.at(GEMINI);
+        let settings = read(&settings_path);
+        let installed: serde_json::Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(
+            installed["context"]["fileName"],
+            serde_json::json!(["GEMINI.md", "AGENTS.md"]),
+            "{what}"
+        );
+        if let Some((GEMINI, theirs)) = row.theirs {
+            let theirs: serde_json::Value = serde_json::from_str(theirs).unwrap();
+            assert_eq!(installed["ui"], theirs["ui"], "{what}");
+        }
+        let lock_path = world.at(".kendex-lock.json");
+        let records_gemini_context = || {
+            lock::load(&lock_path)
+                .unwrap()
+                .shims
+                .contains(&KeyedShim::GeminiContextFile)
+        };
+        assert!(records_gemini_context(), "{what}");
 
         let kept: Vec<&str> = ["claude", "gemini"]
             .into_iter()
@@ -88,23 +108,18 @@ fn dropping_a_tool_leaves_nothing_of_kendexs_behind() {
             world.at(".agents/skills/deploy/SKILL.md").exists(),
             "{what}"
         );
-        match (row.dropped, row.theirs) {
-            ("gemini", None) => assert!(!world.at(".gemini").exists(), "{what}:\n{said}"),
-            ("claude", None) => assert!(!world.at("CLAUDE.md").exists(), "{what}:\n{said}"),
-            (_, Some((path, theirs))) if path == GEMINI => {
-                let left: serde_json::Value =
-                    serde_json::from_str(&read(&world.at(GEMINI))).unwrap();
-                let theirs: serde_json::Value = serde_json::from_str(theirs).unwrap();
-                assert_eq!(left, theirs, "{what}:\n{said}");
-            }
-            (_, Some((path, theirs))) => assert_eq!(read(&world.at(path)), theirs, "{what}"),
-            (dropped, None) => unreachable!("no row drops {dropped}"),
+        assert_eq!(read(&settings_path), settings, "{what}:\n{said}");
+        assert_eq!(records_gemini_context(), row.dropped != "gemini", "{what}");
+        if let Some((CLAUDE, theirs)) = row.theirs {
+            assert_eq!(read(&world.at(CLAUDE)), theirs, "{what}");
+        } else {
+            assert!(!world.at(CLAUDE).exists(), "{what}:\n{said}");
         }
 
         // Settled: the next pass names neither file and writes nothing,
         // and a verify finds nothing left over of the dropped tool's.
         let again = world.run(&["apply", "-y", "--leave"]);
-        for named in [GEMINI, "CLAUDE.md"] {
+        for named in [GEMINI, CLAUDE] {
             assert!(
                 !again.contains(named),
                 "{what}: {named} named again:\n{again}"
@@ -119,7 +134,7 @@ fn dropping_a_tool_leaves_nothing_of_kendexs_behind() {
         assert!(verified.status.success(), "{what}:\n{checked}");
         let gone = match row.dropped {
             "gemini" => GEMINI,
-            _ => "CLAUDE.md",
+            _ => CLAUDE,
         };
         assert!(!checked.contains(gone), "{what}:\n{checked}");
     }
