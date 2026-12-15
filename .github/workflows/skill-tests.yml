@@ -2999,20 +2999,31 @@ jobs:
           # Codex publishes the binary under the launcher name with a version suffix.
           latest_linux_version() {
             local launcher="$1" linux_package="$2" linux_suffix="${3:-}"
-            local launcher_versions linux_versions
+            local launcher_versions linux_versions candidates version tarball status
             launcher_versions="$(npm view "$launcher" versions --json)" || return $?
             linux_versions="$launcher_versions"
             if [[ "$linux_package" != "$launcher" ]]; then
               linux_versions="$(npm view "$linux_package" versions --json)" || return $?
             fi
-            printf '%s\n' "${launcher_versions:-null}" "${linux_versions:-null}" | jq -ser \
+            candidates="$(printf '%s\n' "${launcher_versions:-null}" "${linux_versions:-null}" | jq -ser \
               --arg launcher "$launcher" --arg linux_package "$linux_package" --arg suffix "$linux_suffix" '
                 (.[1] | arrays // error("npm returned no version list for \($linux_package)")) as $linux
                 | (.[0] | arrays // error("npm returned no version list for \($launcher)"))
                 | map(select(test("^[0-9]+[.][0-9]+[.][0-9]+$") and IN(. + $suffix; $linux[])))
-                | max_by(split(".") | map(tonumber))
-                // error("npm lists no stable version for \($launcher) with a matching Linux x64 binary")
-              '
+                | (select(length > 0) // error("npm lists no stable version for \($launcher) with a matching Linux x64 binary"))
+                | unique | sort_by(split(".") | map(tonumber)) | reverse[]
+              ')" || return $?
+            # npm can list a release before it serves the tarball.
+            while IFS= read -r version; do
+              tarball="$(npm view "$linux_package@$version$linux_suffix" dist.tarball)" || return $?
+              status="$(curl --head --location --silent --show-error --output /dev/null --write-out '%{http_code}' -- "$tarball")" || return $?
+              if [[ "$status" == 200 ]]; then
+                printf '%s\n' "$version"
+                return
+              fi
+            done <<< "$candidates"
+            printf 'npm serves no matching Linux x64 tarball for %s\n' "$launcher" >&2
+            return 1
           }
           codex_version="$(latest_linux_version @openai/codex @openai/codex -linux-x64)" || exit $?
           copilot_version="$(latest_linux_version @github/copilot @github/copilot-linux-x64)" || exit $?
