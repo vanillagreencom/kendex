@@ -3630,6 +3630,46 @@ PATH="$ORIGINAL_PATH" exec git "$@"
         assert_eq!(repo.remote("ken-1"), head);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn installed_publication_reads_user_defaults_below_the_candidate_commit() {
+        for (candidate, expected) in [(None, "unproved"), (Some(""), "declaration-conflict")] {
+            let repo = Repo::new("KEN-1", "ORCH_DELIVERY = 'pr'\n");
+            repo.link_agents();
+            let home = repo.root.join("portable-home");
+            let config = if cfg!(target_os = "macos") {
+                "Library/Application Support"
+            } else {
+                ".config"
+            };
+            let config = home.join(config).join("kendex/user-settings");
+            fs::create_dir_all(&config).unwrap();
+            fs::write(
+                config.join("env.toml"),
+                "[env]\nDEV_VALIDATE_CI_CONTEXT = 'CI'\nDEV_VALIDATE_SELECTION_CMD = 'sh selector.sh'\n",
+            ).unwrap();
+            if let Some(value) = candidate {
+                let name = "kendex.settings.toml";
+                let mut settings = fs::read_to_string(repo.wt.join(name)).unwrap();
+                settings.push_str(&format!("DEV_VALIDATE_SELECTION_CMD = '{value}'\n"));
+                commit(&repo.wt, name, &settings, "set the candidate selector");
+            }
+            repo.record(json!({"stages": []}));
+            let out = repo.op_installed(
+                &repo.main,
+                &json!({"op":"record-push","mode":"branch","worktree":repo.wt,"args":["--no-rebase"]}),
+                &[("KENDEX_REAL_HOME", home.to_str().unwrap())],
+            );
+            let line = refusal(&out);
+            assert!(
+                line.split_whitespace()
+                    .any(|field| field == format!("cause={expected}")),
+                "{line}"
+            );
+            assert_eq!(repo.remote("ken-1"), "");
+        }
+    }
+
     /// One request's publication judgement: whether the gate holds, which
     /// declaration judges the candidate and how the change is delivered.
     /// The runtime reads settings files (no `--no-private-env`, no

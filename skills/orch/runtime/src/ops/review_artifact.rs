@@ -167,11 +167,9 @@ fn artifact_prefix(agent: &str, round: Option<&str>) -> String {
     }
 }
 
-/// The item records' directory by its one key: the `--state-dir` flag, else the caller's `ORCH_STATE_DIR`, else the
-/// checkout's settings files and private env file, else `tmp`; a relative
-/// directory joins the common root. No other setting is read, so no other
-/// key can refuse the check; a directory that cannot be resolved refuses as
-/// its record would.
+/// Resolve the item records' directory from `--state-dir`, the caller's
+/// `ORCH_STATE_DIR`, the checkout's private env and settings files, the
+/// user's file, then `tmp`. A relative directory joins the common root.
 pub fn state_dir(
     issue: &str,
     worktree: &Path,
@@ -179,19 +177,69 @@ pub fn state_dir(
     caller: Option<&str>,
 ) -> Result<PathBuf> {
     let roots = agent_runtime::settings::roots(worktree).map_err(|_| unread_state(issue))?;
-    let dir = match (flag, caller.filter(|v| !v.is_empty())) {
+    let environment: Vec<_> = std::env::vars_os().collect();
+    state_dir_from_sources(&roots, flag, caller, &environment)
+}
+
+fn state_dir_from_sources(
+    roots: &agent_runtime::settings::Roots,
+    flag: Option<&Path>,
+    caller: Option<&str>,
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Result<PathBuf> {
+    let dir = match (flag, caller) {
         (Some(dir), _) => dir.to_path_buf(),
+        (None, Some("")) => PathBuf::from(settings::DEFAULT_STATE_DIR),
         (None, Some(dir)) => PathBuf::from(dir),
-        (None, None) => settings::state_dir_named(&roots.project, &|p: &Path| {
-            agent_runtime::settings::read_text(p)
-        })
-        .map_err(|_| unread_state(issue))?,
+        (None, None) => settings::local_state_dir_named(&roots.project, environment)?,
     };
     Ok(if dir.is_absolute() {
         dir
     } else {
         roots.common.join(dir)
     })
+}
+
+#[cfg(test)]
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the row writes its own scratch settings sources"
+)]
+fn state_lookup_honors_an_empty_caller_and_names_the_failed_source() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let roots = agent_runtime::settings::Roots {
+        project: root.to_owned(),
+        common: root.to_owned(),
+    };
+    let settings_file = root.join("kendex.settings.toml");
+    fs::write(&settings_file, "[env]\nORCH_STATE_DIR = 'checkout-state'\n").unwrap();
+    assert_eq!(
+        state_dir_from_sources(&roots, None, Some(""), &[]).unwrap(),
+        root.join("tmp")
+    );
+    assert_eq!(
+        state_dir_from_sources(&roots, Some(Path::new("flag")), Some(""), &[]).unwrap(),
+        root.join("flag")
+    );
+
+    fs::write(&settings_file, "[env]\nORCH_STATE_DIR = bare\n").unwrap();
+    let error = state_dir_from_sources(&roots, None, None, &[]).unwrap_err();
+    let Error::Runtime(agent_runtime::Error::Refused { key, fields }) = error else {
+        panic!("wrong settings error: {error}");
+    };
+    assert_eq!(key, "settings-invalid");
+    assert!(
+        fields
+            .iter()
+            .any(|(key, value)| key == "path" && Path::new(value) == settings_file)
+    );
+    assert!(
+        fields
+            .iter()
+            .any(|(key, value)| key == "reason" && value == "value-syntax")
+    );
 }
 
 fn unread_state(issue: &str) -> Error {

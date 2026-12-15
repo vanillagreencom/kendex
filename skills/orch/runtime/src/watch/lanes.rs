@@ -1498,7 +1498,7 @@ fn settings_lapses(lanes: &[Lane]) -> Vec<Event> {
             let current = path
                 .metadata()
                 .ok()
-                .filter(|meta| meta.is_file())
+                .filter(|meta| meta.is_file() || meta.is_dir())
                 .map(|meta| [meta.dev(), meta.ino()]);
             let lanes: Vec<_> = binds
                 .into_iter()
@@ -5129,9 +5129,8 @@ fn lane_counters(
     (counters, doc)
 }
 
-/// The state directory a local checkout's own files name, as the checkout's
-/// `workflow-state` resolves it: its settings files and private env file
-/// (`settings::state_dir_named`), a relative directory under the common
+/// The state directory a local checkout's files or the account's settings
+/// name (`settings::local_state_dir_named`), a relative directory under the common
 /// root its `.git` names (a linked worktree's gitfile; a `.git` directory,
 /// or none, is the checkout's own root), so a worktree's state is where its
 /// main checkout keeps it. Read off the root the record names alone, never
@@ -5175,8 +5174,8 @@ fn lane_common(root: &Path) -> Result<PathBuf, String> {
 }
 
 fn state_dir_for(root: &Path, common: PathBuf) -> Result<PathBuf, String> {
-    let read = |path: &Path| agent_runtime::settings::read_text(path);
-    let dir = settings::state_dir_named(root, &read).map_err(|e| e.to_string())?;
+    let environment: Vec<_> = std::env::vars_os().collect();
+    let dir = settings::local_state_dir_named(root, &environment).map_err(|e| e.to_string())?;
     Ok(if dir.is_absolute() {
         dir
     } else {

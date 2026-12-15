@@ -277,7 +277,7 @@ pub const MERGE_AUTONOMY_KEY: &str = "ORCH_MERGE_AUTONOMY";
 pub const HOST_ACCOUNTS_TIMEOUT_KEY: &str = "ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S";
 const DEFAULT_HOST_ACCOUNTS_TIMEOUT: u64 = 30;
 
-const DEFAULT_STATE_DIR: &str = "tmp";
+pub(crate) const DEFAULT_STATE_DIR: &str = "tmp";
 const DEFAULT_CLOSE_SECS: u64 = 15;
 const DEFAULT_LANE_CAP: u32 = 4;
 const DEFAULT_CLOUD_LANE_CAP: u32 = 10;
@@ -844,6 +844,10 @@ impl Settings {
         )
     }
 
+    pub(crate) fn user_settings_file(&self) -> Option<PathBuf> {
+        shared::user_settings_file(&self.restated)
+    }
+
     /// Says the load's notices on stderr, for a caller whose answer comes
     /// after them.
     pub fn tell_skipped(&self) {
@@ -936,11 +940,20 @@ fn refused(key: &'static str, fields: &[(&str, &str)]) -> crate::Error {
     agent_runtime::Error::refused(key, fields).into()
 }
 
-/// The state directory a checkout's own files name, as its `workflow-state`
-/// resolves it with no caller environment: `ORCH_STATE_DIR` of its settings
-/// files and private env file, `tmp` where none names one; a relative
-/// directory is under the common root git names for the checkout.
+/// The state directory a hosted checkout's own files name. The controller's
+/// personal settings say nothing about the hosted account's state path.
 pub fn state_dir_named(root: &Path, read: FileRead) -> Result<PathBuf> {
+    state_dir_from_files(root, read, None)
+}
+
+/// Local state lookups use the account's config location, with values from
+/// the same checkout files that name its state for a hosted reader.
+pub fn local_state_dir_named(root: &Path, environment: &[(OsString, OsString)]) -> Result<PathBuf> {
+    let user = shared::user_settings(environment)?.remove(STATE_DIR_KEY);
+    state_dir_from_files(root, &shared::read_text, user)
+}
+
+fn state_dir_from_files(root: &Path, read: FileRead, user: Option<String>) -> Result<PathBuf> {
     let rung = shared::file_rung(root, read, Some((None, None)), false, &KEYS)?;
     let mut values = rung.values;
     if let Some((_, private)) = rung.private {
@@ -948,9 +961,11 @@ pub fn state_dir_named(root: &Path, read: FileRead) -> Result<PathBuf> {
     }
     Ok(PathBuf::from(
         values
-            .get(STATE_DIR_KEY)
+            .remove(STATE_DIR_KEY)
+            .or(user)
+            .as_deref()
             .filter(|v| !v.is_empty())
-            .map_or(DEFAULT_STATE_DIR, String::as_str),
+            .unwrap_or(DEFAULT_STATE_DIR),
     ))
 }
 
@@ -1346,6 +1361,10 @@ pub fn load(
             .filter(|(key, _)| {
                 key == shared::ENV_FILE_KEY
                     || key == shared::HOME_KEY
+                    || key == shared::CONFIG_HOME_KEY
+                    || key == shared::REAL_HOME_KEY
+                    || key == shared::LANE_USER_SETTINGS_FILE_KEY
+                    || key == agent_runtime::confine::CONFINED_VAR
                     || shared::ACCOUNT_POLICY_KEYS.iter().any(|name| key == *name)
             })
             .cloned()
@@ -1436,6 +1455,109 @@ mod tests {
         let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn user_settings_fill_the_gaps_in_the_checkout_ladder() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots_in(dir.path());
+        let home = dir.path().join("portable");
+        let config = if cfg!(target_os = "macos") {
+            "Library/Application Support/kendex/user-settings/env.toml"
+        } else {
+            ".config/kendex/user-settings/env.toml"
+        };
+        write(
+            &home,
+            config,
+            &format!(
+                "[env]\nORCH_STATE_DIR = 'user'\nKENDEX_ENV_FILE = 'other.env'\nDEV_VALIDATE_SELECTION_CMD = 'user-selector'\n{ACCOUNT_EXCLUDE_KEY} = 'user-excluded'\n"
+            ),
+        );
+        write(
+            &roots.project,
+            "other.env",
+            "ORCH_STATE_DIR=wrong-private\n",
+        );
+        let caller = [("KENDEX_REAL_HOME".into(), home.as_os_str().to_owned())];
+        for (file, text, caller_state, expected) in [
+            ("", "", None, "user"),
+            (
+                "kendex.settings.toml",
+                "[env]\nORCH_STATE_DIR = 'root'\n",
+                None,
+                "root",
+            ),
+            (
+                ".kendex/settings.toml",
+                "[env]\nORCH_STATE_DIR = 'nested'\n",
+                None,
+                "nested",
+            ),
+            (".env.local", "ORCH_STATE_DIR=private\n", None, "private"),
+            ("", "", Some("caller"), "caller"),
+            ("", "", Some(""), "tmp"),
+        ] {
+            if !file.is_empty() {
+                write(&roots.project, file, text);
+            }
+            let mut environment = caller.to_vec();
+            if let Some(state) = caller_state {
+                environment.push((STATE_DIR_KEY.into(), state.into()));
+            }
+            let settings = load(&roots, &environment, &FLAGS).unwrap();
+            assert_eq!(settings.state_dir, roots.common.join(expected));
+            assert_eq!(
+                settings.private_env_file,
+                Some(roots.project.join(".env.local"))
+            );
+            assert_eq!(
+                settings.validate.selection_cmd.as_deref(),
+                Some("user-selector")
+            );
+        }
+
+        let fresh = roots.project.join("fresh");
+        let mut policy_callers = vec![caller.to_vec()];
+        if cfg!(target_os = "linux") {
+            policy_callers.push(vec![(
+                "XDG_CONFIG_HOME".into(),
+                home.join(".config").into_os_string(),
+            )]);
+        }
+        for environment in policy_callers {
+            let settings = load(&roots, &environment, &FLAGS).unwrap();
+            assert_eq!(
+                settings.account_policy().unwrap().get(ACCOUNT_EXCLUDE_KEY),
+                Some("user-excluded")
+            );
+        }
+        assert_eq!(
+            local_state_dir_named(&fresh, &caller).unwrap(),
+            Path::new("user")
+        );
+        assert_eq!(
+            local_state_dir_named(&roots.project, &caller).unwrap(),
+            Path::new("private")
+        );
+        assert_eq!(
+            state_dir_named(&fresh, &shared::read_text).unwrap(),
+            Path::new("tmp")
+        );
+        let data_only = Flags {
+            private_env: false,
+            ..FLAGS
+        };
+        let settings = load(&roots, &caller, &data_only).unwrap();
+        assert_eq!(settings.state_dir, roots.common.join("nested"));
+        assert_eq!(settings.validate.selection_cmd, None);
+        let fresh_roots = Roots {
+            project: fresh,
+            ..roots
+        };
+        let settings = load(&fresh_roots, &caller, &data_only).unwrap();
+        assert_eq!(settings.state_dir, fresh_roots.common.join("user"));
     }
 
     /// The state directory's own rules over the ladder: the default `tmp`

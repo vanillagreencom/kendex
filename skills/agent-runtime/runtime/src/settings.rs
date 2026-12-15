@@ -1,13 +1,13 @@
 //! The one settings reader: a project's `[env]` tables, its private env
-//! file and the caller's environment, layered the way the shell store loads
-//! them, read as data and never run; and the two key blocks this package
-//! owns, the account readers' and the engine's.
+//! file, the user's `[env]` table and the caller's environment, layered the
+//! way the shell store loads them, read as data; and the two key blocks
+//! this package owns, the account readers' and the engine's.
 //!
 //! Precedence, highest first: the caller's own environment, the private env
 //! file (`.env.local`, or the file `KENDEX_ENV_FILE` names, skipped under
-//! `--no-private-env`), `.kendex/settings.toml`, then
-//! `kendex.settings.toml`. An empty value is an unset one, as a shell
-//! `${KEY:-default}` read takes it.
+//! `--no-private-env`), `.kendex/settings.toml`, `kendex.settings.toml`,
+//! then the user's `kendex/user-settings/env.toml`. An empty value masks lower rungs and
+//! is an unset one for a shell `${KEY:-default}` read.
 //! The user account policy file supersedes the project's settings ladder.
 //!
 //! The settings files follow the kendex `[env]` contract the shell loader
@@ -43,6 +43,10 @@ pub const SETTINGS_FILES: [&str; 2] = ["kendex.settings.toml", ".kendex/settings
 /// The home the private env file's home forms and a relative account
 /// directory are read under.
 pub const HOME_KEY: &str = "HOME";
+pub const CONFIG_HOME_KEY: &str = "XDG_CONFIG_HOME";
+pub const REAL_HOME_KEY: &str = "KENDEX_REAL_HOME";
+/// The orch launch's exact user-settings file, empty when there is no location.
+pub const LANE_USER_SETTINGS_FILE_KEY: &str = "KENDEX_LANE_USER_SETTINGS_FILE";
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const GIT_NOT_A_REPOSITORY: &str = "fatal: not a git repository";
 
@@ -666,7 +670,7 @@ pub fn account_policy_file(environment: &[(OsString, OsString)]) -> Option<PathB
             .map(|(_, value)| Path::new(value))
             .filter(|path| path.is_absolute())
     };
-    absolute("XDG_CONFIG_HOME")
+    absolute(CONFIG_HOME_KEY)
         .map(Path::to_path_buf)
         .or_else(|| absolute(HOME_KEY).map(|home| home.join(".config")))
         .map(|config| config.join("kendex/account-policy.env"))
@@ -988,12 +992,50 @@ impl Layered {
     }
 }
 
-/// The ladder for a checkout at `project`: the settings files, the private
-/// env file where `private_env` holds, and the caller's `environment` over
-/// all. Under `--no-private-env` the shell loader takes the keys of
-/// [`Keys::load`] alone from the files, the later file outranking the
-/// earlier and both outranking the caller's environment, and reads no other
-/// key from them; every other key comes from the caller's environment.
+/// The personal defaults on this host. The caller's original config and
+/// home select the file before any settings assign a value. The app's
+/// explicit portable root takes priority over the platform config root.
+pub fn user_settings_file(environment: &[(OsString, OsString)]) -> Option<PathBuf> {
+    let var = |name: &str| {
+        environment
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_os_str())
+    };
+    let absolute = |name: &str| var(name).map(Path::new).filter(|path| path.is_absolute());
+    if var(crate::confine::CONFINED_VAR).is_some_and(|value| value == "1")
+        && var(LANE_USER_SETTINGS_FILE_KEY).is_some()
+    {
+        return absolute(LANE_USER_SETTINGS_FILE_KEY).map(Path::to_path_buf);
+    }
+    let portable = absolute(REAL_HOME_KEY);
+    let home = portable.or_else(|| absolute(HOME_KEY));
+    let config = match std::env::consts::OS {
+        "linux" => match (portable, absolute(CONFIG_HOME_KEY)) {
+            (None, Some(config)) => Some(config.to_path_buf()),
+            _ => home.map(|home| home.join(".config")),
+        },
+        "macos" => home.map(|home| home.join("Library/Application Support")),
+        _ => None,
+    };
+    config.map(|root| root.join("kendex/user-settings/env.toml"))
+}
+
+pub fn user_settings(environment: &[(OsString, OsString)]) -> Result<BTreeMap<String, String>> {
+    let Some(path) = user_settings_file(environment) else {
+        return Ok(BTreeMap::new());
+    };
+    let mut values: BTreeMap<_, _> = settings_file(&path)?.into_iter().collect();
+    // The private filename selects a checkout resource shared with the app.
+    values.remove(ENV_FILE_KEY);
+    Ok(values)
+}
+
+/// The ladder for a checkout at `project`, from user defaults to the
+/// project settings, private file and caller. Under `--no-private-env`,
+/// the keys of [`Keys::load`] alone come from files, with project files
+/// above the caller and user defaults below it.
 pub fn layered(
     project: &Path,
     environment: &[(OsString, OsString)],
@@ -1017,8 +1059,13 @@ pub fn layered(
         true,
         keys,
     )?;
-    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    let mut values = if private_env || !keys.load.is_empty() {
+        user_settings(environment)?
+    } else {
+        BTreeMap::new()
+    };
     let Some((path, private)) = rung.private else {
+        values.retain(|key, _| keys.load.contains(&key.as_str()));
         values.extend(caller);
         for key in keys.load {
             if let Some(value) = rung.values.get(*key) {

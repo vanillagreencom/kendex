@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Shared project configuration loader for kendex skill scripts.
 #
-# Sources, lowest to highest precedence among project files:
-#   1. kendex.settings.toml, then .kendex/settings.toml ([env] table only)
-#   2. the project's private env file, .env.local unless KENDEX_ENV_FILE
+# Sources, lowest to highest precedence:
+#   1. the user's kendex/user-settings/env.toml in the platform config directory ([env])
+#   2. kendex.settings.toml, then .kendex/settings.toml ([env] table only)
+#   3. the project's private env file, .env.local unless KENDEX_ENV_FILE
 #      names another, read as data and never run (kendex_read_env_file)
 # The caller's own environment outranks every project file —
 # kendex_load_project_env snapshots and re-asserts it. A `.env` file is
@@ -19,9 +20,8 @@
 # the runtime's reader judges it; a line with no assignment shape fails the
 # load for every caller, and the settings files' grammar is judged whole.
 #
-# KENDEX_ENV_FILE is the one setting that decides which file is read
-# rather than what a value is, so it is resolved after the settings load
-# and before the private file. It is a path relative to the project root:
+# KENDEX_ENV_FILE is resolved from the caller and project settings before
+# the private file is read. It is a path relative to the project root:
 # an absolute path, a `..` segment, a backslash or a colon fails the load
 # rather than reading a file outside the project. It is the same key the
 # app writes when a person names a private file, so one project names one
@@ -194,7 +194,25 @@ kendex_source_usable() { # PATH — 0 = readable regular file or absent; 1 + ::e
     kendex_env_message unreadable "$@" >&2
     return 1
   fi
-  { [[ -e "$1" || -L "$1" ]]; } || return 0
+  if [[ ! -e "$1" && ! -L "$1" ]]; then
+    # An inaccessible directory makes all the leaf tests look absent.
+    # Check the nearest visible parent before accepting that result.
+    local _kendex_parent="$1"
+    while [[ "$_kendex_parent" == */* ]]; do
+      _kendex_parent="${_kendex_parent%/*}"
+      if [[ -d "${_kendex_parent:-/}" ]]; then
+        [[ -x "${_kendex_parent:-/}" ]] && return 0
+        kendex_env_message unreadable "$@" >&2
+        return 1
+      fi
+      [[ ! -e "$_kendex_parent" ]] || return 0
+      if [[ -L "$_kendex_parent" ]]; then
+        kendex_env_message unreadable "$@" >&2
+        return 1
+      fi
+    done
+    return 0
+  fi
   if [[ ! -e "$1" ]]; then
     kendex_env_message unresolved-link "$@" >&2
   else
@@ -234,6 +252,30 @@ kendex_decode_value() { # OUT_VAR RAW — decoded value assigned to OUT_VAR; 1 =
   fi
   [[ "$_kendex_decode_raw" =~ $_kendex_decode_regex ]] || return 1
   printf -v "$1" '%s' "${BASH_REMATCH[1]}"
+}
+
+kendex_user_settings_file() { # OUT_VAR — empty if the platform config root is unavailable
+  local _kendex_config="" _kendex_home="${HOME-}" _kendex_portable="${KENDEX_REAL_HOME-}"
+  if [[ "${AGENT_RUNTIME_CONFINED-}" == 1 && "${KENDEX_LANE_USER_SETTINGS_FILE+x}" ]]; then
+    local _kendex_lane_file=""
+    [[ "$KENDEX_LANE_USER_SETTINGS_FILE" != /* ]] || _kendex_lane_file="$KENDEX_LANE_USER_SETTINGS_FILE"
+    printf -v "$1" '%s' "$_kendex_lane_file"
+    return
+  fi
+  [[ "$_kendex_portable" != /* ]] || _kendex_home="$_kendex_portable"
+  case "${OSTYPE-}" in
+    linux*)
+      if [[ "$_kendex_portable" != /* && "${XDG_CONFIG_HOME-}" == /* ]]; then
+        _kendex_config="$XDG_CONFIG_HOME"
+      elif [[ "$_kendex_home" == /* ]]; then
+        _kendex_config="$_kendex_home/.config"
+      fi
+      ;;
+    darwin*)
+      [[ "$_kendex_home" != /* ]] || _kendex_config="$_kendex_home/Library/Application Support"
+      ;;
+  esac
+  printf -v "$1" '%s' "${_kendex_config:+$_kendex_config/kendex/user-settings/env.toml}"
 }
 
 kendex_load_settings_file() { # FILE [-- NAME...]
@@ -283,7 +325,7 @@ kendex_load_settings_file() { # FILE [-- NAME...]
       return 1
     fi
 
-    # Parent-process values win over project [env] tables. The snapshot is
+    # Parent-process values win over [env] tables. The snapshot is
     # only populated when called via kendex_load_project_env; standalone calls
     # see an empty snapshot and load every key they ask for.
     if kendex_parent_env_has "$_kendex_key"; then
@@ -292,8 +334,11 @@ kendex_load_settings_file() { # FILE [-- NAME...]
 
     # The project load picks its private file by this key whether or not
     # the caller asked for it (kendex_load_project_env).
-    if [[ "$_kendex_key" == KENDEX_ENV_FILE && "${_kendex_selecting-}" == yes ]]; then
-      _kendex_selected="$_kendex_value"
+    if [[ "$_kendex_key" == KENDEX_ENV_FILE ]]; then
+      [[ "$_kendex_file" != "${_kendex_user_file-}" ]] || continue
+      if [[ "${_kendex_selecting-}" == yes ]]; then
+        _kendex_selected="$_kendex_value"
+      fi
     fi
     kendex_asked "$_kendex_key" || continue
     printf -v "$_kendex_key" '%s' "$_kendex_value"
@@ -500,8 +545,13 @@ kendex_load_project_env() { # PROJECT_ROOT [PRIVATE_FILE_OUT_VAR] [-- NAME...] �
   fi
   [[ -n "$_kendex_project_root" ]] || return 0
   local _kendex_selecting=yes _kendex_selected="${KENDEX_ENV_FILE-}"
-  local _kendex_empty_private
-  if [[ ! -f "$_kendex_project_root/kendex.settings.toml" && ! -f "$_kendex_project_root/.kendex/settings.toml" ]]; then
+  local _kendex_empty_private _kendex_user_file
+  kendex_user_settings_file _kendex_user_file
+  if [[ -n "$_kendex_user_file" ]]; then
+    kendex_source_usable "$_kendex_user_file" || return 1
+  fi
+  if [[ ! -e "$_kendex_user_file" && ! -L "$_kendex_user_file" &&
+        ! -f "$_kendex_project_root/kendex.settings.toml" && ! -f "$_kendex_project_root/.kendex/settings.toml" ]]; then
     kendex_source_usable "$_kendex_project_root/kendex.settings.toml" || return 1
     kendex_source_usable "$_kendex_project_root/.kendex/settings.toml" || return 1
     kendex_private_env_file _kendex_empty_private "$_kendex_project_root" || return 1
@@ -529,12 +579,15 @@ kendex_load_project_env() { # PROJECT_ROOT [PRIVATE_FILE_OUT_VAR] [-- NAME...] �
     _kendex_parent_env_name_set+="$_kendex_name "
   done < <(compgen -e)
 
-  # Load order (lowest to highest among project files): settings, then the
-  # private env file. Both readers skip parent keys directly, and a settings
+  # Load the user defaults before either project settings file. Both readers
+  # skip parent keys directly, and a settings
   # clobber of a parent value is undone below. A refused load — settings, a
   # private path outside the project, a private line outside its grammar, or
   # a BOM-prefixed file — fails the whole call: resolving on a partial or
   # silently reinterpreted file would be worse than stopping.
+  if [[ -n "$_kendex_user_file" ]]; then
+    kendex_load_settings_file "$_kendex_user_file" "$@" || return 1
+  fi
   kendex_load_settings_file "$_kendex_project_root/kendex.settings.toml" "$@" || return 1
   kendex_load_settings_file "$_kendex_project_root/.kendex/settings.toml" "$@" || return 1
   local _kendex_private_file

@@ -830,10 +830,11 @@ fn committed_files(
     Ok(crate::ops::artifact::committed_rung(worktree, commit, unreadable)?.values)
 }
 
-/// The rungs a candidate `commit` is judged from: its tracked settings,
-/// the publisher's untracked .kendex/settings.toml and private env file,
-/// and the caller's environment.
+/// The rungs a candidate `commit` is judged from: the publisher's user
+/// settings, candidate's tracked settings, publisher's untracked
+/// .kendex/settings.toml and private env file, and caller's environment.
 struct Rungs {
+    user: std::collections::BTreeMap<String, String>,
     files: std::collections::BTreeMap<String, String>,
     local: Vec<(String, String)>,
     private: Vec<(String, String)>,
@@ -842,16 +843,27 @@ struct Rungs {
 
 impl Rungs {
     fn read(settings: &Settings, worktree: &Path, commit: &str) -> Result<Rungs> {
+        let environment: Vec<_> = std::env::vars_os().collect();
         Ok(Rungs {
+            user: if settings.private_env {
+                agent_runtime::settings::user_settings(&environment)?
+            } else {
+                Default::default()
+            },
             files: committed_files(settings, worktree, commit, "candidate-settings-unreadable")?,
             local: publisher_settings_override(settings)?,
             private: settings.private_env_values()?,
-            environment: std::env::vars_os().collect(),
+            environment,
         })
     }
 
     fn effective(&self) -> crate::settings::ValidateSettings {
-        let mut files = self.files.clone();
+        let mut files = self.user.clone();
+        files.extend(
+            self.files
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
         files.extend(self.local.iter().cloned());
         crate::settings::ValidateSettings::judged(&files, &self.private, &self.environment)
     }

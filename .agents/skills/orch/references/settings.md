@@ -6,18 +6,26 @@ Look up orch runtime defaults by key in [settings.rs](../runtime/src/settings.rs
 
 ## Where a setting is set
 
-The runtime reads each key from the first of these that sets it:
+The orch runtime and the shell loader read each key from the first source that sets it:
 
 1. The caller's own environment.
 2. The private env file: `.env.local`, or the project file `KENDEX_ENV_FILE` names. `--no-private-env` skips it.
 3. `.kendex/settings.toml`, under `[env]`.
 4. `kendex.settings.toml`, under `[env]`.
+5. The user's `env.toml`, under `[env]`.
+6. The command's built-in default.
 
-- An empty value is an unset one.
+- An explicit empty value masks all lower-priority file and environment values. The command then applies its own empty-value rule. Most settings use their built-in default in this case.
 - Commit shared defaults in `kendex.settings.toml`.
-- Put a secret or a personal override in the private env file.
+- Put a checkout-specific secret or personal override in the private env file. Set `KENDEX_ENV_FILE` in the caller's environment or project TOML to select that file.
+- Put personal defaults for all repositories in a single `[env]` table in `user-settings/env.toml` under kendex's config directory. On Linux use `$XDG_CONFIG_HOME/kendex/user-settings/env.toml` when `XDG_CONFIG_HOME` is absolute, otherwise `$HOME/.config/kendex/user-settings/env.toml`. On macOS use `$HOME/Library/Application Support/kendex/user-settings/env.toml`. An absolute `KENDEX_REAL_HOME` replaces `$HOME` and selects the corresponding home-based layout. Write each value as a single-line quoted string, as in `kendex.settings.toml`.
+- Persistent services resolve user settings from their installed service environment.
+- Unconfined local lanes and controller windows resolve user settings from their terminal's environment.
+- A confined local lane keeps a read-only copy of the user settings the opener selected at launch, with Linear credentials removed. File changes apply to the next launch. A hosted lane reads user settings on the destination host.
 
-A publication proof check reads each validation key (`DEV_VALIDATE_*`) from the first source that sets it. It reads the caller's environment, the publisher's private env file, the publisher's untracked `.kendex/settings.toml` and the candidate commit's tracked settings files in that order. With `--no-private-env` it reads only the caller's environment. Delivery and the programs the publisher runs come from the publisher's settings.
+A publication proof check reads each validation key (`DEV_VALIDATE_*`) from the first source that sets it. It reads the caller's environment, the publisher's private env file, the publisher's untracked `.kendex/settings.toml`, the candidate commit's tracked settings files and the publisher's user settings in that order. With `--no-private-env` it reads validation keys only from the caller's environment. Delivery and the programs the publisher runs come from the publisher's settings.
+
+With `--no-private-env`, orch resolves `ORCH_STATE_DIR` from the project TOML files first, then the caller's environment, then the user file. For every other key, orch uses the caller's environment and built-in defaults. A hosted state lookup from the controller reads the hosted checkout's own files.
 
 For an ordinary branch push, the selector gate holds if the judged declaration, the candidate commit's tracked settings, the base tip's tracked settings or the publisher's settings declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`. The publisher reads the base at its remote-tracking tip. A failed GitHub default-branch lookup refuses `selector-worker-unproved` with `cause=unread` and names the `publication-base` read.
 

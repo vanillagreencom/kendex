@@ -883,6 +883,7 @@ fn prepare_launch(
     for (name, value) in granted.env() {
         intent.env.insert(name, value);
     }
+    intent.env.extend(granted.user_settings_env());
     intent.grants = Some(granted.grants.clone());
     let needs_project_version =
         harness == Harness::Claude && intent.env.contains_key(CLAUDE_PROJECT_NAME_VAR);
@@ -1439,14 +1440,17 @@ fn local_launch(
     if let Some(path) = &view {
         operation.record_seat_view(path.clone())?;
     }
-    if let Err(e) = prep.granted.write() {
-        return Ok(rollback_local_views(
-            operation.settle(Word::Failed, refusal_observation(&e)),
-            Some(&cwd),
-            &r.item,
-            view.as_deref(),
-        ));
-    }
+    let user_bind = match prep.granted.write() {
+        Ok(bind) => bind,
+        Err(e) => {
+            return Ok(rollback_local_views(
+                operation.settle(Word::Failed, refusal_observation(&e)),
+                Some(&cwd),
+                &r.item,
+                view.as_deref(),
+            ));
+        }
+    };
     // The tree's setups run once what the grants bind stands: a confined
     // lane's under its own words, before the window as every launch's.
     if let Err(e) = build_runtimes(run.settings.inherited().setups, &prep.command) {
@@ -1490,7 +1494,7 @@ fn local_launch(
     if let Some(cause) = &prep.command.copilot_model_list_unavailable {
         outcome.annotate(COPILOT_MODEL_LIST_UNAVAILABLE, json!(cause));
     }
-    if let Value::Object(granted) = prep.granted.record() {
+    if let Value::Object(granted) = prep.granted.record(user_bind) {
         for (key, value) in granted {
             outcome.annotate(&key, value);
         }

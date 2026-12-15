@@ -209,13 +209,13 @@ pub(super) struct Granted {
     pi_bridge: Option<PathBuf>,
     pi_claude_transcript: Option<PiClaudeTranscript>,
     pi_view: Option<PiView>,
-    lane_settings: Option<LaneSettings>,
+    lane_settings: Vec<LaneSettings>,
+    user_settings: UserSettings,
 }
 
-/// What a confined lane reads at the overseer's private settings file: a
-/// stand-in bound read-only over it, holding the file's text with every
-/// Linear credential's line removed and, for an item that does Linear work,
-/// the workers' token as `LINEAR_APP_TOKEN`, as lane-host-ssh
+/// The read-only view a confined lane sees over a settings source, with
+/// Linear credentials removed. The private env file also carries the
+/// workers' token as `LINEAR_APP_TOKEN` for Linear items, as lane-host-ssh
 /// `project_hosted_settings` writes a hosted clone's private file. The bind
 /// exists only in the lane's mount namespace: the owner's shell and the
 /// overseer read the file itself. It holds only while the host keeps the
@@ -223,7 +223,7 @@ pub(super) struct Granted {
 /// atomic save or a renaming publisher does, detaches the bind in every
 /// running lane, which then reads the new file whole.
 pub(super) struct LaneSettings {
-    /// The common checkout's private file and any distinct lane file.
+    /// Every path the lane can read this settings source through.
     destinations: Vec<SettingsBind>,
     stand_in: PathBuf,
     text: Vec<u8>,
@@ -281,37 +281,179 @@ impl LaneSettings {
 }
 
 /// The mounts after a lane's writable and read-only binds: its seat views'
-/// `mounts`, then for a confined launch the stand-in for the overseer's
-/// private file, last, so no writable bind covers it. A confined launch
+/// `mounts`, then for a confined launch the settings stand-ins, last, so
+/// no writable bind covers them. A confined launch
 /// with no runtime folder refuses `lane-settings-unplaced`: the stand-in
 /// has nowhere hidden to live.
 fn lane_mounts(
     answer: Answer,
-    runtime_dir: Option<&Path>,
+    (runtime_dir, user_backing): (Option<&Path>, &Path),
     settings: &Settings,
     (item, tracker): (&str, Option<&str>),
     checkout: &Path,
     secret_reader: Option<&Path>,
     mut mounts: Vec<SeatMount>,
-) -> Result<(Vec<SeatMount>, Option<LaneSettings>)> {
-    let lane_settings = match (answer, runtime_dir) {
-        (Answer::Confined, Some(dir)) => lane_settings(
-            settings,
-            dir,
-            works_linear(tracker, item),
-            checkout,
-            secret_reader,
-        )?,
+) -> Result<(Vec<SeatMount>, Vec<LaneSettings>, UserSettings)> {
+    let (lane_settings, user) = match (answer, runtime_dir) {
+        (Answer::Confined, Some(dir)) => (
+            lane_settings(
+                settings,
+                dir,
+                works_linear(tracker, item),
+                checkout,
+                secret_reader,
+            )?
+            .into_iter()
+            .collect::<Vec<_>>(),
+            UserSettings::prepare(settings, user_backing)?,
+        ),
         (Answer::Confined, None) => {
             return Err(refused(
                 "lane-settings-unplaced",
                 &[("item", item), ("cause", "no-runtime-dir")],
             ));
         }
-        (Answer::Unconfined { .. }, _) => None,
+        (Answer::Unconfined { .. }, _) => (Vec::new(), UserSettings::Inherit),
     };
     mounts.extend(lane_settings.iter().flat_map(LaneSettings::mounts));
-    Ok((mounts, lane_settings))
+    if let UserSettings::View(view) = &user {
+        mounts.push(SeatMount {
+            source: view.backing.clone(),
+            destination: view.destination.clone(),
+            writable: false,
+        });
+    }
+    Ok((mounts, lane_settings, user))
+}
+
+enum UserSettings {
+    Inherit,
+    NoLocation,
+    View(UserSettingsView),
+}
+
+struct UserSettingsView {
+    backing: PathBuf,
+    destination: PathBuf,
+    text: Option<String>,
+}
+
+impl UserSettings {
+    fn prepare(settings: &Settings, backing: &Path) -> Result<Self> {
+        let Some(file) = settings.user_settings_file() else {
+            return Ok(Self::NoLocation);
+        };
+        let directory = file
+            .parent()
+            .expect("the user settings file has a directory");
+        if directory
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_symlink())
+        {
+            return Err(settings_unread(directory, "linked-user-settings-directory"));
+        }
+        let destination = crate::archive::resolve(directory);
+        let text = match private_file_target(&file)? {
+            Some((target, _)) if target.starts_with(&destination) => {
+                Some(project_user_settings(&file, &target)?)
+            }
+            Some(_) => return Err(settings_unread(&file, "outside-user-settings-directory")),
+            None => None,
+        };
+        Ok(Self::View(UserSettingsView {
+            backing: backing.to_path_buf(),
+            destination,
+            text,
+        }))
+    }
+
+    fn locator(&self) -> Option<String> {
+        match self {
+            Self::Inherit => None,
+            Self::NoLocation => Some(String::new()),
+            Self::View(view) => Some(view.destination.join("env.toml").display().to_string()),
+        }
+    }
+
+    fn env(&self) -> Option<(String, String)> {
+        self.locator().map(|path| {
+            (
+                agent_runtime::settings::LANE_USER_SETTINGS_FILE_KEY.to_owned(),
+                path,
+            )
+        })
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "prepare the confined lane's user settings directory and its read-only backing"
+    )]
+    fn write(&self) -> Result<Option<SettingsBind>> {
+        use std::io::Write as _;
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let Self::View(view) = self else {
+            return Ok(None);
+        };
+        let failed = |path: &Path, error: std::io::Error| settings_unread(path, &error.to_string());
+        // The destination must exist even when the user creates the file
+        // after launch. Only the dedicated directory is covered by the bind.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&view.destination)
+            .map_err(|e| failed(&view.destination, e))?;
+        let resolved = view
+            .destination
+            .canonicalize()
+            .map_err(|e| failed(&view.destination, e))?;
+        if resolved != view.destination {
+            return Err(settings_unread(
+                &view.destination,
+                "linked-user-settings-directory",
+            ));
+        }
+        let identity = resolved.metadata().map_err(|e| failed(&resolved, e))?;
+        // An intent owns its backing. A later launch must never rewrite an
+        // existing directory because a live bind can still see its children.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&view.backing)
+            .map_err(|e| failed(&view.backing, e))?;
+        if let Some(text) = &view.text {
+            let file = view.backing.join("env.toml");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .map_err(|e| failed(&file, e))?;
+        }
+        Ok(Some((resolved, [identity.dev(), identity.ino()])))
+    }
+}
+
+fn project_user_settings(path: &Path, target: &Path) -> Result<String> {
+    use std::fmt::Write as _;
+
+    let data = private_file_bytes(path, target)?;
+    let source = std::str::from_utf8(&data).map_err(|_| settings_unread(path, "invalid-utf8"))?;
+    let values = agent_runtime::settings::settings_text(path, source)?;
+    let mut text = String::from("[env]\n");
+    for (key, value) in values {
+        if confine::LINEAR_CREDENTIALS.contains(&key.as_str()) {
+            continue;
+        }
+        // The settings grammar admits a literal string for values that
+        // contain a backslash or double quote, and a basic string otherwise.
+        let quote = if value.contains(['\\', '"']) {
+            '\''
+        } else {
+            '"'
+        };
+        writeln!(text, "{key} = {quote}{value}{quote}").expect("writing to a String");
+    }
+    Ok(text)
 }
 
 /// Build the stand-in from the common checkout on first launch and relaunch.
@@ -1961,9 +2103,6 @@ pub(super) fn of(
             own_copilot.as_ref().map(|(seat, id)| (seat.as_path(), *id)),
         )?;
     }
-    if !views.directories.is_empty() {
-        read_only.push(view_root);
-    }
     let gh_token = match answer {
         Answer::Confined => {
             let directory = fleet_token_directory(
@@ -1996,15 +2135,21 @@ pub(super) fn of(
             databases,
         })
     };
-    let (seat_mounts, lane_settings) = lane_mounts(
+    let mut view_id = DefaultHasher::new();
+    operation.intent_id().hash(&mut view_id);
+    let user_backing = view_root.join(format!("user-settings-{:016x}", view_id.finish()));
+    let (seat_mounts, lane_settings, user_settings) = lane_mounts(
         answer,
-        runtime_dir.as_deref(),
+        (runtime_dir.as_deref(), &user_backing),
         settings,
         (item, lane.tracker.as_deref()),
         &checkout.root,
         crate::ready::on_path(SECRET_READER).as_deref(),
         views.mounts,
     )?;
+    if !views.directories.is_empty() || matches!(user_settings, UserSettings::View(_)) {
+        read_only.push(view_root);
+    }
     if let Some((_, home)) = own_pi {
         let standing = home.join(PI_AUTH);
         for mount in &seat_mounts {
@@ -2080,6 +2225,7 @@ pub(super) fn of(
         pi_claude_transcript,
         pi_view,
         lane_settings,
+        user_settings,
     })
 }
 
@@ -2669,7 +2815,12 @@ fn fleet_token_directory(
 
 impl Granted {
     pub fn view_path(&self) -> Option<PathBuf> {
-        (!self.view_dirs.is_empty()).then(|| self.grants.file.with_file_name(SEAT_VIEWS))
+        (!self.view_dirs.is_empty() || matches!(self.user_settings, UserSettings::View(_)))
+            .then(|| self.grants.file.with_file_name(SEAT_VIEWS))
+    }
+
+    pub fn user_settings_env(&self) -> Option<(String, String)> {
+        self.user_settings.env()
     }
 
     pub fn pi_extension(&self) -> Option<&Path> {
@@ -2706,18 +2857,14 @@ impl Granted {
                 token.display().to_string(),
             ));
         }
-        env.extend(
-            self.lane_settings
-                .as_ref()
-                .and_then(LaneSettings::linear_env),
-        );
+        env.extend(self.lane_settings.iter().find_map(LaneSettings::linear_env));
         env
     }
 
     /// What the launch record says of the grants: the answer, the seats it
     /// runs on, the display, whether a token was handed, and the Pi
     /// bridge's folder.
-    pub fn record(&self) -> Value {
+    pub fn record(&self, user_bind: Option<SettingsBind>) -> Value {
         let mut record = json!({
             "confinement": self.answer,
             "seats": self.grants.seats,
@@ -2738,8 +2885,14 @@ impl Granted {
         if !self.lane_writable.is_empty() {
             record["lane_writable"] = json!(self.lane_writable);
         }
-        if let Some(settings) = &self.lane_settings {
-            record[PRIVATE_SETTINGS_BINDS] = json!(settings.destinations);
+        if !self.lane_settings.is_empty() || user_bind.is_some() {
+            let destinations: Vec<_> = self
+                .lane_settings
+                .iter()
+                .flat_map(|view| &view.destinations)
+                .chain(user_bind.iter())
+                .collect();
+            record[PRIVATE_SETTINGS_BINDS] = json!(destinations);
         }
         record
     }
@@ -2753,7 +2906,7 @@ impl Granted {
         clippy::disallowed_methods,
         reason = "the launch writes the files its grants bind before the window opens"
     )]
-    pub fn write(&self) -> Result<()> {
+    pub fn write(&self) -> Result<Option<SettingsBind>> {
         use std::io::Write as _;
         let failed = |path: &Path, e: std::io::Error| {
             refused(
@@ -2765,7 +2918,7 @@ impl Granted {
             )
         };
         if self.answer != Answer::Confined {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(usage) = &self.usage {
             std::fs::create_dir_all(usage).map_err(|e| failed(usage, e))?;
@@ -2774,8 +2927,8 @@ impl Granted {
         for dir in &self.kept {
             std::fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
         }
-        if !self.view_dirs.is_empty() {
-            own_folder(&self.grants.file.with_file_name(SEAT_VIEWS))?;
+        if let Some(view) = self.view_path() {
+            own_folder(&view)?;
             for dir in &self.view_dirs {
                 own_folder(dir)?;
             }
@@ -2809,13 +2962,13 @@ impl Granted {
         for (_, dir) in &self.own_caches {
             own_folder(dir)?;
         }
-        if let Some(lane_settings) = &self.lane_settings {
+        for lane_settings in &self.lane_settings {
             lane_settings.write()?;
         }
         if let Some(view) = &self.pi_view {
             view.write()?;
         }
-        Ok(())
+        self.user_settings.write()
     }
 }
 
@@ -3773,7 +3926,14 @@ mod tests {
                 LaneFile::Directory => std::fs::create_dir(lane.join(file)).unwrap(),
                 LaneFile::Absent => {}
             }
-            let mut environment = vec![("HOME".into(), home.as_os_str().to_owned())];
+            let mut environment = vec![
+                ("HOME".into(), home.as_os_str().to_owned()),
+                (confine::CONFINED_VAR.into(), "1".into()),
+                (
+                    agent_runtime::settings::LANE_USER_SETTINGS_FILE_KEY.into(),
+                    "".into(),
+                ),
+            ];
             environment.extend(
                 row.named
                     .map(|file| ("KENDEX_ENV_FILE".into(), file.into())),
@@ -3810,7 +3970,10 @@ mod tests {
             .unwrap();
             let composed = lane_mounts(
                 row.answer,
-                row.runtime.then_some(runtime_dir.as_path()),
+                (
+                    row.runtime.then_some(runtime_dir.as_path()),
+                    &runtime_dir.join("user"),
+                ),
                 &settings,
                 (row.item, row.tracker),
                 &lane,
@@ -3818,7 +3981,10 @@ mod tests {
                 Vec::new(),
             );
             match (row.outcome, composed) {
-                (Outcome::Mount(text), Ok((mounts, Some(stand_in)))) => {
+                (Outcome::Mount(text), Ok((mounts, views, UserSettings::NoLocation)))
+                    if views.len() == 1 =>
+                {
+                    let stand_in = &views[0];
                     let mut expected = vec![private.canonicalize().unwrap()];
                     let linear_file = if row.selected_copy {
                         let lane_name = row.lane_name.unwrap();
@@ -3845,7 +4011,14 @@ mod tests {
                         assert_eq!(std::fs::read(&mount.source).unwrap(), text, "{name}");
                     }
                 }
-                (Outcome::NoMount, Ok((mounts, None))) => assert!(mounts.is_empty(), "{name}"),
+                (Outcome::NoMount, Ok((mounts, views, user))) => {
+                    assert!(mounts.is_empty() && views.is_empty(), "{name}");
+                    assert_eq!(
+                        user.locator(),
+                        (row.answer == Answer::Confined).then(String::new),
+                        "{name}"
+                    );
+                }
                 (Outcome::Refused(key, cause), Err(error)) => {
                     assert_eq!(refusal(&error), (key, cause), "{name}");
                     if cause == Some("reader-exit") {
@@ -3886,10 +4059,12 @@ mod tests {
                         );
                     }
                 }
-                (_, Ok((mounts, stand_in))) => panic!(
-                    "{name}: an unexpected grant {mounts:?} {:?}",
-                    stand_in.map(|s| String::from_utf8_lossy(&s.text).into_owned())
-                ),
+                (_, Ok((mounts, views, _))) => {
+                    panic!(
+                        "{name}: unexpected mounts {mounts:?} from {} views",
+                        views.len()
+                    );
+                }
                 (_, Err(error)) => panic!("{name}: an unexpected refusal {error}"),
             }
         }
@@ -3920,9 +4095,9 @@ mod tests {
         .unwrap();
         let [linear, linear_too, other, other_too] = ["KEN-1", "KEN-2", "issue-7", "verify-gh-8"]
             .map(|item| {
-                let (_, stand_in) = lane_mounts(
+                let (_, views, _) = lane_mounts(
                     Answer::Confined,
-                    Some(&runtime_dir),
+                    (Some(&runtime_dir), &runtime_dir.join("user")),
                     &settings,
                     (item, None),
                     &lane,
@@ -3930,7 +4105,8 @@ mod tests {
                     Vec::new(),
                 )
                 .unwrap();
-                stand_in.expect("a stand-in").stand_in
+                assert_eq!(views.len(), 1);
+                views.into_iter().next().unwrap().stand_in
             });
         assert_eq!(linear, linear_too);
         assert_eq!(other, other_too);
@@ -3955,13 +4131,34 @@ mod tests {
         use crate::settings::{Flags, load};
         use crate::watch::lanes::{self, Pass, Readers, WallRoute};
         use crate::watch::{Event, baseline::Baseline, hosted};
-        use agent_runtime::confine::{Confinement, Word, confinement};
+        use agent_runtime::confine::confinement;
+        use agent_runtime::launch::{LaunchCommand, shell_quote};
         use agent_runtime::reading::Reading;
         use agent_runtime::settings::roots;
         use std::os::unix::fs::PermissionsExt as _;
-        use std::process::{Command, Stdio};
+        use std::process::Command;
         use std::time::Instant;
 
+        if let Some(expected) = std::env::var_os("FIXTURE_RUST_USER_DEFAULT") {
+            let value =
+                agent_runtime::settings::user_settings(&std::env::vars_os().collect::<Vec<_>>())
+                    .unwrap();
+            assert_eq!(
+                value.get("FIXTURE_USER_DEFAULT").map(String::as_str),
+                match expected.to_str().unwrap() {
+                    "unset" => None,
+                    v => Some(v),
+                }
+            );
+            assert!(
+                agent_runtime::confine::LINEAR_CREDENTIALS
+                    .iter()
+                    .all(|key| !value.contains_key(*key))
+            );
+            return;
+        }
+
+        const CASE: &str = "effects::grants::tests::a_confined_lane_reads_linear_as_the_workers_app_and_the_overseer_keeps_its_key";
         let Some(base) = std::env::var_os(LANE_ROW_ROOT).map(PathBuf::from) else {
             let temp = tempfile::tempdir().unwrap();
             let base = temp.path().canonicalize().unwrap();
@@ -3972,11 +4169,7 @@ mod tests {
                 std::fs::create_dir_all(dir).unwrap();
             }
             let out = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "effects::grants::tests::a_confined_lane_reads_linear_as_the_workers_app_and_the_overseer_keeps_its_key",
-                    "--nocapture",
-                ])
+                .args(["--exact", CASE, "--nocapture"])
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
                 .env("HOME", &home)
@@ -4014,6 +4207,19 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
         }
         let xdg = home.join("xdg");
+        let user_settings = xdg.join("kendex/user-settings/env.toml");
+        let user_dir = user_settings.parent().unwrap();
+        let app = xdg.join("kendex/settings.toml");
+        let account_policy = xdg.join("kendex/account-policy.env");
+        std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+        std::fs::write(&app, "app-preference").unwrap();
+        std::fs::write(&account_policy, "account-policy").unwrap();
+        const USER: &str = "[env]\nLINEAR_API_KEY = 'user-controller-fixture'\nFIXTURE_USER_DEFAULT = 'user-default'\n";
+        const CHANGED: &str = "[env]\nLINEAR_API_KEY = 'user-controller-fixture-changed'\nFIXTURE_USER_DEFAULT = 'changed-default'\n";
+        let pane_config = home.join("pane-config");
+        let pane_file = pane_config.join("kendex/user-settings/env.toml");
+        std::fs::create_dir_all(pane_file.parent().unwrap()).unwrap();
+        std::fs::write(&pane_file, "[env]\nFIXTURE_USER_DEFAULT = 'pane-default'\n").unwrap();
         // The overseer's own Linear sign-in store, which its linear.sh
         // fills when it signs in with the client pair.
         let store = xdg.join("kendex").join("linear-oauth");
@@ -4056,7 +4262,7 @@ mod tests {
             .canonicalize()
             .unwrap();
         let linear = package.join("scripts/linear.sh");
-        let (ready, go) = (root.join("ready"), root.join("go"));
+        let test_exe = std::env::current_exe().unwrap();
         // With `GO` set, the lane reads once, says so, and reads again once
         // the host has acted, then names the token its file hands.
         let script = format!(
@@ -4064,6 +4270,16 @@ mod tests {
   if grep -Eq '^LINEAR_(API_KEY|WORKER_APP_TOKEN)=' "$PRIVATE" ||
      {{ [ -e .env.local ] && grep -Eq '^LINEAR_(API_KEY|WORKER_APP_TOKEN)=' .env.local; }}; then exit 4; fi
   if cat "$STORE"/*.json 2>/dev/null | grep -q cached-controller-token; then exit 5; fi
+  [ "$XDG_CONFIG_HOME" = "$PANE_CONFIG" ] || exit 8
+  [ "$(cat "$APP_SETTINGS")" = app-preference ] || exit 8
+  [ "$(cat "$ACCOUNT_POLICY")" = account-policy ] || exit 8
+  [ "$EXPECTED_USER_DEFAULT" != unset ] || [ ! -e "$USER_SETTINGS" ] || exit 8
+  if [ -f "$USER_SETTINGS" ] && grep -Fq user-controller-fixture "$USER_SETTINGS"; then exit 8; fi
+  source "$USER_LOADER" || exit 9
+  unset FIXTURE_USER_DEFAULT
+  kendex_load_project_env "$PWD" -- FIXTURE_USER_DEFAULT || exit 10
+  [ "${{FIXTURE_USER_DEFAULT-unset}}" = "$EXPECTED_USER_DEFAULT" ] || exit 11
+  FIXTURE_RUST_USER_DEFAULT="$EXPECTED_USER_DEFAULT" "$TEST_EXE" --exact {CASE} >/dev/null || exit 12
   . "$PRIVATE" || exit 6
   printf 'state=%s\n' "${{ORCH_STATE_DIR-}}"
   case "${{LINEAR_APP_TOKEN-}}" in
@@ -4094,6 +4310,20 @@ exec bash {} auth-check 2>&1
             ("LINEAR_RETRY_BASE_DELAY", "0"),
             ("PRIVATE", private.to_str().unwrap()),
             ("STORE", store.to_str().unwrap()),
+            ("USER_SETTINGS", user_settings.to_str().unwrap()),
+            ("APP_SETTINGS", app.to_str().unwrap()),
+            ("ACCOUNT_POLICY", account_policy.to_str().unwrap()),
+            ("PANE_CONFIG", pane_config.to_str().unwrap()),
+            ("TEST_EXE", test_exe.to_str().unwrap()),
+            (
+                "USER_LOADER",
+                linear
+                    .parent()
+                    .unwrap()
+                    .join("lib/kendex-env.sh")
+                    .to_str()
+                    .unwrap(),
+            ),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -4116,29 +4346,74 @@ exec bash {} auth-check 2>&1
             ("LINEAR_CLIENT_ID", "inherited-client"),
             ("LINEAR_CLIENT_SECRET", "inherited-secret"),
         ];
-        let plain = |word: Word| match word {
-            Word::Plain(word) => word,
-            other @ (Word::Display(_) | Word::Text(_) | Word::CopilotToken(_)) => {
-                panic!("a word with no plain form {other:?}")
+        let socket = root.join("tmux.sock");
+        struct Tmux<'a>(&'a Path);
+        impl Drop for Tmux<'_> {
+            fn drop(&mut self) {
+                let _ = Command::new("tmux")
+                    .arg("-S")
+                    .arg(self.0)
+                    .arg("kill-server")
+                    .output();
             }
+        }
+        let tmux = |args: &[&str]| {
+            let out = Command::new("tmux")
+                .arg("-S")
+                .arg(&socket)
+                .args(args)
+                .env_clear()
+                .envs(base_env.iter().cloned())
+                .envs(inherited)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "tmux {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         };
+        tmux(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "fixture",
+            "exec sleep 600",
+        ]);
+        let _server = Tmux(&socket);
+        tmux(&[
+            "set-environment",
+            "-t",
+            "fixture",
+            "XDG_CONFIG_HOME",
+            pane_config.to_str().unwrap(),
+        ]);
 
+        let sequence = std::cell::Cell::new(0);
         let launch = |cwd: &Path, item: &str| {
             let roots = roots(cwd).unwrap();
             assert_eq!(roots.project, cwd);
             assert_eq!(roots.common, overseer);
             let settings = load(
                 &roots,
-                &[("HOME".into(), home.as_os_str().to_owned())],
+                &[
+                    ("HOME".into(), home.as_os_str().to_owned()),
+                    ("XDG_CONFIG_HOME".into(), xdg.as_os_str().to_owned()),
+                ],
                 &Flags {
                     state_dir: Some(root.join("state")),
                     private_env: true,
                 },
             )
             .unwrap();
-            let (mounts, stand_in) = lane_mounts(
+            let id = sequence.get() + 1;
+            sequence.set(id);
+            let backing = runtime_dir.join(format!("user-view-{id}"));
+            let (mounts, views, user) = lane_mounts(
                 Answer::Confined,
-                Some(&runtime_dir),
+                (Some(&runtime_dir), &backing),
                 &settings,
                 (item, None),
                 &lane,
@@ -4146,9 +4421,15 @@ exec bash {} auth-check 2>&1
                 Vec::new(),
             )
             .unwrap();
-            let stand_in = stand_in.expect("the main checkout has a private file");
-            stand_in.write().unwrap();
-            (mounts, stand_in, settings)
+            assert_eq!(views.len(), 1);
+            for view in &views {
+                view.write().unwrap();
+            }
+            let user_bind = user
+                .write()
+                .unwrap()
+                .expect("the dedicated user directory is mounted");
+            (mounts, views, settings, user, user_bind)
         };
 
         enum LaneFile {
@@ -4193,22 +4474,34 @@ exec bash {} auth-check 2>&1
                 LaneFile::Linked => std::os::unix::fs::symlink(&private, &lane_file).unwrap(),
             }
             for cwd in [&overseer, &lane] {
-                let (mounts, stand_in, settings) = launch(cwd, item);
+                let absent = matches!(file, LaneFile::Absent);
+                if absent {
+                    if user_settings.exists() {
+                        std::fs::remove_file(&user_settings).unwrap();
+                    }
+                    if user_dir.exists() {
+                        std::fs::remove_dir(user_dir).unwrap();
+                    }
+                } else {
+                    std::fs::create_dir_all(user_dir).unwrap();
+                    std::fs::write(&user_settings, USER).unwrap();
+                }
+                let (mounts, views, settings, user, user_bind) = launch(cwd, item);
+                let stand_in = &views[0];
                 let linear_env = stand_in.linear_env();
-                let bound = stand_in.stand_in;
+                let bound = &stand_in.stand_in;
                 let mut expected = vec![private.canonicalize().unwrap()];
                 if matches!(file, LaneFile::Copied) {
                     expected.push(lane_file.canonicalize().unwrap());
                 }
+                expected.push(user_dir.canonicalize().unwrap());
                 let destinations: Vec<_> = mounts
                     .iter()
                     .map(|mount| mount.destination.clone())
                     .collect();
                 assert_eq!(destinations, expected, "{row} from {cwd:?}");
                 assert!(
-                    mounts
-                        .iter()
-                        .all(|mount| !mount.writable && mount.source == bound),
+                    mounts.iter().all(|mount| !mount.writable),
                     "{row} from {cwd:?}"
                 );
                 let grants = Grants {
@@ -4217,7 +4510,7 @@ exec bash {} auth-check 2>&1
                     seat_mounts: mounts,
                     shared_sqlite: None,
                     // Keep the script package reachable when scratch is under /tmp.
-                    read_only: vec![package.clone()],
+                    read_only: vec![package.clone(), test_exe.clone()],
                     runtime_dir: Some(runtime_dir.clone()),
                     sockets: Vec::new(),
                     desktop: false,
@@ -4226,67 +4519,103 @@ exec bash {} auth-check 2>&1
                     unconfined: None,
                     file: root.join("grants.json"),
                 };
-                let Confinement::Confined { wrapper } =
-                    confinement(Host::Linux, Harness::Claude, &grants).unwrap()
-                else {
-                    panic!("expected Linux confinement");
-                };
-                let waits = matches!(file, LaneFile::Linked) && cwd == &lane;
-                let mut env = base_env.clone();
-                env.extend(inherited.map(|(k, v)| (k.to_owned(), v.to_owned())));
-                env.extend(linear_env);
-                env.extend(wrapper.env.into_iter().map(|(k, v)| (k, plain(v))));
+                let confinement = confinement(Host::Linux, Harness::Claude, &grants).unwrap();
+                let waits = !matches!(file, LaneFile::Copied) && cwd == &lane;
+                let ready = root.join(format!("{row}-ready"));
+                let go = root.join(format!("{row}-go"));
+                let output = root.join(format!("pane-{}.log", sequence.get()));
+                let status_file = output.with_extension("exit");
+                let mut env =
+                    std::collections::BTreeMap::from_iter(linear_env.into_iter().chain(user.env()));
+                env.insert(
+                    "EXPECTED_USER_DEFAULT".into(),
+                    if absent { "unset" } else { "user-default" }.into(),
+                );
                 if waits {
                     env.extend([
                         ("READY".to_owned(), ready.display().to_string()),
                         ("GO".to_owned(), go.display().to_string()),
                     ]);
                 }
-                let mut child = Command::new(&wrapper.program)
-                    .args(wrapper.words.into_iter().map(plain))
-                    .args(["/bin/sh", "-c", &script])
-                    .env_clear()
-                    .envs(env)
-                    .current_dir(&lane)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .unwrap();
+                let command = LaunchCommand {
+                    program: "/bin/bash".into(),
+                    args: vec!["-c".into(), script.clone()],
+                    env,
+                    env_remove: Vec::new(),
+                    env_files: Default::default(),
+                    cwd: lane.clone(),
+                    brief_arg: None,
+                    brief_path: None,
+                    confinement: Some(confinement),
+                    copilot_model_list_unavailable: None,
+                };
+                tmux(&[
+                    "new-window",
+                    "-d",
+                    "-t",
+                    "fixture:",
+                    "-c",
+                    lane.to_str().unwrap(),
+                    &format!(
+                        "({}) >{} 2>&1; printf '%s\\n' \"$?\" >{}",
+                        command.shell_line(),
+                        shell_quote(output.to_str().unwrap()),
+                        shell_quote(status_file.to_str().unwrap()),
+                    ),
+                ]);
                 let mut host_text = text.clone();
+                let deadline = Instant::now() + Duration::from_secs(60);
                 if waits {
-                    let deadline = Instant::now() + Duration::from_secs(60);
                     while !ready.exists() {
-                        if child.try_wait().unwrap().is_some() || Instant::now() > deadline {
-                            let _ = child.kill();
-                            let out = child.wait_with_output().unwrap();
+                        if status_file.exists() || Instant::now() > deadline {
                             panic!(
-                                "{row} from {cwd:?}: the lane never read: {}{}",
-                                String::from_utf8_lossy(&out.stdout),
-                                String::from_utf8_lossy(&out.stderr)
+                                "{row} from {cwd:?}: the lane never read: {}",
+                                std::fs::read_to_string(&output).unwrap_or_default(),
                             );
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    // A running lane keeps its bind when another launch updates
-                    // the shared stand-in, and cannot read a newly cached sign-in.
-                    std::fs::write(
-                        store.join("fixture.json"),
-                        "{\"access_token\":\"cached-controller-token\"}\n",
-                    )
-                    .unwrap();
-                    host_text = format!(
-                        "{CONTROLLER}{STATE}LINEAR_WORKER_APP_TOKEN=rotated-token-fixture\n"
+                    let replacement = user_dir.join("replacement");
+                    std::fs::write(&replacement, CHANGED).unwrap();
+                    std::fs::rename(&replacement, &user_settings).unwrap();
+                    if !absent {
+                        // The running lane also keeps its private-file token
+                        // when another launch updates the shared stand-in.
+                        std::fs::write(
+                            store.join("fixture.json"),
+                            "{\"access_token\":\"cached-controller-token\"}\n",
+                        )
+                        .unwrap();
+                        host_text = format!(
+                            "{CONTROLLER}{STATE}LINEAR_WORKER_APP_TOKEN=rotated-token-fixture\n"
+                        );
+                        std::fs::write(&private, &host_text).unwrap();
+                    }
+                    let (_, next_private, _, next_user, _) = launch(&overseer, item);
+                    assert_eq!(&next_private[0].stand_in, bound);
+                    let UserSettings::View(view) = next_user else {
+                        panic!("next user view")
+                    };
+                    let next =
+                        agent_runtime::settings::settings_file(&view.backing.join("env.toml"))
+                            .unwrap();
+                    assert!(
+                        next.iter().any(|(key, value)| key == "FIXTURE_USER_DEFAULT"
+                            && value == "changed-default")
                     );
-                    std::fs::write(&private, &host_text).unwrap();
-                    assert_eq!(launch(&overseer, "KEN-2").1.stand_in, bound);
                     std::fs::write(&go, "").unwrap();
                 }
-                let out = child.wait_with_output().unwrap();
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let shown = format!(
-                    "{row} from {cwd:?}: {stdout}{}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                let status = loop {
+                    if let Ok(status) = std::fs::read_to_string(&status_file)
+                        && let Ok(status) = status.trim().parse::<i32>()
+                    {
+                        break status;
+                    }
+                    assert!(Instant::now() < deadline, "{row}: no pane status");
+                    std::thread::sleep(Duration::from_millis(20));
+                };
+                let stdout = std::fs::read_to_string(&output).unwrap();
+                let shown = format!("{row} from {cwd:?}: status={status} {stdout}");
                 let token = if actor.is_some() {
                     "token=worker"
                 } else {
@@ -4303,12 +4632,20 @@ exec bash {} auth-check 2>&1
                     .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                     .next_back()
                     .expect(&shown);
-                assert_eq!(out.status.success(), actor.is_some(), "{shown}");
+                assert_eq!(status == 0, actor.is_some(), "{shown}");
                 assert_eq!(answer["ok"].as_bool(), Some(actor.is_some()), "{shown}");
                 assert_eq!(answer["credential"].as_str(), Some(credential), "{shown}");
                 assert_eq!(answer["actor"]["id"].as_str(), actor, "{shown}");
                 assert_eq!(std::fs::read_to_string(&private).unwrap(), host_text);
-                if waits {
+                if absent && !waits {
+                    assert!(!user_settings.exists());
+                } else {
+                    assert_eq!(
+                        std::fs::read_to_string(&user_settings).unwrap(),
+                        if waits { CHANGED } else { USER }
+                    );
+                }
+                if waits && matches!(file, LaneFile::Linked) {
                     let now = 1_800_000_000;
                     let at = agent_runtime::clock::iso_utc(now);
                     let fleet_path = root.join("workflow-state-oversee.json");
@@ -4323,7 +4660,7 @@ exec bash {} auth-check 2>&1
                     .unwrap();
                     let outcome = serde_json::from_value(json!({
                         "intent_id": "launch", "outcome": "confirmed",
-                        "observation": {(PRIVATE_SETTINGS_BINDS): stand_in.destinations},
+                        "observation": {(PRIVATE_SETTINGS_BINDS): views.iter().flat_map(|view| &view.destinations).chain(std::iter::once(&user_bind)).collect::<Vec<_>>()},
                     }))
                     .unwrap();
                     let stale = crate::ops::outcome_arm(
