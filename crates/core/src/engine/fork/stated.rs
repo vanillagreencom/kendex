@@ -57,6 +57,9 @@ pub(super) fn carry_settings(
         Pane::Other => return Err("the pane setting its Pi file states. Keep a copy of the edits and use a boolean `pane` setting".to_string()),
         Pane::Alias(value) => Some(value),
         Pane::Native(false) => Some(false),
+        Pane::Native(true) if recorded.is_none() && !after.pane.enabled() => {
+            return Err("the pane setting its Pi file states because Kendex could not verify the previous render. Keep a copy of the edits and re-create the agent from its source".to_string());
+        }
         Pane::Native(true) => recorded.filter(|old| !old.pane.enabled()).map(|_| true),
         Pane::Omitted => recorded.filter(|old| on_disk.frontmatter && old.pane.enabled()).map(|_| false),
     };

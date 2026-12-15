@@ -610,6 +610,40 @@ fn a_pi_fork_keeps_the_declared_pane_when_the_old_render_cannot_be_verified() {
 
 #[test]
 #[allow(clippy::unwrap_used)]
+fn a_pi_fork_refuses_to_drop_an_unverified_native_pane() {
+    let harness = HarnessId::Pi;
+    let w = local_agent_world(
+        "'pi'",
+        ROLELESS,
+        "",
+        "[agent-launch-instructions]\nrev = 'Read the old instructions.'\n",
+    );
+    let file = rendered(&w, harness, "rev");
+    let installed = fs::read_to_string(&file).unwrap();
+    assert_eq!(deny_line(&installed, "pane:"), "");
+    edit_line(&file, "\n---\n\n", "\npane: true\n---\n\n");
+    edit_body(&file);
+    let manifest_path = manifest::manifest_path(&w.env, &w.scope);
+    edit_line(
+        &manifest_path,
+        "Read the old instructions.",
+        "Read the new instructions.",
+    );
+    let edited = fs::read_to_string(&file).unwrap();
+    let manifest = fs::read(&manifest_path).unwrap();
+    let record_path = lock_path(&w.env, &w.scope);
+    let record = fs::read(&record_path).unwrap();
+
+    let error = fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", harness).unwrap_err();
+    assert!(matches!(error, CoreError::ForkWidensAccess { name, .. } if name == "rev"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+    assert_eq!(fs::read(&manifest_path).unwrap(), manifest);
+    assert_eq!(fs::read(&record_path).unwrap(), record);
+    assert!(!captured(&w, "rev").exists());
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
 fn a_legacy_fork_keeps_a_deny_whose_mutable_catalog_provenance_is_unproved() {
     for (harness, before, after, source, header) in [
         (
