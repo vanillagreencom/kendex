@@ -6,7 +6,7 @@
 //! Precedence, highest first: the caller's own environment, the private env
 //! file (`.env.local`, or the file `KENDEX_ENV_FILE` names, skipped under
 //! `--no-private-env`), `.kendex/settings.toml`, `kendex.settings.toml`,
-//! then the user's `kendex/env.toml`. An empty value masks lower rungs and
+//! then the user's `kendex/user-settings/env.toml`. An empty value masks lower rungs and
 //! is an unset one for a shell `${KEY:-default}` read.
 //! The user account policy file supersedes the project's settings ladder.
 //!
@@ -45,6 +45,8 @@ pub const SETTINGS_FILES: [&str; 2] = ["kendex.settings.toml", ".kendex/settings
 pub const HOME_KEY: &str = "HOME";
 pub const CONFIG_HOME_KEY: &str = "XDG_CONFIG_HOME";
 pub const REAL_HOME_KEY: &str = "KENDEX_REAL_HOME";
+/// The orch launch's exact user-settings file, empty when there is no location.
+pub const LANE_USER_SETTINGS_FILE_KEY: &str = "KENDEX_LANE_USER_SETTINGS_FILE";
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const GIT_NOT_A_REPOSITORY: &str = "fatal: not a git repository";
 
@@ -994,14 +996,19 @@ impl Layered {
 /// home select the file before any settings assign a value. The app's
 /// explicit portable root takes priority over the platform config root.
 pub fn user_settings_file(environment: &[(OsString, OsString)]) -> Option<PathBuf> {
-    let absolute = |name: &str| {
+    let var = |name: &str| {
         environment
             .iter()
             .rev()
             .find(|(key, _)| key == name)
-            .map(|(_, value)| Path::new(value))
-            .filter(|path| path.is_absolute())
+            .map(|(_, value)| value.as_os_str())
     };
+    let absolute = |name: &str| var(name).map(Path::new).filter(|path| path.is_absolute());
+    if var(crate::confine::CONFINED_VAR).is_some_and(|value| value == "1")
+        && var(LANE_USER_SETTINGS_FILE_KEY).is_some()
+    {
+        return absolute(LANE_USER_SETTINGS_FILE_KEY).map(Path::to_path_buf);
+    }
     let portable = absolute(REAL_HOME_KEY);
     let home = portable.or_else(|| absolute(HOME_KEY));
     let config = match std::env::consts::OS {
@@ -1012,7 +1019,7 @@ pub fn user_settings_file(environment: &[(OsString, OsString)]) -> Option<PathBu
         "macos" => home.map(|home| home.join("Library/Application Support")),
         _ => None,
     };
-    config.map(|root| root.join("kendex/env.toml"))
+    config.map(|root| root.join("kendex/user-settings/env.toml"))
 }
 
 pub fn user_settings(environment: &[(OsString, OsString)]) -> Result<BTreeMap<String, String>> {

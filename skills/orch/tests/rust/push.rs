@@ -3642,7 +3642,7 @@ PATH="$ORIGINAL_PATH" exec git "$@"
             } else {
                 ".config"
             };
-            let config = home.join(config).join("kendex");
+            let config = home.join(config).join("kendex/user-settings");
             fs::create_dir_all(&config).unwrap();
             fs::write(
                 config.join("env.toml"),

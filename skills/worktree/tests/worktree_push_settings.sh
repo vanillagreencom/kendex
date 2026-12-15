@@ -183,8 +183,8 @@ while IFS='|' read -r label file main_value edit caller want; do
           darwin*) config="$KENDEX_REAL_HOME/Library/Application Support" ;;
           *) config="$KENDEX_REAL_HOME/.config" ;;
         esac
-        mkdir -p "$config/kendex"
-        printf '[env]\n%s = "%s"\n' "$key" "${word#*:}" >"$config/kendex/env.toml"
+        mkdir -p "$config/kendex/user-settings"
+        printf '[env]\n%s = "%s"\n' "$key" "${word#*:}" >"$config/kendex/user-settings/env.toml"
         ;;
       key:*) key="${word#*:}"; printf '%s' "$key" >"$root/hook.key" ;;
       local:*) printf '%s="%s"\n' "$key" "${word#*:}" >>"$root/main/.env.local" ;;

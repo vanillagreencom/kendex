@@ -1498,7 +1498,7 @@ fn settings_lapses(lanes: &[Lane]) -> Vec<Event> {
             let current = path
                 .metadata()
                 .ok()
-                .filter(|meta| meta.is_file())
+                .filter(|meta| meta.is_file() || meta.is_dir())
                 .map(|meta| [meta.dev(), meta.ino()]);
             let lanes: Vec<_> = binds
                 .into_iter()

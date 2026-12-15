@@ -62,7 +62,7 @@ Skill scripts resolve settings in descending priority.
 2. The project's private env file.
 3. `[env]` in `.kendex/settings.toml`.
 4. `[env]` in `kendex.settings.toml`.
-5. `[env]` in the user's `env.toml`. See [the user config paths](../../skills/orch/references/settings.md#where-a-setting-is-set).
+5. `[env]` in `user-settings/env.toml` under the user's kendex config directory. See [the user config paths](../../skills/orch/references/settings.md#where-a-setting-is-set).
 6. The skill's built-in default.
 
 An explicit empty assignment masks lower sources. The skill decides how it uses an empty value.

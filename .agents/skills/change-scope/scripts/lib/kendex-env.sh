@@ -2,7 +2,7 @@
 # Shared project configuration loader for kendex skill scripts.
 #
 # Sources, lowest to highest precedence:
-#   1. the user's kendex/env.toml in the platform config directory ([env])
+#   1. the user's kendex/user-settings/env.toml in the platform config directory ([env])
 #   2. kendex.settings.toml, then .kendex/settings.toml ([env] table only)
 #   3. the project's private env file, .env.local unless KENDEX_ENV_FILE
 #      names another, read as data and never run (kendex_read_env_file)
@@ -256,6 +256,12 @@ kendex_decode_value() { # OUT_VAR RAW — decoded value assigned to OUT_VAR; 1 =
 
 kendex_user_settings_file() { # OUT_VAR — empty if the platform config root is unavailable
   local _kendex_config="" _kendex_home="${HOME-}" _kendex_portable="${KENDEX_REAL_HOME-}"
+  if [[ "${AGENT_RUNTIME_CONFINED-}" == 1 && "${KENDEX_LANE_USER_SETTINGS_FILE+x}" ]]; then
+    local _kendex_lane_file=""
+    [[ "$KENDEX_LANE_USER_SETTINGS_FILE" != /* ]] || _kendex_lane_file="$KENDEX_LANE_USER_SETTINGS_FILE"
+    printf -v "$1" '%s' "$_kendex_lane_file"
+    return
+  fi
   [[ "$_kendex_portable" != /* ]] || _kendex_home="$_kendex_portable"
   case "${OSTYPE-}" in
     linux*)
@@ -269,7 +275,7 @@ kendex_user_settings_file() { # OUT_VAR — empty if the platform config root is
       [[ "$_kendex_home" != /* ]] || _kendex_config="$_kendex_home/Library/Application Support"
       ;;
   esac
-  printf -v "$1" '%s' "${_kendex_config:+$_kendex_config/kendex/env.toml}"
+  printf -v "$1" '%s' "${_kendex_config:+$_kendex_config/kendex/user-settings/env.toml}"
 }
 
 kendex_load_settings_file() { # FILE [-- NAME...]

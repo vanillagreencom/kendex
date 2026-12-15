@@ -1363,6 +1363,8 @@ pub fn load(
                     || key == shared::HOME_KEY
                     || key == shared::CONFIG_HOME_KEY
                     || key == shared::REAL_HOME_KEY
+                    || key == shared::LANE_USER_SETTINGS_FILE_KEY
+                    || key == agent_runtime::confine::CONFINED_VAR
                     || shared::ACCOUNT_POLICY_KEYS.iter().any(|name| key == *name)
             })
             .cloned()
@@ -1462,9 +1464,9 @@ mod tests {
         let roots = roots_in(dir.path());
         let home = dir.path().join("portable");
         let config = if cfg!(target_os = "macos") {
-            "Library/Application Support/kendex/env.toml"
+            "Library/Application Support/kendex/user-settings/env.toml"
         } else {
-            ".config/kendex/env.toml"
+            ".config/kendex/user-settings/env.toml"
         };
         write(
             &home,

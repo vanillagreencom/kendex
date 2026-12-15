@@ -39,8 +39,8 @@ user_precedence() { # LIB
     darwin*) config="$KENDEX_REAL_HOME/Library/Application Support" ;;
     *) return 0 ;;
   esac
-  mkdir -p "$config/kendex" "$project/.kendex"
-  printf '[env]\nS_USER_LADDER = "user"\nS_USER_UNASKED = "unasked"\nKENDEX_ENV_FILE = "other.env"\n' > "$config/kendex/env.toml"
+  mkdir -p "$config/kendex/user-settings" "$project/.kendex"
+  printf '[env]\nS_USER_LADDER = "user"\nS_USER_UNASKED = "unasked"\nKENDEX_ENV_FILE = "other.env"\n' > "$config/kendex/user-settings/env.toml"
   printf 'S_USER_LADDER=wrong-private\n' > "$project/other.env"
   while IFS='|' read -r rung expected; do
     case "$rung" in
@@ -79,6 +79,14 @@ ROWS
       printf '%s' "${S_USER_LADDER-unset}"
     )" user "user settings from absolute XDG config"
   fi
+  assert_eq "$(
+    unset S_USER_LADDER
+    export AGENT_RUNTIME_CONFINED=1 KENDEX_LANE_USER_SETTINGS_FILE=
+    # shellcheck source=/dev/null
+    source "$1"
+    kendex_load_project_env "$TMP_ROOT" -- S_USER_LADDER || exit 1
+    printf '%s' "${S_USER_LADDER-unset}"
+  )" unset "a confined launch with no user settings location keeps that absence"
   chmod 000 "$config/kendex"
   if [[ ! -x "$config/kendex" ]]; then
     local error rc=0
@@ -88,7 +96,7 @@ ROWS
       source "$1"
       kendex_load_project_env "$TMP_ROOT" -- S_USER_LADDER 2>&1
     )" || rc=$?
-    assert_eq "$rc|${error%%$'\n'*}" "1|kendex-env: unreadable arg1=$config/kendex/env.toml" \
+    assert_eq "$rc|${error%%$'\n'*}" "1|kendex-env: unreadable arg1=$config/kendex/user-settings/env.toml" \
       "inaccessible user directory refuses the empty-project load"
   fi
   chmod 700 "$config/kendex"
