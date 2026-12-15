@@ -173,6 +173,7 @@
     "skills/harness-ci/tests/change-class.test.sh": "linux-duplicate",
     "skills/harness-ci/tests/ci-template.test.sh": "linux-duplicate",
     "skills/harness-ci/tests/install-latest.test.sh": "linux-duplicate",
+    "skills/harness-ci/tests/lane-reach.test.sh": "linux-duplicate",
     "skills/harness-ci/tests/queue-only.test.sh": "linux-duplicate",
     "skills/harness-ci/tests/queue-selector.test.sh": "linux-duplicate",
     "skills/harness-ci/tests/render-claims.test.sh": "linux-duplicate",
