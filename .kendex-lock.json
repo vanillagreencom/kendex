@@ -6488,12 +6488,12 @@
     "skill:orch:claude": {
       "installation": "9ef4741d55185008",
       "sourceRepo": ".",
-      "sourceHash": "06a99aad5fe5fc5835ccd0dc4dbcc48ab6f61fefe1ec8c920f95335161501299",
+      "sourceHash": "c95018967c3253e20eef63a73f8fc7760a95c633c2b8cdbad45d2839afceddff",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "ba153adfb137f1e5050679a6a6caf9ecfba5b2e1bc842d615f7e00647f76a170",
+      "renderedHash": "27f07d22df70fc590594f84f813b104dfddd23cf2bf36c6993a3589ae2577846",
       "enabled": true,
       "emitted": {
         "kind": "skill",
@@ -6509,12 +6509,12 @@
     "skill:orch:codex": {
       "installation": "b78b84b06c72022f",
       "sourceRepo": ".",
-      "sourceHash": "06a99aad5fe5fc5835ccd0dc4dbcc48ab6f61fefe1ec8c920f95335161501299",
+      "sourceHash": "c95018967c3253e20eef63a73f8fc7760a95c633c2b8cdbad45d2839afceddff",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "ba153adfb137f1e5050679a6a6caf9ecfba5b2e1bc842d615f7e00647f76a170",
+      "renderedHash": "27f07d22df70fc590594f84f813b104dfddd23cf2bf36c6993a3589ae2577846",
       "enabled": true,
       "emitted": {
         "kind": "skill",
@@ -6529,12 +6529,12 @@
     "skill:orch:copilot": {
       "installation": "4682e1f2ae4a9c78",
       "sourceRepo": ".",
-      "sourceHash": "06a99aad5fe5fc5835ccd0dc4dbcc48ab6f61fefe1ec8c920f95335161501299",
+      "sourceHash": "c95018967c3253e20eef63a73f8fc7760a95c633c2b8cdbad45d2839afceddff",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "ba153adfb137f1e5050679a6a6caf9ecfba5b2e1bc842d615f7e00647f76a170",
+      "renderedHash": "27f07d22df70fc590594f84f813b104dfddd23cf2bf36c6993a3589ae2577846",
       "enabled": true,
       "emitted": {
         "kind": "skill",
@@ -6549,12 +6549,12 @@
     "skill:orch:pi": {
       "installation": "ffefd0dc0817d92d",
       "sourceRepo": ".",
-      "sourceHash": "06a99aad5fe5fc5835ccd0dc4dbcc48ab6f61fefe1ec8c920f95335161501299",
+      "sourceHash": "c95018967c3253e20eef63a73f8fc7760a95c633c2b8cdbad45d2839afceddff",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "ba153adfb137f1e5050679a6a6caf9ecfba5b2e1bc842d615f7e00647f76a170",
+      "renderedHash": "27f07d22df70fc590594f84f813b104dfddd23cf2bf36c6993a3589ae2577846",
       "enabled": true,
       "emitted": {
         "kind": "skill",
@@ -7507,7 +7507,7 @@
   "sources": {
     "kendex": {
       "repo": "vanillagreencom/kendex",
-      "commit": "b2ea7f6eea5c04fc63d80863cb5a5450f65d19c5"
+      "commit": "1c7ca0f75551c71ef8aa9276139607f978cfb9e0"
     }
   },
   "claudeProjectDefault": "released"
