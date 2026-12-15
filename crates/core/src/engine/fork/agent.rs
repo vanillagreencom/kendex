@@ -88,17 +88,8 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
     let rendering = render(scope, &named, harness, &around, Some(paths)).map_err(render_refused)?;
     let after = stated(harness, &rendering)
         .map_err(|problem| refused(format!("its own rendering reads back as {problem}")))?;
-    let pi = record.pi_access(&around, previous, &mut on_disk, &after)?;
-    let mut changed = carry_settings(
-        harness,
-        &on_disk,
-        &after,
-        pi.as_ref().map(|pi| &pi.recorded),
-    )
-    .map_err(refused)?;
-    if pi.is_some_and(|pi| pi.held_delegates) {
-        changed.allowed_subagents = None;
-    }
+    let recorded = record.pi_access(&around, previous, &mut on_disk, &after)?;
+    let changed = carry_settings(harness, &on_disk, &after, recorded.as_ref()).map_err(refused)?;
     let carry = published
         .carry
         .unwrap_or_default()
@@ -196,6 +187,7 @@ struct Published {
 }
 
 struct PiDelegation {
+    declared: Vec<String>,
     changed: Option<String>,
     unavailable: Option<String>,
 }
@@ -230,14 +222,14 @@ fn published(of: &ForkOf, installed: &Lock) -> Result<Published> {
     );
     let mut changed_target = None;
     let mut unavailable_target = None;
-    let mut has_delegates = false;
+    let mut declared_targets = Vec::new();
     crate::engine::desired_agent::resolve_delegates(
         harness,
         agent.role,
         config.role_policy.as_ref(),
         &mut overrides,
         |name| {
-            has_delegates = true;
+            declared_targets.push(name.to_owned());
             let entries = installed.entries.values().filter(|entry| {
                 entry.enabled
                     && entry.harness == HarnessId::Pi
@@ -271,7 +263,8 @@ fn published(of: &ForkOf, installed: &Lock) -> Result<Published> {
             discoverable
         },
     );
-    let pi_delegation = has_delegates.then_some(PiDelegation {
+    let pi_delegation = (!declared_targets.is_empty()).then_some(PiDelegation {
+        declared: declared_targets,
         changed: changed_target,
         unavailable: unavailable_target,
     });
@@ -297,11 +290,6 @@ struct InstalledAgent<'a, 'of> {
 struct PreviousRender<'a> {
     around: Around<'a>,
     stated: Stated,
-}
-
-struct PiAccess {
-    recorded: Stated,
-    held_delegates: bool,
 }
 
 impl InstalledAgent<'_, '_> {
@@ -374,6 +362,12 @@ impl InstalledAgent<'_, '_> {
         None
     }
 
+    fn matches_with_delegates(&self, around: &Around, delegates: &[String]) -> Option<Stated> {
+        let mut historical = around.clone();
+        historical.overrides.allowed_subagents = Some(delegates.to_vec());
+        self.matches(&historical, false)
+    }
+
     /// Account for generated denies before comparing access. The recorded
     /// identity must prove the deny and the historical delegate list.
     fn pi_access(
@@ -382,31 +376,36 @@ impl InstalledAgent<'_, '_> {
         previous: Option<PreviousRender<'_>>,
         on_disk: &mut Stated,
         after: &Stated,
-    ) -> Result<Option<PiAccess>> {
+    ) -> Result<Option<Stated>> {
         if self.of.harness != HarnessId::Pi {
             return Ok(None);
         }
         let list_differs = on_disk.subagents != after.subagents;
-        let recorded = self.matches(around, false);
-        if let Some(recorded) = recorded {
-            return Ok(Some(PiAccess {
-                recorded,
-                held_delegates: false,
-            }));
+        if let Some(recorded) = self.matches(around, false) {
+            return Ok(Some(recorded));
         }
+        let target = self.published.pi_delegation.as_ref();
+        let unavailable = target.filter(|target| target.unavailable.is_some());
         let historical = if let Some(previous) = previous {
             Some((previous.stated, true))
-        } else if list_differs {
-            let mut historical = around.clone();
-            historical.overrides.allowed_subagents =
-                Some(on_disk.subagents.clone().unwrap_or_default());
-            self.matches(&historical, false)
-                .map(|stated| (stated, false))
         } else {
-            None
+            let held = if list_differs {
+                self.matches_with_delegates(
+                    around,
+                    on_disk.subagents.as_deref().unwrap_or_default(),
+                )
+            } else {
+                None
+            };
+            // The caller may have been held from when all declared targets
+            // were live. Only its recorded hash can establish that list.
+            held.or_else(|| self.matches_with_delegates(around, &unavailable?.declared))
+                .map(|stated| (stated, false))
         };
         if let Some((recorded, legacy)) = historical {
             let held_delegates = list_differs && on_disk.subagents == recorded.subagents;
+            let removed_delegates = on_disk.subagents.as_ref().is_none_or(Vec::is_empty)
+                && recorded.subagents.is_some();
             let mut generated = Vec::new();
             if legacy {
                 generated.extend_from_slice(crate::render::agent::pi::LEGACY_IMPLICIT_DENIES);
@@ -415,15 +414,13 @@ impl InstalledAgent<'_, '_> {
                 generated.push(crate::render::agent::pi::DELEGATE_TOOL);
             }
             on_disk.forget_generated_denies(&recorded, &generated);
-            if !list_differs || held_delegates {
-                return Ok(Some(PiAccess {
-                    recorded,
-                    held_delegates,
-                }));
+            if !list_differs || held_delegates || removed_delegates {
+                return Ok(Some(recorded));
             }
         }
-        let target = self.published.pi_delegation.as_ref();
-        if !target.is_some_and(|target| list_differs || target.changed.is_some()) {
+        if !target.is_some_and(|target| {
+            list_differs || target.changed.is_some() || target.unavailable.is_some()
+        }) {
             return Ok(None);
         }
         let problem = match target.and_then(|target| target.changed.as_ref().or(target.unavailable.as_ref())) {

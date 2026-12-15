@@ -25,15 +25,7 @@ pub(super) fn carry_settings(
     }
     let clears_color = harness == HarnessId::Pi
         && on_disk.color.is_none()
-        && after.color.is_some()
-        && recorded.is_some_and(|recorded| {
-            recorded.color.is_some()
-                && (on_disk.rendering
-                    || on_disk
-                        .pi_identity
-                        .as_ref()
-                        .is_some_and(|identity| recorded.pi_identity.as_ref() == Some(identity)))
-        });
+        && recorded.is_some_and(|recorded| recorded.color.is_some());
     let cleared = uncleared(on_disk, after, recorded.unwrap_or(after), clears_color);
     if !cleared.is_empty() {
         return Err(format!(
@@ -44,7 +36,7 @@ pub(super) fn carry_settings(
             cleared.join(", ")
         ));
     }
-    let mut edits = carried_edits(on_disk, after);
+    let mut edits = carried_edits(on_disk, after, recorded);
     if clears_color {
         edits.color = Some(String::new());
     }
@@ -113,9 +105,6 @@ pub(super) struct Stated {
     /// Whether this file is still the harness's own rendering rather than
     /// a document the person wrote over the top of it.
     rendering: bool,
-    /// The Pi header can tie the edit to a verified render after the user
-    /// removes both Pi-specific access keys.
-    pi_identity: Option<(String, String)>,
     /// The tool policy the file states, read into the type a derived
     /// policy uses, so one comparison answers both.
     access: Access,
@@ -163,24 +152,18 @@ pub(super) fn stated(harness: HarnessId, text: &str) -> std::result::Result<Stat
         },
     };
     let parsed = crate::frontmatter::parse_tolerant(yaml)?;
-    let value = |key: &str| {
+    let scalar = |key: &str| {
+        if !carries(harness, key) {
+            return None;
+        }
         parsed
             .map
             .get(key)
             .and_then(crate::frontmatter::Value::as_str)
             .map(|text| text.trim().to_owned())
     };
-    let scalar = |key: &str| {
-        if !carries(harness, key) {
-            return None;
-        }
-        value(key)
-    };
     Ok(Stated {
         rendering: is_rendering(harness, &parsed.map),
-        pi_identity: (harness == HarnessId::Pi)
-            .then(|| value("name").zip(value("description")))
-            .flatten(),
         access: Access {
             allow: allow_key.and_then(|key| parsed.map.string_list(key)),
             deny: deny_key
@@ -301,7 +284,11 @@ fn carries(harness: HarnessId, key: &str) -> bool {
 /// harness. A value the fork already renders is not an edit and gets no
 /// entry: an override written on every fork would bury the ones that mean
 /// something.
-fn carried_edits(on_disk: &Stated, after: &Stated) -> FrontmatterOverrides {
+fn carried_edits(
+    on_disk: &Stated,
+    after: &Stated,
+    recorded: Option<&Stated>,
+) -> FrontmatterOverrides {
     let kept = |stated: &Option<String>, rendered: &Option<String>| {
         stated.clone().filter(|_| stated != rendered)
     };
@@ -318,11 +305,9 @@ fn carried_edits(on_disk: &Stated, after: &Stated) -> FrontmatterOverrides {
         background: on_disk
             .background
             .filter(|_| on_disk.background != after.background),
-        // Narrowing the delegation list is the same edit as narrowing the
-        // tool list, and unlike a scalar its clearing is representable:
-        // an empty allowlist is what the renderer reads as no delegation
-        // at all, so a deleted key rides as one.
-        allowed_subagents: match (&on_disk.subagents, &after.subagents) {
+        // Compare against what the edit actually removed. Comparing to
+        // today's empty list could restore the removed target when it returns.
+        allowed_subagents: match (&on_disk.subagents, &recorded.unwrap_or(after).subagents) {
             (None, Some(_)) => Some(Vec::new()),
             (Some(stated), rendered) => (Some(stated) != rendered.as_ref()).then(|| stated.clone()),
             (None, None) => None,

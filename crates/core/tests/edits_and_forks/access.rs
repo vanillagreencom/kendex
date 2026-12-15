@@ -478,11 +478,30 @@ fn a_pi_fork_releases_only_the_recorded_legacy_implicit_denies() {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn a_pi_fork_keeps_color_and_delegate_removals_after_updates() {
-    for clear_delegation in [true, false] {
-        let w = agent_world_with_delegates(
+    #[derive(PartialEq)]
+    enum Change {
+        None,
+        Disable,
+        Description,
+        Unverified,
+    }
+    for change in [
+        Change::None,
+        Change::Disable,
+        Change::Description,
+        Change::Unverified,
+    ] {
+        let declared = if change == Change::Unverified {
+            "['scout', 'future']"
+        } else {
+            "['scout']"
+        };
+        let w = local_agent_world_with_delegates(
             "\"pi\"",
             "---\nname: rev\ndescription: agent rev\ncolor: orange\n---\nUpstream body.\n",
-            "[agent-frontmatter.pi.rev]\nallowed-subagents = ['scout']\ncolor = 'green'\n",
+            &format!(
+                "[agent-frontmatter.pi.rev]\nallowed-subagents = {declared}\ncolor = 'green'\n"
+            ),
             "",
             &["scout"],
         );
@@ -496,14 +515,41 @@ fn a_pi_fork_keeps_color_and_delegate_removals_after_updates() {
             deny_line(&installed, "allowed-subagents:"),
             "allowed-subagents: scout"
         );
-        let mut edited = installed.replace("color: green\n", "");
-        let expected_delegates = if clear_delegation {
-            edited = edited.replace("allowed-subagents: scout\n", "");
-            ""
-        } else {
-            "allowed-subagents: scout"
-        };
+
+        let mut edited = installed
+            .replace("color: green\n", "")
+            .replace("allowed-subagents: scout\n", "");
+        if change == Change::Description {
+            edited = edited.replace(
+                &deny_line(&installed, "description:"),
+                "description: 'Locally edited description'",
+            );
+        }
+        fs::write(&caller, &edited).unwrap();
+        let disabled = matches!(change, Change::Disable | Change::Unverified);
+        let path = manifest::manifest_path(&w.env, &w.scope);
+        if disabled {
+            edit_line(&path, "[agents.scout]", "[agents.scout]\nenabled = false");
+            resettle(&w);
+            assert!(!scout.exists());
+            assert!(scout.with_file_name("scout.md.disabled").exists());
+            assert_eq!(fs::read_to_string(&caller).unwrap(), edited);
+        }
         let try_fork = || fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", HarnessId::Pi);
+        if change == Change::Unverified {
+            // Only scout was ever live. The complete declared list,
+            // containing future, cannot verify that older installation.
+            let manifest_before = fs::read(&path).unwrap();
+            assert!(matches!(
+                try_fork(),
+                Err(CoreError::ForkWidensAccess { .. })
+            ));
+            assert_eq!(fs::read(&path).unwrap(), manifest_before);
+            assert_eq!(fs::read_to_string(&caller).unwrap(), edited);
+            assert!(!captured(&w, "rev").exists());
+            continue;
+        }
+
         fs::write(
             &caller,
             edited.replacen("---\n", "---\ndeny-tools: read\n", 1),
@@ -517,12 +563,17 @@ fn a_pi_fork_keeps_color_and_delegate_removals_after_updates() {
         fs::write(&caller, edited).unwrap();
         apply::execute(&w.env, &try_fork().unwrap()).unwrap();
         resettle(&w);
-        let assert_removals = |rendering: &str| {
-            assert_eq!(deny_line(rendering, "color:"), "");
-            assert_eq!(
-                deny_line(rendering, "allowed-subagents:"),
-                expected_delegates
+        if disabled {
+            edit_line(
+                &path,
+                "[agents.scout]\nenabled = false",
+                "[agents.scout]\nenabled = true",
             );
+            resettle(&w);
+        }
+        let assert_removals = |rendering: &str| {
+            assert_eq!(deny_line(rendering, "allowed-subagents:"), "");
+            assert_eq!(deny_line(rendering, "color:"), "");
             assert!(scout.is_file());
         };
         assert_removals(&fs::read_to_string(&caller).unwrap());
