@@ -53037,7 +53037,7 @@ var ACTIVE_STREAM_SIMPLE_KEY = /* @__PURE__ */ Symbol.for("claude-bridge:activeS
 var ROTATION_STATE_KEY = /* @__PURE__ */ Symbol("claude-bridge:rotationState");
 var HISTORY_RESTART_KEY = /* @__PURE__ */ Symbol("claude-bridge:historyRestart");
 var MAX_ROTATION_ATTEMPTS = 16;
-var activeTurnStops = /* @__PURE__ */ new WeakMap();
+var activeTurns = /* @__PURE__ */ new WeakMap();
 var NON_PERSISTENT_STEER_ERROR = "Claude bridge cannot steer a turn with session persistence disabled. Submit a new request.";
 function extractAllToolResults2(context) {
   const { results, stopIdx } = extractAllToolResults(context.messages);
@@ -53343,6 +53343,10 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
   debug(`provider: streamClaudeAgentSdk called, activeQuery=${!!ctx().activeQuery}, lastMsgRole=${lastMsgRole}, isReentrant=${ctx().activeQuery !== null}`);
   if (ctx().activeQuery) {
     const queryCtx = ctx();
+    const activeTurn = activeTurns.get(queryCtx);
+    if (queryCtx.handledTerminalError && activeTurn) {
+      queryCtx.abortedQueryTeardown ??= activeTurn.teardownDone;
+    }
     const abortedTeardown = queryCtx.abortedQueryTeardown;
     if (abortedTeardown) {
       debug("provider: next request will wait for query teardown");
@@ -53366,7 +53370,6 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
       });
       return stream;
     }
-    const activeTurn = activeTurnStops.get(queryCtx);
     if (activeTurn) {
       const hasUserInput = lastMsgRole === "user";
       const checksPersistence = hasUserInput || options?.persistSession !== void 0;
@@ -53960,7 +53963,7 @@ function startClaudeQuery({
     }
     endCurrentStream(abortCtx, { type: "error", reason: aborted2 ? "aborted" : "error", error: abortCtx.turnOutput });
   };
-  activeTurnStops.set(abortCtx, { nonPersistent, abort: onAbort });
+  activeTurns.set(abortCtx, { nonPersistent, abort: onAbort, teardownDone });
   if (options?.signal) {
     if (options.signal.aborted) onAbort();
     else options.signal.addEventListener("abort", onAbort, { once: true });
@@ -54115,7 +54118,7 @@ function startClaudeQuery({
     if (!wasAborted && !options?.signal?.aborted) persistSession(null);
     surfaceFailure(failure2, Boolean(options?.signal?.aborted));
   }).finally(() => {
-    activeTurnStops.delete(abortCtx);
+    activeTurns.delete(abortCtx);
     if (options?.signal) options.signal.removeEventListener("abort", onAbort);
     const cause = toolCallDrainCause({ wasAborted, signalAborted: options?.signal?.aborted, streamIdleTimedOut });
     teardownQuery(abortCtx, sdkQuery, cause, cwd, isReentrant);
