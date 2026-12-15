@@ -4,6 +4,9 @@
 //! skill's real `push` and `cleanup` and the mailbox's real `lane-mail`; only
 //! git's network transport, `df` and the lease holder are planted, each as
 //! the row names. Item records are written as the store writes them.
+
+// Inputs: skills/worktree/scripts/,
+// .agents/skills/worktree/scripts/
 #![allow(
     clippy::disallowed_methods,
     reason = "the process rows build fixture repositories and run the binary and its programs"
