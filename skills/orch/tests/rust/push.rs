@@ -6776,6 +6776,11 @@ mod prune {
             );
             fill(&wt.join("target/debug/.cargo-lock"), 0);
             fill(&wt.join("target/debug/deps/unit-0.rlib"), 65536);
+            fs::write(
+                wt.join("target/CACHEDIR.TAG"),
+                b"Signature: 8a477f597d28d172789f06886806bc55\n",
+            )
+            .unwrap();
             if let Some(owner) = owner {
                 let out = program(skills().join("worktree/scripts/worktree-session-guard"))
                     .args(["claim", wt.to_str().unwrap(), "--owner", owner])
