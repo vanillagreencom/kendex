@@ -10,7 +10,7 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import {
@@ -28,7 +28,7 @@ import { __testSharedSessionLaneCount, getSharedSession, hasLiveLaneOwner, setEx
 import { CONNECTOR_CALL_CUSTOM_TYPE, setConnectorCallAuditSink } from "../src/connector-audit.ts";
 import { runInRequestLane } from "../src/request-lane.ts";
 import { __testSetSdkQueryFactory } from "../src/sdk-query.ts";
-import { fakeSdkQuery, heldSdkQuery } from "./lib/fake-sdk-query.mjs";
+import { answerSdkQuery, fakeSdkQuery, heldSdkQuery } from "./lib/fake-sdk-query.mjs";
 import { piContext } from "./lib/transcript.mjs";
 
 // The darwin keychain fallback makes "no credentials" unobservable via env
@@ -336,6 +336,94 @@ for (const [setup, sharedRuntime, reuseId] of [
 		assert.equal(__testSharedSessionLaneCount(), lanesBefore, "disposed runners release their Claude session records");
 	}));
 }
+
+it("starts opted-out turns and their steers without Claude Code session persistence", { timeout: 5000 }, (t) => withTempConfigDir(async (cwd) => {
+	useTempSessionConfig(t, cwd);
+	const sessionId = "turn-without-persistence";
+	const session = registeredSession(sessionId, cwd);
+	const model = session.models.getModel("pi-claude", MODELS[0].id);
+	const options = { cwd, sessionId };
+	const noPersistence = { ...options, persistSession: false };
+	const user = (content) => ({ role: "user", content, timestamp: 0 });
+	const priorReply = { role: "assistant", content: [{ type: "text", text: "Earlier reply" }], timestamp: 0 };
+	const messages = [user("Earlier request"), priorReply, user("Private request")];
+	const tools = [{ name: "echo", description: "Echo", parameters: { type: "object", properties: {} } }];
+	const child = heldSdkQuery([
+		{ type: "system", subtype: "init", session_id: "offline-private-session" },
+		{ type: "assistant", message: { content: [{ type: "tool_use", id: "private-echo", name: "mcp__custom-tools__echo", input: {} }] } },
+	]);
+	const launches = [];
+	__testSetSdkQueryFactory(({ prompt, options }) => {
+		launches.push({ prompt, persistSession: options.persistSession, resume: options.resume });
+		return launches.length === 1 ? child.query : answerSdkQuery("Steer answered", "offline-private-steer");
+	});
+	t.after(() => __testSetSdkQueryFactory());
+	try {
+		await session.start();
+		const first = await session.provider.streamSimple(model, piContext({ messages, tools }), noPersistence).result();
+		assert.equal(first.stopReason, "toolUse");
+		await child.record.entered;
+		assert.deepEqual(launches, [{ prompt: "Private request", persistSession: false, resume: undefined }]);
+		assert.equal(existsSync(join(cwd, "projects")), false, "no import of existing messages to Claude Code");
+
+		const toolResult = {
+			role: "toolResult", toolCallId: "private-echo", toolName: "echo", timestamp: 1, isError: false,
+			content: [{ type: "text", text: "Echo result" }],
+		};
+		const steerContext = piContext({ messages: [...messages, first, toolResult, user("Private steer")], tools });
+		const mismatched = await session.provider.streamSimple(model, steerContext, options).result();
+		assert.equal(mismatched.stopReason, "error");
+		const steer = session.provider.streamSimple(model, steerContext, noPersistence);
+		child.release([{ type: "result", subtype: "success", result: "First answer" }]);
+		assert.equal((await steer.result()).stopReason, "stop");
+		assert.deepEqual(launches, [
+			{ prompt: "Private request", persistSession: false, resume: undefined },
+			{ prompt: "Private steer", persistSession: false, resume: undefined },
+		]);
+		assert.equal(runInRequestLane(sessionId, getSharedSession), null, "the SDK's ephemeral id is never saved");
+	} finally {
+		child.release();
+		await session.stop();
+	}
+}));
+
+it("keeps the SDK persistence default when the caller omits the option", (t) => withTempConfigDir(async (cwd) => {
+	useTempSessionConfig(t, cwd);
+	const sessionId = "turn-with-default-persistence";
+	const session = registeredSession(sessionId, cwd);
+	const model = session.models.getModel("pi-claude", MODELS[0].id);
+	const options = { cwd, sessionId };
+	const firstUser = { role: "user", content: "Owner request", timestamp: 0 };
+	const launches = [];
+	__testSetSdkQueryFactory(({ options }) => {
+		launches.push({ hasPersistenceOption: Object.hasOwn(options, "persistSession"), resume: options.resume });
+		return answerSdkQuery("Answer", launches.length === 2 ? "offline-private" : "offline-owner");
+	});
+	t.after(() => __testSetSdkQueryFactory());
+	const prompt = async (messages, streamOptions) => {
+		const reply = await session.provider.streamSimple(model, piContext({ messages }), streamOptions).result();
+		assert.equal(reply.stopReason, "stop");
+		// The stream finishes before the SDK query releases the request lane.
+		await new Promise(setImmediate);
+		return reply;
+	};
+	try {
+		await session.start();
+		const reply = await prompt([firstUser], options);
+		const ownerRecord = runInRequestLane(sessionId, getSharedSession);
+		assert.equal(ownerRecord.sessionId, "offline-owner");
+		await prompt([{ role: "user", content: "Private request", timestamp: 1 }], { ...options, persistSession: false });
+		assert.deepEqual(runInRequestLane(sessionId, getSharedSession), ownerRecord);
+		await prompt([firstUser, reply, { role: "user", content: "Owner follow-up", timestamp: 2 }], options);
+		assert.deepEqual(launches, [
+			{ hasPersistenceOption: false, resume: undefined },
+			{ hasPersistenceOption: true, resume: undefined },
+			{ hasPersistenceOption: false, resume: "offline-owner" },
+		]);
+	} finally {
+		await session.stop();
+	}
+}));
 
 it("does not read the provider catalog during a tool-result continuation", (t) => withTempConfigDir(async (cwd) => {
 	useTempSessionConfig(t, cwd);

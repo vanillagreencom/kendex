@@ -176,10 +176,17 @@ interface HistoryRestartState {
 	piMessageCount: number;
 }
 
-type BridgeStreamOptions = SimpleStreamOptions & {
+export type ClaudeBridgeStreamOptions = SimpleStreamOptions & {
+	/** Disable Claude Code session history for this turn. Omission keeps the SDK default. */
+	persistSession?: boolean;
+};
+
+type BridgeStreamOptions = ClaudeBridgeStreamOptions & {
 	[ROTATION_STATE_KEY]?: RotationRequestState;
 	[HISTORY_RESTART_KEY]?: HistoryRestartState;
 };
+
+const nonPersistentQueries = new WeakSet<QueryContext>();
 
 // Pi doesn't pass tool results directly — it appends them to the context and calls
 // the provider again. Thin wrapper over extract-tool-results.js that adds per-turn
@@ -693,7 +700,7 @@ export function onPiHistoryReplaced(event: string): void {
  *  Two cases: tool result delivery (active query) or fresh query. Exported for
  *  the rotation-stream unit tests, which drive it with a fake SDK factory. */
 export function streamClaudeAgentSdk(
-	model: Model<any>, context: Context, options?: SimpleStreamOptions, refreshAvailability?: () => void,
+	model: Model<any>, context: Context, options?: ClaudeBridgeStreamOptions, refreshAvailability?: () => void,
 	readModels?: () => readonly BridgeModelMetadata[],
 ): AssistantMessageEventStream {
 	// /bug can carry the live Pi id, so a one-shot cannot own that lane.
@@ -716,7 +723,7 @@ export function streamClaudeAgentSdk(
 }
 
 function streamClaudeAgentSdkInLane(
-	model: Model<any>, context: Context, options: SimpleStreamOptions | undefined,
+	model: Model<any>, context: Context, options: ClaudeBridgeStreamOptions | undefined,
 	piOneShot: boolean, releaseEphemeralLane: () => void, refreshAvailability?: () => void,
 	readModels?: () => readonly BridgeModelMetadata[],
 ): AssistantMessageEventStream {
@@ -766,6 +773,17 @@ function streamClaudeAgentSdkInLane(
 					stream.push({ type: "error", reason: "error", error: failedTurnOutput(model, "error", error instanceof Error ? error.message : String(error)) });
 					stream.end();
 				});
+			return stream;
+		}
+		// User input has its own persistence requirement. A tool-result callback
+		// with no explicit option continues the query that already ran the tool.
+		const persistenceMismatch = (options?.persistSession === false) !== nonPersistentQueries.has(queryCtx);
+		if (persistenceMismatch && (lastMsgRole === "user" || options?.persistSession !== undefined)) {
+			const error = failedTurnOutput(model, "error", "Claude bridge is running a query with different session persistence. Retry after it finishes or use a separate sessionId.");
+			queueMicrotask(() => {
+				stream.push({ type: "error", reason: "error", error });
+				stream.end();
+			});
 			return stream;
 		}
 		if (queryCtx.piHistoryReplaced) {
@@ -1109,7 +1127,7 @@ function startClaudeQuery({
 }: {
 	model: Model<any>;
 	context: Context;
-	options?: SimpleStreamOptions;
+	options?: ClaudeBridgeStreamOptions;
 	stream: AssistantMessageEventStream;
 	cwd: string;
 	lastMsgRole: Context["messages"][number]["role"] | undefined;
@@ -1157,9 +1175,12 @@ function startClaudeQuery({
 	// arrives while it runs makes it stale.
 	ctx().piHistoryReplaced = false;
 	ctx().reportedHistoryRestartDecline = false;
-	// A reentrant query never claims the shared record; a foreign-conversation
-	// one-shot joins it below once syncSharedSession has ruled.
-	ctx().detachedFromSharedSession = isReentrant;
+	const nonPersistent = options?.persistSession === false;
+	if (nonPersistent) nonPersistentQueries.add(ctx());
+	else nonPersistentQueries.delete(ctx());
+	// A detached query leaves the shared record alone, including during Pi
+	// callbacks and teardown. Foreign conversations are classified during sync.
+	ctx().detachedFromSharedSession = isReentrant || nonPersistent;
 
 	const queryModel = account?.modelId && account.modelId !== model.id
 		? { ...model, id: account.modelId, name: modelDisplayName(account.modelId) }
@@ -1208,6 +1229,7 @@ function startClaudeQuery({
 		bridgeConfig,
 		systemPrompt: resolvedSystemPrompt,
 		reasoning: options?.reasoning,
+		persistSession: options?.persistSession,
 		connectorScope,
 		mcpServers: buildMcpServers(mcpTools, ctx()),
 		claudeExecutable,
@@ -1229,9 +1251,13 @@ function startClaudeQuery({
 	// subagent's turn into the parent's conversation of record. It runs as a
 	// clean one-shot instead (Case-1 semantics — no resume, prompt is the
 	// trailing message; the child session id lives in the QueryContext only).
-	const syncResult = isReentrant
-		? { sessionId: null, promptStart: context.messages.length - 1 }
-		: syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope, claudeDir);
+	// Skipping SDK persistence alone would still let bridge sync import Pi's
+	// history to disk. Start a detached query over the pending user messages.
+	const syncResult = nonPersistent
+		? { sessionId: null, promptStart: trailingUserRunStart(context.messages) }
+		: isReentrant
+			? { sessionId: null, promptStart: context.messages.length - 1 }
+			: syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope, claudeDir);
 	const { sessionId: resumeSessionId, promptStart } = syncResult;
 	// A FOREIGN-conversation query (conversation-fingerprint mismatch against
 	// the shared record — a subagent-shaped request arriving while the parent
@@ -1246,7 +1272,7 @@ function startClaudeQuery({
 	// Identity anchor stamped onto every record this outermost query persists,
 	// so the record created by a Case-1 clean start is protected from the very
 	// next idle-window foreign query.
-	const conversationFp = isReentrant || foreignContext ? undefined : conversationFingerprint(context.messages);
+	const conversationFp = ctx().detachedFromSharedSession ? undefined : conversationFingerprint(context.messages);
 	const promptMessages = context.messages.slice(promptStart);
 	const promptBlocks = extractUserPromptBlocks(promptMessages);
 	let promptText = extractUserPrompt(promptMessages) ?? "";
@@ -1348,12 +1374,10 @@ function startClaudeQuery({
 			resolve({});
 		};
 	});
-	// A reentrant (subagent) query must never write the module-level shared
-	// session: its completion/failure handlers would overwrite the PARENT's
-	// record with the child's session id and cursor. A foreign-conversation
-	// one-shot has exactly the same non-claim on the record.
+	// A detached query has no claim on the shared session record, including
+	// when the SDK reports an id for a session it did not persist.
 	const persistSession = (next: SessionState | null): void => {
-		if (isReentrant || foreignContext) return;
+		if (abortCtx.detachedFromSharedSession) return;
 		// A history replacement pi made while this query ran describes PI's
 		// messages, not this query, so every record the query writes — this
 		// turn's, a terminal failure's, a continuation's — has to keep it.
@@ -1371,7 +1395,7 @@ function startClaudeQuery({
 		setSharedSession(replaced && conversationFp ? { conversationFingerprint: conversationFp, ...replaced } : replaced);
 	};
 	const markRebuildForThisQuery = (opts: { forceRotate?: boolean } = {}): void => {
-		if (isReentrant || foreignContext) return;
+		if (abortCtx.detachedFromSharedSession) return;
 		markSessionForRebuild(opts);
 	};
 	//  invariant: a deferred (mid-query) user message may be dropped only
@@ -1643,8 +1667,11 @@ function startClaudeQuery({
 
 					// A foreign one-shot has no claim on the shared record: its steers
 					// continue ITS OWN child session, never --resume the parent's.
-					const resumeId = foreignContext ? capturedSessionId : getSharedSession()?.sessionId;
-					if (!resumeId) {
+					// The SDK's persistSession contract makes these sessions non-resumable.
+					// https://code.claude.com/docs/en/agent-sdk/typescript#options
+					// Send the steer as a fresh prompt with the same persistence policy.
+					const resumeId = nonPersistent ? undefined : foreignContext ? capturedSessionId : getSharedSession()?.sessionId;
+					if (!resumeId && !nonPersistent) {
 						debug(`WARNING: no session to resume for deferred message, dropping`);
 						// No record survives here (no session id), so the next turn
 						// rebuilds from Pi history anyway — but the drop is still diagnosed.
@@ -1671,12 +1698,12 @@ function startClaudeQuery({
 						if ((pending && inventory === undefined) || abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
 						const scope = resolveReplayConnectors(inventory, withConnectorScope !== undefined);
 						const scoped = withConnectorScope ? withConnectorScope(scope) : built;
-						const contOptions = { ...scoped.queryOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
+						const contOptions = { ...scoped.queryOptions, ...(resumeId ? { resume: resumeId } : {}), ...makeCliDebugOptions("continuation") };
 						// Replay image blocks as blocks rather than plain text.
 						const attempt = startScopedQuery(steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, contOptions, scope);
 						contQuery = attempt.query;
 						abortCtx.activeQuery = contQuery;
-						debug(`provider: continuation query, model=${queryModel.id}, resume=${resumeId.slice(0, 8)}, account=${account?.label ?? "legacy"}, prompt ${describePrompt(steer.text, steer.blocks)}`);
+						debug(`provider: continuation query, model=${queryModel.id}, resume=${resumeId?.slice(0, 8) ?? "none"}, account=${account?.label ?? "legacy"}, prompt ${describePrompt(steer.text, steer.blocks)}`);
 
 						const continuation = await consumeAttempt(attempt);
 						// Superseded: the restart killed this attempt, so its end is not

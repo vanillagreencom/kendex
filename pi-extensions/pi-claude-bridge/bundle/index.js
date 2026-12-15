@@ -52987,6 +52987,7 @@ function buildClaudeQueryOptions(input2) {
     model: queryModel.id,
     permissionMode: "bypassPermissions",
     includePartialMessages: true,
+    ...input2.persistSession === false ? { persistSession: false } : {},
     systemPrompt: {
       type: "preset",
       preset: "claude_code",
@@ -53036,6 +53037,7 @@ var ACTIVE_STREAM_SIMPLE_KEY = /* @__PURE__ */ Symbol.for("claude-bridge:activeS
 var ROTATION_STATE_KEY = /* @__PURE__ */ Symbol("claude-bridge:rotationState");
 var HISTORY_RESTART_KEY = /* @__PURE__ */ Symbol("claude-bridge:historyRestart");
 var MAX_ROTATION_ATTEMPTS = 16;
+var nonPersistentQueries = /* @__PURE__ */ new WeakSet();
 function extractAllToolResults2(context) {
   const { results, stopIdx } = extractAllToolResults(context.messages);
   debug(`extractAllToolResults: ${results.length} results from ${context.messages.length} msgs, stopped at index ${stopIdx}`);
@@ -53363,6 +53365,15 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
       });
       return stream;
     }
+    const persistenceMismatch = options?.persistSession === false !== nonPersistentQueries.has(queryCtx);
+    if (persistenceMismatch && (lastMsgRole === "user" || options?.persistSession !== void 0)) {
+      const error62 = failedTurnOutput(model, "error", "Claude bridge is running a query with different session persistence. Retry after it finishes or use a separate sessionId.");
+      queueMicrotask(() => {
+        stream.push({ type: "error", reason: "error", error: error62 });
+        stream.end();
+      });
+      return stream;
+    }
     if (queryCtx.piHistoryReplaced) {
       if (queryCtx.childSideCalls.size > 0) {
         if (!queryCtx.reportedHistoryRestartDecline) {
@@ -53663,7 +53674,10 @@ function startClaudeQuery({
   ctx().committedOutput = false;
   ctx().piHistoryReplaced = false;
   ctx().reportedHistoryRestartDecline = false;
-  ctx().detachedFromSharedSession = isReentrant;
+  const nonPersistent = options?.persistSession === false;
+  if (nonPersistent) nonPersistentQueries.add(ctx());
+  else nonPersistentQueries.delete(ctx());
+  ctx().detachedFromSharedSession = isReentrant || nonPersistent;
   const queryModel = account?.modelId && account.modelId !== model.id ? { ...model, id: account.modelId, name: modelDisplayName(account.modelId) } : model;
   if (!currentBridgeModels().some((entry) => entry.id === queryModel.id) && takeUnknownModelNotice()) {
     debug(`model-resolution: unknown=${queryModel.id}`);
@@ -53692,6 +53706,7 @@ function startClaudeQuery({
     bridgeConfig,
     systemPrompt: resolvedSystemPrompt,
     reasoning: options?.reasoning,
+    persistSession: options?.persistSession,
     connectorScope,
     mcpServers: buildMcpServers(mcpTools, ctx()),
     claudeExecutable
@@ -53700,11 +53715,11 @@ function startClaudeQuery({
   const attemptBuffer = account ? new RetryEventBuffer(stream, () => attemptCtx.markOutputCommitted()) : void 0;
   if (attemptBuffer) attemptCtx.currentPiStream = attemptBuffer;
   const cursorBeforeSync = getSharedSession()?.cursor ?? null;
-  const syncResult = isReentrant ? { sessionId: null, promptStart: context.messages.length - 1 } : syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope, claudeDir);
+  const syncResult = nonPersistent ? { sessionId: null, promptStart: trailingUserRunStart(context.messages) } : isReentrant ? { sessionId: null, promptStart: context.messages.length - 1 } : syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope, claudeDir);
   const { sessionId: resumeSessionId, promptStart } = syncResult;
   const foreignContext = syncResult.foreignContext === true;
   if (foreignContext) ctx().detachedFromSharedSession = true;
-  const conversationFp = isReentrant || foreignContext ? void 0 : conversationFingerprint(context.messages);
+  const conversationFp = ctx().detachedFromSharedSession ? void 0 : conversationFingerprint(context.messages);
   const promptMessages = context.messages.slice(promptStart);
   const promptBlocks = extractUserPromptBlocks(promptMessages);
   let promptText = extractUserPrompt(promptMessages) ?? "";
@@ -53783,13 +53798,13 @@ function startClaudeQuery({
     };
   });
   const persistSession = (next) => {
-    if (isReentrant || foreignContext) return;
+    if (abortCtx.detachedFromSharedSession) return;
     const restartPending = abortCtx.restartRequest !== null;
     const replaced = next && (abortCtx.piHistoryReplaced || restartPending) ? { ...next, needsRebuild: true, ...restartPending ? { forceRotate: true } : {} } : next;
     setSharedSession(replaced && conversationFp ? { conversationFingerprint: conversationFp, ...replaced } : replaced);
   };
   const markRebuildForThisQuery = (opts = {}) => {
-    if (isReentrant || foreignContext) return;
+    if (abortCtx.detachedFromSharedSession) return;
     markSessionForRebuild(opts);
   };
   const dropDeferredUserMessages = (site, undelivered) => {
@@ -53987,8 +54002,8 @@ function startClaudeQuery({
         debug(`provider: replaying deferred user message: ${describePrompt(steer.text, steer.blocks)}`);
         abortCtx.resetTurnState(queryModel);
         abortCtx.resetToolTracking();
-        const resumeId = foreignContext ? capturedSessionId : getSharedSession()?.sessionId;
-        if (!resumeId) {
+        const resumeId = nonPersistent ? void 0 : foreignContext ? capturedSessionId : getSharedSession()?.sessionId;
+        if (!resumeId && !nonPersistent) {
           debug(`WARNING: no session to resume for deferred message, dropping`);
           dropDeferredUserMessages("continuation-no-resume-id", steer);
           break;
@@ -54012,11 +54027,11 @@ function startClaudeQuery({
           if (pending && inventory === void 0 || abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
           const scope = resolveReplayConnectors(inventory, withConnectorScope !== void 0);
           const scoped = withConnectorScope ? withConnectorScope(scope) : built;
-          const contOptions = { ...scoped.queryOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
+          const contOptions = { ...scoped.queryOptions, ...resumeId ? { resume: resumeId } : {}, ...makeCliDebugOptions("continuation") };
           const attempt = startScopedQuery(steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, contOptions, scope);
           contQuery = attempt.query;
           abortCtx.activeQuery = contQuery;
-          debug(`provider: continuation query, model=${queryModel.id}, resume=${resumeId.slice(0, 8)}, account=${account?.label ?? "legacy"}, prompt ${describePrompt(steer.text, steer.blocks)}`);
+          debug(`provider: continuation query, model=${queryModel.id}, resume=${resumeId?.slice(0, 8) ?? "none"}, account=${account?.label ?? "legacy"}, prompt ${describePrompt(steer.text, steer.blocks)}`);
           const continuation = await consumeAttempt(attempt);
           if (abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
           if (continuation.failure) {

@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.3.0
+
+- Callers can pass `persistSession: false` on a turn to run it without saving Claude Code session history. The turn starts a fresh Claude Code session.
+
 ### 5.2.12
 
 - Each turn of a running required Calendar query includes `requiredConnector` on its terminal assistant message, with the connector `name`, `callCount`, `errorCount`, and `pendingCount`. The counts cover calls issued on that turn. `pendingCount` counts calls whose results have yet to arrive when the turn ends.
