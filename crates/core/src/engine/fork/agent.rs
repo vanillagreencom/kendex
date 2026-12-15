@@ -15,7 +15,7 @@ use crate::render::agent::{
 };
 
 use super::ForkOf;
-use super::stated::{Stated, carry_settings, stated};
+use super::stated::{LEGACY_CLAUDE_QUESTION_DENY, Stated, carry_settings, stated};
 use crate::engine::agent_carry::{AgentCarry, agent_carry};
 
 /// The local source bytes and catalog values a captured agent needs.
@@ -73,7 +73,8 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
         ))
     })?;
     let recorded = record.recognize(&around, &on_disk);
-    let wrappers = capture_wrappers(of, &published.agent, &around, recorded.as_ref())
+    let wrappers = record
+        .capture_wrappers(&around, recorded.as_ref())
         .map_err(&render_refused)?;
     let local_root = crate::source::local_source_root(env, scope);
     let local_path = super::local_item(env, scope, ItemKind::Agent, installed_as);
@@ -88,8 +89,26 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
     let rendering = render(scope, &named, harness, &around, Some(paths)).map_err(render_refused)?;
     let after = stated(harness, &rendering)
         .map_err(|problem| refused(format!("its own rendering reads back as {problem}")))?;
-    let recorded = record.recorded_settings(&around, recorded, &mut on_disk, &after)?;
-    let changed = carry_settings(harness, &on_disk, &after, recorded.as_ref()).map_err(refused)?;
+    let unresolved_denies =
+        on_disk.has_legacy_deny(harness) && recorded.as_ref().is_none_or(|render| render.legacy);
+    let settings_refused = |problem: String| {
+        if unresolved_denies {
+            refused(format!(
+                "{problem}. Keep a copy of the edits and re-create the agent from its source"
+            ))
+        } else {
+            refused(problem)
+        }
+    };
+    let recorded = if harness == HarnessId::Pi {
+        record
+            .pi_access(&around, recorded, &mut on_disk, &after)
+            .map_err(&settings_refused)?
+    } else {
+        recorded.map(|render| render.stated)
+    };
+    let changed =
+        carry_settings(harness, &on_disk, &after, recorded.as_ref()).map_err(settings_refused)?;
     let carry = published
         .carry
         .unwrap_or_default()
@@ -201,7 +220,7 @@ struct Published {
     legacy_claude_role_deny: bool,
     legacy_pi_delegates: Option<Vec<String>>,
     source: PathBuf,
-    source_root: PathBuf,
+    sealed: crate::source_read::SealedSource,
 }
 
 struct PiDelegation {
@@ -305,7 +324,7 @@ fn published(of: &ForkOf, installed: &Lock) -> Result<Published> {
         legacy_claude_role_deny,
         legacy_pi_delegates,
         source: path,
-        source_root: sealed.root().to_path_buf(),
+        sealed,
     })
 }
 
@@ -339,15 +358,7 @@ impl InstalledAgent<'_, '_> {
             of.name,
             &rendered_name,
         );
-        let paths = BodyPaths {
-            source: &published.source,
-            source_root: &published.source_root,
-            rendered: self.edited,
-            install_root: match of.scope {
-                Scope::Project { root } => root,
-                Scope::Global => &of.env.home,
-            },
-        };
+        let paths = self.paths();
         let source = namespaced.as_ref().unwrap_or(&published.agent);
         let effective = effective(of.scope, source, of.harness, around);
         let rendered = if legacy && of.harness == HarnessId::Pi {
@@ -360,6 +371,46 @@ impl InstalledAgent<'_, '_> {
         RenderedIdentity::rendered(self.edited, &[(PathBuf::new(), rendered.text.into_bytes())])
             .matches(hash)
             .then_some(recorded)
+    }
+
+    fn paths(&self) -> BodyPaths<'_> {
+        BodyPaths {
+            source: &self.published.source,
+            source_root: self.published.sealed.root(),
+            rendered: self.edited,
+            install_root: match self.of.scope {
+                Scope::Project { root } => root,
+                Scope::Global => &self.of.env.home,
+            },
+        }
+    }
+
+    fn capture_wrappers(
+        &self,
+        around: &Around,
+        recorded: Option<&RecordedRender<'_>>,
+    ) -> std::result::Result<Wrappers, String> {
+        let of = self.of;
+        let source = &self.published.agent;
+        let edges = |around: &Around| wrapper(of.scope, source, of.harness, around);
+        let current = edges(around)?;
+        let original = render(of.scope, source, of.harness, around, Some(self.paths()))?;
+        let authored = current
+            .as_ref()
+            .and_then(|(before, after)| {
+                crate::frontmatter::split(&original)
+                    .ok()?
+                    .1
+                    .strip_prefix(before)?
+                    .strip_suffix(after)
+            })
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
+        let edges = match recorded.filter(|recorded| recorded.legacy) {
+            Some(recorded) => [edges(&recorded.around)?, None],
+            None => [edges(&verbatim_instructions(of, around))?, current],
+        };
+        Ok(Wrappers { edges, authored })
     }
 
     fn recognize<'a>(&self, around: &Around<'a>, on_disk: &Stated) -> Option<RecordedRender<'a>> {
@@ -379,6 +430,24 @@ impl InstalledAgent<'_, '_> {
             });
         }
         self.restore_legacy_inputs(&mut current)?;
+        if current.launch != around.launch || current.additional != around.additional {
+            let trimmed = Around {
+                launch: around.launch.clone(),
+                additional: around.additional.clone(),
+                ..current.clone()
+            };
+            if let Some(recorded) = self.recognize_legacy(trimmed, on_disk) {
+                return Some(recorded);
+            }
+        }
+        self.recognize_legacy(current, on_disk)
+    }
+
+    fn recognize_legacy<'a>(
+        &self,
+        mut current: Around<'a>,
+        on_disk: &Stated,
+    ) -> Option<RecordedRender<'a>> {
         if let Some(stated) = self.matches(&current, true) {
             return Some(RecordedRender {
                 around: current,
@@ -424,7 +493,8 @@ impl InstalledAgent<'_, '_> {
                 Some(Role::Engineer | Role::Planner)
             ));
             if self.published.legacy_claude_role_deny {
-                around.overrides.role_deny_tools = Some(vec!["AskUserQuestion".to_owned()]);
+                around.overrides.role_deny_tools =
+                    Some(vec![LEGACY_CLAUDE_QUESTION_DENY.to_owned()]);
             }
         }
         if let Some(delegates) = &self.published.legacy_pi_delegates {
@@ -439,39 +509,13 @@ impl InstalledAgent<'_, '_> {
         self.matches(&historical, false)
     }
 
-    /// Account for engine-generated denies only with a recorded render.
-    fn recorded_settings(
-        &self,
-        around: &Around,
-        recorded: Option<RecordedRender<'_>>,
-        on_disk: &mut Stated,
-        after: &Stated,
-    ) -> Result<Option<Stated>> {
-        if self.of.harness == HarnessId::Pi {
-            return self.pi_access(around, recorded, on_disk, after);
-        }
-        Ok(recorded.map(|recorded| {
-            if recorded.legacy && self.published.legacy_claude_role_deny {
-                let permissions = EffectiveAgent::intent(&self.published.agent, &around.overrides);
-                if !permissions
-                    .denies()
-                    .iter()
-                    .any(|tool| crate::render::vocab::claude_tool_name(tool) == "AskUserQuestion")
-                {
-                    on_disk.forget_generated_denies(&recorded.stated, &["AskUserQuestion"]);
-                }
-            }
-            recorded.stated
-        }))
-    }
-
     fn pi_access(
         &self,
         around: &Around,
         recorded: Option<RecordedRender<'_>>,
         on_disk: &mut Stated,
         after: &Stated,
-    ) -> Result<Option<Stated>> {
+    ) -> std::result::Result<Option<Stated>, String> {
         let list_differs = on_disk.subagents != after.subagents;
         let target = self.published.pi_delegation.as_ref();
         let unavailable = target.filter(|target| target.unavailable.is_some());
@@ -498,14 +542,14 @@ impl InstalledAgent<'_, '_> {
             let held_delegates = list_differs && on_disk.subagents == recorded.subagents;
             let removed_delegates = on_disk.subagents.as_ref().is_none_or(Vec::is_empty)
                 && recorded.subagents.is_some();
-            let mut generated = Vec::new();
-            if legacy {
-                generated.extend_from_slice(crate::render::agent::pi::LEGACY_IMPLICIT_DENIES);
+            // The current renderer's empty delegate list accounts for this
+            // deny while the caller is held. Older denies can match a
+            // publisher's deny byte for byte, and a transfer can change
+            // the commit in the lock without changing the installed file.
+            if !legacy && held_delegates && recorded.subagents.is_none() {
+                on_disk
+                    .forget_generated_denies(&recorded, &[crate::render::agent::pi::DELEGATE_TOOL]);
             }
-            if held_delegates && recorded.subagents.is_none() {
-                generated.push(crate::render::agent::pi::DELEGATE_TOOL);
-            }
-            on_disk.forget_generated_denies(&recorded, &generated);
             if !list_differs || held_delegates || removed_delegates {
                 return Ok(Some(recorded));
             }
@@ -522,12 +566,9 @@ impl InstalledAgent<'_, '_> {
             ),
             None => "the recorded Pi delegation after its effective list changed. Restore the previous Pi delegate settings or files".to_owned(),
         };
-        Err(CoreError::ForkWidensAccess {
-            name: crate::names::shown(self.of.name),
-            problem: format!(
-                "{problem}, run `kendex apply` without discarding this agent's edits, and then try again"
-            ),
-        })
+        Err(format!(
+            "{problem}, run `kendex apply` without discarding this agent's edits, and then try again"
+        ))
     }
 }
 
@@ -542,7 +583,7 @@ fn source_form(
     published: &[u8],
     edited: &str,
     name: &str,
-    wrappers: &[Option<(String, String)>],
+    wrappers: &Wrappers,
     paths: BodyPaths<'_>,
 ) -> Result<Vec<u8>> {
     let refused = |problem: String| CoreError::ForkNameUnusable {
@@ -574,27 +615,75 @@ fn source_form(
 /// holds. Everything else is the person's text and stays byte-for-byte as
 /// the rendered harness said it, including that harness's vocabulary and
 /// any line of theirs that reads like a banner.
-fn prose(body: &str, wrappers: &[Option<(String, String)>]) -> String {
+fn prose(body: &str, wrappers: &Wrappers) -> String {
     // The renderer writes LF; compare each edge in the saved convention
     // while retaining slices of the original text for the person's body.
-    let as_saved = |edge: &String| match crlf(body) {
+    let as_saved = |edge: &str| match crlf(body) {
         true => edge.replace('\n', "\r\n"),
-        false => edge.clone(),
+        false => edge.to_owned(),
     };
     // Each edge can still have the verbatim instruction whitespace an
     // earlier rendering wrote. Match either complete wrapper, never a
     // whitespace-normalized version of the person's edited section.
     let kept = wrappers
+        .edges
         .iter()
         .flatten()
-        .find_map(|(before, _)| body.strip_prefix(as_saved(before).as_str()))
+        .find_map(|(before, _)| {
+            let rest = body.strip_prefix(as_saved(before).as_str())?;
+            let authored_edge = before.trim_start_matches('\n');
+            let edge = Boundary::Start;
+            let authored = edge.copies(&wrappers.authored, &authored_edge.replace("\r\n", "\n"));
+            Some(
+                if authored > 0 && authored > edge.copies(rest, &as_saved(authored_edge)) {
+                    body
+                } else {
+                    rest
+                },
+            )
+        })
         .unwrap_or(body);
     let kept = wrappers
+        .edges
         .iter()
         .flatten()
-        .find_map(|(_, after)| kept.strip_suffix(as_saved(after).as_str()))
+        .find_map(|(_, after)| {
+            let rest = kept.strip_suffix(as_saved(after).as_str())?;
+            let authored_edge = after.trim_end_matches('\n');
+            let edge = Boundary::End;
+            let authored = edge.copies(&wrappers.authored, &authored_edge.replace("\r\n", "\n"));
+            Some(
+                if authored > 0 && authored > edge.copies(rest, &as_saved(authored_edge)) {
+                    kept
+                } else {
+                    rest
+                },
+            )
+        })
         .unwrap_or(kept);
     format!("{}\n", kept.trim_start_matches('\n').trim_end())
+}
+
+enum Boundary {
+    Start,
+    End,
+}
+
+impl Boundary {
+    fn copies(&self, mut body: &str, edge: &str) -> usize {
+        if edge.is_empty() {
+            return 0;
+        }
+        let mut copies = 0;
+        while let Some(rest) = match self {
+            Self::Start => body.strip_prefix(edge),
+            Self::End => body.strip_suffix(edge),
+        } {
+            body = rest;
+            copies += 1;
+        }
+        copies
+    }
 }
 
 /// Whether this document ends its lines CRLF, read off the first line
@@ -617,40 +706,9 @@ struct Around<'a> {
     hooks: Vec<&'a crate::manifest::CustomHook>,
 }
 
-fn capture_wrappers(
-    of: &ForkOf,
-    publisher: &SourceAgent,
-    around: &Around,
-    recorded: Option<&RecordedRender<'_>>,
-) -> std::result::Result<[Option<(String, String)>; 4], String> {
-    let legacy = recorded.filter(|recorded| recorded.legacy);
-    Ok([
-        match legacy {
-            Some(recorded) => wrapper(of.scope, publisher, of.harness, &recorded.around)?,
-            None => None,
-        },
-        wrapper(
-            of.scope,
-            publisher,
-            of.harness,
-            &verbatim_instructions(of, around),
-        )?,
-        wrapper(of.scope, publisher, of.harness, around)?,
-        // If the person edited the launch paragraph itself, its text
-        // stays. The separately proved banner can still come off.
-        match legacy {
-            Some(recorded) => wrapper(
-                of.scope,
-                publisher,
-                of.harness,
-                &Around {
-                    launch: None,
-                    ..recorded.around.clone()
-                },
-            )?,
-            None => None,
-        },
-    ])
+struct Wrappers {
+    edges: [Option<(String, String)>; 2],
+    authored: String,
 }
 
 fn verbatim_instructions<'a>(of: &ForkOf, around: &Around<'a>) -> Around<'a> {

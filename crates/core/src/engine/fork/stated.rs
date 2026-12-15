@@ -13,6 +13,7 @@ use crate::render::permission::{Access, Widened};
 /// The one value an override can state that means "no effort at all": the
 /// renderers filter it out rather than writing it.
 const NO_EFFORT: &str = "none";
+pub(super) const LEGACY_CLAUDE_QUESTION_DENY: &str = "AskUserQuestion";
 
 pub(super) fn carry_settings(
     harness: HarnessId,
@@ -52,16 +53,13 @@ pub(super) fn carry_settings(
     if clears_color {
         edits.color = Some(String::new());
     }
-    if harness == HarnessId::Pi
-        && on_disk.frontmatter
-        && let Some(recorded) = recorded
-    {
-        let pane = on_disk.pane.unwrap_or(false);
-        let previous = recorded.pane.unwrap_or(false);
-        if pane != previous {
-            edits.pane = Some(pane);
-        }
-    }
+    edits.pane = match on_disk.pane {
+        Pane::Other => return Err("the pane setting its Pi file states. Keep a copy of the edits and use a boolean `pane` setting".to_string()),
+        Pane::Alias(value) => Some(value),
+        Pane::Native(false) => Some(false),
+        Pane::Native(true) => recorded.filter(|old| !old.pane.enabled()).map(|_| true),
+        Pane::Omitted => recorded.filter(|old| on_disk.frontmatter && old.pane.enabled()).map(|_| false),
+    };
     Ok(edits)
 }
 
@@ -144,10 +142,81 @@ pub(super) struct Stated {
     isolation: Option<String>,
     memory: Option<String>,
     background: Option<bool>,
-    pane: Option<bool>,
+    pane: Pane,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Pane {
+    #[default]
+    Omitted,
+    Native(bool),
+    Alias(bool),
+    Other,
+}
+
+impl Pane {
+    fn enabled(&self) -> bool {
+        matches!(self, Self::Native(true) | Self::Alias(true))
+    }
+
+    fn from_pi(map: &crate::frontmatter::Map) -> Self {
+        use crate::frontmatter::Value;
+        // pi-agents-tmux's agents.ts reads pane ?? persistentPane, then
+        // normalizes booleans and strings. This reader erases YAML scalar
+        // types, so it cannot tell numeric 1 from the string "1".
+        let value = match map.get("pane") {
+            None | Some(Value::Null) => map.get("persistentPane"),
+            Some(value) => {
+                return match value
+                    .as_str()
+                    .map(|word| word.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("true") => Self::Native(true),
+                    Some("false") => Self::Native(false),
+                    word => Self::alias(word),
+                };
+            }
+        };
+        match value {
+            None | Some(Value::Null) => Self::Omitted,
+            Some(value) => Self::alias(
+                value
+                    .as_str()
+                    .map(|word| word.trim().to_ascii_lowercase())
+                    .as_deref(),
+            ),
+        }
+    }
+
+    fn alias(word: Option<&str>) -> Self {
+        match word {
+            Some("true" | "yes" | "pane") => Self::Alias(true),
+            Some("false" | "no" | "0") => Self::Alias(false),
+            _ => Self::Other,
+        }
+    }
 }
 
 impl Stated {
+    pub(super) fn has_legacy_deny(&self, harness: HarnessId) -> bool {
+        let old = match harness {
+            HarnessId::Claude => &[LEGACY_CLAUDE_QUESTION_DENY][..],
+            HarnessId::Pi => crate::render::agent::pi::LEGACY_IMPLICIT_DENIES,
+            HarnessId::Gemini
+            | HarnessId::Antigravity
+            | HarnessId::Codex
+            | HarnessId::Copilot
+            | HarnessId::Cursor
+            | HarnessId::Opencode => &[],
+        };
+        self.access.deny.iter().any(|tool| {
+            let tool = crate::render::permission::normalize(tool);
+            old.iter()
+                .any(|name| crate::render::permission::normalize(name) == tool)
+        })
+    }
+
     pub(super) fn forget_generated_denies(&mut self, recorded: &Self, generated: &[&str]) {
         for tool in generated {
             if recorded.access.deny.iter().any(|deny| deny == tool)
@@ -208,7 +277,11 @@ pub(super) fn stated(harness: HarnessId, text: &str) -> std::result::Result<Stat
         isolation: scalar("isolation"),
         memory: scalar("memory"),
         background: scalar("background").and_then(|value| value.parse().ok()),
-        pane: scalar("pane").and_then(|value| value.parse().ok()),
+        pane: if harness == HarnessId::Pi {
+            Pane::from_pi(&parsed.map)
+        } else {
+            Pane::Omitted
+        },
     })
 }
 
@@ -304,7 +377,7 @@ fn carries(harness: HarnessId, key: &str) -> bool {
             HarnessId::Claude,
             "color" | "effort" | "model" | "isolation" | "memory" | "background"
         ) | (HarnessId::Gemini | HarnessId::Antigravity, "model")
-            | (HarnessId::Pi, "color" | "effort" | "pane")
+            | (HarnessId::Pi, "color" | "effort")
     )
 }
 

@@ -432,18 +432,18 @@ fn a_held_pi_caller_can_fork_after_its_only_delegate_is_enabled() {
 #[allow(clippy::unwrap_used)]
 fn a_claude_fork_distinguishes_the_recorded_role_deny_from_authored_denies() {
     for (catalog, kept) in [
-        ("", "disallowedTools: Agent"),
+        ("", None),
         (
             "[role-policy.claude.reviewer]\ndeny-tools = ['AskUserQuestion']\n",
-            "disallowedTools: Agent, AskUserQuestion",
+            Some("disallowedTools: Agent, AskUserQuestion"),
         ),
         (
             "[agent-frontmatter.claude.rev]\ndeny-tools = ['question']\n",
-            "disallowedTools: Agent, AskUserQuestion",
+            Some("disallowedTools: Agent, AskUserQuestion"),
         ),
     ] {
         let harness = HarnessId::Claude;
-        let w = local_agent_world(
+        let w = agent_world(
             "'claude'",
             "---\nname: rev\ndescription: agent rev\nmodel: inherit\nrole: reviewer\n---\nUpstream body.\n",
             catalog,
@@ -466,6 +466,14 @@ fn a_claude_fork_distinguishes_the_recorded_role_deny_from_authored_denies() {
             Err(CoreError::ForkWidensAccess { .. })
         ));
         fs::write(&file, edited).unwrap();
+        let Some(kept) = kept else {
+            let saved = fs::read_to_string(&file).unwrap();
+            let refused = try_fork().unwrap_err();
+            assert!(matches!(refused, CoreError::ForkWidensAccess { name, .. } if name == "rev"));
+            assert_eq!(fs::read_to_string(&file).unwrap(), saved);
+            assert!(!captured(&w, "rev").exists());
+            continue;
+        };
         apply::execute(&w.env, &try_fork().unwrap()).unwrap();
         resettle(&w);
         edit_line(
@@ -486,7 +494,7 @@ fn a_claude_fork_distinguishes_the_recorded_role_deny_from_authored_denies() {
 
 #[test]
 #[allow(clippy::unwrap_used)]
-fn a_pi_fork_releases_only_the_recorded_legacy_implicit_denies() {
+fn a_pi_fork_keeps_authored_legacy_denies_and_carries_delegate_edits() {
     for remove_delegates in [false, true] {
         assert_legacy_pi_fork(remove_delegates);
     }
@@ -497,13 +505,13 @@ fn assert_legacy_pi_fork(remove_delegates: bool) {
     let w = agent_world_with_delegates(
         "\"pi\"",
         "---\nname: rev\ndescription: agent rev\nmodel: standard\nrole: planner\n---\nUpstream body.\n",
-        "[role-policy]\n[agent-frontmatter.pi.rev]\nallowed-subagents = ['scout', 'absent']\ndeny-tools = ['bash', 'stop-subagent']\n",
+        "[role-policy]\n[agent-frontmatter.pi.rev]\nallowed-subagents = ['scout', 'absent']\ndeny-tools = ['subagent', 'get_subagent_result', 'steer_subagent', 'stop-subagent', 'bash']\n",
         "[agent-launch-instructions]\nrev = 'Read the brief first.'\n",
         &["scout"],
     );
     let caller = rendered(&w, HarnessId::Pi, "rev");
     let rendered = fs::read_to_string(&caller).unwrap();
-    let current = "deny-tools: bash, stop-subagent";
+    let current = "deny-tools: subagent, get_subagent_result, steer_subagent, stop-subagent, bash";
     let previous = "deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, bash";
     assert_eq!(deny_line(&rendered, "deny-tools:"), current);
     assert_eq!(deny_line(&rendered, "pane:"), "");
@@ -550,7 +558,7 @@ fn assert_legacy_pi_fork(remove_delegates: bool) {
         assert_eq!(deny_line(&settled, "allowed-subagents:"), "");
         assert_eq!(
             deny_line(&settled, "deny-tools:"),
-            "deny-tools: delegate_subagent, bash, stop-subagent"
+            "deny-tools: delegate_subagent, subagent, get_subagent_result, steer_subagent, stop-subagent, bash"
         );
     } else {
         assert_eq!(
@@ -598,6 +606,78 @@ fn a_pi_fork_keeps_the_declared_pane_when_the_old_render_cannot_be_verified() {
     let settled = fs::read_to_string(&file).unwrap();
     assert!(settled.contains("My body."), "{settled}");
     assert_eq!(deny_line(&settled, "pane:"), "pane: true");
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_legacy_fork_keeps_a_deny_whose_mutable_catalog_provenance_is_unproved() {
+    for (harness, before, after, source, header) in [
+        (
+            HarnessId::Claude,
+            "[role-policy.claude.reviewer]\ndeny-tools = ['AskUserQuestion']\n",
+            "",
+            "---\nname: rev\ndescription: agent rev\nrole: reviewer\nmodel: inherit\n---\nUpstream body.\n",
+            "model: inherit\nbackground: true\ndisallowedTools: Agent, AskUserQuestion\n",
+        ),
+        (
+            HarnessId::Pi,
+            "[role-policy]\n[agent-frontmatter.pi.rev]\ndeny-tools = ['stop-subagent']\n",
+            "[role-policy]\n",
+            "---\nname: rev\ndescription: agent rev\nrole: planner\nmodel: standard\n---\nUpstream body.\n",
+            "deny-tools: subagent, get_subagent_result, steer_subagent, stop_subagent, delegate_subagent\nmodel: standard\npane: true\n",
+        ),
+    ] {
+        let w = local_agent_world(&format!("'{}'", harness.name()), source, before, "");
+        let file = rendered(&w, harness, "rev");
+        fs::write(&file, format!("---\nname: rev\ndescription: \"agent rev\"\n{header}---\n\n{BANNER}\n\nUpstream body.\n")).unwrap();
+        record_previous_agent_render(&w, &file, harness);
+        edit_body(&file);
+        fs::write(w.upstream.join("kendex.toml"), after).unwrap();
+        let edited = fs::read_to_string(&file).unwrap();
+        let manifest = manifest_text(&w);
+        let refused = fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", harness).unwrap_err();
+        assert!(
+            matches!(refused, CoreError::ForkWidensAccess { .. }),
+            "{refused:?}"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+        assert_eq!(manifest_text(&w), manifest);
+        assert!(!captured(&w, "rev").exists());
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_pi_fork_preserves_the_meaning_of_a_native_pane_edit() {
+    let harness = HarnessId::Pi;
+    for (spelling, representable) in [
+        ("pane: \"yes\"", true),
+        ("persistentPane: true", true),
+        ("pane: 1", false),
+    ] {
+        let w = local_agent_world(
+            "'pi'",
+            ROLELESS,
+            "",
+            "[agent-frontmatter.pi.rev]\npane = true\n",
+        );
+        let file = rendered(&w, harness, "rev");
+        edit_body(&file);
+        edit_line(&file, "pane: true", spelling);
+        let edited = fs::read_to_string(&file).unwrap();
+        let plan = fork::fork(&w.env, &w.scope, ItemKind::Agent, "rev", harness);
+        if representable {
+            apply::execute(&w.env, &plan.unwrap()).unwrap();
+            resettle(&w);
+            let settled = fs::read_to_string(&file).unwrap();
+            assert!(settled.contains("My body."), "{settled}");
+            assert_eq!(deny_line(&settled, "pane:"), "pane: true");
+        } else {
+            assert!(matches!(plan, Err(CoreError::ForkWidensAccess { .. })));
+            assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+            assert!(!captured(&w, "rev").exists());
+        }
+    }
 }
 
 #[test]
