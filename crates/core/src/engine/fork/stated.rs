@@ -20,8 +20,9 @@ pub(super) fn carry_settings(
     on_disk: &Stated,
     after: &Stated,
     recorded: Option<&Stated>,
+    exact_denies: bool,
 ) -> Result<FrontmatterOverrides, String> {
-    if let Some(problem) = dropped(on_disk, after, harness) {
+    if let Some(problem) = dropped(on_disk, after, harness, exact_denies) {
         return Err(problem);
     }
     let clears_color = harness == HarnessId::Pi
@@ -74,20 +75,33 @@ pub(super) fn carry_settings(
 /// fork's side is generated here from what it will actually hold, so the
 /// harness's own deny rules — Claude's fleet denies, Pi's delegation set —
 /// count on both sides and never read as a difference.
-fn dropped(on_disk: &Stated, after: &Stated, harness: HarnessId) -> Option<String> {
-    let given_back = match after.access.widened_over(&on_disk.access) {
+fn dropped(
+    on_disk: &Stated,
+    after: &Stated,
+    harness: HarnessId,
+    exact_denies: bool,
+) -> Option<String> {
+    let given_back = match (after.access.widened_over(&on_disk.access), exact_denies) {
         // The file states an allowlist and the fork would state none, so
         // what comes back is every tool the harness offers — a set no
         // reading of either file can name.
-        Widened::PastAnAllowlist(kept) => {
+        (Widened::PastAnAllowlist(kept), _) => {
             return Some(format!(
                 "the tool allowlist its {} file states: {}",
                 harness.display_name(),
                 kept.join(", ")
             ));
         }
-        Widened::Tools(tools) => tools,
-        Widened::No => Vec::new(),
+        (Widened::Tools(tools), false) => tools,
+        (Widened::No, false) => Vec::new(),
+        // Pi can distinguish names the shared access comparison folds together.
+        (Widened::No | Widened::Tools(_), true) => on_disk
+            .access
+            .deny
+            .iter()
+            .filter(|tool| !after.access.deny.contains(tool))
+            .cloned()
+            .collect(),
     };
     // A hook the person put in the file gates tool use from inside it, and
     // no override table holds one — a hook is a `[[custom-hooks]]` entry
@@ -204,15 +218,21 @@ impl Pane {
 impl Stated {
     // Matching the old render cannot establish who authored a deny.
     // Keep it if the edit still states it with the same spelling.
-    pub(super) fn retained_denies(&self, recorded: &Self) -> Option<Vec<String>> {
-        let retained: Vec<_> = self
-            .access
-            .deny
-            .iter()
-            .filter(|tool| recorded.access.deny.contains(tool))
-            .cloned()
-            .collect();
-        (!retained.is_empty()).then_some(retained)
+    pub(super) fn retained_deny_overrides(&self, recorded: Option<&Self>) -> FrontmatterOverrides {
+        let deny_tools = recorded
+            .map(|recorded| {
+                self.access
+                    .deny
+                    .iter()
+                    .filter(|tool| recorded.access.deny.contains(tool))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .filter(|denies| !denies.is_empty());
+        FrontmatterOverrides {
+            deny_tools,
+            ..FrontmatterOverrides::default()
+        }
     }
 
     pub(super) fn has_legacy_deny(&self, harness: HarnessId) -> bool {

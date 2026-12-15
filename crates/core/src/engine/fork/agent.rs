@@ -77,13 +77,11 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
         ))
     })?;
     let recorded = record.recognize(&around, &on_disk);
-    let retained = FrontmatterOverrides {
-        deny_tools: recorded
-            .as_ref()
-            .filter(|recorded| recorded.version == RenderVersion::PreviousPiDefaults)
-            .and_then(|recorded| on_disk.retained_denies(&recorded.stated)),
-        ..FrontmatterOverrides::default()
-    };
+    let previous_pi = recorded
+        .as_ref()
+        .filter(|recorded| recorded.version == RenderVersion::PreviousPiDefaults);
+    let exact_denies = previous_pi.is_some();
+    let retained = on_disk.retained_deny_overrides(previous_pi.map(|recorded| &recorded.stated));
     let wrappers = record
         .capture_wrappers(&around, recorded.as_ref())
         .map_err(&render_refused)?;
@@ -126,8 +124,8 @@ pub(super) fn capture_agent(of: &ForkOf, edited: &Path) -> Result<CapturedAgent>
     } else {
         recorded.map(|render| render.stated)
     };
-    let changed =
-        carry_settings(harness, &on_disk, &after, recorded.as_ref()).map_err(settings_refused)?;
+    let changed = carry_settings(harness, &on_disk, &after, recorded.as_ref(), exact_denies)
+        .map_err(settings_refused)?;
     let changed = merge_overrides(Some(&retained), Some(&changed));
     let carry = published
         .carry
@@ -542,6 +540,7 @@ impl InstalledAgent<'_, '_> {
         if self.published.legacy_pi_reviewer_rule {
             around.overrides.role_deny_tools =
                 Some(vec!["question".to_owned(), "tasks_write".to_owned()]);
+            self.restore_legacy_model(around)?;
             return Some(());
         }
         if self.published.agent.role == Some(Role::Planner) && self.restore_legacy_model(around)? {
