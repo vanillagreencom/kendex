@@ -363,7 +363,7 @@ The overseer's runtime close ([lane-reach.md § Lane close](lane-reach.md#lane-c
 
 Each answer:
 
-- `lane-live state=[STATE]`: the close ends no live lane.
+- `lane-live state=[STATE]`: the close ends no live lane. To end a live lane whose phase is done while its item stays open, use `close-owned-resources` with the `ended` ground ([lane-reach.md § Stated grounds](lane-reach.md#stated-grounds)).
 - `unconfirmed`: the close left something standing, named in `.result.observation`, and its intent stays open. Correct the cause and run the same close again.
 - `ask-unanswered`: the lane waits in `lane-mail ask` for an answer.
   - A hosted lane's close refuses with the `ask=` it found.
