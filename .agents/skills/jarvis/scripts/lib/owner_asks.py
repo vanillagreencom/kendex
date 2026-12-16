@@ -163,13 +163,23 @@ root_failure() {
 seen=()
 probed=()
 read_timing() {
-  local root=${2:-}
+  local root=${2:-} stamp
+  if [ "$timing_clock" = uptime ]; then
+    IFS=' ' read -r stamp _ 2>/dev/null </proc/uptime || stamp=
+  else
+    stamp="$(python3 -I -c 'import time; print("%.9f" % time.clock_gettime(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)))' 2>/dev/null)" || stamp=
+  fi
   root=${root//%/%25}
   root=${root//$'\n'/%0A}
   root=${root//$'\r'/%0D}
-  printf '%s%s %s %s\n' "$timing_prefix" "$1" "${3:--}" "$root" >&2
+  printf '%s%s %s %s %s\n' "$timing_prefix" "$1" "${stamp:--}" "${3:--}" "$root" >&2 || :
 }
-if [ "${collection_timing:-false}" = true ]; then read_timing roots-start; fi
+if [ "${collection_timing:-false}" = true ]; then
+  # Keep one host clock for the whole batch, even if a later timing read fails.
+  timing_clock=python
+  if [ -r /proc/uptime ]; then timing_clock=uptime; fi
+  read_timing roots-start
+fi
 for root in "$@"; do
   probe=false
   if [ "${probe_count:-0}" -gt 0 ]; then
@@ -598,45 +608,54 @@ class CollectionTrace(DeliveryTrace):
         super().__init__()
         self.deadline = deadline
         self.mailbox_reads = []
+        self.root_scans = []
+        self.failure_timing = None
 
     def offset(self, stamp):
         return None if stamp is None else round(stamp - self.started, 6)
 
-    def record_mailboxes(self, destination, marks, ended):
+    @staticmethod
+    def seconds(start, end):
+        return round(end - start, 6) if start is not None and end is not None and end >= start else None
+
+    def record_mailboxes(self, destination, marks):
         # Stderr is observed independently of the ordered stdout frames. A
         # finished worker may still be waiting behind another mailbox's output.
         phases = marks.pop("", {})
         with self.lock:
             if "roots-start" in phases:
-                start, _ = phases["roots-start"]
-                finish, _ = phases.get("roots-end", (ended, None))
-                self.steps.append(("resolve-mailbox-roots", destination, min(start, ended), min(finish, ended), self.deadline))
+                received, start, _ = phases["roots-start"]
+                _, finish, _ = phases.get("roots-end", (None, None, None))
+                self.root_scans.append({"step": "resolve-mailbox-roots", "destination": destination,
+                                        "start_s": self.offset(received), "seconds": self.seconds(start, finish)})
             for root, times in marks.items():
                 if "start" not in times:
                     continue
-                start, _ = times["start"]
-                finish, status = times.get("finish", (ended, None))
-                output = times.get("output")
-                self.mailbox_reads.append({"destination": destination, "root": root, "start_s": self.offset(min(start, ended)),
-                                           "seconds": round(min(finish, ended) - min(start, ended), 6), "exit_status": status,
-                                           "output_s": self.offset(min(output[0], ended)) if output else None})
+                received, start, _ = times["start"]
+                _, finish, status = times.get("finish", (None, None, None))
+                output_received, output, _ = times.get("output", (None, None, None))
+                self.mailbox_reads.append({"destination": destination, "root": root, "start_received_s": self.offset(received),
+                                           "seconds": self.seconds(start, finish), "exit_status": status,
+                                           "output_received_s": self.offset(output_received), "output_wait_s": self.seconds(finish, output)})
 
-    def results(self, failures):
+    def results(self, failures, all_failed):
         steps = [(step, dest, start, end) for step, dest, start, end, _ in self.steps]
         for dest, phases, ended, _ in self.ssh_reads:
             steps.extend((step, dest, start, end) for step, start, end in mailbox_phases(phases, ended))
-        record = {"deadline_s": self.offset(self.deadline), "duration_s": self.offset(time.monotonic()),
-                  "steps": [{"step": step, "destination": dest, "start_s": self.offset(start), "seconds": round(end - start, 6)}
-                            for step, dest, start, end in sorted(steps, key=lambda row: row[2])],
-                  "mailboxes": sorted(self.mailbox_reads, key=lambda row: row["start_s"])}
-        if failures:
-            for destination, error in failures:
-                if error.diagnostic is None:
-                    error.diagnostic = dict(watch.failure("owner-asks-read", error).record, destination=destination)
-                error.diagnostic["read_timing"] = record
+        phases = [{"step": step, "destination": dest, "start_s": self.offset(start), "seconds": round(end - start, 6)}
+                  for step, dest, start, end in steps] + self.root_scans
+        operation = "owner-asks-read-timing"
+        record = redacted({"deadline_s": self.offset(self.deadline), "duration_s": self.offset(time.monotonic()),
+                           "steps": sorted(phases, key=lambda row: row["start_s"]),
+                           "mailboxes": sorted(self.mailbox_reads, key=lambda row: row["start_received_s"])}, operation)
+        if all_failed:
+            destination, error = failures[0]
+            error.diagnostic = {"destination": destination, **(error.diagnostic or watch.failure("owner-asks-read", error).record),
+                                "read_timing": record}
+        elif failures:
+            self.failure_timing = record
         else:
-            operation = "owner-asks-read-timing"
-            print("jarvis-session: " + operation + "=" + encoded(redacted(record, operation)), file=sys.stderr)
+            print("jarvis-session: " + operation + "=" + encoded(record), file=sys.stderr)
 
 
 def source_failure(operation, destination, error, *, mailbox_read=False):
@@ -699,12 +718,13 @@ def timed_mailbox_read(argv, data, operation, timeout, *, trace=None, destinatio
                     if phase is not None and "mailbox-read" not in phases:
                         phases.setdefault(phase, time.monotonic())
                     if isinstance(trace, CollectionTrace) and line.startswith(READ_TIMING_PREFIX):
-                        fields = line[len(READ_TIMING_PREFIX):].split(" ", 2)
-                        if len(fields) == 3:
-                            step, status, root = fields
+                        fields = line[len(READ_TIMING_PREFIX):].split(" ", 3)
+                        if len(fields) == 4:
+                            step, stamp, status, root = fields
                             root = root.replace("%0D", "\r").replace("%0A", "\n").replace("%25", "%")
+                            stamp = float(stamp) if re.fullmatch(r"[0-9]{1,16}(\.[0-9]{1,12})?", stamp) else None
                             status = int(status) if re.fullmatch("[0-9]{1,3}", status) else None
-                            marks.setdefault(root, {})[step] = (time.monotonic(), status)
+                            marks.setdefault(root, {})[step] = (time.monotonic(), stamp, status)
 
         with ThreadPoolExecutor(max_workers=1) as observer:
             watching = observer.submit(observe)
@@ -725,7 +745,7 @@ def timed_mailbox_read(argv, data, operation, timeout, *, trace=None, destinatio
         if trace is not None:
             trace.record_ssh(destination, phases, end, deadline)
             if isinstance(trace, CollectionTrace):
-                trace.record_mailboxes(destination, marks, end)
+                trace.record_mailboxes(destination, marks)
         stderr.seek(0)
         result.stderr = "\n".join(line for line in stderr.read().split("\n")
                                   if read_phase(line) is None and not line.startswith(READ_TIMING_PREFIX))
@@ -1317,9 +1337,10 @@ class Sources:
                     for error, own in unread:
                         failures.append((target.key, error))
                         home_unread |= own
+        all_failed = failed_reads == len(targets)
         if isinstance(self.trace, CollectionTrace):
-            self.trace.results(failures)
-        if failed_reads == len(targets):
+            self.trace.results(failures, all_failed)
+        if all_failed:
             for destination, error in failures[1:]:
                 diagnostic(error, "owner-asks-read", destination=destination)
             raise failures[0][1]
@@ -2450,7 +2471,11 @@ class OwnerAsks:
                 state["pageSnapshots"] = retained
                 self.session.write(state)
         if report_failures:
-            for failure in failures:
+            trace = getattr(self.sources, "trace", None)
+            for index, failure in enumerate(failures, 1):
+                if index == len(failures) and isinstance(trace, CollectionTrace) and trace.failure_timing is not None:
+                    failure = dict(failure, read_timing=trace.failure_timing)
+                    trace.failure_timing = None
                 print_diagnostic(failure)
         return page
 

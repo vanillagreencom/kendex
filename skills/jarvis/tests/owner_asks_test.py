@@ -1166,7 +1166,7 @@ class PublicOwnerAsks(MailWorld):
         timing, = [json.loads(line.removeprefix(prefix)) for line in result.stderr.splitlines() if line.startswith(prefix)]
         mailbox, = timing["mailboxes"]
         self.assertEqual((mailbox["destination"], mailbox["root"], mailbox["exit_status"]), ("local", str(self.home), 0))
-        self.assertLessEqual(mailbox["start_s"], mailbox["output_s"])
+        self.assertLessEqual(mailbox["start_received_s"], mailbox["output_received_s"])
         self.assertGreaterEqual(mailbox["seconds"], 0)
         result, document = self.run_cli("render")
         self.assertEqual((result.returncode, document["revision"], document["rows"]), (0, page["revision"], []))
@@ -1327,18 +1327,48 @@ class PublicOwnerAsks(MailWorld):
         self.register(registry, origin, other)
         for root in (origin, other):
             (root / "tmp/lane-mail/overseer/to-overseer.jsonl").mkdir(parents=True)
-        result, page = self.run_cli()
+        result, page = self.run_cli("render")
         self.assertEqual((result.returncode, page.get("activeCount")), (0, 0), result.stderr)
-        records = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
-                   if line.startswith("jarvis-session: owner-asks-failure=")]
+        prefix = "jarvis-session: owner-asks-failure="
+
+        def failures(result):
+            return [json.loads(line.removeprefix(prefix)) for line in result.stderr.splitlines() if line.startswith(prefix)]
+
+        records = failures(result)
         self.assertEqual([record["root"] for record in records], list(map(str, (origin, other))))
         self.assertEqual(len(page["unread"]), 2)
+        self.assertEqual(sum("read_timing" in record for record in records), 1)
+        with patch.dict(os.environ, {"XDG_STATE_HOME": self.env["XDG_STATE_HOME"]}):
+            state = Session(str(self.home), env=self.env).path.with_name("owner-asks.json")
+        self.assertNotIn('"read_timing"', state.read_text())
+        warm, cached = self.run_cli("render")
+        self.assertEqual((warm.returncode, cached), (0, page), warm.stderr)
+        self.assertEqual(failures(warm), [{key: value for key, value in record.items() if key != "read_timing"}
+                                         for record in records])
         (self.home / "tmp/lane-mail/overseer/to-overseer.jsonl").mkdir(parents=True)
         result, error = self.run_cli()
         self.assertEqual((result.returncode, error.get("kind")), (1, "unavailable"), result.stderr)
-        records = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
-                   if line.startswith("jarvis-session: owner-asks-failure=")]
+        records = failures(result)
         self.assertCountEqual([record["root"] for record in records], list(map(str, (self.home, origin, other))))
+        self.assertEqual(sum("read_timing" in record for record in records), 1)
+
+    def test_mailbox_worker_duration_survives_buffered_ssh_stderr(self):
+        origin, _ = self.remote_origin("buffered")
+        self.mail(origin, "ask", "Read after a hold?", "--to", "owner", "--options", "yes,no", "--reserved")
+        self.env.update(BUFFERED_ROOT=str(origin), BUFFERED_STDERR=str(self.root / "ssh.stderr"))
+        self.ssh('#!' + BASH + '\n'
+                 'if [ "$2" = "kendex project list --json" ]; then exec cat "$REMOTE_REGISTRY"; fi\n'
+                 'status=0\n"$BASH" -c "$2" 2>"$BUFFERED_STDERR" || status=$?\n'
+                 'cat "$BUFFERED_STDERR" >&2\nexit "$status"\n')
+        self.executable("jq", '#!/bin/sh\n'
+                        'if [ "$1 $2 $3" = "-cn --arg root" ] && [ "$4" = "$BUFFERED_ROOT" ] && [ "$5" = --rawfile ]; then\n'
+                        '  sleep 0.5\nfi\nexec ' + shlex.quote(shutil.which("jq")) + ' "$@"\n')
+        result, page = self.run_cli()
+        self.assertEqual((result.returncode, [row["what"] for row in page["rows"]]), (0, ["Read after a hold?"]), result.stderr)
+        prefix = "jarvis-session: owner-asks-read-timing="
+        timing, = [json.loads(line.removeprefix(prefix)) for line in result.stderr.splitlines() if line.startswith(prefix)]
+        mark, = [row for row in timing["mailboxes"] if row["root"] == str(origin)]
+        self.assertGreaterEqual(mark["seconds"], 0.4)
 
     def test_deadline_preserves_complete_mailbox_frames(self):
         first, registry = self.remote_origin("first")
@@ -1364,15 +1394,15 @@ class PublicOwnerAsks(MailWorld):
         self.assertEqual([(record["root"], record["key"][1:]) for record in records],
                          [(str(held), ["refusal", "lock-failed"]), (str(late), ["timeout", "None"]),
                           (str(finished), ["timeout", "None"])])
-        timing = records[-1]["read_timing"]
+        timing, = [record["read_timing"] for record in records if "read_timing" in record]
         remote = {mark["root"]: mark for mark in timing["mailboxes"] if mark["destination"] == "ssh:fixture"}
         self.assertEqual(set(remote), set(map(str, (first, held, late, finished))))
         self.assertIn(("ssh:fixture", "resolve-mailbox-roots"), {(step["destination"], step["step"]) for step in timing["steps"]})
         self.assertEqual((remote[str(first)]["exit_status"], remote[str(finished)]["exit_status"]), (0, 0))
-        self.assertIsNotNone(remote[str(first)]["output_s"])
-        self.assertIsNone(remote[str(finished)]["output_s"])
+        self.assertIsNotNone(remote[str(first)]["output_received_s"])
+        self.assertIsNone(remote[str(finished)]["output_received_s"])
         self.assertIsNone(remote[str(late)]["exit_status"])
-        self.assertGreater(remote[str(late)]["seconds"], remote[str(finished)]["seconds"])
+        self.assertIsNone(remote[str(late)]["seconds"])
 
     def test_public_read_verbs_return_the_same_mailbox_deadline_response(self):
         attempts = self.root / "read-attempts"
