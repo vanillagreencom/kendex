@@ -1024,7 +1024,8 @@ class OwnerAsksContract(unittest.TestCase):
                  "PublicOwnerAsks.test_remote_read_answers_alike_under_each_login_shell", "(login='fish')"),
                 ("jarvis/scripts/lib/owner_asks.py", 'phases.setdefault(phase, time.monotonic())', 'phases.setdefault("ssh-start", time.monotonic())',
                  "OwnerAsksContract.test_mailbox_deadline_names_the_last_complete_phase", "(phase='mailbox-read')"),
-                ("jarvis/scripts/lib/owner_asks.py", 'result.stderr = "\\n".join(line for line in stderr.read().split("\\n") if read_phase(line) is None)',
+                ("jarvis/scripts/lib/owner_asks.py", 'result.stderr = "\\n".join(line for line in stderr.read().split("\\n")\n'
+                 '                                  if read_phase(line) is None and not line.startswith(READ_TIMING_PREFIX))',
                  'result.stderr = stderr.read()',
                  "PublicOwnerAsks.test_mailbox_read_names_a_typed_lock_refusal_after_trace_output", None),
                 # The checkout's installed lane-mail, the route a read took
@@ -1161,6 +1162,12 @@ class PublicOwnerAsks(MailWorld):
         result, page = self.run_cli()
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual((page["activeCount"], page["snoozedCount"], page["rows"], page["complete"]), (0, 0, [], True))
+        prefix = "jarvis-session: owner-asks-read-timing="
+        timing, = [json.loads(line.removeprefix(prefix)) for line in result.stderr.splitlines() if line.startswith(prefix)]
+        mailbox, = timing["mailboxes"]
+        self.assertEqual((mailbox["destination"], mailbox["root"], mailbox["exit_status"]), ("local", str(self.home), 0))
+        self.assertLessEqual(mailbox["start_s"], mailbox["output_s"])
+        self.assertGreaterEqual(mailbox["seconds"], 0)
         result, document = self.run_cli("render")
         self.assertEqual((result.returncode, document["revision"], document["rows"]), (0, page["revision"], []))
         help_result = self.command([BASH, LIB.parent / "jarvis-session", "owner-asks", "render", "--help"], self.home)
@@ -1305,12 +1312,13 @@ class PublicOwnerAsks(MailWorld):
         first, registry = self.remote_origin("first")
         held = make_project(self.root / "held")
         late = make_project(self.root / "late", overseer=False)
-        self.register(registry, first, held, late)
+        finished = make_project(self.root / "finished %0A\n", overseer=False)
+        self.register(registry, first, held, late, finished)
         self.mail(first, "ask", "Readable question?", "--to", "owner", "--options", "yes,no", "--reserved")
         self.mail(held, "ask", "Locked question?", "--to", "owner", "--options", "yes,no", "--reserved")
-        self.executable("getconf", "#!/bin/sh\necho 1\n")
-        # Stall the third root's publication after the root-ordered join
-        # has already written the readable and lock-refusal frames.
+        self.executable("getconf", "#!/bin/sh\necho 4\n")
+        # Stall the third worker. The fourth can finish its read, but its
+        # frame waits behind the third in the ordered join.
         self.env.update(LATE_ROOT=str(late), JARVIS_OWNER_ASK_BUDGET="7")
         self.executable("jq", '#!/bin/sh\n'
                         'if [ "$1 $2 $3" = "-cn --arg root" ] && [ "$4" = "$LATE_ROOT" ] && [ "$5" = --rawfile ]; then\n'
@@ -1322,7 +1330,17 @@ class PublicOwnerAsks(MailWorld):
         records = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
                    if line.startswith("jarvis-session: owner-asks-failure=")]
         self.assertEqual([(record["root"], record["key"][1:]) for record in records],
-                         [(str(held), ["refusal", "lock-failed"]), (str(late), ["timeout", "None"])])
+                         [(str(held), ["refusal", "lock-failed"]), (str(late), ["timeout", "None"]),
+                          (str(finished), ["timeout", "None"])])
+        timing = records[-1]["read_timing"]
+        remote = {mark["root"]: mark for mark in timing["mailboxes"] if mark["destination"] == "ssh:fixture"}
+        self.assertEqual(set(remote), set(map(str, (first, held, late, finished))))
+        self.assertIn(("ssh:fixture", "resolve-mailbox-roots"), {(step["destination"], step["step"]) for step in timing["steps"]})
+        self.assertEqual((remote[str(first)]["exit_status"], remote[str(finished)]["exit_status"]), (0, 0))
+        self.assertIsNotNone(remote[str(first)]["output_s"])
+        self.assertIsNone(remote[str(finished)]["output_s"])
+        self.assertIsNone(remote[str(late)]["exit_status"])
+        self.assertGreater(remote[str(late)]["seconds"], remote[str(finished)]["seconds"])
 
     def test_public_read_verbs_return_the_same_mailbox_deadline_response(self):
         attempts = self.root / "read-attempts"
