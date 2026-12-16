@@ -1186,6 +1186,38 @@ class PublicOwnerAsks(MailWorld):
         result, unavailable = self.run_cli("render")
         self.assertEqual((result.returncode, unavailable), (1, error), result.stderr)
 
+    def test_mailbox_compaction_keeps_open_owner_questions_across_roots(self):
+        origin, _ = self.remote_origin("compacted")
+        self.env["ORCH_ARCHIVE_ROOT"] = str(self.root / "archive")
+        self.executable("date", '#!/bin/sh\n'
+                        'if [ "$*" = "-u +%s" ] && [ -n "${MAIL_FIXTURE_EPOCH:-}" ]; then\n'
+                        '  echo "$MAIL_FIXTURE_EPOCH"\n'
+                        'else exec ' + shlex.quote(shutil.which("date")) + ' "$@"; fi\n')
+        with patch.dict(self.env, {"MAIL_FIXTURE_EPOCH": "946684800"}):
+            expired = self.mail(origin, "notice", "Expired notice", "--to", "owner")
+            retained = self.mail(origin, "ask", "Old open question?", "--to", "owner", "--options", "yes,no", "--reserved")
+        self.mail(self.home, "ask", "Home question?", "--to", "owner", "--options", "yes,no", "--reserved")
+        self.assertIn(expired, [row["id"] for row in self.box(origin, "to-overseer")])
+
+        def read():
+            result, page = self.run_cli()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            prefix = "jarvis-session: owner-asks-read-timing="
+            timing, = [json.loads(line.removeprefix(prefix)) for line in result.stderr.splitlines() if line.startswith(prefix)]
+            self.assertCountEqual([(row["destination"], row["root"], row["exit_status"]) for row in timing["mailboxes"]],
+                                  [("local", str(self.home), 0), ("ssh:fixture", str(origin), 0)])
+            return [(row["id"], row["what"], row["state"], row["askedAt"]) for row in page["rows"]]
+
+        before = read()
+        self.assertCountEqual([(what, state) for _, what, state, _ in before],
+                              [("Old open question?", "open"), ("Home question?", "open")])
+        compacted = self.command([LANE_MAIL, "compact", "--item", "overseer", "--root", origin], origin)
+        self.assertEqual(compacted.returncode, 0, compacted.stderr)
+        remaining = [row["id"] for row in self.box(origin, "to-overseer")]
+        self.assertNotIn(expired, remaining)
+        self.assertIn(retained, remaining)
+        self.assertCountEqual(read(), before)
+
     def test_unread_mailbox_keeps_the_open_reserved_ask_in_a_readable_mailbox(self):
         origin = make_project(self.root / "origin")
         unread = make_project(self.root / "unread", overseer=False)
