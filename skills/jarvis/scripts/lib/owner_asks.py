@@ -708,10 +708,33 @@ def unread_warnings(failures, limit=UNREAD_WARNINGS):
         destination = record.get("destination", "Unknown destination")
         step = record.get("phase", operation)
         reason = " ".join(part for part in cause if part != "None")
-        warnings.append(f"{destination} · {step} · {reason}"[:UNREAD_WARNING_CHARS])
-    omitted = len(failures) - len(warnings)
+        warning = f"{destination} · {step} · {reason}"
+        roots = [record["root"]] if "root" in record else record.get("roots", [])
+        unchecked = record.get("unchecked_roots", [])
+        names, counts = [], []
+        for paths, prefix, noun in ((roots, "", "unread mailbox root"),
+                                    (unchecked, "unchecked registrations ", "unchecked registration")):
+            if paths:
+                names.append(prefix + ", ".join(display_path(path) for path in paths))
+                counts.append(f"{len(paths)} {noun}" + ("s" if len(paths) != 1 else ""))
+        if names:
+            suffix = " · " + " · ".join(names)
+            if len(warning) + len(suffix) > UNREAD_WARNING_CHARS:
+                suffix = " · " + " · ".join(counts)
+            warning = warning[:UNREAD_WARNING_CHARS - len(suffix)] + suffix
+        warnings.append(warning[:UNREAD_WARNING_CHARS])
+    omitted, unchecked = 0, 0
+    for record in failures[len(warnings):]:
+        unknown = len(record.get("unchecked_roots", []))
+        omitted += len(record.get("roots", [])) or int("root" in record or not unknown)
+        unchecked += unknown
+    counts = []
     if omitted:
-        warnings.append(f"{omitted} more unread sources")
+        counts.append(f"{omitted} more unread sources")
+    if unchecked:
+        counts.append(f"{unchecked} more unchecked " + ("registration" if unchecked == 1 else "registrations"))
+    if counts:
+        warnings.append(" · ".join(counts))
     return warnings
 
 
@@ -976,20 +999,27 @@ class Sources:
             result = self.call(target, None, "mailbox", "lane-mail", [deadline_ns, clock, *paths],
                                shell_args=["-c", script, "owner-asks"], mailbox_read=True, step="read-mailboxes")
         except Unavailable as error:
-            capture = error.interrupted
-            if not partial or not isinstance(capture, subprocess.TimeoutExpired) or not capture.output:
+            if not partial or (error.diagnostic or {}).get("key", [])[1:2] != ["timeout"]:
                 raise
             timeout = error
+            unchecked = [root for root in dict.fromkeys(roots) if root not in saved]
+            capture = error.interrupted if isinstance(error.interrupted, subprocess.TimeoutExpired) else None
         try:
             # A deadline may cut the last frame in the middle of an encoded character.
-            stdout = capture.output.rpartition(b"\n")[0].decode() if timeout else result.stdout
-            stderr = capture.stderr if timeout else result.stderr
+            if timeout:
+                output = (capture.output or b"") if capture is not None else b""
+                stdout = output.rpartition(b"\n")[0].decode()
+                stderr = capture.stderr if capture is not None else None
+            else:
+                stdout, stderr = result.stdout, result.stderr
             if isinstance(stderr, bytes):
                 stderr = stderr.decode(errors="replace")
             records = [json.loads(line) for line in stdout.split("\n") if line]
             answers = [record for record in records if "registered" in record]
             reads = [record for record in records if "registered" not in record]
-            if records != answers + reads or [answer["registered"] for answer in answers] != paths:
+            registered = [answer["registered"] for answer in answers]
+            # Payload frames can start only after the full registration scan.
+            if records != answers + reads or registered != (paths[:len(answers)] if timeout and not reads else paths):
                 raise ValueError("mailbox-roots")
             # An unresolvable saved path has no payload in this checkout
             # layout. Its failure belongs to the direct read, not the registry.
@@ -1001,6 +1031,11 @@ class Sources:
                 if (canonical is not None and (selected_root is None or canonical == selected_root)
                         and (path not in canonical_only or canonical == path)):
                     aliases.setdefault(canonical, []).append(path)
+            if len(registered) < len(paths):
+                checked = {answer["registered"] for answer in answers if "failure" not in answer}
+                timeout.diagnostic.update(roots=[root for root in aliases if root not in saved],
+                                          unchecked_roots=[root for root in unchecked if root not in checked])
+                raise timeout
             overlap = aliases.keys() & probed
             expected = [root for root in aliases if root not in saved and root not in overlap]
             if [read["root"] for read in reads] != (expected[:len(reads)] if timeout else expected):
@@ -1064,6 +1099,7 @@ class Sources:
             raise
         except (ValueError, TypeError, KeyError) as error:
             if timeout:
+                timeout.diagnostic["unchecked_roots"] = unchecked
                 raise timeout from error
             raise source_failure("mailbox/lane-mail", target.key, error) from error
         if timeout and not reads:
@@ -1187,6 +1223,10 @@ class Sources:
                         else:
                             if own is not None:
                                 mailboxes.append(own)
+                                for key in ("roots", "unchecked_roots"):
+                                    if error.diagnostic and key in error.diagnostic:
+                                        error.diagnostic[key] = [root for root in error.diagnostic[key]
+                                                                 if root not in (self.session.home, own["root"])]
                 else:
                     mailboxes.extend(observed)
                     failed_reads += bool(unread and not observed)
@@ -1915,6 +1955,10 @@ def ask_identity(destination, root, ask):
     return ["mailbox", origin, ask["id"]] if origin else ["mailbox", destination, root, ask["id"]]
 
 
+def display_path(path):
+    return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in path)
+
+
 def asker(mailbox):
     """The name the owner knows an ask in MAILBOX by. Every owner ask is from
     an overseer, so the envelope's `from` cannot tell them apart: the home's
@@ -1926,7 +1970,7 @@ def asker(mailbox):
     if mailbox.get("own"):
         return "Jarvis"
     segment = mailbox["root"].rpartition("/")[2]
-    return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in segment) + " overseer"
+    return display_path(segment) + " overseer"
 
 
 def asker_names(source, pinned=None):
