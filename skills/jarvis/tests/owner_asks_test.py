@@ -909,6 +909,21 @@ class OwnerAsksContract(unittest.TestCase):
                 self.assertEqual([label for warning in warnings for label in warning.split(" · ")[3:]], labels)
                 self.assertTrue(all(warning.startswith("ssh:fixture · mailbox-read · timeout") for warning in warnings))
 
+    def test_timeout_warning_counts_paths_when_names_exceed_the_limit(self):
+        failure = {
+            "key": ["mailbox/lane-mail", "timeout", "None"],
+            "destination": "ssh:fixture",
+            "phase": "mailbox-read",
+            "roots": ["/repos/confirmed-" + "a" * 160],
+            "unchecked_roots": ["/repos/unchecked"],
+        }
+        warning, = owner_asks.unread_warnings([failure])
+        self.assertLessEqual(len(warning), 160)
+        self.assertNotIn("/repos/", warning)
+        fields = warning.split(" · ")
+        self.assertIn("1 unread mailbox root", fields)
+        self.assertIn("1 unchecked registration", fields)
+
     def test_reads_run_caller_code_as_the_destination_account(self):
         session = self.owner.session
         session.env["JARVIS_BASH"] = BASH
