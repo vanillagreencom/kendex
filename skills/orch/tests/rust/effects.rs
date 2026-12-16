@@ -15166,6 +15166,22 @@ fn a_pane_verb_viewer_prefix_answers_as_the_release_did() {
 /// harness never read up within the launch bound.
 #[test]
 fn a_pane_verb_launch_that_fails_after_its_exec_stops_through_its_provider() {
+    const STATUS: &str = "status --item KEN-2134 --harness claude";
+    const CAPTURE: &str = "capture --item KEN-2134";
+    let timeout_verify_secs = 3;
+    let screen = |read| {
+        (1..=15)
+            .map(|row| format!("read {read}: starting {row}"))
+            .collect::<Vec<_>>()
+    };
+    let captures = (1..=confirm_secs(timeout_verify_secs) + 1)
+        .map(|read| {
+            (
+                format!("{CAPTURE}#{read}"),
+                json!({"stdout": screen(read).join("\n")}),
+            )
+        })
+        .collect();
     let cases = [
         (
             "prefix refused",
@@ -15188,7 +15204,7 @@ fn a_pane_verb_launch_that_fails_after_its_exec_stops_through_its_provider() {
         (
             "never up",
             "exec true",
-            json!({"capture --item KEN-2134": {"stdout": "starting\n"}}),
+            Value::Object(captures),
             "host-harness-unconfirmed",
         ),
     ];
@@ -15197,12 +15213,17 @@ fn a_pane_verb_launch_that_fails_after_its_exec_stops_through_its_provider() {
         let server = Server::start(dir.path(), "fleet");
         let record = json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"});
         let mut world = HostedLaunch::new(&server, dir.path(), record);
-        world.runner.verify = Some(1);
+        world.runner.verify = Some(if case == "never up" {
+            timeout_verify_secs
+        } else {
+            1
+        });
         world.plant_detached(prefix, more);
         let report = effect_report(&world.runner.op_fleet(&world.request()));
         assert_eq!(report["intent"]["outcome"], "failed", "{case}: {report}");
+        let observation = &report["intent"]["observation"];
         assert!(
-            report["intent"]["observation"]["cause"]
+            observation["cause"]
                 .as_str()
                 .is_some_and(|c| c.starts_with(cause)),
             "{case}: {report}"
@@ -15213,6 +15234,28 @@ fn a_pane_verb_launch_that_fails_after_its_exec_stops_through_its_provider() {
             Some("stop --item KEN-2134 --harness claude"),
             "{case}: {verbs:?}"
         );
+        if case == "never up" {
+            let reads: Vec<_> = verbs
+                .iter()
+                .map(String::as_str)
+                .filter(|verb| matches!(*verb, STATUS | CAPTURE))
+                .collect();
+            let mut pairs = reads.chunks_exact(2);
+            let final_read = u64::try_from(pairs.len()).unwrap();
+            assert!(
+                final_read >= 2
+                    && pairs.remainder().is_empty()
+                    && pairs.all(|pair| pair == [STATUS, CAPTURE]),
+                "{case}: {verbs:?}"
+            );
+            assert_eq!(
+                observation["screen_tail"],
+                json!(screen(final_read)[3..]),
+                "{report}"
+            );
+        } else {
+            assert!(observation.get("screen_tail").is_none(), "{case}: {report}");
+        }
         assert_eq!(report["lane"]["status"], "stopped", "{case}");
         assert_eq!(report["lane"]["sandbox"], "standing", "{case}");
         // A harness may have run: the record keeps its pending root and no

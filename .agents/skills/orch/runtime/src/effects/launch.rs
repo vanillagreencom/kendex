@@ -2332,13 +2332,21 @@ fn detached_launch(
     }
     let confirmed = match hosted::run_prefix(Path::new(&command.program), &command.args) {
         Ok(()) => detached_confirm(run, &operation, scripts, provider, item, harness)?,
-        Err(hosted::Asked::Failed(cause) | hosted::Asked::Unknown(cause)) => Err(cause),
+        Err(hosted::Asked::Failed(cause) | hosted::Asked::Unknown(cause)) => {
+            Err(DetachedConfirmFailure::Cause(cause))
+        }
     };
     let failed = |operation: Operation, cause: &str| {
         detached_failed(operation, scripts, provider, item, harness, cause)
     };
-    if let Err(cause) = confirmed {
-        return Ok(failed(operation, &cause));
+    match confirmed {
+        Ok(()) => {}
+        Err(DetachedConfirmFailure::Cause(cause)) => return Ok(failed(operation, &cause)),
+        Err(DetachedConfirmFailure::Unconfirmed(screen_tail)) => {
+            let mut outcome = failed(operation, "host-harness-unconfirmed");
+            outcome.annotate("screen_tail", json!(screen_tail));
+            return Ok(outcome);
+        }
     }
     let members = |tmux_session: Option<&str>| {
         crate::ops::LaneOutcome {
@@ -2414,11 +2422,16 @@ fn detached_launch(
     )
 }
 
+enum DetachedConfirmFailure {
+    Cause(String),
+    Unconfirmed(Vec<String>),
+}
+
 /// The harness the prefix started, read through its provider within the
 /// launch bound: its `status` running, then its `capture` judged by the one
 /// screen judge, the provider's pane being the harness's own, and read up.
-/// `Err` is the cause: an exit or a failed capture at once; a harness not
-/// read up, or a status read that failed, at the bound.
+/// An exit or failed capture ends the wait at once. At the bound, an
+/// unconfirmed screen leaves its tail and an unread status gives its cause.
 fn detached_confirm(
     run: &Run,
     operation: &Operation,
@@ -2426,13 +2439,19 @@ fn detached_confirm(
     provider: &str,
     item: &str,
     harness: Harness,
-) -> Result<std::result::Result<(), String>> {
+) -> Result<std::result::Result<(), DetachedConfirmFailure>> {
     let deadline = operation.now() + run.settings.engine.verify.get()?;
     loop {
         let reading = match hosted::status(scripts, provider, item, harness.name()) {
-            Ok(hosted::HostStatus::Exited) => return Ok(Err("host-harness-exited".to_owned())),
+            Ok(hosted::HostStatus::Exited) => {
+                return Ok(Err(DetachedConfirmFailure::Cause(
+                    "host-harness-exited".to_owned(),
+                )));
+            }
             Ok(hosted::HostStatus::Running) => match hosted::capture(scripts, provider, item) {
-                Err(cause) => return Ok(Err(format!("host-{cause}"))),
+                Err(cause) => {
+                    return Ok(Err(DetachedConfirmFailure::Cause(format!("host-{cause}"))));
+                }
                 Ok(screen) => {
                     let state = agent_runtime::observe::judge(
                         &screen,
@@ -2443,13 +2462,18 @@ fn detached_confirm(
                     if up(&state) {
                         return Ok(Ok(()));
                     }
-                    "host-harness-unconfirmed".to_owned()
+                    Ok(screen)
                 }
             },
-            Err(cause) => cause,
+            Err(cause) => Err(cause),
         };
         if operation.now() >= deadline {
-            return Ok(Err(reading));
+            return Ok(Err(match reading {
+                Ok(screen) => DetachedConfirmFailure::Unconfirmed(
+                    agent_runtime::observe::screen_tail(&screen),
+                ),
+                Err(cause) => DetachedConfirmFailure::Cause(cause),
+            }));
         }
         operation.sleep(DETACHED_POLL);
     }
