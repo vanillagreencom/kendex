@@ -15166,6 +15166,7 @@ fn a_pane_verb_viewer_prefix_answers_as_the_release_did() {
 /// harness never read up within the launch bound.
 #[test]
 fn a_pane_verb_launch_that_fails_after_its_exec_stops_through_its_provider() {
+    let screen: Vec<_> = (1..=15).map(|row| format!("starting {row}")).collect();
     let cases = [
         (
             "prefix refused",
@@ -15188,7 +15189,7 @@ fn a_pane_verb_launch_that_fails_after_its_exec_stops_through_its_provider() {
         (
             "never up",
             "exec true",
-            json!({"capture --item KEN-2134": {"stdout": "starting\n"}}),
+            json!({"capture --item KEN-2134": {"stdout": screen.join("\n")}}),
             "host-harness-unconfirmed",
         ),
     ];
@@ -15201,12 +15202,18 @@ fn a_pane_verb_launch_that_fails_after_its_exec_stops_through_its_provider() {
         world.plant_detached(prefix, more);
         let report = effect_report(&world.runner.op_fleet(&world.request()));
         assert_eq!(report["intent"]["outcome"], "failed", "{case}: {report}");
+        let observation = &report["intent"]["observation"];
         assert!(
-            report["intent"]["observation"]["cause"]
+            observation["cause"]
                 .as_str()
                 .is_some_and(|c| c.starts_with(cause)),
             "{case}: {report}"
         );
+        if case == "never up" {
+            assert_eq!(observation["screen_tail"], json!(screen[3..]), "{report}");
+        } else {
+            assert!(observation.get("screen_tail").is_none(), "{case}: {report}");
+        }
         let verbs = world.verbs();
         assert_eq!(
             verbs.last().map(String::as_str),
