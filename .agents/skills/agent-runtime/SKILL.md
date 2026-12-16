@@ -124,7 +124,7 @@ An account seat:
 - A confined worker has read-only access to a Copilot review seat's host session store. Orch refuses the launch if a writable grant overlaps the store or its resolved target.
 - A confined Copilot CLI worker's view holds a private copy of `settings.json` and a private `logs/` directory. It shares `session-state/<session-id>/` with the host and sees that session's `lane-status/` directory at `$COPILOT_HOME/lane-status`. The seat's `config.json` and other session folders stay read-only.
 - For Codex, the whole home goes in `writable`. `Harness::home_writes` names the code entries that orch lists in `read_only` with the seat's settings file.
-- A local confined Pi worker uses a read-only sign-in view with API keys and the selected provider's short-lived bearer. The selected Pi executable resolves and persists OAuth on the host, then supplies the worker's account-specific model list through a Pi extension. The host and worker share the launch's recorded native session directory.
+- A local confined Pi worker uses a read-only sign-in view with API keys and the selected provider's short-lived bearer. The selected Pi executable resolves and persists OAuth on the host, then supplies the worker's account-specific model list through a Pi extension. The host and worker share the launch's recorded native session directory. The host renews subscription sign-ins only for OpenAI Codex and GitHub Copilot. For any other selected provider, a subscription sign-in stops the launch with `pi-host-oauth-provider-unsupported` and names the provider, so configure an API key for that provider in Pi.
 - A Pi worker also takes the ordinary grants for the account it bills and configured review seats.
 
 Inside the boundary:
