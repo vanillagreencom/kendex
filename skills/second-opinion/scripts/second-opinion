@@ -953,7 +953,7 @@ detect_current_harness() {
 # name that is no harness; a harness fronting a selectable model names none, so
 # such a target has no identity until it is declared. Identities are lowercase
 # tokens canonicalized from the
-# obvious model-id forms — a Claude model id (claude-*, opus, sonnet, haiku) is
+# obvious model-id forms — a Claude model id (claude-*, fable, opus, sonnet, haiku) is
 # "claude", an OpenAI one (gpt-*, o3, codex) is "codex" — so the natural value
 # of the one mandatory key compares equal to the built-in roster identities.
 
@@ -995,7 +995,7 @@ canon_identity() {
   # is the value that works.
   id="${id##*/}"
   case "$id" in
-    claude*|opus*|sonnet*|haiku*) printf 'claude' ;;
+    claude*|opus*|sonnet*|haiku*|fable) printf 'claude' ;;
     gpt*|o[0-9]*|codex*)          printf 'codex' ;;
     *)                            printf '%s' "$id" ;;
   esac
@@ -1126,17 +1126,21 @@ target_name_valid() { [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_-]*$ ]]; }
 
 CLASS_REF_PATTERN='(claude|codex|copilot):[^[:space:]]+'
 
+selector_from_class_hint() { # HARNESS JSON
+  jq -er --arg harness "$1" '
+    select(.protocol == "model-resolution-v1" and .harness == $harness
+      and .request.tag == "class" and .resolution.tag == "native-alias")
+    | .resolution.native_selector | strings | select(test("^[A-Za-z0-9][A-Za-z0-9_./-]*$"))
+  ' <<<"$2"
+}
+
 resolve_model_class_ref() { # HARNESS:CLASS
   local response selector harness="${1%%:*}"
   if response=$(cd -- "$CWD" && kendex tier-model "$harness" --model "${1#*:}" --selector-hint --json </dev/null) &&
-    selector=$(jq -er --arg harness "$harness" '
-      select(.protocol == "model-resolution-v1" and .harness == $harness
-        and .request.tag == "class" and .resolution.tag == "native-alias")
-      | .resolution.native_selector | strings | select(test("^[A-Za-z0-9][A-Za-z0-9_./-]*$"))
-    ' <<<"$response"); then
+    selector=$(selector_from_class_hint "$harness" "$response"); then
     printf '%s' "$selector"
   else
-    echo "second-opinion: class-selector-unresolved request=$1; check the class and the installed kendex version" >&2
+    echo "second-opinion: class-selector-unresolved request=$1; check the class, model-classes settings and installed kendex version" >&2
     return 1
   fi
 }
@@ -1157,22 +1161,20 @@ expand_class_args() { # CMD_VAR [MODEL_VAR]
   printf -v "$arg_cmd_var" '%s' "$line"
 }
 
-# Normalize only explicit classes in the loaded settings. Store the three
-# values together so room selection, identity and worker launch use the same
-# selector, including workers that inherit the parent settings.
+# Normalize the reviewer command and identity together, including for workers
+# that inherit the parent settings. Resolve the room command only when the
+# reviewer reaches its account check.
 resolve_target_classes() {
-  local prefix model_var cmd_var room_var configured_model configured_cmd configured_room
+  local prefix model_var cmd_var configured_model configured_cmd
   prefix=$(target_var "$1" '')
-  model_var=${prefix}MODEL cmd_var=${prefix}CMD room_var=${prefix}ROOM_CMD
-  configured_model=${!model_var-} configured_cmd=${!cmd_var-} configured_room=${!room_var-}
+  model_var=${prefix}MODEL cmd_var=${prefix}CMD
+  configured_model=${!model_var-} configured_cmd=${!cmd_var-}
   if [[ -n "$configured_cmd" && "$configured_model" =~ ^$CLASS_REF_PATTERN$ ]]; then
     configured_model=$(resolve_model_class_ref "$configured_model") || return 1
   fi
   expand_class_args configured_cmd configured_model || return 1
-  expand_class_args configured_room || return 1
   if [[ "$configured_model" != "${!model_var-}" ]]; then export "$model_var=$configured_model"; fi
   if [[ "$configured_cmd" != "${!cmd_var-}" ]]; then export "$cmd_var=$configured_cmd"; fi
-  if [[ "$configured_room" != "${!room_var-}" ]]; then export "$room_var=$configured_room"; fi
 }
 
 # Declared model identity of a target: SECOND_OPINION_<NAME>_MODEL, else the
@@ -1272,6 +1274,38 @@ stock_standard_selector() {
   [[ -n "$model" && "$model" != inherit ]] || return 1
   printf '%s' "$model"
 }
+
+# Older engines read class overrides even for the positional hint. Use the
+# same private folder as cwd and kendex home, which ends project discovery
+# there and supplies an empty personal scope. The outer shell owns cleanup.
+legacy_pi_gpt_selector() (
+  local neutral
+  neutral=$(so_tmpdir) || exit 1
+  trap 'rmdir -- "$neutral"' EXIT
+  (
+    cd -- "$neutral" || exit 1
+    KENDEX_REAL_HOME=$(pwd -P) || exit 1
+    export KENDEX_REAL_HOME
+    CWD="$KENDEX_REAL_HOME" stock_standard_selector codex
+  )
+)
+
+stock_pi_gpt_selector() {
+  local response rc=0 model
+  response=$(cd -- "$CWD" && kendex tier-model codex --model standard --selector-hint --table-only --json </dev/null 2>/dev/null) || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
+    model=$(selector_from_class_hint codex "$response") || return 1
+  elif [[ "$rc" -eq 2 && -z "$response" ]]; then
+    # A CLI usage refusal has no tagged result. A failed projection or an
+    # unexpected result from a supporting engine cannot use the old lookup.
+    model=$(legacy_pi_gpt_selector) || return 1
+  else
+    return 1
+  fi
+  [[ "$model" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || return 1
+  printf '%s' "$model"
+}
+
 resolve_stock_model() { # HARNESS
   local model
   case "$1" in
@@ -1421,7 +1455,12 @@ target_room() {
   var="$(target_var "$t" ROOM_CMD)"
   from="$var"
   if [[ -n "${!var+x}" ]]; then
-    cmd="$(target_command_with_model "$t" "${!var}")"
+    cmd="${!var}"
+    if ! expand_class_args cmd; then
+      skip_target "$t" "room model class could not be resolved — check $var"
+      return 1
+    fi
+    cmd="$(target_command_with_model "$t" "$cmd")"
   elif model=$(stock_copilot_model "$t"); then
     # shellcheck disable=SC2059 # the format is the stock template
     printf -v cmd "$DEFAULT_PI_COPILOT_ROOM_CMD" "$model"
@@ -1533,12 +1572,17 @@ PACED_INDEX=0
 SEEN_NAMESPACES=()
 # Whether any roster entry carries the session's identity — the check that a
 # DECLARED identity is spelled the way the roster spells it. A full pass over
-# valid names, independent of where the walk stops.
+# valid names, independent of where the walk stops. A failed reviewer lookup
+# leaves the answer unknown if none of the readable entries match.
+ROSTER_IDENTITY_UNREAD=""
 roster_has_current() {
   local t
   while IFS= read -r t; do
     target_name_valid "$t" || continue
-    resolve_target_classes "$t" || continue
+    if ! resolve_target_classes "$t"; then
+      ROSTER_IDENTITY_UNREAD="${ROSTER_IDENTITY_UNREAD:+$ROSTER_IDENTITY_UNREAD, }$t"
+      continue
+    fi
     [[ "$(target_model "$t")" == "$CURRENT_MODEL" ]] && return 0
   done < <(roster_entries)
   return 1
@@ -1597,7 +1641,7 @@ consider_target() {
   done
   SEEN_NAMESPACES+=("$ns")
   if ! resolve_target_classes "$t"; then
-    skip_target "$t" "model class could not be resolved — check $(target_var "$t" MODEL), $(target_cmd_var "$t") and $(target_var "$t" ROOM_CMD)"
+    skip_target "$t" "reviewer model class could not be resolved — check $(target_var "$t" MODEL) and $(target_cmd_var "$t")"
     return 1
   fi
   model="$(target_model "$t")"
@@ -1613,8 +1657,8 @@ consider_target() {
     return 1
   fi
   if skip_selected_model "$t" "$model"; then return 1; fi
-  if [[ $(stock_copilot_family "$t") == codex ]] && ! STOCK_COPILOT_GPT_MODEL=$(stock_standard_selector codex); then
-    skip_target "$t" "standard GPT selector unavailable — check kendex tier-model codex 2"
+  if [[ $(stock_copilot_family "$t") == codex ]] && ! STOCK_COPILOT_GPT_MODEL=$(stock_pi_gpt_selector); then
+    skip_target "$t" "standard GPT selector unavailable — check kendex tier-model"
     return 1
   fi
   if [[ -z "$(target_cmd "$t")" ]]; then
@@ -1753,7 +1797,11 @@ if [[ -z "$SESSION_SKIP_REASON" && "$CURRENT_MODEL_SOURCE" != "detected" \
   # identity and a --target naming the very model that identity misspells is
   # exactly the case the guard exists for, and a force must not be the way past
   # it. Nothing has been selected at this point, so there is nothing to undo.
-  SESSION_SKIP_REASON="model $CURRENT_MODEL matches no roster identity — add it to SECOND_OPINION_MODELS (a command is optional) or fix SECOND_OPINION_CURRENT_MODEL; none declares that this session has no model"
+  if [[ -n "$ROSTER_IDENTITY_UNREAD" ]]; then
+    SESSION_SKIP_REASON="could not verify model $CURRENT_MODEL against the roster — reviewer identity unavailable for $ROSTER_IDENTITY_UNREAD"
+  else
+    SESSION_SKIP_REASON="model $CURRENT_MODEL matches no roster identity — add it to SECOND_OPINION_MODELS (a command is optional) or fix SECOND_OPINION_CURRENT_MODEL; none declares that this session has no model"
+  fi
 fi
 
 if [[ -n "$SESSION_SKIP_REASON" ]]; then

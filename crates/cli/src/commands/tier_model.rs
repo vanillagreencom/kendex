@@ -31,6 +31,9 @@ pub struct TierModelArgs {
         conflicts_with_all = ["runtime_context_stdin", "runtime_context_json", "discover_codex_models"]
     )]
     selector_hint: bool,
+    /// Read the preferred table selector for the stock second-opinion target
+    #[arg(long, requires = "selector_hint")]
+    table_only: bool,
     /// Native declared Claude agent identity at the child working directory
     #[arg(long)]
     agent: Option<String>,
@@ -54,21 +57,9 @@ pub fn run(env: &Env, args: TierModelArgs) -> CliResult {
     if args.selector_hint
         && let Some(model) = args.model.as_deref()
     {
-        let request = ModelRequest::parse(model)?;
-        let resolution = resolve_model(
-            &request,
-            ResolutionContext::ExplicitSelectorHint(harness),
-            &BTreeMap::new(),
-        );
-        return emit(harness, request, resolution, None, args.json);
+        return run_selector_hint(env, harness, model, args.table_only, args.json);
     }
-    let scope = super::current_project(env)
-        .map(|root| Scope::Project { root })
-        .unwrap_or(Scope::Global);
-    let manifest =
-        kendex_core::manifest::load_current(&kendex_core::manifest::manifest_path(env, &scope))?
-            .unwrap_or_default();
-    let overrides = kendex_core::manifest::model_class_overrides(env, &scope, &manifest)?;
+    let overrides = read_class_overrides(env)?;
     let mut unmanaged = false;
     let managed_claude = harness == HarnessId::Claude && args.model.is_some();
     let request = if let Some(rank) = args.rank {
@@ -150,6 +141,38 @@ pub fn run(env: &Env, args: TierModelArgs) -> CliResult {
     };
     emit(harness, request, result, selector_change, args.json)
 }
+
+fn read_class_overrides(env: &Env) -> kendex_core::error::Result<BTreeMap<String, String>> {
+    let scope = super::current_project(env)
+        .map(|root| Scope::Project { root })
+        .unwrap_or(Scope::Global);
+    let manifest =
+        kendex_core::manifest::load_current(&kendex_core::manifest::manifest_path(env, &scope))?
+            .unwrap_or_default();
+    kendex_core::manifest::model_class_overrides(env, &scope, &manifest)
+}
+
+fn run_selector_hint(
+    env: &Env,
+    harness: HarnessId,
+    model: &str,
+    table_only: bool,
+    json: bool,
+) -> CliResult {
+    let request = ModelRequest::parse(model)?;
+    let overrides = if table_only || request.class().is_none() {
+        BTreeMap::new()
+    } else {
+        read_class_overrides(env)?
+    };
+    let resolution = resolve_model(
+        &request,
+        ResolutionContext::ExplicitSelectorHint(harness),
+        &overrides,
+    );
+    emit(harness, request, resolution, None, json)
+}
+
 fn emit(
     harness: HarnessId,
     request: ModelRequest,

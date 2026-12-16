@@ -175,13 +175,13 @@ standard = "codex:standard"
 standard = "copilot:standard"
 ```
 
-`model-classes.<class>` supplies a provider-qualified selector to runtime class resolution through `kendex tier-model`. It does not put that selector in a static agent file. `[model-bindings.<harness>]` selects a native model for a class in a Codex or Copilot agent file. Other harnesses reject bindings. Claude Code already renders the class family alias. Pi keeps the class for runtime dispatch.
+`model-classes.<class>` supplies a provider-qualified selector to runtime class resolution through `kendex tier-model`. An explicit launch class uses a compatible override before the preferred table release. Codex accepts an `openai/` override and Copilot accepts a `github-copilot/` override. An incompatible override leaves that preference entry unselected. The static agent renderer reads `[model-bindings.<harness>]` to select a native model for a class in a Codex or Copilot agent file. Other harnesses reject bindings. Claude Code already renders the class family alias. Pi keeps the class for runtime dispatch.
 
 Bindings require manifest format 7. Upgrade kendex before adding bindings. kendex reads a schema 6 or 7 personal or project manifest in the current form and persists the current `schema = 8` on apply, refresh, install or the next write. It keeps comments and layout. Read-only commands and plan preview leave the file unchanged. An unsupported older schema or a newer schema still refuses without changing the file.
 
 Bindings use canonical class names and nonempty selectors with no whitespace. The model owner, `crates/core/src/harness/models.rs`, declares the classes. Render preview checks the selector against the harness loader. A binding gives no compatibility warning. Without a binding, the agent keeps its existing render. Omit `model:` or use `model: inherit` to keep the session model. A per-agent `[agent-frontmatter.<harness>.<agent>] model` replaces the request before binding selection, so it takes precedence.
 
-Use `codex:<class>` in Codex bindings or `copilot:<class>` in Copilot bindings to render the class's current model from the table. Use a native model ID such as `gpt-6.2-sol` to pin that exact model.
+Use `codex:<class>` in Codex bindings or `copilot:<class>` in Copilot bindings to render the class's current model from the table on a kendex release that supports class-qualified bindings. Earlier releases, including 1.28.0, pass the value through to the harness and require a native model ID. Use a native model ID such as `gpt-6.2-sol` to pin that exact model.
 
 On Copilot a bound model outranks the launch model. Bind a class when its agents must use that model even if the session uses another. Bindings change no runtime `model-classes` selection.
 

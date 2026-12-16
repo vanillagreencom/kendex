@@ -439,10 +439,6 @@ fn headroom_process(world: &TurnWorld, planted: &Planted) -> std::process::Comma
         .env("XDG_STATE_HOME", world.root.join("state"))
         .env("AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR", "0")
         .env("AGENT_RUNTIME_CLAUDE_USAGE_URL", "http://127.0.0.1:1/usage")
-        .env(
-            "AGENT_RUNTIME_CONTROLLER_PREFERENCE",
-            "claude:standard:high",
-        )
         .envs(planted.env.iter().cloned());
     command
 }
@@ -517,6 +513,10 @@ fn a_quiet_fleet_rechecks_the_same_account_and_can_take_an_ordinary_successor() 
     original["resets"]["session"] = json!(reset);
     let planted = planter(&world, &[original.clone()], now);
     let wait = headroom_command(&world, &planted, &walk);
+    assert_eq!(
+        wait["result"]["walk"]["walk"], "claude:standard:high",
+        "{wait}"
+    );
     assert_eq!(wait["result"]["headroom_reset"]["action"], "wait", "{wait}");
     let choice_file = world.root.join("choice.json");
     fs::write(&choice_file, wait.to_string()).unwrap();

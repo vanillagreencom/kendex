@@ -23,7 +23,7 @@ fn native_bindings_select_only_the_requested_harness_and_class() {
             scope: &scope,
             skills: vec![],
             overrides: Default::default(),
-            model_classes: Default::default(),
+            model_classes: BTreeMap::from([("standard".into(), "openai/gpt-6-luna".into())]),
             model_bindings: Default::default(),
             permissions: EffectiveAgent::intent(&source, &Default::default()),
             launch_instructions: None,

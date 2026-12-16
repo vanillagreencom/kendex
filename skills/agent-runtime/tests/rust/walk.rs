@@ -19,7 +19,6 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use account_planters::*;
-use agent_runtime::controller::successor::HeadroomReset;
 use agent_runtime::reading::Reading;
 use agent_runtime::settings::{self, Keys};
 use agent_runtime::{clock, group, process};
@@ -1469,25 +1468,6 @@ fn a_kept_caller_entry_is_chosen_on_its_own_lane_without_a_pick() {
 }
 
 #[test]
-fn the_builtin_controller_walk_can_wait_for_a_near_claude_reset() {
-    let reset = now() + 120;
-    let mut claude = measured("aclaude", 96, 96);
-    claude["resets"]["session"] = json!(stamp(reset));
-    let mut world = World::new(&[]);
-    world.plant_listing(&[claude, codex("codex", 20)]);
-    let walk = world.answered(&["--controller", "--source-harness", "claude"]);
-    assert_eq!(walk["answer"], "none", "{walk}");
-    assert_eq!(walk["walk"], "claude:standard:high", "{walk}");
-    let mut choice = json!({"walk": walk});
-    HeadroomReset::Near(reset).include_in(&mut choice);
-    assert_eq!(
-        choice["headroom_reset"],
-        json!({"action": "wait", "resets_at": stamp(reset)}),
-        "{choice}"
-    );
-}
-
-#[test]
 fn a_named_lane_walk_skips_the_entries_the_judge_refuses_by_word() {
     let mut world = World::new(&[
         (PREFERENCE, "claude:fable:high,codex:gpt-6.1-sol:high"),
@@ -1640,6 +1620,41 @@ fn an_operator_class_supplies_the_native_selector_to_the_lane_and_controller_jud
                 [format!("{preference} no-candidate none")]
             );
         }
+    }
+}
+
+#[test]
+fn an_incompatible_class_override_leaves_the_next_preference_entry_reachable() {
+    for (setting, args) in [
+        (
+            PREFERENCE,
+            &["--source-harness", "claude", "--source-flags", BYPASS][..],
+        ),
+        (
+            "AGENT_RUNTIME_CONTROLLER_PREFERENCE",
+            &["--controller", "--source-harness", "claude"][..],
+        ),
+    ] {
+        let mut world = World::new(&[
+            (setting, "codex:standard:high,claude:fable:high"),
+            (
+                "KENDEX_TEST_STANDARD_OVERRIDE",
+                "anthropic/claude-haiku-5-5",
+            ),
+        ]);
+        world.plant_listing(&[codex("codex", 20), measured("aclaude", 20, 5)]);
+        let result = world.answered(args);
+        assert_eq!(result["chosen"]["entry"], "claude:fable:high", "{result}");
+        assert_eq!(result["chosen"]["model"], "fable", "{result}");
+        assert_eq!(
+            result["chosen"]["account"],
+            world.dir("aclaude"),
+            "{result}"
+        );
+        assert_eq!(
+            skipped(&result),
+            ["codex:standard:high class-unverified none"]
+        );
     }
 }
 

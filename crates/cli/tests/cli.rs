@@ -152,6 +152,90 @@ fn tier_model_selector_hint_returns_native_class_selectors() {
     }
 }
 
+#[test]
+fn tier_model_selector_hint_applies_only_compatible_project_policy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = rooted(&tmp);
+    let project = home.join("consumer");
+    fs::create_dir_all(project.join(".claude")).unwrap();
+    let manifest = project.join("kendex.toml");
+
+    for (harness, policy, selector) in [
+        ("codex", " openai/gpt-6.1-sol ", Some("gpt-6.1-sol")),
+        ("copilot", "openai/gpt-6.1-sol", None),
+        ("copilot", "github-copilot/gpt-6.1-sol", Some("gpt-6.1-sol")),
+        ("claude", "anthropic/claude-sonnet-5.5", Some("sonnet")),
+        ("claude", "openai/gpt-6.1-sol", None),
+    ] {
+        fs::write(
+            &manifest,
+            format!("schema = 8\nmodel-classes.standard = {policy:?}\n"),
+        )
+        .unwrap();
+        let output = kendex(
+            &home,
+            &project,
+            &[
+                "tier-model",
+                harness,
+                "--model",
+                "standard",
+                "--selector-hint",
+                "--json",
+            ],
+        );
+        assert!(output.status.success(), "{harness}/{policy}: {output:?}");
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["request"]["tag"], "class");
+        assert_eq!(response["request"]["class"], "standard");
+        let resolution = &response["resolution"];
+        if let Some(selector) = selector {
+            assert_eq!(resolution["tag"], "native-alias");
+            assert_eq!(resolution["native_selector"], selector);
+        } else {
+            assert_eq!(resolution["tag"], "deferred-class");
+            assert_eq!(resolution["native_selector"], serde_json::Value::Null);
+            assert!(
+                resolution["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| {
+                        d["code"] == "incompatible-class-override" && d["source"] == policy
+                    })
+            );
+        }
+    }
+
+    let rank = kendex(&home, &project, &["tier-model", "codex", "2"]);
+    assert!(rank.status.success());
+    assert_eq!(String::from_utf8_lossy(&rank.stdout), "inherit\n");
+
+    fs::write(
+        &manifest,
+        "schema = 8\nmodel-classes.standard = 'gpt-6.1-sol'\n",
+    )
+    .unwrap();
+    let mut args = vec![
+        "tier-model",
+        "codex",
+        "--model",
+        "standard",
+        "--selector-hint",
+        "--json",
+    ];
+    let configured = kendex(&home, &project, &args);
+    assert!(!configured.status.success());
+    args.push("--table-only");
+    let table = kendex(&home, &project, &args);
+    assert!(table.status.success(), "{table:?}");
+    let response: serde_json::Value = serde_json::from_slice(&table.stdout).unwrap();
+    assert_eq!(response["request"]["tag"], "class");
+    assert_eq!(response["request"]["class"], "standard");
+    assert_eq!(response["resolution"]["tag"], "native-alias");
+    assert_eq!(response["resolution"]["native_selector"], "gpt-6.2-sol");
+}
+
 /// The enumeration is read from the adapters alone: a folder that is no
 /// project and has installed nothing gets it, derived and declared rows
 /// both, in the spellings a classifier reads.

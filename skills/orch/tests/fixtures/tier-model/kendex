@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # `kendex tier-model` for suites whose launches classify model words with no
 # kendex of their own. Claude's no-context word form returns a managed alias;
-# Codex and Copilot's selector-hint form returns the table's selector and
-# their runtime-context form returns the native default with unsupported
-# model-list evidence. tier-model-fixture.sh holds real kendex to
+# Codex and Copilot's selector-hint form uses a compatible project override
+# or the table's selector. Their runtime-context form returns the native
+# default with unsupported model-list evidence. tier-model-fixture.sh holds real kendex to
 # same answers. A word is a class where it is a class name or a legacy alias,
 # in any case, as ModelRequest::parse reads it, and an exact id otherwise. One
 # process per call, as the kendex binary is, for the suites that count
@@ -87,6 +87,20 @@ if "$hint"; then
     fast) selector=gpt-6.1-terra ;;
     "") selector="$4" ;;
   esac
+  if [[ "$class" == standard && -n "${KENDEX_TEST_STANDARD_OVERRIDE:-}" ]]; then
+    override="$KENDEX_TEST_STANDARD_OVERRIDE"
+    case "$2/$override" in
+      codex/openai/gpt-6.2-sol|codex/openai/gpt-6.1-sol|copilot/github-copilot/gpt-6.1-sol)
+        selector="${override#*/}"
+        ;;
+      codex/anthropic/claude-haiku-5-5|copilot/openai/gpt-6.1-sol)
+        printf '{"protocol":"model-resolution-v1","harness":"%s","request":%s,"resolution":{"tag":"deferred-class","class":"%s","native_selector":null,"diagnostics":[{"code":"render-only"},{"code":"incompatible-class-override","source":"%s"}]},"warning":"model-resolution: requested=%s selected=session causes=render-only,incompatible-class-override source=%s"}\n' \
+          "$2" "$request" "$class" "$override" "$requested" "$override"
+        exit 0
+        ;;
+      *) unexpected "override=$override" ;;
+    esac
+  fi
   printf '{"protocol":"model-resolution-v1","harness":"%s","request":%s,"resolution":{"tag":"native-alias","native_selector":"%s","diagnostics":[%s{"code":"render-only"}]},"warning":"model-resolution: requested=%s selected=%s causes=%srender-only source="}\n' \
     "$2" "$request" "$selector" "$old_id" "$requested" "$selector" "$causes"
   exit 0

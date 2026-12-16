@@ -348,13 +348,16 @@ SH
 }
 
 make_tier() {
-  local answer='echo opus; exit 0' codex='echo gpt-6.2-sol; exit 0'
-  [[ "$1" != none ]] || { answer='echo resolver-failed >&2; exit 1'; codex="$answer"; }
+  local model=gpt-6.2-sol
+  local answer='echo opus; exit 0' codex="echo $model; exit 0"
+  local stock="echo '{\"protocol\":\"model-resolution-v1\",\"harness\":\"codex\",\"request\":{\"tag\":\"class\",\"class\":\"standard\"},\"resolution\":{\"tag\":\"native-alias\",\"native_selector\":\"$model\"}}'; exit 0"
+  [[ "$1" != none ]] || { answer='echo resolver-failed >&2; exit 1'; codex="$answer"; stock="$answer"; }
   cat >"$ROW/bin/kendex" <<SH
 #!/usr/bin/env bash
 case "\$*" in
   "tier-model claude 2") $answer ;;
   "tier-model codex 2") $codex ;;
+  "tier-model codex --model standard --selector-hint --table-only --json") $stock ;;
 esac
 IFS=: read -r -a dirs <<<"\$PATH"
 for dir in "\${dirs[@]}"; do

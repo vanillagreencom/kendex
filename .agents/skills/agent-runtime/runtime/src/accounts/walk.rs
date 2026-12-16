@@ -229,8 +229,8 @@ struct Classified {
     warning: Option<String>,
     /// Claude's answer named an old exact id.
     old_id: bool,
-    /// A class kendex left on the harness default because nothing lists the
-    /// models the account may run: no model the launch would run is known.
+    /// The class has no launch selector. The account's models are unknown
+    /// or the configured override cannot be selected on this harness.
     unverified: bool,
 }
 
@@ -253,6 +253,16 @@ fn model_answer(out: &Output) -> std::result::Result<Value, String> {
         return Err(format!("{}\nno model-resolution answer", text.trim()));
     }
     Ok(answer)
+}
+
+fn model_diagnostic(answer: &Value, code: &str) -> bool {
+    answer["resolution"]["diagnostics"]
+        .as_array()
+        .is_some_and(|diagnostics| {
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == code)
+        })
 }
 
 /// Resolve `word` through `kendex tier-model`. An operator's launch
@@ -303,21 +313,16 @@ fn classify(
         .map_err(|e| e.to_string())
     };
     let mut answer = model_answer(&run(ordinary_args)?)?;
-    let old_id = answer["resolution"]["diagnostics"]
-        .as_array()
-        .is_some_and(|d| d.iter().any(|c| c["code"] == json!("old-id")));
     if answer["request"]["tag"] != "class" {
         return Ok(Classified {
             model: word.to_owned(),
-            old_id: old_id && harness == Harness::Claude,
+            old_id: harness == Harness::Claude && model_diagnostic(&answer, "old-id"),
             ..Classified::default()
         });
     }
     let mut unverified = !managed
         && answer["resolution"]["tag"] == "harness-default"
-        && answer["resolution"]["diagnostics"]
-            .as_array()
-            .is_some_and(|d| d.iter().any(|c| c["code"] == "model-availability-unknown"));
+        && model_diagnostic(&answer, "model-availability-unknown");
     let mut selected = managed;
     if unverified
         && purpose == ModelRead::OperatorChoice
@@ -328,12 +333,22 @@ fn classify(
         // with the usage exit and no protocol answer.
         if hint.status.code() != Some(2) || !hint.stdout.is_empty() {
             let hint = model_answer(&hint)?;
-            if hint["request"] != answer["request"] || hint["resolution"]["tag"] != "native-alias" {
+            let resolution = &hint["resolution"];
+            let deferred = resolution["tag"] == "deferred-class"
+                && resolution["class"] == answer["request"]["class"]
+                && resolution
+                    .get("native_selector")
+                    .is_some_and(Value::is_null)
+                && model_diagnostic(&hint, "incompatible-class-override");
+            if hint["harness"] != harness.name()
+                || hint["request"] != answer["request"]
+                || (resolution["tag"] != "native-alias" && !deferred)
+            {
                 return Err(format!("invalid model selector hint: {hint}"));
             }
             answer = hint;
-            selected = true;
-            unverified = false;
+            selected = !deferred;
+            unverified = deferred;
         }
     }
     let model = if selected {
