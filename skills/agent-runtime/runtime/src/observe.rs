@@ -2372,6 +2372,16 @@ Start of Prompt Indicator
     const PI_PROMPT_LINE: &str = "~/dev/work (main)";
 
     #[test]
+    fn a_pi_qol_screen_at_80_columns_is_up_at_rest() {
+        let screen =
+            "fleet (🌳 verify-flt-2104-box-3) Vercel AI Gateway / Gemini 4 Neon / medium  95%\nπ\n";
+        assert_eq!(
+            judge(screen, Harness::Pi, &ProcessReading::HarnessUp, None),
+            State::Idle
+        );
+    }
+
+    #[test]
     fn a_pi_screen_with_the_rule_prompt_and_footer_drawn_last_is_idle() {
         let screen = format!(
             " Create the file\n done\n{PI_RULE}\n{PI_RULE}\n{PI_PROMPT_LINE}\n↑3.9k ↓115 R11k CH99.0% $0.011 0.4%/1.0M        (vercel-ai-gateway) zai/glm-5.3-fast • medium\n\n"

@@ -260,10 +260,17 @@ export function renderStatusLine(width: number, ctx: ExtensionContext, git: GitS
 		? `${theme.fg("accent", projectChunk)}${separatorColored}${theme.fg(thinkingToken, thinkingChunk)}${separatorColored}${theme.fg(cavemanTone, cavemanGlyph)}${theme.fg("muted", contextSeparator)}${theme.fg("accent", contextChunk.trimStart())}${accountColored}`
 		: `${theme.fg("accent", projectChunk)}${separatorColored}${theme.fg(thinkingToken, thinkingChunk)}${theme.fg("accent", contextChunk)}${accountColored}`;
 	const right = subagentMarker ? `${theme.fg(percentColor, percentPlain)} ${subagentMarker.styled}` : theme.fg(percentColor, percentPlain);
-	const minimumGap = 1;
-	const gapWidth = Math.max(minimumGap, width - visibleWidth(workingPrefix + leftColored) - visibleWidth(rightPlain) - 2);
+	const left = workingPrefix + leftColored;
+	const rightWidth = visibleWidth(rightPlain);
+	if (width < rightWidth) return truncateToWidth(left, width, "");
+	if (width === rightWidth) return right;
+
+	const gapWidth = width - visibleWidth(left) - rightWidth - 2;
+	// Drop the bar on narrow panes so the entire reading stays visible.
+	if (gapWidth < 1) return `${truncateToWidth(left, width - rightWidth - 1, "", true)} ${right}`;
+
 	const filled = percent === null ? 0 : Math.round(gapWidth * (percent / 100));
 	const empty = Math.max(0, gapWidth - filled);
 	const bar = " ".repeat(empty) + theme.fg("warning", glyphs(ctx.cwd).line.repeat(filled));
-	return truncateToWidth(`${workingPrefix}${leftColored} ${bar} ${right}`, width, "");
+	return `${left} ${bar} ${right}`;
 }
