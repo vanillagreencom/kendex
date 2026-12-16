@@ -6,6 +6,19 @@ Each change lands as a fragment under `changelog.d/`, per [changelog.d/README.md
 
 ## [Unreleased]
 
+## [1.28.0] - 2026-12-16
+
+### Fixed
+
+- Agent installs now use declared skill assignments, role restrictions, delegation targets, prompts and settings. An omitted model inherits the session model. Kendex adds `AGENTS.md` to Gemini's context files only when the repository requests it. Pi leaves full subagent tool availability to the runtime and keeps declared tool denies. Forking an edited older Claude Code or Pi agent leaves the file intact and refuses if it would restore tool access and Kendex cannot determine who denied it.
+
+  You do: For Pi, update pi-agents-tmux to 3.7.0 or later. To keep values that Kendex previously added, declare them explicitly. In a catalog, use `[role-skills]` for skill assignments by role, `[role-policy.<harness>.<role>]` for role restrictions and delegation targets, and top-level `agent-prompt-prefix` for the catalog-wide prompt prefix. In a project, use `[agent-skills]` for skill assignments and set the per-agent `prompt-prefix`, `role-deny-tools`, `deny-tools` and `allowed-subagents` under `[agent-frontmatter.<harness>.<agent>]` as supported by the harness. Set the model in the agent's `model:` field. Set any prior `pane`, `background`, `sandbox-default`, `nickname-candidates`, `mode`, `reasoning-summary`, `text-verbosity` or `include-custom-instructions` values under `[agent-frontmatter.<harness>.<agent>]` for the harness that uses them. For Gemini context, set `gemini-agents-context = true` under `[install]` in your project manifest. If Kendex refuses to fork an older agent because it cannot verify who denied a tool, keep a copy of your edits and re-create the agent from its source.
+- Hosted refresh recognizes when GitHub repository settings has no review files to render and still accepts the older bot-instructions result.
+- Consumer refresh no longer lands a render that changes a rendered script or other code straight onto the default branch. Such an update, including one that rewrites the adopted refresh workflow, takes the rolling pull request, where the consumer approves it and its CI runs before it merges. The landing token no longer requests Workflows write. An update that changes only Markdown, kendex manifests, JSON settings files, the lock file and the generated-file inventory still lands directly.
+- `kendex project list --json` starts fewer Git processes when checking registered worktrees.
+- Fork edited Pi reviewers that used the old implicit role rules and Pi planners that used the old default model when Kendex can verify their previous render. The fork keeps verified tool restrictions still present in the edit.
+- Pi helpers keep the parent model when no class member is available from the same maker on the same provider. The model resolver also honors consumer-configured refusals before an inherited or explicit model starts.
+
 ## [1.27.1] - 2026-12-07
 
 ### Fixed
@@ -3263,7 +3276,8 @@ Each change lands as a fragment under `changelog.d/`, per [changelog.d/README.md
 
 Releases before 1.0.0 (the vstack-era numbering up to 5.0.1) are not listed here; their history is in git.
 
-[Unreleased]: https://github.com/vanillagreencom/kendex/compare/v1.27.1..HEAD
+[Unreleased]: https://github.com/vanillagreencom/kendex/compare/v1.28.0..HEAD
+[1.28.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.28.0
 [1.27.1]: https://github.com/vanillagreencom/kendex/releases/tag/v1.27.1
 [1.27.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.27.0
 [1.26.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.26.0

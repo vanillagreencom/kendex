@@ -1,1 +1,0 @@
-- Hosted refresh recognizes when GitHub repository settings has no review files to render and still accepts the older bot-instructions result.
