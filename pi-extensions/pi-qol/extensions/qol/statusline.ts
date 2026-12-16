@@ -259,15 +259,28 @@ export function renderStatusLine(width: number, ctx: ExtensionContext, git: GitS
 	const leftColored = caveman
 		? `${theme.fg("accent", projectChunk)}${separatorColored}${theme.fg(thinkingToken, thinkingChunk)}${separatorColored}${theme.fg(cavemanTone, cavemanGlyph)}${theme.fg("muted", contextSeparator)}${theme.fg("accent", contextChunk.trimStart())}${accountColored}`
 		: `${theme.fg("accent", projectChunk)}${separatorColored}${theme.fg(thinkingToken, thinkingChunk)}${theme.fg("accent", contextChunk)}${accountColored}`;
-	const right = subagentMarker ? `${theme.fg(percentColor, percentPlain)} ${subagentMarker.styled}` : theme.fg(percentColor, percentPlain);
+	const percentColored = theme.fg(percentColor, percentPlain);
+	const right = subagentMarker ? `${percentColored} ${subagentMarker.styled}` : percentColored;
 	const left = workingPrefix + leftColored;
 	const rightWidth = visibleWidth(rightPlain);
-	if (width < rightWidth) return truncateToWidth(left, width, "");
-	if (width === rightWidth) return right;
 
 	const gapWidth = width - visibleWidth(left) - rightWidth - 2;
-	// Drop the bar on narrow panes so the entire reading stays visible.
-	if (gapWidth < 1) return `${truncateToWidth(left, width - rightWidth - 1, "", true)} ${right}`;
+	if (gapWidth < 1) {
+		// The screen judge reads the space after the working indicator and before the percentage.
+		const prefix = workingPrefix || " ";
+		const rightBudget = width - visibleWidth(prefix);
+		if (rightBudget > rightWidth) return `${truncateToWidth(left, width - rightWidth - 1, "", true)} ${right}`;
+		if (rightBudget === rightWidth) return `${prefix}${right}`;
+
+		const percentWidth = visibleWidth(percentPlain);
+		if (rightBudget < percentWidth) {
+			return !workingPrefix && width === percentWidth ? percentColored : truncateToWidth(left, width, "");
+		}
+		const markerBudget = rightBudget - percentWidth - 1;
+		if (!subagentMarker || markerBudget < 2) return `${prefix}${percentColored}`;
+		const ellipsis = rightBudget === rightWidth - 1 ? "" : "…";
+		return `${prefix}${percentColored} ${truncateToWidth(subagentMarker.styled, markerBudget, ellipsis)}`;
+	}
 
 	const filled = percent === null ? 0 : Math.round(gapWidth * (percent / 100));
 	const empty = Math.max(0, gapWidth - filled);

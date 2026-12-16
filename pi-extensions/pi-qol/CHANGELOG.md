@@ -4,7 +4,7 @@
 
 ### 2.5.4
 
-- The status line shortens the project and model details on narrow panes so the context reading and any subagent marker stay visible.
+- On narrow panes, the status line drops the bar and shortens the left side to keep the context reading visible. The subagent marker shortens when the working indicator and context reading leave too little room.
 
 ### 2.5.3
 
