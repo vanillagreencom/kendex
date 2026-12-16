@@ -317,7 +317,7 @@ pi_row=0
 while IFS='|' read -r label pool reviewer root; do
   [[ -n "$label" ]] || continue
   pi_row=$((pi_row + 1))
-  build "pi-pool-$pi_row" ps:none current:claude models:claude+pi-copilot-gpt+codex count:1 cmd:claude=claude cmd:codex=codex pi:stub
+  build "pi-pool-$pi_row" ps:none current:claude models:claude+pi-copilot-gpt+codex count:1 cmd:claude=claude cmd:codex=codex pi:stub tier:class
   H="$ROW/home"
   mkdir -p "$H/.pi-copilot" "$PROJ/.agents/skills"
   ln -s "$SKILL_DIR/../agent-runtime" "$PROJ/.agents/skills/agent-runtime"
