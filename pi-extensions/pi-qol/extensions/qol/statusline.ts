@@ -3,7 +3,7 @@ import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { subagentStatuslineMarker } from "./agent-statusline.js";
-import { stripAnsi } from "./ansi.js";
+import { buildVisibleMap, stripAnsi } from "./ansi.js";
 import { readCavemanBridge, readClaudeBillingIdentityBridge } from "./bridges.js";
 import { glyphs } from "./glyphs.js";
 import { CAVEMAN_ICON_ACTIVE, CAVEMAN_ICON_INACTIVE } from "./constants.js";
@@ -249,7 +249,8 @@ export function renderStatusLine(width: number, ctx: ExtensionContext, git: GitS
 	const cavemanGlyph = caveman ? (cavemanActive ? CAVEMAN_ICON_ACTIVE : CAVEMAN_ICON_INACTIVE) : "";
 	const cavemanTone = cavemanIconTone(caveman?.getMode() ?? "off", cavemanActive);
 	const contextSeparator = caveman ? ` ${statusSeparator}` : "";
-	const percentPlain = percent === null ? `${glyphs(ctx.cwd).ellipsis}%` : `${percent}%`;
+	const statusGlyphs = glyphs(ctx.cwd);
+	const percentPlain = percent === null ? `${statusGlyphs.ellipsis}%` : `${percent}%`;
 	const subagentMarker = subagentStatuslineMarker(ctx.cwd);
 	const rightPlain = subagentMarker ? `${percentPlain} ${subagentMarker.plain}` : percentPlain;
 	const percentColor = percent === null ? "muted" : percent <= 15 ? "error" : percent <= 30 ? "warning" : "success";
@@ -259,11 +260,64 @@ export function renderStatusLine(width: number, ctx: ExtensionContext, git: GitS
 	const leftColored = caveman
 		? `${theme.fg("accent", projectChunk)}${separatorColored}${theme.fg(thinkingToken, thinkingChunk)}${separatorColored}${theme.fg(cavemanTone, cavemanGlyph)}${theme.fg("muted", contextSeparator)}${theme.fg("accent", contextChunk.trimStart())}${accountColored}`
 		: `${theme.fg("accent", projectChunk)}${separatorColored}${theme.fg(thinkingToken, thinkingChunk)}${theme.fg("accent", contextChunk)}${accountColored}`;
-	const right = subagentMarker ? `${theme.fg(percentColor, percentPlain)} ${subagentMarker.styled}` : theme.fg(percentColor, percentPlain);
-	const minimumGap = 1;
-	const gapWidth = Math.max(minimumGap, width - visibleWidth(workingPrefix + leftColored) - visibleWidth(rightPlain) - 2);
-	const filled = percent === null ? 0 : Math.round(gapWidth * (percent / 100));
-	const empty = Math.max(0, gapWidth - filled);
-	const bar = " ".repeat(empty) + theme.fg("warning", glyphs(ctx.cwd).line.repeat(filled));
-	return truncateToWidth(`${workingPrefix}${leftColored} ${bar} ${right}`, width, "");
+	const percentColored = theme.fg(percentColor, percentPlain);
+	const right = subagentMarker ? `${percentColored} ${subagentMarker.styled}` : percentColored;
+	const left = workingPrefix + leftColored;
+	const gapWidth = width - visibleWidth(left) - visibleWidth(rightPlain) - 2;
+	if (gapWidth >= 1) {
+		const filled = percent === null ? 0 : Math.round(gapWidth * (percent / 100));
+		const empty = Math.max(0, gapWidth - filled);
+		const bar = " ".repeat(empty) + theme.fg("warning", statusGlyphs.line.repeat(filled));
+		return `${left} ${bar} ${right}`;
+	}
+
+	// Pi's activity indicator separates its styled spinner from the message with a space.
+	const indicator = buildVisibleMap(workingIndicator);
+	const activitySeparator = indicator.text.indexOf(" ");
+	const spinner = activitySeparator < 0
+		? workingIndicator
+		: truncateToWidth(workingIndicator, visibleWidth(indicator.text.slice(0, activitySeparator)), "");
+	const spinnerWidth = visibleWidth(spinner);
+	const percentWidth = visibleWidth(percentPlain);
+	// At minimum the spinner and percentage share one separator, which the screen judge reads.
+	let remaining = width - spinnerWidth - 1 - percentWidth;
+	if (remaining < 0) {
+		if (spinner) return spinnerWidth <= width ? spinner : "";
+		return width === percentWidth ? percentColored : "";
+	}
+
+	const ellipsis = statusGlyphs.ellipsis;
+	const ellipsisWidth = visibleWidth(ellipsis);
+	let badge = "";
+	if (subagentMarker) {
+		const badgeBudget = remaining - 1;
+		const fullBadgeWidth = visibleWidth(subagentMarker.plain);
+		if (badgeBudget >= fullBadgeWidth - 1 || badgeBudget > ellipsisWidth) {
+			// The leading badge space is part of the judge's separator. The trailing space is padding.
+			const suffix = badgeBudget >= fullBadgeWidth - 1 ? "" : ellipsis;
+			const fitsWithPadding = badgeBudget >= fullBadgeWidth;
+			const styledBadge = fitsWithPadding
+				? subagentMarker.styled
+				: truncateToWidth(subagentMarker.styled, badgeBudget, suffix);
+			badge = ` ${styledBadge}`;
+			remaining -= 1 + (fitsWithPadding ? fullBadgeWidth : visibleWidth(styledBadge));
+		}
+	}
+
+	let leading = spinner;
+	if (activitySeparator >= 0) {
+		const activity = workingIndicator.slice(indicator.rawIndexByVisibleIndex[activitySeparator + 1]);
+		const activityBudget = remaining - 1;
+		if (visibleWidth(activity) <= activityBudget || activityBudget > ellipsisWidth) {
+			const message = truncateToWidth(activity, activityBudget, ellipsis);
+			leading += ` ${message}`;
+			remaining -= 1 + visibleWidth(message);
+		}
+	}
+	const detailBudget = remaining - (leading ? 1 : 0);
+	if (detailBudget > 0) {
+		const details = truncateToWidth(leftColored, detailBudget, "", true);
+		leading += leading ? ` ${details}` : details;
+	}
+	return `${leading} ${percentColored}${badge}`;
 }

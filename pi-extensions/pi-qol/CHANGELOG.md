@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 2.5.4
+
+- On narrow panes, the status line drops the bar and shortens the left side to keep the context reading visible. The subagent marker shortens when the working indicator and context reading leave too little room.
+
 ### 2.5.3
 
 - With `rateLimitAutoResume.enabled` set, a session resumes by itself only when its run ended on the rate limit. On Pi 1.6.1 and later, a session also resumed after the user cancelled during the provider's rate-limit backoff, or after a retried request failed with an unrelated error such as HTTP 400.
