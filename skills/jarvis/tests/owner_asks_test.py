@@ -2033,6 +2033,51 @@ os.execvp(argv[0], argv)
         self.assertEqual(result.returncode, 0, result.stderr)
         return {row["root"]: row for row in map(json.loads, result.stdout.splitlines()) if "root" in row}
 
+    def test_saved_mailbox_read_resolves_relative_tmpdir_before_changing_checkout(self):
+        origin = make_project(self.root / "origin")
+        ask = self.mail(origin, "ask", "Question", "--to", "owner", "--options", "a,b", "--reserved")
+        # GNU mktemp returns a relative name when the reader starts with TMPDIR=tmp.
+        with patch.dict(self.env, {"TMPDIR": "tmp"}):
+            frame = self.saved_mailbox_frames({}, roots=[origin])[str(origin)]
+        self.assertNotIn("failure", frame)
+        pending, = map(json.loads, frame["pending"].splitlines())
+        self.assertEqual(pending["id"], ask)
+
+    def test_saved_mailbox_read_refuses_a_pair_created_between_opens(self):
+        box = self.home / "tmp/lane-mail/overseer"
+        box.mkdir(parents=True, exist_ok=True)
+        at = owner_asks.iso(time.time())
+        question = {"id": "first-ask", "kind": "ask", "from": "overseer", "to": "owner", "at": at, "text": "Question"}
+        answer = {"id": "first-answer", "kind": "answer", "sender": "owner", "from": "owner", "re": question["id"],
+                  "at": at, "text": "Answer"}
+        startup = self.root / "between-opens"
+        # The first ask and reply can create the boxes after the reader has
+        # opened /dev/null for the outward box. Inject the writes at the
+        # paired reader's subsequent inward file probe.
+        startup.write_text(r'''
+if [ "${0##*/}:${1:-}" = lane-mail:owner-evidence ]; then
+    function [ {
+        if [[ ${1:-} == -f && ${2:-} == "$RACE_BOX/to-lane.jsonl" && ! -e "$RACE_BOX/to-overseer.jsonl" ]]; then
+            printf '%s\n' "$RACED_ASK" >"$RACE_BOX/to-overseer.jsonl"
+            printf '%s\n' "$RACED_ANSWER" >"$RACE_BOX/to-lane.jsonl"
+        fi
+        builtin [ "$@"
+    }
+fi
+''')
+        with patch.dict(self.env, {"BASH_ENV": str(startup), "RACE_BOX": str(box),
+                                   "RACED_ASK": json.dumps(question), "RACED_ANSWER": json.dumps(answer)}):
+            refused = self.saved_mailbox_frames({})[str(self.home)]
+        self.assertNotIn("eventRead", refused)
+        failure = refused["failure"]
+        self.assertEqual((failure["status"], failure["stdout"]), (2, ""))
+        self.assertEqual(failure["stderr"].splitlines()[0], f"lane-mail: file-unreadable={box / 'to-overseer.jsonl'}")
+
+        retried = self.saved_mailbox_frames({})[str(self.home)]
+        self.assertEqual(retried["eventRead"]["inwardHeader"], "count=1 first=first-answer")
+        self.assertEqual([(row["ask"]["id"], row["answer"]["text"]) for row in retried["answered"]],
+                         [("first-ask", "Answer")])
+
     def test_saved_mailbox_read_keeps_logical_positions_after_compaction(self):
         self.executable("date", '#!/bin/sh\n'
                         'if [ "$*" = "-u +%s" ] && [ -n "${MAIL_FIXTURE_EPOCH:-}" ]; then\n'

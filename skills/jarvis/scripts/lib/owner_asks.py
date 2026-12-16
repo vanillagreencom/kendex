@@ -140,6 +140,8 @@ fi
 shift 3
 . "${mail%/*}/lib/common-root.sh"
 work="$(mktemp -d)"
+# A relative TMPDIR names scratch in this checkout, before read_mail changes directory.
+case "$work" in /*) ;; *) work="$PWD/$work" ;; esac
 # A failed join exits with reads still running: reap them before their files go.
 trap 'wait; rm -rf -- "${work:?}"' EXIT
 contains_root() {
