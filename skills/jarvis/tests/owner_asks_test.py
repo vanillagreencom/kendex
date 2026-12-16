@@ -909,7 +909,7 @@ class OwnerAsksContract(unittest.TestCase):
                 self.assertEqual([label for warning in warnings for label in warning.split(" · ")[3:]], labels)
                 self.assertTrue(all(warning.startswith("ssh:fixture · mailbox-read · timeout") for warning in warnings))
 
-    def test_timeout_warning_counts_paths_when_names_exceed_the_limit(self):
+    def test_timeout_warning_counts_paths_in_truncated_warning_and_summary(self):
         failure = {
             "key": ["mailbox/lane-mail", "timeout", "None"],
             "destination": "ssh:fixture",
@@ -923,6 +923,8 @@ class OwnerAsksContract(unittest.TestCase):
         fields = warning.split(" · ")
         self.assertIn("1 unread mailbox root", fields)
         self.assertIn("1 unchecked registration", fields)
+        summary, = owner_asks.unread_warnings([failure], limit=0)
+        self.assertEqual(summary, "1 more unread sources and 1 more unchecked registration")
 
     def test_reads_run_caller_code_as_the_destination_account(self):
         session = self.owner.session
