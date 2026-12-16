@@ -734,7 +734,8 @@ def unread_warnings(failures, limit=UNREAD_WARNINGS):
     if unchecked:
         counts.append(f"{unchecked} more unchecked " + ("registration" if unchecked == 1 else "registrations"))
     if counts:
-        warnings.append(" · ".join(counts))
+        # vgshell reads the first field as the route, so this summary has no field separator.
+        warnings.append(" and ".join(counts))
     return warnings
 
 
