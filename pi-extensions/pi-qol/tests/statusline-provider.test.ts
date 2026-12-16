@@ -16,9 +16,9 @@ const theme = { fg: (_token: string, text: string) => text };
 const git = { dirty: false, inLinkedWorktree: false, projectName: "kendex" };
 const pi = { getThinkingLevel: () => "medium" } as ExtensionAPI;
 
-function config(showProvider?: boolean) {
+function config(showProvider?: boolean, glyphStyle?: "ascii") {
 	writeFileSync(join(workdir, "settings.json"), JSON.stringify({ kendex: { extensionManager: { config: {
-		"@vanillagreen/pi-qol": showProvider === undefined ? {} : { "statusline.showProvider": showProvider },
+		"@vanillagreen/pi-qol": { "statusline.showProvider": showProvider, glyphStyle },
 	} } } }));
 	// What pi-extension-manager's settings-changed event does after a write.
 	clearPackageConfigCache();
@@ -98,19 +98,47 @@ test.each([
 	expect(visibleWidth(line)).toBeLessThanOrEqual(80);
 	expect(line).toStartWith("fleet (🌳 verify-flt-2104-box-3) Vercel AI Gateway / Gemini 4 Neon");
 	expect(line).toEndWith(reading);
+	if (agent === undefined) {
+		expect(line).toBe("fleet (🌳 verify-flt-2104-box-3) Vercel AI Gateway / Gemini 4 Neon / medium  95%");
+	}
 });
 
-const narrowSubagentTest = "narrow subagent status keeps the working indicator and context";
-test(narrowSubagentTest, () => {
+const narrowStatusTest = "narrow status keeps the working indicator and context";
+test(narrowStatusTest, async () => {
 	if (process.env.PI_QOL_STATUSLINE_REAL_PEER !== "1") {
 		// The package preload counts string length. These rows need Pi's real ANSI-aware widths.
-		execFileSync(process.execPath, ["test", "--no-install", import.meta.path, "-t", narrowSubagentTest], {
+		execFileSync(process.execPath, ["test", "--no-install", import.meta.path, "-t", narrowStatusTest], {
 			cwd: workdir,
 			env: { PI_QOL_STATUSLINE_REAL_PEER: "1" },
 			stdio: "pipe",
 			timeout: 10_000,
 		});
 		return;
+	}
+
+	const piEntry = import.meta.resolve("@earendil-works/pi-coding-agent");
+	const { initTheme } = await import(new URL("./modes/interactive/theme/theme.js", piEntry).href);
+	const { BranchSummaryStatusIndicator, CompactionStatusIndicator, RetryStatusIndicator } = await import(
+		new URL("./modes/interactive/components/status-indicator.js", piEntry).href
+	);
+	initTheme("dark");
+	const ctx = context("github-copilot");
+	for (const { width, makeIndicator, activity, marker } of [
+		{ width: 36, makeIndicator: () => new CompactionStatusIndicator(undefined, "manual"), activity: "Compacting" },
+		{ width: 36, makeIndicator: () => new BranchSummaryStatusIndicator(undefined), activity: "Summarizing" },
+		{ width: 40, makeIndicator: () => new RetryStatusIndicator(undefined, 1, 3, 2000), activity: "Retrying" },
+		{ width: 36, makeIndicator: () => new CompactionStatusIndicator(undefined, "manual"), activity: "Com", marker: "reviewer-correctness" },
+	]) {
+		if (marker !== undefined) process.env.PI_SUBAGENT_CHILD_AGENT = marker;
+		const indicator = makeIndicator();
+		try {
+			const line = stripAnsi(renderStatusLine(width, ctx, git, pi, theme, indicator.renderInBorder(width)));
+			expect(visibleWidth(line), activity).toBeLessThanOrEqual(width);
+			expect(line, activity).toStartWith(`⠋ ${activity}`);
+			expect(line.trimEnd(), activity).toEndWith(marker ? `95%  ${marker}` : "95%");
+		} finally {
+			indicator.dispose();
+		}
 	}
 
 	process.env.PI_SUBAGENT_CHILD_AGENT = "reviewer-correctness";
@@ -121,13 +149,22 @@ test(narrowSubagentTest, () => {
 		{ width: 26, working: false, expected: " 95%  reviewer-correctness" },
 		{ width: 25, working: false, expected: " 95%  reviewer-correctne…" },
 		{ width: 5, working: true, expected: "● 95%" },
+		{ width: 4, working: true, expected: "●" },
+		{ width: 4, working: false, expected: " 95%" },
+		{ width: 3, working: false, expected: "95%" },
+		{ width: 2, working: false, expected: "" },
 	]) {
 		const indicator = working ? ansiGreen("●") : "";
-		const line = stripAnsi(renderStatusLine(width, context("github-copilot"), git, pi, theme, indicator));
+		const line = stripAnsi(renderStatusLine(width, ctx, git, pi, theme, indicator));
 		const pane = `${width} columns, working=${working}`;
 		expect(visibleWidth(line), pane).toBeLessThanOrEqual(width);
 		expect(line.trimEnd(), pane).toBe(expected);
 	}
+
+	config(true, "ascii");
+	const indicator = ansiGreen("●");
+	expect(stripAnsi(renderStatusLine(26, ctx, git, pi, theme, indicator))).toBe("● 95%  reviewer-correct...");
+	expect(stripAnsi(renderStatusLine(8, ctx, git, pi, theme, indicator))).toBe("● ke 95%");
 }, 15_000);
 
 for (const width of [0, 1, 12, 40, 120]) {
