@@ -855,32 +855,58 @@ class OwnerAsksContract(unittest.TestCase):
         session.deadline = owner_asks.time.monotonic() + 10
         session.env["JARVIS_BASH"] = BASH
         sources = owner_asks.Sources(session, {"JARVIS_MAIN_HOST": "", "JARVIS_REMOTE_HOSTS": "fixture"})
-        roots = ["/repos/read", "/repos/second", "/repos/third"]
+        roots = ["/repos/read", "/repos/carriage\rreturn", "/repos/trailing\n"]
         registrations = [dict(registered=root, mailbox=root) for root in roots]
         completed = dict(root=roots[0], pending="", outward="count=0 first=\n")
-        frames = b"".join(json.dumps(frame).encode() + b"\n" for frame in [*registrations, completed])
+
+        def frames(*records):
+            return b"".join(json.dumps(record).encode() + b"\n" for record in records)
+
+        alias, folder = "/linked/checkout", "/repos/folder"
+        scan = frames(registrations[0], dict(registered=alias, mailbox=roots[0]),
+                      dict(registered=folder, mailbox=None))
+        refused = frames(dict(registered=folder, mailbox=None, missing=False,
+                              failure=dict(status=1, stdout="", stderr="permission denied")))
         local = json.dumps(dict(registered=session.home, mailbox=None)) + "\n"
         local_read = subprocess.CompletedProcess([], 0, local, "")
 
-        cases = [("partial", frames + b"{", roots[:1], roots[1:]),
-                 ("empty", None, [], roots),
-                 ("incomplete-registrations", frames.split(b"\n", 1)[0] + b"\n", [], roots)]
-        for case, capture, read_roots, unread_roots in cases:
+        escaped = [r"/repos/carriage\rreturn", r"/repos/trailing\n"]
+        cases = [
+            ("partial", roots, frames(*registrations, completed) + b"{", roots[:1], roots[1:], [], escaped),
+            ("empty", roots, None, [], [], roots,
+             ["unchecked registrations " + ", ".join([roots[0], *escaped])]),
+            ("incomplete-registration", roots, frames(registrations[0]).rstrip(b"\n"), [], [], roots,
+             ["unchecked registrations " + ", ".join([roots[0], *escaped])]),
+            ("registration-prefix", [roots[0], alias, folder, roots[1]], scan, [], roots[:1], roots[1:2],
+             [roots[0], "unchecked registrations " + escaped[0]]),
+            ("saved-path-refusal", [roots[0], folder, roots[1]], frames(registrations[0]) + refused,
+             [], roots[:1], [folder, roots[1]], [roots[0], f"unchecked registrations {folder}, {escaped[0]}"]),
+        ]
+        for case, paths, capture, read_roots, unread_roots, unchecked, labels in cases:
             with self.subTest(case=case):
                 def expire(argv, *, input, text, stdout, stderr, timeout):
                     stderr.write("owner-asks: phase=mailbox-read\n")
                     stderr.flush()
                     raise subprocess.TimeoutExpired(argv, timeout, output=capture)
 
-                with patch.object(sources, "registered", side_effect=lambda target: roots if target.host else []), \
+                with patch.object(sources, "registered", side_effect=lambda target: paths if target.host else []), \
                         patch.object(owner_asks.watch, "run", return_value=local_read), \
                         patch.object(owner_asks.subprocess, "run", side_effect=expire) as remote_read:
-                    source = sources.collect(partial=True)
+                    if case == "saved-path-refusal":
+                        _, saved, failure = sources.read_presentation_groups("ssh:fixture", dict.fromkeys(paths, ()),
+                                                                            (), ())
+                        source = {"mailboxes": list(saved.values()), "readFailures": [failure.diagnostic]}
+                    else:
+                        source = sources.collect(partial=True)
                 remote_read.assert_called_once()
                 self.assertEqual([mailbox["root"] for mailbox in source["mailboxes"]], read_roots)
-                warnings = owner_asks.unread_warnings(source["readFailures"])
-                self.assertEqual([root for warning in warnings for root in warning.split(" · ")[-1].split(", ")],
-                                 unread_roots)
+                failures = source["readFailures"]
+                self.assertEqual([root for failure in failures for root in
+                                  ([failure["root"]] if "root" in failure else failure.get("roots", []))], unread_roots)
+                self.assertEqual([root for failure in failures for root in failure.get("unchecked_roots", [])],
+                                 unchecked)
+                warnings = owner_asks.unread_warnings(failures)
+                self.assertEqual([label for warning in warnings for label in warning.split(" · ")[3:]], labels)
                 self.assertTrue(all(warning.startswith("ssh:fixture · mailbox-read · timeout") for warning in warnings))
 
     def test_reads_run_caller_code_as_the_destination_account(self):
