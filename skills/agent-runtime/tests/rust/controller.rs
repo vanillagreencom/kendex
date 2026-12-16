@@ -1605,6 +1605,7 @@ fn account(alias: &str, harness: &str, used: u64, resets: Option<u64>, now: u64)
 fn a_stop_answers_the_one_action_jarvis_takes_with_its_successor_or_reset() {
     const MINUTE: u64 = 60;
     const PREFERENCE: &str = "claude:standard:high,codex:gpt-6.1-sol:high";
+    const CLASS_PREFERENCE: &str = "claude:standard:high,codex:standard:high";
     let now = epoch_now();
     let reset = now + 40 * 3600;
     let own = |used| account("a1", "claude", used, Some(reset), now);
@@ -1674,6 +1675,8 @@ fn a_stop_answers_the_one_action_jarvis_takes_with_its_successor_or_reset() {
         controller: Vec<(&'static str, Value)>,
         /// Whether a walk may run.
         walks: bool,
+        /// The model a class-based move passes to the successor.
+        native_model: Option<&'static str>,
         /// Files written under the root after the accounts are planted,
         /// each executable under `bin/`.
         files: Vec<(&'static str, &'static str)>,
@@ -1688,6 +1691,7 @@ fn a_stop_answers_the_one_action_jarvis_takes_with_its_successor_or_reset() {
         account: true,
         controller: Vec::new(),
         walks: true,
+        native_model: None,
         files: Vec::new(),
         answer,
     };
@@ -1721,15 +1725,40 @@ fn a_stop_answers_the_one_action_jarvis_takes_with_its_successor_or_reset() {
             vec![own(20), other_claude.clone(), codex(99)],
             act(json!({"action": "resume"}), None, None),
         ),
-        // The default preference's Codex class runs the native default,
-        // which names no model to judge, so the walk judged none.
         Row {
-            env: vec![(
-                "AGENT_RUNTIME_CONTROLLER_PREFERENCE",
-                "claude:standard:high,codex:standard:high",
-            )],
+            env: vec![("AGENT_RUNTIME_CONTROLLER_PREFERENCE", CLASS_PREFERENCE)],
+            native_model: Some("gpt-6.2-sol"),
             ..row(
-                "provider past the patience, the walk refused",
+                "provider past the patience, an explicit class on another provider",
+                "provider",
+                past,
+                vec![own(20), other_claude.clone(), codex(20)],
+                act(
+                    json!({"action": "move-provider"}),
+                    Some(("codex", "c1")),
+                    None,
+                ),
+            )
+        },
+        Row {
+            env: Vec::new(),
+            ..row(
+                "provider past the patience, the built-in preference stays on Claude",
+                "provider",
+                past,
+                vec![own(20), other_claude.clone(), codex(20)],
+                act(json!({"action": "resume"}), None, None),
+            )
+        },
+        // Older kendex leaves the explicit Codex class unverified, so
+        // the stop resumes without an account judgement.
+        Row {
+            env: vec![
+                ("AGENT_RUNTIME_CONTROLLER_PREFERENCE", CLASS_PREFERENCE),
+                ("KENDEX_TEST_NO_SELECTOR_HINT", "1"),
+            ],
+            ..row(
+                "provider past the patience, older kendex leaves the class unverified",
                 "provider",
                 past,
                 vec![own(20), other_claude.clone(), codex(20)],
@@ -2029,6 +2058,13 @@ fn a_stop_answers_the_one_action_jarvis_takes_with_its_successor_or_reset() {
                     moved.map(|(harness, alias)| (harness.to_owned(), dir(alias))),
                     "{case}: {result}"
                 );
+                if let Some(model) = row.native_model {
+                    assert_eq!(
+                        result["successor"]["model"],
+                        json!(model),
+                        "{case}: {result}"
+                    );
+                }
                 assert_eq!(result["reset"].as_u64(), reset, "{case}: {result}");
                 assert_eq!(
                     result["walk_refused"]["key"].as_str(),

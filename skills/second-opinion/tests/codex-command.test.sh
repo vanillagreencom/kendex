@@ -18,6 +18,7 @@ while IFS='|' read -r row target mode; do
   want_result=0:pass
   case "$row" in
     default) ;;
+    stock-model-label) W_ENV+=(SECOND_OPINION_CODEX_MODEL=codex:standard) ;;
     unresolved) printf '#!/usr/bin/env bash\necho resolver-failed >&2\nexit 1\n' >"$ROW/bin/kendex"; want="$BASE_EXPECTED$HOOKS_JSON" ;;
     version-control) mutate_script "$SO" 'DEFAULT_CODEX_CMD="codex exec -s' 'DEFAULT_CODEX_CMD="codex exec -m gpt-6.1-sol -s' ;;
     env-codex) W_ENV+=("SECOND_OPINION_CODEX_CMD=env -u SO_TEST_UNSET SO_TEST_PREFIX=1 $ROW/bin/codex exec -s read-only -c model_reasoning_effort=xhigh --ephemeral"); want="$BASE_EXPECTED$HOOKS_JSON" ;;
@@ -73,7 +74,7 @@ SH
   assert_eq "$got" "$want_result" "$row delivers the requested $mode answer"
   case "$row" in copilot|opaque) assert_eq "$(cat "$ROW/allow-all")" false "$row keeps configured write restriction" ;; esac
   case "$row" in
-    default) assert_eq "$(cat "$ROW/tier-argv")" $'tier-model\ncodex\n2' "$row resolves standard through the class table" ;;
+    default|stock-model-label) assert_eq "$(cat "$ROW/tier-argv")" $'tier-model\ncodex\n2' "$row resolves standard through the class table" ;;
     unresolved) assert_eq "$(grep -c 'class=standard unresolved target=codex; using harness default' "$ROW/stderr")" 1 "$row emits one fallback notice" ;;
   esac
   if [[ "$row" != *control ]]; then assert_eq "$(cat "$ROW/argv")" "$want" "$row backend argv"; continue; fi
@@ -82,6 +83,7 @@ SH
   assert_eq "$control_rc" 1 "$row turns the argv pin red"
 done <<'ROWS'
 default|codex|review
+stock-model-label|codex|review
 unresolved|codex|review
 version-control|codex|review
 env-codex|codex|review
@@ -183,20 +185,69 @@ chmod +x "$ROW/bin/codex"
 result=$(run review)
 got=$(jq -r --arg rc "${result%% *}" '"\($rc) attempts=\([.attempts[].cause] | join(",")) error=\(.cause | split("\n") | map(select(startswith("ERROR:"))) | tojson)"' "$ROW/out/out.json.failed.json")
 assert_eq "$got" "$LIMIT_WANT" "a codex usage-limit refusal at exit 1 records quota and keeps its ERROR line"
-while IFS='|' read -r row cli_model room_model want_cli want_room; do
+while IFS='|' read -r row model cli_model room_model want_cli want_room; do
   build "$row" current:none models:my-model bin:codex
   printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" >"%s/room-argv"\n' "$ROW" >"$ROW/bin/check-room"
   chmod +x "$ROW/bin/check-room"
-  W_ENV+=("SECOND_OPINION_MY_MODEL_MODEL=openai/gpt-6.2-sol"
-          "SECOND_OPINION_MY_MODEL_CMD=codex -m $cli_model"
-          "SECOND_OPINION_MY_MODEL_ROOM_CMD=check-room --native-model $room_model")
+  cat >"$ROW/bin/kendex" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+  'tier-model codex --model standard --selector-hint --json') selector=gpt-6.2-sol ;;
+  'tier-model copilot --model standard --selector-hint --json') selector=gpt-6.2-sol ;;
+  'tier-model claude --model standard --selector-hint --json') selector=sonnet ;;
+  *) exit 1 ;;
+esac
+printf '%s\n' "$*" >>"${0%/bin/kendex}/tier-requests"
+printf '{"protocol":"model-resolution-v1","harness":"%s","request":{"tag":"class","class":"%s"},"resolution":{"tag":"native-alias","native_selector":"%s"}}\n' "$2" "$4" "$selector"
+SH
+  chmod +x "$ROW/bin/kendex"
+  W_ENV+=("SECOND_OPINION_MY_MODEL_MODEL=$model"
+          "SECOND_OPINION_MY_MODEL_CMD=codex $cli_model"
+          "SECOND_OPINION_MY_MODEL_ROOM_CMD=check-room $room_model")
   got="$(run review)"
   assert_eq "${got%% *}" rc=0 "$row delivers a review"
-  assert_eq "$(cat "$ROW/argv-codex")" $'-m\n'"$want_cli" "$row review argv"
-  assert_eq "$(cat "$ROW/room-argv")" $'--native-model\n'"$want_room" "$row room argv"
+  assert_eq "$(tr '\n' ' ' <"$ROW/argv-codex")" "$want_cli " "$row review argv"
+  assert_eq "$(tr '\n' ' ' <"$ROW/room-argv")" "$want_room " "$row room argv"
+  case "$row" in
+    exact-*) assert_eq "$(test -e "$ROW/tier-requests" && printf called || printf unused)" unused "$row skips class lookup" ;;
+    codex-class|copilot-class)
+      assert_eq "$(cat "$ROW/tier-requests")" "tier-model ${row%-class} --model standard --selector-hint --json" "$row asks kendex for the named harness"
+      W_ENV+=(SECOND_OPINION_CURRENT_MODEL=codex)
+      before=$(count codex)
+      got="$(run review)"
+      assert_eq "${got%% *}" rc=1 "$row refuses the same model"
+      assert_eq "$(grep -c '^→ skipping .* runs the same model as this session (codex)' "$ROW/stderr")" 1 "$row names the actual model family"
+      assert_eq "$(count codex)" "$before" "$row skips the reviewer"
+      ;;
+  esac
 done <<'ROWS'
-model-token|{model}|{model}|openai/gpt-6.2-sol|openai/gpt-6.2-sol
-literal-model|legacy-review|legacy-room|legacy-review|legacy-room
+exact-model-token|openai/gpt-6.2-sol|-m {model}|--native-model {model}|-m openai/gpt-6.2-sol|--native-model openai/gpt-6.2-sol
+exact-literal-model|openai/gpt-6.2-sol|-m legacy-review|--native-model legacy-room|-m legacy-review|--native-model legacy-room
+codex-class|codex:standard|-m {model}|--native-model {model}|-m gpt-6.2-sol|--native-model gpt-6.2-sol
+copilot-class||--model=copilot:standard|--native-model {model}|--model=gpt-6.2-sol|--native-model gpt-6.2-sol
+claude-class|claude:standard|--model {model}|--native-model claude:standard|--model sonnet|--native-model sonnet
 ROWS
+
+build class-resolver-unavailable current:none models:my-model bin:codex
+printf '#!/usr/bin/env bash\necho unknown flag --selector-hint >&2\nexit 2\n' >"$ROW/bin/kendex"
+chmod +x "$ROW/bin/kendex"
+W_ENV+=("SECOND_OPINION_MY_MODEL_MODEL=codex:standard" "SECOND_OPINION_MY_MODEL_CMD=codex -m {model}")
+got="$(run review)"
+assert_eq "$(grep -c 'class-selector-unresolved request=codex:standard' "$ROW/stderr")" 1 "an old kendex explains why the class is unavailable"
+assert_eq "$(test -e "$ROW/argv-codex" && printf invoked || printf absent)" absent "a class lookup failure runs no reviewer"
+
+build pi-stock-table current:none models:pi-copilot-gpt pi:stub runtime:room
+printf '#!/usr/bin/env bash\n[[ "$*" == "tier-model codex 2" ]] || exit 2\nprintf "gpt-test-sol\\n"\n' >"$ROW/bin/kendex"
+chmod +x "$ROW/bin/kendex"
+got="$(run review)"
+assert_eq "${got%% *}" rc=0 'stock GPT on Pi delivers a review'
+assert_eq "$(grep -c -- '--model github-copilot/gpt-test-sol ' "$ROW/pi-argv")" 1 'stock GPT on Pi passes the table selector to its reviewer'
+assert_eq "$(grep -c -- '--native-model github-copilot/gpt-test-sol$' "$ROW/runtime-argv")" 1 'stock GPT on Pi checks room for the table selector'
+
+build pi-stock-unresolved current:none models:pi-copilot-gpt pi:stub runtime:room tier:none
+got="$(run review)"
+assert_eq "${got%% *}" rc=1 'stock GPT on Pi skips an unavailable table selector'
+assert_eq "$(grep -c '^→ skipping pi-copilot-gpt: standard GPT selector unavailable' "$ROW/stderr")" 1 'stock GPT on Pi reports the failed lookup'
+assert_eq "$(stock_state)" 'pi=- runtime=- seat=none inline=-' 'stock GPT on Pi skips room and review after a failed lookup'
 
 finish

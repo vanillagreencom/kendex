@@ -103,11 +103,53 @@ fn tier_model_names_a_rank_and_refuses_one_off_the_ladder() {
 
     let top = kendex(home, home, &["tier-model", "codex", "1"]);
     assert_eq!(top.status.code(), Some(0), "{top:?}");
-    assert_eq!(String::from_utf8_lossy(&top.stdout), "gpt-6.2-astra\n");
+    assert_eq!(String::from_utf8_lossy(&top.stdout), "gpt-6.3-astra\n");
 
     let off = kendex(home, home, &["tier-model", "codex", "5"]);
     assert_eq!(off.status.code(), Some(1), "{off:?}");
     assert_eq!(String::from_utf8_lossy(&off.stdout), "");
+}
+
+#[test]
+fn tier_model_selector_hint_returns_native_class_selectors() {
+    let tmp = fixture_home();
+    let home = tmp.path();
+    for (harness, class, selector) in [
+        ("codex", "standard", "gpt-6.2-sol"),
+        ("copilot", "standard", "gpt-6.2-sol"),
+        ("claude", "standard", "opus"),
+    ] {
+        let result = kendex(
+            home,
+            home,
+            &[
+                "tier-model",
+                harness,
+                "--model",
+                class,
+                "--selector-hint",
+                "--json",
+            ],
+        );
+        assert_eq!(result.status.code(), Some(0), "{result:?}");
+        let response: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(response["protocol"], "model-resolution-v1");
+        assert_eq!(response["harness"], harness);
+        assert_eq!(response["request"]["tag"], "class");
+        assert_eq!(response["request"]["class"], class);
+        assert_eq!(response["resolution"]["tag"], "native-alias");
+        assert_eq!(response["resolution"]["native_selector"], selector);
+    }
+
+    for harness in ["codex", "copilot"] {
+        let runtime = kendex(
+            home,
+            home,
+            &["tier-model", harness, "--model", "standard", "--json"],
+        );
+        assert_eq!(runtime.status.code(), Some(1), "{runtime:?}");
+        assert!(runtime.stdout.is_empty());
+    }
 }
 
 /// The enumeration is read from the adapters alone: a folder that is no

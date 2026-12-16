@@ -1,0 +1,1 @@
+- Codex and Copilot launch preferences, second-opinion commands, and agent bindings can follow model classes. The class defaults are GPT 6.3 Astra for top, GPT 6.2 Sol for standard, GPT 6 Luna for light, and GPT 6.1 Terra for fast. Existing model pins stay in effect. A repository without its own controller preference now waits for the Claude reset when no Claude account has room.

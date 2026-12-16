@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use account_planters::*;
+use agent_runtime::controller::successor::HeadroomReset;
 use agent_runtime::reading::Reading;
 use agent_runtime::settings::{self, Keys};
 use agent_runtime::{clock, group, process};
@@ -1436,7 +1437,7 @@ fn an_overseer_entry_the_judge_could_not_judge_is_skipped_and_the_walk_goes_on()
 #[test]
 fn a_kept_caller_entry_is_chosen_on_its_own_lane_without_a_pick() {
     let mut world = World::new(&[]);
-    world.plant_listing(&[measured("aclaude", 96, 5)]);
+    world.plant_listing(&[measured("aclaude", 96, 5), codex("codex", 20)]);
     let lane = world.dir("aclaude");
     let result = world.answered(&[
         "--controller",
@@ -1460,14 +1461,29 @@ fn a_kept_caller_entry_is_chosen_on_its_own_lane_without_a_pick() {
     assert_eq!(chosen["account"], json!(world.dir("aclaude")));
     assert_eq!(chosen["kept"], json!(true));
     assert_eq!(chosen["record"], Value::Null);
-    // The default preference's two entries were passed over, its Codex class
-    // with no listed model; the caller was not.
+    // The default checks Claude before retaining the caller.
     assert_eq!(
         skipped(&result),
-        [
-            format!("claude:standard:high walled {lane}"),
-            "codex:standard:high class-unverified none".to_owned()
-        ]
+        [format!("claude:standard:high walled {lane}")]
+    );
+}
+
+#[test]
+fn the_builtin_controller_walk_can_wait_for_a_near_claude_reset() {
+    let reset = now() + 120;
+    let mut claude = measured("aclaude", 96, 96);
+    claude["resets"]["session"] = json!(stamp(reset));
+    let mut world = World::new(&[]);
+    world.plant_listing(&[claude, codex("codex", 20)]);
+    let walk = world.answered(&["--controller", "--source-harness", "claude"]);
+    assert_eq!(walk["answer"], "none", "{walk}");
+    assert_eq!(walk["walk"], "claude:standard:high", "{walk}");
+    let mut choice = json!({"walk": walk});
+    HeadroomReset::Near(reset).include_in(&mut choice);
+    assert_eq!(
+        choice["headroom_reset"],
+        json!({"action": "wait", "resets_at": stamp(reset)}),
+        "{choice}"
     );
 }
 
@@ -1578,99 +1594,103 @@ fn an_unread_hosts_entries_are_passed_over_and_a_walk_judging_none_refuses() {
     assert_eq!(strings(&result["unread"]), ["claude@vm:fable:high"]);
 }
 
-/// A class kendex leaves on a Codex or Copilot harness's default, where
-/// nothing lists the models the account may run, is passed over by name with
-/// its class and harness, in either walk and as a numeric entry's default
-/// class, and the walk goes on; it holds no `:last` entry back, since no
-/// reading would answer it.
 #[test]
-fn a_class_no_listed_model_verifies_is_skipped_class_unverified_and_the_walk_goes_on() {
-    let lane = ["--source-harness", "claude", "--source-flags", BYPASS];
-    let controller = ["--controller", "--source-harness", "claude"];
-    for (preference, args, entry, word, class, harness) in [
-        (
-            "codex:standard:high,claude:standard:high",
-            &lane[..],
-            "codex:standard:high",
-            "standard",
-            "standard",
-            "codex",
-        ),
-        (
-            "copilot:fast:high,claude:standard:high",
-            &lane[..],
-            "copilot:fast:high",
-            "fast",
-            "fast",
-            "copilot",
-        ),
-        (
-            "codex:standard:high,claude:standard:high:last",
-            &lane[..],
-            "codex:standard:high",
-            "standard",
-            "standard",
-            "codex",
-        ),
-        (
-            "codex:standard:high,claude:standard:high",
-            &controller[..],
-            "codex:standard:high",
-            "standard",
-            "standard",
-            "codex",
-        ),
-        (
-            "codex:2:high,claude:standard:high",
-            &controller[..],
-            "codex:2:high",
-            "standard",
-            "standard",
-            "codex",
-        ),
+fn an_operator_class_supplies_the_native_selector_to_the_lane_and_controller_judges() {
+    for (harness, class, selector) in [
+        ("codex", "top", "gpt-6.3-astra"),
+        ("copilot", "fast", "gpt-6.1-terra"),
     ] {
-        let key = if args.contains(&"--controller") {
-            "AGENT_RUNTIME_CONTROLLER_PREFERENCE"
-        } else {
-            PREFERENCE
-        };
-        let mut world = World::new(&[(key, preference)]);
-        world.plant_listing(&[measured("aclaude", 20, 5), codex("codex", 20)]);
-        let result = world.answered(args);
-        assert_eq!(result["answer"], json!("lane"), "{preference}: {result}");
-        let chosen = &result["chosen"];
-        assert_eq!(
-            chosen["entry"],
-            json!(
-                preference
-                    .split(',')
-                    .nth(1)
-                    .unwrap()
-                    .trim_end_matches(":last")
+        let mut row = codex(harness, 20);
+        if harness == "copilot" {
+            row["harness"] = json!("copilot");
+            row["monthly_pct"] = json!(20);
+            row["resets"]["monthly"] = json!(stamp(now() + 15 * 86_400));
+        }
+        for (setting, args) in [
+            (PREFERENCE, &["--source-harness", harness][..]),
+            (
+                "AGENT_RUNTIME_CONTROLLER_PREFERENCE",
+                &["--controller", "--source-harness", harness][..],
             ),
-            "{preference}: {result}"
-        );
-        assert_eq!(chosen["model"], json!("opus"), "{preference}");
-        assert_eq!(
-            skipped(&result),
-            [format!("{entry} class-unverified none")],
-            "{preference}"
-        );
-        let row = &result["skipped"][0];
-        assert_eq!(
-            (&row["class"], &row["harness"]),
-            (&json!(class), &json!(harness)),
-            "{preference}"
-        );
-        assert_eq!(result["unread"], json!([]), "{preference}");
-        let calls = world.kendex_calls();
-        assert!(
-            calls[0].starts_with(&format!(
-                "tier-model {harness} --model {word} --json --runtime-context-json"
-            )),
-            "{preference}: {calls:?}"
-        );
+        ] {
+            let preference = format!("{harness}:{class}:high");
+            let mut world = World::new(&[(setting, &preference)]);
+            world.plant_listing(std::slice::from_ref(&row));
+            let result = world.answered(args);
+            let chosen = &result["chosen"];
+            assert_eq!(chosen["entry"], json!(preference), "{result}");
+            assert_eq!(chosen["model"], json!(selector));
+            assert_eq!(chosen["pick_model"], json!(selector));
+            assert_eq!(chosen["class"], json!(class));
+            assert_eq!(chosen["effort"], json!("high"));
+            assert_eq!(chosen["account"], json!(world.dir(harness)));
+            let calls = world.kendex_calls();
+            assert_eq!(calls.len(), 2, "{calls:?}");
+            let read = format!("tier-model {harness} --model {class} --json");
+            assert!(calls[0].starts_with(&format!("{read} --runtime-context-json")));
+            assert_eq!(calls[1], format!("{read} --selector-hint"));
+
+            let mut excluded = args.to_vec();
+            let account = world.dir(harness);
+            excluded.extend(["--exclude-account", &account]);
+            let result = world.answered(&excluded);
+            assert_eq!(result["answer"], json!("none"), "{result}");
+            assert_eq!(
+                skipped(&result),
+                [format!("{preference} no-candidate none")]
+            );
+        }
     }
+}
+
+#[test]
+fn a_numeric_entry_still_needs_model_availability_for_its_implicit_class() {
+    let mut world = World::new(&[(
+        "AGENT_RUNTIME_CONTROLLER_PREFERENCE",
+        "codex:2:high,claude:standard:high",
+    )]);
+    world.plant_listing(&[measured("aclaude", 20, 5), codex("codex", 20)]);
+    let result = world.answered(&["--controller", "--source-harness", "claude"]);
+    assert_eq!(result["chosen"]["entry"], json!("claude:standard:high"));
+    assert_eq!(skipped(&result), ["codex:2:high class-unverified none"]);
+    assert_eq!(result["skipped"][0]["class"], json!("standard"));
+    assert_eq!(result["unread"], json!([]));
+    assert!(
+        world.kendex_calls()[0]
+            .starts_with("tier-model codex --model standard --json --runtime-context-json")
+    );
+}
+
+#[test]
+fn an_older_kendex_preserves_pins_and_the_existing_class_fallback() {
+    let mut world = World::new(&[
+        (
+            PREFERENCE,
+            "codex:standard:high,codex:gpt-6.1-sol:high:last",
+        ),
+        ("KENDEX_TEST_NO_SELECTOR_HINT", "1"),
+    ]);
+    world.plant_listing(&[codex("codex", 20)]);
+    let result = world.answered(&["--source-harness", "codex"]);
+    assert_eq!(result["chosen"]["model"], json!("gpt-6.1-sol"));
+    assert_eq!(result["chosen"]["class"], Value::Null);
+    assert_eq!(
+        skipped(&result),
+        ["codex:standard:high class-unverified none"]
+    );
+    assert_eq!(result["unread"], json!([]));
+    let calls = world.kendex_calls();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(
+        calls[0].starts_with("tier-model codex --model standard --json --runtime-context-json")
+    );
+    assert_eq!(
+        calls[1],
+        "tier-model codex --model standard --json --selector-hint"
+    );
+    assert!(
+        calls[2].starts_with("tier-model codex --model gpt-6.1-sol --json --runtime-context-json")
+    );
 }
 
 /// A walk that judged no entry because none it reached had evidence, a class
@@ -1681,7 +1701,7 @@ fn a_class_no_listed_model_verifies_is_skipped_class_unverified_and_the_walk_goe
 fn a_walk_that_judged_no_entry_for_want_of_evidence_refuses_by_name() {
     let args = ["--source-harness", "claude", "--source-flags", BYPASS];
     let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
-    let mut classes = World::new(&[(PREFERENCE, "codex:standard:high,copilot:fast:high")]);
+    let mut classes = World::new(&[(PREFERENCE, "codex:2:high")]);
     classes.plant_listing(&[codex("codex", 20)]);
     let (key, fields) = classes.refused(&args);
     assert_eq!(key, "account-unjudged");
@@ -1689,29 +1709,12 @@ fn a_walk_that_judged_no_entry_for_want_of_evidence_refuses_by_name() {
         fields,
         [
             pair("step", "class"),
-            pair("entry", "codex:standard:high"),
+            pair("entry", "codex:2:high"),
             pair("class", "standard"),
             pair("harness", "codex"),
-            pair("entry", "copilot:fast:high"),
-            pair("class", "fast"),
-            pair("harness", "copilot")
         ]
     );
-    let mut overseer =
-        World::new(&[("AGENT_RUNTIME_CONTROLLER_PREFERENCE", "codex:standard:high")]);
-    overseer.plant_listing(&[codex("codex", 20)]);
-    let (key, fields) = overseer.refused(&["--controller", "--source-harness", "claude"]);
-    assert_eq!(key, "account-unjudged");
-    assert_eq!(
-        fields,
-        [
-            pair("step", "class"),
-            pair("entry", "codex:standard:high"),
-            pair("class", "standard"),
-            pair("harness", "codex")
-        ]
-    );
-    let mut mixed = World::new(&[(PREFERENCE, "claude@vm:fable:high,codex:standard:high")]);
+    let mut mixed = World::new(&[(PREFERENCE, "claude@vm:fable:high,codex:2:high")]);
     mixed.plant_listing(&[measured("aclaude", 10, 5), codex("codex", 20)]);
     let (key, fields) = mixed.refused(&args);
     assert_eq!(key, "account-unjudged");
@@ -1722,7 +1725,7 @@ fn a_walk_that_judged_no_entry_for_want_of_evidence_refuses_by_name() {
             pair("host", "vm"),
             pair("cause", "no-provider"),
             pair("step", "class"),
-            pair("entry", "codex:standard:high"),
+            pair("entry", "codex:2:high"),
             pair("class", "standard"),
             pair("harness", "codex")
         ]
@@ -1753,14 +1756,14 @@ fn a_walk_that_judged_no_entry_for_want_of_evidence_refuses_by_name() {
             pair("cause", "no-record")
         ]
     );
-    let mut walled = World::new(&[(PREFERENCE, "codex:standard:high,claude:fable:high")]);
+    let mut walled = World::new(&[(PREFERENCE, "codex:2:high,claude:fable:high")]);
     walled.plant_listing(&[measured("aclaude", 96, 5)]);
     let result = walled.answered(&args);
     assert_eq!(result["answer"], json!("none"), "{result}");
     assert_eq!(
         skipped(&result),
         [
-            "codex:standard:high class-unverified none".to_owned(),
+            "codex:2:high class-unverified none".to_owned(),
             format!("claude:fable:high walled {}", walled.dir("aclaude"))
         ]
     );

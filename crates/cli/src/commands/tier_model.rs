@@ -11,6 +11,7 @@ use kendex_core::harness::models::{
     ModelRequest, ModelResolution, ResolutionContext, TIERS, resolve_model,
 };
 use kendex_core::model::{HarnessId, Scope};
+use std::collections::BTreeMap;
 use std::io::Read;
 
 #[derive(Args)]
@@ -23,6 +24,13 @@ pub struct TierModelArgs {
     /// Model class, native family, exact pin or inherit; Claude needs no runtime context for a managed-launch alias
     #[arg(long, conflicts_with = "agent")]
     model: Option<String>,
+    /// Resolve an explicit model selector for agent-runtime or second-opinion without account evidence
+    #[arg(
+        long,
+        requires = "model",
+        conflicts_with_all = ["runtime_context_stdin", "runtime_context_json", "discover_codex_models"]
+    )]
+    selector_hint: bool,
     /// Native declared Claude agent identity at the child working directory
     #[arg(long)]
     agent: Option<String>,
@@ -43,6 +51,17 @@ pub struct TierModelArgs {
 pub fn run(env: &Env, args: TierModelArgs) -> CliResult {
     let harness = HarnessId::parse(&args.harness)
         .ok_or_else(|| format!("unknown harness '{}'", args.harness))?;
+    if args.selector_hint
+        && let Some(model) = args.model.as_deref()
+    {
+        let request = ModelRequest::parse(model)?;
+        let resolution = resolve_model(
+            &request,
+            ResolutionContext::ExplicitSelectorHint(harness),
+            &BTreeMap::new(),
+        );
+        return emit(harness, request, resolution, None, args.json);
+    }
     let scope = super::current_project(env)
         .map(|root| Scope::Project { root })
         .unwrap_or(Scope::Global);

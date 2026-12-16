@@ -85,21 +85,33 @@ fn classes_aliases_and_finite_walk() {
     );
 }
 #[test]
-fn gpt_62_class_policy_and_account_availability() {
-    // Native inventories (Codex, Copilot and Pi) can retain the prior release
-    // while advertising the new one; class policy never fabricates access.
+fn gpt_class_defaults_and_account_availability() {
+    // KEN-6597 records the native inventories. Pi's GitHub Copilot registry
+    // offers Astra 6.2 while the native Codex and Copilot CLIs offer 6.3.
+    for (class, preferred) in [
+        (ModelClass::Top, "gpt-6.3-astra"),
+        (ModelClass::Standard, "gpt-6.2-sol"),
+        (ModelClass::Light, "gpt-6-luna"),
+        (ModelClass::Fast, "gpt-6.1-terra"),
+    ] {
+        assert_eq!(class.row().preferred, preferred);
+    }
     for (harness, provider) in [
         (HarnessId::Codex, "openai"),
         (HarnessId::Copilot, "github-copilot"),
         (HarnessId::Pi, "github-copilot"),
     ] {
         for (class, old, new) in [
+            (ModelClass::Top, "gpt-6.2-astra", "gpt-6.3-astra"),
             (ModelClass::Standard, "gpt-6.1-sol", "gpt-6.2-sol"),
-            (ModelClass::Top, "gpt-6-astra", "gpt-6.2-astra"),
+            (ModelClass::Light, "gpt-5.6-luna", "gpt-6-luna"),
         ] {
             for (ids, expected, unavailable) in
                 [(vec![old, new], new, false), (vec![old], old, true)]
             {
+                if harness == HarnessId::Pi && class == ModelClass::Top && ids.contains(&new) {
+                    continue;
+                }
                 let mut account = context(provider, &ids);
                 account.harness = harness;
                 if matches!(harness, HarnessId::Codex | HarnessId::Copilot) {

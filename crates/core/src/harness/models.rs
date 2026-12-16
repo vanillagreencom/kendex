@@ -48,7 +48,7 @@ pub const TIERS: [ClassRow; 4] = [
         legacy: "fable",
         claude: Some("fable"),
         gpt: "astra",
-        preferred: "gpt-6.2-astra",
+        preferred: "gpt-6.3-astra",
     },
     ClassRow {
         class: ModelClass::Standard,
@@ -64,7 +64,7 @@ pub const TIERS: [ClassRow; 4] = [
         legacy: "sonnet",
         claude: Some("sonnet"),
         gpt: "luna",
-        preferred: "gpt-6.1-luna",
+        preferred: "gpt-6-luna",
     },
     ClassRow {
         class: ModelClass::Fast,
@@ -248,13 +248,13 @@ pub struct Selection {
     /// Model-bound measurement supplied by the existing capacity judge.
     pub capacity: evidence::ModelCapacityEvidence,
 }
-/// Tagged result. Only runtime selections and harness-default are launchable.
+/// Tagged model decision. Only runtime results carry account evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tag", rename_all = "kebab-case")]
 pub enum ModelResolution {
     /// Keep the caller's native parent/default behavior.
     Inherit,
-    /// Native alias projection. Rendering does not certify availability.
+    /// Native selector projection without availability evidence.
     NativeAlias {
         native_selector: String,
         diagnostics: Vec<Diagnostic>,
@@ -351,6 +351,8 @@ pub enum ResolutionContext<'a> {
     Render(HarnessId, &'a BTreeMap<String, BTreeMap<String, String>>),
     /// Deprecated positional CLI answer. A preferred id is explicitly not access proof.
     SelectorHint(HarnessId),
+    /// Explicit operator selector for agent-runtime and second-opinion, without account evidence.
+    ExplicitSelectorHint(HarnessId),
     /// Claude managed-launch alias, with consumer overrides and no access claim.
     ManagedClaudeLaunch,
     /// Bound account/host evidence supplied by the runtime owner.
@@ -421,23 +423,33 @@ pub fn resolve_model(
             if let ModelRequest::Class { class } = request
                 && !overrides.contains_key(class.row().name)
                 && matches!(harness, HarnessId::Codex | HarnessId::Opencode)
+                && let Some(native_selector) = preferred_selector(*class, harness)
             {
-                let native_selector = match harness {
-                    HarnessId::Codex => class.row().preferred.into(),
-                    HarnessId::Opencode => format!("openai/{}", class.row().preferred),
-                    HarnessId::Claude
-                    | HarnessId::Copilot
-                    | HarnessId::Pi
-                    | HarnessId::Cursor
-                    | HarnessId::Gemini
-                    | HarnessId::Antigravity => unreachable!("hint harness was narrowed"),
-                };
                 ModelResolution::NativeAlias {
                     native_selector,
                     diagnostics,
                 }
             } else {
                 render(request, harness, &BTreeMap::new(), diagnostics)
+            }
+        }
+        ResolutionContext::ExplicitSelectorHint(harness) => {
+            diagnostics.push(diagnostic("render-only"));
+            let Some(class) = request.class() else {
+                return render(request, harness, &BTreeMap::new(), diagnostics);
+            };
+            match preferred_selector(class, harness) {
+                Some(native_selector) => ModelResolution::NativeAlias {
+                    native_selector,
+                    diagnostics,
+                },
+                None => {
+                    diagnostics.push(diagnostic("unsupported-selector-hint"));
+                    ModelResolution::Refused {
+                        code: "unsupported-selector-hint".into(),
+                        diagnostics,
+                    }
+                }
             }
         }
         ResolutionContext::ManagedClaudeLaunch => {
@@ -483,6 +495,26 @@ pub fn resolve_model(
         }
     }
 }
+fn preferred_selector(class: ModelClass, harness: HarnessId) -> Option<String> {
+    match harness {
+        HarnessId::Codex | HarnessId::Copilot => Some(class.row().preferred.into()),
+        HarnessId::Opencode => Some(format!("openai/{}", class.row().preferred)),
+        HarnessId::Claude => class.walk().find_map(|c| c.row().claude).map(str::to_owned),
+        HarnessId::Pi | HarnessId::Cursor | HarnessId::Gemini | HarnessId::Antigravity => None,
+    }
+}
+
+fn binding_selector(harness: HarnessId, selector: &str) -> String {
+    if let Some((qualifier, name)) = selector.split_once(':')
+        && qualifier == harness.name()
+        && let Some(class) = ModelClass::parse(name)
+        && let Some(preferred) = preferred_selector(class, harness)
+    {
+        return preferred;
+    }
+    selector.into()
+}
+
 fn render(
     request: &ModelRequest,
     harness: HarnessId,
@@ -500,7 +532,7 @@ fn render(
             {
                 return ModelResolution::DeferredClass {
                     class: *class,
-                    native_selector: Some(selector.clone()),
+                    native_selector: Some(binding_selector(harness, selector)),
                     diagnostics,
                 };
             }
