@@ -33,6 +33,13 @@ import session as session_module
 from session import Refusal, Session
 
 
+FAILURE_PREFIX = "jarvis-session: owner-asks-failure="
+
+
+def failure_records(stderr):
+    return [json.loads(line.removeprefix(FAILURE_PREFIX)) for line in stderr.splitlines() if line.startswith(FAILURE_PREFIX)]
+
+
 def request_comment(key="request-1", text="Question"):
     return {"id": key, "body": text, "user_id": "requester", "user": "Original asker",
             "user_email": "asker@example.test", "created_at": "2026-11-01T03:00:00Z",
@@ -1024,7 +1031,8 @@ class OwnerAsksContract(unittest.TestCase):
                  "PublicOwnerAsks.test_remote_read_answers_alike_under_each_login_shell", "(login='fish')"),
                 ("jarvis/scripts/lib/owner_asks.py", 'phases.setdefault(phase, time.monotonic())', 'phases.setdefault("ssh-start", time.monotonic())',
                  "OwnerAsksContract.test_mailbox_deadline_names_the_last_complete_phase", "(phase='mailbox-read')"),
-                ("jarvis/scripts/lib/owner_asks.py", 'result.stderr = "\\n".join(line for line in stderr.read().split("\\n") if read_phase(line) is None)',
+                ("jarvis/scripts/lib/owner_asks.py", 'result.stderr = "\\n".join(line for line in stderr.read().split("\\n")\n'
+                 '                                  if read_phase(line) is None and not line.startswith(READ_TIMING_PREFIX))',
                  'result.stderr = stderr.read()',
                  "PublicOwnerAsks.test_mailbox_read_names_a_typed_lock_refusal_after_trace_output", None),
                 # The checkout's installed lane-mail, the route a read took
@@ -1048,7 +1056,8 @@ class OwnerAsksContract(unittest.TestCase):
                  "OwnerAsksContract.test_mailbox_destinations_are_read_side_by_side", None),
                 # The main runs its own full deadline inside the satellite's.
                 ("jarvis/scripts/lib/owner_asks.py", 'JARVIS_OWNER_ASK_BUDGET="$budget" ', "",
-                 "PublicOwnerAsks.test_satellite_returns_the_main_answer_given_inside_its_budget", None),
+                 "PublicOwnerAsks.test_satellite_returns_the_main_answer_given_inside_its_budget",
+                 "['main-home', 'transport', 'main-slow']"),
                 # A fresh delivery identity on every send: a retry after a
                 # lost acknowledgement appends the answer twice.
                 ("jarvis/scripts/lib/owner_asks.py", 'delivery = CONSOLE_DELIVERY + key', 'delivery = CONSOLE_DELIVERY + str(uuid.uuid4())',
@@ -1161,6 +1170,12 @@ class PublicOwnerAsks(MailWorld):
         result, page = self.run_cli()
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual((page["activeCount"], page["snoozedCount"], page["rows"], page["complete"]), (0, 0, [], True))
+        prefix = "jarvis-session: owner-asks-read-timing="
+        timing, = [json.loads(line.removeprefix(prefix)) for line in result.stderr.splitlines() if line.startswith(prefix)]
+        mailbox, = timing["mailboxes"]
+        self.assertEqual((mailbox["destination"], mailbox["root"], mailbox["exit_status"]), ("local", str(self.home), 0))
+        self.assertLessEqual(mailbox["start_received_s"], mailbox["output_received_s"])
+        self.assertGreaterEqual(mailbox["seconds"], 0)
         result, document = self.run_cli("render")
         self.assertEqual((result.returncode, document["revision"], document["rows"]), (0, page["revision"], []))
         help_result = self.command([BASH, LIB.parent / "jarvis-session", "owner-asks", "render", "--help"], self.home)
@@ -1171,13 +1186,44 @@ class PublicOwnerAsks(MailWorld):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(error["kind"], "unavailable")
         self.assertNotIn("activeCount", error)
-        records = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
-                   if line.startswith("jarvis-session: owner-asks-failure=")]
-        self.assertEqual(len(records), 1)
-        self.assertEqual(records[0]["key"], ["project-list", "refusal", "registry"])
-        self.assertEqual(records[0]["destination"], "local")
+        record, timing = failure_records(result.stderr)
+        self.assertEqual(record["key"], ["project-list", "refusal", "registry"])
+        self.assertEqual(record["destination"], "local")
+        self.assertIn("read_timing", timing)
         result, unavailable = self.run_cli("render")
         self.assertEqual((result.returncode, unavailable), (1, error), result.stderr)
+
+    def test_mailbox_compaction_keeps_open_owner_questions_across_roots(self):
+        origin, _ = self.remote_origin("compacted")
+        self.env["ORCH_ARCHIVE_ROOT"] = str(self.root / "archive")
+        self.executable("date", '#!/bin/sh\n'
+                        'if [ "$*" = "-u +%s" ] && [ -n "${MAIL_FIXTURE_EPOCH:-}" ]; then\n'
+                        '  echo "$MAIL_FIXTURE_EPOCH"\n'
+                        'else exec ' + shlex.quote(shutil.which("date")) + ' "$@"; fi\n')
+        with patch.dict(self.env, {"MAIL_FIXTURE_EPOCH": "946684800"}):
+            expired = self.mail(origin, "notice", "Expired notice", "--to", "owner")
+            retained = self.mail(origin, "ask", "Old open question?", "--to", "owner", "--options", "yes,no", "--reserved")
+        self.mail(self.home, "ask", "Home question?", "--to", "owner", "--options", "yes,no", "--reserved")
+        self.assertIn(expired, [row["id"] for row in self.box(origin, "to-overseer")])
+
+        def read():
+            result, page = self.run_cli()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            prefix = "jarvis-session: owner-asks-read-timing="
+            timing, = [json.loads(line.removeprefix(prefix)) for line in result.stderr.splitlines() if line.startswith(prefix)]
+            self.assertCountEqual([(row["destination"], row["root"], row["exit_status"]) for row in timing["mailboxes"]],
+                                  [("local", str(self.home), 0), ("ssh:fixture", str(origin), 0)])
+            return [(row["id"], row["what"], row["state"], row["askedAt"]) for row in page["rows"]]
+
+        before = read()
+        self.assertCountEqual([(what, state) for _, what, state, _ in before],
+                              [("Old open question?", "open"), ("Home question?", "open")])
+        compacted = self.command([LANE_MAIL, "compact", "--item", "overseer", "--root", origin], origin)
+        self.assertEqual(compacted.returncode, 0, compacted.stderr)
+        remaining = [row["id"] for row in self.box(origin, "to-overseer")]
+        self.assertNotIn(expired, remaining)
+        self.assertIn(retained, remaining)
+        self.assertCountEqual(read(), before)
 
     def test_unread_mailbox_keeps_the_open_reserved_ask_in_a_readable_mailbox(self):
         origin = make_project(self.root / "origin")
@@ -1288,29 +1334,88 @@ class PublicOwnerAsks(MailWorld):
         self.register(registry, origin, other)
         for root in (origin, other):
             (root / "tmp/lane-mail/overseer/to-overseer.jsonl").mkdir(parents=True)
-        result, page = self.run_cli()
+        result, page = self.run_cli("render")
         self.assertEqual((result.returncode, page.get("activeCount")), (0, 0), result.stderr)
-        records = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
-                   if line.startswith("jarvis-session: owner-asks-failure=")]
+        *records, timing = failure_records(result.stderr)
         self.assertEqual([record["root"] for record in records], list(map(str, (origin, other))))
         self.assertEqual(len(page["unread"]), 2)
+        self.assertIn("read_timing", timing)
+        with patch.dict(os.environ, {"XDG_STATE_HOME": self.env["XDG_STATE_HOME"]}):
+            state = Session(str(self.home), env=self.env).path.with_name("owner-asks.json")
+        self.assertNotIn('"read_timing"', state.read_text())
+        warm, cached = self.run_cli("render")
+        self.assertEqual((warm.returncode, cached), (0, page), warm.stderr)
+        self.assertEqual(failure_records(warm.stderr), records)
         (self.home / "tmp/lane-mail/overseer/to-overseer.jsonl").mkdir(parents=True)
         result, error = self.run_cli()
         self.assertEqual((result.returncode, error.get("kind")), (1, "unavailable"), result.stderr)
-        records = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
-                   if line.startswith("jarvis-session: owner-asks-failure=")]
+        *records, timing = failure_records(result.stderr)
         self.assertCountEqual([record["root"] for record in records], list(map(str, (self.home, origin, other))))
+        self.assertIn("read_timing", timing)
+        self.assertTrue(all("read_timing" not in root for root in records))
+
+    def test_mailbox_warnings_fit_the_slack_stderr_capture_before_timing(self):
+        self.remote_origin("unread")
+        slack_lib = REPO / "skills/slack/scripts/lib"
+        size = self.command([sys.executable, "-I", "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+                             "from relay import COMMAND_OUTPUT_BYTES; print(COMMAND_OUTPUT_BYTES)", slack_lib], self.home)
+        size.check_returncode()
+        limit = int(size.stdout)
+        roots = [f"/control/projects/repo-{number:03}" for number in range(109)]
+        warning = {"key": ["mailbox/lane-mail", "timeout", "None"], "phase": "mailbox-read",
+                   "destination": "ssh:fixture", "root": roots[0], "detail": ""}
+        line_bytes = len((FAILURE_PREFIX + owner_asks.encoded(warning) + "\n").encode())
+        row_size, remainder = divmod(limit - 1, len(roots))
+        warning["detail"] = "x" * (row_size - line_bytes)
+        expected = [dict(warning, root=root) for root in roots]
+        expected[-1]["detail"] += "x" * remainder
+
+        def destination(target, **_):
+            unread = [(owner_asks.Unavailable("Mailbox read timed out", record), False) for record in expected] if target.host else []
+            return [], unread
+
+        args = argparse.Namespace(action="render", home=str(self.home))
+        stderr = io.StringIO()
+        with patch.dict(os.environ, dict(self.env, JARVIS_BASH=BASH), clear=True), \
+                patch.object(owner_asks.Sources, "destination", side_effect=destination), \
+                redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+            self.assertEqual(owner_asks.main(args, Session, Refusal), 0)
+        trace = stderr.getvalue().encode()
+        self.assertGreater(len(trace), limit)
+        # Slack retains the first limit bytes. The final JSON record may be partial.
+        complete, _, _ = trace[:limit].rpartition(b"\n")
+        self.assertEqual(failure_records(complete.decode()), expected)
+        self.assertIn("read_timing", failure_records(stderr.getvalue())[-1])
+
+    def test_mailbox_worker_duration_survives_buffered_ssh_stderr(self):
+        origin, _ = self.remote_origin("buffered")
+        self.mail(origin, "ask", "Read after a hold?", "--to", "owner", "--options", "yes,no", "--reserved")
+        self.env.update(BUFFERED_ROOT=str(origin), BUFFERED_STDERR=str(self.root / "ssh.stderr"))
+        self.ssh('#!' + BASH + '\n'
+                 'if [ "$2" = "kendex project list --json" ]; then exec cat "$REMOTE_REGISTRY"; fi\n'
+                 'status=0\n"$BASH" -c "$2" 2>"$BUFFERED_STDERR" || status=$?\n'
+                 'cat "$BUFFERED_STDERR" >&2\nexit "$status"\n')
+        self.executable("jq", '#!/bin/sh\n'
+                        'if [ "$1 $2 $3" = "-cn --arg root" ] && [ "$4" = "$BUFFERED_ROOT" ] && [ "$5" = --rawfile ]; then\n'
+                        '  sleep 0.5\nfi\nexec ' + shlex.quote(shutil.which("jq")) + ' "$@"\n')
+        result, page = self.run_cli()
+        self.assertEqual((result.returncode, [row["what"] for row in page["rows"]]), (0, ["Read after a hold?"]), result.stderr)
+        prefix = "jarvis-session: owner-asks-read-timing="
+        timing, = [json.loads(line.removeprefix(prefix)) for line in result.stderr.splitlines() if line.startswith(prefix)]
+        mark, = [row for row in timing["mailboxes"] if row["root"] == str(origin)]
+        self.assertGreaterEqual(mark["seconds"], 0.4)
 
     def test_deadline_preserves_complete_mailbox_frames(self):
         first, registry = self.remote_origin("first")
         held = make_project(self.root / "held")
         late = make_project(self.root / "late", overseer=False)
-        self.register(registry, first, held, late)
+        finished = make_project(self.root / "finished %0A\n", overseer=False)
+        self.register(registry, first, held, late, finished)
         self.mail(first, "ask", "Readable question?", "--to", "owner", "--options", "yes,no", "--reserved")
         self.mail(held, "ask", "Locked question?", "--to", "owner", "--options", "yes,no", "--reserved")
-        self.executable("getconf", "#!/bin/sh\necho 1\n")
-        # Stall the third root's publication after the root-ordered join
-        # has already written the readable and lock-refusal frames.
+        self.executable("getconf", "#!/bin/sh\necho 4\n")
+        # Stall the third worker. The fourth can finish its read, but its
+        # frame waits behind the third in the ordered join.
         self.env.update(LATE_ROOT=str(late), JARVIS_OWNER_ASK_BUDGET="7")
         self.executable("jq", '#!/bin/sh\n'
                         'if [ "$1 $2 $3" = "-cn --arg root" ] && [ "$4" = "$LATE_ROOT" ] && [ "$5" = --rawfile ]; then\n'
@@ -1319,10 +1424,19 @@ class PublicOwnerAsks(MailWorld):
             result, page = self.run_cli()
         self.assertEqual((result.returncode, [row["what"] for row in page.get("rows", [])]), (0, ["Readable question?"]),
                          result.stderr + result.stdout)
-        records = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
-                   if line.startswith("jarvis-session: owner-asks-failure=")]
+        *records, diagnostic = failure_records(result.stderr)
         self.assertEqual([(record["root"], record["key"][1:]) for record in records],
-                         [(str(held), ["refusal", "lock-failed"]), (str(late), ["timeout", "None"])])
+                         [(str(held), ["refusal", "lock-failed"]), (str(late), ["timeout", "None"]),
+                          (str(finished), ["timeout", "None"])])
+        timing = diagnostic["read_timing"]
+        remote = {mark["root"]: mark for mark in timing["mailboxes"] if mark["destination"] == "ssh:fixture"}
+        self.assertEqual(set(remote), set(map(str, (first, held, late, finished))))
+        self.assertIn(("ssh:fixture", "resolve-mailbox-roots"), {(step["destination"], step["step"]) for step in timing["steps"]})
+        self.assertEqual((remote[str(first)]["exit_status"], remote[str(finished)]["exit_status"]), (0, 0))
+        self.assertIsNotNone(remote[str(first)]["output_received_s"])
+        self.assertIsNone(remote[str(finished)]["output_received_s"])
+        self.assertIsNone(remote[str(late)]["exit_status"])
+        self.assertIsNone(remote[str(late)]["seconds"])
 
     def test_public_read_verbs_return_the_same_mailbox_deadline_response(self):
         attempts = self.root / "read-attempts"
@@ -1422,7 +1536,7 @@ class PublicOwnerAsks(MailWorld):
                 result, error = self.run_cli()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(error["kind"], "unavailable")
-                record = json.loads(result.stderr.split("owner-asks-failure=", 1)[1])
+                record, _ = failure_records(result.stderr)
                 self.assertEqual(record["key"], ["project-list", "registration-unreadable", state])
                 self.assertNotIn("activeCount", error)
 
@@ -1798,8 +1912,7 @@ os.execvp(argv[0], argv)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual((page["activeCount"], page["snoozedCount"], [row[field] for row in page["rows"]]),
                                      (1, 0, ["Local question"]))
-                    record, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
-                               if line.startswith("jarvis-session: owner-asks-failure=")]
+                    record, _ = failure_records(result.stderr)
                     self.assertEqual((record["destination"], record["key"][:2]), ("ssh:fixture", ["project-list", "timeout"]))
                     if action == "list":
                         row, = page["rows"]
@@ -3221,8 +3334,7 @@ fi
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(partial["activeCount"], 2)
                 self.assertCountEqual([row[field] for row in partial["rows"]], [question, "Passed on: which archive should we use?"])
-                record, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
-                           if line.startswith("jarvis-session: owner-asks-failure=")]
+                record, _ = failure_records(result.stderr)
                 self.assertEqual((record["destination"], record["key"]),
                                  ("local", ["project-list", "registration-unreadable", "git-unclassified"]))
                 self.assertIn(git_cause, record["detail"])
@@ -3877,8 +3989,10 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         with patch.object(owner_asks, "TRANSPORT_SECONDS", 3):
             code, answer, records = self.satellite_list(self.home, 5)
         self.assertEqual((code, answer["kind"]), (1, "unavailable"))
-        self.assertEqual([(record["key"][:2], record["destination"]) for record in records],
-                         [(["project-list", "timeout"], "local")])
+        self.assertEqual([record.get("key") for record in records],
+                         [["project-list", "timeout", "None"], ["owner-asks-read", "timing"]])
+        self.assertEqual(records[0].get("destination"), "local")
+        self.assertIn("read_timing", records[1])
 
     def test_satellite_names_a_slow_main_apart_from_an_unreachable_one(self):
         # A main past every deadline of its own, and a host whose connect never completes.
@@ -3976,8 +4090,7 @@ exec "$BASH" -c "$2"
         result, partial = self.run_cli(home=satellite)
         self.assertEqual((result.returncode, partial["rows"], partial["complete"]), (0, [], True), result.stderr)
         self.assertTrue(any("ssh:vg-control" in warning for warning in partial.get("unread", [])), partial)
-        record, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
-                   if line.startswith("jarvis-session: owner-asks-failure=")]
+        record, _ = failure_records(result.stderr)
         self.assertEqual((record["destination"], record["key"]), ("ssh:vg-control", ["project-list", "registration-unreadable", "unreadable"]))
 
 
