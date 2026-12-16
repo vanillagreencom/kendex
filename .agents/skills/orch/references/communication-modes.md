@@ -62,7 +62,7 @@ An overseer's question to the owner is one owner ask through the mailbox skill's
 
 ### Item asks
 
-`--issue [ITEM]` names the work that spawned the ask. Repeat `--blocks [ITEM]` for other waiting issues. An enabled [Linear projection](settings.md#talking-to-you) assigns the owner a separate ask issue and makes it block those issues. For an independent obligation, use `--source-ref` to record where it arose.
+`--issue [ITEM]` names the work that spawned the ask. Repeat `--blocks [ITEM]` for other waiting issues. An enabled [Linear projection](settings.md#talking-to-you) assigns the owner a separate ask issue and makes it block those issues. When a question concerns only one part of an item, move that part to its own item first and name that item with `--issue`, so the rest can start. Use a separate item, not a child ([Containers](skill-rules.md#containers)). The open ask itself blocks the items it names, so removing the tracker link frees nothing: to move an open question, send it again with `--replaces [ASK_ID]` and the new item. For an independent obligation, use `--source-ref` to record where it arose.
 
 Use `--ask-type task --do [ACTION] --evidence [TEXT]` for a task, with the evidence that would let you close it. Word the action as communication's [action requests](../../communication/references/questions.md#action-requests).
 
