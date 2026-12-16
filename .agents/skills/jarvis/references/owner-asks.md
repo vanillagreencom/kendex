@@ -24,7 +24,7 @@ The main reads the registered projects on its declared destinations from `kendex
 
 A registered folder that is not a git work tree, outside any repository or git metadata with no work tree, holds no mailbox and adds no asks. A repository git cannot read makes its destination unreadable.
 
-The main reads mailbox data as the destination's account using its own package code. Mailbox `pending --to owner` supplies open asks. Mailbox events supply presentation receipts. A Linear issue link comes from the ask's confirmed projection receipt.
+The main reads mailbox data as the destination's account using its own package code. Reads that keep cursors take pending asks and outward and inward events from one `owner-evidence` read under the mailbox pair lock. Other reads use `pending --to owner` for open asks and `events` for presentation receipts. A Linear issue link comes from the ask's confirmed projection receipt.
 
 Jarvis's own questions enter the page when sent. An overseer's question enters when it requires reserved owner approval, has a confirmed ask issue, or its origin records a presenter. A Reply or Done leaves the ask open in its mailbox. Once the asker resolves it there, the next complete read drops the row.
 

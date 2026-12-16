@@ -41,6 +41,45 @@ def damaged_lines($box):
 READ_JQ = OBJECTS_JQ + r'''
 def replied($replies): (.id | type) == "string" and $replies[.id] == true;
 def damaged($box; $after): first(damaged_lines($box)[] | select(. > $after)) // null;
+def event_header($box): "count=\($box.count) first=\($box.first)";
+def resume_after($box; $cursor):
+  $cursor.count | select(. <= $box.count and (. == 0 or $cursor.first == $box.first));
+def event_damage($box; $name; $after; $floors):
+  $floors[$name] as $floor
+  | damaged($box; [$after // 0, $floor // 0] | max) as $line
+  | if $line == null then null
+    elif $floor == null then {floor: $name}
+    else {damaged: {box: $name, line: $line}} end;
+def event_rows($box; $name; $rows; $after):
+  [event_header($box),
+    ($rows[] | select(.line > ($after // 0)) | .line as $line | .envelope
+     | . + {box: $name, line: $line, count: $box.count}
+       + (if $name == "to-lane" then {mail_class: overseer_mail_class} else {} end)
+     | tojson), ""] | join("\n");
+def owner_evidence($in; $lane; $over; $pending):
+  $in.continuation as $request
+  | ($request.wanted - [$pending[].id] | length > 0) as $missing
+  | (if $missing then null else resume_after($in.lane; $request.inward) // null end) as $in_after
+  | (if $request.mode == "outward" then null
+     else event_damage($in.lane; "to-lane"; $in_after; $request.floors) end) as $in_damage
+  | if $in_damage != null then $in_damage else
+    # A fresh close or answer can refer to an older ask whose private rows
+    # changed after the last read. Rewind before checking outward damage.
+    (any($lane[] | select($request.mode != "outward" and .line > ($in_after // 0)) | .envelope;
+         overseer_mail_class == "close" or ($request.mode == "answers" and .kind == "answer"))) as $rewind
+    | (if $missing or $rewind then null else resume_after($in.over; $request.outward) // null end) as $out_after
+    | event_damage($in.over; "to-overseer"; $out_after; $request.floors) as $out_damage
+    | if $out_damage != null then $out_damage else
+      {output: [{pending: [($pending[] | tojson), ""] | join("\n"),
+                 outward: event_rows($in.over; "to-overseer"; $over; $out_after),
+                 inward: (if $request.mode == "outward" then ""
+                          else event_rows($in.lane; "to-lane"; $lane; $in_after) end),
+                 outwardAfter: ($out_after // "" | tostring),
+                 inwardAfter: ($in_after // "" | tostring),
+                 inwardHeader: (if $request.mode == "outward" then "" else event_header($in.lane) end)}
+                | tojson], cursor: null, lowered: null, clamped: null}
+      end
+    end;
 . as $in
 | (if $in.after == "" then 0 else ($in.after | tonumber) end) as $after
 # A read that would hand a damaged line over, or carry a position past it,
@@ -86,8 +125,7 @@ objects(.lane) as $lane | numbered_objects(.over) as $over_rows
        lowered: (if ($in.peek or $in.ack != null) and $in.seen > $in.lane.count then $ack else null end),
        clamped: (if $in.ack != null and $in.ack > $in.lane.count then $ack else null end)}
   else
-    {output: ((if $in.verb == "drain" then ["count=\($in.over.count) first=\($in.over.first)"] else [] end)
-      + [$over[] | .line as $line | .envelope | . as $envelope
+    [$over[] | .line as $line | .envelope | . as $envelope
         | select($in.verb == "drain" or .kind == "ask")
         | select(.kind != "ask" or
           ((if .to == "owner" then $closed else $closed + $answered end) | index($envelope.id) | not))
@@ -95,7 +133,10 @@ objects(.lane) as $lane | numbered_objects(.over) as $over_rows
         | select($in.unanswered == false or ($owner_responses | index($envelope.id) | not))
         | select($in.due == false or (.reserved != true and .ask_type != "task" and .clarification == null and
           ((.deadline // "" | at_epoch) as $d | $d != null and $d <= now)))
-        | (if $in.verb == "drain" then . + {line: $line} else . end) | tojson]
+        | (if $in.verb == "drain" then . + {line: $line} else . end)] as $pending
+    | if $in.verb == "owner-evidence" then owner_evidence($in; $lane; $over; $pending) else
+    {output: ((if $in.verb == "drain" then ["count=\($in.over.count) first=\($in.over.first)"] else [] end)
+      + [$pending[] | tojson]
       + (if $in.receipts then
           ["receipts cursor=\($in.receipt) count=\($in.lane.count) first=\($in.lane.first)"]
           + [$lane[] | .envelope as $e | select($e | mailbox_directive_receipt)
@@ -107,6 +148,7 @@ objects(.lane) as $lane | numbered_objects(.over) as $over_rows
             or (.envelope.kind == "ask" and (.envelope | overseer_mail_class) == "peer")) | .envelope
           | select(replied($finished) | not) | tojson]
         else [] end)), cursor: null, lowered: null, clamped: null}
+    end
   end) end
 '''
 
@@ -726,8 +768,23 @@ def read_seen(box):
     return int(value) if value.isascii() and value.isdecimal() else 0
 
 
+def read_continuation(path):
+    """Read Jarvis's mode, two count/first pairs, and optional wanted ask IDs."""
+    mode, out_count, out_first, in_count, in_first, *wanted = path.read_text().splitlines()
+    if mode not in ("outward", "answers", "to-lane"):
+        raise ValueError(f"invalid continuation mode: {mode}")
+
+    def cursor(count, first):
+        if (count and not (count.isascii() and count.isdecimal())) or not valid_first_id(first):
+            raise ValueError(f"invalid continuation cursor: {count} {first}")
+        return {"count": int(count) if count else None, "first": first}
+
+    return {"mode": mode, "outward": cursor(out_count, out_first), "inward": cursor(in_count, in_first),
+            "wanted": wanted, "floors": {}}
+
+
 def read_mail(box, item, verb, after, receipts, to, due, peek, ack, jq_defs, deliver, unanswered="0",
-              check_unseen="0", snapshot=None):
+              check_unseen="0", request="", snapshot=None):
     """Read both inherited locked mailboxes and classify them with one jq."""
     cursor = box / "to-lane.cursor"
     files = None
@@ -766,10 +823,22 @@ def read_mail(box, item, verb, after, receipts, to, due, peek, ack, jq_defs, del
             "receipts": receipts == "1", "to": to, "due": due == "1", "peek": peek == "1",
             "ack": int(ack) if ack else None, "seen": seen, "over_seen": over_seen, "receipt": receipt,
             "directives": directives, "unanswered": unanswered == "1", "check_unseen": check_unseen == "1"}
-    result = subprocess.run(["jq", "-c", jq_defs + READ_JQ], input=json.dumps(data).encode(),
-                            capture_output=True, check=True,
-                            env={key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ})
-    result = json.loads(result.stdout)
+    if verb == "owner-evidence":
+        # The paired reader opens missing files as /dev/null. An initial
+        # ask and answer can create both boxes between those opens.
+        if lane["count"] and not stat.S_ISREG(os.fstat(8).st_mode) and (box / "to-overseer.jsonl").exists():
+            raise StoreRefusal("file-unreadable", box / "to-overseer.jsonl", "outward box appeared during snapshot")
+        data["continuation"] = read_continuation(Path(request))
+    jq_env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
+    while True:
+        process = subprocess.run(["jq", "-c", jq_defs + READ_JQ], input=json.dumps(data).encode(),
+                                 capture_output=True, check=True, env=jq_env)
+        result = json.loads(process.stdout)
+        if "floor" not in result:
+            break
+        # Read the box's own floor only when the chosen suffix crosses damage.
+        name = result["floor"]
+        data["continuation"]["floors"][name] = read_cursor(box)[1] if name == "to-lane" else read_seen(box)
     if "damaged" in result:
         damaged = result["damaged"]
         print(f"error\x1fenvelope-invalid\x1f{box / (damaged['box'] + '.jsonl')}\x1fline={damaged['line']}")

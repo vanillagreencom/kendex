@@ -140,6 +140,8 @@ fi
 shift 3
 . "${mail%/*}/lib/common-root.sh"
 work="$(mktemp -d)"
+# A relative TMPDIR names scratch in this checkout, before read_mail changes directory.
+case "$work" in /*) ;; *) work="$PWD/$work" ;; esac
 # A failed join exits with reads still running: reap them before their files go.
 trap 'wait; rm -rf -- "${work:?}"' EXIT
 contains_root() {
@@ -304,30 +306,6 @@ read_mail() {
   fi
   return "$status"
 }
-# The events header reports the whole snapshot even for an --after read.
-# Check the mailbox identity before using a suffix as continuation evidence.
-read_event_box() {
-  local box=$1 output=$2 count=$3 first=$4
-  local args=(events --item overseer --root "$common" --box "$box")
-  event_after=$count
-  if [ -n "$event_after" ]; then
-    args+=(--after "$event_after")
-  fi
-  read_mail "${args[@]}" >"$output"
-  IFS= read -r event_header <"$output"
-  if [ -n "$event_after" ] && [[ "$event_header" =~ ^count=([0-9]+)\ first=([^[:space:]]*)$ ]] &&
-    { [ "${BASH_REMATCH[1]}" -lt "$event_after" ] ||
-      { [ "$event_after" -gt 0 ] && [ "${BASH_REMATCH[2]}" != "$first" ]; }; }; then
-    read_mail events --item overseer --root "$common" --box "$box" >"$output"
-    IFS= read -r event_header <"$output"
-    event_after=
-  fi
-}
-read_inward_events() {
-  inward="$job.inward"
-  read_event_box to-lane "$inward" "$1" "$2"
-  inward_after=$event_after inward_header=$event_header
-}
 started=0
 for common in ${seen[@]+"${seen[@]}"}; do
   if [ "$((started - joined))" -ge "$limit" ]; then
@@ -339,82 +317,51 @@ for common in ${seen[@]+"${seen[@]}"}; do
       read_timing start "$common" 2>&9
       trap 'read_timing finish "$common" "$?" 2>&9' EXIT
     fi
-    read_mail pending --item overseer --root "$common" --to owner >"$job.pending"
-    inward=/dev/null inward_after= inward_header= outward_after=
-    # A list read with answers resumes the inward box from a cursor of its
-    # own, so the delivery read's cursor never passes an answer the list has
-    # not kept, nor the list's a close the delivery needs.
-    track_inward=${include_closes:-false} inward_cursor=to-lane
-    if [ "${read_answers:-false}" = true ]; then
-      track_inward=true inward_cursor=answers
-    fi
+    paired=/dev/null pending=/dev/null outward=/dev/null inward=/dev/null
     if [ "${save_events:-false}" = true ]; then
       event_cursor to-overseer
       outward_count=$saved_count outward_first=$saved_first
-      if [ "$track_inward" = true ]; then
-        event_cursor "$inward_cursor"
-        # Compaction preserves the header. If an owed ask is no longer
-        # pending, reprove its retained ask and close before sending.
-        if [ -s "$job.wanted" ] && [ -n "$outward_count$saved_count" ]; then
-          missing="$(jq -Rn --rawfile pending "$job.pending" '
-            [$pending | split("\n")[] | select(length > 0) | fromjson | .id] as $live
-            | any(inputs; . as $ask | ($live | index($ask)) == null)' "$job.wanted")"
-          if [ "$missing" = true ]; then
-            outward_count= outward_first= saved_count= saved_first=
-          fi
-        fi
-        # A close removes the ask from pending. Only a whole outward read
-        # can recover private updates folded onto an older, now-closed ask,
-        # or the ask a new answer names when it is no longer pending. The
-        # answers read takes the inward box first even with no outward
-        # cursor, so an ask that an answer it read names is in the outward read.
-        if [ "${outward_count:-0}" -gt 0 ] || [ "${read_answers:-false}" = true ]; then
-          read_inward_events "$saved_count" "$saved_first"
-          closed="$(jq -Rn --argjson answers "${read_answers:-false}" '
-            any(inputs | select(input_line_number > 1) | fromjson; .mail_class == "close" or ($answers and .kind == "answer"))' \
-            "$inward")"
-          if [ "$closed" = true ]; then
-            outward_count= outward_first=
-          fi
-        fi
-      fi
-      read_event_box to-overseer "$job.outward" "$outward_count" "$outward_first"
-      outward_after=$event_after
-      if [ "$track_inward" = true ] && [ "$inward" = /dev/null ]; then
-        read_inward_events "$saved_count" "$saved_first"
-      fi
+      inward_cursor=outward
+      if [ "${include_closes:-false}" = true ]; then inward_cursor=to-lane; fi
+      if [ "${read_answers:-false}" = true ]; then inward_cursor=answers; fi
+      event_cursor "$inward_cursor"
+      {
+        printf '%s\n' "$inward_cursor" "$outward_count" "$outward_first" "$saved_count" "$saved_first"
+        while IFS= read -r ask; do printf '%s\n' "$ask"; done <"$job.wanted"
+      } >"$job.request"
+      paired="$job.paired"
+      read_mail owner-evidence --item overseer --root "$common" --file "$job.request" >"$paired"
     else
-      read_mail events --item overseer --root "$common" --box to-overseer >"$job.outward"
+      pending="$job.pending" outward="$job.outward"
+      read_mail pending --item overseer --root "$common" --to owner >"$pending"
+      read_mail events --item overseer --root "$common" --box to-overseer >"$outward"
       if [ "${include_closes:-false}" = true ]; then
         inward="$job.inward"
         read_mail events --item overseer --root "$common" --box to-lane >"$inward"
       fi
-    fi
-    # Every channel's owner answer lands in the ask's own to-lane box. A whole
-    # read reads it only for a mailbox that holds an owner ask.
-    answers=/dev/null
-    if [ "${read_answers:-false}" = true ]; then
-      if [ "$inward" = /dev/null ]; then
+      # A whole read needs the answer box only where an owner ask exists.
+      if [ "${read_answers:-false}" = true ] && [ "$inward" = /dev/null ]; then
         owner_asked="$(jq -Rn 'any(inputs | select(startswith("{")) | fromjson; .kind == "ask" and .to == "owner")' \
-          "$job.pending" "$job.outward")"
+          "$pending" "$outward")"
         if [ "$owner_asked" = true ]; then
           inward="$job.inward"
           read_mail events --item overseer --root "$common" --box to-lane >"$inward"
         fi
       fi
-      answers=$inward
     fi
-    jq -cn --arg root "$common" --rawfile pending "$job.pending" --rawfile outward "$job.outward" --rawfile inward "$inward" \
-      --rawfile answers "$answers" \
+    jq -cn --arg root "$common" --rawfile pending "$pending" --rawfile outward "$outward" --rawfile inward "$inward" \
+      --rawfile paired "$paired" --argjson read_answers "${read_answers:-false}" \
       --argjson include_closes "${include_closes:-false}" --argjson save_events "${save_events:-false}" \
-      --arg outward_after "$outward_after" --arg inward_after "$inward_after" --arg inward_header "$inward_header" \
       'def envelopes($text): $text | split("\n")[] | select(startswith("{")) | fromjson;
        def owner_row:
           select(.to == "owner" and (.kind == "ask" or (.kind == "notice" and .presentation.route != null)))
           | with_entries(select((.key | IN("id", "kind", "origin", "presentation"))
               or (($include_closes or $save_events) and (.key | IN("projection", "clarification")))))
           | if .presentation then del(.presentation.question) else . end;
-       {root: $root, pending: $pending,
+       (if $save_events then ($paired | fromjson) else {pending: $pending, outward: $outward, inward: $inward} end) as $mail
+       | $mail.pending as $pending | $mail.outward as $outward | $mail.inward as $inward
+       | (if $read_answers then $inward else "" end) as $answers
+       | {root: $root, pending: $pending,
         outward: ($outward | split("\n")
           | [.[0], (.[1:][] | select(length > 0) | fromjson | owner_row | tojson), ""]
           | join("\n"))}
@@ -437,8 +384,8 @@ for common in ${seen[@]+"${seen[@]}"}; do
                | to_entries[] | {ask: $asks[.key], answer: .value}]
          else . end
        | if $save_events then
-           .eventRead = {outwardAfter: $outward_after, inwardAfter: $inward_after, inwardHeader: $inward_header,
-             open: (if $outward_after == "" then []
+           .eventRead = {outwardAfter: $mail.outwardAfter, inwardAfter: $mail.inwardAfter, inwardHeader: $mail.inwardHeader,
+             open: (if $mail.outwardAfter == "" then []
                     else [$pending | split("\n")[] | select(length > 0) | fromjson | owner_row] end)}
          else . end'
   ) 9>&2 >"$job.out" 2>"$job.err" &

@@ -2006,7 +2006,10 @@ os.execvp(argv[0], argv)
         # a read would take the bytes after their own command.
         ask = self.mail(self.home, "ask", "Question", "--to", "owner", "--options", "a,b", "--reserved")
         mail = LIB.parents[2] / "mailbox/scripts/lane-mail"
-        reads = [("pending", ["--to", "owner"]), ("events", ["--box", "to-overseer"])]
+        request = self.root / "request"
+        request.write_text("answers\n\n\n\n\n")
+        reads = [("pending", ["--to", "owner"]), ("events", ["--box", "to-overseer"]),
+                 ("owner-evidence", ["--file", str(request)])]
         for verb, options in reads:
             with self.subTest(verb=verb):
                 read, write = os.pipe()
@@ -2018,6 +2021,130 @@ os.execvp(argv[0], argv)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn(ask, result.stdout)
                     self.assertEqual(stream.read(), b"stream\n")
+
+    def saved_mailbox_frames(self, history, *, roots=None, deadline=None):
+        clock = getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)
+        if deadline is None:
+            deadline = time.clock_gettime_ns(clock) + 7_000_000_000
+        script = ("read_answers=true\npartial=true\ncollection_timing=true\n"
+                  + owner_asks.Sources.event_cursors(history, None) + owner_asks.MAILBOX_READS)
+        result = self.command([BASH, "-c", script, "owner-asks", LANE_MAIL, deadline, "absolute",
+                               *(roots or [self.home])], self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return {row["root"]: row for row in map(json.loads, result.stdout.splitlines()) if "root" in row}
+
+    def test_saved_mailbox_read_resolves_relative_tmpdir_before_changing_checkout(self):
+        origin = make_project(self.root / "origin")
+        ask = self.mail(origin, "ask", "Question", "--to", "owner", "--options", "a,b", "--reserved")
+        # GNU mktemp returns a relative name when the reader starts with TMPDIR=tmp.
+        with patch.dict(self.env, {"TMPDIR": "tmp"}):
+            frame = self.saved_mailbox_frames({}, roots=[origin])[str(origin)]
+        self.assertNotIn("failure", frame)
+        pending, = map(json.loads, frame["pending"].splitlines())
+        self.assertEqual(pending["id"], ask)
+
+    def test_saved_mailbox_read_refuses_a_pair_created_between_opens(self):
+        box = self.home / "tmp/lane-mail/overseer"
+        box.mkdir(parents=True, exist_ok=True)
+        at = owner_asks.iso(time.time())
+        question = {"id": "first-ask", "kind": "ask", "from": "overseer", "to": "owner", "at": at, "text": "Question"}
+        answer = {"id": "first-answer", "kind": "answer", "sender": "owner", "from": "owner", "re": question["id"],
+                  "at": at, "text": "Answer"}
+        startup = self.root / "between-opens"
+        # The first ask and reply can create the boxes after the reader has
+        # opened /dev/null for the outward box. Inject the writes at the
+        # paired reader's subsequent inward file probe.
+        startup.write_text(r'''
+if [ "${0##*/}:${1:-}" = lane-mail:owner-evidence ]; then
+    function [ {
+        if [[ ${1:-} == -f && ${2:-} == "$RACE_BOX/to-lane.jsonl" && ! -e "$RACE_BOX/to-overseer.jsonl" ]]; then
+            printf '%s\n' "$RACED_ASK" >"$RACE_BOX/to-overseer.jsonl"
+            printf '%s\n' "$RACED_ANSWER" >"$RACE_BOX/to-lane.jsonl"
+        fi
+        builtin [ "$@"
+    }
+fi
+''')
+        with patch.dict(self.env, {"BASH_ENV": str(startup), "RACE_BOX": str(box),
+                                   "RACED_ASK": json.dumps(question), "RACED_ANSWER": json.dumps(answer)}):
+            refused = self.saved_mailbox_frames({})[str(self.home)]
+        self.assertNotIn("eventRead", refused)
+        failure = refused["failure"]
+        self.assertEqual((failure["status"], failure["stdout"]), (2, ""))
+        self.assertEqual(failure["stderr"].splitlines()[0], f"lane-mail: file-unreadable={box / 'to-overseer.jsonl'}")
+
+        retried = self.saved_mailbox_frames({})[str(self.home)]
+        self.assertEqual(retried["eventRead"]["inwardHeader"], "count=1 first=first-answer")
+        self.assertEqual([(row["ask"]["id"], row["answer"]["text"]) for row in retried["answered"]],
+                         [("first-ask", "Answer")])
+
+    def test_saved_mailbox_read_keeps_logical_positions_after_compaction(self):
+        self.executable("date", '#!/bin/sh\n'
+                        'if [ "$*" = "-u +%s" ] && [ -n "${MAIL_FIXTURE_EPOCH:-}" ]; then\n'
+                        '  echo "$MAIL_FIXTURE_EPOCH"\n'
+                        'else exec ' + shlex.quote(shutil.which("date")) + ' "$@"; fi\n')
+        with patch.dict(self.env, {"MAIL_FIXTURE_EPOCH": "946684800"}):
+            expired = self.mail(self.home, "notice", "Expired notice", "--to", "owner")
+        self.mail(self.home, "ask", "Original ask", "--to", "owner", "--options", "a,b", "--reserved")
+        root = str(self.home)
+        cold = self.saved_mailbox_frames({})[root]
+        self.assertEqual(cold["outward"].splitlines()[0], f"count=2 first={expired}")
+        self.command([LANE_MAIL, "compact", "--item", "overseer"], self.home).check_returncode()
+        current = self.mail(self.home, "ask", "New ask", "--to", "owner", "--options", "a,b", "--reserved")
+        history = {root: {"outward": {"header": f"count=2 first={expired}"},
+                          "answers": {"header": "count=0 first="}}}
+        resumed = self.saved_mailbox_frames(history)[root]
+        header, row = resumed["outward"].splitlines()
+        self.assertEqual((header, json.loads(row)["id"], resumed["eventRead"]["outwardAfter"]),
+                         (f"count=3 first={expired}", current, "2"))
+        history[root]["outward"]["header"] = "count=3 first=replaced"
+        replaced = self.saved_mailbox_frames(history)[root]
+        self.assertEqual(replaced["eventRead"]["outwardAfter"], "")
+        self.assertEqual(len(replaced["outward"].splitlines()), 3)
+
+    def test_saved_mailbox_read_checks_each_damage_floor_after_a_rewind(self):
+        ask = self.mail(self.home, "ask", "Question", "--to", "owner", "--options", "a,b", "--reserved")
+        healthy = make_project(self.root / "healthy")
+        box = self.home / "tmp/lane-mail/overseer"
+        root = str(self.home)
+        # Older appenders could terminate a killed writer's fragment without marking it.
+        fragment = '{"id":"lost","kind":"notice"\n'
+        for name in ("to-overseer", "to-lane"):
+            with (box / (name + ".jsonl")).open("a") as stream:
+                stream.write(fragment)
+        history = {root: {"outward": {"header": f"count=2 first={ask}"},
+                          "answers": {"header": "count=1 first="}}}
+        lane_floor = box / "to-lane.cursor"
+        lane_floor.write_text("invalid\n")
+        resumed = self.saved_mailbox_frames(history)[root]
+        self.assertEqual(resumed["eventRead"]["outwardAfter"], "2")
+
+        self.mail(self.home, "send", "a", "--re", ask, "--sender", "owner")
+        for inward, floor, refusal in (("count=0 first=", "0", "to-lane.jsonl"),
+                                       ("count=1 first=", "1", "to-overseer.jsonl")):
+            with self.subTest(refusal=refusal):
+                lane_floor.write_text(f"{floor}\n")
+                history[root]["answers"]["header"] = inward
+                frames = self.saved_mailbox_frames(history, roots=[self.home, healthy])
+                self.assertIn("eventRead", frames[str(healthy)])
+                self.assertNotIn("eventRead", frames[root])
+                self.assertEqual(frames[root]["failure"]["status"], 2)
+                self.assertIn("envelope-invalid", frames[root]["failure"]["stderr"])
+                self.assertIn(f"/{refusal}", frames[root]["failure"]["stderr"])
+
+        (box / "to-overseer.seen").write_text("2\n")
+        rewound = self.saved_mailbox_frames(history)[root]
+        self.assertEqual(rewound["eventRead"]["outwardAfter"], "")
+        self.assertEqual([(row["ask"]["id"], row["answer"]["text"]) for row in rewound["answered"]],
+                         [(ask, "a")])
+        self.assertEqual((box / "to-overseer.seen").read_text(), "2\n")
+        self.assertEqual(lane_floor.read_text(), "1\n")
+
+        with self.held_mailbox(self.home):
+            frames = self.saved_mailbox_frames(history, roots=[self.home, healthy], deadline=1)
+        self.assertIn("eventRead", frames[str(healthy)])
+        self.assertEqual(frames[root]["failure"]["status"], 2)
+        self.assertEqual(frames[root]["failure"]["stdout"].strip(), owner_asks.LOCK_EXPIRY)
 
     # A lane-mail whose pending read waits until MEET_N reads have arrived, so
     # reads taken one at a time fail at the first; the read of the root
@@ -2535,16 +2662,16 @@ sys.exit(result.returncode)
                  'esac\nexec sh -c "$2"\n')
         startup, event_log, control_log = (self.root / name for name in ("startup", "event-calls", "control-calls"))
         startup.write_text('''(
-if [ "${0##*/}" = lane-mail ] && [ "${1:-}" = events ] && [ "$PWD" = "$CONTROL_ORIGIN" ]; then
-    box= after=whole
+if [ "${0##*/}" = lane-mail ] && [ "${1:-}" = owner-evidence ] && [ "$PWD" = "$CONTROL_ORIGIN" ]; then
     while [ "$#" -gt 1 ]; do
-        case "$1" in
-            --box) box=$2 ;;
-            --after) after=$2 ;;
-        esac
+        if [ "$1" = --file ]; then
+            awk 'NR == 1 { mode = $0 } NR == 2 { out = $0 }
+                 NR == 4 { print mode, (out == "" ? "whole" : out), ($0 == "" ? "whole" : $0); exit }' \
+                "$2" >> "$EVENT_READS"
+            break
+        fi
         shift
     done
-    printf '%s %s\\n' "$box" "$after" >> "$EVENT_READS"
 fi
 )
 ''')
@@ -2569,10 +2696,11 @@ fi
             self.assertEqual((answer["kind"], answer["re"], answer["text"]), ("answer", ask, "Choose a."))
             self.assertIn(reply, [row["re"] for row in self.box(self.home, "to-lane") if row["kind"] == "owner-delivered"])
 
-        body = read("deliver", [f"{name} whole" for name in paths])
+        outward, inward = counts["to-overseer"], counts["to-lane"]
+        body = read("deliver", ["to-lane whole whole"])
         self.assertEqual((body["delivered"], body["undelivered"]), ([], []))
         reply = self.queue_notice_reply(notice, 2)
-        delivered([f"{name} {count}" for name, count in counts.items()], reply, 2)
+        delivered([f"to-lane {outward} {inward}"], reply, 2)
 
         # A later private presentation changes an older question without
         # adding a public event at the new line. Fresh pending sees the fold.
@@ -2580,7 +2708,7 @@ fi
                      origin).check_returncode()
         # The first answers read has no cursor of its own. The answer it finds
         # names an ask that may have closed, so it reads the outward box whole.
-        page = read("list", ["to-lane whole", "to-overseer whole"])
+        page = read("list", [f"answers {outward} whole"])
         self.assertEqual(page.get("unread", []), [])
         self.assertCountEqual([row["what"] for row in page["rows"]], ["Which option?", "May the second change ship?"])
         # The next list resumes both boxes. The Slack thread's answer, now
@@ -2588,29 +2716,27 @@ fi
         event_log.write_text("")
         result, answered = self.run_cli(view="answered")
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertEqual(sorted(line.split()[0] for line in event_log.read_text().splitlines()), ["to-lane", "to-overseer"])
-        self.assertNotIn("whole", event_log.read_text())
+        self.assertEqual(event_log.read_text().splitlines(), [f"answers {outward + 1} {inward + 1}"])
         self.assertEqual([(row["what"], row["answer"]["text"], row["answer"]["channel"]) for row in answered["rows"]],
                          [("Which option?", "Choose a.", "slack")])
 
         self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", later], origin).check_returncode()
         reply = self.queue_notice_reply(notice, 3)
-        delivered([f"to-lane {counts['to-lane']}", "to-overseer whole"], reply, 3)
+        delivered([f"to-lane {outward + 1} {inward}"], reply, 3)
 
         for name, path in paths.items():
             path.write_text("".join(json.dumps(row) + "\n" for row in self.box(origin, name)
                                     if not row["id"].startswith("history-") and later not in (row["id"], row.get("re"))))
         reply = self.queue_notice_reply(notice, 4)
-        delivered([f"to-overseer {counts['to-overseer'] + 1}", f"to-lane {counts['to-lane'] + 2}",
-                   "to-overseer whole", "to-lane whole"], reply, 4)
+        delivered([f"to-lane {outward + 1} {inward + 2}"], reply, 4)
 
         answer, = [row["id"] for row in self.box(origin, "to-lane") if row.get("delivery_id") == "C123:1.000004"]
         self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask, "--answer-id", answer],
                      origin).check_returncode()
         reply = self.queue_notice_reply(notice, 5)
-        delivered([f"{name} whole" for name in paths], reply, 5)
+        delivered(["to-lane 2 2"], reply, 5)
 
-    def test_control_answers_read_keeps_an_answer_that_lands_between_its_box_reads(self):
+    def test_control_answers_read_keeps_an_answer_that_lands_as_its_pair_read_begins(self):
         origin = make_project(self.root / "origin")
         self.register(self.registry, self.home)
         account = self.root / "control-account"
@@ -2626,12 +2752,11 @@ fi
         answer = {"id": "raced-answer", "kind": "answer", "at": at, "from": "owner", "re": "raced-ask",
                   "delivery_id": "C0ABC123:1793494770.000100", "by": "text", "sender": "owner", "text": "yes"}
         # The first refresh has no cursor. A question and its answer land as
-        # its inward read begins; the answer must not pass with the cursor.
+        # its paired read begins; the answer must not pass with the cursor.
         race, startup = self.root / "race", self.root / "startup"
         race.touch()
         startup.write_text('''(
-if [ "${0##*/}" = lane-mail ] && [ "${1:-}" = events ] && [ "$PWD" = "$CONTROL_ORIGIN" ] && [ -f "$RACE" ] &&
-    case " $* " in *" --box to-lane "*) true ;; *) false ;; esac; then
+if [ "${0##*/}" = lane-mail ] && [ "${1:-}" = owner-evidence ] && [ "$PWD" = "$CONTROL_ORIGIN" ] && [ -f "$RACE" ]; then
     rm -f -- "$RACE"
     printf '%s\\n' "$RACED_ASK" >> "$RACED_BOX/to-overseer.jsonl"
     printf '%s\\n' "$RACED_ANSWER" >> "$RACED_BOX/to-lane.jsonl"
@@ -2872,7 +2997,7 @@ exec "$BASH" -c "$2"
                 self.env["REFUSED_ROOT"] = str(origin)
                 with Path(self.env["BASH_ENV"]).open("a") as startup:
                     startup.write('''
-if [ "$PWD" = "$REFUSED_ROOT" ] && [ "${0##*/}" = lane-mail ] && [ "${1:-}" = events ]; then
+if [ "$PWD" = "$REFUSED_ROOT" ] && [ "${0##*/}" = lane-mail ] && [ "${1:-}" = owner-evidence ]; then
     exit 42
 fi
 ''')
@@ -3075,7 +3200,9 @@ exec "$BASH" -c "$2"
     def record_mailbox_reads(self):
         startup = self.root / "record-mailbox-reads"
         startup.write_text('''(
-if [ "${0##*/}" = lane-mail ] && [ "${1:-}" = events ]; then
+if [ "${0##*/}" = lane-mail ] && [ "${1:-}" = owner-evidence ]; then
+    printf '%s\\n' "$PWD" >> "$MAILBOX_READ_LOG"
+elif [ "${0##*/}" = lane-mail ] && [ "${1:-}" = events ]; then
     previous=
     for arg; do
         if [ "$previous:$arg" = --box:to-overseer ]; then

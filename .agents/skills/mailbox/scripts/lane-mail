@@ -37,6 +37,7 @@ Usage: lane-mail ask|notice|wait|inbox|watch --item ITEM [options]
        lane-mail send|drain|pending|events --item ITEM [--root ROOT] [--host] [options]
        lane-mail drain-many --file REQUEST
        lane-mail owner-answers --item ITEM [--root ROOT]
+       lane-mail owner-evidence --item overseer [--root ROOT] --file REQUEST
        lane-mail compact --item ITEM [--root ROOT] [--set-aside]
        lane-mail attach-check --attach PATH
        lane-mail resolve --item overseer --id MSGID [--text PATH [--sender WHO] | --default] [options]
@@ -525,6 +526,14 @@ Options:
   --item ITEM   one path segment of ASCII letters, digits, `.`, `_` and `-`,
                 and never `.` or `..`
   --file PATH   the message text, read whole; one trailing newline is dropped
+                owner-evidence takes Jarvis's continuation request file.
+                Its first five lines give the inward mode (answers, to-lane
+                or outward), outward count and first ID, then inward count
+                and first ID. Empty cursor lines start a whole read. Further
+                lines name wanted asks. The JSON result carries pending,
+                outward and inward text, the effective outwardAfter and
+                inwardAfter offsets, and the inwardHeader. The outward mode
+                leaves inward evidence empty.
   --options a,b an ask's choices, split on commas
   --root ROOT   the lane's worktree on its own host, required with --host.
                 Without it, `worktree path ITEM` answers where that worktree
@@ -547,7 +556,7 @@ Options:
                 events with --box: print only envelopes past logical line N
   --box B       events only: to-lane or to-overseer, the one file to read
   --lock-deadline-ns N
-                local pending and read-only events: stop waiting for locks
+                local pending, owner-evidence and read-only events: stop waiting for locks
                 at N, in nanoseconds on this host's CLOCK_UPTIME_RAW (macOS)
                 or CLOCK_MONOTONIC (Linux)
   --peek        inbox only: read to-lane.cursor and leave it where it is,
@@ -949,7 +958,7 @@ if [ "$VERB" = peer ]; then
   esac
 fi
 case "$VERB" in
-  ask | notice | wait | inbox | watch | send | drain | drain-many | pending | events | resolve | reserve | present | replace | compact | peer | peer-receive | attach-check | owner-answers) ;;
+  ask | notice | wait | inbox | watch | send | drain | drain-many | pending | events | resolve | reserve | present | replace | compact | peer | peer-receive | attach-check | owner-answers | owner-evidence) ;;
   *) refuse verb-invalid "$VERB" ;;
 esac
 
@@ -1114,6 +1123,14 @@ if [ "$VERB" = compact ] || [ "$VERB" = owner-answers ]; then
     case "$VERB:$given" in *:--item | *:--root | compact:--set-aside) ;; *) refuse option-unknown "$given" ;; esac
   done
 fi
+if [ "$VERB" = owner-evidence ]; then
+  for given in $OPTS_GIVEN; do
+    case "$given" in --item | --root | --file | --lock-deadline-ns) ;; *) refuse option-unknown "$given" ;; esac
+  done
+  [ "$ITEM" = overseer ] || refuse overseer-only "$ITEM"
+  [ -n "$FILE" ] || refuse option-required --file
+  TO=owner
+fi
 if [ "$VERB" = reserve ]; then
   for given in $OPTS_GIVEN; do
     case "$given" in --item | --id) ;; *) refuse option-unknown "$given" ;; esac
@@ -1240,7 +1257,7 @@ for given in $OPTS_GIVEN; do
       case "$EVENT_BOX" in to-lane | to-overseer) ;; *) refuse box-invalid "$EVENT_BOX" ;; esac ;;
     --lock-deadline-ns)
       case "$VERB:$HOST:$MARK_READ" in
-        pending:0:0 | events:0:0) ;;
+        pending:0:0 | events:0:0 | owner-evidence:0:0) ;;
         *) refuse option-unknown "$given" ;;
       esac
       case "$LOCK_DEADLINE_NS" in *[!0-9]*) refuse lock-deadline-invalid "$LOCK_DEADLINE_NS" ;; esac
@@ -1484,7 +1501,7 @@ case "$TMP_ROOT" in
 esac
 WORK_DIR=""
 FAST_READ=0
-case "$HOST:$VERB" in *:drain | *:drain-many | *:pending | 0:inbox) FAST_READ=1 ;; esac
+case "$HOST:$VERB" in *:drain | *:drain-many | *:pending | 0:inbox | 0:owner-evidence) FAST_READ=1 ;; esac
 CACHED_READ=0
 if [ "$HOST:$FAST_READ" = 1:1 ] && [ -n "${LANE_HOST_READ_DIR:-}" ]; then
   CACHED_READ=1
@@ -2313,7 +2330,7 @@ if [ "$ITEM:$HOST" = overseer:0 ]; then
   case "$VERB" in
     ask | notice | send | resolve | reserve | present | replace | owner-answers)
       ROOT="$(mailbox_common_root "$ROOT")" || refuse root-unresolved "$ROOT" ;;
-    pending | drain | events | inbox | compact)
+    pending | drain | events | inbox | compact | owner-evidence)
       if [[ "$OPTS_GIVEN" == *"--root$NL"* ]] && ALIAS_ROOT="$(mailbox_common_root "$ROOT" 2>/dev/null)"; then
         ROOT="$ALIAS_ROOT"
       fi ;;
@@ -3584,6 +3601,7 @@ fi
 lm_fast_read() {
   READ_BOX="$BOX"
   READ_ARGS=("$ITEM" "$READ_VERB" "$AFTER" "$READ_RECEIPTS" "$TO" "$DUE" "$PEEK" "$ACK" "$MAILBOX_TIME_JQ$MAILBOX_CLASS_JQ$MAILBOX_LINE_JQ$OWNER_TRACKER_JQ" "$READ_DELIVER" "$UNANSWERED" "$CHECK_UNSEEN")
+  [ "$VERB" != owner-evidence ] || READ_ARGS+=("$FILE")
   if [ "$CACHED_READ" -eq 1 ]; then
     # A failed batch says nothing of any file it asked for, whatever status
     # it stored: refused here, never read past and never asked again.
