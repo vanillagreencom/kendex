@@ -1056,7 +1056,8 @@ class OwnerAsksContract(unittest.TestCase):
                  "OwnerAsksContract.test_mailbox_destinations_are_read_side_by_side", None),
                 # The main runs its own full deadline inside the satellite's.
                 ("jarvis/scripts/lib/owner_asks.py", 'JARVIS_OWNER_ASK_BUDGET="$budget" ', "",
-                 "PublicOwnerAsks.test_satellite_returns_the_main_answer_given_inside_its_budget", None),
+                 "PublicOwnerAsks.test_satellite_returns_the_main_answer_given_inside_its_budget",
+                 "['main-home', 'transport', 'main-slow']"),
                 # A fresh delivery identity on every send: a retry after a
                 # lost acknowledgement appends the answer twice.
                 ("jarvis/scripts/lib/owner_asks.py", 'delivery = CONSOLE_DELIVERY + key', 'delivery = CONSOLE_DELIVERY + str(uuid.uuid4())',
@@ -3988,9 +3989,10 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         with patch.object(owner_asks, "TRANSPORT_SECONDS", 3):
             code, answer, records = self.satellite_list(self.home, 5)
         self.assertEqual((code, answer["kind"]), (1, "unavailable"))
-        record, timing = records
-        self.assertEqual((record["key"][:2], record["destination"]), (["project-list", "timeout"], "local"))
-        self.assertIn("read_timing", timing)
+        self.assertEqual([record.get("key") for record in records],
+                         [["project-list", "timeout", "None"], ["owner-asks-read", "timing"]])
+        self.assertEqual(records[0].get("destination"), "local")
+        self.assertIn("read_timing", records[1])
 
     def test_satellite_names_a_slow_main_apart_from_an_unreachable_one(self):
         # A main past every deadline of its own, and a host whose connect never completes.
