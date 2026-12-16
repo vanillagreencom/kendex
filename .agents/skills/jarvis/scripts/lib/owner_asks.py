@@ -708,8 +708,15 @@ def unread_warnings(failures, limit=UNREAD_WARNINGS):
         destination = record.get("destination", "Unknown destination")
         step = record.get("phase", operation)
         reason = " ".join(part for part in cause if part != "None")
-        warnings.append(f"{destination} · {step} · {reason}"[:UNREAD_WARNING_CHARS])
-    omitted = len(failures) - len(warnings)
+        warning = f"{destination} · {step} · {reason}"
+        roots = [record["root"]] if "root" in record else record.get("roots", [])
+        if roots:
+            suffix = " · " + ", ".join(roots)
+            if len(warning) + len(suffix) > UNREAD_WARNING_CHARS:
+                suffix = f" · {len(roots)} unread mailbox " + ("root" if len(roots) == 1 else "roots")
+            warning = warning[:UNREAD_WARNING_CHARS - len(suffix)] + suffix
+        warnings.append(warning[:UNREAD_WARNING_CHARS])
+    omitted = sum(len(record.get("roots", [])) or 1 for record in failures[len(warnings):])
     if omitted:
         warnings.append(f"{omitted} more unread sources")
     return warnings
@@ -976,8 +983,12 @@ class Sources:
             result = self.call(target, None, "mailbox", "lane-mail", [deadline_ns, clock, *paths],
                                shell_args=["-c", script, "owner-asks"], mailbox_read=True, step="read-mailboxes")
         except Unavailable as error:
+            if not partial or (error.diagnostic or {}).get("key", [])[1:2] != ["timeout"]:
+                raise
+            unread_roots = list(dict.fromkeys(root for root in roots if root not in saved))
             capture = error.interrupted
-            if not partial or not isinstance(capture, subprocess.TimeoutExpired) or not capture.output:
+            if not isinstance(capture, subprocess.TimeoutExpired) or not capture.output:
+                error.diagnostic["roots"] = unread_roots
                 raise
             timeout = error
         try:
@@ -1064,6 +1075,7 @@ class Sources:
             raise
         except (ValueError, TypeError, KeyError) as error:
             if timeout:
+                timeout.diagnostic["roots"] = unread_roots
                 raise timeout from error
             raise source_failure("mailbox/lane-mail", target.key, error) from error
         if timeout and not reads:
@@ -1187,6 +1199,9 @@ class Sources:
                         else:
                             if own is not None:
                                 mailboxes.append(own)
+                                if error.diagnostic and "roots" in error.diagnostic:
+                                    error.diagnostic["roots"] = [root for root in error.diagnostic["roots"]
+                                                                 if root not in (self.session.home, own["root"])]
                 else:
                     mailboxes.extend(observed)
                     failed_reads += bool(unread and not observed)

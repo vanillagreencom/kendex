@@ -850,6 +850,39 @@ class OwnerAsksContract(unittest.TestCase):
                 self.assertIn(label, str(raised.exception))
                 expected[phase] = 1.0
 
+    def test_timeout_warning_names_only_unread_mailboxes(self):
+        session = self.owner.session
+        session.deadline = owner_asks.time.monotonic() + 10
+        session.env["JARVIS_BASH"] = BASH
+        sources = owner_asks.Sources(session, {"JARVIS_MAIN_HOST": "", "JARVIS_REMOTE_HOSTS": "fixture"})
+        roots = ["/repos/read", "/repos/second", "/repos/third"]
+        registrations = [dict(registered=root, mailbox=root) for root in roots]
+        completed = dict(root=roots[0], pending="", outward="count=0 first=\n")
+        frames = b"".join(json.dumps(frame).encode() + b"\n" for frame in [*registrations, completed])
+        local = json.dumps(dict(registered=session.home, mailbox=None)) + "\n"
+        local_read = subprocess.CompletedProcess([], 0, local, "")
+
+        cases = [("partial", frames + b"{", roots[:1], roots[1:]),
+                 ("empty", None, [], roots),
+                 ("incomplete-registrations", frames.split(b"\n", 1)[0] + b"\n", [], roots)]
+        for case, capture, read_roots, unread_roots in cases:
+            with self.subTest(case=case):
+                def expire(argv, *, input, text, stdout, stderr, timeout):
+                    stderr.write("owner-asks: phase=mailbox-read\n")
+                    stderr.flush()
+                    raise subprocess.TimeoutExpired(argv, timeout, output=capture)
+
+                with patch.object(sources, "registered", side_effect=lambda target: roots if target.host else []), \
+                        patch.object(owner_asks.watch, "run", return_value=local_read), \
+                        patch.object(owner_asks.subprocess, "run", side_effect=expire) as remote_read:
+                    source = sources.collect(partial=True)
+                remote_read.assert_called_once()
+                self.assertEqual([mailbox["root"] for mailbox in source["mailboxes"]], read_roots)
+                warnings = owner_asks.unread_warnings(source["readFailures"])
+                self.assertEqual([root for warning in warnings for root in warning.split(" · ")[-1].split(", ")],
+                                 unread_roots)
+                self.assertTrue(all(warning.startswith("ssh:fixture · mailbox-read · timeout") for warning in warnings))
+
     def test_reads_run_caller_code_as_the_destination_account(self):
         session = self.owner.session
         session.env["JARVIS_BASH"] = BASH
