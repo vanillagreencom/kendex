@@ -23,6 +23,7 @@ updates:
           - "*"
     ignore:
       - dependency-name: "vanillagreencom/kendex*"
+      - dependency-name: "dtolnay/rust-toolchain"
   - package-ecosystem: npm
     directories:
       - /ui
