@@ -638,7 +638,7 @@ class CollectionTrace(DeliveryTrace):
                                            "seconds": self.seconds(start, finish), "exit_status": status,
                                            "output_received_s": self.offset(output_received), "output_wait_s": self.seconds(finish, output)})
 
-    def results(self, failures, all_failed):
+    def results(self, failed):
         steps = [(step, dest, start, end) for step, dest, start, end, _ in self.steps]
         for dest, phases, ended, _ in self.ssh_reads:
             steps.extend((step, dest, start, end) for step, start, end in mailbox_phases(phases, ended))
@@ -648,11 +648,7 @@ class CollectionTrace(DeliveryTrace):
         record = redacted({"deadline_s": self.offset(self.deadline), "duration_s": self.offset(time.monotonic()),
                            "steps": sorted(phases, key=lambda row: row["start_s"]),
                            "mailboxes": sorted(self.mailbox_reads, key=lambda row: row["start_received_s"])}, operation)
-        if all_failed:
-            destination, error = failures[0]
-            error.diagnostic = {"destination": destination, **(error.diagnostic or watch.failure("owner-asks-read", error).record),
-                                "read_timing": record}
-        elif failures:
+        if failed:
             self.failure_timing = record
         else:
             print("jarvis-session: " + operation + "=" + encoded(record), file=sys.stderr)
@@ -1337,10 +1333,9 @@ class Sources:
                     for error, own in unread:
                         failures.append((target.key, error))
                         home_unread |= own
-        all_failed = failed_reads == len(targets)
         if isinstance(self.trace, CollectionTrace):
-            self.trace.results(failures, all_failed)
-        if all_failed:
+            self.trace.results(bool(failures))
+        if failed_reads == len(targets):
             for destination, error in failures[1:]:
                 diagnostic(error, "owner-asks-read", destination=destination)
             raise failures[0][1]
@@ -2471,11 +2466,7 @@ class OwnerAsks:
                 state["pageSnapshots"] = retained
                 self.session.write(state)
         if report_failures:
-            trace = getattr(self.sources, "trace", None)
-            for index, failure in enumerate(failures, 1):
-                if index == len(failures) and isinstance(trace, CollectionTrace) and trace.failure_timing is not None:
-                    failure = dict(failure, read_timing=trace.failure_timing)
-                    trace.failure_timing = None
+            for failure in failures:
                 print_diagnostic(failure)
         return page
 
@@ -2648,6 +2639,7 @@ class OwnerAsks:
 
 def main(args, session_type, refusal_type):
     trace = DeliveryTrace() if args.action == "deliver" else None
+    collection_trace = None
     try:
         session = session_type(args.home)
         session.path = session.path.with_name("owner-asks.json")
@@ -2700,7 +2692,7 @@ def main(args, session_type, refusal_type):
         if trace is not None:
             owner.sources.trace = trace
         elif args.action in ("list", "render"):
-            owner.sources.trace = CollectionTrace(session.deadline)
+            collection_trace = owner.sources.trace = CollectionTrace(session.deadline)
         with ExitStack() as stack:
             with trace.step("session-lock", "local", session.deadline) if trace else nullcontext():
                 stack.enter_context(session.locked())
@@ -2760,3 +2752,6 @@ def main(args, session_type, refusal_type):
     finally:
         if trace is not None:
             trace.report()
+        if collection_trace is not None and collection_trace.failure_timing is not None:
+            # A bounded stderr capture must retain the root warnings before timings.
+            print_diagnostic({"key": ["owner-asks-read", "timing"], "read_timing": collection_trace.failure_timing})
