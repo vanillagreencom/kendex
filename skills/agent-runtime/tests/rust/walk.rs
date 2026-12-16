@@ -1625,22 +1625,25 @@ fn an_operator_class_supplies_the_native_selector_to_the_lane_and_controller_jud
 
 #[test]
 fn an_incompatible_class_override_leaves_the_next_preference_entry_reachable() {
-    for (setting, args) in [
+    for (setting, args, harness, override_model) in [
         (
             PREFERENCE,
             &["--source-harness", "claude", "--source-flags", BYPASS][..],
+            "codex",
+            "anthropic/claude-haiku-5-5",
         ),
         (
             "AGENT_RUNTIME_CONTROLLER_PREFERENCE",
             &["--controller", "--source-harness", "claude"][..],
+            "copilot",
+            "openai/gpt-6.1-sol",
         ),
     ] {
+        let excluded = format!("{harness}:standard:high");
+        let preference = format!("{excluded},claude:fable:high");
         let mut world = World::new(&[
-            (setting, "codex:standard:high,claude:fable:high"),
-            (
-                "KENDEX_TEST_STANDARD_OVERRIDE",
-                "anthropic/claude-haiku-5-5",
-            ),
+            (setting, &preference),
+            ("KENDEX_TEST_STANDARD_OVERRIDE", override_model),
         ]);
         world.plant_listing(&[codex("codex", 20), measured("aclaude", 20, 5)]);
         let result = world.answered(args);
@@ -1653,8 +1656,11 @@ fn an_incompatible_class_override_leaves_the_next_preference_entry_reachable() {
         );
         assert_eq!(
             skipped(&result),
-            ["codex:standard:high class-unverified none"]
+            [format!("{excluded} incompatible-class-override none")]
         );
+        assert_eq!(result["skipped"][0]["class"], "standard");
+        assert_eq!(result["skipped"][0]["harness"], harness);
+        assert_eq!(result["unread"], json!([]));
     }
 }
 

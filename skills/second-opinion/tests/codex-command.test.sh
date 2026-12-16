@@ -247,20 +247,27 @@ got="$(run review)"
 assert_eq "$(grep -c 'class-selector-unresolved request=codex:standard' "$ROW/stderr")" 1 "an old kendex explains why the class is unavailable"
 assert_eq "$(test -e "$ROW/argv-codex" && printf invoked || printf absent)" absent "a class lookup failure runs no reviewer"
 
-build class-override-incompatible current:none models:my-model bin:codex
-cat >"$ROW/bin/kendex" <<'SH'
+for scope in reviewer room; do
+  build "class-override-incompatible-$scope" current:none models:my-model bin:codex
+  cat >"$ROW/bin/kendex" <<'SH'
 #!/usr/bin/env bash
-printf '%s\n' '{"protocol":"model-resolution-v1","harness":"copilot","request":{"tag":"class","class":"standard"},"resolution":{"tag":"deferred-class","native_selector":null,"diagnostics":[{"code":"incompatible-class-override"}]}}'
+printf '%s\n' '{"protocol":"model-resolution-v1","harness":"copilot","request":{"tag":"class","class":"standard"},"resolution":{"tag":"deferred-class","class":"standard","native_selector":null,"diagnostics":[{"code":"incompatible-class-override"}]}}'
 SH
-chmod +x "$ROW/bin/kendex"
-W_ENV+=("SECOND_OPINION_MY_MODEL_MODEL=copilot:standard" "SECOND_OPINION_MY_MODEL_CMD=codex -m {model}")
-got="$(run review)"
-assert_eq "${got%% *}" rc=1 "an incompatible class override leaves the reviewer unavailable"
-assert_eq "$(test -e "$ROW/argv-codex" && printf invoked || printf absent)" absent "a deferred class executes no reviewer"
+  chmod +x "$ROW/bin/kendex"
+  if [[ $scope == reviewer ]]; then
+    W_ENV+=("SECOND_OPINION_MY_MODEL_MODEL=copilot:standard" "SECOND_OPINION_MY_MODEL_CMD=codex -m {model}")
+  else
+    W_ENV+=("SECOND_OPINION_MY_MODEL_MODEL=sol" "SECOND_OPINION_MY_MODEL_CMD=codex -m {model}" "SECOND_OPINION_MY_MODEL_ROOM_CMD=true --native-model copilot:standard")
+  fi
+  got="$(run review)"
+  assert_eq "${got%% *}" rc=1 "an incompatible $scope class override leaves the reviewer unavailable"
+  assert_eq "$(grep -c "^→ skipping my-model: $scope model class has an incompatible override" "$ROW/stderr")" 1 "the $scope skip names the incompatible override"
+  assert_eq "$(test -e "$ROW/argv-codex" && printf invoked || printf absent)" absent "a deferred $scope class executes no reviewer"
+done
 
 for row in pi-stock-table pi-stock-legacy; do
   build "$row" current:none models:pi-copilot-gpt pi:stub runtime:room
-  W_ENV+=("SO_TEST_TIER_MODE=$row")
+  W_ENV+=("SO_TEST_TIER_MODE=$row" "SO_TEST_ROW=$ROW")
   cat >"$ROW/bin/kendex" <<'SH'
 #!/usr/bin/env bash
 set -eu
@@ -271,13 +278,20 @@ case "$*" in
     ;;
   'tier-model codex 2')
     [[ $SO_TEST_TIER_MODE == pi-stock-legacy && $PWD == "$KENDEX_REAL_HOME" && -z $(ls -A .) ]] || exit 1
-    printf '%s\n' "$PWD" >"${0%/bin/kendex}/legacy-cwd"
+    mkdir .kendex
+    printf 'marker\n' >.kendex/marker
+    printf '%s\n' "$PWD" >"$SO_TEST_ROW/legacy-cwd"
     printf 'gpt-test-sol\n'
     ;;
   *) exit 1 ;;
 esac
 SH
   chmod +x "$ROW/bin/kendex"
+  if [[ $row == pi-stock-legacy ]]; then
+    mkdir "$WORK/relative-bin"
+    mv "$ROW/bin/kendex" "$WORK/relative-bin/kendex"
+    W_ENV+=("PATH=relative-bin:$ROW/bin:$PATH")
+  fi
   got="$(run review)"
   assert_eq "${got%% *}" rc=0 "$row delivers a review"
   assert_eq "$(grep -c -- '--model github-copilot/gpt-test-sol ' "$ROW/pi-argv")" 1 "$row passes the table selector to its reviewer"

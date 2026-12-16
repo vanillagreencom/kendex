@@ -229,9 +229,13 @@ struct Classified {
     warning: Option<String>,
     /// Claude's answer named an old exact id.
     old_id: bool,
-    /// The class has no launch selector. The account's models are unknown
-    /// or the configured override cannot be selected on this harness.
-    unverified: bool,
+    class_skip: Option<ClassSkip>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClassSkip {
+    Unverified,
+    IncompatibleOverride,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -320,9 +324,10 @@ fn classify(
             ..Classified::default()
         });
     }
-    let mut unverified = !managed
+    let unverified = !managed
         && answer["resolution"]["tag"] == "harness-default"
         && model_diagnostic(&answer, "model-availability-unknown");
+    let mut class_skip = unverified.then_some(ClassSkip::Unverified);
     let mut selected = managed;
     if unverified
         && purpose == ModelRead::OperatorChoice
@@ -348,7 +353,7 @@ fn classify(
             }
             answer = hint;
             selected = !deferred;
-            unverified = deferred;
+            class_skip = deferred.then_some(ClassSkip::IncompatibleOverride);
         }
     }
     let model = if selected {
@@ -368,7 +373,7 @@ fn classify(
             .filter(|w| !w.is_empty())
             .map(str::to_owned),
         old_id: false,
-        unverified,
+        class_skip,
     })
 }
 
@@ -384,7 +389,7 @@ struct Resolved {
     /// A numeric entry running the caller's own model, spelled for the
     /// caller's harness.
     callers_model: bool,
-    unverified: bool,
+    class_skip: Option<ClassSkip>,
 }
 
 /// The legacy class for a numeric entry with no caller model. Codex still
@@ -407,7 +412,7 @@ fn resolve(entry: &Entry, caller_model: &str) -> std::result::Result<Resolved, S
                 .old_id
                 .then(|| json!({"entry": entry.text, "form": "model-class"})),
             callers_model: false,
-            unverified: read.unverified,
+            class_skip: read.class_skip,
         });
     }
     let form = "harness:model:effort";
@@ -424,7 +429,7 @@ fn resolve(entry: &Entry, caller_model: &str) -> std::result::Result<Resolved, S
                 "replacement": format!("{}:{class}:{}", entry.harness, entry.effort),
             })),
             callers_model: false,
-            unverified: read.unverified,
+            class_skip: read.class_skip,
         });
     }
     let read = classify(entry.harness, caller_model, ModelRead::ClassOnly)?;
@@ -447,7 +452,7 @@ fn resolve(entry: &Entry, caller_model: &str) -> std::result::Result<Resolved, S
             "model": if caller_model.is_empty() { "harness-default" } else { caller_model },
         })),
         callers_model: !caller_model.is_empty(),
-        unverified: false,
+        class_skip: None,
     })
 }
 
@@ -802,7 +807,7 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
             };
             return Ok(walked);
         }
-        let mut unverified = false;
+        let mut class_skip = None;
         let (text, harness, host, model, pick_model, class, effort, warning, callers_model) =
             match &step {
                 Step::Caller(c) => {
@@ -861,7 +866,7 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
                         )
                     })?;
                     walked.deprecated.extend(resolved.deprecated.clone());
-                    unverified = resolved.unverified;
+                    class_skip = resolved.class_skip;
                     (
                         entry.text.clone(),
                         entry.harness,
@@ -907,13 +912,19 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
         // No model this entry would run is known, so no judgement of its
         // account answers for it. It is no reading to repair either, so it
         // holds no `:last` entry back.
-        if unverified {
+        if let Some(class_skip) = class_skip {
             let class = class.clone().unwrap_or_default();
-            let mut row = skip(&text, "class-unverified", None);
+            let reason = match class_skip {
+                ClassSkip::Unverified => "class-unverified",
+                ClassSkip::IncompatibleOverride => "incompatible-class-override",
+            };
+            let mut row = skip(&text, reason, None);
             row["class"] = json!(class);
             row["harness"] = json!(harness);
             walked.skipped.push(row);
-            unverified_classes.push((text, class, harness.name()));
+            if class_skip == ClassSkip::Unverified {
+                unverified_classes.push((text, class, harness.name()));
+            }
             continue;
         }
         let billed = harness.billed(&pick_model);

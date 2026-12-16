@@ -565,8 +565,8 @@ ORCH_REPORT_REPEAT_MISSES = "3"
 # family alias. An override for another provider stops the preference walk.
 # On codex and copilot, an explicitly configured class uses a compatible
 # model-classes override or the class table's preferred model. An incompatible
-# override leaves the entry unselected. Releases without selector hint support
-# keep the earlier class-unverified result. On pi
+# override skips the entry as incompatible-class-override. Releases without
+# selector hint support keep the earlier class-unverified result. On pi
 # it is provider/model, for example pi:github-copilot/claude-opus-5.5:high:
 # the provider in those same characters, the model in lowercase letters,
 # digits, dots, underscores, hyphens and slashes, starting with a letter or
@@ -588,10 +588,12 @@ ORCH_REPORT_REPEAT_MISSES = "3"
 # legacy class for that harness; with neither, the harness default.
 # A numeric succession entry cannot carry the caller's model across harnesses.
 # With no caller model, the launch permission rule applies to both a legacy
-# class and a native default. An entry of another harness
-# launches only where the caller's permission words are one full-bypass
-# posture it can take, and a first launch only an entry whose harness has a
-# bypass word.
+# class and a native default. A first launch requires a bypass word on the
+# entry's harness. For a cross-harness successor, a configured
+# AGENT_RUNTIME_LAUNCH_PERMISSION takes precedence: bypass allows the
+# entry if its harness has a bypass word, and native excludes the entry.
+# When the setting is unset, the predecessor's permission posture must
+# translate to a full bypass on the target harness.
 # Replace it with a class, such as claude:standard:high, or the harness default.
 # A model name is not checked
 # before launch, so a misspelled codex, copilot or pi model opens the new

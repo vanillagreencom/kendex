@@ -31,7 +31,7 @@ pub struct TierModelArgs {
         conflicts_with_all = ["runtime_context_stdin", "runtime_context_json", "discover_codex_models"]
     )]
     selector_hint: bool,
-    /// Read the preferred table selector for the stock second-opinion target
+    /// Use the preferred table selector without reading project or personal model-class overrides
     #[arg(long, requires = "selector_hint")]
     table_only: bool,
     /// Native declared Claude agent identity at the child working directory

@@ -506,6 +506,46 @@ fn a_quiet_fleet_rechecks_the_same_account_and_can_take_an_ordinary_successor() 
         "{incomplete}"
     );
 
+    let planted = planter(&world, &[original.clone()], now);
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/tier-model");
+    for (legacy, reason, action) in [
+        ("", "incompatible-class-override", Some("wait")),
+        ("1", "class-unverified", None),
+    ] {
+        let out = headroom_process(&world, &planted)
+            .env("PATH", tool_path(&[&fixture]))
+            .env(
+                "AGENT_RUNTIME_CONTROLLER_PREFERENCE",
+                "claude:standard:high,codex:standard:high",
+            )
+            .env("AGENT_RUNTIME_LAUNCH_PERMISSION", "bypass")
+            .env(
+                "KENDEX_TEST_STANDARD_OVERRIDE",
+                "anthropic/claude-haiku-5-5",
+            )
+            .env("KENDEX_TEST_NO_SELECTOR_HINT", legacy)
+            .args(walk)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let result = &reply["result"];
+        assert_eq!(result["walk"]["answer"], "none", "{reply}");
+        assert!(
+            result["walk"]["skipped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["entry"] == "codex:standard:high" && row["reason"] == reason),
+            "{reply}"
+        );
+        assert_eq!(
+            result["headroom_reset"]["action"].as_str(),
+            action,
+            "{reply}"
+        );
+    }
+
     // The timed command has its own result without a watch log or a line
     // delivery. The short date exercises the real Monitor command wiring.
     let now = now_ms() / 1000;

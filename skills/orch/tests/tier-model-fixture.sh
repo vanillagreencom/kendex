@@ -50,8 +50,9 @@ printf 'schema = 7\n[model-classes]\nstandard = "github-copilot/gpt-6.1-sol"\n' 
 # a runtime-context read left the model list unverified, and the warning; for
 # an exact id, whether Claude deprecates it. FORM is `managed`, the read with
 # no runtime context, or `context`, the read under the unsupported model
-# list. FORM `hint` keeps the request tag and class, the resolution tag and
-# selector, and whether a class override cannot be selected on the harness.
+# list. FORM `hint` keeps a JSON array for the answering harness, request
+# tag and class, resolution tag and class, selector presence and value, and
+# whether a class override cannot be selected on the harness.
 answers() {
   local override="" word rc out context="" fields
   local -a form=()
@@ -80,15 +81,17 @@ answers() {
       def coded($code): any(.resolution.diagnostics[]?; .code == $code);
       if .protocol == "model-resolution-v1" and (.request.tag | type) == "string" then
         if $form == "hint" then
-          [.request.tag, .request.class // "", .resolution.tag,
-           .resolution.native_selector // "", coded("incompatible-class-override")]
+          [.harness, .request.tag, .request.class, .resolution.tag, .resolution.class,
+           (.resolution | has("native_selector")), .resolution.native_selector,
+           coded("incompatible-class-override")] | @json
         elif .request.tag == "class" then
           [.request.tag, .request.class // "",
            (if $form == "managed" then .resolution.native_selector // "" else "" end),
            ($form == "context" and .resolution.tag == "harness-default" and coded("model-availability-unknown")),
-           false, .warning // ""]
-        else [.request.tag, "", "", false, ($harness == "claude" and coded("old-id")), ""] end
-        | map(tostring) | join("|")
+           false, .warning // ""] | map(tostring) | join("|")
+        else [.request.tag, "", "", false, ($harness == "claude" and coded("old-id")), ""]
+          | map(tostring) | join("|")
+        end
       else "no-answer" end' <<<"$out" 2>/dev/null)" || fields=unparsed
     printf '%s|%s|%s\n' "$word" "$rc" "$fields"
   done
@@ -111,14 +114,18 @@ for row in codex:cwd codex:codex codex:anthropic copilot:cwd copilot:copilot cop
 done
 for harness in codex copilot; do
   assert_eq "$(answers "" "$TMP_ROOT/cwd" "$harness" hint "${HINT_WORDS[@]}")" \
-    $'top|0|class|top|native-alias|gpt-6.3-astra|false\nstandard|0|class|standard|native-alias|gpt-6.2-sol|false\nlight|0|class|light|native-alias|gpt-6-luna|false\nfast|0|class|fast|native-alias|gpt-6.1-terra|false\ngpt-6.1-sol|0|exact||native-alias|gpt-6.1-sol|false' \
+    "top|0|[\"$harness\",\"class\",\"top\",\"native-alias\",null,true,\"gpt-6.3-astra\",false]
+standard|0|[\"$harness\",\"class\",\"standard\",\"native-alias\",null,true,\"gpt-6.2-sol\",false]
+light|0|[\"$harness\",\"class\",\"light\",\"native-alias\",null,true,\"gpt-6-luna\",false]
+fast|0|[\"$harness\",\"class\",\"fast\",\"native-alias\",null,true,\"gpt-6.1-terra\",false]
+gpt-6.1-sol|0|[\"$harness\",\"exact\",null,\"native-alias\",null,true,\"gpt-6.1-sol\",false]" \
     "$harness hints name the table selectors and retain the exact pin"
   assert_eq "$(answers "" "$TMP_ROOT/$harness" "$harness" hint standard)" \
-    'standard|0|class|standard|native-alias|gpt-6.1-sol|false' \
+    "standard|0|[\"$harness\",\"class\",\"standard\",\"native-alias\",null,true,\"gpt-6.1-sol\",false]" \
     "$harness selects the compatible project override"
 done
 assert_eq "$(answers "" "$TMP_ROOT/codex" copilot hint standard)" \
-  'standard|0|class|standard|deferred-class||true' \
+  'standard|0|["copilot","class","standard","deferred-class","standard",true,null,true]' \
   "copilot has no selector for a codex override"
 # The ruled answers themselves, which the fixture and kendex agreeing on
 # another answer would not catch: Claude's standard class runs Haiku under an

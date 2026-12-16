@@ -1125,6 +1125,7 @@ target_cmd_var() { target_var "$1" CMD; }
 target_name_valid() { [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_-]*$ ]]; }
 
 CLASS_REF_PATTERN='(claude|codex|copilot):[^[:space:]]+'
+CLASS_OVERRIDE_INCOMPATIBLE=3
 
 selector_from_class_hint() { # HARNESS JSON
   jq -er --arg harness "$1" '
@@ -1136,12 +1137,31 @@ selector_from_class_hint() { # HARNESS JSON
 
 resolve_model_class_ref() { # HARNESS:CLASS
   local response selector harness="${1%%:*}"
-  if response=$(cd -- "$CWD" && kendex tier-model "$harness" --model "${1#*:}" --selector-hint --json </dev/null) &&
-    selector=$(selector_from_class_hint "$harness" "$response"); then
-    printf '%s' "$selector"
+  if response=$(cd -- "$CWD" && kendex tier-model "$harness" --model "${1#*:}" --selector-hint --json </dev/null); then
+    if selector=$(selector_from_class_hint "$harness" "$response"); then
+      printf '%s' "$selector"
+      return 0
+    fi
+    if jq -e --arg harness "$harness" '
+      .protocol == "model-resolution-v1" and .harness == $harness
+      and .request.tag == "class" and (.request.class | type) == "string"
+      and .resolution.tag == "deferred-class" and .resolution.class == .request.class
+      and (.resolution | has("native_selector") and .native_selector == null)
+      and any(.resolution.diagnostics[]?; .code == "incompatible-class-override")
+    ' >/dev/null <<<"$response"; then
+      echo "second-opinion: incompatible-class-override request=$1; check the model-classes settings" >&2
+      return "$CLASS_OVERRIDE_INCOMPATIBLE"
+    fi
+  fi
+  echo "second-opinion: class-selector-unresolved request=$1; check the class, model-classes settings and installed kendex version" >&2
+  return 1
+}
+
+class_resolution_reason() { # STATUS CONTEXT
+  if [[ "$1" == "$CLASS_OVERRIDE_INCOMPATIBLE" ]]; then
+    printf '%s model class has an incompatible override' "$2"
   else
-    echo "second-opinion: class-selector-unresolved request=$1; check the class, model-classes settings and installed kendex version" >&2
-    return 1
+    printf '%s model class could not be resolved' "$2"
   fi
 }
 
@@ -1153,7 +1173,7 @@ expand_class_args() { # CMD_VAR [MODEL_VAR]
   line="${!arg_cmd_var}"
   while [[ "$line" =~ $pattern ]]; do
     match="${BASH_REMATCH[0]}" ref="${BASH_REMATCH[4]}"
-    native=$(resolve_model_class_ref "$ref") || return 1
+    native=$(resolve_model_class_ref "$ref") || return
     replacement=${match%"$ref"}$native
     line=${line/"$match"/$replacement}
     [[ -z "$arg_model_var" ]] || printf -v "$arg_model_var" '%s' "$native"
@@ -1170,9 +1190,9 @@ resolve_target_classes() {
   model_var=${prefix}MODEL cmd_var=${prefix}CMD
   configured_model=${!model_var-} configured_cmd=${!cmd_var-}
   if [[ -n "$configured_cmd" && "$configured_model" =~ ^$CLASS_REF_PATTERN$ ]]; then
-    configured_model=$(resolve_model_class_ref "$configured_model") || return 1
+    configured_model=$(resolve_model_class_ref "$configured_model") || return
   fi
-  expand_class_args configured_cmd configured_model || return 1
+  expand_class_args configured_cmd configured_model || return
   if [[ "$configured_model" != "${!model_var-}" ]]; then export "$model_var=$configured_model"; fi
   if [[ "$configured_cmd" != "${!cmd_var-}" ]]; then export "$cmd_var=$configured_cmd"; fi
 }
@@ -1270,7 +1290,7 @@ STOCK_CLAUDE_MODEL="" STOCK_CODEX_MODEL="" STOCK_COPILOT_GPT_MODEL=""
 STOCK_CLAUDE_RESOLVED=false STOCK_CODEX_RESOLVED=false
 stock_standard_selector() {
   local model
-  model=$(cd -- "$CWD" 2>/dev/null && kendex tier-model "$1" 2 </dev/null 2>/dev/null) || return 1
+  model=$(cd -- "$CWD" 2>/dev/null && "${2:-kendex}" tier-model "$1" 2 </dev/null 2>/dev/null) || return 1
   [[ -n "$model" && "$model" != inherit ]] || return 1
   printf '%s' "$model"
 }
@@ -1279,26 +1299,24 @@ stock_standard_selector() {
 # same private folder as cwd and kendex home, which ends project discovery
 # there and supplies an empty personal scope. The outer shell owns cleanup.
 legacy_pi_gpt_selector() (
-  local neutral
   neutral=$(so_tmpdir) || exit 1
-  trap 'rmdir -- "$neutral"' EXIT
-  (
-    cd -- "$neutral" || exit 1
-    KENDEX_REAL_HOME=$(pwd -P) || exit 1
-    export KENDEX_REAL_HOME
-    CWD="$KENDEX_REAL_HOME" stock_standard_selector codex
-  )
+  trap 'rm -rf -- "${neutral:?}"' EXIT
+  KENDEX_REAL_HOME=$(cd -- "$neutral" && pwd -P) || exit 1
+  export KENDEX_REAL_HOME
+  CWD="$KENDEX_REAL_HOME" stock_standard_selector codex "$1"
 )
 
 stock_pi_gpt_selector() {
-  local response rc=0 model
-  response=$(cd -- "$CWD" && kendex tier-model codex --model standard --selector-hint --table-only --json </dev/null 2>/dev/null) || rc=$?
+  local executable response rc=0 model
+  executable=$(cd -- "$CWD" && type -P kendex) || return 1
+  [[ "$executable" == /* ]] || executable="$CWD/$executable"
+  response=$(cd -- "$CWD" && "$executable" tier-model codex --model standard --selector-hint --table-only --json </dev/null 2>/dev/null) || rc=$?
   if [[ "$rc" -eq 0 ]]; then
     model=$(selector_from_class_hint codex "$response") || return 1
   elif [[ "$rc" -eq 2 && -z "$response" ]]; then
     # A CLI usage refusal has no tagged result. A failed projection or an
     # unexpected result from a supporting engine cannot use the old lookup.
-    model=$(legacy_pi_gpt_selector) || return 1
+    model=$(legacy_pi_gpt_selector "$executable") || return 1
   else
     return 1
   fi
@@ -1456,10 +1474,10 @@ target_room() {
   from="$var"
   if [[ -n "${!var+x}" ]]; then
     cmd="${!var}"
-    if ! expand_class_args cmd; then
-      skip_target "$t" "room model class could not be resolved — check $var"
+    expand_class_args cmd || {
+      skip_target "$t" "$(class_resolution_reason "$?" room) — check $var"
       return 1
-    fi
+    }
     cmd="$(target_command_with_model "$t" "$cmd")"
   elif model=$(stock_copilot_model "$t"); then
     # shellcheck disable=SC2059 # the format is the stock template
@@ -1640,10 +1658,10 @@ consider_target() {
     [[ "$existing" == "$ns" ]] && { skip_target "$t" "same configuration namespace (${ns}CMD) as an earlier entry"; return 1; }
   done
   SEEN_NAMESPACES+=("$ns")
-  if ! resolve_target_classes "$t"; then
-    skip_target "$t" "reviewer model class could not be resolved — check $(target_var "$t" MODEL) and $(target_cmd_var "$t")"
+  resolve_target_classes "$t" || {
+    skip_target "$t" "$(class_resolution_reason "$?" reviewer) — check $(target_var "$t" MODEL) and $(target_cmd_var "$t")"
     return 1
-  fi
+  }
   model="$(target_model "$t")"
   if [[ -z "$model" ]]; then
     # Undeclared, so it cannot be compared with this session's model. A
