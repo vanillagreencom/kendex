@@ -118,12 +118,14 @@ When a box's deadline arrives with no evidence and no proved defect:
 
    - **Keep waiting, with a date.** Set `Trigger:` to the date in UTC and `Deadline:` within 72 hours of it.
    - **Keep waiting, for an event.**
-     1. Record the event as a blocker and write no date: `.agents/skills/linear/scripts/linear.sh issues block [ITEM] --by [EVENT_ITEM]`.
+     1. If the check needs the event item's own post-merge result, put the exact `[EVENT_ITEM]` identifier in the selected box's check text. Save the full description and use the description-file update from **First deadline**. Keep the existing trigger and deadline.
+     2. Record the event as a blocker with `.agents/skills/linear/scripts/linear.sh issues block [ITEM] --by [EVENT_ITEM]`.
         - `[EVENT_ITEM]` is a work item, never an owner-ask issue. `linear.sh` refuses an owner-ask issue with `refused=owner-ask`.
         - Where another home presented the owner's task as an owner ask, `[EVENT_ITEM]` is the waiting work item that already holds that task.
-     2. Assign the event's item to the person who waits on it.
+     3. Assign the event's item to the person who waits on it.
+     4. Read back the item before reporting the hold. Confirm the event relation and, when the box needs the event item's post-merge result, confirm the exact identifier appears in the saved box.
 
-     While that blocker is open, the box reads `blocked`, never overdue.
+     Before the event item merges, its open relation holds the box. In Verifying, it holds only boxes that name its issue identifier. Done and Canceled blockers release the box to its trigger and deadline.
 
 - A later missing-sample deadline on the same box takes the same decision route, without another automatic rewrite.
 - A deadline moves only through the one rewrite or a decision.

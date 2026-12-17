@@ -510,7 +510,7 @@ fn json_text(text: &str) -> String {
 fn judged_boxes(
     parsed: &Parsed,
     item: &VerifyingItem,
-    verifying_blockers: &BTreeSet<&str>,
+    verifying_blockers: Option<&BTreeSet<String>>,
     merge_proves_branch: bool,
     comment_checklist: bool,
 ) -> Option<Vec<Judged>> {
@@ -567,7 +567,7 @@ fn judged_boxes(
                         .blocked_by_open
                         .iter()
                         .filter(|id| {
-                            !verifying_blockers.contains(id.as_str())
+                            verifying_blockers.is_none_or(|known| !known.contains(*id))
                                 || b.text
                                     .split(|c: char| {
                                         !c.is_ascii_alphanumeric() && c != '-' && c != '_'
@@ -1157,7 +1157,7 @@ fn own_repository_only(
 pub(super) fn judge_item(
     ctx: &Context,
     item: &VerifyingItem,
-    verifying_blockers: Option<&BTreeSet<&str>>,
+    verifying_blockers: Option<&BTreeSet<String>>,
     merged_keys: Option<&[String]>,
     now: u64,
     read: &mut BTreeMap<String, Value>,
@@ -1165,7 +1165,7 @@ pub(super) fn judge_item(
     judge_with_merge(
         ctx,
         item,
-        verifying_blockers.unwrap_or(&BTreeSet::new()),
+        verifying_blockers,
         None,
         MergeEvidence::Read(merged_keys.unwrap_or_default()),
         now,
@@ -1191,7 +1191,7 @@ impl MergeEvidence<'_> {
 fn judge_with_merge(
     ctx: &Context,
     item: &VerifyingItem,
-    verifying_blockers: &BTreeSet<&str>,
+    verifying_blockers: Option<&BTreeSet<String>>,
     issue_repo: Option<&str>,
     merge: MergeEvidence<'_>,
     now: u64,
@@ -1755,7 +1755,15 @@ fn close_out_stands(
 }
 
 fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
-    let (items, merged_index, merge_unread, github_tracker_pass, tracker_read, github_read) = {
+    let (
+        items,
+        verifying_blockers,
+        merged_index,
+        merge_unread,
+        github_tracker_pass,
+        tracker_read,
+        github_read,
+    ) = {
         let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
         let mut items: Vec<(VerifyingItem, Option<IssueItem>)> = latest
             .tracker
@@ -1775,6 +1783,11 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
             .unwrap_or_default();
         (
             items,
+            latest
+                .tracker
+                .as_ref()
+                .map(|t| t.verifying_blockers.clone())
+                .unwrap_or_default(),
             index,
             latest
                 .github
@@ -1820,13 +1833,6 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
     let mut all_lines = Vec::new();
     let mut held: BTreeSet<String> = BTreeSet::new();
     let mut read: BTreeMap<String, Value> = BTreeMap::new();
-    // The watch also judges containers whose children have ended. Their
-    // presence in this list alone does not prove that they merged.
-    let verifying_blockers = items
-        .iter()
-        .filter(|(item, issue)| issue.is_none() && !item.container)
-        .map(|(item, _)| item.id.as_str())
-        .collect();
     for (item, issue) in &items {
         let merge = if merge_unread.contains(&item.id) {
             // An unread landing cannot establish that the watch should settle a GitHub issue.
@@ -1840,7 +1846,7 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
         let judged = judge_with_merge(
             ctx,
             item,
-            &verifying_blockers,
+            verifying_blockers.get(&item.id),
             issue.as_ref().map(|i| i.repo.as_str()),
             merge,
             tick.wall,
@@ -2655,7 +2661,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        let verifying = BTreeSet::from(["KEN-6075", "KEN-6273"]);
+        let verifying = BTreeSet::from(["KEN-6075".to_owned(), "KEN-6273".to_owned()]);
         for (open, expected) in [
             (
                 vec!["KEN-6075", "KEN-6273"],
@@ -2686,7 +2692,7 @@ mod tests {
                 container: false,
                 blocked_by_open: open.into_iter().map(str::to_owned).collect(),
             };
-            let mut boxes = judged_boxes(&parsed, &item, &verifying, false, false).unwrap();
+            let mut boxes = judged_boxes(&parsed, &item, Some(&verifying), false, false).unwrap();
             judge(
                 Path::new("gh-never-run"),
                 &mut boxes,

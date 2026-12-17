@@ -875,6 +875,46 @@ fn release_merge_evidence_from_the_real_probe_reaches_the_shared_judge() {
     assert!(line(&report, "T-1").contains(
         "status=blocked deadline=2026-10-05T00:00:00Z merged=2026-10-01T00:00:00Z blocked_by=KEN-99"
     ));
+    // The relation rows know each blocker's state even outside this inventory.
+    let mut mixed = release_item("T-1");
+    mixed["description"] = json!(format!(
+        "{}\n- [ ] Post-merge: Read the result of FLT-7; Where: logs; Why after merge: release; Trigger: 2026-10-01T12:00:00Z; Deadline: 2026-10-03T00:00:00Z",
+        mixed["description"].as_str().unwrap()
+    ));
+    mixed["inverseRelations"]["nodes"] = json!([
+        {"id":"r-1", "type":"blocks", "issue":{"identifier":"FLT-7",
+            "id":"uuid-FLT-7", "title":"Fleet blocker",
+            "team":{"id":"a0974269-23fc-4a3c-a1c1-5b64da7326cd"}, "state":{"name":"Verifying","type":"started"}}},
+        {"id":"r-2", "type":"blocks", "issue":{"identifier":"T-2",
+            "id":"uuid-T-2", "title":"Team blocker",
+            "team":{"id":"7d1e4b2a-9c3f-4a68-b5e0-2f8c6d1a9e47"}, "state":{"name":"Verifying","type":"started"}}}
+    ]);
+    let (report, _) = release_world(
+        vec![mixed],
+        &[
+            ("closed-1.json", pulls.clone()),
+            ("pull-1.json", rest.clone()),
+            (
+                "releases-1.json",
+                json!([release("v1", "2026-10-02T00:00:00Z")]),
+            ),
+            ("compare-v1.json", ahead.clone()),
+        ],
+    );
+    let report = report.unwrap();
+    assert_eq!(report.lines.len(), 2, "{report:?}");
+    assert!(
+        report.lines[0].starts_with("verifying T-1 box=1 ")
+            && report.lines[0].contains(" status=due ")
+            && report.lines[0].contains(" blocked_by=- "),
+        "{report:?}"
+    );
+    assert!(
+        report.lines[1].starts_with("verifying T-1 box=2 ")
+            && report.lines[1].contains(" status=blocked ")
+            && report.lines[1].contains(" blocked_by=FLT-7 "),
+        "{report:?}"
+    );
     // Every page is read; a match on the second page fires.
     let full: Vec<Value> = (0..100)
         .map(|n| release(&format!("build-{n}"), "2026-10-02T00:00:00Z"))

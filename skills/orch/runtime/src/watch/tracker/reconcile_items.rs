@@ -25,6 +25,8 @@ struct Issue {
     parent_id: String,
     in_pr_bundle: bool,
     blocked_by_open: Vec<String>,
+    #[serde(default)]
+    blocked_by_verifying: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -272,11 +274,6 @@ pub fn run(
     let roles = linear.roles()?.states;
     let in_verifying = |item: &Issue| item.state == roles.verifying;
     let in_review = |item: &Issue| item.state == roles.review;
-    let verifying_blockers = items
-        .iter()
-        .filter(|i| i.state_type == "started" && in_verifying(i))
-        .map(|i| i.id.as_str())
-        .collect();
     let containers = super::completed_containers(
         items
             .iter()
@@ -386,7 +383,7 @@ pub fn run(
             match verifying::judge_item(
                 &ctx,
                 &verifying_item,
-                Some(&verifying_blockers),
+                Some(&item.blocked_by_verifying),
                 keys,
                 now,
                 &mut read,

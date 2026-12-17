@@ -10266,6 +10266,37 @@ fn an_open_blocker_read_by_the_tracker_holds_the_verifying_box_blocked_until_it_
         ],
         "the closed blocker's past deadline is said once"
     );
+
+    let mut mixed = verifying_item(&["FLT-7", "KEN-99"]);
+    mixed["body"][0]["blocked_by_verifying"] = json!(["FLT-7", "KEN-99"]);
+    mixed["body"][0]["blocked_by_launch"] = json!([]);
+    mixed["body"][0]["description"] = json!(format!(
+        "{BOX}\n- [ ] Post-merge: Read the result of FLT-7; Where: service; Why after merge: live release; Trigger: 2026-10-01T12:00:00Z; Deadline: 2026-10-03T00:00:00Z"
+    ));
+    world.linear("issues list", mixed);
+    pass(&mut tracker, &mut baseline, &clock, NOW).unwrap();
+    pass_as(
+        Duty::Verification,
+        &mut verification,
+        &mut baseline,
+        &clock,
+        NOW,
+    )
+    .unwrap();
+    let rows = lines_slot.lock().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows[0].starts_with("verifying KEN-1 box=1 ")
+            && rows[0].contains(" status=due ")
+            && rows[0].contains(" blocked_by=- "),
+        "{rows:?}"
+    );
+    assert!(
+        rows[1].starts_with("verifying KEN-1 box=2 ")
+            && rows[1].contains(" status=blocked ")
+            && rows[1].contains(" blocked_by=FLT-7 "),
+        "{rows:?}"
+    );
 }
 
 #[test]
@@ -10292,6 +10323,7 @@ fn a_failed_verification_read_neither_repeats_nor_forgets_a_told_box() {
         }],
         open_unblocked: Vec::new(),
         open: Default::default(),
+        verifying_blockers: Default::default(),
     });
     let job = json!({"body": {"id": 77, "run_id": 5, "name": "perf",
         "head_sha": "0000000000000000000000000000000000000000", "status": "completed",
