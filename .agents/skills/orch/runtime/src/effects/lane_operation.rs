@@ -2033,6 +2033,40 @@ pub(super) fn apply_request(
     ops::apply_on(path, request, env, locking, &host)
 }
 
+/// Recheck a named account's eligibility on the concrete model before launch.
+pub(super) fn launch_model_room(run: &Run, r: &LaunchLane, model: &str) -> Result<()> {
+    use agent_runtime::accounts::{Naming, ReadTime};
+    use ops::lane::{NamedAccount, named_account_room};
+
+    let Some(account) = r.account.as_deref() else {
+        return Ok(());
+    };
+    let host = crate::ops::Host::kernel().judging(run.settings);
+    named_account_room(
+        run.settings,
+        run.engine.path,
+        &NamedAccount {
+            item: &r.item,
+            account,
+            harness: Harness::named(&r.harness)?,
+            model: Some(model),
+            host: r.host.as_deref(),
+            naming: if r.judge_account {
+                Naming::Person
+            } else {
+                Naming::Judge
+            },
+        },
+        Some(&r.item),
+        &host,
+        ReadTime {
+            snapshot: run.engine.env.now_secs,
+            clock: run.engine.clock,
+        },
+        None,
+    )
+}
+
 /// The accounts judge over this fleet's charges for one request, read with
 /// the kernel's readers (`agent-runtime accounts pick` in process).
 pub(super) fn pick_account<'a>(

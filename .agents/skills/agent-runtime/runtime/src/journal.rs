@@ -483,8 +483,21 @@ pub(crate) fn write_progress(
     r: &RecordProgress,
     locking: Locking,
 ) -> Result<ProgressRecorded> {
+    write_launch_progress(path, r, locking, None)
+}
+
+pub(crate) fn write_launch_progress(
+    path: &Path,
+    r: &RecordProgress,
+    locking: Locking,
+    model: Option<&crate::launch::AttemptedModel>,
+) -> Result<ProgressRecorded> {
     journal_kind(path, "record-progress")?;
-    let attempt = || commit(path, locking, &|| {}, |doc| record_progress(path, doc, r));
+    let attempt = || {
+        commit(path, locking, &|| {}, |doc| {
+            record_progress_with_model(path, doc, r, model)
+        })
+    };
     if r.while_owner.is_some() {
         record::reread(attempt, Error::key)
     } else {
@@ -970,6 +983,15 @@ pub fn record_progress(
     doc: &mut Document,
     r: &RecordProgress,
 ) -> Result<ProgressRecorded> {
+    record_progress_with_model(path, doc, r, None)
+}
+
+fn record_progress_with_model(
+    path: &Path,
+    doc: &mut Document,
+    r: &RecordProgress,
+    model: Option<&crate::launch::AttemptedModel>,
+) -> Result<ProgressRecorded> {
     let (index, mut intent) = find_intent(path, doc, &r.intent_id)?;
     if let Some(owner) = yielded_to(&intent, r.while_owner.as_ref()) {
         return Ok(ProgressRecorded {
@@ -980,7 +1002,8 @@ pub fn record_progress(
     // A write that carries only a notice mark is a continuation of the
     // intent's recorded outcome, taken on the closed intent; the store's
     // content comparison still holds the mark.
-    let continuation = r.phase.is_none() && r.obligations.is_none() && r.seat_view.is_none();
+    let continuation =
+        r.phase.is_none() && r.obligations.is_none() && r.seat_view.is_none() && model.is_none();
     if !continuation && !intent.open() {
         return Err(Error::IntentComplete {
             id: intent.id.clone(),
@@ -1002,6 +1025,20 @@ pub fn record_progress(
     let rows = record::array_mut(path, doc, "intents")?;
     let row = record::element_mut(path, rows, index, "intents")?;
     let before = row.clone();
+    if let Some(model) = model {
+        let key = crate::launch::ATTEMPTED_MODEL;
+        let value = json(path, model)?;
+        if intent.op != EffectOp::LaunchSession
+            || intent.extra.get(key).is_some_and(|held| held != &value)
+        {
+            return Err(Error::refused(
+                "attempted-model-owner",
+                &[("intent", &intent.id)],
+            ));
+        }
+        record::set(row, key, value.clone());
+        intent.extra.insert(key.to_owned(), value);
+    }
     if let Some(notice) = &intent.notice
         && r.notice.is_some()
     {

@@ -741,9 +741,41 @@ impl<'a> Operation<'a> {
         model: &str,
     ) -> crate::launch::ContextTier {
         crate::launch::ContextTier::of_copilot_list(
-            crate::harness::copilot_model_list(program, client, words, &[]),
+            self.copilot_inventory_through(program, client, words),
             model,
         )
+    }
+
+    /// The hosted list under the prepared host prefix. Both explicit class
+    /// selection and context tier use this one read.
+    pub fn copilot_inventory_through(
+        &self,
+        program: &'static str,
+        client: &Path,
+        words: &[&str],
+    ) -> std::result::Result<Value, String> {
+        crate::harness::copilot_model_list(program, client, words, &[])
+    }
+
+    /// The local list with the same executable, cwd and account as the pane.
+    pub fn local_copilot_inventory(
+        &self,
+        intent: &crate::launch::LaunchIntent,
+    ) -> std::result::Result<Value, String> {
+        crate::launch::local_copilot_inventory(intent)
+    }
+
+    /// Resolve an explicit class against the prepared lane inventory.
+    pub fn resolve_launch_model(
+        &self,
+        intent: &crate::launch::LaunchIntent,
+        class: &str,
+        host: &str,
+        account: &str,
+        cwd: &Path,
+        inventory: crate::launch::LaunchInventory<'_>,
+    ) -> Result<crate::launch::AttemptedModel> {
+        crate::launch::resolve_launch_model(intent, class, host, account, cwd, inventory)
     }
 
     pub(crate) fn transfer(&self) -> Option<TmuxTransfer> {
@@ -815,16 +847,25 @@ impl<'a> Operation<'a> {
     /// route. An unchanged set the recorded owner still holds is accepted, not
     /// yielded.
     fn write(&mut self) -> Result<()> {
-        self.write_progress(None)
+        self.write_progress(None, None)
     }
 
     /// Reserve the launch view in the existing intent before making it.
     pub fn record_seat_view(&mut self, path: PathBuf) -> Result<()> {
-        self.write_progress(Some(path))
+        self.write_progress(Some(path), None)
     }
 
-    fn write_progress(&mut self, seat_view: Option<PathBuf>) -> Result<()> {
-        let r = crate::journal::write_progress(
+    /// Save the concrete launch model before asking for a pane or host exec.
+    pub fn record_attempted_model(&mut self, model: &crate::launch::AttemptedModel) -> Result<()> {
+        self.write_progress(None, Some(model))
+    }
+
+    fn write_progress(
+        &mut self,
+        seat_view: Option<PathBuf>,
+        model: Option<&crate::launch::AttemptedModel>,
+    ) -> Result<()> {
+        let r = crate::journal::write_launch_progress(
             self.run.path,
             &RecordProgress {
                 seat_view,
@@ -835,6 +876,7 @@ impl<'a> Operation<'a> {
                 notice: None,
             },
             self.run.locking,
+            model,
         )?;
         match &r.progress {
             Progress::Recorded => {

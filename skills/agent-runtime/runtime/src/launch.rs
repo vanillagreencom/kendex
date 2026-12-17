@@ -10,15 +10,18 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::confine::{Confinement, Grants, Word};
 use crate::error::{Error, Result};
 use crate::harness::{
-    COPILOT_LONG_TIER, COPILOT_SERVER_WORDS, Harness, PermissionMeaning, copilot_long_tier_at_par,
-    copilot_model_list,
+    COPILOT_LONG_TIER, COPILOT_SERVER_WORDS, Harness, PermissionMeaning, copilot_launch_models,
+    copilot_long_tier_at_par, copilot_model_list,
 };
+use crate::host::{self, Place};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -219,7 +222,7 @@ impl ContextTier {
     /// prices the model the same at both tiers ([`copilot_long_tier_at_par`]),
     /// [`ContextTier::Unread`] with the cause where no list was read, else
     /// [`ContextTier::Native`].
-    pub(crate) fn of_copilot_list(
+    pub fn of_copilot_list(
         read: std::result::Result<serde_json::Value, String>,
         model: &str,
     ) -> ContextTier {
@@ -740,6 +743,221 @@ pub fn copilot_server(intent: &LaunchIntent) -> Result<LaunchCommand> {
     server.brief_path = None;
     server.confinement = None;
     Ok(server)
+}
+
+/// Codex app-server line for model/list. Use the launch's executable,
+/// checkout, config flags and account environment, with no turn or pane.
+pub fn codex_server(intent: &LaunchIntent) -> Result<LaunchCommand> {
+    let mut server = build(intent)?;
+    let mut args = vec!["app-server".to_owned()];
+    let mut words = server.args.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--" => break,
+            "-c" | "--config" | "-p" | "--profile" => {
+                if let Some(value) = words.next() {
+                    args.extend([word.clone(), value.clone()]);
+                }
+            }
+            _ if word.starts_with("-c")
+                || word.starts_with("--config=")
+                || word.starts_with("--profile=") =>
+            {
+                args.push(word.clone());
+            }
+            _ => {}
+        }
+    }
+    server.args = args;
+    server.brief_arg = None;
+    server.brief_path = None;
+    server.confinement = None;
+    Ok(server)
+}
+
+/// Before a named, confined Copilot lane opens, use the same seat token
+/// its launch line exports. Keep it in the server's environment.
+pub(crate) fn local_copilot_inventory(intent: &LaunchIntent) -> std::result::Result<Value, String> {
+    let mut server = copilot_server(intent).map_err(|error| error.to_string())?;
+    let token = intent
+        .grants
+        .as_ref()
+        .and_then(|grants| grants.copilot_token.as_ref());
+    let line = match token {
+        Some(token)
+            if matches!(
+                build(intent)
+                    .map_err(|error| error.to_string())?
+                    .confinement,
+                Some(Confinement::Confined { .. })
+            ) =>
+        {
+            let name = crate::confine::COPILOT_TOKEN_VAR;
+            server.env_remove.retain(|key| key != name);
+            format!(
+                "unset {name} && {}{}",
+                checked_export(name, &Word::CopilotToken(token.clone()).shell()),
+                server.shell_line(),
+            )
+        }
+        _ => server.shell_line(),
+    };
+    copilot_model_list("sh", Path::new("sh"), &["-c", &line], &[])
+}
+
+/// What the fleet intent keeps before asking the harness to start.
+pub const ATTEMPTED_MODEL: &str = "attempted_model";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AttemptedModel {
+    pub selector: String,
+    pub source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Inventory supplied by the route that prepared the account. A Codex
+/// relay starts the prepared server, and Copilot supplies its own RPC
+/// result so the same read can also price its context tier.
+pub enum LaunchInventory<'a> {
+    Codex {
+        program: &'a str,
+        words: &'a [String],
+    },
+    Copilot(&'a Value),
+    Unread {
+        source: &'static str,
+        cause: &'a str,
+    },
+}
+
+/// Use the engine's class table and project overrides under the controlling
+/// checkout. Only the prepared relay executes on a hosted lane's machine.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the operation reads the engine's model resolver through the one local runner"
+)]
+pub(crate) fn resolve_launch_model(
+    intent: &LaunchIntent,
+    class: &str,
+    host_name: &str,
+    account: &str,
+    cwd: &Path,
+    inventory: LaunchInventory<'_>,
+) -> Result<AttemptedModel> {
+    let harness = intent.harness.name();
+    let provider = if intent.harness == Harness::Copilot {
+        "github-copilot"
+    } else {
+        "openai"
+    };
+    let failed =
+        |source: &str, cause: &str| json!({"tag": "failed", "source": source, "cause": cause});
+    let models = match &inventory {
+        LaunchInventory::Copilot(list) => match copilot_launch_models(list) {
+            Ok(models) => {
+                json!({"tag": "complete", "source": "copilot:models.list", "host": host_name, "account": account, "models": models})
+            }
+            Err(cause) => failed("copilot:models.list", &cause),
+        },
+        LaunchInventory::Codex { .. } => {
+            json!({"tag": "unsupported", "source": "codex:model/list"})
+        }
+        LaunchInventory::Unread { source, cause } => failed(source, cause),
+    };
+    let context = json!({
+        "protocol": "model-resolution-v1",
+        "harness": harness, "host": host_name, "account": account,
+        "providers": [provider], "currentProvider": provider, "models": models,
+        "default": {"tag": "native-default"}, "capacity": [], "rejected": [],
+    });
+    let run = |options: &[&str]| {
+        let mut words = vec!["tier-model", harness, "--model", class, "--json"];
+        words.extend_from_slice(options);
+        host::run_tagged_in(
+            "launch-model",
+            "kendex",
+            Path::new("kendex"),
+            "tier-model",
+            &words,
+            Place {
+                cwd: Some(cwd),
+                env: &[],
+            },
+            Duration::from_secs(60),
+        )
+    };
+    let context_arg = context.to_string();
+    let codex_args: Vec<_> = match inventory {
+        LaunchInventory::Codex { program, words } => {
+            let mut args = vec![
+                "--discover-codex-models".to_owned(),
+                format!("--codex-program={program}"),
+            ];
+            args.extend(words.iter().map(|word| format!("--codex-arg={word}")));
+            args
+        }
+        _ => Vec::new(),
+    };
+    let mut options = vec!["--launch", "--runtime-context-json", &context_arg];
+    options.extend(codex_args.iter().map(String::as_str));
+    let answer = run(&options)?;
+    // Released engines without --launch reject the new argv with usage
+    // and no protocol response. Keep their KEN-6597 selector hint path.
+    let legacy = answer.status.code() == Some(2) && answer.stdout.is_empty();
+    let answer = if legacy {
+        run(&["--selector-hint"])?
+    } else {
+        answer
+    };
+    let refused = |cause: &str| {
+        Error::refused(
+            "launch-model-unavailable",
+            &[("harness", harness), ("class", class), ("cause", cause)],
+        )
+    };
+    let reply: Value = serde_json::from_slice(&answer.stdout)
+        .map_err(|_| refused("kendex returned no model resolution"))?;
+    if reply["protocol"] != "model-resolution-v1"
+        || reply["harness"] != harness
+        || reply["request"]["class"] != class
+    {
+        return Err(refused("kendex returned a mismatched model resolution"));
+    }
+    let resolution = &reply["resolution"];
+    if !answer.status.success() || resolution["tag"] == "deferred-class" {
+        return Err(refused(
+            reply["warning"]
+                .as_str()
+                .or_else(|| resolution["code"].as_str())
+                .unwrap_or("kendex refused model resolution"),
+        ));
+    }
+    let (selector, source) = match resolution["tag"].as_str() {
+        Some("selected") => (resolution["selection"]["nativeSelector"].as_str(), "listed"),
+        Some("native-alias") => {
+            let source = if legacy {
+                "legacy-selector-hint"
+            } else if resolution["diagnostics"]
+                .as_array()
+                .is_some_and(|diagnostics| !diagnostics.is_empty())
+            {
+                "list-unread"
+            } else {
+                "class-override"
+            };
+            (resolution["native_selector"].as_str(), source)
+        }
+        _ => (None, "unknown"),
+    };
+    Ok(AttemptedModel {
+        selector: selector
+            .filter(|selector| !selector.is_empty())
+            .ok_or_else(|| refused("kendex returned no model selector"))?
+            .to_owned(),
+        source,
+        warning: reply["warning"].as_str().map(str::to_owned),
+    })
 }
 
 /// The tier a local Copilot launch of `intent` starts on, decided by

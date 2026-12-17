@@ -36,7 +36,13 @@ impl Hardened {
     /// Documented stdio app-server RPC, with the target account's inherited auth.
     /// Model discovery starts no thread, turn, login or account probe.
     pub fn codex_app_server(cwd: &Path) -> Hardened {
-        let mut hardened = Hardened::new("codex", owned(&["app-server"]));
+        Self::codex_app_server_at(Path::new("codex"), cwd, &["app-server".into()])
+    }
+
+    /// The app-server command or the relay to its prepared launch host.
+    pub fn codex_app_server_at(program: &Path, cwd: &Path, words: &[String]) -> Hardened {
+        let args = words.iter().map(OsString::from).collect();
+        let mut hardened = Hardened::spawning(program.as_os_str(), args);
         hardened.command.current_dir(cwd);
         hardened.scrub_git_redirects();
         hardened
