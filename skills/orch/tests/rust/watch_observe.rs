@@ -11767,12 +11767,6 @@ fn a_provider_stop_past_the_patience_moves_the_lane_to_another_provider() {
     let claude_stop = r#"{"harness":"claude","event":"StopFailure","error":"server_error"}"#;
     let pi_stop = r#"{"harness":"pi","event":"Stop","stop_reason":"error","working_agents":0}"#;
     let codex = chosen(Harness::Codex, "gpt-6.2-sol", "high", "/home/me/.acodex");
-    let classed = Chosen {
-        entry: "codex:standard:high".to_owned(),
-        class: Some(CLASS.to_owned()),
-        launch_class: Some(CLASS.to_owned()),
-        ..codex.clone()
-    };
     let rows = [
         Row {
             case: "another harness",
@@ -11784,18 +11778,6 @@ fn a_provider_stop_past_the_patience_moves_the_lane_to_another_provider() {
             session: true,
             walk: Ok(Some(codex.clone())),
             then: Then::Moved("codex", "/home/me/.acodex", "codex:gpt-6.2-sol:high"),
-            after: None,
-        },
-        Row {
-            case: "a class preference keeps the recorded class",
-            harness: Harness::Claude,
-            model: "opus",
-            preference: "claude:opus:high,codex:top:high",
-            screen: "❯\u{a0}\n",
-            stop: claude_stop,
-            session: true,
-            walk: Ok(Some(classed)),
-            then: Then::Moved("codex", "/home/me/.acodex", "codex:standard:high"),
             after: None,
         },
         Row {
@@ -12011,10 +11993,6 @@ exit 2
                     (&json!(harness), &json!(to), None),
                     "{case}: {request}"
                 );
-                let selector = row.walk.as_ref().unwrap().as_ref().unwrap().launch_model();
-                assert_eq!(request["model"], selector, "{case}: {request}");
-                assert!(request.get("class").is_none(), "{case}: {request}");
-                assert!(request.get("class_reason").is_none(), "{case}: {request}");
                 let brief =
                     std::fs::read_to_string(driver.state_dir.join("wall-relaunch-KEN-1.md"))
                         .unwrap();

@@ -1950,7 +1950,6 @@ mod tests {
             engine,
             settings: &settings,
             companion: |_| unreachable!(),
-            pick_account: Box::new(|_| unreachable!("publication does not pick an account")),
         };
         let id = "start-controller:overseer:3:1-1";
         let fleet = json!({

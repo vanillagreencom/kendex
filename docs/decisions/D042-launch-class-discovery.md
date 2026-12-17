@@ -1,4 +1,4 @@
-# D042: Resolve launch classes from the launching account's model list
+# D042: Resolve new Copilot item-lane classes from the selected seat
 
 [← Decision Index](INDEX.md)
 
@@ -8,12 +8,12 @@
 
 **Research**: Jarvis answer 1797475016 recorded in [KEN-5278](https://linear.app/vanillagreen/issue/KEN-5278) and the [launch outcomes](https://linear.app/vanillagreen/issue/KEN-5278/model-classes-follow-each-familys-newest-served-release-with-no-table#comment-c7ef6c24).
 
-**Supersedes**: [D021](D021-runtime-model-classes.md) in part, for the order of explicit Codex and Copilot CLI launch class selection.
+**Supersedes**: [D021](D021-runtime-model-classes.md) in part, for explicit classes on fresh Copilot CLI item lanes.
 
-**Decision**: Core remains the single owner of model classes. A managed Codex or Copilot CLI launch passes an exact model pin to the harness. An explicit class uses its compatible project `model-classes` override first. In `tier-model --launch`, confirmed denial evidence refuses a pin or override sent through that resolver. With no override, core selects the newest eligible release in the requested family from the harness list read under the actual launching account on its host. Codex discovery covers the native OpenAI route. A configured gateway whose RPC cannot distinguish its own catalog from the bundled picker is unread. Core uses the table's preferred release when the inventory is unread and refuses a complete list with no eligible release. The launcher records the attempted class model before starting and keeps it on failure. The overseer owns the retry and can name the table release or an exact pin.
+**Decision**: A fresh Copilot CLI item lane uses a compatible project `model-classes` override first. An incompatible override refuses. With no override, core selects the newest eligible release in the requested family from the selected seat’s model list. The local probe and startup read that seat’s stored login through the existing launch grant. The probe omits the repository credential. An unproved seat or unread list uses the table’s preferred release. A complete list with no eligible release refuses. A new phase after an ended close is a fresh admission. Recovery, relaunch and controller succession use concrete selectors under D021, including the lane’s recorded model for same-model recovery. An exact pin wins. Before startup, orch records the attempted model and keeps it on failure. The overseer can relaunch with an exact pin.
 
-**Why**: The launching account's list lets a class follow new releases in its family without a kendex release or a settings change. A list from another account can give different models. The table supplies a selector when the list is unavailable, so that missing evidence alone does not block a first launch. The current start check reports failure without distinguishing a refusal of a listed model from other startup failures.
+**Why**: A seat can receive a new family release before kendex updates its table. Codex model discovery is unsupported because the model-list RPC and debug listing discard row origin. The same response can contain a bundled model after an inventory refresh fails. Copilot native children and Pi class children whose provider release is unlisted also have no discovery route. [Codex picker projection](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/app-server/src/model_catalog.rs#L157-L184) [Codex debug projection](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/models-manager/src/manager.rs#L220-L233)
 
 **Rejected**: Selecting the preferred table release whenever an override is absent would keep classes on older models until kendex ships a table change. Retrying with another model after any failed start would act on an ambiguous failure.
 
-**Revisit when**: A harness reports a distinct model refusal before work starts.
+**Revisit when**: Codex exposes account catalog provenance, Copilot exposes a model selection interface for native children, Pi lists the served release, or a harness identifies a model refusal before work starts.

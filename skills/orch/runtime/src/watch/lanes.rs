@@ -94,7 +94,7 @@ use crate::ops::lane::{PI_SESSION_DIR, PRIVATE_SETTINGS_BINDS, RecoveryReason, S
 use crate::ops::wall::{self, RecordWallPauses, WallObservation, WallReading};
 use crate::ops::{CLOUD_KIND, admit_launch_key};
 use crate::settings::{self, Settings, WallRelaunch, WatchSettings};
-use crate::state::{self, CloseGround, FleetState, Lane, LaneMembers, LaneStatus, ModelClass};
+use crate::state::{self, CloseGround, FleetState, Lane, LaneMembers, LaneStatus};
 use agent_runtime::accounts::walk::{self as lane_walk, Chosen, WalkAnswer, WalkRequest, Walked};
 use agent_runtime::accounts::wall::{self as account_wall, AccountWallWrite, WallChannel};
 use agent_runtime::controller::successor::{self as choice, Leaving};
@@ -3513,7 +3513,6 @@ struct Destination {
     harness: Harness,
     /// The model the entry runs; `None` is the harness's default.
     model: Option<String>,
-    launch_class: Option<String>,
     effort: Option<String>,
     account: String,
 }
@@ -3559,14 +3558,12 @@ fn walked(item: &str, request: &WalkRequest, pass: &Pass) -> Found {
             Chosen {
                 harness,
                 model,
-                launch_class,
                 effort,
                 account: Some(account),
                 ..
             } => Found::Destination(Destination {
                 harness,
                 model: Some(model).filter(|m| !m.is_empty()),
-                launch_class,
                 effort: Some(effort).filter(|e| !e.is_empty()),
                 account,
             }),
@@ -3621,7 +3618,7 @@ fn account_walk(
     // A preference the filter empties stays an empty one: a request naming
     // none takes the whole `ORCH_LANE_PREFERENCE` again in the walk.
     let preference = preference.map(|text| {
-        recovery_entries(text, lane.class, |entry| {
+        entries_where(text, |entry| {
             judged_host(entry.host.as_deref(), fleet) == host && (local || entry.harness == harness)
         })
     });
@@ -3672,7 +3669,7 @@ fn provider_walk(
     };
     // The entry's host does not change its provider, so it is judged
     // without one.
-    let others = recovery_entries(preference?, lane.class, |entry| {
+    let others = entries_where(preference?, |entry| {
         let bare = format!("{}:{}:{}", entry.harness.name(), entry.model, entry.effort);
         judged_host(entry.host.as_deref(), fleet) == "local"
             && choice::recovery_walk(&caller, harness, Leaving::Provider { preference: &bare })
@@ -3696,13 +3693,8 @@ fn provider_walk(
 /// provider entry judged as the controller's provider walk judges one
 /// ([`Leaving::Provider`]) where the caller asks that. A preference the
 /// lane grammar refuses is kept as written, so the walk refuses it by its
-/// own rule. Class entries ask for the recorded class before the account
-/// walk reads model policy and judges room.
-fn recovery_entries(
-    text: &str,
-    class: Option<ModelClass>,
-    keep: impl Fn(&lane_walk::Entry) -> bool,
-) -> String {
+/// own rule.
+fn entries_where(text: &str, keep: impl Fn(&lane_walk::Entry) -> bool) -> String {
     let Ok(parsed) = lane_walk::Preference::parse(text, lane_walk::Scope::Lane) else {
         return text.to_owned();
     };
@@ -3710,19 +3702,10 @@ fn recovery_entries(
     let mut kept = Vec::new();
     for (i, entry) in parsed.entries.iter().enumerate() {
         if keep(entry) {
-            let text = if let Some(class) = class
-                && matches!(entry.harness, Harness::Codex | Harness::Copilot)
-                && ModelClass::parse(&entry.model).is_some()
-                && let Some((head, _)) = entry.text.split_once(':')
-            {
-                format!("{head}:{}:{}", class.word(), entry.effort)
+            kept.push(if parsed.last_choice && i == last {
+                format!("{}:last", entry.text)
             } else {
                 entry.text.clone()
-            };
-            kept.push(if parsed.last_choice && i == last {
-                format!("{text}:last")
-            } else {
-                text
             });
         }
     }
@@ -3746,7 +3729,7 @@ fn relaunch_request(
 ) -> Result<Recovery, String> {
     pass.effect_fleet().require_recovery_fleet(lane)?;
     let mut moved = lane.clone();
-    moved.model = to.launch_class.clone().or_else(|| to.model.clone());
+    moved.model.clone_from(&to.model);
     moved.effort.clone_from(&to.effort);
     let crosses = to.harness != from;
     // A recorded word is the source's own spelling: a walk crosses

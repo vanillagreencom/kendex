@@ -2,7 +2,7 @@
 //! https://developers.openai.com/codex/app-server#models
 use super::evidence::{AvailableModel, ModelListEvidence, RuntimeContext};
 use crate::process::{Hardened, INTERACTIVE_TIMEOUT};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -12,6 +12,10 @@ const SOURCE: &str = "codex:model/list";
 /// Collect on the actual launch host under its admitted account environment.
 /// The caller supplies the active provider because model/list has no provider field.
 pub fn collect(context: &RuntimeContext, cwd: &Path) -> ModelListEvidence {
+    let failed = |cause: String| ModelListEvidence::Failed {
+        source: SOURCE.into(),
+        cause,
+    };
     let provider = match context
         .current_provider
         .as_ref()
@@ -24,98 +28,29 @@ pub fn collect(context: &RuntimeContext, cwd: &Path) -> ModelListEvidence {
             );
         }
     };
-    match collect_models(Hardened::codex_app_server(cwd), Some(provider)) {
-        Ok(catalog) => catalog.evidence(context),
-        Err(cause) => failed(cause),
-    }
-}
-
-/// The explicit-launch caller starts the server in the prepared credential
-/// environment, directly or through a stdio relay. Resolve the active
-/// provider on the same server that supplies model/list.
-pub fn collect_launch(context: &mut RuntimeContext, program: &Path, cwd: &Path, words: &[String]) {
-    context.models = match collect_models(Hardened::codex_app_server_at(program, cwd, words), None)
-    {
-        Ok(catalog) => {
-            context.providers = vec![catalog.provider.clone()];
-            context.current_provider = Some(catalog.provider.clone());
-            catalog.evidence(context)
-        }
-        Err(cause) => failed(cause),
-    };
-}
-
-fn failed(cause: String) -> ModelListEvidence {
-    ModelListEvidence::Failed {
-        source: SOURCE.into(),
-        cause,
-    }
-}
-
-fn collect_models(server: Hardened, provider: Option<String>) -> Result<Catalog, String> {
-    let output = server
+    let output = Hardened::codex_app_server(cwd)
         .timeout(INTERACTIVE_TIMEOUT)
         .max_output(crate::registry::MAX_RESPONSE_BYTES)
         .exchange(move |stdout, stdin| {
-            // Return the protocol failure as data so the runner can finish
-            // collecting the child exit and its independent stderr pipe.
-            let reading = exchange(BufReader::new(stdout), stdin, provider.as_deref())
-                .map_err(|error| error.to_string());
-            serde_json::to_vec(&reading).map_err(io::Error::other)
+            let models = exchange(BufReader::new(stdout), stdin, &provider)?;
+            serde_json::to_vec(&models).map_err(io::Error::other)
         });
-    let output = output.map_err(|error| error.to_string())?;
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => return failed(error.to_string()),
+    };
     if !output.status.success() {
-        // A relay or startup hook can write anything to stderr. Translate
-        // known tool failures without saving its possibly private output.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let cause = [
-            ("Permission denied", "permission denied"),
-            (
-                "Host key verification failed",
-                "SSH host key verification failed",
-            ),
-            (
-                "Could not resolve hostname",
-                "SSH host name could not be resolved",
-            ),
-            ("Connection refused", "connection refused"),
-            ("Connection timed out", "connection timed out"),
-        ]
-        .into_iter()
-        .find_map(|(reported, cause)| stderr.contains(reported).then_some(cause))
-        .unwrap_or("no usable inventory");
-        return Err(format!(
-            "app-server or relay exited {}: {cause}",
-            output.status
-        ));
+        return failed(format!("app-server exited {}", output.status));
     }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|_| "invalid normalized model list".to_owned())?
-}
-
-fn complete(context: &RuntimeContext, models: Vec<AvailableModel>) -> ModelListEvidence {
+    let models: Vec<AvailableModel> = match serde_json::from_slice(&output.stdout) {
+        Ok(models) => models,
+        Err(error) => return failed(format!("invalid normalized model list: {error}")),
+    };
     ModelListEvidence::Complete {
         source: SOURCE.into(),
         account: context.account.clone(),
         host: context.host.clone(),
         models,
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct Catalog {
-    provider: String,
-    models: Option<Vec<AvailableModel>>,
-}
-
-impl Catalog {
-    fn evidence(self, context: &RuntimeContext) -> ModelListEvidence {
-        match self.models {
-            Some(models) => complete(context, models),
-            None => failed(
-                "Codex cannot verify the served model list for its configured provider".into(),
-            ),
-        }
     }
 }
 #[derive(Deserialize)]
@@ -153,11 +88,7 @@ fn response(reader: &mut impl BufRead, id: u64, remaining: &mut usize) -> io::Re
         let value: Value = serde_json::from_str(&line)?;
         if value.get("id") == Some(&json!(id)) {
             if let Some(error) = value.get("error") {
-                let detail = error["code"].as_i64().map_or_else(
-                    || "missing error code".to_owned(),
-                    |code| format!("code={code}"),
-                );
-                return Err(io::Error::other(format!("model RPC error: {detail}")));
+                return Err(io::Error::other(format!("model RPC error: {error}")));
             }
             return value
                 .get("result")
@@ -175,8 +106,8 @@ fn response(reader: &mut impl BufRead, id: u64, remaining: &mut usize) -> io::Re
 fn exchange(
     mut reader: impl BufRead,
     mut writer: impl Write,
-    provider: Option<&str>,
-) -> io::Result<Catalog> {
+    provider: &str,
+) -> io::Result<Vec<AvailableModel>> {
     let mut remaining = crate::registry::MAX_RESPONSE_BYTES;
     send(
         &mut writer,
@@ -187,55 +118,11 @@ fn exchange(
     let mut cursor: Option<String> = None;
     let mut seen = BTreeSet::new();
     let mut models = Vec::new();
-    let prepared = provider.is_none();
-    let (provider, mut id) = match provider {
-        Some(provider) => (provider.to_owned(), 1_u64),
-        None => {
-            send(
-                &mut writer,
-                json!({"id":1,"method":"modelProvider/list","params":{}}),
-            )?;
-            let reply = response(&mut reader, 1, &mut remaining)?;
-            // modelProvider/list reports the effective selection including
-            // profiles and managed requirements.
-            // https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/README.md#model-provider-configuration
-            let provider = reply["defaultProviderId"]
-                .as_str()
-                .filter(|id| {
-                    !id.is_empty()
-                        && !id.contains('/')
-                        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
-                })
-                .ok_or_else(|| io::Error::other("modelProvider/list has no selected provider"))?;
-            let configured = reply["providers"]
-                .as_array()
-                .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(provider)));
-            // A gateway can return the bundled picker even when its own
-            // account catalog was unread. The RPC exposes no row provenance.
-            if provider != "openai"
-                || configured.is_some_and(|row| {
-                    !row["baseUrl"].is_null()
-                        || row["settings"]["type"]
-                            .as_str()
-                            .is_some_and(|kind| kind != "openai")
-                })
-            {
-                return Ok(Catalog {
-                    provider: provider.to_owned(),
-                    models: None,
-                });
-            }
-            (provider.to_owned(), 2_u64)
-        }
-    };
+    let mut id = 1_u64;
     loop {
-        let mut params = json!({"cursor":cursor,"includeHidden":false});
-        if prepared {
-            params["modelProvider"] = json!(provider);
-        }
         send(
             &mut writer,
-            json!({"id":id,"method":"model/list","params":params}),
+            json!({"id":id,"method":"model/list","params":{"cursor":cursor,"includeHidden":false}}),
         )?;
         let value = response(&mut reader, id, &mut remaining)?;
         // nextCursor must be present. Missing pagination evidence is not complete.
@@ -244,13 +131,12 @@ fn exchange(
                 "model list response has no pagination evidence",
             ));
         }
-        let page: Page = serde_json::from_value(value)
-            .map_err(|_| io::Error::other("malformed model list page"))?;
+        let page: Page = serde_json::from_value(value)?;
         for model in page.data {
             super::ModelRequest::parse(&format!("{provider}/{}", model.model))
-                .map_err(|_| io::Error::other("model list has an invalid model ID"))?;
+                .map_err(io::Error::other)?;
             models.push(AvailableModel {
-                provider: provider.clone(),
+                provider: provider.into(),
                 id: model.model,
                 native_selector: None,
                 allowed: !model.hidden,
@@ -274,10 +160,7 @@ fn exchange(
             .ok_or_else(|| io::Error::other("model RPC id overflow"))?;
     }
     // Drop the writer here: EOF shuts down the short-lived native server.
-    Ok(Catalog {
-        provider,
-        models: Some(models),
-    })
+    Ok(models)
 }
 
 #[cfg(test)]
@@ -291,10 +174,7 @@ mod tests {
             "{\"id\":2,\"result\":{\"data\":[{\"model\":\"gpt-7-sol\",\"isDefault\":false,\"hidden\":true}],\"nextCursor\":null}}\n"
         );
         let mut written = Vec::new();
-        let models = exchange(io::Cursor::new(peer), &mut written, Some("openai"))
-            .unwrap()
-            .models
-            .unwrap();
+        let models = exchange(io::Cursor::new(peer), &mut written, "openai").unwrap();
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "gpt-6-sol");
         assert!(models[0].is_default);
@@ -337,7 +217,7 @@ mod tests {
         ] {
             let mut written = Vec::new();
             assert!(
-                exchange(io::Cursor::new(peer), &mut written, Some("openai")).is_err(),
+                exchange(io::Cursor::new(peer), &mut written, "openai").is_err(),
                 "{peer}"
             );
             // An accepted error must not pass by failing at a later EOF.

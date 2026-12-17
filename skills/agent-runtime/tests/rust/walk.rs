@@ -1603,7 +1603,12 @@ fn an_operator_class_supplies_the_native_selector_to_the_lane_and_controller_jud
             assert_eq!(chosen["model"], json!(selector));
             assert_eq!(chosen["pick_model"], json!(selector));
             assert_eq!(chosen["class"], json!(class));
-            assert_eq!(chosen["launch_model"], json!(class));
+            let launch = if harness == "copilot" && setting == PREFERENCE {
+                class
+            } else {
+                selector
+            };
+            assert_eq!(chosen["launch_model"], json!(launch));
             assert_eq!(chosen["effort"], json!("high"));
             assert_eq!(chosen["account"], json!(world.dir(harness)));
             let calls = world.kendex_calls();

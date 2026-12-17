@@ -473,7 +473,7 @@ fn select(
     }
 }
 
-/// A managed Codex or Copilot lane requests the GPT family on its class row.
+/// A new Copilot item lane requests the GPT family on its class row.
 /// The runtime's implicit default and class walk remain separate decisions.
 pub(super) fn resolve_launch(
     request: &ModelRequest,
@@ -485,7 +485,7 @@ pub(super) fn resolve_launch(
     if let Err(cause) = context.validate(context.harness) {
         return invalid_context(cause);
     }
-    if !matches!(context.harness, HarnessId::Codex | HarnessId::Copilot) {
+    if context.harness != HarnessId::Copilot {
         return ModelResolution::Refused {
             code: "model-launch-unsupported".into(),
             diagnostics,
@@ -537,7 +537,7 @@ pub(super) fn resolve_launch(
                 .iter()
                 .filter(|model| {
                     usable(context, model)
-                        && (context.harness == HarnessId::Codex || !model.id.contains('/'))
+                        && !model.id.contains('/')
                         && family::vendor(&model.id) == Some(family::Vendor::Gpt)
                 })
                 .filter_map(|model| {
