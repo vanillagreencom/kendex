@@ -13,13 +13,14 @@ use kendex_core::harness::models::{
 use kendex_core::model::{HarnessId, Scope};
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
 #[derive(Args)]
 pub struct TierModelArgs {
     /// Native receiving harness
     harness: String,
     /// Legacy class rank, top first; selector-only output is not access evidence
-    #[arg(conflicts_with_all = ["model", "agent", "runtime_context_stdin", "runtime_context_json"])]
+    #[arg(conflicts_with_all = ["model", "agent", "runtime_context_stdin", "runtime_context_json", "launch"])]
     rank: Option<usize>,
     /// Model class, native family, exact pin or inherit; Claude needs no runtime context for a managed-launch alias
     #[arg(long, conflicts_with = "agent")]
@@ -28,7 +29,7 @@ pub struct TierModelArgs {
     #[arg(
         long,
         requires = "model",
-        conflicts_with_all = ["runtime_context_stdin", "runtime_context_json", "discover_codex_models"]
+        conflicts_with_all = ["runtime_context_stdin", "runtime_context_json", "discover_codex_models", "launch"]
     )]
     selector_hint: bool,
     /// Use the preferred table selector without reading project or personal model-class overrides
@@ -46,6 +47,15 @@ pub struct TierModelArgs {
     /// Replace supplied list evidence with local Codex model/list under this account
     #[arg(long)]
     discover_codex_models: bool,
+    /// Resolve an explicit lane model under the prepared account's runtime evidence
+    #[arg(long, requires = "model")]
+    launch: bool,
+    /// Prepared Codex app-server executable or its stdio relay
+    #[arg(long, requires_all = ["launch", "discover_codex_models"])]
+    codex_program: Option<PathBuf>,
+    /// Argument of the prepared app-server command or its stdio relay
+    #[arg(long, requires_all = ["launch", "discover_codex_models"], allow_hyphen_values = true)]
+    codex_arg: Vec<String>,
     /// Tagged model-resolution-v1 response; the caller prints its warning once
     #[arg(long)]
     json: bool,
@@ -113,18 +123,23 @@ pub fn run(env: &Env, args: TierModelArgs) -> CliResult {
         let mut context = RuntimeContext::decode(&text, harness)?;
         selector_change = context.selector_change();
         if args.discover_codex_models {
-            if harness != HarnessId::Codex {
-                return Err("--discover-codex-models requires codex".into());
-            }
-            let cwd = env
-                .cwd()
-                .ok_or("native model discovery requires a working directory")?;
-            context.models = kendex_core::harness::models::codex::collect(&context, cwd);
+            discover_codex_models(
+                env,
+                &mut context,
+                args.launch,
+                args.codex_program.as_deref(),
+                &args.codex_arg,
+            )?;
         }
         if unmanaged {
             ModelResolution::Unmanaged
         } else {
-            resolve_model(&request, ResolutionContext::Runtime(&context), &overrides)
+            let mode = if args.launch {
+                ResolutionContext::ExplicitLaunch(&context)
+            } else {
+                ResolutionContext::Runtime(&context)
+            };
+            resolve_model(&request, mode, &overrides)
         }
     } else if args.rank.is_some() {
         resolve_model(
@@ -132,7 +147,7 @@ pub fn run(env: &Env, args: TierModelArgs) -> CliResult {
             ResolutionContext::SelectorHint(harness),
             &overrides,
         )
-    } else if managed_claude {
+    } else if managed_claude && !args.launch {
         resolve_model(&request, ResolutionContext::ManagedClaudeLaunch, &overrides)
     } else {
         return Err(
@@ -140,6 +155,38 @@ pub fn run(env: &Env, args: TierModelArgs) -> CliResult {
         );
     };
     emit(harness, request, result, selector_change, args.json)
+}
+
+fn discover_codex_models(
+    env: &Env,
+    context: &mut RuntimeContext,
+    launch: bool,
+    program: Option<&Path>,
+    words: &[String],
+) -> CliResult {
+    use kendex_core::harness::models::codex;
+    if context.harness != HarnessId::Codex {
+        return Err("--discover-codex-models requires codex".into());
+    }
+    let cwd = env
+        .cwd()
+        .ok_or("native model discovery requires a working directory")?;
+    if launch {
+        let default_words = ["app-server".into()];
+        codex::collect_launch(
+            context,
+            program.unwrap_or(Path::new("codex")),
+            cwd,
+            if words.is_empty() {
+                &default_words
+            } else {
+                words
+            },
+        );
+    } else {
+        context.models = codex::collect(context, cwd);
+    }
+    Ok(())
 }
 
 fn read_class_overrides(env: &Env) -> kendex_core::error::Result<BTreeMap<String, String>> {

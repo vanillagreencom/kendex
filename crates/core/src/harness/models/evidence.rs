@@ -431,6 +431,23 @@ fn requested_member(
         ModelRequest::Class { .. } | ModelRequest::Inherit => None,
     }
 }
+fn listed_selection(
+    context: &RuntimeContext,
+    model: &AvailableModel,
+    class: Option<ModelClass>,
+    source: &str,
+) -> Selection {
+    let selector = native_selector(context.harness, model);
+    Selection {
+        capacity: context.capacity_for(&selector),
+        effective_class: class,
+        provider: model.provider.clone(),
+        native_selector: selector,
+        concrete_id: (ModelClass::parse(&model.id).is_none()).then(|| model.id.clone()),
+        source: source.into(),
+    }
+}
+
 fn select(
     request: &ModelRequest,
     context: &RuntimeContext,
@@ -439,9 +456,8 @@ fn select(
     source: &str,
     mut diagnostics: Vec<Diagnostic>,
 ) -> ModelResolution {
-    let selector = native_selector(context.harness, model);
-    let capacity = context.capacity_for(&selector);
-    match &capacity {
+    let selection = listed_selection(context, model, class, source);
+    match &selection.capacity {
         ModelCapacityEvidence::Unknown { source, cause } => {
             diagnostics.push(Diagnostic {
                 code: "model-capacity-unknown".into(),
@@ -451,16 +467,116 @@ fn select(
             default_result(request, context, diagnostics)
         }
         ModelCapacityEvidence::Known { .. } => ModelResolution::Selected {
-            selection: Selection {
-                effective_class: class,
-                provider: model.provider.clone(),
-                native_selector: selector,
-                concrete_id: (ModelClass::parse(&model.id).is_none()).then(|| model.id.clone()),
-                source: source.into(),
-                capacity,
-            },
+            selection,
             diagnostics,
         },
+    }
+}
+
+/// A managed Codex or Copilot lane requests the GPT family on its class row.
+/// The runtime's implicit default and class walk remain separate decisions.
+pub(super) fn resolve_launch(
+    request: &ModelRequest,
+    context: &RuntimeContext,
+    overrides: &BTreeMap<String, String>,
+    mut diagnostics: Vec<Diagnostic>,
+) -> ModelResolution {
+    if let Err(cause) = context.validate(context.harness) {
+        return invalid_context(cause);
+    }
+    if !matches!(context.harness, HarnessId::Codex | HarnessId::Copilot) {
+        return ModelResolution::Refused {
+            code: "model-launch-unsupported".into(),
+            diagnostics,
+        };
+    }
+    let pin = |selector: String, diagnostics: Vec<Diagnostic>| {
+        let rejection = |selector: &str| {
+            context.rejection_for(selector).or_else(|| {
+                let provider = context.current_provider.as_ref()?;
+                context.rejection_for(&format!("{provider}/{selector}"))
+            })
+        };
+        if let Some(rejected) = rejection(&selector) {
+            return refused_by_policy(diagnostics, rejected);
+        }
+        if let ModelListEvidence::Complete { models, .. } = &context.models
+            && models
+                .iter()
+                .any(|model| selector == native_selector(context.harness, model) && !model.allowed)
+        {
+            return ModelResolution::Refused {
+                code: "model-unavailable".into(),
+                diagnostics,
+            };
+        }
+        ModelResolution::NativeAlias {
+            native_selector: selector,
+            diagnostics,
+        }
+    };
+    let class = match request {
+        ModelRequest::Exact { selector } => return pin(selector.clone(), diagnostics),
+        ModelRequest::Class { class } => *class,
+        _ => return resolve(request, context, overrides, diagnostics),
+    };
+    let row = class.row();
+    if let Some(value) = overrides.get(row.name) {
+        if let Some(rejected) = context.rejection_for(value) {
+            return refused_by_policy(diagnostics, rejected);
+        }
+        return match super::override_selector(context.harness, value) {
+            Some(selector) => pin(selector, diagnostics),
+            None => super::incompatible_class_override(class, value, diagnostics),
+        };
+    }
+    let unread = match &context.models {
+        ModelListEvidence::Complete { source, models, .. } => {
+            let newest = models
+                .iter()
+                .filter(|model| {
+                    usable(context, model)
+                        && !model.id.contains('/')
+                        && family::vendor(&model.id) == Some(family::Vendor::Gpt)
+                })
+                .filter_map(|model| {
+                    family::matches(&model.provider, &model.id, row).map(|release| (model, release))
+                })
+                .max_by(|(a, ar), (b, br)| ar.cmp(br).then_with(|| b.id.cmp(&a.id)));
+            return match newest {
+                Some((model, _)) => ModelResolution::Selected {
+                    selection: listed_selection(context, model, Some(class), source),
+                    diagnostics,
+                },
+                None => ModelResolution::Refused {
+                    code: "no-model".into(),
+                    diagnostics,
+                },
+            };
+        }
+        ModelListEvidence::Unsupported { source } => Diagnostic {
+            code: "model-availability-unknown".into(),
+            source: Some(source.clone()),
+            cause: Some("model list interface is unavailable".into()),
+        },
+        ModelListEvidence::Failed { source, cause } => Diagnostic {
+            code: "model-list-failed".into(),
+            source: Some(source.clone()),
+            cause: Some(cause.clone()),
+        },
+    };
+    diagnostics.push(unread);
+    pin(row.preferred.into(), diagnostics)
+}
+
+fn invalid_context(cause: String) -> ModelResolution {
+    ModelResolution::Refused {
+        code: "invalid-context".into(),
+        diagnostics: vec![Diagnostic {
+            code: "invalid-context".into(),
+            source: None,
+            cause: Some(cause),
+        }],
     }
 }
 fn resolve_explicit(
@@ -497,14 +613,7 @@ pub(super) fn resolve(
     mut diagnostics: Vec<Diagnostic>,
 ) -> ModelResolution {
     if let Err(cause) = context.validate(context.harness) {
-        return ModelResolution::Refused {
-            code: "invalid-context".into(),
-            diagnostics: vec![Diagnostic {
-                code: "invalid-context".into(),
-                source: None,
-                cause: Some(cause),
-            }],
-        };
+        return invalid_context(cause);
     }
     if matches!(request, ModelRequest::Inherit) {
         if let Some(rejection) = context.observed_rejection() {

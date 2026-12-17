@@ -607,6 +607,23 @@ pub struct Walked {
     pub deprecated: Vec<Value>,
 }
 
+impl Chosen {
+    /// The explicit preference class survives until the launch's account
+    /// and host are prepared. The concrete selector remains the walk's
+    /// account-judging hint and stays available to released callers.
+    pub fn launch_model(&self) -> &str {
+        if matches!(self.harness, Harness::Codex | Harness::Copilot)
+            && let Some(class) = &self.class
+            && let Ok(preference) = Preference::parse(&self.entry, Scope::Lane)
+            && let [entry] = preference.entries.as_slice()
+            && !entry.numeric
+        {
+            return class;
+        }
+        &self.model
+    }
+}
+
 impl Walked {
     pub fn reply(&self) -> Value {
         let (answer, chosen, last_choice, room) = match &self.answer {
@@ -618,6 +635,7 @@ impl Walked {
                 let launch = c.launch;
                 let chosen = json!({
                     "entry": c.entry, "harness": c.harness, "host": c.host, "model": c.model,
+                    "launch_model": c.launch_model(),
                     "class": c.class, "effort": c.effort, "pick_model": c.pick_model,
                     "account": c.account, "env": env, "record": c.record, "warning": c.warning,
                     "launch": launch, "kept": c.kept, "kept_unmeasured": c.kept_unmeasured,

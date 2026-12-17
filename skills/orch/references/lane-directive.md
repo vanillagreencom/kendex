@@ -77,7 +77,7 @@ Read `.result.answer`:
 - `none`: every entry was passed over. No reset answers the entries `.result.unread` names: repair the readings they name.
 - `held`: the final, `:last` entry is a last choice, and an earlier entry had room or was unread (`.result.room`). Wait as § No lane has room says.
 
-The request carries the chosen `harness`, `model`, `effort` and `account`, the `class` with its `class_reason`, and the entry's `host` where it is not `local`. A request naming neither `account` nor `model` runs the harness's default.
+The request carries the chosen `harness`, `effort` and `account`, the `class` with its `class_reason`, and the entry's `host` where it is not `local`. Use `chosen.launch_model` for the request's `model`, or `chosen.model` with an older runtime that omits `launch_model`. For a Codex or Copilot class request, the launch reads the selected account's model list. An exact ID in `model` pins that ID. A request naming neither `account` nor `model` runs the harness's default.
 
 ## Launch gate
 
