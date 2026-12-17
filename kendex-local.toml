@@ -1,6 +1,8 @@
 schema = 8
 
 [model-bindings.copilot]
+# The native model ID keeps standard-class Copilot agents on this model when
+# the class table changes (D008).
 standard = "gpt-6.2-sol"
 
 [sources."."]
