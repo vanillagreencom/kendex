@@ -222,7 +222,7 @@ impl Preference {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Classified {
     /// The model the launch runs: a managed Claude alias, a selector for
-    /// an operator's Codex or Copilot class, or the exact word as written.
+    /// an operator's class or family, or the exact word as written.
     /// An implicit Codex or Copilot class has no selected model yet.
     model: String,
     class: Option<String>,
@@ -269,10 +269,26 @@ fn model_diagnostic(answer: &Value, code: &str) -> bool {
         })
 }
 
+fn selector_hint(out: &Output) -> std::result::Result<Option<Value>, String> {
+    // Released CLIs without the flag reject this otherwise valid argv
+    // with the usage exit and no protocol answer.
+    if out.status.code() == Some(2) && out.stdout.is_empty() {
+        return Ok(None);
+    }
+    model_answer(out).map(Some)
+}
+
+fn native_selector(answer: &Value) -> std::result::Result<&str, String> {
+    answer["resolution"]["native_selector"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("model selector is missing: {answer}"))
+}
+
 /// Resolve `word` through `kendex tier-model`. An operator's launch
 /// preference may use a table selector before an account has been picked.
 /// The unsupported-list context keeps implicit native choices subject to
-/// the model availability rule. An empty word or Pi pin needs no read.
+/// the model availability rule.
 #[allow(
     clippy::disallowed_methods,
     reason = "the walk reads kendex's model resolution through the accounts runner"
@@ -282,7 +298,7 @@ fn classify(
     word: &str,
     purpose: ModelRead,
 ) -> std::result::Result<Classified, String> {
-    if word.is_empty() || harness == Harness::Pi {
+    if word.is_empty() || (harness == Harness::Pi && purpose != ModelRead::OperatorChoice) {
         return Ok(Classified {
             model: word.to_owned(),
             ..Classified::default()
@@ -299,8 +315,8 @@ fn classify(
     let context = CLASSIFY_CONTEXT.replace("HARNESS", harness.name());
     let context_args = ["--runtime-context-json", context.as_str()];
     let ordinary_args: &[&str] = if managed { &[] } else { &context_args };
-    let run = |options: &[&str]| {
-        let mut args = vec!["tier-model", harness.name(), "--model", bare, "--json"];
+    let run = |model: &str, options: &[&str]| {
+        let mut args = vec!["tier-model", harness.name(), "--model", model, "--json"];
         args.extend_from_slice(options);
         host::run_tagged_in(
             accounts::TAG,
@@ -316,7 +332,29 @@ fn classify(
         )
         .map_err(|e| e.to_string())
     };
-    let mut answer = model_answer(&run(ordinary_args)?)?;
+    let hint = |model| {
+        let Some(answer) = selector_hint(&run(model, &["--selector-hint"])?)? else {
+            return Ok(None);
+        };
+        if answer["harness"] != harness.name() {
+            return Err(format!("invalid model selector hint: {answer}"));
+        }
+        Ok(Some(answer))
+    };
+    if harness == Harness::Pi {
+        let model = match hint(word)? {
+            Some(answer) if answer["resolution"]["tag"] == "native-alias" => {
+                native_selector(&answer)?.to_owned()
+            }
+            Some(answer) => return Err(format!("invalid model selector hint: {answer}")),
+            None => word.to_owned(),
+        };
+        return Ok(Classified {
+            model,
+            ..Classified::default()
+        });
+    }
+    let mut answer = model_answer(&run(bare, ordinary_args)?)?;
     if answer["request"]["tag"] != "class" {
         return Ok(Classified {
             model: word.to_owned(),
@@ -333,11 +371,31 @@ fn classify(
         && purpose == ModelRead::OperatorChoice
         && matches!(harness, Harness::Codex | Harness::Copilot)
     {
-        let hint = run(&["--selector-hint"])?;
-        // Released CLIs without the flag reject this otherwise valid argv
-        // with the usage exit and no protocol answer.
-        if hint.status.code() != Some(2) || !hint.stdout.is_empty() {
-            let hint = model_answer(&hint)?;
+        let hint = if harness == Harness::Copilot {
+            // Qualified Claude family hints select a release. Older
+            // engines echo that qualified input as an exact pin.
+            let qualified = format!("copilot:{bare}");
+            match hint(&qualified)? {
+                Some(answer)
+                    if answer["request"]["tag"] == "exact"
+                        && answer["request"]["selector"] == qualified
+                        && answer["resolution"]["tag"] == "native-alias" =>
+                {
+                    let selector = native_selector(&answer)?;
+                    if selector != qualified {
+                        return Ok(Classified {
+                            model: format!("{selector}{window}"),
+                            ..Classified::default()
+                        });
+                    }
+                    hint(bare)?
+                }
+                answer => answer,
+            }
+        } else {
+            hint(bare)?
+        };
+        if let Some(hint) = hint {
             let resolution = &hint["resolution"];
             let deferred = resolution["tag"] == "deferred-class"
                 && resolution["class"] == answer["request"]["class"]
@@ -345,8 +403,7 @@ fn classify(
                     .get("native_selector")
                     .is_some_and(Value::is_null)
                 && model_diagnostic(&hint, "incompatible-class-override");
-            if hint["harness"] != harness.name()
-                || hint["request"] != answer["request"]
+            if hint["request"] != answer["request"]
                 || (resolution["tag"] != "native-alias" && !deferred)
             {
                 return Err(format!("invalid model selector hint: {hint}"));
@@ -357,11 +414,7 @@ fn classify(
         }
     }
     let model = if selected {
-        let selector = answer["resolution"]["native_selector"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("model selector is missing: {answer}"))?;
-        format!("{selector}{window}")
+        format!("{}{window}", native_selector(&answer)?)
     } else {
         String::new()
     };

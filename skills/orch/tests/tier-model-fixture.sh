@@ -2,7 +2,7 @@
 # fixtures/tier-model/kendex answers model words the way the kendex on PATH
 # does: `kendex tier-model HARNESS --model WORD --json` in the forms a
 # launch asks it. Claude's managed read, an unsupported-list runtime context,
-# and the Codex and Copilot selector hint for named classes must read the
+# and the selector hint for named classes and families must read the
 # same, word for word, in each field the reader of the answer acts on, so the
 # suites that classify through the fixture judge the real answers. CI builds
 # that kendex from this checkout, so the answers are core's as this tree
@@ -108,10 +108,18 @@ done
 HINT_WORDS=(top standard light fast gpt-6.1-sol)
 for row in codex:cwd codex:codex codex:anthropic copilot:cwd copilot:copilot copilot:codex; do
   harness="${row%%:*}" dir="${row#*:}"
-  real="$(answers "" "$TMP_ROOT/$dir" "$harness" hint "${HINT_WORDS[@]}")" || { fail "real kendex selector hints for $row"; continue; }
-  fixture="$(answers "$FIXTURE" "$TMP_ROOT/$dir" "$harness" hint "${HINT_WORDS[@]}")" || { fail "fixture selector hints for $row"; continue; }
+  words=("${HINT_WORDS[@]}")
+  if [[ "$harness" == copilot ]]; then
+    words+=(copilot:fast copilot:standard copilot:opus opus)
+  fi
+  real="$(answers "" "$TMP_ROOT/$dir" "$harness" hint "${words[@]}")" || { fail "real kendex selector hints for $row"; continue; }
+  fixture="$(answers "$FIXTURE" "$TMP_ROOT/$dir" "$harness" hint "${words[@]}")" || { fail "fixture selector hints for $row"; continue; }
   assert_eq "$fixture" "$real" "the fixture's $harness selector hints are the real kendex's in $dir"
 done
+PI_HINT_WORDS=(anthropic/opus github-copilot/sol anthropic/claude-opus-5 pi-claude/opus)
+assert_eq "$(answers "$FIXTURE" "$TMP_ROOT/cwd" pi hint "${PI_HINT_WORDS[@]}")" \
+  "$(answers "" "$TMP_ROOT/cwd" pi hint "${PI_HINT_WORDS[@]}")" \
+  "the fixture's Pi selector hints are the real kendex's"
 for harness in codex copilot; do
   assert_eq "$(answers "" "$TMP_ROOT/cwd" "$harness" hint "${HINT_WORDS[@]}")" \
     "top|0|[\"$harness\",\"class\",\"top\",\"native-alias\",null,true,\"gpt-6.3-astra\",false]
