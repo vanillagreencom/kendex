@@ -77,6 +77,46 @@ fn resolve(request: &str, context: &RuntimeContext) -> ModelResolution {
 }
 
 #[test]
+fn copilot_launch_skips_denied_members_and_refuses_a_denied_override() {
+    let mut context = context();
+    context.harness = HarnessId::Copilot;
+    context.providers = vec!["github-copilot".into()];
+    context.current_provider = Some("github-copilot".into());
+    context.capacity.clear();
+    context.default = HarnessModelPath::NativeDefault;
+    let ModelListEvidence::Complete { models, .. } = &mut context.models else {
+        unreachable!()
+    };
+    *models = [
+        ("gpt-8-sol", false),
+        ("gpt-7-sol", true),
+        ("gpt-9-astra", true),
+    ]
+    .into_iter()
+    .map(|(id, allowed)| AvailableModel {
+        provider: "github-copilot".into(),
+        id: id.into(),
+        native_selector: None,
+        allowed,
+        chat: true,
+        is_default: false,
+    })
+    .collect();
+    let request = ModelRequest::Class {
+        class: super::ModelClass::Standard,
+    };
+    let mode = || ResolutionContext::ExplicitLaunch(&context);
+    let discovered = resolve_model(&request, mode(), &BTreeMap::new());
+    assert!(
+        matches!(discovered, ModelResolution::Selected { selection, .. }
+        if selection.native_selector == "gpt-7-sol")
+    );
+    let overrides = BTreeMap::from([("standard".into(), "github-copilot/gpt-8-sol".into())]);
+    let pinned = resolve_model(&request, mode(), &overrides);
+    assert!(matches!(pinned, ModelResolution::Refused { code, .. } if code == "model-unavailable"));
+}
+
+#[test]
 fn pi_class_retains_the_parent_when_other_makers_have_members() {
     let mut context = context();
     for missing_registry_parent_fields in [false, true] {

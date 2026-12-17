@@ -271,6 +271,129 @@ fn codex_collector_process_failure_stays_failed_after_complete_protocol() {
                 && !cause["cause"].as_str().unwrap().is_empty())
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn explicit_launch_uses_the_prepared_codex_list_and_keeps_pins() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = rooted(&tmp);
+    let project = home.join("consumer");
+    fs::create_dir(&project).unwrap();
+    let manifest = project.join("kendex.toml");
+    let codex = home.join("configured-codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+test "$PWD" = "${0%/*}/consumer" || exit 8
+case "$3" in named-seat|custom-seat) ;; *) exit 8;; esac
+IFS= read -r request || exit 8
+printf '%s\n' '{"id":0,"result":{}}'
+IFS= read -r request || exit 8
+IFS= read -r request || exit 8
+case "$request" in *'"method":"modelProvider/list"'*) ;; *) exit 8;; esac
+provider=openai
+if [ "$3" = custom-seat ]; then provider=custom; fi
+printf '{"id":1,"result":{"defaultProviderId":"%s"}}\n' "$provider"
+IFS= read -r request || exit 8
+case "$request" in *'"method":"model/list"'*) ;; *) exit 8;; esac
+printf '%s\n' '{"id":2,"result":{"data":[{"model":"gpt-6.2-sol","isDefault":true},{"model":"gpt-6.10-sol","isDefault":false},{"model":"gpt-7-astra","isDefault":false},{"model":"gpt-8-astra","isDefault":false,"hidden":true}],"nextCursor":null}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+    let evidence = json!({
+        "protocol": "model-resolution-v1", "harness": "codex", "account": "named-seat", "host": "local",
+        "providers": [], "currentProvider": null, "models": {"tag":"unsupported","source":"fixture"},
+        "default": {"tag":"native-default"}, "capacity": [], "rejected": [],
+    });
+    for (request, override_value, seat, tag, expected) in [
+        ("standard", None, "named-seat", "selected", "gpt-6.10-sol"),
+        ("top", None, "named-seat", "selected", "gpt-7-astra"),
+        (
+            "standard",
+            Some("openai/gpt-6.1-sol"),
+            "named-seat",
+            "native-alias",
+            "gpt-6.1-sol",
+        ),
+        (
+            "gpt-6.2-sol",
+            None,
+            "named-seat",
+            "native-alias",
+            "gpt-6.2-sol",
+        ),
+        (
+            "standard",
+            None,
+            "unread-seat",
+            "native-alias",
+            "gpt-6.2-sol",
+        ),
+        (
+            "standard",
+            None,
+            "custom-seat",
+            "native-alias",
+            "gpt-6.2-sol",
+        ),
+        (
+            "gpt-8-astra",
+            None,
+            "named-seat",
+            "refused",
+            "model-unavailable",
+        ),
+        ("light", None, "named-seat", "refused", "no-model"),
+    ] {
+        fs::write(
+            &manifest,
+            override_value.map_or_else(
+                || "schema = 8\n".to_owned(),
+                |pin| format!("schema = 8\n[model-classes]\nstandard = \"{pin}\"\n"),
+            ),
+        )
+        .unwrap();
+        let output = invoke_at(
+            &home,
+            &project,
+            &[
+                "tier-model",
+                "codex",
+                "--model",
+                request,
+                "--json",
+                "--launch",
+                "--runtime-context-stdin",
+                "--discover-codex-models",
+                "--codex-program",
+                codex.to_str().unwrap(),
+                "--codex-arg=app-server",
+                "--codex-arg=--config",
+                &format!("--codex-arg={seat}"),
+            ],
+            Some(&evidence),
+            None,
+        );
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.success(), tag != "refused");
+        let resolution = &reply["resolution"];
+        let field = match tag {
+            "selected" => &resolution["selection"]["nativeSelector"],
+            "native-alias" => &resolution["native_selector"],
+            "refused" => &resolution["code"],
+            _ => unreachable!(),
+        };
+        assert_eq!(resolution["tag"], tag);
+        assert_eq!(field, expected);
+        if seat != "named-seat" {
+            assert_eq!(resolution["diagnostics"][0]["code"], "model-list-failed");
+        }
+    }
+}
 #[test]
 fn runtime_transports_return_confirmed_selection_and_clean_stdout() {
     let tmp = tempfile::tempdir().unwrap();

@@ -357,6 +357,9 @@ pub enum ResolutionContext<'a> {
     ManagedClaudeLaunch,
     /// Bound account/host evidence supplied by the runtime owner.
     Runtime(&'a evidence::RuntimeContext),
+    /// Explicit managed lane selection. The launch owner checks account room
+    /// for the selected model before opening the lane.
+    ExplicitLaunch(&'a evidence::RuntimeContext),
 }
 /// Validate one consumer override. The manifest and runtime use this same rule.
 pub fn validate_override(key: &str, value: &str) -> Result<(), String> {
@@ -465,6 +468,9 @@ pub fn resolve_model(
         ResolutionContext::Runtime(context) => {
             evidence::resolve(request, context, overrides, diagnostics)
         }
+        ResolutionContext::ExplicitLaunch(context) => {
+            evidence::resolve_launch(request, context, overrides, diagnostics)
+        }
     }
 }
 
@@ -480,16 +486,7 @@ fn explicit_selector_hint(
     };
     let selector = if let Some(value) = overrides.get(class.row().name) {
         let Some(selector) = override_selector(harness, value) else {
-            diagnostics.push(Diagnostic {
-                code: "incompatible-class-override".into(),
-                source: Some(value.clone()),
-                cause: None,
-            });
-            return ModelResolution::DeferredClass {
-                class,
-                native_selector: None,
-                diagnostics,
-            };
+            return incompatible_class_override(class, value, diagnostics);
         };
         Some(selector)
     } else {
@@ -507,6 +504,23 @@ fn explicit_selector_hint(
                 diagnostics,
             }
         }
+    }
+}
+
+fn incompatible_class_override(
+    class: ModelClass,
+    value: &str,
+    mut diagnostics: Vec<Diagnostic>,
+) -> ModelResolution {
+    diagnostics.push(Diagnostic {
+        code: "incompatible-class-override".into(),
+        source: Some(value.to_owned()),
+        cause: None,
+    });
+    ModelResolution::DeferredClass {
+        class,
+        native_selector: None,
+        diagnostics,
     }
 }
 

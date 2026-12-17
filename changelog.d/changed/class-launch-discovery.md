@@ -1,0 +1,1 @@
+- Codex and Copilot lanes that request a model class pick the newest release of that family's GPT model from the launching account's own list. Exact pins and project model-class overrides keep precedence. A failed start records the model it tried.
