@@ -2512,10 +2512,17 @@ fn a_verifying_item_no_live_lane_carries_reads_its_landing() {
             .any(|line| line.starts_with("verifying KEN-3 box=1 ")),
         "{said:?}"
     );
-    assert!(
+    assert_eq!(
         said.iter()
-            .all(|line| !line.starts_with("verifying KEN-1 ")
-                && !line.starts_with("verifying KEN-2 ")),
+            .map(String::as_str)
+            .filter(
+                |line| line.starts_with("verifying KEN-1 ") || line.starts_with("verifying KEN-2 ")
+            )
+            .collect::<Vec<_>>(),
+        [
+            "verifying KEN-1 invalid cause=verifying-merge-unread latest merge history is incomplete",
+            "verifying KEN-2 invalid cause=verifying-merge-unread latest merge history is incomplete",
+        ],
         "{said:?}"
     );
     assert!(
