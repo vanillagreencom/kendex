@@ -43,6 +43,9 @@ impl Hardened {
     pub fn codex_app_server_at(program: &Path, cwd: &Path, words: &[String]) -> Hardened {
         let args = words.iter().map(OsString::from).collect();
         let mut hardened = Hardened::spawning(program.as_os_str(), args);
+        // Relay words may include launch configuration. Keep them out of
+        // process errors, which can be copied into the fleet journal.
+        hardened.label = "Codex app-server inventory".into();
         hardened.command.current_dir(cwd);
         hardened.scrub_git_redirects();
         hardened

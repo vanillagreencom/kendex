@@ -757,12 +757,14 @@ impl<'a> Operation<'a> {
         crate::harness::copilot_model_list(program, client, words, &[])
     }
 
-    /// The local list with the same executable, cwd and account as the pane.
-    pub fn local_copilot_inventory(
+    /// Select a local class once the prepared launch grants stand.
+    pub fn resolve_local_launch_model(
         &self,
-        intent: &crate::launch::LaunchIntent,
-    ) -> std::result::Result<Value, String> {
-        crate::launch::local_copilot_inventory(intent)
+        intent: &mut crate::launch::LaunchIntent,
+        class: &str,
+        account: &str,
+    ) -> Result<crate::launch::AttemptedModel> {
+        crate::launch::resolve_local_launch_model(intent, class, account)
     }
 
     /// Resolve an explicit class against the prepared lane inventory.

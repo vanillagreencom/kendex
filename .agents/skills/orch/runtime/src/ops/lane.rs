@@ -45,7 +45,7 @@ use agent_runtime::intent::{EffectOp, Phase, PrincipalKeys, Role};
 use agent_runtime::intent::{Intent, LaunchIdentity, TmuxOpened};
 use agent_runtime::journal::{self, Env, RecordOutcome, intents};
 use agent_runtime::journal::{new_intent, push_intent};
-use agent_runtime::launch::ATTEMPTED_MODEL;
+use agent_runtime::launch::attempted_model_selector;
 
 /// Open a lane for an item: judge the fleet cap, write its record as
 /// `preparing` and the intent to launch it. On a relaunch every optional
@@ -1328,24 +1328,36 @@ fn room(
     env: &Env,
     host: &Host,
 ) -> Result<()> {
-    let (true, Some(settings), Some(account)) = (r.judge_account, host.accounts, &r.account) else {
+    let class = r.launch_class(harness).is_some();
+    let (Some(settings), Some(account)) = (host.accounts, &r.account) else {
         return Ok(());
     };
-    named_account_room(
+    if !class && !r.judge_account {
+        return Ok(());
+    }
+    named_account_check(
         settings,
         path,
         &NamedAccount {
             item: &r.item,
             account,
             harness,
-            model: r.model.as_deref(),
+            model: r.model.as_deref().filter(|_| !class),
             host: r.host.as_deref(),
-            naming: Naming::Person,
+            naming: if r.judge_account {
+                Naming::Person
+            } else {
+                Naming::Judge
+            },
         },
         replaces,
         host,
         env.now_secs.into(),
-        None,
+        if class {
+            AccountCheck::Standing
+        } else {
+            AccountCheck::Room(None)
+        },
     )
 }
 
@@ -1374,6 +1386,31 @@ pub(crate) fn named_account_room(
     time: ReadTime<'_>,
     pass: Option<&crate::watch::hosted::PassReads>,
 ) -> Result<()> {
+    named_account_check(
+        settings,
+        path,
+        named,
+        replaces,
+        host,
+        time,
+        AccountCheck::Room(pass),
+    )
+}
+
+enum AccountCheck<'a> {
+    Standing,
+    Room(Option<&'a crate::watch::hosted::PassReads>),
+}
+
+fn named_account_check(
+    settings: &crate::settings::Settings,
+    path: &Path,
+    named: &NamedAccount,
+    replaces: Option<&str>,
+    host: &Host,
+    time: ReadTime<'_>,
+    check: AccountCheck<'_>,
+) -> Result<()> {
     let &NamedAccount {
         item,
         account,
@@ -1398,10 +1435,27 @@ pub(crate) fn named_account_room(
     // Judged where the lane will run: the host the request names, `local`
     // included, so a cloud session meets the cloud rule on any fleet.
     let lane_host = lane_host.filter(|h| !h.is_empty());
+    let pass = match check {
+        AccountCheck::Standing => None,
+        AccountCheck::Room(pass) => pass,
+    };
     match accounts::pick_fleet_with_reads(
         settings, path, host, lane_host, replaces, &request, naming, time, pass,
     ) {
         PickAnswer::Lane(_) | PickAnswer::NoRecord => Ok(()),
+        // A missing or spent model window cannot judge a class whose
+        // concrete model has not been read. The picker already checked
+        // the account's standing before returning either window result.
+        PickAnswer::Walled(judged) | PickAnswer::Unmeasured(judged)
+            if matches!(check, AccountCheck::Standing) && !judged.row.plan_ended() =>
+        {
+            Ok(())
+        }
+        PickAnswer::Walled(judged) | PickAnswer::Unmeasured(judged)
+            if matches!(check, AccountCheck::Standing) && judged.row.plan_ended() =>
+        {
+            Err(refused("plan_ended"))
+        }
         PickAnswer::Walled(judged) => {
             let record = judged.record();
             let projected = record.get("projected_window").filter(|w| !w.is_null());
@@ -1805,6 +1859,18 @@ pub(super) fn launch_lane(
     let position = lanes.iter().position(|l| l.item == r.item);
     let record = position.map(|index| &lanes[index]);
     let class = r.class_stated(record)?;
+    if let Some(requested) = r.launch_class(harness)
+        && requested != class.0
+    {
+        return Err(Error::from(agent_runtime::Error::refused(
+            "launch-class-mismatch",
+            &[
+                ("item", &r.item),
+                ("model_class", requested.word()),
+                ("class", class.0.word()),
+            ],
+        )));
+    }
     r.class_shown(class.0)?;
     r.miss_held(class.0, record)?;
     // A record reading `done` holds no admission: the item's next phase is
@@ -2008,16 +2074,14 @@ pub(super) fn launch_lane(
     // The account's room, judged before the cap; a relaunch is judged with
     // its own record's charge left out, and a `done` record's next phase as
     // the first launch it is (a `done` record charges nothing to leave out).
-    if r.launch_class(harness).is_none() {
-        room(
-            path,
-            r,
-            harness,
-            relaunch.map(|_| r.item.as_str()),
-            env,
-            host,
-        )?;
-    }
+    room(
+        path,
+        r,
+        harness,
+        relaunch.map(|_| r.item.as_str()),
+        env,
+        host,
+    )?;
     let admission = read_admission();
     if admission.occupancy >= cap && r.over_cap.is_none() && !replaces_wall_slot {
         let lanes = admission
@@ -3775,12 +3839,7 @@ pub(super) fn record_launch_outcome(
                 ] {
                     record::set(lane, key, string_or_null(value));
                 }
-                let model = intent
-                    .extra
-                    .get(ATTEMPTED_MODEL)
-                    .and_then(|attempt| attempt.get("selector"))
-                    .and_then(Value::as_str)
-                    .or(selection.model.as_deref());
+                let model = attempted_model_selector(&intent.extra).or(selection.model.as_deref());
                 record::set(lane, "model", model.map_or(Value::Null, Value::from));
                 record::set(lane, "class", selection.class.word());
                 record::set(lane, "class_reason", selection.class_reason.as_str());

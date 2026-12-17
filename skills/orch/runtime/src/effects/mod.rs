@@ -1348,6 +1348,24 @@ fn with_controller<T>(
         ),
         settings: &settings,
         companion: watch_files,
+        pick_account: Box::new(|request| {
+            let accounts = run.settings.accounts_now()?.accounts;
+            let request = agent_runtime::accounts::PickRequest {
+                min_headroom_pct: Some(accounts.controller_headroom_pct),
+                ..request.clone()
+            };
+            Ok(lane_operation::pick_account(
+                run.settings,
+                run.engine.path,
+                "local",
+                None,
+                &request,
+                agent_runtime::accounts::ReadTime {
+                    snapshot: run.engine.env.now_secs,
+                    clock: run.engine.clock,
+                },
+            ))
+        }),
     };
     act(&ctl).map_err(Error::from)
 }

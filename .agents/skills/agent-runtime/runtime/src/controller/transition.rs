@@ -1168,10 +1168,16 @@ fn record_transfer_outcome(
             // carries it, and the fields of the session that ended dropped.
             // Every other key keeps its value and place.
             for key in SUCCESSOR_IDENTITY_KEYS {
+                let attempted = (*key == "model")
+                    .then(|| crate::launch::attempted_model_selector(&intent.extra))
+                    .flatten();
                 record::set(
                     record,
                     key,
-                    pending.get(*key).cloned().unwrap_or(Value::Null),
+                    attempted
+                        .map(Value::from)
+                        .or_else(|| pending.get(*key).cloned())
+                        .unwrap_or(Value::Null),
                 );
             }
             // The home the successor's launch prepared, which the request
@@ -3061,7 +3067,10 @@ mod tests {
         // leaves out: `class` is written in place, `cwd` nulled.
         fs::write(&path, &text).unwrap();
         let mut classed = successor();
-        classed.class = Some("gpt".into());
+        classed.class = Some("standard".into());
+        classed
+            .extra
+            .insert("launch_model".into(), json!("standard"));
         classed.cwd = None;
         classed.handoff = Some("tmp/handoffs/OVERSEER-HANDOFF.md".to_owned());
         let id = intend(
@@ -3078,9 +3087,28 @@ mod tests {
                 death: None,
             })),
         );
+        journal::write_launch_progress(
+            &path,
+            &RecordProgress {
+                intent_id: id.clone(),
+                seat_view: None,
+                phase: None,
+                obligations: None,
+                while_owner: None,
+                notice: None,
+            },
+            Locking::FLOCK,
+            Some(&crate::launch::AttemptedModel {
+                selector: "gpt-6.10-sol".into(),
+                source: "listed",
+                warning: None,
+            }),
+        )
+        .unwrap();
         run(&path, &outcome(&id, Outcome::Confirmed)).unwrap();
         let after = object(&path)[MEMBER].as_object().unwrap().clone();
-        assert_eq!(after["class"], Value::from("gpt"));
+        assert_eq!(after["class"], Value::from("standard"));
+        assert_eq!(after["model"], Value::from("gpt-6.10-sol"));
         assert_eq!(after["cwd"], Value::Null);
         let mut with_class = keys(published);
         with_class.insert(
