@@ -43,6 +43,8 @@ reply=$(jq -j '
       elif ($query | contains("workflowStates(filter:")) then
         {workflowStates:connection([{id:$v.name,type:(if $v.name == "Done" then "completed"
           elif $v.name == "Backlog" then "backlog" else (env.TARGET_STATE_TYPE // "started") end)}])}
+      elif ($query | contains("query IssueRefs(")) then
+        {issues:connection([$issue + {comments:connection([])}])}
       elif ($query | contains("issue(id:")) then
         if $identity then {issue:{id:$id}}
         elif $id == "CC-413" then {issue:null}

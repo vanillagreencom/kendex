@@ -41,8 +41,8 @@ Workflow Actions (composite operations for dev):
   block          Block issue: require a relation, attempt to post a comment
   unblock        Unblock issue: remove label + comment
   complete       Complete issue: optional summary, then Done or post-merge Verifying
-                 (--done-when-met ticks the met "## Done when" boxes in that
-                 same update)
+                 (--done-when-met ticks verified boxes in the description
+                 or in the fleet's Triage contract comment)
   validate-completion  Pre-merge check: state + summary comment
                  (--include-children-of <ID> for bundles; --container when the
                  target is a container parent closing after its children)
@@ -373,6 +373,7 @@ Complete Options:
                          verified as met. A description tick and state share
                          one issue update. A GitHub-synced item can instead
                          use its Triage contract comment with the fleet app
+                         credential or the verified Location binding's user
                          credential. The comment edit is confirmed before the
                          state update. Two checklist sources refuse. Boxes
                          are numbered from 1 in section order, checked ones included; "all"
@@ -3725,29 +3726,50 @@ retry_issue_supersession() {
 }
 
 triage_completion_comment() {
-    local issue="$1" rows
+    local issue="$1" uuid="$2" rows reply decision=null reader="$SCRIPT_DIR/../../../orch/scripts/orch-runtime"
+    if [[ -x "$reader" ]]; then
+        if reply=$("$reader" state get --fleet "/triage_decisions/$issue" 2>/dev/null); then
+            decision=$(jq -c 'if .ok == true and (.result | has("value")) then .result.value
+                else error("done-when-triage-decision-unread") end' <<<"$reply") || return 1
+        elif ! jq -e '.refusal.key == "record-missing"' <<<"$reply" >/dev/null; then
+            jq -cn --arg issue "$issue" '{error: "done-when-triage-decision-unread", issue: $issue}' >&2
+            return 1
+        fi
+    fi
     # Read the same comments as the watch, retaining the attribution prefix
     # and trailing newline so the rewrite can preserve the full stored body.
     rows=$("$BASH" "$SCRIPT_DIR/comments.sh" bulk-list "$issue" --format=raw) || return 1
-    jq -ce --arg issue "$issue" "$COMMENT_ATTRIBUTION_JQ"'
-        .[$issue] | if type == "array" then . else error("done-when-comment-list-unread") end
+    jq -ce --arg issue "$issue" --arg uuid "$uuid" --argjson decision "$decision" "$COMMENT_ATTRIBUTION_JQ"'
+        def refuse($key): {error: $key, issue: $issue} | halt_error(1);
+        def named: type == "string" and test("\\S");
+        ($decision.launch // null) as $binding
+        | if $decision != null and ($decision.uuid != $uuid or $decision.phase != "verified") then
+            refuse("done-when-triage-decision-unverified")
+          elif $binding != null and ($binding.kind != "location" or (all($binding.line, $binding.comment, $binding.author; named) | not)) then
+            refuse("done-when-triage-binding-unread")
+          else . end
+        | .[$issue] | if type == "array" then . else refuse("done-when-comment-list-unread") end
         | map({id, body, createdAt, user_id: .user.id,
             author: (if has("botActor") then
                 if .botActor == null then .user.id else .botActor.id end
-                else null end), bot: .botActor.id}) as $rows
-        | (reduce ($rows[] | select((.body | unattributed | split("\n")[0]) == "Triage contract:")) as $row
-            (null; if .createdAt < $row.createdAt then $row else . end)) as $contract
+                else null end), human: (has("botActor") and .botActor == null), bot: .botActor.id}) as $rows
+        | ($rows | map(select((.body | unattributed | split("\n")[0]) == "Triage contract:"
+            and ($binding == null or (.id == $binding.comment and .author == $binding.author))))) as $contracts
+        | ($rows | map(select(.body | unattributed | startswith("Triage contract amendment:")))) as $amendments
+        | (if ($contracts | length) > 1 then refuse("done-when-comment-ambiguous")
+          elif $contracts == [] and ($binding != null or $amendments != []) then refuse("done-when-comment-unread")
+          else $contracts[0] end) as $contract
         | if $contract == null then {} else $contract + {
+            bound: ($binding != null),
             checklist: ($contract.body | unattributed),
-            amended: any($rows[]; .createdAt > $contract.createdAt
-                and (.author == null or .author == $contract.author)
-                and (.body | unattributed | startswith("Triage contract amendment:")))
+            amended: any($amendments[]; .createdAt > $contract.createdAt
+                and (.author == null or .author == $contract.author))
           } end' <<<"$rows"
 }
 
 write_triage_completion_comment() {
-    local issue="$1" source="$2" tick="$3" current expected variables
-    current=$(triage_completion_comment "$issue") || return 1
+    local issue="$1" uuid="$2" source="$3" tick="$4" current expected variables
+    current=$(triage_completion_comment "$issue" "$uuid") || return 1
     if [[ "$current" != "$source" ]]; then
         jq -cn --arg issue "$issue" '{error: "done-when-comment-changed", issue: $issue}' >&2
         return 1
@@ -3761,7 +3783,7 @@ write_triage_completion_comment() {
     graphql_query 'mutation UpdateComment($id: String!, $input: CommentUpdateInput!) {
         commentUpdate(id: $id, input: $input) { success comment { id } }
     }' "$variables" >/dev/null || return 1
-    if ! current=$(triage_completion_comment "$issue") || [[ "$current" != "$expected" ]]; then
+    if ! current=$(triage_completion_comment "$issue" "$uuid") || [[ "$current" != "$expected" ]]; then
         jq -cn --arg issue "$issue" '{error: "done-when-comment-readback", issue: $issue}' >&2
         return 1
     fi
@@ -4112,7 +4134,7 @@ complete_issue() {
     local update_args=()
     local done_when_checked=""
     local issue_result description tick missing_count box_count approval="" prior="" prior_merge
-    local contract="" contract_body contract_tick contract_id viewer identifier
+    local contract="" contract_body contract_tick contract_id viewer identifier uuid outside other_tick='{}'
     issue_result=$(get_issue "$issue_id" --format=raw) || return 1
     # The sentinel keeps a trailing newline the substitution would strip.
     description=$(jq -r '(.issue.description // "") + "."' <<<"$issue_result") || return 1
@@ -4154,7 +4176,8 @@ complete_issue() {
     tick=$(done_when_parse "${description%.}" "${met_json:-[]}" "$post_merge_at" "$evidence_json" "$retire_json") || return 1
     if [[ -z "$approval" ]] && jq -e 'any(.issue.syncedWith[]?.metadata; .owner and .repo and .number)' <<<"$issue_result" >/dev/null; then
         identifier=$(jq -er '.issue.identifier' <<<"$issue_result") || return 1
-        contract=$(triage_completion_comment "$identifier") || return 1
+        uuid=$(jq -er '.issue.id | strings | select(length > 0)' <<<"$issue_result") || return 1
+        contract=$(triage_completion_comment "$identifier" "$uuid") || return 1
         contract_body=$(jq -r '(.checklist // "") + "."' <<<"$contract") || return 1
         contract_tick=$(done_when_parse "${contract_body%.}" "${met_json:-[]}" "$post_merge_at" "$evidence_json" "$retire_json") || return 1
         if jq -e '.amended' <<<"$contract" >/dev/null; then
@@ -4162,6 +4185,7 @@ complete_issue() {
             return 1
         elif jq -e '.boxes == []' <<<"$contract_tick" >/dev/null; then
             contract=""
+            other_tick="$contract_tick"
         else
             if jq -e '.boxes != []' <<<"$tick" >/dev/null; then
                 jq -cn --arg issue "$identifier" '{error: "done-when-checklist-conflict", issue: $issue}' >&2
@@ -4171,16 +4195,17 @@ complete_issue() {
             viewer=$(graphql_query 'query { viewer { id } }' '{}') || return 1
             # Linear has returned fleet comments as both botActor and, for
             # legacy app comments, an explicit null botActor plus app user ID.
-            if [[ "$LINEAR_AUTH_KIND" != app && "$LINEAR_AUTH_KIND" != app-token ]] ||
-                ! jq -es --arg issue "$identifier" '
-                    .[0] as $c | .[1].viewer.id as $actor | .[2].issue.id as $uuid
+            if ! jq -es --arg issue "$identifier" --arg uuid "$uuid" --arg auth "$LINEAR_AUTH_KIND" '
+                    .[0] as $c | .[1].viewer.id as $actor
                     | ($actor | type == "string" and length > 0) and $c.author == $actor
+                    and (($auth | IN("app", "app-token")) or ($auth == "api-key" and $c.bound and $c.human))
                     and ($c.checklist | split("\n") | any(. == "<!-- triage-decision \($issue) \($uuid) -->"))
-                ' <<<"$contract"$'\n'"$viewer"$'\n'"$issue_result" >/dev/null; then
+                ' <<<"$contract"$'\n'"$viewer" >/dev/null; then
                 jq -cn --arg issue "$identifier" --arg id "$contract_id" \
                     '{error: "done-when-comment-author-unverified", issue: $issue, comment_id: $id}' >&2
                 return 1
             fi
+            other_tick="$tick"
             tick="$contract_tick"
         fi
     fi
@@ -4209,7 +4234,7 @@ complete_issue() {
             approved_triage_record "$issue_id" "$approval" "$prior" "" "${met_json:-[]}" "$retire_json" "$evidence_json" || return 1
         elif jq -e '.changed' <<<"$tick" >/dev/null; then
             if [[ -n "$contract" ]]; then
-                write_triage_completion_comment "$identifier" "$contract" "$tick" || return 1
+                write_triage_completion_comment "$identifier" "$uuid" "$contract" "$tick" || return 1
             else
                 ticked_description=$(jq -r '.description + "."' <<<"$tick") || return 1
                 local proof_result proof_args=(--description "${ticked_description%.}")
@@ -4231,10 +4256,11 @@ complete_issue() {
     fi
     # An item filed before the write check can hold an open box no completion
     # reader numbers; it holds both Done and Verifying until it is moved.
-    if jq -e 'any(.outside_boxes[]; .checked | not)' <<<"$tick" >/dev/null; then
-        jq -c --arg id "$issue_id" \
-            '{error: "done-when-outside", issue: $id, boxes: [.outside_boxes[] | select(.checked | not) | {line, text}],
-              fix: "Move each box under ## Done when. Issue state unchanged."}' <<<"$tick" >&2
+    outside=$(jq -cs '[.[] | .outside_boxes[]? | select(.checked | not) | {line, text}]' <<<"$tick"$'\n'"$other_tick") || return 1
+    if [[ "$outside" != '[]' ]]; then
+        jq -cn --arg id "$issue_id" --argjson boxes "$outside" \
+            '{error: "done-when-outside", issue: $id, $boxes,
+              fix: "Move each box under ## Done when. Issue state unchanged."}' >&2
         return 1
     fi
     completion_phase=$(jq -r '.completion_state // ""' <<<"$tick") || return 1
@@ -4317,7 +4343,7 @@ complete_issue() {
     if [[ -n "$approval" ]]; then
         approved_triage_record "$issue_id" "$approval" "$prior" "$post_merge_at" "${met_json:-[]}" "$retire_json" "$evidence_json" || return 1
     elif [[ -n "$contract" ]] && jq -e '.changed' <<<"$tick" >/dev/null; then
-        write_triage_completion_comment "$identifier" "$contract" "$tick" || return 1
+        write_triage_completion_comment "$identifier" "$uuid" "$contract" "$tick" || return 1
     fi
 
     if [ -n "$summary" ]; then

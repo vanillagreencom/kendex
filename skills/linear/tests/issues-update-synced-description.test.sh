@@ -56,8 +56,9 @@ case "$query" in
     fi ;;
   *'query IssueRefs('*'comments {'*)
     [[ "$query" == *'user { id }'* && "$query" == *'botActor { id }'* ]]
-    result=$(jq -cn --argjson issue "$issue" --slurpfile comments "$APPROVED_COMMENTS" '
-      {issues:{nodes:[$issue + {comments:{nodes:$comments[:1],pageInfo:{hasNextPage:true,endCursor:"proof-next"}}}],
+    result=$(jq -cn --argjson issue "$issue" --slurpfile comments "${APPROVED_COMMENTS:-/dev/null}" --arg form "$CASE_FORM" '
+      {issues:{nodes:[$issue + {comments:{nodes:$comments[:1],pageInfo:(if $form == "approved" then
+        {hasNextPage:true,endCursor:"proof-next"} else {hasNextPage:false} end)}}],
         pageInfo:{hasNextPage:false}}}') ;;
   *'query ContinueConnection('*'comments(first:'*)
     [[ "$query" == *'user { id }'* && "$query" == *'botActor { id }'* ]]

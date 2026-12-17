@@ -154,7 +154,18 @@ printf '%s\n' '1: first source read' '2: second source read' '3: third source re
 
 # A synced issue's fleet contract keeps the original comment ID, attribution,
 # text and numbered position. Failed readback and competing sources hold state.
-while IFS='|' read -r name remaining bot user input expected; do
+mkdir -p "$TMP_ROOT/.agents/skills/orch/scripts"
+cat >"$TMP_ROOT/.agents/skills/orch/scripts/orch-runtime" <<'SH'
+#!/usr/bin/env bash
+[[ "$*" == 'state get --fleet /triage_decisions/CC-720' ]] || exit 2
+if [[ -z "$TRIAGE_DECISION" ]]; then
+  printf '%s\n' '{"ok":false,"refusal":{"key":"record-missing"}}'
+  exit 1
+fi
+jq -cn --argjson value "$TRIAGE_DECISION" '{ok:true,result:{$value}}'
+SH
+chmod +x "$TMP_ROOT/.agents/skills/orch/scripts/orch-runtime"
+while IFS='|' read -r name remaining bot user input expected mode; do
   log="$TMP_ROOT/contract-$name.jsonl"
   description="$TMP_ROOT/contract-description.md"
   comments="$TMP_ROOT/contract-comments.json"
@@ -162,17 +173,33 @@ while IFS='|' read -r name remaining bot user input expected; do
   if [[ "$remaining" == yes ]]; then
     body+=$'\n- [ ] Post-merge: read the next event; Where: service; Why after merge: live event; Deadline: +72h'
   fi
+  case "$mode" in
+    orphan) body=$'Triage contract amendment:\n\n- [ ] Read the event' ;;
+    outside) body=$'Triage contract:\n\n## Notes\n- [ ] Read the event' ;;
+    location) body=$'Triage contract:\n\n**Location**: `src/file.sh`' ;;
+  esac
   body+=$'\n\n<!-- triage-decision CC-720 issue-uuid -->\n\n'
-  jq -cn --arg body "$body" --argjson bot "$bot" --arg user "$user" \
-    '[{id: "contract-id", $body, createdAt: "2026-07-14T00:00:00.000Z", user: {id: $user}, botActor: $bot}]' >"$comments"
+  jq -cn --arg body "$body" --argjson bot "$bot" --arg user "$user" --arg mode "$mode" '
+    [{id: "contract-id", $body, createdAt: "2026-07-14T00:00:00.000Z", user: {id: $user}, botActor: $bot}]
+    | if $mode | IN("shadow", "bound-shadow") then . + [{id: "newer-comment", body: "Triage contract:",
+        createdAt: "2026-07-14T00:01:00.000Z", user: {id: "other-user"}, botActor: null}] else . end' >"$comments"
   printf '%b\n' "$input" >"$description"
   rc=0
-  ignore_write=""
+  ignore_write="" decision="" app=test-app-token
+  options=(--done-when-met 2 --evidence-file "$proof" --post-merge-at 2026-07-14T00:00:00Z)
+  case "$mode" in
+    bound-shadow|human|unread-bound|location)
+      decision='{"uuid":"issue-uuid","phase":"verified","launch":{"kind":"location","line":"**Location**: `src/file.sh`","comment":"contract-id","author":"fleet-app-id"}}'
+      ;;
+  esac
+  case "$mode" in
+    human|unbound-human) app="" ;;
+    unread-bound) decision=$(jq -c '.launch.comment = "missing-comment"' <<<"$decision") ;;
+    shadow|orphan|outside|location) options=(--post-merge-at 2026-07-14T00:00:00Z) ;;
+  esac
   [[ "$name" != readback ]] || ignore_write=1
-  TEST_LINEAR_APP_TOKEN=test-app-token CONTRACT_COMMENTS="$comments" \
-    IGNORE_COMMENT_WRITE="$ignore_write" \
-    run_complete "$description" "$log" CC-720 --done-when-met 2 --evidence-file "$proof" \
-    --post-merge-at 2026-07-14T00:00:00Z >"$TMP_ROOT/contract.out" 2>"$TMP_ROOT/contract.err" || rc=$?
+  TEST_LINEAR_APP_TOKEN="$app" CONTRACT_COMMENTS="$comments" TRIAGE_DECISION="$decision" IGNORE_COMMENT_WRITE="$ignore_write" \
+    run_complete "$description" "$log" CC-720 "${options[@]}" >"$TMP_ROOT/contract.out" 2>"$TMP_ROOT/contract.err" || rc=$?
   case "$expected" in
     Done|Verifying)
       assert_eq "contract $name completes" "$rc" 0
@@ -192,6 +219,11 @@ while IFS='|' read -r name remaining bot user input expected; do
       assert_jq "contract $name changes state without updating the description" "$(updates "$log")" \
         ".variables.input | .stateId == (\"state-$expected\" | ascii_downcase) and (has(\"description\") | not)"
       ;;
+    description-done)
+      assert_eq "contract $name completes from description" "$rc" 0
+      assert_jq "contract $name requests Done" "$(updates "$log")" '.variables.input.stateId == "state-done"'
+      assert_not "contract $name leaves location comment unchanged" jq -se 'any(.[]; .query | contains("commentUpdate"))' "$log"
+      ;;
     *)
       assert_ne "contract $name refuses" "$rc" 0
       assert_jq "contract $name identifies the cause" "$(<"$TMP_ROOT/contract.err")" ".error == \"$expected\""
@@ -207,6 +239,15 @@ remaining|yes|{"id":"fleet-app-id"}|other-id|GitHub text|Verifying
 foreign|no|{"id":"other-app"}|fleet-app-id|GitHub text|done-when-comment-author-unverified
 dual|no|null|fleet-app-id|## Done when\n- [ ] description source|done-when-checklist-conflict
 readback|no|null|fleet-app-id|GitHub text|done-when-comment-readback
+bound-shadow|no|{"id":"fleet-app-id"}|other-id|GitHub text|Done|bound-shadow
+unbound-shadow|no|null|fleet-app-id|GitHub text|done-when-comment-ambiguous|shadow
+orphan|no|null|fleet-app-id|GitHub text|done-when-comment-unread|orphan
+unread-bound|no|null|fleet-app-id|GitHub text|done-when-comment-unread|unread-bound
+bound-human|no|null|fleet-app-id|GitHub text|Done|human
+unbound-human|no|null|fleet-app-id|GitHub text|done-when-comment-author-unverified|unbound-human
+description-outside|no|null|fleet-app-id|## Post-merge\n- [ ] Read the service|done-when-outside
+contract-outside|no|null|fleet-app-id|GitHub text|done-when-outside|outside
+location-only|no|null|fleet-app-id|## Done when\n- [x] Description checklist\n  Evidence: observed outcome|description-done|location
 ROWS
 
 # Reported Linear callers select boxes under level-three or hyphenated
