@@ -159,7 +159,7 @@ fn run_selector_hint(
     table_only: bool,
     json: bool,
 ) -> CliResult {
-    let request = ModelRequest::parse(model)?;
+    let request = ModelRequest::parse_selector_hint(model, harness)?;
     let overrides = if table_only || request.class().is_none() {
         BTreeMap::new()
     } else {

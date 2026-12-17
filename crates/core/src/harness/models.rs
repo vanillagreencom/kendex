@@ -34,6 +34,8 @@ pub struct ClassRow {
     pub legacy: &'static str,
     /// Native Claude family, absent when policy excludes it.
     pub claude: Option<&'static str>,
+    /// Preferred Claude version in the provider's dotted spelling.
+    pub claude_version: &'static str,
     /// GPT family grammar suffix.
     pub gpt: &'static str,
     /// Preferred release, not access evidence.
@@ -47,6 +49,7 @@ pub const TIERS: [ClassRow; 4] = [
         name: "top",
         legacy: "fable",
         claude: Some("fable"),
+        claude_version: "5.1",
         gpt: "astra",
         preferred: "gpt-6.3-astra",
     },
@@ -55,6 +58,7 @@ pub const TIERS: [ClassRow; 4] = [
         name: "standard",
         legacy: "opus",
         claude: Some("opus"),
+        claude_version: "5.5",
         gpt: "sol",
         preferred: "gpt-6.2-sol",
     },
@@ -63,6 +67,7 @@ pub const TIERS: [ClassRow; 4] = [
         name: "light",
         legacy: "sonnet",
         claude: Some("sonnet"),
+        claude_version: "5.5",
         gpt: "luna",
         preferred: "gpt-6-luna",
     },
@@ -71,6 +76,7 @@ pub const TIERS: [ClassRow; 4] = [
         name: "fast",
         legacy: "haiku",
         claude: Some("haiku"),
+        claude_version: "5.5",
         gpt: "terra",
         preferred: "gpt-6.1-terra",
     },
@@ -154,6 +160,18 @@ impl ModelRequest {
         Ok(Self::Exact {
             selector: value.into(),
         })
+    }
+    /// Parse an explicit selector hint, including qualified Copilot class names.
+    pub fn parse_selector_hint(value: &str, harness: HarnessId) -> Result<Self, String> {
+        let request = Self::parse(value)?;
+        if harness == HarnessId::Copilot
+            && let Self::Exact { selector } = &request
+            && let Some(name) = selector.strip_prefix("copilot:")
+            && let Some(row) = TIERS.iter().find(|row| name.eq_ignore_ascii_case(row.name))
+        {
+            return Ok(Self::Class { class: row.class });
+        }
+        Ok(request)
     }
     /// Original launch spelling for diagnostic data.
     pub fn selector(&self) -> String {
@@ -410,8 +428,18 @@ pub fn resolve_model(
             };
         }
     }
+    let projected = match context {
+        ResolutionContext::ExplicitSelectorHint(harness) => family_selector(harness, request),
+        ResolutionContext::Runtime(runtime) if runtime.harness == HarnessId::Pi => {
+            family_selector(HarnessId::Pi, request)
+        }
+        ResolutionContext::Render(..)
+        | ResolutionContext::SelectorHint(_)
+        | ResolutionContext::ManagedClaudeLaunch
+        | ResolutionContext::Runtime(_) => None,
+    };
     let mut diagnostics = Vec::new();
-    if matches!(request, ModelRequest::Exact { .. }) {
+    if projected.is_none() && matches!(request, ModelRequest::Exact { .. }) {
         diagnostics.push(diagnostic("old-id"));
     }
     match context {
@@ -434,7 +462,7 @@ pub fn resolve_model(
             }
         }
         ResolutionContext::ExplicitSelectorHint(harness) => {
-            explicit_selector_hint(request, harness, overrides, diagnostics)
+            explicit_selector_hint(request, projected, harness, overrides, diagnostics)
         }
         ResolutionContext::ManagedClaudeLaunch => {
             diagnostics.push(diagnostic("render-only"));
@@ -463,18 +491,48 @@ pub fn resolve_model(
             }
         }
         ResolutionContext::Runtime(context) => {
-            evidence::resolve(request, context, overrides, diagnostics)
+            evidence::resolve(request, projected, context, overrides, diagnostics)
         }
+    }
+}
+
+fn family_selector(harness: HarnessId, request: &ModelRequest) -> Option<String> {
+    match (harness, request) {
+        (HarnessId::Copilot, ModelRequest::Exact { selector }) => {
+            let family = selector.strip_prefix("copilot:")?;
+            let row = TIERS.iter().find(|row| row.claude == Some(family))?;
+            Some(format!("claude-{family}-{}", row.claude_version))
+        }
+        (HarnessId::Pi, ModelRequest::NativeFamily { provider, family })
+            if provider == "anthropic" =>
+        {
+            let row = TIERS.iter().find(|row| row.claude == Some(family))?;
+            let version = row.claude_version.replace('.', "-");
+            Some(format!("{provider}/claude-{family}-{version}"))
+        }
+        (HarnessId::Pi, ModelRequest::Exact { selector }) => {
+            let family = selector.strip_prefix("github-copilot/")?;
+            let row = TIERS.iter().find(|row| row.gpt == family)?;
+            Some(format!("github-copilot/{}", row.preferred))
+        }
+        _ => None,
     }
 }
 
 fn explicit_selector_hint(
     request: &ModelRequest,
+    projected: Option<String>,
     harness: HarnessId,
     overrides: &BTreeMap<String, String>,
     mut diagnostics: Vec<Diagnostic>,
 ) -> ModelResolution {
     diagnostics.push(diagnostic("render-only"));
+    if let Some(native_selector) = projected {
+        return ModelResolution::NativeAlias {
+            native_selector,
+            diagnostics,
+        };
+    }
     let Some(class) = request.class() else {
         return render(request, harness, &BTreeMap::new(), diagnostics);
     };

@@ -465,6 +465,7 @@ fn select(
 }
 fn resolve_explicit(
     request: &ModelRequest,
+    member_request: &ModelRequest,
     context: &RuntimeContext,
     source: &str,
     candidates: &[&AvailableModel],
@@ -472,7 +473,9 @@ fn resolve_explicit(
 ) -> ModelResolution {
     let mut members: Vec<_> = candidates
         .iter()
-        .filter_map(|model| requested_member(request, model).map(|release| (*model, release)))
+        .filter_map(|model| {
+            requested_member(member_request, model).map(|release| (*model, release))
+        })
         .collect();
     members.sort_by(|(a, ar), (b, br)| {
         br.cmp(ar)
@@ -482,7 +485,7 @@ fn resolve_explicit(
     if let Some((model, _)) = members.first() {
         return select(request, context, model, None, source, diagnostics);
     }
-    if let Some(rejection) = rejected_member(context, request) {
+    if let Some(rejection) = rejected_member(context, member_request) {
         return refused_by_policy(diagnostics, rejection);
     }
     ModelResolution::Refused {
@@ -492,6 +495,7 @@ fn resolve_explicit(
 }
 pub(super) fn resolve(
     request: &ModelRequest,
+    projected: Option<String>,
     context: &RuntimeContext,
     overrides: &BTreeMap<String, String>,
     mut diagnostics: Vec<Diagnostic>,
@@ -515,8 +519,11 @@ pub(super) fn resolve(
     if matches!(
         request,
         ModelRequest::Exact { .. } | ModelRequest::NativeFamily { .. }
-    ) && let Some(rejection) = context.rejection_for(&request.selector())
-    {
+    ) && let Some(rejection) = context.rejection_for(&request.selector()).or_else(|| {
+        projected
+            .as_deref()
+            .and_then(|selector| context.rejection_for(selector))
+    }) {
         return refused_by_policy(diagnostics, rejection);
     }
     let request = if let ModelRequest::Exact { selector } = request
@@ -565,7 +572,15 @@ pub(super) fn resolve(
         .collect();
     match request {
         ModelRequest::Exact { .. } | ModelRequest::NativeFamily { .. } => {
-            return resolve_explicit(request, context, source, &candidates, diagnostics);
+            let projected = projected.map(|selector| ModelRequest::Exact { selector });
+            return resolve_explicit(
+                request,
+                projected.as_ref().unwrap_or(request),
+                context,
+                source,
+                &candidates,
+                diagnostics,
+            );
         }
         ModelRequest::Inherit => unreachable!("inherit already returned"),
         ModelRequest::Class { .. } => {

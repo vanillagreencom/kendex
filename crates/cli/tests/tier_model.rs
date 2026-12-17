@@ -139,6 +139,86 @@ const CLAUDE_MANAGED_WORD_CASES: &[(&str, Option<&str>, &str, &str, &str, &str, 
 ];
 
 #[test]
+fn selector_hint_returns_preferred_release_for_direct_families() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = rooted(&tmp);
+    for (harness, model, expected) in [
+        ("copilot", "copilot:opus", "claude-opus-5.5"),
+        ("pi", "anthropic/opus", "anthropic/claude-opus-5-5"),
+        ("pi", "github-copilot/sol", "github-copilot/gpt-6.2-sol"),
+        (
+            "pi",
+            "anthropic/claude-opus-5-5",
+            "anthropic/claude-opus-5-5",
+        ),
+        ("pi", "pi-claude/opus", "pi-claude/opus"),
+    ] {
+        let output = invoke(
+            &home,
+            &[
+                "tier-model",
+                harness,
+                "--model",
+                model,
+                "--selector-hint",
+                "--json",
+            ],
+            None,
+        );
+        assert!(output.status.success(), "{model}");
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["protocol"], "model-resolution-v1");
+        assert_eq!(response["resolution"]["tag"], "native-alias");
+        assert_eq!(
+            response["resolution"]["native_selector"], expected,
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn copilot_class_hints_keep_the_reviewer_protocol_and_project_override() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = rooted(&tmp);
+    let project = home.join("consumer");
+    std::fs::create_dir_all(project.join(".github")).unwrap();
+    std::fs::write(
+        project.join("kendex.toml"),
+        "schema = 8\n[model-classes]\nstandard = \"github-copilot/gpt-6.1-sol\"\n",
+    )
+    .unwrap();
+    for model in ["opus", "copilot:standard"] {
+        let output = invoke_at(
+            &home,
+            &project,
+            &[
+                "tier-model",
+                "copilot",
+                "--model",
+                model,
+                "--selector-hint",
+                "--json",
+            ],
+            None,
+            None,
+        );
+        assert!(output.status.success(), "{model}");
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["protocol"], "model-resolution-v1");
+        assert_eq!(
+            response["request"],
+            json!({"tag": "class", "class": "standard"}),
+            "{model}"
+        );
+        assert_eq!(response["resolution"]["tag"], "native-alias");
+        assert_eq!(
+            response["resolution"]["native_selector"], "gpt-6.1-sol",
+            "{model}"
+        );
+    }
+}
+
+#[test]
 fn claude_managed_words_apply_overrides_without_runtime_evidence() {
     let tmp = tempfile::tempdir().unwrap();
     let home = rooted(&tmp);

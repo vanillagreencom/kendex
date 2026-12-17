@@ -508,8 +508,10 @@ fn newest_family_numeric_snapshot_and_suffix_rules() {
                 model.native_selector = Some(format!("anthropic/{}", model.id));
             }
         }
+        let mut direct_claude = context.clone();
+        direct_claude.harness = HarnessId::Claude;
         assert_eq!(
-            selected(resolve("anthropic/sonnet", &context))
+            selected(resolve("anthropic/sonnet", &direct_claude))
                 .concrete_id
                 .as_deref(),
             Some(expected)
@@ -522,6 +524,71 @@ fn newest_family_numeric_snapshot_and_suffix_rules() {
         assert_eq!(selection.effective_class, Some(ModelClass::Light));
     }
 }
+#[test]
+fn pi_direct_families_require_the_table_release_and_its_capacity() {
+    for (provider, family, preferred, other) in [
+        ("anthropic", "opus", "claude-opus-5-5", "claude-opus-5-6"),
+        ("github-copilot", "sol", "gpt-6.2-sol", "gpt-6.3-sol"),
+    ] {
+        let request = format!("{provider}/{family}");
+        let preferred_selector = format!("{provider}/{preferred}");
+        let other_selector = format!("{provider}/{other}");
+        let mut account = context(provider, &[other, preferred]);
+        assert_eq!(
+            selected(resolve(&request, &account)).native_selector,
+            preferred_selector
+        );
+        assert_eq!(
+            selected(resolve(&other_selector, &account)).native_selector,
+            other_selector
+        );
+
+        account.capacity.retain(|evidence| {
+            matches!(evidence, ModelCapacityEvidence::Known { selector, .. } if selector == &other_selector)
+        });
+        let result = resolve(&request, &account);
+        assert!(
+            result
+                .diagnostics()
+                .iter()
+                .any(|d| d.code == "model-capacity-unknown")
+        );
+        assert!(
+            matches!(result, ModelResolution::HarnessDefault { request: raw, .. } if raw.selector() == request)
+        );
+
+        let missing = context(provider, &[other]);
+        assert!(matches!(
+            resolve(&request, &missing),
+            ModelResolution::Refused { code, .. } if code == "model-unavailable"
+        ));
+    }
+}
+
+#[test]
+fn pi_direct_family_and_table_release_refusals_precede_model_list_fallback() {
+    let request = "anthropic/opus";
+    let preferred = "anthropic/claude-opus-5-5";
+    let mut account = context("anthropic", &[]);
+    account.models = ModelListEvidence::Unsupported {
+        source: "fixture:no-interface".into(),
+    };
+    for rejected in [request, preferred] {
+        account.rejected = vec![rejected.into()];
+        let result = resolve(request, &account);
+        assert!(
+            result
+                .diagnostics()
+                .iter()
+                .any(|d| d.code == "model-rejected"),
+            "{rejected}"
+        );
+        assert!(
+            matches!(result, ModelResolution::Refused { code, .. } if code == "model-unavailable")
+        );
+    }
+}
+
 #[test]
 fn unknown_access_and_empty_inventory_keep_native_default_without_invention() {
     let evidence = [
