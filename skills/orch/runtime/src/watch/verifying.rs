@@ -1863,7 +1863,6 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
         let prior = tick.baseline.get(DEADLINE_ROW, &item.id);
         match judged {
             Item::Invalid { evidence } => {
-                all_lines.push(invalid_line(&item.id, &invalid_checklist_cause(&evidence)));
                 held.insert(item.id.clone());
                 match close_out_owns_boxes(
                     issue.is_none().then_some(&evidence),
@@ -1878,19 +1877,22 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                     &ctx.settings.roots.project,
                     tick.wall,
                 ) {
-                    Ok(true) => continue,
+                    Ok(true) => {
+                        all_lines.push(invalid_line(&item.id, "lane-close-out-owns-boxes"));
+                        continue;
+                    }
                     // The unread close-out holds this item's row alone: the
                     // pass judges the other items and the next pass reads again.
                     Err(cause) => {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "verifying-close-out-unread issue={} cause={cause}",
-                            item.id
-                        );
+                        const KEY: &str = "verifying-close-out-unread";
+                        all_lines.push(invalid_line(&item.id, &format!("{KEY} {cause}")));
+                        let _ =
+                            writeln!(std::io::stderr(), "{KEY} issue={} cause={cause}", item.id);
                         continue;
                     }
                     Ok(false) => {}
                 }
+                all_lines.push(invalid_line(&item.id, &invalid_checklist_cause(&evidence)));
                 say_invalid(
                     &item.id,
                     &format!("verifying-invalid issue={}\n{evidence}", item.id),
@@ -2112,6 +2114,13 @@ mod tests {
     fn invalid_comment_checklist_stays_on_heartbeats_until_corrected_or_removed() {
         use serde_json::json;
 
+        enum Input {
+            Comment(&'static str),
+            CommentRefused,
+            ParserRefused,
+            Departed,
+        }
+
         const ID: &str = "KEN-1";
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -2130,15 +2139,7 @@ mod tests {
         let cli = &settings.reads.tracker_cli;
         std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
         let parser = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../linear/scripts/linear.sh");
-        let comments = root.join("comments.json");
-        crate::write_executable(
-            cli,
-            format!(
-                "#!/bin/sh\ncase \"$1 $2\" in\n'comments bulk-list') cat '{}' ;;\n'done-when parse') exec '{}' \"$@\" ;;\n*) exit 1 ;;\nesac\n",
-                comments.display(),
-                parser.display()
-            ),
-        );
+        let parse = format!("exec '{}' \"$@\"", parser.display());
         let fleet = agent_runtime::record::fleet_path(&root);
         let ctx = Context {
             settings,
@@ -2157,28 +2158,57 @@ mod tests {
         let mut baseline = Baseline::default();
         let now = clock::Clock::now(&clock::SystemClock);
         let wall = clock::epoch_secs("2026-12-13T14:30:00Z").unwrap();
-        for (offset, (trigger, invalid, events)) in [
-            (Some("someday"), true, 1),
-            (Some("someday"), true, 0),
-            (Some("2026-12-13T15:00:00Z"), false, 0),
-            (Some("someday"), true, 1),
-            (None, false, 0),
+        let invalid_metadata = Some((INVALID_TEXT, "post-merge-fields"));
+        for (offset, (input, expected_cause, events)) in [
+            (Input::Comment("someday"), invalid_metadata, 1),
+            (Input::Comment("someday"), invalid_metadata, 0),
+            (Input::Comment("2026-12-13T15:00:00Z"), None, 0),
+            (
+                Input::CommentRefused,
+                Some(("verifying-checklist-unread ", "fixture-comment-refusal")),
+                0,
+            ),
+            (
+                Input::ParserRefused,
+                Some(("done-when parse exit=2: ", "fixture-parser-refusal")),
+                0,
+            ),
+            (Input::Comment("someday"), invalid_metadata, 1),
+            (Input::Departed, None, 0),
         ]
         .into_iter()
         .enumerate()
         {
-            if let Some(trigger) = trigger {
-                let body = format!(
-                    "Triage contract:\n\n## Done when\n\n- [ ] Post-merge: Notify downstream; Where: release thread; Why after merge: consumer rollout; Trigger: {trigger}; Deadline: +1h"
-                );
-                std::fs::write(
-                    &comments,
-                    json!({ID: [{"id": "base", "user_id": "owner", "bot_actor_id": null, "created_at": "2026-12-13T13:01:00Z", "body": body}]}).to_string(),
-                )
-                .unwrap();
-            }
+            let present = !matches!(input, Input::Departed);
+            let (comments_reply, parser_reply) = match input {
+                Input::Comment(trigger) => {
+                    let body = format!(
+                        "Triage contract:\n\n## Done when\n\n- [ ] Post-merge: Notify downstream; Where: release thread; Why after merge: consumer rollout; Trigger: {trigger}; Deadline: +1h"
+                    );
+                    let comments = json!({ID: [{"id": "base", "user_id": "owner", "bot_actor_id": null, "created_at": "2026-12-13T13:01:00Z", "body": body}]});
+                    (
+                        format!("cat <<'COMMENTS'\n{comments}\nCOMMENTS\n"),
+                        parse.as_str(),
+                    )
+                }
+                Input::CommentRefused => (
+                    "printf 'fixture-comment-refusal\\n' >&2; exit 2".to_owned(),
+                    parse.as_str(),
+                ),
+                Input::ParserRefused => (
+                    "exit 1".to_owned(),
+                    "printf 'fixture-parser-refusal\\n' >&2; exit 2",
+                ),
+                Input::Departed => ("exit 1".to_owned(), "exit 1"),
+            };
+            crate::write_executable(
+                &ctx.settings.reads.tracker_cli,
+                format!(
+                    "#!/bin/sh\ncase \"$1 $2\" in\n'comments bulk-list') {comments_reply} ;;\n'done-when parse') {parser_reply} ;;\n*) exit 1 ;;\nesac\n"
+                ),
+            );
             ctx.shared.lock().unwrap().tracker = Some(crate::watch::tracker::TrackerInventory {
-                verifying: trigger.map(|_| item.clone()).into_iter().collect(),
+                verifying: present.then(|| item.clone()).into_iter().collect(),
                 ..Default::default()
             });
             let produced = run(
@@ -2194,14 +2224,18 @@ mod tests {
             )
             .unwrap();
             let lines = ctx.lines.lock().unwrap();
-            assert_eq!(lines.len(), usize::from(trigger.is_some()), "pass {offset}");
-            if invalid {
+            assert_eq!(lines.len(), usize::from(present), "pass {offset}");
+            if let Some((prefix, detail)) = expected_cause {
                 let cause = lines[0]
                     .strip_prefix("verifying KEN-1 invalid cause=")
                     .unwrap();
-                assert!(cause.contains("post-merge-fields") && !cause.contains('\n'));
+                assert!(
+                    cause.starts_with(prefix) && cause.contains(detail),
+                    "{cause}"
+                );
+                assert!(!cause.contains('\n'), "{cause}");
                 assert!(!cause.contains("Notify downstream"), "{cause}");
-            } else if trigger.is_some() {
+            } else if present {
                 assert!(lines[0].starts_with("verifying KEN-1 box=1 "));
                 assert!(lines[0].ends_with(" checklist=comment"));
             }
@@ -2295,8 +2329,10 @@ mod tests {
             ..Default::default()
         };
         let prior = github::Inventory::default();
-        for (case, github, inventory, merge, auth, events) in [
-            ("older", Some(TRACKER - 59), &prior, None, false, 0),
+        let owned = "lane-close-out-owns-boxes";
+        let invalid = format!("{INVALID_TEXT} unmet_branch_boxes=[1]");
+        for (case, github, inventory, merge, auth, events, cause) in [
+            ("older", Some(TRACKER - 59), &prior, None, false, 0, owned),
             (
                 "older with a merge before the attempt",
                 Some(TRACKER - 59),
@@ -2304,6 +2340,7 @@ mod tests {
                 Some(TRACKER - 61),
                 false,
                 0,
+                owned,
             ),
             (
                 "same second, order unknown",
@@ -2312,8 +2349,9 @@ mod tests {
                 None,
                 false,
                 0,
+                owned,
             ),
-            ("no GitHub pass", None, &prior, None, false, 0),
+            ("no GitHub pass", None, &prior, None, false, 0, owned),
             (
                 "newer but merge history unread",
                 Some(TRACKER + 1),
@@ -2321,6 +2359,7 @@ mod tests {
                 None,
                 false,
                 0,
+                "verifying-close-out-unread merge-history-unread",
             ),
             (
                 "newer but sign-in failed",
@@ -2329,6 +2368,7 @@ mod tests {
                 None,
                 true,
                 0,
+                owned,
             ),
             (
                 "newer",
@@ -2337,6 +2377,7 @@ mod tests {
                 None,
                 false,
                 1,
+                invalid.as_str(),
             ),
         ] {
             ctx.shared.lock().unwrap().github = Some(inventory.clone());
@@ -2369,6 +2410,11 @@ mod tests {
                 clock: &clock::SystemClock,
             };
             let produced = run(&ctx, &tick, &fleet).unwrap();
+            assert_eq!(
+                *ctx.lines.lock().unwrap(),
+                [format!("verifying {ID} invalid cause={cause}")],
+                "{case}"
+            );
             assert_eq!(
                 produced
                     .events
