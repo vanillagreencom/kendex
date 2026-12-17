@@ -223,6 +223,36 @@ fn say_invalid(id: &str, words: &str) {
     );
 }
 
+fn invalid_line(id: &str, cause: &str) -> String {
+    format!("verifying {id} invalid cause={}", one_line(cause))
+}
+
+fn invalid_checklist_cause(evidence: &str) -> String {
+    let Ok(parsed) = serde_json::from_str::<Parsed>(evidence) else {
+        // The repository rule already returns a one-line cause.
+        return evidence.to_owned();
+    };
+    // The full reply includes the issue's text. Keep the heartbeat to the
+    // parser's diagnostic fields and leave the full reply on stderr.
+    let mut cause = INVALID_TEXT.to_owned();
+    if !parsed.errors.is_empty() {
+        cause.push_str(&format!(" errors={}", Value::Array(parsed.errors)));
+    }
+    if !parsed.unmet_branch_boxes.is_empty() {
+        cause.push_str(&format!(
+            " unmet_branch_boxes={:?}",
+            parsed.unmet_branch_boxes
+        ));
+    }
+    if !parsed.missing_evidence_boxes.is_empty() {
+        cause.push_str(&format!(
+            " missing_evidence_boxes={:?}",
+            parsed.missing_evidence_boxes
+        ));
+    }
+    cause
+}
+
 // --- the parser's reply ----------------------------------------------------------
 
 /// `linear done-when parse`'s checklist (`done_when_parse`): the fields the
@@ -1833,6 +1863,7 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
         let prior = tick.baseline.get(DEADLINE_ROW, &item.id);
         match judged {
             Item::Invalid { evidence } => {
+                all_lines.push(invalid_line(&item.id, &invalid_checklist_cause(&evidence)));
                 held.insert(item.id.clone());
                 match close_out_owns_boxes(
                     issue.is_none().then_some(&evidence),
@@ -1864,8 +1895,8 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                     &item.id,
                     &format!("verifying-invalid issue={}\n{evidence}", item.id),
                 );
-                // The row stands while the item reads invalid, so a stuck
-                // item is named once, not on every pass.
+                // The baseline row deduplicates the event. The heartbeat's
+                // line comes from the current judgement on every pass.
                 if prior != Some(INVALID_ROW) {
                     produced.events.push(Event::VerifyingInvalid {
                         id: item.id.clone(),
@@ -1878,12 +1909,14 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                 }
             }
             Item::Unparsed { cause } => {
+                all_lines.push(invalid_line(&item.id, &cause));
                 say_invalid(&item.id, &cause);
                 if prior.is_some_and(|row| row.starts_with("box=")) {
                     held.insert(item.id.clone());
                 }
             }
             Item::Unread { key, cause } => {
+                all_lines.push(invalid_line(&item.id, &format!("{key} {cause}")));
                 let words = format!("{key} issue={} {cause}", item.id);
                 if key == "verifying-checklist-unread" {
                     let _ = writeln!(std::io::stderr(), "{words}");
@@ -2070,6 +2103,122 @@ mod triage_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "writes the tracker fixture and supplies the verification duty's instant"
+    )]
+    fn invalid_comment_checklist_stays_on_heartbeats_until_corrected_or_removed() {
+        use serde_json::json;
+
+        const ID: &str = "KEN-1";
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let settings = crate::settings::load(
+            &agent_runtime::settings::Roots {
+                project: root.clone(),
+                common: root.clone(),
+            },
+            &[],
+            &crate::settings::Flags {
+                state_dir: Some(root.clone()),
+                private_env: true,
+            },
+        )
+        .unwrap();
+        let cli = &settings.reads.tracker_cli;
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        let parser = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../linear/scripts/linear.sh");
+        let comments = root.join("comments.json");
+        crate::write_executable(
+            cli,
+            format!(
+                "#!/bin/sh\ncase \"$1 $2\" in\n'comments bulk-list') cat '{}' ;;\n'done-when parse') exec '{}' \"$@\" ;;\n*) exit 1 ;;\nesac\n",
+                comments.display(),
+                parser.display()
+            ),
+        );
+        let fleet = agent_runtime::record::fleet_path(&root);
+        let ctx = Context {
+            settings,
+            gh: root.join("gh"),
+            shared: Shared::default(),
+            lines: Lines::default(),
+        };
+        let item = VerifyingItem {
+            id: ID.to_owned(),
+            description: "Synced GitHub issue description".to_owned(),
+            created_at: "2026-12-13T13:00:00Z".to_owned(),
+            priority: String::new(),
+            container: false,
+            blocked_by_open: vec![],
+        };
+        let mut baseline = Baseline::default();
+        let now = clock::Clock::now(&clock::SystemClock);
+        let wall = clock::epoch_secs("2026-12-13T14:30:00Z").unwrap();
+        for (offset, (trigger, invalid, events)) in [
+            (Some("someday"), true, 1),
+            (Some("someday"), true, 0),
+            (Some("2026-12-13T15:00:00Z"), false, 0),
+            (Some("someday"), true, 1),
+            (None, false, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(trigger) = trigger {
+                let body = format!(
+                    "Triage contract:\n\n## Done when\n\n- [ ] Post-merge: Notify downstream; Where: release thread; Why after merge: consumer rollout; Trigger: {trigger}; Deadline: +1h"
+                );
+                std::fs::write(
+                    &comments,
+                    json!({ID: [{"id": "base", "user_id": "owner", "bot_actor_id": null, "created_at": "2026-12-13T13:01:00Z", "body": body}]}).to_string(),
+                )
+                .unwrap();
+            }
+            ctx.shared.lock().unwrap().tracker = Some(crate::watch::tracker::TrackerInventory {
+                verifying: trigger.map(|_| item.clone()).into_iter().collect(),
+                ..Default::default()
+            });
+            let produced = run(
+                &ctx,
+                &Tick {
+                    duty: Duty::Verification,
+                    now: now + Duration::from_secs(offset as u64),
+                    wall: wall + offset as u64,
+                    baseline: &baseline,
+                    clock: &clock::SystemClock,
+                },
+                &fleet,
+            )
+            .unwrap();
+            let lines = ctx.lines.lock().unwrap();
+            assert_eq!(lines.len(), usize::from(trigger.is_some()), "pass {offset}");
+            if invalid {
+                let cause = lines[0]
+                    .strip_prefix("verifying KEN-1 invalid cause=")
+                    .unwrap();
+                assert!(cause.contains("post-merge-fields") && !cause.contains('\n'));
+                assert!(!cause.contains("Notify downstream"), "{cause}");
+            } else if trigger.is_some() {
+                assert!(lines[0].starts_with("verifying KEN-1 box=1 "));
+                assert!(lines[0].ends_with(" checklist=comment"));
+            }
+            assert_eq!(
+                produced
+                    .events
+                    .iter()
+                    .filter(|event| matches!(event, Event::VerifyingInvalid { id } if id == ID))
+                    .count(),
+                events,
+                "pass {offset}"
+            );
+            for change in produced.changes {
+                baseline.apply(change);
+            }
+        }
+    }
 
     #[test]
     #[allow(
