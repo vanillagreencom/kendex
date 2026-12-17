@@ -523,6 +523,15 @@ fn newest_family_numeric_snapshot_and_suffix_rules() {
     }
 }
 #[test]
+fn pi_direct_anthropic_family_selects_a_served_release_without_the_table_release() {
+    let account = context("anthropic", &["claude-sonnet-5"]);
+    assert_eq!(
+        selected(resolve("anthropic/sonnet", &account)).native_selector,
+        "anthropic/claude-sonnet-5"
+    );
+}
+
+#[test]
 fn unknown_access_and_empty_inventory_keep_native_default_without_invention() {
     let evidence = [
         ModelListEvidence::Unsupported {
