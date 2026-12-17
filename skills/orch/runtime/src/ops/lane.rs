@@ -1343,7 +1343,7 @@ fn room(
             account,
             harness,
             model: r.model.as_deref().filter(|_| !class),
-            host: r.host.as_deref(),
+            host: Some(r.host().unwrap_or("local")),
             naming: if r.judge_account {
                 Naming::Person
             } else {

@@ -11768,9 +11768,9 @@ fn a_provider_stop_past_the_patience_moves_the_lane_to_another_provider() {
     let pi_stop = r#"{"harness":"pi","event":"Stop","stop_reason":"error","working_agents":0}"#;
     let codex = chosen(Harness::Codex, "gpt-6.2-sol", "high", "/home/me/.acodex");
     let classed = Chosen {
-        entry: "codex:top:high".to_owned(),
-        class: Some("top".to_owned()),
-        launch_class: Some("top".to_owned()),
+        entry: "codex:standard:high".to_owned(),
+        class: Some(CLASS.to_owned()),
+        launch_class: Some(CLASS.to_owned()),
         ..codex.clone()
     };
     let rows = [
@@ -11795,7 +11795,7 @@ fn a_provider_stop_past_the_patience_moves_the_lane_to_another_provider() {
             stop: claude_stop,
             session: true,
             walk: Ok(Some(classed)),
-            then: Then::Moved("codex", "/home/me/.acodex", "codex:top:high"),
+            then: Then::Moved("codex", "/home/me/.acodex", "codex:standard:high"),
             after: None,
         },
         Row {
@@ -12011,13 +12011,7 @@ exit 2
                     (&json!(harness), &json!(to), None),
                     "{case}: {request}"
                 );
-                let selector = match row.walk.as_ref().unwrap().as_ref().unwrap() {
-                    Chosen {
-                        launch_class: Some(_),
-                        ..
-                    } => CLASS,
-                    chosen => &chosen.model,
-                };
+                let selector = row.walk.as_ref().unwrap().as_ref().unwrap().launch_model();
                 assert_eq!(request["model"], selector, "{case}: {request}");
                 assert!(request.get("class").is_none(), "{case}: {request}");
                 assert!(request.get("class_reason").is_none(), "{case}: {request}");

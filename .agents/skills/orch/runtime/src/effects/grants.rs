@@ -52,10 +52,6 @@ const FLEET_TOKENS: &str = "fleet-worker";
 /// The token file's name in its repository's folder.
 const FLEET_TOKEN_FILE: &str = "token";
 
-/// The variable the github package's `kendex_github_lane_token` reads the
-/// token file's path from, before the `GH_TOKEN` the launch read.
-const LANE_GH_TOKEN_FILE_VAR: &str = "ORCH_LANE_GH_TOKEN_FILE";
-
 /// The Pi session bridge's folder: the lane's own, so its socket is out of
 /// every other lane's reach and the overseer's `pi-bridge` names it.
 const PI_BRIDGE_FOLDER: &str = "pi-bridge";
@@ -2853,7 +2849,7 @@ impl Granted {
         // read-only bind of its folder.
         if let Some(token) = &self.grants.gh_token {
             env.push((
-                LANE_GH_TOKEN_FILE_VAR.to_owned(),
+                agent_runtime::launch::LANE_GH_TOKEN_FILE_VAR.to_owned(),
                 token.display().to_string(),
             ));
         }

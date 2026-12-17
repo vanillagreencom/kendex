@@ -4,12 +4,14 @@ use super::{CliResult, answer};
 use clap::Args;
 use kendex_core::engine::{AgentModelRequest, agent_model_request};
 use kendex_core::env::Env;
+use kendex_core::error::CoreError;
 use kendex_core::harness::models::evidence::{
     PROTOCOL, ResolutionResponse, RuntimeContext, SelectorChange,
 };
 use kendex_core::harness::models::{
     ModelRequest, ModelResolution, ResolutionContext, TIERS, resolve_model,
 };
+use kendex_core::manifest::{MANIFEST_SCHEMA, manifest_path};
 use kendex_core::model::{HarnessId, Scope};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -69,23 +71,26 @@ pub fn run(env: &Env, args: TierModelArgs) -> CliResult {
     {
         return run_selector_hint(env, harness, model, args.table_only, args.json);
     }
-    let overrides = read_class_overrides(env)?;
+    let overrides = if args.launch {
+        None
+    } else {
+        Some(read_class_overrides(env)?)
+    };
     let mut unmanaged = false;
-    let managed_claude = harness == HarnessId::Claude && args.model.is_some();
     let request = if let Some(rank) = args.rank {
         let row = rank
             .checked_sub(1)
             .and_then(|i| TIERS.get(i))
             .ok_or_else(|| format!("rank {rank} is not on the class ladder (1-{})", TIERS.len()))?;
         ModelRequest::Class { class: row.class }
-    } else if let Some(identity) = args.agent {
+    } else if let Some(identity) = args.agent.as_deref() {
         if harness != HarnessId::Claude {
             return Err("--agent requires claude".into());
         }
         let cwd = env
             .cwd()
             .ok_or("native agent lookup requires a working directory")?;
-        match agent_model_request(env, cwd, harness, &identity) {
+        match agent_model_request(env, cwd, harness, identity) {
             Ok(AgentModelRequest::Managed { request, .. }) => request,
             Ok(AgentModelRequest::Unmanaged) => {
                 unmanaged = true;
@@ -97,18 +102,46 @@ pub fn run(env: &Env, args: TierModelArgs) -> CliResult {
                     code: "agent-request-unreadable".into(),
                     diagnostics: vec![kendex_core::harness::models::Diagnostic {
                         code: "agent-request-unreadable".into(),
-                        source: Some(identity),
+                        source: Some(identity.to_owned()),
                         cause: Some(cause),
                     }],
                 };
                 return emit(harness, request, resolution, None, args.json);
             }
         }
-    } else if let Some(model) = args.model {
-        ModelRequest::parse(&model)?
+    } else if let Some(model) = args.model.as_deref() {
+        ModelRequest::parse(model)?
     } else {
         return Err("supply a rank, --model or --agent".into());
     };
+    let overrides = match overrides.map_or_else(|| read_class_overrides(env), Ok) {
+        Err(CoreError::SchemaTooNew { path, found }) if args.launch => {
+            let scope = if path == manifest_path(env, &Scope::Global) {
+                "personal"
+            } else {
+                "project"
+            };
+            return emit(
+                harness,
+                request,
+                manifest_schema_refusal(scope, found),
+                None,
+                args.json,
+            );
+        }
+        answer => answer?,
+    };
+    resolve_request(env, args, harness, request, overrides, unmanaged)
+}
+
+fn resolve_request(
+    env: &Env,
+    args: TierModelArgs,
+    harness: HarnessId,
+    request: ModelRequest,
+    overrides: BTreeMap<String, String>,
+    unmanaged: bool,
+) -> CliResult {
     let runtime_text = match args.runtime_context_json {
         Some(text) => Some(text),
         None if args.runtime_context_stdin => {
@@ -147,7 +180,7 @@ pub fn run(env: &Env, args: TierModelArgs) -> CliResult {
             ResolutionContext::SelectorHint(harness),
             &overrides,
         )
-    } else if managed_claude && !args.launch {
+    } else if harness == HarnessId::Claude && args.model.is_some() && !args.launch {
         resolve_model(&request, ResolutionContext::ManagedClaudeLaunch, &overrides)
     } else {
         return Err(
@@ -197,6 +230,20 @@ fn read_class_overrides(env: &Env) -> kendex_core::error::Result<BTreeMap<String
         kendex_core::manifest::load_current(&kendex_core::manifest::manifest_path(env, &scope))?
             .unwrap_or_default();
     kendex_core::manifest::model_class_overrides(env, &scope, &manifest)
+}
+
+fn manifest_schema_refusal(scope: &str, found: i64) -> ModelResolution {
+    let code = "manifest-schema-too-new";
+    ModelResolution::Refused {
+        code: code.into(),
+        diagnostics: vec![kendex_core::harness::models::Diagnostic {
+            code: code.into(),
+            source: Some(format!("{scope} manifest")),
+            cause: Some(format!(
+                "schema {found} requires a newer kendex (current schema {MANIFEST_SCHEMA})"
+            )),
+        }],
+    }
 }
 
 fn run_selector_hint(

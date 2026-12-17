@@ -113,14 +113,14 @@ A transition refusal exits 1 with `ok: false` and records nothing. Fix what the 
 - `launch-class-mismatch`: use the admitted class in `model`, or name an exact model ID.
 - `launch-model-missing`, `launch-effort-missing`: name the model and effort the account was judged on.
 - `permission-unrepresentable`: name a spelling the harness takes, or leave `permission` out to run the `AGENT_RUNTIME_LAUNCH_PERMISSION` posture.
-- `account-spent`, `account-walled`, `account-reserved`, `account-retired`, `account-unmeasured`, `account-excluded`, `account-unjudged`: read the answer as § No lane has room does. Then choose another account, never the same one, through [lane-launch.md § Lane directive](lane-launch.md#lane-directive) step 3.
+- `account-spent`, `account-walled`, `account-reserved`, `account-retired`, `account-unmeasured`, `account-excluded`, `account-unjudged` at this gate: read the answer as § No lane has room does and choose another account through [lane-launch.md § Lane directive](lane-launch.md#lane-directive) step 3. For an explicit class, this gate checks named account standing. The selected model's room is checked after preparation starts.
 - `cap-reached`: § Caps.
 
-### While preparing a class launch
+### After the lane is recorded preparing
 
-Named account standing is checked before local inventory or hosted account provisioning. With a kendex engine that supports `tier-model --launch`, preparation uses the Codex or Copilot inventory from the selected account. A hosted launch uses the provider's account-bound `read-prefix` where it is available. An exact ID or a compatible project override takes precedence. Otherwise the newest eligible release in the requested family is selected. An unread inventory uses the class table's preferred release. A complete list without an eligible release refuses the launch. An older engine with `--selector-hint` uses its compatible hint. Engines with neither option cannot resolve an explicit class launch.
+Preparation passes an exact model ID to the harness. For an explicit class, a kendex engine that supports `tier-model --launch` uses a compatible project override first. Otherwise it selects the newest eligible release in the requested family from the selected account's supported inventory. A complete list without an eligible release refuses the launch. An unread list, including an unverified Codex gateway list or an absent hosted `read-prefix`, uses the class table's preferred release when no override applies. An older engine with `--selector-hint` uses its compatible hint.
 
-The runtime checks account room for the selected ID before opening the harness. A confirmed start records the concrete ID in the lane's `model`. Once the runtime attempts a start, the launch intent keeps `attempted_model.selector` through pending and failed outcomes. Use that ID and the recorded failure cause to judge a fresh launch or name an exact pin.
+A discovery or model-room refusal settles the preparing intent as `failed` before writing `attempted_model.selector`. Read `intent.observation.cause` and any `detail` for the refusal. When startup reaches the attempt write, the intent keeps `attempted_model.selector` through pending and failed outcomes. Use it with the failure cause to judge a fresh launch. A confirmed start records the concrete ID in the lane's `model`.
 
 ### A joined launch
 

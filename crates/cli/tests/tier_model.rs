@@ -289,7 +289,7 @@ fn explicit_launch_uses_the_prepared_codex_list_and_keeps_pins() {
         r#"#!/bin/sh
 test "$PWD" = "${0%/*}/consumer" || exit 8
 case "$3" in
-  named-seat|custom-seat) ;;
+  named-seat|custom-seat|redirected-seat) ;;
   unread-seat) printf '%s\n' 'Permission denied (fixture-credential)' >&2; exit 255 ;;
   *) exit 8 ;;
 esac
@@ -299,12 +299,17 @@ IFS= read -r request || exit 8
 IFS= read -r request || exit 8
 case "$request" in *'"method":"modelProvider/list"'*) ;; *) exit 8;; esac
 provider=openai
+base=null
 if [ "$3" = custom-seat ]; then provider=custom; fi
-printf '{"id":1,"result":{"defaultProviderId":"%s"}}\n' "$provider"
-IFS= read -r request || exit 8
+if [ "$3" = redirected-seat ]; then base='"https://gateway.invalid"'; fi
+printf '{"id":1,"result":{"defaultProviderId":"%s","providers":[{"id":"%s","baseUrl":%s}]}}\n' "$provider" "$provider" "$base"
+if ! IFS= read -r request; then
+  [ "$3" != named-seat ]
+  exit $?
+fi
 case "$request" in *'"method":"model/list"'*) ;; *) exit 8;; esac
 case "$request" in *'"modelProvider":"'"$provider"'"'*) ;; *) exit 8;; esac
-if [ "$provider" = custom ]; then
+if [ "$3" != named-seat ]; then
   printf '%s\n' '{"id":2,"result":{"data":[{"model":"openai/gpt-8-sol","isDefault":true}],"nextCursor":null}}'
   exit 0
 fi
@@ -346,8 +351,22 @@ printf '%s\n' '{"id":2,"result":{"data":[{"model":"gpt-6.2-sol","isDefault":true
             "standard",
             None,
             "custom-seat",
-            "selected",
-            "openai/gpt-8-sol",
+            "native-alias",
+            "gpt-6.2-sol",
+        ),
+        (
+            "standard",
+            None,
+            "redirected-seat",
+            "native-alias",
+            "gpt-6.2-sol",
+        ),
+        (
+            "standard",
+            Some("openai/gpt-6.1-sol"),
+            "custom-seat",
+            "native-alias",
+            "gpt-6.1-sol",
         ),
         (
             "gpt-8-astra",
@@ -402,9 +421,64 @@ printf '%s\n' '{"id":2,"result":{"data":[{"model":"gpt-6.2-sol","isDefault":true
             assert_eq!(resolution["diagnostics"][0]["code"], "model-list-failed");
             let cause = resolution["diagnostics"][0]["cause"].as_str().unwrap();
             assert!(cause.contains("255") && !cause.contains("fixture-credential"));
-        } else if seat == "custom-seat" {
-            assert_eq!(resolution["selection"]["provider"], "custom");
+        } else if matches!(seat, "custom-seat" | "redirected-seat") && override_value.is_none() {
+            assert_eq!(resolution["diagnostics"][0]["code"], "model-list-failed");
+            assert_eq!(
+                resolution["diagnostics"][0]["cause"],
+                "Codex cannot verify the served model list for its configured provider"
+            );
         }
+    }
+}
+
+#[test]
+fn launch_resolution_names_incompatible_project_and_personal_manifest_schemas() {
+    use kendex_core::{env::Env, manifest::MANIFEST_SCHEMA};
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = rooted(&tmp);
+    let project = home.join("consumer");
+    fs::create_dir(&project).unwrap();
+    let project_manifest = project.join("kendex.toml");
+    let personal_manifest = Env::host_rooted(&home).global_manifest_file();
+    fs::create_dir_all(personal_manifest.parent().unwrap()).unwrap();
+    let newer = MANIFEST_SCHEMA + 1;
+    for (path, scope) in [
+        (&project_manifest, "project manifest"),
+        (&personal_manifest, "personal manifest"),
+    ] {
+        fs::write(&project_manifest, format!("schema = {MANIFEST_SCHEMA}\n")).unwrap();
+        fs::write(path, format!("schema = {newer}\n")).unwrap();
+        let out = invoke_at(
+            &home,
+            &project,
+            &[
+                "tier-model",
+                "codex",
+                "--model",
+                "standard",
+                "--launch",
+                "--json",
+                "--runtime-context-json",
+                "{}",
+            ],
+            None,
+            None,
+        );
+        assert_eq!(out.status.code(), Some(1));
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["request"]["class"], "standard");
+        let resolution = &reply["resolution"];
+        assert_eq!(resolution["code"], "manifest-schema-too-new");
+        assert_eq!(resolution["diagnostics"][0]["source"], scope);
+        assert_eq!(
+            resolution["diagnostics"][0]["cause"],
+            format!("schema {newer} requires a newer kendex (current schema {MANIFEST_SCHEMA})")
+        );
+        let warning = reply["warning"].as_str().unwrap();
+        assert!(warning.contains(scope));
+        assert!(!warning.contains(path.to_str().unwrap()));
     }
 }
 #[test]

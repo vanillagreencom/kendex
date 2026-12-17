@@ -13730,6 +13730,50 @@ fn a_hosted_launch_with_an_invalid_claim_bound_writes_no_intent() {
 }
 
 #[test]
+fn a_retired_codex_class_account_is_refused_before_hosted_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let world = HostedLaunch::new(&server, dir.path(), json!({}));
+    let root = world.runner.state_dir();
+    let now = now_ms() / 1000;
+    let read = plant_accounts(
+        root,
+        &root.join("account-state"),
+        None,
+        &[json!({
+            "alias": "fixture-codex", "config_dir": "/fixture/.fixture-codex",
+            "harness": "codex", "status": "ok", "headroom_pct": 90,
+            "weekly_pct": 10, "resets": {"weekly": agent_runtime::clock::iso_utc(now + 36_000)},
+        })],
+        now,
+    );
+    let mut env: Vec<_> = read
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    env.push(("AGENT_RUNTIME_ACCOUNT_RETIRE", "fixture-codex=2000-01-01"));
+    let answers_file = world.scripts.join("lane-host.json");
+    let mut answers: Value =
+        serde_json::from_slice(&std::fs::read(&answers_file).unwrap()).unwrap();
+    answers["accounts"] = json!({"exit": 2});
+    std::fs::write(&answers_file, answers.to_string()).unwrap();
+    let mut request = world.request();
+    request["harness"] = json!("codex");
+    request["model"] = json!("standard");
+    request["account"] = json!(root.join("home/.fixture-codex"));
+    request["judge_account"] = json!(true);
+    let before = world.runner.fleet();
+    let out = world.runner.op_fleet_env(&request, &env);
+    assert_eq!(refused_by(&out), "account-retired", "{}", stderr(&out));
+    let calls = world.calls();
+    assert!(
+        !calls.iter().any(|call| call.contains(" create ")),
+        "{calls:?}"
+    );
+    assert_eq!(world.runner.fleet(), before);
+}
+
+#[test]
 fn a_hosted_gateway_pi_lane_bills_the_budget_and_places_on_its_providers_account() {
     let budget_account = "vercel-ai-gateway";
     let create = "create --item KEN-2134 --repo o/r --harness pi --account 1codex";
