@@ -1308,9 +1308,13 @@ legacy_pi_gpt_selector() (
 
 stock_pi_gpt_selector() {
   local executable response rc=0 model
-  executable=$(cd -- "$CWD" && type -P kendex) || return 1
-  [[ "$executable" == /* ]] || executable="$CWD/$executable"
-  response=$(cd -- "$CWD" && "$executable" tier-model codex --model standard --selector-hint --table-only --json </dev/null 2>/dev/null) || rc=$?
+  executable=$(
+    cd -- "$CWD" >/dev/null || exit 1
+    executable=$(type -P kendex) || exit 1
+    [[ "$executable" == /* ]] || executable="${PWD%/}/$executable"
+    printf '%s' "$executable"
+  ) || return 1
+  response=$(cd -- "$CWD" >/dev/null && "$executable" tier-model codex --model standard --selector-hint --table-only --json </dev/null 2>/dev/null) || rc=$?
   if [[ "$rc" -eq 0 ]]; then
     model=$(selector_from_class_hint codex "$response") || return 1
   elif [[ "$rc" -eq 2 && -z "$response" ]]; then

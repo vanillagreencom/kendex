@@ -265,19 +265,23 @@ SH
   assert_eq "$(test -e "$ROW/argv-codex" && printf invoked || printf absent)" absent "a deferred $scope class executes no reviewer"
 done
 
-for row in pi-stock-table pi-stock-legacy; do
+while read -r tier_mode cwd_form; do
+  row="pi-stock-$tier_mode-$cwd_form"
   build "$row" current:none models:pi-copilot-gpt pi:stub runtime:room
-  W_ENV+=("SO_TEST_TIER_MODE=$row" "SO_TEST_ROW=$ROW")
+  W_ENV+=("SO_TEST_TIER_MODE=$tier_mode" "SO_TEST_ROW=$ROW" "SO_TEST_WORK=$WORK" "TMPDIR=$ROW")
   cat >"$ROW/bin/kendex" <<'SH'
 #!/usr/bin/env bash
 set -eu
 case "$*" in
   'tier-model codex --model standard --selector-hint --table-only --json')
-    [[ $SO_TEST_TIER_MODE == pi-stock-table ]] || exit 2
+    [[ $PWD == "$SO_TEST_WORK" ]] || exit 1
+    printf '%s\n' "$0" >"$SO_TEST_ROW/probe-path"
+    [[ $SO_TEST_TIER_MODE == table ]] || exit 2
     printf '%s\n' '{"protocol":"model-resolution-v1","harness":"codex","request":{"tag":"class","class":"standard"},"resolution":{"tag":"native-alias","native_selector":"gpt-test-sol"}}'
     ;;
   'tier-model codex 2')
-    [[ $SO_TEST_TIER_MODE == pi-stock-legacy && $PWD == "$KENDEX_REAL_HOME" && -z $(ls -A .) ]] || exit 1
+    [[ $SO_TEST_TIER_MODE == legacy && $PWD == "$KENDEX_REAL_HOME" && -z $(ls -A .) ]] || exit 1
+    [[ $0 == "$(cat "$SO_TEST_ROW/probe-path")" ]] || exit 1
     mkdir .kendex
     printf 'marker\n' >.kendex/marker
     printf '%s\n' "$PWD" >"$SO_TEST_ROW/legacy-cwd"
@@ -287,20 +291,38 @@ case "$*" in
 esac
 SH
   chmod +x "$ROW/bin/kendex"
-  if [[ $row == pi-stock-legacy ]]; then
-    mkdir "$WORK/relative-bin"
-    mv "$ROW/bin/kendex" "$WORK/relative-bin/kendex"
-    W_ENV+=("PATH=relative-bin:$ROW/bin:$PATH")
-  fi
-  got="$(run review)"
-  assert_eq "${got%% *}" rc=0 "$row delivers a review"
+  mkdir -p "$WORK/relative-bin"
+  mv "$ROW/bin/kendex" "$WORK/relative-bin/kendex"
+  start="$TMP_ROOT"
+  cwd_args=()
+  case "$cwd_form" in
+    absolute) cwd_args=(--cwd "$WORK") ;;
+    relative) cwd_args=(--cwd "${WORK##*/}") ;;
+    default) start="$WORK" ;;
+  esac
+  rc=0
+  (cd -- "$start" &&
+    env -i HOME="$ROW" PATH="relative-bin:$ROW/bin:$PATH" "${W_ENV[@]}" "$SO" \
+      review --range HEAD --output "$ROW/out/out.json" ${cwd_args[@]+"${cwd_args[@]}"}) >"$ROW/stdout" 2>"$ROW/stderr" || rc=$?
+  assert_eq "$rc" 0 "$row delivers a review"
   assert_eq "$(grep -c -- '--model github-copilot/gpt-test-sol ' "$ROW/pi-argv")" 1 "$row passes the table selector to its reviewer"
   assert_eq "$(grep -c -- '--native-model github-copilot/gpt-test-sol$' "$ROW/runtime-argv")" 1 "$row checks room for the table selector"
-  if [[ $row == pi-stock-legacy ]]; then
-    legacy_cwd=$(cat "$ROW/legacy-cwd")
-    assert_eq "$(test -e "$legacy_cwd" && printf present || printf absent)" absent "$row removes the neutral directory"
+  if [[ $tier_mode == legacy ]]; then
+    legacy_cwd=$(cat "$ROW/legacy-cwd" 2>/dev/null) || legacy_cwd=""
+    cleanup=not-run
+    if [[ -n "$legacy_cwd" ]]; then
+      cleanup=$(test -e "$legacy_cwd" && printf present || printf absent)
+    fi
+    assert_eq "$cleanup" absent "$row removes the neutral directory"
   fi
-done
+done <<'STOCK_ROWS'
+table absolute
+table relative
+table default
+legacy absolute
+legacy relative
+legacy default
+STOCK_ROWS
 
 for row in same-family-room unavailable-reviewer-room unread-reviewer; do
   build "$row" current:codex models:my-model+codex+claude bin:codex cmd:claude=extra
