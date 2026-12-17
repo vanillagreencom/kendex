@@ -1,1 +1,1 @@
-- Copilot and Pi selector hints accept family names such as `copilot:opus`, `anthropic/opus` and `github-copilot/sol` without a release number. Pi child dispatch checks the preferred release against the account's model list, capacity and refusal rules.
+- Copilot and Pi selector hints accept family names such as `copilot:opus`, `anthropic/opus` and `github-copilot/sol` without a release number. Pi child agent files continue to use the account's available models for Anthropic family requests.

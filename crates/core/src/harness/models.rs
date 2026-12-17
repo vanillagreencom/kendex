@@ -428,18 +428,16 @@ pub fn resolve_model(
             };
         }
     }
-    let projected = match context {
-        ResolutionContext::ExplicitSelectorHint(harness) => family_selector(harness, request),
-        ResolutionContext::Runtime(runtime) if runtime.harness == HarnessId::Pi => {
-            family_selector(HarnessId::Pi, request)
-        }
-        ResolutionContext::Render(..)
-        | ResolutionContext::SelectorHint(_)
-        | ResolutionContext::ManagedClaudeLaunch
-        | ResolutionContext::Runtime(_) => None,
-    };
+    if let ResolutionContext::ExplicitSelectorHint(harness) = context
+        && let Some(native_selector) = family_selector(harness, request)
+    {
+        return ModelResolution::NativeAlias {
+            native_selector,
+            diagnostics: vec![diagnostic("render-only")],
+        };
+    }
     let mut diagnostics = Vec::new();
-    if projected.is_none() && matches!(request, ModelRequest::Exact { .. }) {
+    if matches!(request, ModelRequest::Exact { .. }) {
         diagnostics.push(diagnostic("old-id"));
     }
     match context {
@@ -462,7 +460,7 @@ pub fn resolve_model(
             }
         }
         ResolutionContext::ExplicitSelectorHint(harness) => {
-            explicit_selector_hint(request, projected, harness, overrides, diagnostics)
+            explicit_selector_hint(request, harness, overrides, diagnostics)
         }
         ResolutionContext::ManagedClaudeLaunch => {
             diagnostics.push(diagnostic("render-only"));
@@ -491,7 +489,7 @@ pub fn resolve_model(
             }
         }
         ResolutionContext::Runtime(context) => {
-            evidence::resolve(request, projected, context, overrides, diagnostics)
+            evidence::resolve(request, context, overrides, diagnostics)
         }
     }
 }
@@ -521,18 +519,11 @@ fn family_selector(harness: HarnessId, request: &ModelRequest) -> Option<String>
 
 fn explicit_selector_hint(
     request: &ModelRequest,
-    projected: Option<String>,
     harness: HarnessId,
     overrides: &BTreeMap<String, String>,
     mut diagnostics: Vec<Diagnostic>,
 ) -> ModelResolution {
     diagnostics.push(diagnostic("render-only"));
-    if let Some(native_selector) = projected {
-        return ModelResolution::NativeAlias {
-            native_selector,
-            diagnostics,
-        };
-    }
     let Some(class) = request.class() else {
         return render(request, harness, &BTreeMap::new(), diagnostics);
     };

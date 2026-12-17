@@ -146,11 +146,7 @@ fn selector_hint_returns_preferred_release_for_direct_families() {
         ("copilot", "copilot:opus", "claude-opus-5.5"),
         ("pi", "anthropic/opus", "anthropic/claude-opus-5-5"),
         ("pi", "github-copilot/sol", "github-copilot/gpt-6.2-sol"),
-        (
-            "pi",
-            "anthropic/claude-opus-5-5",
-            "anthropic/claude-opus-5-5",
-        ),
+        ("pi", "anthropic/claude-opus-5", "anthropic/claude-opus-5"),
         ("pi", "pi-claude/opus", "pi-claude/opus"),
     ] {
         let output = invoke(
