@@ -6,6 +6,12 @@ Each change lands as a fragment under `changelog.d/`, per [changelog.d/README.md
 
 ## [Unreleased]
 
+## [1.29.0] - 2026-12-17
+
+### Fixed
+
+- Codex and Copilot launch preferences, second-opinion commands, and agent bindings can follow model classes. The class defaults are GPT 6.3 Astra for top, GPT 6.2 Sol for standard, GPT 6 Luna for light, and GPT 6.1 Terra for fast. Exact pins stay in effect, and compatible project model-class overrides take precedence over the table at launch. The Claude-only default lets a complete controller account check reach the existing headroom-reset wait when no account has room and a reset is near.
+
 ## [1.28.0] - 2026-12-16
 
 ### Fixed
@@ -3276,7 +3282,8 @@ Each change lands as a fragment under `changelog.d/`, per [changelog.d/README.md
 
 Releases before 1.0.0 (the vstack-era numbering up to 5.0.1) are not listed here; their history is in git.
 
-[Unreleased]: https://github.com/vanillagreencom/kendex/compare/v1.28.0..HEAD
+[Unreleased]: https://github.com/vanillagreencom/kendex/compare/v1.29.0..HEAD
+[1.29.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.29.0
 [1.28.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.28.0
 [1.27.1]: https://github.com/vanillagreencom/kendex/releases/tag/v1.27.1
 [1.27.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.27.0
