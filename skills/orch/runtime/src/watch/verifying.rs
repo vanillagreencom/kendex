@@ -1606,28 +1606,58 @@ struct CloseOutPass<'a> {
     merge_unread: bool,
 }
 
-#[cfg(test)]
-impl<'a> From<&'a Baseline> for CloseOutPass<'a> {
-    fn from(baseline: &'a Baseline) -> Self {
-        Self {
-            baseline,
-            github_tracker_pass: None,
-            merge_unread: false,
+enum CloseOutHold {
+    SignInFailed,
+    AwaitingGithubInventory,
+    Owned,
+}
+
+impl CloseOutHold {
+    fn cause(self) -> &'static str {
+        match self {
+            Self::SignInFailed => "github-sign-in-failed",
+            Self::AwaitingGithubInventory => "awaiting-fresh-github-inventory",
+            Self::Owned => "lane-close-out-owns-boxes",
         }
     }
 }
 
-/// Allow one interval for GitHub to record a merge and one for verification to read it.
-fn close_out_owns_boxes<'a>(
+#[cfg(test)]
+fn close_out_owns_boxes(
     evidence: Option<&str>,
     fleet: &Path,
-    pass: impl Into<CloseOutPass<'a>>,
+    baseline: &Baseline,
     id: &str,
     state_dir: &Path,
     project: &Path,
     now: u64,
 ) -> std::result::Result<bool, String> {
-    let pass = pass.into();
+    close_out_hold(
+        evidence,
+        fleet,
+        CloseOutPass {
+            baseline,
+            github_tracker_pass: None,
+            merge_unread: false,
+        },
+        id,
+        state_dir,
+        project,
+        now,
+    )
+    .map(|hold| hold.is_some())
+}
+
+/// Allow one interval for GitHub to record a merge and one for verification to read it.
+fn close_out_hold(
+    evidence: Option<&str>,
+    fleet: &Path,
+    pass: CloseOutPass<'_>,
+    id: &str,
+    state_dir: &Path,
+    project: &Path,
+    now: u64,
+) -> std::result::Result<Option<CloseOutHold>, String> {
     let baseline = pass.baseline;
     let parsed = evidence.and_then(|reply| serde_json::from_str::<Parsed>(reply).ok());
     if !parsed.is_some_and(|parsed| {
@@ -1636,7 +1666,7 @@ fn close_out_owns_boxes<'a>(
             && parsed.missing_evidence_boxes.is_empty()
             && parsed.outside_boxes.iter().all(|b| b["checked"] == true)
     }) {
-        return Ok(false);
+        return Ok(None);
     }
     let interval = baseline.cadences.as_ref().map_or(0, |c| c.interval_secs);
     let snapshot = lanes::read_fleet(fleet).map_err(|error| error.to_string())?;
@@ -1646,7 +1676,7 @@ fn close_out_owns_boxes<'a>(
         | Err(crate::error::Error::Runtime(agent_runtime::Error::Refused {
             key: "lane-missing",
             ..
-        })) => return Ok(false),
+        })) => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
     let Some(began) = lane
@@ -1682,7 +1712,7 @@ fn close_out_owns_boxes<'a>(
             .delivery_key(lane.repo.as_deref())?
             .ok_or("held-delivery-unresolved")?;
         let Some(pull) = as_pull(key) else {
-            return Ok(false);
+            return Ok(None);
         };
         Some(pull)
     } else {
@@ -1697,17 +1727,17 @@ fn close_out_owns_boxes<'a>(
                 })
             })
     };
+    if github::sign_in_unread(baseline) {
+        return Ok(Some(CloseOutHold::SignInFailed));
+    }
     // A shared-thread GitHub pass can see Tracker's inventory in the same
     // wall-clock second. In that case its inventory proves the order.
-    if github::sign_in_unread(baseline)
-        || baseline.passes.get(&Duty::Tracker).is_some_and(|tracker| {
-            baseline.passes.get(&Duty::GitHub).is_none_or(|github| {
-                github < tracker
-                    || (github == tracker && pass.github_tracker_pass != Some(*tracker))
-            })
+    if baseline.passes.get(&Duty::Tracker).is_some_and(|tracker| {
+        baseline.passes.get(&Duty::GitHub).is_none_or(|github| {
+            github < tracker || (github == tracker && pass.github_tracker_pass != Some(*tracker))
         })
-    {
-        return Ok(true);
+    }) {
+        return Ok(Some(CloseOutHold::AwaitingGithubInventory));
     }
     if pass.merge_unread {
         return Err("merge-history-unread".to_owned());
@@ -1716,7 +1746,7 @@ fn close_out_owns_boxes<'a>(
         return if held.is_some() {
             Err("bound-merge-unread".to_owned())
         } else {
-            Ok(false)
+            Ok(None)
         };
     };
     let Some((delivery, _)) = github::recent_close_out_merge(
@@ -1727,7 +1757,7 @@ fn close_out_owns_boxes<'a>(
         interval.saturating_mul(2),
     )?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     close_out_stands(
         project,
@@ -1736,6 +1766,7 @@ fn close_out_owns_boxes<'a>(
         hosted::CloseOutProof::Named(&delivery),
         held.is_some(),
     )
+    .map(|owned| owned.then_some(CloseOutHold::Owned))
 }
 
 /// Whether the lane's close-out for `proof` still stands, so its boxes
@@ -1864,7 +1895,7 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
         match judged {
             Item::Invalid { evidence } => {
                 held.insert(item.id.clone());
-                match close_out_owns_boxes(
+                match close_out_hold(
                     issue.is_none().then_some(&evidence),
                     fleet,
                     CloseOutPass {
@@ -1877,8 +1908,8 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                     &ctx.settings.roots.project,
                     tick.wall,
                 ) {
-                    Ok(true) => {
-                        all_lines.push(invalid_line(&item.id, "lane-close-out-owns-boxes"));
+                    Ok(Some(hold)) => {
+                        all_lines.push(invalid_line(&item.id, hold.cause()));
                         continue;
                     }
                     // The unread close-out holds this item's row alone: the
@@ -1890,7 +1921,7 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                             writeln!(std::io::stderr(), "{KEY} issue={} cause={cause}", item.id);
                         continue;
                     }
-                    Ok(false) => {}
+                    Ok(None) => {}
                 }
                 all_lines.push(invalid_line(&item.id, &invalid_checklist_cause(&evidence)));
                 say_invalid(
@@ -2329,10 +2360,11 @@ mod tests {
             ..Default::default()
         };
         let prior = github::Inventory::default();
-        let owned = "lane-close-out-owns-boxes";
+        let waiting = "awaiting-fresh-github-inventory";
+        let sign_in_failed = "github-sign-in-failed";
         let invalid = format!("{INVALID_TEXT} unmet_branch_boxes=[1]");
         for (case, github, inventory, merge, auth, events, cause) in [
-            ("older", Some(TRACKER - 59), &prior, None, false, 0, owned),
+            ("older", Some(TRACKER - 59), &prior, None, false, 0, waiting),
             (
                 "older with a merge before the attempt",
                 Some(TRACKER - 59),
@@ -2340,7 +2372,7 @@ mod tests {
                 Some(TRACKER - 61),
                 false,
                 0,
-                owned,
+                waiting,
             ),
             (
                 "same second, order unknown",
@@ -2349,9 +2381,9 @@ mod tests {
                 None,
                 false,
                 0,
-                owned,
+                waiting,
             ),
-            ("no GitHub pass", None, &prior, None, false, 0, owned),
+            ("no GitHub pass", None, &prior, None, false, 0, waiting),
             (
                 "newer but merge history unread",
                 Some(TRACKER + 1),
@@ -2368,7 +2400,25 @@ mod tests {
                 None,
                 true,
                 0,
-                owned,
+                sign_in_failed,
+            ),
+            (
+                "older and sign-in failed",
+                Some(TRACKER - 59),
+                &unread,
+                None,
+                true,
+                0,
+                sign_in_failed,
+            ),
+            (
+                "newer with a current merge",
+                Some(TRACKER + 1),
+                &github_saw_tracker,
+                Some(TRACKER - 30),
+                false,
+                0,
+                "lane-close-out-owns-boxes",
             ),
             (
                 "newer",
