@@ -370,9 +370,12 @@ Complete Options:
                         open post-merge box keeps the item Verifying.
   --done-when-met <all|N[,N...]>
                          Tick the "## Done when" checklist boxes the caller
-                         verified as met, in the same issueUpdate that sets
-                         the completion state. Boxes are numbered from 1 in the order the
-                         section lists them, checked ones included; "all"
+                         verified as met. A description tick and state share
+                         one issue update. A GitHub-synced item can instead
+                         use its Triage contract comment with the fleet app
+                         credential. The comment edit is confirmed before the
+                         state update. Two checklist sources refuse. Boxes
+                         are numbered from 1 in section order, checked ones included; "all"
                          ticks every box. A box not named stays unchecked. A
                          number past the section's last box refuses before
                          any write. The section runs from its "## Done when"
@@ -3721,6 +3724,49 @@ retry_issue_supersession() {
     jq -c '.issue | {success: true, identifier, state: .state.name}' <<<"$result"
 }
 
+triage_completion_comment() {
+    local issue="$1" rows
+    # Read the same comments as the watch, retaining the attribution prefix
+    # and trailing newline so the rewrite can preserve the full stored body.
+    rows=$("$BASH" "$SCRIPT_DIR/comments.sh" bulk-list "$issue" --format=raw) || return 1
+    jq -ce --arg issue "$issue" "$COMMENT_ATTRIBUTION_JQ"'
+        .[$issue] | if type == "array" then . else error("done-when-comment-list-unread") end
+        | map({id, body, createdAt, user_id: .user.id,
+            author: (if has("botActor") then
+                if .botActor == null then .user.id else .botActor.id end
+                else null end), bot: .botActor.id}) as $rows
+        | (reduce ($rows[] | select((.body | unattributed | split("\n")[0]) == "Triage contract:")) as $row
+            (null; if .createdAt < $row.createdAt then $row else . end)) as $contract
+        | if $contract == null then {} else $contract + {
+            checklist: ($contract.body | unattributed),
+            amended: any($rows[]; .createdAt > $contract.createdAt
+                and (.author == null or .author == $contract.author)
+                and (.body | unattributed | startswith("Triage contract amendment:")))
+          } end' <<<"$rows"
+}
+
+write_triage_completion_comment() {
+    local issue="$1" source="$2" tick="$3" current expected variables
+    current=$(triage_completion_comment "$issue") || return 1
+    if [[ "$current" != "$source" ]]; then
+        jq -cn --arg issue "$issue" '{error: "done-when-comment-changed", issue: $issue}' >&2
+        return 1
+    fi
+    expected=$(jq -cs '.[0] as $old | .[1].description as $new | $old
+        | .body = (($old.body | rtrimstr($old.checklist)) + $new) | .checklist = $new' \
+        <<<"$source"$'\n'"$tick") || return 1
+    [[ "$expected" != "$source" ]] || return 0
+    # The generic comment editor appends a newline. Keep the exact parsed body.
+    variables=$(jq -c '{id, input: {body}}' <<<"$expected") || return 1
+    graphql_query 'mutation UpdateComment($id: String!, $input: CommentUpdateInput!) {
+        commentUpdate(id: $id, input: $input) { success comment { id } }
+    }' "$variables" >/dev/null || return 1
+    if ! current=$(triage_completion_comment "$issue") || [[ "$current" != "$expected" ]]; then
+        jq -cn --arg issue "$issue" '{error: "done-when-comment-readback", issue: $issue}' >&2
+        return 1
+    fi
+}
+
 approved_triage_binding() {
     local file="$1" issue="$2" approval digest
     approval=$(jq -ce --argjson issue "$issue" '
@@ -4066,6 +4112,7 @@ complete_issue() {
     local update_args=()
     local done_when_checked=""
     local issue_result description tick missing_count box_count approval="" prior="" prior_merge
+    local contract="" contract_body contract_tick contract_id viewer identifier
     issue_result=$(get_issue "$issue_id" --format=raw) || return 1
     # The sentinel keeps a trailing newline the substitution would strip.
     description=$(jq -r '(.issue.description // "") + "."' <<<"$issue_result") || return 1
@@ -4105,6 +4152,38 @@ complete_issue() {
         fi
     fi
     tick=$(done_when_parse "${description%.}" "${met_json:-[]}" "$post_merge_at" "$evidence_json" "$retire_json") || return 1
+    if [[ -z "$approval" ]] && jq -e 'any(.issue.syncedWith[]?.metadata; .owner and .repo and .number)' <<<"$issue_result" >/dev/null; then
+        identifier=$(jq -er '.issue.identifier' <<<"$issue_result") || return 1
+        contract=$(triage_completion_comment "$identifier") || return 1
+        contract_body=$(jq -r '(.checklist // "") + "."' <<<"$contract") || return 1
+        contract_tick=$(done_when_parse "${contract_body%.}" "${met_json:-[]}" "$post_merge_at" "$evidence_json" "$retire_json") || return 1
+        if jq -e '.amended' <<<"$contract" >/dev/null; then
+            jq -cn --arg issue "$identifier" '{error: "done-when-comment-amended", issue: $issue}' >&2
+            return 1
+        elif jq -e '.boxes == []' <<<"$contract_tick" >/dev/null; then
+            contract=""
+        else
+            if jq -e '.boxes != []' <<<"$tick" >/dev/null; then
+                jq -cn --arg issue "$identifier" '{error: "done-when-checklist-conflict", issue: $issue}' >&2
+                return 1
+            fi
+            contract_id=$(jq -er '.id | strings | select(length > 0)' <<<"$contract") || return 1
+            viewer=$(graphql_query 'query { viewer { id } }' '{}') || return 1
+            # Linear has returned fleet comments as both botActor and, for
+            # legacy app comments, an explicit null botActor plus app user ID.
+            if [[ "$LINEAR_AUTH_KIND" != app && "$LINEAR_AUTH_KIND" != app-token ]] ||
+                ! jq -es --arg issue "$identifier" '
+                    .[0] as $c | .[1].viewer.id as $actor | .[2].issue.id as $uuid
+                    | ($actor | type == "string" and length > 0) and $c.author == $actor
+                    and ($c.checklist | split("\n") | any(. == "<!-- triage-decision \($issue) \($uuid) -->"))
+                ' <<<"$contract"$'\n'"$viewer"$'\n'"$issue_result" >/dev/null; then
+                jq -cn --arg issue "$identifier" --arg id "$contract_id" \
+                    '{error: "done-when-comment-author-unverified", issue: $issue, comment_id: $id}' >&2
+                return 1
+            fi
+            tick="$contract_tick"
+        fi
+    fi
     # An explicit selection cannot authorize completion without a recognized
     # box: callers also file noncanonical Done-when headings in Linear.
     box_count=$(jq '.boxes | length' <<<"$tick") || return 1
@@ -4129,11 +4208,15 @@ complete_issue() {
         if [[ -n "$approval" ]]; then
             approved_triage_record "$issue_id" "$approval" "$prior" "" "${met_json:-[]}" "$retire_json" "$evidence_json" || return 1
         elif jq -e '.changed' <<<"$tick" >/dev/null; then
-            ticked_description=$(jq -r '.description + "."' <<<"$tick") || return 1
-            local proof_result proof_args=(--description "${ticked_description%.}")
-            [ "$synced_description" != true ] || proof_args+=(--synced-description)
-            proof_result=$(LINEAR_REQUIRE_REACH='' write_issue_update true "" "$issue_id" "${proof_args[@]}") || return 1
-            jq -e '.success == true' <<<"$proof_result" >/dev/null || return 1
+            if [[ -n "$contract" ]]; then
+                write_triage_completion_comment "$identifier" "$contract" "$tick" || return 1
+            else
+                ticked_description=$(jq -r '.description + "."' <<<"$tick") || return 1
+                local proof_result proof_args=(--description "${ticked_description%.}")
+                [ "$synced_description" != true ] || proof_args+=(--synced-description)
+                proof_result=$(LINEAR_REQUIRE_REACH='' write_issue_update true "" "$issue_id" "${proof_args[@]}") || return 1
+                jq -e '.success == true' <<<"$proof_result" >/dev/null || return 1
+            fi
         fi
         if [ "$output_format" = ids ]; then
             jq -r '.issue.identifier' <<<"$issue_result"
@@ -4211,16 +4294,17 @@ complete_issue() {
         done_when_checked=$(jq '.ticked' <<<"$tick") || return 1
     fi
     ticked_description="$description"
+    [[ -z "$contract" ]] || ticked_description="$contract_body"
     if jq -e '.changed' <<<"$tick" >/dev/null; then
         ticked_description=$(jq -r '.description + "."' <<<"$tick") || return 1
-        if [[ -z "$approval" ]]; then
+        if [[ -z "$approval$contract" ]]; then
             require_unsynced_description "$issue_id" "$issue_result" true "$synced_description" || return 1
             update_args+=(--description "${ticked_description%.}")
         fi
     fi
 
     [ "$synced_description" != true ] || update_args+=(--synced-description)
-    if [[ -n "$post_merge_at" && -z "$approval" ]]; then
+    if [[ -n "$post_merge_at" && -z "$approval$contract" ]]; then
         update_args+=(--post-merge-at "$post_merge_at")
     fi
     if [[ "$completion_phase" == Done ]] && jq -e '.issue.state.type == "completed"' <<<"$issue_result" >/dev/null && ! jq -e '.changed' <<<"$tick" >/dev/null; then
@@ -4232,6 +4316,8 @@ complete_issue() {
 
     if [[ -n "$approval" ]]; then
         approved_triage_record "$issue_id" "$approval" "$prior" "$post_merge_at" "${met_json:-[]}" "$retire_json" "$evidence_json" || return 1
+    elif [[ -n "$contract" ]] && jq -e '.changed' <<<"$tick" >/dev/null; then
+        write_triage_completion_comment "$identifier" "$contract" "$tick" || return 1
     fi
 
     if [ -n "$summary" ]; then
@@ -4258,7 +4344,7 @@ complete_issue() {
     local update_rc=0
     if [[ "$already_done" == true ]]; then
         update_result=$(jq -c '{success: true, identifier: .issue.identifier, already_done: true}' <<<"$issue_result") || return 1
-    elif [[ -n "$approval" ]]; then
+    elif [[ -n "$approval$contract" ]]; then
         update_result=$(write_issue_update false "$state_id" "$source_uuid") || update_rc=$?
     else
         set +e
@@ -4333,7 +4419,6 @@ complete_issue() {
         echo "$update_result" | jq -r '.identifier // empty'
         return 0
     fi
-    local identifier
     identifier=$(echo "$update_result" | jq -r '.identifier // empty')
     jq -cn --arg identifier "$identifier" --arg summary "$summary" --arg checked "$done_when_checked" --arg state "$completion_state" \
         '{success: true, identifier: $identifier, action: "completed", state: $state}

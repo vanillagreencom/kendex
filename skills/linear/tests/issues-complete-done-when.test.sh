@@ -33,7 +33,8 @@ cat >"$TMP_ROOT/bin/curl" <<'SH'
 #!/usr/bin/env bash
 IFS= read -r -d '' config || true
 data="${config#*$'\n'data = }"
-answer="$(jq -j --rawfile d "${DESCRIPTION_FILE:?}" --rawfile replacement "${REPLACEMENT_FILE:-/dev/null}" '
+answer="$(jq -j --rawfile d "${DESCRIPTION_FILE:?}" --rawfile replacement "${REPLACEMENT_FILE:-/dev/null}" \
+  --slurpfile contracts "${CONTRACT_COMMENTS:-/dev/null}" '
   def setting($name; $default): ($ENV[$name] // "") | if . == "" then $default else . end;
   def connection($nodes): {pageInfo: {hasNextPage: false, endCursor: null}, nodes: $nodes};
   def state_named: {Verifying: "state-verifying", Done: "state-done", Todo: "state-todo", Canceled: "state-canceled",
@@ -67,7 +68,8 @@ answer="$(jq -j --rawfile d "${DESCRIPTION_FILE:?}" --rawfile replacement "${REP
           priority: 3, estimate: null, sortOrder: 1.0, url: "https://linear.app/test/issue/CC-720", branchName: "cc-720",
           createdAt: "2026-07-14T00:00:00Z", updatedAt: "2026-07-14T00:00:00Z", archivedAt: .archived, trashed: .trashed,
           parent: (if $parent == "" then null else {id: "parent-uuid", identifier: $parent, title: "shared bundle"} end),
-          children: connection($children), relations: connection([]), inverseRelations: connection([])}}} end;
+          children: connection($children), relations: connection([]), inverseRelations: connection([]),
+          syncedWith: (if $ENV.CONTRACT_COMMENTS then [{metadata: {owner: "test", repo: "project", number: 35}}] else [] end)}}} end;
   def issue_update($input):
     if setting("UPDATE_FAILS"; "") != "" then {errors: [{message: "update refused"}]}
     else {data: {issueUpdate: {success: true, issue: {id: "issue-uuid", identifier: "CC-720", title: "t",
@@ -82,6 +84,13 @@ answer="$(jq -j --rawfile d "${DESCRIPTION_FILE:?}" --rawfile replacement "${REP
     (if ($query | contains("commentCreate(input:")) then
       {data: {commentCreate: {success: true, comment: {id: "comment-1", body: "ok", createdAt: "2026-07-14T00:00:00Z",
         updatedAt: "2026-07-14T00:00:00Z", user: {name: "Test"}, issue: {identifier: "CC-720", updatedAt: "2026-07-14T00:00:00Z"}}}}}
+    elif ($query | contains("commentUpdate(id:")) then
+      if any($contracts[0][]; .id == $v.id) then
+        {data: {commentUpdate: {success: true, comment: {id: $v.id}}}}
+      else error("wrong comment id") end
+    elif ($query | contains("query IssueRefs(")) then
+      {data: {issues: connection([{id: "issue-uuid", identifier: "CC-720", comments: connection($contracts[0])}])}}
+    elif ($query | contains("viewer { id }")) then {data: {viewer: {id: "fleet-app-id"}}}
     elif ($query | contains("comment(id:")) then {data: {comment: null}}
     elif ($query | contains("workflowStates(filter:")) then
       (($v.name | state_named) // error("unsupported workflow state: \($v.name)")) as $id
@@ -93,6 +102,11 @@ answer="$(jq -j --rawfile d "${DESCRIPTION_FILE:?}" --rawfile replacement "${REP
     else {errors: [{message: "unexpected query"}]} end | tojson),
     "___HTTP_CODE___200"' <<<"${data%%$'\n'*}")" || exit 2
 printf '%s\n' "${answer%%$'\n'*}" >>"${CURL_PAYLOAD_LOG:?}"
+if [[ "${answer#*$'\n'}" == *'"commentUpdate":'* && -z "${IGNORE_COMMENT_WRITE:-}" ]]; then
+  jq -cs '.[1].variables as $v | .[0] | map(if .id == $v.id then .body = $v.input.body else . end)' \
+    "$CONTRACT_COMMENTS" - <<<"${answer%%$'\n'*}" >"$CONTRACT_COMMENTS.next"
+  mv "$CONTRACT_COMMENTS.next" "$CONTRACT_COMMENTS"
+fi
 printf '%s' "${answer#*$'\n'}"
 SH
 chmod +x "$TMP_ROOT/bin/curl"
@@ -106,7 +120,7 @@ run_complete() { # DESCRIPTION_FILE PAYLOAD_LOG ARG...
   shift 2
   : >"$payload_log"
   (cd "$TMP_ROOT" && PATH="$TMP_ROOT/bin:$PATH" \
-    LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM="${ROLE_FIXTURE_TEAM:-}" \
+    LINEAR_APP_TOKEN="${TEST_LINEAR_APP_TOKEN:-}" LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM="${ROLE_FIXTURE_TEAM:-}" \
     CURL_PAYLOAD_LOG="$payload_log" DESCRIPTION_FILE="$description_file" \
     "$BASH" "$TMP_ROOT/.agents/skills/linear/scripts/linear.sh" issues complete "$@" 2>"$TMP_ROOT/run.err") || rc=$?
   sed '/^linear: cross-team-guard=inactive /d' "$TMP_ROOT/run.err" >&2
@@ -137,6 +151,63 @@ printf '%s\n' \
 
 proof="$TMP_ROOT/evidence.txt"
 printf '%s\n' '1: first source read' '2: second source read' '3: third source read' >"$proof"
+
+# A synced issue's fleet contract keeps the original comment ID, attribution,
+# text and numbered position. Failed readback and competing sources hold state.
+while IFS='|' read -r name remaining bot user input expected; do
+  log="$TMP_ROOT/contract-$name.jsonl"
+  description="$TMP_ROOT/contract-description.md"
+  comments="$TMP_ROOT/contract-comments.json"
+  body=$'> Posted by Agent: Fleet, Model: Example, Effort: unknown\n\nTriage contract:\n\n## Done when\n\n- [x] first\n  Evidence: first proof\n- [ ] Post-merge: read the event; Where: service; Why after merge: live event; Deadline: +72h'
+  if [[ "$remaining" == yes ]]; then
+    body+=$'\n- [ ] Post-merge: read the next event; Where: service; Why after merge: live event; Deadline: +72h'
+  fi
+  body+=$'\n\n<!-- triage-decision CC-720 issue-uuid -->\n\n'
+  jq -cn --arg body "$body" --argjson bot "$bot" --arg user "$user" \
+    '[{id: "contract-id", $body, createdAt: "2026-07-14T00:00:00.000Z", user: {id: $user}, botActor: $bot}]' >"$comments"
+  printf '%b\n' "$input" >"$description"
+  rc=0
+  ignore_write=""
+  [[ "$name" != readback ]] || ignore_write=1
+  TEST_LINEAR_APP_TOKEN=test-app-token CONTRACT_COMMENTS="$comments" \
+    IGNORE_COMMENT_WRITE="$ignore_write" \
+    run_complete "$description" "$log" CC-720 --done-when-met 2 --evidence-file "$proof" \
+    --post-merge-at 2026-07-14T00:00:00Z >"$TMP_ROOT/contract.out" 2>"$TMP_ROOT/contract.err" || rc=$?
+  case "$expected" in
+    Done|Verifying)
+      assert_eq "contract $name completes" "$rc" 0
+      assert_jq "contract $name reports checklist state" "$(<"$TMP_ROOT/contract.out")" \
+        ".state == \"$expected\" and .done_when_checked == 1"
+      updated="${body/- \[ \] Post-merge: read the event/- [x] Post-merge: read the event}"
+      updated="${updated/Deadline: +72h/Deadline: +72h$'\n  Evidence: second source read'}"
+      if [[ "$remaining" == yes ]]; then
+        updated="${updated%Deadline: +72h*}Deadline: 2026-07-17T00:00:00Z${updated##*Deadline: +72h}"
+      fi
+      assert_eq "contract $name preserves exact comment bytes" "$(jq -r '.[0].body + "."' "$comments")" "$updated."
+      assert_jq "contract $name edits then rereads before changing state" "$(jq -s '.' "$log")" '
+        . as $calls | (map(.query | contains("commentUpdate(")) | index(true)) as $edit
+        | (map(.query | contains("issueUpdate(")) | index(true)) as $state
+        | $edit != null and $state != null and $calls[$edit].variables.id == "contract-id"
+        and any($calls[($edit + 1):$state][]; .query | contains("query IssueRefs("))'
+      assert_jq "contract $name changes state without updating the description" "$(updates "$log")" \
+        ".variables.input | .stateId == (\"state-$expected\" | ascii_downcase) and (has(\"description\") | not)"
+      ;;
+    *)
+      assert_ne "contract $name refuses" "$rc" 0
+      assert_jq "contract $name identifies the cause" "$(<"$TMP_ROOT/contract.err")" ".error == \"$expected\""
+      assert_not "contract $name leaves state unchanged" jq -se 'any(.[]; .query | contains("issueUpdate"))' "$log"
+      if [[ "$name" != readback ]]; then
+        assert_not "contract $name leaves comment unchanged" jq -se 'any(.[]; .query | contains("commentUpdate"))' "$log"
+      fi
+      ;;
+  esac
+done <<'ROWS'
+last|no|null|fleet-app-id|GitHub text|Done
+remaining|yes|{"id":"fleet-app-id"}|other-id|GitHub text|Verifying
+foreign|no|{"id":"other-app"}|fleet-app-id|GitHub text|done-when-comment-author-unverified
+dual|no|null|fleet-app-id|## Done when\n- [ ] description source|done-when-checklist-conflict
+readback|no|null|fleet-app-id|GitHub text|done-when-comment-readback
+ROWS
 
 # Reported Linear callers select boxes under level-three or hyphenated
 # headings. Explicit selections must never turn an unrecognized checklist
