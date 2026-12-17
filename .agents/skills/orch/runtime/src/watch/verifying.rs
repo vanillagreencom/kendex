@@ -370,6 +370,7 @@ struct Judged {
     release: Option<(String, String)>,
     /// `merged=<UTC>` on a release box, whether its publication resolved.
     merged: Option<String>,
+    blocked_by: Vec<String>,
     status: &'static str,
     numeric: Option<Numeric>,
     /// A due or overdue box's reading.
@@ -384,11 +385,11 @@ impl Judged {
 
     /// The `verifying` line a reader of the watch log and of
     /// `reconcile-items`' `result.lines` parses, its fields in this order.
-    fn line(&self, id: &str, blocked: &[String], source: &str) -> String {
-        let blocked = if blocked.is_empty() {
+    fn line(&self, id: &str, source: &str) -> String {
+        let blocked = if self.blocked_by.is_empty() {
             "-".to_owned()
         } else {
-            blocked.join(",")
+            self.blocked_by.join(",")
         };
         let merged = self
             .merged
@@ -508,11 +509,12 @@ fn json_text(text: &str) -> String {
 /// on its boxes itself.
 fn judged_boxes(
     parsed: &Parsed,
-    container: bool,
+    item: &VerifyingItem,
+    verifying_blockers: &BTreeSet<&str>,
     merge_proves_branch: bool,
     comment_checklist: bool,
 ) -> Option<Vec<Judged>> {
-    let rows: Vec<&ParsedBox> = if container {
+    let rows: Vec<&ParsedBox> = if item.container {
         parsed
             .boxes
             .iter()
@@ -539,7 +541,7 @@ fn judged_boxes(
     Some(
         rows.into_iter()
             .map(|b| {
-                if container {
+                if item.container {
                     Judged {
                         number: b.number,
                         trigger: "outcome".to_owned(),
@@ -553,11 +555,27 @@ fn judged_boxes(
                         why: "-".to_owned(),
                         release: None,
                         merged: None,
+                        blocked_by: item.blocked_by_open.clone(),
                         status: "due",
                         numeric: None,
                         read: None,
                     }
                 } else {
+                    // The open relation holds until we know the blocker merged.
+                    // After that, an explicit issue reference holds this box alone.
+                    let blocked_by = item
+                        .blocked_by_open
+                        .iter()
+                        .filter(|id| {
+                            !verifying_blockers.contains(id.as_str())
+                                || b.text
+                                    .split(|c: char| {
+                                        !c.is_ascii_alphanumeric() && c != '-' && c != '_'
+                                    })
+                                    .any(|word| word.eq_ignore_ascii_case(id))
+                        })
+                        .cloned()
+                        .collect();
                     Judged {
                         number: b.number,
                         trigger: b.trigger.clone().unwrap_or_else(|| "merge".to_owned()),
@@ -571,6 +589,7 @@ fn judged_boxes(
                         why: b.why.clone().unwrap_or_default(),
                         release: b.release_repo.clone().zip(b.release_glob.clone()),
                         merged: None,
+                        blocked_by,
                         status: "due",
                         numeric: b.numeric.clone(),
                         read: None,
@@ -1025,7 +1044,6 @@ fn judge(
     gh: &Path,
     boxes: &mut [Judged],
     merged: Option<&Merge>,
-    blocked: bool,
     now: u64,
     read: &mut BTreeMap<String, Value>,
 ) -> std::result::Result<(), (&'static str, String)> {
@@ -1054,7 +1072,7 @@ fn judge(
         }
         // A recorded open blocker holds the box past its deadline too: the
         // check waits on the blocker, not on a date.
-        b.status = if blocked {
+        b.status = if !b.blocked_by.is_empty() {
             "blocked"
         } else if b.deadline_epoch.is_some_and(|d| d <= now) {
             "overdue"
@@ -1135,13 +1153,11 @@ fn own_repository_only(
     Ok(())
 }
 
-/// `issue_repo` is a GitHub item's repository: its merge proves its
-/// branch boxes ([`judged_boxes`]) and its boxes read it alone
-/// ([`own_repository_only`]).
+/// Judge a Linear item against the tracker reconciliation inventory.
 pub(super) fn judge_item(
     ctx: &Context,
     item: &VerifyingItem,
-    issue_repo: Option<&str>,
+    verifying_blockers: Option<&BTreeSet<&str>>,
     merged_keys: Option<&[String]>,
     now: u64,
     read: &mut BTreeMap<String, Value>,
@@ -1149,7 +1165,8 @@ pub(super) fn judge_item(
     judge_with_merge(
         ctx,
         item,
-        issue_repo,
+        verifying_blockers.unwrap_or(&BTreeSet::new()),
+        None,
         MergeEvidence::Read(merged_keys.unwrap_or_default()),
         now,
         read,
@@ -1174,6 +1191,7 @@ impl MergeEvidence<'_> {
 fn judge_with_merge(
     ctx: &Context,
     item: &VerifyingItem,
+    verifying_blockers: &BTreeSet<&str>,
     issue_repo: Option<&str>,
     merge: MergeEvidence<'_>,
     now: u64,
@@ -1240,7 +1258,8 @@ fn judge_with_merge(
     };
     let Some(mut boxes) = judged_boxes(
         &parsed,
-        item.container,
+        item,
+        verifying_blockers,
         issue_repo.is_some(),
         !source.is_empty(),
     ) else {
@@ -1271,15 +1290,7 @@ fn judge_with_merge(
     } else {
         None
     };
-    let blocked = &item.blocked_by_open;
-    if let Err((key, cause)) = judge(
-        &ctx.gh,
-        &mut boxes,
-        merged.as_ref(),
-        !blocked.is_empty(),
-        now,
-        read,
-    ) {
+    if let Err((key, cause)) = judge(&ctx.gh, &mut boxes, merged.as_ref(), now, read) {
         return Ok(Item::Unread { key, cause });
     }
     let at = clock::iso_utc(now);
@@ -1301,10 +1312,7 @@ fn judge_with_merge(
         let read_failed = matches!(b.read, Some(Reading::Unread("read-failed" | "job-fields")));
         due.push((key, read_failed));
     }
-    let mut lines: Vec<String> = boxes
-        .iter()
-        .map(|b| b.line(&item.id, blocked, source))
-        .collect();
+    let mut lines: Vec<String> = boxes.iter().map(|b| b.line(&item.id, source)).collect();
     let key = if lines.is_empty() {
         let key = format!("boxes=0{source}");
         lines.push(format!("verifying {} {key}", item.id));
@@ -1812,6 +1820,13 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
     let mut all_lines = Vec::new();
     let mut held: BTreeSet<String> = BTreeSet::new();
     let mut read: BTreeMap<String, Value> = BTreeMap::new();
+    // The watch also judges containers whose children have ended. Their
+    // presence in this list alone does not prove that they merged.
+    let verifying_blockers = items
+        .iter()
+        .filter(|(item, issue)| issue.is_none() && !item.container)
+        .map(|(item, _)| item.id.as_str())
+        .collect();
     for (item, issue) in &items {
         let merge = if merge_unread.contains(&item.id) {
             // An unread landing cannot establish that the watch should settle a GitHub issue.
@@ -1825,6 +1840,7 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
         let judged = judge_with_merge(
             ctx,
             item,
+            &verifying_blockers,
             issue.as_ref().map(|i| i.repo.as_str()),
             merge,
             tick.wall,
@@ -2501,6 +2517,7 @@ mod tests {
             why: String::new(),
             release: release.map(|repo| (repo.to_owned(), "v*".to_owned())),
             merged: None,
+            blocked_by: Vec::new(),
             status: "due",
             numeric: Some(Numeric {
                 comparator: ">=".to_owned(),
@@ -2516,10 +2533,7 @@ mod tests {
         let mut boxes = vec![judged("https://github.com/other/private/releases", None)];
         assert_eq!(own_repository_only(&mut boxes, Some("owner/repo")), Ok(()));
         let mut read = BTreeMap::new();
-        assert_eq!(
-            judge(&gh, &mut boxes, Some(&merge), false, 100, &mut read),
-            Ok(())
-        );
+        assert_eq!(judge(&gh, &mut boxes, Some(&merge), 100, &mut read), Ok(()));
         assert_eq!(
             (boxes[0].status, &boxes[0].read),
             ("due", &Some(Reading::Unread("no-reader")))
@@ -2568,6 +2582,7 @@ mod tests {
             why: String::new(),
             release: None,
             merged: None,
+            blocked_by: Vec::new(),
             status: "due",
             numeric: None,
             read: None,
@@ -2582,7 +2597,10 @@ mod tests {
             (make("merge", None, None), false, "due"),
             (make("outcome", None, None), false, "due"),
         ];
-        for (judged, blocked, want) in rows {
+        for (mut judged, blocked, want) in rows {
+            if blocked {
+                judged.blocked_by.push("KEN-2".to_owned());
+            }
             let mut boxes = vec![judged];
             judge(
                 &gh,
@@ -2591,7 +2609,6 @@ mod tests {
                     at: 50,
                     oids: BTreeMap::new(),
                 }),
-                blocked,
                 100,
                 &mut read,
             )
@@ -2603,7 +2620,7 @@ mod tests {
             ..make("merge", None, None)
         }];
         assert_eq!(
-            judge(&gh, &mut plus, None, false, 100, &mut read),
+            judge(&gh, &mut plus, None, 100, &mut read),
             Err(("verifying-merge-unread", String::new()))
         );
         judge(
@@ -2613,7 +2630,6 @@ mod tests {
                 at: 50,
                 oids: BTreeMap::new(),
             }),
-            false,
             100,
             &mut read,
         )
@@ -2621,5 +2637,69 @@ mod tests {
         assert_eq!(plus[0].deadline_epoch, Some(50 + 7200));
         assert_eq!(plus[0].deadline.as_deref(), Some("1970-01-01T02:00:50Z"));
         assert_eq!(plus[0].status, "due");
+    }
+
+    #[test]
+    fn post_merge_box_waits_only_for_unmerged_blockers_and_named_results() {
+        let parsed: Parsed = serde_json::from_value(serde_json::json!({
+            "description": "", "ticked": 0, "errors": [],
+            "unmet_branch_boxes": [], "missing_evidence_boxes": [],
+            "boxes": [
+                {"number": 1, "checked": false, "post_merge": true,
+                 "text": "Read the published results of KEN-60755"},
+                {"number": 2, "checked": false, "post_merge": true,
+                 "text": "Read the result of [KEN-6075]"},
+                {"number": 3, "checked": false, "post_merge": true,
+                 "text": "Read the result after the scheduled launch",
+                 "trigger_kind": "time", "trigger_epoch": 200}
+            ]
+        }))
+        .unwrap();
+        let verifying = BTreeSet::from(["KEN-6075", "KEN-6273"]);
+        for (open, expected) in [
+            (
+                vec!["KEN-6075", "KEN-6273"],
+                [
+                    ("due", vec![]),
+                    ("blocked", vec!["KEN-6075"]),
+                    ("waiting", vec![]),
+                ],
+            ),
+            (
+                vec!["KEN-6075", "KEN-6273", "FLT-1"],
+                [
+                    ("blocked", vec!["FLT-1"]),
+                    ("blocked", vec!["KEN-6075", "FLT-1"]),
+                    ("blocked", vec!["FLT-1"]),
+                ],
+            ),
+            (
+                vec![],
+                [("due", vec![]), ("due", vec![]), ("waiting", vec![])],
+            ),
+        ] {
+            let item = VerifyingItem {
+                id: "KEN-6281".to_owned(),
+                created_at: String::new(),
+                description: String::new(),
+                priority: "-".to_owned(),
+                container: false,
+                blocked_by_open: open.into_iter().map(str::to_owned).collect(),
+            };
+            let mut boxes = judged_boxes(&parsed, &item, &verifying, false, false).unwrap();
+            judge(
+                Path::new("gh-never-run"),
+                &mut boxes,
+                None,
+                100,
+                &mut BTreeMap::new(),
+            )
+            .unwrap();
+            assert_eq!(boxes.len(), expected.len());
+            for (b, (status, blockers)) in boxes.iter().zip(expected) {
+                assert_eq!(b.status, status, "box {}", b.number);
+                assert_eq!(b.blocked_by, blockers, "box {}", b.number);
+            }
+        }
     }
 }

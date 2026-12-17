@@ -272,6 +272,11 @@ pub fn run(
     let roles = linear.roles()?.states;
     let in_verifying = |item: &Issue| item.state == roles.verifying;
     let in_review = |item: &Issue| item.state == roles.review;
+    let verifying_blockers = items
+        .iter()
+        .filter(|i| i.state_type == "started" && in_verifying(i))
+        .map(|i| i.id.as_str())
+        .collect();
     let containers = super::completed_containers(
         items
             .iter()
@@ -378,7 +383,14 @@ pub fn run(
                 container,
                 blocked_by_open: item.blocked_by_open.clone(),
             };
-            match verifying::judge_item(&ctx, &verifying_item, None, keys, now, &mut read)? {
+            match verifying::judge_item(
+                &ctx,
+                &verifying_item,
+                Some(&verifying_blockers),
+                keys,
+                now,
+                &mut read,
+            )? {
                 Item::Invalid { evidence } => {
                     report.note("verifying-invalid", item, json!({"parser": evidence}));
                 }
