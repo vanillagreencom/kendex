@@ -245,7 +245,7 @@ ssh -T -o BatchMode=yes -o ConnectTimeout=SECS -- TARGET 'READ_PREFIX LINE'
 
 - `READ_PREFIX` is `read-prefix`, and `LINE` starts `copilot --headless --stdio --no-auto-update` in the worktree with the session's environment, shell-quoted as one word.
 - The lane starts with `--context long_context` only where that list prices the model the same at both tiers.
-- A create with no `read-prefix`, or a read that fails, starts the lane with no `--context`, on the host's own `contextTier`, and records the cause on the launch as `copilot_model_list_unavailable`.
+- An absent `read-prefix` or a failed read makes the inventory unread. A class launch then follows the [preparation order](lane-directive.md#after-the-lane-is-recorded-preparing). If the session starts after an unread Copilot list, it uses the host's own `contextTier` and records `copilot_model_list_unavailable`.
 
 The launch then builds the command:
 

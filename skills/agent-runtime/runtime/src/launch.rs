@@ -733,7 +733,7 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
 /// prompt. A local lane keeps its confinement wrapper. A hosted launch
 /// runs the prepared command under its provider's read prefix.
 pub fn copilot_server(intent: &LaunchIntent) -> Result<LaunchCommand> {
-    let mut native = intent.clone();
+    let mut native = inventory_intent(intent);
     native.context_tier = ContextTier::Native;
     let mut server = build(&native)?;
     server.args = COPILOT_SERVER_WORDS.map(str::to_owned).to_vec();
@@ -745,7 +745,7 @@ pub fn copilot_server(intent: &LaunchIntent) -> Result<LaunchCommand> {
 /// Codex app-server line for model/list. Use the launch's executable,
 /// checkout, config flags and account environment, with no turn or pane.
 pub fn codex_server(intent: &LaunchIntent) -> Result<LaunchCommand> {
-    let mut server = build(intent)?;
+    let mut server = build(&inventory_intent(intent))?;
     let mut args = vec!["app-server".to_owned()];
     let mut words = server.args.iter();
     while let Some(word) = words.next() {
@@ -776,7 +776,7 @@ pub fn codex_server(intent: &LaunchIntent) -> Result<LaunchCommand> {
 pub(crate) fn local_copilot_inventory(intent: &LaunchIntent) -> std::result::Result<Value, String> {
     let line = copilot_server(intent)
         .map_err(|error| error.to_string())?
-        .inventory_shell_line();
+        .shell_line();
     copilot_model_list("sh", Path::new("sh"), &["-c", &line], &[])
 }
 
@@ -858,7 +858,7 @@ pub(crate) fn resolve_local_launch_model(
     match intent.harness {
         Harness::Codex => {
             let server = codex_server(intent)?;
-            let words = ["-c".to_owned(), server.inventory_shell_line()];
+            let words = ["-c".to_owned(), server.shell_line()];
             resolve_launch_model(
                 intent,
                 class,
@@ -1154,19 +1154,46 @@ struct Startup<'a> {
     token_unread: &'a str,
 }
 
-impl LaunchCommand {
-    fn inventory_shell_line(mut self) -> String {
-        if let Some(Confinement::Confined { wrapper }) = &mut self.confinement {
-            // The fleet's gh login is for a lane's shell tools. Inventory
-            // uses the harness login and keeps the same wrapper and mounts.
-            let github = crate::confine::GH_TOKEN_VAR;
-            wrapper.env.retain(|(name, _)| name != github);
-            self.env.remove(github);
-            self.env_remove.push(github.to_owned());
-        }
-        self.receipt_shell_line("")
-    }
+/// Where orch's lane shell tools find their repository token.
+pub const LANE_GH_TOKEN_FILE_VAR: &str = "ORCH_LANE_GH_TOKEN_FILE";
 
+fn inventory_intent(intent: &LaunchIntent) -> LaunchIntent {
+    let mut inventory = intent.clone();
+    inventory.env.remove(LANE_GH_TOKEN_FILE_VAR);
+    inventory.env_remove.push(LANE_GH_TOKEN_FILE_VAR.to_owned());
+    if let Some(grants) = &mut inventory.grants
+        && let Some(file) = grants.gh_token.take()
+    {
+        grants
+            .read_only
+            .retain(|path| Some(path.as_path()) != file.parent());
+        for name in [crate::confine::GH_TOKEN_VAR, "GITHUB_TOKEN"] {
+            inventory.env.remove(name);
+            inventory.env_remove.push(name.to_owned());
+        }
+    }
+    inventory
+}
+
+impl LaunchIntent {
+    /// Bind an unconfined Copilot successor and its probe to the selected
+    /// home's stored login, ahead of the watch's or server's shell login.
+    pub(crate) fn use_copilot_stored_login(&mut self, home: &Path) {
+        self.home = Some(home.to_path_buf());
+        for name in [
+            crate::confine::COPILOT_TOKEN_VAR,
+            crate::confine::GH_TOKEN_VAR,
+            "GITHUB_TOKEN",
+        ] {
+            self.env.remove(name);
+            if !self.env_remove.iter().any(|word| word == name) {
+                self.env_remove.push(name.to_owned());
+            }
+        }
+    }
+}
+
+impl LaunchCommand {
     /// The launch preparation runs as argv inside the host's first-start
     /// guard. Herdr supplies the local terminal id only after spawning it.
     /// Keep the same grant, secret-file and brief handling as the tmux line.
@@ -2229,19 +2256,27 @@ cat > /dev/null
                 root = root.display()
             ),
         );
-        let token = root.join("gh-token");
+        let repo_credentials = root.join("repo-credentials");
+        fs::create_dir(&repo_credentials).unwrap();
+        let token = repo_credentials.join("gh-token");
         fs::write(&token, TOKEN).unwrap();
+        let other_mount = root.join("other-mount");
+        fs::create_dir(&other_mount).unwrap();
         let file = root.join("grants.json");
         let mut i = bare(Harness::Pi);
         i.cwd = root.to_path_buf();
         i.program = Some(root.join("harness"));
         i.env.insert("TMPDIR".to_owned(), "/host".to_owned());
+        i.env.insert(
+            LANE_GH_TOKEN_FILE_VAR.to_owned(),
+            token.display().to_string(),
+        );
         i.grants = Some(Grants {
             writable: vec![root.to_path_buf()],
             seats: Vec::new(),
             seat_mounts: Vec::new(),
             shared_sqlite: None,
-            read_only: Vec::new(),
+            read_only: vec![repo_credentials.clone(), other_mount.clone()],
             runtime_dir: None,
             sockets: Vec::new(),
             desktop: false,
@@ -2264,6 +2299,10 @@ cat > /dev/null
         );
         let argv = fs::read_to_string(root.join("argv")).unwrap();
         assert!(!argv.contains(TOKEN), "the token is on the wrapper's words");
+        assert!(
+            argv.lines()
+                .any(|word| word == repo_credentials.to_str().unwrap())
+        );
         let env: BTreeMap<String, String> = fs::read_to_string(root.join("env"))
             .unwrap()
             .lines()
@@ -2306,21 +2345,36 @@ cat > /dev/null
                     home: root.to_path_buf(),
                 });
             }
-            let line = server(&i).unwrap().inventory_shell_line();
+            let line = server(&i).unwrap().shell_line();
             assert!(
                 Command::new("sh")
                     .args(["-c", &line])
                     .env_clear()
                     .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
                     .env("GH_TOKEN", TOKEN)
+                    .env("GITHUB_TOKEN", "fixture-other-login")
                     .status()
                     .unwrap()
                     .success()
             );
             let argv = fs::read_to_string(root.join("argv")).unwrap();
             assert!(argv.lines().any(|arg| arg == native), "{argv}");
+            assert!(
+                !argv
+                    .lines()
+                    .any(|word| word == repo_credentials.to_str().unwrap())
+            );
+            assert!(
+                argv.lines()
+                    .any(|word| word == other_mount.to_str().unwrap())
+            );
             let env = fs::read_to_string(root.join("env")).unwrap();
             assert!(!env.lines().any(|line| line.starts_with("GH_TOKEN=")));
+            assert!(!env.lines().any(|line| line.starts_with("GITHUB_TOKEN=")));
+            assert!(
+                !env.lines()
+                    .any(|line| line.starts_with(LANE_GH_TOKEN_FILE_VAR))
+            );
             assert!(env.lines().any(|line| line == "AGENT_RUNTIME_CONFINED=1"));
             assert_eq!(
                 env.lines()
