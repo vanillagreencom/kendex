@@ -623,8 +623,7 @@ struct LaunchPrep {
     pi_session_dir: Option<PathBuf>,
     server: Server,
     session: String,
-    command: LaunchCommand,
-    model: Option<AttemptedModel>,
+    intent: LaunchIntent,
     floor: SessionFloor,
     /// How the launch directory came to be trusted, where a home was
     /// prepared.
@@ -660,21 +659,49 @@ fn lane_sign_in(
         .map(Some)
 }
 
-fn copilot_inventory(read: &std::result::Result<Value, String>) -> LaunchInventory<'_> {
-    match read {
-        Ok(list) => LaunchInventory::Copilot(list),
-        Err(cause) => LaunchInventory::Unread {
-            source: "copilot:models.list",
-            cause,
-        },
-    }
-}
-
 fn apply_launch_model(intent: &mut LaunchIntent, model: &AttemptedModel) {
     intent.model = Some(model.selector.clone());
     intent
         .env
         .extend(super::opener_env(intent.harness, intent.model.as_deref()).env);
+}
+
+/// Admission checked that a class request agrees with the recorded class.
+fn admitted_class(selection: &crate::state::Selection) -> Option<crate::state::ModelClass> {
+    let model = selection.model.as_deref()?;
+    (matches!(
+        Harness::parse(&selection.harness),
+        Some(Harness::Codex | Harness::Copilot)
+    ) && model.eq_ignore_ascii_case(selection.class.word()))
+    .then_some(selection.class)
+}
+
+fn finish_local_command(
+    run: &Run,
+    operation: &Operation,
+    r: &LaunchLane,
+    intent: &mut LaunchIntent,
+    class: Option<crate::state::ModelClass>,
+) -> Result<(LaunchCommand, Option<AttemptedModel>)> {
+    let Some(class) = class else {
+        return Ok((operation.build_local(intent)?, None));
+    };
+    let account = r.account.clone().or_else(|| {
+        intent
+            .account
+            .as_deref()
+            .or(intent.home.as_deref())
+            .and_then(Path::to_str)
+            .map(str::to_owned)
+    });
+    let model = operation.resolve_local_launch_model(
+        intent,
+        class.word(),
+        account.as_deref().unwrap_or("native-default"),
+    )?;
+    launch_model_room(run, r, &model.selector)?;
+    apply_launch_model(intent, &model);
+    Ok((agent_runtime::launch::build(intent)?, Some(model)))
 }
 
 /// Resolve everything a local launch can refuse before it opens a window:
@@ -917,64 +944,7 @@ fn prepare_launch(
                 .map_err(|e| agent_runtime::Error::io("resolve harness binary", &binary, e))?,
         );
     }
-    let model = if let Some(class) = r.launch_class(harness) {
-        if intent.program.is_none() {
-            let path = crate::ready::on_path(harness.binary()).ok_or_else(|| {
-                refused("harness-binary-missing", &[("program", harness.binary())])
-            })?;
-            intent.program = Some(std::path::absolute(&path).map_err(|error| {
-                agent_runtime::Error::io("resolve harness binary", &path, error)
-            })?);
-        }
-        let account = homes
-            .account
-            .as_deref()
-            .or(homes.named.as_deref())
-            .and_then(Path::to_str)
-            .unwrap_or("native-default");
-        let model = match harness {
-            Harness::Codex => {
-                let server = agent_runtime::launch::codex_server(&intent)?;
-                let words = ["-c".to_owned(), server.shell_line()];
-                operation.resolve_launch_model(
-                    &intent,
-                    class.word(),
-                    "local",
-                    account,
-                    &cwd,
-                    LaunchInventory::Codex {
-                        program: "sh",
-                        words: &words,
-                    },
-                )?
-            }
-            Harness::Copilot => {
-                let read = operation.local_copilot_inventory(&intent);
-                let model = operation.resolve_launch_model(
-                    &intent,
-                    class.word(),
-                    "local",
-                    account,
-                    &cwd,
-                    copilot_inventory(&read),
-                )?;
-                intent.context_tier = ContextTier::of_copilot_list(read, &model.selector);
-                model
-            }
-            Harness::Claude | Harness::Pi => {
-                unreachable!("only Codex and Copilot have a launch class")
-            }
-        };
-        apply_launch_model(&mut intent, &model);
-        Some(model)
-    } else {
-        None
-    };
-    let command = if model.is_some() {
-        agent_runtime::launch::build(&intent)?
-    } else {
-        operation.build_local(&mut intent)?
-    };
+    let command = agent_runtime::launch::build(&intent)?;
     check_program(&command)?;
     if needs_project_version {
         operation.require_claude_project_version(Path::new(&command.program))?;
@@ -987,8 +957,7 @@ fn prepare_launch(
         pi_session_dir,
         server: fleet.server,
         session: fleet.session,
-        command,
-        model,
+        intent,
         floor,
         trust: homes.trust,
     })
@@ -1198,9 +1167,9 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
     }
     // Whether the launch re-enters a standing record, as the transition
     // judged it: the provider then reuses the worktree it holds.
-    let relaunch = LaneMembers::of(run.engine.path, intent)?
-        .selection
-        .is_some_and(|s| s.relaunch);
+    let selection = LaneMembers::of(run.engine.path, intent)?.selection;
+    let relaunch = selection.as_ref().is_some_and(|s| s.relaunch);
+    let class = selection.as_ref().and_then(admitted_class);
     let mut outcome = match surface {
         Surface::Local(fleet) => local_launch(run, operation, r, lane, fleet, &route, intent)?,
         Surface::Hosted(provider) => {
@@ -1210,8 +1179,15 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
                     .contains_key(crate::ops::lane::WRITING_RELAUNCH),
                 ..HostSandbox::default()
             };
-            let mut outcome =
-                hosted_launch(run, operation, r, lane, provider, relaunch, &mut sandbox)?;
+            let mut outcome = hosted_launch(
+                run,
+                operation,
+                r,
+                lane,
+                provider,
+                (relaunch, class),
+                &mut sandbox,
+            )?;
             if sandbox.stands {
                 outcome.annotate(SANDBOX, json!(STANDING));
             }
@@ -1479,7 +1455,7 @@ fn local_launch(
         },
         (_, admitted) => admitted,
     };
-    let prep = match prepare_launch(
+    let mut prep = match prepare_launch(
         &operation,
         run.settings,
         r,
@@ -1498,12 +1474,6 @@ fn local_launch(
             return Ok(operation.settle(Word::Failed, json!({"cause": cause})));
         }
     };
-    if let Some(model) = &prep.model {
-        if let Err(error) = launch_model_room(run, r, &model.selector) {
-            return Ok(operation.settle(Word::Failed, refusal_observation(&error)));
-        }
-        operation.record_attempted_model(model)?;
-    }
     // The marker, the mailbox and the refresh record stand before any
     // window opens: the hook judges the lane by them from its first turn,
     // and a crash between here and the window leaves a marker the next
@@ -1534,15 +1504,33 @@ fn local_launch(
             ));
         }
     };
+    let class = LaneMembers::of(run.engine.path, intent)?
+        .selection
+        .as_ref()
+        .and_then(admitted_class);
+    let (command, model) = match finish_local_command(run, &operation, r, &mut prep.intent, class) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return Ok(rollback_local_views(
+                operation.settle(Word::Failed, refusal_observation(&error)),
+                Some(&cwd),
+                &r.item,
+                view.as_deref(),
+            ));
+        }
+    };
     // The tree's setups run once what the grants bind stands: a confined
     // lane's under its own words, before the window as every launch's.
-    if let Err(e) = build_runtimes(run.settings.inherited().setups, &prep.command) {
+    if let Err(e) = build_runtimes(run.settings.inherited().setups, &command) {
         return Ok(rollback_local_views(
             operation.settle(Word::Failed, refusal_observation(&Error::from(e))),
             Some(&cwd),
             &r.item,
             view.as_deref(),
         ));
+    }
+    if let Some(model) = &model {
+        operation.record_attempted_model(model)?;
     }
     let target = prep.target.clone();
     let mut outcome = open_and_confirm(
@@ -1551,7 +1539,7 @@ fn local_launch(
         &prep.server,
         &prep.session,
         &prep.floor,
-        &prep.command,
+        &command,
         prep.target.harness(),
         &|name| target.owns(name),
         Sessions::Store {
@@ -1574,7 +1562,7 @@ fn local_launch(
             );
         }
     }
-    if let Some(cause) = &prep.command.copilot_model_list_unavailable {
+    if let Some(cause) = &command.copilot_model_list_unavailable {
         outcome.annotate(COPILOT_MODEL_LIST_UNAVAILABLE, json!(cause));
     }
     if let Value::Object(granted) = prep.granted.record(user_bind) {
@@ -1725,7 +1713,7 @@ fn hosted_launch(
     r: &LaunchLane,
     lane: &Lane,
     provider: &str,
-    relaunch: bool,
+    (relaunch, class): (bool, Option<crate::state::ModelClass>),
     sandbox: &mut HostSandbox,
 ) -> Result<EffectOutcome> {
     let parked = relaunch && lane.parked_last();
@@ -1991,7 +1979,8 @@ fn hosted_launch(
         PaneKind::Verb => Client::Detached,
     };
     let (command, model) = match SshClient::of(run.settings).and_then(|ssh| {
-        let (intent, model) = hosted_intent(&operation, run.settings, r, harness, &created, &ssh)?;
+        let (intent, model) =
+            hosted_intent(&operation, run.settings, r, harness, &created, &ssh, class)?;
         let command = hosted_command(
             r,
             &created,
@@ -2234,6 +2223,7 @@ fn hosted_intent(
     harness: Harness,
     created: &hosted::Created,
     ssh: &SshClient,
+    class: Option<crate::state::ModelClass>,
 ) -> Result<(LaunchIntent, Option<AttemptedModel>)> {
     let remote_cwd = PathBuf::from(&created.path);
     let permission = r.permission_words();
@@ -2266,7 +2256,7 @@ fn hosted_intent(
         operation.intent_id(),
         settings.merge_autonomy.as_deref(),
     );
-    let model = if let Some(class) = r.launch_class(harness) {
+    let model = if let Some(class) = class {
         let account = r.account.as_deref().unwrap_or("native-default");
         let host = r.host.as_deref().unwrap_or("local");
         let cwd = Path::new(&r.mail_root);
@@ -2308,7 +2298,7 @@ fn hosted_intent(
                     host,
                     account,
                     cwd,
-                    copilot_inventory(&read),
+                    LaunchInventory::copilot(&read),
                 )?;
                 intent.context_tier = ContextTier::of_copilot_list(read, &model.selector);
                 model

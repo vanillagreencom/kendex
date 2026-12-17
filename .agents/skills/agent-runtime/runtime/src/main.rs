@@ -4049,6 +4049,25 @@ fn hand_over_run<'a>(
         },
         settings,
         companion: no_companion,
+        pick_account: Box::new(move |request| {
+            let accounts = loaded.accounts.accounts_with_policy()?;
+            let request = accounts::PickRequest {
+                min_headroom_pct: Some(accounts.get()?.controller_headroom_pct),
+                ..request.clone()
+            };
+            accounts::here::pick(
+                &accounts::Env {
+                    accounts: &accounts,
+                    ..loaded.accounts.env()
+                },
+                &loaded.accounts.project,
+                Some(path),
+                &request,
+                accounts::Naming::Judge,
+                None,
+                env.now_secs,
+            )
+        }),
     }
 }
 
