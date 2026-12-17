@@ -6,6 +6,12 @@ Each change lands as a fragment under `changelog.d/`, per [changelog.d/README.md
 
 ## [Unreleased]
 
+## [1.30.0] - 2026-12-17
+
+### Added
+
+- Copilot and Pi selector hints accept family names such as `copilot:opus`, `anthropic/opus` and `github-copilot/sol` without a release number. Pi child agent files continue to use the account's available models for Anthropic family requests.
+
 ## [1.29.0] - 2026-12-17
 
 ### Fixed
@@ -3282,7 +3288,8 @@ Each change lands as a fragment under `changelog.d/`, per [changelog.d/README.md
 
 Releases before 1.0.0 (the vstack-era numbering up to 5.0.1) are not listed here; their history is in git.
 
-[Unreleased]: https://github.com/vanillagreencom/kendex/compare/v1.29.0..HEAD
+[Unreleased]: https://github.com/vanillagreencom/kendex/compare/v1.30.0..HEAD
+[1.30.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.30.0
 [1.29.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.29.0
 [1.28.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.28.0
 [1.27.1]: https://github.com/vanillagreencom/kendex/releases/tag/v1.27.1
