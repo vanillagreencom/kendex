@@ -481,6 +481,7 @@ pub(super) fn resolve_launch(
     overrides: &BTreeMap<String, String>,
     mut diagnostics: Vec<Diagnostic>,
 ) -> ModelResolution {
+    // REVISIT(D042): use a typed pre-work model refusal if the harness supplies one.
     if let Err(cause) = context.validate(context.harness) {
         return invalid_context(cause);
     }
@@ -536,7 +537,7 @@ pub(super) fn resolve_launch(
                 .iter()
                 .filter(|model| {
                     usable(context, model)
-                        && !model.id.contains('/')
+                        && (context.harness == HarnessId::Codex || !model.id.contains('/'))
                         && family::vendor(&model.id) == Some(family::Vendor::Gpt)
                 })
                 .filter_map(|model| {

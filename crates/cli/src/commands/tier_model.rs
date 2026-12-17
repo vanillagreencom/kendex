@@ -47,7 +47,7 @@ pub struct TierModelArgs {
     /// Replace supplied list evidence with local Codex model/list under this account
     #[arg(long)]
     discover_codex_models: bool,
-    /// Resolve an explicit lane model under the prepared account's runtime evidence
+    /// Resolve the lane model using the launch account's model list
     #[arg(long, requires = "model")]
     launch: bool,
     /// Prepared Codex app-server executable or its stdio relay

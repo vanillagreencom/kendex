@@ -1077,6 +1077,7 @@ fn a_live_transfer_with_a_delivered_brief_and_no_answer_keeps_the_predecessor() 
         },
         settings: &config,
         companion: |_| unreachable!("the transfer starts no watch"),
+        pick_account: Box::new(|_| unreachable!("the exact model uses the admitted account")),
     };
     let outcome = controller::effect::transfer_effect(&run, &intent.id, &transfer).unwrap();
     let result = effects::apply_outcome(&run.engine, outcome).unwrap();
@@ -18382,6 +18383,7 @@ fn walled_successor(runner: &Runner, entry: &str, account: &Path) -> Value {
         host: None,
         model: model.to_owned(),
         class: None,
+        launch_class: None,
         effort: effort.to_owned(),
         pick_model: model.to_owned(),
         account: Some(account.display().to_string()),

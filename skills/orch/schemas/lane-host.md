@@ -99,7 +99,7 @@ Each verb, its arguments, and its answer:
   - `pi-root=DIR` for a Pi lane: the root the launch reads Pi's home files through (§ Launch on a provider). It is Pi's root, or the provider's in-root read path for that root. It is required on a provider that confines transfers and optional otherwise.
   - Optional: `pi-home=DIR` for a Pi lane: the absolute Pi root Pi starts from, where it differs from `pi-root`. Without it, Pi starts from `pi-root`. With neither field, Pi starts from `.pi/agent` under the host home.
   - Optional: `copilot-home=DIR` where a Copilot lane runs under a Copilot home other than `.copilot` under the host home.
-  - Optional: `read-prefix=PREFIX` for a Copilot lane: the `remote-prefix` environment, its account and credential, without the step that records the lane's process group. The launch reads the host's Copilot model list under it (§ Launch on a provider).
+  - `read-prefix=PREFIX` is optional for Codex and Copilot lanes. The launcher uses it to read the host's model list under the same account environment as `remote-prefix` without recording a lane process group. If the provider omits it, the launcher records the model list as unread and uses the fallback model for a class-based launch.
   - Optional: `tree=unrebased` for a pending restack, an aborted rebase or replay after a conflict, or uncommitted work or detached HEAD on a head without the current base. A clone whose committed worktree command predates `--keep-published` can also return it for a clean tree kept at its published head. The launch refuses these trees (`tree-unrebased`).
   - On `--relaunch`, reuse the worktree the host holds for the item.
   - Hold the item under a durable repository and item identity, so a retry reaches the same host.

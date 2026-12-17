@@ -175,7 +175,9 @@ standard = "codex:standard"
 standard = "copilot:standard"
 ```
 
-`model-classes.<class>` supplies a provider-qualified selector to runtime class resolution through `kendex tier-model`. An explicit launch class uses a compatible override before the preferred table release. Codex accepts an `openai/` override and Copilot accepts a `github-copilot/` override. An incompatible override leaves that preference entry unselected. The static agent renderer reads `[model-bindings.<harness>]` to select a native model for a class in a Codex or Copilot agent file. Other harnesses reject bindings. Claude Code already renders the class family alias. Pi keeps the class for runtime dispatch.
+`model-classes.<class>` supplies a provider-qualified selector to runtime class resolution through `kendex tier-model`. For an explicit class on a managed Codex or Copilot CLI launch, an exact launch pin takes precedence and a class request uses its compatible override first. Codex accepts an `openai/` override and Copilot accepts a `github-copilot/` override. An incompatible override leaves that preference entry unselected. With no override, the class takes the newest eligible release of its family from the launching account's harness list. An unread list uses the table's preferred release. A complete list with no eligible release refuses the launch. See [D042](../decisions/D042-launch-class-discovery.md).
+
+The static agent renderer reads `[model-bindings.<harness>]` to select a native model for a class in a Codex or Copilot agent file. Other harnesses reject bindings. Claude Code already renders the class family alias. Pi keeps the class for runtime dispatch.
 
 Bindings require manifest format 7. Upgrade kendex before adding bindings. kendex reads a schema 6 or 7 personal or project manifest in the current form and persists the current `schema = 8` on apply, refresh, install or the next write. It keeps comments and layout. Read-only commands and plan preview leave the file unchanged. An unsupported older schema or a newer schema still refuses without changing the file.
 

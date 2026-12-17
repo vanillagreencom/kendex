@@ -321,6 +321,7 @@ fn chosen(harness: Harness, model: &str, effort: &str, account: &str) -> Chosen 
         host: None,
         model: model.to_owned(),
         class: None,
+        launch_class: None,
         effort: effort.to_owned(),
         pick_model: model.to_owned(),
         account: Some(account.to_owned()),
@@ -3023,6 +3024,7 @@ fn walk_b(_: &WalkRequest) -> orch_runtime::error::Result<Walked> {
             host: None,
             model: "opus".to_owned(),
             class: None,
+            launch_class: None,
             effort: "high".to_owned(),
             pick_model: "opus".to_owned(),
             account: Some("/home/me/.bclaude".to_owned()),
@@ -3168,6 +3170,7 @@ fn walk_codex(_: &WalkRequest) -> orch_runtime::error::Result<Walked> {
             host: None,
             model: String::new(),
             class: Some("standard".to_owned()),
+            launch_class: None,
             effort: "high".to_owned(),
             pick_model: String::new(),
             account: Some("/home/me/.codex".to_owned()),
@@ -11764,6 +11767,12 @@ fn a_provider_stop_past_the_patience_moves_the_lane_to_another_provider() {
     let claude_stop = r#"{"harness":"claude","event":"StopFailure","error":"server_error"}"#;
     let pi_stop = r#"{"harness":"pi","event":"Stop","stop_reason":"error","working_agents":0}"#;
     let codex = chosen(Harness::Codex, "gpt-6.2-sol", "high", "/home/me/.acodex");
+    let classed = Chosen {
+        entry: "codex:top:high".to_owned(),
+        class: Some("top".to_owned()),
+        launch_class: Some("top".to_owned()),
+        ..codex.clone()
+    };
     let rows = [
         Row {
             case: "another harness",
@@ -11775,6 +11784,18 @@ fn a_provider_stop_past_the_patience_moves_the_lane_to_another_provider() {
             session: true,
             walk: Ok(Some(codex.clone())),
             then: Then::Moved("codex", "/home/me/.acodex", "codex:gpt-6.2-sol:high"),
+            after: None,
+        },
+        Row {
+            case: "a class preference keeps the recorded class",
+            harness: Harness::Claude,
+            model: "opus",
+            preference: "claude:opus:high,codex:top:high",
+            screen: "❯\u{a0}\n",
+            stop: claude_stop,
+            session: true,
+            walk: Ok(Some(classed)),
+            then: Then::Moved("codex", "/home/me/.acodex", "codex:top:high"),
             after: None,
         },
         Row {
@@ -11990,6 +12011,16 @@ exit 2
                     (&json!(harness), &json!(to), None),
                     "{case}: {request}"
                 );
+                let selector = match row.walk.as_ref().unwrap().as_ref().unwrap() {
+                    Chosen {
+                        launch_class: Some(_),
+                        ..
+                    } => CLASS,
+                    chosen => &chosen.model,
+                };
+                assert_eq!(request["model"], selector, "{case}: {request}");
+                assert!(request.get("class").is_none(), "{case}: {request}");
+                assert!(request.get("class_reason").is_none(), "{case}: {request}");
                 let brief =
                     std::fs::read_to_string(driver.state_dir.join("wall-relaunch-KEN-1.md"))
                         .unwrap();
@@ -14003,6 +14034,7 @@ fn a_walled_controller_is_held_where_the_walk_chooses_none_and_crosses_harness_o
                 host: None,
                 model: String::new(),
                 class: Some("standard".to_owned()),
+                launch_class: None,
                 effort: "high".to_owned(),
                 pick_model: String::new(),
                 account: Some("/home/me/.codex".to_owned()),

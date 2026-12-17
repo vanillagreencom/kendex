@@ -4,7 +4,7 @@
 
 **Date**: 2026-10-01
 
-**Status**: Active
+**Status**: Active (explicit Codex and Copilot CLI launch class order → D042)
 
 **Research**: [KEN-2466](https://linear.app/vanillagreen/issue/KEN-2466); the design and its evidence are attached to that issue
 

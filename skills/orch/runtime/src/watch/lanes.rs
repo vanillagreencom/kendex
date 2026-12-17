@@ -3513,6 +3513,7 @@ struct Destination {
     harness: Harness,
     /// The model the entry runs; `None` is the harness's default.
     model: Option<String>,
+    launch_class: Option<String>,
     effort: Option<String>,
     account: String,
 }
@@ -3554,23 +3555,23 @@ fn walked(item: &str, request: &WalkRequest, pass: &Pass) -> Found {
         Err(cause) => return Found::Unjudged(cause),
     };
     match walked.answer {
-        WalkAnswer::Lane(chosen) => {
-            let model = chosen.launch_model().to_owned();
-            match *chosen {
-                Chosen {
-                    harness,
-                    effort,
-                    account: Some(account),
-                    ..
-                } => Found::Destination(Destination {
-                    harness,
-                    model: Some(model).filter(|m| !m.is_empty()),
-                    effort: Some(effort).filter(|e| !e.is_empty()),
-                    account,
-                }),
-                Chosen { account: None, .. } => Found::Unjudged("walk-account-unnamed".to_owned()),
-            }
-        }
+        WalkAnswer::Lane(chosen) => match *chosen {
+            Chosen {
+                harness,
+                model,
+                launch_class,
+                effort,
+                account: Some(account),
+                ..
+            } => Found::Destination(Destination {
+                harness,
+                model: Some(model).filter(|m| !m.is_empty()),
+                launch_class,
+                effort: Some(effort).filter(|e| !e.is_empty()),
+                account,
+            }),
+            Chosen { account: None, .. } => Found::Unjudged("walk-account-unnamed".to_owned()),
+        },
         WalkAnswer::None if walked.unread.is_empty() => Found::None,
         WalkAnswer::None => Found::Unjudged(format!("walk-unread {}", walked.unread.join(" "))),
         WalkAnswer::Held { last_choice, .. } => {
@@ -3731,7 +3732,14 @@ fn relaunch_request(
 ) -> Result<Recovery, String> {
     pass.effect_fleet().require_recovery_fleet(lane)?;
     let mut moved = lane.clone();
-    moved.model.clone_from(&to.model);
+    moved.model = match &to.launch_class {
+        Some(requested) => Some(
+            lane.class
+                .map_or(requested.as_str(), |class| class.word())
+                .to_owned(),
+        ),
+        None => to.model.clone(),
+    };
     moved.effort.clone_from(&to.effort);
     let crosses = to.harness != from;
     // A recorded word is the source's own spelling: a walk crosses

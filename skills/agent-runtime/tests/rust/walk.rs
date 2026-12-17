@@ -606,6 +606,7 @@ fn an_explicit_model_is_taken_as_named_and_a_class_resolves_through_kendex() {
         let chosen = &result["chosen"];
         assert_eq!(chosen["entry"], json!(preference));
         assert_eq!(chosen["model"], json!(model), "{preference}");
+        assert_eq!(chosen["launch_model"], json!(model), "{preference}");
         assert_eq!(chosen["class"], class, "{preference}");
         assert_eq!(chosen["warning"], warning, "{preference}");
         assert_eq!(chosen["effort"], json!("high"));
@@ -1602,6 +1603,7 @@ fn an_operator_class_supplies_the_native_selector_to_the_lane_and_controller_jud
             assert_eq!(chosen["model"], json!(selector));
             assert_eq!(chosen["pick_model"], json!(selector));
             assert_eq!(chosen["class"], json!(class));
+            assert_eq!(chosen["launch_model"], json!(class));
             assert_eq!(chosen["effort"], json!("high"));
             assert_eq!(chosen["account"], json!(world.dir(harness)));
             let calls = world.kendex_calls();

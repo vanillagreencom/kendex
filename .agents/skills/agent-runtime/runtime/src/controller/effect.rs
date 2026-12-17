@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 
 use super::transition::{PreLaunch, RequestTransfer, StartController, overseer_target};
 use super::{Overseer, TransferCause};
+use crate::accounts::{PickAnswer, PickRequest};
 use crate::effects::Runner;
 use crate::effects::prepare::{
     GATE_REFUSED, Inherited, Kept, LaunchHome, LaunchPurpose, Spec, Unready, accountless_kept,
@@ -46,7 +47,8 @@ use crate::intent::{
     BoundSession, EffectOp, Intent, LaunchIdentity, OpenedPane, Phase, TransferAbort, TransferStop,
 };
 use crate::launch::{
-    COPILOT_MODEL_LIST_UNAVAILABLE, ClaudeSignIn, Compaction, LaunchCommand, Permission, Resume,
+    AttemptedModel, COPILOT_MODEL_LIST_UNAVAILABLE, ClaudeSignIn, Compaction, LaunchCommand,
+    Permission, Resume,
 };
 use crate::observe::{self, WallKind};
 use crate::reading::Reading;
@@ -87,6 +89,8 @@ pub struct CompanionFiles {
     pub claim: Claimant,
 }
 
+type PickAccount<'a> = dyn Fn(&PickRequest) -> Result<PickAnswer> + 'a;
+
 /// What one controller effect run or reconcile acts with: the engine's run,
 /// which every generic act reaches through the operation handle, the
 /// settings the launch reads, and where a start's companion keeps its
@@ -95,10 +99,81 @@ pub struct Run<'a> {
     pub engine: crate::effects::Run<'a>,
     pub settings: &'a Settings<'a>,
     pub companion: fn(&Path) -> Result<CompanionFiles>,
+    /// The account judge used by the opener's controller preference walk.
+    pub pick_account: Box<PickAccount<'a>>,
 }
 
 fn refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
     Error::refused(key, fields)
+}
+
+fn launch_class(pending: &super::Pending) -> Result<Option<&str>> {
+    let Some(class) = pending.extra.get("launch_model") else {
+        return Ok(None);
+    };
+    let class = class.as_str().filter(|class| !class.is_empty());
+    if class.is_none()
+        || class != pending.class.as_deref()
+        || !matches!(
+            pending.harness.as_deref().and_then(Harness::parse),
+            Some(Harness::Codex | Harness::Copilot)
+        )
+    {
+        return Err(refused("launch-class-mismatch", &[]));
+    }
+    Ok(class)
+}
+
+fn class_account_room(run: &Run, pending: &super::Pending, model: Option<&str>) -> Result<()> {
+    let Some(account) = &pending.account else {
+        return Ok(());
+    };
+    let harness = Harness::named(pending.harness.as_deref().unwrap_or_default())?;
+    let answer = (run.pick_account)(&PickRequest {
+        model: model.map(str::to_owned),
+        for_overseer: true,
+        projected: true,
+        lane: Some(account.clone()),
+        binding_floor: true,
+        opens_here: true,
+        ..PickRequest::new(harness)
+    })?;
+    let reply = answer.reply();
+    let cause = match &answer {
+        PickAnswer::Lane(judged) | PickAnswer::Walled(judged) | PickAnswer::Unmeasured(judged) => {
+            // A named controller read uses incumbent policy. Check the row's
+            // standing for a new placement, as the replacement gate does.
+            match super::views::placement_refusal(&judged.row, run.engine.env.now_secs) {
+                Some(cause) => cause,
+                None if judged.row.plan_ended() => "plan_ended",
+                None => match &answer {
+                    PickAnswer::Lane(_) => return Ok(()),
+                    _ if model.is_none() => return Ok(()),
+                    PickAnswer::Unmeasured(_)
+                        if matches!(
+                            pending.extra.get("scope").and_then(Value::as_str),
+                            Some("unread" | "unmeasured")
+                        ) =>
+                    {
+                        return Ok(());
+                    }
+                    _ => reply["answer"].as_str().unwrap_or("account-unjudged"),
+                },
+            }
+        }
+        _ => reply["record"]["cause"]
+            .as_str()
+            .or_else(|| reply["answer"].as_str())
+            .unwrap_or("account-unjudged"),
+    };
+    Err(refused(
+        "controller-model-account-unavailable",
+        &[
+            ("account", account),
+            ("model", model.unwrap_or("class")),
+            ("cause", cause),
+        ],
+    ))
 }
 
 /// The operation handle over a controller intent, its set started from the
@@ -785,7 +860,9 @@ impl Successor {
         settings: &Settings,
         session_id: Option<&str>,
         copilot: Option<&crate::confine::CopilotLaunch>,
-    ) -> Result<LaunchCommand> {
+        operation: &Operation,
+        class: Option<&str>,
+    ) -> Result<(LaunchCommand, Option<AttemptedModel>)> {
         let compaction = match self.harness.compaction_off_words() {
             Some(_) => Compaction::Off,
             None => Compaction::Native,
@@ -837,7 +914,20 @@ impl Successor {
                 session_file: self.resume_file.clone(),
             });
         }
-        crate::launch::build_local(&mut intent)
+        let Some(class) = class else {
+            return Ok((operation.build_local(&mut intent)?, None));
+        };
+        let account = self
+            .seat
+            .as_deref()
+            .or(self.home.to_str())
+            .unwrap_or("native-default");
+        let model = operation.resolve_local_launch_model(&mut intent, class, account)?;
+        intent.model = Some(model.selector.clone());
+        intent
+            .env
+            .extend((settings.opener)(self.harness, intent.model.as_deref()).env);
+        Ok((crate::launch::build(&intent)?, Some(model)))
     }
 
     /// The runner's own native session file: the file its id names, or the
@@ -1293,6 +1383,15 @@ fn succeed(
     let Some(pending) = overseer.pending.clone() else {
         return Ok(failed_before_retirement(operation, "pending-missing"));
     };
+    let class = match launch_class(&pending).and_then(|class| {
+        if class.is_some() {
+            class_account_room(run, &pending, None)?;
+        }
+        Ok(class)
+    }) {
+        Ok(class) => class,
+        Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
+    };
     let launch_host = match mode {
         Mode::Transfer if intent.transfer_core().is_some() => LaunchHost::Herdr,
         Mode::Transfer => LaunchHost::Tmux,
@@ -1429,13 +1528,22 @@ fn succeed(
     // The brief is held, not spelled into the launch: the waiting runner
     // opens at its prompt and is delivered the handoff there, so its own
     // session file is bound before the turn that proves it.
-    let command = match successor
-        .command(run.settings, floor.session_id(), copilot.as_ref())
-        .and_then(|command| {
-            build_runtimes(run.settings.inherited().setups, &command).map(|()| command)
-        })
-        .and_then(|command| check_program(&command).map(|()| command))
-    {
+    let (command, model) = match successor
+        .command(
+            run.settings,
+            floor.session_id(),
+            copilot.as_ref(),
+            &operation,
+            class,
+        )
+        .and_then(|(command, model)| {
+            if let Some(model) = &model {
+                class_account_room(run, &pending, Some(&model.selector))?;
+            }
+            build_runtimes(run.settings.inherited().setups, &command)?;
+            check_program(&command)?;
+            Ok((command, model))
+        }) {
         Ok(command) => command,
         Err(e) => return Ok(failed_before_retirement_refused(operation, &e)),
     };
@@ -1456,6 +1564,9 @@ fn succeed(
     };
     let held = held_file.as_path();
     let brief = Some(held);
+    if let Some(model) = &model {
+        operation.record_attempted_model(model)?;
+    }
 
     // --- Prepare the waiting runner: open its window and bring it to its
     // composer. It has no controller-mail authority, since the fleet record
