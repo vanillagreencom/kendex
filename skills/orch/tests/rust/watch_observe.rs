@@ -3276,11 +3276,12 @@ fn provider_stop_moves_overseer(harness: Harness, same_root: bool) {
         }
     };
     overseer_driver!(server, fleet, below, walk, readers, transfers, driver);
-    if pi {
-        driver.settings.controller.preference_set = true;
-        driver.settings.controller.preference =
-            format!("pi:anthropic/claude-sonnet-4-6:high,pi:1:high,pi:{pi_model}:high");
-    }
+    driver.settings.controller.preference_set = true;
+    driver.settings.controller.preference = if pi {
+        format!("pi:anthropic/claude-sonnet-4-6:high,pi:1:high,pi:{pi_model}:high")
+    } else {
+        "claude:standard:high,codex:standard:high".to_owned()
+    };
     let key = format!("{} {pane}", server.pid);
     std::fs::write(&file, format!("{stop}\n")).unwrap();
     // Eight passes 240 seconds apart: the last at 1680 seconds, inside 30
@@ -3341,6 +3342,7 @@ fn provider_stop_moves_overseer(harness: Harness, same_root: bool) {
                 );
             }
         } else {
+            assert_eq!(preference, "codex:standard:high");
             assert_eq!(moved[0].cause, TransferCause::Walled);
             assert_eq!(
                 moved[0].exclude_account.as_deref(),
