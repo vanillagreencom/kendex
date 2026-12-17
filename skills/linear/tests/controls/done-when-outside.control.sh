@@ -12,7 +12,7 @@ control_replace scripts/lib/issue-validation.sh 1 \
 control_expect "complete names the post-merge-heading box"
 control_expect "complete names the bare box"
 control_replace scripts/commands/issues.sh 1 \
-	"    if jq -e 'any(.outside_boxes[]; .checked | not)' <<<\"\$tick\" >/dev/null; then" \
+	"    if [[ \"\$outside\" != '[]' ]]; then" \
 	'    if false; then'
 
 # Leave outside boxes out of the parser's completion state: its other
