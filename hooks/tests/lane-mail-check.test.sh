@@ -306,6 +306,11 @@ row_building() {
   unbuilt building "$TMP_ROOT/hold-building"
   local building="runtime-building:agent-runtime;runtime-building:orch-runtime"
   run "$LANE/.claude/hooks/lane-mail-check.sh" "$LANE" "$CACHE"
+  if [ -n "${LANE_MAIL_BUILDING_PROBE:-}" ]; then
+    printf 'native building probe %s/20 first stderr begin\n' "$LANE_MAIL_BUILDING_PROBE"
+    cat "$ERR_FILE"
+    printf 'native building probe %s/20 first stderr end\n' "$LANE_MAIL_BUILDING_PROBE"
+  fi
   assert_building "RC=$RC said=$(said) stdout=$(cat "$OUT_FILE")" "RC=2 said=$building stdout=" \
     "an unbuilt runtime starts both builds and holds the turn end with their lines, agent-runtime's first"
   run "$LANE/.github/hooks/lane-mail-check.sh" "$LANE" "$CACHE"
@@ -407,12 +412,25 @@ row_key() {
 }
 
 ROWS="mail arm copilot global relocated_pi unlocatable launcherless building failed boxless key legacy"
+if [[ $OSTYPE == darwin* && ${GITHUB_EVENT_NAME:-} == workflow_dispatch &&
+      -z ${ENTRY_ROW:-} && -z ${HOOK_UNDER_TEST:-} ]]; then
+  probe=1
+  while [ "$probe" -le 20 ]; do
+    printf 'native building probe %s/20 start\n' "$probe"
+    probe_status=0
+    ENTRY_ROW=building LANE_MAIL_BUILDING_PROBE="$probe" \
+      /bin/bash "${BASH_SOURCE[0]}" || probe_status=$?
+    printf 'native building probe %s/20 exit=%s\n' "$probe" "$probe_status"
+    assert_eq "$probe_status" 0 "native building probe $probe/20"
+    probe=$((probe + 1))
+  done
+fi
 for name in ${ENTRY_ROW:-$ROWS}; do "row_$name"; done
 
 # The must-fail controls, each a copy of the entry with one whole line
 # replaced, run on the one row that holds that line. Skipped when this run is
 # itself a control.
-if [ -z "${HOOK_UNDER_TEST:-}" ]; then
+if [ -z "${HOOK_UNDER_TEST:-}" ] && [ -z "${LANE_MAIL_BUILDING_PROBE:-}" ]; then
   control() { # NAME ROW OLD NEW
     local mutant="$TMP_ROOT/$1.sh" count line status=0 red=no
     count=$(grep -Fxc -- "$3" "$HOOKS/lane-mail-check.sh") || count=0
