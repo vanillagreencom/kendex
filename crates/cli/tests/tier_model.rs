@@ -288,7 +288,11 @@ fn explicit_launch_uses_the_prepared_codex_list_and_keeps_pins() {
         &codex,
         r#"#!/bin/sh
 test "$PWD" = "${0%/*}/consumer" || exit 8
-case "$3" in named-seat|custom-seat) ;; *) exit 8;; esac
+case "$3" in
+  named-seat|custom-seat) ;;
+  unread-seat) printf '%s\n' 'Permission denied (fixture-credential)' >&2; exit 255 ;;
+  *) exit 8 ;;
+esac
 IFS= read -r request || exit 8
 printf '%s\n' '{"id":0,"result":{}}'
 IFS= read -r request || exit 8
@@ -299,6 +303,11 @@ if [ "$3" = custom-seat ]; then provider=custom; fi
 printf '{"id":1,"result":{"defaultProviderId":"%s"}}\n' "$provider"
 IFS= read -r request || exit 8
 case "$request" in *'"method":"model/list"'*) ;; *) exit 8;; esac
+case "$request" in *'"modelProvider":"'"$provider"'"'*) ;; *) exit 8;; esac
+if [ "$provider" = custom ]; then
+  printf '%s\n' '{"id":2,"result":{"data":[{"model":"openai/gpt-8-sol","isDefault":true}],"nextCursor":null}}'
+  exit 0
+fi
 printf '%s\n' '{"id":2,"result":{"data":[{"model":"gpt-6.2-sol","isDefault":true},{"model":"gpt-6.10-sol","isDefault":false},{"model":"gpt-7-astra","isDefault":false},{"model":"gpt-8-astra","isDefault":false,"hidden":true}],"nextCursor":null}}'
 "#,
     )
@@ -337,8 +346,8 @@ printf '%s\n' '{"id":2,"result":{"data":[{"model":"gpt-6.2-sol","isDefault":true
             "standard",
             None,
             "custom-seat",
-            "native-alias",
-            "gpt-6.2-sol",
+            "selected",
+            "openai/gpt-8-sol",
         ),
         (
             "gpt-8-astra",
@@ -389,8 +398,12 @@ printf '%s\n' '{"id":2,"result":{"data":[{"model":"gpt-6.2-sol","isDefault":true
         };
         assert_eq!(resolution["tag"], tag);
         assert_eq!(field, expected);
-        if seat != "named-seat" {
+        if seat == "unread-seat" {
             assert_eq!(resolution["diagnostics"][0]["code"], "model-list-failed");
+            let cause = resolution["diagnostics"][0]["cause"].as_str().unwrap();
+            assert!(cause.contains("255") && !cause.contains("fixture-credential"));
+        } else if seat == "custom-seat" {
+            assert_eq!(resolution["selection"]["provider"], "custom");
         }
     }
 }

@@ -384,6 +384,7 @@ fn classify(
 struct Resolved {
     model: String,
     class: Option<String>,
+    launch_class: Option<String>,
     warning: Option<String>,
     deprecated: Option<Value>,
     /// A numeric entry running the caller's own model, spelled for the
@@ -406,6 +407,10 @@ fn resolve(entry: &Entry, caller_model: &str) -> std::result::Result<Resolved, S
         let read = classify(entry.harness, &entry.model, ModelRead::OperatorChoice)?;
         return Ok(Resolved {
             model: read.model,
+            launch_class: read
+                .class
+                .clone()
+                .filter(|_| matches!(entry.harness, Harness::Codex | Harness::Copilot)),
             class: read.class,
             warning: read.warning,
             deprecated: read
@@ -423,6 +428,7 @@ fn resolve(entry: &Entry, caller_model: &str) -> std::result::Result<Resolved, S
         return Ok(Resolved {
             model: read.model,
             class: read.class,
+            launch_class: None,
             warning: read.warning,
             deprecated: Some(json!({
                 "entry": entry.text, "form": form,
@@ -446,6 +452,7 @@ fn resolve(entry: &Entry, caller_model: &str) -> std::result::Result<Resolved, S
     Ok(Resolved {
         model: caller_model.to_owned(),
         class: if read.old_id { None } else { read.class },
+        launch_class: None,
         warning: None,
         deprecated: Some(json!({
             "entry": entry.text, "form": form, "replacement": replacement,
@@ -562,6 +569,8 @@ pub struct Chosen {
     pub host: Option<String>,
     pub model: String,
     pub class: Option<String>,
+    /// A model class explicitly requested through a native model-list route.
+    pub launch_class: Option<String>,
     pub effort: String,
     pub pick_model: String,
     pub account: Option<String>,
@@ -612,15 +621,7 @@ impl Chosen {
     /// and host are prepared. The concrete selector remains the walk's
     /// account-judging hint and stays available to released callers.
     pub fn launch_model(&self) -> &str {
-        if matches!(self.harness, Harness::Codex | Harness::Copilot)
-            && let Some(class) = &self.class
-            && let Ok(preference) = Preference::parse(&self.entry, Scope::Lane)
-            && let [entry] = preference.entries.as_slice()
-            && !entry.numeric
-        {
-            return class;
-        }
-        &self.model
+        self.launch_class.as_deref().unwrap_or(&self.model)
     }
 }
 
@@ -826,78 +827,91 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
             return Ok(walked);
         }
         let mut class_skip = None;
-        let (text, harness, host, model, pick_model, class, effort, warning, callers_model) =
-            match &step {
-                Step::Caller(c) => {
-                    let pick_model = c.pick_model.clone().unwrap_or_default();
-                    if c.harness.billed(&pick_model).is_none()
-                        && !c.harness.names_unbilled_provider(&pick_model)
-                    {
-                        return Err(refused(
-                            "caller-account-unknown",
-                            &[(
-                                "model",
-                                if pick_model.is_empty() {
-                                    "none"
-                                } else {
-                                    &pick_model
-                                },
-                            )],
-                        ));
-                    }
-                    if c.keep {
-                        walked.answer = WalkAnswer::Lane(Box::new(Chosen {
-                            entry: "caller".to_owned(),
-                            harness: c.harness,
-                            host: None,
-                            model: c.model.clone().unwrap_or_default(),
-                            class: None,
-                            effort: c.effort.clone().unwrap_or_default(),
-                            pick_model,
-                            account: c.lane.clone(),
-                            record: None,
-                            warning: None,
-                            launch: None,
-                            cross_permission: None,
-                            kept: true,
-                            kept_unmeasured: false,
-                        }));
-                        return Ok(walked);
-                    }
-                    (
-                        "caller".to_owned(),
-                        c.harness,
-                        None,
-                        c.model.clone().unwrap_or_default(),
+        let (
+            text,
+            harness,
+            host,
+            model,
+            pick_model,
+            class,
+            launch_class,
+            effort,
+            warning,
+            callers_model,
+        ) = match &step {
+            Step::Caller(c) => {
+                let pick_model = c.pick_model.clone().unwrap_or_default();
+                if c.harness.billed(&pick_model).is_none()
+                    && !c.harness.names_unbilled_provider(&pick_model)
+                {
+                    return Err(refused(
+                        "caller-account-unknown",
+                        &[(
+                            "model",
+                            if pick_model.is_empty() {
+                                "none"
+                            } else {
+                                &pick_model
+                            },
+                        )],
+                    ));
+                }
+                if c.keep {
+                    walked.answer = WalkAnswer::Lane(Box::new(Chosen {
+                        entry: "caller".to_owned(),
+                        harness: c.harness,
+                        host: None,
+                        model: c.model.clone().unwrap_or_default(),
+                        class: None,
+                        launch_class: None,
+                        effort: c.effort.clone().unwrap_or_default(),
                         pick_model,
-                        None,
-                        c.effort.clone().unwrap_or_default(),
-                        None,
-                        false,
-                    )
+                        account: c.lane.clone(),
+                        record: None,
+                        warning: None,
+                        launch: None,
+                        cross_permission: None,
+                        kept: true,
+                        kept_unmeasured: false,
+                    }));
+                    return Ok(walked);
                 }
-                Step::Entry(entry) => {
-                    let resolved = resolve(entry, &caller_model).map_err(|cause| {
-                        refused(
-                            "preference-class-unread",
-                            &[("entry", &entry.text), ("cause", &cause)],
-                        )
-                    })?;
-                    walked.deprecated.extend(resolved.deprecated.clone());
-                    class_skip = resolved.class_skip;
-                    (
-                        entry.text.clone(),
-                        entry.harness,
-                        entry.host.clone(),
-                        resolved.model.clone(),
-                        resolved.model,
-                        resolved.class,
-                        entry.effort.clone(),
-                        resolved.warning,
-                        resolved.callers_model,
+                (
+                    "caller".to_owned(),
+                    c.harness,
+                    None,
+                    c.model.clone().unwrap_or_default(),
+                    pick_model,
+                    None,
+                    None,
+                    c.effort.clone().unwrap_or_default(),
+                    None,
+                    false,
+                )
+            }
+            Step::Entry(entry) => {
+                let resolved = resolve(entry, &caller_model).map_err(|cause| {
+                    refused(
+                        "preference-class-unread",
+                        &[("entry", &entry.text), ("cause", &cause)],
                     )
-                }
-            };
+                })?;
+                walked.deprecated.extend(resolved.deprecated.clone());
+                class_skip = resolved.class_skip;
+                (
+                    entry.text.clone(),
+                    entry.harness,
+                    entry.host.clone(),
+                    resolved.model.clone(),
+                    resolved.model,
+                    resolved.class,
+                    resolved.launch_class,
+                    entry.effort.clone(),
+                    resolved.warning,
+                    resolved.callers_model,
+                )
+            }
+        };
         let source = req.source.as_ref();
         let policy = match (req.scope, controller_launch, source) {
             (Scope::Overseer, Some(launch), Some(source))
@@ -956,6 +970,7 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
                 host: host.clone(),
                 model: model.clone(),
                 class: class.clone(),
+                launch_class: launch_class.clone(),
                 effort: effort.clone(),
                 pick_model: pick_model.clone(),
                 account,

@@ -77,7 +77,7 @@ Read `.result.answer`:
 - `none`: every entry was passed over. No reset answers the entries `.result.unread` names: repair the readings they name.
 - `held`: the final, `:last` entry is a last choice, and an earlier entry had room or was unread (`.result.room`). Wait as § No lane has room says.
 
-The request carries the chosen `harness`, `effort` and `account`, the `class` with its `class_reason`, and the entry's `host` where it is not `local`. Use `chosen.launch_model` for the request's `model`, or `chosen.model` with an older runtime that omits `launch_model`. For a Codex or Copilot class request, the launch reads the selected account's model list. An exact ID in `model` pins that ID. A request naming neither `account` nor `model` runs the harness's default.
+The request carries the chosen `harness`, `effort` and `account`, the `class` with its `class_reason`, and the entry's `host` where it is not `local`. Use `chosen.launch_model` for the request's `model`, or `chosen.model` with an older runtime that omits `launch_model`. When `model` names a Codex or Copilot class, it must match `class`. An exact ID in `model` pins that ID. A request naming neither `account` nor `model` runs the harness's default.
 
 ## Launch gate
 
@@ -110,10 +110,17 @@ A transition refusal exits 1 with `ok: false` and records nothing. Fix what the 
 - `lane-repo-conflict`: leave `repo` out of the `admit-paths` request; the lane's own is judged.
 - `launch-class-missing`: name both `class` and `class_reason`, under [skill-rules.md § Model class](skill-rules.md#model-class). A relaunch naming neither keeps the record's.
 - `launch-class-missed`: launch at `standard` or above.
+- `launch-class-mismatch`: use the admitted class in `model`, or name an exact model ID.
 - `launch-model-missing`, `launch-effort-missing`: name the model and effort the account was judged on.
 - `permission-unrepresentable`: name a spelling the harness takes, or leave `permission` out to run the `AGENT_RUNTIME_LAUNCH_PERMISSION` posture.
 - `account-spent`, `account-walled`, `account-reserved`, `account-retired`, `account-unmeasured`, `account-excluded`, `account-unjudged`: read the answer as § No lane has room does. Then choose another account, never the same one, through [lane-launch.md § Lane directive](lane-launch.md#lane-directive) step 3.
 - `cap-reached`: § Caps.
+
+### While preparing a class launch
+
+Named account standing is checked before local inventory or hosted account provisioning. With a kendex engine that supports `tier-model --launch`, preparation uses the Codex or Copilot inventory from the selected account. A hosted launch uses the provider's account-bound `read-prefix` where it is available. An exact ID or a compatible project override takes precedence. Otherwise the newest eligible release in the requested family is selected. An unread inventory uses the class table's preferred release. A complete list without an eligible release refuses the launch. An older engine with `--selector-hint` uses its compatible hint. Engines with neither option cannot resolve an explicit class launch.
+
+The runtime checks account room for the selected ID before opening the harness. A confirmed start records the concrete ID in the lane's `model`. Once the runtime attempts a start, the launch intent keeps `attempted_model.selector` through pending and failed outcomes. Use that ID and the recorded failure cause to judge a fresh launch or name an exact pin.
 
 ### A joined launch
 

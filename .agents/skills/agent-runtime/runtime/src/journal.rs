@@ -1028,8 +1028,10 @@ fn record_progress_with_model(
     if let Some(model) = model {
         let key = crate::launch::ATTEMPTED_MODEL;
         let value = json(path, model)?;
-        if intent.op != EffectOp::LaunchSession
-            || intent.extra.get(key).is_some_and(|held| held != &value)
+        if !matches!(
+            intent.op,
+            EffectOp::LaunchSession | EffectOp::StartController | EffectOp::RequestTransfer
+        ) || intent.extra.get(key).is_some_and(|held| held != &value)
         {
             return Err(Error::refused(
                 "attempted-model-owner",

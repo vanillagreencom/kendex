@@ -1454,7 +1454,8 @@ exec "$marker" --launch-record "$4" "$2" "$3"''', row["clone"], path, args.item,
     home = f"\t{home}={remote_account}" if home else ""
     # The launcher's model-list read runs under the lane's account and leads
     # no process group, so it never stands in IDENTITY_FILE as the lane's.
-    read_prefix = "\tread-prefix=exec env " + shlex.join([*account_env, *command]) if args.harness == "copilot" else ""
+    read_prefix = ("\tread-prefix=exec env " + shlex.join([*account_env, *command])
+                   if args.harness in ("codex", "copilot") else "")
     tree = "\ttree=unrebased" if unrebased else ""
     lifecycle_output(row, f"ssh-target={row['target']}\tpath={path}\tremote-prefix={prefix}{home}{read_prefix}{tree}\n".encode())
 
@@ -2070,9 +2071,9 @@ PI_CODING_AGENT_DIR=<row account> kendex update-pi --scope global.
 The control machine requires Python 3.8 or later.
 create returns ssh-target, path and remote-prefix as tab-separated key=value
 fields, and the row's account directory as pi-root for a Pi lane and as
-copilot-home for a Copilot lane. A Copilot lane's create also returns
-read-prefix, the remote-prefix's environment without process lead, which
-the launcher's read of the host's Copilot model list runs under. Existing
+copilot-home for a Copilot lane. For Codex and Copilot, create also returns
+read-prefix. The launcher reads the host's model list in the same account
+environment as remote-prefix without recording a lane process group. Existing
 ownership exits 75; --reuse and --relaunch pass --reuse --keep-on-conflict
 --keep-published to the worktree command when the target exists, without
 --keep-published where the clone's committed worktree command predates it
