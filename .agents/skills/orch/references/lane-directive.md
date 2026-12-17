@@ -63,6 +63,8 @@ For a Pi pick on another model:
 
 `ORCH_LANE_PREFERENCE` lists `harness[@host]:model:effort` entries in order, under the grammar of [kendex.settings.toml.example](../kendex.settings.toml.example). The walk, `.agents/skills/orch/scripts/orch-runtime lane walk --fleet`, judges each entry's account and takes the first entry the judge gives an account. An entry with `@host` is judged on that host; one without it on `ORCH_LANE_HOST`.
 
+Use `codex:standard:high` or `copilot:standard:high` to request the standard model. The walk judges account room for a compatible project model-class override or the class table's preferred model. It skips an entry with an incompatible override as `incompatible-class-override`. With an older kendex that lacks selector hints, the walk still skips these entries as `class-unverified`.
+
 | Option | Use |
 |---|---|
 | `--lane [DIR]` | Judge every entry on one account, a directory or a listed alias. |

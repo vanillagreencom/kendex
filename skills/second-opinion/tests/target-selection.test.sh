@@ -91,7 +91,7 @@ run_table "target selection" "$DEFAULTS" "$ROWS"
 # entries and takes GPT on Copilot. An unset roster names them after claude
 # and codex, so each is reached only when the entry of its model ahead of it
 # is not taken.
-STOCK_DEFAULTS="ps:none current:claude models:pi-copilot+claude+pi-copilot-gpt+codex count:1 cmd:claude=claude cmd:codex=codex pi:stub runtime:room"
+STOCK_DEFAULTS="ps:none current:claude models:pi-copilot+claude+pi-copilot-gpt+codex count:1 cmd:claude=claude cmd:codex=codex pi:stub runtime:room tier:class"
 # What the stock commands run: each entry's pi argv and agent-runtime room check, and
 # the suffix of a row in which no stock entry ran.
 pi_argv() { printf -- '-p --no-session --no-extensions --model github-copilot/%s --thinking high --tools read,grep,find,ls' "$1"; }

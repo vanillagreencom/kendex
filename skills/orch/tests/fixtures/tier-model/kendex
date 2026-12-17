@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # `kendex tier-model` for suites whose launches classify model words with no
 # kendex of their own. Claude's no-context word form returns a managed alias;
-# Codex and Copilot's runtime-context form returns the native default with
-# unsupported model-list evidence. tier-model-fixture.sh holds real kendex to
+# Codex and Copilot's selector-hint form uses a compatible project override
+# or the table's selector. Their runtime-context form returns the native
+# default with unsupported model-list evidence. tier-model-fixture.sh holds real kendex to
 # same answers. A word is a class where it is a class name or a legacy alias,
 # in any case, as ModelRequest::parse reads it, and an exact id otherwise. One
 # process per call, as the kendex binary is, for the suites that count
@@ -21,8 +22,15 @@ unexpected() { printf 'tier-model stub: unexpected=%s\n' "$*" >&2; exit 2; }
 if [[ -n "${KENDEX_TEST_CALLS:-}" ]]; then
   jq -cn --args '$ARGS.positional' -- "$@" >> "$KENDEX_TEST_CALLS"
 fi
+hint=false
 if [[ "$2" == claude && $# -eq 5 ]]; then
   [[ $# -eq 5 && "$3" == --model && -n "$4" && "$5" == --json ]] || unexpected "$*"
+elif [[ $# -eq 6 && "$2" =~ ^(codex|copilot)$ && "$3" == --model && -n "$4" && "$5" == --json && "$6" == --selector-hint ]]; then
+  if [[ "${KENDEX_TEST_NO_SELECTOR_HINT:-}" == 1 ]]; then
+    printf '%s\n' 'tier-model: unsupported option' >&2
+    exit 2
+  fi
+  hint=true
 else
   [[ $# -eq 7 && "$2" =~ ^(claude|codex|copilot)$ && "$3" == --model && -n "$4" && "$5" == --json \
     && "$6" == --runtime-context-json && "$7" == *'"harness":"'"$2"'"'* \
@@ -69,6 +77,32 @@ if [[ "$2" == claude && $# -eq 5 ]]; then
   fi
   printf '{"protocol":"model-resolution-v1","harness":"claude","request":%s,"resolution":{"tag":"%s","native_selector":"%s","diagnostics":[%s]},"warning":"model-resolution: requested=%s selected=%s causes=%s source="}\n' \
     "$request" "$tag" "$selector" "$diagnostics" "$requested" "$selector" "$causes"
+  exit 0
+fi
+if "$hint"; then
+  case "$class" in
+    top) selector=gpt-6.3-astra ;;
+    standard) selector=gpt-6.2-sol ;;
+    light) selector=gpt-6-luna ;;
+    fast) selector=gpt-6.1-terra ;;
+    "") selector="$4" ;;
+  esac
+  if [[ "$class" == standard && -n "${KENDEX_TEST_STANDARD_OVERRIDE:-}" ]]; then
+    override="$KENDEX_TEST_STANDARD_OVERRIDE"
+    case "$2/$override" in
+      codex/openai/gpt-6.2-sol|codex/openai/gpt-6.1-sol|copilot/github-copilot/gpt-6.1-sol)
+        selector="${override#*/}"
+        ;;
+      codex/anthropic/claude-haiku-5-5|copilot/openai/gpt-6.1-sol)
+        printf '{"protocol":"model-resolution-v1","harness":"%s","request":%s,"resolution":{"tag":"deferred-class","class":"%s","native_selector":null,"diagnostics":[{"code":"render-only"},{"code":"incompatible-class-override","source":"%s"}]},"warning":"model-resolution: requested=%s selected=session causes=render-only,incompatible-class-override source=%s"}\n' \
+          "$2" "$request" "$class" "$override" "$requested" "$override"
+        exit 0
+        ;;
+      *) unexpected "override=$override" ;;
+    esac
+  fi
+  printf '{"protocol":"model-resolution-v1","harness":"%s","request":%s,"resolution":{"tag":"native-alias","native_selector":"%s","diagnostics":[%s{"code":"render-only"}]},"warning":"model-resolution: requested=%s selected=%s causes=%srender-only source="}\n' \
+    "$2" "$request" "$selector" "$old_id" "$requested" "$selector" "$causes"
   exit 0
 fi
 printf '{"protocol":"model-resolution-v1","harness":"%s","request":%s,"resolution":{"tag":"harness-default","request":%s,"path":{"tag":"native-default"},"diagnostics":[%s{"code":"model-availability-unknown","source":"orch-launch","cause":"model list interface is unavailable"}]},"warning":"model-resolution: requested=%s selected=native-default causes=%smodel-availability-unknown source=orch-launch detail=model list interface is unavailable"}\n' \

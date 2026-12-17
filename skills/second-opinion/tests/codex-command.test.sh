@@ -18,6 +18,7 @@ while IFS='|' read -r row target mode; do
   want_result=0:pass
   case "$row" in
     default) ;;
+    stock-model-label) W_ENV+=(SECOND_OPINION_CODEX_MODEL=codex:standard) ;;
     unresolved) printf '#!/usr/bin/env bash\necho resolver-failed >&2\nexit 1\n' >"$ROW/bin/kendex"; want="$BASE_EXPECTED$HOOKS_JSON" ;;
     version-control) mutate_script "$SO" 'DEFAULT_CODEX_CMD="codex exec -s' 'DEFAULT_CODEX_CMD="codex exec -m gpt-6.1-sol -s' ;;
     env-codex) W_ENV+=("SECOND_OPINION_CODEX_CMD=env -u SO_TEST_UNSET SO_TEST_PREFIX=1 $ROW/bin/codex exec -s read-only -c model_reasoning_effort=xhigh --ephemeral"); want="$BASE_EXPECTED$HOOKS_JSON" ;;
@@ -73,7 +74,7 @@ SH
   assert_eq "$got" "$want_result" "$row delivers the requested $mode answer"
   case "$row" in copilot|opaque) assert_eq "$(cat "$ROW/allow-all")" false "$row keeps configured write restriction" ;; esac
   case "$row" in
-    default) assert_eq "$(cat "$ROW/tier-argv")" $'tier-model\ncodex\n2' "$row resolves standard through the class table" ;;
+    default|stock-model-label) assert_eq "$(cat "$ROW/tier-argv")" $'tier-model\ncodex\n2' "$row resolves standard through the class table" ;;
     unresolved) assert_eq "$(grep -c 'class=standard unresolved target=codex; using harness default' "$ROW/stderr")" 1 "$row emits one fallback notice" ;;
   esac
   if [[ "$row" != *control ]]; then assert_eq "$(cat "$ROW/argv")" "$want" "$row backend argv"; continue; fi
@@ -82,6 +83,7 @@ SH
   assert_eq "$control_rc" 1 "$row turns the argv pin red"
 done <<'ROWS'
 default|codex|review
+stock-model-label|codex|review
 unresolved|codex|review
 version-control|codex|review
 env-codex|codex|review
@@ -183,20 +185,177 @@ chmod +x "$ROW/bin/codex"
 result=$(run review)
 got=$(jq -r --arg rc "${result%% *}" '"\($rc) attempts=\([.attempts[].cause] | join(",")) error=\(.cause | split("\n") | map(select(startswith("ERROR:"))) | tojson)"' "$ROW/out/out.json.failed.json")
 assert_eq "$got" "$LIMIT_WANT" "a codex usage-limit refusal at exit 1 records quota and keeps its ERROR line"
-while IFS='|' read -r row cli_model room_model want_cli want_room; do
+while IFS='|' read -r row model cli_model room_model want_cli want_room; do
   build "$row" current:none models:my-model bin:codex
   printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" >"%s/room-argv"\n' "$ROW" >"$ROW/bin/check-room"
   chmod +x "$ROW/bin/check-room"
-  W_ENV+=("SECOND_OPINION_MY_MODEL_MODEL=openai/gpt-6.2-sol"
-          "SECOND_OPINION_MY_MODEL_CMD=codex -m $cli_model"
-          "SECOND_OPINION_MY_MODEL_ROOM_CMD=check-room --native-model $room_model")
+  cat >"$ROW/bin/kendex" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+  'tier-model codex --model standard --selector-hint --json') selector=gpt-6.2-sol ;;
+  'tier-model copilot --model standard --selector-hint --json') selector=gpt-6.2-sol ;;
+  'tier-model claude --model standard --selector-hint --json') selector=opus ;;
+  'tier-model claude --model top --selector-hint --json') selector=fable ;;
+  *) exit 1 ;;
+esac
+printf '%s\n' "$*" >>"${0%/bin/kendex}/tier-requests"
+printf '{"protocol":"model-resolution-v1","harness":"%s","request":{"tag":"class","class":"%s"},"resolution":{"tag":"native-alias","native_selector":"%s"}}\n' "$2" "$4" "$selector"
+SH
+  chmod +x "$ROW/bin/kendex"
+  W_ENV+=("SECOND_OPINION_MY_MODEL_MODEL=$model"
+          "SECOND_OPINION_MY_MODEL_CMD=codex $cli_model"
+          "SECOND_OPINION_MY_MODEL_ROOM_CMD=check-room $room_model")
   got="$(run review)"
   assert_eq "${got%% *}" rc=0 "$row delivers a review"
-  assert_eq "$(cat "$ROW/argv-codex")" $'-m\n'"$want_cli" "$row review argv"
-  assert_eq "$(cat "$ROW/room-argv")" $'--native-model\n'"$want_room" "$row room argv"
+  assert_eq "$(tr '\n' ' ' <"$ROW/argv-codex")" "$want_cli " "$row review argv"
+  assert_eq "$(tr '\n' ' ' <"$ROW/room-argv")" "$want_room " "$row room argv"
+  case "$row" in
+    exact-*) assert_eq "$(test -e "$ROW/tier-requests" && printf called || printf unused)" unused "$row skips class lookup" ;;
+    codex-class|copilot-class|claude-top-*)
+      if [[ $row == claude-* ]]; then
+        family=claude
+        W_PS=claude
+        make_ps
+        W_ENV+=(SECOND_OPINION_CURRENT_MODEL=)
+      else
+        family=codex
+        assert_eq "$(cat "$ROW/tier-requests")" "tier-model ${row%-class} --model standard --selector-hint --json" "$row asks kendex for the named harness"
+        W_ENV+=(SECOND_OPINION_CURRENT_MODEL=codex)
+      fi
+      before=$(count codex)
+      got="$(run review)"
+      assert_eq "${got%% *}" rc=1 "$row refuses the same model"
+      assert_eq "$(grep -c "^→ skipping .* runs the same model as this session ($family)" "$ROW/stderr")" 1 "$row names the actual model family"
+      assert_eq "$(count codex)" "$before" "$row skips the reviewer"
+      ;;
+  esac
 done <<'ROWS'
-model-token|{model}|{model}|openai/gpt-6.2-sol|openai/gpt-6.2-sol
-literal-model|legacy-review|legacy-room|legacy-review|legacy-room
+exact-model-token|openai/gpt-6.2-sol|-m {model}|--native-model {model}|-m openai/gpt-6.2-sol|--native-model openai/gpt-6.2-sol
+exact-literal-model|openai/gpt-6.2-sol|-m legacy-review|--native-model legacy-room|-m legacy-review|--native-model legacy-room
+codex-class|codex:standard|-m {model}|--native-model {model}|-m gpt-6.2-sol|--native-model gpt-6.2-sol
+copilot-class||--model=copilot:standard|--native-model {model}|--model=gpt-6.2-sol|--native-model gpt-6.2-sol
+claude-class|claude:standard|--model {model}|--native-model claude:standard|--model opus|--native-model opus
+claude-top-placeholder|claude:top|--model {model}|--native-model {model}|--model fable|--native-model fable
+claude-top-literal||--model claude:top|--native-model {model}|--model fable|--native-model fable
 ROWS
+
+build class-resolver-unavailable current:none models:my-model bin:codex
+printf '#!/usr/bin/env bash\necho unknown flag --selector-hint >&2\nexit 2\n' >"$ROW/bin/kendex"
+chmod +x "$ROW/bin/kendex"
+W_ENV+=("SECOND_OPINION_MY_MODEL_MODEL=codex:standard" "SECOND_OPINION_MY_MODEL_CMD=codex -m {model}")
+got="$(run review)"
+assert_eq "$(grep -c 'class-selector-unresolved request=codex:standard' "$ROW/stderr")" 1 "an old kendex explains why the class is unavailable"
+assert_eq "$(test -e "$ROW/argv-codex" && printf invoked || printf absent)" absent "a class lookup failure runs no reviewer"
+
+for scope in reviewer room; do
+  build "class-override-incompatible-$scope" current:none models:my-model bin:codex
+  cat >"$ROW/bin/kendex" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' '{"protocol":"model-resolution-v1","harness":"copilot","request":{"tag":"class","class":"standard"},"resolution":{"tag":"deferred-class","class":"standard","native_selector":null,"diagnostics":[{"code":"incompatible-class-override"}]}}'
+SH
+  chmod +x "$ROW/bin/kendex"
+  if [[ $scope == reviewer ]]; then
+    W_ENV+=("SECOND_OPINION_MY_MODEL_MODEL=copilot:standard" "SECOND_OPINION_MY_MODEL_CMD=codex -m {model}")
+  else
+    W_ENV+=("SECOND_OPINION_MY_MODEL_MODEL=sol" "SECOND_OPINION_MY_MODEL_CMD=codex -m {model}" "SECOND_OPINION_MY_MODEL_ROOM_CMD=true --native-model copilot:standard")
+  fi
+  got="$(run review)"
+  assert_eq "${got%% *}" rc=1 "an incompatible $scope class override leaves the reviewer unavailable"
+  assert_eq "$(grep -c "^→ skipping my-model: $scope model class has an incompatible override" "$ROW/stderr")" 1 "the $scope skip names the incompatible override"
+  assert_eq "$(test -e "$ROW/argv-codex" && printf invoked || printf absent)" absent "a deferred $scope class executes no reviewer"
+done
+
+while read -r tier_mode cwd_form; do
+  row="pi-stock-$tier_mode-$cwd_form"
+  build "$row" current:none models:pi-copilot-gpt pi:stub runtime:room
+  W_ENV+=("SO_TEST_TIER_MODE=$tier_mode" "SO_TEST_ROW=$ROW" "SO_TEST_WORK=$WORK" "TMPDIR=$ROW")
+  cat >"$ROW/bin/kendex" <<'SH'
+#!/usr/bin/env bash
+set -eu
+case "$*" in
+  'tier-model codex --model standard --selector-hint --table-only --json')
+    [[ $PWD == "$SO_TEST_WORK" ]] || exit 1
+    printf '%s\n' "$0" >"$SO_TEST_ROW/probe-path"
+    [[ $SO_TEST_TIER_MODE == table ]] || exit 2
+    printf '%s\n' '{"protocol":"model-resolution-v1","harness":"codex","request":{"tag":"class","class":"standard"},"resolution":{"tag":"native-alias","native_selector":"gpt-test-sol"}}'
+    ;;
+  'tier-model codex 2')
+    [[ $SO_TEST_TIER_MODE == legacy && $PWD == "$KENDEX_REAL_HOME" && -z $(ls -A .) ]] || exit 1
+    [[ $0 == "$(cat "$SO_TEST_ROW/probe-path")" ]] || exit 1
+    mkdir .kendex
+    printf 'marker\n' >.kendex/marker
+    printf '%s\n' "$PWD" >"$SO_TEST_ROW/legacy-cwd"
+    printf 'gpt-test-sol\n'
+    ;;
+  *) exit 1 ;;
+esac
+SH
+  chmod +x "$ROW/bin/kendex"
+  mkdir -p "$WORK/relative-bin"
+  mv "$ROW/bin/kendex" "$WORK/relative-bin/kendex"
+  start="$TMP_ROOT"
+  cwd_args=()
+  case "$cwd_form" in
+    absolute) cwd_args=(--cwd "$WORK") ;;
+    relative) cwd_args=(--cwd "${WORK##*/}") ;;
+    default) start="$WORK" ;;
+  esac
+  rc=0
+  (cd -- "$start" &&
+    env -i HOME="$ROW" PATH="relative-bin:$ROW/bin:$PATH" "${W_ENV[@]}" "$SO" \
+      review --range HEAD --output "$ROW/out/out.json" ${cwd_args[@]+"${cwd_args[@]}"}) >"$ROW/stdout" 2>"$ROW/stderr" || rc=$?
+  assert_eq "$rc" 0 "$row delivers a review"
+  assert_eq "$(grep -c -- '--model github-copilot/gpt-test-sol ' "$ROW/pi-argv")" 1 "$row passes the table selector to its reviewer"
+  assert_eq "$(grep -c -- '--native-model github-copilot/gpt-test-sol$' "$ROW/runtime-argv")" 1 "$row checks room for the table selector"
+  if [[ $tier_mode == legacy ]]; then
+    legacy_cwd=$(cat "$ROW/legacy-cwd" 2>/dev/null) || legacy_cwd=""
+    cleanup=not-run
+    if [[ -n "$legacy_cwd" ]]; then
+      cleanup=$(test -e "$legacy_cwd" && printf present || printf absent)
+    fi
+    assert_eq "$cleanup" absent "$row removes the neutral directory"
+  fi
+done <<'STOCK_ROWS'
+table absolute
+table relative
+table default
+legacy absolute
+legacy relative
+legacy default
+STOCK_ROWS
+
+for row in same-family-room unavailable-reviewer-room unread-reviewer; do
+  build "$row" current:codex models:my-model+codex+claude bin:codex cmd:claude=extra
+  cat >"$ROW/bin/kendex" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${0%/bin/kendex}/tier-requests"
+exit 2
+SH
+  chmod +x "$ROW/bin/kendex"
+  W_ENV+=("SECOND_OPINION_MY_MODEL_ROOM_CMD=true --native-model codex:standard")
+  case "$row" in
+    same-family-room) W_ENV+=(SECOND_OPINION_MY_MODEL_MODEL=codex SECOND_OPINION_MY_MODEL_CMD=codex) ;;
+    unavailable-reviewer-room) W_ENV+=(SECOND_OPINION_MY_MODEL_MODEL=extra SECOND_OPINION_MY_MODEL_CMD=missing-reviewer-cli) ;;
+    unread-reviewer)
+      W_ENV+=("SECOND_OPINION_MODELS=my-model claude" SECOND_OPINION_MY_MODEL_MODEL=codex:standard SECOND_OPINION_MY_MODEL_CMD=codex)
+      got="$(run review)"
+      assert_eq "${got%% *}" rc=1 "$row refuses an unverified session identity"
+      assert_eq "$(grep -c '^→ skipping session: could not verify model codex against the roster' "$ROW/stderr")" 1 "$row reports the unread reviewer identity"
+      W_ENV+=("SECOND_OPINION_MODELS=my-model codex claude")
+      ;;
+  esac
+  got="$(run review)"
+  assert_eq "${got%% *}" rc=0 "$row permits the known cross-model reviewer"
+  assert_eq "$(jq -r '.qa_metadata.attempts[0].name' "$ROW/out/out.json")" claude "$row runs the available reviewer"
+  if [[ $row != unread-reviewer ]]; then
+    assert_eq "$(test -e "$ROW/tier-requests" && printf called || printf unused)" unused "$row skips room resolution"
+  fi
+done
+
+build pi-stock-unresolved current:none models:pi-copilot-gpt pi:stub runtime:room tier:none
+got="$(run review)"
+assert_eq "${got%% *}" rc=1 'stock GPT on Pi skips an unavailable table selector'
+assert_eq "$(grep -c '^→ skipping pi-copilot-gpt: standard GPT selector unavailable' "$ROW/stderr")" 1 'stock GPT on Pi reports the failed lookup'
+assert_eq "$(stock_state)" 'pi=- runtime=- seat=none inline=-' 'stock GPT on Pi skips room and review after a failed lookup'
 
 finish

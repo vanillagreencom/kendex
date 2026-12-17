@@ -78,8 +78,9 @@ pub const CONTROLLER_PREFERENCE_KEY: &str = "AGENT_RUNTIME_CONTROLLER_PREFERENCE
 /// How near a binding reset must be to keep an overseer at its headroom mark.
 pub const CONTROLLER_RESET_WAIT_SECS_KEY: &str = "AGENT_RUNTIME_CONTROLLER_RESET_WAIT_SECS";
 pub const DEFAULT_CONTROLLER_RESET_WAIT_SECS: u64 = 600;
-/// The standard class on each harness.
-pub const DEFAULT_CONTROLLER_PREFERENCE: &str = "claude:standard:high,codex:standard:high";
+/// The standard class on Claude. Native table selectors for Codex and
+/// Copilot require an operator's preference.
+pub const DEFAULT_CONTROLLER_PREFERENCE: &str = "claude:standard:high";
 /// `<account dir>=<token file>` pairs separated by commas, both absolute:
 /// the file each declared Claude account signs in with. The account walk,
 /// the roster and a hand-over judge the account by that file alone

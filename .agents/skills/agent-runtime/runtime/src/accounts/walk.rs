@@ -8,6 +8,7 @@
 //! permission posture an entry may cross to is agent-runtime's table.
 
 use std::path::Path;
+use std::process::Output;
 use std::time::Duration;
 
 use crate::harness::{Harness, PermissionMeaning};
@@ -18,7 +19,7 @@ use serde_json::{Value, json};
 use super::{Env, Judged, PACED, Pace, PickAnswer, PickRequest};
 use crate::accounts;
 use crate::error::{Error, Result};
-use crate::settings::{DEFAULT_CONTROLLER_PREFERENCE, LaunchSettings};
+use crate::settings::LaunchSettings;
 
 const CLASSIFY_BOUND: Duration = Duration::from_secs(60);
 const LOCAL: &str = "local";
@@ -27,9 +28,8 @@ enum Deferred {
     Paced(Pace, WalkAnswer),
     Unmeasured(WalkAnswer),
 }
-/// What the walk hands `kendex tier-model` for a Codex or Copilot word, and
-/// for a numeric entry's word on any harness: no managed launch exists for
-/// the read, so the answer is the class alone with the native default.
+/// What the walk hands `kendex tier-model` for a class-only read or an
+/// implicit Codex or Copilot selection: no account has been picked yet.
 const CLASSIFY_CONTEXT: &str = r#"{"protocol":"model-resolution-v1","harness":"HARNESS","account":"unpicked","host":"unpicked","providers":[],"currentProvider":null,"models":{"tag":"unsupported","source":"orch-launch"},"default":{"tag":"native-default"},"capacity":[],"rejected":[]}"#;
 
 fn refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
@@ -221,33 +221,66 @@ impl Preference {
 /// `kendex tier-model`'s answer for one word.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Classified {
-    /// The model the launch runs: a managed alias for a Claude class, the
-    /// native default (empty) for a Codex or Copilot class, the word as
-    /// written otherwise.
+    /// The model the launch runs: a managed Claude alias, a selector for
+    /// an operator's Codex or Copilot class, or the exact word as written.
+    /// An implicit Codex or Copilot class has no selected model yet.
     model: String,
     class: Option<String>,
     warning: Option<String>,
     /// Claude's answer named an old exact id.
     old_id: bool,
-    /// A class kendex left on the harness default because nothing lists the
-    /// models the account may run: no model the launch would run is known.
-    unverified: bool,
+    class_skip: Option<ClassSkip>,
 }
 
-/// The class of `word` on `harness` through `kendex tier-model`, the one
-/// runner starting the `kendex` on `PATH`; Claude's managed-launch form
-/// carries no runtime context, every other read the unsupported-list
-/// context (`classify` asks it for Claude too, for a class alone). A word
-/// no read is needed for (empty, or a Pi model) is its own answer. The
-/// failure carries kendex's words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClassSkip {
+    Unverified,
+    IncompatibleOverride,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelRead {
+    OperatorChoice,
+    ImplicitChoice,
+    ClassOnly,
+}
+
+fn model_answer(out: &Output) -> std::result::Result<Value, String> {
+    let stdout = host::stdout_text(out);
+    let text = format!("{stdout}{}", host::stderr_text(out));
+    if !out.status.success() {
+        return Err(text.trim().to_owned());
+    }
+    let answer: Value =
+        serde_json::from_str(&stdout).map_err(|e| format!("{}\n{e}", text.trim()))?;
+    if answer["protocol"] != "model-resolution-v1" || !answer["request"]["tag"].is_string() {
+        return Err(format!("{}\nno model-resolution answer", text.trim()));
+    }
+    Ok(answer)
+}
+
+fn model_diagnostic(answer: &Value, code: &str) -> bool {
+    answer["resolution"]["diagnostics"]
+        .as_array()
+        .is_some_and(|diagnostics| {
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == code)
+        })
+}
+
+/// Resolve `word` through `kendex tier-model`. An operator's launch
+/// preference may use a table selector before an account has been picked.
+/// The unsupported-list context keeps implicit native choices subject to
+/// the model availability rule. An empty word or Pi pin needs no read.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the walk's one read of kendex's model resolution, `kendex tier-model`, through the one runner under the accounts tag"
+    reason = "the walk reads kendex's model resolution through the accounts runner"
 )]
 fn classify(
     harness: Harness,
     word: &str,
-    classify: bool,
+    purpose: ModelRead,
 ) -> std::result::Result<Classified, String> {
     if word.is_empty() || harness == Harness::Pi {
         return Ok(Classified {
@@ -262,76 +295,85 @@ fn classify(
         Some(bare) => (bare, &word[bare.len()..]),
         None => (word, ""),
     };
-    let managed = harness == Harness::Claude && !classify;
+    let managed = harness == Harness::Claude && purpose != ModelRead::ClassOnly;
     let context = CLASSIFY_CONTEXT.replace("HARNESS", harness.name());
-    let mut args = vec!["tier-model", harness.name(), "--model", bare, "--json"];
-    if !managed {
-        args.extend(["--runtime-context-json", context.as_str()]);
-    }
-    let out = host::run_tagged_in(
-        accounts::TAG,
-        "kendex",
-        Path::new("kendex"),
-        "tier-model",
-        &args,
-        Place {
-            cwd: None,
-            env: &[],
-        },
-        CLASSIFY_BOUND,
-    )
-    .map_err(|e| e.to_string())?;
-    let text = format!("{}{}", host::stdout_text(&out), host::stderr_text(&out));
-    if !out.status.success() {
-        return Err(text.trim().to_owned());
-    }
-    let answer: Value = serde_json::from_str(&host::stdout_text(&out))
-        .map_err(|e| format!("{}\n{e}", text.trim()))?;
-    let tag = answer["request"]["tag"].as_str();
-    if answer["protocol"] != json!("model-resolution-v1") || tag.is_none() {
-        return Err(format!("{}\nno model-resolution answer", text.trim()));
-    }
-    let old_id = answer["resolution"]["diagnostics"]
-        .as_array()
-        .is_some_and(|d| d.iter().any(|c| c["code"] == json!("old-id")));
-    let warning = answer["warning"]
-        .as_str()
-        .filter(|w| !w.is_empty())
-        .map(str::to_owned);
-    if tag != Some("class") {
+    let context_args = ["--runtime-context-json", context.as_str()];
+    let ordinary_args: &[&str] = if managed { &[] } else { &context_args };
+    let run = |options: &[&str]| {
+        let mut args = vec!["tier-model", harness.name(), "--model", bare, "--json"];
+        args.extend_from_slice(options);
+        host::run_tagged_in(
+            accounts::TAG,
+            "kendex",
+            Path::new("kendex"),
+            "tier-model",
+            &args,
+            Place {
+                cwd: None,
+                env: &[],
+            },
+            CLASSIFY_BOUND,
+        )
+        .map_err(|e| e.to_string())
+    };
+    let mut answer = model_answer(&run(ordinary_args)?)?;
+    if answer["request"]["tag"] != "class" {
         return Ok(Classified {
             model: word.to_owned(),
-            old_id: old_id && harness == Harness::Claude,
+            old_id: harness == Harness::Claude && model_diagnostic(&answer, "old-id"),
             ..Classified::default()
         });
     }
-    let class = answer["request"]["class"].as_str().map(str::to_owned);
-    if !managed {
-        let unverified = answer["resolution"]["tag"] == json!("harness-default")
-            && answer["resolution"]["diagnostics"]
-                .as_array()
-                .is_some_and(|d| {
-                    d.iter()
-                        .any(|c| c["code"] == json!("model-availability-unknown"))
-                });
-        return Ok(Classified {
-            model: String::new(),
-            class,
-            warning,
-            old_id: false,
-            unverified,
-        });
+    let unverified = !managed
+        && answer["resolution"]["tag"] == "harness-default"
+        && model_diagnostic(&answer, "model-availability-unknown");
+    let mut class_skip = unverified.then_some(ClassSkip::Unverified);
+    let mut selected = managed;
+    if unverified
+        && purpose == ModelRead::OperatorChoice
+        && matches!(harness, Harness::Codex | Harness::Copilot)
+    {
+        let hint = run(&["--selector-hint"])?;
+        // Released CLIs without the flag reject this otherwise valid argv
+        // with the usage exit and no protocol answer.
+        if hint.status.code() != Some(2) || !hint.stdout.is_empty() {
+            let hint = model_answer(&hint)?;
+            let resolution = &hint["resolution"];
+            let deferred = resolution["tag"] == "deferred-class"
+                && resolution["class"] == answer["request"]["class"]
+                && resolution
+                    .get("native_selector")
+                    .is_some_and(Value::is_null)
+                && model_diagnostic(&hint, "incompatible-class-override");
+            if hint["harness"] != harness.name()
+                || hint["request"] != answer["request"]
+                || (resolution["tag"] != "native-alias" && !deferred)
+            {
+                return Err(format!("invalid model selector hint: {hint}"));
+            }
+            answer = hint;
+            selected = !deferred;
+            class_skip = deferred.then_some(ClassSkip::IncompatibleOverride);
+        }
     }
-    let selector = answer["resolution"]["native_selector"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| text.trim().to_owned())?;
+    let model = if selected {
+        let selector = answer["resolution"]["native_selector"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("model selector is missing: {answer}"))?;
+        format!("{selector}{window}")
+    } else {
+        String::new()
+    };
     Ok(Classified {
-        model: format!("{selector}{window}"),
-        class,
-        warning,
+        model,
+        class: answer["request"]["class"].as_str().map(str::to_owned),
+        warning: answer["warning"]
+            .as_str()
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned),
         old_id: false,
-        unverified: false,
+        class_skip,
     })
 }
 
@@ -347,22 +389,21 @@ struct Resolved {
     /// A numeric entry running the caller's own model, spelled for the
     /// caller's harness.
     callers_model: bool,
-    unverified: bool,
+    class_skip: Option<ClassSkip>,
 }
 
-/// The harness's entry of the default overseer preference, whose class a
-/// numeric entry with no caller model takes.
-fn default_class(harness: Harness) -> Option<String> {
-    DEFAULT_CONTROLLER_PREFERENCE
-        .split(',')
-        .find(|e| e.split(':').next() == Some(harness.name()))
-        .and_then(|e| e.split(':').nth(1))
-        .map(str::to_owned)
+/// The legacy class for a numeric entry with no caller model. Codex still
+/// needs availability evidence for this implicit choice.
+fn default_class(harness: Harness) -> Option<&'static str> {
+    match harness {
+        Harness::Claude | Harness::Codex => Some("standard"),
+        Harness::Copilot | Harness::Pi => None,
+    }
 }
 
 fn resolve(entry: &Entry, caller_model: &str) -> std::result::Result<Resolved, String> {
     if !entry.numeric {
-        let read = classify(entry.harness, &entry.model, false)?;
+        let read = classify(entry.harness, &entry.model, ModelRead::OperatorChoice)?;
         return Ok(Resolved {
             model: read.model,
             class: read.class,
@@ -371,14 +412,14 @@ fn resolve(entry: &Entry, caller_model: &str) -> std::result::Result<Resolved, S
                 .old_id
                 .then(|| json!({"entry": entry.text, "form": "model-class"})),
             callers_model: false,
-            unverified: read.unverified,
+            class_skip: read.class_skip,
         });
     }
     let form = "harness:model:effort";
     if caller_model.is_empty()
         && let Some(class) = default_class(entry.harness)
     {
-        let read = classify(entry.harness, &class, false)?;
+        let read = classify(entry.harness, class, ModelRead::ImplicitChoice)?;
         return Ok(Resolved {
             model: read.model,
             class: read.class,
@@ -388,10 +429,10 @@ fn resolve(entry: &Entry, caller_model: &str) -> std::result::Result<Resolved, S
                 "replacement": format!("{}:{class}:{}", entry.harness, entry.effort),
             })),
             callers_model: false,
-            unverified: read.unverified,
+            class_skip: read.class_skip,
         });
     }
-    let read = classify(entry.harness, caller_model, true)?;
+    let read = classify(entry.harness, caller_model, ModelRead::ClassOnly)?;
     let replacement = if caller_model.is_empty() || read.old_id {
         Value::Null
     } else {
@@ -411,7 +452,7 @@ fn resolve(entry: &Entry, caller_model: &str) -> std::result::Result<Resolved, S
             "model": if caller_model.is_empty() { "harness-default" } else { caller_model },
         })),
         callers_model: !caller_model.is_empty(),
-        unverified: false,
+        class_skip: None,
     })
 }
 
@@ -766,7 +807,7 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
             };
             return Ok(walked);
         }
-        let mut unverified = false;
+        let mut class_skip = None;
         let (text, harness, host, model, pick_model, class, effort, warning, callers_model) =
             match &step {
                 Step::Caller(c) => {
@@ -825,7 +866,7 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
                         )
                     })?;
                     walked.deprecated.extend(resolved.deprecated.clone());
-                    unverified = resolved.unverified;
+                    class_skip = resolved.class_skip;
                     (
                         entry.text.clone(),
                         entry.harness,
@@ -871,13 +912,19 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
         // No model this entry would run is known, so no judgement of its
         // account answers for it. It is no reading to repair either, so it
         // holds no `:last` entry back.
-        if unverified {
+        if let Some(class_skip) = class_skip {
             let class = class.clone().unwrap_or_default();
-            let mut row = skip(&text, "class-unverified", None);
+            let reason = match class_skip {
+                ClassSkip::Unverified => "class-unverified",
+                ClassSkip::IncompatibleOverride => "incompatible-class-override",
+            };
+            let mut row = skip(&text, reason, None);
             row["class"] = json!(class);
             row["harness"] = json!(harness);
             walked.skipped.push(row);
-            unverified_classes.push((text, class, harness.name()));
+            if class_skip == ClassSkip::Unverified {
+                unverified_classes.push((text, class, harness.name()));
+            }
             continue;
         }
         let billed = harness.billed(&pick_model);

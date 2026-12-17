@@ -23,7 +23,7 @@ fn native_bindings_select_only_the_requested_harness_and_class() {
             scope: &scope,
             skills: vec![],
             overrides: Default::default(),
-            model_classes: Default::default(),
+            model_classes: BTreeMap::from([("standard".into(), "openai/gpt-6-luna".into())]),
             model_bindings: Default::default(),
             permissions: EffectiveAgent::intent(&source, &Default::default()),
             launch_instructions: None,
@@ -46,12 +46,15 @@ fn native_bindings_select_only_the_requested_harness_and_class() {
             unbound,
             "another harness's binding"
         );
-        for (class, selector, changes) in [
-            ("light", "gpt-6.1-luna", false),
+        let binds = matches!(harness, HarnessId::Codex | HarnessId::Copilot);
+        let qualified = format!("{}:standard", harness.name());
+        for (class, selector, expected) in [
+            ("light", "gpt-6-luna", None),
+            ("standard", "gpt-6.1-sol", binds.then_some("gpt-6.1-sol")),
             (
                 "standard",
-                "gpt-6.1-sol",
-                matches!(harness, HarnessId::Codex | HarnessId::Copilot),
+                qualified.as_str(),
+                binds.then_some("gpt-6.2-sol"),
             ),
         ] {
             agent.model_bindings = BTreeMap::from([(
@@ -59,15 +62,15 @@ fn native_bindings_select_only_the_requested_harness_and_class() {
                 BTreeMap::from([(class.into(), selector.into())]),
             )]);
             let rendered = generate(&agent, None).unwrap();
-            if changes {
+            if let Some(expected) = expected {
                 match harness {
                     HarnessId::Codex => assert_eq!(
                         rendered.text.parse::<toml::Table>().unwrap()["model"].as_str(),
-                        Some(selector)
+                        Some(expected)
                     ),
                     HarnessId::Copilot => assert_eq!(
                         parse_source_agent(&rendered.text).unwrap().model.as_str(),
-                        selector
+                        expected
                     ),
                     _ => unreachable!(),
                 }
@@ -83,13 +86,20 @@ fn native_bindings_select_only_the_requested_harness_and_class() {
                 assert_eq!(rendered.text, unbound, "{harness:?}/{class}");
             }
         }
-        if harness == HarnessId::Codex {
+        if binds {
             agent.overrides.model = Some("gpt-6-astra".into());
             let rendered = generate(&agent, None).unwrap();
-            assert_eq!(
-                rendered.text.parse::<toml::Table>().unwrap()["model"].as_str(),
-                Some("gpt-6-astra")
-            );
+            match harness {
+                HarnessId::Codex => assert_eq!(
+                    rendered.text.parse::<toml::Table>().unwrap()["model"].as_str(),
+                    Some("gpt-6-astra")
+                ),
+                HarnessId::Copilot => assert_eq!(
+                    parse_source_agent(&rendered.text).unwrap().model,
+                    "gpt-6-astra"
+                ),
+                _ => unreachable!(),
+            }
         }
     }
 }
@@ -243,13 +253,13 @@ fn assert_binding_hashes_after_apply(
     // A nonrequested class still changes customization identity, without changing bytes.
     for (personal_edit, harness, class, selector, changes_bytes) in [
         (false, HarnessId::Codex, "light", "gpt-6.1-luna-v2", false),
-        (false, HarnessId::Codex, "standard", "gpt-6.1-sol", true),
+        (false, HarnessId::Codex, "standard", "codex:standard", true),
         (true, HarnessId::Copilot, "light", "claude-haiku-4.5", false),
         (
             true,
             HarnessId::Copilot,
             "standard",
-            "claude-opus-4.5",
+            "copilot:standard",
             true,
         ),
     ] {
