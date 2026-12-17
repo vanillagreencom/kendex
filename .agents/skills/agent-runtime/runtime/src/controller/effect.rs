@@ -917,6 +917,9 @@ impl Successor {
         let Some(class) = class else {
             return Ok((operation.build_local(&mut intent)?, None));
         };
+        if self.harness == Harness::Copilot {
+            intent.use_copilot_stored_login(&self.home);
+        }
         let account = self
             .seat
             .as_deref()
@@ -927,6 +930,9 @@ impl Successor {
         intent
             .env
             .extend((settings.opener)(self.harness, intent.model.as_deref()).env);
+        if self.harness == Harness::Copilot {
+            intent.use_copilot_stored_login(&self.home);
+        }
         Ok((crate::launch::build(&intent)?, Some(model)))
     }
 

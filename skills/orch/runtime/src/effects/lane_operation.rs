@@ -2050,7 +2050,7 @@ pub(super) fn launch_model_room(run: &Run, r: &LaunchLane, model: &str) -> Resul
             account,
             harness: Harness::named(&r.harness)?,
             model: Some(model),
-            host: r.host.as_deref(),
+            host: Some(r.host().unwrap_or("local")),
             naming: if r.judge_account {
                 Naming::Person
             } else {

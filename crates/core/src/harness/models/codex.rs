@@ -25,7 +25,7 @@ pub fn collect(context: &RuntimeContext, cwd: &Path) -> ModelListEvidence {
         }
     };
     match collect_models(Hardened::codex_app_server(cwd), Some(provider)) {
-        Ok(catalog) => complete(context, catalog.models),
+        Ok(catalog) => catalog.evidence(context),
         Err(cause) => failed(cause),
     }
 }
@@ -38,8 +38,8 @@ pub fn collect_launch(context: &mut RuntimeContext, program: &Path, cwd: &Path, 
     {
         Ok(catalog) => {
             context.providers = vec![catalog.provider.clone()];
-            context.current_provider = Some(catalog.provider);
-            complete(context, catalog.models)
+            context.current_provider = Some(catalog.provider.clone());
+            catalog.evidence(context)
         }
         Err(cause) => failed(cause),
     };
@@ -105,7 +105,18 @@ fn complete(context: &RuntimeContext, models: Vec<AvailableModel>) -> ModelListE
 #[derive(Serialize, Deserialize)]
 struct Catalog {
     provider: String,
-    models: Vec<AvailableModel>,
+    models: Option<Vec<AvailableModel>>,
+}
+
+impl Catalog {
+    fn evidence(self, context: &RuntimeContext) -> ModelListEvidence {
+        match self.models {
+            Some(models) => complete(context, models),
+            None => failed(
+                "Codex cannot verify the served model list for its configured provider".into(),
+            ),
+        }
+    }
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -196,6 +207,24 @@ fn exchange(
                         && !id.chars().any(|c| c.is_whitespace() || c.is_control())
                 })
                 .ok_or_else(|| io::Error::other("modelProvider/list has no selected provider"))?;
+            let configured = reply["providers"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["id"].as_str() == Some(provider)));
+            // A gateway can return the bundled picker even when its own
+            // account catalog was unread. The RPC exposes no row provenance.
+            if provider != "openai"
+                || configured.is_some_and(|row| {
+                    !row["baseUrl"].is_null()
+                        || row["settings"]["type"]
+                            .as_str()
+                            .is_some_and(|kind| kind != "openai")
+                })
+            {
+                return Ok(Catalog {
+                    provider: provider.to_owned(),
+                    models: None,
+                });
+            }
             (provider.to_owned(), 2_u64)
         }
     };
@@ -245,7 +274,10 @@ fn exchange(
             .ok_or_else(|| io::Error::other("model RPC id overflow"))?;
     }
     // Drop the writer here: EOF shuts down the short-lived native server.
-    Ok(Catalog { provider, models })
+    Ok(Catalog {
+        provider,
+        models: Some(models),
+    })
 }
 
 #[cfg(test)]
@@ -261,7 +293,8 @@ mod tests {
         let mut written = Vec::new();
         let models = exchange(io::Cursor::new(peer), &mut written, Some("openai"))
             .unwrap()
-            .models;
+            .models
+            .unwrap();
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "gpt-6-sol");
         assert!(models[0].is_default);
