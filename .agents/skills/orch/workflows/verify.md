@@ -18,7 +18,7 @@ Read the JSON reply.
 Then:
 
 1. Keep the box lines the invoking watch event or heartbeat supplied, including boxes the reconciliation leaves out. Except for `checklist=comment` rows, the watch has already ticked each box it read met, and commented on each it read failed or inconclusive.
-2. From either source, take each `due` or `overdue` box and each `waiting` box that can be exercised under § 2 through the evidence steps. Read its item and comments live. Read each box once in this pass. For `checklist=comment`, read the live triage contract and its amendments. Read evidence from `Where:` or through **Reading lanes** and post the result once on the item in the [verification comment](../references/oversee-events.md#verification-comment) form. Leave the checklist and item open for the authorized editor. Skip numbered completion, retirement, waiver, and description or deadline edits. For `boxes=0 checklist=comment`, leave the item open and skip step 3 for it.
+2. From either source, take each `due` or `overdue` box and each `waiting` box that can be exercised under § 2 through the evidence steps. Read its item and comments live. Read each box once in this pass. For `checklist=comment`, read the live triage contract and its amendments. Read evidence from `Where:` or through **Reading lanes** and post the result once on the item in the [verification comment](../references/oversee-events.md#verification-comment) form. Leave the checklist and item open for the authorized editor. Skip numbered completion, retirement, waiver, and description or deadline edits. Hand a requested event hold to the fleet editor under § 2. For `boxes=0 checklist=comment`, leave the item open and skip step 3 for it.
 3. Complete items with no open box under **Completion** below.
 4. Report invalid boxes with their diagnostics.
 
@@ -118,12 +118,23 @@ When a box's deadline arrives with no evidence and no proved defect:
 
    - **Keep waiting, with a date.** Set `Trigger:` to the date in UTC and `Deadline:` within 72 hours of it.
    - **Keep waiting, for an event.**
-     1. Record the event as a blocker and write no date: `.agents/skills/linear/scripts/linear.sh issues block [ITEM] --by [EVENT_ITEM]`.
+
+     For GitHub, use the dated trigger from [oversee-events.md § Verification](../references/oversee-events.md#verification). For Linear:
+
+     1. Resolve the open numbered box in the checklist the watch reads. Check for an approval through [start.md § Approved Triage checklist](start.md#approved-triage-checklist) first. With no approval, read the contract and its amendments for `checklist=comment` under § 1. Otherwise read the live description.
+     2. If the check needs the event item's own post-merge result, the exact `[EVENT_ITEM]` identifier must appear in that box's check text. Keep the box's position, trigger and deadline. An exact identifier already present needs no edit.
+        - For an approved mirror, obtain a new owner ruling if the box needs an edit. Read back the effective approved checklist through the same approval route.
+        - For `checklist=comment`, the fleet editor identifies the existing contract or amendment comment that supplied this numbered box. Read `project-management/workflows/audit-issues.md` § 7.5 for Triage actor readback. To add the identifier, use the bound author credential and `linear.sh comments update [COMMENT_ID] --body-file [FILE]` on that comment in place. Keep its ID, author, heading and decision marker. Read back the exact comment, body and actor with `linear.sh comments bulk-list [ITEM] --format=safe` as § 7.5 directs.
+        - For a plain Linear item that needs an edit, save the full description and use the description-file update from **First deadline**. Read back the live description. Preserve synced descriptions.
+     3. Confirm the selected open box and its source with a fresh `reconcile-items` read under § 1, supplying the merged pull request binding when needed. Where the check needs the event item's own post-merge result, confirm the exact identifier in the resolved box's check text from the source readback. Finish these reads before recording or reusing a relation.
+     4. Record the event as a blocker with `.agents/skills/linear/scripts/linear.sh issues block [ITEM] --by [EVENT_ITEM]` if that relation is absent.
         - `[EVENT_ITEM]` is a work item, never an owner-ask issue. `linear.sh` refuses an owner-ask issue with `refused=owner-ask`.
         - Where another home presented the owner's task as an owner ask, `[EVENT_ITEM]` is the waiting work item that already holds that task.
-     2. Assign the event's item to the person who waits on it.
+     5. Assign the event's item to the person who waits on it. Read the dependent item again and confirm the exact `[EVENT_ITEM]` relation in `blocked_by` before reporting the hold.
 
-     While that blocker is open, the box reads `blocked`, never overdue.
+     Leave the decision pending and the hold unconfirmed when the source, required actor, box or relation cannot be confirmed. On resume, read the same box and relation before retrying an unconfirmed write.
+
+     Before the event item merges, its open relation holds the box. In Verifying, it holds only boxes that name its issue identifier. Done and Canceled blockers release the box to its trigger and deadline.
 
 - A later missing-sample deadline on the same box takes the same decision route, without another automatic rewrite.
 - A deadline moves only through the one rewrite or a decision.

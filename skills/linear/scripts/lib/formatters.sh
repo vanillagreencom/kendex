@@ -72,11 +72,13 @@ def issue_owner_ask:
     .id as $id | ($id | type == "string") and
       ((.description // "" | split("\n")[0]) == ("'"$OWNER_ASK_MARKER"'" + $id + " -->"));
 def issue_is_open: (.state.type | IN("completed", "canceled") | not);
-def issue_blocks_launch:
+def issue_is_verifying:
     def verifying_unknown:
         workflow_scope != "" and (.team.id // "") == ""
         and workflow_roles(true).states.verifying != workflow_roles(false).states.verifying;
-    issue_is_open and (verifying_unknown or (issue_matches_role("verifying") | not) or issue_owner_ask);
+    (verifying_unknown | not) and issue_matches_role("verifying");
+def issue_blocks_launch:
+    issue_is_open and ((issue_is_verifying | not) or issue_owner_ask);
 def issue_blocks_relations($relations): [($relations // [])[] | select(.type == "blocks")];
 def issue_blocks_ids($relations): issue_blocks_relations($relations) | map(.relatedIssue.identifier);
 def issue_blocks_open_ids($relations): issue_blocks_relations($relations) | map(select(.relatedIssue | issue_is_open) | .relatedIssue.identifier);
@@ -87,6 +89,7 @@ def issue_blocked_by_open_relations($relations): issue_blocked_by_relations($rel
 def issue_blocker_row: {id: .issue.identifier, title: .issue.title, state: .issue.state.name};
 def issue_blocked_by_ids($relations): issue_blocked_by_relations($relations) | map(.issue.identifier);
 def issue_blocked_by_open_ids($relations): issue_blocked_by_open_relations($relations) | map(.issue.identifier);
+def issue_blocked_by_verifying_ids($relations): issue_blocked_by_relations($relations) | map(select(.issue | issue_is_verifying) | .issue.identifier);
 def issue_blocked_by_launch_ids($relations): issue_blocked_by_relations($relations) | map(select(.issue | issue_blocks_launch) | .issue.identifier);
 def issue_blocked_by_rows($relations; $with_relation_id): issue_blocked_by_relations($relations) | map(issue_blocker_row + if $with_relation_id then {relation_id: .id} else {} end);
 def issue_blocked_by_open_rows($relations; $with_relation_id): issue_blocked_by_open_relations($relations) | map(issue_blocker_row + if $with_relation_id then {relation_id: .id} else {} end);
@@ -170,6 +173,7 @@ format_issues_list() {
         blocks: issue_blocks_ids(.relations.nodes),
         blocked_by: issue_blocked_by_ids(.inverseRelations.nodes),
         blocked_by_open: issue_blocked_by_open_ids(.inverseRelations.nodes),
+        blocked_by_verifying: issue_blocked_by_verifying_ids(.inverseRelations.nodes),
         blocked_by_launch: issue_blocked_by_launch_ids(.inverseRelations.nodes),
         related: issue_related_ids(.relations.nodes; .inverseRelations.nodes),
         url: (.url // "")

@@ -25,6 +25,8 @@ struct Issue {
     parent_id: String,
     in_pr_bundle: bool,
     blocked_by_open: Vec<String>,
+    #[serde(default)]
+    blocked_by_verifying: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -378,7 +380,14 @@ pub fn run(
                 container,
                 blocked_by_open: item.blocked_by_open.clone(),
             };
-            match verifying::judge_item(&ctx, &verifying_item, None, keys, now, &mut read)? {
+            match verifying::judge_item(
+                &ctx,
+                &verifying_item,
+                Some(&item.blocked_by_verifying),
+                keys,
+                now,
+                &mut read,
+            )? {
                 Item::Invalid { evidence } => {
                     report.note("verifying-invalid", item, json!({"parser": evidence}));
                 }

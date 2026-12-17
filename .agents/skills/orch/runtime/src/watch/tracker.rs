@@ -106,6 +106,8 @@ pub struct TrackerInventory {
     pub priorities: BTreeMap<String, u64>,
     /// The Verifying items and the containers whose children all ended.
     pub verifying: Vec<VerifyingItem>,
+    /// For each dependent, the blockers its relation rows report as Verifying.
+    pub verifying_blockers: BTreeMap<String, BTreeSet<String>>,
     /// The team's unblocked open items that no lane holds and the launch
     /// queue does not name, sorted.
     pub open_unblocked: Vec<String>,
@@ -256,8 +258,7 @@ pub struct VerifyingItem {
     pub description: String,
     pub priority: String,
     pub container: bool,
-    /// The open items blocking this one, which the box judge
-    /// (`watch::verifying`) reads as `blocked` and its line carries.
+    /// Open tracker relations for the box judge in `watch::verifying`.
     pub blocked_by_open: Vec<String>,
 }
 
@@ -599,6 +600,8 @@ struct OpenItem {
     parent_id: String,
     created_at: String,
     blocked_by_open: Vec<String>,
+    #[serde(default)]
+    blocked_by_verifying: BTreeSet<String>,
     /// The blockers that hold dispatch (the Ancestor gate's field): open,
     /// and not Verifying.
     blocked_by_launch: Vec<String>,
@@ -1974,6 +1977,7 @@ fn inventory_of(
     let by_id: BTreeMap<&str, &OpenItem> = items.iter().map(|i| (i.id.as_str(), i)).collect();
     let mut owed = Vec::new();
     let mut verifying = Vec::new();
+    let mut verifying_blockers = BTreeMap::new();
     let mut open = BTreeMap::new();
     let mut priorities = BTreeMap::new();
     for item in items.iter().filter(|item| !item.owner_ask) {
@@ -1992,6 +1996,9 @@ fn inventory_of(
         let Some(state) = state else { continue };
         let priority = priority.map_or_else(|| "-".to_owned(), |n| n.to_string());
         if state == OwedState::Verifying {
+            if !item.blocked_by_verifying.is_empty() {
+                verifying_blockers.insert(item.id.clone(), item.blocked_by_verifying.clone());
+            }
             verifying.push(VerifyingItem {
                 id: item.id.clone(),
                 created_at: item.created_at.clone(),
@@ -2051,6 +2058,7 @@ fn inventory_of(
         owed,
         priorities,
         verifying,
+        verifying_blockers,
         open_unblocked,
         open,
     }

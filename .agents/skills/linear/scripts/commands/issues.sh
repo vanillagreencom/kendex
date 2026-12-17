@@ -775,6 +775,7 @@ syncedWith { metadata { ... on ExternalEntityInfoGithubMetadata { owner repo num
         jq "$ISSUE_RELATION_JQ"'[.issues.nodes[] | {id: .identifier, title, description,
           in_pr_bundle: issue_in_pr_bundle(.description), owner_ask: issue_owner_ask, priority, state: .state.name, state_type: .state.type, parent_id: (.parent.identifier // ""),
           created_at: .createdAt, blocked_by_open: issue_blocked_by_open_ids(.inverseRelations.nodes),
+          blocked_by_verifying: issue_blocked_by_verifying_ids(.inverseRelations.nodes),
           blocked_by: issue_blocked_by_ids(.inverseRelations.nodes), blocked_by_launch: issue_blocked_by_launch_ids(.inverseRelations.nodes), labels: [(.labels.nodes // [])[] | .name]}]' <<<"$result"
         return
     fi
