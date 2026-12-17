@@ -2064,10 +2064,6 @@ fn a_stop_answers_the_one_action_jarvis_takes_with_its_successor_or_reset() {
                         json!(model),
                         "{case}: {result}"
                     );
-                    assert_eq!(
-                        result["successor"]["launch_model"], "standard",
-                        "{case}: {result}"
-                    );
                 }
                 assert_eq!(result["reset"].as_u64(), reset, "{case}: {result}");
                 assert_eq!(

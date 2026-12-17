@@ -1608,19 +1608,6 @@ fi
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(parse(landed.read_bytes()), expected or data)
 
-    def test_create_reads_codex_models_under_the_prepared_account(self):
-        result = self.create(harness="codex")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn(b"fixture-codex", result.stdout)
-        fields = dict(word.split("=", 1) for word in result.stdout.decode().strip().split("\t"))
-        command = 'test -r "$CODEX_HOME/auth.json" && printf "%s\\n%s" "$CODEX_HOME" "$ORCH_STATE_DIR"'
-        read = subprocess.run([str(self.bin / "ssh"), "-T", "--", fields["ssh-target"],
-                               fields["read-prefix"] + " " + shlex.quote(command)],
-                              env=self.env, capture_output=True, start_new_session=True)
-        self.assertEqual((read.returncode, read.stdout.decode()),
-                         (0, self.row["account"] + "\n" + fields["path"] + "/tmp"), read.stderr)
-        self.assertFalse(Path(self.row["clone"] + "/.git/lane-host-pid").exists())
-
     def test_create_runs_copilot_on_its_stored_login(self):
         """A copilot lane copies no credential, and its provider selects COPILOT_HOME on the prefix and names it as copilot-home."""
         before = sorted(p.name for p in Path(self.row["account"]).iterdir()) if Path(self.row["account"]).exists() else []

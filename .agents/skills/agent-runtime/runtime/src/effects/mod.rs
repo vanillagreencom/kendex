@@ -741,20 +741,9 @@ impl<'a> Operation<'a> {
         model: &str,
     ) -> crate::launch::ContextTier {
         crate::launch::ContextTier::of_copilot_list(
-            self.copilot_inventory_through(program, client, words),
+            crate::harness::copilot_model_list(program, client, words, &[]),
             model,
         )
-    }
-
-    /// The hosted list under the prepared host prefix. Both explicit class
-    /// selection and context tier use this one read.
-    pub fn copilot_inventory_through(
-        &self,
-        program: &'static str,
-        client: &Path,
-        words: &[&str],
-    ) -> std::result::Result<Value, String> {
-        crate::harness::copilot_model_list(program, client, words, &[])
     }
 
     /// Select a local class once the prepared launch grants stand.
@@ -775,7 +764,7 @@ impl<'a> Operation<'a> {
         host: &str,
         account: &str,
         cwd: &Path,
-        inventory: crate::launch::LaunchInventory<'_>,
+        inventory: &std::result::Result<Value, String>,
     ) -> Result<crate::launch::AttemptedModel> {
         crate::launch::resolve_launch_model(intent, class, host, account, cwd, inventory)
     }

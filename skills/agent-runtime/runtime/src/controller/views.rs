@@ -11,26 +11,10 @@ use serde_json::{Value, json};
 use super::transition::OverseerExpected;
 use super::{Overseer, Pending};
 use crate::accounts::walk;
-use crate::accounts::{AccountRow, PickAnswer, PickRequest, Standing};
+use crate::accounts::{PickAnswer, PickRequest};
 use crate::harness::Harness;
 use crate::launch::Permission;
 use crate::process::Identity;
-
-/// Strict standing for a new placement after the named controller read.
-pub(super) fn placement_refusal(row: &AccountRow, now: u64) -> Option<&'static str> {
-    if !row.configured {
-        return Some("account-unconfigured");
-    }
-    if row.excluded {
-        return Some("excluded");
-    }
-    match row.standing(&crate::accounts::today(now)) {
-        Standing::Open => None,
-        Standing::Reserved => Some("reserved"),
-        Standing::Retired { .. } => Some("retired"),
-        Standing::EndUnread { .. } => Some("plan-end-invalid"),
-    }
-}
 
 /// The mark a succession is sent by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -193,7 +177,9 @@ impl Caller {
         });
         matches!(answer, PickAnswer::Lane(judged)
             if judged.verdict == "room"
-                && placement_refusal(&judged.row, now).is_none())
+                && judged.row.configured
+                && !judged.row.excluded
+                && judged.row.standing(&crate::accounts::today(now)) == crate::accounts::Standing::Open)
     }
 
     /// This session's own account through the judge's named form at the
@@ -266,18 +252,6 @@ impl Caller {
     /// and one it took with nothing measuring it `scope: unmeasured`.
     pub fn successor_of(&self, chosen: &walk::Chosen) -> Pending {
         let same = self.harness == Some(chosen.harness);
-        let mut extra = serde_json::Map::new();
-        if let Some(scope) = chosen
-            .record
-            .as_ref()
-            .and_then(|r| r.get("scope"))
-            .filter(|scope| matches!(scope.as_str(), Some("unread" | "unmeasured")))
-        {
-            extra.insert("scope".to_owned(), scope.clone());
-        }
-        if let Some(class) = &chosen.launch_class {
-            extra.insert("launch_model".to_owned(), json!(class));
-        }
         Pending {
             harness: Some(chosen.harness.name().to_owned()),
             account: chosen.account.clone(),
@@ -303,7 +277,13 @@ impl Caller {
                 Vec::new()
             },
             handoff: self.handoff.clone(),
-            extra,
+            extra: chosen
+                .record
+                .as_ref()
+                .and_then(|r| r.get("scope"))
+                .filter(|scope| matches!(scope.as_str(), Some("unread" | "unmeasured")))
+                .map(|scope| serde_json::Map::from_iter([("scope".to_owned(), scope.clone())]))
+                .unwrap_or_default(),
         }
     }
 }

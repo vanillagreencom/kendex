@@ -410,7 +410,7 @@ fn resolve(entry: &Entry, caller_model: &str) -> std::result::Result<Resolved, S
             launch_class: read
                 .class
                 .clone()
-                .filter(|_| matches!(entry.harness, Harness::Codex | Harness::Copilot)),
+                .filter(|_| entry.harness == Harness::Copilot),
             class: read.class,
             warning: read.warning,
             deprecated: read
@@ -970,7 +970,7 @@ pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Resu
                 host: host.clone(),
                 model: model.clone(),
                 class: class.clone(),
-                launch_class: launch_class.clone(),
+                launch_class: launch_class.clone().filter(|_| req.scope == Scope::Lane),
                 effort: effort.clone(),
                 pick_model: pick_model.clone(),
                 account,

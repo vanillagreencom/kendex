@@ -77,7 +77,7 @@ Read `.result.answer`:
 - `none`: every entry was passed over. No reset answers the entries `.result.unread` names: repair the readings they name.
 - `held`: the final, `:last` entry is a last choice, and an earlier entry had room or was unread (`.result.room`). Wait as § No lane has room says.
 
-The request carries the chosen `harness`, `effort` and `account`, the `class` with its `class_reason`, and the entry's `host` where it is not `local`. Use `chosen.launch_model` for the request's `model`, or `chosen.model` with an older runtime that omits `launch_model`. When `model` names a Codex or Copilot class, it must match `class`. An exact ID in `model` pins that ID. A request naming neither `account` nor `model` runs the harness's default.
+The request carries the chosen `harness`, `effort` and `account`, the `class` with its `class_reason`, and the entry’s `host` where it is not `local`. For a fresh Copilot CLI item lane, use `chosen.launch_model` for `model` when present. A class in `model` must match `class`. For recovery, relaunch and every other harness, use the concrete `chosen.model` or an exact pin. A request naming neither `account` nor `model` runs the harness’s default.
 
 ## Launch gate
 
@@ -111,6 +111,7 @@ A transition refusal exits 1 with `ok: false` and records nothing. Fix what the 
 - `launch-class-missing`: name both `class` and `class_reason`, under [skill-rules.md § Model class](skill-rules.md#model-class). A relaunch naming neither keeps the record's.
 - `launch-class-missed`: launch at `standard` or above.
 - `launch-class-mismatch`: use the admitted class in `model`, or name an exact model ID.
+- `relaunch-model-pin-required`: give the exact Copilot model for a relaunch whose record has no concrete model for the requested harness.
 - `launch-model-missing`, `launch-effort-missing`: name the model and effort the account was judged on.
 - `permission-unrepresentable`: name a spelling the harness takes, or leave `permission` out to run the `AGENT_RUNTIME_LAUNCH_PERMISSION` posture.
 - `account-spent`, `account-walled`, `account-reserved`, `account-retired`, `account-unmeasured`, `account-excluded`, `account-unjudged` at this gate: read the answer as § No lane has room does and choose another account through [lane-launch.md § Lane directive](lane-launch.md#lane-directive) step 3. For an explicit class, this gate checks named account standing. The selected model's room is checked after preparation starts.
@@ -118,9 +119,9 @@ A transition refusal exits 1 with `ok: false` and records nothing. Fix what the 
 
 ### After the lane is recorded preparing
 
-Preparation passes an exact model ID to the harness. For an explicit class, a kendex engine that supports `tier-model --launch` uses a compatible project override first. Otherwise it selects the newest eligible release in the requested family from the selected account's supported inventory. A complete list without an eligible release refuses the launch. An unread list, including an unverified Codex gateway list or an absent hosted `read-prefix`, uses the class table's preferred release when no override applies. An older engine with `--selector-hint` uses its compatible hint.
+Preparation passes an exact model ID to the harness. Discovery applies to fresh Copilot CLI item lanes, including a new phase after an ended close. `tier-model --launch` uses a compatible project override first. An incompatible override refuses. Without an override, a verified local seat’s list supplies the newest eligible release in the requested family. A complete list with no eligible release refuses. An unread list uses the table’s preferred release. Hosted and unconfined sessions have no seat credential grant for discovery and use the unread path. An older engine with `--selector-hint` uses its compatible hint.
 
-A discovery or model-room refusal settles the preparing intent as `failed` before writing `attempted_model.selector`. Read `intent.observation.cause` and any `detail` for the refusal. When startup reaches the attempt write, the intent keeps `attempted_model.selector` through pending and failed outcomes. Use it with the failure cause to judge a fresh launch. A confirmed start records the concrete ID in the lane's `model`.
+A discovery or model-room refusal settles the preparing intent as `failed` before writing `attempted_model.selector`. Read `intent.observation.cause` and any `detail` for the refusal. Once startup reaches the attempt write, the intent keeps `attempted_model.selector` through pending and failed outcomes. The overseer can use it and the failure cause to choose an exact model for a relaunch. A confirmed start records the concrete ID in the lane’s `model`.
 
 ### A joined launch
 

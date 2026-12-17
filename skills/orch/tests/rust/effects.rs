@@ -13730,7 +13730,7 @@ fn a_hosted_launch_with_an_invalid_claim_bound_writes_no_intent() {
 }
 
 #[test]
-fn a_retired_codex_class_account_is_refused_before_hosted_create() {
+fn a_retired_copilot_class_account_is_refused_before_hosted_create() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let world = HostedLaunch::new(&server, dir.path(), json!({}));
@@ -13741,9 +13741,9 @@ fn a_retired_codex_class_account_is_refused_before_hosted_create() {
         &root.join("account-state"),
         None,
         &[json!({
-            "alias": "fixture-codex", "config_dir": "/fixture/.fixture-codex",
-            "harness": "codex", "status": "ok", "headroom_pct": 90,
-            "weekly_pct": 10, "resets": {"weekly": agent_runtime::clock::iso_utc(now + 36_000)},
+            "alias": "fixture-copilot", "config_dir": "/fixture/.fixture-copilot",
+            "harness": "copilot", "status": "ok", "headroom_pct": 90,
+            "monthly_pct": 10, "resets": {"monthly": agent_runtime::clock::iso_utc(now + 36_000)},
         })],
         now,
     );
@@ -13751,16 +13751,16 @@ fn a_retired_codex_class_account_is_refused_before_hosted_create() {
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    env.push(("AGENT_RUNTIME_ACCOUNT_RETIRE", "fixture-codex=2000-01-01"));
+    env.push(("AGENT_RUNTIME_ACCOUNT_RETIRE", "fixture-copilot=2000-01-01"));
     let answers_file = world.scripts.join("lane-host.json");
     let mut answers: Value =
         serde_json::from_slice(&std::fs::read(&answers_file).unwrap()).unwrap();
     answers["accounts"] = json!({"exit": 2});
     std::fs::write(&answers_file, answers.to_string()).unwrap();
     let mut request = world.request();
-    request["harness"] = json!("codex");
+    request["harness"] = json!("copilot");
     request["model"] = json!("standard");
-    request["account"] = json!(root.join("home/.fixture-codex"));
+    request["account"] = json!(root.join("home/.fixture-copilot"));
     request["judge_account"] = json!(true);
     let before = world.runner.fleet();
     let out = world.runner.op_fleet_env(&request, &env);
@@ -21315,16 +21315,29 @@ fn confined_launch_refuses_writable_grants_overlapping_a_copilot_review_store() 
 #[test]
 #[cfg(target_os = "linux")]
 fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() {
-    const TOKEN: &str = "fixture-copilot-token";
+    for (class, selector) in [("standard", "gpt-6.10-sol"), ("top", "gpt-7-astra")] {
+        confined_copilot_class_lane(class, selector);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn confined_copilot_class_lane(class: &str, selector: &str) {
+    const TOKEN: &str = "token-fixture-copilot";
     let mut world = Confined::new();
     let (_outside, outside) = outside_tmp();
-    let seat = outside.join("copilot-seat");
+    let now = now_ms() / 1000;
+    plant_listing(
+        &outside,
+        &world.runner.state_dir().join("tmp/oversee-watch"),
+        &[json!({
+            "alias": "fixture-copilot", "config_dir": "/fixture/copilot-seat",
+            "harness": "copilot", "status": "ok", "plan": "individual", "monthly_pct": 10,
+            "resets": {"monthly": agent_runtime::clock::iso_utc(now + 86_400)},
+        })],
+        now,
+    );
+    let seat = outside.join("home/copilot-seat");
     plant_copilot_hooks(&seat.join("hooks"));
-    std::fs::write(
-        seat.join("config.json"),
-        format!("{{\"copilotTokens\": \"{TOKEN}\"}}\n"),
-    )
-    .unwrap();
     let linked_settings = world.runner.state_dir().join("copilot-seat-settings.json");
     std::fs::write(&linked_settings, "{\"model\": \"seat\"}\n").unwrap();
     std::os::unix::fs::symlink(&linked_settings, seat.join("settings.json")).unwrap();
@@ -21341,6 +21354,30 @@ fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() 
         world.runner.tools.as_deref().unwrap(),
         json!({"stdout": r#"{"switched_off_by": null}"#}),
     );
+    let tools = world.runner.tools.as_deref().unwrap();
+    let kendex = tools.join("kendex");
+    std::fs::rename(&kendex, tools.join("kendex-hooks")).unwrap();
+    write_executable(
+        &kendex,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if args[0] != "tier-model":
+    target = pathlib.Path(__file__).with_name("kendex-hooks")
+    os.execv(target, [str(target), *args])
+assert args[:3] == ["tier-model", "copilot", "--model"], args
+class_word = args[3]
+selectors = {"standard": "gpt-6.10-sol", "top": "gpt-7-astra"}
+assert class_word in selectors, args
+assert "--launch" in args
+evidence = json.loads(args[args.index("--runtime-context-json") + 1])
+assert evidence["host"] == "local" and evidence["account"].endswith("/copilot-seat"), evidence
+assert evidence["models"]["tag"] == "complete", evidence
+assert [m["id"] for m in evidence["models"]["models"]] == list(selectors.values()), evidence
+print(json.dumps({"protocol":"model-resolution-v1","harness":"copilot","request":{"class":class_word},
+                  "resolution":{"tag":"selected","selection":{"nativeSelector":selectors[class_word]}}}))
+"#,
+    );
     // Copilot's stand-in: its environment help names the token variable,
     // and its run probes the seat, printing the token's length alone.
     let copilot = world.runner.state_dir().join("copilot-bin").join("copilot");
@@ -21355,15 +21392,27 @@ fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() 
 [ "${1:-}" != --no-auto-update ] || shift
 [ "${1:-} ${2:-}" != 'help environment' ] || { echo '`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`'; exit 0; }
 [ "${1:-}" != --help ] || { printf '%s\n' '  --secret-env-vars [<vars>...]' '  --session-id <id>'; exit 0; }
-[ "${1:-}" != --headless ] || exit 1
-id= prev= secret=unnamed
+if [ "${1:-}" = --headless ]; then
+  [ "$COPILOT_GITHUB_TOKEN" = token-fixture-copilot ] || exit 51
+  [ -z "${GH_TOKEN-}${GITHUB_TOKEN-}${ORCH_LANE_GH_TOKEN_FILE-}" ] || exit 52
+  body='{"jsonrpc":"2.0","id":1,"result":{"models":[{"id":"gpt-6.10-sol"},{"id":"gpt-7-astra"}]}}'
+  printf 'Content-Length: %s\r\n\r\n%s' "${#body}" "$body"
+  cat > /dev/null
+  exit 0
+fi
+[ "$COPILOT_GITHUB_TOKEN" = token-fixture-copilot ] || exit 53
+[ "${GH_TOKEN-}" = fleet-o-r ] || exit 54
+
+id= model= prev= secret=unnamed
 for arg; do
   [ "$prev" != --session-id ] || id=$arg
+  [ "$prev" != --model ] || model=$arg
   [ "$arg" != --secret-env-vars=COPILOT_GITHUB_TOKEN ] || secret=named
   prev=$arg
 done
 w() { if eval "$1" 2>/dev/null; then echo "$2=written"; else echo "$2=refused"; fi; }
 {
+  echo "model=$model"
   echo "token-length=${#COPILOT_GITHUB_TOKEN}"
   echo "secret-env=$secret"
   echo "session-id=$id"
@@ -21404,10 +21453,18 @@ while IFS= read -r _line; do :; done
     let worktree = world.runner.state_dir();
     let mut request = launch_request("KEN-2195", worktree);
     request["harness"] = json!("copilot");
+    request["class"] = json!(class);
+    request["model"] = json!(class);
     request["account"] = json!(seat.display().to_string());
     let report = world.launch(&request);
     assert_eq!(
         report["intent"]["observation"]["confinement"]["state"], "confined",
+        "{report}"
+    );
+    assert_eq!(report["lane"]["model"], selector, "{class}: {report}");
+    assert_eq!(
+        report["intent"]["attempted_model"],
+        json!({"selector":selector,"source":"listed"}),
         "{report}"
     );
     let session = report["lane"]["session_id"].as_str().unwrap().to_owned();
@@ -21415,6 +21472,7 @@ while IFS= read -r _line; do :; done
     assert_eq!(
         probe.lines().collect::<Vec<_>>(),
         [
+            &format!("model={selector}"),
             format!("token-length={}", TOKEN.len()).as_str(),
             "secret-env=named",
             &format!("session-id={session}"),

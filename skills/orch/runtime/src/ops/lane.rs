@@ -87,7 +87,7 @@ pub struct LaunchLane {
     pub repo: Option<String>,
     #[serde(default)]
     pub account: Option<String>,
-    /// Exact native selector, or an explicit Codex/Copilot class word.
+    /// Exact native selector, or an explicit Copilot class word.
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -198,7 +198,7 @@ impl TryFrom<ObligationKeys> for Obligation {
 
 impl LaunchLane {
     pub(crate) fn launch_class(&self, harness: Harness) -> Option<ModelClass> {
-        if !matches!(harness, Harness::Codex | Harness::Copilot) {
+        if harness != Harness::Copilot {
             return None;
         }
         self.model.as_deref().and_then(ModelClass::parse)
@@ -1324,11 +1324,11 @@ fn room(
     path: &Path,
     r: &LaunchLane,
     harness: Harness,
+    class: bool,
     replaces: Option<&str>,
     env: &Env,
     host: &Host,
 ) -> Result<()> {
-    let class = r.launch_class(harness).is_some();
     let (Some(settings), Some(account)) = (host.accounts, &r.account) else {
         return Ok(());
     };
@@ -1343,7 +1343,11 @@ fn room(
             account,
             harness,
             model: r.model.as_deref().filter(|_| !class),
-            host: Some(r.host().unwrap_or("local")),
+            host: if class {
+                Some(r.host().unwrap_or("local"))
+            } else {
+                r.host.as_deref()
+            },
             naming: if r.judge_account {
                 Naming::Person
             } else {
@@ -1859,18 +1863,6 @@ pub(super) fn launch_lane(
     let position = lanes.iter().position(|l| l.item == r.item);
     let record = position.map(|index| &lanes[index]);
     let class = r.class_stated(record)?;
-    if let Some(requested) = r.launch_class(harness)
-        && requested != class.0
-    {
-        return Err(Error::from(agent_runtime::Error::refused(
-            "launch-class-mismatch",
-            &[
-                ("item", &r.item),
-                ("model_class", requested.word()),
-                ("class", class.0.word()),
-            ],
-        )));
-    }
     r.class_shown(class.0)?;
     r.miss_held(class.0, record)?;
     // A record reading `done` holds no admission: the item's next phase is
@@ -1934,6 +1926,40 @@ pub(super) fn launch_lane(
             admission: read_admission(),
         })));
     }
+    let mut concrete = None;
+    let discover_class = match (r.launch_class(harness), relaunch) {
+        (Some(_), Some(index)) => {
+            let lane = &lanes[index];
+            let model = lane
+                .model
+                .as_deref()
+                .filter(|model| ModelClass::parse(model).is_none())
+                .filter(|_| lane.harness.as_deref() == Some(r.harness.as_str()))
+                .ok_or_else(|| {
+                    agent_runtime::Error::refused(
+                        "relaunch-model-pin-required",
+                        &[("item", &r.item)],
+                    )
+                })?;
+            concrete = Some(LaunchLane {
+                model: Some(model.to_owned()),
+                ..r.clone()
+            });
+            None
+        }
+        (Some(requested), None) if requested != class.0 => {
+            return Err(Error::from(agent_runtime::Error::refused(
+                "launch-class-mismatch",
+                &[
+                    ("item", &r.item),
+                    ("model_class", requested.word()),
+                    ("class", class.0.word()),
+                ],
+            )));
+        }
+        (requested, _) => requested,
+    };
+    let r = concrete.as_ref().unwrap_or(r);
     let tmux_route = if kind == "local" {
         let log = doc
             .get("fleet_log")
@@ -2078,6 +2104,7 @@ pub(super) fn launch_lane(
         path,
         r,
         harness,
+        discover_class.is_some(),
         relaunch.map(|_| r.item.as_str()),
         env,
         host,
@@ -2323,6 +2350,9 @@ pub(super) fn launch_lane(
         ..LaneMembers::default()
     }
     .write(&mut intent.extra)?;
+    if let Some(class) = discover_class {
+        record::set(&mut intent.extra, DISCOVER_LAUNCH_CLASS, class.word());
+    }
     if let Some(route) = tmux_route {
         record::set(
             &mut intent.extra,
@@ -2386,6 +2416,7 @@ const TMUX_REACH: &str = "tmux_reach";
 const LEGACY_TMUX_REACH: &str = "legacy_tmux_reach";
 pub(crate) const TMUX_LAUNCH_ROUTE: &str = "tmux_launch_route";
 pub(crate) const COPILOT_LAUNCH: &str = "copilot_launch";
+pub(crate) const DISCOVER_LAUNCH_CLASS: &str = "discover_launch_class";
 
 /// The exact endpoint a live lane's confirmed launch saved: the one reading
 /// of `tmux_reach`. A `done` row names none; a value that does not decode
@@ -4800,6 +4831,50 @@ mod tests {
                     assert_eq!(body.intents.len(), 1);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn copilot_class_discovery_is_admitted_for_a_new_phase_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        for (status, item, discovered, model) in [
+            (None, "KEN-4468", true, "standard"),
+            (Some(LaneStatus::Done), "KEN-4437", true, "standard"),
+            (Some(LaneStatus::Stopped), "KEN-4437", false, "gpt-6.10-sol"),
+        ] {
+            let mut before: Value = serde_json::from_str(&fleet_fixture()).unwrap();
+            if let Some(status) = status {
+                let lane = &mut before["lanes"][0];
+                lane["status"] = json!(status.word());
+                lane["harness"] = json!("copilot");
+                lane["account"] = json!("/fixture/previous-copilot");
+                lane["model"] = json!("gpt-6.10-sol");
+                lane["session_id"] = json!("previous-session");
+            }
+            fs::write(&path, before.to_string()).unwrap();
+            let Request::LaunchLane(mut request) = launch_full(item) else {
+                unreachable!();
+            };
+            request.harness = "copilot".to_owned();
+            request.account = Some("/fixture/selected-copilot".to_owned());
+            request.model = Some("standard".to_owned());
+            request.class = Some("standard".to_owned());
+            let applied = run(&path, &Request::LaunchLane(request)).unwrap();
+            let Report::LaunchLane(launch) = &applied.report else {
+                panic!("{:?}", applied.report);
+            };
+            let Effect::Persisted { intent } = &launch.effect else {
+                panic!("the launch must persist an intent");
+            };
+            assert_eq!(
+                intent.extra.get(DISCOVER_LAUNCH_CLASS),
+                discovered.then(|| json!("standard")).as_ref()
+            );
+            assert_eq!(
+                intent.extra["selection"]["model"], model,
+                "status {status:?}"
+            );
         }
     }
 

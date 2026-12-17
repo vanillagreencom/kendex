@@ -175,7 +175,7 @@ standard = "codex:standard"
 standard = "copilot:standard"
 ```
 
-`model-classes.<class>` supplies a provider-qualified selector to runtime class resolution through `kendex tier-model`. Managed Codex and Copilot CLI launches pass exact pins to the harness. An explicit class uses its compatible override first. Codex accepts an `openai/` override and Copilot accepts a `github-copilot/` override. An incompatible override leaves that preference entry unselected. With no override, the class takes the newest eligible release from the launching account's supported inventory. Codex discovery covers native OpenAI. An unread list, including an unverified gateway inventory, uses the table's preferred release. A complete list with no eligible release refuses the launch. See [D042](../decisions/D042-launch-class-discovery.md).
+`model-classes.<class>` supplies a provider-qualified override for runtime class resolution through `kendex tier-model`. Codex accepts an `openai/` override and Copilot accepts a `github-copilot/` override. An incompatible override refuses the class. A fresh Copilot CLI item lane can follow its seat’s model list when no override applies. Codex classes use the preferred table release when no override applies. [D042](../decisions/D042-launch-class-discovery.md)
 
 The static agent renderer reads `[model-bindings.<harness>]` to select a native model for a class in a Codex or Copilot agent file. Other harnesses reject bindings. Claude Code already renders the class family alias. Pi keeps the class for runtime dispatch.
 

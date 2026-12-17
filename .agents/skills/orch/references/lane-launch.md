@@ -237,7 +237,7 @@ After `create`, and after `wait` for an accepted create, the launch reads and wr
 
 The launch then verifies the [launch record](../schemas/lane-host.md#launch-record).
 
-A Copilot launch naming a model next reads the host's Copilot model list, through its own ssh exec rather than `cat`:
+A Copilot launch naming an exact model next reads the host’s list to determine the model’s context tier:
 
 ```text
 ssh -T -o BatchMode=yes -o ConnectTimeout=SECS -- TARGET 'READ_PREFIX LINE'
@@ -245,7 +245,7 @@ ssh -T -o BatchMode=yes -o ConnectTimeout=SECS -- TARGET 'READ_PREFIX LINE'
 
 - `READ_PREFIX` is `read-prefix`, and `LINE` starts `copilot --headless --stdio --no-auto-update` in the worktree with the session's environment, shell-quoted as one word.
 - The lane starts with `--context long_context` only where that list prices the model the same at both tiers.
-- An absent `read-prefix` or a failed read makes the inventory unread. A class launch then follows the [preparation order](lane-directive.md#after-the-lane-is-recorded-preparing). If the session starts after an unread Copilot list, it uses the host's own `contextTier` and records `copilot_model_list_unavailable`.
+- After an unread list, the lane uses the host’s own `contextTier` and records `copilot_model_list_unavailable`. Hosted class launches use the [unread class selection](lane-directive.md#after-the-lane-is-recorded-preparing).
 
 The launch then builds the command:
 

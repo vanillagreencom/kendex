@@ -15,7 +15,6 @@ use kendex_core::manifest::{MANIFEST_SCHEMA, manifest_path};
 use kendex_core::model::{HarnessId, Scope};
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::{Path, PathBuf};
 
 #[derive(Args)]
 pub struct TierModelArgs {
@@ -47,17 +46,11 @@ pub struct TierModelArgs {
     #[arg(long)]
     runtime_context_json: Option<String>,
     /// Replace supplied list evidence with local Codex model/list under this account
-    #[arg(long)]
+    #[arg(long, conflicts_with = "launch")]
     discover_codex_models: bool,
-    /// Resolve the lane model using the launch account's model list
+    /// Resolve a new Copilot CLI item lane's model from its selected account's list
     #[arg(long, requires = "model")]
     launch: bool,
-    /// Prepared Codex app-server executable or its stdio relay
-    #[arg(long, requires_all = ["launch", "discover_codex_models"])]
-    codex_program: Option<PathBuf>,
-    /// Argument of the prepared app-server command or its stdio relay
-    #[arg(long, requires_all = ["launch", "discover_codex_models"], allow_hyphen_values = true)]
-    codex_arg: Vec<String>,
     /// Tagged model-resolution-v1 response; the caller prints its warning once
     #[arg(long)]
     json: bool,
@@ -156,13 +149,13 @@ fn resolve_request(
         let mut context = RuntimeContext::decode(&text, harness)?;
         selector_change = context.selector_change();
         if args.discover_codex_models {
-            discover_codex_models(
-                env,
-                &mut context,
-                args.launch,
-                args.codex_program.as_deref(),
-                &args.codex_arg,
-            )?;
+            if harness != HarnessId::Codex {
+                return Err("--discover-codex-models requires codex".into());
+            }
+            let cwd = env
+                .cwd()
+                .ok_or("native model discovery requires a working directory")?;
+            context.models = kendex_core::harness::models::codex::collect(&context, cwd);
         }
         if unmanaged {
             ModelResolution::Unmanaged
@@ -188,38 +181,6 @@ fn resolve_request(
         );
     };
     emit(harness, request, result, selector_change, args.json)
-}
-
-fn discover_codex_models(
-    env: &Env,
-    context: &mut RuntimeContext,
-    launch: bool,
-    program: Option<&Path>,
-    words: &[String],
-) -> CliResult {
-    use kendex_core::harness::models::codex;
-    if context.harness != HarnessId::Codex {
-        return Err("--discover-codex-models requires codex".into());
-    }
-    let cwd = env
-        .cwd()
-        .ok_or("native model discovery requires a working directory")?;
-    if launch {
-        let default_words = ["app-server".into()];
-        codex::collect_launch(
-            context,
-            program.unwrap_or(Path::new("codex")),
-            cwd,
-            if words.is_empty() {
-                &default_words
-            } else {
-                words
-            },
-        );
-    } else {
-        context.models = codex::collect(context, cwd);
-    }
-    Ok(())
 }
 
 fn read_class_overrides(env: &Env) -> kendex_core::error::Result<BTreeMap<String, String>> {

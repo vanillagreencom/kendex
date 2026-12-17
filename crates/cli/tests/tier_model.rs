@@ -272,161 +272,92 @@ fn codex_collector_process_failure_stays_failed_after_complete_protocol() {
     );
 }
 
-#[cfg(unix)]
 #[test]
-fn explicit_launch_uses_the_prepared_codex_list_and_keeps_pins() {
+fn copilot_launch_resolves_classes_and_keeps_explicit_pins() {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().unwrap();
     let home = rooted(&tmp);
     let project = home.join("consumer");
     fs::create_dir(&project).unwrap();
-    let manifest = project.join("kendex.toml");
-    let codex = home.join("configured-codex");
-    fs::write(
-        &codex,
-        r#"#!/bin/sh
-test "$PWD" = "${0%/*}/consumer" || exit 8
-case "$3" in
-  named-seat|custom-seat|redirected-seat) ;;
-  unread-seat) printf '%s\n' 'Permission denied (fixture-credential)' >&2; exit 255 ;;
-  *) exit 8 ;;
-esac
-IFS= read -r request || exit 8
-printf '%s\n' '{"id":0,"result":{}}'
-IFS= read -r request || exit 8
-IFS= read -r request || exit 8
-case "$request" in *'"method":"modelProvider/list"'*) ;; *) exit 8;; esac
-provider=openai
-base=null
-if [ "$3" = custom-seat ]; then provider=custom; fi
-if [ "$3" = redirected-seat ]; then base='"https://gateway.invalid"'; fi
-printf '{"id":1,"result":{"defaultProviderId":"%s","providers":[{"id":"%s","baseUrl":%s}]}}\n' "$provider" "$provider" "$base"
-if ! IFS= read -r request; then
-  [ "$3" != named-seat ]
-  exit $?
-fi
-case "$request" in *'"method":"model/list"'*) ;; *) exit 8;; esac
-case "$request" in *'"modelProvider":"'"$provider"'"'*) ;; *) exit 8;; esac
-if [ "$3" != named-seat ]; then
-  printf '%s\n' '{"id":2,"result":{"data":[{"model":"openai/gpt-8-sol","isDefault":true}],"nextCursor":null}}'
-  exit 0
-fi
-printf '%s\n' '{"id":2,"result":{"data":[{"model":"gpt-6.2-sol","isDefault":true},{"model":"gpt-6.10-sol","isDefault":false},{"model":"gpt-7-astra","isDefault":false},{"model":"gpt-8-astra","isDefault":false,"hidden":true}],"nextCursor":null}}'
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
-    let evidence = json!({
-        "protocol": "model-resolution-v1", "harness": "codex", "account": "named-seat", "host": "local",
-        "providers": [], "currentProvider": null, "models": {"tag":"unsupported","source":"fixture"},
-        "default": {"tag":"native-default"}, "capacity": [], "rejected": [],
+    let models = json!({
+        "tag": "complete", "source": "fixture", "host": "local", "account": "named-seat",
+        "models": [
+            {"id":"gpt-6.2-sol", "provider":"github-copilot", "allowed":true, "chat":true, "isDefault":true},
+            {"id":"gpt-6.10-sol", "provider":"github-copilot", "allowed":true, "chat":true, "isDefault":false},
+            {"id":"gpt-7-astra", "provider":"github-copilot", "allowed":true, "chat":true, "isDefault":false}
+        ]
     });
-    for (request, override_value, seat, tag, expected) in [
-        ("standard", None, "named-seat", "selected", "gpt-6.10-sol"),
-        ("top", None, "named-seat", "selected", "gpt-7-astra"),
+    let unread = json!({"tag":"failed","source":"fixture","cause":"seat unread"});
+    for (request, override_value, inventory, tag, expected) in [
+        ("standard", None, &models, "selected", "gpt-6.10-sol"),
+        ("top", None, &models, "selected", "gpt-7-astra"),
+        ("gpt-6.2-sol", None, &models, "native-alias", "gpt-6.2-sol"),
         (
             "standard",
-            Some("openai/gpt-6.1-sol"),
-            "named-seat",
+            Some("github-copilot/gpt-6.1-sol"),
+            &models,
             "native-alias",
             "gpt-6.1-sol",
         ),
         (
-            "gpt-6.2-sol",
-            None,
-            "named-seat",
-            "native-alias",
-            "gpt-6.2-sol",
-        ),
-        (
             "standard",
-            None,
-            "unread-seat",
-            "native-alias",
-            "gpt-6.2-sol",
-        ),
-        (
-            "standard",
-            None,
-            "custom-seat",
-            "native-alias",
-            "gpt-6.2-sol",
-        ),
-        (
-            "standard",
-            None,
-            "redirected-seat",
-            "native-alias",
-            "gpt-6.2-sol",
-        ),
-        (
-            "standard",
-            Some("openai/gpt-6.1-sol"),
-            "custom-seat",
+            Some("github-copilot/gpt-6.1-sol"),
+            &unread,
             "native-alias",
             "gpt-6.1-sol",
         ),
+        ("standard", None, &unread, "native-alias", "gpt-6.2-sol"),
         (
-            "gpt-8-astra",
-            None,
-            "named-seat",
-            "refused",
-            "model-unavailable",
+            "standard",
+            Some("anthropic/claude-opus-5-5"),
+            &unread,
+            "deferred-class",
+            "incompatible-class-override",
         ),
-        ("light", None, "named-seat", "refused", "no-model"),
+        ("light", None, &models, "refused", "no-model"),
     ] {
         fs::write(
-            &manifest,
+            project.join("kendex.toml"),
             override_value.map_or_else(
                 || "schema = 8\n".to_owned(),
                 |pin| format!("schema = 8\n[model-classes]\nstandard = \"{pin}\"\n"),
             ),
         )
         .unwrap();
+        let evidence = json!({
+            "protocol": "model-resolution-v1", "harness": "copilot", "account": "named-seat",
+            "host": "local", "providers": ["github-copilot"], "currentProvider": "github-copilot",
+            "models": inventory, "default": {"tag": "native-default"}, "capacity": [], "rejected": [],
+        });
         let output = invoke_at(
             &home,
             &project,
             &[
                 "tier-model",
-                "codex",
+                "copilot",
                 "--model",
                 request,
-                "--json",
                 "--launch",
+                "--json",
                 "--runtime-context-stdin",
-                "--discover-codex-models",
-                "--codex-program",
-                codex.to_str().unwrap(),
-                "--codex-arg=app-server",
-                "--codex-arg=--config",
-                &format!("--codex-arg={seat}"),
             ],
             Some(&evidence),
             None,
         );
         let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(output.status.success(), tag != "refused");
         let resolution = &reply["resolution"];
         let field = match tag {
             "selected" => &resolution["selection"]["nativeSelector"],
             "native-alias" => &resolution["native_selector"],
+            "deferred-class" => &resolution["diagnostics"][0]["code"],
             "refused" => &resolution["code"],
             _ => unreachable!(),
         };
-        assert_eq!(resolution["tag"], tag);
-        assert_eq!(field, expected);
-        if seat == "unread-seat" {
+        assert_eq!(resolution["tag"], tag, "{request}: {reply}");
+        assert_eq!(field, expected, "{request}: {reply}");
+        if inventory == &unread && override_value.is_none() {
             assert_eq!(resolution["diagnostics"][0]["code"], "model-list-failed");
-            let cause = resolution["diagnostics"][0]["cause"].as_str().unwrap();
-            assert!(cause.contains("255") && !cause.contains("fixture-credential"));
-        } else if matches!(seat, "custom-seat" | "redirected-seat") && override_value.is_none() {
-            assert_eq!(resolution["diagnostics"][0]["code"], "model-list-failed");
-            assert_eq!(
-                resolution["diagnostics"][0]["cause"],
-                "Codex cannot verify the served model list for its configured provider"
-            );
         }
     }
 }
@@ -455,7 +386,7 @@ fn launch_resolution_names_incompatible_project_and_personal_manifest_schemas() 
             &project,
             &[
                 "tier-model",
-                "codex",
+                "copilot",
                 "--model",
                 "standard",
                 "--launch",

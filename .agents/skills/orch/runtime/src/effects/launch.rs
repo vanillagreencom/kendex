@@ -20,7 +20,7 @@ use agent_runtime::harness::Harness;
 use agent_runtime::host::{self, Place};
 use agent_runtime::launch::{
     AttemptedModel, COPILOT_MODEL_LIST_UNAVAILABLE, ClaudeSignIn, Compaction, ContextTier,
-    LaunchCommand, LaunchIntent, LaunchInventory, Permission, QuestionTool, Resume,
+    LaunchCommand, LaunchIntent, Permission, QuestionTool, Resume, attempted_model_selector,
     configure_pi_worker, shell_quote,
 };
 use agent_runtime::reading::Reading;
@@ -35,8 +35,8 @@ use super::{Run, Target, fleet_tmux_session, lane_for_intent, pane_harness, refu
 use crate::error::{Error, Result};
 use crate::marker;
 use crate::ops::lane::{
-    COPILOT_LAUNCH, HOST_START_REFUSED, PI_SESSION_DIR, PRIVATE_SETTINGS_BINDS, TMUX_LAUNCH_ROUTE,
-    TmuxLaunchRoute,
+    COPILOT_LAUNCH, DISCOVER_LAUNCH_CLASS, HOST_START_REFUSED, PI_SESSION_DIR,
+    PRIVATE_SETTINGS_BINDS, TMUX_LAUNCH_ROUTE, TmuxLaunchRoute,
 };
 use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch};
 use crate::policy::{Stage, Stages};
@@ -666,16 +666,6 @@ fn apply_launch_model(intent: &mut LaunchIntent, model: &AttemptedModel) {
         .extend(super::opener_env(intent.harness, intent.model.as_deref()).env);
 }
 
-/// Admission checked that a class request agrees with the recorded class.
-fn admitted_class(selection: &crate::state::Selection) -> Option<crate::state::ModelClass> {
-    let model = selection.model.as_deref()?;
-    (matches!(
-        Harness::parse(&selection.harness),
-        Some(Harness::Codex | Harness::Copilot)
-    ) && model.eq_ignore_ascii_case(selection.class.word()))
-    .then_some(selection.class)
-}
-
 fn finish_local_command(
     run: &Run,
     operation: &Operation,
@@ -1138,6 +1128,23 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
     let operation = super::lane_operation::open(run, intent)?;
     let snapshot = super::lane_snapshot_for_intent(run.engine.path, &intent.id)?;
     let lane = &snapshot.lane;
+    let path = run.engine.path;
+    let selection = LaneMembers::of(path, intent)?.selection;
+    let attempt = attempted_model_selector(&intent.extra);
+    let class = if attempt.is_none() {
+        record::field::<crate::state::ModelClass>(path, &intent.extra, DISCOVER_LAUNCH_CLASS)?
+    } else {
+        None
+    };
+    let prepared_request = selection
+        .as_ref()
+        .map(|selection| attempt.or(selection.model.as_deref()))
+        .filter(|model| *model != r.model.as_deref())
+        .map(|model| LaunchLane {
+            model: model.map(str::to_owned),
+            ..r.clone()
+        });
+    let r = prepared_request.as_ref().unwrap_or(r);
     // A local window's fleet server is resolved before the route, which
     // reads a record with no home under the home that server hands its
     // panes; one that cannot be resolved fails before anything opens.
@@ -1153,7 +1160,13 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
         Surface::Local(fleet) => fleet.served.as_deref(),
         Surface::Cloud | Surface::Hosted(_) => None,
     };
-    let mut route = relaunch_route(run, &operation, lane, r, served)?;
+    // A first admission, including a new phase after a done close, starts
+    // a new class session even when the record retains an earlier session ID.
+    let mut route = if class.is_some() {
+        Route::Fresh { cause: None }
+    } else {
+        relaunch_route(run, &operation, lane, r, served)?
+    };
     // A destination session store that could not be read, or a bound
     // session another directory owns, refuses before any window opens,
     // nothing recorded.
@@ -1167,11 +1180,11 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
     }
     // Whether the launch re-enters a standing record, as the transition
     // judged it: the provider then reuses the worktree it holds.
-    let selection = LaneMembers::of(run.engine.path, intent)?.selection;
     let relaunch = selection.as_ref().is_some_and(|s| s.relaunch);
-    let class = selection.as_ref().and_then(admitted_class);
     let mut outcome = match surface {
-        Surface::Local(fleet) => local_launch(run, operation, r, lane, fleet, &route, intent)?,
+        Surface::Local(fleet) => {
+            local_launch(run, operation, r, lane, fleet, (&route, class), intent)?
+        }
         Surface::Hosted(provider) => {
             let mut sandbox = HostSandbox {
                 writing_relaunch: intent
@@ -1441,7 +1454,7 @@ fn local_launch(
     r: &LaunchLane,
     lane: &Lane,
     fleet: Fleet,
-    route: &Route,
+    (route, class): (&Route, Option<crate::state::ModelClass>),
     intent: &Intent,
 ) -> Result<EffectOutcome> {
     let cwd = PathBuf::from(&r.mail_root);
@@ -1504,10 +1517,6 @@ fn local_launch(
             ));
         }
     };
-    let class = LaneMembers::of(run.engine.path, intent)?
-        .selection
-        .as_ref()
-        .and_then(admitted_class);
     let (command, model) = match finish_local_command(run, &operation, r, &mut prep.intent, class) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -2260,53 +2269,16 @@ fn hosted_intent(
         let account = r.account.as_deref().unwrap_or("native-default");
         let host = r.host.as_deref().unwrap_or("local");
         let cwd = Path::new(&r.mail_root);
-        let model = match harness {
-            Harness::Codex => {
-                let server = agent_runtime::launch::codex_server(&intent)?;
-                let words = hosted_inventory_words(ssh, created, &server);
-                let inventory = match &words {
-                    Some(words) => LaunchInventory::Codex {
-                        program: &ssh.program,
-                        words,
-                    },
-                    None => LaunchInventory::Unread {
-                        source: "codex:model/list",
-                        cause: "host-create-field-absent field=read-prefix",
-                    },
-                };
-                operation.resolve_launch_model(
-                    &intent,
-                    class.word(),
-                    host,
-                    account,
-                    cwd,
-                    inventory,
-                )?
-            }
-            Harness::Copilot => {
-                let read = match hosted_model_list_words(ssh, created, &intent)? {
-                    Some(words) => operation.copilot_inventory_through(
-                        "ssh",
-                        Path::new(&ssh.program),
-                        &words.iter().map(String::as_str).collect::<Vec<_>>(),
-                    ),
-                    None => Err("host-create-field-absent field=read-prefix".to_owned()),
-                };
-                let model = operation.resolve_launch_model(
-                    &intent,
-                    class.word(),
-                    host,
-                    account,
-                    cwd,
-                    LaunchInventory::copilot(&read),
-                )?;
-                intent.context_tier = ContextTier::of_copilot_list(read, &model.selector);
-                model
-            }
-            Harness::Claude | Harness::Pi => {
-                unreachable!("only Codex and Copilot have a launch class")
-            }
-        };
+        let cause = "copilot-class-seat-login-unproved";
+        let model = operation.resolve_launch_model(
+            &intent,
+            class.word(),
+            host,
+            account,
+            cwd,
+            &Err(cause.to_owned()),
+        )?;
+        intent.context_tier = ContextTier::Unread(cause.to_owned());
         apply_launch_model(&mut intent, &model);
         Some(model)
     } else if let (Harness::Copilot, Some(model)) = (harness, r.model.as_deref())
@@ -2412,18 +2384,12 @@ fn hosted_model_list_words(
     created: &hosted::Created,
     intent: &LaunchIntent,
 ) -> Result<Option<Vec<String>>> {
+    let Some(read_prefix) = created.read_prefix.as_deref() else {
+        return Ok(None);
+    };
     let server = agent_runtime::launch::copilot_server(intent)?;
-    Ok(hosted_inventory_words(ssh, created, &server))
-}
-
-fn hosted_inventory_words(
-    ssh: &SshClient,
-    created: &hosted::Created,
-    server: &LaunchCommand,
-) -> Option<Vec<String>> {
-    let read_prefix = created.read_prefix.as_deref()?;
     let line = format!("{read_prefix} {}", shell_quote(&server.shell_line()));
-    Some(ssh.words("-T", &created.target, line))
+    Ok(Some(ssh.words("-T", &created.target, line)))
 }
 
 /// The pace of a detached launch's confirming reads, each a provider call

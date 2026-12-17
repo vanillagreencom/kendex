@@ -8,6 +8,7 @@
 //! it at run time, so brief newlines never cross terminal input.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -221,7 +222,7 @@ impl ContextTier {
     /// prices the model the same at both tiers ([`copilot_long_tier_at_par`]),
     /// [`ContextTier::Unread`] with the cause where no list was read, else
     /// [`ContextTier::Native`].
-    pub fn of_copilot_list(
+    pub(crate) fn of_copilot_list(
         read: std::result::Result<serde_json::Value, String>,
         model: &str,
     ) -> ContextTier {
@@ -411,7 +412,7 @@ pub fn build(intent: &LaunchIntent) -> Result<LaunchCommand> {
 /// that cannot be read leaves the tier native and names its cause on the
 /// command (`copilot_model_list_unavailable`), which the caller records.
 pub fn build_local(intent: &mut LaunchIntent) -> Result<LaunchCommand> {
-    intent.context_tier = copilot_context_tier(intent);
+    intent.context_tier = copilot_context_tier(intent)?;
     build(intent)
 }
 
@@ -730,42 +731,41 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
 /// server [`copilot_model_list`] reads: the program, directory and
 /// environment the session's own command gets, with
 /// [`COPILOT_SERVER_WORDS`] in place of its words, and no brief or
-/// prompt. A local lane keeps its confinement wrapper. A hosted launch
-/// runs the prepared command under its provider's read prefix.
+/// confinement wrapper, since the server runs no prompt. A hosted
+/// launch runs its [`LaunchCommand::shell_line`] on the lane's host. Refuses
+/// what the build refuses.
 pub fn copilot_server(intent: &LaunchIntent) -> Result<LaunchCommand> {
-    let mut native = inventory_intent(intent);
+    let mut native = intent.clone();
     native.context_tier = ContextTier::Native;
     let mut server = build(&native)?;
     server.args = COPILOT_SERVER_WORDS.map(str::to_owned).to_vec();
     server.brief_arg = None;
     server.brief_path = None;
+    server.confinement = None;
     Ok(server)
 }
 
-/// Codex app-server line for model/list. Use the launch's executable,
-/// checkout, config flags and account environment, with no turn or pane.
-pub fn codex_server(intent: &LaunchIntent) -> Result<LaunchCommand> {
-    let mut server = build(&inventory_intent(intent))?;
-    let mut args = vec!["app-server".to_owned()];
-    let mut words = server.args.iter();
-    while let Some(word) = words.next() {
-        match word.as_str() {
-            "--" => break,
-            "-c" | "--config" | "-p" | "--profile" => {
-                if let Some(value) = words.next() {
-                    args.extend([word.clone(), value.clone()]);
-                }
-            }
-            _ if word.starts_with("-c")
-                || word.starts_with("--config=")
-                || word.starts_with("--profile=") =>
-            {
-                args.push(word.clone());
-            }
-            _ => {}
-        }
+/// The class probe can use only the startup wrapper's own selected seat.
+fn copilot_class_server(intent: &LaunchIntent) -> Result<LaunchCommand> {
+    let mut inventory = inventory_intent(intent);
+    for name in [
+        crate::confine::COPILOT_TOKEN_VAR,
+        crate::confine::GH_TOKEN_VAR,
+        "GITHUB_TOKEN",
+    ] {
+        inventory.env.remove(name);
+        inventory.env_remove.push(name.to_owned());
     }
-    server.args = args;
+    inventory.context_tier = ContextTier::Native;
+    let mut server = build(&inventory)?;
+    if !matches!(
+        &server.confinement,
+        Some(Confinement::Confined { wrapper })
+            if wrapper.env.iter().any(|(_, value)| matches!(value, Word::CopilotToken(_)))
+    ) {
+        return Err(Error::refused("copilot-class-seat-login-unproved", &[]));
+    }
+    server.args = COPILOT_SERVER_WORDS.map(str::to_owned).to_vec();
     server.brief_arg = None;
     server.brief_path = None;
     Ok(server)
@@ -774,7 +774,7 @@ pub fn codex_server(intent: &LaunchIntent) -> Result<LaunchCommand> {
 /// Before a named, confined Copilot lane opens, use the same seat token
 /// its launch line exports. Keep it in the server's environment.
 pub(crate) fn local_copilot_inventory(intent: &LaunchIntent) -> std::result::Result<Value, String> {
-    let line = copilot_server(intent)
+    let line = copilot_class_server(intent)
         .map_err(|error| error.to_string())?
         .shell_line();
     copilot_model_list("sh", Path::new("sh"), &["-c", &line], &[])
@@ -793,33 +793,6 @@ pub struct AttemptedModel {
 
 pub fn attempted_model_selector(extra: &serde_json::Map<String, Value>) -> Option<&str> {
     extra.get(ATTEMPTED_MODEL)?.get("selector")?.as_str()
-}
-
-/// Inventory supplied by the route that prepared the account. A Codex
-/// relay starts the prepared server, and Copilot supplies its own RPC
-/// result so the same read can also price its context tier.
-pub enum LaunchInventory<'a> {
-    Codex {
-        program: &'a str,
-        words: &'a [String],
-    },
-    Copilot(&'a Value),
-    Unread {
-        source: &'static str,
-        cause: &'a str,
-    },
-}
-
-impl<'a> LaunchInventory<'a> {
-    pub fn copilot(read: &'a std::result::Result<Value, String>) -> Self {
-        match read {
-            Ok(list) => Self::Copilot(list),
-            Err(cause) => Self::Unread {
-                source: "copilot:models.list",
-                cause,
-            },
-        }
-    }
 }
 
 /// Read the native inventory after the caller's local launch grants stand.
@@ -855,44 +828,14 @@ pub(crate) fn resolve_local_launch_model(
                 .map_err(|error| Error::io("resolve harness binary", &path, error))?,
         );
     }
-    match intent.harness {
-        Harness::Codex => {
-            let server = codex_server(intent)?;
-            let words = ["-c".to_owned(), server.shell_line()];
-            resolve_launch_model(
-                intent,
-                class,
-                "local",
-                account,
-                &intent.cwd,
-                LaunchInventory::Codex {
-                    program: "sh",
-                    words: &words,
-                },
-            )
-        }
-        Harness::Copilot => {
-            let read = local_copilot_inventory(intent);
-            let model = resolve_launch_model(
-                intent,
-                class,
-                "local",
-                account,
-                &intent.cwd,
-                LaunchInventory::copilot(&read),
-            )?;
-            intent.context_tier = ContextTier::of_copilot_list(read, &model.selector);
-            Ok(model)
-        }
-        Harness::Claude | Harness::Pi => Err(Error::refused(
-            "model-launch-unsupported",
-            &[("harness", intent.harness.name())],
-        )),
-    }
+    let read = local_copilot_inventory(intent);
+    let model = resolve_launch_model(intent, class, "local", account, &intent.cwd, &read)?;
+    intent.context_tier = ContextTier::of_copilot_list(read, &model.selector);
+    Ok(model)
 }
 
 /// Use the engine's class table and project overrides under the controlling
-/// checkout. Only the prepared relay executes on a hosted lane's machine.
+/// checkout.
 #[allow(
     clippy::disallowed_methods,
     reason = "the operation reads the engine's model resolver through the one local runner"
@@ -903,27 +846,18 @@ pub(crate) fn resolve_launch_model(
     host_name: &str,
     account: &str,
     cwd: &Path,
-    inventory: LaunchInventory<'_>,
+    inventory: &std::result::Result<Value, String>,
 ) -> Result<AttemptedModel> {
     let harness = intent.harness.name();
-    let provider = if intent.harness == Harness::Copilot {
-        "github-copilot"
-    } else {
-        "openai"
-    };
-    let failed =
-        |source: &str, cause: &str| json!({"tag": "failed", "source": source, "cause": cause});
-    let models = match &inventory {
-        LaunchInventory::Copilot(list) => match copilot_launch_models(list) {
-            Ok(models) => {
-                json!({"tag": "complete", "source": "copilot:models.list", "host": host_name, "account": account, "models": models})
-            }
-            Err(cause) => failed("copilot:models.list", &cause),
-        },
-        LaunchInventory::Codex { .. } => {
-            json!({"tag": "unsupported", "source": "codex:model/list"})
-        }
-        LaunchInventory::Unread { source, cause } => failed(source, cause),
+    let provider = "github-copilot";
+    let models = match inventory.as_ref().map_err(String::as_str).and_then(|list| {
+        copilot_launch_models(list).map_err(|_| "models.list returned malformed rows")
+    }) {
+        Ok(models) => json!({
+            "tag": "complete", "source": "copilot:models.list", "host": host_name,
+            "account": account, "models": models,
+        }),
+        Err(cause) => json!({"tag": "failed", "source": "copilot:models.list", "cause": cause}),
     };
     let context = json!({
         "protocol": "model-resolution-v1",
@@ -948,20 +882,7 @@ pub(crate) fn resolve_launch_model(
         )
     };
     let context_arg = context.to_string();
-    let codex_args: Vec<_> = match inventory {
-        LaunchInventory::Codex { program, words } => {
-            let mut args = vec![
-                "--discover-codex-models".to_owned(),
-                format!("--codex-program={program}"),
-            ];
-            args.extend(words.iter().map(|word| format!("--codex-arg={word}")));
-            args
-        }
-        _ => Vec::new(),
-    };
-    let mut options = vec!["--launch", "--runtime-context-json", &context_arg];
-    options.extend(codex_args.iter().map(String::as_str));
-    let answer = run(&options)?;
+    let answer = run(&["--launch", "--runtime-context-json", &context_arg])?;
     // Released engines without --launch reject the new argv with usage
     // and no protocol response. Keep their KEN-6597 selector hint path.
     let legacy = answer.status.code() == Some(2) && answer.stdout.is_empty();
@@ -1037,19 +958,42 @@ pub(crate) fn resolve_launch_model(
 /// The tier a local Copilot launch of `intent` starts on, decided by
 /// [`build_local`] before its build. Copilot's own model list is read from
 /// [`copilot_server`], so the read runs the program the session runs under
-/// its prepared directory, environment and wrapper. A local launch reads the list of the
+/// the environment it gets: each name the command clears set empty, which
+/// Copilot CLI 1.0.116 reads as unset,
+/// then each name it sets. A local launch therefore reads the list of the
 /// account its session signs in as on this machine; a hosted launch's tier
 /// comes from its host's list, which orch's `hosted_copilot_tier` reads over
 /// ssh. The tier is [`ContextTier::of_copilot_list`]; a launch on another
 /// harness or naming no model takes [`ContextTier::Native`] with no read.
-fn copilot_context_tier(intent: &LaunchIntent) -> ContextTier {
+/// Refuses what the build refuses.
+fn copilot_context_tier(intent: &LaunchIntent) -> Result<ContextTier> {
     let model = match (intent.harness, intent.model.as_deref()) {
         (Harness::Copilot, Some(model)) if !model.is_empty() => model,
         (Harness::Copilot | Harness::Claude | Harness::Codex | Harness::Pi, _) => {
-            return ContextTier::Native;
+            return Ok(ContextTier::Native);
         }
     };
-    ContextTier::of_copilot_list(local_copilot_inventory(intent), model)
+    let command = copilot_server(intent)?;
+    let env: Vec<(&str, &OsStr)> = command
+        .env_remove
+        .iter()
+        .map(|name| (name.as_str(), OsStr::new("")))
+        .chain(
+            command
+                .env
+                .iter()
+                .map(|(name, value)| (name.as_str(), OsStr::new(value))),
+        )
+        .collect();
+    Ok(ContextTier::of_copilot_list(
+        copilot_model_list(
+            Harness::Copilot.binary(),
+            Path::new(&command.program),
+            &command.args.iter().map(String::as_str).collect::<Vec<_>>(),
+            &env,
+        ),
+        model,
+    ))
 }
 
 /// Whether a launch of `harness` under `permission` with the caller's
@@ -1173,24 +1117,6 @@ fn inventory_intent(intent: &LaunchIntent) -> LaunchIntent {
         }
     }
     inventory
-}
-
-impl LaunchIntent {
-    /// Bind an unconfined Copilot successor and its probe to the selected
-    /// home's stored login, ahead of the watch's or server's shell login.
-    pub(crate) fn use_copilot_stored_login(&mut self, home: &Path) {
-        self.home = Some(home.to_path_buf());
-        for name in [
-            crate::confine::COPILOT_TOKEN_VAR,
-            crate::confine::GH_TOKEN_VAR,
-            "GITHUB_TOKEN",
-        ] {
-            self.env.remove(name);
-            if !self.env_remove.iter().any(|word| word == name) {
-                self.env_remove.push(name.to_owned());
-            }
-        }
-    }
 }
 
 impl LaunchCommand {
@@ -1892,10 +1818,10 @@ cat > /dev/null
         let mut unnamed = bare(Harness::Copilot);
         unnamed.program = Some(silent.clone());
         unnamed.model = None;
-        assert_eq!(copilot_context_tier(&unnamed), ContextTier::Native);
+        assert_eq!(copilot_context_tier(&unnamed).unwrap(), ContextTier::Native);
         let mut claude = bare(Harness::Claude);
         claude.program = Some(silent.clone());
-        assert_eq!(copilot_context_tier(&claude), ContextTier::Native);
+        assert_eq!(copilot_context_tier(&claude).unwrap(), ContextTier::Native);
     }
 
     /// The provider gives the switches no effect outside bypassPermissions
@@ -2326,26 +2252,13 @@ cat > /dev/null
             &token_program,
             "#!/bin/sh\n[ \"$1\" = copilot-token ] && printf '%s\\n' fixture-seat-token\n",
         );
-        for (harness, server, native) in [
-            (
-                Harness::Codex,
-                codex_server as fn(&LaunchIntent) -> Result<LaunchCommand>,
-                "app-server",
-            ),
-            (
-                Harness::Copilot,
-                copilot_server as fn(&LaunchIntent) -> Result<LaunchCommand>,
-                "--headless",
-            ),
-        ] {
-            i.harness = harness;
-            if harness == Harness::Copilot {
-                i.grants.as_mut().unwrap().copilot_token = Some(crate::confine::CopilotToken {
-                    program: token_program.clone(),
-                    home: root.to_path_buf(),
-                });
-            }
-            let line = server(&i).unwrap().shell_line();
+        i.harness = Harness::Copilot;
+        i.grants.as_mut().unwrap().copilot_token = Some(crate::confine::CopilotToken {
+            program: token_program,
+            home: root.to_path_buf(),
+        });
+        {
+            let line = copilot_class_server(&i).unwrap().shell_line();
             assert!(
                 Command::new("sh")
                     .args(["-c", &line])
@@ -2358,7 +2271,7 @@ cat > /dev/null
                     .success()
             );
             let argv = fs::read_to_string(root.join("argv")).unwrap();
-            assert!(argv.lines().any(|arg| arg == native), "{argv}");
+            assert!(argv.lines().any(|arg| arg == "--headless"), "{argv}");
             assert!(
                 !argv
                     .lines()
@@ -2376,10 +2289,9 @@ cat > /dev/null
                     .any(|line| line.starts_with(LANE_GH_TOKEN_FILE_VAR))
             );
             assert!(env.lines().any(|line| line == "AGENT_RUNTIME_CONFINED=1"));
-            assert_eq!(
+            assert!(
                 env.lines()
-                    .any(|line| line == "COPILOT_GITHUB_TOKEN=fixture-seat-token"),
-                harness == Harness::Copilot,
+                    .any(|line| line == "COPILOT_GITHUB_TOKEN=fixture-seat-token")
             );
         }
     }
