@@ -1608,7 +1608,15 @@ fn an_operator_class_supplies_the_native_selector_to_the_lane_and_controller_jud
             assert_eq!(calls.len(), 2, "{calls:?}");
             let read = format!("tier-model {harness} --model {class} --json");
             assert!(calls[0].starts_with(&format!("{read} --runtime-context-json")));
-            assert_eq!(calls[1], format!("{read} --selector-hint"));
+            let hint_model = if harness == "copilot" {
+                format!("copilot:{class}")
+            } else {
+                class.to_owned()
+            };
+            assert_eq!(
+                calls[1],
+                format!("tier-model {harness} --model {hint_model} --json --selector-hint")
+            );
 
             let mut excluded = args.to_vec();
             let account = world.dir(harness);
@@ -1620,6 +1628,152 @@ fn an_operator_class_supplies_the_native_selector_to_the_lane_and_controller_jud
                 [format!("{preference} no-candidate none")]
             );
         }
+    }
+}
+
+#[test]
+fn family_entries_supply_the_selector_to_account_picking_and_launch() {
+    use agent_runtime::accounts::{self, AccountRow, FleetFacts, Naming, walk};
+    use agent_runtime::harness::Harness;
+    use settings::{AccountSettings, Judged};
+
+    let legacy_key = "KENDEX_TEST_NO_FAMILY_PROJECTION";
+    let Ok(legacy) = std::env::var(legacy_key) else {
+        // Run the walk with a private PATH. The fixture is the default for
+        // CI. A proof run supplies binaries from before and after KEN-6606.
+        for (legacy, engine_key) in [
+            ("0", "KENDEX_WALK_CURRENT_CLI"),
+            ("1", "KENDEX_WALK_LEGACY_CLI"),
+        ] {
+            let world = World::new(&[]);
+            if let Some(engine) = std::env::var_os(engine_key) {
+                let link = world.bin().join("kendex");
+                let engine = PathBuf::from(engine).canonicalize().unwrap();
+                std::fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(engine, link).unwrap();
+            }
+            let out = program(std::env::current_exe().unwrap())
+                .current_dir(world.path())
+                .env("PATH", tool_path(&[&world.bin()]))
+                .envs(world.env.iter().cloned())
+                .env(legacy_key, legacy)
+                .args([
+                    "--exact",
+                    "family_entries_supply_the_selector_to_account_picking_and_launch",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed;"),
+                "{engine_key}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                stderr(&out)
+            );
+        }
+        return;
+    };
+    let root = std::env::current_dir().unwrap();
+    let keys = Keys {
+        read: &[],
+        load: &[],
+    };
+    let values = settings::layered(&root, &[], false, &keys).unwrap();
+    let accounts = AccountSettings::read(&values);
+    let held = accounts.get().unwrap();
+    let tokens = Judged::of("tokens", Ok(Vec::new()));
+    let env = accounts::Env {
+        accounts: &accounts,
+        account_state: &Judged::of("state", Ok(root.clone())),
+        home: None,
+        copilot_home: None,
+        controller_preference: "",
+        account_tokens: &tokens,
+    };
+    let now = now();
+    for (harness, word, pool, current, previous) in [
+        (
+            Harness::Copilot,
+            "opus",
+            "copilot",
+            "claude-opus-5.5",
+            "gpt-6.2-sol",
+        ),
+        (
+            Harness::Pi,
+            "anthropic/opus",
+            "api-credit",
+            "anthropic/claude-opus-5-5",
+            "anthropic/opus",
+        ),
+        (
+            Harness::Pi,
+            "github-copilot/sol",
+            "copilot",
+            "github-copilot/gpt-6.2-sol",
+            "github-copilot/sol",
+        ),
+    ] {
+        let expected = if legacy == "1" { previous } else { current };
+        let preference = format!("{harness}:{word}:high");
+        let mut row = measured("account", 20, 5);
+        row["harness"] = json!(harness);
+        row["config_dir"] = json!(root.join("account"));
+        row["pool"] = json!(pool);
+        row["monthly_pct"] = json!(20);
+        row["resets"]["monthly"] = json!(stamp(now + 15 * 86_400));
+        if pool == "api-credit" {
+            row["credits"] = json!({
+                "unit": "usd", "remaining_dollars": 75, "limit_dollars": 100,
+                "resets_at": stamp(now + 15 * 86_400),
+            });
+        }
+        let row = AccountRow::parse(&row, &held).unwrap();
+        let picked = walk::walk(
+            &env,
+            walk::Ground {
+                host: &mut |_, _, _| {
+                    Ok(walk::Hosted::Judge {
+                        host: None,
+                        launch: None,
+                    })
+                },
+                pick: &mut |req, _| {
+                    assert_eq!(req.model.as_deref(), Some(expected), "{preference}");
+                    accounts::pick(
+                        std::slice::from_ref(&row),
+                        req,
+                        Naming::Judge,
+                        &FleetFacts::default(),
+                        &held,
+                        &tokens,
+                        now,
+                    )
+                },
+                controller_launch: None,
+            },
+            &walk::WalkRequest {
+                scope: walk::Scope::Lane,
+                preference: Some(preference.clone()),
+                lane: None,
+                exclude: Vec::new(),
+                max_pct: None,
+                min_headroom_pct: None,
+                source: Some(walk::Source {
+                    harness,
+                    flags: None,
+                }),
+                caller: None,
+                keep_unmeasured: false,
+            },
+            now,
+        )
+        .unwrap()
+        .reply();
+        let chosen = &picked["chosen"];
+        assert_eq!(chosen["entry"], preference, "{picked}");
+        assert_eq!(chosen["model"], expected, "{preference}");
+        assert_eq!(chosen["pick_model"], expected, "{preference}");
+        assert_eq!(chosen["account"], row.config_dir, "{preference}");
     }
 }
 
