@@ -614,7 +614,7 @@
     "agent:auditor:copilot": {
       "installation": "ce8a0c3efe858fca",
       "sourceRepo": ".",
-      "sourceHash": "f3874e579448fcda2c9a1015713b25cd507d6b230af2be64b0d736e9ff9093f7",
+      "sourceHash": "432517b375c78a6064443b50d4d617102f03a3f5a5b9a184129b80db8973b55a",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -706,7 +706,7 @@
     "agent:cpa:copilot": {
       "installation": "be8bcea0b86a3eda",
       "sourceRepo": ".",
-      "sourceHash": "affd9edfd31fa2f666b706c48e806d43f5b9e6b421920eb3302217301733703b",
+      "sourceHash": "1089843665c08cf9297012fffe757be8ce1e94aadc1911f6ca1a5256236c9144",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -806,7 +806,7 @@
     "agent:frontend:copilot": {
       "installation": "666d31a564899002",
       "sourceRepo": ".",
-      "sourceHash": "67ec59a4b1eb11072a686a2d8f7559faf507d497acb2197e352680abda527dd6",
+      "sourceHash": "858774d19d1f2951922d7baaf0b0bd22863efc9c0b09d0fa025549441a7c67ef",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -916,7 +916,7 @@
     "agent:iced:copilot": {
       "installation": "ba732fa69d608543",
       "sourceRepo": ".",
-      "sourceHash": "2a3e07ff5310198cd4e0887b4575826b7a0d91997723fe06ada8f4b66635284a",
+      "sourceHash": "366c9a5a9c1664219ab4648225ed5d74dfa3340abce9db1df9115be2a740e4e5",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -1018,7 +1018,7 @@
     "agent:legal:copilot": {
       "installation": "5eac56961f233c75",
       "sourceRepo": ".",
-      "sourceHash": "37aba4d789a23c4fcc5c9e90795fceefdfb67238451f929bdc7e65107f289039",
+      "sourceHash": "cc38956cdba800705fd39bcf998fac38a753c890e21d7f882453ef099a45983b",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -1122,7 +1122,7 @@
     "agent:maintainer:copilot": {
       "installation": "1ece577404f3ff74",
       "sourceRepo": ".",
-      "sourceHash": "27908b65214a87cca89d4877b7cd83053a03185256d6a10f746f7822f18d74ae",
+      "sourceHash": "37ae77f3917284f4a53f7fc799859a83bf1e863fc890bb2c57054112889883f1",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -1226,7 +1226,7 @@
     "agent:operator:copilot": {
       "installation": "e3d89c0ba97954b2",
       "sourceRepo": ".",
-      "sourceHash": "133d87fe273a8dbdde916a2adc21a0e1828f889f6eb2d98ccc741a0e6b3dcf88",
+      "sourceHash": "f559ab0df3f3a096941a6c9d00a82a02d85cfcc962175c4f9d48557418bf7544",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -1318,7 +1318,7 @@
     "agent:planner:copilot": {
       "installation": "ad215f86734ca644",
       "sourceRepo": ".",
-      "sourceHash": "42ce837f028b6270efee09ae9e51e3853e07ec1b2f0520ece4fe226fba01fcf7",
+      "sourceHash": "be8b091ad2191b4aea91f830c15e2ff28fb070978747ab63f9bcdee15f6d1294",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -1414,7 +1414,7 @@
     "agent:publicist:copilot": {
       "installation": "bbdecb02437d032b",
       "sourceRepo": ".",
-      "sourceHash": "29e2cdec9352a8def7ced87271452915b337633fd3804725140a2dedf9bebfa1",
+      "sourceHash": "001eb4c90b9507c61a065c488ae1c1f4e0154187d421f95c748cf21efb167bfa",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -1516,7 +1516,7 @@
     "agent:researcher:copilot": {
       "installation": "fad4f14e859213fc",
       "sourceRepo": ".",
-      "sourceHash": "402bba2b2959cf0c1f0b06678784d9bb249c96ab7dd076c21e3d4a85a29c4cf7",
+      "sourceHash": "4f7a8c39ccd1778083e16c2b21cd58ad91551159da1b9fafd7e73e88336e747f",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -1616,7 +1616,7 @@
     "agent:reviewer-arch:copilot": {
       "installation": "611a3b22e25af10e",
       "sourceRepo": ".",
-      "sourceHash": "c08a79c39fa3ac75d28f0f3fc72acf3d375ace116f1962a99b05287b47491fb2",
+      "sourceHash": "30b09f113087a6d78681ecdd71e782ddaecc8f398d7fe0cc892f9c5aa5b2a115",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -1710,7 +1710,7 @@
     "agent:reviewer-correctness:copilot": {
       "installation": "0cf747922ecd7681",
       "sourceRepo": ".",
-      "sourceHash": "8335b566e0f69aedff4bc99d5dda7054dffd79aba15f49b063da28dbfd480142",
+      "sourceHash": "182b03d0a1de7e81e136cfc5ca0f6ebe25faca6cbaa02a74696be5f366f6e707",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -1800,7 +1800,7 @@
     "agent:reviewer-doc:copilot": {
       "installation": "87ab5fcb89662efa",
       "sourceRepo": ".",
-      "sourceHash": "4daf6d059db3d5284a5eae1372b5ad6f8dcafe7dbd10e0bad2b509aca29c3767",
+      "sourceHash": "d8e76009828e79e281e351f296cfabdc052e2b45c975dba50f5d346b3db18e50",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -1890,7 +1890,7 @@
     "agent:reviewer-error:copilot": {
       "installation": "a6aa214684e01bf6",
       "sourceRepo": ".",
-      "sourceHash": "aa959a43d16197a07ae1b79903a29d19f52ada59394b8177d0d09a7c65b5fec7",
+      "sourceHash": "74853cf01c821c5d23f5cfbe1bf346a85f5ef58c5853994ded8b9912dbe11619",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -1980,7 +1980,7 @@
     "agent:reviewer-perf:copilot": {
       "installation": "cf1da7b2b0555971",
       "sourceRepo": ".",
-      "sourceHash": "db1334b814a662fc952f6c072bafee6b299590bf0d40d5afe96a754f9ca6154a",
+      "sourceHash": "fdd1541c5ac77d0649ae60faa2af4a81375c20d00e595a74039e4a3119b52be3",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -2070,7 +2070,7 @@
     "agent:reviewer-quality:copilot": {
       "installation": "f7b775f0c4968151",
       "sourceRepo": ".",
-      "sourceHash": "780dcb4604dd7293c723a7da9194e96a48e9a8f59bc029ec72d09505cd4ffcb4",
+      "sourceHash": "f453172ff2a4035ae24a96de22780317e788bfbb0e5b569f3dd2d23649a999cd",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -2160,7 +2160,7 @@
     "agent:reviewer-safety:copilot": {
       "installation": "e20b2f9641a31328",
       "sourceRepo": ".",
-      "sourceHash": "b7191f1a24e7d10eb84710a9b52ba7ea4c19dc114834aff9c11e07542a6187b5",
+      "sourceHash": "90f768af546fa6fd4b66c039899f627f05fda92938eb12b125087ee203ccb421",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -2248,7 +2248,7 @@
     "agent:reviewer-security:copilot": {
       "installation": "8fff33cfcb4654ec",
       "sourceRepo": ".",
-      "sourceHash": "82593e3a5c5cb6c0da6f4410cde8d41867f50b21e795e983c0f2ee145ee29448",
+      "sourceHash": "ad9074ef82d0e8968a4546f21591cc265b93a0dfc5869250b1dbab273f801b84",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -2338,7 +2338,7 @@
     "agent:reviewer-test:copilot": {
       "installation": "9dd216d1838404aa",
       "sourceRepo": ".",
-      "sourceHash": "09cf547920b278cd0ef62eabc31e7cb5c75fe66ed9a4596825da8bc0cfc89b5b",
+      "sourceHash": "106fd0575f360891d9b3617c69b664c76a197bb15d9ead473876301fc8ac621a",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -2438,7 +2438,7 @@
     "agent:runtime:copilot": {
       "installation": "6d80f2c9c0bf529c",
       "sourceRepo": ".",
-      "sourceHash": "525fac5ffdc28db51f80f64a4e579e0f6928b93f733e4d078d11306c6b8892cf",
+      "sourceHash": "ec4e95ae925707e51edd054b63cb109f4767df63557aab54be644ac80908a1cc",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -2546,7 +2546,7 @@
     "agent:rust:copilot": {
       "installation": "a17e08062e0fed78",
       "sourceRepo": ".",
-      "sourceHash": "ed914524540fc8670c5f28caf0915d4af73105a87928b1c49aafa1b818bd9866",
+      "sourceHash": "cfe16d802e1758bbec7c6da72394c010be07fc69104941f897b223c04795d29f",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -2648,7 +2648,7 @@
     "agent:scout:copilot": {
       "installation": "4995adf6c2e9c4aa",
       "sourceRepo": ".",
-      "sourceHash": "1f408708aab3d8418dd6858f26dbe681da5691213b4c9d7b4cd8be26da03eaec",
+      "sourceHash": "a2242a0b7fdae7bc1f5df6093e4131eb0cda9da4bff72deff860b140d262a061",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -2750,7 +2750,7 @@
     "agent:swift:copilot": {
       "installation": "244116ada91bd40f",
       "sourceRepo": ".",
-      "sourceHash": "584fd6b070d6af89996f30cc126221331c90359fce90f65bba12d1e0719605f7",
+      "sourceHash": "fabfa0f242e89b39a5fafe44ce8babe951b65358476cff359fa5f524f1962832",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -2856,7 +2856,7 @@
     "agent:tpm:copilot": {
       "installation": "38330c7e4a3281d3",
       "sourceRepo": ".",
-      "sourceHash": "7268634a736c259e41d735ef2d4d42db76a683adf9ac717b0c7288711c932475",
+      "sourceHash": "5ea5e91ca5af62f2ef044a729bfdf53fbf5b91db7a802af117dbb12307903504",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -6260,12 +6260,12 @@
     "skill:linear:claude": {
       "installation": "83e0552f892c1e31",
       "sourceRepo": ".",
-      "sourceHash": "1839079e4542b45b5323c5956a6b784cd1c5ead6e2dbbf07f3e8cc695abe8453",
+      "sourceHash": "07633b58d302382806b2923d21cf7de44212487200a0987591b60fa9bad360b9",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "9c34b57e035bb4d2a8e7381789fd518b5c6e059bbdcf28a40a3a5d286bd5a229",
+      "renderedHash": "f6a36f0816230ac8cb04eb14d11ddf436da44b039a130c84ffe3ad5f412936ee",
       "enabled": true,
       "emitted": {
         "kind": "skill",
@@ -6281,12 +6281,12 @@
     "skill:linear:codex": {
       "installation": "cb755609edd64588",
       "sourceRepo": ".",
-      "sourceHash": "1839079e4542b45b5323c5956a6b784cd1c5ead6e2dbbf07f3e8cc695abe8453",
+      "sourceHash": "07633b58d302382806b2923d21cf7de44212487200a0987591b60fa9bad360b9",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "9c34b57e035bb4d2a8e7381789fd518b5c6e059bbdcf28a40a3a5d286bd5a229",
+      "renderedHash": "f6a36f0816230ac8cb04eb14d11ddf436da44b039a130c84ffe3ad5f412936ee",
       "enabled": true,
       "emitted": {
         "kind": "skill",
@@ -6301,12 +6301,12 @@
     "skill:linear:copilot": {
       "installation": "b8ccba1719e35b67",
       "sourceRepo": ".",
-      "sourceHash": "1839079e4542b45b5323c5956a6b784cd1c5ead6e2dbbf07f3e8cc695abe8453",
+      "sourceHash": "07633b58d302382806b2923d21cf7de44212487200a0987591b60fa9bad360b9",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "9c34b57e035bb4d2a8e7381789fd518b5c6e059bbdcf28a40a3a5d286bd5a229",
+      "renderedHash": "f6a36f0816230ac8cb04eb14d11ddf436da44b039a130c84ffe3ad5f412936ee",
       "enabled": true,
       "emitted": {
         "kind": "skill",
@@ -6321,12 +6321,12 @@
     "skill:linear:pi": {
       "installation": "a0f55a5f06363f90",
       "sourceRepo": ".",
-      "sourceHash": "1839079e4542b45b5323c5956a6b784cd1c5ead6e2dbbf07f3e8cc695abe8453",
+      "sourceHash": "07633b58d302382806b2923d21cf7de44212487200a0987591b60fa9bad360b9",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "9c34b57e035bb4d2a8e7381789fd518b5c6e059bbdcf28a40a3a5d286bd5a229",
+      "renderedHash": "f6a36f0816230ac8cb04eb14d11ddf436da44b039a130c84ffe3ad5f412936ee",
       "enabled": true,
       "emitted": {
         "kind": "skill",
@@ -7507,7 +7507,7 @@
   "sources": {
     "kendex": {
       "repo": "vanillagreencom/kendex",
-      "commit": "337aa3d6003cb0a8da5684a2544c2c42ccf67f31"
+      "commit": "07f781a49964b81abe106ee1ca841d4211a154b3"
     }
   },
   "claudeProjectDefault": "released"
