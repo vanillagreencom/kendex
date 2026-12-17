@@ -12,10 +12,6 @@ const SOURCE: &str = "codex:model/list";
 /// Collect on the actual launch host under its admitted account environment.
 /// The caller supplies the active provider because model/list has no provider field.
 pub fn collect(context: &RuntimeContext, cwd: &Path) -> ModelListEvidence {
-    let failed = |cause: String| ModelListEvidence::Failed {
-        source: SOURCE.into(),
-        cause,
-    };
     let provider = match context
         .current_provider
         .as_ref()
@@ -28,11 +24,43 @@ pub fn collect(context: &RuntimeContext, cwd: &Path) -> ModelListEvidence {
             );
         }
     };
-    let output = Hardened::codex_app_server(cwd)
+    collect_models(Hardened::codex_app_server(cwd), context, Some(provider))
+}
+
+/// The explicit-launch caller starts the server in the prepared credential
+/// environment, directly or through a stdio relay. Resolve the active
+/// provider on the same server that supplies model/list.
+pub fn collect_launch(context: &mut RuntimeContext, program: &Path, cwd: &Path, words: &[String]) {
+    context.models = collect_models(
+        Hardened::codex_app_server_at(program, cwd, words),
+        context,
+        None,
+    );
+    if let ModelListEvidence::Complete { models, .. } = &context.models
+        && let Some(first) = models.first()
+    {
+        context.providers = vec![first.provider.clone()];
+        context.current_provider = Some(first.provider.clone());
+    }
+}
+
+fn failed(cause: String) -> ModelListEvidence {
+    ModelListEvidence::Failed {
+        source: SOURCE.into(),
+        cause,
+    }
+}
+
+fn collect_models(
+    server: Hardened,
+    context: &RuntimeContext,
+    provider: Option<String>,
+) -> ModelListEvidence {
+    let output = server
         .timeout(INTERACTIVE_TIMEOUT)
         .max_output(crate::registry::MAX_RESPONSE_BYTES)
         .exchange(move |stdout, stdin| {
-            let models = exchange(BufReader::new(stdout), stdin, &provider)?;
+            let models = exchange(BufReader::new(stdout), stdin, provider.as_deref())?;
             serde_json::to_vec(&models).map_err(io::Error::other)
         });
     let output = match output {
@@ -106,7 +134,7 @@ fn response(reader: &mut impl BufRead, id: u64, remaining: &mut usize) -> io::Re
 fn exchange(
     mut reader: impl BufRead,
     mut writer: impl Write,
-    provider: &str,
+    provider: Option<&str>,
 ) -> io::Result<Vec<AvailableModel>> {
     let mut remaining = crate::registry::MAX_RESPONSE_BYTES;
     send(
@@ -118,7 +146,31 @@ fn exchange(
     let mut cursor: Option<String> = None;
     let mut seen = BTreeSet::new();
     let mut models = Vec::new();
-    let mut id = 1_u64;
+    let (provider, mut id) = match provider {
+        Some(provider) => (provider.to_owned(), 1_u64),
+        None => {
+            send(
+                &mut writer,
+                json!({"id":1,"method":"modelProvider/list","params":{}}),
+            )?;
+            let reply = response(&mut reader, 1, &mut remaining)?;
+            // modelProvider/list reports the effective selection including
+            // profiles and managed requirements.
+            // https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/README.md#model-provider-configuration
+            let provider = reply["defaultProviderId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| io::Error::other("modelProvider/list has no selected provider"))?;
+            // OpenAI's model/list is the native catalog. Do not attribute
+            // its entries to a custom provider whose served list is unread.
+            if provider != "openai" {
+                return Err(io::Error::other(
+                    "model/list cannot attest a custom provider's inventory",
+                ));
+            }
+            (provider.to_owned(), 2_u64)
+        }
+    };
     loop {
         send(
             &mut writer,
@@ -136,7 +188,7 @@ fn exchange(
             super::ModelRequest::parse(&format!("{provider}/{}", model.model))
                 .map_err(io::Error::other)?;
             models.push(AvailableModel {
-                provider: provider.into(),
+                provider: provider.clone(),
                 id: model.model,
                 native_selector: None,
                 allowed: !model.hidden,
@@ -174,7 +226,7 @@ mod tests {
             "{\"id\":2,\"result\":{\"data\":[{\"model\":\"gpt-7-sol\",\"isDefault\":false,\"hidden\":true}],\"nextCursor\":null}}\n"
         );
         let mut written = Vec::new();
-        let models = exchange(io::Cursor::new(peer), &mut written, "openai").unwrap();
+        let models = exchange(io::Cursor::new(peer), &mut written, Some("openai")).unwrap();
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "gpt-6-sol");
         assert!(models[0].is_default);
@@ -217,7 +269,7 @@ mod tests {
         ] {
             let mut written = Vec::new();
             assert!(
-                exchange(io::Cursor::new(peer), &mut written, "openai").is_err(),
+                exchange(io::Cursor::new(peer), &mut written, Some("openai")).is_err(),
                 "{peer}"
             );
             // An accepted error must not pass by failing at a later EOF.

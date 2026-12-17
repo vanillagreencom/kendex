@@ -1023,6 +1023,32 @@ pub fn copilot_model_list(
     Err(format!("models.list answered: {message}"))
 }
 
+/// Normalize the SDK's server-level models.list result for kendex's launch
+/// resolver. The SDK exposes model policy state alongside each model ID.
+/// https://docs.github.com/en/copilot/how-tos/copilot-sdk/troubleshooting/compatibility
+pub(crate) fn copilot_launch_models(
+    list: &serde_json::Value,
+) -> std::result::Result<Vec<serde_json::Value>, String> {
+    use serde_json::{Value, json};
+    list.get("models")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "models.list has no model array".to_owned())?
+        .iter()
+        .map(|entry| {
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || c.is_control()))
+                .ok_or_else(|| "models.list entry has no usable model ID".to_owned())?;
+            Ok(json!({
+                "provider": "github-copilot", "id": id, "isDefault": false,
+                "allowed": entry.get("policy").is_none_or(|policy| policy.is_null() || policy["state"] == "enabled"),
+                "chat": entry.pointer("/capabilities/type").is_none_or(|kind| kind == "chat"),
+            }))
+        })
+        .collect()
+}
+
 /// The whole message answering the model-list request among the framed
 /// messages `stdout` holds so far, `None` until one stands whole.
 fn copilot_list_reply(mut stdout: &[u8]) -> Option<serde_json::Value> {

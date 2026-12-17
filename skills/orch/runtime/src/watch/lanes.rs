@@ -3554,21 +3554,23 @@ fn walked(item: &str, request: &WalkRequest, pass: &Pass) -> Found {
         Err(cause) => return Found::Unjudged(cause),
     };
     match walked.answer {
-        WalkAnswer::Lane(chosen) => match *chosen {
-            Chosen {
-                harness,
-                model,
-                effort,
-                account: Some(account),
-                ..
-            } => Found::Destination(Destination {
-                harness,
-                model: Some(model).filter(|m| !m.is_empty()),
-                effort: Some(effort).filter(|e| !e.is_empty()),
-                account,
-            }),
-            Chosen { account: None, .. } => Found::Unjudged("walk-account-unnamed".to_owned()),
-        },
+        WalkAnswer::Lane(chosen) => {
+            let model = chosen.launch_model().to_owned();
+            match *chosen {
+                Chosen {
+                    harness,
+                    effort,
+                    account: Some(account),
+                    ..
+                } => Found::Destination(Destination {
+                    harness,
+                    model: Some(model).filter(|m| !m.is_empty()),
+                    effort: Some(effort).filter(|e| !e.is_empty()),
+                    account,
+                }),
+                Chosen { account: None, .. } => Found::Unjudged("walk-account-unnamed".to_owned()),
+            }
+        }
         WalkAnswer::None if walked.unread.is_empty() => Found::None,
         WalkAnswer::None => Found::Unjudged(format!("walk-unread {}", walked.unread.join(" "))),
         WalkAnswer::Held { last_choice, .. } => {

@@ -45,6 +45,7 @@ use agent_runtime::intent::{EffectOp, Phase, PrincipalKeys, Role};
 use agent_runtime::intent::{Intent, LaunchIdentity, TmuxOpened};
 use agent_runtime::journal::{self, Env, RecordOutcome, intents};
 use agent_runtime::journal::{new_intent, push_intent};
+use agent_runtime::launch::ATTEMPTED_MODEL;
 
 /// Open a lane for an item: judge the fleet cap, write its record as
 /// `preparing` and the intent to launch it. On a relaunch every optional
@@ -86,6 +87,7 @@ pub struct LaunchLane {
     pub repo: Option<String>,
     #[serde(default)]
     pub account: Option<String>,
+    /// Exact native selector, or an explicit Codex/Copilot class word.
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -195,6 +197,12 @@ impl TryFrom<ObligationKeys> for Obligation {
 }
 
 impl LaunchLane {
+    pub(crate) fn launch_class(&self, harness: Harness) -> Option<ModelClass> {
+        if !matches!(harness, Harness::Codex | Harness::Copilot) {
+            return None;
+        }
+        self.model.as_deref().and_then(ModelClass::parse)
+    }
     /// Where the lane runs, as the record spells it: `host` empty or
     /// `local` is a window on this machine, recorded as no host.
     pub(crate) fn host(&self) -> Option<&str> {
@@ -981,6 +989,10 @@ fn new_lane_record(
     tier: &Tier,
     (class, class_reason): (ModelClass, &str),
 ) -> Value {
+    let model = match Harness::parse(&r.harness) {
+        Some(harness) if r.launch_class(harness).is_some() => Value::Null,
+        _ => string_or_null(&r.model),
+    };
     json!({
         "item": r.item,
         "tracker": string_or_null(&r.tracker),
@@ -992,7 +1004,7 @@ fn new_lane_record(
         "kind": r.kind(),
         "mail_root": r.mail_root,
         "surface": r.surface.as_deref().unwrap_or("tmux"),
-        "model": string_or_null(&r.model),
+        "model": model,
         "effort": string_or_null(&r.effort),
         "class": class.word(),
         "class_reason": class_reason,
@@ -1996,14 +2008,16 @@ pub(super) fn launch_lane(
     // The account's room, judged before the cap; a relaunch is judged with
     // its own record's charge left out, and a `done` record's next phase as
     // the first launch it is (a `done` record charges nothing to leave out).
-    room(
-        path,
-        r,
-        harness,
-        relaunch.map(|_| r.item.as_str()),
-        env,
-        host,
-    )?;
+    if r.launch_class(harness).is_none() {
+        room(
+            path,
+            r,
+            harness,
+            relaunch.map(|_| r.item.as_str()),
+            env,
+            host,
+        )?;
+    }
     let admission = read_admission();
     if admission.occupancy >= cap && r.over_cap.is_none() && !replaces_wall_slot {
         let lanes = admission
@@ -3757,11 +3771,17 @@ pub(super) fn record_launch_outcome(
                 }
                 for (key, value) in [
                     ("account", &selection.account),
-                    ("model", &selection.model),
                     ("effort", &selection.effort),
                 ] {
                     record::set(lane, key, string_or_null(value));
                 }
+                let model = intent
+                    .extra
+                    .get(ATTEMPTED_MODEL)
+                    .and_then(|attempt| attempt.get("selector"))
+                    .and_then(Value::as_str)
+                    .or(selection.model.as_deref());
+                record::set(lane, "model", model.map_or(Value::Null, Value::from));
                 record::set(lane, "class", selection.class.word());
                 record::set(lane, "class_reason", selection.class_reason.as_str());
                 if !selection.class.below_standard() {
