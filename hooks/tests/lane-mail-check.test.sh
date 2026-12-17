@@ -112,7 +112,8 @@ run() { # HOOK-PATH CWD CACHE [ARG...]
 }
 
 # What a setup line on stderr says: its word and which build it names, one
-# `<word>:<name>` per line, joined by `;`.
+# `<word>:<name>` per line, joined by `;`. In diagnostic mode print the
+# literal lines whose word or build name was not recognized.
 said() {
   local line out="" word name
   while IFS= read -r line; do
@@ -125,7 +126,13 @@ said() {
       */build/orch-runtime/*) name=orch-runtime ;;
       *) name=none ;;
     esac
-    out="$out;$word:$name"
+    if [ "${1:-}" = diagnostic ]; then
+      if [ "$word" = other ] || [ "$name" = none ]; then
+        printf '        stderr (%s:%s): %s\n' "$word" "$name" "$line"
+      fi
+    else
+      out="$out;$word:$name"
+    fi
   done <"$ERR_FILE"
   printf '%s' "${out#;}"
 }
@@ -284,6 +291,14 @@ row_launcherless() {
     "a launcher that stands but cannot be run is reported and passes"
 }
 
+assert_building() {
+  local before="$FAIL"
+  assert_eq "$@"
+  if [ "$FAIL" -gt "$before" ]; then
+    said diagnostic >&2
+  fi
+}
+
 row_building() {
   lane building
   mkdir -p "$LANE/.github/hooks" "$LANE/sub"
@@ -291,20 +306,20 @@ row_building() {
   unbuilt building "$TMP_ROOT/hold-building"
   local building="runtime-building:agent-runtime;runtime-building:orch-runtime"
   run "$LANE/.claude/hooks/lane-mail-check.sh" "$LANE" "$CACHE"
-  assert_eq "RC=$RC said=$(said) stdout=$(cat "$OUT_FILE")" "RC=2 said=$building stdout=" \
+  assert_building "RC=$RC said=$(said) stdout=$(cat "$OUT_FILE")" "RC=2 said=$building stdout=" \
     "an unbuilt runtime starts both builds and holds the turn end with their lines, agent-runtime's first"
   run "$LANE/.github/hooks/lane-mail-check.sh" "$LANE" "$CACHE"
-  assert_eq "RC=$RC said=$(said) decision=$(jq -r '"\(.decision) \(.reason | split("\n") | length)"' "$OUT_FILE" 2>/dev/null || echo unread)" \
+  assert_building "RC=$RC said=$(said) decision=$(jq -r '"\(.decision) \(.reason | split("\n") | length)"' "$OUT_FILE" 2>/dev/null || echo unread)" \
     "RC=0 said=$building decision=block 2" \
     "on Copilot the held turn end is a block decision carrying both lines"
   ROW_PAYLOAD='{"stop_hook_active":true}' run "$LANE/.claude/hooks/lane-mail-check.sh" "$LANE" "$CACHE"
-  assert_eq "RC=$RC said=$(said) stdout=$(cat "$OUT_FILE")" "RC=0 said=$building stdout=" \
+  assert_building "RC=$RC said=$(said) stdout=$(cat "$OUT_FILE")" "RC=0 said=$building stdout=" \
     "a continued Stop passes while the build runs and keeps both build lines"
   run "$LANE/.claude/hooks/lane-mail-check.sh" "$LANE" "$CACHE" halt
-  assert_eq "RC=$RC said=$(said)" "RC=0 said=$building" \
+  assert_building "RC=$RC said=$(said)" "RC=0 said=$building" \
     "a tool call while the build runs passes with the lines on stderr"
   run "$LANE/.claude/hooks/lane-mail-check.sh" "$LANE/sub" "$CACHE"
-  assert_eq "RC=$RC said=$(said)" "RC=2 said=$building" \
+  assert_building "RC=$RC said=$(said)" "RC=2 said=$building" \
     "a turn end from a directory below the root holds on the root's mailbox directory"
   rm -f -- "$TMP_ROOT/hold-building"
   builds_done "$CACHE"
