@@ -52,12 +52,13 @@ assert_eq "$RC" 9 "the relay stops after Slack posts the ask"
 STATE="$(sk_lm "$ROOT" pending --item overseer --to owner | jq -r '.presentation.thread // "unconfirmed"')"
 assert_eq "$STATE" unconfirmed "a lost response leaves the original ask without a thread"
 TS="$(sk_state ".messages.${CH}[] | select(.metadata.event_payload.id == \"$ASK\") | .ts")"
-sk_inject "$CH" U001 'Program reply' "$TS" '"app_id":"A001"' >/dev/null
+APP_REPLY="$(sk_inject "$CH" U001 'Program reply' "$TS" '"app_id":"A001"')"
 REPLY="$(sk_inject "$CH" U001 'Only the first part.' "$TS")"
 sk_poll "$ROOT"
 ROWS="$(sk_lm "$ROOT" events --item overseer --box to-lane | jq -cRs --arg ask "$ASK" '
   [split("\n")[] | fromjson? | select(.kind == "answer" and .re == $ask) | [.sender, .delivery_id, .text]]')"
-assert_eq "$ROWS" "[[\"owner\",\"$CH:$REPLY\",\"Only the first part.\"]]" "a reply under a recovered thread reaches the original ask"
+assert_eq "$ROWS" "[[\"owner\",\"$CH:$APP_REPLY\",\"[Via A001]\\nProgram reply\"],[\"owner\",\"$CH:$REPLY\",\"Only the first part.\"]]" \
+  "app and direct owner replies under a recovered thread reach the original ask in order"
 assert_eq "$(asks "$CH" 'Continue the original work?')" 1 "the relay never repeats the unknown post"
 assert_eq "$(sk_lm "$ROOT" pending --item overseer --to owner | jq -r '.presentation.thread != null')" true \
   "a Slack readback confirms the thread on the ask"

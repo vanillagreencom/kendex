@@ -1974,4 +1974,41 @@ ROWS
 }
 refusal_reply_scope_rows || bad "refusal reply scope fixture completed" "$ERR"
 
+# --- app posts route by owner identity, except for the relay's own posts -------
+owner_app_rows() {
+  local root channel name user fields expected ts actual
+  local stamps=() expected_rows=() names=()
+  root="$(sk_new_root owner-app)" || return 1
+  sk_bind "$root"
+  [ "$RC" = 0 ] || return 1
+  channel="$(sk_channel "$root")" || return 1
+  while IFS='|' read -r name user fields expected; do
+    ts="$(sk_inject "$channel" "$user" 'App message' '' "$fields")" || return 1
+    stamps+=("$ts")
+    expected_rows+=("$expected")
+    names+=("$name")
+  done <<'ROWS'
+direct owner|U001||[["directive","owner","App message"]]
+named app|U001|"app_id":"A001","bot_id":"B002","bot_profile":{"name":"Dot"}|[["directive","owner","[Via Dot]\nApp message"]]
+app id only|U001|"app_id":"A001"|[["directive","owner","[Via A001]\nApp message"]]
+bot id only|U001|"bot_id":"B002"|[["directive","owner","[Via B002]\nApp message"]]
+relay user|UBOT|"app_id":"A001"|[]
+relay bot id|U001|"bot_id":"B01"|[]
+other bot user|U404|"bot_id":"B002"|[]
+other app user|U999|"app_id":"A001"|[]
+no user||"bot_id":"B002"|[]
+ROWS
+  sk_poll "$root"
+  [ "$RC" = 0 ] || return 1
+  sk_poll "$root"
+  [ "$RC" = 0 ] || return 1
+  local i
+  for i in "${!stamps[@]}"; do
+    actual="$(jq -cs --arg d "$channel:${stamps[$i]}" '
+      [.[] | select(.delivery_id == $d) | [.kind, .from, .text]]' "$(sk_box "$root")/to-lane.jsonl")" || return 1
+    assert_eq "$actual" "${expected_rows[$i]}" "${names[$i]}: owner delivery and app label across two polls"
+  done
+}
+owner_app_rows || bad "owner app fixture completed" "$ERR"
+
 sk_summary

@@ -1112,6 +1112,12 @@ class RootRelay:
                 self.refusal_reply_error = err.with_traceback(None)
         self.journal.append(t="in", channel=self.channel, ts=ts, kind="ignored", reason=reason)
 
+    def is_own_post(self, message: Dict, bot_user: str) -> bool:
+        # Customized bot messages can omit user. Match the posting token's
+        # bot_id from https://docs.slack.dev/reference/methods/auth.test/#response.
+        return bool((bot_user and message.get("user") == bot_user)
+                    or (self.bot_id and message.get("bot_id") == self.bot_id))
+
     def handle(self, message: Dict, bot_user: str, path: str = "catch-up", page: Optional[Page] = None,
                active: bool = True) -> None:
         ts = str(message["ts"])
@@ -1120,7 +1126,7 @@ class RootRelay:
         # append and the mark, and answers it with the envelope that landed.
         if ts in self.state.delivered or ts in self.state.ignored:
             return
-        if message.get("bot_id") or message.get("app_id") or message.get("user") == bot_user:
+        if self.is_own_post(message, bot_user):
             return
         if message.get("subtype") not in ROUTED_SUBTYPES:
             return
@@ -1132,8 +1138,10 @@ class RootRelay:
         if path in ("live", "queue"):
             self.ready()
         user = str(message.get("user", ""))
+        app_id = message.get("app_id") or message.get("bot_id")
         if user not in self.binding.owner_ids.values():
-            self.ignore_message(ts, thread_ts, "not-owner", NOT_OWNER)
+            if not app_id:
+                self.ignore_message(ts, thread_ts, "not-owner", NOT_OWNER)
             return
         text = plain((message.get("text") or "").strip(), self.user_name)
         lines = ([text] if text else []) + self.fetch_files(message)
@@ -1141,6 +1149,11 @@ class RootRelay:
             self.ignore_message(ts, thread_ts, "no-text", NO_TEXT)
             return
         text = "\n".join(lines)
+        if app_id:
+            # Slack provides the display name through GenericMessageEvent.bot_profile:
+            # https://docs.slack.dev/tools/node-slack-sdk/reference/types/interfaces/GenericMessageEvent/
+            name = (message.get("bot_profile") or {}).get("name") or app_id
+            text = f"[Via {name}]\n{text}"
         delivery = f"{self.channel}:{ts}"
         thread = self.state.threads.get(thread_ts) if thread_ts != ts else None
         if thread_ts != ts and (thread is None or thread.kind == "parent"):
@@ -1739,11 +1752,7 @@ class RootRelay:
 
     def recover_presentation(self, message: Dict, bot_user: str) -> None:
         """Rebind an accepted post after a stop before its Slack stamp was saved."""
-        # Customized bot messages can omit user. Match the posting token's
-        # bot_id from https://docs.slack.dev/reference/methods/auth.test/#response.
-        same_bot = ((bot_user and message.get("user") == bot_user)
-                    or (self.bot_id and message.get("bot_id") == self.bot_id))
-        if not same_bot:
+        if not self.is_own_post(message, bot_user):
             return
         metadata = message.get("metadata") or {}
         if metadata.get("event_type") != "kendex_owner_presentation":
