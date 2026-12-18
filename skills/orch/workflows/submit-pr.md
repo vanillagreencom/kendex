@@ -435,7 +435,7 @@ Once the pull request exists, this run is a continuing action. Before you enter 
 
 ### Validation-only publication round
 
-A fix round requests validation against its stamped round base. When a fix restores a source file to its landing-base contents and leaves a documentation-only landing diff, the documentation selector receives only the documentation paths. The fix result can publish the exact tree when its comparison is on the ancestry from the current landing base to the candidate and earlier admitted results prove the comparison tree back to the landing base. The queue-only route in [merge-pr-restack.md](merge-pr-restack.md) step 3 governs reuse of a deferral across comparisons.
+A fix round requests validation against its stamped round base. When a fix restores a source file to its landing-base contents and leaves a documentation-only landing diff, the documentation selector receives only the documentation paths. A local fix result can publish the exact tree when its comparison is on the ancestry from the current landing base to the candidate and earlier admitted results prove the comparison tree back to the landing base. A fix that defers to required merge-group CI previews the whole branch comparison. The queue-only route in [merge-pr-restack.md](merge-pr-restack.md) step 3 governs reuse of a deferral across comparisons.
 
 Run this round after a branch publication refuses `selector-worker-unproved` with `cause=unproved`. Bind the refusal's `head=` as `[PUBLISH_HEAD]` and its `base=` as `[PUBLISH_BASE]`, and keep the refused request.
 

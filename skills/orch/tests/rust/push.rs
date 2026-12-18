@@ -2968,60 +2968,115 @@ exec '{}' "$@"
     }
 
     #[test]
-    fn a_fix_round_selects_the_reverted_suite_and_publishes_its_checked_tree() {
-        fix_round_publication(false);
+    fn a_fix_round_publishes_its_validated_tree() {
+        for case in [
+            "preview-retry",
+            "retargeted",
+            "ci",
+            "ci-after-docs",
+            "docs",
+            "range",
+            "queue",
+            "merge-group-per-push",
+        ] {
+            fix_round_publication(case);
+        }
     }
 
-    #[test]
-    fn a_source_fix_reuses_the_complete_proof_that_published_the_docs_head() {
-        fix_round_publication(true);
-    }
-
-    fn fix_round_publication(prior_docs: bool) {
+    fn fix_round_publication(case: &str) {
+        let retargeted = case == "retargeted";
+        let preview_retry = case == "preview-retry";
+        let prior_docs = matches!(case, "ci-after-docs" | "retargeted" | "preview-retry");
+        let queue = case == "queue";
+        let queue_policy = queue || retargeted || preview_retry;
+        let merge_group_per_push = case == "merge-group-per-push";
+        let range = case == "range";
+        let docs = case == "docs";
         let repo = Repo::new(
             "KEN-1",
-            "ORCH_DELIVERY = \"pr\"\nHARNESS_CI_QUEUE_PATHS = \"queue-only.rs\"\nHARNESS_CI_PER_PUSH_REASON = \"fixture\"\n",
+            if queue_policy {
+                "ORCH_DELIVERY = \"pr\"\n"
+            } else if merge_group_per_push {
+                "ORCH_DELIVERY = \"pr\"\nHARNESS_CI_QUEUE_PATHS = \"source.rs\"\nHARNESS_CI_PER_PUSH_REASON = \"fixture\"\n"
+            } else {
+                "ORCH_DELIVERY = \"pr\"\nHARNESS_CI_QUEUE_PATHS = \"queue-only.rs\"\nHARNESS_CI_PER_PUSH_REASON = \"fixture\"\n"
+            },
         );
         repo.link_agents();
         repo.record(json!({}));
+        if queue_policy {
+            let forge = "https://github.com/o/r.git";
+            let origin = repo.root.join("origin.git");
+            git(
+                &repo.main,
+                &[
+                    "config",
+                    &format!("url.{}.insteadOf", origin.display()),
+                    forge,
+                ],
+            );
+            git(&repo.main, &["remote", "set-url", "origin", forge]);
+        }
         let landing = repo.remote("main");
+        if retargeted {
+            // A target with the same commit still has a distinct branch identity.
+            git(
+                &repo.wt,
+                &["update-ref", "refs/remotes/origin/release", &landing],
+            );
+        }
         let source = (0..100)
             .map(|n| format!("fn fixture_{n}() {{}}\n"))
             .collect::<String>();
-        let (source_head, previous) = if prior_docs {
+        let (source_head, previous) = if prior_docs || docs {
             git(&repo.wt, &["reset", "--hard", &landing]);
             write_executable(&repo.wt.join("guide.md"), "# Guide\n");
             let first = commit(&repo.wt, "guide.md", "# Guide\n", "write a guide");
-            let head = commit(&repo.wt, "notes.md", "# Notes\n", "write notes");
+            let mut head = commit(&repo.wt, "notes.md", "# Notes\n", "write notes");
+            if docs {
+                head = commit(&repo.wt, "base", "reviewed change\n", "edit a suite input");
+            }
             (first, head)
         } else {
             let first = commit(&repo.wt, "source.rs", &source, "add source");
             let head = commit(&repo.wt, "base", "reviewed change\n", "edit a suite input");
             (first, head)
         };
-        let path = tool_path(&[
-            &support::fixtures().join("validate-gh"),
-            &repo.root.join("bin"),
-        ]);
+        let path = if queue_policy {
+            queue_tool_path(&repo)
+        } else {
+            tool_path(&[
+                &support::fixtures().join("validate-gh"),
+                &repo.root.join("bin"),
+            ])
+        };
         let replies = repo.root.join("gh.json");
-        fs::write(
-            &replies,
-            json!({
-                "repo view": {"text": "o/r\n"},
-                "pr view --json": {"body": {"state": "OPEN", "baseRefName": "main"}},
-                "repos/o/r/rules/branches/main?per_page=100&page=1": {"body": [
-                    {"type": "required_status_checks",
-                     "parameters": {"required_status_checks": [{"context": "CI"}]}},
-                ]},
-                "repos/o/r/branches/main": {"body": {
-                    "commit": {"sha": landing, "commit": {"committer": null}},
-                    "protected": false,
-                    "protection": {"required_status_checks": {"contexts": [], "checks": []}},
-                }},
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let mut rules = json!({
+            "repo view": {"text": "o/r\n"},
+            "pr view --json": {"body": {"state": "OPEN", "baseRefName": "main"}},
+            "repos/o/r/rules/branches/main?per_page=100&page=1": {"body": [
+                {"type": "required_status_checks",
+                 "parameters": {"required_status_checks": [{"context": if range { "Other" } else { "CI" }}]}},
+            ]},
+            "repos/o/r/branches/main": {"body": {
+                "commit": {"sha": landing, "commit": {"committer": null}},
+                "protected": false,
+                "protection": {"required_status_checks": {"contexts": [], "checks": []}},
+            }},
+        });
+        if queue_policy || merge_group_per_push {
+            rules[MAIN_RULES]["body"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"merge_queue"}));
+        }
+        if retargeted {
+            rules["pr view --json"]["body"]["baseRefName"] = json!("release");
+            rules["repos/o/r/rules/branches/release?per_page=100&page=1"] =
+                rules[MAIN_RULES].clone();
+            rules["repos/o/r/branches/release"] = rules[MAIN_REF].clone();
+        }
+        fs::write(&replies, rules.to_string()).unwrap();
         let log = repo.root.join("gh.log");
         let env = [
             ("PATH", path.as_str()),
@@ -3030,12 +3085,30 @@ exec '{}' "$@"
             ("GH_REPO", "o/r"),
             ("DEV_VALIDATE_CI_CONTEXT", "CI"),
             ("DEV_VALIDATE_CMD", "exit 1"),
+            ("DEV_VALIDATE_RANGE_CMD", "echo range-suite"),
+            (
+                "FIXTURE_PREVIEW_RETRY",
+                if preview_retry { "true" } else { "false" },
+            ),
             (
                 "DEV_VALIDATE_SELECTION_CMD",
                 r#"
                 if test "$DEV_VALIDATE_SCOPED" = true; then
+                    echo selected >> tmp/selector-runs
                     if grep -Fxq base "$DEV_VALIDATE_PATHS"; then echo base-suite; fi
                     if grep -Fxq source.rs "$DEV_VALIDATE_PATHS"; then echo source-suite; fi
+                    if grep -Fxq notes.md "$DEV_VALIDATE_PATHS"; then echo docs-suite; fi
+                else
+                    printf '%s\n' "$DEV_VALIDATE_BASE" > tmp/preview-base
+                    printf '%s\n' "$DEV_VALIDATE_BASE" >> tmp/preview-bases
+                    if test "$FIXTURE_PREVIEW_RETRY" = true && test "$DEV_VALIDATE_MODE" != docs &&
+                        grep -Fxq guide.md "$DEV_VALIDATE_PATHS"; then
+                        exit 1
+                    fi
+                    cp "$DEV_VALIDATE_PATHS" tmp/preview-paths
+                    if test -n "$DEV_VALIDATE_MERGE_GROUP_CONTEXT"; then
+                        cp "$DEV_VALIDATE_MERGE_GROUP_CONTEXT" tmp/preview-context.json
+                    fi
                 fi
                 echo selection=subset
             "#,
@@ -3111,12 +3184,27 @@ exec '{}' "$@"
         assert_eq!(initial["outcome"], "pass");
         assert_eq!(
             initial["proof"]["mode"],
-            if prior_docs { "docs" } else { "ci" }
+            if prior_docs {
+                "docs"
+            } else if range {
+                "range"
+            } else {
+                "ci"
+            }
         );
         accept(&implementation);
         assert_eq!(result(&push(&path))["attempt"]["commit"], previous);
+        if retargeted || preview_retry {
+            fs::write(repo.wt.join("tmp/preview-bases"), "").unwrap();
+            fs::write(repo.wt.join("tmp/selector-runs"), "").unwrap();
+        }
 
-        let fix = begin();
+        let fix = result(&repo.op(json!({
+            "op": "begin-round", "kind": "dev", "checkpoint_base": previous,
+        })))["report"]["round_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let identity = ["--worktree", wt, "--issue", "KEN-1", "--round-id", &fix];
         let mut stamp = vec!["round", "stamp"];
         stamp.extend(identity);
@@ -3127,7 +3215,9 @@ exec '{}' "$@"
             "review fix fixture",
         ]);
         run(&stamp);
-        let (changed_path, contents, expected_suite, other_suite) = if prior_docs {
+        let (changed_path, contents, expected_suite, other_suite) = if docs {
+            ("base", "base\n", "docs-suite", "base-suite")
+        } else if prior_docs {
             ("source.rs", source.as_str(), "source-suite", "base-suite")
         } else {
             ("base", "base\n", "base-suite", "source-suite")
@@ -3137,18 +3227,100 @@ exec '{}' "$@"
         let stage = validate(&fix, &previous);
         let dir = stage["run_dir"].as_str().unwrap();
         assert_eq!(stage["outcome"], "pass");
-        assert_eq!(stage["proof"]["class_base"], previous);
+        let proof = &stage["proof"];
+        assert_eq!(
+            proof["mode"],
+            if docs {
+                "docs"
+            } else if range {
+                "range"
+            } else {
+                "ci"
+            },
+            "{case}"
+        );
+        assert_eq!(proof["head"], previous, "{case}");
         let selected = fs::read_to_string(Path::new(dir).join("log")).unwrap();
-        assert!(
-            selected.lines().any(|line| line == expected_suite),
-            "{selected}"
-        );
-        assert!(
-            !selected.lines().any(|line| line == other_suite),
-            "{selected}"
-        );
+        if queue_policy || merge_group_per_push {
+            assert_eq!(proof["ci_event"], "merge_group", "{case}");
+        }
+        if retargeted || preview_retry {
+            assert_eq!(proof["scoped"], true, "{case}: {proof}");
+            assert!(proof["queue_deferred"].is_null(), "{case}: {proof}");
+            let previews = fs::read_to_string(repo.wt.join("tmp/preview-bases")).unwrap();
+            let expected = if preview_retry {
+                format!("{landing}\n{previous}\n")
+            } else {
+                format!("{previous}\n")
+            };
+            assert_eq!(previews, expected, "{case}");
+            assert_eq!(
+                fs::read_to_string(repo.wt.join("tmp/selector-runs")).unwrap(),
+                "selected\n",
+                "{case}"
+            );
+            assert_eq!(
+                fs::read_to_string(repo.wt.join("tmp/preview-paths")).unwrap(),
+                "source.rs\n",
+                "{case}"
+            );
+            let context: Value = serde_json::from_slice(
+                &fs::read(repo.wt.join("tmp/preview-context.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(context["base"], previous);
+            assert_eq!(context["tree"], proof["tree"]);
+            assert_eq!(context["paths"], json!(["source.rs"]));
+        }
+        if queue {
+            assert_eq!(proof["queue_deferred"], landing);
+            assert_eq!(proof["scoped"], false);
+            assert_eq!(stage["job"]["runner"], "none");
+            assert_eq!(
+                fs::read_to_string(repo.wt.join("tmp/preview-base"))
+                    .unwrap()
+                    .trim(),
+                landing
+            );
+            assert_eq!(
+                fs::read_to_string(repo.wt.join("tmp/preview-paths")).unwrap(),
+                "feature\nsource.rs\n"
+            );
+            let context: Value = serde_json::from_slice(
+                &fs::read(repo.wt.join("tmp/preview-context.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(context["base"], landing);
+            assert_eq!(context["tree"], proof["tree"]);
+            assert_eq!(context["paths"], json!(["feature", "source.rs"]));
+        } else if range {
+            assert_eq!(proof["class_base"], previous);
+            assert!(
+                selected.lines().any(|line| line == "range-suite"),
+                "{selected}"
+            );
+        } else {
+            assert_eq!(proof["scoped"], true, "{case}: {proof}");
+            if !docs {
+                assert_eq!(proof["class_base"], previous);
+            }
+
+            assert!(
+                selected.lines().any(|line| line == expected_suite),
+                "{selected}"
+            );
+            assert!(
+                !selected.lines().any(|line| line == other_suite),
+                "{selected}"
+            );
+        }
         git(&repo.wt, &["commit", "-qm", "fix the suite input"]);
         let fixed = repo.head();
+        assert_eq!(
+            proof["tree"],
+            git(&repo.wt, &["rev-parse", "HEAD^{tree}"]),
+            "{case}"
+        );
         assert!(
             git(&repo.wt, &["diff", "--name-only", &landing, &fixed])
                 .lines()
@@ -3179,7 +3351,41 @@ exec '{}' "$@"
         check.extend(identity);
         check.push("--expect-items-from-round");
         run(&check);
+        let checkpoint = result(&repo.op_env(&repo.item, &save_request(&repo, &fix, &fixed), &env));
+        assert_eq!(
+            checkpoint["attempt"]["commit"], fixed,
+            "{case}: {checkpoint}"
+        );
+        assert_eq!(
+            checkpoint["attempt"]["outcome"], "confirmed",
+            "{case}: {checkpoint}"
+        );
+        assert_eq!(repo.remote("ken-1"), previous, "{case}");
         accept(&fix);
+
+        // A distinct unvalidated descendant must refuse without moving origin.
+        let changed = commit(
+            &repo.wt,
+            "unvalidated.rs",
+            "fn unvalidated() {}\n",
+            "unvalidated edit",
+        );
+        let refused = refusal(&push(&path));
+        assert!(
+            refused.starts_with("orch-runtime: selector-worker-unproved ")
+                && refused.contains("cause=unproved"),
+            "{case}: {changed}: {refused}"
+        );
+        assert_eq!(repo.remote("ken-1"), previous, "{case}");
+        git(&repo.wt, &["reset", "--hard", &fixed]);
+
+        if docs || range || queue_policy || merge_group_per_push {
+            let sent = result(&push(&path));
+            assert_eq!(sent["attempt"]["outcome"], "confirmed", "{case}: {sent}");
+            assert_eq!(sent["attempt"]["commit"], fixed, "{case}");
+            assert_eq!(repo.remote("ken-1"), fixed, "{case}");
+            return;
+        }
 
         if prior_docs {
             let checked = repo.read();

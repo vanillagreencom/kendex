@@ -279,6 +279,8 @@ struct Classified {
     fallback: Option<String>,
     tree: String,
     base: Option<String>,
+    /// The named landing branch when classification resolved its default.
+    landing_branch: Option<String>,
     measured: bool,
     /// The word of the classifier's last `queue-only:` line: `None` where
     /// it printed none or another word. Only `false` proves pull-request CI
@@ -465,10 +467,10 @@ fn classify(
         class: "standard".to_owned(),
         ..Classified::default()
     };
-    let base = match base {
-        Some(base) => base.to_owned(),
+    let (base, landing_branch) = match base {
+        Some(base) => (base.to_owned(), None),
         None => match base_branch(settings, worktree, log)? {
-            Some(branch) => format!("origin/{branch}"),
+            Some(branch) => (format!("origin/{branch}"), Some(branch)),
             None => {
                 out.fallback = Some("base-unresolved".to_owned());
                 return Ok(out);
@@ -583,14 +585,16 @@ fn classify(
     else {
         return Ok(unrecorded(out));
     };
-    classify_tree(
+    let mut class = classify_tree(
         settings,
         scratch,
         worktree,
         (&base, &head, tree),
         &store,
         log,
-    )
+    )?;
+    class.landing_branch = landing_branch;
+    Ok(class)
 }
 
 /// Read the class, docs verdict and paths of pinned trees, with an object
@@ -1912,10 +1916,44 @@ fn ci_admission(
     if merge_group && !queue {
         return Ok(queue_uncovered("merge-queue-unrequired", &base, log));
     }
+    // The ordinary classification's named landing branch must agree
+    // with the CI target and the guarded publisher's landing reference.
+    // A different target may have the same fork commit.
+    let matches_landing = |landing: &str, log: &mut String| {
+        if landing != base {
+            log.push_str(&format!(
+                "queue-target-mismatch: landing={landing} ci={base}\n"
+            ));
+            return false;
+        }
+        let publication = agent_runtime::settings::roots(worktree)
+            .map_err(|error| error.to_string())
+            .and_then(|roots| {
+                crate::repo::publication_base(&settings.roots.project, &roots.common)
+                    .map_err(|error| error.to_string())
+            });
+        match publication {
+            Ok(reference) if reference == format!("refs/remotes/origin/{landing}") => true,
+            Ok(reference) => {
+                log.push_str(&format!(
+                    "queue-target-mismatch: landing={landing} publication={reference}\n"
+                ));
+                false
+            }
+            Err(error) => {
+                log.push_str(&format!("queue-target-unread: landing={landing} {error}\n"));
+                false
+            }
+        }
+    };
     // Missing or changed target policy cannot stand down worker checks,
     // but it does not change the CI event already selected above.
     let preview_only = merge_group
         && may_defer_selector
+        && branch_class
+            .landing_branch
+            .as_deref()
+            .is_none_or(|landing| matches_landing(landing, log))
         && target_queue_only(settings, policy_checkout, &base, &target_sha, log).unwrap_or_else(
             |error| {
                 log.push_str(&format!("{error}\n"));
@@ -2187,11 +2225,9 @@ fn settle(
         .clone()
         .filter(|_| req.mode == Some(ValidateMode::Full));
     let mut mode = requested;
-    // The base is the commit the request names, fixed when the run starts
-    // and never replaced: after a restack the range from it holds every
-    // change the comparison was authorized to check, the conflict
-    // resolutions among them, and a base that no longer resolves is refused
-    // rather than run over a comparison nobody authorized.
+    // Resolve the requested comparison before admission. Local work keeps
+    // that comparison, including the conflict resolutions after a restack.
+    // A queue deferral instead previews the whole branch it hands to CI.
     let mut base_sha = String::new();
     // A full request validates the whole tree from no base, ignoring a
     // carried base; the round's base still names a fix round, so the cause
@@ -2263,13 +2299,6 @@ fn settle(
     let mut ci_fallback: Option<CiFallback> = None;
     let mut ci_event = String::new();
     let mut previewed = false;
-    let mut preview_only = matches!(
-        source,
-        RunSource::Admitted {
-            checkpoint: true,
-            ..
-        }
-    );
     let mut deferred = false;
     let mut merge_group_conflict = false;
     let mut preview = Preview::default();
@@ -2293,14 +2322,7 @@ fn settle(
         let has_selector = settings.validate.selection_cmd.is_some();
         let may_defer_selector = has_selector
             && (req.restack_conflict
-                || (!req.restack
-                    && matches!(
-                        source,
-                        RunSource::Admitted {
-                            checkpoint: false,
-                            ..
-                        }
-                    )));
+                || (!req.restack && matches!(source, RunSource::Admitted { .. })));
         // A start no round admitted asks whether the queue would defer it,
         // only to refuse below where it would.
         let unadmitted = matches!(source, RunSource::Standalone);
@@ -2358,10 +2380,9 @@ fn settle(
             CiAdmission::Admitted {
                 event,
                 preview_only: defer_selector,
-                ..
+                target_sha,
             } => {
                 deferred = defer_selector || (merge_group_conflict && !has_selector);
-                preview_only |= deferred;
                 ci_event = event;
                 if !worker_selection || merge_group_conflict || !has_selector {
                     mode = ValidateMode::Ci;
@@ -2398,37 +2419,72 @@ fn settle(
                     previewed = true;
                     ci_fallback = Some(CiFallback::SelectionUnread);
                     class_base = round_class_base.clone();
-                    if !pinned_comparison {
+                    // A request naming the observed live landing tip
+                    // already pins the whole branch. Cached origin may
+                    // still point at an older tip.
+                    let branch_preview = deferred && class_base != target_sha;
+                    if branch_preview {
+                        class = branch;
+                    } else if !pinned_comparison {
                         class = read(&class_base, &mut log)?;
                     }
-                    if ci_event == "merge_group" {
-                        merge_group = Some(
-                            MergeGroupContext::from_class(&class)
-                                .and_then(|context| context.prepare_preview(&preview_context)),
-                        );
-                    }
-                    let context_failed = matches!(merge_group, Some(Err(_)));
-                    if class.fallback.is_none() && !context_failed {
-                        preview = preview_selection(
-                            settings,
-                            worktree,
-                            &class,
-                            &paths_file,
-                            merge_group.as_ref().map(|_| preview_context.as_path()),
-                            &base_sha,
-                            requested,
-                            ci_env(&ci_event, ""),
-                            &mut log,
-                        )?;
-                    }
-                    if context_failed
-                        || matches!(
-                            preview.selection.as_deref(),
-                            Some("selection=all" | "selection=subset")
-                        )
-                    {
-                        mode = ValidateMode::Ci;
-                        ci_fallback = None;
+                    loop {
+                        if ci_event == "merge_group" {
+                            merge_group = Some(
+                                MergeGroupContext::from_class(&class)
+                                    .and_then(|context| context.prepare_preview(&preview_context)),
+                            );
+                        }
+                        let context_failed = matches!(merge_group, Some(Err(_)));
+                        let preview_base = if deferred && !base_sha.is_empty() {
+                            class.base.as_deref().unwrap_or(&base_sha)
+                        } else {
+                            &base_sha
+                        };
+                        if class.fallback.is_none() && !context_failed {
+                            preview = preview_selection(
+                                settings,
+                                worktree,
+                                &class,
+                                &paths_file,
+                                merge_group.as_ref().map(|_| preview_context.as_path()),
+                                preview_base,
+                                requested,
+                                ci_env(&ci_event, ""),
+                                &mut log,
+                            )?;
+                        }
+                        if context_failed
+                            || matches!(
+                                preview.selection.as_deref(),
+                                Some("selection=all" | "selection=subset")
+                            )
+                        {
+                            mode = ValidateMode::Ci;
+                            ci_fallback = None;
+                            if deferred
+                                && !base_sha.is_empty()
+                                && let Some(base) = &class.base
+                            {
+                                base_sha.clone_from(base);
+                            }
+                            break;
+                        }
+                        // A narrower stamped comparison may have a readable
+                        // selector where the branch-wide queue preview did
+                        // not. It must execute locally and owns its paths
+                        // and context. An identical or unreadable comparison
+                        // keeps the range/full fallback.
+                        if !deferred
+                            || !branch_preview
+                            || class_base.is_empty()
+                            || class.base.as_deref() == Some(class_base.as_str())
+                        {
+                            break;
+                        }
+                        deferred = false;
+                        class = read(&class_base, &mut log)?;
+                        preview = Preview::default();
                     }
                 }
             }
@@ -2471,14 +2527,14 @@ fn settle(
     let conflict_pr_pending = req.restack_conflict
         && ci_event == "pull_request"
         && settings.validate.selection_cmd.is_none();
-    // A queue-only round or intermediate review checkpoint previews the
-    // selection, but neither can turn an unreadable context into a pass.
+    // Only an admitted queue deferral previews without executing the
+    // selector. An unreadable context still fails validation.
     let mut scoped = mode == ValidateMode::Ci
         && worker_selection
         && if merge_group_conflict {
             !deferred
         } else {
-            !preview_only || context_failed
+            !deferred || context_failed
         }
         && settings.validate.selection_cmd.is_some();
     // The selector's own preview for a local run, and the scoped start
@@ -2691,7 +2747,6 @@ enum RunSource<'a> {
         head: &'a str,
     },
     Admitted {
-        checkpoint: bool,
         stages: &'a [Stage],
     },
 }
@@ -3590,18 +3645,13 @@ fn start_admitted(
             .transpose()?;
         let scratch = Scratch::new(env)?;
         let round_stage = state::round_stage(&stages, &round);
-        let checkpoint = round_stage
-            .is_some_and(|stage| stage.kind == StageKind::Dev && stage.checkpoint_base.is_some());
         let mut resolved = resolve(
             settings,
             &scratch,
             &worktree,
             &stages,
             req,
-            RunSource::Admitted {
-                checkpoint,
-                stages: &stages,
-            },
+            RunSource::Admitted { stages: &stages },
             env,
         )?;
         resolved.excused = round_stage
