@@ -552,9 +552,28 @@ case "$(uname -s)" in
     ;;
 esac
 
-# The untagged target has a lock of its own and hides a tagged root one level
+# Cargo output can lack a tag when the target directory already existed.
+# Build a real crate and remove the tag. There is no other recognized layout
+# in this fixture, so a missing Cargo marker cannot be masked by another root.
+build untagged-cargo tree
+mkdir -p "$WT/src"
+printf '[workspace]\n\n[package]\nname = "untagged-cargo"\nversion = "0.1.0"\nedition = "2021"\n' >"$WT/Cargo.toml"
+printf 'fn main() {}\n' >"$WT/src/main.rs"
+(cd "$WT" && unset CARGO_BUILD_TARGET && CARGO_TARGET_DIR="$WT/target" \
+  CARGO_BUILD_BUILD_DIR="$WT/target" cargo build --offline --quiet)
+test -f "$WT/target/debug/untagged-cargo"
+test -f "$WT/target/debug/.cargo-lock"
+rm "$WT/target/CACHEDIR.TAG"
+age "$WT/target"
+assert_match "$(run 'cleanup --targets-only --apply')" \
+  "rc=0 out=$(report pruned apply debug) err= branch=present left=*" \
+  'apply reclaims a real untagged target beside Cargo.toml and reports positive bytes'
+assert_eq "$(test -f "$WT/target/debug/.cargo-lock" && find "$WT/target/debug" -mindepth 1 | sed 's|.*/||' | sort | paste -s -d ',' -)" \
+  '.cargo-lock' 'the untagged Cargo profile retains only its lock'
+
+# A target with neither a manifest nor a tag hides a tagged root one level
 # down, so either walking it or accepting it as Cargo output would reclaim files.
-build scratch-cargo cargo tree cargo-out untag-target
+build scratch-cargo tree cargo-out untag-target
 mkdir -p "$ROOT/crate/src"
 printf '[workspace]\n\n[package]\nname = "scratch-cargo"\nversion = "0.1.0"\nedition = "2021"\n' >"$ROOT/crate/Cargo.toml"
 printf 'fn main() {}\n' >"$ROOT/crate/src/main.rs"
@@ -579,11 +598,11 @@ assert_match "$(run 'cleanup --targets-only')" \
   'preview finds Cargo output under tmp/run without a nearby manifest'
 assert_match "$(run 'cleanup --targets-only --apply')" \
   "rc=0 out=$(report pruned apply "${SCRATCH_UNITS[@]}") err= branch=present left=*" \
-  'apply reclaims Cargo output under tmp/run and skips the untagged target'
+  'apply reclaims Cargo output under tmp/run and skips the target without a manifest or tag'
 assert_eq "$(find "$WT/tmp/run" -mindepth 2 -path '*/debug/*' | sed 's|.*/||' | sort | paste -s -d ',' -)" \
   '.cargo-lock,.cargo-lock,.cargo-lock,.cargo-lock' 'the scratch Cargo profiles retain only their locks'
 assert_eq "$(test -f "$WT/target/debug/deps/big.o" && test -f "$WT/target/nested-output/$NATIVE_TARGET/debug/scratch-cargo" && echo present)" \
-  present 'the untagged target and the tagged Cargo output inside it survive apply'
+  present 'the target without a manifest or tag and the tagged Cargo output inside it survive apply'
 
 # --- the rows -----------------------------------------------------------------
 # label|fixture|command|rc|out|err|paths left in the worktree
