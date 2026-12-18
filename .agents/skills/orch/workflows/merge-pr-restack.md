@@ -122,7 +122,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
    - A non-zero exit from `resolve-base-branch`, `--resolve-mode` or the `--record` read below hands back with that command's stderr and pushes nothing.
 
-   **Queue-only target.** Where required merge-group CI covers the change and the target branch is queue-only, the entry refuses each restack start below that has no `--run-id` as `queue-only-unadmitted`, whatever its mode, and records nothing. On that refusal, the restack validation is the round's admitted start. Open and admit a round as the conflict route's steps 1 to 3 do, binding `[CONFLICT_ROUND_ID]` and `[RUN_ID]`, then start it:
+   **Queue-only target.** A standalone restack start refuses and records nothing under the `queue-only-unadmitted` condition in [validation.md § Validation entry](../../dev/references/validation.md#validation-entry). On that refusal, the restack validation is the round's admitted start. Open and admit a round as the conflict route's steps 1 to 3 do, binding `[CONFLICT_ROUND_ID]` and `[RUN_ID]`, then start it:
 
    ```bash
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --run-id [RUN_ID] --worktree [WT_PATH] --validate-mode ci --base origin/[BASE_BRANCH]
