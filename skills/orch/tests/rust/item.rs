@@ -4913,6 +4913,41 @@ mod dev_artifacts {
     }
 
     #[test]
+    fn recovery_redelegates_an_unchanged_transcript_with_a_live_leftover_process() {
+        let w = World::new();
+        let mut leftover = Owned(
+            program("sleep")
+                .current_dir(&w.wt)
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let transcript = w.root.join("transcript.jsonl");
+        let at_idle = format!(
+            "{}\n{}\n",
+            json!({"message":{"role":"user","content":"Round ID: r1"}}),
+            json!({"message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"sleep 30"}}]}})
+        );
+        fs::write(&transcript, &at_idle).unwrap();
+        assert!(leftover.0.try_wait().unwrap().is_none());
+
+        let out = w.call(
+            &["round", "recover"],
+            "r1",
+            &["--transcript", transcript.to_str().unwrap()],
+        );
+        assert_eq!(out.status.code(), Some(3));
+        let answer = result(&out);
+        assert_eq!(answer["state"], "redelegate", "{answer}");
+        assert_eq!(answer["reason"], "no-report");
+        assert_ne!(answer["round_id"], "r1");
+        assert_eq!(w.doc()["dev_round_id"], answer["round_id"]);
+        assert!(!w.receipt_path("r1").exists());
+        assert_eq!(fs::read_to_string(&transcript).unwrap(), at_idle);
+        assert!(leftover.0.try_wait().unwrap().is_none());
+    }
+
+    #[test]
     fn recovery_waits_on_a_real_running_validation_and_stops_it_before_replacement() {
         let w = World::new();
         let hold = w.root.join("hold");
