@@ -31,7 +31,7 @@ Maintainer notes. Consumer docs: [README.md](README.md); the agent contract: [SK
 - The stall bound includes API and socket name resolution, which Python's socket timeout does not limit.
 - A hard stall exit skips the download's normal cleanup and can leave its `.part-*` temporary file in `tmp/slack/files`.
 - The receipts rows list directives alone, and they alone judge a directive from a producer whose events carry no `line`. The relay reads receipts only while an `eyes` mark waits.
-- The bot user id comes from `auth.test` at start; a message from that user or from any bot is never routed. Slack sends the relay's own posts as events too; this rule drops them.
+- The relay reads its bot user ID and bot ID from `auth.test` at startup. Either ID excludes its own posts from delivery when Slack echoes them as events. Other posts route only under a bound owner's user ID, including posts through an app.
 - The existing `RootRelay.on_message` owns owner checks, mailbox writes and bot-upload binding for both inbound sources.
 
 ## Tests
