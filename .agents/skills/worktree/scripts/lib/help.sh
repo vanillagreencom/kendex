@@ -637,9 +637,10 @@ or a package manager, so uncommitted work in a worktree is no reason to leave
 its output in place. It previews by default and deletes only with --apply,
 reporting bytes per output path and naming a reason for every path it keeps.
 
-Cargo output is recognized by the CACHEDIR.TAG Cargo writes in its output
-directory, including a custom CARGO_TARGET_DIR under tmp/. A directory named
-target without that tag is skipped. Each Cargo profile keeps its .cargo-lock,
+Cargo output is recognized by a target directory next to Cargo.toml or by the
+CACHEDIR.TAG Cargo writes in its output directory, including a custom
+CARGO_TARGET_DIR under tmp/. A directory named target with neither a tag nor
+a Cargo.toml beside it is skipped. Each Cargo profile keeps its .cargo-lock,
 which is held while the profile's contents are pruned.
 
 For JavaScript, node_modules/ and .next/ are removed whole when a package.json
@@ -673,7 +674,7 @@ rather than the size of the tree.
 
 It keeps an output path, naming the reason, when the path is a symlink, is not
 a directory, resolves outside the worktree, or has tracked content under it;
-when tagged Cargo output holds no profile lock for it to take; when a unit's name,
+when Cargo output holds no profile lock for it to take; when a unit's name,
 or the name of the package root holding it, carries a control byte the report
 cannot carry, in which case the record names the reason without the path and
 nothing under that root is touched; when the unit was written to
@@ -690,7 +691,7 @@ repository. It runs under the lease when the lease owner is ID, claims the
 worktree for the delete as the sweep does when no lease is held, and refuses,
 exiting 1, when another owner's lease or a lock outside the guard holds it or
 HEAD moves mid-run. With no retention window, it takes only the locked profiles
-in tagged Cargo output. Output written a minute ago is
+in Cargo output. Output written a minute ago is
 pruned too; a profile kept for its held build lock, a live holder or a change
 under the measurement fails the prune, exit 1, after the rest is reclaimed. The
 lease stays with its owner afterwards.

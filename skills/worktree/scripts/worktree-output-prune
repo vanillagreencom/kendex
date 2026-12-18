@@ -253,7 +253,7 @@ def identifies(directory: Path, layout: Layout, lock_in_scope: bool) -> bool:
 
 
 def cargo_output(directory: Path) -> bool:
-    """Cargo tags its target directory even when CARGO_TARGET_DIR relocates it."""
+    """Cargo's cache tag identifies output even when CARGO_TARGET_DIR relocates it."""
     marker = directory / CARGO.marker
     try:
         if not stat.S_ISREG(marker.lstat().st_mode):
@@ -285,9 +285,10 @@ def package_roots(worktree: Path) -> Tuple[Tuple[Path, Layout], ...]:
     its UI with `npm ci --prefix ui`, so ui/package.json and ui/node_modules are
     where the JavaScript output is, and a root-only test reclaims none of it. The
     walk prunes at .git, at every dotted directory, and at the first segment of
-    every output path any layout owns. Cargo marks its output itself, so inspect
-    each eligible child for the cache tag before dropping directories named
-    target. Tagged roots go to profile discovery without entering the root walk.
+    every output path any layout owns. A target next to Cargo.toml identifies
+    conventional Cargo output, even if Cargo did not create the directory.
+    Cargo can also identify custom output with its cache tag. Both roots go to
+    profile discovery without entering the root walk, which skips every target.
 
     A directory holding a .git entry is another repository's to sweep and is
     skipped, reported rather than passed over. The outer index tracks a submodule
@@ -317,21 +318,22 @@ def package_roots(worktree: Path) -> Tuple[Tuple[Path, Layout], ...]:
             if name in pruned or name.startswith("."):
                 continue
             child = here / name
+            conventional_target = name == "target" and (here / "Cargo.toml").is_file()
             if child.is_symlink():
                 # Keep the refusal for a conventional Cargo output symlink
                 # without looking for Cargo's marker beyond the worktree.
-                if name == "target" and (here / "Cargo.toml").is_file():
+                if conventional_target:
                     found.append((child, CARGO))
                 continue
             # Only descendants can be nested repositories. Check them before
-            # accepting Cargo's marker, even for a directory named target.
+            # accepting a Cargo output root, even for a directory named target.
             if has_git_entry(child):
                 shown = relative(worktree, child)
                 if reportable(shown):
                     emit("err", "nested-repository", root=shown)
                 else:
                     emit("err", "nested-repository", reason="unreportable-root-name")
-            elif cargo_output(child):
+            elif conventional_target or cargo_output(child):
                 found.append((child, CARGO))
             elif name != "target":
                 dirs.append(name)
