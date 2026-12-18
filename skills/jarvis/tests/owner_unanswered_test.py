@@ -3,6 +3,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import time
@@ -48,6 +49,43 @@ class OwnerUnanswered(MailWorld):
         result = self.command([BASH, self.scripts / "owner-unanswered", *args], self.home, self.clocked(offset))
         self.assertEqual(result.returncode, 0, result.stderr)
         return [json.loads(line)["text"] for line in result.stdout.splitlines()]
+
+    def test_checkpoint_keeps_unanswered_request_and_archived_records(self):
+        self.env = self.clocked(-300)
+        answered = self.owner("settled request", "--directive", "--delivery-id", "C1:1.0")
+        self.env = self.clocked(-299)
+        self.mail(self.home, "notice", "answer", "--to", "owner", "--ref", answered)
+        self.env = self.clocked(-298)
+        unanswered = self.owner("still waiting", "--directive", "--delivery-id", "C2:1.0")
+        state = self.home / "state"
+        state.mkdir(exist_ok=True)
+        handoff = state / "handoff.md"
+        empty = "## State\n\nCheckpoint: checked 2000-01-01; session control; log none\n\n## Progress log\n\n"
+        handoff.write_text(empty)
+        for ref in (answered, unanswered):
+            result = self.command([self.scripts / "progress-log", "--operation", "Read " + ref,
+                                   "--result", "Mailbox retained " + ref, "--decision", "Retain request",
+                                   "--state-change", "none"], self.home, self.clocked(0))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        before = handoff.read_text()
+        first, second = re.findall(r"^- Id and time: (\S+)", before, re.MULTILINE)
+        result = self.command([self.scripts / "progress-log", "--confirm-home", first], self.home, self.clocked(0))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        saved = handoff.read_text()
+        self.assertIn(f"session control; log {first}..{first}\n", saved)
+        self.assertEqual(saved.split("## Progress log\n", 1)[1], before.split("## Progress log\n", 1)[1])
+        self.assertEqual(self.check(offset=0), ["still waiting"])
+        archived = state / "archive/predecessor.md"
+        archived.parent.mkdir()
+        archived.write_text(saved)
+        result = self.command([self.scripts / "progress-log", "--archived", archived], self.home, self.clocked(0))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        handoff.write_text(empty)
+        self.assertEqual(self.check(offset=0), ["still waiting"])
+        self.assertEqual(archived.read_text(), saved)
+        index = archived.parent.joinpath("INDEX.md").read_text()
+        self.assertIn(first, index)
+        self.assertIn(second, index)
 
     def world(self):
         """One owner row per table case; returns the texts expected listed.

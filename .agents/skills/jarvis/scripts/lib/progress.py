@@ -279,15 +279,20 @@ def tracker_readback(result):
     return any(line.startswith(TRACKER_NEXT) for line in result.splitlines())
 
 
-def confirmed(record):
-    """Whether a record's own write confirmed its home, for the record being written and for logged ones.
+def confirmed(record, home_confirmed=()):
+    """Whether a complete record has its retention confirmed.
 
     A State change other than none was applied to State in that write; a next
-    action's tracker line was read back on its item. A none record's home,
-    such as a memory note or a mailbox, was not read in its write.
+    action's tracker line was read back on its item. Other none records need
+    the session's explicit home confirmation after reconciliation.
     """
-    return (record.get("State change", "none") != "none"
-            or tracker_readback(record.get("Observed result and source", "")))
+    if not all(record.get(field, "").strip() for field in FIELDS):
+        return False
+    change = record["State change"]
+    if change != "none":
+        return state_change_match(change) is not None
+    return (tracker_readback(record["Observed result and source"])
+            or record.get("id") in home_confirmed)
 
 
 def checkpoint_index(lines):
@@ -303,11 +308,13 @@ def checkpoint_index(lines):
     return found[0] if found else None
 
 
-def set_checkpoint(lines, identity, stamp, logged, sessions=()):
+def set_checkpoint(lines, identity, stamp, logged, sessions=(), home_confirmed=()):
     """Point State's Checkpoint line at record identity, written at stamp, after the confirmed records in logged.
 
-    logged holds the records before this write. Only live ids carry prior
-    coverage forward. The first unconfirmed record stops coverage.
+    logged holds the records before this write. With no new identity, only
+    logged records are eligible. Only live ids carry prior coverage forward.
+    The first unconfirmed record stops coverage, including after reconciliation
+    with the explicitly confirmed home ids.
     The line keeps its session unless
     sessions, the identities of the entry this record set, are given and it
     names none of them. A missing line is added at the end of State.
@@ -318,9 +325,9 @@ def set_checkpoint(lines, identity, stamp, logged, sessions=()):
     known = [record["id"] for record in logged]
     last_covered = named[-1] if named and named[-1] in known else None
     after = logged[known.index(last_covered) + 1:] if last_covered else logged
-    unconfirmed = next((at for at, record in enumerate(after) if not confirmed(record)), None)
+    unconfirmed = next((at for at, record in enumerate(after) if not confirmed(record, home_confirmed)), None)
     if unconfirmed is None:
-        covered_to = identity
+        covered_to = identity or (known[-1] if known else None)
     else:
         covered_to = after[unconfirmed - 1]["id"] if unconfirmed else last_covered
     first = known[0] if known else identity
@@ -343,6 +350,13 @@ def set_checkpoint(lines, identity, stamp, logged, sessions=()):
     return updated
 
 
+def state_change_match(change):
+    match = re.fullmatch(r"(set|remove) State (\S+)(?: ([^\r\n]+))?", change)
+    if match and state_key(match[2]) and (match[1] == "set") == bool(match[3] and match[3].strip()):
+        return match
+    return None
+
+
 def change_state(lines, change, identity, *, load_families=None):
     """Apply one progress record's replacement to State, using its shared entry reader.
 
@@ -353,10 +367,10 @@ def change_state(lines, change, identity, *, load_families=None):
     """
     if change == "none":
         return lines
-    match = re.fullmatch(r"(set|remove) State (\S+)(?: ([^\r\n]+))?", change)
-    key = match and state_key(match[2])
-    if not key or (match[1] == "set") != bool(match[3] and match[3].strip()):
+    match = state_change_match(change)
+    if not match:
         raise ValueError("state-change-invalid", change)
+    key = state_key(match[2])
     action, _, next_action = match.groups()
     entries = state_entries(lines)
     token = re.compile(r"(?<![\w=:-])" + re.escape(key) + r"(?![\w=:-])")

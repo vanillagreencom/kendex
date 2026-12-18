@@ -8,6 +8,7 @@ Usage: progress-log [--handoff PATH]  # check the candidate commit
                     [--delivered REF] [--state-key KEY] [--retire-comment ID]
        progress-log [--handoff PATH] --archived FILE
        progress-log [--handoff PATH] --check-state
+       progress-log [--handoff PATH] --confirm-home ID [ID ...]
 
 With no record or read mode, check staged memory notes and the selected State.
 Refusals name file, line and rule; exit 1 means violations and 2 an unread index.
@@ -40,6 +41,13 @@ own write. At the first unconfirmed record, the range stops at the preceding
 live record or reads `log none` if there is none.
 More than one Checkpoint line refuses checkpoint-ambiguous. A
 --state-change none record reads no State and leaves the line as it is.
+--confirm-home names individual live record ids after the session has read
+their durable destinations and confirmed retention. Omit unfinished
+operations, unread homes and unanswered owner messages. The same checkpoint
+advances through complete records already confirmed by their writes or named
+by this call, stopping at the first without proof. It preserves session and
+progress records, and writes no new record. An unknown id refuses
+record-unknown. Success prints the updated Checkpoint line.
 A --result line that opens with `Tracker next action: `, the line the
 --next-action write adds, refuses field-reserved.
 Success prints `progress-log: recorded id=ID at=TIME`.
@@ -100,6 +108,7 @@ or `progress-log: tracker-unmatched=ID,...` on stderr. Refusal keys, exit 2:
 handoff-missing, handoff-unreadable, section-missing, section-ambiguous.
 """
 import argparse
+from contextlib import contextmanager
 from datetime import date
 import fcntl
 import json
@@ -229,8 +238,8 @@ def state_families():
     return {family.strip() for family in value.split(",") if family.strip()}
 
 
-def append(handoff, values, *, home, action=None):
-    stamp = clock()
+@contextmanager
+def locked_handoff(handoff):
     try:
         out = handoff.open("r+b")
     except FileNotFoundError as error:
@@ -243,6 +252,36 @@ def append(handoff, values, *, home, action=None):
             text = out.read().decode("utf-8")
         except (OSError, UnicodeError) as error:
             raise Refusal("handoff-unreadable", handoff) from error
+        yield out, text
+
+
+def save_handoff(out, handoff, text):
+    try:
+        out.seek(0)
+        out.write(text.encode("utf-8"))
+        out.truncate()
+        out.flush()
+        os.fsync(out.fileno())
+    except OSError as error:
+        raise Refusal("handoff-unwritable", handoff) from error
+
+
+def confirm_homes(handoff, identities):
+    with locked_handoff(handoff) as (out, text):
+        lines = text.splitlines(keepends=True)
+        start, end = progress_section(lines, "Progress log")
+        logged = records("".join(lines[start:end]))
+        unknown = identities - {record["id"] for record in logged}
+        if unknown:
+            raise Refusal("record-unknown", ",".join(sorted(unknown)))
+        lines = in_state(set_checkpoint, lines, None, clock(), logged, (), identities)
+        save_handoff(out, handoff, "".join(lines))
+        return lines[in_state(checkpoint_index, lines)].rstrip()
+
+
+def append(handoff, values, *, home, action=None):
+    stamp = clock()
+    with locked_handoff(handoff) as (out, text):
         lines = text.splitlines(keepends=True)
         identity = record_id(stamp, ids(text))
         retiring = None
@@ -283,14 +322,7 @@ def append(handoff, values, *, home, action=None):
         if last == start:
             lead += "\n"
         tail = lead + format_record(identity, stamp, values) + "".join(lines[last + 1:])
-        try:
-            out.seek(0)
-            out.write((prefix + tail).encode("utf-8"))
-            out.truncate()
-            out.flush()
-            os.fsync(out.fileno())
-        except OSError as error:
-            raise Refusal("handoff-unwritable", handoff) from error
+        save_handoff(out, handoff, prefix + tail)
         if retiring is not None:
             # Keep the comment's text before a deletion can lose its receipt.
             retire_action(home, item, retiring["id"])
@@ -939,6 +971,8 @@ def main():
     parser.add_argument("--handoff", type=Path, default=DEFAULT_HANDOFF)
     parser.add_argument("--archived", type=Path, help="index this archived file in place of writing a record")
     parser.add_argument("--check-state", action="store_true", help="list State lines to correct; write nothing")
+    parser.add_argument("--confirm-home", metavar="ID", nargs="+",
+                        help="advance the checkpoint over complete records whose durable homes were read back")
     options = ("--operation", "--result", "--decision", "--state-change")
     for option, field in zip(options, FIELDS):
         parser.add_argument(option, help=field)
@@ -960,6 +994,8 @@ def main():
                      ("next_action", "item", "task_project", "source", "ask", "outcome", "delivered", "state_key",
                       "retire_comment", "priority")
                      if getattr(args, field) is not None}
+    if args.confirm_home is not None and (given or action_fields or args.check_state or args.archived is not None):
+        parser.error("--confirm-home takes no record fields or other mode")
     if action_fields:
         if args.next_action is None or args.state_change is not None or args.check_state or args.archived is not None:
             parser.error("tracker options require --next-action and take no --state-change, --check-state or --archived")
@@ -986,6 +1022,14 @@ def main():
             except ValueError:
                 parser.error("--task-project requires a Linear project UUID")
     home = watch.home_root(Path.cwd())
+    if args.confirm_home is not None:
+        try:
+            line = confirm_homes(handoff_path(home, args.handoff), set(args.confirm_home))
+        except Refusal as refusal:
+            print("progress-log: %s=%s %s" % (refusal.args[0], refusal.args[1], FIX), file=sys.stderr)
+            return 2
+        print("progress-log: " + line)
+        return 0
     if not given and not action_fields and not args.check_state and args.archived is None:
         try:
             return home_check(home, handoff_path(home, args.handoff))

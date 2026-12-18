@@ -141,7 +141,7 @@ Write and rebuild State by these rules:
   - Never recompose the whole state for a report.
 - Before succession transfers control, reconcile the checkpoint and later log records against live tracker items, the mailbox and relevant memory notes under [Homes](#homes).
   - Record each correction as a state change.
-  - Advance the checkpoint's covered log range.
+  - Run `progress-log --confirm-home ID [ID ...]` with the individual record ids whose homes the destination reads confirmed, under [Progress records](#progress-records), before archiving the handoff.
 - Rebuild state from the checkpoint.
   - Replay later state-change records in their recorded order.
   - Compare the checkpoint time with the clock and the user's staleness bound.
@@ -182,6 +182,11 @@ Write and replay records by these rules:
   - A State with no `Checkpoint:` line gets one at its end.
   - A `--state-change none` record reads no State and leaves the line as it is, since its write reads no home such as a memory note or a mailbox. Its record stays outside the covered range until the session confirms its home and advances the range.
   - A `--result` line that opens with `Tracker next action: `, the line a `--next-action` write adds once its line reads back, refuses `field-reserved`.
+- After reconciliation, run `progress-log --confirm-home ID [ID ...]` with each complete record whose durable home was read back and confirmed.
+  - Before naming a record, confirm its outstanding obligations are settled. An unfinished operation, unread home or unanswered owner message stays outside the confirmed ids. Run `owner-unanswered` to check requests recorded in the log.
+  - The command advances the same checkpoint from its last live covered id through the contiguous prefix of complete records whose original write or this call confirmed retention. The first record without proof stops the range, even if later ids were supplied.
+  - It preserves the session identity and covered first live id, and leaves every log record intact for archive and full replay.
+  - An id absent from the selected live progress log refuses `record-unknown`.
 - The `--state-change` value selects the State write:
   - `--state-change 'set State wake=mail Wait for the registered wake'` sets or replaces that session entry as its id, one next action and the new progress record id.
   - `--state-change 'remove State wake=mail'` removes it.

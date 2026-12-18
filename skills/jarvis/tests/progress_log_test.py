@@ -1254,6 +1254,46 @@ class ProgressLog(ProgressLogCommands):
                 self.assertEqual(text.split("## State\n\n", 1)[1].split("\n## Sub-agents", 1)[0], expected)
                 self.assertEqual([row["id"] for row in records(text)], [rid for rid, _, _ in log] + [record])
 
+    def test_reconciled_homes_advance_only_a_complete_prefix(self):
+        self.handoff.write_text(state_handoff("- interrupted-operation=child: Read its receipt before resuming\n"))
+        changes = ("set State wake=mail wait", "none", "set State wake=mail hold", "none", "none")
+        for change in changes:
+            result = self.log(dict(FIELDS, **{"--state-change": change}))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.handoff.read_text()
+        first, second, third, fourth, fifth = [row["id"] for row in records(before)]
+        prefix = f"Checkpoint: checked {STAMP}; session control; log {first}.."
+        self.assertIn(prefix + first + "\n", before)
+        for stop_field in ("unconfirmed", "missing", "empty", "truncated"):
+            with self.subTest(stop=stop_field):
+                text = before
+                if stop_field != "unconfirmed":
+                    start = text.index("- Id and time: " + fourth)
+                    end = text.index("- Id and time: " + fifth)
+                    changed = {"missing": "", "empty": "  - State change: \n",
+                               "truncated": "  - State change: no\n"}[stop_field]
+                    text = text[:start] + text[start:end].replace("  - State change: none\n", changed) + text[end:]
+                self.handoff.write_text(text)
+                # A later home confirmation cannot jump over a gap, including
+                # a torn record that the caller mistakenly names.
+                identities = [second, fifth] if stop_field == "unconfirmed" else [second, fourth, fifth]
+                result = self.progress("--confirm-home", *identities)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                saved = self.handoff.read_text()
+                self.assertEqual(saved, text.replace(prefix + first + "\n", prefix + third + "\n"))
+                self.assertEqual([row["id"] for row in records(saved)][3:], [fourth, fifth])
+                # The interrupted State entry remains available for full replay.
+                self.assertIn("- interrupted-operation=child: Read its receipt before resuming\n", saved)
+                if stop_field == "unconfirmed":
+                    result = self.progress("--confirm-home", fourth, fifth)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.handoff.read_text(), saved.replace(prefix + third + "\n", prefix + fifth + "\n"))
+        held = self.handoff.read_text()
+        result = self.progress("--confirm-home", "P-20000101T000000Z")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stderr.split("=", 1)[0], "progress-log: record-unknown")
+        self.assertEqual(self.handoff.read_text(), held)
+
     def test_home_structure_control(self):
         mutations = (
             ('for field in ("Source", "Date", "Supersedes", "Replaced by"):', 'for field in ():', "test_home_structure"),
