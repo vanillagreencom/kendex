@@ -2334,11 +2334,10 @@ fn settle(
             None,
             &mut log,
         )?;
-        // Where required merge-group CI takes the change on a queue-only
-        // target, `preview_only` reads true, and the queue's run is the
-        // change's proof: only the round's admitted start defers to it, where
-        // an unadmitted one would repeat the queue's checks locally, whatever
-        // mode it names. Nothing is recorded yet.
+        // With `preview_only`, the queue's run is the change's proof: CI
+        // admission has checked the target's queue policy and, when named,
+        // the landing branch against the CI and publication targets. Only
+        // the round's admitted start records that deferral.
         if unadmitted
             && matches!(
                 admission,

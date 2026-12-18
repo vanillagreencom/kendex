@@ -4,7 +4,7 @@ Read [Long-Running Validation](../SKILL.md#long-running-validation) before start
 
 `.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WORKTREE_PATH] --run-id [RUN_ID]` starts the run the round's admission named, `[RUN_ID]` being the id the admission step of [validation.md § Admission](../references/validation.md#admission) minted. It starts the admitted directory as `orch-runtime validate start` does: it resolves the mode from the project's declaration, records the run's mode and job on the round's admitted `validate` entry, launches the run's job and prints the `state=started` line. When the run ends, the runtime closes that entry with the run's verdict and sends this lane its end notice, mail on the lane's channel.
 
-The bare start without `--run-id`, `.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WORKTREE_PATH]`, is the ad-hoc route for a delegation that carries no admission: the runtime mints the id and records the run files. Where required merge-group CI covers the change on a queue-only target branch, it refuses `queue-only-unadmitted` and records nothing ([validation.md § Validation entry](../references/validation.md#validation-entry)).
+The bare start without `--run-id`, `.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WORKTREE_PATH]`, is the ad-hoc route for a delegation that carries no admission: the runtime mints the id and records the run files. Under the `queue-only-unadmitted` refusal condition in [validation.md § Validation entry](../references/validation.md#validation-entry), it refuses and records nothing.
 
 Both routes:
 
