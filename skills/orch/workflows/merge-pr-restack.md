@@ -182,15 +182,15 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 3. **Push through the guarded owner.** Run each request in this step from `[MAIN_REPO_ROOT]`, the publisher's checkout, with its runtime. For a clean restack write `[WT_PATH]/tmp/restack-push-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WT_PATH]"}`. Add `"queue_only": true` for step 2's first try. Omit it after ordinary validation. Send the request:
 
    ```bash
-   cd "[MAIN_REPO_ROOT]" || exit 1
-   .agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request "[WT_PATH]/tmp/restack-push-[ISSUE].json"
+   (cd -- "[MAIN_REPO_ROOT]" &&
+     .agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request "[WT_PATH]/tmp/restack-push-[ISSUE].json")
    ```
 
    When the conflict file stands, write `[WT_PATH]/tmp/restack-conflict-push-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WT_PATH]", "args": ["--publish-candidate", "[RESTACK_HEAD]", "[RESTACK_BASE]"]}`, then send:
 
    ```bash
-   cd "[MAIN_REPO_ROOT]" || exit 1
-   .agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request "[WT_PATH]/tmp/restack-conflict-push-[ISSUE].json"
+   (cd -- "[MAIN_REPO_ROOT]" &&
+     .agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request "[WT_PATH]/tmp/restack-conflict-push-[ISSUE].json")
    ```
 
    - Use this request for every restack push. It reconciles the SHAs the item recorded before the restack and records the restack `validate` stage where a run applies.
@@ -212,8 +212,8 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    Before retry, bind `[EXPECTED_REF]` to the full publication branch ref this workflow needs. Use the workflow's branch or the named pull request's head branch. Write `[WT_PATH]/tmp/restack-push-retry-[ISSUE].json` with the harness file tool as `{"op":"record-push","mode":"retry","worktree":"[WT_PATH]","attempt_id":"[ATTEMPT_ID]","ref":"[EXPECTED_REF]"}`, then run:
 
    ```bash
-   cd "[MAIN_REPO_ROOT]" || exit 1
-   .agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request "[WT_PATH]/tmp/restack-push-retry-[ISSUE].json"
+   (cd -- "[MAIN_REPO_ROOT]" &&
+     .agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request "[WT_PATH]/tmp/restack-push-retry-[ISSUE].json")
    ```
 
    If a retry stays unresolved, the overseer inspects `orch-runtime state get --item [ISSUE] /push_attempt` from the common checkout. A caller that had no item record uses the same state commands with `--state-dir [GIT_DIR]/kendex-push-recovery`, where `[GIT_DIR]` is the target worktree's absolute Git directory. Verify the publisher stopped and verify the exact destination, ref and observed outcome through the trusted publication route. If the outcome remains uncertain, keep the attempt held. After independent verification, the overseer can clear the hold with `orch-runtime state set --item [ISSUE] /push_attempt null`. First pause the lane's publication work and check that the latest record still names the held ID. A held base send follows the manual route in [base-publication.md](base-publication.md#held-publication).
@@ -255,8 +255,8 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    - After a pass, bind `[RUN_DIR]` to this second run and record its stage through the same owner. Write `[WT_PATH]/tmp/restack-stage-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "record-restack-validation", "worktree": "[WT_PATH]", "run_dir": "[RUN_DIR]"}`, then send it:
 
    ```bash
-   cd "[MAIN_REPO_ROOT]" || exit 1
-   .agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request "[WT_PATH]/tmp/restack-stage-[ISSUE].json"
+   (cd -- "[MAIN_REPO_ROOT]" &&
+     .agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request "[WT_PATH]/tmp/restack-stage-[ISSUE].json")
    ```
 
    - This request publishes nothing. Its stage write is advisory: it exits 0 whether the reply's `stage` names the run folder or reads `unrecorded`.

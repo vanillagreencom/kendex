@@ -304,8 +304,8 @@ Record whether `autoMergeRequest` is set. Keep an existing pull request's number
    Write `[WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]", "args": ["--set-upstream"]}`, then run it from `[PUBLISHER_ROOT]` with the publisher's runtime:
 
    ```bash
-   cd "[PUBLISHER_ROOT]" || exit 1
-   .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json"
+   (cd -- "[PUBLISHER_ROOT]" &&
+     .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json")
    ```
 
    - `args` are the worktree skill's own push flags, passed as written.
