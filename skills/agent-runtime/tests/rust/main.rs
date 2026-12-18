@@ -5168,6 +5168,7 @@ fn session_file_finds_the_rollout_by_its_id_and_answers_three_valued() {
             .output()
             .unwrap();
         let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(reply["result"].get("last_activity").is_none(), "{reply}");
         (out.status.code(), reply)
     };
     let (code, reply) = ask("codex", &home, "s1");
@@ -5215,7 +5216,7 @@ fn session_file_reports_newest_associated_transcript_or_unknown() {
     };
     let ask = |harness: &str| {
         let out = Command::new(binary())
-            .args(["session-file", "--harness", harness, "--home"])
+            .args(["session-file", "--activity", "--harness", harness, "--home"])
             .arg(root.join(harness))
             .args(["--cwd", "/w", "--id", "own"])
             .output()
@@ -5223,7 +5224,10 @@ fn session_file_reports_newest_associated_transcript_or_unknown() {
         assert!(out.status.success(), "{:?}", out);
         let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(reply["result"]["reading"], "live", "{reply}");
-        reply["result"]["last_activity"].clone()
+        reply["result"]
+            .get("last_activity")
+            .expect("activity field")
+            .clone()
     };
 
     // Claude's measured layout places agents in the lead's subagents
@@ -5233,6 +5237,11 @@ fn session_file_reports_newest_associated_transcript_or_unknown() {
     assert_eq!(ask("claude"), 100);
     plant(claude.join("own/subagents/agent-a.jsonl"), "{}", 200);
     plant(claude.join("own/subagents/agent-a.meta.json"), "{}", 900);
+    plant(
+        claude.join("other.jsonl"),
+        r#"{"sessionId":"other","cwd":"/w"}"#,
+        700,
+    );
     plant(claude.join("other/subagents/agent-b.jsonl"), "{}", 800);
     assert_eq!(ask("claude"), 200);
     plant(claude.join("own.jsonl"), "{}", 300);
@@ -5266,8 +5275,17 @@ fn session_file_reports_newest_associated_transcript_or_unknown() {
             &row.to_string(),
             seconds,
         );
+        if id == "own" {
+            assert_eq!(ask("codex"), 100);
+        }
     }
     assert_eq!(ask("codex"), 300);
+    let lead = codex.join("27/rollout-stamp-own.jsonl");
+    File::open(lead)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(500)))
+        .unwrap();
+    assert_eq!(ask("codex"), 500);
     plant(codex.join("28/rollout-stamp-unclassified.jsonl"), "{}", 400);
     assert!(ask("codex").is_null());
 

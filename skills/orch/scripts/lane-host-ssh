@@ -1618,7 +1618,7 @@ def last_activity(row, item, harness):
             return None
         answer = remote(row, '''home="$5"
 if test "$4" = claude; then home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; fi
-exec "$1$2" session-file --harness "$4" --home "$home" --cwd "$3" --id "$6"''',
+exec "$1$2" session-file --activity --harness "$4" --home "$home" --cwd "$3" --id "$6"''',
                         row["clone"], AGENT_RUNTIME, path, harness, row["account"], session,
                         accept=None)
         if answer.returncode != 0:

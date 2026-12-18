@@ -4037,6 +4037,9 @@ exit 9
         self.assertEqual(status().stdout, b"exited\n")
 
     def test_status_activity_reads_the_bound_account_transcript(self):
+        capabilities = self.call("capabilities")
+        self.assertEqual(capabilities.returncode, 0, capabilities.stderr)
+        self.assertIn(b"status-activity=verb", capabilities.stdout.rstrip(b"\n").split(b"\t"))
         self.launch_lane()
         worktree = Path(self.row["clone"] + "-worktree")
         account = Path(self.row["account"])
@@ -5408,7 +5411,7 @@ if [ "${{SSH_TEST_INTERRUPT_PRESERVE:-}}" = yes ] && [ "$1" = close ]; then
   exit "$status"
 fi
 if [ "${{SSH_TEST_NO_PRESERVE:-}}" = yes ] && [ "$1" = capabilities ]; then
-  {script} "$@" | sed 's/[[:space:]]preserve-branch=verb$//'
+  {script} "$@" | sed -e 's/^preserve-branch=verb[[:space:]]//' -e 's/[[:space:]]preserve-branch=verb//'
   exit
 fi
 exec {script} "$@"

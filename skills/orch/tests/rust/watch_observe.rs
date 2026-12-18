@@ -2039,7 +2039,10 @@ fn a_pane_verb_codex_api_error_capture_asks_one_resume_with_no_line() {
     let world = HostedWorld::new(dir.path(), &server, &fleet);
     let capture = std::fs::read_to_string(codex_api_error_capture()).unwrap();
     world.plant_host(&[
-        ("capabilities", ok(VERB_LINE)),
+        (
+            "capabilities",
+            ok(&format!("{VERB_LINE}\tstatus-activity=verb")),
+        ),
         ("status --item KEN-9 --harness codex", ok("running\n")),
         ("capture --item KEN-9", ok(&capture)),
     ]);
@@ -2051,6 +2054,19 @@ fn a_pane_verb_codex_api_error_capture_asks_one_resume_with_no_line() {
         .filter(|l| l.starts_with("EVENT idle-after-return"))
         .collect();
     assert_eq!(told, Vec::<String>::new(), "{:?}", world.host_log());
+    let calls = world.host_log();
+    assert!(
+        calls
+            .iter()
+            .any(|line| line.ends_with(" status --item KEN-9 --harness codex")),
+        "{calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.contains(" status ") && line.contains(" --activity")),
+        "{calls:?}"
+    );
     let row = driver.baseline.get("resume", "gh-9").map(str::to_owned);
     assert!(
         row.as_deref().is_some_and(|r| r.starts_with("api-error|")),
