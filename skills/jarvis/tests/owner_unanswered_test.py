@@ -80,7 +80,30 @@ class OwnerUnanswered(MailWorld):
         archived.write_text(saved)
         result = self.command([self.scripts / "progress-log", "--archived", archived], self.home, self.clocked(0))
         self.assertEqual(result.returncode, 0, result.stderr)
-        handoff.write_text(empty)
+        live = saved.split("## Progress log\n", 1)[0].replace(
+            f"log {first}..{first}\n", "log none\nPredecessor archive: [predecessor](archive/predecessor.md)\n")
+        handoff.write_text(live + "## Progress log\n\n")
+        # Scripted Start follows the pointer in the actual State reader and
+        # selects the archive's own checkpoint, rather than the live range.
+        result = self.command([self.scripts / "jarvis-section", handoff, "State"], self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        selected = state / re.search(r"Predecessor archive: \[predecessor\]\(([^)]+)\)", result.stdout)[1]
+        self.assertEqual(selected, archived)
+        result = self.command([self.scripts / "jarvis-section", selected, "State"], self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        endpoint = re.search(r"log \S+\.\.(\S+)", result.stdout)[1]
+        self.assertEqual(endpoint, first)
+        rows = re.findall(r"^- Id and time: (\S+)", selected.read_text(), re.MULTILINE)
+        self.assertEqual(rows[rows.index(endpoint) + 1:], [second])
+        # The archive id cannot confirm a record in the empty live log.
+        result = self.command([self.scripts / "progress-log", "--confirm-home", second], self.home, self.clocked(0))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(handoff.read_text(), live + "## Progress log\n\n")
+        result = self.command([self.scripts / "progress-log", "--operation", "Start a new session",
+                               "--result", "read checkpoint", "--decision", "keep live work",
+                               "--state-change", "none"], self.home, self.clocked(0))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(handoff.read_text().startswith(live))
         self.assertEqual(self.check(offset=0), ["still waiting"])
         self.assertEqual(archived.read_text(), saved)
         index = archived.parent.joinpath("INDEX.md").read_text()

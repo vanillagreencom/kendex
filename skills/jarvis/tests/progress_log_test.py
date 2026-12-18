@@ -5,6 +5,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shlex
 import shutil
@@ -1297,6 +1298,73 @@ class ProgressLog(ProgressLogCommands):
         self.assertEqual(result.stderr.split("=", 1)[0], "progress-log: record-unknown")
         self.assertEqual(self.handoff.read_text(), held)
 
+    def test_no_progress_preserves_old_state_check(self):
+        checkpoint = state_handoff("")
+        self.handoff.write_text(checkpoint)
+        for _ in range(2):
+            result = self.log()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        held = self.handoff.read_text()
+        second = records(held)[1]["id"]
+        for text in (held, re.sub(r"^Checkpoint: .*\n", "", held, flags=re.MULTILINE)):
+            with self.subTest(checkpoint="Checkpoint:" in text):
+                self.handoff.write_text(text)
+                result = self.progress("--confirm-home", second)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.handoff.read_text(), text)
+
+    def test_torn_record_survives_confirmation_and_append(self):
+        for change, cut in (("none", "header"), ("none", "timestamp"), ("none", "partial header"),
+                            ("set State wake=mail Wait for receipt", "state")):
+            with self.subTest(cut=cut):
+                self.executable("date", "#!/bin/sh\necho " + STAMP + "\n")
+                self.handoff.write_text(state_handoff(""))
+                for value in ("set State wake=mail wait", change):
+                    result = self.log(dict(FIELDS, **{"--state-change": value}))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                text = self.handoff.read_text()
+                first, second = [row["id"] for row in records(text)]
+                start = text.index("- Id and time: " + second)
+                if cut == "state":
+                    end = text.index("Wait for receipt", start) + len("Wait for")
+                else:
+                    header = {"header": "- Id and time: " + second,
+                              "timestamp": "- Id and time: " + second + " 2026-10-18T",
+                              "partial header": "- Id and ti"}[cut]
+                    end = start + len(header)
+                torn = text[:end]
+                self.handoff.write_text(torn)
+                checkpoint = f"Checkpoint: checked {STAMP}; session control; log {first}..{first}\n"
+                self.executable("date", "#!/bin/sh\necho 2026-10-19T01:00:00Z\n")
+                result = self.progress("--confirm-home", first, *([] if cut == "partial header" else [second]))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(checkpoint, self.handoff.read_text())
+                self.assertEqual(self.handoff.read_text().split("## Progress log\n", 1)[1],
+                                 torn.split("## Progress log\n", 1)[1])
+                # The next write in the interrupted record's second must
+                # reserve a recognizable id and keep the incomplete row.
+                self.executable("date", "#!/bin/sh\necho " + STAMP + "\n")
+                result = self.log(dict(FIELDS, **{"--state-change": "set State wake=mail resume"}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                saved = self.handoff.read_text()
+                later = records(saved)[-1]["id"]
+                self.assertEqual(later, "P-20261018T230501Z-" + ("2" if cut == "partial header" else "3"))
+                self.assertIn(torn.split("## Progress log\n", 1)[1] + "\n", saved)
+                self.assertIn(checkpoint, saved)
+                result = self.progress("--confirm-home", later)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.handoff.read_text(), saved)
+                if cut == "header":
+                    archived = self.handoff.parent / "archive/torn.md"
+                    archived.parent.mkdir()
+                    archived.write_text(saved)
+                    result = self.progress("--archived", str(archived))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    index = archived.parent.joinpath("INDEX.md").read_text()
+                    self.assertIn("dates=unread..unread", index)
+                    self.assertEqual([(row["id"], row["at"]) for row in json.loads(index.split("entries=")[1])],
+                                     [(first, STAMP), (second, "unread"), (later, STAMP)])
+
     def test_home_structure_control(self):
         mutations = (
             ('for field in ("Source", "Date", "Supersedes", "Replaced by"):', 'for field in ():', "test_home_structure"),
@@ -1334,7 +1402,7 @@ class ProgressLog(ProgressLogCommands):
         rows = (
             ("appends", HANDOFF, FIELDS,
              HANDOFF.replace("none\n\n## Notes", "none\n" + record + "\n## Notes")),
-            ("unterminated", unterminated, FIELDS, unterminated + "\n" + record),
+            ("unterminated", unterminated, FIELDS, unterminated + "\n  - Interrupted record: missing line ending\n" + record),
             ("empty section", "## Progress log", FIELDS, "## Progress log\n\n" + record),
             ("empty operation", HANDOFF, dict(FIELDS, **{"--operation": " "}), "field-empty=operation"),
             ("empty decision", HANDOFF, dict(FIELDS, **{"--decision": ""}), "field-empty=decision"),

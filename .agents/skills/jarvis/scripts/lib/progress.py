@@ -20,6 +20,7 @@ FIELDS = ("Operation", "Observed result and source", "Decision", "State change")
 # progress-log adds this line to Observed result once a next action reads back
 # on its item, and refuses it in caller text, so only its own write holds it.
 TRACKER_NEXT = "Tracker next action: "
+INTERRUPTED = "  - Interrupted record: missing line ending"
 _RECORD_ID = r"P-\d{8}T\d{6}Z(?:-\d+)?"
 _HEAD = re.compile(r"^- " + HEAD + r": (" + _RECORD_ID + r") (\S+)$")
 _FIELD = re.compile(r"^  - (" + "|".join(map(re.escape, FIELDS)) + r"): ?(.*)$")
@@ -96,11 +97,25 @@ def format_record(identity, stamp, values):
 def records(text):
     """Every record in text as a dict of id, at, source line and its fields."""
     found, current, field = [], None, None
-    for number, line in enumerate(text.splitlines(), 1):
+    opening = "- " + HEAD + ": "
+    for number, raw in enumerate(text.splitlines(keepends=True), 1):
+        line = raw.rstrip("\r\n")
+        torn = not raw.endswith(("\r", "\n"))
         head = _HEAD.match(line)
-        if head:
-            current = {"id": head[1], "at": head[2], "line": number}
+        if head or line.startswith(opening.rstrip()) or (torn and line and opening.startswith(line)):
+            identity = re.search(r"(?<!\S)" + _RECORD_ID + r"(?!\S)", line)
+            stamp = head[2] if head and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", head[2]) else UNREAD
+            current = {"id": identity[0] if identity else UNREAD, "at": stamp, "line": number}
             found.append(current)
+            if torn or stamp == UNREAD:
+                current["interrupted"] = True
+            field = None
+            continue
+        if line == INTERRUPTED:
+            if current is None:
+                current = {"id": UNREAD, "at": UNREAD, "line": number}
+                found.append(current)
+            current["interrupted"] = True
             field = None
             continue
         if current is None:
@@ -113,6 +128,8 @@ def records(text):
             current[field] += "\n" + line[4:]
         else:
             current, field = None, None
+        if current is not None and torn:
+            current["interrupted"] = True
     return found
 
 
@@ -148,7 +165,7 @@ def index_line(name, text):
     """
     dated, legacy = records(text), legacy_records(text)
     stamps = [record["at"] for record in dated]
-    if not stamps or legacy:
+    if not stamps or legacy or UNREAD in stamps:
         start = end = UNREAD
     else:
         # The fixed-width form sorts as time does.
@@ -279,6 +296,11 @@ def tracker_readback(result):
     return any(line.startswith(TRACKER_NEXT) for line in result.splitlines())
 
 
+def complete(record):
+    return (not record.get("interrupted") and all(record.get(field, "").strip() for field in FIELDS)
+            and (record["State change"] == "none" or state_change_match(record["State change"]) is not None))
+
+
 def confirmed(record, home_confirmed=()):
     """Whether a complete record has its retention confirmed.
 
@@ -286,11 +308,11 @@ def confirmed(record, home_confirmed=()):
     action's tracker line was read back on its item. Other none records need
     the session's explicit home confirmation after reconciliation.
     """
-    if not all(record.get(field, "").strip() for field in FIELDS):
+    if not complete(record):
         return False
     change = record["State change"]
     if change != "none":
-        return state_change_match(change) is not None
+        return True
     return (tracker_readback(record["Observed result and source"])
             or record.get("id") in home_confirmed)
 
@@ -324,14 +346,24 @@ def set_checkpoint(lines, identity, stamp, logged, sessions=(), home_confirmed=(
     named = re.findall(_RECORD_ID, held)
     known = [record["id"] for record in logged]
     last_covered = named[-1] if named and named[-1] in known else None
+    prior = last_covered
+    if prior:
+        gap = next((at for at, record in enumerate(logged[:known.index(prior) + 1]) if not complete(record)), None)
+        if gap is not None:
+            last_covered = known[gap - 1] if gap else None
     after = logged[known.index(last_covered) + 1:] if last_covered else logged
     unconfirmed = next((at for at, record in enumerate(after) if not confirmed(record, home_confirmed)), None)
     if unconfirmed is None:
         covered_to = identity or (known[-1] if known else None)
     else:
         covered_to = after[unconfirmed - 1]["id"] if unconfirmed else last_covered
+    if identity is None and covered_to == prior:
+        return lines
+    if last_covered != prior:
+        checked = re.search(r"\bchecked ([^;]+);", held)
+        stamp = checked[1] if checked else UNREAD
     first = known[0] if known else identity
-    if named and named[0] in known:
+    if named and named[0] in known and (covered_to not in known or known.index(named[0]) <= known.index(covered_to)):
         first = named[0]
     session = checkpoint_session(held)
     if sessions and session not in sessions:

@@ -66,6 +66,7 @@ Each item has a durable id and a recorded time. The current handoff has these fo
 
 - **State**: the checkpoint records when this state was checked and the first and last log ids it covers, or none when it covers no record.
   - `progress-log` keeps it as State's one `Checkpoint:` line, `Checkpoint: checked TIME; session ID; log FIRST..LAST`, on the writes [Progress records](#progress-records) names.
+  - During succession, `Predecessor archive: [predecessor](archive/FILE.md)` names the retained handoff whose replay is pending. Follow [Handoff replacement](../workflows/session.md#handoff-replacement) before retiring this pointer.
   - A State with more than one `Checkpoint:` line refuses `checkpoint-ambiguous` and writes nothing. Delete the stale line by hand.
 - **Sub-agents**:
   - For an attached agent, identify its launch prompt and harness reply by the available agent or message ids.
@@ -182,10 +183,11 @@ Write and replay records by these rules:
   - A State with no `Checkpoint:` line gets one at its end.
   - A `--state-change none` record reads no State and leaves the line as it is, since its write reads no home such as a memory note or a mailbox. Its record stays outside the covered range until the session confirms its home and advances the range.
   - A `--result` line that opens with `Tracker next action: `, the line a `--next-action` write adds once its line reads back, refuses `field-reserved`.
-- After reconciliation, run `progress-log --confirm-home ID [ID ...]` with each complete record whose durable home was read back and confirmed.
+- After reconciling State under [State retention](#state-retention), run `progress-log --confirm-home ID [ID ...]` with each complete record whose durable home was read back and confirmed.
   - Before naming a record, confirm its outstanding obligations are settled. An unfinished operation, unread home or unanswered owner message stays outside the confirmed ids. Run `owner-unanswered` to check requests recorded in the log.
   - The command advances the same checkpoint from its last live covered id through the contiguous prefix of complete records whose original write or this call confirmed retention. The first record without proof stops the range, even if later ids were supplied.
   - It preserves the session identity and covered first live id, and leaves every log record intact for archive and full replay.
+  - A range that makes no progress keeps its checked time. An interrupted record stops coverage even if a torn write had already named its id in the checkpoint. A later append preserves the interruption in the log.
   - An id absent from the selected live progress log refuses `record-unknown`.
 - The `--state-change` value selects the State write:
   - `--state-change 'set State wake=mail Wait for the registered wake'` sets or replaces that session entry as its id, one next action and the new progress record id.
