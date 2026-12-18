@@ -4036,6 +4036,38 @@ exit 9
         record.unlink()
         self.assertEqual(status().stdout, b"exited\n")
 
+    def test_status_activity_reads_the_bound_account_transcript(self):
+        capabilities = self.call("capabilities")
+        self.assertEqual(capabilities.returncode, 0, capabilities.stderr)
+        self.assertIn(b"status-activity=verb", capabilities.stdout.rstrip(b"\n").split(b"\t"))
+        self.launch_lane()
+        worktree = Path(self.row["clone"] + "-worktree")
+        account = Path(self.row["account"])
+        day = account / "sessions/2026/12/18"
+        day.mkdir(parents=True)
+        lead = day / "rollout-stamp-lead.jsonl"
+        child = day / "rollout-stamp-child.jsonl"
+        for path, identity, parent, modified in ((lead, "lead", None, 100), (child, "child", "lead", 200)):
+            path.write_text(json.dumps({"type": "session_meta", "payload": {
+                "id": identity, "cwd": str(worktree), "parent_thread_id": parent,
+                "source": {"subagent": {}} if parent else "cli"}}) + "\n")
+            os.utime(path, (modified, modified))
+        context = worktree / "tmp/lane-mail/TEST-1/context.json"
+        context.parent.mkdir(parents=True, exist_ok=True)
+        status = lambda harness="codex": self.call("status", "--item", "TEST-1",
+                                                    "--harness", harness, "--activity")
+        absent = status()
+        self.assertEqual((absent.returncode, absent.stdout), (0, b"running\nlast_activity=unknown\n"))
+        record = {"harness": "codex", "session_id": "lead", "transcript": str(lead)}
+        context.write_text(json.dumps(record))
+        known = status()
+        self.assertEqual((known.returncode, known.stdout), (0, b"running\nlast_activity=200\n"), known.stderr)
+        context.write_text(json.dumps({**record, "transcript": str(child)}))
+        for harness in ("codex", "pi", "copilot"):
+            unknown = status(harness)
+            self.assertEqual((unknown.returncode, unknown.stdout),
+                             (0, b"running\nlast_activity=unknown\n"), unknown.stderr)
+
     def test_status_compares_the_cwd_reported_on_a_nonlinux_target(self):
         self.row["clone"] = str(self.root / r"équipe\lane")
         self.inventory.write_text(json.dumps([self.row]))
@@ -5379,7 +5411,7 @@ if [ "${{SSH_TEST_INTERRUPT_PRESERVE:-}}" = yes ] && [ "$1" = close ]; then
   exit "$status"
 fi
 if [ "${{SSH_TEST_NO_PRESERVE:-}}" = yes ] && [ "$1" = capabilities ]; then
-  {script} "$@" | sed 's/[[:space:]]preserve-branch=verb$//'
+  {script} "$@" | sed -e 's/^preserve-branch=verb[[:space:]]//' -e 's/[[:space:]]preserve-branch=verb//'
   exit
 fi
 exec {script} "$@"

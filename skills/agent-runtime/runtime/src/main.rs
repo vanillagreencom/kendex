@@ -281,6 +281,10 @@ enum Verb {
         cwd: PathBuf,
         #[arg(long)]
         id: String,
+        /// Include the newest lead or subagent transcript write in epoch
+        /// seconds, or null where the activity is unknown.
+        #[arg(long)]
+        activity: bool,
     },
     /// The verdict a session rows file's last row gives.
     Rows {
@@ -3777,15 +3781,26 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             home,
             cwd,
             id,
+            activity,
         } => {
             let h = Harness::named(&name)?;
-            Ok(match session::fixed_id_file(h, &home, &cwd, &id) {
-                Reading::Live(file) => serde_json::json!({"reading": "live", "file": file}),
+            let mut last_activity = None;
+            let mut reply = match session::fixed_id_file(h, &home, &cwd, &id) {
+                Reading::Live(file) => {
+                    if activity {
+                        last_activity = session::last_activity(h, &home, &cwd, &id, &file);
+                    }
+                    serde_json::json!({"reading": "live", "file": file})
+                }
                 Reading::Gone => serde_json::json!({"reading": "gone"}),
                 Reading::Unreadable { cause } => {
                     serde_json::json!({"reading": "unreadable", "cause": cause})
                 }
-            })
+            };
+            if activity {
+                reply["last_activity"] = serde_json::json!(last_activity);
+            }
+            Ok(reply)
         }
         Verb::Rows {
             op: RowsOp::Verdict { kind, file },

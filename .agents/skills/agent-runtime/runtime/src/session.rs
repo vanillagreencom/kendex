@@ -610,12 +610,7 @@ pub fn identify(
             }))
         }
         Harness::Codex => {
-            let rows = first_rows(file, 4)?;
-            let Some(meta) = rows
-                .iter()
-                .find(|r| r.get("type").and_then(Value::as_str) == Some("session_meta"))
-                .and_then(|r| r.get("payload"))
-            else {
+            let Some(meta) = codex_metadata(file)? else {
                 return Ok(None);
             };
             if !meta.get("parent_thread_id").is_none_or(Value::is_null) {
@@ -1786,6 +1781,125 @@ fn text_bytes(content: Option<&Value>, part: &str) -> u64 {
 /// A content value's [`content_texts`], each on its own line.
 fn content_text(content: Option<&Value>, part: &str) -> String {
     content_texts(content, part).join("\n")
+}
+
+/// The metadata row is shared with lead identification; activity also reads
+/// subagent rows, even when their cwd or rollout date differs from the lead.
+fn codex_metadata(file: &Path) -> Result<Option<Value>> {
+    Ok(first_rows(file, 4)?
+        .into_iter()
+        .find(|r| r.get("type").and_then(Value::as_str) == Some("session_meta"))
+        .and_then(|mut r| r.get_mut("payload").map(Value::take)))
+}
+
+/// The last write across the bound transcript and its subagents. The
+/// session-file reply serves hosted lane status; incomplete ancestry or an
+/// unmeasured harness has no activity reading.
+pub fn last_activity(
+    harness: Harness,
+    home: &Path,
+    cwd: &Path,
+    id: &str,
+    file: &Path,
+) -> Option<u64> {
+    let newest = match harness {
+        Harness::Claude => {
+            let mut newest = fs::metadata(file).ok()?.modified().ok()?;
+            let subagents = file.with_extension("").join("subagents");
+            match listed(&subagents) {
+                Reading::Gone => {}
+                Reading::Live(paths) => {
+                    newest = claude_activity(paths, newest)?;
+                }
+                Reading::Unreadable { .. } => return None,
+            }
+            newest
+        }
+        Harness::Codex => codex_activity(home, cwd, id, file)?,
+        Harness::Pi | Harness::Copilot => return None,
+    };
+    Some(
+        newest
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+    )
+}
+
+// Claude's lead owns the subagents directory beside its transcript. Only
+// transcript files count; sidecar metadata and sibling sessions do not.
+fn claude_activity(mut paths: Vec<PathBuf>, mut newest: SystemTime) -> Option<SystemTime> {
+    while let Some(path) = paths.pop() {
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if meta.is_dir() {
+            match listed(&path) {
+                Reading::Live(mut children) => paths.append(&mut children),
+                Reading::Gone | Reading::Unreadable { .. } => return None,
+            }
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("agent-") && n.ends_with(".jsonl"))
+        {
+            if !meta.is_file() {
+                return None;
+            }
+            newest = newest.max(meta.modified().ok()?);
+        } else if meta.is_symlink() {
+            // A directory alias could hide transcripts outside the bound tree.
+            return None;
+        }
+    }
+    Some(newest)
+}
+
+fn codex_activity(home: &Path, cwd: &Path, id: &str, file: &Path) -> Option<SystemTime> {
+    use std::collections::{HashMap, HashSet};
+
+    let Reading::Live(files) = candidates(Harness::Codex, home, cwd) else {
+        return None;
+    };
+    let mut children = HashMap::<String, Vec<(String, SystemTime)>>::new();
+    let mut ids = HashSet::new();
+    let mut root_time = None;
+    for candidate in files {
+        let meta = codex_metadata(&candidate.path).ok()??;
+        let thread = meta.get("id")?.as_str()?.to_owned();
+        if thread.is_empty() || !ids.insert(thread.clone()) {
+            return None;
+        }
+        let source = meta.get("source");
+        let parent = match meta.get("parent_thread_id") {
+            Some(Value::String(parent)) if !parent.is_empty() => Some(parent),
+            Some(Value::Null) if source.is_none_or(Value::is_string) => None,
+            None if source.is_some_and(Value::is_string) => None,
+            _ => return None,
+        };
+        if thread == id {
+            if candidate.path != file
+                || parent.is_some()
+                || meta.get("cwd")?.as_str()? != cwd.to_str()?
+            {
+                return None;
+            }
+            root_time = Some(candidate.modified);
+        }
+        if let Some(parent) = parent {
+            children
+                .entry(parent.clone())
+                .or_default()
+                .push((thread, candidate.modified));
+        }
+    }
+    let mut newest = root_time?;
+    let mut pending = vec![id.to_owned()];
+    while let Some(parent) = pending.pop() {
+        for (child, modified) in children.remove(&parent).unwrap_or_default() {
+            newest = newest.max(modified);
+            pending.push(child);
+        }
+    }
+    Some(newest)
 }
 
 /// A session file a store lists for a cwd, with the modification time read

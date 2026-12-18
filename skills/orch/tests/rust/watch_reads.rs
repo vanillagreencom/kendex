@@ -11547,7 +11547,7 @@ fn lane_status_reads_a_provider_pane_through_its_capture_after_its_status_verb()
     }]);
     runner.write_fleet(&fleet);
     let log = dir.path().join("host.log");
-    let read = |capture: &str, state: &str, probe: &str| {
+    let read = |caps: &str, capture: &str, state: &str, probe: &str| {
         let _ = std::fs::remove_file(&log);
         let env = [
             ("LANE_HOST_STUB_CAPABILITIES", caps),
@@ -11565,25 +11565,26 @@ fn lane_status_reads_a_provider_pane_through_its_capture_after_its_status_verb()
     let count = |calls: &str, verb: &str| calls.lines().filter(|l| l.starts_with(verb)).count();
     // The harness runs on the host and its own pane holds a turn in flight;
     // the local pane under the record is the transport's shell.
-    let (answer, calls) = read("0", "running", "0");
+    let (answer, calls) = read(caps, "0", "running", "0");
     assert_eq!(answer["result"]["state"], "working", "{answer}");
+    assert!(answer["result"]["last_activity"].is_null());
     assert_eq!(count(&calls, "capture --item issue-2"), 1, "{calls}");
     assert_eq!(
         count(&calls, "status --item issue-2 --harness codex"),
         1,
         "{calls}"
     );
-    let (answer, _) = read("2", "running", "0");
+    let (answer, _) = read(caps, "2", "running", "0");
     assert_eq!(answer["result"]["state"], "unreadable", "{answer}");
     let cause = answer["result"]["cause"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
     assert!(cause.starts_with("capture-failed item=issue-2"), "{answer}");
-    let (answer, calls) = read("0", "exited", "0");
+    let (answer, calls) = read(caps, "0", "exited", "0");
     assert_eq!(answer["result"]["state"], "exited", "{answer}");
     assert_eq!(count(&calls, "capture --item issue-2"), 0, "{calls}");
-    let (answer, calls) = read("0", "running", "7");
+    let (answer, calls) = read(caps, "0", "running", "7");
     assert_eq!(answer["result"]["state"], "unjudged", "{answer}");
     let cause = answer["result"]["cause"]
         .as_str()
@@ -11594,6 +11595,22 @@ fn lane_status_reads_a_provider_pane_through_its_capture_after_its_status_verb()
         "{answer}"
     );
     assert_eq!(count(&calls, "capture --item issue-2"), 0, "{calls}");
+
+    let activity_caps = format!("{caps}\tstatus-activity=verb");
+    let (answer, calls) = read(&activity_caps, "0", "running\nlast_activity=123", "0");
+    assert_eq!(answer["result"]["last_activity"], 123, "{answer}");
+    assert_eq!(answer["result"]["state"], "working", "{answer}");
+    assert_eq!(
+        count(&calls, "status --item issue-2 --harness codex --activity"),
+        1,
+        "{calls}"
+    );
+    let (answer, _) = read(&activity_caps, "0", "running\nlast_activity=unknown", "0");
+    assert!(answer["result"]["last_activity"].is_null());
+    let none_caps = activity_caps.replace("status=verb", "status=none");
+    let (answer, calls) = read(&none_caps, "0", "running\nlast_activity=123", "0");
+    assert!(answer["result"]["last_activity"].is_null());
+    assert_eq!(count(&calls, "status --item issue-2"), 0, "{calls}");
 }
 
 #[test]

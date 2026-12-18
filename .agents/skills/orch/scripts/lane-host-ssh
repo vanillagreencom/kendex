@@ -30,7 +30,7 @@ LANE_MAIL = "/.agents/skills/mailbox/scripts/lane-mail"
 CAPABILITIES = "\t".join(("kind=ssh", "launch=ssh", "channel=mailbox", "files=verb", "status=verb", "stop=verb",
                           "relaunch=resume", "park=none", "accounts=none", "pool=plan", "land=lane", "pane=local",
                           "peer-mail=verb", "validate=verb", "session-rows=verb", "worktree-status=verb",
-                          "preserve-branch=verb"))
+                          "preserve-branch=verb", "status-activity=verb"))
 
 # The linear package's `linear_credential_names` (its lib/common.sh), which a
 # test holds this copy to: create drops each one's line from the settings it
@@ -1598,13 +1598,53 @@ fi
 '''
 
 
-def status(row, item, prove_worktree=False):
+def last_activity(row, item, harness):
+    # The lead-only context record is cleared on a fresh launch and retained
+    # only for the selected resumed session. Read it under the status owner's
+    # lock; the host's session-file reader owns native transcript discovery.
+    if harness not in ("claude", "codex"):
+        return None
+    try:
+        path = worktree_path(row, item)
+        data = read(row, f"{path}/tmp/lane-mail/{item}/context.json")
+        context = json.loads(data) if data is not None else None
+        if not isinstance(context, dict) or context.get("harness") != harness:
+            return None
+        session = context.get("session_id")
+        transcript = context.get("transcript")
+        if not isinstance(session, str) or not re.fullmatch(r"[a-zA-Z0-9-]+", session):
+            return None
+        if not isinstance(transcript, str) or not transcript.startswith("/"):
+            return None
+        answer = remote(row, '''home="$5"
+if test "$4" = claude; then home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; fi
+exec "$1$2" session-file --activity --harness "$4" --home "$home" --cwd "$3" --id "$6"''',
+                        row["clone"], AGENT_RUNTIME, path, harness, row["account"], session,
+                        accept=None)
+        if answer.returncode != 0:
+            return None
+        result = runtime_result(answer)
+        if not isinstance(result, dict) or result.get("reading") != "live" or result.get("file") != transcript:
+            return None
+        activity = result.get("last_activity")
+        return activity if type(activity) is int and 0 <= activity <= 2**64 - 1 else None
+    except (SystemExit, ValueError, OSError):
+        # Activity is advisory; an unavailable worktree or context does not
+        # invalidate the already observed process status.
+        return None
+
+
+def status(row, item, harness, prove_worktree=False, activity=False):
     """Read the lane's recorded process group, optionally proving its cwd."""
     owned(row, item, "status")
     group = process_group(row, item)
     word = {"live": "running", "gone": "exited"}[group["reading"]]
     if word == "exited" or not prove_worktree:
-        lifecycle_output(row, (word + "\n").encode())
+        reading = ""
+        if activity and word == "running":
+            last = last_activity(row, item, harness)
+            reading = f"last_activity={last if last is not None else 'unknown'}\n"
+        lifecycle_output(row, (word + "\n" + reading).encode())
         return
     path = worktree_path(row, item)
     pid, start = group.get("pid"), group.get("start")
@@ -2228,7 +2268,9 @@ capabilities prints the static ssh host kind's one capability line
         stopping.add_argument("--item", required=True)
         stopping.add_argument("--harness", required=True, choices=("claude", "codex", "pi", "copilot"))
         if verb == "status":
-            stopping.add_argument("--worktree", action="store_true")
+            mode = stopping.add_mutually_exclusive_group()
+            mode.add_argument("--worktree", action="store_true")
+            mode.add_argument("--activity", action="store_true")
     no_change = sub.add_parser("no-change-round", help="Inspect or close an exact hosted dev stage")
     no_change.add_argument("action", choices=("read-open", "inspect", "close"))
     for field in ("item", "repo", "worktree", "round-id"):
@@ -2349,7 +2391,7 @@ def dispatch(row, args):
     elif args.verb == "stop":
         stop(row, args.item)
     elif args.verb == "status":
-        status(row, args.item, prove_worktree=args.worktree)
+        status(row, args.item, args.harness, prove_worktree=args.worktree, activity=args.activity)
     elif args.verb == "no-change-round":
         no_change_round(row, args)
     elif args.verb == "close":
