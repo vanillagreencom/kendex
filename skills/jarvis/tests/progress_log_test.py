@@ -1334,24 +1334,33 @@ class ProgressLog(ProgressLogCommands):
         self.assertEqual(result.returncode, 0, result.stderr)
         saved = self.handoff.read_text()
         missing = records(saved)[-1]["id"]
-        self.handoff.write_text(saved.split("- Id and time: " + missing, 1)[0] + "- Id and ti")
-        self.executable("date", "#!/bin/sh\necho 2026-10-18T23:05:04Z\n")
-        result = self.log()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        saved = self.handoff.read_text()
-        later = records(saved)[-1]["id"]
-        for ids in ([], [later]):
-            with self.subTest(ids=ids):
-                self.handoff.write_text(saved)
+        torn_prefix = saved.split("- Id and time: " + missing, 1)[0]
+        for header in ("- Id and ti", ""):
+            with self.subTest(header=header):
+                self.executable("date", "#!/bin/sh\necho " + saved_at + "\n")
+                self.handoff.write_text(torn_prefix + header)
                 result = self.progress("--check-coverage")
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertEqual(result.stdout.strip(), "progress-log: coverage=invalid")
-                self.assertEqual(self.handoff.read_text(), saved)
-                result = self.progress("--confirm-home", *ids)
+                # An uncertain send in the very same second must not reuse
+                # the checkpoint's missing record, even before its header.
+                result = self.log(dict(FIELDS, **{"--operation": "Send a notice", "--result": "receipt unread"}))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.handoff.read_text(), saved.replace(
-                    f"log {first}..{missing}\n", "log none\n"))
-                self.assertIn(f"Checkpoint: checked {saved_at};", self.handoff.read_text())
+                saved = self.handoff.read_text()
+                later = records(saved)[-1]["id"]
+                self.assertEqual(later, missing + "-2")
+                self.executable("date", "#!/bin/sh\necho 2026-10-18T23:05:04Z\n")
+                for ids in ([], [later]):
+                    with self.subTest(ids=ids):
+                        self.handoff.write_text(saved)
+                        result = self.progress("--check-coverage")
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertEqual(result.stdout.strip(), "progress-log: coverage=invalid")
+                        self.assertEqual(self.handoff.read_text(), saved)
+                        result = self.progress("--confirm-home", *ids)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(self.handoff.read_text(), saved.replace(
+                            f"log {first}..{missing}\n", "log none\n"))
+                        self.assertIn(f"Checkpoint: checked {saved_at};", self.handoff.read_text())
 
     def test_torn_record_survives_confirmation_and_append(self):
         for change, cut in (("none", "header"), ("none", "timestamp"), ("none", "partial header"),

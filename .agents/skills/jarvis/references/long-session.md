@@ -173,7 +173,7 @@ Write and replay records by these rules:
 
 - Write each record with `.agents/skills/jarvis/scripts/progress-log --operation TEXT --result TEXT --decision TEXT --state-change TEXT`.
   - It stamps the id and the clock time.
-  - An id is `P-` and the UTC time as `YYYYMMDDTHHMMSSZ`, with `-2`, `-3` added for later records in the same second.
+  - An id is `P-` and the UTC time as `YYYYMMDDTHHMMSSZ`, with `-2`, `-3` added when that id is already named anywhere in the handoff, including State and checkpoint references.
   - The State checkpoint's log range uses these ids.
 - A write that confirms its home in the same call also sets the State checkpoint under the same file lock and write: a State `set` or `remove`, or a `--next-action` line read back on its item.
   - It sets the record's time and keeps the line's first id if the live log holds it. Otherwise the range starts at the log's first record, or at the new record when the log is empty.

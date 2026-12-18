@@ -87,23 +87,6 @@ class OwnerUnanswered(MailWorld):
         live = saved.split("## Progress log\n", 1)[0].replace(
             f"log {initial}..{first}\n", "log none\nPredecessor archive: [predecessor](archive/predecessor.md)\n")
         handoff.write_text(live + "## Progress log\n\n")
-        # Scripted Start follows the pointer in the actual State reader and
-        # selects the archive's own checkpoint, rather than the live range.
-        result = self.command([self.scripts / "jarvis-section", handoff, "State"], self.home)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        selected = state / re.search(r"Predecessor archive: \[predecessor\]\(([^)]+)\)", result.stdout)[1]
-        self.assertEqual(selected, archived)
-        selected.chmod(0o444)
-        result = self.command([self.scripts / "progress-log", "--check-coverage", "--handoff", selected], self.home)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "progress-log: coverage=valid")
-        self.assertEqual(selected.read_text(), saved)
-        result = self.command([self.scripts / "jarvis-section", selected, "State"], self.home)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        endpoint = re.search(r"log \S+\.\.(\S+)", result.stdout)[1]
-        self.assertEqual(endpoint, first)
-        rows = re.findall(r"^- Id and time: (\S+)", selected.read_text(), re.MULTILINE)
-        self.assertEqual(rows[rows.index(endpoint) + 1:], [second])
         # The archive id cannot confirm a record in the empty live log.
         result = self.command([self.scripts / "progress-log", "--confirm-home", second], self.home, self.clocked(0))
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -114,15 +97,42 @@ class OwnerUnanswered(MailWorld):
         self.assertEqual(result.returncode, 0, result.stderr)
         current = handoff.read_text()
         removal, = re.findall(r"^- Id and time: (\S+)", current, re.MULTILINE)
+        self.assertIn("  - State change: remove State KEN-1\n", current)
+        # Refused succession can leave the named pointer and newer live work.
+        # Scripted recovery Start must select both independent suffixes.
+        result = self.command([self.scripts / "progress-log", "--operation", "Send a notice after refused succession",
+                               "--result", "delivery receipt unread", "--decision", "read receipt before retry",
+                               "--state-change", "none"], self.home, self.clocked(0))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.command([self.scripts / "progress-log", "--check-coverage", "--handoff", handoff], self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        current = handoff.read_text()
         live_state = self.command([self.scripts / "jarvis-section", handoff, "State"], self.home)
         self.assertEqual(live_state.returncode, 0, live_state.stderr)
         self.assertIn(f"log {removal}..{removal}", live_state.stdout)
-        self.assertIn("Predecessor archive:", live_state.stdout)
         self.assertNotIn("- KEN-1:", live_state.stdout)
-        archived_state = self.command([self.scripts / "jarvis-section", selected, "State"], self.home)
-        self.assertEqual(archived_state.returncode, 0, archived_state.stderr)
-        self.assertIn("- KEN-1: retry", archived_state.stdout)
-        self.assertIn("  - State change: remove State KEN-1\n", current)
+        selected = state / re.search(r"Predecessor archive: \[predecessor\]\(([^)]+)\)", live_state.stdout)[1]
+        self.assertEqual(selected, archived)
+        selected.chmod(0o444)
+        result = self.command([self.scripts / "progress-log", "--check-coverage", "--handoff", selected], self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "progress-log: coverage=valid")
+        self.assertEqual(selected.read_text(), saved)
+        result = self.command([self.scripts / "jarvis-section", selected, "State"], self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("- KEN-1: retry", result.stdout)
+        endpoint = re.search(r"log \S+\.\.(\S+)", result.stdout)[1]
+        self.assertEqual(endpoint, first)
+        rows = re.findall(r"^- Id and time: (\S+)", selected.read_text(), re.MULTILINE)
+        self.assertEqual(rows[rows.index(endpoint) + 1:], [second])
+        live_endpoint = re.search(r"log \S+\.\.(\S+)", live_state.stdout)[1]
+        self.assertEqual(live_endpoint, removal)
+        live_rows = re.findall(r"^- Id and time: (\S+)", current, re.MULTILINE)
+        covered, uncertain = live_rows
+        self.assertEqual(covered, live_endpoint)
+        self.assertIn("Send a notice after refused succession", current.split("- Id and time: " + uncertain, 1)[1])
+        self.assertNotIn("Send a notice after refused succession", selected.read_text())
+        self.assertIn("Predecessor archive:", live_state.stdout)
         self.assertEqual(self.check(offset=0), ["still waiting"])
         self.assertEqual(archived.read_text(), saved)
         index = archived.parent.joinpath("INDEX.md").read_text()

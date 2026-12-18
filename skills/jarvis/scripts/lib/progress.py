@@ -225,7 +225,8 @@ def index_ends(text):
 
 
 def ids(text):
-    return {record["id"] for record in records(text)}
+    # An interrupted write can leave a State or checkpoint reference before its record.
+    return set(re.findall(_RECORD_ID, text))
 
 
 def state_entries(lines):
@@ -302,12 +303,7 @@ def complete(record):
 
 
 def confirmed(record, home_confirmed=()):
-    """Whether a complete record has its retention confirmed.
-
-    A State change other than none was applied to State in that write; a next
-    action's tracker line was read back on its item. Other none records need
-    the session's explicit home confirmation after reconciliation.
-    """
+    """State changes and tracker readbacks carry proof from their original write."""
     return complete(record) and (record["State change"] != "none"
                                  or tracker_readback(record["Observed result and source"])
                                  or record.get("id") in home_confirmed)
