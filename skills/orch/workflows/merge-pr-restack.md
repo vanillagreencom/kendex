@@ -179,18 +179,20 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
    If this invocation opened `[CONFLICT_ROUND_ID]`, send `{"op":"reconcile-round","round_id":"[CONFLICT_ROUND_ID]"}` using the conflict round request path above. If a run is still running, wait for its terminal result and reconcile again. A reconciliation refusal or unreadable run hands back. Once all runs in that round have ended, send `{"op":"accept-result","round_id":"[CONFLICT_ROUND_ID]","outcome":"[OUTCOME]"}` using the same path and command. Require the round close to succeed before following the next step. The direct close uses the validation record without a dev receipt.
 
-3. **Push through the guarded owner.** Run each request in this step from `[MAIN_REPO_ROOT]`, the publisher's checkout, with its runtime. For a clean restack write `[WT_PATH]/tmp/restack-push-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WT_PATH]"}`. Add `"queue_only": true` for step 2's first try. Omit it after ordinary validation. Send the request:
+3. **Push through the guarded owner.** Run each request in this step from `[MAIN_REPO_ROOT]`, the publisher's checkout, with its runtime. Quote the substituted absolute executable and request paths when binding the shell commands. For a clean restack write `[WT_PATH]/tmp/restack-push-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WT_PATH]"}`. Add `"queue_only": true` for step 2's first try. Omit it after ordinary validation. Send the request:
 
    ```bash
    (cd -- "[MAIN_REPO_ROOT]" &&
-     .agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request "[WT_PATH]/tmp/restack-push-[ISSUE].json")
+     [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-push-[ISSUE].json
+   )
    ```
 
    When the conflict file stands, write `[WT_PATH]/tmp/restack-conflict-push-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WT_PATH]", "args": ["--publish-candidate", "[RESTACK_HEAD]", "[RESTACK_BASE]"]}`, then send:
 
    ```bash
    (cd -- "[MAIN_REPO_ROOT]" &&
-     .agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request "[WT_PATH]/tmp/restack-conflict-push-[ISSUE].json")
+     [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-conflict-push-[ISSUE].json
+   )
    ```
 
    - Use this request for every restack push. It reconciles the SHAs the item recorded before the restack and records the restack `validate` stage where a run applies.
@@ -213,7 +215,8 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
    ```bash
    (cd -- "[MAIN_REPO_ROOT]" &&
-     .agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request "[WT_PATH]/tmp/restack-push-retry-[ISSUE].json")
+     [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-push-retry-[ISSUE].json
+   )
    ```
 
    If a retry stays unresolved, the overseer inspects `orch-runtime state get --item [ISSUE] /push_attempt` from the common checkout. A caller that had no item record uses the same state commands with `--state-dir [GIT_DIR]/kendex-push-recovery`, where `[GIT_DIR]` is the target worktree's absolute Git directory. Verify the publisher stopped and verify the exact destination, ref and observed outcome through the trusted publication route. If the outcome remains uncertain, keep the attempt held. After independent verification, the overseer can clear the hold with `orch-runtime state set --item [ISSUE] /push_attempt null`. First pause the lane's publication work and check that the latest record still names the held ID. A held base send follows the manual route in [base-publication.md](base-publication.md#held-publication).
@@ -256,7 +259,8 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
    ```bash
    (cd -- "[MAIN_REPO_ROOT]" &&
-     .agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request "[WT_PATH]/tmp/restack-stage-[ISSUE].json")
+     [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-stage-[ISSUE].json
+   )
    ```
 
    - This request publishes nothing. Its stage write is advisory: it exits 0 whether the reply's `stage` names the run folder or reads `unrecorded`.
