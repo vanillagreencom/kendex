@@ -214,7 +214,8 @@ pub struct Marks {
     /// The caller's own account and its binding reset, on an account mark.
     pub account: String,
     pub resets: String,
-    /// `plan_ended` where the caller's own account ended.
+    /// `plan_ended` where the caller's own account ended, or `retired`
+    /// when it reached its stated end.
     pub status: String,
     /// A headroom mark where spendable credits remain below their floor.
     pub reserve_only: bool,
@@ -332,10 +333,16 @@ impl Marks {
         }
     }
 
-    /// A non-reserve headroom mark reached: the account judgement that
-    /// confirms a wall read off the screen.
+    /// The account reached its measured usage trigger. A stated retirement
+    /// alone still allows a live handoff.
+    fn reached_usage_trigger(&self) -> bool {
+        self.key == MarkKey::Reached(MarkKind::Headroom)
+            && matches!(self.own, Some((AccountState::AtTrigger, _)))
+    }
+
+    /// A non-reserve usage trigger confirms a wall read off the screen.
     fn confirms_wall(&self) -> bool {
-        self.key == MarkKey::Reached(MarkKind::Headroom) && !self.reserve_only
+        self.reached_usage_trigger() && !self.reserve_only
     }
 
     /// The reply the `marks` verb prints, for its callers outside the process.
@@ -750,6 +757,8 @@ fn judge_marks_with_reads(
         m.reserve_only = account.reserve_only;
         if account.ended {
             m.status = "plan_ended".to_owned();
+        } else if account.seat == Seat::Leaving("retired") {
+            m.status = "retired".to_owned();
         }
         return Ok(m);
     }
@@ -1763,7 +1772,7 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     if verdict == Verdict::Live
         && !working
         && let Some(m) = marks()
-        && m.key == MarkKey::Reached(MarkKind::Headroom)
+        && m.reached_usage_trigger()
         && m.value == "0"
     {
         if m.reserve_only {
@@ -4342,6 +4351,143 @@ mod tests {
     use super::*;
     use crate::state::Record;
 
+    #[test]
+    fn a_relayed_usage_banner_needs_a_measured_wall_even_at_retirement() {
+        use agent_runtime::host::{Pane, PaneFields, Server};
+        use agent_runtime::settings::Roots;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let document = json!({"controller": {"server": 1, "pane": "%3", "harness": "claude"}});
+        let fleet =
+            FleetState::view(&root.join("fleet.json"), document.as_object().unwrap()).unwrap();
+        let settings = crate::settings::load(
+            &Roots {
+                project: root.clone(),
+                common: root.clone(),
+            },
+            &[],
+            &crate::settings::Flags {
+                state_dir: Some(root.clone()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let mut watch = settings.watch.get().unwrap();
+        watch.dead_passes = 2;
+        let pane = |_: &[PathBuf], _, _, _: &str| {
+            Reading::Live(PaneState::Running(PaneFields {
+                pane: Pane {
+                    server: Server {
+                        socket: root.join("tmux"),
+                        pid: 1,
+                        start: 10,
+                    },
+                    id: "%3".to_owned(),
+                    window: "@1".to_owned(),
+                    session: "fleet".to_owned(),
+                },
+                pid: 2,
+                command: "claude".to_owned(),
+            }))
+        };
+        let readers = LaneReaders {
+            pane: &pane,
+            foreground: &|_, _, _| ProcessReading::HarnessUp,
+            capture: &|_| Ok("You've hit your session limit · resets 6pm (UTC)\n❯ \n".to_owned()),
+            ..LaneReaders::kernel()
+        };
+        for (state, seat, value, reserve_only, walled) in [
+            (
+                AccountState::HasRoom,
+                Seat::Leaving("retired"),
+                "80",
+                false,
+                false,
+            ),
+            // A credit-backed account can have room at zero plan headroom.
+            (
+                AccountState::HasRoom,
+                Seat::Leaving("retired"),
+                "0",
+                false,
+                false,
+            ),
+            (
+                AccountState::Unreadable,
+                Seat::Leaving("retired"),
+                "unreadable",
+                false,
+                false,
+            ),
+            (
+                AccountState::AtTrigger,
+                Seat::Leaving("retired"),
+                "4",
+                false,
+                true,
+            ),
+            (AccountState::AtTrigger, Seat::NoRoom, "4", false, true),
+            (
+                AccountState::AtTrigger,
+                Seat::Leaving("plan_ended"),
+                "0",
+                false,
+                true,
+            ),
+            (AccountState::AtTrigger, Seat::NoRoom, "4", true, false),
+        ] {
+            let mut marks = Marks::new(MarkKey::Reached(MarkKind::Headroom), Succession::On);
+            marks.own = Some((state, seat));
+            marks.reserve_only = reserve_only;
+            marks.value = value.to_owned();
+            marks.mark = "5".to_owned();
+            let judges = Judges {
+                scripts: root.clone(),
+                marks: &|_, _| Ok(marks.clone()),
+                walk: &|_| panic!("first pane wall observation or a live mark asks no transfer"),
+                relaunch: &|_| panic!("there is no walled lane"),
+                memory: &|_| Reading::Live(None),
+            };
+            let pass = Pass {
+                fleet: &fleet,
+                readers: &readers,
+                judges: &judges,
+                baseline: &Baseline::default(),
+                settings: &watch,
+                succession: Succession::On,
+                preference: None,
+                now: 20,
+                transfer: &|_| {
+                    panic!("first pane wall observation or a live mark asks no transfer")
+                },
+                context_record: None,
+                alert: &|_, _| Ok(()),
+                server: None,
+            };
+            let slot = Slot::new();
+            let out = observe(&pass, &slot);
+            assert!(out.failed.is_none(), "{out:?}");
+            let verdict = slot.read().unwrap().verdict;
+            if walled {
+                assert!(
+                    matches!(
+                        verdict,
+                        Verdict::Walled {
+                            source: Source::Pane,
+                            kind: WallKind::Usage,
+                            ..
+                        }
+                    ),
+                    "{marks:?}: {verdict:?}"
+                );
+            } else {
+                assert_eq!(verdict, Verdict::Live, "{marks:?}");
+                assert!(out.events.iter().any(|event| matches!(event, Event::OverseerMark { kind, .. } if kind == "headroom")), "{marks:?}: {out:?}");
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     #[allow(
@@ -4581,6 +4727,14 @@ exit 1
             (Harness::Claude, room.clone(), at_mark, 600, None, None),
             (Harness::Claude, room.clone(), at_mark, 0, Some(30), None),
             (Harness::Claude, room.clone(), leaving, 600, Some(30), None),
+            (
+                Harness::Claude,
+                room.clone(),
+                Some((AccountState::HasRoom, Seat::Leaving("retired"))),
+                600,
+                Some(30),
+                None,
+            ),
             (Harness::Claude, room.clone(), unread, 600, Some(30), None),
             (
                 Harness::Claude,

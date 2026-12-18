@@ -460,6 +460,7 @@ pub struct Routes {
 /// and the succession that clears it.
 pub struct Reached {
     pub kind: agent_runtime::controller::views::MarkKind,
+    pub retiring: bool,
     pub value: String,
     pub mark: String,
     pub window: String,
@@ -743,6 +744,7 @@ impl Said {
             Said::ControllerMark(reached) => {
                 let Reached {
                     kind,
+                    retiring,
                     value,
                     mark,
                     window,
@@ -756,6 +758,9 @@ impl Said {
                 ),
                 (agent_runtime::controller::views::MarkKind::Context, None) => format!(
                     "this overseer requires handoff under the shared context rule at {value} tokens used. Handoff is required at {cap} tokens used, or strictly past {mark} percent of the printed window ({window} tokens). Succeed this session yourself at the next safe point. Context is reported at every tool call and turn end; the watch reports account triggers.\n{instruction}"
+                ),
+                (agent_runtime::controller::views::MarkKind::Headroom, _) if *retiring => format!(
+                    "The account this overseer runs on has reached its stated UTC retire date. Succeed this session yourself at the next safe point, with a fresh handoff.\n{instruction}"
                 ),
                 (agent_runtime::controller::views::MarkKind::Headroom, _) => format!(
                     "The orch runtime reads the account this overseer runs its credential out of as having {value} percent headroom left, at or below the AGENT_RUNTIME_CONTROLLER_HEADROOM_PCT mark of {mark}. Succeed this session yourself: a walled overseer runs no turn at all, so it reads no mail, handles no event and cannot hand over once the wall lands.\n{instruction}"

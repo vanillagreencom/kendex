@@ -489,16 +489,17 @@ impl AccountRow {
     }
 
     /// The word a controller on the account leaves it by on `today`: the
-    /// owner's exclusion, a confirmed plan end, or a stated end that has
-    /// come. A reservation does not turn out a controller already on it.
+    /// confirmed plan end, a stated end that has come, or the owner's
+    /// exclusion, in that order. A reservation does not turn out a
+    /// controller already on it.
     pub fn leaving(&self, today: &str) -> Option<&'static str> {
-        if self.excluded {
-            Some("excluded")
-        } else if self.plan_ended() {
+        if self.plan_ended() {
             Some(PLAN_ENDED)
         } else if matches!(self.stated(true), Word::Retired { date, .. } if date.as_str() <= today)
         {
             Some("retired")
+        } else if self.excluded {
+            Some("excluded")
         } else {
             None
         }
