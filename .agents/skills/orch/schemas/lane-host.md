@@ -59,6 +59,7 @@ Each key, its values, and what the runtime does with it:
 - `admission`: optional, `verb` only. Its `create` accepts `--admission`, its `admit` binds a harness start to that handoff, and its `ownership` and `close --if-unstarted` use the same sandbox generation. The provider also declares `preserve-branch=verb`. Upgrade each Kendex consumer before its provider advertises `admission=verb`. Older consumers refuse capability keys they do not recognize.
 - `session-rows`: optional, `verb` only. It selects `cat --session-rows` when the runtime reads a lane's session rows.
 - `worktree-status`: optional, `verb` only. It selects `status --worktree` when the runtime needs to prove the root of a running lane.
+- `status-activity`: optional, `verb` only. It permits `status --activity` for the overseer’s lane status read.
 
 ## Provider protocol
 
@@ -148,6 +149,7 @@ Each verb, its arguments, and its answer:
   - An item the host holds nothing of answers `exited`.
   - Exit `75` with `status-unowned item=ID` on stderr is a host whose sandbox for the item is not the lane's own.
   - With `--worktree`, `running` is followed by one line holding the absolute root proved by the running attempt. `exited` carries no root. If the provider cannot prove a root for a running attempt, it exits nonzero.
+  - With the negotiated `--activity` option, `running` may be followed by `last_activity=SECONDS` (unsigned integer Unix epoch seconds), or `last_activity=unknown`. An omitted or unreadable activity field reads as unknown. `exited` carries no activity. Providers without the capability continue to answer the original process word. `--activity` and `--worktree` are mutually exclusive. Pi, Copilot and `status=none` have unknown activity.
 - `stop --item ID --harness claude|codex|pi|copilot`.
   - Ends the named harness's processes of the item's lane and prints `stopped item=ID processes=COUNT`; `processes=0` where none ran.
   - Leaves the item worktree's validation runs running.

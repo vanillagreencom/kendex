@@ -180,6 +180,7 @@ pub struct Capabilities {
     pub session_rows: bool,
     /// The provider can prove a running worker's worktree on `status`.
     pub worktree_status: bool,
+    pub status_activity: bool,
     /// The provider can preserve the item branch in a full close.
     pub preserve_branch: bool,
     /// The provider binds a harness start and guarded close to a sandbox generation.
@@ -278,7 +279,7 @@ impl Capabilities {
             let (key, value) = field.split_once('=').unwrap_or((field, ""));
             let allowed = match key {
                 "peer-mail" | "validate" | "session-rows" | "worktree-status"
-                | "preserve-branch" | "admission" => value == "verb",
+                | "preserve-branch" | "admission" | "status-activity" => value == "verb",
                 _ => CAPABILITY_SETS
                     .iter()
                     .find(|(k, _)| *k == key)
@@ -339,6 +340,7 @@ impl Capabilities {
             },
             session_rows: of("session-rows") == "verb",
             worktree_status: of("worktree-status") == "verb",
+            status_activity: of("status-activity") == "verb",
             preserve_branch: of("preserve-branch") == "verb",
             admission: of("admission") == "verb",
         })
@@ -1044,20 +1046,46 @@ pub enum HostStatus {
 /// exit 0; any other
 /// answer is a failed read, never an exit (`schemas/lane-host.md` § Provider protocol).
 pub fn status(scripts: &Path, host: &str, item: &str, harness: &str) -> Result<HostStatus, String> {
+    status_read(scripts, host, item, harness, false).map(|(status, _)| status)
+}
+
+/// Request the optional activity line only from a provider that declares it.
+/// A failed advisory reading does not change the process status.
+pub(super) fn status_read(
+    scripts: &Path,
+    host: &str,
+    item: &str,
+    harness: &str,
+    activity: bool,
+) -> Result<(HostStatus, Option<u64>), String> {
     let unread = |cause: String| format!("harness-probe-failed item={item} {cause}");
-    let out = lane_host(
-        scripts,
-        host,
-        &["status", "--item", item, "--harness", harness],
-    )
-    .map_err(&unread)?;
+    let mut args = vec!["status", "--item", item, "--harness", harness];
+    if activity {
+        args.push("--activity");
+    }
+    let out = lane_host(scripts, host, &args).map_err(&unread)?;
     if !out.status.success() {
         return Err(unread(cause_of("status", &out)));
     }
-    match host::stdout_text(&out).as_str() {
-        "running" => Ok(HostStatus::Running),
-        "exited" => Ok(HostStatus::Exited),
-        other => Err(unread(format!("status answer={other}"))),
+    let answer = host::stdout_text(&out);
+    decode_status(&answer, activity).ok_or_else(|| unread(format!("status answer={answer}")))
+}
+
+fn decode_status(answer: &str, activity: bool) -> Option<(HostStatus, Option<u64>)> {
+    let (word, reading) = if activity {
+        answer.split_once('\n').unwrap_or((answer, ""))
+    } else {
+        (answer, "")
+    };
+    match word {
+        "running" => Some((
+            HostStatus::Running,
+            reading
+                .strip_prefix("last_activity=")
+                .and_then(|epoch| epoch.parse().ok()),
+        )),
+        "exited" => Some((HostStatus::Exited, None)),
+        _ => None,
     }
 }
 
@@ -5203,6 +5231,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn status_activity_is_advisory_and_legacy_status_stays_exact() {
+        for (answer, negotiated, expected) in [
+            ("running", false, Some((HostStatus::Running, None))),
+            (
+                "running\nlast_activity=42",
+                true,
+                Some((HostStatus::Running, Some(42))),
+            ),
+            ("running\nlast_activity=42", false, None),
+            ("running", true, Some((HostStatus::Running, None))),
+            (
+                "running\nlast_activity=unknown",
+                true,
+                Some((HostStatus::Running, None)),
+            ),
+            (
+                "running\nlast_activity=-1",
+                true,
+                Some((HostStatus::Running, None)),
+            ),
+            ("exited", true, Some((HostStatus::Exited, None))),
+            ("invalid\nlast_activity=42", true, None),
+        ] {
+            assert_eq!(decode_status(answer, negotiated), expected, "{answer}");
+        }
+    }
+
     /// The capability line read whole: every key once, each value in its
     /// set; a line short of any key (`pane` among them), with a key outside
     /// the sets, a key twice, a value outside its key's set or a second
@@ -5224,6 +5280,7 @@ mod tests {
                 validate: UnitKind::None,
                 session_rows: false,
                 worktree_status: false,
+                status_activity: false,
                 preserve_branch: false,
                 admission: false,
             })

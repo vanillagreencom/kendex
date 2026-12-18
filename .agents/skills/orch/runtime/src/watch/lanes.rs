@@ -743,6 +743,7 @@ fn identity_word(identity: Option<&Identity>) -> String {
 /// asked.
 pub(super) struct HostRead {
     status: Option<Result<HostStatus, String>>,
+    last_activity: Option<u64>,
     screen: Option<Result<String, String>>,
     rows: Option<Result<Reading<rows::Row>, String>>,
 }
@@ -751,19 +752,33 @@ impl HostRead {
     fn failed(cause: String) -> Self {
         Self {
             status: Some(Err(cause)),
+            last_activity: None,
             screen: None,
             rows: None,
         }
     }
 
-    pub(super) fn of(scripts: &Path, lane: &Lane, caps: Capabilities) -> HostRead {
+    pub(super) fn of(scripts: &Path, lane: &Lane, caps: Capabilities, activity: bool) -> HostRead {
+        let mut last_activity = None;
         let status = match (caps.status, lane.harness.as_deref()) {
-            (Status::Verb, Some(harness)) => Some(hosted::status(
-                scripts,
-                hosted::host_of(lane),
-                &lane.item,
-                harness,
-            )),
+            (Status::Verb, Some(harness)) => Some(
+                hosted::status_read(
+                    scripts,
+                    hosted::host_of(lane),
+                    &lane.item,
+                    harness,
+                    activity
+                        && caps.status_activity
+                        && matches!(
+                            Harness::parse(harness),
+                            Some(Harness::Claude | Harness::Codex)
+                        ),
+                )
+                .map(|(status, activity)| {
+                    last_activity = activity;
+                    status
+                }),
+            ),
             (Status::Verb, None) | (Status::Pane | Status::Task | Status::None, _) => None,
         };
         let screen = match (caps.pane, &status) {
@@ -789,6 +804,7 @@ impl HostRead {
         };
         HostRead {
             status,
+            last_activity,
             screen,
             rows,
         }
@@ -1218,10 +1234,11 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
         Ok(caps) if caps.status == Status::None => {
             (HostRead::failed("status-none".to_owned()), Some(caps.files))
         }
-        Ok(caps) => (HostRead::of(&scripts, lane, caps), Some(caps.files)),
+        Ok(caps) => (HostRead::of(&scripts, lane, caps, true), Some(caps.files)),
     };
     let readers = Readers::kernel();
     let sockets = fleet.tmux_sockets(path, crate::effects::fleet_reach(settings)?.socket)?;
+    let last_activity = host.last_activity;
     let observed = read_lane(lane, &readers, &sockets, host, None, &scripts);
     let mut said = Produced::default();
     let (counters, doc, _) = lane_state(
@@ -1250,6 +1267,7 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
         "stage_start": stage_start,
         "post_pr_stop": stop_fact(&doc, since),
         "counts_cause": said.failed,
+        "last_activity": last_activity,
     });
     let state = serde_json::to_value(&observed.state).unwrap_or_default();
     if let (Value::Object(reply), Value::Object(state)) = (&mut reply, state) {
@@ -1300,7 +1318,7 @@ pub(super) fn judge_with_capabilities(
     let scripts = super::overseer::scripts_dir(&settings.roots.project);
     let host = match capabilities(&scripts) {
         Err(cause) => HostRead::failed(cause),
-        Ok(caps) => HostRead::of(&scripts, lane, caps),
+        Ok(caps) => HostRead::of(&scripts, lane, caps, false),
     };
     let readers = Readers::kernel();
     let sockets = agent_runtime::effects::fleet_sockets(
@@ -1607,7 +1625,7 @@ pub(super) fn observe_with_runner(
             let mut host = match hosts.of(lane) {
                 // This kind has no harness for this duty to judge.
                 Ok(caps) if caps.status == Status::None => return None,
-                Ok(caps) => HostRead::of(pass.scripts, lane, caps),
+                Ok(caps) => HostRead::of(pass.scripts, lane, caps, false),
                 Err(cause) => HostRead::failed(cause),
             };
             if lane.status == LaneStatus::Running

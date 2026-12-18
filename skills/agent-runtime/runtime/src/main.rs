@@ -3780,10 +3780,13 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
         } => {
             let h = Harness::named(&name)?;
             Ok(match session::fixed_id_file(h, &home, &cwd, &id) {
-                Reading::Live(file) => serde_json::json!({"reading": "live", "file": file}),
-                Reading::Gone => serde_json::json!({"reading": "gone"}),
+                Reading::Live(file) => serde_json::json!({
+                    "reading": "live", "file": file,
+                    "last_activity": session::last_activity(h, &home, &cwd, &id, &file),
+                }),
+                Reading::Gone => serde_json::json!({"reading": "gone", "last_activity": null}),
                 Reading::Unreadable { cause } => {
-                    serde_json::json!({"reading": "unreadable", "cause": cause})
+                    serde_json::json!({"reading": "unreadable", "cause": cause, "last_activity": null})
                 }
             })
         }

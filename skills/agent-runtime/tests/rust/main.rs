@@ -5198,6 +5198,90 @@ fn session_file_finds_the_rollout_by_its_id_and_answers_three_valued() {
     assert_eq!(reply["refusal"]["key"], "harness-unknown", "{reply}");
 }
 
+#[test]
+fn session_file_reports_newest_associated_transcript_or_unknown() {
+    use std::fs::{self, File, FileTimes};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let plant = |path: PathBuf, text: &str, seconds| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        File::open(&path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+            .unwrap();
+    };
+    let ask = |harness: &str| {
+        let out = Command::new(binary())
+            .args(["session-file", "--harness", harness, "--home"])
+            .arg(root.join(harness))
+            .args(["--cwd", "/w", "--id", "own"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out);
+        let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["result"]["reading"], "live", "{reply}");
+        reply["result"]["last_activity"].clone()
+    };
+
+    // Claude's measured layout places agents in the lead's subagents
+    // directory. A newer foreign lead and sidecar must not win.
+    let claude = root.join("claude/projects/-w");
+    plant(claude.join("own.jsonl"), "{}", 100);
+    assert_eq!(ask("claude"), 100);
+    plant(claude.join("own/subagents/agent-a.jsonl"), "{}", 200);
+    plant(claude.join("own/subagents/agent-a.meta.json"), "{}", 900);
+    plant(claude.join("other/subagents/agent-b.jsonl"), "{}", 800);
+    assert_eq!(ask("claude"), 200);
+    plant(claude.join("own.jsonl"), "{}", 300);
+    assert_eq!(ask("claude"), 300);
+
+    // The measured Codex parent_thread_id relation is transitive, regardless
+    // of cwd or day. Exercise the relation with a synthetic grandchild.
+    let codex = root.join("codex/sessions/2026/09");
+    for (day, id, parent, cwd, seconds) in [
+        ("27", "own", None, "/w", 100),
+        ("27", "child", Some("own"), "/elsewhere", 200),
+        ("28", "grandchild", Some("child"), "/another", 300),
+        ("28", "foreign", None, "/w", 800),
+        ("28", "foreign-child", Some("foreign"), "/w", 900),
+    ] {
+        let source = if parent.is_some() {
+            serde_json::json!({"subagent": {}})
+        } else {
+            serde_json::json!("cli")
+        };
+        let mut row = serde_json::json!({"type":"session_meta","payload":{
+            "id":id, "cwd":cwd, "parent_thread_id":parent, "source":source
+        }});
+        // Older lead metadata may omit source. An explicit null parent
+        // still establishes the lead's ancestry.
+        if id == "own" {
+            row["payload"].as_object_mut().unwrap().remove("source");
+        }
+        plant(
+            codex.join(day).join(format!("rollout-stamp-{id}.jsonl")),
+            &row.to_string(),
+            seconds,
+        );
+    }
+    assert_eq!(ask("codex"), 300);
+    plant(codex.join("28/rollout-stamp-unclassified.jsonl"), "{}", 400);
+    assert!(ask("codex").is_null());
+
+    plant(root.join("pi/sessions/--w--/stamp_own.jsonl"), "{}", 100);
+    plant(
+        root.join("copilot/session-state/own/workspace.yaml"),
+        "id: own",
+        100,
+    );
+    for harness in ["pi", "copilot"] {
+        assert!(ask(harness).is_null());
+    }
+}
+
 /// `rows verdict --kind KIND --file FILE`'s exit and reply, with `stdin`
 /// piped in where given.
 fn rows_verdict(
