@@ -308,13 +308,9 @@ def confirmed(record, home_confirmed=()):
     action's tracker line was read back on its item. Other none records need
     the session's explicit home confirmation after reconciliation.
     """
-    if not complete(record):
-        return False
-    change = record["State change"]
-    if change != "none":
-        return True
-    return (tracker_readback(record["Observed result and source"])
-            or record.get("id") in home_confirmed)
+    return complete(record) and (record["State change"] != "none"
+                                 or tracker_readback(record["Observed result and source"])
+                                 or record.get("id") in home_confirmed)
 
 
 def checkpoint_index(lines):
@@ -330,40 +326,39 @@ def checkpoint_index(lines):
     return found[0] if found else None
 
 
-def set_checkpoint(lines, identity, stamp, logged, sessions=(), home_confirmed=()):
-    """Point State's Checkpoint line at record identity, written at stamp, after the confirmed records in logged.
+def saved_coverage(held, logged):
+    """The declared range, live ids, proven prefix endpoint and validity."""
+    span = held.partition("log ")[2].strip()
+    match = re.fullmatch(r"(" + _RECORD_ID + r")\.\.(" + _RECORD_ID + r")", span)
+    named = match.groups() if match else ()
+    known = [record["id"] for record in logged]
+    covered = None
+    if named and all(known.count(identity) == 1 for identity in named):
+        start, end = map(known.index, named)
+        if start <= end:
+            gap = next((at for at, record in enumerate(logged[:end + 1]) if not complete(record)), end + 1)
+            covered = known[gap - 1] if gap > start else None
+    return named, known, covered, span == "none" or bool(named and covered == named[-1])
 
-    logged holds the records before this write. With no new identity, only
-    logged records are eligible. Only live ids carry prior coverage forward.
-    The first unconfirmed record stops coverage, including after reconciliation
-    with the explicitly confirmed home ids.
-    The line keeps its session unless
-    sessions, the identities of the entry this record set, are given and it
-    names none of them. A missing line is added at the end of State.
-    """
+
+def set_checkpoint(lines, identity, stamp, logged, sessions=(), home_confirmed=()):
+    """Advance the proven prefix after validating saved coverage."""
     index = checkpoint_index(lines)
     held = lines[index] if index is not None else ""
-    named = re.findall(_RECORD_ID, held)
-    known = [record["id"] for record in logged]
-    last_covered = named[-1] if named and named[-1] in known else None
-    prior = last_covered
-    if prior:
-        gap = next((at for at, record in enumerate(logged[:known.index(prior) + 1]) if not complete(record)), None)
-        if gap is not None:
-            last_covered = known[gap - 1] if gap else None
+    named, known, last_covered, valid = saved_coverage(held, logged)
     after = logged[known.index(last_covered) + 1:] if last_covered else logged
     unconfirmed = next((at for at, record in enumerate(after) if not confirmed(record, home_confirmed)), None)
     if unconfirmed is None:
         covered_to = identity or (known[-1] if known else None)
     else:
         covered_to = after[unconfirmed - 1]["id"] if unconfirmed else last_covered
-    if identity is None and covered_to == prior:
+    if identity is None and covered_to == last_covered and (valid or index is None):
         return lines
-    if last_covered != prior:
+    if not valid and index is not None and (identity is None or named and named[-1] in known):
         checked = re.search(r"\bchecked ([^;]+);", held)
         stamp = checked[1] if checked else UNREAD
     first = known[0] if known else identity
-    if named and named[0] in known and (covered_to not in known or known.index(named[0]) <= known.index(covered_to)):
+    if last_covered:
         first = named[0]
     session = checkpoint_session(held)
     if sessions and session not in sessions:

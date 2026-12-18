@@ -62,17 +62,21 @@ class OwnerUnanswered(MailWorld):
         handoff = state / "handoff.md"
         empty = "## State\n\nCheckpoint: checked 2000-01-01; session control; log none\n\n## Progress log\n\n"
         handoff.write_text(empty)
+        result = self.command([self.scripts / "progress-log", "--operation", "Retain work KEN-1",
+                               "--result", "next action in State", "--decision", "retry",
+                               "--state-change", "set State KEN-1 retry"], self.home, self.clocked(0))
+        self.assertEqual(result.returncode, 0, result.stderr)
         for ref in (answered, unanswered):
             result = self.command([self.scripts / "progress-log", "--operation", "Read " + ref,
                                    "--result", "Mailbox retained " + ref, "--decision", "Retain request",
                                    "--state-change", "none"], self.home, self.clocked(0))
             self.assertEqual(result.returncode, 0, result.stderr)
         before = handoff.read_text()
-        first, second = re.findall(r"^- Id and time: (\S+)", before, re.MULTILINE)
+        initial, first, second = re.findall(r"^- Id and time: (\S+)", before, re.MULTILINE)
         result = self.command([self.scripts / "progress-log", "--confirm-home", first], self.home, self.clocked(0))
         self.assertEqual(result.returncode, 0, result.stderr)
         saved = handoff.read_text()
-        self.assertIn(f"session control; log {first}..{first}\n", saved)
+        self.assertIn(f"session control; log {initial}..{first}\n", saved)
         self.assertEqual(saved.split("## Progress log\n", 1)[1], before.split("## Progress log\n", 1)[1])
         self.assertEqual(self.check(offset=0), ["still waiting"])
         archived = state / "archive/predecessor.md"
@@ -81,7 +85,7 @@ class OwnerUnanswered(MailWorld):
         result = self.command([self.scripts / "progress-log", "--archived", archived], self.home, self.clocked(0))
         self.assertEqual(result.returncode, 0, result.stderr)
         live = saved.split("## Progress log\n", 1)[0].replace(
-            f"log {first}..{first}\n", "log none\nPredecessor archive: [predecessor](archive/predecessor.md)\n")
+            f"log {initial}..{first}\n", "log none\nPredecessor archive: [predecessor](archive/predecessor.md)\n")
         handoff.write_text(live + "## Progress log\n\n")
         # Scripted Start follows the pointer in the actual State reader and
         # selects the archive's own checkpoint, rather than the live range.
@@ -89,6 +93,11 @@ class OwnerUnanswered(MailWorld):
         self.assertEqual(result.returncode, 0, result.stderr)
         selected = state / re.search(r"Predecessor archive: \[predecessor\]\(([^)]+)\)", result.stdout)[1]
         self.assertEqual(selected, archived)
+        selected.chmod(0o444)
+        result = self.command([self.scripts / "progress-log", "--check-coverage", "--handoff", selected], self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "progress-log: coverage=valid")
+        self.assertEqual(selected.read_text(), saved)
         result = self.command([self.scripts / "jarvis-section", selected, "State"], self.home)
         self.assertEqual(result.returncode, 0, result.stderr)
         endpoint = re.search(r"log \S+\.\.(\S+)", result.stdout)[1]
@@ -99,11 +108,21 @@ class OwnerUnanswered(MailWorld):
         result = self.command([self.scripts / "progress-log", "--confirm-home", second], self.home, self.clocked(0))
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(handoff.read_text(), live + "## Progress log\n\n")
-        result = self.command([self.scripts / "progress-log", "--operation", "Start a new session",
-                               "--result", "read checkpoint", "--decision", "keep live work",
-                               "--state-change", "none"], self.home, self.clocked(0))
+        result = self.command([self.scripts / "progress-log", "--operation", "Start reconciles KEN-1",
+                               "--result", "tracker retains next action", "--decision", "remove local entry",
+                               "--state-change", "remove State KEN-1"], self.home, self.clocked(0))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(handoff.read_text().startswith(live))
+        current = handoff.read_text()
+        removal, = re.findall(r"^- Id and time: (\S+)", current, re.MULTILINE)
+        live_state = self.command([self.scripts / "jarvis-section", handoff, "State"], self.home)
+        self.assertEqual(live_state.returncode, 0, live_state.stderr)
+        self.assertIn(f"log {removal}..{removal}", live_state.stdout)
+        self.assertIn("Predecessor archive:", live_state.stdout)
+        self.assertNotIn("- KEN-1:", live_state.stdout)
+        archived_state = self.command([self.scripts / "jarvis-section", selected, "State"], self.home)
+        self.assertEqual(archived_state.returncode, 0, archived_state.stderr)
+        self.assertIn("- KEN-1: retry", archived_state.stdout)
+        self.assertIn("  - State change: remove State KEN-1\n", current)
         self.assertEqual(self.check(offset=0), ["still waiting"])
         self.assertEqual(archived.read_text(), saved)
         index = archived.parent.joinpath("INDEX.md").read_text()

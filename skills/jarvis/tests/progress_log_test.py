@@ -1309,9 +1309,49 @@ class ProgressLog(ProgressLogCommands):
         for text in (held, re.sub(r"^Checkpoint: .*\n", "", held, flags=re.MULTILINE)):
             with self.subTest(checkpoint="Checkpoint:" in text):
                 self.handoff.write_text(text)
+                result = self.progress("--check-coverage")
+                self.assertEqual(result.returncode, 0 if "Checkpoint:" in text else 1, result.stderr)
+                self.assertEqual(self.handoff.read_text(), text)
                 result = self.progress("--confirm-home", second)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.handoff.read_text(), text)
+        legacy = held.replace("log none", "log earlier")
+        self.handoff.write_text(legacy)
+        result = self.progress("--check-coverage")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout.strip(), "progress-log: coverage=invalid")
+        self.assertEqual(self.handoff.read_text(), legacy)
+        # A State write can install a checkpoint before its terminal record
+        # header reaches disk. The missing endpoint cannot retain earlier
+        # explicit confirmations when their proof was only that range.
+        self.handoff.write_text(held)
+        first = records(held)[0]["id"]
+        result = self.progress("--confirm-home", first, second)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        saved_at = "2026-10-18T23:05:03Z"
+        self.executable("date", "#!/bin/sh\necho " + saved_at + "\n")
+        result = self.log(dict(FIELDS, **{"--state-change": "set State wake=mail wait"}))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        saved = self.handoff.read_text()
+        missing = records(saved)[-1]["id"]
+        self.handoff.write_text(saved.split("- Id and time: " + missing, 1)[0] + "- Id and ti")
+        self.executable("date", "#!/bin/sh\necho 2026-10-18T23:05:04Z\n")
+        result = self.log()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        saved = self.handoff.read_text()
+        later = records(saved)[-1]["id"]
+        for ids in ([], [later]):
+            with self.subTest(ids=ids):
+                self.handoff.write_text(saved)
+                result = self.progress("--check-coverage")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout.strip(), "progress-log: coverage=invalid")
+                self.assertEqual(self.handoff.read_text(), saved)
+                result = self.progress("--confirm-home", *ids)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.handoff.read_text(), saved.replace(
+                    f"log {first}..{missing}\n", "log none\n"))
+                self.assertIn(f"Checkpoint: checked {saved_at};", self.handoff.read_text())
 
     def test_torn_record_survives_confirmation_and_append(self):
         for change, cut in (("none", "header"), ("none", "timestamp"), ("none", "partial header"),
@@ -1335,8 +1375,20 @@ class ProgressLog(ProgressLogCommands):
                 torn = text[:end]
                 self.handoff.write_text(torn)
                 checkpoint = f"Checkpoint: checked {STAMP}; session control; log {first}..{first}\n"
+                result = self.progress("--check-coverage")
+                self.assertEqual(result.returncode, 1 if cut == "state" else 0, result.stderr)
+                self.assertEqual(self.handoff.read_text(), torn)
+                if cut == "state":
+                    archived = self.handoff.parent / "archive/invalid.md"
+                    archived.parent.mkdir(exist_ok=True)
+                    archived.write_text(torn)
+                    archived.chmod(0o444)
+                    result = self.progress("--check-coverage", "--handoff", str(archived))
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(archived.read_text(), torn)
                 self.executable("date", "#!/bin/sh\necho 2026-10-19T01:00:00Z\n")
-                result = self.progress("--confirm-home", first, *([] if cut == "partial header" else [second]))
+                ids = [] if cut == "state" else [first] if cut == "partial header" else [first, second]
+                result = self.progress("--confirm-home", *ids)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(checkpoint, self.handoff.read_text())
                 self.assertEqual(self.handoff.read_text().split("## Progress log\n", 1)[1],
