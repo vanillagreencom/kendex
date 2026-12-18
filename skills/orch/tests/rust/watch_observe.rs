@@ -1846,6 +1846,7 @@ fn a_long_lane_is_reported_once_per_age_interval_with_its_records_counts() {
     let first = driver.pass(&state);
     let status = support::reply(&fleet.runner.run(&["lane", "status", "--item", "KEN-9"]));
     for (field, value) in [
+        ("review_rounds", "4"),
         ("review_rounds_with_findings", "1"),
         ("review_rounds_without_findings", "2"),
         ("review_round_coverage", "incomplete"),
@@ -1856,7 +1857,7 @@ fn a_long_lane_is_reported_once_per_age_interval_with_its_records_counts() {
     assert_eq!(
         long(&first),
         vec![
-            "EVENT lane-long KEN-9 age=12601 review_rounds=5 fix_receipts=3 validation_runs=4 restacks=4 repeated_class_rounds=1 review_rounds_with_findings=1 review_rounds_without_findings=2 review_round_coverage=incomplete stage=dev round 1",
+            "EVENT lane-long KEN-9 age=12601 review_rounds=4 fix_receipts=3 validation_runs=4 restacks=4 repeated_class_rounds=1 review_rounds_with_findings=1 review_rounds_without_findings=2 review_round_coverage=incomplete stage=dev round 1",
             "EVENT lane-long KEN-10 age=12601 review_rounds=unread fix_receipts=unread validation_runs=unread restacks=unread repeated_class_rounds=unread review_rounds_with_findings=unread review_rounds_without_findings=unread review_round_coverage=unread stage=parked",
         ]
     );
@@ -1871,7 +1872,7 @@ fn a_long_lane_is_reported_once_per_age_interval_with_its_records_counts() {
     assert_eq!(
         long(&third),
         vec![
-            "EVENT lane-long KEN-9 age=25200 review_rounds=5 fix_receipts=3 validation_runs=4 restacks=4 repeated_class_rounds=1 review_rounds_with_findings=1 review_rounds_without_findings=2 review_round_coverage=incomplete stage=dev round 1",
+            "EVENT lane-long KEN-9 age=25200 review_rounds=4 fix_receipts=3 validation_runs=4 restacks=4 repeated_class_rounds=1 review_rounds_with_findings=1 review_rounds_without_findings=2 review_round_coverage=incomplete stage=dev round 1",
             "EVENT lane-long KEN-10 age=25200 review_rounds=unread fix_receipts=unread validation_runs=unread restacks=unread repeated_class_rounds=unread review_rounds_with_findings=unread review_rounds_without_findings=unread review_round_coverage=unread stage=parked",
         ]
     );
@@ -1879,6 +1880,41 @@ fn a_long_lane_is_reported_once_per_age_interval_with_its_records_counts() {
         driver.baseline.get("lane-long", "KEN-9"),
         Some(format!("{launched}|2").as_str())
     );
+    let mut complete: Value = serde_json::from_str(COUNTS_STATE).unwrap();
+    complete["stages"][4]["review_completion"] = json!({"finding_count": 1});
+    complete["stages"].as_array_mut().unwrap().extend([
+        json!({"kind":"review","review_completion":{"finding_count":1}}),
+        json!({"kind":"review","review_completion":{"finding_count":1}}),
+    ]);
+    let mut legacy = complete.clone();
+    legacy.as_object_mut().unwrap().remove("stages");
+    for (interval, history, rounds, positive, quiet, coverage) in [
+        (3, complete, "6", "4", "2", "complete"),
+        (4, legacy, "5", "unread", "unread", "incomplete"),
+    ] {
+        std::fs::write(support::item_record(&tmp, "KEN-9"), history.to_string()).unwrap();
+        driver.now = launched + interval * 12_600;
+        let produced = driver.pass(&state);
+        let status = support::reply(&fleet.runner.run(&["lane", "status", "--item", "KEN-9"]));
+        let lines = long(&produced);
+        let line = lines
+            .iter()
+            .find(|line| line.starts_with("EVENT lane-long KEN-9 "))
+            .unwrap();
+        for (field, value) in [
+            ("review_rounds", rounds),
+            ("review_rounds_with_findings", positive),
+            ("review_rounds_without_findings", quiet),
+            ("review_round_coverage", coverage),
+        ] {
+            assert_eq!(status["result"][field], value, "{status}");
+            let expected = format!("{field}={value}");
+            assert!(
+                line.split_whitespace().any(|word| word == expected),
+                "{line}"
+            );
+        }
+    }
 }
 
 /// Codex's capacity refusal above the live composer is no finished turn: it
@@ -8030,7 +8066,7 @@ fn a_long_hosted_lane_s_stage_and_counters_are_read_through_the_provider() {
     assert_eq!(
         long,
         vec![
-            "EVENT lane-long KEN-1 age=12601 review_rounds=5 fix_receipts=3 validation_runs=4 restacks=4 repeated_class_rounds=1 review_rounds_with_findings=1 review_rounds_without_findings=2 review_round_coverage=incomplete stage=dev round 1",
+            "EVENT lane-long KEN-1 age=12601 review_rounds=4 fix_receipts=3 validation_runs=4 restacks=4 repeated_class_rounds=1 review_rounds_with_findings=1 review_rounds_without_findings=2 review_round_coverage=incomplete stage=dev round 1",
             "EVENT lane-long KEN-2 age=12601 review_rounds=unread fix_receipts=unread validation_runs=unread restacks=unread repeated_class_rounds=unread review_rounds_with_findings=unread review_rounds_without_findings=unread review_round_coverage=unread stage=unread",
             "EVENT lane-long KEN-3 age=12601 review_rounds=unread fix_receipts=unread validation_runs=unread restacks=unread repeated_class_rounds=unread review_rounds_with_findings=unread review_rounds_without_findings=unread review_round_coverage=unread stage=parked",
             "EVENT lane-long CC-4 age=12601 review_rounds=unread fix_receipts=unread validation_runs=unread restacks=unread repeated_class_rounds=unread review_rounds_with_findings=unread review_rounds_without_findings=unread review_round_coverage=unread stage=none",
