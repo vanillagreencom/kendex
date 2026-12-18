@@ -2187,11 +2187,9 @@ fn settle(
         .clone()
         .filter(|_| req.mode == Some(ValidateMode::Full));
     let mut mode = requested;
-    // The base is the commit the request names, fixed when the run starts
-    // and never replaced: after a restack the range from it holds every
-    // change the comparison was authorized to check, the conflict
-    // resolutions among them, and a base that no longer resolves is refused
-    // rather than run over a comparison nobody authorized.
+    // Resolve the requested comparison before admission. Local work keeps
+    // that comparison, including the conflict resolutions after a restack.
+    // A queue deferral instead previews the whole branch it hands to CI.
     let mut base_sha = String::new();
     // A full request validates the whole tree from no base, ignoring a
     // carried base; the round's base still names a fix round, so the cause
@@ -2263,13 +2261,6 @@ fn settle(
     let mut ci_fallback: Option<CiFallback> = None;
     let mut ci_event = String::new();
     let mut previewed = false;
-    let mut preview_only = matches!(
-        source,
-        RunSource::Admitted {
-            checkpoint: true,
-            ..
-        }
-    );
     let mut deferred = false;
     let mut merge_group_conflict = false;
     let mut preview = Preview::default();
@@ -2293,14 +2284,7 @@ fn settle(
         let has_selector = settings.validate.selection_cmd.is_some();
         let may_defer_selector = has_selector
             && (req.restack_conflict
-                || (!req.restack
-                    && matches!(
-                        source,
-                        RunSource::Admitted {
-                            checkpoint: false,
-                            ..
-                        }
-                    )));
+                || (!req.restack && matches!(source, RunSource::Admitted { .. })));
         // A start no round admitted asks whether the queue would defer it,
         // only to refuse below where it would.
         let unadmitted = matches!(source, RunSource::Standalone);
@@ -2361,7 +2345,6 @@ fn settle(
                 ..
             } => {
                 deferred = defer_selector || (merge_group_conflict && !has_selector);
-                preview_only |= deferred;
                 ci_event = event;
                 if !worker_selection || merge_group_conflict || !has_selector {
                     mode = ValidateMode::Ci;
@@ -2398,7 +2381,13 @@ fn settle(
                     previewed = true;
                     ci_fallback = Some(CiFallback::SelectionUnread);
                     class_base = round_class_base.clone();
-                    if !pinned_comparison {
+                    if deferred {
+                        // Admission just classified the whole branch and
+                        // left its paths in scratch. Give the queue preview
+                        // that comparison, even for a fix with a narrower
+                        // requested base.
+                        class = branch;
+                    } else if !pinned_comparison {
                         class = read(&class_base, &mut log)?;
                     }
                     if ci_event == "merge_group" {
@@ -2408,6 +2397,11 @@ fn settle(
                         );
                     }
                     let context_failed = matches!(merge_group, Some(Err(_)));
+                    let preview_base = if deferred && !base_sha.is_empty() {
+                        class.base.as_deref().unwrap_or(&base_sha)
+                    } else {
+                        &base_sha
+                    };
                     if class.fallback.is_none() && !context_failed {
                         preview = preview_selection(
                             settings,
@@ -2415,7 +2409,7 @@ fn settle(
                             &class,
                             &paths_file,
                             merge_group.as_ref().map(|_| preview_context.as_path()),
-                            &base_sha,
+                            preview_base,
                             requested,
                             ci_env(&ci_event, ""),
                             &mut log,
@@ -2429,6 +2423,12 @@ fn settle(
                     {
                         mode = ValidateMode::Ci;
                         ci_fallback = None;
+                        if deferred
+                            && !base_sha.is_empty()
+                            && let Some(base) = &class.base
+                        {
+                            base_sha.clone_from(base);
+                        }
                     }
                 }
             }
@@ -2471,14 +2471,14 @@ fn settle(
     let conflict_pr_pending = req.restack_conflict
         && ci_event == "pull_request"
         && settings.validate.selection_cmd.is_none();
-    // A queue-only round or intermediate review checkpoint previews the
-    // selection, but neither can turn an unreadable context into a pass.
+    // Only an admitted queue deferral previews without executing the
+    // selector. An unreadable context still fails validation.
     let mut scoped = mode == ValidateMode::Ci
         && worker_selection
         && if merge_group_conflict {
             !deferred
         } else {
-            !preview_only || context_failed
+            !deferred || context_failed
         }
         && settings.validate.selection_cmd.is_some();
     // The selector's own preview for a local run, and the scoped start
@@ -2691,7 +2691,6 @@ enum RunSource<'a> {
         head: &'a str,
     },
     Admitted {
-        checkpoint: bool,
         stages: &'a [Stage],
     },
 }
@@ -3590,18 +3589,13 @@ fn start_admitted(
             .transpose()?;
         let scratch = Scratch::new(env)?;
         let round_stage = state::round_stage(&stages, &round);
-        let checkpoint = round_stage
-            .is_some_and(|stage| stage.kind == StageKind::Dev && stage.checkpoint_base.is_some());
         let mut resolved = resolve(
             settings,
             &scratch,
             &worktree,
             &stages,
             req,
-            RunSource::Admitted {
-                checkpoint,
-                stages: &stages,
-            },
+            RunSource::Admitted { stages: &stages },
             env,
         )?;
         resolved.excused = round_stage

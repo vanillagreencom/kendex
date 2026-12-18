@@ -5513,7 +5513,7 @@ fn check_dev_selector_policy(rows: &[SelectorPolicyRow<'_>]) {
 }
 
 #[test]
-fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints() {
+fn ci_admitted_fix_checks_follow_the_same_policy_for_review_checkpoints() {
     // An unadmitted start on a queue-only target refuses: the refusal table
     // holds that row.
     for (managed, checkpoint, queue_only, world, mode, verdict) in [
@@ -5521,6 +5521,7 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
         (false, false, false, "required", "ci", "pending"),
         (true, false, false, "required", "ci", "pending"),
         (true, true, false, "required", "ci", "pending"),
+        (true, true, true, "required", "range", "pass"),
         (true, false, false, "context-unrequired", "range", "pass"),
         (false, false, false, "context-unrequired", "range", "pass"),
     ] {
@@ -5528,7 +5529,13 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
         if queue_only {
             w.base_with(&[("kendex.settings.toml", QUEUE_ONLY_SETTINGS)]);
         }
-        let base = w.base_with(&[(INVENTORY, "[]\n")]);
+        let landing = w.base_with(&[(INVENTORY, "[]\n")]);
+        let unread_preview = checkpoint && queue_only && mode == "range";
+        let base = if unread_preview {
+            w.commit("prior.rs")
+        } else {
+            landing.clone()
+        };
         let wt = w.worktree.to_str().unwrap();
         let identity = ["--worktree", wt, "--issue", ITEM_ID, "--round-id", ROUND];
         let mut stamp = vec!["round", "stamp"];
@@ -5561,8 +5568,22 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
             ("DEV_VALIDATE_CI_CONTEXT", "CI"),
             ("DEV_VALIDATE_RANGE_CMD", "touch tmp/range-ran"),
             (
+                "FIXTURE_SELECTION",
+                if unread_preview {
+                    "unreadable"
+                } else {
+                    "subset"
+                },
+            ),
+            (
                 "DEV_VALIDATE_SELECTION_CMD",
-                "if [ \"$DEV_VALIDATE_SCOPED\" = true ]; then echo selected >> tmp/selector-ran; else echo selection=subset; fi",
+                r#"if [ "$DEV_VALIDATE_SCOPED" = true ]; then
+                    echo selected >> tmp/selector-ran
+                else
+                    echo "selection=$FIXTURE_SELECTION"
+                    cp "$DEV_VALIDATE_PATHS" tmp/preview-paths
+                    printf '%s\n' "$DEV_VALIDATE_BASE" > tmp/preview-base
+                fi"#,
             ),
         ];
         let out = if managed {
@@ -5581,7 +5602,7 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
             text(&out),
             stderr(&out)
         );
-        let scoped = mode == "ci" && !(checkpoint || managed && queue_only);
+        let scoped = mode == "ci" && !(managed && queue_only);
         let invocation = w.worktree.join("tmp/selector-ran");
         assert_eq!(
             invocation.exists(),
@@ -5598,7 +5619,24 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
         assert_eq!(field(&record, "validate-mode"), mode, "{world}: {record}");
         assert_eq!(field(&record, "verdict"), verdict, "{world}: {record}");
         assert_eq!(field(&record, "scoped"), if scoped { "true" } else { "" });
-        if queue_only {
+        if unread_preview {
+            let start = run_file(&dir, "start");
+            assert_eq!(field(&record, "ci-fallback"), "selection-unread");
+            assert_eq!(field(&start, "validate-base"), base);
+            assert_eq!(field(&start, "class-base"), base);
+            assert_eq!(run_file(&dir, "paths"), "source.rs\n");
+            assert_eq!(
+                fs::read_to_string(w.worktree.join("tmp/preview-paths")).unwrap(),
+                "prior.rs\nsource.rs\n"
+            );
+            assert_eq!(
+                fs::read_to_string(w.worktree.join("tmp/preview-base"))
+                    .unwrap()
+                    .trim(),
+                landing
+            );
+            assert!(w.stage(&dir)["proof"]["queue_deferred"].is_null());
+        } else if queue_only {
             assert_eq!(field(&run_file(&dir, "start"), "ci-event"), "merge_group");
             assert_eq!(field(&record, "selection"), "subset");
         }
@@ -5653,8 +5691,8 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
                 );
             }
         }
-        if checkpoint {
-            assert_eq!(w.stage(&dir)["job"]["runner"], "none");
+        if checkpoint && scoped {
+            assert_eq!(w.stage(&dir)["job"]["runner"], "attached");
             let tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
             let begun = ok(&w.op(&json!({"op":"begin-round","kind":"dev"}), &[]));
             let round = begun["report"]["round_id"].as_str().unwrap();
@@ -5664,13 +5702,13 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
                     &[],
                 ));
                 let id = admission["report"]["run_id"].as_str().unwrap();
-                let out = w.local(&["--run-id", id], &extra);
+                let out = w.local(&["--run-id", id, "--base", &base], &extra);
                 assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
                 let dir = directory(&out);
                 w.wait_closed(&dir);
                 dir
             };
-            let published_dir = start_admitted();
+            let published_dir = dir.clone();
             assert_eq!(field(&run_file(&published_dir, "start"), "pass-run"), "");
             assert_eq!(fs::read_to_string(&invocation).unwrap(), "selected\n");
             let check_dir = start_admitted();
@@ -5894,74 +5932,58 @@ fn publication_rests_only_on_the_admitted_worker_result_for_its_tree_and_compari
     assert!(!worker_pass(&absent), "{absent}");
 }
 
-/// Only an admitted round's start the queue policy deferred records the
-/// deferral: a review checkpoint's preview, and a run made while no
-/// selector was declared, leave a CI-only row a selector declared at
-/// publication cannot take for the worker's result.
+/// A run made while no selector was declared leaves a CI-only row that a
+/// selector declared at publication cannot take for the worker's result.
 #[test]
 fn a_queue_only_ci_row_the_start_never_deferred_is_no_worker_result() {
     let selector = "if [ \"$DEV_VALIDATE_SCOPED\" = true ]; then echo selected >> tmp/selector-ran; else echo selection=subset; fi";
-    for (name, checkpoint, selector_at_run) in [
-        ("review checkpoint", true, selector),
-        ("no selector at the run", false, ""),
-    ] {
-        let w = World::new();
-        w.base_with(&[("kendex.settings.toml", QUEUE_ONLY_SETTINGS)]);
-        let base = w.base_with(&[(INVENTORY, "[]\n")]);
-        let round = w.begin_dev_round(None);
-        if checkpoint {
-            let mut state = w.state();
-            let stage = state["stages"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|stage| stage["kind"] == "dev" && stage["round_id"] == round)
-                .unwrap();
-            stage["checkpoint_base"] = json!(base);
-            w.write_state(&state);
-        }
-        let (path, replies, log) = ci_world(&w, "required");
-        let head = w.head();
-        let tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
-        let with = |selector: &'static str| {
-            [
-                ("PATH", path.as_str()),
-                ("GH_FAKE_REPLIES", replies.as_str()),
-                ("GH_FAKE_LOG", log.as_str()),
-                ("GH_REPO", "o/r"),
-                ("ORCH_DELIVERY", "pr"),
-                ("DEV_VALIDATE_CI_CONTEXT", "CI"),
-                ("DEV_VALIDATE_RANGE_CMD", "touch tmp/range-ran"),
-                ("DEV_VALIDATE_SELECTION_CMD", selector),
-            ]
-        };
-        let admission = ok(&w.op(
-            &json!({"op":"record-validation-admission","round_id":round}),
-            &[],
-        ));
-        let id = admission["report"]["run_id"].as_str().unwrap();
-        let out = w.local(&["--run-id", id, "--base", &base], &with(selector_at_run));
-        assert!(
-            out.status.success(),
-            "{name}: {} {}",
-            text(&out),
-            stderr(&out)
-        );
-        let dir = directory(&out);
-        assert!(!w.worktree.join("tmp/selector-ran").exists(), "{name}");
-        assert_eq!(
-            field(&read_record(&w, &dir), "verdict"),
-            "pending",
-            "{name}"
-        );
-        let args = [
-            "--need", "submit", "--tree", &tree, "--head", &head, "--base", &base,
-        ];
-        let answer = w.read_proof(&args, &with(selector));
-        assert_eq!(answer["proof"], "pending", "{name}: {answer}");
-        assert_eq!(answer["rows"][0]["run_dir"], dir, "{name}: {answer}");
-        assert!(!worker_pass(&answer), "{name}: {answer}");
-    }
+    let name = "no selector at the run";
+    let selector_at_run = "";
+    let w = World::new();
+    w.base_with(&[("kendex.settings.toml", QUEUE_ONLY_SETTINGS)]);
+    let base = w.base_with(&[(INVENTORY, "[]\n")]);
+    let round = w.begin_dev_round(None);
+    let (path, replies, log) = ci_world(&w, "required");
+    let head = w.head();
+    let tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
+    let with = |selector: &'static str| {
+        [
+            ("PATH", path.as_str()),
+            ("GH_FAKE_REPLIES", replies.as_str()),
+            ("GH_FAKE_LOG", log.as_str()),
+            ("GH_REPO", "o/r"),
+            ("ORCH_DELIVERY", "pr"),
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_RANGE_CMD", "touch tmp/range-ran"),
+            ("DEV_VALIDATE_SELECTION_CMD", selector),
+        ]
+    };
+    let admission = ok(&w.op(
+        &json!({"op":"record-validation-admission","round_id":round}),
+        &[],
+    ));
+    let id = admission["report"]["run_id"].as_str().unwrap();
+    let out = w.local(&["--run-id", id, "--base", &base], &with(selector_at_run));
+    assert!(
+        out.status.success(),
+        "{name}: {} {}",
+        text(&out),
+        stderr(&out)
+    );
+    let dir = directory(&out);
+    assert!(!w.worktree.join("tmp/selector-ran").exists(), "{name}");
+    assert_eq!(
+        field(&read_record(&w, &dir), "verdict"),
+        "pending",
+        "{name}"
+    );
+    let args = [
+        "--need", "submit", "--tree", &tree, "--head", &head, "--base", &base,
+    ];
+    let answer = w.read_proof(&args, &with(selector));
+    assert_eq!(answer["proof"], "pending", "{name}: {answer}");
+    assert_eq!(answer["rows"][0]["run_dir"], dir, "{name}: {answer}");
+    assert!(!worker_pass(&answer), "{name}: {answer}");
 }
 
 /// The proof read judges a docs pass by the publisher's own docs
