@@ -11623,17 +11623,17 @@ fn lane_status_carries_the_lane_long_counts_read_from_the_items_state() {
     let status = |item: &str| reply(&runner.run(&["lane", "status", "--item", item]));
     let answer = status("KEN-2");
     assert_eq!(answer["result"]["state"], "exited", "{answer}");
-    assert_eq!(answer["result"]["review_rounds"], "2", "{answer}");
+    assert_eq!(answer["result"]["review_rounds"], "0", "{answer}");
     assert_eq!(
-        answer["result"]["review_rounds_with_findings"], "unread",
+        answer["result"]["review_rounds_with_findings"], "0",
         "{answer}"
     );
     assert_eq!(
-        answer["result"]["review_rounds_without_findings"], "unread",
+        answer["result"]["review_rounds_without_findings"], "0",
         "{answer}"
     );
     assert_eq!(
-        answer["result"]["review_round_coverage"], "incomplete",
+        answer["result"]["review_round_coverage"], "complete",
         "{answer}"
     );
     assert_eq!(answer["result"]["fix_receipts"], "1", "{answer}");
@@ -12070,7 +12070,7 @@ fn lane_status_reads_the_counts_under_the_state_directory_the_lanes_checkout_nam
     ] {
         let answer = status(item);
         for (key, want) in [
-            ("review_rounds", "5"),
+            ("review_rounds", "0"),
             ("fix_receipts", "3"),
             ("validation_runs", runs),
             ("restacks", "4"),

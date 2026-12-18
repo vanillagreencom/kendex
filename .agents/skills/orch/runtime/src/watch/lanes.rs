@@ -5234,8 +5234,9 @@ pub fn validation_runs_of(text: &str) -> Option<usize> {
 }
 
 /// The counts the `lane_state_rounds` read from the item's workflow state:
-/// review rounds as the first panel, the re-review cycles and the
-/// comment-review iterations; fix receipts as the `stages` of kind `fix`,
+/// review rounds as the `stages` of kind `review`, or the first panel,
+/// re-review cycles and comment-review iterations without a stages list;
+/// fix receipts as the `stages` of kind `fix`,
 /// unread without a `stages` list; the restacks; repeated class rounds as the
 /// later distinct patch commits that repeat an equal cause or a shared
 /// location or owner key, unread without any patch. `None` where a field has a
@@ -5248,26 +5249,22 @@ pub fn counters_of(doc: &Document, validation_runs: Option<usize>) -> Option<Cou
             Some(Value::Bool(true) | Value::String(_) | Value::Array(_) | Value::Object(_)) => None,
         }
     }
-    let first_panel = match doc.get("first_panel") {
-        None | Some(Value::Null | Value::Bool(false)) => 0,
-        Some(
-            Value::Bool(true)
-            | Value::Number(_)
-            | Value::String(_)
-            | Value::Array(_)
-            | Value::Object(_),
-        ) => 1,
-    };
     let review = doc.get("pr_comment_review").and_then(Value::as_object);
-    let rounds = first_panel
-        + count(doc.get("rereview_cycles"))?
-        + count(review.and_then(|r| r.get("iterations")))?;
-    let mut review_stages = 0;
     let mut positive = 0;
     let mut quiet = 0;
-    let fixes = match doc.get("stages") {
-        None | Some(Value::Null) => "unread".to_owned(),
+    let (rounds, fixes) = match doc.get("stages") {
+        None | Some(Value::Null) => {
+            let first_panel = match doc.get("first_panel") {
+                None | Some(Value::Null | Value::Bool(false)) => 0,
+                Some(_) => 1,
+            };
+            let rounds = first_panel
+                + count(doc.get("rereview_cycles"))?
+                + count(review.and_then(|r| r.get("iterations")))?;
+            (rounds, "unread".to_owned())
+        }
         Some(Value::Array(stages)) => {
+            let mut review_stages = 0;
             let mut fixes = 0;
             for stage in stages {
                 match stage["kind"].as_str() {
@@ -5286,7 +5283,7 @@ pub fn counters_of(doc: &Document, validation_runs: Option<usize>) -> Option<Cou
                     _ => (),
                 }
             }
-            fixes.to_string()
+            (review_stages, fixes.to_string())
         }
         Some(Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Object(_)) => {
             return None;
@@ -5318,8 +5315,7 @@ pub fn counters_of(doc: &Document, validation_runs: Option<usize>) -> Option<Cou
         }
         repeated.len().to_string()
     };
-    let incomplete = !doc.get("stages").is_some_and(Value::is_array)
-        || rounds.max(review_stages) > positive + quiet;
+    let incomplete = !doc.get("stages").is_some_and(Value::is_array) || rounds > positive + quiet;
     let tally = |n: u64| {
         if n == 0 && incomplete {
             "unread".to_owned()
@@ -6408,7 +6404,7 @@ mod tests {
                 "separate_counts",
                 COUNTS_STATE,
                 four,
-                Some(["5", "3", "4", "4", "1"]),
+                Some(["1", "3", "4", "4", "1"]),
             ),
             (
                 "no_stages",
