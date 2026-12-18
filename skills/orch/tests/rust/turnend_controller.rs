@@ -284,6 +284,7 @@ fn an_overseer_past_a_mark_is_handed_the_runtime_succession() {
         held: Option<&'static str>,
     }
     const HEADROOM: (&str, &str) = ("AGENT_RUNTIME_CONTROLLER_HEADROOM_PCT", "95");
+    const RETIRE: (&str, &str) = ("AGENT_RUNTIME_ACCOUNT_RETIRE", "claude=2020-01-01");
     const OFF: (&str, &str) = ("AGENT_RUNTIME_CONTROLLER_SUCCESSION", "off");
     const CAP: (&str, &str) = ("ORCH_HANDOFF_CONTEXT_TOKENS", "123457");
     let cases = [
@@ -318,6 +319,12 @@ fn an_overseer_past_a_mark_is_handed_the_runtime_succession() {
             held: None,
         },
         Case {
+            name: "retirement with room",
+            tokens: 50_000,
+            settings: &[RETIRE],
+            held: Some("headroom=90"),
+        },
+        Case {
             name: "below every mark",
             tokens: 50_000,
             settings: &[],
@@ -343,6 +350,20 @@ fn an_overseer_past_a_mark_is_handed_the_runtime_succession() {
         };
         assert_eq!(out.code, 2, "{name}: {}", out.stderr);
         assert_eq!(out.keyed(), [held], "{name}: {}", out.stderr);
+        if case.settings.contains(&RETIRE) {
+            // The Stop response is the controller's instruction to hand over.
+            assert!(
+                out.stderr.contains("stated UTC retire date"),
+                "{}",
+                out.stderr
+            );
+            assert!(
+                !out.stderr
+                    .contains("at or below the AGENT_RUNTIME_CONTROLLER_HEADROOM_PCT"),
+                "{}",
+                out.stderr
+            );
+        }
         if case.settings.contains(&CAP) {
             assert!(
                 out.stderr.contains("123457 tokens used"),

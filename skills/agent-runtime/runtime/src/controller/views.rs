@@ -343,11 +343,11 @@ pub struct AccountRead {
 }
 
 impl AccountRead {
-    /// The account mark this reading reaches: the headroom trigger, else a
-    /// wall the measured rate projects inside the setting. Headroom leads,
-    /// since it names the account to leave.
+    /// The account mark this reading reaches: a stated retirement or the
+    /// headroom trigger, else a wall the measured rate projects inside the
+    /// setting. Retirement uses the headroom mark to leave the account.
     pub fn reached(&self, wall_minutes: u32) -> Option<MarkKind> {
-        if self.state == AccountState::AtTrigger {
+        if self.seat == Seat::Leaving("retired") || self.state == AccountState::AtTrigger {
             return Some(MarkKind::Headroom);
         }
         (wall_minutes > 0
@@ -794,4 +794,200 @@ pub const PERMISSION_UNREAD: &str = "permission_unread";
 
 fn herdr_name(binding: &crate::host::HerdrController) -> String {
     binding.terminal.local_name()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::{self, AccountRow, Env, FleetFacts, Naming};
+    use crate::controller::successor::{self, Choosing};
+    use crate::settings::{
+        self, AccountSettings, ControllerSettings, Judged, Keys, LaunchSettings,
+    };
+
+    #[test]
+    fn retirement_reaches_the_account_mark_and_leaves_the_account_in_the_successor_walk() {
+        use AccountState::{AtTrigger, HasRoom};
+        use MarkKind::Headroom;
+        use Seat::{Leaving, Room};
+
+        let now = crate::clock::epoch_secs("2026-12-21T00:00:00Z").unwrap();
+        let world = tempfile::tempdir().unwrap();
+        let dir = world.path().join("caller");
+        std::fs::create_dir(&dir).unwrap();
+        let account = dir.to_str().unwrap();
+        let path = world.path().join("record.json");
+        std::fs::write(
+            &path,
+            json!({"controller": {"server": 1, "pane": "%3", "harness": "copilot",
+                "account": account, "permission": "bypass"}})
+            .to_string(),
+        )
+        .unwrap();
+        let caller = Caller {
+            harness: Some(Harness::Copilot),
+            account: Some(account.to_owned()),
+            ..Caller::default()
+        };
+        for (retire, exclude, status, state, seat, mark) in [
+            (
+                "caller=2026-12-20",
+                "",
+                "ok",
+                HasRoom,
+                Leaving("retired"),
+                Some(Headroom),
+            ),
+            (
+                "caller=2026-12-21",
+                "",
+                "ok",
+                HasRoom,
+                Leaving("retired"),
+                Some(Headroom),
+            ),
+            (
+                "caller=2026-12-21",
+                "caller",
+                "ok",
+                HasRoom,
+                Leaving("retired"),
+                Some(Headroom),
+            ),
+            ("caller=2026-12-22", "", "ok", HasRoom, Room, None),
+            (
+                "caller=2026-12-22",
+                "caller",
+                "ok",
+                HasRoom,
+                Leaving("excluded"),
+                None,
+            ),
+            ("", "caller", "ok", HasRoom, Leaving("excluded"), None),
+            (
+                "",
+                "",
+                "plan_ended",
+                AtTrigger,
+                Leaving("plan_ended"),
+                Some(Headroom),
+            ),
+            (
+                "caller=2026-12-21",
+                "caller",
+                "plan_ended",
+                AtTrigger,
+                Leaving("plan_ended"),
+                Some(Headroom),
+            ),
+        ] {
+            let values = settings::layered(
+                world.path(),
+                &[
+                    (settings::ACCOUNT_RETIRE_KEY.into(), retire.into()),
+                    (settings::ACCOUNT_EXCLUDE_KEY.into(), exclude.into()),
+                    (settings::CONTROLLER_PREFERENCE_KEY.into(), "".into()),
+                ],
+                false,
+                &Keys {
+                    read: &[],
+                    load: &[],
+                },
+            )
+            .unwrap();
+            let accounts = AccountSettings::read(&values);
+            let account_settings = accounts.get().unwrap();
+            let controller = ControllerSettings::read(&values);
+            let launch = LaunchSettings::read(&values);
+            let account_state = Judged::of("account-state", Ok(world.path().to_owned()));
+            let wall_minutes = Judged::of("wall-minutes", Ok(0));
+            let choosing = Choosing {
+                accounts: Env {
+                    accounts: &accounts,
+                    account_state: &account_state,
+                    home: None,
+                    copilot_home: None,
+                    controller_preference: &controller.preference,
+                    account_tokens: &controller.account_tokens,
+                },
+                launch: &launch,
+                controller: &controller,
+                wall_minutes: &wall_minutes,
+                omit_accounts: &[],
+            };
+            let raw = json!({"alias": "caller", "config_dir": account, "harness": "copilot",
+                "status": status, "verdict": "pick", "measured_through": "local",
+                "monthly_pct": (status == "ok").then_some(10),
+                "headroom_pct": (status == "ok").then_some(90), "binding_bucket": "monthly"});
+            let row = AccountRow::parse(&raw, &account_settings).unwrap();
+            let mut pick = |req: &PickRequest| {
+                accounts::pick(
+                    std::slice::from_ref(&row),
+                    req,
+                    Naming::Judge,
+                    &FleetFacts::default(),
+                    &account_settings,
+                    &controller.account_tokens,
+                    now,
+                )
+            };
+            let read = caller.own_account(
+                Harness::Copilot,
+                &mut pick,
+                account_settings.controller_headroom_pct,
+                now,
+            );
+            assert_eq!(read.state, state, "{retire} {exclude} {status}");
+            assert_eq!(read.seat, seat, "{retire} {exclude} {status}");
+            assert_eq!(read.reached(0), mark, "{retire} {exclude} {status}");
+            assert_eq!(
+                caller.account_departure(
+                    Harness::Copilot,
+                    0,
+                    account_settings.controller_headroom_pct,
+                    &mut pick,
+                    now
+                ),
+                (state, mark)
+            );
+            // Even a context succession must leave a retiring account. The
+            // walk has only the caller's account, so it must choose none.
+            let choice = successor::successor(
+                &choosing,
+                &path,
+                Some("%3"),
+                Some(MarkKind::Context),
+                world.path(),
+                None,
+                successor::Ground {
+                    pick: &mut |req, _| pick(req),
+                    walk: &mut |req| {
+                        walk::walk(
+                            &choosing.accounts,
+                            walk::Ground {
+                                host: &mut |_, _, _| {
+                                    Ok(walk::Hosted::Judge {
+                                        host: None,
+                                        launch: None,
+                                    })
+                                },
+                                pick: &mut |req, _| pick(req),
+                                controller_launch: Some(&launch),
+                            },
+                            req,
+                            now,
+                        )
+                    },
+                },
+                now,
+            )
+            .unwrap();
+            assert_eq!(choice["successor"].is_null(), mark.is_some(), "{choice}");
+            assert_eq!(
+                choice["successor"]["account"],
+                json!(mark.is_none().then_some(account)),
+                "{retire} {exclude} {status}: {choice}"
+            );
+        }
+    }
 }

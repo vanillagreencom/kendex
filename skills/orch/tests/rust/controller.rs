@@ -15636,14 +15636,12 @@ fn the_handoff_snapshot_carries_the_generation_and_every_open_lane_ask_from_the_
     assert_eq!(refused_field(&unstamped, "found"), "none", "{unstamped}");
 }
 
-/// A controller's own account with room gets no headroom mark whatever end
-/// is stated for it: a provider's plan end or the machine's own stated end
-/// ahead, and the machine's stated end passed while the account's
-/// credential still answers, read `below-mark` with the account's figures;
-/// a walled account reads `mark-reached kind=headroom` at a value inside
-/// the mark.
+/// A stated end ahead leaves a controller with room below its mark. A
+/// stated end that has come reaches the headroom mark with measured room
+/// and a retirement status; a usage wall reaches the mark at a value
+/// inside the mark.
 #[test]
-fn a_controller_with_room_gets_no_headroom_mark_whatever_its_stated_end() {
+fn a_controllers_stated_end_reaches_the_account_mark_only_once_due() {
     let ahead = agent_runtime::accounts::today(now_secs() + 30 * 86_400);
     let passed = agent_runtime::accounts::today(now_secs() - 86_400);
     let (ahead_setting, passed_setting) = (format!("eclaude={ahead}"), format!("eclaude={passed}"));
@@ -15669,7 +15667,7 @@ fn a_controller_with_room_gets_no_headroom_mark_whatever_its_stated_end() {
             None,
             Some(passed_setting.as_str()),
             20,
-            "below-mark",
+            "mark-reached",
         ),
         ("walled", None, None, 97, "mark-reached"),
     ];
@@ -15693,8 +15691,16 @@ fn a_controller_with_room_gets_no_headroom_mark_whatever_its_stated_end() {
             .collect();
         let marks = world.marks(&["--context", "100000:1000000"], &env);
         assert_eq!(marks["key"], json!(key), "{case}: {marks}");
-        match key {
-            "below-mark" => assert_eq!(marks["headroom"], json!("80"), "{case}: {marks}"),
+        match case {
+            "setting passed" => {
+                assert_eq!(marks["kind"], json!("headroom"), "{case}: {marks}");
+                assert_eq!(marks["value"], json!("80"), "{case}: {marks}");
+                assert_eq!(marks["status"], json!("retired"), "{case}: {marks}");
+                assert!(marks["mark"].as_str().unwrap().parse::<u64>().unwrap() < 80);
+            }
+            _ if key == "below-mark" => {
+                assert_eq!(marks["headroom"], json!("80"), "{case}: {marks}")
+            }
             _ => {
                 assert_eq!(marks["kind"], json!("headroom"), "{case}: {marks}");
                 let figure = |field: &str| marks[field].as_str().unwrap().parse::<u64>().unwrap();
