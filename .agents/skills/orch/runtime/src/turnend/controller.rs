@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use agent_runtime::accounts::{self, AccountRow, listing, wall};
 use agent_runtime::controller::successor::HeadroomReset;
 use agent_runtime::controller::views::MarkKind;
 use agent_runtime::settings::Succession;
@@ -32,8 +33,8 @@ use crate::watch::overseer::{MarkKey, controller_marks, herdr_marks};
 const CONTEXT_TOLD: &str = "context-told";
 
 /// The turn end of a lead with no lane item: a managed Jarvis session meets
-/// its own context mark, the fleet's overseer records its reading and meets
-/// its marks; the controller the record lost records its gap where the
+/// its own context and retirement marks, the fleet's overseer records its
+/// reading and meets its marks; the controller the record lost records its gap where the
 /// overseer's record still names it; any other session meets nothing here.
 pub(super) fn turn_end(turn: &mut Turn, lane: &Lane, vars: &Vars, payload: &Payload) -> Flow {
     let role = Rc::clone(&turn.role);
@@ -73,10 +74,9 @@ pub(super) fn turn_end(turn: &mut Turn, lane: &Lane, vars: &Vars, payload: &Payl
     }
 }
 
-/// A managed Jarvis session's turn end: its context mark alone, judged on
-/// the reading of the transcript bound to its account home, with no
-/// handoff record, fleet state or account behind it; a reached mark is
-/// handed Jarvis's own succession. The fleet record binds it, keyed as
+/// A managed Jarvis session's turn end: its context mark on the transcript
+/// bound to its account home and its own stated retirement. A reached mark
+/// is handed Jarvis's own succession. The fleet record binds it, keyed as
 /// `bound` names with its controller, so the watch's facts follow the
 /// binding: its wake, its Stop row, and its reading or gap recorded in the
 /// overseer mailbox.
@@ -102,8 +102,75 @@ fn jarvis_marks(
         scripts,
     };
     let judge = Judge::controller(lane, vars, payload, settings, PathBuf::new(), mailbox, seat);
-    let held = jarvis_held(turn, &judge, payload, jarvis, &key);
+    let retirement = match jarvis_retirement(&judge.settings, controller, marks::epoch_now()) {
+        Ok(retirement) => retirement,
+        Err(cause) => {
+            turn.note(
+                &Said::JarvisUnjudged(Box::new(Said::Marks("unjudged"))),
+                &cause,
+            );
+            None
+        }
+    };
+    let mut held = jarvis_held(turn, &judge, payload, jarvis, &key);
+    if let Some(date) = retirement
+        && !held.as_ref().err().is_some_and(super::Answer::holds_stop)
+    {
+        // A context gap passes with its notes. The account's stated end
+        // is still actionable and uses the same once-only hold.
+        if let Err(answer) = held {
+            turn.stderr = answer.stderr;
+        }
+        let instruction = judge.instruction(turn, Value::Null, Some(MarkKind::Headroom.word()))?;
+        held = Err(turn.refuse(Said::JarvisRetirement { date, instruction }, ""));
+    }
     judge.told_once(turn, held)
+}
+
+/// Read the bound account's stated policy without measuring usage. The
+/// account row has only its configured identity and policy, so the shared
+/// leaving decision distinguishes retirement from exclusion and walls.
+fn jarvis_retirement(
+    settings: &Settings,
+    controller: &Controller,
+    now: u64,
+) -> Result<Option<String>, String> {
+    let Some(own) = controller.recorded["account"].as_str() else {
+        return Ok(None);
+    };
+    let accounts = settings.accounts_now().map_err(|e| e.to_string())?.accounts;
+    if accounts.retire.is_empty() {
+        return Ok(None);
+    }
+    let mut notes = Vec::new();
+    let configured =
+        listing::configured(&accounts.account_dirs, settings.home.as_deref(), &mut notes)?;
+    if !notes.is_empty() {
+        return Err(notes.join("\n"));
+    }
+    let own = wall::canon(own);
+    let Some((harness, dir)) = configured
+        .into_iter()
+        .find(|(_, dir)| wall::canon(dir) == own)
+    else {
+        return Ok(None);
+    };
+    let row = AccountRow::parse(
+        &serde_json::json!({
+            "harness": harness.name(),
+            "config_dir": dir,
+            "alias": listing::alias(&accounts, &dir),
+            "status": "no_usage_data",
+            "verdict": "unmeasured",
+        }),
+        &accounts,
+    )
+    .expect("the configured account identity and unmeasured status form a row");
+    if row.leaving(&accounts::today(now)) == Some("retired") {
+        Ok(row.retire)
+    } else {
+        Ok(None)
+    }
 }
 
 /// A managed Jarvis session's context mark on its bound transcript, a

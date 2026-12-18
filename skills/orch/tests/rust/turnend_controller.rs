@@ -1104,6 +1104,146 @@ fn a_jarvis_session_past_its_context_mark_is_handed_its_own_succession() {
     );
 }
 
+/// A managed Jarvis's stated account end is sufficient to request its
+/// succession. The account has a credential and no usage cache, so any
+/// attempt to measure usage reaches the local listener.
+#[test]
+fn jarvis_retires_its_own_account_on_its_stated_day_without_usage_requests() {
+    let now = now_ms() / 1000;
+    let today = agent_runtime::accounts::today(now);
+    let past = agent_runtime::accounts::today(now - 86_400);
+    let future = agent_runtime::accounts::today(now + 86_400);
+    for (date, excluded, listed, cached, want) in [
+        (today.as_str(), false, true, false, true),
+        (past.as_str(), false, true, false, true),
+        (future.as_str(), false, true, false, false),
+        ("", true, true, false, false),
+        (today.as_str(), true, true, false, true),
+        (today.as_str(), false, false, false, false),
+        ("", false, true, true, false),
+    ] {
+        let world = TurnWorld::new();
+        let (mut env, home) = jarvis_on(&world, true);
+        let own = world.root.join("overseer/claude/home/.claude");
+        if !cached {
+            world.unmeasure_overseer("claude");
+            plant_credential(&own);
+        }
+        let other = world.root.join("other-account");
+        plant_credential(&other);
+        let dirs = if listed {
+            format!("{}:{}", own.display(), other.display())
+        } else {
+            other.display().to_string()
+        };
+        let retire = if date.is_empty() {
+            format!("other-account={today}")
+        } else {
+            format!("claude={date}")
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        env.extend([
+            ("AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(), dirs),
+            ("AGENT_RUNTIME_ACCOUNT_RETIRE".to_owned(), retire),
+            (
+                "AGENT_RUNTIME_ACCOUNT_EXCLUDE".to_owned(),
+                if excluded { "claude" } else { "" }.to_owned(),
+            ),
+            (
+                "AGENT_RUNTIME_CLAUDE_USAGE_URL".to_owned(),
+                format!("http://{}/usage", listener.local_addr().unwrap()),
+            ),
+            (
+                "AGENT_RUNTIME_CONTROLLER_HEADROOM_PCT".to_owned(),
+                "100".to_owned(),
+            ),
+        ]);
+        let named = transcript(
+            &home.join(format!("projects/p/{SESSION}.jsonl")),
+            &[claude_usage(50_000)],
+        );
+        let out = stop(&world, &env, Some(&named));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "date={date} excluded={excluded} listed={listed}"
+        );
+        assert_eq!(out.code, if want { 2 } else { 0 }, "{date}: {}", out.stderr);
+        let keyed = format!("retired={date}");
+        if want {
+            assert_eq!(out.keyed(), [keyed.as_str()], "{}", out.stderr);
+            assert!(
+                out.stderr.contains(&format!(
+                    "/.agents/skills/jarvis/scripts/jarvis-session succeed --home {}",
+                    world.checkout.display()
+                )),
+                "{}",
+                out.stderr
+            );
+        } else {
+            assert!(out.keyed().is_empty(), "{}", out.stderr);
+        }
+        assert_eq!(box_record(&world).unwrap()["tokens"], 50_000);
+    }
+}
+
+/// Jarvis's ordinary succession calls agent-runtime's local controller
+/// successor verb. With a ready backup and a higher-headroom incumbent,
+/// the context walk keeps the incumbent until its stated end, then leaves
+/// it for the backup.
+#[test]
+fn jarvis_local_context_successor_leaves_its_retired_account() {
+    let world = TurnWorld::new();
+    jarvis_on(&world, true);
+    let mut controller = world.fleet()["controller"].clone();
+    controller["permission"] = json!("bypass");
+    controller["model"] = json!("claude-opus-5-5");
+    world.plant_fleet(controller);
+    let now = now_ms() / 1000;
+    let own = headroom_usage(now, 5, now + 3600);
+    let mut other = headroom_usage(now, 20, now + 3600);
+    other["alias"] = json!("backup");
+    other["config_dir"] = json!("/overseer/.backup");
+    other["weekly_pct"] = json!(30);
+    let planted = planter(&world, &[own, other], now);
+    let primary = world.root.join("overseer/claude/home/.claude");
+    let backup = world.root.join("overseer/claude/home/.backup");
+    std::os::unix::fs::symlink(
+        account_fixtures().join("kendex-launch/kendex"),
+        world.stand_ins().join("kendex"),
+    )
+    .unwrap();
+    let retirement = format!("claude={}", agent_runtime::accounts::today(now));
+    for (setting, want) in [("", &primary), (retirement.as_str(), &backup)] {
+        let out = program(agent_runtime())
+            .current_dir(&world.checkout)
+            .env("PATH", tool_path(&[&world.stand_ins()]))
+            .env("XDG_CONFIG_HOME", world.root.join("config"))
+            .env("XDG_STATE_HOME", world.root.join("state"))
+            .env("XDG_DATA_HOME", world.root.join("data"))
+            .env("XDG_CACHE_HOME", world.root.join("cache"))
+            .envs(planted.env.iter().cloned())
+            .env("AGENT_RUNTIME_ACCOUNT_RETIRE", setting)
+            .env("AGENT_RUNTIME_CONTROLLER_PREFERENCE", "")
+            .env("AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR", "0")
+            .args(["controller", "successor", "--record"])
+            .arg(world.fleet_path())
+            .arg("--cwd")
+            .arg(&world.checkout)
+            .args(["--predecessor", PANE, "--mark", "context"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{setting}: {}", stderr(&out));
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            reply["result"]["successor"]["account"],
+            json!(want),
+            "{reply}"
+        );
+    }
+}
+
 /// A managed Jarvis session whose mark cannot be judged, on a setting out
 /// of its form or a usage line the reader cannot take, is told the gap and
 /// passed, past the mark or not: succeeding the session would not repair
