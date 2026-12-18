@@ -1554,7 +1554,7 @@ sk_poll "$ZETA"
 assert_eq "$(directives "$ZETA" | wc -l | tr -d ' ')" "2" "control: the horizon removed, the reply under the old thread is routed"
 sk_bin_reset
 
-sk_mutant owner relay.py 'if user not in self\.binding\.owner_ids\.values\(\):' 'if user not in self.binding.owner_ids.values() and False:'
+sk_mutant owner relay.py 'if self\.mail_author\(message, bot_user\) != "owner":' 'if self.mail_author(message, bot_user) != "owner" and False:'
 N2="$(sk_inject C001 U999 'not an owner' "$TS1" '"subtype": "thread_broadcast"')"
 sk_event "$ROOT" C001 "$N2"
 assert_eq "$(jq -s --arg d "C001:$N2" --arg ts "$TS1" '[.[] | select(.delivery_id == $d) | {text, thread_ts, parent_ts: .parent.ts}] == [{text:"not an owner", thread_ts:$ts, parent_ts:$ts}]' "$(sk_box "$ROOT")/to-lane.jsonl")" \
@@ -2008,6 +2008,37 @@ ROWS
       [.[] | select(.delivery_id == $d) | [.kind, .from, .text]]' "$(sk_box "$root")/to-lane.jsonl")" || return 1
     assert_eq "$actual" "${expected_rows[$i]}" "${names[$i]}: owner delivery and app label across two polls"
   done
+
+  local top first second successor record expected_context
+  top="$(sk_inject "$channel" U001 'App root' '' '"bot_id":"B002","bot_profile":{"name":"Dot"}')" || return 1
+  sk_inject "$channel" U001 'Relay post' "$top" '"bot_id":"B01"' >/dev/null || return 1
+  sk_inject "$channel" U404 'Other bot' "$top" '"bot_id":"B002"' >/dev/null || return 1
+  first="$(sk_inject "$channel" U001 'App reply' "$top" '"app_id":"A001","bot_profile":{"name":"Dot"}')" || return 1
+  second="$(sk_inject "$channel" U001 'Bot id reply' "$top" '"bot_id":"B002"')" || return 1
+  sk_poll "$root"
+  [ "$RC" = 0 ] || return 1
+  record="$root/tmp/workflow-state-oversee.json"
+  jq -c '.controller.generation = 1' "$record" >"$SK_TMP/owner-app-record" && mv -- "$SK_TMP/owner-app-record" "$record" || return 1
+  successor="$(sk_inject "$channel" U001 'Successor reply' "$top")" || return 1
+  sk_poll "$root"
+  [ "$RC" = 0 ] || return 1
+  actual="$(jq -cs --arg top "$top" --arg first "$first" --arg second "$second" --arg successor "$successor" '
+    [.[] | select(.delivery_id | endswith(":" + $first) or endswith(":" + $second) or endswith(":" + $successor))
+     | [.parent.ts == $top, .parent.author, .parent.excerpt, [.parent.thread[] | [.author, .text]]]]' \
+    "$(sk_box "$root")/to-lane.jsonl")" || return 1
+  expected_context="$(jq -c . <<'JSON'
+[
+  [true, "owner", "[Via Dot] App root", [
+    ["app", "Relay post"], ["app", "Other bot"], ["owner", "[Via Dot]\nApp reply"]]],
+  [true, "owner", "[Via Dot] App root", [["owner", "[Via B002]\nBot id reply"]]],
+  [true, "owner", "[Via Dot] App root", [
+    ["owner", "[Via Dot]\nApp root"], ["app", "Relay post"], ["app", "Other bot"], ["owner", "[Via Dot]\nApp reply"],
+    ["owner", "[Via B002]\nBot id reply"], ["owner", "Successor reply"]]]
+]
+JSON
+  )" || return 1
+  assert_eq "$actual" "$expected_context" \
+    "app labels and author identity stay consistent in the current and successor generation's parent and thread"
 }
 owner_app_rows || bad "owner app fixture completed" "$ERR"
 

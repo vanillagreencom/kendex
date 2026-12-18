@@ -238,14 +238,15 @@ Stamps (`ts`, `thread`, `seen`) are Slack message stamps, seconds with six decim
 |-------|-------|
 | `thread_ts` | Root stamp on a threaded directive |
 | `parent.ts` | The same root stamp |
-| `parent.author` | `owner` for a user message, `bot` for a message carrying `bot_id` |
-| `parent.excerpt` | The parent's first 300 characters, with newlines collapsed to one line |
+| `parent.author` | `owner` for a user message (including an owner's app post), `bot` for the relay's own or another bot's message |
+| `parent.excerpt` | The parent's first 300 characters, including the owner's app label when present, with newlines collapsed to one line |
 | `parent.envelope` | The envelope id when the relay posted the parent or a delegated replacement |
 | `parent.thread` | Every thread message up to and including the reply, root and both sides, that the reader generation has not been delivered, oldest first |
 
 - `thread_ts` is absent on a top-level message or an ask's answer.
 - In a delegated ask thread, `parent.envelope` names the latest presented question that precedes the reply. `parent.ts` still names the root, and existing directives retain their envelope id.
 - Each `parent.thread` entry is `{ts, author, text}`: `author` is `owner` or `app`, and another person's message is left out.
+- An owner's post through an app has `author=owner` and text starting with `[Via <app name>]`, using the app or bot ID when Slack provides no name.
 - A generation's first directive carries all earlier messages except answers already delivered to that generation.
 - `parent.thread` is read from Slack with the reply, never journaled.
 

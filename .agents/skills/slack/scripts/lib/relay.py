@@ -619,6 +619,16 @@ def author_of(message: Dict, owner_ids: Iterable[str], bot_user: str = "") -> Op
     return "owner" if message.get("user") in owner_ids else None
 
 
+def owner_app_text(message: Dict, text: str) -> str:
+    app_id = message.get("app_id") or message.get("bot_id")
+    if not app_id:
+        return text
+    # Slack provides the display name through GenericMessageEvent.bot_profile:
+    # https://docs.slack.dev/tools/node-slack-sdk/reference/types/interfaces/GenericMessageEvent/
+    name = (message.get("bot_profile") or {}).get("name") or app_id
+    return f"[Via {name}]\n{text}"
+
+
 def reader_generation(root: Path) -> int:
     """The generation the root's registered overseer record names, read as
     lane-mail's own overseer check reads that record: from the root, in the
@@ -940,7 +950,10 @@ class RootRelay:
         envelope = thread.envelope if thread is not None and thread.kind in {"ask", "notice"} else ""
         if parent is None:
             assert message is not None, "an uncached parent needs its Slack message"
-            parent = self.parent_of(message, "bot" if message.get("bot_id") else "owner", envelope)
+            author = self.mail_author(message, self.bot_user)
+            if author == "owner":
+                message = dict(message, text=owner_app_text(message, str(message.get("text") or "")))
+            parent = self.parent_of(message, "bot" if author == "app" else "owner", envelope)
         elif envelope and parent.get("envelope") != envelope:
             parent = dict(parent, envelope=envelope)
         else:
@@ -980,10 +993,12 @@ class RootRelay:
                 self.recover_presentation(message, bot_user)
         unseen = []
         for message in messages:
-            author = author_of(message, self.binding.owner_ids.values(), bot_user)
+            author = self.mail_author(message, bot_user)
             if author is not None and float(mark or 0) < float(message["ts"]) <= float(ts) and str(message["ts"]) not in answers:
-                unseen.append({"ts": str(message["ts"]), "author": author,
-                               "text": plain(str(message.get("text") or ""), self.user_name)})
+                text = plain(str(message.get("text") or ""), self.user_name)
+                if author == "owner":
+                    text = owner_app_text(message, text)
+                unseen.append({"ts": str(message["ts"]), "author": author, "text": text})
         parent = dict(self.parent_context(thread_ts, root, retries), thread=unseen)
         replacement = self.state.replacement_before(thread_ts, ts)
         if replacement:
@@ -1118,6 +1133,15 @@ class RootRelay:
         return bool((bot_user and message.get("user") == bot_user)
                     or (self.bot_id and message.get("bot_id") == self.bot_id))
 
+    def mail_author(self, message: Dict, bot_user: str) -> Optional[str]:
+        # The mailbox routes the bound owner's words even via another app.
+        # Explicit Slack thread reads keep Slack's bot author classification.
+        if self.is_own_post(message, bot_user):
+            return "app"
+        if message.get("user") in self.binding.owner_ids.values():
+            return "owner"
+        return author_of(message, self.binding.owner_ids.values(), bot_user)
+
     def handle(self, message: Dict, bot_user: str, path: str = "catch-up", page: Optional[Page] = None,
                active: bool = True) -> None:
         ts = str(message["ts"])
@@ -1137,10 +1161,8 @@ class RootRelay:
                 return
         if path in ("live", "queue"):
             self.ready()
-        user = str(message.get("user", ""))
-        app_id = message.get("app_id") or message.get("bot_id")
-        if user not in self.binding.owner_ids.values():
-            if not app_id:
+        if self.mail_author(message, bot_user) != "owner":
+            if not (message.get("app_id") or message.get("bot_id")):
                 self.ignore_message(ts, thread_ts, "not-owner", NOT_OWNER)
             return
         text = plain((message.get("text") or "").strip(), self.user_name)
@@ -1148,12 +1170,7 @@ class RootRelay:
         if not lines:
             self.ignore_message(ts, thread_ts, "no-text", NO_TEXT)
             return
-        text = "\n".join(lines)
-        if app_id:
-            # Slack provides the display name through GenericMessageEvent.bot_profile:
-            # https://docs.slack.dev/tools/node-slack-sdk/reference/types/interfaces/GenericMessageEvent/
-            name = (message.get("bot_profile") or {}).get("name") or app_id
-            text = f"[Via {name}]\n{text}"
+        text = owner_app_text(message, "\n".join(lines))
         delivery = f"{self.channel}:{ts}"
         thread = self.state.threads.get(thread_ts) if thread_ts != ts else None
         if thread_ts != ts and (thread is None or thread.kind == "parent"):
