@@ -29,7 +29,7 @@ With `--no-private-env`, orch resolves `ORCH_STATE_DIR` from the project TOML fi
 
 For an ordinary branch push, the selector gate holds if the judged declaration, the candidate commit's tracked settings, the base tip's tracked settings or the publisher's settings declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`. The publisher reads the base at its remote-tracking tip. A failed GitHub default-branch lookup refuses `selector-worker-unproved` with `cause=unread` and names the `publication-base` read.
 
-When the candidate worktree sends the request, its settings are the publisher's settings. A gated branch push from there refuses `selector-worker-unproved` with `cause=publisher-is-candidate`.
+When the candidate worktree sends the request, its settings are the publisher's settings. A gated branch push from there refuses `selector-worker-unproved` with `cause=publisher-is-candidate` and `publisher-root=` naming the lane host's main checkout. Resend from that directory with its installed runtime so the publisher reads its own settings and programs.
 
 The private env file is read as data and never run, one `KEY=VALUE` line at a time, with an optional leading `export`. Its two readers differ on a value outside a plain form:
 

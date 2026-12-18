@@ -109,7 +109,7 @@ Check only the receipt at the returned `path` with `orch-runtime dev-return --te
   - Its receipt comes from a [foreground validation record](../schemas/dev-return.md#foreground-validation-record).
   - Ask the runtime nothing and start no run.
 
-**Proof rows.** For any other dev result, or none, ask the runtime, read-only, whether the item's proof rows already prove the current commit under its judged declaration ([settings.md](../references/settings.md#where-a-setting-is-set)). A publication sent from that worktree also refuses `cause=publisher-is-candidate` where the commit's tracked settings, its base's tracked settings or that worktree's settings declare the selector gate, so a quick change, which publishes from its own checkout, takes [micro.md § Escape](micro.md#escape) condition 11 in such a repository:
+**Proof rows.** For any other dev result, or none, ask the runtime, read-only, whether the item's proof rows already prove the current commit under its judged declaration ([settings.md](../references/settings.md#where-a-setting-is-set)). Where that selector gate holds, a quick change takes [micro.md § Escape](micro.md#escape) condition 11. On a publication refusal with `cause=publisher-is-candidate`, an ordinary lane binds `[PUBLISHER_ROOT]` to the refusal's `publisher-root=` and takes [merge-pr-restack.md](merge-pr-restack.md) step 3's one-resend route with § 2 step 1's request:
 
 ```bash
 SUBMIT_TREE="$(git -C "[WORKTREE_PATH]" rev-parse "$SUBMIT_CANDIDATE_HEAD^{tree}")" || exit 1
@@ -304,7 +304,8 @@ Record whether `autoMergeRequest` is set. Keep an existing pull request's number
    Write `[WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]", "args": ["--set-upstream"]}`, then run it from `[PUBLISHER_ROOT]` with the publisher's runtime:
 
    ```bash
-   [PUBLISHER_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json
+   (cd -- "[PUBLISHER_ROOT]" &&
+     .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request "[WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json")
    ```
 
    - `args` are the worktree skill's own push flags, passed as written.

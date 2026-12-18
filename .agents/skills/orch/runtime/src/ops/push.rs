@@ -3764,7 +3764,10 @@ fn worker_candidate(
         Gate::Conflict => true,
     };
     if crate::validate::publisher_is(settings, worktree)? {
-        return Err(unproved(&[("cause", "publisher-is-candidate")]));
+        return Err(unproved(&[
+            ("cause", "publisher-is-candidate"),
+            ("publisher-root", &common.display().to_string()),
+        ]));
     }
     if judgement.delivery == crate::settings::Delivery::PushBase {
         return open_gate();

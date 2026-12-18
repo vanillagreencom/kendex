@@ -3975,6 +3975,15 @@ PATH="$ORIGINAL_PATH" exec git "$@"
                         row.name,
                         stderr(&out)
                     );
+                    if cause == "publisher-is-candidate" {
+                        let reply = support::reply(&out);
+                        let fields = reply["refusal"]["fields"].as_array().unwrap();
+                        assert!(
+                            fields.contains(&json!(["publisher-root", repo.main])),
+                            "{}: {reply}",
+                            row.name
+                        );
+                    }
                     assert_eq!(repo.remote("ken-1"), "", "{}", row.name);
                 }
             }

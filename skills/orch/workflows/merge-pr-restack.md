@@ -179,24 +179,29 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
    If this invocation opened `[CONFLICT_ROUND_ID]`, send `{"op":"reconcile-round","round_id":"[CONFLICT_ROUND_ID]"}` using the conflict round request path above. If a run is still running, wait for its terminal result and reconcile again. A reconciliation refusal or unreadable run hands back. Once all runs in that round have ended, send `{"op":"accept-result","round_id":"[CONFLICT_ROUND_ID]","outcome":"[OUTCOME]"}` using the same path and command. Require the round close to succeed before following the next step. The direct close uses the validation record without a dev receipt.
 
-3. **Push through the guarded owner.** Run each request in this step from `[MAIN_REPO_ROOT]`, the publisher's checkout, with its runtime. For a clean restack write `[WT_PATH]/tmp/restack-push-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WT_PATH]"}`. Add `"queue_only": true` for step 2's first try. Omit it after ordinary validation. Send the request:
+3. **Push through the guarded owner.** Run each request in this step from `[MAIN_REPO_ROOT]`, the publisher's checkout, with its runtime. Quote the substituted absolute executable and request paths when binding the shell commands. For a clean restack write `[WT_PATH]/tmp/restack-push-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WT_PATH]"}`. Add `"queue_only": true` for step 2's first try. Omit it after ordinary validation. Send the request:
 
    ```bash
-   [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-push-[ISSUE].json
+   (cd -- "[MAIN_REPO_ROOT]" &&
+     [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-push-[ISSUE].json
+   )
    ```
 
    When the conflict file stands, write `[WT_PATH]/tmp/restack-conflict-push-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WT_PATH]", "args": ["--publish-candidate", "[RESTACK_HEAD]", "[RESTACK_BASE]"]}`, then send:
 
    ```bash
-   [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-conflict-push-[ISSUE].json
+   (cd -- "[MAIN_REPO_ROOT]" &&
+     [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-conflict-push-[ISSUE].json
+   )
    ```
 
    - Use this request for every restack push. It reconciles the SHAs the item recorded before the restack and records the restack `validate` stage where a run applies.
    - While the conflict file stands, an ordinary branch push or an unproved candidate returns `restack-conflict-validation` before transport. Resume at step 2 with the PR unarmed. The candidate needs a passing worker run on its pinned base, equivalent proof from the saved validated head, or required CI pending for its exact head, tree and pinned base. Scoped pull-request and `class-uncovered` results require the controller-admitted `validate` stage for their run. The `class-uncovered` selector proves only its exact comparison. With `ci-fallback=selection-unread`, publication requires complete proof from the controller-admitted stage. A standalone merge-group selector record needs live merge-group admission. For pending CI, publication rechecks the trusted validation declaration and the committed tree's admission at the pinned base. A pull-request CI pending record requires the declaration still to omit a selector. A successful publication leaves the required CI result pending.
    - A branch request with no conflict file automatically sends an eligible queue-only candidate at its exact head. The publisher checks the live required context and merge queue, the fetched base's queue policy, and the admitted deferral for the same branch changes. The transport requires a clean merge with the fetched tip and keeps the lease.
    - If the transport reports `worktree-push-queue-candidate-base-moved`, the publisher rechecks the policy and the same deferral against the new tip and retries without a restack or validation run. Hand back if the publisher still reports that refusal or reports `worktree-push-queue-candidate-base-unverified`.
+   - On `selector-worker-unproved cause=publisher-is-candidate` ([settings.md](../references/settings.md#where-a-setting-is-set)), an ordinary lane binds `[MAIN_REPO_ROOT]` to the refusal's `publisher-root=` and resends the same request once from that directory, then applies these routes to its reply. If the refusal recurs, hand back with it. A micro caller takes its own [§ Escape](micro.md#escape).
    - A `queue_only: true` request that returns `selector-worker-unproved cause=queue-only-ineligible` sends nothing. Continue step 2 at **Clean restack** with ordinary validation.
-   - On the ordinary route, where the candidate's judged declaration ([settings.md](../references/settings.md#where-a-setting-is-set)), its commit's tracked settings, the base's tracked settings or the publisher's settings declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`, a branch request sends only the exact head the admitted worker's result or a complete proof authorizes over the base it lands on. The publisher reads that result from the item's record and sends the head as a candidate without rebasing. A deferral requires live CI admission even at its recorded comparison. When the strict checks refuse, route `selector-worker-unproved` before transport:
+   - On the selector-gated ordinary route ([settings.md](../references/settings.md#where-a-setting-is-set)), a branch request sends only the exact head the admitted worker's result or a complete proof authorizes over the base it lands on. The publisher reads that result from the item's record and sends the head as a candidate without rebasing. A deferral requires live CI admission even at its recorded comparison. When the strict checks refuse, route `selector-worker-unproved` before transport:
      - With `cause=base-behind`, the head does not contain the base's tip. A caller outside this workflow restacks through steps 1-3. Within it, return to step 2 with the PR unarmed.
      - With `cause=unproved`, a caller whose tier delegates dev rounds takes [Validation-only publication round](submit-pr.md#validation-only-publication-round) for the refusal's `head=` and `base=`, then sends the same request again. A micro caller takes its own [§ Escape](micro.md#escape) instead.
      - Any other cause, `cause=declaration-conflict` among them, hands back with the refusal.
@@ -209,7 +214,9 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    Before retry, bind `[EXPECTED_REF]` to the full publication branch ref this workflow needs. Use the workflow's branch or the named pull request's head branch. Write `[WT_PATH]/tmp/restack-push-retry-[ISSUE].json` with the harness file tool as `{"op":"record-push","mode":"retry","worktree":"[WT_PATH]","attempt_id":"[ATTEMPT_ID]","ref":"[EXPECTED_REF]"}`, then run:
 
    ```bash
-   [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-push-retry-[ISSUE].json
+   (cd -- "[MAIN_REPO_ROOT]" &&
+     [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-push-retry-[ISSUE].json
+   )
    ```
 
    If a retry stays unresolved, the overseer inspects `orch-runtime state get --item [ISSUE] /push_attempt` from the common checkout. A caller that had no item record uses the same state commands with `--state-dir [GIT_DIR]/kendex-push-recovery`, where `[GIT_DIR]` is the target worktree's absolute Git directory. Verify the publisher stopped and verify the exact destination, ref and observed outcome through the trusted publication route. If the outcome remains uncertain, keep the attempt held. After independent verification, the overseer can clear the hold with `orch-runtime state set --item [ISSUE] /push_attempt null`. First pause the lane's publication work and check that the latest record still names the held ID. A held base send follows the manual route in [base-publication.md](base-publication.md#held-publication).
@@ -251,7 +258,9 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    - After a pass, bind `[RUN_DIR]` to this second run and record its stage through the same owner. Write `[WT_PATH]/tmp/restack-stage-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "record-restack-validation", "worktree": "[WT_PATH]", "run_dir": "[RUN_DIR]"}`, then send it:
 
    ```bash
-   [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-stage-[ISSUE].json
+   (cd -- "[MAIN_REPO_ROOT]" &&
+     [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-stage-[ISSUE].json
+   )
    ```
 
    - This request publishes nothing. Its stage write is advisory: it exits 0 whether the reply's `stage` names the run folder or reads `unrecorded`.
