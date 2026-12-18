@@ -831,6 +831,21 @@ pub(crate) fn record_round(
             let Some(head) = head else {
                 unreachable!("a base step reads its head before the transition")
             };
+            // review-pr's Fix Delegation must follow the review batch's completion.
+            if *review_fix
+                && let Some((index, stage)) = stages(path, doc)?
+                    .into_iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, stage)| stage.kind == StageKind::Review && stage.end.is_some())
+                && doc["stages"][index]["review_completion"].is_null()
+            {
+                return Err(agent_runtime::Error::refused(
+                    "review-completion-missing",
+                    &[("round_id", stage.round_id.as_deref().unwrap_or("unknown"))],
+                )
+                .into());
+            }
             record::set(doc, "pre_delegate_sha", head);
             if *review_fix {
                 record::set(doc, "review_fix_round", true);
@@ -896,6 +911,72 @@ pub(crate) fn record_round(
             assignments,
             batch,
         } => complete_review(path, doc, round_id, assignments, batch),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_fix_requires_completion_of_newest_closed_review() {
+        let path = Path::new("workflow-state-KEN-1.json");
+        let env = Env {
+            now_secs: 10,
+            now_nanos: 10,
+            nonce: 1,
+            owner: None,
+        };
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let base = RecordRound::Base {
+            worktree: PathBuf::from("worktree"),
+            review_fix: true,
+        };
+        for count in [Some(1), None] {
+            let mut doc = json!({"stages": [
+                {"kind":"review","round_id":"older","start":1,"end":2},
+                {"kind":"review","round_id":"latest","start":3,"end":4},
+                {"kind":"dev","round_id":"dev","start":5,"end":6},
+                {"kind":"review","round_id":"open","start":7}
+            ]})
+            .as_object()
+            .unwrap()
+            .clone();
+            let before = doc.clone();
+            let err = record_round(path, &mut doc, &base, &env, Some(head)).unwrap_err();
+            assert!(
+                matches!(err, Error::Runtime(agent_runtime::Error::Refused { key: "review-completion-missing", fields })
+                if fields == vec![("round_id".to_owned(), "latest".to_owned())])
+            );
+            assert_eq!(doc, before);
+
+            let artifact = PathBuf::from("review.json");
+            let assignments = vec![ReviewAssignment {
+                agent: "reviewer-correctness".into(),
+                path: Some(artifact.clone()),
+                checked: Some(super::super::review_artifact::CheckedArtifact {
+                    path: artifact,
+                    head: head.into(),
+                    agent: Some("reviewer-correctness".into()),
+                    round_id: Some("latest".into()),
+                    identity: (1, 1),
+                    finding_count: count,
+                }),
+            }];
+            let completion = RecordRound::Completed {
+                round_id: "latest".into(),
+                assignments,
+                batch: json!({"records": []}),
+            };
+            record_round(path, &mut doc, &completion, &env, None).unwrap();
+            assert_eq!(
+                doc["stages"][1]["review_completion"]["finding_count"],
+                json!(count)
+            );
+            record_round(path, &mut doc, &base, &env, Some(head)).unwrap();
+            assert_eq!(doc["pre_delegate_sha"], head);
+            assert_eq!(doc["review_fix_round"], true);
+        }
     }
 }
 
