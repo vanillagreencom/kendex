@@ -20,6 +20,7 @@ FIELDS = ("Operation", "Observed result and source", "Decision", "State change")
 # progress-log adds this line to Observed result once a next action reads back
 # on its item, and refuses it in caller text, so only its own write holds it.
 TRACKER_NEXT = "Tracker next action: "
+INTERRUPTED = "  - Interrupted record: missing line ending"
 _RECORD_ID = r"P-\d{8}T\d{6}Z(?:-\d+)?"
 _HEAD = re.compile(r"^- " + HEAD + r": (" + _RECORD_ID + r") (\S+)$")
 _FIELD = re.compile(r"^  - (" + "|".join(map(re.escape, FIELDS)) + r"): ?(.*)$")
@@ -96,11 +97,25 @@ def format_record(identity, stamp, values):
 def records(text):
     """Every record in text as a dict of id, at, source line and its fields."""
     found, current, field = [], None, None
-    for number, line in enumerate(text.splitlines(), 1):
+    opening = "- " + HEAD + ": "
+    for number, raw in enumerate(text.splitlines(keepends=True), 1):
+        line = raw.rstrip("\r\n")
+        torn = not raw.endswith(("\r", "\n"))
         head = _HEAD.match(line)
-        if head:
-            current = {"id": head[1], "at": head[2], "line": number}
+        if head or line.startswith(opening.rstrip()) or (torn and line and opening.startswith(line)):
+            identity = re.search(r"(?<!\S)" + _RECORD_ID + r"(?!\S)", line)
+            stamp = head[2] if head and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", head[2]) else UNREAD
+            current = {"id": identity[0] if identity else UNREAD, "at": stamp, "line": number}
             found.append(current)
+            if torn or stamp == UNREAD:
+                current["interrupted"] = True
+            field = None
+            continue
+        if line == INTERRUPTED:
+            if current is None:
+                current = {"id": UNREAD, "at": UNREAD, "line": number}
+                found.append(current)
+            current["interrupted"] = True
             field = None
             continue
         if current is None:
@@ -113,6 +128,8 @@ def records(text):
             current[field] += "\n" + line[4:]
         else:
             current, field = None, None
+        if current is not None and torn:
+            current["interrupted"] = True
     return found
 
 
@@ -148,7 +165,7 @@ def index_line(name, text):
     """
     dated, legacy = records(text), legacy_records(text)
     stamps = [record["at"] for record in dated]
-    if not stamps or legacy:
+    if not stamps or legacy or UNREAD in stamps:
         start = end = UNREAD
     else:
         # The fixed-width form sorts as time does.
@@ -208,7 +225,8 @@ def index_ends(text):
 
 
 def ids(text):
-    return {record["id"] for record in records(text)}
+    # An interrupted write can leave a State or checkpoint reference before its record.
+    return set(re.findall(_RECORD_ID, text))
 
 
 def state_entries(lines):
@@ -279,15 +297,16 @@ def tracker_readback(result):
     return any(line.startswith(TRACKER_NEXT) for line in result.splitlines())
 
 
-def confirmed(record):
-    """Whether a record's own write confirmed its home, for the record being written and for logged ones.
+def complete(record):
+    return (not record.get("interrupted") and all(record.get(field, "").strip() for field in FIELDS)
+            and (record["State change"] == "none" or state_change_match(record["State change"]) is not None))
 
-    A State change other than none was applied to State in that write; a next
-    action's tracker line was read back on its item. A none record's home,
-    such as a memory note or a mailbox, was not read in its write.
-    """
-    return (record.get("State change", "none") != "none"
-            or tracker_readback(record.get("Observed result and source", "")))
+
+def confirmed(record, home_confirmed=()):
+    """State changes and tracker readbacks carry proof from their original write."""
+    return complete(record) and (record["State change"] != "none"
+                                 or tracker_readback(record["Observed result and source"])
+                                 or record.get("id") in home_confirmed)
 
 
 def checkpoint_index(lines):
@@ -303,28 +322,39 @@ def checkpoint_index(lines):
     return found[0] if found else None
 
 
-def set_checkpoint(lines, identity, stamp, logged, sessions=()):
-    """Point State's Checkpoint line at record identity, written at stamp, after the confirmed records in logged.
+def saved_coverage(held, logged):
+    """The declared range, live ids, proven prefix endpoint and validity."""
+    span = held.partition("log ")[2].strip()
+    match = re.fullmatch(r"(" + _RECORD_ID + r")\.\.(" + _RECORD_ID + r")", span)
+    named = match.groups() if match else ()
+    known = [record["id"] for record in logged]
+    covered = None
+    if named and all(known.count(identity) == 1 for identity in named):
+        start, end = map(known.index, named)
+        if start <= end:
+            gap = next((at for at, record in enumerate(logged[:end + 1]) if not complete(record)), end + 1)
+            covered = known[gap - 1] if gap > start else None
+    return named, known, covered, span == "none" or bool(named and covered == named[-1])
 
-    logged holds the records before this write. Only live ids carry prior
-    coverage forward. The first unconfirmed record stops coverage.
-    The line keeps its session unless
-    sessions, the identities of the entry this record set, are given and it
-    names none of them. A missing line is added at the end of State.
-    """
+
+def set_checkpoint(lines, identity, stamp, logged, sessions=(), home_confirmed=()):
+    """Advance the proven prefix after validating saved coverage."""
     index = checkpoint_index(lines)
     held = lines[index] if index is not None else ""
-    named = re.findall(_RECORD_ID, held)
-    known = [record["id"] for record in logged]
-    last_covered = named[-1] if named and named[-1] in known else None
+    named, known, last_covered, valid = saved_coverage(held, logged)
     after = logged[known.index(last_covered) + 1:] if last_covered else logged
-    unconfirmed = next((at for at, record in enumerate(after) if not confirmed(record)), None)
+    unconfirmed = next((at for at, record in enumerate(after) if not confirmed(record, home_confirmed)), None)
     if unconfirmed is None:
-        covered_to = identity
+        covered_to = identity or (known[-1] if known else None)
     else:
         covered_to = after[unconfirmed - 1]["id"] if unconfirmed else last_covered
+    if identity is None and covered_to == last_covered and (valid or index is None):
+        return lines
+    if not valid and index is not None and (identity is None or named and named[-1] in known):
+        checked = re.search(r"\bchecked ([^;]+);", held)
+        stamp = checked[1] if checked else UNREAD
     first = known[0] if known else identity
-    if named and named[0] in known:
+    if last_covered:
         first = named[0]
     session = checkpoint_session(held)
     if sessions and session not in sessions:
@@ -343,6 +373,13 @@ def set_checkpoint(lines, identity, stamp, logged, sessions=()):
     return updated
 
 
+def state_change_match(change):
+    match = re.fullmatch(r"(set|remove) State (\S+)(?: ([^\r\n]+))?", change)
+    if match and state_key(match[2]) and (match[1] == "set") == bool(match[3] and match[3].strip()):
+        return match
+    return None
+
+
 def change_state(lines, change, identity, *, load_families=None):
     """Apply one progress record's replacement to State, using its shared entry reader.
 
@@ -353,10 +390,10 @@ def change_state(lines, change, identity, *, load_families=None):
     """
     if change == "none":
         return lines
-    match = re.fullmatch(r"(set|remove) State (\S+)(?: ([^\r\n]+))?", change)
-    key = match and state_key(match[2])
-    if not key or (match[1] == "set") != bool(match[3] and match[3].strip()):
+    match = state_change_match(change)
+    if not match:
         raise ValueError("state-change-invalid", change)
+    key = state_key(match[2])
     action, _, next_action = match.groups()
     entries = state_entries(lines)
     token = re.compile(r"(?<![\w=:-])" + re.escape(key) + r"(?![\w=:-])")

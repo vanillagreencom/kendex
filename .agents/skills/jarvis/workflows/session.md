@@ -206,15 +206,16 @@ Load each named section with `jarvis-section` before the step that acts on it.
 
 ## Handoff replacement
 
-1. After the initial reads and first decision, read the predecessor's State checkpoint and the progress-log records after its covered range.
-   - For an ordinary transfer, reconcile only those later records. For a record inside the covered range, read its destination to confirm retention and write nothing again; a destination that lacks the record is a disagreement with a source.
-   - Run the full replay instead for a legacy import (a handoff from an earlier path or with no checkpoint), an interrupted write (a State entry for an unfinished operation with no receipt), missing coverage, or a record that disagrees with its source.
+1. After the initial reads and first decision, select the predecessor handoff named by the live State's `Predecessor archive:` link, when present. With no such link, use the live handoff. Run `progress-log --check-coverage --handoff PATH` on that file and read its State checkpoint with `jarvis-section`. Apply the [State retention](../references/long-session.md#state-retention) staleness rules. Read only records after the covered range when coverage reads valid and full replay is unnecessary.
+   - For an ordinary transfer, reconcile only those later records. A destination read that shows a covered record is missing is a disagreement with a source.
+   - Run the full replay instead for a legacy import (a handoff from an earlier path or with no checkpoint), an interrupted write (a State entry for an unfinished operation with no receipt), invalid or missing coverage, or a record that disagrees with its source.
    - The full replay reads every section of the predecessor handoff and its progress log, including records in Owed and open, Context, Agent contact, Verify and Open requests when those sections exist.
 2. For every record outside session state that step 1 selects, write it to its home under [Homes](../references/long-session.md#homes), or confirm that its home already retains it.
    - Preserve its contents, durable id and recorded time.
    - Read each destination to confirm retention before replacing the handoff or clearing the progress log.
-   - Advance the checkpoint's covered range only over records whose destination read confirmed retention.
+   - When the selected handoff is live, reconcile State under [State retention](../references/long-session.md#state-retention) and run `progress-log --confirm-home [ID ...]` before continuing, even with no eligible ids. Never pass archive record ids to the live log.
    - A failed destination read or write leaves the predecessor handoff and progress log untouched and stops replacement.
+   - When replaying a named archive, keep live State and its checkpoint authoritative for newer changes. If rebuilding from archive State, apply all newer live changes afterward, including covered removals and replacements, and reconcile their homes. Then select the live handoff explicitly and repeat steps 1–2 using its own checkpoint and uncovered suffix. Retain the pointer and archive until both reconciliations succeed. Remove the pointer then and keep every live record. For Start, stop replacement here. For succession, continue to step 3.
 3. Archive the predecessor's handoff and progress log in the `archive/` directory beside the current handoff, `state/archive/` in the [home layout](../references/home-layout.md), before replacing them.
 4. Then index each archived file with `.agents/skills/jarvis/scripts/progress-log --archived FILE`, adding the `--handoff PATH` that selects the current handoff when it is not the default.
    - Use the retention rule in [accounts-and-secrets.md:Retention](../references/accounts-and-secrets.md#retention).
@@ -229,7 +230,7 @@ Load each named section with `jarvis-section` before the step that acts on it.
 3. Follow [Handoff replacement](#handoff-replacement) and the reconciliation and update rules in the [Handoff](../references/long-session.md#handoff) contract, read through `jarvis-section`.
 4. Before running `succeed`, run `.agents/skills/jarvis/scripts/owner-unanswered --root HOME`.
    - Send each open voice request a progress notice on its ref: this session hands over, and the next session continues the request.
-5. After replacement succeeds, leave the successor's progress log empty in `state/handoff.md`.
+5. After replacement succeeds, name the indexed archive in the live State as `Predecessor archive: [predecessor](archive/FILE.md)`. In that handoff write, reset the live checkpoint's log range to `none` and leave the successor's progress log empty. Preserve the checked time and session. Keep the named archive until the successor completes replay.
 6. Run `.agents/skills/jarvis/scripts/jarvis-session succeed --home HOME` from the Jarvis package installed in that home.
    - A caller that has positively established an account wall runs `.agents/skills/jarvis/scripts/jarvis-session succeed --home HOME --account-walled`. The command binds that wall to the recorded controller's account, and excludes that account even when its reading reports room or cannot measure it. An eligible alternative can succeed; without one, the command refuses before ending the predecessor.
    - Ordinary context or voluntary succession omits the flag.

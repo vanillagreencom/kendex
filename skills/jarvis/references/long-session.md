@@ -66,6 +66,7 @@ Each item has a durable id and a recorded time. The current handoff has these fo
 
 - **State**: the checkpoint records when this state was checked and the first and last log ids it covers, or none when it covers no record.
   - `progress-log` keeps it as State's one `Checkpoint:` line, `Checkpoint: checked TIME; session ID; log FIRST..LAST`, on the writes [Progress records](#progress-records) names.
+  - During succession, `Predecessor archive: [predecessor](archive/FILE.md)` names the retained handoff whose replay is pending. Follow [Handoff replacement](../workflows/session.md#handoff-replacement) before retiring this pointer.
   - A State with more than one `Checkpoint:` line refuses `checkpoint-ambiguous` and writes nothing. Delete the stale line by hand.
 - **Sub-agents**:
   - For an attached agent, identify its launch prompt and harness reply by the available agent or message ids.
@@ -141,7 +142,7 @@ Write and rebuild State by these rules:
   - Never recompose the whole state for a report.
 - Before succession transfers control, reconcile the checkpoint and later log records against live tracker items, the mailbox and relevant memory notes under [Homes](#homes).
   - Record each correction as a state change.
-  - Advance the checkpoint's covered log range.
+  - Run `progress-log --confirm-home [ID ...]` under [Progress records](#progress-records) before archiving, naming the individual record ids whose homes the destination reads confirmed.
 - Rebuild state from the checkpoint.
   - Replay later state-change records in their recorded order.
   - Compare the checkpoint time with the clock and the user's staleness bound.
@@ -172,7 +173,7 @@ Write and replay records by these rules:
 
 - Write each record with `.agents/skills/jarvis/scripts/progress-log --operation TEXT --result TEXT --decision TEXT --state-change TEXT`.
   - It stamps the id and the clock time.
-  - An id is `P-` and the UTC time as `YYYYMMDDTHHMMSSZ`, with `-2`, `-3` added for later records in the same second.
+  - An id is `P-` and the UTC time as `YYYYMMDDTHHMMSSZ`, with `-2`, `-3` added when that id is already named anywhere in the handoff, including State and checkpoint references.
   - The State checkpoint's log range uses these ids.
 - A write that confirms its home in the same call also sets the State checkpoint under the same file lock and write: a State `set` or `remove`, or a `--next-action` line read back on its item.
   - It sets the record's time and keeps the line's first id if the live log holds it. Otherwise the range starts at the log's first record, or at the new record when the log is empty.
@@ -182,6 +183,13 @@ Write and replay records by these rules:
   - A State with no `Checkpoint:` line gets one at its end.
   - A `--state-change none` record reads no State and leaves the line as it is, since its write reads no home such as a memory note or a mailbox. Its record stays outside the covered range until the session confirms its home and advances the range.
   - A `--result` line that opens with `Tracker next action: `, the line a `--next-action` write adds once its line reads back, refuses `field-reserved`.
+- After reconciling State under [State retention](#state-retention), run `progress-log --confirm-home [ID ...]` with each complete record whose durable home was read back and confirmed. With no eligible ids, run it without ids to normalize the saved range.
+  - Before naming a record, confirm its outstanding obligations are settled. An unfinished operation, unread home or unanswered owner message stays outside the confirmed ids. Run `owner-unanswered` to check requests recorded in the log.
+  - The command advances the same checkpoint from its last live covered id through the contiguous prefix of complete records whose original write or this call confirmed retention. The first record without proof stops the range, even if later ids were supplied.
+  - It preserves the session identity and covered first live id, and leaves every log record intact for archive and full replay.
+  - A range that makes no progress or corrects invalid coverage keeps its checked time. An interrupted record stops coverage even if the saved range claimed it. A later append preserves the interruption in the log.
+  - `progress-log --check-coverage --handoff PATH` reports `coverage=valid` (exit 0) or `coverage=invalid` (exit 1) without writing. Invalid saved coverage requires full replay.
+  - An id absent from the selected live progress log refuses `record-unknown`.
 - The `--state-change` value selects the State write:
   - `--state-change 'set State wake=mail Wait for the registered wake'` sets or replaces that session entry as its id, one next action and the new progress record id.
   - `--state-change 'remove State wake=mail'` removes it.
