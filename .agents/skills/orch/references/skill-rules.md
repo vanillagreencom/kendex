@@ -223,7 +223,7 @@ A dev-return round that stalled takes [§ Stalled round](#stalled-round) instead
 
 ### Stalled round
 
-A round is stalled when the watchdog returned `wait`, the harness reports the agent idle, its transcript has not changed since the idle notice, and no process of the round is alive.
+A round is stalled when the watchdog returned `wait`, the harness reports the agent idle, and none of the round's transcripts have changed since the idle notice. A leftover live process alone is no evidence of progress.
 
 - Do not re-message the stalled task.
 - Finish recovery before choosing a thread under [Codex thread reuse](#codex-thread-reuse).
@@ -236,7 +236,7 @@ A round is stalled when the watchdog returned `wait`, the harness reports the ag
 | `recovered` | The report is the round's artifact |
 | `redelegate` | No report, or a report the disk contradicts; `reason` names which |
 | `exhausted` | The re-delegated round stalled too; `reason` names why |
-| `round-live` | Not a stall |
+| `round-live` | A recorded validation run owned by the round is still live |
 
 On `recovered`, run the delegating workflow's acceptance table. A gate refusal such as `unapproved_additions` takes that table's `retry` row.
 
@@ -245,7 +245,7 @@ On `redelegate`:
 1. The printed `round-id` is already minted into `dev_round_id`. Run [§ Round Closure](#round-closure) step 3 for it. For a `dev-implement` delegation, take [Bind the implementation round](../workflows/dev-start.md#bind-the-implementation-round). Run [§ Round Closure](#round-closure) step 4 for every replacement.
 2. Keep `pre_delegate_sha`.
 3. On a fix round, run `orch-runtime round --text stamp` for that id with the whole authorization of the `from` round's record, `[WORKTREE]/tmp/dev-round-[ISSUE_ID]-[FROM].json`: the same items, the same `--source`, the same `--adds` list repeated as the delegation's `Adds:` line, and `--cut` where the record has `cut: true`.
-4. On Codex, choose the instance under [Codex thread reuse](#codex-thread-reuse). Elsewhere, shut the idle agent down and spawn fresh.
+4. Retire the stalled task. On Codex, follow [Codex thread reuse](#codex-thread-reuse)'s retirement rule before choosing the instance. Elsewhere, shut the agent down and spawn fresh.
 5. Delegate under that round id and arm its watchdog.
 
 On `exhausted`, stop and report it.
