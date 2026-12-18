@@ -1188,6 +1188,62 @@ fn jarvis_retires_its_own_account_on_its_stated_day_without_usage_requests() {
     }
 }
 
+/// Jarvis's ordinary succession calls agent-runtime's local controller
+/// successor verb. With a ready backup and a higher-headroom incumbent,
+/// the context walk keeps the incumbent until its stated end, then leaves
+/// it for the backup.
+#[test]
+fn jarvis_local_context_successor_leaves_its_retired_account() {
+    let world = TurnWorld::new();
+    jarvis_on(&world, true);
+    let mut controller = world.fleet()["controller"].clone();
+    controller["permission"] = json!("bypass");
+    controller["model"] = json!("claude-opus-5-5");
+    world.plant_fleet(controller);
+    let now = now_ms() / 1000;
+    let own = headroom_usage(now, 5, now + 3600);
+    let mut other = headroom_usage(now, 20, now + 3600);
+    other["alias"] = json!("backup");
+    other["config_dir"] = json!("/overseer/.backup");
+    other["weekly_pct"] = json!(30);
+    let planted = planter(&world, &[own, other], now);
+    let primary = world.root.join("overseer/claude/home/.claude");
+    let backup = world.root.join("overseer/claude/home/.backup");
+    std::os::unix::fs::symlink(
+        account_fixtures().join("kendex-launch/kendex"),
+        world.stand_ins().join("kendex"),
+    )
+    .unwrap();
+    let retirement = format!("claude={}", agent_runtime::accounts::today(now));
+    for (setting, want) in [("", &primary), (retirement.as_str(), &backup)] {
+        let out = program(agent_runtime())
+            .current_dir(&world.checkout)
+            .env("PATH", tool_path(&[&world.stand_ins()]))
+            .env("XDG_CONFIG_HOME", world.root.join("config"))
+            .env("XDG_STATE_HOME", world.root.join("state"))
+            .env("XDG_DATA_HOME", world.root.join("data"))
+            .env("XDG_CACHE_HOME", world.root.join("cache"))
+            .envs(planted.env.iter().cloned())
+            .env("AGENT_RUNTIME_ACCOUNT_RETIRE", setting)
+            .env("AGENT_RUNTIME_CONTROLLER_PREFERENCE", "")
+            .env("AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR", "0")
+            .args(["controller", "successor", "--record"])
+            .arg(world.fleet_path())
+            .arg("--cwd")
+            .arg(&world.checkout)
+            .args(["--predecessor", PANE, "--mark", "context"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{setting}: {}", stderr(&out));
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            reply["result"]["successor"]["account"],
+            json!(want),
+            "{reply}"
+        );
+    }
+}
+
 /// A managed Jarvis session whose mark cannot be judged, on a setting out
 /// of its form or a usage line the reader cannot take, is told the gap and
 /// passed, past the mark or not: succeeding the session would not repair
