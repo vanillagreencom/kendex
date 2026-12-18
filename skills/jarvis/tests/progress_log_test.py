@@ -1264,6 +1264,9 @@ class ProgressLog(ProgressLogCommands):
         first, second, third, fourth, fifth = [row["id"] for row in records(before)]
         prefix = f"Checkpoint: checked {STAMP}; session control; log {first}.."
         self.assertIn(prefix + first + "\n", before)
+        checked_at = "2026-10-19T01:00:00Z"
+        self.executable("date", "#!/bin/sh\necho " + checked_at + "\n")
+        advanced = f"Checkpoint: checked {checked_at}; session control; log {first}.."
         for stop_field in ("unconfirmed", "missing", "empty", "truncated"):
             with self.subTest(stop=stop_field):
                 text = before
@@ -1280,14 +1283,14 @@ class ProgressLog(ProgressLogCommands):
                 result = self.progress("--confirm-home", *identities)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 saved = self.handoff.read_text()
-                self.assertEqual(saved, text.replace(prefix + first + "\n", prefix + third + "\n"))
+                self.assertEqual(saved, text.replace(prefix + first + "\n", advanced + third + "\n"))
                 self.assertEqual([row["id"] for row in records(saved)][3:], [fourth, fifth])
                 # The interrupted State entry remains available for full replay.
                 self.assertIn("- interrupted-operation=child: Read its receipt before resuming\n", saved)
                 if stop_field == "unconfirmed":
                     result = self.progress("--confirm-home", fourth, fifth)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(self.handoff.read_text(), saved.replace(prefix + third + "\n", prefix + fifth + "\n"))
+                    self.assertEqual(self.handoff.read_text(), saved.replace(advanced + third + "\n", advanced + fifth + "\n"))
         held = self.handoff.read_text()
         result = self.progress("--confirm-home", "P-20000101T000000Z")
         self.assertEqual(result.returncode, 2, result.stderr)
