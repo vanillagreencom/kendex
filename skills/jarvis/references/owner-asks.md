@@ -36,7 +36,7 @@ Jarvis verifies Slack approval links against the relay's ask or notice, presente
 
 A successful page contains `v`, `homeId`, `revision`, `observedAt`, `activeCount` and `snoozedCount`, `rows`, `nextCursor` and `complete`. A row's `askedBy.name` is `Jarvis` for an ask from the main's own home. For any other ask it is `<repository> overseer`, the repository being the last segment of its mailbox root, with each non-printable character shown as its Python escape, such as `\r`. The main keeps the first name it reads for an ask until the ask closes, including after its checkout moves. A home copy of an overseer's ask takes the original's name while the original is in the read. An ask with its own recorded origin uses that origin and the ask ID for its row identity. Older envelopes keep the identity based on destination, root and ask ID. A row that previews a confirmed ask issue links to that issue for the full request.
 
-`link` is the legacy conversation link. `links` lists the confirmed places for the question, including the Slack thread and Linear Owner Task issue when both exist. Each entry has `kind` (`slack`, `linear` or `other`), `label` and `url`. The labels are `Slack thread` and `Owner Task issue`. An unlinked question has an empty list.
+`link` is the legacy conversation link. The optional `links` field lists the confirmed places for the question, including the Slack thread and Linear Owner Task issue when both exist. Each entry has `kind` (`slack`, `linear` or `other`), `label` and `url`. The labels are `Slack thread` and `Owner Task issue`. When `links` is absent, the question has no links.
 
 When a row cannot fit the page byte bound, the page shortens or omits its answer preview, then may omit the optional `askType` for a decision. An absent type means decision. If the row still cannot fit, a question with a confirmed conversation link keeps as much request text as fits, with an ellipsis. The linked conversation holds the full request. An unlinked question keeps its full request text. The page may omit the decision type to fit an unread-source count.
 
@@ -93,7 +93,7 @@ A Slack reply in an already bound thread can arrive after closure. The mailbox i
 
 The `answered` view lists the questions the owner answered, newest answer first, in pages like the other views. `render` leaves it out.
 
-- A row keeps the `id`, `kind`, `what`, `askedBy`, `askedAt`, `link` and `links` its question showed while open, with `state` `answered`. Older saved answers retain their legacy link in the list and show its issue label as `Owner Task issue`.
+- A row keeps the `id`, `kind`, `what`, `askedBy`, `askedAt`, `link` and any `links` its question showed while open, with `state` `answered`. Older saved answers retain their legacy link in the list when present and show its issue label as `Owner Task issue`.
 - Its `answer` holds the owner's `text`, `at`, when the answer landed, and `channel`.
 - The row shortens the question and the answer text past `ANSWER_CHARS`.
 

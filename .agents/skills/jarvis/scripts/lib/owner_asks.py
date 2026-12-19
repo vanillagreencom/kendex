@@ -70,12 +70,12 @@ PAGE_ROW_FIELDS = {
     "askedBy": "Original author, with id and name. The name is '<repository> overseer' or 'Jarvis'",
     "askedAt": "Original request time",
     "link": "HTTP conversation link with label and url, or null",
-    "links": "HTTP conversation links with kind (slack, linear or other), label and url",
     "threadRef": "Opaque conversation reference. Not in the answered view",
     "state": "open, checking or snoozed; answered in the answered view",
     "snoozedUntil": "Snooze time, or null. Not in the answered view",
     "actions": "Available actions with allowed and reason for each. Not in the answered view",
     # Optional row fields.
+    "links": "Nonempty list of HTTP conversation links with kind (slack, linear or other), label and url; absent means no links",
     "askType": "decision or task; omitted decisions default to decision",
     "title": "Request preview title for an ask with a confirmed issue",
     "summary": "Request preview summary for an ask with a confirmed issue",
@@ -803,10 +803,13 @@ def rendered_row(row, observed):
         age = f"{minutes // 60}h ago"
     else:
         age = f"{minutes // (24 * 60)}d ago"
-    return {"question": row.get("title", row["what"]), "summary": row.get("summary", ""),
-            "age": age, "asker": row["askedBy"]["name"],
-            "link": row["link"], "links": row["links"], "status": row.get("statusText", ""),
-            "state": row["state"]}
+    rendered = {"question": row.get("title", row["what"]), "summary": row.get("summary", ""),
+                "age": age, "asker": row["askedBy"]["name"],
+                "link": row["link"], "status": row.get("statusText", ""),
+                "state": row["state"]}
+    if row.get("links"):
+        rendered["links"] = row["links"]
+    return rendered
 
 
 def digest(value):
@@ -1993,6 +1996,17 @@ def typed_link(link):
     return dict(link, kind=kind)
 
 
+def restore_saved_links(row):
+    """Normalize links retained by older versions of the question reader."""
+    for link in [row["link"], *(row.get("links") or ())]:
+        if link and link["label"] == "Ask issue":
+            link["label"] = OWNER_TASK_ISSUE_LABEL
+    if not row.get("links"):
+        row.pop("links", None)
+        if row["link"]:
+            row["links"] = [typed_link(row["link"])]
+
+
 def fit(value, limit):
     return value if len(value) <= limit else value[:limit - 1].rstrip() + "…"
 
@@ -2108,8 +2122,10 @@ def source_rows(source, names=None):
             # lane-mail folds the confirmed owner-projection receipt onto the
             # originating ask. Reserved approval keeps its Slack link even
             # when that receipt names an issue (including a completed issue).
-            row["links"] = [typed_link({"label": label, "url": url})
-                            for label, url in (("Slack thread", thread), (OWNER_TASK_ISSUE_LABEL, issue_url)) if http(url)]
+            links = [typed_link({"label": label, "url": url})
+                     for label, url in (("Slack thread", thread), (OWNER_TASK_ISSUE_LABEL, issue_url)) if http(url)]
+            if links:
+                row["links"] = links
             row["askType"] = ask_type
             if issue_url and not reserved:
                 row["title"], row["summary"] = issue_preview(title, evidence)
@@ -2187,13 +2203,7 @@ def keep_answers(state, found, now):
     kept = state.get("answered", {})
     before = encoded(kept)
     for record in kept.values():
-        row = record["row"]
-        # Saved replies can outlive the release that named their issue link.
-        for link in [row["link"], *row.get("links", ())]:
-            if link and link["label"] == "Ask issue":
-                link["label"] = OWNER_TASK_ISSUE_LABEL
-        if "links" not in row:
-            row["links"] = [typed_link(row["link"])] if row["link"] else []
+        restore_saved_links(record["row"])
     for key, delivery, row in found:
         held = kept.get(key)
         if held is None or (not (held["delivery"] and held["delivery"] == delivery)
@@ -2378,6 +2388,9 @@ class OwnerAsks:
                 raise Unavailable("The page cursor is stale or invalid; refresh from the first page.")
 
         selected = snapshot["rows"]
+        if cursor is not None:
+            for row in selected[offset:offset + PAGE_ROWS]:
+                restore_saved_links(row)
         failures = snapshot.get("readFailures", [])
 
         def result(end):
