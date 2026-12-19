@@ -1259,7 +1259,7 @@ ORCH_ENTRY=".agents/skills/orch/scripts/orch-runtime"
 # global install can be outside the lane, and --cwd can name the lane
 # from another checkout. Only the installation root supplies the picker.
 lane_pick_required() {
-  local dir roots root common marker bound
+  local LC_ALL=C dir roots root common marker bound item="${LANE_MAIL_ITEM:-}" item_lower
   for dir in "$PROJECT_ROOT" "$PWD" "$CWD" "${CLAUDE_PROJECT_DIR:-}"; do
     [[ -n "$dir" && -d "$dir" ]] || continue
     if ! roots=$(LC_ALL=C git -C "$dir" rev-parse --path-format=absolute --show-toplevel --git-common-dir 2>&1); then
@@ -1279,6 +1279,18 @@ lane_pick_required() {
       bound=$(cat -- "$marker") || return 2
       [[ "$bound" != "$root" ]] || return 0
     done
+    # Turnend's Lane::read also follows the launch brief's item from an
+    # unbound caller in the main clone, unless its harness names a project.
+    # marker::item_name restricts the item to one ASCII path component.
+    if [[ "$dir" == "$PWD" && -z "${CLAUDE_PROJECT_DIR:-}" && "$item" != . && "$item" != .. &&
+          "$item" =~ ^[A-Za-z0-9._-]+$ ]]; then
+      item_lower=$(LC_ALL=C lower "$item") || return 2
+      marker="$common/lane-mail/$item_lower"
+      [[ -e "$marker" || -L "$marker" ]] || continue
+      [[ -f "$marker" && ! -L "$marker" ]] || return 2
+      bound=$(cat -- "$marker") || return 2
+      [[ ! -d "$bound" ]] || return 0
+    fi
   done
   return 1
 }

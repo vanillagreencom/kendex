@@ -241,6 +241,16 @@ SH
       review_dir="$ROW/review"
       cp -R "$WORK" "$review_dir"
       marker_root="$review_dir" ;;
+    main)
+      caller="$ROW/main"
+      cp -R "$WORK" "$caller"
+      git -C "$caller" config gc.auto 0
+      git -C "$caller" config maintenance.auto false
+      git -C "$caller" worktree add -q -b ken-2 "$ROW/lane"
+      mkdir -p "$caller/.git/lane-mail" "$ROW/lane/tmp/lane-mail/ken-2"
+      printf '%s\n' "$ROW/lane" >"$caller/.git/lane-mail/ken-2"
+      W_ENV+=("LANE_MAIL_ITEM=KEN-2")
+      review_dir="$caller" ;;
   esac
   if [[ -n "$marker_root" ]]; then
     mkdir -p "$marker_root/.git/lane-mail"
@@ -270,5 +280,6 @@ alias-signal-outside|claude|native|codex|accounts:listed|outside|-
 linked-caller|claude|Claude|codex|-|caller|AGENT_RUNTIME_ACCOUNT_DIRS
 global-cwd|claude|Claude|codex|install:global|review|AGENT_RUNTIME_ACCOUNT_DIRS
 claude-launch|codex|Codex|claude|-|launch|AGENT_RUNTIME_ACCOUNT_DIRS
+main-checkout|claude|Claude|codex|-|main|AGENT_RUNTIME_ACCOUNT_DIRS
 ROWS
 finish
