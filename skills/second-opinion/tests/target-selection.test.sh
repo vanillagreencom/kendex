@@ -12,6 +12,8 @@
 # roster and the stock Copilot entries a consumer roster names.
 # shellcheck source=lib/roster-world.bash
 . "$(dirname "${BASH_SOURCE[0]}")/lib/roster-world.bash"
+# The caller of the fixture must not inherit the real checkout's lane marker.
+cd -- "$WORK"
 
 # A row's world starts from these: no harness in the process tree, a session
 # with no model, the two built-in lanes stubbed, one opinion.
@@ -193,20 +195,65 @@ mutate_script "$SO" '  target_name_valid "$_target" || continue' '  : cut'
 got="$(run detect)"
 assert_eq "$(bash_env_ran)" ran "control: with the name check cut, the forced target asks for BASH_ENV and a bash program of the run sources it"
 
-echo "=== lane without an account list ==="
-for scenario in lane outside; do
-  build "unpicked-$scenario" ps:none current:codex models:Claude+codex+my-model count:1 bin:claude \
-    orch:installed runtime:room tier:class cmd:my-model=extra model:my-model=deepseek
-  mkdir -p "$ROW/.claude" "$PROJ/.git/lane-mail"
-  printf '{}\n' >"$ROW/.claude/.credentials.json"
-  [[ "$scenario" == outside ]] || printf '%s\n' "$PROJ" >"$PROJ/.git/lane-mail/ken-1"
-  got="$(run review)"
-  assert_eq "${got%% *}" rc=0 "$scenario: the review completes"
-  if [[ "$scenario" == lane ]]; then
-    assert_eq "$(count claude):$(count extra)" 0:1 "a lane skips the unpicked home sign-in and continues"
-    assert_eq "$(grep -c 'skipping Claude: room check unavailable.*AGENT_RUNTIME_ACCOUNT_DIRS' "$ROW/stderr" || :)" 1 "the skip names the absent account list"
-  else
-    assert_eq "$(count claude):$(count extra)" 1:0 "$scenario: home sign-in is reachable without the lane rule"
+echo "=== native reviewer requires a lane account pick ==="
+while IFS='|' read -r scenario native target current world location cause; do
+  # shellcheck disable=SC2086 # world is a word list
+  build "unpicked-$scenario" ps:none "current:$current" "models:$target+$current+my-model" count:1 "bin:$native" \
+    orch:installed runtime:room tier:class cmd:my-model=extra model:my-model=deepseek $world
+  mkdir -p "$ROW/.$native"
+  if [[ "$native" == claude ]]; then printf '{}\n' >"$ROW/.claude/.credentials.json"; else printf '{}\n' >"$ROW/.codex/auth.json"; fi
+  case "$scenario" in
+    alias-claude)
+      W_ENV+=("SECOND_OPINION_NATIVE_CMD=env $ROW/bin/claude --model opus" "SECOND_OPINION_NATIVE_MODEL=claude") ;;
+    alias-codex)
+      W_ENV+=("SECOND_OPINION_NATIVE_CMD=$ROW/bin/codex exec -s read-only" "SECOND_OPINION_NATIVE_MODEL=codex") ;;
+    unresolved)
+      # Even a successful pick may not admit a lane on an unresolved model.
+      printf '#!/usr/bin/env bash\nprintf "CLAUDE_CONFIG_DIR=%%s\\n" "%s"\n' "$ROW/.claude" >"$PROJ/.agents/skills/agent-runtime/scripts/agent-runtime" ;;
+  esac
+  marker_root="" caller="$WORK" review_dir="$WORK"
+  case "$location" in
+    install) marker_root="$PROJ" ;;
+    caller|launch)
+      marker_root="$ROW/lane"
+      mkdir -p "$marker_root/.agents"
+      git init -q "$marker_root"
+      git -C "$marker_root" config gc.auto 0
+      git -C "$marker_root" config maintenance.auto false
+      if [[ "$location" == caller ]]; then
+        caller="$marker_root"
+        ln -s "$PROJ/skills" "$caller/.agents/skills"
+        [[ -L "$caller/.agents/skills" ]] || exit 1
+        SO="$caller/.agents/skills/second-opinion/scripts/second-opinion"
+      else
+        W_ENV+=("CLAUDE_PROJECT_DIR=$marker_root")
+      fi ;;
+    review)
+      review_dir="$ROW/review"
+      cp -R "$WORK" "$review_dir"
+      marker_root="$review_dir" ;;
+  esac
+  if [[ -n "$marker_root" ]]; then
+    mkdir -p "$marker_root/.git/lane-mail"
+    printf '%s\n' "$marker_root" >"$marker_root/.git/lane-mail/ken-1"
   fi
-done
+  got="$(cd -- "$caller" && WORK="$review_dir" run review)"
+  assert_eq "${got%% *}" rc=0 "$scenario: the review completes"
+  if [[ "$location" != outside ]]; then
+    assert_eq "$(count "$native"):$(count extra)" 0:1 "$scenario: a lane skips the unpicked reviewer and continues"
+    assert_eq "$(grep -c -F "$cause" "$ROW/stderr" || :)" 1 "$scenario: the skip names the cause"
+  else
+    assert_eq "$(count "$native"):$(count extra)" 1:0 "$scenario: home sign-in is reachable without the lane rule"
+  fi
+done <<'ROWS'
+lane|claude|Claude|codex|-|install|AGENT_RUNTIME_ACCOUNT_DIRS
+outside|claude|Claude|codex|-|outside|-
+custom|claude|Claude|codex|accounts:listed cmd:claude=claude|install|a lane requires the built-in command
+unresolved|claude|Claude|codex|accounts:listed tier:none|install|lane account pick requires a resolved model
+alias-claude|claude|native|codex|accounts:listed|install|a lane requires the built-in command
+alias-codex|codex|native|claude|accounts:listed|install|a lane requires the built-in command
+linked-caller|claude|Claude|codex|-|caller|AGENT_RUNTIME_ACCOUNT_DIRS
+global-cwd|claude|Claude|codex|install:global|review|AGENT_RUNTIME_ACCOUNT_DIRS
+claude-launch|codex|Codex|claude|-|launch|AGENT_RUNTIME_ACCOUNT_DIRS
+ROWS
 finish

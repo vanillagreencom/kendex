@@ -329,7 +329,8 @@ Default commands:
           account of, or an agent-runtime that is not installed or not
           built, skips the entry for the next. In a launched lane, Claude
           and Codex require this pick, a resolved model and the directory
-          it names. Custom commands for these targets are skipped and the
+          it names. Custom commands named claude or codex, or directly
+          running either native CLI, are skipped and the
           stock room check takes precedence over room command settings.
           Outside a lane, without orch there, with the
           key unset or empty, or in an install in no repository, neither
@@ -1251,18 +1252,30 @@ DEFAULT_PI_COPILOT_ROOM_CMD="$STOCK_ROOM_PICK --harness pi --native-model %s"
 ORCH_ENTRY=".agents/skills/orch/scripts/orch-runtime"
 
 # lane-marker binds the worktree root, independent of its branch or the
-# presence of LANE_MAIL_ITEM in a subagent's environment.
+# presence of LANE_MAIL_ITEM in a subagent's environment. A linked or
+# global install can be outside the lane, and --cwd can name the lane
+# from another checkout. Only the installation root supplies the picker.
 lane_pick_required() {
-  local root common marker bound
-  root="${PROJECT_ROOT:-}"
-  [[ -n "$root" ]] || root=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
-  common=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir) || return 2
-  if [[ -e "$common/lane-mail" && ! -r "$common/lane-mail" ]]; then return 2; fi
-  for marker in "$common"/lane-mail/*; do
-    [[ -e "$marker" || -L "$marker" ]] || continue
-    [[ -f "$marker" && ! -L "$marker" ]] || return 2
-    bound=$(cat -- "$marker") || return 2
-    [[ "$bound" != "$root" ]] || return 0
+  local dir roots root common marker bound
+  for dir in "$PROJECT_ROOT" "$PWD" "$CWD" "${CLAUDE_PROJECT_DIR:-}"; do
+    [[ -n "$dir" && -d "$dir" ]] || continue
+    if ! roots=$(LC_ALL=C git -C "$dir" rev-parse --path-format=absolute --show-toplevel --git-common-dir 2>&1); then
+      case "$roots" in
+        *"not a git repository (or any"*) continue ;;
+        *) printf '%s\n' "$roots" >&2; return 2 ;;
+      esac
+    fi
+    root="${roots%%$'\n'*}"
+    common="${roots#*$'\n'}"
+    if [[ -e "$common/lane-mail" || -L "$common/lane-mail" ]]; then
+      [[ -d "$common/lane-mail" && -r "$common/lane-mail" && -x "$common/lane-mail" ]] || return 2
+    fi
+    for marker in "$common"/lane-mail/*; do
+      [[ -e "$marker" || -L "$marker" ]] || continue
+      [[ -f "$marker" && ! -L "$marker" ]] || return 2
+      bound=$(cat -- "$marker") || return 2
+      [[ "$bound" != "$root" ]] || return 0
+    done
   done
   return 1
 }
@@ -1467,7 +1480,8 @@ target_available() { command_program "$(target_cmd "$1")" "$CWD"; }
 # SECOND_OPINION_<NAME>_ROOM_CMD, or with that key unset the stock check: a
 # stock Copilot entry's always, the stock claude and codex commands' where
 # orch is installed in the project and AGENT_RUNTIME_ACCOUNT_DIRS names
-# accounts (ORCH_ENTRY above), or whenever the lane marker binds this root;
+# accounts (ORCH_ENTRY above), or whenever a lane marker binds the launch,
+# caller, review or installation root;
 # outside a lane a target with none, or with the key set
 # empty, has no check. A check whose program is not installed where it runs is
 # unavailable, not refused, and skips the target before anything runs: a
@@ -1494,13 +1508,13 @@ ROOM_ENV=""
 ROOM_NOTE=""
 ROOM_PACED=6
 target_room() {
-  local t="$1" var from cmd="" model harness out rc=0 line shown="" again="" lane=false lane_rc=0 account_var=""
+  local t="$1" program="$2" var from cmd="" model harness out rc=0 line shown="" again="" lane=false lane_rc=0 account_var=""
   ROOM_ENV=""
   ROOM_NOTE=""
   var="$(target_var "$t" ROOM_CMD)"
   from="$var"
-  case "$(harness_model "$t")" in
-    claude|codex)
+  case "$(harness_model "$t"):${program##*/}" in
+    claude:*|codex:*|*:claude|*:codex)
       lane_pick_required || lane_rc=$?
       if [[ "$lane_rc" -eq 2 ]]; then
         skip_target "$t" "room check unavailable — lane marker unreadable"
@@ -1699,7 +1713,7 @@ defer_target() {
 }
 
 consider_target() {
-  local t="$1" model existing ns rc=0
+  local t="$1" model existing ns program rc=0
   if ! target_name_valid "$t"; then
     # An arbitrary token would otherwise reach indirect variable expansion and
     # per-lane file paths.
@@ -1737,14 +1751,14 @@ consider_target() {
     skip_target "$t" "no command — $t has no built-in command; set $(target_cmd_var "$t") to the command it runs, one you have checked cannot write"
     return 1
   fi
-  if ! target_available "$t" >/dev/null; then
+  if ! program=$(target_available "$t"); then
     SKIPPED_UNAVAILABLE=true
     skip_target "$t" "CLI not found — install it or configure $(target_cmd_var "$t")"
     return 1
   fi
   # Last, so a target already passed over for identity or configuration never
   # spends a room check.
-  target_room "$t" || rc=$?
+  target_room "$t" "$program" || rc=$?
   if [[ "$rc" -eq "$ROOM_PACED" ]]; then
     if [[ "$LANE_ROOM_POLICY" == ordinary ]]; then exit "$EXIT_LANE_DEFERRED"; fi
     if [[ "${2:-}" != forced ]]; then
