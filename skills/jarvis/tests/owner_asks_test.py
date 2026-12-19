@@ -531,6 +531,26 @@ class OwnerAsksContract(unittest.TestCase):
         unlinked = next(row for row in final["rows"] if row["what"] == "Question 39")
         self.assertNotIn("links", unlinked)
 
+    def test_first_page_retries_a_partial_collection_inside_the_window(self):
+        data = self.source.data
+        recovered = copy.deepcopy(data["mailboxes"][0])
+        recovered.update(destination="ssh:fixture", root="/remote/repo", own=False)
+        recovered["asks"][0].update(id="recovered-ask", text="Recovered question?")
+        data["failedDestinations"] = ["ssh:fixture"]
+        data["readFailures"] = [{"destination": "ssh:fixture", "key": ["mailbox/lane-mail", "timeout", "None"]}]
+        first = self.page()
+        self.assertEqual(first["activeCount"], 1)
+        self.assertIn("unread", first)
+
+        data["mailboxes"].append(recovered)
+        del data["failedDestinations"], data["readFailures"]
+        retried = self.page(owner=self.new_owner())
+        self.assertEqual(self.source.collections, 2)
+        self.assertCountEqual([row["what"] for row in retried["rows"]], ["Question 0", "Recovered question?"])
+        self.assertNotIn("unread", retried)
+        self.assertEqual(self.page(owner=self.new_owner()), retried)
+        self.assertEqual(self.source.collections, 2)
+
     def test_overlapping_first_pages_share_one_collection(self):
         collecting, waiting = threading.Event(), threading.Event()
         collect = self.source.collect
@@ -1445,9 +1465,11 @@ class PublicOwnerAsks(MailWorld):
         with patch.dict(os.environ, {"XDG_STATE_HOME": self.env["XDG_STATE_HOME"]}):
             state = Session(str(self.home), env=self.env).path.with_name("owner-asks.json")
         self.assertNotIn('"read_timing"', state.read_text())
-        warm, cached = self.run_cli("render")
-        self.assertEqual((warm.returncode, cached), (0, page), warm.stderr)
-        self.assertEqual(failure_records(warm.stderr), records)
+        retry, retried = self.run_cli("render")
+        self.assertEqual((retry.returncode, retried["unread"]), (0, page["unread"]), retry.stderr)
+        *retry_records, retry_timing = failure_records(retry.stderr)
+        self.assertEqual(retry_records, records)
+        self.assertIn("read_timing", retry_timing)
         (self.home / "tmp/lane-mail/overseer/to-overseer.jsonl").mkdir(parents=True)
         result, error = self.run_cli()
         self.assertEqual((result.returncode, error.get("kind")), (1, "unavailable"), result.stderr)
