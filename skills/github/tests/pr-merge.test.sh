@@ -145,6 +145,14 @@ consumer_notice_contract() {
   printf '%s\n' "$callers" '- The search found no consumer notice declarations.' "$none" >"$TMPDIR/no-notice"
   printf '%s\n' "$callers" "- $none No caller breaks, and consumers need no action." >"$TMPDIR/legacy-no-notice"
   printf '%s\n' "$callers" "$notice" >"$TMPDIR/unsent"
+  local pre_notice="- Consumer notice for $hyprtrade: action-before-merge=yes Upgrade the reader first."
+  local post_notice="- Consumer notice for $hyprtrade: action-before-merge=no Refresh after merge."
+  printf '%s\n' "$callers" "$pre_notice" >"$TMPDIR/pre-unsent"
+  printf '%s\n' "$callers" "$post_notice" >"$TMPDIR/post-unsent"
+  printf '%s\n' "$callers" "$post_notice" "- Consumer notice for $other: action-before-merge=yes Upgrade first." >"$TMPDIR/mixed-unsent"
+  printf '%s\n' "$callers" "$post_notice" "$pre_notice" >"$TMPDIR/conflicting"
+  printf '%s\n' "$callers" "${post_notice/action-before-merge=no/action-before-merge=unknown}" >"$TMPDIR/unknown-timing"
+  printf '%s\n' "$callers" "- Consumer notice for $hyprtrade: action-before-merge=no" >"$TMPDIR/empty-post"
   printf '%s\n' "$callers" \
     '- Consumer notice to Fleet:' \
     "  - Sent: not yet. The kendex overseer relays it to Fleet's overseer before this is armed." >"$TMPDIR/legacy-unsent"
@@ -182,6 +190,14 @@ consumer_notice_contract() {
   done <<EOF
 an unsent consumer notice from the incident blocks the direct attempt|unsent|$direct|1|$missing_hyprtrade|$PRE
 an unsent consumer notice from the incident blocks the explicit queue arm|unsent|$queue|1|$missing_hyprtrade|$PRE
+a consumer that must act first blocks the direct attempt|pre-unsent|$direct|1|$missing_hyprtrade|$PRE
+a consumer that must act first blocks the explicit queue arm|pre-unsent|$queue|1|$missing_hyprtrade|$PRE
+a final notice is sent after the direct merge|post-unsent|$direct|0|$done|$merged
+a final notice needs no receipt at explicit queue arm|post-unsent|$queue|75|$queued|$PRE,merge:squash:auto,graphql:queue
+a deferred notice leaves the required pre-merge recipient outstanding|mixed-unsent|$direct|1|$missing consumer=$other recipient=$other|$PRE
+a deferred declaration cannot suppress another required notice for the same consumer|conflicting|$direct|1|$missing_hyprtrade|$PRE
+an unknown timing field keeps the receipt required|unknown-timing|$direct|1|$missing_hyprtrade|$PRE
+a deferred declaration without notice text keeps the receipt required|empty-post|$direct|1|$missing_hyprtrade|$PRE
 the unsent Fleet notice from kendex#8040 blocks the direct attempt|legacy-unsent|$direct|1|$format|$PRE
 the unsent Fleet notice from kendex#8040 blocks the explicit queue arm|legacy-unsent|$queue|1|$format|$PRE
 a body without Callers reaches the merge call|no-callers|$direct|0|$done|$merged
@@ -204,6 +220,35 @@ the recorded Jarvis delivery satisfies the consumer notice|fallback|$direct|0|$d
 a failed guarded snapshot read refuses at the head lookup|failed-snapshot|$direct|1|BLOCKED PR #123|$PRE
 an unreadable live body with a guarded head blocks the merge|snapshot-no-body|$direct|1|pr-merge: consumer-notice-body-unreadable pr=123|$PRE
 an unreadable head comes before an unreadable body|snapshot-no-head-or-body|$direct|1|BLOCKED PR #123|$PRE
+EOF
+
+  printf '%s\n' "$callers" "$post_notice" "$receipt" >"$TMPDIR/post-direct"
+  printf '%s\n' "$callers" "$post_notice" "$receipt reader=offline" >"$TMPDIR/post-offline"
+  printf '%s\n' "$callers" "$post_notice" "$receipt reader=offline" "$fallback" >"$TMPDIR/post-fallback"
+  printf '%s\n' "$callers" "$post_notice" "$receipt reader=offline" "$fallback reader=offline" >"$TMPDIR/post-fallback-offline"
+  local retry_receipt="- Consumer notice receipt for $hyprtrade: recipient=$hyprtrade id=1796976261-123-2347 at=2026-12-11T08:04:21Z"
+  printf '%s\n' "$callers" "$post_notice" "$fallback reader=offline" "$retry_receipt" >"$TMPDIR/post-direct-retry"
+  printf '%s\n' "$callers" "$post_notice" "$fallback reader=offline" "$receipt" >"$TMPDIR/post-direct-retry-early"
+  printf '%s\n' "$callers" "$post_notice" "$fallback" "- Consumer notice for $other: action-before-merge=no Refresh after merge." >"$TMPDIR/post-two"
+  local merged_at=2026-12-11T08:03:20Z
+  local script="${GITHUB%/*}/commands/pr-merge.sh"
+  while IFS='|' read -r label fixture timestamp rc err; do
+    jq -cn --rawfile body "$TMPDIR/$fixture" --arg at "$timestamp" '{body:$body,merged_at:$at}' >"$TMPDIR/post-snapshot"
+    result=0
+    "$script" 123 --check-consumer-notices <"$TMPDIR/post-snapshot" >"$TMPDIR/post-out" 2>"$TMPDIR/post-err" || result=$?
+    assert_eq "$result|$(cat "$TMPDIR/post-err")|$(cat "$TMPDIR/post-out")" "$rc|$err|" "$label"
+  done <<EOF
+deferred receipt outstanding after merge|post-unsent|$merged_at|1|$missing_hyprtrade
+pre-merge declaration takes priority for the same consumer|conflicting|$merged_at|0|
+receipt at merge time completes delivery|post-direct|$merged_at|0|
+receipt before merge is insufficient|post-direct|2026-12-11T08:03:21Z|1|$missing_hyprtrade
+offline append still owes Jarvis|post-offline|$merged_at|1|$missing consumer=$hyprtrade recipient=jarvis
+both confirmed fallback receipts complete delivery|post-fallback|$merged_at|0|
+offline Jarvis receipt still owes fallback|post-fallback-offline|$merged_at|1|$missing consumer=$hyprtrade recipient=jarvis
+confirmed direct receipt completes retry after offline Jarvis|post-direct-retry|$merged_at|0|
+earlier direct receipt leaves offline Jarvis fallback outstanding|post-direct-retry-early|2026-12-11T08:03:21Z|1|$missing consumer=$hyprtrade recipient=jarvis
+another deferred destination remains outstanding|post-two|$merged_at|1|$missing consumer=$other recipient=$other
+unreadable merge time refuses|post-direct|unknown|1|pr-merge: consumer-notice-body-unreadable pr=123
 EOF
 }
 

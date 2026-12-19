@@ -301,6 +301,8 @@ Record whether `autoMergeRequest` is set. Keep an existing pull request's number
    - It resolves its own fix SHAs through `.rebase_map` before its replies cite them.
    - The triage returns to the push request below, never to the start of this step.
 
+   Before the following push request, apply [publication.md § Before pushing a revised head](../references/publication.md#before-pushing-a-revised-head), including after a triage fix. Bind `[STATE_KEY]` to `[ISSUE_ID]` and `[STOP_DIR]` to `[WORKTREE_PATH]/tmp`.
+
    Write `[WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]", "args": ["--set-upstream"]}`, then run it from `[PUBLISHER_ROOT]` with the publisher's runtime:
 
    ```bash

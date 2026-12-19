@@ -2968,7 +2968,7 @@ const MAIL_UNREACHABLE: [(&str, &str); 3] = [
 
 impl Fleet {
     /// A fleet whose project is its state directory (outside any
-    /// repository), the catalog's orch, mailbox and agent-runtime packages
+    /// repository), the catalog's orch, mailbox, github and agent-runtime packages
     /// linked under it, so the runtime calls the fixture provider a hosted
     /// record names; the provider's disk an empty directory (every file absent),
     /// its calls logged; the tracker the linear fixture beside the record.
@@ -2977,7 +2977,7 @@ impl Fleet {
         let skills = fleet.state_dir().join(".agents/skills");
         std::fs::create_dir_all(&skills).unwrap();
         let catalog = orch_package().parent().unwrap().to_path_buf();
-        for package in ["orch", "mailbox", "agent-runtime"] {
+        for package in ["orch", "mailbox", "github", "agent-runtime"] {
             std::os::unix::fs::symlink(catalog.join(package), skills.join(package)).unwrap();
         }
         let tracker = fleet.state_dir().join("linear.sh");
@@ -2985,7 +2985,22 @@ impl Fleet {
         let disk = fleet.state_dir().join("provider-disk");
         std::fs::create_dir_all(&disk).unwrap();
         let path = |name: &str| fleet.state_dir().join(name).display().to_string();
+        // The shared hosted_lane fixture carries this merge. Its live body
+        // owes no deferred consumer delivery; row-specific API stubs can
+        // replace this neutral answer through PATH.
+        let tools = fleet.state_dir().join("merged-lane-gh");
+        std::fs::create_dir(&tools).unwrap();
+        let pull = json!({"number": 7, "state": "closed", "body": "", "merged_at": "2026-01-29T15:10:00Z"});
+        write_executable(
+            &tools.join("gh"),
+            format!(
+                "#!/bin/sh\ncase \"$*\" in 'auth status') exit 0;; 'api user') printf '%s\\n' fixture; exit 0;; 'api repos/o/r/pulls/7') printf '%s\\n' {}; exit 0;; esac\nexec {} \"$@\"\n",
+                agent_runtime::launch::shell_quote(&pull.to_string()),
+                agent_runtime::launch::shell_quote(isolated_bin().join("gh").to_str().unwrap()),
+            ),
+        );
         fleet.env = vec![
+            ("PATH".to_owned(), tool_path(&[&tools])),
             (
                 "OVERSEE_WATCH_TRACKER".to_owned(),
                 tracker.display().to_string(),
@@ -3701,6 +3716,11 @@ fn a_held_hosted_close_asked_again_keeps_its_receipts_and_records_its_delivery()
 }
 
 #[test]
+fn a_held_hosted_close_rechecks_the_live_consumer_receipt() {
+    held_hosted_close(HeldReplay::ReceiptChanged);
+}
+
+#[test]
 fn a_legacy_disposed_cycle_keeps_its_named_delivery_and_holds_without_it() {
     held_hosted_close(HeldReplay::Legacy);
 }
@@ -3713,6 +3733,7 @@ fn a_legacy_disposed_cycle_recovers_with_a_receipt_bound_to_its_attempt() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HeldReplay {
     Admitted,
+    ReceiptChanged,
     Legacy,
     Recovery,
 }
@@ -3725,23 +3746,22 @@ fn held_hosted_close(case: HeldReplay) {
         archive_root.path().display().to_string(),
     ));
     git_checkout(fleet.state_dir());
-    std::os::unix::fs::symlink(
-        orch_package().parent().unwrap().join("github"),
-        fleet.state_dir().join(".agents/skills/github"),
-    )
-    .unwrap();
     let bin = fleet.state_dir().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink(fixtures().join("gh/gh"), bin.join("gh")).unwrap();
-    std::fs::write(
-        bin.join("gh.json"),
-        json!({"graphql number=7 cursor=": merged_timeline(),
-            "repos/o/r/pulls/7": recovered_pull(7, "ken-1", "o"),
-            "sign-in": {},
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let declaration = "## Callers\n- Consumer notice for consumer/repo: action-before-merge=no Refresh after merge.\n";
+    let receipt = "- Consumer notice receipt for consumer/repo: recipient=consumer/repo id=1769703600-123-1 at=2026-01-29T16:20:00Z\n";
+    let mut replies = json!({"graphql number=7 cursor=": merged_timeline(),
+        "repos/o/r/pulls/7": recovered_pull(7, "ken-1", "o"),
+        "sign-in": {},
+    });
+    if case == HeldReplay::ReceiptChanged {
+        replies["repos/o/r/pulls/7"]["body"]["body"] = json!(format!("{declaration}{receipt}"));
+    }
+    let save_replies = |replies: &Value| {
+        std::fs::write(bin.join("gh.json"), replies.to_string()).unwrap();
+    };
+    save_replies(&replies);
     fleet.env.extend([
         ("PATH".to_owned(), tool_path(&[bin.as_path()])),
         ("GH_TOKEN".to_owned(), "fixture-token".to_owned()),
@@ -3784,7 +3804,7 @@ fn held_hosted_close(case: HeldReplay) {
     assert_eq!(fleet.fleet()["intents"], before);
     assert_eq!(fleet.provider_calls(), calls);
     let mut retry = json!({"op": "close-lane", "item": "KEN-1"});
-    if case != HeldReplay::Admitted {
+    if matches!(case, HeldReplay::Legacy | HeldReplay::Recovery) {
         let mut stored = fleet.fleet();
         let intent = stored["intents"][0].as_object_mut().unwrap();
         for field in [
@@ -3849,6 +3869,26 @@ fn held_hosted_close(case: HeldReplay) {
             fleet.answer(name, value);
         }
     }
+    if case == HeldReplay::ReceiptChanged {
+        let held_lane = fleet.lane("KEN-1");
+        replies["repos/o/r/pulls/7"]["body"]["body"] = json!(declaration);
+        save_replies(&replies);
+        let refused = fleet.close(retry.clone());
+        assert_eq!(
+            refused["refusal"]["key"], "consumer-notice-unsettled",
+            "{refused}"
+        );
+        assert_eq!(fleet.fleet()["intents"], before);
+        assert_eq!(fleet.lane("KEN-1"), held_lane);
+        assert!(
+            !fleet.provider_calls()[calls.len()..]
+                .iter()
+                .any(|call| call.starts_with("close "))
+        );
+        assert!(!fleet.state_dir().join("provider.log.closed").exists());
+        replies["repos/o/r/pulls/7"]["body"]["body"] = json!(format!("{declaration}{receipt}"));
+        save_replies(&replies);
+    }
     let closed = fleet.close(retry);
     let observation = &closed["result"]["observation"];
     assert_eq!(closed["result"]["word"], "closed", "{closed}");
@@ -3860,7 +3900,7 @@ fn held_hosted_close(case: HeldReplay) {
     assert_eq!(observation["mail"], Value::Null, "{closed}");
     let lane = fleet.lane("KEN-1");
     assert_eq!(lane["status"], "done", "{lane}");
-    if case != HeldReplay::Admitted {
+    if matches!(case, HeldReplay::Legacy | HeldReplay::Recovery) {
         assert!(
             lane["cycle"].is_null(),
             "the disposed cycle stays absent: {lane}"
@@ -4010,15 +4050,18 @@ fn a_keep_over_a_refused_full_close_is_refused_and_asks_no_provider_close() {
 
 /// A merged lane whose item stands in the team's verification state with
 /// no open box owes its boxes nothing, by the name the linear package's role
-/// mapping gives that state: the close reads no pull request (the `gh` on
-/// `PATH` answers none) and ends the lane.
+/// mapping gives that state: the close reads the merged body for consumer
+/// delivery alone, needs no checklist evidence read, and ends the lane.
 #[test]
 fn a_merged_item_in_the_teams_renamed_verification_state_closes_with_no_box_work() {
     let mut fleet = Fleet::hosted(4);
     let bin = fleet.state_dir().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink(fixtures().join("gh/gh"), bin.join("gh")).unwrap();
-    std::fs::write(bin.join("gh.json"), "{}").unwrap();
+    std::fs::write(
+        bin.join("gh.json"),
+        json!({"repos/o/r/pulls/7": {"body": {"number": 7, "state": "closed", "body": "", "merged_at": "2026-01-29T15:10:00Z"}}, "sign-in": {"stored": "valid"}}).to_string(),
+    ).unwrap();
     fleet
         .env
         .push(("PATH".to_owned(), tool_path(&[bin.as_path()])));
@@ -4038,10 +4081,14 @@ fn a_merged_item_in_the_teams_renamed_verification_state_closes_with_no_box_work
     let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
     assert_eq!(answer["result"]["word"], "closed", "{answer}");
     assert_eq!(fleet.lane("KEN-1")["status"], "done", "{answer}");
-    assert!(
-        fleet.lines("bin/gh.log").is_empty(),
-        "no pull request read: {:?}",
-        fleet.lines("bin/gh.log")
+    assert_eq!(
+        fleet
+            .lines("bin/gh.log")
+            .into_iter()
+            .filter(|line| line.contains("pulls/7"))
+            .collect::<Vec<_>>(),
+        ["api repos/o/r/pulls/7"],
+        "the notice read alone is owed"
     );
 }
 
@@ -4630,8 +4677,6 @@ fn an_inferred_pull_keeps_the_approval_gate_and_preserves_a_stopped_writers_tip(
     }
     let mut fleet = Fleet::ssh(2);
     git_checkout(fleet.state_dir());
-    let package = orch_package().parent().unwrap().join("github");
-    std::os::unix::fs::symlink(package, fleet.state_dir().join(".agents/skills/github")).unwrap();
     let bin = fleet.state_dir().join("bin");
     std::fs::create_dir(&bin).unwrap();
     std::os::unix::fs::symlink(fixtures().join("gh/gh"), bin.join("gh")).unwrap();
@@ -4648,6 +4693,7 @@ fn an_inferred_pull_keeps_the_approval_gate_and_preserves_a_stopped_writers_tip(
                     "items": [{"number": 7, "pull_request": {}}]}},
             "repos/o/r/pulls/7": pull,
             "graphql number=7 cursor=": merged_timeline(),
+            "sign-in": {"stored": "valid"},
         })
         .to_string(),
     )
@@ -7113,11 +7159,6 @@ fn a_park_of_a_record_naming_no_repository_reads_the_fleets_own() {
     };
     git(&["init", "-q", "-b", "main", "."]);
     git(&["remote", "add", "origin", "https://gitlab.example/g/r"]);
-    std::os::unix::fs::symlink(
-        orch_package().parent().unwrap().join("github"),
-        project.join(".agents/skills/github"),
-    )
-    .unwrap();
     fleet.write_lanes(vec![{
         let mut lane = hosted_lane("KEN-1");
         lane.as_object_mut().unwrap().remove("repo");
@@ -9085,6 +9126,15 @@ fn merged_timeline() -> Value {
     }}}}})
 }
 
+/// Cycle metrics and the matching live PR body for the terminal notice read.
+fn merged_timeline_replies() -> Value {
+    json!({
+        "graphql number=7 cursor=": merged_timeline(),
+        "repos/o/r/pulls/7": recovered_pull(7, "ken-1", "o"),
+        "sign-in": {"stored": "valid"},
+    })
+}
+
 /// The lane state whose fix rounds are `fix`, with one review, three bot
 /// iterations and one full validation besides, and its merge question held
 /// 15:30 to 16:10, the 2400 seconds the cycle takes off as a wait.
@@ -9132,17 +9182,10 @@ fn a_closed_lanes_cycle_reads_its_rounds_where_its_host_kept_them() {
         let mut fleet = Fleet::ssh(4);
         let _lane = fleet.host().lead("KEN-1", "claude");
         let archive_root = tempfile::tempdir().unwrap();
-        let skills = fleet.state_dir().join(".agents/skills");
-        let catalog = orch_package().parent().unwrap().to_path_buf();
-        std::os::unix::fs::symlink(catalog.join("github"), skills.join("github")).unwrap();
         let bin = fleet.state_dir().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::os::unix::fs::symlink(fixtures().join("gh/gh"), bin.join("gh")).unwrap();
-        std::fs::write(
-            bin.join("gh.json"),
-            json!({"graphql number=7 cursor=": merged_timeline()}).to_string(),
-        )
-        .unwrap();
+        std::fs::write(bin.join("gh.json"), merged_timeline_replies().to_string()).unwrap();
         fleet
             .env
             .push(("PATH".to_owned(), tool_path(&[bin.as_path()])));
@@ -9410,20 +9453,10 @@ fn a_closed_lanes_class_is_unread_in_a_checkout_of_another_repository() {
     let mut fleet = Fleet::ssh(4);
     let _lane = fleet.host().lead("KEN-1", "claude");
     let project = fleet.state_dir().to_path_buf();
-    let catalog = orch_package().parent().unwrap().to_path_buf();
-    std::os::unix::fs::symlink(
-        catalog.join("github"),
-        project.join(".agents/skills/github"),
-    )
-    .unwrap();
     let bin = project.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink(fixtures().join("gh/gh"), bin.join("gh")).unwrap();
-    std::fs::write(
-        bin.join("gh.json"),
-        json!({"graphql number=7 cursor=": merged_timeline()}).to_string(),
-    )
-    .unwrap();
+    std::fs::write(bin.join("gh.json"), merged_timeline_replies().to_string()).unwrap();
     fleet.env.extend([
         ("PATH".to_owned(), tool_path(&[bin.as_path()])),
         ("GH_TOKEN".to_owned(), "fixture-token".to_owned()),
@@ -9561,14 +9594,9 @@ impl Fleet {
             "base": {"ref": "main", "sha": "1111111111111111111111111111111111111111"},
             "head": {"sha": "2222222222222222222222222222222222222222", "ref": "ken-1",
                 "repo": {"full_name": "o/r", "owner": {"login": "o", "type": "User"}}}});
-        std::os::unix::fs::symlink(
-            orch_package().parent().unwrap().join("github"),
-            fleet.state_dir().join(".agents/skills/github"),
-        )
-        .unwrap();
         std::fs::write(
             bin.join("gh.json"),
-            json!({"repos/o/r/pulls/7": {"body": pull}, "graphql number=7 cursor=": merged_timeline()})
+            json!({"repos/o/r/pulls/7": {"body": pull}, "graphql number=7 cursor=": merged_timeline(), "sign-in": {"stored": "valid"}})
                 .to_string(),
         )
         .unwrap();
@@ -10617,12 +10645,14 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             None => assert!(comments.is_empty(), "{name}: no comment: {comments:?}"),
         }
         if case.note.is_none() {
-            assert!(
-                !fleet
+            assert_eq!(
+                fleet
                     .lines("bin/gh.log")
                     .iter()
-                    .any(|l| l.contains("pulls/7")),
-                "{name}: no pull request read for an item the lane completed"
+                    .filter(|l| l.contains("pulls/7"))
+                    .count(),
+                1,
+                "{name}: only the consumer notice read is owed for an item the lane completed"
             );
         }
         assert_eq!(fleet.lane("KEN-1")["status"], "done", "{name}");
@@ -10676,7 +10706,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
     // Linear answers with a 5xx may have landed: it is unknown, never failed.
     for (case, state, body, operation, refusal, notes) in [
         (
-            "its pull request absent from GitHub",
+            "its checklist read loses the pull request",
             "Done",
             proved,
             None,
@@ -10705,7 +10735,26 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
     ] {
         let fleet = Fleet::boxes_world(state, &done_when(false), body);
         if operation.is_none() {
-            std::fs::write(fleet.state_dir().join("bin/gh.json"), "{}").unwrap();
+            // The live notice check must succeed before the independent
+            // checklist read can report a missing PR. Repeat that pair on
+            // the disposal request; disposal waives only the checklist.
+            let bin = fleet.state_dir().join("bin");
+            std::fs::rename(bin.join("gh"), bin.join("gh-response")).unwrap();
+            write_executable(
+                &bin.join("gh"),
+                r#"#!/bin/sh
+root=${0%/*}
+if [ "$*" = 'api repos/o/r/pulls/7' ]; then
+    reads=$(grep -Fxc -- "$*" "$root/gh.log" 2>/dev/null || true)
+    if [ "$(( ${reads:-0} % 2 ))" = 1 ]; then
+        printf '%s\n' "$*" >> "$root/gh.log"
+        printf '%s\n' 'gh: Not Found (HTTP 404)' >&2
+        exit 1
+    fi
+fi
+exec "$root/gh-response" "$@"
+"#,
+            );
         }
         if let Some(operation) = operation {
             let path = fleet.state_dir().join("bin/linear-api.json");
@@ -10733,7 +10782,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         assert_eq!(answer["result"]["word"], "closed", "{case}: {answer}");
         let want: Vec<&str> = notes.into_iter().filter(|n| !n.is_empty()).collect();
         assert_eq!(box_notes(&answer), want, "{case}: {answer}");
-        if case == "its pull request absent from GitHub" {
+        if case == "its checklist read loses the pull request" {
             let comments = fleet.sent("commentCreate");
             assert_eq!(comments.len(), 1, "{comments:?}");
             let body = comments[0]["variables"]["input"]["body"].as_str().unwrap();
@@ -11290,6 +11339,20 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             true,
         ),
         (
+            "named close uses only the configured project bot credential",
+            false,
+            Receipt,
+            CurrentPr("o/r"),
+            true,
+        ),
+        (
+            "named close falls back from inherited reference to saved login",
+            false,
+            Receipt,
+            CurrentPr("o/r"),
+            true,
+        ),
+        (
             "handoff stands without a receipt",
             false,
             Handoff(None),
@@ -11638,6 +11701,13 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             lane["launch_attempt"] = json!(OUTGOING_ATTEMPT);
         }
         let mut request = json!({"op": "close-lane", "item": "KEN-1"});
+        let project_bot_only =
+            case == "named close uses only the configured project bot credential";
+        let inherited_reference =
+            case == "named close falls back from inherited reference to saved login";
+        if project_bot_only || inherited_reference {
+            request["mode"] = json!("if-terminal");
+        }
         if matches!(merge, MissingRepo) {
             lane.as_object_mut().unwrap().remove("repo");
             request["require_merge"] = json!(true);
@@ -11660,7 +11730,14 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
                 | Relaunched { .. }
         ) {
             lane.as_object_mut().unwrap().remove("cycle");
-            let mut replies = json!({"graphql number=7 cursor=": merged_timeline()});
+            let mut replies = merged_timeline_replies();
+            if project_bot_only {
+                replies["sign-in"] = json!({});
+            }
+            if inherited_reference {
+                replies["sign-in"] =
+                    json!({"expired": ["op://fixture/gh/token"], "stored": "valid"});
+            }
             if let Recovery {
                 phase, original, ..
             } = merge
@@ -11699,11 +11776,6 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
                 request["require_merge"] = json!(true);
             }
             let project = fleet.state_dir().to_path_buf();
-            std::os::unix::fs::symlink(
-                orch_package().parent().unwrap().join("github"),
-                project.join(".agents/skills/github"),
-            )
-            .unwrap();
             let bin = project.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             if matches!(merge, Moved { .. }) {
@@ -11733,7 +11805,17 @@ exec '{fixture}' "$@"
             fleet
                 .env
                 .push(("PATH".to_owned(), tool_path(&[bin.as_path()])));
-            if matches!(merge, Recovery { original: None, .. }) {
+            if inherited_reference {
+                write_executable(&bin.join("op"), "#!/bin/sh\nexit 1\n");
+                std::fs::write(
+                    project.join("kendex.settings.toml"),
+                    "[env]\nGH_TOKEN = \"op://fixture/gh/token\"\n",
+                )
+                .unwrap();
+                fleet
+                    .env
+                    .push(("GH_TOKEN".to_owned(), "op://fixture/gh/token".to_owned()));
+            } else if project_bot_only || matches!(merge, Recovery { original: None, .. }) {
                 std::fs::write(
                     project.join("kendex.settings.toml"),
                     "[env]\nGH_BOT_TOKEN = \"fixture-token\"\n",
@@ -11751,11 +11833,13 @@ exec '{fixture}' "$@"
             request["delivery"] = json!({"pr": {"pr": 7, "repo": repo}});
         }
         fleet.write_lanes(vec![lane]);
-        let tracker = if matches!(merge, Moved { terminal: true }) {
-            "completed"
-        } else {
-            "started"
-        };
+        let tracker =
+            if project_bot_only || inherited_reference || matches!(merge, Moved { terminal: true })
+            {
+                "completed"
+            } else {
+                "started"
+            };
         fleet.plant_tracker("KEN-1", tracker);
         let answer = fleet.close(request);
         let calls = fleet.provider_calls();
@@ -11790,6 +11874,23 @@ exec '{fixture}' "$@"
             continue;
         }
         assert_eq!(answer["result"]["word"], "closed", "{case}: {answer}");
+        if project_bot_only || inherited_reference {
+            let reads: Vec<_> = fleet
+                .lines("bin/gh.env")
+                .into_iter()
+                .filter(|line| line.ends_with("api repos/o/r/pulls/7"))
+                .collect();
+            let token = if project_bot_only {
+                "fixture-token"
+            } else {
+                ""
+            };
+            assert_eq!(
+                reads,
+                [format!("GH_TOKEN={token} api repos/o/r/pulls/7")],
+                "{case}"
+            );
+        }
         assert_eq!(
             calls
                 .iter()
@@ -11812,6 +11913,14 @@ exec '{fixture}' "$@"
         assert_eq!(fleet.lane("KEN-1")["status"], "done", "{case}");
         let log = fleet.fleet()["fleet_log"].as_array().unwrap().clone();
         let row = log.iter().rev().find(|r| r["kind"] == "close").unwrap();
+        if project_bot_only || inherited_reference {
+            assert_eq!(
+                (&row["verdict"], &row["source"]),
+                (&json!("completed"), &json!("close-lane")),
+                "{case}: {row}"
+            );
+            continue;
+        }
         if exited {
             assert!(row.get("source").is_none(), "{case}: {row}");
             continue;
@@ -11837,17 +11946,10 @@ fn a_recorded_landing_brings_the_base_checkout_to_the_landed_base() {
     for dirty in [false, true] {
         let mut fleet = Fleet::ssh(4);
         let _lane = fleet.host().lead("KEN-1", "claude");
-        let skills = fleet.state_dir().join(".agents/skills");
-        let catalog = orch_package().parent().unwrap().to_path_buf();
-        std::os::unix::fs::symlink(catalog.join("github"), skills.join("github")).unwrap();
         let bin = fleet.state_dir().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::os::unix::fs::symlink(fixtures().join("gh/gh"), bin.join("gh")).unwrap();
-        std::fs::write(
-            bin.join("gh.json"),
-            json!({"graphql number=7 cursor=": merged_timeline()}).to_string(),
-        )
-        .unwrap();
+        std::fs::write(bin.join("gh.json"), merged_timeline_replies().to_string()).unwrap();
         fleet
             .env
             .push(("PATH".to_owned(), tool_path(&[bin.as_path()])));

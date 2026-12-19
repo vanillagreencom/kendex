@@ -63,6 +63,7 @@ fn close_world(server: &Server, edit: &str, merge: &str, head: &str) -> Runner {
         json!({
             "repos/o/r/pulls/7": {"body": pull},
             "repos/o/r/pulls/8": {"body": owned_pull},
+            "sign-in": {"stored": "valid"},
         })
         .to_string(),
     )
