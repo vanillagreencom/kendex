@@ -169,6 +169,7 @@ class OwnerAsksContract(unittest.TestCase):
 
     def test_mailbox_ask_links_are_its_projected_issue_or_null(self):
         issue = "https://linear.app/example/issue/BRAD-1"
+        neighbour_issue = "https://linear.app/example/issue/BRAD-2"
         cases = [("bound", {"url": issue}, issue), ("unposted", None, None),
                  ("not-http", {"url": "javascript:alert(1)"}, owner_asks.Unavailable)]
         for name, link, expected in cases:
@@ -178,7 +179,7 @@ class OwnerAsksContract(unittest.TestCase):
                 mailbox = data["mailboxes"][0]
                 beside = dict(mailbox["asks"][0], id="beside-ask", text="Linked neighbour")
                 mailbox["asks"].append(beside)
-                beside["projection"] = {"binding": {"url": issue}}
+                beside["projection"] = {"binding": {"url": neighbour_issue}}
                 if link is not None:
                     mailbox["asks"][0]["projection"] = {"binding": link}
                 if expected is owner_asks.Unavailable:
@@ -186,7 +187,7 @@ class OwnerAsksContract(unittest.TestCase):
                         self.page()
                     continue
                 rows = {row["what"]: row for row in self.page()["rows"]}
-                for question, url in (("Mailbox question", expected), ("Linked neighbour", issue)):
+                for question, url in (("Mailbox question", expected), ("Linked neighbour", neighbour_issue)):
                     self.assertEqual(rows[question]["link"] and rows[question]["link"]["url"], url)
                     self.assertEqual(rows[question]["links"], [{"kind": "linear", "label": "Owner Task issue", "url": url}] if url else [])
 
@@ -326,20 +327,22 @@ class OwnerAsksContract(unittest.TestCase):
         changed = self.source.data["mailboxes"][0]["asks"].pop()
         ids = []
         pages = [first]
-        for _ in range(2):
+        while not pages[-1]["complete"] and len(pages) < 70:
             cursor = pages[-1]["nextCursor"]
             self.assertIsNotNone(cursor)
             pages.append(self.page(cursor=cursor, owner=self.new_owner()))
             self.assertNotEqual(pages[-1]["nextCursor"], cursor)
         self.assertEqual(self.source.collections, 1)
         for page in pages:
+            self.assertTrue(page["rows"])
             self.assertLessEqual(len(page["rows"]), 32)
             self.assertLessEqual(len(owner_asks.encoded(page).encode()) + 1, 16 * 1024)
             self.assertEqual(page["activeCount"], 70)
             self.assertEqual(page["revision"], first["revision"])
             self.assertEqual(page["observedAt"], first["observedAt"])
             ids.extend(row["id"] for row in page["rows"])
-        self.assertEqual([page["complete"] for page in pages], [False, False, True])
+        self.assertTrue(all(not page["complete"] for page in pages[:-1]))
+        self.assertTrue(pages[-1]["complete"])
         self.assertIsNone(pages[-1]["nextCursor"])
         self.assertEqual(len(ids), 70)
         self.assertEqual(len(set(ids)), 70)
@@ -352,7 +355,8 @@ class OwnerAsksContract(unittest.TestCase):
         self.now += owner_asks.COLLECTION_SECONDS
         refreshed = self.page()
         self.assertEqual(refreshed["revision"], first["revision"])
-        for cursor, expected in ((first["nextCursor"], pages[1]), (pages[1]["nextCursor"], pages[2])):
+        for previous, expected in zip(pages, pages[1:]):
+            cursor = previous["nextCursor"]
             continued = self.page(cursor=cursor, owner=self.new_owner())
             self.assertEqual(continued, dict(expected, observedAt=refreshed["observedAt"]))
         self.assertEqual(self.source.collections, 2)
@@ -363,7 +367,7 @@ class OwnerAsksContract(unittest.TestCase):
         self.assertEqual(other_view["activeCount"], 69)
         self.assertNotEqual(other_view["revision"], refreshed["revision"])
         self.assertEqual(self.source.collections, 3)
-        for stale in (refreshed["nextCursor"], pages[1]["nextCursor"]):
+        for stale in [page["nextCursor"] for page in pages[:-1]]:
             with self.assertRaises(owner_asks.Unavailable):
                 self.page(cursor=stale)
         self.assertEqual(self.source.collections, 3)
@@ -1274,18 +1278,36 @@ class PublicOwnerAsks(MailWorld):
     def test_partial_page_preserves_near_limit_reserved_asks(self):
         unread = make_project(self.root / "unread", overseer=False)
         (unread / "tmp/lane-mail/overseer/to-overseer.jsonl").mkdir(parents=True)
-        for length, expects_overflow in ((15450, True), (15481, False)):
-            with self.subTest(length=length):
+        for length, expects_overflow, linked in ((15450, True, False), (15481, False, False), (15481, False, True)):
+            with self.subTest(length=length, linked=linked):
                 self.register(self.registry, self.home)
-                question = "x" * length
+                question = ("y" if linked else "x") * length
                 ask = self.mail(self.home, "ask", question, "--to", "owner", "--options", "yes,no", "--reserved")
+                expected_links = []
+                if linked:
+                    issue_url = self.project_owner_ask(self.home, ask)
+                    expected_links = [{"kind": "linear", "label": "Owner Task issue", "url": issue_url}]
+
+                def check_question(page):
+                    row, = page["rows"]
+                    self.assertEqual(row["links"], expected_links)
+                    if linked:
+                        self.assertTrue(row["what"].endswith("…") and question.startswith(row["what"][:-1]))
+                        original = next(entry for entry in self.box(self.home, "to-overseer") if entry["id"] == ask)
+                        self.assertEqual(original["text"], question)
+                    else:
+                        self.assertEqual(row["what"], question)
+                    return row
+
                 result, complete = self.run_cli()
                 self.assertEqual((result.returncode, complete.get("activeCount")), (0, 1), result.stderr)
+                original_row = check_question(complete)
                 self.register(self.registry, self.home, unread)
                 try:
                     result, page = self.run_cli()
                     self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-                    self.assertEqual([row["what"] for row in page["rows"]], [question])
+                    row = check_question(page)
+                    self.assertEqual(row["id"], original_row["id"])
                     self.assertLessEqual(len(result.stdout.encode()), 16 * 1024)
                     if expects_overflow:
                         self.assertEqual(page["unread"], ["1 more unread sources"])
@@ -1294,15 +1316,15 @@ class PublicOwnerAsks(MailWorld):
                     result, document = self.run_cli("render")
                     self.assertEqual((result.returncode, document.get("activeCount")), (0, 1), result.stderr)
                     self.assertTrue(document["unread"])
+                    self.assertEqual([row["links"] for row in document["rows"]], [expected_links])
                     # An answer leaves the near-limit row on the list: the
                     # page has no room for its copy of the owner's words.
-                    row, = page["rows"]
-                    result, receipt = self.act_cli("reply", row, "near-limit-" + str(length), text="Yes, ship the second option.")
+                    result, receipt = self.act_cli("reply", row, "near-limit-" + str(length) + str(linked), text="Yes, ship the second option.")
                     self.assertEqual((result.returncode, receipt.get("state")), (0, "checking"), result.stderr + result.stdout)
                     result, page = self.run_cli()
                     self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-                    self.assertEqual([(row["what"], row["state"], "answer" in row) for row in page["rows"]],
-                                     [(question, "checking", False)])
+                    checking = check_question(page)
+                    self.assertEqual((checking["id"], checking["state"], "answer" in checking), (row["id"], "checking", False))
                     self.assertLessEqual(len(result.stdout.encode()), 16 * 1024)
                     result, document = self.run_cli("render")
                     self.assertEqual((result.returncode, document.get("activeCount")), (0, 1), result.stderr + result.stdout)
@@ -1565,17 +1587,20 @@ class PublicOwnerAsks(MailWorld):
 
     def test_render_lists_confirmed_thread_and_bound_issue_for_overseer_ask(self):
         origin, ask, presenter = self.owner_presentation(stable=True)
-        issue_url = self.project_owner_ask(origin, ask, completed=True, state_type="completed",
+        issue_url = self.project_owner_ask(origin, ask, issue="fixture-overseer-issue",
+                                           url="https://linear.app/fixture/issue/FIX-1", completed=True, state_type="completed",
                                            outcome_id="fixture-outcome", origin_identifier="HT-2788")
         issue = {"kind": "linear", "label": "Owner Task issue", "url": issue_url}
         decision = ("--to", "owner", "--options", "a,b", "--recommend", "a", "--effect", "none")
         only_issue = self.mail(self.home, "ask", "Issue only", *decision)
-        self.project_owner_ask(self.home, only_issue)
+        only_issue_url = self.project_owner_ask(self.home, only_issue, issue="fixture-local-issue",
+                                                url="https://linear.app/fixture/issue/FIX-2")
         only_thread = self.mail(self.home, "ask", "Thread only", *decision)
         self.direct_presentation(self.home, only_thread)
         both = self.mail(self.home, "ask", "Both unreserved", *decision)
         self.direct_presentation(self.home, both)
-        self.project_owner_ask(self.home, both)
+        both_issue_url = self.project_owner_ask(self.home, both, issue="fixture-both-issue",
+                                                url="https://linear.app/fixture/issue/FIX-3")
 
         relay = self.home / "tmp/slack"
         relay.mkdir(parents=True)
@@ -1596,13 +1621,14 @@ class PublicOwnerAsks(MailWorld):
                           "thread": stamp, "presenter": actor, "channel": channel, "permalink": url})
             links.append({"kind": "slack", "label": "Slack thread", "url": url})
         (relay / "journal.jsonl").write_text("".join(json.dumps(post) + "\n" for post in posts))
-        expected = {"Which option?": [links[0], issue], "Thread only": [links[1]], "Issue only": [issue],
-                    "Both unreserved": [links[2], issue]}
+        expected = {"Which option?": [links[0], issue], "Thread only": [links[1]],
+                    "Issue only": [dict(issue, url=only_issue_url)],
+                    "Both unreserved": [links[2], dict(issue, url=both_issue_url)]}
         result, rendered = self.run_cli("render")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual({row["question"]: row["links"] for row in rendered["rows"]}, expected)
         legacy = {question: {k: v for k, v in items[0].items() if k != "kind"} for question, items in expected.items()}
-        legacy["Both unreserved"] = {"label": "Owner Task issue", "url": issue_url}
+        legacy["Both unreserved"] = {"label": "Owner Task issue", "url": both_issue_url}
         self.assertEqual({row["question"]: row["link"] for row in rendered["rows"]}, legacy)
         result, page = self.run_cli()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -3590,10 +3616,9 @@ fi
         channel = json.loads((self.home / "tmp/slack/binding.json").read_text())["channel"]
         return relay, control, channel
 
-    def project_owner_ask(self, origin, ask_id, **binding):
+    def project_owner_ask(self, origin, ask_id, *, issue="fixture-projected-issue",
+                          url="https://linear.app/fixture/issue/FIX-1", **binding):
         ask = next(row for row in self.box(origin, "to-overseer") if row["id"] == ask_id)
-        issue = "fixture-projected-issue"
-        url = "https://linear.app/fixture/issue/FIX-1"
         projection = {"id": ask_id + "-projection", "kind": "owner-projection", "at": ask["at"],
                       "re": ask_id, "text": "", "origin": ask["origin"],
                       "projection": {"key": issue, "binding": {"key": issue, "issue_id": issue, "url": url, **binding}}}

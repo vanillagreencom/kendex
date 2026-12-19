@@ -66,7 +66,7 @@ PAGE_ROW_FIELDS = {
     "id": "Stable opaque identity",
     "revision": "Revision of the containing page",
     "kind": "jarvis-ask or fleet-approval",
-    "what": "Decision text or task action with any required evidence, shortened for an issue preview when present",
+    "what": "Decision text or task action with any required evidence, shortened for a linked request preview when needed",
     "askedBy": "Original author, with id and name. The name is '<repository> overseer' or 'Jarvis'",
     "askedAt": "Original request time",
     "link": "HTTP conversation link with label and url, or null",
@@ -76,7 +76,7 @@ PAGE_ROW_FIELDS = {
     "snoozedUntil": "Snooze time, or null. Not in the answered view",
     "actions": "Available actions with allowed and reason for each. Not in the answered view",
     # Optional row fields.
-    "askType": "decision or task. Older mailbox asks default to decision",
+    "askType": "decision or task; omitted decisions default to decision",
     "title": "Request preview title for an ask with a confirmed issue",
     "summary": "Request preview summary for an ask with a confirmed issue",
     "statusText": "Clarification, approval instructions or an unconfirmed link",
@@ -2390,38 +2390,59 @@ class OwnerAsks:
         def fits(page):
             return len(encoded(page).encode()) + 1 <= PAGE_BYTES
 
+        def compact_decision(page):
+            rows = page["rows"]
+            if len(rows) == 1 and rows[0].get("askType") == "decision":
+                return dict(page, rows=[{key: value for key, value in rows[0].items() if key != "askType"}])
+            return page
+
+        def fit_text(page, text, replace):
+            row, kept = page["rows"][0], None
+            low, high = 1, len(text) - 1
+            while low <= high:
+                limit = (low + high) // 2
+                candidate = dict(page, rows=[replace(row, fit(text, limit))])
+                if fits(candidate):
+                    kept, low = candidate, limit + 1
+                else:
+                    high = limit - 1
+            return kept
+
         end = min(offset + PAGE_ROWS, len(selected))
         page = result(end)
         while not fits(page) and end > offset:
             end -= 1
             page = result(end)
-        if end == offset < len(selected) and "answer" in selected[offset]:
-            # A row that cannot fit a page whole gives up its copy of the
-            # owner's answer, never its request text: the longest shortened
-            # copy that fits, else none.
-            row, kept = selected[offset], None
-            text = row["answer"]["text"]
-            low, high = 1, len(text) - 1
-            while low <= high:
-                limit = (low + high) // 2
-                selected[offset] = dict(row, answer=dict(row["answer"], text=fit(text, limit)))
-                if fits(result(offset + 1)):
-                    kept, low = selected[offset], limit + 1
-                else:
-                    high = limit - 1
-            selected[offset] = kept or {key: value for key, value in row.items() if key != "answer"}
-            if fits(result(offset + 1)):
+        if end == offset < len(selected):
+            # Give the full request and its links priority over the answer
+            # preview and the redundant default decision type.
+            page = result(offset + 1)
+            row = page["rows"][0]
+            if "answer" in row:
+                kept = fit_text(page, row["answer"]["text"],
+                                lambda row, text: dict(row, answer=dict(row["answer"], text=text)))
+                page = kept or dict(page, rows=[{key: value for key, value in row.items() if key != "answer"}])
+            if not fits(page):
+                page = compact_decision(page)
+            if not fits(page) and row.get("links"):
+                # A confirmed conversation carries the full request when
+                # even the compact row has room only for a preview.
+                page = fit_text(page, row["what"], lambda row, text: dict(row, what=text)) or page
+            if fits(page):
                 end = offset + 1
-                page = result(end)
         if end == offset and offset < len(selected) or not fits(page):
             raise Unavailable("An individual owner ask exceeds the page byte limit.")
         if failures:
             for limit in range(min(UNREAD_WARNINGS, len(failures)), -1, -1):
                 page["unread"] = unread_warnings(failures, limit)
-                if len(encoded(page).encode()) + 1 <= PAGE_BYTES:
+                if fits(page):
                     break
             else:
-                del page["unread"]
+                compact = compact_decision(page)
+                if fits(compact):
+                    page = compact
+                else:
+                    del page["unread"]
         if cursor is None:
             # A snapshot of the same revision holds the same rows, so one
             # this refresh would not save still serves a walk in progress.
