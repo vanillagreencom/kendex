@@ -11329,6 +11329,13 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             true,
         ),
         (
+            "named close uses only the configured project bot credential",
+            false,
+            Receipt,
+            CurrentPr("o/r"),
+            true,
+        ),
+        (
             "handoff stands without a receipt",
             false,
             Handoff(None),
@@ -11677,6 +11684,11 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             lane["launch_attempt"] = json!(OUTGOING_ATTEMPT);
         }
         let mut request = json!({"op": "close-lane", "item": "KEN-1"});
+        let project_bot_only =
+            case == "named close uses only the configured project bot credential";
+        if project_bot_only {
+            request["mode"] = json!("if-terminal");
+        }
         if matches!(merge, MissingRepo) {
             lane.as_object_mut().unwrap().remove("repo");
             request["require_merge"] = json!(true);
@@ -11700,6 +11712,9 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
         ) {
             lane.as_object_mut().unwrap().remove("cycle");
             let mut replies = merged_timeline_replies();
+            if project_bot_only {
+                replies["sign-in"] = json!({});
+            }
             if let Recovery {
                 phase, original, ..
             } = merge
@@ -11772,7 +11787,7 @@ exec '{fixture}' "$@"
             fleet
                 .env
                 .push(("PATH".to_owned(), tool_path(&[bin.as_path()])));
-            if matches!(merge, Recovery { original: None, .. }) {
+            if project_bot_only || matches!(merge, Recovery { original: None, .. }) {
                 std::fs::write(
                     project.join("kendex.settings.toml"),
                     "[env]\nGH_BOT_TOKEN = \"fixture-token\"\n",
@@ -11790,7 +11805,7 @@ exec '{fixture}' "$@"
             request["delivery"] = json!({"pr": {"pr": 7, "repo": repo}});
         }
         fleet.write_lanes(vec![lane]);
-        let tracker = if matches!(merge, Moved { terminal: true }) {
+        let tracker = if project_bot_only || matches!(merge, Moved { terminal: true }) {
             "completed"
         } else {
             "started"
@@ -11829,6 +11844,18 @@ exec '{fixture}' "$@"
             continue;
         }
         assert_eq!(answer["result"]["word"], "closed", "{case}: {answer}");
+        if project_bot_only {
+            let reads: Vec<_> = fleet
+                .lines("bin/gh.env")
+                .into_iter()
+                .filter(|line| line.ends_with("api repos/o/r/pulls/7"))
+                .collect();
+            assert_eq!(
+                reads,
+                ["GH_TOKEN=fixture-token api repos/o/r/pulls/7"],
+                "{case}"
+            );
+        }
         assert_eq!(
             calls
                 .iter()
@@ -11851,6 +11878,14 @@ exec '{fixture}' "$@"
         assert_eq!(fleet.lane("KEN-1")["status"], "done", "{case}");
         let log = fleet.fleet()["fleet_log"].as_array().unwrap().clone();
         let row = log.iter().rev().find(|r| r["kind"] == "close").unwrap();
+        if project_bot_only {
+            assert_eq!(
+                (&row["verdict"], &row["source"]),
+                (&json!("completed"), &json!("close-lane")),
+                "{case}: {row}"
+            );
+            continue;
+        }
         if exited {
             assert!(row.get("source").is_none(), "{case}: {row}");
             continue;
