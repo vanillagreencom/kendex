@@ -126,6 +126,10 @@ assert_jq "the bound read follows comment and history continuation for the owner
     '[.events[].kind] == ["comment","comment","bare_close"] and
      all(.events[]; .idempotency_key == ("linear:" + .source_id)) and
      any(.events[]; .kind == "bare_close" and .current and .candidate_ids == []) and (.bindings | length) == 2'
+assert_jq "the bare close names the projected item and retains the event identity" "$batch" \
+    "any(.events[]; .kind == \"bare_close\" and .key == \"$second_key\" and
+      .source_id == \"owner-done\" and .idempotency_key == \"linear:owner-done\" and
+      .text == \"Owner Task on BRAD-${second_key:0:8}: what did you decide or do when you moved this issue to Done?\")"
 assert_jq "events batches bound IDs into one request including both first pages" "$(fixture readings)" \
     '.event_batches == 1 and .event_continuations == 2'
 restore_request=$(jq -c --argjson binding "$binding2" \
@@ -201,28 +205,41 @@ assert_jq "there is one native attachment per conversation across retries" "$(fi
 task_opening='Owner Task: check the new report.'
 task_steps='1. Open report 19.
 2. Check its figures.'
-standalone=$(ask three "$task_opening
+lf_body="$task_opening
 
-$task_steps" | jq -c --arg do "$task_opening" 'del(.issue,.blocked_refs) | . + {
-  ask_type:"task", do:$do, evidence:"Report link",reference:"Report 19"}')
-standalone_binding=$(adapter project <<<"$standalone")
-task_issue=$("$BASH" .agents/skills/linear/scripts/linear.sh issues get "$(jq -r '.issue_id' <<<"$standalone_binding")" --format raw)
-assert_eq "the action opening is the task title" "$(jq -r '.issue.title' <<<"$task_issue")" "$task_opening"
-expected_description="$task_opening
-
-$task_steps
+$task_steps"
+crlf_body="$task_opening"$'\r\n\r\n1. Open report 19.\r\n2. Check its figures.'
+# Matching the complete body or its first line must show the original body once.
+# A distinct action still belongs before the body.
+for task_case in lf crlf full distinct; do
+    action="$task_opening"
+    title="$task_opening"
+    expected_body="$lf_body"
+    case "$task_case" in
+        lf) body="$lf_body" ;;
+        crlf) body="$crlf_body"; expected_body="$crlf_body" ;;
+        full)
+            body="$lf_body"; action="$lf_body"
+            title='Owner Task: check the new report. 1. Open report 19. 2. Check its figures.'
+            ;;
+        distinct) body="$task_steps" ;;
+    esac
+    task_request=$(ask "task-$task_case" "$body" | jq -c --arg do "$action" 'del(.issue,.blocked_refs) | . + {
+      ask_type:"task", do:$do, evidence:"Report link",reference:"Report 19"}')
+    task_binding=$(adapter project <<<"$task_request")
+    task_issue=$("$BASH" .agents/skills/linear/scripts/linear.sh issues get "$(jq -r '.issue_id' <<<"$task_binding")" --format raw)
+    assert_eq "$task_case: the action is the task title" "$(jq -r '.issue.title' <<<"$task_issue")" "$title"
+    assert_eq "$task_case: action, steps and evidence appear once" \
+        "$(jq -r '.issue.description | split("\n\n")[1:] | join("\n\n")' <<<"$task_issue")" "$expected_body
 
 Completion evidence: Report link
 
 Source reference: Report 19"
-assert_eq "the action opening, steps and evidence appear once" \
-    "$(jq -r '.issue.description | split("\n\n")[1:] | join("\n\n")' <<<"$task_issue")" "$expected_description"
-distinct=$(ask distinct-task "$task_steps" | jq -c --arg do "$task_opening" 'del(.issue,.blocked_refs) | . + {
-  ask_type:"task", do:$do, evidence:"Report link",reference:"Report 19"}')
-distinct_binding=$(adapter project <<<"$distinct")
-distinct_issue=$("$BASH" .agents/skills/linear/scripts/linear.sh issues get "$(jq -r '.issue_id' <<<"$distinct_binding")" --format raw)
-assert_eq "a distinct action is prepended to the task steps and evidence" \
-    "$(jq -r '.issue.description | split("\n\n")[1:] | join("\n\n")' <<<"$distinct_issue")" "$expected_description"
+    if [ "$task_case" = lf ]; then
+        standalone="$task_request"
+        standalone_binding="$task_binding"
+    fi
+done
 assert_jq "a standalone task has no manufactured origin issue or blockers" "$standalone_binding" \
     '.issue_id == .key and .origin_issue_id == null and .relations == []'
 fixture owner-completed-report "$(jq -r '.key' <<<"$standalone")"

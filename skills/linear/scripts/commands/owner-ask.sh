@@ -138,7 +138,7 @@ draft_issue() {
          teamId: $env.team_id, assigneeId: $env.owner_id, projectId: $env.project_id, stateId: $env.open_state_id,
          description: ([
            ($marker + $key + " -->"),
-           (if .ask_type == "task" then (if $text == $question or ($text | split("\n")[0]) == $question then $text else $question + "\n\n" + $text end)
+           (if .ask_type == "task" then (if $text == $question or ($text | split("\n")[0] | sub("\r\\z"; "")) == $question then $text else $question + "\n\n" + $text end)
                + "\n\nCompletion evidence: " + .evidence else $text end),
            ((.options // []) | map(present) | select(length > 0) | "Options\n\n" + (map("- " + .) | join("\n"))),
            (.recommend | present | "Recommendation: " + .),
@@ -375,7 +375,7 @@ events() {
                 | ($position == ($transitions | length) - 1 and .toStateId == $issue.state.id) as $current
                 | ([$transitions[:$position][] | select(.toState.type != null and (.toState.type | state_type_closed | not))]
                     | last | .createdAt // $issue.createdAt // "") as $opened
-                | event($entry; $issue; $owner; "bare_close"; "What was decided or done when you moved this issue to Done?")
+                | event($entry; $issue; $owner; "bare_close"; ("Owner Task on " + $issue.identifier + ": what did you decide or do when you moved this issue to Done?"))
                   + {current:$current, candidate_ids: [$comments[] | select(.createdAt >= $opened
                      and ($current or .createdAt <= $close.createdAt)) | "linear:" + .id]}
                end)

@@ -1809,8 +1809,11 @@ owner_resolution_data() { # ASK_JSON
       comment: (.legacy_comment // .tracker_comment),
       issue: (.projection.binding.origin_issue_id // .identity.uuid // .issue), actor: ($answer.actor // $answer.sender // $close.from),
       outcome: (if $close.replaced_by != null then
-             if $replacement == "" then "Replaced by a newer owner question."
-             else "Replaced by [a newer owner question](" + $replacement + ")." end
+             # A retained resolution must regenerate its original outcome text.
+             (if $close.reason == "Replaced by a newer Owner Task." then "a newer Owner Task"
+              else "a newer owner question" end) as $label
+             | if $replacement == "" then "Replaced by " + $label + "."
+               else "Replaced by [" + $label + "](" + $replacement + ")." end
         elif .draft != null or .purpose == "memory" then "Owner response recorded in the originating conversation."
         elif ($close.reason // "") != "" then $close.reason
         elif $selected != "" then
@@ -3271,7 +3274,7 @@ lm_replace_step() { # ASK_JSON
     if [ "$outcome" = in-force ]; then
       rc=0
       "$SCRIPT_DIR/lane-mail" resolve --item overseer --root "$ROOT" --id "$predecessor" \
-        --delivery-id "replacement:$id" --reason 'Replaced by a newer owner question.' --replaced-by "$id" \
+        --delivery-id "replacement:$id" --reason 'Replaced by a newer Owner Task.' --replaced-by "$id" \
         >"$WORK_DIR/replaced.out" 2>"$WORK_DIR/replaced.err" || rc=$?
       if [ "$rc" -ne 0 ]; then
         IFS= read -r report <"$WORK_DIR/replaced.err" || report=""

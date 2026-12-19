@@ -296,10 +296,13 @@ REPLACEMENT_CASES = (
     ("keyed", "incomplete"),
     ("presented", "incomplete"),
     ("bound", "incomplete"),
+    ("bound", "incomplete", "Replaced by a newer owner question.", True),
+    ("bound", "incomplete", "Replaced by a newer owner question.", False),
+    ("bound", "incomplete", "Replaced by a newer Owner Task.", False),
 )
 
 
-def replacement(fixture, state, expected):
+def replacement(fixture, state, expected, retained_reason=None, linked=True):
     fixture.configure()
     predecessor = fixture.ask()
     if state == "keyed":
@@ -328,16 +331,32 @@ def replacement(fixture, state, expected):
     assert following in pending and (predecessor in pending) == (expected == "incomplete"), pending
     if expected == "in-force":
         close, = [row for row in fixture.read() if row["kind"] == "resolution" and row.get("re") == predecessor]
-        assert close["replaced_by"] == following, close
+        assert close["replaced_by"] == following and close["reason"] == "Replaced by a newer Owner Task.", close
     if state == "bound":
-        fixture.present(following)
+        # A retained resolution can have been saved before the tracker close.
+        if retained_reason:
+            fixture.call("resolve", "--id", predecessor, "--delivery-id", "replacement:" + following,
+                         "--reason", retained_reason, "--replaced-by", following)
+        if linked:
+            fixture.present(following)
         fixture.pass_()
         prior = fixture.row(predecessor)["projection"]["binding"]
-        replacement = fixture.row(following)["projection"]["binding"]
-        assert prior["completed"] is True and replacement.get("completed") is not True
+        assert prior["completed"] is True
+        close, = [row for row in fixture.read() if row["kind"] == "resolution" and row.get("re") == predecessor]
+        expected_reason = retained_reason or "Replaced by a newer Owner Task."
+        assert close["reason"] == expected_reason and close["replaced_by"] == following, close
         outcome = json.loads((fixture.scratch / ("closed-" + prior["key"])).read_text())
-        assert "newer owner question" in outcome["outcome"] and replacement["url"] in outcome["outcome"]
-        assert prior["url"] not in outcome["outcome"], outcome
+        if linked:
+            replacement = fixture.row(following)["projection"]["binding"]
+            assert replacement.get("completed") is not True
+            label = "a newer owner question" if retained_reason == "Replaced by a newer owner question." else "a newer Owner Task"
+            expected_outcome = f"Replaced by [{label}]({replacement['url']})."
+        else:
+            assert fixture.row(following).get("projection") is None
+            expected_outcome = expected_reason
+        assert outcome["outcome"] == expected_outcome and prior["url"] not in outcome["outcome"], outcome
+        if not linked or retained_reason:
+            return
         fixture.call("resolve", "--id", following)
         fixture.pass_()
         assert fixture.row(following)["projection"]["binding"]["completed"] is True
@@ -577,7 +596,7 @@ if __name__ == "__main__":
         for case in REPLACEMENT_CASES:
             with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
                 replacement(Fixture(Path(scratch), root, bash), *case)
-                print(f"owner replacement: {case[0]} passed")
+                print(f"owner replacement: {case} passed")
         with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
             projection_recovery(Fixture(Path(scratch), root, bash))
     with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
