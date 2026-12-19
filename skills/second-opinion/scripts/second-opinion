@@ -330,8 +330,11 @@ Default commands:
           built, skips the entry for the next. In a launched lane, Claude
           and Codex require this pick, a resolved model and the directory
           it names. Custom commands named claude or codex, or directly
-          running either native CLI, are skipped and the
+          running either native CLI, are skipped. An unresolved env
+          wrapper is skipped since its account cannot be confirmed. The
           stock room check takes precedence over room command settings.
+          A picked Claude directory uses the stored login environment
+          policy for both the room check and the reviewer.
           Outside a lane, without orch there, with the
           key unset or empty, or in an install in no repository, neither
           entry has a check and each runs on the account it inherits.
@@ -1507,6 +1510,20 @@ target_available() { command_program "$(target_cmd "$1")" "$CWD"; }
 ROOM_ENV=""
 ROOM_NOTE=""
 ROOM_PACED=6
+# Only the stock Claude namespace can acquire a selected lane directory.
+CLAUDE_LANE_PICKED=false
+# Mirror agent-runtime launch::CLAUDE_OUTRANKING, as mailbox's stored-login
+# send does. These credentials and provider choices outrank a stored login.
+clear_claude_outranking() {
+  if ! unset -v CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY \
+    CLAUDE_CODE_USE_ANTHROPIC_AWS CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD CLAUDE_CODE_USE_MANTLE \
+    ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_PROFILE \
+    ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_BASE_URL; then
+    echo "second-opinion: claude-stored-login-env phase=$1 action=clear-failed" >&2
+    return 1
+  fi
+  echo "second-opinion: claude-stored-login-env phase=$1 action=cleared" >&2
+}
 target_room() {
   local t="$1" program="$2" var from cmd="" model harness out rc=0 line shown="" again="" lane=false lane_rc=0 account_var=""
   ROOM_ENV=""
@@ -1514,13 +1531,17 @@ target_room() {
   var="$(target_var "$t" ROOM_CMD)"
   from="$var"
   case "$(harness_model "$t"):${program##*/}" in
-    claude:*|codex:*|*:claude|*:codex)
+    claude:*|codex:*|*:claude|*:codex|*:env)
       lane_pick_required || lane_rc=$?
       if [[ "$lane_rc" -eq 2 ]]; then
         skip_target "$t" "room check unavailable — lane marker unreadable"
         return 1
       elif [[ "$lane_rc" -eq 0 ]]; then
         lane=true
+        if [[ "${program##*/}" == env ]]; then
+          skip_target "$t" "room check unavailable — unresolved env wrapper, the lane cannot confirm its account"
+          return 1
+        fi
         if ! stock_harness "$t" >/dev/null; then
           skip_target "$t" "room check unavailable — a lane requires the built-in command for a picked account"
           return 1
@@ -1571,7 +1592,13 @@ target_room() {
     return 1
   fi
   # shellcheck disable=SC2086
-  out="$(cd -- "${PROJECT_ROOT:-.}" && $cmd </dev/null)" || rc=$?
+  out="$(
+    cd -- "${PROJECT_ROOT:-.}" || exit 1
+    if $lane && [[ "$account_var" == CLAUDE_CONFIG_DIR ]]; then
+      clear_claude_outranking picker || exit 1
+    fi
+    $cmd </dev/null
+  )" || rc=$?
   if [[ "$rc" -ne 0 && "$rc" -ne "$ROOM_PACED" ]]; then
     skip_target "$t" "room check refused — $from exited $rc; its own reason is on stderr above, and running $from's command prints it again$again"
     return 1
@@ -1588,6 +1615,9 @@ target_room() {
   if $lane && [[ "$out" != "$account_var="?* ]]; then
     skip_target "$t" "room check refused — lane account pick returned no $account_var directory"
     return 1
+  fi
+  if $lane && [[ "$account_var" == CLAUDE_CONFIG_DIR ]]; then
+    CLAUDE_LANE_PICKED=true
   fi
   if [[ "$rc" -eq "$ROOM_PACED" ]]; then
     ROOM_NOTE="→ room: $t runs paced by $from${shown:+; runs under $shown}"
@@ -3198,6 +3228,9 @@ run_target_cli() {
     while IFS= read -r assignment; do
       [[ -z "$assignment" ]] || export "${assignment?}"
     done <<<"$TARGET_CLI_ENV"
+    if $CLAUDE_LANE_PICKED && [[ $(stock_harness "$TARGET_CLI") == claude ]]; then
+      clear_claude_outranking reviewer || exit 1
+    fi
     run_with_timeout "$TIMEOUT" "$STDERR_TMP" $cmd < "$prompt_file"
   ) || rc=$?
   return "$rc"

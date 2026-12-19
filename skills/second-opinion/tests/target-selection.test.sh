@@ -205,6 +205,17 @@ while IFS='|' read -r scenario native target current world location cause; do
       W_ENV+=("SECOND_OPINION_NATIVE_CMD=env $ROW/bin/claude --model opus" "SECOND_OPINION_NATIVE_MODEL=claude") ;;
     alias-codex)
       W_ENV+=("SECOND_OPINION_NATIVE_CMD=$ROW/bin/codex exec -s read-only" "SECOND_OPINION_NATIVE_MODEL=codex") ;;
+    alias-signal|alias-signal-outside)
+      W_ENV+=("SECOND_OPINION_NATIVE_CMD=env --default-signal=PIPE $ROW/bin/claude --model opus" "SECOND_OPINION_NATIVE_MODEL=claude")
+      # The existing resolver leaves this GNU env option unresolved. Stub
+      # the option on every test host so outside-lane execution is portable.
+      host_env=$(type -P env)
+      cat >"$ROW/bin/env" <<SH
+#!$BASH
+if [[ "\${1:-}" == --default-signal=PIPE ]]; then shift; exec "\$@"; fi
+exec "$host_env" "\$@"
+SH
+      chmod +x "$ROW/bin/env" ;;
     unresolved)
       # Even a successful pick may not admit a lane on an unresolved model.
       printf '#!/usr/bin/env bash\nprintf "CLAUDE_CONFIG_DIR=%%s\\n" "%s"\n' "$ROW/.claude" >"$PROJ/.agents/skills/agent-runtime/scripts/agent-runtime" ;;
@@ -243,6 +254,10 @@ while IFS='|' read -r scenario native target current world location cause; do
   else
     assert_eq "$(count "$native"):$(count extra)" 1:0 "$scenario: home sign-in is reachable without the lane rule"
   fi
+  case "$scenario" in
+    alias-signal|alias-signal-outside)
+      assert_eq "$(test -e "$ROW/runtime-argv" && printf picked || printf absent)" absent "$scenario: no account is judged for the unresolved wrapper" ;;
+  esac
 done <<'ROWS'
 lane|claude|Claude|codex|-|install|AGENT_RUNTIME_ACCOUNT_DIRS
 outside|claude|Claude|codex|-|outside|-
@@ -250,6 +265,8 @@ custom|claude|Claude|codex|accounts:listed cmd:claude=claude|install|a lane requ
 unresolved|claude|Claude|codex|accounts:listed tier:none|install|lane account pick requires a resolved model
 alias-claude|claude|native|codex|accounts:listed|install|a lane requires the built-in command
 alias-codex|codex|native|claude|accounts:listed|install|a lane requires the built-in command
+alias-signal|claude|native|codex|accounts:listed|install|unresolved env wrapper
+alias-signal-outside|claude|native|codex|accounts:listed|outside|-
 linked-caller|claude|Claude|codex|-|caller|AGENT_RUNTIME_ACCOUNT_DIRS
 global-cwd|claude|Claude|codex|install:global|review|AGENT_RUNTIME_ACCOUNT_DIRS
 claude-launch|codex|Codex|claude|-|launch|AGENT_RUNTIME_ACCOUNT_DIRS
