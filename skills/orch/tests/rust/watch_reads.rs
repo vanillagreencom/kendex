@@ -11939,6 +11939,9 @@ fn lane_status_keeps_a_providers_running_answer_over_a_local_transport_shell() {
                 "{answer}"
             );
             assert_eq!(probes, 0, "{calls}");
+            assert_eq!(answer["result"]["review_rounds"], "unread", "{answer}");
+            assert_eq!(answer["result"]["counts_cause"], Value::Null, "{answer}");
+            assert!(!calls.contains("cat --item issue-2"), "{calls}");
         }
         assert!(!calls.contains("capture"), "{calls}");
     }

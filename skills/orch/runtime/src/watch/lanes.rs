@@ -1250,12 +1250,13 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
     );
     let since = lane.session_since.as_deref().and_then(clock::epoch_secs);
     let (stage, stage_start) = stage_fact(&doc, since);
-    let counts_cause = said.failed.or_else(|| match &doc {
-        Reading::Gone if matches!(files, Some(Files::Local | Files::Verb)) => {
-            Some("state-absent".to_owned())
-        }
-        Reading::Unreadable { cause } => Some((*cause).to_owned()),
-        Reading::Live(_) | Reading::Gone => None,
+    let counts_cause = said.failed.or_else(|| match files {
+        Some(Files::Local | Files::Verb) => match &doc {
+            Reading::Gone => Some("state-absent".to_owned()),
+            Reading::Unreadable { cause } => Some((*cause).to_owned()),
+            Reading::Live(_) => None,
+        },
+        Some(Files::None) | None => None,
     });
     let mut reply = json!({
         "item": lane.item,
