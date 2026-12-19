@@ -1892,7 +1892,7 @@ class RootRelay:
         action = envelope.get("do") if envelope.get("ask_type") == "task" else None
         lines = [header]
         if (action and action != question
-                and action.removesuffix("\r") != question.split("\n", 1)[0].removesuffix("\r")):
+                and re.sub(r"\r\Z", "", action) != re.sub(r"\r\Z", "", question.split("\n", 1)[0])):
             lines.append(action)
         lines.append(question)
         link = ask_issue(envelope) if issue_link is None else issue_link
