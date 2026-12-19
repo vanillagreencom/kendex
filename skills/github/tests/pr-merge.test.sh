@@ -145,6 +145,14 @@ consumer_notice_contract() {
   printf '%s\n' "$callers" '- The search found no consumer notice declarations.' "$none" >"$TMPDIR/no-notice"
   printf '%s\n' "$callers" "- $none No caller breaks, and consumers need no action." >"$TMPDIR/legacy-no-notice"
   printf '%s\n' "$callers" "$notice" >"$TMPDIR/unsent"
+  local pre_notice="- Consumer notice for $hyprtrade: action-before-merge=yes Upgrade the reader first."
+  local post_notice="- Consumer notice for $hyprtrade: action-before-merge=no Refresh after merge."
+  printf '%s\n' "$callers" "$pre_notice" >"$TMPDIR/pre-unsent"
+  printf '%s\n' "$callers" "$post_notice" >"$TMPDIR/post-unsent"
+  printf '%s\n' "$callers" "$post_notice" "- Consumer notice for $other: action-before-merge=yes Upgrade first." >"$TMPDIR/mixed-unsent"
+  printf '%s\n' "$callers" "$post_notice" "$pre_notice" >"$TMPDIR/conflicting"
+  printf '%s\n' "$callers" "${post_notice/action-before-merge=no/action-before-merge=unknown}" >"$TMPDIR/unknown-timing"
+  printf '%s\n' "$callers" "- Consumer notice for $hyprtrade: action-before-merge=no" >"$TMPDIR/empty-post"
   printf '%s\n' "$callers" \
     '- Consumer notice to Fleet:' \
     "  - Sent: not yet. The kendex overseer relays it to Fleet's overseer before this is armed." >"$TMPDIR/legacy-unsent"
@@ -182,6 +190,14 @@ consumer_notice_contract() {
   done <<EOF
 an unsent consumer notice from the incident blocks the direct attempt|unsent|$direct|1|$missing_hyprtrade|$PRE
 an unsent consumer notice from the incident blocks the explicit queue arm|unsent|$queue|1|$missing_hyprtrade|$PRE
+a consumer that must act first blocks the direct attempt|pre-unsent|$direct|1|$missing_hyprtrade|$PRE
+a consumer that must act first blocks the explicit queue arm|pre-unsent|$queue|1|$missing_hyprtrade|$PRE
+a final notice is sent after the direct merge|post-unsent|$direct|0|$done|$merged
+a final notice needs no receipt at explicit queue arm|post-unsent|$queue|75|$queued|$PRE,merge:squash:auto,graphql:queue
+a deferred notice leaves the required pre-merge recipient outstanding|mixed-unsent|$direct|1|$missing consumer=$other recipient=$other|$PRE
+a deferred declaration cannot suppress another required notice for the same consumer|conflicting|$direct|1|$missing_hyprtrade|$PRE
+an unknown timing field keeps the receipt required|unknown-timing|$direct|1|$missing_hyprtrade|$PRE
+a deferred declaration without notice text keeps the receipt required|empty-post|$direct|1|$missing_hyprtrade|$PRE
 the unsent Fleet notice from kendex#8040 blocks the direct attempt|legacy-unsent|$direct|1|$format|$PRE
 the unsent Fleet notice from kendex#8040 blocks the explicit queue arm|legacy-unsent|$queue|1|$format|$PRE
 a body without Callers reaches the merge call|no-callers|$direct|0|$done|$merged
