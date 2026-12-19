@@ -3450,8 +3450,8 @@ pub fn step(scripts: &Path, lane: &Lane) -> String {
 /// from: the run index and the item's workflow state under the lane's root
 /// on its host, each through `cat`; a state absent there is read where the
 /// checkout's own files put it ([`configured_state`]); a state the lane has
-/// not written, or one that could not be read, counts nothing and the read's
-/// failure is said.
+/// not written has zero review and fix counts; one that could not be read
+/// has unread counts and the read's failure is said.
 pub fn counters(scripts: &Path, lane: &Lane, out: &mut Produced) -> (Counters, Reading<Document>) {
     let unread = |out: &mut Produced, cause: String| {
         fail(
@@ -3484,7 +3484,7 @@ pub fn counters(scripts: &Path, lane: &Lane, out: &mut Produced) -> (Counters, R
             counters_of(&doc, runs).unwrap_or_else(Counters::unread),
             Reading::Live(doc),
         ),
-        Answer::Gone => (Counters::unread(), Reading::Gone),
+        Answer::Gone => (Counters::absent(), Reading::Gone),
         Answer::Unreadable { cause } => unread(out, cause),
     }
 }
