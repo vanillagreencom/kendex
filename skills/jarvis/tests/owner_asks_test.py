@@ -34,6 +34,7 @@ from session import Refusal, Session
 
 
 FAILURE_PREFIX = "jarvis-session: owner-asks-failure="
+DEADLINE_READING = "Deadline: {}. If you do not answer by then, the recommended answer stands."
 
 
 def failure_records(stderr):
@@ -1684,7 +1685,7 @@ class PublicOwnerAsks(MailWorld):
                          {question: (link, status) for question, (_, _, link, status, _) in expected.items()})
         draft_ask = next(row for row in self.box(self.home, "to-overseer") if row.get("draft"))
         approval = next(row for row in rendered["rows"] if row["question"] == draft_ask["text"])
-        self.assertEqual(approval["summary"], "Deadline: " + draft_ask["deadline"])
+        self.assertEqual(approval["summary"], DEADLINE_READING.format(draft_ask["deadline"]))
 
         first_ask, _, first_link, _, _ = expected[cases[0][0]]
         args = ("--destination", "local", "--root", self.home, "--id", first_ask)
@@ -1726,7 +1727,10 @@ class PublicOwnerAsks(MailWorld):
             ("Approve deletion?", "Approve deletion?", ["--options", "yes,no", "--reserved"], False, False),
             ("Reserved after sending?", "Reserved after sending?", decision, False, False),
             ("Send this draft?", "\nSend this draft?", ["--draft", draft, "--source-ref", "private source"], True, True),
-            ("Remember this?", "Remember this?", ["--purpose", "memory", "--options", "yes,no", "--reserved"], False, True),
+            ("Remember this?", "Remember this?", ["--purpose", "memory", "--options", "memory-choice-a,memory-choice-b", "--reserved"], False, True),
+            ("Remember the preferred plan?", "Remember the preferred plan?",
+             ["--purpose", "memory", "--options", "memory-choice-a,memory-choice-b", "--recommend", "memory-choice-a",
+              "--effect", "none", "--source-ref", "private source"], True, True),
             ("Owner Task: Review the request in the originating conversation", " \n", ["--draft", draft], True, True),
         ]
         ids = [self.mail(self.home, "ask", text, "--to", "owner", *flags) for _, text, flags, _, _ in cases]
@@ -1783,13 +1787,21 @@ class PublicOwnerAsks(MailWorld):
                 for reading in (body, console):
                     self.assertEqual("Deadline:" in reading, shows_deadline)
                     if shows_deadline:
-                        self.assertIn("Deadline: " + ask["deadline"], reading)
+                        self.assertIn(DEADLINE_READING.format(ask["deadline"]), reading.splitlines())
                     if ask.get("draft"):
                         self.assertIn("Recommendation: deny", reading)
                 self.assertIn(text.strip(), console)
                 if private:
                     for value in filter(None, (text.strip(), "Approved wording.", "private source", "owner@example.test")):
                         self.assertNotIn(value, issue["description"])
+                    if ask.get("purpose") == "memory":
+                        self.assertNotIn("Recommendation:", body)
+                        self.assertNotIn("Options", body)
+                        for option in ask["options"]:
+                            self.assertNotIn(option, body)
+                            self.assertIn(option, console)
+                        if shows_deadline:
+                            self.assertIn("Recommendation: " + ask["recommend"], console)
                 else:
                     self.assertEqual(console, body)
                 if ask.get("ask_type") == "task":
@@ -1859,7 +1871,7 @@ class PublicOwnerAsks(MailWorld):
         self.assertEqual({row["question"]: row["links"] for row in rendered["rows"]}, expected)
         thread_ask = next(row for row in self.box(self.home, "to-overseer") if row["id"] == only_thread)
         thread_row = next(row for row in rendered["rows"] if row["question"] == thread_ask["text"])
-        self.assertEqual(thread_row["summary"], "Deadline: " + thread_ask["deadline"])
+        self.assertEqual(thread_row["summary"], DEADLINE_READING.format(thread_ask["deadline"]))
         legacy = {question: {k: v for k, v in items[0].items() if k != "kind"} for question, items in expected.items()}
         legacy["Both unreserved"] = {"label": "Owner Task issue", "url": both_issue_url}
         self.assertEqual({row["question"]: row["link"] for row in rendered["rows"]}, legacy)

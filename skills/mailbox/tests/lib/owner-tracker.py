@@ -234,7 +234,8 @@ def private_projection(fixture, form):
         draft.write_text(json.dumps({"text": draft_text, "recipient": recipient, "medium": "email"}))
         args += ("--draft", str(draft))
     else:
-        args += ("--purpose", "memory", "--options", "first,both", "--reserved")
+        args += ("--purpose", "memory", "--options", "memory-choice-a,memory-choice-b")
+        args += ("--recommend", "memory-choice-a", "--effect", "none") if form == "memory-recommended" else ("--reserved",)
     ask = fixture.call("ask", *args).stdout.strip().removeprefix("id=")
     fixture.present(ask)
     fixture.pass_()
@@ -245,12 +246,15 @@ def private_projection(fixture, form):
     label = "Owner Task: Review the request in the originating conversation"
     assert request["text"] == label, request
     assert not any(field in request for field in ("reference", "draft", "options", "do", "evidence")), request
+    assert request["default_stands_at_deadline"] is (form != "memory-decision"), request
+    assert request["deadline"] == row["deadline"], request
+    assert "default_stands_at_deadline" not in row, row
     if form == "draft":
-        assert request["recommend"] == "deny" and request["deadline"] == row["deadline"], request
+        assert request["recommend"] == "deny", request
         assert row["draft"]["text"] == draft_text and row["draft"]["recipient"] == recipient, row
     else:
         assert "recommend" not in request, request
-    for private in (private_text, private_source, draft_text, recipient):
+    for private in (private_text, private_source, draft_text, recipient, "memory-choice-a", "memory-choice-b"):
         assert private not in json.dumps(request), request
 
 
@@ -591,7 +595,7 @@ if __name__ == "__main__":
             with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
                 projection_presentation(Fixture(Path(scratch), root, bash), *case)
                 print(f"owner projection presentation: {case[0]} passed")
-        for form in ("draft", "memory-decision"):
+        for form in ("draft", "memory-decision", "memory-recommended"):
             with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
                 private_projection(Fixture(Path(scratch), root, bash), form)
                 print(f"private owner projection: {form} passed")

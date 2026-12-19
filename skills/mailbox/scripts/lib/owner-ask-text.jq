@@ -1,12 +1,18 @@
 # Owner reading text. Linear adds its own source-reference and identity lines.
 def owner_ask_private_prompt: "Owner Task: Review the request in the originating conversation";
 def ask_present: strings | gsub("^\\s+|\\s+$"; "") | select(length > 0);
+# The projection supplies the decision before private recommendation values are removed.
+def owner_ask_default_stands:
+    (.ask_type // "decision") == "decision" and .reserved != true and .clarification == null
+    and (if has("default_stands_at_deadline") then .default_stands_at_deadline == true
+         else (.recommend | ask_present // null) != null end);
 def owner_ask_text($bound):
     (.ask_type // "decision") as $type
     | if $type != "task" and $type != "decision" then error("invalid ask type") else . end
     | (if .reserved != true then (.recommend | ask_present) // null else null end) as $recommend
-    | (if $type == "decision" and $recommend != null and .clarification == null
-       then (.deadline | ask_present) // null else null end) as $deadline
+    | (if owner_ask_default_stands then
+         (.deadline | ask_present | "Deadline: " + . + ". If you do not answer by then, the recommended answer stands.") // null
+       else null end) as $deadline_text
     | if $bound then
         (.draft != null or .purpose == "memory") as $private
         | (.text | ask_present // (if $private then owner_ask_private_prompt else error("missing ask text") end)) as $text
@@ -21,9 +27,9 @@ def owner_ask_text($bound):
               else $text end),
              ((.options // []) | map(ask_present) | select(length > 0) | "Options\n\n" + (map("- " + .) | join("\n"))),
              ($recommend | strings | "Recommendation: " + .),
-             ($deadline | strings | "Deadline: " + .)
+             ($deadline_text | strings)
            ] | join("\n\n"))}
       else
         {body: (if $type == "task" then (.do // .text) + (if .evidence then "\n\nRequired evidence: " + .evidence else "" end) else .text end)}
-        + (if $deadline != null then {summary: ("Deadline: " + $deadline)} else {} end)
+        + (if $deadline_text != null then {summary: $deadline_text} else {} end)
       end;
