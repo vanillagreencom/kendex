@@ -90,7 +90,9 @@ Merge-mode exit codes:
        Nothing mutated: the base allows none of the accepted methods, or its
        method could not be read; see Merge method below.
   1    pr-merge: consumer-notice-format pr=N expected=Consumer notice: none needed. or - Consumer notice for OWNER/REPO: NOTICE
-       In Callers, use the no-notice line or record a notice and receipt for each consumer.
+       In Callers, use the no-notice line or record a notice for each consumer.
+       Begin NOTICE with action-before-merge=yes or action-before-merge=no
+       followed by the notice text. Only an explicit no defers the receipt.
   1    pr-merge: consumer-notice-receipt-missing pr=N consumer=OWNER/REPO recipient=RECIPIENT
        Record the named recipient's receipt in the live PR body's Callers section.
   1    pr-merge: consumer-notice-body-unreadable pr=N
@@ -1102,12 +1104,14 @@ consumer_notice_refusals() { # PR, reads the head/body snapshot on stdin
 
       if (.body | type) != "string" then error("unreadable body") else .body end
       | callers as $lines
-      | [$lines[] | capture("^- Consumer notice for (?<consumer>" + repo + "):") | .consumer] as $notices
+      | [$lines[] | capture("^- Consumer notice for (?<consumer>" + repo + "):(?<notice>.*)$")] as $notices
       | if ($notices | length) == 0 and (any($lines[]; no_notice) | not) then
           "pr-merge: consumer-notice-format pr=\($pr) expected=Consumer notice: none needed. or - Consumer notice for OWNER/REPO: NOTICE"
         else
           [$lines[] | receipt] as $receipts
-          | ($notices | unique_by(ascii_downcase))[] as $consumer
+          # Legacy and unrecognized declarations still require delivery before merge.
+          | ([$notices[] | select(.notice | test("^ action-before-merge=no [^ \t]") | not) | .consumer]
+             | unique_by(ascii_downcase))[] as $consumer
           | ($consumer | ascii_downcase) as $name
           | [$receipts[] | select(.consumer == $name and (.recipient == $name or .recipient == "jarvis"))] as $matching
           | select(all($matching[]; .offline != null))
