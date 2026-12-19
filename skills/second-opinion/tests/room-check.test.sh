@@ -150,6 +150,108 @@ the stock Pi Copilot pick carries the same 100 percent bound|models:claude+pi-co
 
 run_table "stock claude and codex room checks" "$STOCK_DEFAULTS" "$STOCK_ROWS" stock_cli_state
 
+echo "=== picked lane attempt identity ==="
+CLAUDE_OVERRIDE_NAMES=(CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY
+  CLAUDE_CODE_USE_ANTHROPIC_AWS CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD CLAUDE_CODE_USE_MANTLE
+  ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_PROFILE
+  ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_BASE_URL)
+while IFS='|' read -r reviewer current account_var model flag outcome context; do
+  # shellcheck disable=SC2086 # STOCK_DEFAULTS is a word list
+  build "lane-$reviewer-$outcome-$context" $STOCK_DEFAULTS "current:$current"
+  if [[ "$outcome" == fallback || "$context" == empty || "$context" == readonly ]]; then
+    W_ENV+=("SECOND_OPINION_MODELS=claude codex my-model" "SECOND_OPINION_MY_MODEL_CMD=$ROW/bin/lane-extra" "SECOND_OPINION_MY_MODEL_MODEL=deepseek")
+  fi
+  [[ "$outcome" == answered ]] || W_ENV+=("SO_TEST_EXIT_$reviewer=7")
+  mkdir -p "$PROJ/.git/lane-mail" "$ROW/.picked-$reviewer"
+  W_ENV+=("AGENT_RUNTIME_ACCOUNT_DIRS=$ROW/.picked-$reviewer")
+  # The lane must use the stock pick even when its room setting is empty.
+  if [[ "$context" != outside ]]; then
+    printf '%s\n' "$PROJ" >"$PROJ/.git/lane-mail/ken-1"
+    W_ENV+=("$(so_var "$reviewer" ROOM_CMD)=")
+  fi
+  if [[ "$reviewer" == claude ]]; then
+    for name in "${CLAUDE_OVERRIDE_NAMES[@]}"; do W_ENV+=("$name=fixture-override-sentinel"); done
+  fi
+  if [[ "$context" == readonly ]]; then
+    printf 'readonly ANTHROPIC_API_KEY\n' >"$ROW/readonly-env"
+    W_ENV+=("BASH_ENV=$ROW/readonly-env")
+  fi
+  # Both stub processes record presence of names alone, never credential
+  # values. The picker also models its documented OAuth-token room path.
+  cat >"$ROW/bin/override-names" <<SH
+#!$BASH
+for name in ${CLAUDE_OVERRIDE_NAMES[*]}; do
+  [[ -z "\${!name+x}" ]] || printf '%s\n' "\$name"
+done
+SH
+  chmod +x "$ROW/bin/override-names"
+  cat >"$PROJ/.agents/skills/agent-runtime/scripts/agent-runtime" <<SH
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$ROW/runtime-argv"
+"$ROW/bin/override-names" >"$ROW/picker-overrides"
+if [[ "$context" == empty || ( "$reviewer" == claude && -n "\${CLAUDE_CODE_OAUTH_TOKEN:-}" ) ]]; then exit 0; fi
+printf '%s=%s\n' "$account_var" "$ROW/.picked-$reviewer"
+SH
+  cat >"$ROW/bin/$reviewer" <<SH
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >"$ROW/argv-$reviewer"
+printf '%s\n' "\${$account_var:-}" >"$ROW/actual-account"
+"$ROW/bin/override-names" >"$ROW/launch-overrides"
+exec "$ROW/bin/lane-$reviewer" "\$@"
+SH
+  chmod +x "$ROW/bin/$reviewer"
+  got="$(run review)"
+  expected_rc=0 cause=answered artifact_file="$ROW/out/out.json"
+  if [[ "$outcome" != answered ]]; then cause=exit-7; fi
+  if [[ "$outcome" == terminal ]]; then expected_rc=5; artifact_file="$artifact_file.failed.json"; fi
+  assert_eq "${got%% *}" "rc=$expected_rc" "$reviewer/$outcome: review result"
+  if [[ "$reviewer" == claude ]]; then
+    assert_eq "$(grep -lF 'fixture-override-sentinel' "$ROW/stdout" "$ROW/stderr" "$artifact_file" || :)" "" "$reviewer/$context: credential values stay out of records"
+  fi
+  pick="$CLAUDE_PICK"
+  [[ "$reviewer" != codex ]] || pick="$CODEX_PICK"
+  if [[ "$context" == readonly ]]; then
+    assert_eq "$(test -e "$ROW/runtime-argv" && printf picked || printf absent)" absent "a failed clear never reaches the picker"
+    assert_eq "$(count claude):$(count extra)" 0:1 "a failed clear skips Claude"
+    assert_eq "$(grep -c 'phase=picker action=clear-failed' "$ROW/stderr" || :)" 1 "the failed clear records its cause"
+    continue
+  fi
+  assert_eq "$(cat "$ROW/runtime-argv")" "$pick" "$reviewer: picker judges the review model"
+  if [[ "$context" == empty ]]; then
+    assert_eq "$(cat "$ROW/picker-overrides")" "" "the picker receives no overriding credentials"
+    assert_eq "$(count claude):$(count extra)" 0:1 "an empty successful pick skips Claude"
+    assert_eq "$(grep -c 'lane account pick returned no CLAUDE_CONFIG_DIR directory' "$ROW/stderr" || :)" 1 "the empty pick records its cause"
+    continue
+  fi
+  expected_dir="$ROW/.picked-$reviewer" expected_basename=".picked-$reviewer"
+  if [[ "$context" == outside ]]; then expected_dir="" expected_basename=""; fi
+  assert_eq "$(cat "$ROW/actual-account")" "$expected_dir" "$reviewer/$context: CLI uses its expected account directory"
+  if [[ "$reviewer" == claude ]]; then
+    expected_overrides=""
+    if [[ "$context" == outside ]]; then expected_overrides="$(printf '%s\n' "${CLAUDE_OVERRIDE_NAMES[@]}")"; fi
+    assert_eq "$(cat "$ROW/picker-overrides")" "$expected_overrides" "$reviewer/$context: picker override names"
+    assert_eq "$(cat "$ROW/launch-overrides")" "$expected_overrides" "$reviewer/$context: launch override names"
+    expected_clear_count=2
+    [[ "$context" != outside ]] || expected_clear_count=0
+    assert_eq "$(grep -c 'claude-stored-login-env.*action=cleared' "$ROW/stderr" || :)" "$expected_clear_count" "$reviewer/$context: stored-login action recorded"
+  fi
+  assert_eq "$(sed -n "/^$flag\$/{n;p;}" "$ROW/argv-$reviewer")" "$model" "$reviewer: CLI runs the picked model"
+  expected_attempts="$reviewer:$expected_basename:$model:$cause"
+  [[ "$outcome" != fallback ]] || expected_attempts="$expected_attempts"$'\nmy-model:::answered'
+  assert_eq "$(jq -r '(.qa_metadata.attempts // .attempts)[] | [.name,.account,.model,.cause] | join(":")' "$artifact_file")" \
+    "$expected_attempts" "$reviewer/$outcome: attempts keep the picked account, selector and cause"
+done <<'ROWS'
+claude|codex|CLAUDE_CONFIG_DIR|opus|--model|answered|lane
+claude|codex|CLAUDE_CONFIG_DIR|opus|--model|fallback|lane
+claude|codex|CLAUDE_CONFIG_DIR|opus|--model|terminal|lane
+claude|codex|CLAUDE_CONFIG_DIR|opus|--model|answered|outside
+claude|codex|CLAUDE_CONFIG_DIR|opus|--model|answered|empty
+claude|codex|CLAUDE_CONFIG_DIR|opus|--model|answered|readonly
+codex|claude|CODEX_HOME|gpt-6.2-sol|-m|answered|lane
+codex|claude|CODEX_HOME|gpt-6.2-sol|-m|fallback|lane
+codex|claude|CODEX_HOME|gpt-6.2-sol|-m|terminal|lane
+ROWS
+
 # Must-fail control: with the built-in check's branch cut in a disposable copy,
 # the first stock row's codex runs on no picked account.
 # shellcheck disable=SC2086 # STOCK_DEFAULTS is a word list

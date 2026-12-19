@@ -192,4 +192,94 @@ build target-spaced-control $DEFAULTS proj:target-spaced
 mutate_script "$SO" '  target_name_valid "$_target" || continue' '  : cut'
 got="$(run detect)"
 assert_eq "$(bash_env_ran)" ran "control: with the name check cut, the forced target asks for BASH_ENV and a bash program of the run sources it"
+
+echo "=== native reviewer requires a lane account pick ==="
+while IFS='|' read -r scenario native target current world location cause; do
+  # shellcheck disable=SC2086 # world is a word list
+  build "unpicked-$scenario" ps:none "current:$current" "models:$target+$current+my-model" count:1 "bin:$native" \
+    orch:installed runtime:room tier:class cmd:my-model=extra model:my-model=deepseek $world
+  mkdir -p "$ROW/.$native"
+  if [[ "$native" == claude ]]; then printf '{}\n' >"$ROW/.claude/.credentials.json"; else printf '{}\n' >"$ROW/.codex/auth.json"; fi
+  case "$scenario" in
+    alias-claude)
+      W_ENV+=("SECOND_OPINION_NATIVE_CMD=env $ROW/bin/claude --model opus" "SECOND_OPINION_NATIVE_MODEL=claude") ;;
+    alias-codex)
+      W_ENV+=("SECOND_OPINION_NATIVE_CMD=$ROW/bin/codex exec -s read-only" "SECOND_OPINION_NATIVE_MODEL=codex") ;;
+    alias-signal|alias-signal-outside)
+      W_ENV+=("SECOND_OPINION_NATIVE_CMD=env --default-signal=PIPE $ROW/bin/claude --model opus" "SECOND_OPINION_NATIVE_MODEL=claude")
+      # The existing resolver leaves this GNU env option unresolved. Stub
+      # the option on every test host so outside-lane execution is portable.
+      host_env=$(type -P env)
+      cat >"$ROW/bin/env" <<SH
+#!$BASH
+if [[ "\${1:-}" == --default-signal=PIPE ]]; then shift; exec "\$@"; fi
+exec "$host_env" "\$@"
+SH
+      chmod +x "$ROW/bin/env" ;;
+    unresolved)
+      # Even a successful pick may not admit a lane on an unresolved model.
+      printf '#!/usr/bin/env bash\nprintf "CLAUDE_CONFIG_DIR=%%s\\n" "%s"\n' "$ROW/.claude" >"$PROJ/.agents/skills/agent-runtime/scripts/agent-runtime" ;;
+  esac
+  marker_root="" caller="$WORK" review_dir="$WORK"
+  case "$location" in
+    install) marker_root="$PROJ" ;;
+    caller|launch)
+      marker_root="$ROW/lane"
+      mkdir -p "$marker_root/.agents"
+      git init -q "$marker_root"
+      git -C "$marker_root" config gc.auto 0
+      git -C "$marker_root" config maintenance.auto false
+      if [[ "$location" == caller ]]; then
+        caller="$marker_root"
+        ln -s "$PROJ/skills" "$caller/.agents/skills"
+        [[ -L "$caller/.agents/skills" ]] || exit 1
+        SO="$caller/.agents/skills/second-opinion/scripts/second-opinion"
+      else
+        W_ENV+=("CLAUDE_PROJECT_DIR=$marker_root")
+      fi ;;
+    review)
+      review_dir="$ROW/review"
+      cp -R "$WORK" "$review_dir"
+      marker_root="$review_dir" ;;
+    main)
+      caller="$ROW/main"
+      cp -R "$WORK" "$caller"
+      git -C "$caller" config gc.auto 0
+      git -C "$caller" config maintenance.auto false
+      git -C "$caller" worktree add -q -b ken-2 "$ROW/lane"
+      mkdir -p "$caller/.git/lane-mail" "$ROW/lane/tmp/lane-mail/ken-2"
+      printf '%s\n' "$ROW/lane" >"$caller/.git/lane-mail/ken-2"
+      W_ENV+=("LANE_MAIL_ITEM=KEN-2")
+      review_dir="$caller" ;;
+  esac
+  if [[ -n "$marker_root" ]]; then
+    mkdir -p "$marker_root/.git/lane-mail"
+    printf '%s\n' "$marker_root" >"$marker_root/.git/lane-mail/ken-1"
+  fi
+  got="$(cd -- "$caller" && WORK="$review_dir" run review)"
+  assert_eq "${got%% *}" rc=0 "$scenario: the review completes"
+  if [[ "$location" != outside ]]; then
+    assert_eq "$(count "$native"):$(count extra)" 0:1 "$scenario: a lane skips the unpicked reviewer and continues"
+    assert_eq "$(grep -c -F "$cause" "$ROW/stderr" || :)" 1 "$scenario: the skip names the cause"
+  else
+    assert_eq "$(count "$native"):$(count extra)" 1:0 "$scenario: home sign-in is reachable without the lane rule"
+  fi
+  case "$scenario" in
+    alias-signal|alias-signal-outside)
+      assert_eq "$(test -e "$ROW/runtime-argv" && printf picked || printf absent)" absent "$scenario: no account is judged for the unresolved wrapper" ;;
+  esac
+done <<'ROWS'
+lane|claude|Claude|codex|-|install|AGENT_RUNTIME_ACCOUNT_DIRS
+outside|claude|Claude|codex|-|outside|-
+custom|claude|Claude|codex|accounts:listed cmd:claude=claude|install|a lane requires the built-in command
+unresolved|claude|Claude|codex|accounts:listed tier:none|install|lane account pick requires a resolved model
+alias-claude|claude|native|codex|accounts:listed|install|a lane requires the built-in command
+alias-codex|codex|native|claude|accounts:listed|install|a lane requires the built-in command
+alias-signal|claude|native|codex|accounts:listed|install|unresolved env wrapper
+alias-signal-outside|claude|native|codex|accounts:listed|outside|-
+linked-caller|claude|Claude|codex|-|caller|AGENT_RUNTIME_ACCOUNT_DIRS
+global-cwd|claude|Claude|codex|install:global|review|AGENT_RUNTIME_ACCOUNT_DIRS
+claude-launch|codex|Codex|claude|-|launch|AGENT_RUNTIME_ACCOUNT_DIRS
+main-checkout|claude|Claude|codex|-|main|AGENT_RUNTIME_ACCOUNT_DIRS
+ROWS
 finish

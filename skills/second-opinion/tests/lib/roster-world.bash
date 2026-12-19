@@ -77,6 +77,9 @@ git -C "$WORK" add file.txt
 git -C "$WORK" -c commit.gpgsign=false commit -q -m init
 printf 'world\n' >>"$WORK/file.txt"
 HEAD_SHA="$(git -C "$WORK" rev-parse HEAD)"
+# The default caller must also be inside the fixture, since native review
+# selection reads the caller's lane marker even when --cwd is elsewhere.
+cd -- "$WORK"
 
 # --- lane responses --------------------------------------------------------------
 # What a lane answers: a finding set by name. `down` is no response at all (the
