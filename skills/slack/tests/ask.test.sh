@@ -585,4 +585,36 @@ ORCH_ARCHIVE_ROOT="$SK_TMP/archive" legacy_mail compact >/dev/null
 assert_eq "$(jq -c --arg id "$ASK" 'select(.id == $id)' "$BOX/to-overseer.jsonl")" "" \
   "the older compaction rule ages the closed legacy ask out normally"
 
+# The canonical owner task reading can exceed either Slack section budget.
+# Use the relay's actual consumer with control characters that expand on escape.
+assert_eq "$(python3 - "$SK_ROOT/skills/slack/scripts/lib" <<'PYTEST'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import relay
+from markup import escape, unescape
+
+body = "&<>" * 1400
+link = {"label": "Owner Task issue", "url": "https://linear.app/example/issue/BRAD-1"}
+row = {"view": "active", "state": "checking", "question": "Review the artifact.", "summary": body,
+       "age": "just now", "asker": "Jarvis", "status": "Please say what you decided or did.",
+       "link": link}
+for limit, blocks in ((relay.SECTION_CHARS, relay.HOME_BLOCKS), (relay.REPLY_CHARS, 1)):
+    for primary in (link, None):
+        reading = dict(row, link=primary, links=[dict(link, kind="linear")])
+        output = relay.OWNER_ASKS_HEADER + json.dumps({
+            "revision": "a" * 64, "observedAt": "2026-12-19T00:00:00Z",
+            "activeCount": 1, "snoozedCount": 0, "rows": [reading]})
+        sections = relay.owner_ask_sections(output, limit, blocks)
+        assert len(sections) <= blocks and all(len(section) <= limit for section in sections), sections
+        text = "\n".join(sections)
+        assert "• Review the artifact." in text and "Omitted rows" not in text, text
+        assert "<https://linear.app/example/issue/BRAD-1|Owner Task issue>" in text, text
+        assert "Checking" in text and row["status"] in text, text
+        preview, = [line.strip() for line in text.splitlines() if line.strip().startswith("&amp;")]
+        assert preview.endswith("…") and escape(unescape(preview)) == preview, preview
+        assert body.startswith(unescape(preview[:-1])) and len(preview) < len(escape(body)), preview
+print("true")
+PYTEST
+)" true "linked reading fits Slack's escaped section limit and keeps its action, link and status"
+
 sk_summary

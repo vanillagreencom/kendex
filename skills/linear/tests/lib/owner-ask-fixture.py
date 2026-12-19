@@ -307,6 +307,8 @@ def main(argv):
             del unread["botActor"]
             for row in (automation, unread):
                 put(db, f"comments:{uid}", row["id"], row)
+        case ["owner-bare-close", uid, at]:
+            set_state(db, uid, DONE, "owner-done", at)
         case ["owner-completed-report", uid]:
             put(db, f"comments:{uid}", "report", comment("report", "2026-11-29T12:03:00Z", "Checked report 19."))
             set_state(db, uid, DONE, "owner-done", "2026-11-29T12:03:00Z")

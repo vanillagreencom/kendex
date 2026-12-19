@@ -244,10 +244,12 @@ def private_projection(fixture, form):
     request = json.loads((fixture.scratch / ("projection-" + key)).read_text())
     label = "Owner Task: Review the request in the originating conversation"
     assert request["text"] == label, request
-    assert not any(field in request for field in ("reference", "draft", "recommend", "options")), request
-    assert not any(field in request for field in ("do", "evidence")), request
+    assert not any(field in request for field in ("reference", "draft", "options", "do", "evidence")), request
     if form == "draft":
+        assert request["recommend"] == "deny" and request["deadline"] == row["deadline"], request
         assert row["draft"]["text"] == draft_text and row["draft"]["recipient"] == recipient, row
+    else:
+        assert "recommend" not in request, request
     for private in (private_text, private_source, draft_text, recipient):
         assert private not in json.dumps(request), request
 
