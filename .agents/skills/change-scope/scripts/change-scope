@@ -92,8 +92,7 @@
 # line harness-only printed and `--at-record` beside it, and reads its
 # document. Where supported, `--github-repository-settings-from` supplies the
 # trusted successor package, and `--bot-instructions-from` supplies its inner
-# launcher or the trusted standalone sibling. The judged packages supply
-# doctrine data only. Older proof covers standalone installations alone.
+# launcher. The judged packages supply doctrine data only.
 # The classes, first match winning:
 #
 #   render   every surviving changed path has trusted render ownership, `kendex verify`
@@ -286,7 +285,6 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HARNESS_ONLY="$SCRIPT_DIR/harness-only"
 # Verifier launchers come from trusted siblings, never the judged tree.
 GITHUB_REPOSITORY_SETTINGS_DIR="$SCRIPT_DIR/../../github-repository-settings"
-BOT_INSTRUCTIONS_DIR="$SCRIPT_DIR/../../bot-instructions"
 NARROW_CONF="$SCRIPT_DIR/../references/narrow-change.conf"
 # shellcheck source=lib/change-scope.sh
 . "$SCRIPT_DIR/lib/change-scope.sh"
@@ -305,34 +303,6 @@ NARROW_CONF="$SCRIPT_DIR/../references/narrow-change.conf"
 # measures-with: skills/change-scope/scripts/lib/branch-growth.sh
 # measures-with: skills/change-scope/scripts/lib/kendex-env.sh
 # measures-with: skills/change-scope/references/narrow-change.conf
-# measures-with: skills/bot-instructions/scripts/bot-instructions
-# measures-with: skills/bot-instructions/scripts/lib/__init__.py
-# measures-with: skills/bot-instructions/scripts/lib/cli.py
-# measures-with: skills/bot-instructions/scripts/lib/config.py
-# measures-with: skills/bot-instructions/scripts/lib/constants.py
-# measures-with: skills/bot-instructions/scripts/lib/errors.py
-# measures-with: skills/bot-instructions/scripts/lib/fsutil.py
-# measures-with: skills/bot-instructions/scripts/lib/globs.py
-# measures-with: skills/bot-instructions/scripts/lib/jsonschema.py
-# measures-with: skills/bot-instructions/scripts/lib/main.py
-# measures-with: skills/bot-instructions/scripts/lib/manifest.py
-# measures-with: skills/bot-instructions/scripts/lib/markdown.py
-# measures-with: skills/bot-instructions/scripts/lib/marker.py
-# measures-with: skills/bot-instructions/scripts/lib/model.py
-# measures-with: skills/bot-instructions/scripts/lib/refusals.py
-# measures-with: skills/bot-instructions/scripts/lib/render.py
-# measures-with: skills/bot-instructions/scripts/lib/render_coderabbit.py
-# measures-with: skills/bot-instructions/scripts/lib/render_markdown.py
-# measures-with: skills/bot-instructions/scripts/lib/render_qodo.py
-# measures-with: skills/bot-instructions/scripts/lib/repo_toml.py
-# measures-with: skills/bot-instructions/scripts/lib/run.py
-# measures-with: skills/bot-instructions/scripts/lib/spec.py
-# measures-with: skills/bot-instructions/scripts/lib/tree.py
-# measures-with: skills/bot-instructions/scripts/lib/validators_bytes.py
-# measures-with: skills/bot-instructions/scripts/lib/validators_repo.py
-# measures-with: skills/bot-instructions/scripts/lib/verbs.py
-# measures-with: skills/bot-instructions/scripts/lib/writer.py
-# measures-with: skills/bot-instructions/scripts/lib/yamlemit.py
 # measures-with: skills/github-repository-settings/scripts/bot-instructions
 # measures-with: skills/github-repository-settings/scripts/github-repository-settings
 # measures-with: skills/github-repository-settings/scripts/lib/__init__.py
@@ -980,7 +950,7 @@ full_render_candidate() {
 }
 
 renders_match() { # [mixed SKILL_MARKDOWN]
-  local verify_args verify_help counts checked failed version verifier=kendex kind=path verifier_version legacy_checker
+  local verify_args verify_help counts checked failed version verifier=kendex kind=path verifier_version
   if [ "$render_probe" = true ]; then
     local needed=false
     # The mixed proof enters with its inventoried paths already selected.
@@ -1030,13 +1000,9 @@ renders_match() { # [mixed SKILL_MARKDOWN]
   if verify_help="$("$verifier" verify --help 2>/dev/null </dev/null)" &&
     [ -n "$verify_help" ]; then
     if grep -Eq -- '(^|[[:space:]])--bot-instructions-from([[:space:]=]|$)' <<<"$verify_help"; then
-      legacy_checker="$GITHUB_REPOSITORY_SETTINGS_DIR"
-      if [ ! -x "$legacy_checker/scripts/bot-instructions" ]; then
-        legacy_checker="$BOT_INSTRUCTIONS_DIR"
-      fi
-      if [ -x "$legacy_checker/scripts/bot-instructions" ]; then
+      if [ -x "$GITHUB_REPOSITORY_SETTINGS_DIR/scripts/bot-instructions" ]; then
         RENDER_BOT_INSTRUCTIONS=true
-        verify_args=("${verify_args[@]}" --bot-instructions-from "$legacy_checker")
+        verify_args=("${verify_args[@]}" --bot-instructions-from "$GITHUB_REPOSITORY_SETTINGS_DIR")
       fi
     fi
     if [ -x "$GITHUB_REPOSITORY_SETTINGS_DIR/scripts/github-repository-settings" ] &&

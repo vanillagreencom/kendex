@@ -3087,7 +3087,7 @@ REAL_KENDEX_SH
       # the migration advice from its catalog before the consumer removes it.
       migration='Declare github-repository-settings and set GITHUB_STANDARD_BOT_REVIEW to on or off in kendex.settings.toml.'
       printf 'is_source_catalog = true\n[retired.skills]\nbot-instructions = "%s"\n' "$migration" >"$review_catalog/kendex.toml"
-      git -C "$review_catalog" rm -qr -- skills/bot-instructions
+      git -C "$review_catalog" rm -qr -- "$legacy"
       commit "$review_catalog"
       kept_status=0
       kept="$(cd -- "$repo" && env -i PATH="$PATH" HOME="$real_root/home" KENDEX_REAL_HOME=1 \

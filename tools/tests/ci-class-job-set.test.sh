@@ -274,7 +274,6 @@ micro|false|skills/jarvis/scripts/task|$SHARD_CODE|+jarvis -rest
 micro|false|.agents/skills/worktree/scripts/worktree|$SHARD_CODE|+worktree $ORCH_ALL -guards-scans
 micro|false|skills/mailbox/scripts/lane-mail|$SHARD_CODE|+mailbox $ORCH_ALL +slack +guards-tools
 micro|false|skills/linear/scripts/linear.sh|$SHARD_CODE|+linear +linear-controls
-micro|false|skills/bot-instructions/scripts/bot-instructions|$SHARD_CODE|+linear +guards-tools
 micro|false|skills/preflight/scripts/preflight|$SHARD_CODE|+linear -linear-controls +guards-commit
 micro|false|skills/doc-limits/scripts/doc-limits|$SHARD_CODE|+rest +guards-commit
 micro|false|skills/github/scripts/lib/gh-auth.sh|$SHARD_CODE|+rest +worktree
@@ -573,7 +572,6 @@ skills/harness-ci/tests/change-class.test.sh||checkout
 skills/github-repository-settings/tests/settings-parsing.test.sh||checkout
 skills/commit-guards/tests/check.test.sh||none
 skills/linear/tests/check.test.sh||none
-skills/bot-instructions/tests/check.test.sh||none
 skills/preflight/tests/check.test.sh||none
 skills/worktree/tests/check.test.sh||none
 skills/slack/tests/check.test.sh||none
