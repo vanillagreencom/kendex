@@ -188,7 +188,39 @@ class OwnerAsksContract(unittest.TestCase):
                 rows = {row["what"]: row for row in self.page()["rows"]}
                 for question, url in (("Mailbox question", expected), ("Linked neighbour", issue)):
                     self.assertEqual(rows[question]["link"] and rows[question]["link"]["url"], url)
-                    self.assertEqual(rows[question]["links"], [{"kind": "linear", "label": "Ask issue", "url": url}] if url else [])
+                    self.assertEqual(rows[question]["links"], [{"kind": "linear", "label": "Owner Task issue", "url": url}] if url else [])
+
+    def test_owner_task_issue_status_and_saved_answer_labels(self):
+        self.source.data = data = mailbox_projection(str(self.home))
+        ask = data["mailboxes"][0]["asks"][0]
+        ask["projection"] = {"binding": None, "cause": "fixture-unavailable"}
+        row, = self.page()["rows"]
+        self.assertEqual(row["statusText"], "The Owner Task issue is unconfirmed. fixture-unavailable")
+
+        url = "https://linear.app/example/issue/BRAD-1"
+        ask["projection"] = {"binding": {"url": url}}
+        self.now += owner_asks.COLLECTION_SECONDS
+        row, = self.page()["rows"]
+        self.assertEqual(self.act("reply", row, "old-label-answer", text="Proceed")["kind"], "accepted")
+        issue = {"label": "Owner Task issue", "url": url}
+        slack = {"kind": "slack", "label": "Slack thread", "url": "https://example.slack.com/archives/C123/p1000001"}
+        for old_links in (None, [slack, {"kind": "linear", "label": "Ask issue", "url": url}]):
+            with self.subTest(had_links=old_links is not None):
+                # Simulate retained answer records from before the link list
+                # and from the release that stored the old link label.
+                with self.owner.session.locked():
+                    state = self.owner.read()
+                    saved = state["answered"][row["id"]]["row"]
+                    saved["link"] = {"label": "Ask issue", "url": url}
+                    if old_links is None:
+                        saved.pop("links", None)
+                    else:
+                        saved["links"] = copy.deepcopy(old_links)
+                    self.owner.session.write(state)
+                answered, = self.page("answered")["rows"]
+                self.assertEqual(answered["link"], issue)
+                expected = [dict(issue, kind="linear")] if old_links is None else [slack, dict(issue, kind="linear")]
+                self.assertEqual(answered["links"], expected)
 
     def test_an_open_copy_in_the_home_mailbox_replaces_the_original_it_names(self):
         def ref(*parts):
@@ -1535,7 +1567,7 @@ class PublicOwnerAsks(MailWorld):
         origin, ask, presenter = self.owner_presentation(stable=True)
         issue_url = self.project_owner_ask(origin, ask, completed=True, state_type="completed",
                                            outcome_id="fixture-outcome", origin_identifier="HT-2788")
-        issue = {"kind": "linear", "label": "Ask issue", "url": issue_url}
+        issue = {"kind": "linear", "label": "Owner Task issue", "url": issue_url}
         decision = ("--to", "owner", "--options", "a,b", "--recommend", "a", "--effect", "none")
         only_issue = self.mail(self.home, "ask", "Issue only", *decision)
         self.project_owner_ask(self.home, only_issue)
@@ -1570,7 +1602,7 @@ class PublicOwnerAsks(MailWorld):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual({row["question"]: row["links"] for row in rendered["rows"]}, expected)
         legacy = {question: {k: v for k, v in items[0].items() if k != "kind"} for question, items in expected.items()}
-        legacy["Both unreserved"] = {"label": "Ask issue", "url": issue_url}
+        legacy["Both unreserved"] = {"label": "Owner Task issue", "url": issue_url}
         self.assertEqual({row["question"]: row["link"] for row in rendered["rows"]}, legacy)
         result, page = self.run_cli()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -3174,7 +3206,7 @@ exec "$BASH" -c "$2"
                     followup_id, = result["followups"]
                     followup, = [row for row in self.box(self.home, "to-overseer") if row["id"] == followup_id]
                     self.assertEqual((followup["ref"], followup["owner_followup"], followup["text"]),
-                                     (other_presenter, "issue", f"[Ask issue]({issue_url})"))
+                                     (other_presenter, "issue", f"[Owner Task issue]({issue_url})"))
                 if reply:
                     answer, = [row for row in self.box(destination, "to-lane") if row.get("delivery_id") == delivery]
                     self.assertEqual(answer["re"], ask)

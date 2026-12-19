@@ -61,6 +61,7 @@ READ_TIMING_PREFIX = "owner-asks: read-timing="
 # Slack /asks and Home show what still waits on the owner.
 RENDER_VIEWS = ("active", "snoozed")
 PAGE_READING = ("revision", "observedAt", "activeCount", "snoozedCount")
+OWNER_TASK_ISSUE_LABEL = "Owner Task issue"
 PAGE_ROW_FIELDS = {
     "id": "Stable opaque identity",
     "revision": "Revision of the containing page",
@@ -1952,7 +1953,7 @@ def presentation_outcomes(ask, close, presentation, replacement_url=None, *, rep
     current = (ask.get("projection") or {}).get("binding") or {}
     posted = ((presentation["question"].get("projection") or {}).get("binding") or {}).get("url")
     if current.get("url") != posted and http(current.get("url")):
-        yield "issue", current["issue_id"], f"[Ask issue]({current['url']})"
+        yield "issue", current["issue_id"], f"[{OWNER_TASK_ISSUE_LABEL}]({current['url']})"
 
 
 def matching_thread(presentation, binding):
@@ -1988,7 +1989,7 @@ def presentation_links(mailboxes):
 
 
 def typed_link(link):
-    kind = {"Slack thread": "slack", "Ask issue": "linear"}.get(link["label"], "other")
+    kind = {"Slack thread": "slack", OWNER_TASK_ISSUE_LABEL: "linear"}.get(link["label"], "other")
     return dict(link, kind=kind)
 
 
@@ -2086,7 +2087,7 @@ def source_rows(source, names=None):
                       or presented_threads.get((destination, root, ask["id"], presenter)))
             link = {"label": "Slack thread", "url": thread} if thread else None
             if not reserved and issue_url:
-                link = {"label": "Ask issue", "url": issue_url}
+                link = {"label": OWNER_TASK_ISSUE_LABEL, "url": issue_url}
             identity = ask_identity(destination, root, ask)
             if encoded(identity) in copied:
                 continue
@@ -2108,7 +2109,7 @@ def source_rows(source, names=None):
             # originating ask. Reserved approval keeps its Slack link even
             # when that receipt names an issue (including a completed issue).
             row["links"] = [typed_link({"label": label, "url": url})
-                            for label, url in (("Slack thread", thread), ("Ask issue", issue_url)) if http(url)]
+                            for label, url in (("Slack thread", thread), (OWNER_TASK_ISSUE_LABEL, issue_url)) if http(url)]
             row["askType"] = ask_type
             if issue_url and not reserved:
                 row["title"], row["summary"] = issue_preview(title, evidence)
@@ -2128,7 +2129,7 @@ def source_rows(source, names=None):
                 row["statusText"] = " ".join(filter(None, (row.get("statusText"), status)))
             elif "statusText" not in row:
                 if projection.get("cause"):
-                    row["statusText"] = "The ask issue is unconfirmed. " + str(projection["cause"])
+                    row["statusText"] = "The Owner Task issue is unconfirmed. " + str(projection["cause"])
                 elif presentation and not thread and not issue_url:
                     row["statusText"] = "The Slack thread is unconfirmed."
     return rows, routes
@@ -2187,6 +2188,10 @@ def keep_answers(state, found, now):
     before = encoded(kept)
     for record in kept.values():
         row = record["row"]
+        # Saved replies can outlive the release that named their issue link.
+        for link in [row["link"], *row.get("links", ())]:
+            if link and link["label"] == "Ask issue":
+                link["label"] = OWNER_TASK_ISSUE_LABEL
         if "links" not in row:
             row["links"] = [typed_link(row["link"])] if row["link"] else []
     for key, delivery, row in found:
