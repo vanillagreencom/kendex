@@ -12,8 +12,6 @@
 # roster and the stock Copilot entries a consumer roster names.
 # shellcheck source=lib/roster-world.bash
 . "$(dirname "${BASH_SOURCE[0]}")/lib/roster-world.bash"
-# The caller of the fixture must not inherit the real checkout's lane marker.
-cd -- "$WORK"
 
 # A row's world starts from these: no harness in the process tree, a session
 # with no model, the two built-in lanes stubbed, one opinion.

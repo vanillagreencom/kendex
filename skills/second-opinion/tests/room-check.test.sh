@@ -14,8 +14,6 @@
 # through whole: the unmeasured row's stub prints two lines and both appear.
 # shellcheck source=lib/roster-world.bash
 . "$(dirname "${BASH_SOURCE[0]}")/lib/roster-world.bash"
-# A suite run from a real lane still has only its fixture's lane markers.
-cd -- "$WORK"
 
 # A Claude session whose roster names claude, codex and a Copilot entry on an
 # OpenAI model, the lanes stubbed, one opinion.
