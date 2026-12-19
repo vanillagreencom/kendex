@@ -52,6 +52,11 @@ Options:
   --queue          With --auto only: explicitly arm through the queue even
                    where the merge route would allow a direct admin merge.
   --dry-run        Show what would happen without merging
+  --check-consumer-notices
+                   Read one merged PR REST response (body, merged_at) on
+                   stdin. Exit 0 when every deferred notice has its due
+                   receipts, 1 with the outstanding recipient or unread
+                   evidence on stderr. No merge or GitHub read.
 
 Modes:
   (default)        Run checks, block if critical issues, merge if pass
@@ -1084,8 +1089,8 @@ queue_only_at() { # ROOT CLASSIFIER NOTES BASE HEAD
 
 # GitHub's merge rules cannot read notice receipts. The PR body is the
 # publication workflow's record of peer delivery.
-consumer_notice_refusals() { # PR, reads the head/body snapshot on stdin
-    jq -r --arg pr "$1" '
+consumer_notice_refusals() { # PR, stage (before or after), reads the snapshot on stdin
+    jq -r -s --arg pr "$1" --arg stage "$2" '
       def repo: "[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+";
       def callers:
         split("\n") | map(rtrimstr("\r") | sub("[ \t]+$"; ""))
@@ -1102,20 +1107,30 @@ consumer_notice_refusals() { # PR, reads the head/body snapshot on stdin
         | select((try (.epoch | tonumber | todateiso8601) catch "") == .at)
         | .consumer |= ascii_downcase | .recipient |= ascii_downcase;
 
-      if (.body | type) != "string" then error("unreadable body") else .body end
+      def deferred: .notice | test("^ action-before-merge=no [^ \t]");
+      if length != 1 then error("unreadable snapshot") else .[0] end
+      | (if $stage == "after" then
+           .merged_at | fromdateiso8601 | todateiso8601
+         else null end) as $merged
+      | if $stage == "after" and has("body") and .body == null then ""
+        elif (.body | type) != "string" then error("unreadable body") else .body end
       | callers as $lines
       | [$lines[] | capture("^- Consumer notice for (?<consumer>" + repo + "):(?<notice>.*)$")] as $notices
-      | if ($notices | length) == 0 and (any($lines[]; no_notice) | not) then
+      | if $stage == "before" and ($notices | length) == 0 and (any($lines[]; no_notice) | not) then
           "pr-merge: consumer-notice-format pr=\($pr) expected=Consumer notice: none needed. or - Consumer notice for OWNER/REPO: NOTICE"
         else
-          [$lines[] | receipt] as $receipts
+          [$lines[] | receipt | select($merged == null or .at >= $merged)] as $receipts
           # Legacy and unrecognized declarations still require delivery before merge.
-          | ([$notices[] | select(.notice | test("^ action-before-merge=no [^ \t]") | not) | .consumer]
-             | unique_by(ascii_downcase))[] as $consumer
+          | ($notices | group_by(.consumer | ascii_downcase)[]
+             | select(if $stage == "after" then all(.[]; deferred) else any(.[]; deferred | not) end)
+             | .[0].consumer) as $consumer
           | ($consumer | ascii_downcase) as $name
           | [$receipts[] | select(.consumer == $name and (.recipient == $name or .recipient == "jarvis"))] as $matching
-          | select(all($matching[]; .offline != null))
-          | (if ($matching | length) > 0 then "jarvis" else $consumer end) as $recipient
+          | (any($matching[]; .offline != null)) as $fallback
+          | select(if $stage == "after" and $fallback then
+                       all($matching[]; .recipient != "jarvis" or .offline != null)
+                   else all($matching[]; .offline != null) end)
+          | (if $fallback then "jarvis" else $consumer end) as $recipient
           | "pr-merge: consumer-notice-receipt-missing pr=\($pr) consumer=\($consumer) recipient=\($recipient)"
         end
     '
@@ -1124,7 +1139,7 @@ consumer_notice_refusals() { # PR, reads the head/body snapshot on stdin
 main() {
     local pr_num="" delete_branch=false
     local -a accepted=()
-    local check_only=false dry_run=false auto=false supplied_head="" queue=false
+    local check_only=false dry_run=false auto=false supplied_head="" queue=false notice_check=false
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -1142,6 +1157,10 @@ main() {
             ;;
         --check)
             check_only=true
+            shift
+            ;;
+        --check-consumer-notices)
+            notice_check=true
             shift
             ;;
         --auto)
@@ -1182,6 +1201,19 @@ main() {
     fi
     if [ "$queue" = true ] && [ "$auto" != true ]; then
         echo "Error: --queue gates the --auto arm and needs --auto" >&2; exit 1
+    fi
+
+    if [ "$notice_check" = true ]; then
+        local refusals
+        if ! refusals=$(consumer_notice_refusals "$pr_num" after 2>/dev/null); then
+            printf 'pr-merge: consumer-notice-body-unreadable pr=%s\n' "$pr_num" >&2
+            exit 1
+        fi
+        if [ -n "$refusals" ]; then
+            printf '%s\n' "$refusals" >&2
+            exit 1
+        fi
+        exit 0
     fi
 
     if [ "$check_only" = true ]; then
@@ -1265,7 +1297,7 @@ main() {
         if [ "$current_head" != "$expected_head" ]; then
             echo "BLOCKED PR #$pr_num — prepared head changed before merge attempt (expected=$expected_head, actual=$current_head)" >&2; exit 1
         fi
-        if ! notice_refusals=$(consumer_notice_refusals "$pr_num" <<<"$merge_snapshot" 2>/dev/null); then
+        if ! notice_refusals=$(consumer_notice_refusals "$pr_num" before <<<"$merge_snapshot" 2>/dev/null); then
             printf 'pr-merge: consumer-notice-body-unreadable pr=%s\n' "$pr_num" >&2
             exit 1
         fi

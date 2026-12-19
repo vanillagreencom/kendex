@@ -895,12 +895,91 @@ pub(crate) fn owned_landing_with_github(
     // landing reads no source from it.
     let ground = r.terminal.clone().map_or(Ground::Exited, Ground::Terminal);
     let mut landing = close.landing(&ground, false, None)?;
+    if let Some(proof) = close.delivery_proof.borrow().as_ref() {
+        terminal_consumer_notices(settings, github.program, proof)?;
+    }
     // The request already names its boxes disposal, and no confirmation
     // of this close returns here to post the comment it owes.
     if let Some(comment) = landing.comment.take() {
         landing.notes.push(post_gap(settings, &comment));
     }
     Ok(landing.notes)
+}
+
+/// Before a tracker-first terminal close retires its retry route, judge the
+/// live merged body using the GitHub package's receipt parser (also used at
+/// the arm). A missing receipt leaves the delivery owed to the overseer.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the terminal close's read-only consumer receipt check, fed the exact pull response through the counted runner"
+)]
+fn terminal_consumer_notices(
+    settings: &Settings,
+    gh: &Path,
+    proof: &state::DeliveryProof,
+) -> Result<()> {
+    let state::DeliveryIdentity::Pr { pr } = proof.key.identity else {
+        return Ok(());
+    };
+    let repo = &proof.key.repo;
+    let number = pr.to_string();
+    let refused_notice = |cause: &str| {
+        refused(
+            "consumer-notice-unsettled",
+            &[("repo", repo), ("pr", &number), ("cause", cause)],
+        )
+    };
+    let gh = crate::watch::github::handle(gh);
+    let snapshot: Value = gh
+        .object("consumer-notices", &format!("repos/{repo}/pulls/{pr}"))
+        .map_err(|e| refused_notice(&e.to_string()))?
+        .ok_or_else(|| refused_notice("pull-absent"))?;
+    if snapshot.get("body").is_none()
+        || snapshot["merged_at"]
+            .as_str()
+            .and_then(agent_runtime::clock::epoch_secs)
+            != proof.at
+        || proof.at.is_none()
+    {
+        return Err(refused_notice("merged-body-or-time-unreadable"));
+    }
+    // A GitHub REST null body means an empty body. Every declaration the
+    // parser recognizes contains this literal, so unrelated pulls need no
+    // additional process.
+    match &snapshot["body"] {
+        Value::Null => return Ok(()),
+        Value::String(body) if !body.contains("Consumer notice for ") => return Ok(()),
+        Value::String(_) => {}
+        Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+            return Err(refused_notice("body-unreadable"));
+        }
+    }
+    let script = settings
+        .roots
+        .project
+        .join(".agents/skills/github/scripts/commands/pr-merge.sh");
+    let out = agent_runtime::host::run_tagged_fed(
+        "tracker",
+        "pr-merge",
+        &script,
+        "check-consumer-notices",
+        &[&number, "--check-consumer-notices"],
+        agent_runtime::host::Place {
+            cwd: Some(&settings.roots.project),
+            env: &[],
+        },
+        snapshot.to_string().as_bytes(),
+        std::time::Duration::from_secs(30),
+    )
+    .map_err(|e| refused_notice(&e.to_string()))?;
+    if !out.status.success() {
+        return Err(refused_notice(&format!(
+            "exit={} {}",
+            out.status.code().unwrap_or(-1),
+            agent_runtime::host::stderr_text(&out).trim()
+        )));
+    }
+    Ok(())
 }
 
 /// The delivery a direct request claims. Pull requests still need the
