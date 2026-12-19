@@ -387,7 +387,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Keep its reply as that step says.
    - A nonzero exit records `validation-proof-missing` by [merge-contracts.md § Stop routes](../references/merge-contracts.md#stop-routes).
 
-   **Consumer notice.** Before a direct attempt, queue arm or re-arm, apply [publication.md § PR body](../references/publication.md#pr-body) to the prepared diff and the live PR body's `## Callers` section. Check the notices for the union of named consumer projects and unread repositories. Read the receipts for those due before merge. If the notice, recipient list or pre-merge receipts are incomplete or unreadable there, keep the PR unarmed through [Unarm at a stop](merge-pr-restack.md#unarm-at-a-stop) while resolving them. The main push can trigger refresh as soon as the PR lands. Step 6 sends notices explicitly deferred until after merge.
+   **Consumer notice.** Before a direct attempt, queue arm or re-arm, apply [publication.md § PR body](../references/publication.md#pr-body) to the prepared diff and the live PR body's `## Callers` section. Check the notices for the union of named consumer projects and unread repositories. Read the receipts for those due before merge. If the notice, recipient list or pre-merge receipts are incomplete or unreadable there, keep the PR unarmed through [Unarm at a stop](merge-pr-restack.md#unarm-at-a-stop) while resolving them. The main push can trigger refresh as soon as the PR lands. Step 2 sends notices explicitly deferred until after merge.
 
    - For each notice due before merge, reuse receipts already in `## Callers` for the same PR, consumer and notice. The overseer sends the notice once for each consumer through [peer mail](../references/peer-mail.md#addressing), with the PR link and item ID when there is one. A lane asks its own overseer through [Lane mail](../references/skill-rules.md#lane-mail) and waits for the receipts in `## Callers`. A lane with the `session` channel hands the pending notice back under that same section.
    - Use Jarvis's registered mailbox through the same peer send when `overseer-absent` confirms absence or `no-reader` confirms the recorded overseer is offline. Keep the consumer name in the notice to Jarvis. Record any receipt from the consumer mailbox as well. A receipt with `reader-unjudged` confirms the append. An unreadable record or other failed send leaves delivery unresolved.
@@ -429,7 +429,28 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - On exit `1` with `CLOSED (not merged) PR #[PR_NUMBER]`, take [§ 7 Closed pull request](#closed-pull-request).
    - Any other exit is an exact-head arm failure. Report it and return to § 3.2.
 
-2. **Post the merge comment, complete the issue and close a finished container.** **Skip if** `TRACKER=none`, as for a directed change ([SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution)), which has no tracker item to post to or complete.
+2. **Confirmed merge notice delivery, then tracker completion.** Run Consumer notice close-out for every confirmed PR merge before any tracker, quick-change or cleanup skip. A direct delivery with no PR skips only this notice check.
+
+   **Consumer notice close-out.** Read the exact merged PR's live body and GitHub's merge timestamp:
+
+   ```bash
+   env -u GH_REPO -u GITHUB_REPOSITORY gh api repos/[MERGE_REPO_SLUG]/pulls/[PR_NUMBER]
+   ```
+
+   Require a readable body and `merged_at` for the confirmed PR before sending anything. Take § 7's unfinished close-out route on an unreadable response. Apply the timing declarations of [publication.md § PR body](../references/publication.md#pr-body) to `## Callers`.
+
+   - For notices due before merge, check that each confirmed receipt precedes `merged_at`. Report missing, unreadable or late receipts and carry them to the overseer. Receipts sent before merge prove delivery before the merge-triggered refresh.
+   - For each consumer whose declarations are all explicitly deferred, reuse only receipts for the same PR, consumer and final notice text whose time is at or after `merged_at`. The consumer's receipt with a reader (including `reader-unjudged`) completes delivery. If the consumer's overseer is absent, require Jarvis's confirmed receipt. A consumer receipt marked `reader=offline` confirms the append alone: keep it, and send only the outstanding Jarvis fallback. A Jarvis receipt marked offline does not complete delivery either. Require every owed destination's receipt at the declared time.
+   - Send each outstanding delivery with the merged PR link using step 1's peer-mail, lane handback, Jarvis fallback, receipt and uncertain-send/body-write rules. Keep confirmed receipts beside the final notice in the merged PR body.
+   - Reread the live merged PR response, then feed that JSON to the same receipt check the terminal watch uses:
+
+     ```bash
+     env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --check-consumer-notices < [LIVE_PR_JSON]
+     ```
+
+     `[LIVE_PR_JSON]` is the saved response from the successful `gh api` read above, after the final body edit. Exit 0 confirms all deferred destination receipts at or after the confirmed merge. Confirm the final text matches the receipts. An unreadable body or time, or any unresolved deferred delivery, takes § 7's unfinished close-out route immediately, including for quick changes. Keep the worktree and receipts for the next attempt.
+
+   **Post the merge comment, complete the issue and close a finished container.** **Skip this tracker completion if** `TRACKER=none`, as for a directed change ([SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution)), which has no tracker item to post to or complete.
 
    Before tracker completion or worktree cleanup, post the merge summary through [post-summary.md § 1](post-summary.md#1-post-the-summary), with this PR's and item's caller context.
 
@@ -616,18 +637,6 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
 6. **Verify the project and close the item out.**
 
-   **Consumer notice close-out.** For every merged PR, including an already-merged entry or resumed close-out, read the live PR body and GitHub's `mergedAt`.
-
-   ```bash
-   env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --repo [MERGE_REPO_SLUG] --json body,mergedAt
-   ```
-
-   Apply the timing declarations of [publication.md § PR body](../references/publication.md#pr-body) to `## Callers`.
-
-   - For notices due before merge, check that each confirmed receipt precedes `mergedAt`. Report missing, unreadable or late receipts in § 6 and carry them to the overseer. Receipts sent before merge prove delivery before the merge-triggered refresh.
-   - For notices due after merge, reuse a confirmed receipt for the same PR, consumer and final notice whose time is at or after `mergedAt`. For each outstanding consumer, send the final notice with the merged PR link using the peer-mail, lane handback, Jarvis fallback, receipt and uncertain-send/body-write rules of step 1's Consumer notice. Record the confirmed delivery beside its notice in the live merged PR body.
-   - Reread the live `## Callers` section before close-out. Confirm every deferred notice has a receipt at or after `mergedAt` for its final text, and report any unresolved delivery in § 6. An unreadable body or merge time, or an unresolved deferred delivery, takes the unfinished close-out route below, with the receipts kept for the next attempt.
-
    If verification, a required record read or copy, or close-out fails, keep the worktree. Report the diagnostic in § 6 and take § 7's unfinished close-out route.
 
    Choose one close-out route and run it once. A hosted lane is unconfined and takes **The close-out elsewhere**, which copies the record before the archived close-out. For other runs, take **The close-out in a confined lane** if the environment has `AGENT_RUNTIME_CONFINED=1`. Otherwise take **The close-out elsewhere**.
@@ -695,7 +704,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
 ### Resume Close-out
 
-For a merged-event directive, use its repository and pull request as `[MERGE_REPO_SLUG]` and `[PR_NUMBER]` in step 6. Take the merge verification and close-out in that step before presenting the results.
+For a merged-event directive, use its repository and pull request as `[MERGE_REPO_SLUG]` and `[PR_NUMBER]`. Run step 2's Consumer notice close-out before step 6's merge verification and close-out and before presenting the results.
 
 For a start handoff at close-out, results or return, read `[MERGE_REPO_SLUG]` from the checkout as § 5 directs. Pass the handoff's `branch` and every PR number in its `merged` list:
 
@@ -707,7 +716,7 @@ Bind `[PR_NUMBER]`, `[PR_BRANCH]` and `[TITLE]` from the reply's `result.pr`, `r
 
 Bind `[ISSUE]` and `[STATE_KEY]` from the caller's `[ISSUE_ID]`. Use § 1's common-root read for `[MAIN_REPO_ROOT]` and § 4's worktree lookup for `[WORKTREE_PATH]`. Use § 3's state-path read for `[ITEM_DIR]` when presenting results. A failed context read takes § 7's unfinished close-out route.
 
-When resuming at results or return, establish close-out success under [lane-reach.md § How a running lane is judged](../references/lane-reach.md#how-a-running-lane-is-judged). A replacement session completing its phase's earlier merge needs a stamp or receipt that identifies its launch and verified delivery. Reread the consumer notice receipts and complete any owed deferred delivery under step 6's Consumer notice close-out, even where the close-out stamp already exists. Run any remaining work of step 6 before presenting results. Use the handoff's existing facts for completed steps and report unread results as unread. Present § 6 only if it is still owed or the resumed close-out changes its result. Then run § 7 with the close-out outcome.
+When resuming at results or return, establish close-out success under [lane-reach.md § How a running lane is judged](../references/lane-reach.md#how-a-running-lane-is-judged). A replacement session completing its phase's earlier merge needs a stamp or receipt that identifies its launch and verified delivery. Reread the consumer notice receipts and complete any owed deferred delivery under step 2's Consumer notice close-out, even where the close-out stamp already exists. Run any remaining work of step 6 before presenting results. Use the handoff's existing facts for completed steps and report unread results as unread. Present § 6 only if it is still owed or the resumed close-out changes its result. Then run § 7 with the close-out outcome.
 
 ## 6. Present Results
 

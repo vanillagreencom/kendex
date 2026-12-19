@@ -2915,6 +2915,14 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
         ),
         ("two merged pull requests", true, None, both, false, false),
         (
+            "a deferred notice after merge",
+            true,
+            None,
+            seven,
+            false,
+            false,
+        ),
+        (
             "a held close, its cycle standing",
             true,
             Some("owner/repo#7"),
@@ -3098,7 +3106,40 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
                 "completed|2026-09-20T08:50:00Z|close-failed cause=boxes-unsettled",
             ));
         }
-        let first = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
+        let mut close_at = SINCE_EPOCH + 1000;
+        if case == "a deferred notice after merge" {
+            let declaration = "## Callers\n- Consumer notice for consumer/repo: action-before-merge=no Refresh after merge.\n";
+            let offline = "- Consumer notice receipt for consumer/repo: recipient=consumer/repo id=1789903200-123-1 at=2026-09-20T11:20:00Z reader=offline\n";
+            let early_jarvis = "- Consumer notice receipt for consumer/repo: recipient=jarvis id=1789903199-123-2 at=2026-09-20T11:19:59Z\n";
+            let jarvis = "- Consumer notice receipt for consumer/repo: recipient=jarvis id=1789903201-123-3 at=2026-09-20T11:20:01Z\n";
+            for (text, recipient) in [
+                (declaration.to_owned(), "consumer/repo"),
+                (format!("{declaration}{offline}{early_jarvis}"), "jarvis"),
+            ] {
+                world.gh(TERMINAL_BOX_PULL, terminal_pull_with_evidence(&text));
+                let first = pass(&mut body, &mut baseline, &clock, close_at).unwrap();
+                assert_eq!(rendered(&first), ["EVENT lane-close-refused KEN-1"]);
+                let row = baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1").unwrap();
+                assert!(row.contains("consumer-notice-unsettled"), "{row}");
+                assert!(row.contains(&format!("recipient={recipient}")), "{row}");
+                assert_eq!(world.fleet()["lanes"][0]["status"], "parked");
+                assert!(
+                    !lines(&world.dir.path().join("provider.log"))
+                        .iter()
+                        .any(|call| call.starts_with("close "))
+                );
+                close_at += 240;
+                let retry = pass(&mut body, &mut baseline, &clock, close_at).unwrap();
+                assert!(rendered(&retry).is_empty(), "{:?}", rendered(&retry));
+                assert_eq!(world.fleet()["lanes"][0]["status"], "parked");
+                close_at += 240;
+            }
+            world.gh(
+                TERMINAL_BOX_PULL,
+                terminal_pull_with_evidence(&format!("{declaration}{offline}{jarvis}")),
+            );
+        }
+        let first = pass(&mut body, &mut baseline, &clock, close_at).unwrap();
         let mut said = rendered(&first);
         if notice {
             let mail: Vec<String> = said.drain(..2.min(said.len())).collect();
@@ -3152,9 +3193,11 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
         );
         // The GitHub duty's pass writes the row the tracker read past.
         baseline.apply(set(github::MERGED_ROW, "KEN-1", "owner/repo#7"));
-        let second = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap();
+        let second = pass(&mut body, &mut baseline, &clock, close_at + 240).unwrap();
         assert_eq!(rendered(&second), Vec::<String>::new(), "{case}");
-        assert_eq!(timeline_reads(), 1, "{case}: {:?}", world.gh_calls());
+        if case != "a deferred notice after merge" {
+            assert_eq!(timeline_reads(), 1, "{case}: {:?}", world.gh_calls());
+        }
     }
 }
 

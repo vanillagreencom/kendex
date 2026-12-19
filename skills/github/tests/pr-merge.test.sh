@@ -221,6 +221,30 @@ a failed guarded snapshot read refuses at the head lookup|failed-snapshot|$direc
 an unreadable live body with a guarded head blocks the merge|snapshot-no-body|$direct|1|pr-merge: consumer-notice-body-unreadable pr=123|$PRE
 an unreadable head comes before an unreadable body|snapshot-no-head-or-body|$direct|1|BLOCKED PR #123|$PRE
 EOF
+
+  printf '%s\n' "$callers" "$post_notice" "$receipt" >"$TMPDIR/post-direct"
+  printf '%s\n' "$callers" "$post_notice" "$receipt reader=offline" >"$TMPDIR/post-offline"
+  printf '%s\n' "$callers" "$post_notice" "$receipt reader=offline" "$fallback" >"$TMPDIR/post-fallback"
+  printf '%s\n' "$callers" "$post_notice" "$receipt reader=offline" "$fallback reader=offline" >"$TMPDIR/post-fallback-offline"
+  printf '%s\n' "$callers" "$post_notice" "$fallback" "- Consumer notice for $other: action-before-merge=no Refresh after merge." >"$TMPDIR/post-two"
+  local merged_at=2026-12-11T08:03:20Z
+  local script="${GITHUB%/*}/commands/pr-merge.sh"
+  while IFS='|' read -r label fixture timestamp rc err; do
+    jq -cn --rawfile body "$TMPDIR/$fixture" --arg at "$timestamp" '{body:$body,merged_at:$at}' >"$TMPDIR/post-snapshot"
+    result=0
+    "$script" 123 --check-consumer-notices <"$TMPDIR/post-snapshot" >"$TMPDIR/post-out" 2>"$TMPDIR/post-err" || result=$?
+    assert_eq "$result|$(cat "$TMPDIR/post-err")|$(cat "$TMPDIR/post-out")" "$rc|$err|" "$label"
+  done <<EOF
+deferred receipt outstanding after merge|post-unsent|$merged_at|1|$missing_hyprtrade
+pre-merge declaration takes priority for the same consumer|conflicting|$merged_at|0|
+receipt at merge time completes delivery|post-direct|$merged_at|0|
+receipt before merge is insufficient|post-direct|2026-12-11T08:03:21Z|1|$missing_hyprtrade
+offline append still owes Jarvis|post-offline|$merged_at|1|$missing consumer=$hyprtrade recipient=jarvis
+both confirmed fallback receipts complete delivery|post-fallback|$merged_at|0|
+offline Jarvis receipt still owes fallback|post-fallback-offline|$merged_at|1|$missing consumer=$hyprtrade recipient=jarvis
+another deferred destination remains outstanding|post-two|$merged_at|1|$missing consumer=$other recipient=$other
+unreadable merge time refuses|post-direct|unknown|1|pr-merge: consumer-notice-body-unreadable pr=123
+EOF
 }
 
 consumer_notice_contract
