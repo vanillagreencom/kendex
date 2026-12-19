@@ -2682,6 +2682,7 @@ fn close_one(
             env,
             ctx.locking,
             tick.clock,
+            &ctx.gh,
         )?;
         let ended = match close.word {
             crate::effects::CloseWord::Closed => Closed::Confirmed {

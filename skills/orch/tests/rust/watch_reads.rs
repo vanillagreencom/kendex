@@ -3144,7 +3144,9 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
                         .output()
                         .unwrap()
                 };
-                world.gh("sign-in", json!({"stored": "valid"}));
+                // No sign-in entry: the ladder selects nothing and the reads
+                // run under this process's credential, so the receipt check
+                // still judges the unreceipted body.
                 world.gh(TERMINAL_BOX_PULL, terminal_pull_with_evidence(declaration));
                 let mut asked = json!({"op": "close-lane", "item": "KEN-1", "mode": "if-terminal"});
                 for disposal in [false, true] {
@@ -3174,6 +3176,7 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
                     TERMINAL_BOX_PULL,
                     terminal_pull_with_evidence(&format!("{declaration}{offline}{jarvis}")),
                 );
+                world.gh("sign-in", json!({"stored": "valid"}));
                 let released = manual();
                 assert!(released.status.success(), "{}", stderr(&released));
                 assert_eq!(world.fleet()["lanes"][0]["status"], "done");
@@ -4107,6 +4110,7 @@ esac
                     &env,
                     Locking::FLOCK,
                     &clock,
+                    &world.dir.path().join("gh"),
                 )
             };
             if item == "KEN-1" && mode == "close" {

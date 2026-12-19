@@ -382,6 +382,7 @@ pub fn close_lane(
     env: &Env,
     locking: Locking,
     clock: &dyn Clock,
+    gh: &Path,
 ) -> Result<Closed> {
     let LaneSnapshot {
         doc,
@@ -581,7 +582,7 @@ pub fn close_lane(
         env,
         locking,
         clock,
-        gh: Path::new("gh"),
+        gh,
         merge_repositories: None,
         scripts: &scripts,
         host: &host,
@@ -892,7 +893,8 @@ pub(crate) fn owned_landing_with_github(
 
 /// Before a merged close retires its retry route, judge the
 /// live merged body using the GitHub package's receipt parser (also used at
-/// the arm). A missing receipt leaves the delivery owed to the overseer.
+/// the arm). A missing receipt, or a pull or body this close cannot read,
+/// leaves the delivery owed to the overseer.
 #[allow(
     clippy::disallowed_methods,
     reason = "the terminal close's read-only consumer receipt check, fed the exact pull response through the counted runner"
@@ -908,23 +910,30 @@ fn terminal_consumer_notices(
     };
     let repo = &proof.key.repo;
     let number = pr.to_string();
-    let refused_notice = |cause: &str| {
-        refused(
-            "consumer-notice-unsettled",
-            &[("repo", repo), ("pr", &number), ("cause", cause)],
-        )
-    };
     let mut gh = crate::watch::github::handle(gh);
     let renewed = crate::watch::github::renewed_credential();
+    let mut unselected = None;
     if !watch_owned && renewed.is_empty() {
         // The watch's handle owns its selected credential and renewal.
         // A manual close selects through the project's existing ladder,
         // including resolution of inherited references and saved-login fallback.
+        // A project without the ladder, or one whose ladder selects nothing,
+        // reads under this process's own credential, as every command outside
+        // `watch run` does: the selection only picks the credential, and the
+        // read below still has to succeed before the body is judged.
         let project = &settings.roots.project;
-        let credentials = crate::watch::github::select_sign_in(project, &renewed)
-            .map_err(|e| refused_notice(&e.to_string()))?;
-        gh = gh.adding_env(credentials).in_dir(project);
+        match crate::watch::github::select_sign_in(project, &renewed) {
+            Ok(credentials) => gh = gh.adding_env(credentials).in_dir(project),
+            Err(e) => unselected = Some(e.to_string()),
+        }
     }
+    let refused_notice = |cause: &str| {
+        let mut fields = vec![("repo", repo.as_str()), ("pr", &number), ("cause", cause)];
+        if let Some(sign_in) = &unselected {
+            fields.push(("sign-in", sign_in));
+        }
+        refused("consumer-notice-unsettled", &fields)
+    };
     let snapshot: Value = gh
         .object("consumer-notices", &format!("repos/{repo}/pulls/{pr}"))
         .map_err(|e| refused_notice(&e.to_string()))?
