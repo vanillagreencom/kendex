@@ -53,7 +53,7 @@ class WorkerNetworkTests(unittest.TestCase):
         scratch = Path.cwd() / "tmp"
         scratch.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=scratch) as directory:
-            for bootstrap, elapsed, refused in [(True, 31, None), (False, 31, "short-failed"),
+            for bootstrap, elapsed, refused in [(True, 600, None), (False, 31, "short-failed"),
                                                 (True, 601, "bootstrap-fetch-failed")]:
                 with self.subTest(bootstrap=bootstrap, elapsed=elapsed):
                     def launch(words, **kwargs):
