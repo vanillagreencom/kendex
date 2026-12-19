@@ -38,7 +38,7 @@ unset SECOND_OPINION_MODELS SECOND_OPINION_COUNT SECOND_OPINION_TARGET \
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKILL_DIR="$(cd "$TEST_DIR/.." && pwd)"
-SECOND_OPINION="$SKILL_DIR/scripts/second-opinion"
+. "$TEST_DIR/lib/install.bash"
 # shellcheck source=path-farm.bash
 . "$TEST_DIR/lib/path-farm.bash"
 TMP_ROOT="$(mktemp -d)" || { echo "stub-cli-world: scratch=mktemp-failed" >&2; exit 1; }
@@ -46,6 +46,13 @@ TMP_ROOT="$(mktemp -d)" || { echo "stub-cli-world: scratch=mktemp-failed" >&2; e
 TMP_ROOT="$(cd -- "$TMP_ROOT" && pwd -P)" || { echo "stub-cli-world: scratch=resolve-failed" >&2; exit 1; }
 # Rows leave directories that deny writes; make the tree removable first.
 trap 'chmod -R u+rwX "$TMP_ROOT" 2>/dev/null || true; rm -rf -- "${TMP_ROOT:?}" || true' EXIT
+
+# Both the installed script and the row's caller directories need their own
+# Git root, since native review selection reads both even with --cwd set.
+git -C "$TMP_ROOT" init -q
+mkdir -p "$TMP_ROOT/skills"
+second_opinion_install "$SKILL_DIR" "$TMP_ROOT/skills"
+SECOND_OPINION="$TMP_ROOT/skills/second-opinion/scripts/second-opinion"
 
 # A fixture that denies by mode proves nothing as root, which ignores mode
 # bits; such rows are skipped out loud.
@@ -273,11 +280,11 @@ plant() {
 # directory with its own counter; prints the artifact it wrote.
 stamped_by_a_run() {
   mkdir -p "$ROW/earlier"
-  env PATH="$TMP_ROOT/psbin:$TMP_ROOT/bin:$PATH" TMPDIR="$ROW_TMP" STUB_COUNTER="$ROW/earlier/counter" \
+  (cd -- "$WORK" && env PATH="$TMP_ROOT/psbin:$TMP_ROOT/bin:$PATH" TMPDIR="$ROW_TMP" STUB_COUNTER="$ROW/earlier/counter" \
     SECOND_OPINION_CURRENT_MODEL=none SECOND_OPINION_TARGET=claude SECOND_OPINION_CLAUDE_CMD="$STUB" \
     SECOND_OPINION_CLAUDE_ROOM_CMD= SECOND_OPINION_CLAUDE_INLINE_DIFF= \
     STUB_RC=0 STUB_STDOUT="$(stdout_of agent-foreign)" STUB_STDERR="" STUB_SLEEP=0 \
-    "$SECOND_OPINION" review --range HEAD --cwd "$WORK" --output "$ROW/earlier/review.json" >/dev/null 2>&1 \
+    "$SECOND_OPINION" review --range HEAD --cwd "$WORK" --output "$ROW/earlier/review.json" >/dev/null 2>&1) \
     || { echo "the earlier run did not write its artifact" >&2; exit 2; }
   cat "$ROW/earlier/review.json"
 }
@@ -445,9 +452,10 @@ argv_for() {
 alias_text() {
   local out_re
   out_re="$(printf '%s' "$OUT" | sed 's/[][\.*^$]/\\&/g')"
-  sed -e "s|$out_re|<out>|g" -e "s|$ROW/out|<outdir>|g" -e "s|$ROW/work-link|<work-link>|g" -e "s|$WORK|<work>|g" \
+  sed -e "s|$SECOND_OPINION: line [0-9]*:|<script>: line *:|g" \
+    -e "s|$out_re|<out>|g" -e "s|$ROW/out|<outdir>|g" -e "s|$ROW/work-link|<work-link>|g" -e "s|$WORK|<work>|g" \
     -e "s|$ROW_TMP|<tmp>|g" -e "s|$ROW/fakehome|<home>|g" -e "s|$ROW|<row>|g" -e "s|$TMP_ROOT|<root>|g" -e "s|$HEAD_SHA|<head>|g" \
-    -e "s|$QUOTA|<quota>|g" -e "s|$SECOND_OPINION: line [0-9]*:|<script>: line *:|g" \
+    -e "s|$QUOTA|<quota>|g" \
     -e "s|rm: cannot remove '\(.*\)': |rm: \1: |" -e "s|mkdir: cannot create directory [‘']\(.*\)[’']: |mkdir: \1: |" \
     -e 's/;/\\;/g' | mktemp_wildcard | paste -s -d ';' -
 }
@@ -584,10 +592,9 @@ run() {
   local -a argv env_args
   [[ -z "$W_DASHTMP" ]] || mkdir -p "$ROW/dashrun/-dashtmp"
   while IFS= read -r line; do argv+=("$line"); done < <(argv_for "$1")
-  # LC_ALL=C: the script's own errors quote coreutils messages. The script
-  # runs in place, so this repository's settings and the caller's reach it:
-  # the stub target's per-target keys are cleared, set but empty, which
-  # outranks both.
+  # LC_ALL=C: the script's own errors quote coreutils messages. The stub
+  # target's room check and inline diff are set but empty unless a row
+  # supplies them.
   env_args=(LC_ALL=C PATH="$path" TMPDIR="$tmpdir" STUB_COUNTER="$ROW/counter" SECOND_OPINION_CURRENT_MODEL=none SECOND_OPINION_CLAUDE_CMD="$STUB"
     SECOND_OPINION_CLAUDE_ROOM_CMD= SECOND_OPINION_CLAUDE_INLINE_DIFF=
     STUB_RC="$W_RC" STUB_STDOUT="$(stdout_of "$W_STDOUT")" STUB_STDERR="$W_STDERR" STUB_SLEEP="$W_SLEEP")
