@@ -8734,7 +8734,7 @@ impl MergedLane {
         write_executable(
             &dir.path().join("tools/gh"),
             format!(
-                "#!/bin/sh\n{GH_REPO_VIEW}if [ \"$*\" = 'api repos/o/r/pulls/7' ]; then printf '%s\\n' {}; exit 0; fi\nexit 4\n",
+                "#!/bin/sh\n{GH_REPO_VIEW}case \"$*\" in 'auth status') exit 0;; 'api user') printf '%s\\n' fixture; exit 0;; 'api repos/o/r/pulls/7') printf '%s\\n' {}; exit 0;; esac\nexit 4\n",
                 agent_runtime::launch::shell_quote(&pull.to_string()),
             ),
         );
