@@ -7140,9 +7140,9 @@ impl HostedWorld {
         .unwrap();
     }
 
-    /// The `gh api` answers, by path.
+    /// The `gh api` answers, by path ([`plant_gh_answers`]).
     fn plant_gh(&self, answers: Value) {
-        std::fs::write(self.bin.join("gh.json"), answers.to_string()).unwrap();
+        plant_gh_answers(&self.bin.join("gh.json"), answers);
     }
 
     /// The real close's default tracker path, with a completed Linear
@@ -10322,11 +10322,7 @@ fn a_local_merge_delivers_only_the_lane_launched_by_its_merge_time() {
     let state_dir = fleet.runner.state_dir();
     close_out_checkout(&worktree, state_dir);
     let scripts = real_close_scripts(dir.path(), &server, &fleet);
-    std::fs::write(
-        dir.path().join("bin/gh.json"),
-        merged_close_answers().to_string(),
-    )
-    .unwrap();
+    plant_gh_answers(&dir.path().join("bin/gh.json"), merged_close_answers());
     let before = charges(&fleet);
     assert_eq!(before["/home/me/.eclaude"], json!(1), "{before}");
     lane_driver!(
@@ -10521,11 +10517,10 @@ fn a_merged_local_lane_whose_worktree_cannot_be_read_keeps_its_running_harness()
     .unwrap();
     let state = fleet.read();
     let scripts = real_close_scripts(dir.path(), &server, &fleet);
-    std::fs::write(
-        dir.path().join("bin/gh.json"),
-        json!({"graphql number=7 cursor=": pull_seven_timeline()}).to_string(),
-    )
-    .unwrap();
+    plant_gh_answers(
+        &dir.path().join("bin/gh.json"),
+        json!({"graphql number=7 cursor=": pull_seven_timeline()}),
+    );
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = scripts;
     driver.baseline.apply(Change::Set {
@@ -10648,7 +10643,7 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
         "repos/o/r/issues/1": github_close_issue(1, true),
         "repos/o/r/issues/2": github_close_issue(2, false)
     });
-    std::fs::write(&gh_replies, replies.to_string()).unwrap();
+    plant_gh_answers(&gh_replies, replies.clone());
     let before = charges(&fleet);
     assert_eq!(
         (
@@ -10690,7 +10685,7 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
     remove_close_out_state(&fleet, state_dir, "issue-1", "o/r#7");
     merge(&mut driver, "issue-1", "o/r#7");
     replies["repos/o/r/issues/2"] = github_close_issue(2, true);
-    std::fs::write(gh_replies, replies.to_string()).unwrap();
+    plant_gh_answers(&gh_replies, replies);
     let third = driver.pass(&state);
     let said = event_lines(&third);
     for line in [
@@ -10813,6 +10808,35 @@ fn pull_seven_timeline() -> Value {
         "reviews": {"pageInfo": {"hasNextPage": false, "endCursor": null}, "nodes": []},
         "timelineItems": {"pageInfo": {"hasNextPage": false}, "nodes": []}
     }}}}})
+}
+
+/// Writes the `gh` fixture's answers to `path`, adding GitHub's REST record
+/// of each merged pull request a planted timeline read answers for, unless
+/// the row planted that record itself. GitHub answers both reads from one
+/// pull request, and the real close reads the REST record's body and merge
+/// time before it releases the lane. Every row here works in `o/r`.
+fn plant_gh_answers(path: &Path, mut answers: Value) {
+    let map = answers.as_object_mut().expect("the gh answers map");
+    let merged: Vec<(String, Value)> = map
+        .iter()
+        .filter_map(|(key, answer)| {
+            let number = key
+                .strip_prefix("graphql number=")?
+                .strip_suffix(" cursor=")?;
+            let pull = &answer["body"]["data"]["repository"]["pullRequest"];
+            (pull["state"] == "MERGED").then(|| {
+                let rest = json!({
+                    "number": pull["number"], "state": "closed",
+                    "merged_at": pull["mergedAt"], "body": pull["body"],
+                });
+                (format!("repos/o/r/pulls/{number}"), json!({"body": rest}))
+            })
+        })
+        .collect();
+    for (key, pull) in merged {
+        map.entry(key).or_insert(pull);
+    }
+    std::fs::write(path, answers.to_string()).unwrap();
 }
 
 /// While the GitHub duty has yet to date its old baseline row, the watch
