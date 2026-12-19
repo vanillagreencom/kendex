@@ -185,8 +185,10 @@ class OwnerAsksContract(unittest.TestCase):
                     with self.assertRaises(owner_asks.Unavailable):
                         self.page()
                     continue
-                links = {row["what"]: row["link"] and row["link"]["url"] for row in self.page()["rows"]}
-                self.assertEqual(links, {"Mailbox question": expected, "Linked neighbour": issue})
+                rows = {row["what"]: row for row in self.page()["rows"]}
+                for question, url in (("Mailbox question", expected), ("Linked neighbour", issue)):
+                    self.assertEqual(rows[question]["link"] and rows[question]["link"]["url"], url)
+                    self.assertEqual(rows[question]["links"], [{"kind": "linear", "label": "Ask issue", "url": url}] if url else [])
 
     def test_an_open_copy_in_the_home_mailbox_replaces_the_original_it_names(self):
         def ref(*parts):
@@ -1528,6 +1530,57 @@ class PublicOwnerAsks(MailWorld):
             self.assertFalse(any(row["what"] == question for row in page["rows"]))
         self.assertEqual({row["re"]: row["text"] for row in self.box(self.home, "to-lane") if row["kind"] == "answer"},
                          {ask: answer for ask, _, _, _, answer in expected.values()})
+
+    def test_render_lists_confirmed_thread_and_bound_issue_for_overseer_ask(self):
+        origin, ask, presenter = self.owner_presentation(stable=True)
+        issue_url = self.project_owner_ask(origin, ask, completed=True, state_type="completed",
+                                           outcome_id="fixture-outcome", origin_identifier="HT-2788")
+        issue = {"kind": "linear", "label": "Ask issue", "url": issue_url}
+        decision = ("--to", "owner", "--options", "a,b", "--recommend", "a", "--effect", "none")
+        only_issue = self.mail(self.home, "ask", "Issue only", *decision)
+        self.project_owner_ask(self.home, only_issue)
+        only_thread = self.mail(self.home, "ask", "Thread only", *decision)
+        self.direct_presentation(self.home, only_thread)
+        both = self.mail(self.home, "ask", "Both unreserved", *decision)
+        self.direct_presentation(self.home, both)
+        self.project_owner_ask(self.home, both)
+
+        relay = self.home / "tmp/slack"
+        relay.mkdir(parents=True)
+        channel = "C123"
+        (relay / "binding.json").write_text(json.dumps({
+            "channel": channel, "channel_name": "owner", "bound_at": "1793498400.000000",
+            "owners": ["owner@example.test"], "owner_ids": {"owner@example.test": "U001"},
+        }))
+        posts, links = [], []
+        for index, (envelope, actor, kind) in enumerate(((presenter, presenter, "notice"),
+                                                        (only_thread, "slack:C123", "ask"),
+                                                        (both, "slack:C123", "ask")), start=1):
+            stamp = f"1793498400.{index:06d}"
+            url = f"https://workspace.slack.com/archives/{channel}/p{stamp.replace('.', '')}"
+            self.command([LANE_MAIL, "present", "--item", "overseer", "--id", envelope, "--presenter", actor,
+                          "--thread-url", url, "--thread-ts", stamp], self.home).check_returncode()
+            posts.append({"t": "out", "id": envelope, "kind": kind, "state": "open", "at": "2026-11-01T02:00:00Z",
+                          "thread": stamp, "presenter": actor, "channel": channel, "permalink": url})
+            links.append({"kind": "slack", "label": "Slack thread", "url": url})
+        (relay / "journal.jsonl").write_text("".join(json.dumps(post) + "\n" for post in posts))
+        expected = {"Which option?": [links[0], issue], "Thread only": [links[1]], "Issue only": [issue],
+                    "Both unreserved": [links[2], issue]}
+        result, rendered = self.run_cli("render")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({row["question"]: row["links"] for row in rendered["rows"]}, expected)
+        legacy = {question: {k: v for k, v in items[0].items() if k != "kind"} for question, items in expected.items()}
+        legacy["Both unreserved"] = {"label": "Ask issue", "url": issue_url}
+        self.assertEqual({row["question"]: row["link"] for row in rendered["rows"]}, legacy)
+        result, page = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = next(row for row in page["rows"] if row["what"] == "Which option?")
+        result, receipt = self.act_cli("reply", row, "both-links", text="Use A")
+        self.assertEqual((result.returncode, receipt["kind"]), (0, "accepted"), result.stderr)
+        result, page = self.run_cli(view="answered")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        answered, = page["rows"]
+        self.assertEqual(answered["links"], expected["Which option?"])
 
     def test_complete_discovery_preserves_registration_outcomes(self):
         for state in ("folder-not-found", "not-a-folder", "unreadable"):
@@ -3505,13 +3558,13 @@ fi
         channel = json.loads((self.home / "tmp/slack/binding.json").read_text())["channel"]
         return relay, control, channel
 
-    def project_owner_ask(self, origin, ask_id):
+    def project_owner_ask(self, origin, ask_id, **binding):
         ask = next(row for row in self.box(origin, "to-overseer") if row["id"] == ask_id)
         issue = "fixture-projected-issue"
         url = "https://linear.app/fixture/issue/FIX-1"
         projection = {"id": ask_id + "-projection", "kind": "owner-projection", "at": ask["at"],
                       "re": ask_id, "text": "", "origin": ask["origin"],
-                      "projection": {"key": issue, "binding": {"key": issue, "issue_id": issue, "url": url}}}
+                      "projection": {"key": issue, "binding": {"key": issue, "issue_id": issue, "url": url, **binding}}}
         with (origin / "tmp/lane-mail/overseer/to-overseer.jsonl").open("a") as stream:
             stream.write(json.dumps(projection) + "\n")
         return url

@@ -69,6 +69,7 @@ PAGE_ROW_FIELDS = {
     "askedBy": "Original author, with id and name. The name is '<repository> overseer' or 'Jarvis'",
     "askedAt": "Original request time",
     "link": "HTTP conversation link with label and url, or null",
+    "links": "HTTP conversation links with kind (slack, linear or other), label and url",
     "threadRef": "Opaque conversation reference. Not in the answered view",
     "state": "open, checking or snoozed; answered in the answered view",
     "snoozedUntil": "Snooze time, or null. Not in the answered view",
@@ -94,7 +95,7 @@ ANSWER_CHARS = 1000
 ANSWERED_ROWS = 100
 ANSWERED_SECONDS = 30 * 24 * 60 * 60
 # The question fields an answered row keeps from the row it was asked in.
-ANSWERED_FIELDS = ("id", "kind", "what", "askedBy", "askedAt", "link", "askType", "title", "summary")
+ANSWERED_FIELDS = ("id", "kind", "what", "askedBy", "askedAt", "link", "links", "askType", "title", "summary")
 # The delivery identity of an owner answer names its channel, except whether
 # a console answer came from the main or a satellite, which the main records
 # when it accepts the request. The console's answers carry this prefix
@@ -803,7 +804,7 @@ def rendered_row(row, observed):
         age = f"{minutes // (24 * 60)}d ago"
     return {"question": row.get("title", row["what"]), "summary": row.get("summary", ""),
             "age": age, "asker": row["askedBy"]["name"],
-            "link": row["link"], "status": row.get("statusText", ""),
+            "link": row["link"], "links": row["links"], "status": row.get("statusText", ""),
             "state": row["state"]}
 
 
@@ -1986,6 +1987,11 @@ def presentation_links(mailboxes):
     return links
 
 
+def typed_link(link):
+    kind = {"Slack thread": "slack", "Ask issue": "linear"}.get(link["label"], "other")
+    return dict(link, kind=kind)
+
+
 def fit(value, limit):
     return value if len(value) <= limit else value[:limit - 1].rstrip() + "…"
 
@@ -2098,6 +2104,11 @@ def source_rows(source, names=None):
             add(identity, "fleet-approval" if ask.get("draft") else "jarvis-ask",
                 what, {"id": ask["from"], "name": name}, ask["at"], link, identity, route)
             row = rows[digest(identity)]
+            # lane-mail folds the confirmed owner-projection receipt onto the
+            # originating ask. Reserved approval keeps its Slack link even
+            # when that receipt names an issue (including a completed issue).
+            row["links"] = [typed_link({"label": label, "url": url})
+                            for label, url in (("Slack thread", thread), ("Ask issue", issue_url)) if http(url)]
             row["askType"] = ask_type
             if issue_url and not reserved:
                 row["title"], row["summary"] = issue_preview(title, evidence)
@@ -2174,6 +2185,10 @@ def keep_answers(state, found, now):
     none to match."""
     kept = state.get("answered", {})
     before = encoded(kept)
+    for record in kept.values():
+        row = record["row"]
+        if "links" not in row:
+            row["links"] = [typed_link(row["link"])] if row["link"] else []
     for key, delivery, row in found:
         held = kept.get(key)
         if held is None or (not (held["delivery"] and held["delivery"] == delivery)
