@@ -414,19 +414,33 @@ def slack_sections(texts: Iterable[str]) -> List[Dict]:
     return [{"type": "section", "text": {"type": "mrkdwn", "text": text}} for text in texts]
 
 
-def owner_ask_line(row: Dict, label: str) -> str:
+def owner_ask_line(row: Dict, label: str, limit: Optional[int] = None) -> str:
     details = [label, escape(row["age"]), escape(row["asker"])]
     if row["state"] == "checking":
         details.append("Checking")
-    link = row["link"]
+    link = row["link"] or next(iter(row.get("links", [])), None)
     if link:
         url = escape(link["url"].replace("|", "%7C"))
         details.append(f"<{url}|{escape(link['label'])}>")
     if row["status"]:
         details.append(escape(row["status"]))
-    summary = row.get("summary")
-    preview = f"\n  {escape(summary)}" if summary else ""
-    return f"• {escape(row['question'])}{preview}\n  " + " · ".join(details)
+    question = f"• {escape(row['question'])}"
+    footer = "\n  " + " · ".join(details)
+    summary = row.get("summary") or ""
+    preview = escape(summary)
+    if link and limit is not None and len(question) + len(footer) + 3 + len(preview) > limit:
+        room = limit - len(question) - len(footer) - 3
+        # Cut at a source character so an escaped Slack entity is never split.
+        parts = []
+        remaining = room - 1
+        for char in summary:
+            part = escape(char)
+            if len(part) > remaining:
+                break
+            parts.append(part)
+            remaining -= len(part)
+        preview = "".join(parts) + "…" if room > 0 else ""
+    return question + (f"\n  {preview}" if preview else "") + footer
 
 
 def owner_ask_unavailable(cause: str, limit: int) -> List[str]:
@@ -458,8 +472,8 @@ def owner_ask_sections(output: str, limit: int, block_limit: int, hint: str = ""
             warning = "\n".join(escape(item) for item in unread)
             heading += "\n*Unread destinations*\n" + bounded(warning, limit // 3)
         labels = {"active": "Active", "snoozed": "Set aside"}
-        lines = [(row["view"], owner_ask_line(row, labels[row["view"]])) for row in document["rows"]]
-        if any(count < sum(view == scope for view, _ in lines) for scope, count in omitted.items()):
+        lines = [(row["view"], row, owner_ask_line(row, labels[row["view"]])) for row in document["rows"]]
+        if any(count < sum(view == scope for view, _, _ in lines) for scope, count in omitted.items()):
             raise ValueError("rows exceed counts")
     except (KeyError, TypeError, ValueError, AttributeError):
         return ["Owner Tasks unavailable. The configured command returned an invalid task list."]
@@ -468,9 +482,14 @@ def owner_ask_sections(output: str, limit: int, block_limit: int, hint: str = ""
         return f"\n\nOmitted rows · {omitted['active']} active · {omitted['snoozed']} set aside.{hint}"
 
     sections = [heading]
-    for view, line in lines:
+    for view, row, line in lines:
         omitted[view] -= 1
         reserve = len(omission()) if any(omitted.values()) else 0
+        available = limit - len(sections[-1]) - 2 - (reserve if len(sections) == block_limit else 0)
+        if len(sections) < block_limit:
+            available = max(available, limit - (reserve if len(sections) + 1 == block_limit else 0))
+        if len(line) > available:
+            line = owner_ask_line(row, labels[view], available)
         if len(sections[-1]) + 2 + len(line) <= limit - (reserve if len(sections) == block_limit else 0):
             sections[-1] += "\n\n" + line
         elif len(sections) < block_limit and len(line) <= limit - (reserve if len(sections) + 1 == block_limit else 0):

@@ -66,11 +66,13 @@ linear_owner_ask_outcome_ids() {
     printf '%s\n' "$verified"
 }
 
-readonly OWNER_ASK_MARKER='<!-- kendex-owner-ask: '
+readonly OWNER_ASK_MARKER='kendex-owner-ask: '
 readonly ISSUE_RELATION_JQ="$LINEAR_WORKFLOW_ROLES_JQ"'
 def issue_owner_ask:
     .id as $id | ($id | type == "string") and
-      ((.description // "" | split("\n")[0]) == ("'"$OWNER_ASK_MARKER"'" + $id + " -->"));
+      (.description // "" | split("\n") |
+        .[0] == ("<!-- '"$OWNER_ASK_MARKER"'" + $id + " -->") or
+        (map(select(length > 0))[-1]) == ("`'"$OWNER_ASK_MARKER"'" + $id + "`"));
 def issue_is_open: (.state.type | IN("completed", "canceled") | not);
 def issue_is_verifying:
     def verifying_unknown:

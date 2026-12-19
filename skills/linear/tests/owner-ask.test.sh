@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # bash-runtime: 4
 # Surface: linear.sh owner-ask projects, imports, restores and closes mailbox asks.
-# Inputs: skills/linear/scripts/, skills/linear/tests/lib/owner-ask-fixture.py
+# Inputs: skills/linear/scripts/, skills/linear/tests/lib/owner-ask-fixture.py,
+# skills/mailbox/scripts/.
 
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,6 +14,7 @@ SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 mkdir -p "$TMP_ROOT/.agents/skills" "$TMP_ROOT/bin"
 cp -R "$SKILL_DIR" "$TMP_ROOT/.agents/skills/linear"
+cp -R "$SKILL_DIR/../mailbox" "$TMP_ROOT/.agents/skills/mailbox"
 git -C "$TMP_ROOT" init -q
 git -C "$TMP_ROOT" config gc.auto 0
 git -C "$TMP_ROOT" config maintenance.auto false
@@ -87,6 +89,24 @@ assert_jq "two independent asks block both cross-team issues" "$(fixture reading
     '.issues == 2 and .relations == 4 and .issue_creates == 3 and .lost_creates == 2 and .source_unchanged'
 assert_jq "binding identifies the destination, owner, origin and blockers" "$binding2" \
     '.issue_id == .key and (.owner_id | length) > 0 and (.origin_issue_id | length) > 0 and .origin_identifier == "OTHER-1" and (.relations | length) == 2'
+# Exercise the same classifier used for verified bindings and launch blockers.
+verdicts=$(
+    source "$SKILL_DIR/scripts/lib/formatters.sh"
+    cases=$(jq -cn --arg key "$first_key" --arg other "$second_key" --argjson projected "$(fixture issue "$first_key")" '
+      ($projected.description | split("\n")[-1]) as $footer
+      | [
+        {description: $projected.description, expected: true},
+        {description: ($projected.description + "\n\n"), expected: true},
+        {description: ("<!-- kendex-owner-ask: " + $key + " -->\n\nQuestion"), expected: true},
+        {description: ("Question\n\n" + $footer + "\n\nMore text"), expected: false},
+        {description: ("Question\n\n`kendex-owner-ask: " + $other + "`"), expected: false},
+        {description: ("Question " + $footer), expected: false},
+        {description: ("Question\n<!-- kendex-owner-ask: " + $key + " -->"), expected: false}
+      ] | map(. + {id: $key, state: {name:"Verifying", type:"started"}})')
+    jq -c "$ISSUE_RELATION_JQ"'map(. + {owner_ask:issue_owner_ask, blocks:issue_blocks_launch})' <<<"$cases"
+)
+assert_jq "only exact legacy first-line or final inline markers hold Verifying launches" "$verdicts" \
+    'all(.[]; .owner_ask == .expected and .blocks == .expected)'
 list=$("$BASH" .agents/skills/linear/scripts/linear.sh issues list --select owed --all-projects)
 assert_jq "safe selection classifies ask issues by exact UUID marker" "$list" \
     'length == 4 and ([.[] | select(.owner_ask)] | length) == 2 and any(.[]; .id == "OTHER-1" and .owner_ask == false)'
@@ -230,7 +250,7 @@ for task_case in lf crlf full distinct; do
     task_issue=$("$BASH" .agents/skills/linear/scripts/linear.sh issues get "$(jq -r '.issue_id' <<<"$task_binding")" --format raw)
     assert_eq "$task_case: the action is the task title" "$(jq -r '.issue.title' <<<"$task_issue")" "$title"
     assert_eq "$task_case: action, steps and evidence appear once" \
-        "$(jq -r '.issue.description | split("\n\n")[1:] | join("\n\n")' <<<"$task_issue")" "$expected_body
+        "$(jq -r '.issue.description | split("\n\n")[:-1] | join("\n\n")' <<<"$task_issue")" "$expected_body
 
 Completion evidence: Report link
 

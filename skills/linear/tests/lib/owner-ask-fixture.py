@@ -170,7 +170,7 @@ def respond(db, task, query, variables):
             uid = data["id"]
             assert re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}", uid)
             assert (data["teamId"], data["projectId"], data["assigneeId"], data["stateId"]) == (TEAM, PROJECT, OWNER, OPEN["id"])
-            assert data["description"].startswith(f"<!-- kendex-owner-ask: {uid} -->\n")
+            assert data["description"].splitlines()[-1] == f"`kendex-owner-ask: {uid}`"
             race(db, uid)
             mark(db, "issue_create")
             try:
@@ -266,6 +266,8 @@ def main(argv):
             for name, uid in SOURCES.items():
                 # A marker copied from a different issue does not classify a waiting issue.
                 put(db, "issue", uid, issue(uid, name, "<!-- kendex-owner-ask: copy -->", name, OTHER, "worker", OPEN, None))
+        case ["issue", uid]:
+            print(json.dumps(get(db, "issue", uid)))
         case ["readings"]:
             sources = [get(db, "issue", uid) for uid in SOURCES.values()]
             print(json.dumps(dict(requests=count(db, "request"), issues=len(resources(db, "issue")) - len(SOURCES),
@@ -305,6 +307,8 @@ def main(argv):
             del unread["botActor"]
             for row in (automation, unread):
                 put(db, f"comments:{uid}", row["id"], row)
+        case ["owner-bare-close", uid, at]:
+            set_state(db, uid, DONE, "owner-done", at)
         case ["owner-completed-report", uid]:
             put(db, f"comments:{uid}", "report", comment("report", "2026-11-29T12:03:00Z", "Checked report 19."))
             set_state(db, uid, DONE, "owner-done", "2026-11-29T12:03:00Z")

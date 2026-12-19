@@ -1736,7 +1736,7 @@ owner_project() { # ASK_JSON
   request="$(jq -c --arg key "$key" '
     {origin, id, key: $key, issue: (.projection.binding.origin_issue_id // .identity.uuid // .issue), at, ask_type,
       reference: .source_ref, blocked_refs: (.blocked_refs // []), do, evidence, options,
-      text, recommend, deadline, reserved, url: .presentation.thread, binding: .projection.binding}
+      text, recommend, deadline, reserved, default_stands_at_deadline, url: .presentation.thread, binding: .projection.binding}
     | if .reserved then del(.recommend) else . end
     | with_entries(select(.value != null))' <<<"$ask")" || return 1
   if ! binding="$(owner_adapter "$action" "$request")" ||
@@ -1991,12 +1991,15 @@ owner_answers() {
   lm_owner_origin
   # Preserve full private content in the mailbox. The issue can point to
   # the conversation for the request when its form calls for privacy.
-  jq -c --arg origin "$ORIGIN" --slurpfile lane "$WORK_DIR/owner-lane" '
+  jq -c -L "$SCRIPT_DIR/lib" --arg origin "$ORIGIN" --slurpfile lane "$WORK_DIR/owner-lane" '
+    include "owner-ask-text";
     . as $ask | .origin //= $origin
     | .resolved = any($lane[0][]; .kind == "resolution" and .re == $ask.id)
+    | .default_stands_at_deadline = owner_ask_default_stands
     | if .draft != null or .purpose == "memory" then
-        .text = "Owner Task: Review the request in the originating conversation"
+        .text = owner_ask_private_prompt
         | del(.source_ref, .evidence, .do, .options, .recommend)
+        | if .draft != null then .recommend = "deny" else . end
         | if .ask_type == "task" then .do = .text | .evidence = "Report completion in the originating conversation."
           else . end
       else . end' "$WORK_DIR/owner-asks" >"$WORK_DIR/project-asks" || { owner_pass_failure asks-format; return 0; }

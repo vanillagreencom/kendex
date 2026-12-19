@@ -34,6 +34,7 @@ from session import Refusal, Session
 
 
 FAILURE_PREFIX = "jarvis-session: owner-asks-failure="
+DEADLINE_READING = "Deadline: {}. If you do not answer by then, the recommended answer stands."
 
 
 def failure_records(stderr):
@@ -290,7 +291,7 @@ class OwnerAsksContract(unittest.TestCase):
         moved, = self.page()["rows"]
         self.assertEqual(moved["id"], registered["id"])
         self.assertEqual((moved["title"], moved["summary"], moved["askType"]),
-                         ("Read the monitor test.", "Required evidence: The current display status.", "task"))
+                         ("Read the monitor test.", "Read the monitor test.\n\nMailbox question\n\nCompletion evidence: The current display status.", "task"))
 
     def test_owner_ask_page_shows_the_reply_requested_in_slack(self):
         self.source.data = data = mailbox_projection(str(self.home))
@@ -394,6 +395,25 @@ class OwnerAsksContract(unittest.TestCase):
         oversized.pop("projection")
         with self.assertRaises(owner_asks.Unavailable):
             self.page()
+
+    def test_bound_task_page_and_answer_history_bound_the_rendered_body(self):
+        self.source.data = projection(str(self.home))
+        ask, = self.source.data["mailboxes"][0]["asks"]
+        detail = "四" * owner_asks.PAGE_BYTES
+        ask.update(ask_type="task", do="Read the monitor.", text=detail, evidence="Display status.")
+        row, = self.page()["rows"]
+        full_body = "Read the monitor.\n\n" + detail + "\n\nCompletion evidence: Display status."
+        self.assertEqual(row["title"], "Read the monitor.")
+        self.assertEqual(row["summary"], row["what"])
+        self.assertTrue(row["summary"].endswith("…") and full_body.startswith(row["summary"][:-1]))
+        self.assertLessEqual(len(owner_asks.encoded(self.page()).encode()) + 1, owner_asks.PAGE_BYTES)
+        with self.owner.session.locked():
+            rendered, = self.owner.render(self.owner.read())["rows"]
+        self.assertEqual((rendered["question"], rendered["summary"]), (row["title"], row["summary"]))
+        self.assertEqual(self.act("done", row, "long-task", text="Monitor read.")["kind"], "accepted")
+        answered, = self.page("answered")["rows"]
+        self.assertEqual(answered["what"], answered["summary"])
+        self.assertLessEqual(len(answered["summary"]), owner_asks.ANSWER_CHARS)
 
     def test_render_refuses_mixed_views_when_later_expires_between_pages(self):
         expires = self.now + 60
@@ -902,6 +922,26 @@ class OwnerAsksContract(unittest.TestCase):
                 self.assertEqual(record["key"], key)
                 self.assertNotIn(secret, lines[0])
 
+    def test_formatter_failure_keeps_redacted_operator_cause(self):
+        secret = "sk-" + "a" * 30
+        cases = [
+            (owner_asks.watch.Failure("mailbox/owner-ask-text", "FileNotFoundError", 2, "jq unavailable"), "FileNotFoundError"),
+            (owner_asks.watch.Failure("mailbox/owner-ask-text", "timeout", None, "jq timeout"), "timeout"),
+            (subprocess.CompletedProcess([], 3, "", "jq error " + secret), "exit"),
+            (subprocess.CompletedProcess([], 0, "[]", ""), "incomplete"),
+        ]
+        for failure, category in cases:
+            with self.subTest(category=category):
+                dependency = patch.object(owner_asks.watch, "run", **({"side_effect": failure} if isinstance(failure, Exception)
+                                                                       else {"return_value": failure}))
+                with dependency, self.assertRaises(owner_asks.Unavailable) as raised:
+                    owner_asks.ask_readings(mailbox_projection(str(self.home))["mailboxes"])
+                record = owner_asks.diagnostic_record(raised.exception, "owner-asks-list")
+                self.assertEqual(record["key"][:2], ["mailbox/owner-ask-text", category])
+                self.assertNotIn(secret, json.dumps(record))
+                self.assertEqual(str(raised.exception), "Could not load all owner requests." if category == "incomplete"
+                                 else "Could not read the owner requests.")
+
     def test_mailbox_deadline_names_the_last_complete_phase(self):
         session = self.owner.session
         session.deadline = 114.0
@@ -1336,6 +1376,8 @@ class PublicOwnerAsks(MailWorld):
                     if linked:
                         self.assertEqual(row["links"], expected_links)
                         self.assertTrue(row["what"].endswith("…") and question.startswith(row["what"][:-1]))
+                        self.assertEqual(row["summary"], row["what"])
+                        self.assertEqual(row["title"], question[:254] + "…")
                         original = next(entry for entry in self.box(self.home, "to-overseer") if entry["id"] == ask)
                         self.assertEqual(original["text"], question)
                     else:
@@ -1363,6 +1405,8 @@ class PublicOwnerAsks(MailWorld):
                     rendered, = document["rows"]
                     if linked:
                         self.assertEqual(rendered["links"], expected_links)
+                        self.assertEqual(rendered["summary"], row["summary"])
+                        self.assertEqual(rendered["question"], row["title"])
                     else:
                         self.assertNotIn("links", rendered)
                     # An answer leaves the near-limit row on the list: the
@@ -1378,6 +1422,21 @@ class PublicOwnerAsks(MailWorld):
                     self.assertEqual((result.returncode, document.get("activeCount")), (0, 1), result.stderr + result.stdout)
                 finally:
                     self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], self.home).check_returncode()
+
+    def test_unlinked_recommended_question_keeps_full_text_at_prior_page_capacity(self):
+        question = "x" * 15614
+        self.mail(self.home, "ask", question, "--to", "owner", "--options", "a,b", "--recommend", "a", "--effect", "none")
+        result, page = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row, = page["rows"]
+        self.assertEqual((row["what"], row["link"]), (question, None))
+        self.assertNotIn("summary", row)
+        self.assertLessEqual(len(result.stdout.encode()), owner_asks.PAGE_BYTES)
+        result, document = self.run_cli("render")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rendered, = document["rows"]
+        self.assertEqual(rendered["question"], question)
+        self.assertEqual(rendered["summary"], "")
 
     def test_unlinked_task_preserves_full_action_at_prior_page_capacity(self):
         action = "x" * 15571
@@ -1624,6 +1683,9 @@ class PublicOwnerAsks(MailWorld):
         self.assertEqual((result.returncode, rendered["revision"]), (0, page["revision"]), result.stderr)
         self.assertEqual({row["question"]: (row["link"], row["status"]) for row in rendered["rows"]},
                          {question: (link, status) for question, (_, _, link, status, _) in expected.items()})
+        draft_ask = next(row for row in self.box(self.home, "to-overseer") if row.get("draft"))
+        approval = next(row for row in rendered["rows"] if row["question"] == draft_ask["text"])
+        self.assertEqual(approval["summary"], DEADLINE_READING.format(draft_ask["deadline"]))
 
         first_ask, _, first_link, _, _ = expected[cases[0][0]]
         args = ("--destination", "local", "--root", self.home, "--id", first_ask)
@@ -1652,6 +1714,118 @@ class PublicOwnerAsks(MailWorld):
             self.assertFalse(any(row["what"] == question for row in page["rows"]))
         self.assertEqual({row["re"]: row["text"] for row in self.box(self.home, "to-lane") if row["kind"] == "answer"},
                          {ask: answer for ask, _, _, _, answer in expected.values()})
+
+    def test_render_matches_actual_linear_projection_and_deadline_semantics(self):
+        draft = self.root / "approval.json"
+        draft.write_text(json.dumps({"medium": "email", "recipient": "owner@example.test", "text": "Approved wording."}))
+        decision = ["--options", "A,B", "--recommend", "A", "--effect", "none"]
+        cases = [
+            ("Read the monitor.", "Look at the display.\nReport its status.",
+             ["--ask-type", "task", "--do", "Read the monitor.", "--evidence", "The display status.",
+              "--source-ref", "fixture source"], False, False),
+            ("Which archive?", "Which archive?\nBoth are available.", decision, True, False),
+            ("Approve deletion?", "Approve deletion?", ["--options", "yes,no", "--reserved"], False, False),
+            ("Reserved after sending?", "Reserved after sending?", decision, False, False),
+            ("Send this draft?", "\nSend this draft?", ["--draft", draft, "--source-ref", "private source"], True, True),
+            ("Remember this?", "Remember this?", ["--purpose", "memory", "--options", "memory-choice-a,memory-choice-b", "--reserved"], False, True),
+            ("Remember the preferred plan?", "Remember the preferred plan?",
+             ["--purpose", "memory", "--options", "memory-choice-a,memory-choice-b", "--recommend", "memory-choice-a",
+              "--effect", "none", "--source-ref", "private source"], True, True),
+            ("Owner Task: Review the request in the originating conversation", " \n", ["--draft", draft], True, True),
+        ]
+        ids = [self.mail(self.home, "ask", text, "--to", "owner", *flags) for _, text, flags, _, _ in cases]
+        mail = LIB.parents[2] / "mailbox/scripts/lane-mail"
+        adapter = LIB.parents[2] / "linear/scripts/linear.sh"
+        self.command([mail, "reserve", "--item", "overseer", "--id", ids[3]], self.home).check_returncode()
+        for ask_id in ids:
+            self.direct_presentation(self.home, ask_id)
+        self.env.update(OWNER_ASK_FIXTURE=str(self.root / "projection.db"), LINEAR_API_KEY_OVERRIDE="fixture",
+                        LINEAR_OWNER_ASK_TEAM="11111111-1111-4111-a111-111111111111",
+                        LINEAR_OWNER_ASK_PROJECT="22222222-2222-4222-a222-222222222222",
+                        OVERSEE_WATCH_TRACKER=str(adapter), ORCH_OWNER_EMAIL="owner@example.test",
+                        LINEAR_APP_TOKEN="", LINEAR_CLIENT_ID="", LINEAR_CLIENT_SECRET="")
+        fixture = REPO / "skills/linear/tests/lib/owner-ask-fixture.py"
+        self.executable("curl", fixture.read_text())
+        self.command([sys.executable, fixture, "init"], self.home).check_returncode()
+        asks = {record["id"]: record for record in self.box(self.home, "to-overseer") if record["kind"] == "ask"}
+
+        def pending():
+            result = self.command([mail, "pending", "--item", "overseer", "--to", "owner"], self.home)
+            result.check_returncode()
+            return {row["id"]: row for row in map(json.loads, result.stdout.splitlines())}
+
+        def project():
+            result = self.command([mail, "owner-answers", "--item", "overseer"], self.home)
+            self.assertEqual((result.returncode, result.stdout.splitlines()[-1]), (0, "owner-answers: read=read"), result.stderr)
+
+        def stored_issue(binding):
+            result = self.command([sys.executable, fixture, "issue", binding["issue_id"]], self.home)
+            result.check_returncode()
+            return json.loads(result.stdout)
+
+        project()
+        folded = pending()
+        self.assertEqual((folded[ids[3]]["reserved"], folded[ids[3]]["recommend"]), (True, "A"))
+        self.assertTrue(folded[ids[4]]["text"].startswith("\n"))
+        self.assertFalse(folded[ids[-1]]["text"].strip())
+        result, document = self.run_cli("render")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rendered = {row["question"]: row for row in document["rows"]}
+        self.assertEqual(set(rendered), {title for title, *_ in cases})
+        for ask_id, (title, text, _, shows_deadline, private) in zip(ids, cases):
+            with self.subTest(title=title):
+                ask = folded[ask_id]
+                binding = ask["projection"]["binding"]
+                issue = stored_issue(binding)
+                self.assertEqual(issue["title"], "Owner Task: Review the request in the originating conversation" if private else title)
+                footer = f"`kendex-owner-ask: {binding['issue_id']}`"
+                if ask.get("source_ref") and not private:
+                    footer = "Source reference: " + ask["source_ref"] + "\n\n" + footer
+                self.assertTrue(issue["description"].endswith("\n\n" + footer))
+                body = issue["description"].removesuffix("\n\n" + footer)
+                console = rendered[title]["summary"]
+                for reading in (body, console):
+                    self.assertEqual("Deadline:" in reading, shows_deadline)
+                    if shows_deadline:
+                        self.assertIn(DEADLINE_READING.format(ask["deadline"]), reading.splitlines())
+                    if ask.get("draft"):
+                        self.assertIn("Recommendation: deny", reading)
+                self.assertIn(text.strip(), console)
+                if private:
+                    for value in filter(None, (text.strip(), "Approved wording.", "private source", "owner@example.test")):
+                        self.assertNotIn(value, issue["description"])
+                    if ask.get("purpose") == "memory":
+                        self.assertNotIn("Recommendation:", body)
+                        self.assertNotIn("Options", body)
+                        for option in ask["options"]:
+                            self.assertNotIn(option, body)
+                            self.assertIn(option, console)
+                        if shows_deadline:
+                            self.assertIn("Recommendation: " + ask["recommend"], console)
+                else:
+                    self.assertEqual(console, body)
+                if ask.get("ask_type") == "task":
+                    self.assertIn("Completion evidence: The display status.", body)
+
+        # A bare close creates a clarification through the real mailbox import.
+        # The existing issue description stays as published, while the current
+        # reading omits the deadline that no longer permits a default.
+        binding = folded[ids[1]]["projection"]["binding"]
+        before = stored_issue(binding)["description"]
+        self.command([sys.executable, fixture, "owner-bare-close", binding["issue_id"], folded[ids[1]]["at"]], self.home).check_returncode()
+        project()
+        clarified = pending()[ids[1]]
+        self.assertEqual(clarified["clarification"]["cause"], "closed-without-answer")
+        self.assertEqual(clarified["recommend"], "A")
+        self.assertEqual(clarified["deadline"], asks[ids[1]]["deadline"])
+        self.assertEqual(stored_issue(binding)["description"], before)
+        self.elapse_window()
+        result, document = self.run_cli("render")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        clarified_row = next(row for row in document["rows"] if row["question"] == "Which archive?")
+        self.assertNotIn("Deadline:", clarified_row["summary"])
+        self.assertTrue(clarified_row["status"])
+        self.assertEqual({record["id"]: record for record in self.box(self.home, "to-overseer") if record["kind"] == "ask"}, asks)
 
     def test_render_lists_confirmed_thread_and_bound_issue_for_overseer_ask(self):
         origin, ask, presenter = self.owner_presentation(stable=True)
@@ -1695,12 +1869,15 @@ class PublicOwnerAsks(MailWorld):
         result, rendered = self.run_cli("render")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual({row["question"]: row["links"] for row in rendered["rows"]}, expected)
+        thread_ask = next(row for row in self.box(self.home, "to-overseer") if row["id"] == only_thread)
+        thread_row = next(row for row in rendered["rows"] if row["question"] == thread_ask["text"])
+        self.assertEqual(thread_row["summary"], DEADLINE_READING.format(thread_ask["deadline"]))
         legacy = {question: {k: v for k, v in items[0].items() if k != "kind"} for question, items in expected.items()}
         legacy["Both unreserved"] = {"label": "Owner Task issue", "url": both_issue_url}
         self.assertEqual({row["question"]: row["link"] for row in rendered["rows"]}, legacy)
         result, page = self.run_cli()
         self.assertEqual(result.returncode, 0, result.stderr)
-        row = next(row for row in page["rows"] if row["what"] == "Which option?")
+        row = next(row for row in page["rows"] if row.get("title") == "Which option?")
         result, receipt = self.act_cli("reply", row, "both-links", text="Use A")
         self.assertEqual((result.returncode, receipt["kind"]), (0, "accepted"), result.stderr)
         result, page = self.run_cli(view="answered")

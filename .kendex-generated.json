@@ -780,6 +780,7 @@
   ".agents/skills/mailbox/scripts/lib/kendex-env.sh",
   ".agents/skills/mailbox/scripts/lib/lane-mail-store.py",
   ".agents/skills/mailbox/scripts/lib/mailbox-append.sh",
+  ".agents/skills/mailbox/scripts/lib/owner-ask-text.jq",
   ".agents/skills/mailbox/scripts/owner-tracker-settings",
   ".agents/skills/orch/README.md",
   ".agents/skills/orch/SKILL.md",

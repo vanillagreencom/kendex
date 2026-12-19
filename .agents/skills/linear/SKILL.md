@@ -39,7 +39,7 @@ Problems with a kendex-owned skill go through `kendex report`; check ownership i
 ## Commands
 
 - `issues get <ID>` answers the issue with its children to three levels.
-- Issue reads in safe and compact formats expose `owner_ask` for the mailbox projection.
+- Issue reads in safe and compact formats expose `owner_ask` for the mailbox projection. Creating a new projection with `owner-ask project` requires the mailbox package.
 - Safe output flattens those children into `children` rows. Each row carries its `depth`, 0 for a direct child.
 - `pending_count` counts the open children.
 - A field `issues get` does not carry, such as the GitHub issues Linear's GitHub sync links the issue to (`syncedWith`), is a `graphql` read.
