@@ -665,6 +665,7 @@ EOF
   home_text="$(sk_state '.views[-1].view.blocks | map(.text.text) | join("\n")')"
   reading="$(printf '%s\n' "$slash_text" | sed -n '1,3p')"
   assert_eq "$(printf '%s\n' "$home_text" | sed -n '1,3p')" "$reading" 'Slash and Home use the same reading and counts'
+  assert_has "$reading" '*Owner Tasks*' 'Slash and Home name the list Owner Tasks'
   assert_has "$reading" 'Read 2026-11-02T03:00:00+00:00' 'The configured reading carries its observation time'
   assert_has "$reading" '*Active* 64 · *Set aside* 1' 'Both views carry the canonical counts'
   home_rows="$(printf '%s\n' "$home_text" | awk '/^• Row / { count++ } END { print count + 0 }')"
@@ -722,7 +723,7 @@ EOF
     home_text="$(last_view)"
     for rendered in "$slash_text" "$home_text"; do
       if [ "$mode" = unavailable ]; then
-        assert_has "$rendered" 'Owner asks unavailable. Fixture read &lt;failed&gt;.' 'The versioned exit-1 cause reaches the owner view'
+        assert_has "$rendered" 'Owner Tasks unavailable. Fixture read &lt;failed&gt;.' 'The versioned exit-1 cause reaches the owner view'
       else
         assert_has "$rendered" 'failed (exit-1)' 'Malformed exit-1 JSON falls back to the command diagnostic'
         assert_lacks "$rendered" 'malformed fixture' 'Malformed exit-1 stdout stays withheld'

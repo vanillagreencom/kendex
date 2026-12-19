@@ -255,7 +255,7 @@ Overseer side:
               `missed` is refused `mail-read-failed=<item> cursor=missed`
               and prints nothing. --to keeps the asks whose `to` field
               names that audience and prints no directive or inbound ask,
-              so the report's "Waiting on you" and the owner relay read one
+              so the report's "Owner Tasks" and the owner relay read one
               field and never infer the audience; --due keeps the asks whose deadline
               has passed by this clock and whose form lets the deadline
               close them, as the owner channel's ask below states.

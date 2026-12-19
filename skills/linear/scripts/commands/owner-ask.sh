@@ -415,10 +415,14 @@ confirm_outcome() {
         write_once 'mutation OwnerAskOutcome($input: CommentCreateInput!) { commentCreate(input: $input) { success } }' "$input"
         comment=$(read_by_id comment "$id" 'id body parent { id } issue { id }') || return 1
     fi
+    # A retry can find an outcome written before the label changed.
     jq -es "$OWNER_RULING_JQ"'
       def clean: gsub("\r\n"; "\n") | sub("\n+\\z"; "");
       .[0].input as $input | .[1] | .id == $input.id and .issue.id == $input.issueId and .parent.id == $input.parentId
-        and ((.body | strings | clean) == ($input.body | clean) or ($input.parentId != null and (.body | ruling_body)))
+        and ((.body | strings | clean) as $actual | ($input.body | clean) as $expected
+          | $actual == $expected
+            or $actual == ($expected | sub("\\A(?<prefix>[^\n]+\n\n)Owner Task outcome "; "\(.prefix)Owner ask outcome "))
+            or ($input.parentId != null and (.body | ruling_body)))
       ' <<<"$input"$'\n'"$comment" >/dev/null || refuse outcome-write-unconfirmed-or-conflicting "$id"
 }
 
@@ -437,7 +441,7 @@ settle_legacy() {
       def nonempty: strings | select(test("\\S"));
       (.outcome | nonempty) as $outcome | (.actor | nonempty) as $actor
       | {input: {id:$id, issueId:$source, parentId:$parent,
-         body:("This question closed on its answer.\n\nOwner ask outcome (reported by " + $actor + "):\n\n" + $outcome)}}
+         body:("This question closed on its answer.\n\nOwner Task outcome (reported by " + $actor + "):\n\n" + $outcome)}}
       ' <<<"$request") || { refuse missing-outcome-text-or-attribution; return 1; }
     confirm_outcome "$input" || return 1
     jq -cn --arg parent "$parent" --arg id "$id" '{comment_id:$parent,outcome_id:$id}'
@@ -463,7 +467,7 @@ close() {
         input=$(jq -ce --arg id "$outcome_id" --arg source "$source" --arg marker "$OWNER_ASK_OUTCOME_MARKER$key -->" '
           def nonempty: strings | select(test("\\S"));
           (.outcome | nonempty) as $outcome | (.actor | nonempty) as $actor
-          | {input: {id:$id, issueId:$source, body:($marker + "\n\nOwner ask outcome (reported by " + $actor + "):\n\n" + $outcome)}}
+          | {input: {id:$id, issueId:$source, body:($marker + "\n\nOwner Task outcome (reported by " + $actor + "):\n\n" + $outcome)}}
           ' <<<"$request") || { refuse missing-outcome-text-or-attribution; return 1; }
         confirm_outcome "$input" || return 1
     fi

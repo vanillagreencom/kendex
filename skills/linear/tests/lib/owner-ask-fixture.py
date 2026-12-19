@@ -216,7 +216,7 @@ def respond(db, task, query, variables):
                 assert marker == "This question closed on its answer."
             else:
                 assert re.fullmatch(r"<!-- kendex-owner-ask-outcome: [0-9a-f-]{36} -->", marker)
-            assert body == "Owner ask outcome (reported by Owner):\n\nContinue."
+            assert body == "Owner Task outcome (reported by Owner):\n\nContinue."
             row = comment(data["id"], "2026-11-29T12:04:00Z", data["body"], item=source)
             row["parent"] = {"id": parent} if parent else None
             put(db, "outcome", data["id"], row)
