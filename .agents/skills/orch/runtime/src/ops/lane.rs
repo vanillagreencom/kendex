@@ -1626,7 +1626,6 @@ pub(crate) fn ordinary_occupancy(
         env.now_secs,
         host,
         cap,
-        occupancy::SandboxPower::Advisory,
     ))
 }
 
@@ -1830,20 +1829,12 @@ pub(super) fn launch_lane(
         .filter(|_| !held_for_wall || replaces_wall_slot)
         .map(|ids| (r.item.as_str(), ids));
     // Only a launch that reaches capacity or a reply carrying the count
-    // needs the provider's slot evidence. A join opens no slot.
+    // needs the worker count. A join opens no slot.
     let read_admission = || {
         if cloud {
             occupancy::cloud_occupancy(&lanes, &intents, replacing, env.now_secs, host, cap)
         } else {
-            occupancy::occupancy(
-                &lanes,
-                &intents,
-                replacing,
-                env.now_secs,
-                host,
-                cap,
-                occupancy::SandboxPower::Locked,
-            )
+            occupancy::occupancy(&lanes, &intents, replacing, env.now_secs, host, cap)
         }
     };
     if let Some(intent) = journal::open_intent(&intents, EffectOp::LaunchSession, &r.item)? {
@@ -2016,6 +2007,7 @@ pub(super) fn launch_lane(
             cap,
             lanes: u32::try_from(lanes).unwrap_or(u32::MAX),
             setting,
+            charges: admission.charges,
         });
     }
     // What the launch states of the lane beyond its selection: the Copilot
@@ -5343,16 +5335,7 @@ mod tests {
             let fleet = fleet(&path);
             assert_eq!(fleet.lanes[0].reservation.as_ref(), Some(&reservation));
             let charges_at = |secs| {
-                occupancy::occupancy(
-                    &fleet.lanes,
-                    &fleet.intents,
-                    None,
-                    secs,
-                    &host,
-                    1,
-                    occupancy::SandboxPower::Locked,
-                )
-                .occupancy
+                occupancy::occupancy(&fleet.lanes, &fleet.intents, None, secs, &host, 1).occupancy
             };
             let handoff_end = after_expiry + WALL_RESERVATION_SECS;
             assert_eq!(charges_at(handoff_end - 1), 1);

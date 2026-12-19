@@ -265,9 +265,9 @@ Keep the binding through same-item launches, retries, relaunches, park and resum
 
 The transition counts its cap before it writes anything. A `claude-cloud` request counts against `ORCH_OVERSEER_CLOUD_LANES`; every other kind, a cloud session's landing lane included, counts against `ORCH_OVERSEER_LANES`. No cap bounds the lanes on one account. The reply's `admission` lists each charge with its `reason`. A relaunch leaves its own record's charge out, so it replaces the lane it holds.
 
-A kept sandbox on a stopped hosted lane contributes to the lane cap only while the provider reports it as `started` or its power is unreadable. A provider reading of `stopped` releases the sandbox charge. The sandbox stays marked as kept in the lane record.
+A stopped hosted lane still charges for a live or unreadable harness or wake identity, or a standing reservation. Its kept sandbox alone holds no place, regardless of the provider's power state. The sandbox stays marked as kept in the lane record.
 
-- `cap-reached`: send the request again once a lane that cap counts closes. Write no counting loop.
+- `cap-reached`: the refusal's `charges` field lists each charged lane with its reason. Send the request again once a lane that cap counts releases its place. Write no counting loop.
 - `cap-unreadable`: fix the source it names; never launch around it.
 
 A request's `over_cap` admits one deliberate launch past its cap; the record keeps the word.
