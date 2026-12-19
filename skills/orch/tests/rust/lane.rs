@@ -785,7 +785,11 @@ fn the_cap_charges_a_live_harness_and_releases_an_ended_one() {
             ["occupancy", "1"],
             ["cap", "1"],
             ["lanes", "1"],
-            ["setting", "ORCH_OVERSEER_LANES"]
+            ["setting", "ORCH_OVERSEER_LANES"],
+            [
+                "charges",
+                json!([{"source": "lane", "item": "KEN-2101", "reason": "live"}]).to_string()
+            ]
         ])
     );
     assert!(
@@ -934,10 +938,30 @@ fn a_confirmed_wall_close_allows_its_replacement_at_and_over_the_cap() {
         let mut replacement = launch_request("KEN-2106", work);
         replacement["account"] = json!(new);
         for unrelated in [launch_request("KEN-2107", work), replacement.clone()] {
-            let denied = reply(&op(&unrelated));
+            let out = op(&unrelated);
+            let denied = reply(&out);
             assert_eq!(denied["refusal"]["key"], "cap-reached", "{denied}");
             assert_eq!(refusal_fields(&denied)["occupancy"], "3", "{denied}");
             assert_eq!(refusal_fields(&denied)["cap"], cap, "{denied}");
+            let charges_field = &refusal_fields(&denied)["charges"];
+            assert!(
+                stderr(&out)
+                    .lines()
+                    .any(|line| line.contains(&format!(" charges={charges_field}")))
+            );
+            let charges: Vec<Value> = serde_json::from_str(charges_field).unwrap();
+            assert_eq!(charges.len(), 3);
+            for (item, reason) in [
+                ("KEN-2106", "reservation"),
+                ("KEN-2101", "live"),
+                ("KEN-2102", "live"),
+            ] {
+                assert!(
+                    charges
+                        .iter()
+                        .any(|c| c["item"] == item && c["reason"] == reason)
+                );
+            }
         }
 
         replacement["exclude_account"] = json!(old);
@@ -3112,26 +3136,28 @@ fn kept_sandbox(item: &str) -> Value {
 }
 
 #[test]
-fn a_fresh_launch_reads_kept_sandbox_power_once_per_provider() {
-    let mut fleet = Fleet::hosted(2);
-    fleet.write_lanes(vec![kept_sandbox("KEN-1"), kept_sandbox("KEN-2")]);
-    fleet.answer(
-        "LIST",
-        "o/r/KEN-1\tstopped\t1h\tlane-one\no/r/KEN-2\tstarted\t1h\tlane-two",
-    );
+fn a_fresh_launch_ignores_the_power_of_stopped_workers_kept_sandboxes() {
+    for (power, list_status) in [("started", "0"), ("stopped", "0"), ("started", "1")] {
+        let mut fleet = Fleet::hosted(1);
+        let mut ended = Owned::sleep();
+        let mut kept = kept_sandbox("KEN-1");
+        kept["launch"] =
+            record("KEN-1", "stopped", Some(&ended), fleet.state_dir())["launch"].clone();
+        end(&mut ended);
+        fleet.write_lanes(vec![kept.clone()]);
+        fleet.answer("LIST", &format!("o/r/KEN-1\t{power}\t1h\tlane-one"));
+        fleet.answer("LIST_STATUS", list_status);
 
-    let answer = reply(&fleet.op(&launch("KEN-3", fleet.state_dir())));
-    let admission = &answer["result"]["persisted"]["report"]["admission"];
-    assert_eq!(
-        admission,
-        &json!({
-            "cap": 2,
-            "occupancy": 1,
-            "charges": [{"source": "lane", "item": "KEN-2", "reason": "sandbox"}]
-        }),
-        "{answer}"
-    );
-    assert_eq!(fleet.provider_calls(), ["list"]);
+        let answer = reply(&fleet.op(&launch("KEN-2", fleet.state_dir())));
+        let admission = &answer["result"]["persisted"]["report"]["admission"];
+        assert_eq!(
+            admission,
+            &json!({"cap": 1, "occupancy": 0, "charges": []}),
+            "{power} {list_status}: {answer}"
+        );
+        assert_eq!(fleet.lane("KEN-1"), kept);
+        assert!(fleet.provider_calls().is_empty());
+    }
 }
 
 #[test]
@@ -4787,7 +4813,9 @@ fn a_stopped_disk_is_preserved_before_release(status: &str) {
     fleet.write_lanes(vec![stopped, running]);
     fleet.plant_tracker("KEN-1", "started");
     let next = launch("KEN-3", fleet.state_dir());
-    assert_eq!(reply(&fleet.op(&next))["refusal"]["key"], "cap-reached");
+    if status == "running" {
+        assert_eq!(reply(&fleet.op(&next))["refusal"]["key"], "cap-reached");
+    }
 
     let deny_receive = host.source().join(".git/hooks/pre-receive");
     write_executable(&deny_receive, "#!/bin/sh\nexit 1\n");
@@ -4800,7 +4828,9 @@ fn a_stopped_disk_is_preserved_before_release(status: &str) {
     );
     assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
     assert!(git(&host.source(), &["for-each-ref", &reference]).is_empty());
-    assert_eq!(reply(&fleet.op(&next))["refusal"]["key"], "cap-reached");
+    if status == "running" {
+        assert_eq!(reply(&fleet.op(&next))["refusal"]["key"], "cap-reached");
+    }
     std::fs::remove_file(deny_receive).unwrap();
 
     let answer = fleet.close(request);

@@ -148,6 +148,7 @@ pub enum Error {
         cap: u32,
         lanes: u32,
         setting: &'static str,
+        charges: Vec<crate::ops::Charge>,
     },
     /// The cap could not be judged: a source the count reads failed. A count
     /// missing a lane admits one lane too many, so none is made.
@@ -711,11 +712,13 @@ impl Error {
                 cap,
                 lanes,
                 setting,
+                charges,
             } => vec![
                 pair("occupancy", occupancy.to_string()),
                 pair("cap", cap.to_string()),
                 pair("lanes", lanes.to_string()),
                 pair("setting", (*setting).to_owned()),
+                pair("charges", serde_json::json!(charges).to_string()),
             ],
             Error::CapUnreadable { read, path, .. } => vec![
                 pair("source", (*read).to_owned()),

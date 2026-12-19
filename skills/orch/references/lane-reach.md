@@ -82,7 +82,7 @@ The runtime's close is the `close-lane` request. Write it with the harness file 
 
 - `mode`:
   - `close`, the default, ends the lane and records it `done`. For a hosted `done` record, it also reaps a leftover sandbox owned by that attempt.
-  - `keep-sandbox` ends its harness and records it `stopped`, keeping its worktree and a hosted lane's sandbox, which holds its slot.
+  - `keep-sandbox` ends its harness and records it `stopped`, keeping its worktree and a hosted lane's sandbox. The kept sandbox alone holds no worker place.
   - `{"park": {...}}` parks a hosted lane's merge wait ([oversee-lanes.md § Parking a merge wait](oversee-lanes.md#parking-a-merge-wait)).
   - `terminal-state` prints only the tracker's verdict, in `result.state`.
   - `if-terminal` closes only on a terminal verdict.
@@ -221,7 +221,7 @@ The hosted lane clears its stash during [merge close-out](../workflows/merge-pr.
 
 Step 6 of the [merge workflow](../workflows/merge-pr.md#5-execute-the-merge) releases the lane's review checkpoints and round save refs through `orch-runtime state remove --merged`. After verifying the pull request merged, the command limits deletion to each ref's recorded tip and origin, the newest save for a save ref. Read `review_checkpoint_release` in the live close-out stamp or the retained `close-out.json` receipt for each outcome, save refs included. A refused deletion records its reason and lets close-out finish.
 
-For other full closes of writing lanes recorded as `running` or `stopped` whose harness ended, a provider that declares `preserve-branch` checks whether the retained tip is an ancestor of the origin default branch. It can also prove the merge with a same-repository pull request for the item branch that merged into the default branch with that exact tip as its head. With neither proof, the provider publishes the item branch before releasing the disk. A push refusal keeps the disk and lane place. For those same lane states, a provider without the capability must confirm absence through its sandbox list. Retry after the provider can preserve the branch or confirm absence. This close does not require relaunch admission.
+For other full closes of writing lanes recorded as `running` or `stopped` whose harness ended, a provider that declares `preserve-branch` checks whether the retained tip is an ancestor of the origin default branch. It can also prove the merge with a same-repository pull request for the item branch that merged into the default branch with that exact tip as its head. With neither proof, the provider publishes the item branch before releasing the disk. A push refusal keeps the disk. The lane's cap charge follows [lane-directive.md § Caps](lane-directive.md#caps). For those same lane states, a provider without the capability must confirm absence through its sandbox list. Retry after the provider can preserve the branch or confirm absence. This close does not require relaunch admission.
 
 A `parked` lane takes the provider's normal close. The [park judge](oversee-lanes.md#the-judge) checks publication before ending the harness.
 

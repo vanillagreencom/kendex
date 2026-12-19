@@ -5132,7 +5132,13 @@ fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
         ("stopped", Some(2), Some(3), "1", "outranked by=KEN-9"),
         ("reserved", Some(2), Some(3), "2", "ready"),
         ("standing sandbox owed", Some(2), Some(3), "2", "ready"),
-        ("standing sandbox queued", Some(2), Some(3), "1", "no room"),
+        (
+            "standing sandbox queued",
+            Some(2),
+            Some(3),
+            "1",
+            "outranked by=KEN-9",
+        ),
         ("standing sandbox SSH", Some(2), Some(3), "2", "ready"),
         ("standing sandbox started", Some(2), Some(3), "2", "ready"),
         ("stopped with own hold", Some(2), Some(3), "1", "ready"),
@@ -5343,23 +5349,10 @@ esac
             }
             _ => {}
         }
-        if expected == "no room" {
-            assert!(
-                !lines
-                    .iter()
-                    .any(|line| line.starts_with("launch-queue KEN-Q ")),
-                "{lines:?}"
-            );
-            assert!(
-                lines.contains(&"launch-queue KEN-9 verdict=ready".to_owned()),
-                "{lines:?}"
-            );
-        } else {
-            assert!(
-                lines.contains(&format!("launch-queue KEN-Q verdict={expected}")),
-                "{case}: {lines:?}"
-            );
-        }
+        assert!(
+            lines.contains(&format!("launch-queue KEN-Q verdict={expected}")),
+            "{case}: {lines:?}"
+        );
         if case == "standing sandbox owed" {
             assert!(
                 lines.contains(
@@ -5369,7 +5362,10 @@ esac
                 "{lines:?}"
             );
         }
-        if matches!(case, "standing sandbox SSH" | "standing sandbox started") {
+        if matches!(
+            case,
+            "standing sandbox queued" | "standing sandbox SSH" | "standing sandbox started"
+        ) {
             assert!(
                 lines.contains(&"launch-queue KEN-9 verdict=ready".to_owned()),
                 "{case}: {lines:?}"
