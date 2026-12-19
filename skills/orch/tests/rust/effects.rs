@@ -8730,6 +8730,14 @@ impl MergedLane {
             .unwrap()
             .to_owned();
         assert_eq!(launched["intent"]["id"], attempt);
+        let pull = json!({"number": 7, "state": "closed", "body": "", "merged_at": session_since});
+        write_executable(
+            &dir.path().join("tools/gh"),
+            format!(
+                "#!/bin/sh\n{GH_REPO_VIEW}if [ \"$*\" = 'api repos/o/r/pulls/7' ]; then printf '%s\\n' {}; exit 0; fi\nexit 4\n",
+                agent_runtime::launch::shell_quote(&pull.to_string()),
+            ),
+        );
         fleet["lanes"][0]["cycle"] = json!({"pr": 7, "stamps": {"merged": session_since}});
         fleet["lanes"][0]["repo"] = json!("o/r");
         runner.write_fleet(&fleet);

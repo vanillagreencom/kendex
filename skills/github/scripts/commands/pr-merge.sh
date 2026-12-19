@@ -1127,9 +1127,7 @@ consumer_notice_refusals() { # PR, stage (before or after), reads the snapshot o
           | ($consumer | ascii_downcase) as $name
           | [$receipts[] | select(.consumer == $name and (.recipient == $name or .recipient == "jarvis"))] as $matching
           | (any($matching[]; .offline != null)) as $fallback
-          | select(if $stage == "after" and $fallback then
-                       all($matching[]; .recipient != "jarvis" or .offline != null)
-                   else all($matching[]; .offline != null) end)
+          | select(all($matching[]; .offline != null))
           | (if $fallback then "jarvis" else $consumer end) as $recipient
           | "pr-merge: consumer-notice-receipt-missing pr=\($pr) consumer=\($consumer) recipient=\($recipient)"
         end
