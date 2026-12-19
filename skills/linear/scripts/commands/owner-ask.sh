@@ -138,7 +138,7 @@ draft_issue() {
          teamId: $env.team_id, assigneeId: $env.owner_id, projectId: $env.project_id, stateId: $env.open_state_id,
          description: ([
            ($marker + $key + " -->"),
-           (if .ask_type == "task" then (if $text == $question then $text else $question + "\n\n" + $text end)
+           (if .ask_type == "task" then (if $text == $question or ($text | split("\n")[0]) == $question then $text else $question + "\n\n" + $text end)
                + "\n\nCompletion evidence: " + .evidence else $text end),
            ((.options // []) | map(present) | select(length > 0) | "Options\n\n" + (map("- " + .) | join("\n"))),
            (.recommend | present | "Recommendation: " + .),

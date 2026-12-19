@@ -1992,7 +1992,7 @@ owner_answers() {
     . as $ask | .origin //= $origin
     | .resolved = any($lane[0][]; .kind == "resolution" and .re == $ask.id)
     | if .draft != null or .purpose == "memory" then
-        .text = "Review the request in the originating conversation"
+        .text = "Owner Task: Review the request in the originating conversation"
         | del(.source_ref, .evidence, .do, .options, .recommend)
         | if .ask_type == "task" then .do = .text | .evidence = "Report completion in the originating conversation."
           else . end

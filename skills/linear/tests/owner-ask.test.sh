@@ -198,9 +198,31 @@ assert_eq "attaching the thread leaves the issue description unchanged" "$before
     "$("$BASH" .agents/skills/linear/scripts/linear.sh issues get "$second_key" --format raw | jq -c '.issue.description')"
 assert_jq "there is one native attachment per conversation across retries" "$(fixture readings)" '.attachment_writes == 2'
 
-standalone=$(ask three 'Check the new report.' | jq -c 'del(.issue,.blocked_refs) | . + {
-  ask_type:"task", do:"Check the new report", evidence:"Report link",reference:"Report 19"}')
+task_opening='Owner Task: check the new report.'
+task_steps='1. Open report 19.
+2. Check its figures.'
+standalone=$(ask three "$task_opening
+
+$task_steps" | jq -c --arg do "$task_opening" 'del(.issue,.blocked_refs) | . + {
+  ask_type:"task", do:$do, evidence:"Report link",reference:"Report 19"}')
 standalone_binding=$(adapter project <<<"$standalone")
+task_issue=$("$BASH" .agents/skills/linear/scripts/linear.sh issues get "$(jq -r '.issue_id' <<<"$standalone_binding")" --format raw)
+assert_eq "the action opening is the task title" "$(jq -r '.issue.title' <<<"$task_issue")" "$task_opening"
+expected_description="$task_opening
+
+$task_steps
+
+Completion evidence: Report link
+
+Source reference: Report 19"
+assert_eq "the action opening, steps and evidence appear once" \
+    "$(jq -r '.issue.description | split("\n\n")[1:] | join("\n\n")' <<<"$task_issue")" "$expected_description"
+distinct=$(ask distinct-task "$task_steps" | jq -c --arg do "$task_opening" 'del(.issue,.blocked_refs) | . + {
+  ask_type:"task", do:$do, evidence:"Report link",reference:"Report 19"}')
+distinct_binding=$(adapter project <<<"$distinct")
+distinct_issue=$("$BASH" .agents/skills/linear/scripts/linear.sh issues get "$(jq -r '.issue_id' <<<"$distinct_binding")" --format raw)
+assert_eq "a distinct action is prepended to the task steps and evidence" \
+    "$(jq -r '.issue.description | split("\n\n")[1:] | join("\n\n")' <<<"$distinct_issue")" "$expected_description"
 assert_jq "a standalone task has no manufactured origin issue or blockers" "$standalone_binding" \
     '.issue_id == .key and .origin_issue_id == null and .relations == []'
 fixture owner-completed-report "$(jq -r '.key' <<<"$standalone")"
@@ -215,7 +237,26 @@ assert_jq "a standalone task completes without an outcome comment" "$(adapter cl
 child=$(ask four 'Continue with the waiting ask?' | jq -c --arg key "$second_key" '. + {issue:$key,blocked_refs:[]}')
 child_binding=$(adapter project <<<"$child")
 child_close=$(jq -c --argjson binding "$child_binding" '. + {binding:$binding,actor:"Owner",outcome:"Continue."}' <<<"$child")
-child_outcome=$(adapter close <<<"$child_close" | jq -r '.outcome_id')
+# The prior version can have written the outcome before its Done move.
+child_key=$(jq -r '.key' <<<"$child")
+child_outcome=$(
+    source .agents/skills/linear/scripts/lib/formatters.sh
+    linear_effect_uuid kendex-owner-ask-outcome "$child_key"
+)
+fixture retained-outcome "$child_key" "$second_key" "$child_outcome"
+before_close=$(fixture readings)
+if adapter close <<<"$(jq -c '.outcome = "Conflicting result."' <<<"$child_close")" >conflicting-outcome 2>conflicting-outcome-error; then
+    echo "projected close accepted a conflicting retained outcome" >&2
+    exit 1
+fi
+assert_contains "conflicting retained outcome refuses" "$(<conflicting-outcome-error)" "cause=outcome-write-unconfirmed-or-conflicting"
+assert_eq "a conflicting outcome makes no Done move" \
+    "$(jq -r '.state_writes' <<<"$(fixture readings)")" "$(jq -r '.state_writes' <<<"$before_close")"
+child_closed=$(adapter close <<<"$child_close")
+assert_jq "retained old-heading outcome confirms the original ID and completes" "$child_closed" \
+    ".completed and .state_id == .done_state_id and .outcome_id == \"$child_outcome\""
+assert_eq "retained outcome is not written again" \
+    "$(jq -r '.outcome_writes' <<<"$(fixture readings)")" "$(jq -r '.outcome_writes' <<<"$before_close")"
 assert_jq "a projected ask excludes a different ask's verified outcome on its own issue" "$(adapter events <<<"$settled")" \
     "all(.events[]; .source_id != \"$child_outcome\")"
 

@@ -129,24 +129,46 @@ tracker_ask tracker-bound
 tracker_ask tracker-unavailable unavailable
 
 echo "=== slack task deadline ==="
-TASK_ROOT="$(sk_new_root task-deadline)" || exit 1
-sk_bind "$TASK_ROOT"
-TASK_CHANNEL="$(sk_channel "$TASK_ROOT")" || exit 1
-TASK_ASK="$(sk_lm "$TASK_ROOT" ask --item overseer --to owner --ask-type task \
-  --file "$(sk_text task-deadline 'Mail the letter.')" \
-  --do 'Mail the letter.' --evidence 'Share the receipt.' --wait 60)" || exit 1
-TASK_DATE="$(jq -er --arg id "${TASK_ASK#id=}" \
-  'select(.id == $id) | .deadline | "<!date^\(fromdateiso8601)^{date_short_pretty} at {time}|\(.)>"' \
-  "$(sk_box "$TASK_ROOT")/to-overseer.jsonl")" || exit 1
-sk_poll "$TASK_ROOT"
-TASK_POST="$(sk_state ".messages.${TASK_CHANNEL}[] | select(.user == \"UBOT\") | .text")" || exit 1
-assert_eq "$TASK_POST" "<@U001> <@U002> Owner Task from overseer:
+task_deadline() {
+  local name="$1" action="$2" body="$3" expected="$4"
+  local root channel ask date post
+  root="$(sk_new_root "$name")" || exit 1
+  sk_bind "$root"
+  channel="$(sk_channel "$root")" || exit 1
+  ask="$(sk_lm "$root" ask --item overseer --to owner --ask-type task \
+    --file "$(sk_text "$name" "$body")" --do "$action" --evidence 'Share the receipt.' --wait 60)" || exit 1
+  date="$(jq -er --arg id "${ask#id=}" \
+    'select(.id == $id) | .deadline | "<!date^\(fromdateiso8601)^{date_short_pretty} at {time}|\(.)>"' \
+    "$(sk_box "$root")/to-overseer.jsonl")" || exit 1
+  sk_poll "$root"
+  post="$(sk_state ".messages.${channel}[] | select(.user == \"UBOT\") | .text")" || exit 1
+  assert_eq "$post" "<@U001> <@U002> Owner Task from overseer:
 
-Mail the letter.
+$expected
 
 Required evidence: Share the receipt.
 
-Due $TASK_DATE." 'a task deadline is posted as a due date without a stand-by line'
+Due $date." "$name: opening, body and evidence appear once with the due date"
+}
+TASK_OPENING='Owner Task on KEN-1: mail the letter.'
+TASK_STEPS='1. Print the letter.
+2. Mail it.'
+task_deadline task-deadline "$TASK_OPENING" "$TASK_OPENING" "$TASK_OPENING"
+task_deadline task-steps "$TASK_OPENING" "$TASK_OPENING
+
+$TASK_STEPS" "$TASK_OPENING
+
+$TASK_STEPS"
+task_deadline task-distinct "$TASK_OPENING" "$TASK_STEPS" "$TASK_OPENING
+
+$TASK_STEPS"
+task_deadline task-multiline-action "$TASK_OPENING
+
+$TASK_STEPS" "$TASK_OPENING
+
+$TASK_STEPS" "$TASK_OPENING
+
+$TASK_STEPS"
 
 echo "=== slack referenced ask ==="
 # A linked ask stays separate from the directive, so its reply answers the ask.

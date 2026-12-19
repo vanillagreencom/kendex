@@ -221,6 +221,37 @@ def projection_presentation(fixture, case, presentation_steps, thread):
         assert fixture.tracker_calls().count("owner-ask reserve") == 1, case
 
 
+def private_projection(fixture, form):
+    fixture.configure()
+    private_text = "Private request wording"
+    private_source = "Private source reference"
+    draft_text = "Private draft wording"
+    recipient = "recipient@example.test"
+    fixture.question.write_text(private_text + "\n")
+    args = ("--file", str(fixture.question), "--source-ref", private_source, "--to", "owner")
+    if form == "draft":
+        draft = fixture.scratch / "draft.json"
+        draft.write_text(json.dumps({"text": draft_text, "recipient": recipient, "medium": "email"}))
+        args += ("--draft", str(draft))
+    else:
+        args += ("--purpose", "memory", "--options", "first,both", "--reserved")
+    ask = fixture.call("ask", *args).stdout.strip().removeprefix("id=")
+    fixture.present(ask)
+    fixture.pass_()
+    row = fixture.row(ask)
+    assert row["text"] == private_text and row["source_ref"] == private_source, row
+    key = row["projection"]["binding"]["key"]
+    request = json.loads((fixture.scratch / ("projection-" + key)).read_text())
+    label = "Owner Task: Review the request in the originating conversation"
+    assert request["text"] == label, request
+    assert not any(field in request for field in ("reference", "draft", "recommend", "options")), request
+    assert not any(field in request for field in ("do", "evidence")), request
+    if form == "draft":
+        assert row["draft"]["text"] == draft_text and row["draft"]["recipient"] == recipient, row
+    for private in (private_text, private_source, draft_text, recipient):
+        assert private not in json.dumps(request), request
+
+
 def projection_recovery(fixture):
     fixture.configure()
     keys = {}
@@ -539,6 +570,10 @@ if __name__ == "__main__":
             with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
                 projection_presentation(Fixture(Path(scratch), root, bash), *case)
                 print(f"owner projection presentation: {case[0]} passed")
+        for form in ("draft", "memory-decision"):
+            with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
+                private_projection(Fixture(Path(scratch), root, bash), form)
+                print(f"private owner projection: {form} passed")
         for case in REPLACEMENT_CASES:
             with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
                 replacement(Fixture(Path(scratch), root, bash), *case)

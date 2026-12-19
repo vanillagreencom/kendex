@@ -1418,6 +1418,13 @@ expire_issue_ask "$RECOVERY_ROOT" "$OVERDUE_ASK" || exit 1
 sk_poll "$RECOVERY_ROOT"
 OVERDUE_TS="$(sk_state ".messages.${RECOVERY_CH}[] | select(.text | contains(\"Approve the overdue plan?\")) | .ts")"
 [ -n "$OVERDUE_TS" ] && [ "$OVERDUE_TS" != "$OVERDUE_FIRST" ] || exit 1
+# A retained Slack post can predate the task label and presentation metadata.
+# Keep the original stamp that the mailbox binding names.
+OLD_OVERDUE="$(sk_state ".messages.${RECOVERY_CH}[] | select(.ts == \"$OVERDUE_TS\")" |
+  jq -ce --arg channel "$RECOVERY_CH" 'del(.metadata) | .channel = $channel
+    | .text |= sub("Overdue, no default. Owner Task from "; "Overdue, no default. Question from ")')" || exit 1
+sk_ctl /_test/delete "{\"channel\":\"$RECOVERY_CH\",\"ts\":\"$OVERDUE_TS\"}" >/dev/null || exit 1
+sk_ctl /_test/message "$OLD_OVERDUE" >/dev/null || exit 1
 mv -- "$(sk_journal "$RECOVERY_ROOT")" "$SK_TMP/issue-overdue.aside" || exit 1
 sk_poll "$RECOVERY_ROOT"
 assert_eq "$RC|$(jq -r --arg id "$OVERDUE_ASK" --arg ts "$OVERDUE_TS" 'select(.id == $id and .thread == $ts and .parent) | .parent.excerpt' "$(sk_journal "$RECOVERY_ROOT")")" \

@@ -274,6 +274,12 @@ def main(argv):
                 event_batches=count(db, "event_batch"), event_continuations=count(db, "event_continuation"),
                 outcome_writes=count(db, "outcome_write"), state_writes=count(db, "state_write"),
                 attachment_writes=count(db, "attachment_write"), relation_requests=count(db, "relation_request"))))
+        case ["retained-outcome", ask, source, uid]:
+            body = f"<!-- kendex-owner-ask-outcome: {ask} -->\n\nOwner ask outcome (reported by Owner):\n\nContinue."
+            row = comment(uid, "2026-11-29T12:04:00Z", body, item=source)
+            row["parent"] = None
+            put(db, "outcome", uid, row)
+            put(db, f"comments:{source}", uid, row)
         case ["legacy-root", uid]:
             row = comment(uid, "2026-11-29T11:30:00Z", "Original failed publication.", item=SOURCES["OTHER-2"])
             put(db, "legacy-root", uid, row)
