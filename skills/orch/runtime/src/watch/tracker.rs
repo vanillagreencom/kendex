@@ -2433,6 +2433,29 @@ fn close_terminal_lanes(
                     lane.item
                 );
             }
+            Err(cause)
+                if matches!(
+                    &cause,
+                    Error::Runtime(agent_runtime::Error::Refused {
+                        key: "consumer-notice-unsettled",
+                        ..
+                    })
+                ) =>
+            {
+                let value = format!("{HELD_CLOSE_PREFIX}{cause}");
+                if previous != Some(value.as_str()) {
+                    produced.events.push(Event::LaneCloseRefused {
+                        item: lane.item.clone(),
+                    });
+                }
+                hold_close(
+                    &mut produced,
+                    &lane.item,
+                    previous,
+                    "consumer-notice",
+                    cause,
+                );
+            }
             Err(cause) if held.is_none() && landing_read_failed(&cause) => {
                 hold_close(&mut produced, &lane.item, previous, "landing", cause);
             }
@@ -2659,6 +2682,7 @@ fn close_one(
             env,
             ctx.locking,
             tick.clock,
+            &ctx.gh,
         )?;
         let ended = match close.word {
             crate::effects::CloseWord::Closed => Closed::Confirmed {

@@ -2094,6 +2094,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     &env,
                     locking,
                     &SystemClock,
+                    Path::new("gh"),
                 )?)?);
             }
             // An acceptance makes its close, posts the round's summary through

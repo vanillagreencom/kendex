@@ -382,6 +382,7 @@ pub fn close_lane(
     env: &Env,
     locking: Locking,
     clock: &dyn Clock,
+    gh: &Path,
 ) -> Result<Closed> {
     let LaneSnapshot {
         doc,
@@ -581,7 +582,7 @@ pub fn close_lane(
         env,
         locking,
         clock,
-        gh: Path::new("gh"),
+        gh,
         merge_repositories: None,
         scripts: &scripts,
         host: &host,
@@ -686,20 +687,7 @@ pub fn close_lane(
         let mut notes = Vec::new();
         let host_absent =
             lane.status == LaneStatus::Stopped && close.stopped_mail(&ground, &mut notes)?;
-        let cycle_owed = members.cycle.is_none()
-            && !members
-                .disposed
-                .as_ref()
-                .is_some_and(|disposed| disposed.of.record());
-        let landing = if members.checklist_pending == Some(true)
-            || members.box_gap.is_some()
-            || r.landing.is_some()
-            || cycle_owed && close.landing_delivery().is_some()
-        {
-            close.landing(&ground, host_absent, Some(&members))?
-        } else {
-            Landing::default()
-        };
+        let landing = close.landing(&ground, host_absent, Some(&members))?;
         let mut closed = close.persist_with_retry(ground, landing, Some(intent.id.clone()))?;
         closed.notes.splice(0..0, notes);
         return Ok(closed);
@@ -901,6 +889,101 @@ pub(crate) fn owned_landing_with_github(
         landing.notes.push(post_gap(settings, &comment));
     }
     Ok(landing.notes)
+}
+
+/// Before a merged close retires its retry route, judge the
+/// live merged body using the GitHub package's receipt parser (also used at
+/// the arm). A missing receipt, or a pull or body this close cannot read,
+/// leaves the delivery owed to the overseer.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the terminal close's read-only consumer receipt check, fed the exact pull response through the counted runner"
+)]
+fn terminal_consumer_notices(
+    settings: &Settings,
+    gh: &Path,
+    proof: &state::DeliveryProof,
+    watch_owned: bool,
+) -> Result<()> {
+    let state::DeliveryIdentity::Pr { pr } = proof.key.identity else {
+        return Ok(());
+    };
+    let repo = &proof.key.repo;
+    let number = pr.to_string();
+    let mut gh = crate::watch::github::handle(gh);
+    let renewed = crate::watch::github::renewed_credential();
+    let mut unselected = None;
+    if !watch_owned && renewed.is_empty() {
+        // The watch's handle owns its selected credential and renewal.
+        // A manual close selects through the project's existing ladder,
+        // including resolution of inherited references and saved-login fallback.
+        // A project without the ladder, or one whose ladder selects nothing,
+        // reads under this process's own credential, as every command outside
+        // `watch run` does: the selection only picks the credential, and the
+        // read below still has to succeed before the body is judged.
+        let project = &settings.roots.project;
+        match crate::watch::github::select_sign_in(project, &renewed) {
+            Ok(credentials) => gh = gh.adding_env(credentials).in_dir(project),
+            Err(e) => unselected = Some(e.to_string()),
+        }
+    }
+    let refused_notice = |cause: &str| {
+        let mut fields = vec![("repo", repo.as_str()), ("pr", &number), ("cause", cause)];
+        if let Some(sign_in) = &unselected {
+            fields.push(("sign-in", sign_in));
+        }
+        refused("consumer-notice-unsettled", &fields)
+    };
+    let snapshot: Value = gh
+        .object("consumer-notices", &format!("repos/{repo}/pulls/{pr}"))
+        .map_err(|e| refused_notice(&e.to_string()))?
+        .ok_or_else(|| refused_notice("pull-absent"))?;
+    let merged_at = snapshot["merged_at"]
+        .as_str()
+        .and_then(agent_runtime::clock::epoch_secs);
+    if snapshot.get("body").is_none()
+        || merged_at.is_none()
+        || proof.at.is_some() && merged_at != proof.at
+    {
+        return Err(refused_notice("merged-body-or-time-unreadable"));
+    }
+    // A GitHub REST null body means an empty body. Every declaration the
+    // parser recognizes contains this literal, so unrelated pulls need no
+    // additional process.
+    match &snapshot["body"] {
+        Value::Null => return Ok(()),
+        Value::String(body) if !body.contains("Consumer notice for ") => return Ok(()),
+        Value::String(_) => {}
+        Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+            return Err(refused_notice("body-unreadable"));
+        }
+    }
+    let script = settings
+        .roots
+        .project
+        .join(".agents/skills/github/scripts/commands/pr-merge.sh");
+    let out = agent_runtime::host::run_tagged_fed(
+        "tracker",
+        "pr-merge",
+        &script,
+        "check-consumer-notices",
+        &[&number, "--check-consumer-notices"],
+        agent_runtime::host::Place {
+            cwd: Some(&settings.roots.project),
+            env: &[],
+        },
+        snapshot.to_string().as_bytes(),
+        std::time::Duration::from_secs(30),
+    )
+    .map_err(|e| refused_notice(&e.to_string()))?;
+    if !out.status.success() {
+        return Err(refused_notice(&format!(
+            "exit={} {}",
+            out.status.code().unwrap_or(-1),
+            agent_runtime::host::stderr_text(&out).trim()
+        )));
+    }
+    Ok(())
 }
 
 /// The delivery a direct request claims. Pull requests still need the
@@ -1518,6 +1601,23 @@ impl Close<'_> {
         host_absent: bool,
         held: Option<&state::LaneMembers>,
     ) -> Result<Landing> {
+        if let Some(members) = held {
+            let cycle_owed = members.cycle.is_none()
+                && !members
+                    .disposed
+                    .as_ref()
+                    .is_some_and(|disposed| disposed.of.record());
+            let work_owed = members.checklist_pending == Some(true)
+                || members.box_gap.is_some()
+                || self.r.landing.is_some()
+                || cycle_owed && self.landing_delivery().is_some();
+            if !work_owed {
+                // The prior attempt settled its checklist and cycle, but the
+                // merged PR body may have changed while the close was held.
+                self.require_terminal_consumer_notices(ground)?;
+                return Ok(Landing::default());
+            }
+        }
         let disposal = self
             .r
             .landing
@@ -1671,6 +1771,50 @@ impl Close<'_> {
             ));
         }
         let box_work = box_work.filter(|_| mode.is_some());
+        if self.admits
+            && delivery.is_some()
+            && !matches!(ground, Ground::Keep(_) | Ground::DoneCleanup(_))
+            && self.delivery_proof.borrow().is_none()
+            && let Some(delivery) = self.requested_delivery()
+        {
+            let phase = self.phase.unwrap_or(ops::cycle::PhaseWindow::Unread);
+            let cycle_key = landing
+                .cycle
+                .as_ref()
+                .and_then(|row| state::DeliveryKey::cycle(&row.cycle, self.who.repo.as_deref()));
+            let key = cycle_key.or_else(|| match delivery {
+                ops::Delivery::Pr {
+                    repo: Some(repo),
+                    pr,
+                } => Some(state::DeliveryKey::pull(&repo, pr)),
+                // Waiving unread metrics can still pin a whole commit name.
+                // It supplies no merge timestamp or join credit.
+                ops::Delivery::Commit { commit }
+                    if self
+                        .r
+                        .landing
+                        .as_ref()
+                        .is_some_and(|d| d.disposed.of.record()) =>
+                {
+                    state::DeliveryKey::commit(self.who.repo.as_deref()?, &commit)
+                }
+                ops::Delivery::Pr { repo: None, .. } | ops::Delivery::Commit { .. } => None,
+            });
+            let Some(key) = key else {
+                return Err(refused("delivery-unresolved", &[("item", self.item())]));
+            };
+            let at = landing
+                .cycle
+                .as_ref()
+                .and_then(|row| ops::cycle::merged_stamp(&row.cycle));
+            self.delivery_proof.replace(Some(state::DeliveryProof {
+                key,
+                phase,
+                at,
+                named: Some(true),
+            }));
+        }
+        self.require_terminal_consumer_notices(ground)?;
         if self.admits && delivery.is_some() {
             self.admit_before_checklist(ground, &landing, box_work.is_some())?;
         }
@@ -2055,6 +2199,24 @@ impl Close<'_> {
             .as_ref()
             .map_err(|cause| self.cycle_unrecorded(cause))?;
         Ok(state::DeliveryKey::cycle(&row.cycle, self.who.repo.as_deref()).as_ref() == Some(held))
+    }
+
+    fn require_terminal_consumer_notices(&self, ground: &Ground) -> Result<()> {
+        if !matches!(
+            ground,
+            Ground::Keep(_)
+                | Ground::DoneCleanup(_)
+                | Ground::Held(state::CloseGround::NoLanding { .. })
+        ) && let Some(proof) = self.delivery_proof.borrow().as_ref()
+        {
+            terminal_consumer_notices(
+                self.settings,
+                self.gh,
+                proof,
+                self.merge_repositories.is_some(),
+            )?;
+        }
+        Ok(())
     }
 
     fn landing_delivery(&self) -> Option<ops::Delivery> {
@@ -2733,46 +2895,6 @@ impl Close<'_> {
     ) -> Result<()> {
         if matches!(ground, Ground::Keep(_) | Ground::DoneCleanup(_)) {
             return Ok(());
-        }
-        if self.delivery_proof.borrow().is_none()
-            && let Some(delivery) = self.requested_delivery()
-        {
-            let phase = self.phase.unwrap_or(ops::cycle::PhaseWindow::Unread);
-            let cycle_key = landing
-                .cycle
-                .as_ref()
-                .and_then(|row| state::DeliveryKey::cycle(&row.cycle, self.who.repo.as_deref()));
-            let key = cycle_key.or_else(|| match delivery {
-                ops::Delivery::Pr {
-                    repo: Some(repo),
-                    pr,
-                } => Some(state::DeliveryKey::pull(&repo, pr)),
-                // Waiving unread metrics can still pin a whole commit name.
-                // It supplies no merge timestamp or join credit.
-                ops::Delivery::Commit { commit }
-                    if self
-                        .r
-                        .landing
-                        .as_ref()
-                        .is_some_and(|d| d.disposed.of.record()) =>
-                {
-                    state::DeliveryKey::commit(self.who.repo.as_deref()?, &commit)
-                }
-                ops::Delivery::Pr { repo: None, .. } | ops::Delivery::Commit { .. } => None,
-            });
-            let Some(key) = key else {
-                return Err(refused("delivery-unresolved", &[("item", self.item())]));
-            };
-            let at = landing
-                .cycle
-                .as_ref()
-                .and_then(|row| ops::cycle::merged_stamp(&row.cycle));
-            self.delivery_proof.replace(Some(state::DeliveryProof {
-                key,
-                phase,
-                at,
-                named: Some(true),
-            }));
         }
         if self.close_attempt.borrow().is_none() {
             self.close_attempt
