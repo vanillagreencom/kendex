@@ -3716,6 +3716,11 @@ fn a_held_hosted_close_asked_again_keeps_its_receipts_and_records_its_delivery()
 }
 
 #[test]
+fn a_held_hosted_close_rechecks_the_live_consumer_receipt() {
+    held_hosted_close(HeldReplay::ReceiptChanged);
+}
+
+#[test]
 fn a_legacy_disposed_cycle_keeps_its_named_delivery_and_holds_without_it() {
     held_hosted_close(HeldReplay::Legacy);
 }
@@ -3728,6 +3733,7 @@ fn a_legacy_disposed_cycle_recovers_with_a_receipt_bound_to_its_attempt() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HeldReplay {
     Admitted,
+    ReceiptChanged,
     Legacy,
     Recovery,
 }
@@ -3743,15 +3749,19 @@ fn held_hosted_close(case: HeldReplay) {
     let bin = fleet.state_dir().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::os::unix::fs::symlink(fixtures().join("gh/gh"), bin.join("gh")).unwrap();
-    std::fs::write(
-        bin.join("gh.json"),
-        json!({"graphql number=7 cursor=": merged_timeline(),
-            "repos/o/r/pulls/7": recovered_pull(7, "ken-1", "o"),
-            "sign-in": {},
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let declaration = "## Callers\n- Consumer notice for consumer/repo: action-before-merge=no Refresh after merge.\n";
+    let receipt = "- Consumer notice receipt for consumer/repo: recipient=consumer/repo id=1769703600-123-1 at=2026-01-29T16:20:00Z\n";
+    let mut replies = json!({"graphql number=7 cursor=": merged_timeline(),
+        "repos/o/r/pulls/7": recovered_pull(7, "ken-1", "o"),
+        "sign-in": {},
+    });
+    if case == HeldReplay::ReceiptChanged {
+        replies["repos/o/r/pulls/7"]["body"]["body"] = json!(format!("{declaration}{receipt}"));
+    }
+    let save_replies = |replies: &Value| {
+        std::fs::write(bin.join("gh.json"), replies.to_string()).unwrap();
+    };
+    save_replies(&replies);
     fleet.env.extend([
         ("PATH".to_owned(), tool_path(&[bin.as_path()])),
         ("GH_TOKEN".to_owned(), "fixture-token".to_owned()),
@@ -3794,7 +3804,7 @@ fn held_hosted_close(case: HeldReplay) {
     assert_eq!(fleet.fleet()["intents"], before);
     assert_eq!(fleet.provider_calls(), calls);
     let mut retry = json!({"op": "close-lane", "item": "KEN-1"});
-    if case != HeldReplay::Admitted {
+    if matches!(case, HeldReplay::Legacy | HeldReplay::Recovery) {
         let mut stored = fleet.fleet();
         let intent = stored["intents"][0].as_object_mut().unwrap();
         for field in [
@@ -3859,6 +3869,26 @@ fn held_hosted_close(case: HeldReplay) {
             fleet.answer(name, value);
         }
     }
+    if case == HeldReplay::ReceiptChanged {
+        let held_lane = fleet.lane("KEN-1");
+        replies["repos/o/r/pulls/7"]["body"]["body"] = json!(declaration);
+        save_replies(&replies);
+        let refused = fleet.close(retry.clone());
+        assert_eq!(
+            refused["refusal"]["key"], "consumer-notice-unsettled",
+            "{refused}"
+        );
+        assert_eq!(fleet.fleet()["intents"], before);
+        assert_eq!(fleet.lane("KEN-1"), held_lane);
+        assert!(
+            !fleet.provider_calls()[calls.len()..]
+                .iter()
+                .any(|call| call.starts_with("close "))
+        );
+        assert!(!fleet.state_dir().join("provider.log.closed").exists());
+        replies["repos/o/r/pulls/7"]["body"]["body"] = json!(format!("{declaration}{receipt}"));
+        save_replies(&replies);
+    }
     let closed = fleet.close(retry);
     let observation = &closed["result"]["observation"];
     assert_eq!(closed["result"]["word"], "closed", "{closed}");
@@ -3870,7 +3900,7 @@ fn held_hosted_close(case: HeldReplay) {
     assert_eq!(observation["mail"], Value::Null, "{closed}");
     let lane = fleet.lane("KEN-1");
     assert_eq!(lane["status"], "done", "{lane}");
-    if case != HeldReplay::Admitted {
+    if matches!(case, HeldReplay::Legacy | HeldReplay::Recovery) {
         assert!(
             lane["cycle"].is_null(),
             "the disposed cycle stays absent: {lane}"
