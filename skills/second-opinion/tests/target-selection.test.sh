@@ -192,4 +192,21 @@ build target-spaced-control $DEFAULTS proj:target-spaced
 mutate_script "$SO" '  target_name_valid "$_target" || continue' '  : cut'
 got="$(run detect)"
 assert_eq "$(bash_env_ran)" ran "control: with the name check cut, the forced target asks for BASH_ENV and a bash program of the run sources it"
+
+echo "=== lane without an account list ==="
+for scenario in lane outside; do
+  build "unpicked-$scenario" ps:none current:codex models:Claude+codex+my-model count:1 bin:claude \
+    orch:installed runtime:room tier:class cmd:my-model=extra model:my-model=deepseek
+  mkdir -p "$ROW/.claude" "$PROJ/.git/lane-mail"
+  printf '{}\n' >"$ROW/.claude/.credentials.json"
+  [[ "$scenario" == outside ]] || printf '%s\n' "$PROJ" >"$PROJ/.git/lane-mail/ken-1"
+  got="$(run review)"
+  assert_eq "${got%% *}" rc=0 "$scenario: the review completes"
+  if [[ "$scenario" == lane ]]; then
+    assert_eq "$(count claude):$(count extra)" 0:1 "a lane skips the unpicked home sign-in and continues"
+    assert_eq "$(grep -c 'skipping Claude: room check unavailable.*AGENT_RUNTIME_ACCOUNT_DIRS' "$ROW/stderr" || :)" 1 "the skip names the absent account list"
+  else
+    assert_eq "$(count claude):$(count extra)" 1:0 "$scenario: home sign-in is reachable without the lane rule"
+  fi
+done
 finish

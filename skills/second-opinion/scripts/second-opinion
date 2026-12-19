@@ -327,7 +327,11 @@ Default commands:
           names, and the one it names is the one the reviewer runs on. A
           pick that refuses, as it does for a harness the key names no
           account of, or an agent-runtime that is not installed or not
-          built, skips the entry for the next. Without orch there, with the
+          built, skips the entry for the next. In a launched lane, Claude
+          and Codex require this pick, a resolved model and the directory
+          it names. Custom commands for these targets are skipped and the
+          stock room check takes precedence over room command settings.
+          Outside a lane, without orch there, with the
           key unset or empty, or in an install in no repository, neither
           entry has a check and each runs on the account it inherits.
   pi-copilot, pi-copilot-gpt:
@@ -1234,7 +1238,8 @@ DEFAULT_PI_COPILOT_CMD="pi -p --no-session --no-extensions --model %s --thinking
 STOCK_ROOM_PICK=".agents/skills/agent-runtime/scripts/agent-runtime accounts pick --env --max-pct 100"
 DEFAULT_PI_COPILOT_ROOM_CMD="$STOCK_ROOM_PICK --harness pi --native-model %s"
 # The stock claude and codex entries take the same pick where orch is
-# installed in the project and AGENT_RUNTIME_ACCOUNT_DIRS names accounts. The
+# installed in the project and AGENT_RUNTIME_ACCOUNT_DIRS names accounts,
+# and require the pick in a launched lane. Outside a lane, the
 # pick chooses among the accounts that key names alone, and orch's settings
 # ship it unset, so a working orch project may name none; with the key unset
 # or empty the entries keep no check and run on the account they inherit, as
@@ -1244,6 +1249,23 @@ DEFAULT_PI_COPILOT_ROOM_CMD="$STOCK_ROOM_PICK --harness pi --native-model %s"
 # its entry point stands, the path the pick itself reads orch's lane charges
 # from (agent-runtime's runtime/src/accounts/here.rs ORCH_ENTRY).
 ORCH_ENTRY=".agents/skills/orch/scripts/orch-runtime"
+
+# lane-marker binds the worktree root, independent of its branch or the
+# presence of LANE_MAIL_ITEM in a subagent's environment.
+lane_pick_required() {
+  local root common marker bound
+  root="${PROJECT_ROOT:-}"
+  [[ -n "$root" ]] || root=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
+  common=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir) || return 2
+  if [[ -e "$common/lane-mail" && ! -r "$common/lane-mail" ]]; then return 2; fi
+  for marker in "$common"/lane-mail/*; do
+    [[ -e "$marker" || -L "$marker" ]] || continue
+    [[ -f "$marker" && ! -L "$marker" ]] || return 2
+    bound=$(cat -- "$marker") || return 2
+    [[ "$bound" != "$root" ]] || return 0
+  done
+  return 1
+}
 
 # The model family a stock Copilot entry runs, independent of class lookup.
 # Returns 1 for any other name, and for a stock name whose
@@ -1445,7 +1467,8 @@ target_available() { command_program "$(target_cmd "$1")" "$CWD"; }
 # SECOND_OPINION_<NAME>_ROOM_CMD, or with that key unset the stock check: a
 # stock Copilot entry's always, the stock claude and codex commands' where
 # orch is installed in the project and AGENT_RUNTIME_ACCOUNT_DIRS names
-# accounts (ORCH_ENTRY above); a target with none, or with the key set
+# accounts (ORCH_ENTRY above), or whenever the lane marker binds this root;
+# outside a lane a target with none, or with the key set
 # empty, has no check. A check whose program is not installed where it runs is
 # unavailable, not refused, and skips the target before anything runs: a
 # missing optional integration is no reading of the account, and never admits
@@ -1471,12 +1494,30 @@ ROOM_ENV=""
 ROOM_NOTE=""
 ROOM_PACED=6
 target_room() {
-  local t="$1" var from cmd="" model harness out rc=0 line shown="" again=""
+  local t="$1" var from cmd="" model harness out rc=0 line shown="" again="" lane=false lane_rc=0 account_var=""
   ROOM_ENV=""
   ROOM_NOTE=""
   var="$(target_var "$t" ROOM_CMD)"
   from="$var"
-  if [[ -n "${!var+x}" ]]; then
+  case "$(harness_model "$t")" in
+    claude|codex)
+      lane_pick_required || lane_rc=$?
+      if [[ "$lane_rc" -eq 2 ]]; then
+        skip_target "$t" "room check unavailable — lane marker unreadable"
+        return 1
+      elif [[ "$lane_rc" -eq 0 ]]; then
+        lane=true
+        if ! stock_harness "$t" >/dev/null; then
+          skip_target "$t" "room check unavailable — a lane requires the built-in command for a picked account"
+          return 1
+        fi
+        if [[ -z "$PROJECT_ROOT" || -z "${AGENT_RUNTIME_ACCOUNT_DIRS:-}" ]]; then
+          skip_target "$t" "room check unavailable — lane account pick requires a project install and AGENT_RUNTIME_ACCOUNT_DIRS"
+          return 1
+        fi
+      fi ;;
+  esac
+  if ! $lane && [[ -n "${!var+x}" ]]; then
     cmd="${!var}"
     expand_class_args cmd || {
       skip_target "$t" "$(class_resolution_reason "$?" room) — check $var"
@@ -1493,16 +1534,20 @@ target_room() {
       skip_target "$t" "room check unavailable — $from runs agent-runtime from the project root this install is in, and it is in none: $cmd"
       return 1
     fi
-  elif harness=$(stock_harness "$t") && [[ -n "$PROJECT_ROOT" && -e "$PROJECT_ROOT/$ORCH_ENTRY" && -n "${AGENT_RUNTIME_ACCOUNT_DIRS:-}" ]]; then
+  elif harness=$(stock_harness "$t") && { $lane || [[ -n "$PROJECT_ROOT" && -e "$PROJECT_ROOT/$ORCH_ENTRY" && -n "${AGENT_RUNTIME_ACCOUNT_DIRS:-}" ]]; }; then
     resolve_stock_model "$harness"
     # The pick for the model resolve_stock_model gave the command. A Codex
     # review spends the account's own limit beside its model's window, so
     # --binding-floor holds that limit to the same bound and the fuller of
     # the two decides.
     case "$harness" in
-      claude) cmd="$STOCK_ROOM_PICK --harness claude${STOCK_CLAUDE_MODEL:+ --native-model $STOCK_CLAUDE_MODEL}" ;;
-      codex) cmd="$STOCK_ROOM_PICK --harness codex${STOCK_CODEX_MODEL:+ --native-model $STOCK_CODEX_MODEL} --binding-floor" ;;
+      claude) model="$STOCK_CLAUDE_MODEL"; account_var=CLAUDE_CONFIG_DIR; cmd="$STOCK_ROOM_PICK --harness claude${model:+ --native-model $model}" ;;
+      codex) model="$STOCK_CODEX_MODEL"; account_var=CODEX_HOME; cmd="$STOCK_ROOM_PICK --harness codex${model:+ --native-model $model} --binding-floor" ;;
     esac
+    if $lane && [[ -z "$model" ]]; then
+      skip_target "$t" "room check unavailable — lane account pick requires a resolved model"
+      return 1
+    fi
     from="the default $var"
     again=": $cmd"
   fi
@@ -1526,6 +1571,10 @@ target_room() {
     ROOM_ENV="$ROOM_ENV$line"$'\n'
     shown="${shown:+$shown }$line"
   done <<<"$out"
+  if $lane && [[ "$out" != "$account_var="?* ]]; then
+    skip_target "$t" "room check refused — lane account pick returned no $account_var directory"
+    return 1
+  fi
   if [[ "$rc" -eq "$ROOM_PACED" ]]; then
     ROOM_NOTE="→ room: $t runs paced by $from${shown:+; runs under $shown}"
   else
@@ -3355,7 +3404,7 @@ REFUSAL_PATTERNS=(
 # and its answer is a first response: the primary call's and a fall-through
 # target's alike pass gate_first_response before either becomes the response.
 collect_response() {
-  local invocation_prompt="$1" attempt_started attempt_finished attempt_seconds pattern refusal_rc answer_json attempt_account assignment harness
+  local invocation_prompt="$1" attempt_started attempt_finished attempt_seconds pattern refusal_rc answer_json attempt_account assignment harness attempt_model account_var
   while :; do
     EXIT_CODE=0
     if harness=$(stock_harness "$TARGET_CLI"); then resolve_stock_model "$harness"; fi
@@ -3388,19 +3437,27 @@ collect_response() {
     # Fleet acceptance reads the account from real attempt records. Use the
     # launch prefix already selected, never the room check's other env values.
     attempt_account=""
-    [[ "$TARGET_CLI" != claude ]] || attempt_account="${CLAUDE_CONFIG_DIR:-}"
+    attempt_model="" account_var=CLAUDE_CONFIG_DIR
+    case "$(harness_model "$TARGET_CLI")" in
+      claude) attempt_account="${CLAUDE_CONFIG_DIR:-}" ;;
+      codex) account_var=CODEX_HOME ;;
+    esac
+    case "$harness" in
+      claude) attempt_model="$STOCK_CLAUDE_MODEL" ;;
+      codex) attempt_model="$STOCK_CODEX_MODEL" ;;
+    esac
     while IFS= read -r assignment; do
-      case "$assignment" in
-        CLAUDE_CONFIG_DIR=*) attempt_account="${assignment#*=}" ;;
-      esac
+      [[ "$assignment" == "$account_var="* ]] || continue
+      attempt_account="${assignment#*=}"
     done <<<"$TARGET_CLI_ENV"
     attempt_account="${attempt_account%/}"
     attempt_account="${attempt_account##*/}"
     ATTEMPTS_JSON=$(jq -cn --argjson prev "$ATTEMPTS_JSON" --arg name "$TARGET_CLI" \
       --arg cause "$attempt_cause" --argjson seconds "$attempt_seconds" \
-      --arg account "$attempt_account" \
+      --arg account "$attempt_account" --arg model "$attempt_model" \
       '$prev + [{name: $name, cause: $cause, seconds: $seconds}
-        + (if $account == "" then {} else {account: $account} end)]')
+        + (if $account == "" then {} else {account: $account} end)
+        + (if $model == "" then {} else {model: $model} end)]')
     echo "second-opinion: attempt name=$TARGET_CLI cause=$attempt_cause seconds=$attempt_seconds" >&2
     [[ $EXIT_CODE -ne 0 ]] || break
     # Keep the failed command's text visible before RESULT is overwritten.

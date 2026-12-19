@@ -150,6 +150,40 @@ the stock Pi Copilot pick carries the same 100 percent bound|models:claude+pi-co
 
 run_table "stock claude and codex room checks" "$STOCK_DEFAULTS" "$STOCK_ROWS" stock_cli_state
 
+echo "=== picked lane attempt identity ==="
+while IFS='|' read -r reviewer current account_var model flag; do
+  # shellcheck disable=SC2086 # STOCK_DEFAULTS is a word list
+  build "lane-$reviewer" $STOCK_DEFAULTS "current:$current"
+  mkdir -p "$PROJ/.git/lane-mail" "$ROW/.picked-$reviewer"
+  printf '%s\n' "$PROJ" >"$PROJ/.git/lane-mail/ken-1"
+  # The lane must use the stock pick even when its room setting is empty.
+  W_ENV+=("$(so_var "$reviewer" ROOM_CMD)=" "AGENT_RUNTIME_ACCOUNT_DIRS=$ROW/.picked-$reviewer")
+  cat >"$PROJ/.agents/skills/agent-runtime/scripts/agent-runtime" <<SH
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$ROW/runtime-argv"
+printf '%s=%s\n' "$account_var" "$ROW/.picked-$reviewer"
+SH
+  cat >"$ROW/bin/$reviewer" <<SH
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >"$ROW/argv-$reviewer"
+printf '%s\n' "\${$account_var:-}" >"$ROW/actual-account"
+exec "$ROW/bin/lane-$reviewer" "\$@"
+SH
+  chmod +x "$ROW/bin/$reviewer"
+  got="$(run review)"
+  assert_eq "${got%% *}" rc=0 "$reviewer: review completes"
+  pick="$CLAUDE_PICK"
+  [[ "$reviewer" != codex ]] || pick="$CODEX_PICK"
+  assert_eq "$(cat "$ROW/runtime-argv")" "$pick" "$reviewer: picker judges the review model"
+  assert_eq "$(cat "$ROW/actual-account")" "$ROW/.picked-$reviewer" "$reviewer: CLI runs on the picked directory"
+  assert_eq "$(sed -n "/^$flag\$/{n;p;}" "$ROW/argv-$reviewer")" "$model" "$reviewer: CLI runs the picked model"
+  assert_eq "$(jq -r '.qa_metadata.attempts[] | [.name,.account,.model] | join(":")' "$ROW/out/out.json")" \
+    "$reviewer:.picked-$reviewer:$model" "$reviewer: attempt identifies the picked account and exact model"
+done <<'ROWS'
+claude|codex|CLAUDE_CONFIG_DIR|opus|--model
+codex|claude|CODEX_HOME|gpt-6.2-sol|-m
+ROWS
+
 # Must-fail control: with the built-in check's branch cut in a disposable copy,
 # the first stock row's codex runs on no picked account.
 # shellcheck disable=SC2086 # STOCK_DEFAULTS is a word list
