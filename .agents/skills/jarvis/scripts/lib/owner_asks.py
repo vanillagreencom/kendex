@@ -2011,12 +2011,22 @@ def fit(value, limit):
     return value if len(value) <= limit else value[:limit - 1].rstrip() + "…"
 
 
-def issue_preview(text, evidence):
-    question = " ".join(text.split())
-    title, *remaining = re.split(r"(?<=[.!?])\s+", question, maxsplit=1)
-    rest = remaining[0] if remaining else ""
-    summary = "Required evidence: " + " ".join(evidence.split()) if evidence else rest
-    return fit(title, 160), fit(summary, 220)
+def ask_readings(mailboxes):
+    # One jq process for the collection, using the installed mailbox package.
+    asks = [ask for mailbox in mailboxes for ask in mailbox["asks"]]
+    if not asks:
+        return iter(())
+    formatter = Path(__file__).resolve().parents[3] / "mailbox/scripts/lib"
+    try:
+        result = subprocess.run(["jq", "-ce", "-L", str(formatter),
+                                 'include "owner-ask-text"; map(owner_ask_text((.projection.binding.url // "") != ""))'],
+                                input=encoded(asks), text=True, capture_output=True, check=True, timeout=RENDER_SECONDS)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Unavailable("The mailbox owner-ask formatter could not read the request text.") from error
+    readings = json.loads(result.stdout)
+    if len(readings) != len(asks):
+        raise Unavailable("The mailbox owner-ask formatter omitted a request.")
+    return iter(readings)
 
 
 def ask_identity(destination, root, ask):
@@ -2087,9 +2097,11 @@ def source_rows(source, names=None):
     # A copy in the home's own mailbox asks the original's question, so it
     # names the original's asker while that original is in the read.
     names = asker_names(source) if names is None else names
+    readings = ask_readings(source["mailboxes"])
     for mailbox in source["mailboxes"]:
         destination, root = mailbox["destination"], mailbox["root"]
         for ask in mailbox["asks"]:
+            reading = next(readings)
             presentation = ask.get("presentation") or {}
             projection = ask.get("projection") or {}
             issue_url = (projection.get("binding") or {}).get("url")
@@ -2107,9 +2119,7 @@ def source_rows(source, names=None):
                 continue
             route = {"source": "mailbox", "destination": destination, "root": root, "ask": ask["id"]}
             ask_type = ask.get("ask_type", "decision")
-            title = (ask.get("do") or ask["text"]) if ask_type == "task" else ask["text"]
-            evidence = ask.get("evidence") if ask_type == "task" else None
-            what = title + ("\n\nRequired evidence: " + evidence if evidence else "")
+            what = reading["body"]
             if not mailbox.get("own"):
                 name = names[encoded(identity)]
             elif isinstance(ask.get("source_ref"), str):
@@ -2127,9 +2137,8 @@ def source_rows(source, names=None):
             if links:
                 row["links"] = links
             row["askType"] = ask_type
-            if issue_url and not reserved:
-                row["title"], row["summary"] = issue_preview(title, evidence)
-                row["what"] = "\n".join(part for part in (row["title"], row["summary"]) if part)
+            if issue_url:
+                row["title"], row["summary"] = reading["title"], what
             cause = (ask.get("clarification") or {}).get("cause")
             if cause == "closed-without-answer":
                 row["statusText"] = "Please say what you decided or did."
@@ -2167,6 +2176,8 @@ def answered_question(row):
     """What an answered row keeps of the row its question was asked in."""
     question = {key: row[key] for key in ANSWERED_FIELDS if key in row}
     question["what"] = fit(question["what"], ANSWER_CHARS)
+    if "summary" in question:
+        question["summary"] = fit(question["summary"], ANSWER_CHARS)
     return question
 
 
@@ -2442,7 +2453,9 @@ class OwnerAsks:
             if not fits(page) and row.get("links"):
                 # A confirmed conversation carries the full request when
                 # even the compact row has room only for a preview.
-                page = fit_text(page, row["what"], lambda row, text: dict(row, what=text)) or page
+                def shorten(row, text):
+                    return dict(row, what=text, **({"summary": text} if "summary" in row else {}))
+                page = fit_text(page, row["what"], shorten) or page
             if fits(page):
                 end = offset + 1
         if end == offset and offset < len(selected) or not fits(page):

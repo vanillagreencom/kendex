@@ -290,7 +290,7 @@ class OwnerAsksContract(unittest.TestCase):
         moved, = self.page()["rows"]
         self.assertEqual(moved["id"], registered["id"])
         self.assertEqual((moved["title"], moved["summary"], moved["askType"]),
-                         ("Read the monitor test.", "Required evidence: The current display status.", "task"))
+                         ("Read the monitor test.", "Read the monitor test.\n\nMailbox question\n\nCompletion evidence: The current display status.", "task"))
 
     def test_owner_ask_page_shows_the_reply_requested_in_slack(self):
         self.source.data = data = mailbox_projection(str(self.home))
@@ -394,6 +394,25 @@ class OwnerAsksContract(unittest.TestCase):
         oversized.pop("projection")
         with self.assertRaises(owner_asks.Unavailable):
             self.page()
+
+    def test_bound_task_page_and_answer_history_bound_the_rendered_body(self):
+        self.source.data = projection(str(self.home))
+        ask, = self.source.data["mailboxes"][0]["asks"]
+        detail = "四" * owner_asks.PAGE_BYTES
+        ask.update(ask_type="task", do="Read the monitor.", text=detail, evidence="Display status.")
+        row, = self.page()["rows"]
+        full_body = "Read the monitor.\n\n" + detail + "\n\nCompletion evidence: Display status."
+        self.assertEqual(row["title"], "Read the monitor.")
+        self.assertEqual(row["summary"], row["what"])
+        self.assertTrue(row["summary"].endswith("…") and full_body.startswith(row["summary"][:-1]))
+        self.assertLessEqual(len(owner_asks.encoded(self.page()).encode()) + 1, owner_asks.PAGE_BYTES)
+        with self.owner.session.locked():
+            rendered, = self.owner.render(self.owner.read())["rows"]
+        self.assertEqual((rendered["question"], rendered["summary"]), (row["title"], row["summary"]))
+        self.assertEqual(self.act("done", row, "long-task", text="Monitor read.")["kind"], "accepted")
+        answered, = self.page("answered")["rows"]
+        self.assertEqual(answered["what"], answered["summary"])
+        self.assertLessEqual(len(answered["summary"]), owner_asks.ANSWER_CHARS)
 
     def test_render_refuses_mixed_views_when_later_expires_between_pages(self):
         expires = self.now + 60
@@ -1336,6 +1355,8 @@ class PublicOwnerAsks(MailWorld):
                     if linked:
                         self.assertEqual(row["links"], expected_links)
                         self.assertTrue(row["what"].endswith("…") and question.startswith(row["what"][:-1]))
+                        self.assertEqual(row["summary"], row["what"])
+                        self.assertEqual(row["title"], question[:254] + "…")
                         original = next(entry for entry in self.box(self.home, "to-overseer") if entry["id"] == ask)
                         self.assertEqual(original["text"], question)
                     else:
@@ -1363,6 +1384,8 @@ class PublicOwnerAsks(MailWorld):
                     rendered, = document["rows"]
                     if linked:
                         self.assertEqual(rendered["links"], expected_links)
+                        self.assertEqual(rendered["summary"], row["summary"])
+                        self.assertEqual(rendered["question"], row["title"])
                     else:
                         self.assertNotIn("links", rendered)
                     # An answer leaves the near-limit row on the list: the
@@ -1612,6 +1635,9 @@ class PublicOwnerAsks(MailWorld):
                           "--thread-url", url, "--thread-ts", stamp], self.home).check_returncode()
             posts.append({"t": "out", "id": ask, "kind": "ask", "state": "open", "at": "2026-11-01T02:00:00Z",
                           "thread": stamp, "presenter": presenter, "channel": channel, "permalink": url})
+            if kind == "fleet-approval":
+                envelope = next(row for row in self.box(self.home, "to-overseer") if row["id"] == ask)
+                question += "\n\nDeadline: " + envelope["deadline"]
             expected[question] = (ask, kind, {"label": "Slack thread", "url": url}, status, answer)
         (relay / "journal.jsonl").write_text("".join(json.dumps(post) + "\n" for post in posts))
 
@@ -1653,6 +1679,61 @@ class PublicOwnerAsks(MailWorld):
         self.assertEqual({row["re"]: row["text"] for row in self.box(self.home, "to-lane") if row["kind"] == "answer"},
                          {ask: answer for ask, _, _, _, answer in expected.values()})
 
+    def test_render_matches_actual_linear_projection_and_deadline_semantics(self):
+        draft = self.root / "approval.json"
+        draft.write_text(json.dumps({"medium": "email", "recipient": "owner@example.test", "text": "Approved wording."}))
+        cases = [
+            ("Read the monitor.", "Look at the display.\nReport its status.",
+             ["--ask-type", "task", "--do", "Read the monitor.", "--evidence", "The display status."], False),
+            ("Which archive?", "Which archive?\nBoth are available.",
+             ["--options", "A,B", "--recommend", "A", "--effect", "none"], True),
+            ("Approve deletion?", "Approve deletion?", ["--options", "yes,no", "--reserved"], False),
+            ("Send this draft?", "Send this draft?", ["--draft", draft], True),
+        ]
+        ids = [self.mail(self.home, "ask", text, "--to", "owner", *flags) for _, text, flags, _ in cases]
+        self.env.update(OWNER_ASK_FIXTURE=str(self.root / "projection.db"), LINEAR_API_KEY_OVERRIDE="fixture",
+                        LINEAR_OWNER_ASK_TEAM="11111111-1111-4111-a111-111111111111",
+                        LINEAR_OWNER_ASK_PROJECT="22222222-2222-4222-a222-222222222222",
+                        ORCH_OWNER_EMAIL="owner@example.test", LINEAR_APP_TOKEN="", LINEAR_CLIENT_ID="", LINEAR_CLIENT_SECRET="")
+        fixture = REPO / "skills/linear/tests/lib/owner-ask-fixture.py"
+        self.executable("curl", fixture.read_text())
+        self.command([sys.executable, fixture, "init"], self.home).check_returncode()
+        adapter = LIB.parents[2] / "linear/scripts/linear.sh"
+        asks = {record["id"]: record for record in self.box(self.home, "to-overseer") if record["kind"] == "ask"}
+        expected = {}
+
+        def linear(action, request):
+            result = subprocess.run([BASH, adapter, "owner-ask", action], cwd=self.home, env=self.env,
+                                    input=json.dumps(request), text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        for ask_id, (title, text, _, shows_deadline) in zip(ids, cases):
+            ask = asks[ask_id]
+            request = dict(ask, reference="fixture source")
+            reservation = linear("reserve", request)
+            binding = linear("project", dict(request, **reservation))
+            result = self.command([sys.executable, fixture, "issue", binding["issue_id"]], self.home)
+            result.check_returncode()
+            issue = json.loads(result.stdout)
+            self.project_owner_ask(self.home, ask_id, issue=binding["issue_id"], url=binding["url"])
+            self.assertEqual(issue["title"], title)
+            footer = f"Source reference: fixture source\n\n`kendex-owner-ask: {binding['issue_id']}`"
+            self.assertTrue(issue["description"].endswith("\n\n" + footer))
+            body = issue["description"].removesuffix("\n\n" + footer)
+            self.assertIn(text, body)
+            self.assertEqual("Deadline: " + ask["deadline"] in body, shows_deadline)
+            if ask.get("draft"):
+                self.assertIn("Recommendation: deny", body)
+            if ask.get("ask_type") == "task":
+                self.assertIn("Completion evidence: The display status.", body)
+            expected[title] = body
+
+        result, document = self.run_cli("render")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({row["question"]: row["summary"] for row in document["rows"]}, expected)
+        self.assertEqual({record["id"]: record for record in self.box(self.home, "to-overseer") if record["kind"] == "ask"}, asks)
+
     def test_render_lists_confirmed_thread_and_bound_issue_for_overseer_ask(self):
         origin, ask, presenter = self.owner_presentation(stable=True)
         issue_url = self.project_owner_ask(origin, ask, issue="fixture-overseer-issue",
@@ -1689,7 +1770,9 @@ class PublicOwnerAsks(MailWorld):
                           "thread": stamp, "presenter": actor, "channel": channel, "permalink": url})
             links.append({"kind": "slack", "label": "Slack thread", "url": url})
         (relay / "journal.jsonl").write_text("".join(json.dumps(post) + "\n" for post in posts))
-        expected = {"Which option?": [links[0], issue], "Thread only": [links[1]],
+        thread_ask = next(row for row in self.box(self.home, "to-overseer") if row["id"] == only_thread)
+        thread_question = "Thread only\n\nDeadline: " + thread_ask["deadline"]
+        expected = {"Which option?": [links[0], issue], thread_question: [links[1]],
                     "Issue only": [dict(issue, url=only_issue_url)],
                     "Both unreserved": [links[2], dict(issue, url=both_issue_url)]}
         result, rendered = self.run_cli("render")
@@ -1700,7 +1783,7 @@ class PublicOwnerAsks(MailWorld):
         self.assertEqual({row["question"]: row["link"] for row in rendered["rows"]}, legacy)
         result, page = self.run_cli()
         self.assertEqual(result.returncode, 0, result.stderr)
-        row = next(row for row in page["rows"] if row["what"] == "Which option?")
+        row = next(row for row in page["rows"] if row.get("title") == "Which option?")
         result, receipt = self.act_cli("reply", row, "both-links", text="Use A")
         self.assertEqual((result.returncode, receipt["kind"]), (0, "accepted"), result.stderr)
         result, page = self.run_cli(view="answered")
@@ -2889,7 +2972,9 @@ fi
         # names an ask that may have closed, so it reads the outward box whole.
         page = read("list", [f"answers {outward} whole"])
         self.assertEqual(page.get("unread", []), [])
-        self.assertCountEqual([row["what"] for row in page["rows"]], ["Which option?", "May the second change ship?"])
+        deadline = next(row["deadline"] for row in self.box(origin, "to-overseer") if row["id"] == later)
+        self.assertCountEqual([row["what"] for row in page["rows"]],
+                              ["Which option?", "May the second change ship?\n\nDeadline: " + deadline])
         # The next list resumes both boxes. The Slack thread's answer, now
         # behind the cursor, stays answered.
         event_log.write_text("")

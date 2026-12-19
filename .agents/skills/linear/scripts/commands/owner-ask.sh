@@ -126,26 +126,19 @@ read_projection() {
 }
 
 draft_issue() {
-    local env="$1"
-    jq -ces --arg key "$key" --arg marker "$OWNER_ASK_MARKER" '
-      def present: strings | gsub("^\\s+|\\s+$"; "") | select(length > 0);
+    local env="$1" formatter="$SCRIPT_DIR/../../../mailbox/scripts/lib"
+    [[ -r "$formatter/owner-ask-text.jq" ]] || { refuse owner-ask-formatter-unavailable; return 1; }
+    jq -ces -L "$formatter" --arg key "$key" --arg marker "$OWNER_ASK_MARKER" '
+      include "owner-ask-text";
       .[1] as $env | .[0]
-      | select(.ask_type == "decision" or .ask_type == "task")
-      | ((if .ask_type == "task" then .do else (.text | strings | split("\n")[0]) end) | present) as $question
-      | (.text | present) as $text
-      | select(.ask_type != "task" or (.evidence | present | length) > 0)
-      | {id: $key, title: (($question | gsub("\\s+"; " ")) | if length > 255 then .[:254] + "…" else . end),
+      | owner_ask_text(true) as $reading
+      | {input: {id: $key, title: $reading.title,
          teamId: $env.team_id, assigneeId: $env.owner_id, projectId: $env.project_id, stateId: $env.open_state_id,
          description: ([
-           ($marker + $key + " -->"),
-           (if .ask_type == "task" then (if $text == $question or ($text | split("\n")[0] | sub("\r\\z"; "")) == $question then $text else $question + "\n\n" + $text end)
-               + "\n\nCompletion evidence: " + .evidence else $text end),
-           ((.options // []) | map(present) | select(length > 0) | "Options\n\n" + (map("- " + .) | join("\n"))),
-           (.recommend | present | "Recommendation: " + .),
-           (.deadline | present | "Deadline: " + .),
-           (.reference | present | "Source reference: " + .)
-         ] | join("\n\n"))}
-      | {input: .}' <<<"$request"$'\n'"$env" || refuse invalid-ask-text
+           $reading.body,
+           (.reference | ask_present | "Source reference: " + .),
+           ("`" + $marker + $key + "`")
+         ] | join("\n\n"))}}' <<<"$request"$'\n'"$env" || refuse invalid-ask-text
 }
 
 read_waiting() {

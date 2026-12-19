@@ -5,7 +5,7 @@
 # skills/jarvis/tests/mail_world.py, skills/jarvis/tests/fixtures/runtime_cache.py,
 # skills/mailbox/scripts/, skills/mailbox/tests/lib/owner-tracker.py, skills/orch/scripts/,
 # skills/orch/runtime/, skills/agent-runtime/scripts/, skills/agent-runtime/runtime/,
-# skills/linear/scripts/, skills/slack/scripts/.
+# skills/linear/scripts/, skills/linear/tests/lib/owner-ask-fixture.py, skills/slack/scripts/.
 set -euo pipefail
 ROOT="$(cd -- "${BASH_SOURCE[0]%/*}/../../.." && pwd -P)"
 export JARVIS_TEST_BASH="$BASH"
