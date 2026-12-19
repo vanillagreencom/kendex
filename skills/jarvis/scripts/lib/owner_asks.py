@@ -2334,14 +2334,16 @@ class OwnerAsks:
         return None
 
     def collection(self, state):
-        """The last published collection while it is young enough, else a new one.
+        """The last complete collection while it is young enough, else a new one.
 
         Every caller holds the home's lock, so a first page that waits on a
-        running collection takes its result here. A change record that moved
-        after a collection began ends that collection's window."""
+        running complete collection takes its result here. A change record that moved
+        after a collection began ends that collection's window. A partial collection
+        requires a fresh read of the registered sources to establish membership."""
         saved = self.saved(state, "partialCollection") or self.saved(state)
         changes = self.changes()
-        if (saved is not None and 0 <= self.clock() - saved["at"] < COLLECTION_SECONDS
+        if (saved is not None and not saved["source"].get("failedDestinations")
+                and 0 <= self.clock() - saved["at"] < COLLECTION_SECONDS
                 and changes is not CHANGES_UNREAD and saved.get("changes") == changes):
             return saved
         source = self.sources.collect(state["requests"].values(), partial=True, answers=True)
