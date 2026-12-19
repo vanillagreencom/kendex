@@ -686,20 +686,7 @@ pub fn close_lane(
         let mut notes = Vec::new();
         let host_absent =
             lane.status == LaneStatus::Stopped && close.stopped_mail(&ground, &mut notes)?;
-        let cycle_owed = members.cycle.is_none()
-            && !members
-                .disposed
-                .as_ref()
-                .is_some_and(|disposed| disposed.of.record());
-        let landing = if members.checklist_pending == Some(true)
-            || members.box_gap.is_some()
-            || r.landing.is_some()
-            || cycle_owed && close.landing_delivery().is_some()
-        {
-            close.landing(&ground, host_absent, Some(&members))?
-        } else {
-            Landing::default()
-        };
+        let landing = close.landing(&ground, host_absent, Some(&members))?;
         let mut closed = close.persist_with_retry(ground, landing, Some(intent.id.clone()))?;
         closed.notes.splice(0..0, notes);
         return Ok(closed);
@@ -1605,6 +1592,23 @@ impl Close<'_> {
         host_absent: bool,
         held: Option<&state::LaneMembers>,
     ) -> Result<Landing> {
+        if let Some(members) = held {
+            let cycle_owed = members.cycle.is_none()
+                && !members
+                    .disposed
+                    .as_ref()
+                    .is_some_and(|disposed| disposed.of.record());
+            let work_owed = members.checklist_pending == Some(true)
+                || members.box_gap.is_some()
+                || self.r.landing.is_some()
+                || cycle_owed && self.landing_delivery().is_some();
+            if !work_owed {
+                // The prior attempt settled its checklist and cycle, but the
+                // merged PR body may have changed while the close was held.
+                self.require_terminal_consumer_notices(ground)?;
+                return Ok(Landing::default());
+            }
+        }
         let disposal = self
             .r
             .landing
@@ -1801,17 +1805,7 @@ impl Close<'_> {
                 named: Some(true),
             }));
         }
-        if ends_lane
-            && !matches!(ground, Ground::DoneCleanup(_))
-            && let Some(proof) = self.delivery_proof.borrow().as_ref()
-        {
-            terminal_consumer_notices(
-                self.settings,
-                self.gh,
-                proof,
-                self.merge_repositories.is_some(),
-            )?;
-        }
+        self.require_terminal_consumer_notices(ground)?;
         if self.admits && delivery.is_some() {
             self.admit_before_checklist(ground, &landing, box_work.is_some())?;
         }
@@ -2196,6 +2190,24 @@ impl Close<'_> {
             .as_ref()
             .map_err(|cause| self.cycle_unrecorded(cause))?;
         Ok(state::DeliveryKey::cycle(&row.cycle, self.who.repo.as_deref()).as_ref() == Some(held))
+    }
+
+    fn require_terminal_consumer_notices(&self, ground: &Ground) -> Result<()> {
+        if !matches!(
+            ground,
+            Ground::Keep(_)
+                | Ground::DoneCleanup(_)
+                | Ground::Held(state::CloseGround::NoLanding { .. })
+        ) && let Some(proof) = self.delivery_proof.borrow().as_ref()
+        {
+            terminal_consumer_notices(
+                self.settings,
+                self.gh,
+                proof,
+                self.merge_repositories.is_some(),
+            )?;
+        }
+        Ok(())
     }
 
     fn landing_delivery(&self) -> Option<ops::Delivery> {
