@@ -1250,6 +1250,14 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
     );
     let since = lane.session_since.as_deref().and_then(clock::epoch_secs);
     let (stage, stage_start) = stage_fact(&doc, since);
+    let counts_cause = said.failed.or_else(|| match files {
+        Some(Files::Local | Files::Verb) => match &doc {
+            Reading::Gone => Some("state-absent".to_owned()),
+            Reading::Unreadable { cause } => Some((*cause).to_owned()),
+            Reading::Live(_) => None,
+        },
+        Some(Files::None) | None => None,
+    });
     let mut reply = json!({
         "item": lane.item,
         "window": observed.name,
@@ -1266,7 +1274,7 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
         "stage": stage,
         "stage_start": stage_start,
         "post_pr_stop": stop_fact(&doc, since),
-        "counts_cause": said.failed,
+        "counts_cause": counts_cause,
         "last_activity": last_activity,
     });
     let state = serde_json::to_value(&observed.state).unwrap_or_default();
@@ -4930,6 +4938,20 @@ pub struct Counters {
 }
 
 impl Counters {
+    /// Before the next landing writes its state, no review or fix stage stands.
+    pub(super) fn absent() -> Counters {
+        Counters {
+            review_rounds: "0".to_owned(),
+            review_rounds_with_findings: "0".to_owned(),
+            review_rounds_without_findings: "0".to_owned(),
+            review_round_coverage: "complete",
+            fix_receipts: "0".to_owned(),
+            validation_runs: "unread".to_owned(),
+            restacks: "0".to_owned(),
+            repeated_class_rounds: "unread".to_owned(),
+        }
+    }
+
     pub fn unread() -> Counters {
         let unread = || "unread".to_owned();
         Counters {
@@ -5096,8 +5118,8 @@ fn stop_fact(doc: &Reading<Document>, since: Option<u64>) -> Value {
 /// state directory its checkout names ([`lane_state_dir`]), or under the
 /// fleet's where the record names no worktree on this disk; the
 /// validation run index under the worktree; a state the lane has not
-/// written, or one that cannot be read, counts nothing, and a checkout
-/// whose files could not be read says so.
+/// written has zero review and fix counts; a checkout or state whose files
+/// could not be read has unread counts.
 fn lane_counters(
     lane: &Lane,
     state_dir: &Path,
@@ -5142,7 +5164,8 @@ fn lane_counters(
     let doc = item_doc(&state::item_path(&state_dir, &lane.item));
     let counters = match &doc {
         Reading::Live(doc) => counters_of(doc, runs).unwrap_or_else(Counters::unread),
-        Reading::Gone | Reading::Unreadable { .. } => Counters::unread(),
+        Reading::Gone => Counters::absent(),
+        Reading::Unreadable { .. } => Counters::unread(),
     };
     (counters, doc)
 }

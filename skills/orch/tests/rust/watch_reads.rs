@@ -11615,6 +11615,7 @@ fn lane_status_carries_the_lane_long_counts_read_from_the_items_state() {
     let server = support::Server::start(dir.path(), "fleet");
     let runner = support::Runner::new(&server, "stub-record");
     runner.init_fleet();
+    install_scripts(&runner);
     let pane = server.open_window("gh-2", dir.path(), "bash --norc --noprofile");
     let root = dir.path().join("worktree");
     std::fs::create_dir_all(root.join("tmp")).unwrap();
@@ -11630,10 +11631,25 @@ fn lane_status_carries_the_lane_long_counts_read_from_the_items_state() {
             "launch": {"pane": pane, "server": server.pid},
         })
     };
+    let disk = dir.path().join("disk");
+    let remote = disk.join("remote/KEN-4");
+    std::fs::create_dir_all(remote.join(".git")).unwrap();
+    std::fs::write(remote.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let provider = orch_package().join("tests/fixtures/lane-host");
     let mut fleet = runner.fleet();
-    fleet["lanes"] = json!([record("KEN-2", "gh-2"), record("KEN-3", "gh-3")]);
+    fleet["lanes"] = json!([
+        record("KEN-2", "gh-2"),
+        record("KEN-3", "gh-3"),
+        {"item": "KEN-4", "window": "fleet:gh-4", "harness": "codex", "host": provider,
+         "status": "running", "mail_root": "/remote/KEN-4"},
+    ]);
     runner.write_fleet(&fleet);
-    let status = |item: &str| reply(&runner.run(&["lane", "status", "--item", item]));
+    let log = dir.path().join("host.log");
+    let env = [
+        ("LANE_HOST_STUB_DIR", disk.to_str().unwrap()),
+        ("LANE_HOST_STUB_LOG", log.to_str().unwrap()),
+    ];
+    let status = |item: &str| reply(&runner.run_env(&["lane", "status", "--item", item], &env));
     let answer = status("KEN-2");
     assert_eq!(answer["result"]["state"], "exited", "{answer}");
     assert_eq!(answer["result"]["review_rounds"], "0", "{answer}");
@@ -11657,21 +11673,39 @@ fn lane_status_carries_the_lane_long_counts_read_from_the_items_state() {
         "{answer}"
     );
     assert_eq!(answer["result"]["counts_cause"], Value::Null, "{answer}");
-    // A lane that has written no state yet counts nothing, and says so.
-    let answer = status("KEN-3");
-    for key in [
-        "review_rounds",
-        "review_rounds_with_findings",
-        "review_rounds_without_findings",
-        "review_round_coverage",
-        "fix_receipts",
-        "validation_runs",
-        "restacks",
-        "repeated_class_rounds",
-    ] {
-        assert_eq!(answer["result"][key], "unread", "{key}: {answer}");
+    // Close-out between landings removes the item record; a corrupt record
+    // cannot prove those zero counts. Both lane readers keep that distinction.
+    for (item, checkout) in [("KEN-3", &root), ("KEN-4", &remote)] {
+        let path = support::item_record(&checkout.join("tmp"), item);
+        for (state, count, coverage, cause, stage) in [
+            (None, "0", "complete", "state-absent", "none"),
+            (Some("{"), "unread", "unread", "state-unreadable", "unread"),
+        ] {
+            if let Some(text) = state {
+                std::fs::write(&path, text).unwrap();
+            }
+            let answer = status(item);
+            for (key, want) in [
+                ("review_rounds", count),
+                ("review_rounds_with_findings", count),
+                ("review_rounds_without_findings", count),
+                ("review_round_coverage", coverage),
+                ("fix_receipts", count),
+                ("restacks", count),
+                ("validation_runs", "unread"),
+                ("repeated_class_rounds", "unread"),
+                ("stage", stage),
+            ] {
+                assert_eq!(answer["result"][key], want, "{item} {key}: {answer}");
+            }
+            assert!(
+                answer["result"]["counts_cause"]
+                    .as_str()
+                    .is_some_and(|value| value.ends_with(cause)),
+                "{item}: {answer}"
+            );
+        }
     }
-    assert_eq!(answer["result"]["stage"], "none", "{answer}");
 }
 
 /// The facts name the item's newest stage still open in the lane's current
@@ -11905,6 +11939,9 @@ fn lane_status_keeps_a_providers_running_answer_over_a_local_transport_shell() {
                 "{answer}"
             );
             assert_eq!(probes, 0, "{calls}");
+            assert_eq!(answer["result"]["review_rounds"], "unread", "{answer}");
+            assert_eq!(answer["result"]["counts_cause"], Value::Null, "{answer}");
+            assert!(!calls.contains("cat --item issue-2"), "{calls}");
         }
         assert!(!calls.contains("capture"), "{calls}");
     }
