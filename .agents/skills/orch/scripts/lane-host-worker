@@ -24,6 +24,8 @@ import time
 TASK_LIMIT = 1024 * 1024
 TASK_START_WAIT = 10
 STARTUP_REPLY_LIMIT = 8192
+# A first fetch transfers the complete repository over a worker's connection.
+BOOTSTRAP_FETCH_TIMEOUT = 600
 # agent-runtime's usage error, which prints no protocol reply.
 RUNTIME_USAGE_EXIT = 2
 TASK_STARTING = {"task-launching", "task"}
@@ -111,7 +113,7 @@ def installed_environment():
             "GIT_TERMINAL_PROMPT": "0"}
 
 
-def run(program, args, cwd, lease, failure, *, environment=None):
+def run(program, args, cwd, lease, failure, *, environment=None, timeout=30):
     try:
         words = [program, *args]
         with subprocess.Popen(words, cwd=cwd, env=environment or installed_environment(),
@@ -119,7 +121,7 @@ def run(program, args, cwd, lease, failure, *, environment=None):
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               start_new_session=True) as child:
             try:
-                output, diagnostic = child.communicate(timeout=30)
+                output, diagnostic = child.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 # The unreaped child owns this group ID. Signal the Git
                 # helper too, since it can inherit the provider lease.
@@ -1103,7 +1105,8 @@ class FleetGrant:
             fetch = run(environment["ORCH_LANE_GIT_DISPATCHER"], [
                 "-c", f"core.hooksPath={os.devnull}", "fetch", "--quiet", "--no-tags", "origin",
                 "+refs/heads/*:refs/remotes/origin/*",
-            ], checkout, lease, "bootstrap-fetch-failed", environment=environment)
+            ], checkout, lease, "bootstrap-fetch-failed", environment=environment,
+                timeout=BOOTSTRAP_FETCH_TIMEOUT)
             if fetch.returncode:
                 raise Refusal("bootstrap-fetch-failed", fleet_fetch_cause(fetch))
 
