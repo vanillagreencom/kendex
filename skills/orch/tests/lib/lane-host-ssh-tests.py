@@ -43,6 +43,52 @@ class WorkerNetworkTests(unittest.TestCase):
     def setUpClass(cls):
         cls.entry = runpy.run_path(str(PACKAGE / "scripts/lane-host-worker"))
 
+    def test_bootstrap_fetch_has_its_own_timeout(self):
+        repo = "owner/service"
+        grant = self.entry["FleetGrant"](SimpleNamespace(
+            fleet_export=Path("/fixture") / repo, fleet_publisher_uid=0,
+            github_kit=Path("/fixture/kit"), uid=1), repo)
+        environment = {"ORCH_LANE_GH_DISPATCHER": "gh", "ORCH_LANE_GIT_DISPATCHER": "git"}
+        probe = json.dumps({"status": "ok", "repositories": [repo], "total_count": 1}).encode()
+        scratch = Path.cwd() / "tmp"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            for bootstrap, elapsed, refused in [(True, 31, None), (False, 31, "short-failed"),
+                                                (True, 601, "bootstrap-fetch-failed")]:
+                with self.subTest(bootstrap=bootstrap, elapsed=elapsed):
+                    def launch(words, **kwargs):
+                        child = mock.MagicMock(pid=123, returncode=0)
+                        child.__enter__.return_value = child
+                        self.assertTrue(kwargs["start_new_session"])
+
+                        def communicate(*, timeout):
+                            if words[0] == "gh":
+                                self.assertEqual(timeout, 30)
+                                return probe, b""
+                            if not bootstrap:
+                                self.assertEqual(timeout, 30)
+                            if elapsed > timeout:
+                                raise subprocess.TimeoutExpired(words, timeout)
+                            return b"", b""
+
+                        child.communicate.side_effect = communicate
+                        return child
+
+                    with mock.patch.object(grant, "environment", return_value=environment), \
+                            mock.patch.object(subprocess, "Popen", side_effect=launch), \
+                            mock.patch.object(os, "killpg") as kill:
+                        operation = (lambda: grant.bootstrap(directory, None, directory)) if bootstrap else (
+                            lambda: self.entry["run"]("git", ["init"], directory, None, "short-failed"))
+                        if refused is None:
+                            operation()
+                            kill.assert_not_called()
+                        else:
+                            with self.assertRaises(self.entry["Refusal"]) as error:
+                                operation()
+                            self.assertEqual((error.exception.key, error.exception.cause),
+                                             (refused, "TimeoutExpired"))
+                            kill.assert_called_once_with(123, signal.SIGKILL)
+
     def test_failed_unit_admits_retry_only_after_its_old_work_is_gone(self):
         idle_unit = self.entry["idle_unit"]
         idle = {"Id": "test.service", "ActiveState": "failed", "SubState": "failed",
@@ -6482,23 +6528,19 @@ case "$sign_in" in *'"{token}"'*) ;; *) exit 45 ;; esac
     call("create", selected_export=sibling_export, refused="worker-github-export")
 
     control = Path(os.environ["FIXTURE_FLEET_CASE"])
-    for case, key, cause in (
-        ("extra-repository", "worker-github-probe", "repository-scope-mismatch"),
-        ("slow-fetch", "bootstrap-fetch-failed", "TimeoutExpired"),
-    ):
-        before = len(wire_since(0))
-        control.write_text(case)
-        try:
-            result = invoke(command("create", case))
-        finally:
-            control.unlink()
-        assert result.returncode == 1 and result.stderr.split()[1:] == [key, f"cause={cause}"], result
-        events = wire_since(before)
-        assert any(row["path"].startswith("/installation/repositories?") for row in events), events
-        assert any("service=git-upload-pack" in row["path"]
-                   for row in events) == (case == "slow-fetch"), events
-        assert call("status", "sibling", grant=False)["state"] == "absent"
-        assert call("close", case)["state"] == "closed"
+    before = len(wire_since(0))
+    control.write_text("extra-repository")
+    try:
+        result = invoke(command("create", "extra-repository"))
+    finally:
+        control.unlink()
+    assert result.returncode == 1 and result.stderr.split()[1:] == [
+        "worker-github-probe", "cause=repository-scope-mismatch"], result
+    events = wire_since(before)
+    assert any(row["path"].startswith("/installation/repositories?") for row in events), events
+    assert not any("service=git-upload-pack" in row["path"] for row in events), events
+    assert call("status", "sibling", grant=False)["state"] == "absent"
+    assert call("close", "extra-repository")["state"] == "closed"
 
     parent_seat = enroll("codex", "parent")
     sibling_seat = enroll("pi", "delegate")
