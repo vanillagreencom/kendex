@@ -24,7 +24,7 @@ The main reads the registered projects on its declared destinations from `kendex
 
 A registered folder that is not a git work tree, outside any repository or git metadata with no work tree, holds no mailbox and adds no asks. A repository git cannot read makes its destination unreadable.
 
-The main reads mailbox data as the destination's account using its own package code. Reads that keep cursors take pending asks and outward and inward events from one `owner-evidence` read under the mailbox pair lock. Other reads use `pending --to owner` for open asks and `events` for presentation receipts. A Linear issue link comes from the ask's confirmed projection receipt.
+The main reads mailbox data as the destination's account using its own package code. Reads that keep cursors take pending asks and outward and inward events from one `owner-evidence` read under the mailbox pair lock. Other reads use `pending --to owner` for open asks and `events` for presentation receipts. A Linear issue link comes from the origin mailbox's confirmed projection receipt, which `lane-mail` folds onto the ask, including reserved asks and completed issue bindings.
 
 Jarvis's own questions enter the page when sent. An overseer's question enters when it requires reserved owner approval, has a confirmed ask issue, or its origin records a presenter. A Reply or Done leaves the ask open in its mailbox. Once the asker resolves it there, the next complete read drops the row.
 
@@ -35,6 +35,10 @@ Jarvis verifies Slack approval links against the relay's ask or notice, presente
 `PAGE_ROW_FIELDS` in `scripts/lib/owner_asks.py` declares all page row fields. The same file sets the encoded byte bounds. A version-1 row may gain optional fields. Readers ignore unknown row fields. A change readers cannot ignore requires a higher `v`.
 
 A successful page contains `v`, `homeId`, `revision`, `observedAt`, `activeCount` and `snoozedCount`, `rows`, `nextCursor` and `complete`. A row's `askedBy.name` is `Jarvis` for an ask from the main's own home. For any other ask it is `<repository> overseer`, the repository being the last segment of its mailbox root, with each non-printable character shown as its Python escape, such as `\r`. The main keeps the first name it reads for an ask until the ask closes, including after its checkout moves. A home copy of an overseer's ask takes the original's name while the original is in the read. An ask with its own recorded origin uses that origin and the ask ID for its row identity. Older envelopes keep the identity based on destination, root and ask ID. A row that previews a confirmed ask issue links to that issue for the full request.
+
+`link` is the legacy conversation link. The optional `links` field lists the confirmed places for the question, including the Slack thread and Linear Owner Task issue when both exist. Each entry has `kind` (`slack`, `linear` or `other`), `label` and `url`. The labels are `Slack thread` and `Owner Task issue`. When `links` is absent, the question has no links.
+
+When a row cannot fit the page byte bound, the page shortens or omits its answer preview, then may omit the optional `askType` for a decision. An absent type means decision. If the row still cannot fit, a question with a confirmed conversation link keeps as much request text as fits, with an ellipsis. The linked conversation holds the full request. An unlinked question keeps its full request text. The page may omit the decision type to fit an unread-source count.
 
 On a request without a cursor, the main reads each destination in full unless its last collection is less than `COLLECTION_SECONDS`, 60 seconds, old and the [change record](#change-record) has not moved since that collection began. The rows and counts cover the mailboxes the main could read. A partial page adds bounded destination, step and cause summaries in `unread`. The page replaces summaries with an omitted-source count as needed to fit the byte limit. A full-length ask can leave too little space for even that count, in which case the page omits `unread`. Check `unread` before treating an empty page as an empty list. `list` and `render` report read failures in `owner-asks-failure` records on stderr. Continuation pages reuse the saved rows, revision, counts and source diagnostics. When every destination fails or a single row exceeds the page limit, the command returns a cause without counts.
 
@@ -68,7 +72,7 @@ The main's watch loop rewrites `owner-asks.changed` beside `owner-asks.json` ([h
 
 ## Slack rendering
 
-`render` walks the active and set-aside pages at one revision. It prints the reading time, counts and whole rows with the request preview, age, asker, conversation link and the status of the requested reply. A successful result begins with `kendex-owner-asks-v1` on its own line, followed by one JSON object for the Slack relay. A partial reading includes the page's `unread` summaries. A capture limit can omit whole rows while preserving their counts. The relay displays the cause from the [unavailable response](#receipts-and-later).
+`render` walks the active and set-aside pages at one revision. It prints the reading time, counts and whole rows with the request preview, age, asker, `link`, `links` and the status of the requested reply. A successful result begins with `kendex-owner-asks-v1` on its own line, followed by one JSON object for the Slack relay. A partial reading includes the page's `unread` summaries. A capture limit can omit whole rows while preserving their counts. The relay displays the cause from the [unavailable response](#receipts-and-later).
 
 ## Reply and Done
 
@@ -77,7 +81,7 @@ Reply and Done send an owner answer to the ask's original mailbox with `lane-mai
 An accepted Reply or Done replaces any snooze. The row then reads `checking` until the asker resolves the ask. A Later on an answered row snoozes it and keeps its answer, and the row reads `checking` again when the snooze ends.
 
 - `answer` holds the owner's text and `at`, the time the main accepted it. Done's text can be empty.
-- The row shortens text past `ANSWER_CHARS` in `scripts/lib/owner_asks.py`. Where the row still cannot fit a page whole, the page shortens the text further, or leaves `answer` out, and never trims the request text.
+- The row shortens text past `ANSWER_CHARS` in `scripts/lib/owner_asks.py`. Where the row still cannot fit a page whole, the page shortens the answer further or leaves `answer` out. If the row still cannot fit, a linked request may show a shortened preview with the full request at its conversation link. An unlinked request keeps its full text.
 - A later Reply or Done replaces the answer.
 - The main keeps the state and answer in its `owner-asks.json` record in its home runtime directory ([home layout](home-layout.md)), so both survive a reread and a restart.
 
@@ -89,7 +93,7 @@ A Slack reply in an already bound thread can arrive after closure. The mailbox i
 
 The `answered` view lists the questions the owner answered, newest answer first, in pages like the other views. `render` leaves it out.
 
-- A row keeps the `id`, `kind`, `what`, `askedBy`, `askedAt` and `link` its question showed while open, with `state` `answered`.
+- A row keeps the `id`, `kind`, `what`, `askedBy`, `askedAt`, `link` and any `links` its question showed while open, with `state` `answered`. Older saved answers retain their legacy link in the list when present and show its issue label as `Owner Task issue`.
 - Its `answer` holds the owner's `text`, `at`, when the answer landed, and `channel`.
 - The row shortens the question and the answer text past `ANSWER_CHARS`.
 

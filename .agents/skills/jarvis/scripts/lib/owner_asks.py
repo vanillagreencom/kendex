@@ -61,11 +61,12 @@ READ_TIMING_PREFIX = "owner-asks: read-timing="
 # Slack /asks and Home show what still waits on the owner.
 RENDER_VIEWS = ("active", "snoozed")
 PAGE_READING = ("revision", "observedAt", "activeCount", "snoozedCount")
+OWNER_TASK_ISSUE_LABEL = "Owner Task issue"
 PAGE_ROW_FIELDS = {
     "id": "Stable opaque identity",
     "revision": "Revision of the containing page",
     "kind": "jarvis-ask or fleet-approval",
-    "what": "Decision text or task action with any required evidence, shortened for an issue preview when present",
+    "what": "Decision text or task action with any required evidence, shortened for a linked request preview when needed",
     "askedBy": "Original author, with id and name. The name is '<repository> overseer' or 'Jarvis'",
     "askedAt": "Original request time",
     "link": "HTTP conversation link with label and url, or null",
@@ -74,7 +75,8 @@ PAGE_ROW_FIELDS = {
     "snoozedUntil": "Snooze time, or null. Not in the answered view",
     "actions": "Available actions with allowed and reason for each. Not in the answered view",
     # Optional row fields.
-    "askType": "decision or task. Older mailbox asks default to decision",
+    "links": "Nonempty list of HTTP conversation links with kind (slack, linear or other), label and url; absent means no links",
+    "askType": "decision or task; omitted decisions default to decision",
     "title": "Request preview title for an ask with a confirmed issue",
     "summary": "Request preview summary for an ask with a confirmed issue",
     "statusText": "Clarification, approval instructions or an unconfirmed link",
@@ -94,7 +96,7 @@ ANSWER_CHARS = 1000
 ANSWERED_ROWS = 100
 ANSWERED_SECONDS = 30 * 24 * 60 * 60
 # The question fields an answered row keeps from the row it was asked in.
-ANSWERED_FIELDS = ("id", "kind", "what", "askedBy", "askedAt", "link", "askType", "title", "summary")
+ANSWERED_FIELDS = ("id", "kind", "what", "askedBy", "askedAt", "link", "links", "askType", "title", "summary")
 # The delivery identity of an owner answer names its channel, except whether
 # a console answer came from the main or a satellite, which the main records
 # when it accepts the request. The console's answers carry this prefix
@@ -801,10 +803,13 @@ def rendered_row(row, observed):
         age = f"{minutes // 60}h ago"
     else:
         age = f"{minutes // (24 * 60)}d ago"
-    return {"question": row.get("title", row["what"]), "summary": row.get("summary", ""),
-            "age": age, "asker": row["askedBy"]["name"],
-            "link": row["link"], "status": row.get("statusText", ""),
-            "state": row["state"]}
+    rendered = {"question": row.get("title", row["what"]), "summary": row.get("summary", ""),
+                "age": age, "asker": row["askedBy"]["name"],
+                "link": row["link"], "status": row.get("statusText", ""),
+                "state": row["state"]}
+    if row.get("links"):
+        rendered["links"] = row["links"]
+    return rendered
 
 
 def digest(value):
@@ -1951,7 +1956,7 @@ def presentation_outcomes(ask, close, presentation, replacement_url=None, *, rep
     current = (ask.get("projection") or {}).get("binding") or {}
     posted = ((presentation["question"].get("projection") or {}).get("binding") or {}).get("url")
     if current.get("url") != posted and http(current.get("url")):
-        yield "issue", current["issue_id"], f"[Ask issue]({current['url']})"
+        yield "issue", current["issue_id"], f"[{OWNER_TASK_ISSUE_LABEL}]({current['url']})"
 
 
 def matching_thread(presentation, binding):
@@ -1984,6 +1989,22 @@ def presentation_links(mailboxes):
                 continue
             links[key] = binding["url"]
     return links
+
+
+def typed_link(link):
+    kind = {"Slack thread": "slack", OWNER_TASK_ISSUE_LABEL: "linear"}.get(link["label"], "other")
+    return dict(link, kind=kind)
+
+
+def restore_saved_links(row):
+    """Normalize links retained by older versions of the question reader."""
+    for link in [row["link"], *(row.get("links") or ())]:
+        if link and link["label"] == "Ask issue":
+            link["label"] = OWNER_TASK_ISSUE_LABEL
+    if not row.get("links"):
+        row.pop("links", None)
+        if row["link"]:
+            row["links"] = [typed_link(row["link"])]
 
 
 def fit(value, limit):
@@ -2080,7 +2101,7 @@ def source_rows(source, names=None):
                       or presented_threads.get((destination, root, ask["id"], presenter)))
             link = {"label": "Slack thread", "url": thread} if thread else None
             if not reserved and issue_url:
-                link = {"label": "Ask issue", "url": issue_url}
+                link = {"label": OWNER_TASK_ISSUE_LABEL, "url": issue_url}
             identity = ask_identity(destination, root, ask)
             if encoded(identity) in copied:
                 continue
@@ -2098,6 +2119,13 @@ def source_rows(source, names=None):
             add(identity, "fleet-approval" if ask.get("draft") else "jarvis-ask",
                 what, {"id": ask["from"], "name": name}, ask["at"], link, identity, route)
             row = rows[digest(identity)]
+            # lane-mail folds the confirmed owner-projection receipt onto the
+            # originating ask. Reserved approval keeps its Slack link even
+            # when that receipt names an issue (including a completed issue).
+            links = [typed_link({"label": label, "url": url})
+                     for label, url in (("Slack thread", thread), (OWNER_TASK_ISSUE_LABEL, issue_url)) if http(url)]
+            if links:
+                row["links"] = links
             row["askType"] = ask_type
             if issue_url and not reserved:
                 row["title"], row["summary"] = issue_preview(title, evidence)
@@ -2117,7 +2145,7 @@ def source_rows(source, names=None):
                 row["statusText"] = " ".join(filter(None, (row.get("statusText"), status)))
             elif "statusText" not in row:
                 if projection.get("cause"):
-                    row["statusText"] = "The ask issue is unconfirmed. " + str(projection["cause"])
+                    row["statusText"] = "The Owner Task issue is unconfirmed. " + str(projection["cause"])
                 elif presentation and not thread and not issue_url:
                     row["statusText"] = "The Slack thread is unconfirmed."
     return rows, routes
@@ -2174,6 +2202,8 @@ def keep_answers(state, found, now):
     none to match."""
     kept = state.get("answered", {})
     before = encoded(kept)
+    for record in kept.values():
+        restore_saved_links(record["row"])
     for key, delivery, row in found:
         held = kept.get(key)
         if held is None or (not (held["delivery"] and held["delivery"] == delivery)
@@ -2358,6 +2388,9 @@ class OwnerAsks:
                 raise Unavailable("The page cursor is stale or invalid; refresh from the first page.")
 
         selected = snapshot["rows"]
+        if cursor is not None:
+            for row in selected[offset:offset + PAGE_ROWS]:
+                restore_saved_links(row)
         failures = snapshot.get("readFailures", [])
 
         def result(end):
@@ -2370,38 +2403,59 @@ class OwnerAsks:
         def fits(page):
             return len(encoded(page).encode()) + 1 <= PAGE_BYTES
 
+        def compact_decision(page):
+            rows = page["rows"]
+            if len(rows) == 1 and rows[0].get("askType") == "decision":
+                return dict(page, rows=[{key: value for key, value in rows[0].items() if key != "askType"}])
+            return page
+
+        def fit_text(page, text, replace):
+            row, kept = page["rows"][0], None
+            low, high = 1, len(text) - 1
+            while low <= high:
+                limit = (low + high) // 2
+                candidate = dict(page, rows=[replace(row, fit(text, limit))])
+                if fits(candidate):
+                    kept, low = candidate, limit + 1
+                else:
+                    high = limit - 1
+            return kept
+
         end = min(offset + PAGE_ROWS, len(selected))
         page = result(end)
         while not fits(page) and end > offset:
             end -= 1
             page = result(end)
-        if end == offset < len(selected) and "answer" in selected[offset]:
-            # A row that cannot fit a page whole gives up its copy of the
-            # owner's answer, never its request text: the longest shortened
-            # copy that fits, else none.
-            row, kept = selected[offset], None
-            text = row["answer"]["text"]
-            low, high = 1, len(text) - 1
-            while low <= high:
-                limit = (low + high) // 2
-                selected[offset] = dict(row, answer=dict(row["answer"], text=fit(text, limit)))
-                if fits(result(offset + 1)):
-                    kept, low = selected[offset], limit + 1
-                else:
-                    high = limit - 1
-            selected[offset] = kept or {key: value for key, value in row.items() if key != "answer"}
-            if fits(result(offset + 1)):
+        if end == offset < len(selected):
+            # Give the full request and its links priority over the answer
+            # preview and the redundant default decision type.
+            page = result(offset + 1)
+            row = page["rows"][0]
+            if "answer" in row:
+                kept = fit_text(page, row["answer"]["text"],
+                                lambda row, text: dict(row, answer=dict(row["answer"], text=text)))
+                page = kept or dict(page, rows=[{key: value for key, value in row.items() if key != "answer"}])
+            if not fits(page):
+                page = compact_decision(page)
+            if not fits(page) and row.get("links"):
+                # A confirmed conversation carries the full request when
+                # even the compact row has room only for a preview.
+                page = fit_text(page, row["what"], lambda row, text: dict(row, what=text)) or page
+            if fits(page):
                 end = offset + 1
-                page = result(end)
         if end == offset and offset < len(selected) or not fits(page):
             raise Unavailable("An individual owner ask exceeds the page byte limit.")
         if failures:
             for limit in range(min(UNREAD_WARNINGS, len(failures)), -1, -1):
                 page["unread"] = unread_warnings(failures, limit)
-                if len(encoded(page).encode()) + 1 <= PAGE_BYTES:
+                if fits(page):
                     break
             else:
-                del page["unread"]
+                compact = compact_decision(page)
+                if fits(compact):
+                    page = compact
+                else:
+                    del page["unread"]
         if cursor is None:
             # A snapshot of the same revision holds the same rows, so one
             # this refresh would not save still serves a walk in progress.

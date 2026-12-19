@@ -169,6 +169,7 @@ class OwnerAsksContract(unittest.TestCase):
 
     def test_mailbox_ask_links_are_its_projected_issue_or_null(self):
         issue = "https://linear.app/example/issue/BRAD-1"
+        neighbour_issue = "https://linear.app/example/issue/BRAD-2"
         cases = [("bound", {"url": issue}, issue), ("unposted", None, None),
                  ("not-http", {"url": "javascript:alert(1)"}, owner_asks.Unavailable)]
         for name, link, expected in cases:
@@ -178,15 +179,53 @@ class OwnerAsksContract(unittest.TestCase):
                 mailbox = data["mailboxes"][0]
                 beside = dict(mailbox["asks"][0], id="beside-ask", text="Linked neighbour")
                 mailbox["asks"].append(beside)
-                beside["projection"] = {"binding": {"url": issue}}
+                beside["projection"] = {"binding": {"url": neighbour_issue}}
                 if link is not None:
                     mailbox["asks"][0]["projection"] = {"binding": link}
                 if expected is owner_asks.Unavailable:
                     with self.assertRaises(owner_asks.Unavailable):
                         self.page()
                     continue
-                links = {row["what"]: row["link"] and row["link"]["url"] for row in self.page()["rows"]}
-                self.assertEqual(links, {"Mailbox question": expected, "Linked neighbour": issue})
+                rows = {row["what"]: row for row in self.page()["rows"]}
+                for question, url in (("Mailbox question", expected), ("Linked neighbour", neighbour_issue)):
+                    self.assertEqual(rows[question]["link"] and rows[question]["link"]["url"], url)
+                    if url:
+                        self.assertEqual(rows[question]["links"], [{"kind": "linear", "label": "Owner Task issue", "url": url}])
+                    else:
+                        self.assertNotIn("links", rows[question])
+
+    def test_owner_task_issue_status_and_saved_answer_labels(self):
+        self.source.data = data = mailbox_projection(str(self.home))
+        ask = data["mailboxes"][0]["asks"][0]
+        ask["projection"] = {"binding": None, "cause": "fixture-unavailable"}
+        row, = self.page()["rows"]
+        self.assertEqual(row["statusText"], "The Owner Task issue is unconfirmed. fixture-unavailable")
+        self.assertNotIn("links", row)
+
+        url = "https://linear.app/example/issue/BRAD-1"
+        ask["projection"] = {"binding": {"url": url}}
+        self.now += owner_asks.COLLECTION_SECONDS
+        row, = self.page()["rows"]
+        self.assertEqual(self.act("reply", row, "old-label-answer", text="Proceed")["kind"], "accepted")
+        issue = {"label": "Owner Task issue", "url": url}
+        slack = {"kind": "slack", "label": "Slack thread", "url": "https://example.slack.com/archives/C123/p1000001"}
+        for old_links in (None, [slack, {"kind": "linear", "label": "Ask issue", "url": url}]):
+            with self.subTest(had_links=old_links is not None):
+                # Simulate retained answer records from before the link list
+                # and from the release that stored the old link label.
+                with self.owner.session.locked():
+                    state = self.owner.read()
+                    saved = state["answered"][row["id"]]["row"]
+                    saved["link"] = {"label": "Ask issue", "url": url}
+                    if old_links is None:
+                        saved.pop("links", None)
+                    else:
+                        saved["links"] = copy.deepcopy(old_links)
+                    self.owner.session.write(state)
+                answered, = self.page("answered")["rows"]
+                self.assertEqual(answered["link"], issue)
+                expected = [dict(issue, kind="linear")] if old_links is None else [slack, dict(issue, kind="linear")]
+                self.assertEqual(answered["links"], expected)
 
     def test_an_open_copy_in_the_home_mailbox_replaces_the_original_it_names(self):
         def ref(*parts):
@@ -292,20 +331,22 @@ class OwnerAsksContract(unittest.TestCase):
         changed = self.source.data["mailboxes"][0]["asks"].pop()
         ids = []
         pages = [first]
-        for _ in range(2):
+        while not pages[-1]["complete"] and len(pages) < 70:
             cursor = pages[-1]["nextCursor"]
             self.assertIsNotNone(cursor)
             pages.append(self.page(cursor=cursor, owner=self.new_owner()))
             self.assertNotEqual(pages[-1]["nextCursor"], cursor)
         self.assertEqual(self.source.collections, 1)
         for page in pages:
+            self.assertTrue(page["rows"])
             self.assertLessEqual(len(page["rows"]), 32)
             self.assertLessEqual(len(owner_asks.encoded(page).encode()) + 1, 16 * 1024)
             self.assertEqual(page["activeCount"], 70)
             self.assertEqual(page["revision"], first["revision"])
             self.assertEqual(page["observedAt"], first["observedAt"])
             ids.extend(row["id"] for row in page["rows"])
-        self.assertEqual([page["complete"] for page in pages], [False, False, True])
+        self.assertTrue(all(not page["complete"] for page in pages[:-1]))
+        self.assertTrue(pages[-1]["complete"])
         self.assertIsNone(pages[-1]["nextCursor"])
         self.assertEqual(len(ids), 70)
         self.assertEqual(len(set(ids)), 70)
@@ -318,7 +359,8 @@ class OwnerAsksContract(unittest.TestCase):
         self.now += owner_asks.COLLECTION_SECONDS
         refreshed = self.page()
         self.assertEqual(refreshed["revision"], first["revision"])
-        for cursor, expected in ((first["nextCursor"], pages[1]), (pages[1]["nextCursor"], pages[2])):
+        for previous, expected in zip(pages, pages[1:]):
+            cursor = previous["nextCursor"]
             continued = self.page(cursor=cursor, owner=self.new_owner())
             self.assertEqual(continued, dict(expected, observedAt=refreshed["observedAt"]))
         self.assertEqual(self.source.collections, 2)
@@ -329,7 +371,7 @@ class OwnerAsksContract(unittest.TestCase):
         self.assertEqual(other_view["activeCount"], 69)
         self.assertNotEqual(other_view["revision"], refreshed["revision"])
         self.assertEqual(self.source.collections, 3)
-        for stale in (refreshed["nextCursor"], pages[1]["nextCursor"]):
+        for stale in [page["nextCursor"] for page in pages[:-1]]:
             with self.assertRaises(owner_asks.Unavailable):
                 self.page(cursor=stale)
         self.assertEqual(self.source.collections, 3)
@@ -466,6 +508,9 @@ class OwnerAsksContract(unittest.TestCase):
 
     def test_partial_collection_warnings_survive_a_page_walk(self):
         self.source.data = projection(str(self.home), 40)
+        unlinked_ask = self.source.data["mailboxes"][0]["asks"][-1]
+        unlinked_ask.pop("projection")
+        unlinked_ask["at"] = "2026-11-01T04:00:00Z"
         self.source.data["failedDestinations"] = ["ssh:fixture"]
         self.source.data["readFailures"] = [
             {"destination": "ssh:fixture", "key": ["mailbox/lane-mail", "refusal", "lock-failed"]}
@@ -474,9 +519,17 @@ class OwnerAsksContract(unittest.TestCase):
         first = self.page()
         self.assertEqual(len(first["unread"]), 1)
         self.assertIn("ssh:fixture", first["unread"][0])
+        # A saved continuation from the prior representation may hold [].
+        with self.owner.session.locked():
+            state = self.owner.read()
+            saved = next(row for row in state["pageSnapshots"]["active"]["rows"] if row["what"] == "Question 39")
+            saved["links"] = []
+            self.owner.session.write(state)
         final = self.page(cursor=first["nextCursor"], owner=self.new_owner())
         self.assertTrue(final["complete"])
         self.assertEqual(final["unread"], first["unread"])
+        unlinked = next(row for row in final["rows"] if row["what"] == "Question 39")
+        self.assertNotIn("links", unlinked)
 
     def test_overlapping_first_pages_share_one_collection(self):
         collecting, waiting = threading.Event(), threading.Event()
@@ -691,6 +744,14 @@ class OwnerAsksContract(unittest.TestCase):
         row, = self.page("answered", None)["rows"][-1:]
         self.assertEqual((row["askedBy"]["name"], row["askedAt"], row["state"], row["answer"]["at"]),
                          ("Jarvis", open_ask["at"], "answered", first["answer"]["at"]))
+        self.assertNotIn("links", row)
+        with self.owner.session.locked():
+            state = self.owner.read()
+            state["answered"][row["id"]]["row"]["links"] = []
+            self.owner.session.write(state)
+        row, = self.page("answered")["rows"][-1:]
+        self.assertNotIn("links", row)
+        self.assertNotIn("links", self.owner.read()["answered"][row["id"]]["row"])
 
         # A satellite's console Reply lands at once. The read that finds the
         # same answer in the mailbox keeps the channel it was sent from.
@@ -1240,18 +1301,37 @@ class PublicOwnerAsks(MailWorld):
     def test_partial_page_preserves_near_limit_reserved_asks(self):
         unread = make_project(self.root / "unread", overseer=False)
         (unread / "tmp/lane-mail/overseer/to-overseer.jsonl").mkdir(parents=True)
-        for length, expects_overflow in ((15450, True), (15481, False)):
-            with self.subTest(length=length):
+        for length, expects_overflow, linked in ((15450, True, False), (15481, False, False), (15481, False, True)):
+            with self.subTest(length=length, linked=linked):
                 self.register(self.registry, self.home)
-                question = "x" * length
+                question = ("y" if linked else "x") * length
                 ask = self.mail(self.home, "ask", question, "--to", "owner", "--options", "yes,no", "--reserved")
+                expected_links = []
+                if linked:
+                    issue_url = self.project_owner_ask(self.home, ask)
+                    expected_links = [{"kind": "linear", "label": "Owner Task issue", "url": issue_url}]
+
+                def check_question(page):
+                    row, = page["rows"]
+                    if linked:
+                        self.assertEqual(row["links"], expected_links)
+                        self.assertTrue(row["what"].endswith("…") and question.startswith(row["what"][:-1]))
+                        original = next(entry for entry in self.box(self.home, "to-overseer") if entry["id"] == ask)
+                        self.assertEqual(original["text"], question)
+                    else:
+                        self.assertNotIn("links", row)
+                        self.assertEqual(row["what"], question)
+                    return row
+
                 result, complete = self.run_cli()
                 self.assertEqual((result.returncode, complete.get("activeCount")), (0, 1), result.stderr)
+                original_row = check_question(complete)
                 self.register(self.registry, self.home, unread)
                 try:
                     result, page = self.run_cli()
                     self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-                    self.assertEqual([row["what"] for row in page["rows"]], [question])
+                    row = check_question(page)
+                    self.assertEqual(row["id"], original_row["id"])
                     self.assertLessEqual(len(result.stdout.encode()), 16 * 1024)
                     if expects_overflow:
                         self.assertEqual(page["unread"], ["1 more unread sources"])
@@ -1260,20 +1340,42 @@ class PublicOwnerAsks(MailWorld):
                     result, document = self.run_cli("render")
                     self.assertEqual((result.returncode, document.get("activeCount")), (0, 1), result.stderr)
                     self.assertTrue(document["unread"])
+                    rendered, = document["rows"]
+                    if linked:
+                        self.assertEqual(rendered["links"], expected_links)
+                    else:
+                        self.assertNotIn("links", rendered)
                     # An answer leaves the near-limit row on the list: the
                     # page has no room for its copy of the owner's words.
-                    row, = page["rows"]
-                    result, receipt = self.act_cli("reply", row, "near-limit-" + str(length), text="Yes, ship the second option.")
+                    result, receipt = self.act_cli("reply", row, "near-limit-" + str(length) + str(linked), text="Yes, ship the second option.")
                     self.assertEqual((result.returncode, receipt.get("state")), (0, "checking"), result.stderr + result.stdout)
                     result, page = self.run_cli()
                     self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-                    self.assertEqual([(row["what"], row["state"], "answer" in row) for row in page["rows"]],
-                                     [(question, "checking", False)])
+                    checking = check_question(page)
+                    self.assertEqual((checking["id"], checking["state"], "answer" in checking), (row["id"], "checking", False))
                     self.assertLessEqual(len(result.stdout.encode()), 16 * 1024)
                     result, document = self.run_cli("render")
                     self.assertEqual((result.returncode, document.get("activeCount")), (0, 1), result.stderr + result.stdout)
                 finally:
                     self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], self.home).check_returncode()
+
+    def test_unlinked_task_preserves_full_action_at_prior_page_capacity(self):
+        action = "x" * 15571
+        evidence = "Evidence"
+        expected = action + "\n\nRequired evidence: " + evidence
+        self.mail(self.home, "ask", "Complete the task.", "--to", "owner", "--ask-type", "task",
+                  "--do", action, "--evidence", evidence)
+        result, page = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLessEqual(len(result.stdout.encode()), 16 * 1024)
+        row, = page["rows"]
+        self.assertEqual((row["askType"], row["what"], row["link"]), ("task", expected, None))
+        self.assertNotIn("links", row)
+        result, document = self.run_cli("render")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rendered, = document["rows"]
+        self.assertEqual((rendered["id"], rendered["question"], rendered["link"]), (row["id"], expected, None))
+        self.assertNotIn("links", rendered)
 
     def test_console_and_slack_answers_each_land_once_in_the_answered_view(self):
         questions = {"console": "Ship the console build?", "slack": "Ship the Slack build?",
@@ -1528,6 +1630,61 @@ class PublicOwnerAsks(MailWorld):
             self.assertFalse(any(row["what"] == question for row in page["rows"]))
         self.assertEqual({row["re"]: row["text"] for row in self.box(self.home, "to-lane") if row["kind"] == "answer"},
                          {ask: answer for ask, _, _, _, answer in expected.values()})
+
+    def test_render_lists_confirmed_thread_and_bound_issue_for_overseer_ask(self):
+        origin, ask, presenter = self.owner_presentation(stable=True)
+        issue_url = self.project_owner_ask(origin, ask, issue="fixture-overseer-issue",
+                                           url="https://linear.app/fixture/issue/FIX-1", completed=True, state_type="completed",
+                                           outcome_id="fixture-outcome", origin_identifier="HT-2788")
+        issue = {"kind": "linear", "label": "Owner Task issue", "url": issue_url}
+        decision = ("--to", "owner", "--options", "a,b", "--recommend", "a", "--effect", "none")
+        only_issue = self.mail(self.home, "ask", "Issue only", *decision)
+        only_issue_url = self.project_owner_ask(self.home, only_issue, issue="fixture-local-issue",
+                                                url="https://linear.app/fixture/issue/FIX-2")
+        only_thread = self.mail(self.home, "ask", "Thread only", *decision)
+        self.direct_presentation(self.home, only_thread)
+        both = self.mail(self.home, "ask", "Both unreserved", *decision)
+        self.direct_presentation(self.home, both)
+        both_issue_url = self.project_owner_ask(self.home, both, issue="fixture-both-issue",
+                                                url="https://linear.app/fixture/issue/FIX-3")
+
+        relay = self.home / "tmp/slack"
+        relay.mkdir(parents=True)
+        channel = "C123"
+        (relay / "binding.json").write_text(json.dumps({
+            "channel": channel, "channel_name": "owner", "bound_at": "1793498400.000000",
+            "owners": ["owner@example.test"], "owner_ids": {"owner@example.test": "U001"},
+        }))
+        posts, links = [], []
+        for index, (envelope, actor, kind) in enumerate(((presenter, presenter, "notice"),
+                                                        (only_thread, "slack:C123", "ask"),
+                                                        (both, "slack:C123", "ask")), start=1):
+            stamp = f"1793498400.{index:06d}"
+            url = f"https://workspace.slack.com/archives/{channel}/p{stamp.replace('.', '')}"
+            self.command([LANE_MAIL, "present", "--item", "overseer", "--id", envelope, "--presenter", actor,
+                          "--thread-url", url, "--thread-ts", stamp], self.home).check_returncode()
+            posts.append({"t": "out", "id": envelope, "kind": kind, "state": "open", "at": "2026-11-01T02:00:00Z",
+                          "thread": stamp, "presenter": actor, "channel": channel, "permalink": url})
+            links.append({"kind": "slack", "label": "Slack thread", "url": url})
+        (relay / "journal.jsonl").write_text("".join(json.dumps(post) + "\n" for post in posts))
+        expected = {"Which option?": [links[0], issue], "Thread only": [links[1]],
+                    "Issue only": [dict(issue, url=only_issue_url)],
+                    "Both unreserved": [links[2], dict(issue, url=both_issue_url)]}
+        result, rendered = self.run_cli("render")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({row["question"]: row["links"] for row in rendered["rows"]}, expected)
+        legacy = {question: {k: v for k, v in items[0].items() if k != "kind"} for question, items in expected.items()}
+        legacy["Both unreserved"] = {"label": "Owner Task issue", "url": both_issue_url}
+        self.assertEqual({row["question"]: row["link"] for row in rendered["rows"]}, legacy)
+        result, page = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = next(row for row in page["rows"] if row["what"] == "Which option?")
+        result, receipt = self.act_cli("reply", row, "both-links", text="Use A")
+        self.assertEqual((result.returncode, receipt["kind"]), (0, "accepted"), result.stderr)
+        result, page = self.run_cli(view="answered")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        answered, = page["rows"]
+        self.assertEqual(answered["links"], expected["Which option?"])
 
     def test_complete_discovery_preserves_registration_outcomes(self):
         for state in ("folder-not-found", "not-a-folder", "unreadable"):
@@ -3121,7 +3278,7 @@ exec "$BASH" -c "$2"
                     followup_id, = result["followups"]
                     followup, = [row for row in self.box(self.home, "to-overseer") if row["id"] == followup_id]
                     self.assertEqual((followup["ref"], followup["owner_followup"], followup["text"]),
-                                     (other_presenter, "issue", f"[Ask issue]({issue_url})"))
+                                     (other_presenter, "issue", f"[Owner Task issue]({issue_url})"))
                 if reply:
                     answer, = [row for row in self.box(destination, "to-lane") if row.get("delivery_id") == delivery]
                     self.assertEqual(answer["re"], ask)
@@ -3505,13 +3662,12 @@ fi
         channel = json.loads((self.home / "tmp/slack/binding.json").read_text())["channel"]
         return relay, control, channel
 
-    def project_owner_ask(self, origin, ask_id):
+    def project_owner_ask(self, origin, ask_id, *, issue="fixture-projected-issue",
+                          url="https://linear.app/fixture/issue/FIX-1", **binding):
         ask = next(row for row in self.box(origin, "to-overseer") if row["id"] == ask_id)
-        issue = "fixture-projected-issue"
-        url = "https://linear.app/fixture/issue/FIX-1"
         projection = {"id": ask_id + "-projection", "kind": "owner-projection", "at": ask["at"],
                       "re": ask_id, "text": "", "origin": ask["origin"],
-                      "projection": {"key": issue, "binding": {"key": issue, "issue_id": issue, "url": url}}}
+                      "projection": {"key": issue, "binding": {"key": issue, "issue_id": issue, "url": url, **binding}}}
         with (origin / "tmp/lane-mail/overseer/to-overseer.jsonl").open("a") as stream:
             stream.write(json.dumps(projection) + "\n")
         return url
