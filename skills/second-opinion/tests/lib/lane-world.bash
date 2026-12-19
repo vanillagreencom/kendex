@@ -31,12 +31,19 @@ unset SECOND_OPINION_MODELS SECOND_OPINION_COUNT SECOND_OPINION_TARGET \
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKILL_DIR="$(cd "$TEST_DIR/.." && pwd)"
-SECOND_OPINION="$SKILL_DIR/scripts/second-opinion"
+. "$TEST_DIR/lib/install.bash"
 TMP_ROOT="$(mktemp -d)" || { echo "lane-world: scratch=mktemp-failed" >&2; exit 1; }
 [[ -d $TMP_ROOT && ! -L $TMP_ROOT ]] || { echo "lane-world: scratch=not-a-directory value=[$TMP_ROOT]" >&2; exit 1; }
 TMP_ROOT="$(cd -- "$TMP_ROOT" && pwd -P)" || { echo "lane-world: scratch=resolve-failed" >&2; exit 1; }
 # Rows leave directories that deny writes; make the tree removable first.
 trap 'chmod -R u+rwX "$TMP_ROOT" 2>/dev/null || true; rm -rf -- "${TMP_ROOT:?}" || true' EXIT
+
+# Both the installed script and the row's caller directories need their own
+# Git root, since native review selection reads both even with --cwd set.
+git -C "$TMP_ROOT" init -q
+mkdir -p "$TMP_ROOT/skills"
+second_opinion_install "$SKILL_DIR" "$TMP_ROOT/skills"
+SECOND_OPINION="$TMP_ROOT/skills/second-opinion/scripts/second-opinion"
 
 # A fixture that denies by mode proves nothing as root, which ignores mode
 # bits; such rows are skipped out loud.
@@ -483,9 +490,8 @@ run() {
   esac
   [[ -z "$W_SHIM" ]] || path="$TMP_ROOT/shimbin:$path"
   # LC_ALL=C: the parent's cleanup relays rm's own lines
-  # The script runs in place, so this repository's settings and the caller's
-  # reach it: a lane's room check and inline diff are cleared, set but empty,
-  # which outranks both.
+  # A lane's room check and inline diff are set but empty unless a row
+  # supplies them.
   env_args=(LC_ALL=C PATH="$path" TMPDIR="$SCRATCH" FIXED_SCRATCH="$ROW/fixed-scratch" SECOND_OPINION_CURRENT_MODEL=none
     SECOND_OPINION_MODELS="codex claude" SECOND_OPINION_COUNT=2
     SECOND_OPINION_CLAUDE_CMD="$(lane_cmd claude "$W_CLAUDE")" SECOND_OPINION_CODEX_CMD="$(lane_cmd codex "$W_CODEX")"

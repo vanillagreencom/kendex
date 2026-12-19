@@ -196,6 +196,8 @@ git -C "$TMP_ROOT/work" config user.name test
 printf 'scope\n' > "$TMP_ROOT/work/file.txt"
 git -C "$TMP_ROOT/work" add file.txt
 git -C "$TMP_ROOT/work" -c commit.gpgsign=false commit -q -m init
+# Native review selection also reads the caller's checkout.
+cd -- "$TMP_ROOT/work"
 
 echo "=== a runtime without the shared group-leader prefix refuses ==="
 # The prefix lives in the github skill, which this skill's SKILL.md declares

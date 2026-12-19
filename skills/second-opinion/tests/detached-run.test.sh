@@ -93,6 +93,8 @@ git -C "$TMP_ROOT/work" config user.name test
 printf 'scope\n' > "$TMP_ROOT/work/file.txt"
 git -C "$TMP_ROOT/work" add file.txt
 git -C "$TMP_ROOT/work" -c commit.gpgsign=false commit -q -m init
+# Native review selection also reads the caller's checkout.
+cd -- "$TMP_ROOT/work"
 
 # direct_launch <runtime> <label> <budget> <wait-slice> <cli>: launch a real
 # detached worker with a bounded budget and print the emitted wait command.
