@@ -161,6 +161,7 @@ $TASK_STEPS" "$TASK_OPENING
 $TASK_STEPS"
 CRLF_TASK_BODY="$TASK_OPENING"$'\r\n\r\n1. Print the letter.\r\n2. Mail it.'
 task_deadline task-crlf "$TASK_OPENING" "$CRLF_TASK_BODY" "$CRLF_TASK_BODY"
+task_deadline task-crlf-raw-action "$TASK_OPENING"$'\r' "$CRLF_TASK_BODY" "$CRLF_TASK_BODY"
 task_deadline task-distinct "$TASK_OPENING" "$TASK_STEPS" "$TASK_OPENING
 
 $TASK_STEPS"
