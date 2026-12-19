@@ -3144,6 +3144,7 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
                         .output()
                         .unwrap()
                 };
+                world.gh("sign-in", json!({"stored": "valid"}));
                 world.gh(TERMINAL_BOX_PULL, terminal_pull_with_evidence(declaration));
                 let mut asked = json!({"op": "close-lane", "item": "KEN-1", "mode": "if-terminal"});
                 for disposal in [false, true] {
@@ -4175,6 +4176,14 @@ fn close_box_disposal_cannot_discard_supersession_after_the_done_write() {
         )
         .unwrap();
         world.gh(TERMINAL_BOX_PULL, terminal_pull_with_evidence(PROOF));
+        world.gh("sign-in", json!({"stored": "valid"}));
+        let skills = world.dir.path().join(".agents/skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        std::os::unix::fs::symlink(
+            orch_package().parent().unwrap().join("github"),
+            skills.join("github"),
+        )
+        .unwrap();
         let description = format!("## Done when\n- [ ] Proof\n{CLAIM}");
         world.linear(
             "issues description-history",

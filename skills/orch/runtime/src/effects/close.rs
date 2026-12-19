@@ -914,6 +914,7 @@ fn terminal_consumer_notices(
     settings: &Settings,
     gh: &Path,
     proof: &state::DeliveryProof,
+    watch_owned: bool,
 ) -> Result<()> {
     let state::DeliveryIdentity::Pr { pr } = proof.key.identity else {
         return Ok(());
@@ -928,52 +929,14 @@ fn terminal_consumer_notices(
     };
     let mut gh = crate::watch::github::handle(gh);
     let renewed = crate::watch::github::renewed_credential();
-    if renewed.is_empty() {
-        // A bot token needs selection even if inherited; a project reader
-        // token may be absent from gh's process environment. The resolved
-        // settings carry those inputs except under --no-private-env, where
-        // we also consult the existing public settings file rung. The
-        // project's existing ladder alone selects the actual credential.
+    if !watch_owned && renewed.is_empty() {
+        // The watch's handle owns its selected credential and renewal.
+        // A manual close selects through the project's existing ladder,
+        // including resolution of inherited references and saved-login fallback.
         let project = &settings.roots.project;
-        let needs_selection = |name: &str, value: &str| {
-            !value.is_empty()
-                && match name {
-                    "GH_BOT_TOKEN" => true,
-                    "GH_TOKEN" | "GITHUB_TOKEN" => {
-                        std::env::var_os(name).as_deref() != Some(std::ffi::OsStr::new(value))
-                    }
-                    _ => false,
-                }
-        };
-        let configured =
-            settings
-                .review
-                .approval_reader_env
-                .iter()
-                .any(|(name, value)| needs_selection(name, value))
-                || settings.review.approval_unread.iter().any(|name| {
-                    matches!(name.as_str(), "GH_TOKEN" | "GITHUB_TOKEN" | "GH_BOT_TOKEN")
-                });
-        let configured = if configured {
-            true
-        } else {
-            agent_runtime::settings::file_rung(
-                project,
-                &agent_runtime::settings::read_text,
-                None,
-                true,
-                &crate::settings::KEYS,
-            )
-            .map_err(|e| refused_notice(&e.to_string()))?
-            .values
-            .iter()
-            .any(|(name, value)| needs_selection(name, value))
-        };
-        if configured {
-            let credentials = crate::watch::github::select_sign_in(project, &renewed)
-                .map_err(|e| refused_notice(&e.to_string()))?;
-            gh = gh.adding_env(credentials).in_dir(project);
-        }
+        let credentials = crate::watch::github::select_sign_in(project, &renewed)
+            .map_err(|e| refused_notice(&e.to_string()))?;
+        gh = gh.adding_env(credentials).in_dir(project);
     }
     let snapshot: Value = gh
         .object("consumer-notices", &format!("repos/{repo}/pulls/{pr}"))
@@ -1842,7 +1805,12 @@ impl Close<'_> {
             && !matches!(ground, Ground::DoneCleanup(_))
             && let Some(proof) = self.delivery_proof.borrow().as_ref()
         {
-            terminal_consumer_notices(self.settings, self.gh, proof)?;
+            terminal_consumer_notices(
+                self.settings,
+                self.gh,
+                proof,
+                self.merge_repositories.is_some(),
+            )?;
         }
         if self.admits && delivery.is_some() {
             self.admit_before_checklist(ground, &landing, box_work.is_some())?;
