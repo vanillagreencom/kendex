@@ -226,6 +226,9 @@ EOF
   printf '%s\n' "$callers" "$post_notice" "$receipt reader=offline" >"$TMPDIR/post-offline"
   printf '%s\n' "$callers" "$post_notice" "$receipt reader=offline" "$fallback" >"$TMPDIR/post-fallback"
   printf '%s\n' "$callers" "$post_notice" "$receipt reader=offline" "$fallback reader=offline" >"$TMPDIR/post-fallback-offline"
+  local retry_receipt="- Consumer notice receipt for $hyprtrade: recipient=$hyprtrade id=1796976261-123-2347 at=2026-12-11T08:04:21Z"
+  printf '%s\n' "$callers" "$post_notice" "$fallback reader=offline" "$retry_receipt" >"$TMPDIR/post-direct-retry"
+  printf '%s\n' "$callers" "$post_notice" "$fallback reader=offline" "$receipt" >"$TMPDIR/post-direct-retry-early"
   printf '%s\n' "$callers" "$post_notice" "$fallback" "- Consumer notice for $other: action-before-merge=no Refresh after merge." >"$TMPDIR/post-two"
   local merged_at=2026-12-11T08:03:20Z
   local script="${GITHUB%/*}/commands/pr-merge.sh"
@@ -242,6 +245,8 @@ receipt before merge is insufficient|post-direct|2026-12-11T08:03:21Z|1|$missing
 offline append still owes Jarvis|post-offline|$merged_at|1|$missing consumer=$hyprtrade recipient=jarvis
 both confirmed fallback receipts complete delivery|post-fallback|$merged_at|0|
 offline Jarvis receipt still owes fallback|post-fallback-offline|$merged_at|1|$missing consumer=$hyprtrade recipient=jarvis
+confirmed direct receipt completes retry after offline Jarvis|post-direct-retry|$merged_at|0|
+earlier direct receipt leaves offline Jarvis fallback outstanding|post-direct-retry-early|2026-12-11T08:03:21Z|1|$missing consumer=$hyprtrade recipient=jarvis
 another deferred destination remains outstanding|post-two|$merged_at|1|$missing consumer=$other recipient=$other
 unreadable merge time refuses|post-direct|unknown|1|pr-merge: consumer-notice-body-unreadable pr=123
 EOF

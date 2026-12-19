@@ -2923,6 +2923,14 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
             false,
         ),
         (
+            "a manually closed deferred notice",
+            true,
+            None,
+            seven,
+            false,
+            false,
+        ),
+        (
             "a held close, its cycle standing",
             true,
             Some("owner/repo#7"),
@@ -3107,11 +3115,69 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
             ));
         }
         let mut close_at = SINCE_EPOCH + 1000;
-        if case == "a deferred notice after merge" {
+        if matches!(
+            case,
+            "a deferred notice after merge" | "a manually closed deferred notice"
+        ) {
             let declaration = "## Callers\n- Consumer notice for consumer/repo: action-before-merge=no Refresh after merge.\n";
             let offline = "- Consumer notice receipt for consumer/repo: recipient=consumer/repo id=1789903200-123-1 at=2026-09-20T11:20:00Z reader=offline\n";
             let early_jarvis = "- Consumer notice receipt for consumer/repo: recipient=jarvis id=1789903199-123-2 at=2026-09-20T11:19:59Z\n";
             let jarvis = "- Consumer notice receipt for consumer/repo: recipient=jarvis id=1789903201-123-3 at=2026-09-20T11:20:01Z\n";
+            if case == "a manually closed deferred notice" {
+                let dir = world.dir.path().to_owned();
+                // The real CLI resolves its project from a checkout. Replace
+                // this fixture's deliberate invalid gitfile with an isolated repo.
+                std::fs::remove_file(dir.join(".git")).unwrap();
+                git_checkout(&dir);
+                let request = dir.join("close.json");
+                let manual = || {
+                    isolated()
+                        .current_dir(&dir)
+                        .env("PATH", tool_path(&[&dir]))
+                        .env("OVERSEE_WATCH_TRACKER", dir.join("linear"))
+                        .env("LANE_MAIL_CLI", lane_mail())
+                        .env("LINEAR_TEAM", "kendex")
+                        .arg("--state-dir")
+                        .arg(&dir)
+                        .args(["op", "--fleet", "--request"])
+                        .arg(&request)
+                        .output()
+                        .unwrap()
+                };
+                world.gh(TERMINAL_BOX_PULL, terminal_pull_with_evidence(declaration));
+                let mut asked = json!({"op": "close-lane", "item": "KEN-1", "mode": "if-terminal"});
+                for disposal in [false, true] {
+                    if disposal {
+                        asked["landing"] = json!({"disposed": {
+                            "by": "overseer", "id": "d-7", "reason": "fixture boxes disposal",
+                            "of": "boxes"
+                        }});
+                    }
+                    std::fs::write(&request, asked.to_string()).unwrap();
+                    let denied = manual();
+                    assert_eq!(
+                        reply(&denied)["refusal"]["key"],
+                        "consumer-notice-unsettled",
+                        "{}",
+                        stderr(&denied)
+                    );
+                    assert_eq!(world.fleet()["lanes"][0]["status"], "parked");
+                    assert!(world.fleet()["intents"].is_null(), "{}", world.fleet());
+                    assert!(
+                        !lines(&world.dir.path().join("provider.log"))
+                            .iter()
+                            .any(|call| call.starts_with("stop ") || call.starts_with("close "))
+                    );
+                }
+                world.gh(
+                    TERMINAL_BOX_PULL,
+                    terminal_pull_with_evidence(&format!("{declaration}{offline}{jarvis}")),
+                );
+                let released = manual();
+                assert!(released.status.success(), "{}", stderr(&released));
+                assert_eq!(world.fleet()["lanes"][0]["status"], "done");
+                continue;
+            }
             for (text, recipient) in [
                 (declaration.to_owned(), "consumer/repo"),
                 (format!("{declaration}{offline}{early_jarvis}"), "jarvis"),
@@ -3441,72 +3507,84 @@ fn terminal_close_retries_a_failed_box_evidence_pull_read() {
     if !isolated_row("terminal_close_retries_a_failed_box_evidence_pull_read") {
         return;
     }
-    let mut world = terminal_box_world();
-    world.gh(
+    for (read, proof_reads) in [("consumer-notices", 1), ("box-evidence", 2)] {
+        let mut world = terminal_box_world();
+        world.gh(
         TERMINAL_BOX_PULL,
         terminal_pull_with_evidence(
-            "## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n",
+            "## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n## Callers\n- Consumer notice for consumer/repo: action-before-merge=no Refresh after merge.\n- Consumer notice receipt for consumer/repo: recipient=consumer/repo id=1789903200-123-1 at=2026-09-20T11:20:00Z\n",
         ),
     );
-    let mut context = world.context(world.settings(&[]), None);
-    context.gh = world.dir.path().join("gh-with-evidence-failure");
-    // Let the live proof recheck read the pull before failing its evidence read once.
-    write_executable(
-        &context.gh,
-        format!(
-            r#"#!/bin/sh
+        let mut context = world.context(world.settings(&[]), None);
+        context.gh = world.dir.path().join("gh-with-evidence-failure");
+        // The first direct read rechecks merge proof, the next checks notices,
+        // and the third reads checklist evidence. Refuse either owed read once.
+        write_executable(
+            &context.gh,
+            format!(
+                r#"#!/bin/sh
 root=${{0%/*}}
 if [ "$*" = 'api {TERMINAL_BOX_PULL}' ] && [ ! -e "$root/evidence-read-failed" ] &&
-    grep -Fxq -- "$*" "$root/gh.log"; then
+    [ "$(grep -Fxc -- "$*" "$root/gh.log" 2>/dev/null || true)" = {proof_reads} ]; then
     touch "$root/evidence-read-failed" || exit 1
     printf '%s\n' 'gh: HTTP 502' >&2
     exit 1
 fi
 exec "$root/gh" "$@"
 "#
-        ),
-    );
-    let clock = FakeClock::new();
-    let mut body = tracker::body(context);
-    let mut baseline = Baseline::default();
+            ),
+        );
+        let clock = FakeClock::new();
+        let mut body = tracker::body(context);
+        let mut baseline = Baseline::default();
 
-    let first = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
-    assert!(rendered(&first).is_empty(), "{:?}", rendered(&first));
-    let row = baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1").unwrap();
-    assert!(
-        row.starts_with("held|refused boxes-unsettled:")
-            && row.contains(r#"("cause", "pr-unread")"#),
-        "{row}"
-    );
-    assert_eq!(world.fleet()["lanes"][0]["status"], "parked");
-    let provider_calls = lines(&world.dir.path().join("provider.log"));
-    assert!(
-        !provider_calls
-            .iter()
-            .any(|call| call.starts_with("stop ") || call.starts_with("close ")),
-        "{provider_calls:?}"
-    );
-    assert!(
-        !world
-            .linear_calls()
-            .iter()
-            .any(|call| call.starts_with("issues complete KEN-1 "))
-    );
+        let first = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
+        let row = baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1").unwrap();
+        if read == "consumer-notices" {
+            assert_eq!(rendered(&first), ["EVENT lane-close-refused KEN-1"]);
+            assert!(
+                row.starts_with("held|refused consumer-notice-unsettled:")
+                    && row.contains("HTTP 502"),
+                "{row}"
+            );
+        } else {
+            assert!(rendered(&first).is_empty(), "{:?}", rendered(&first));
+            assert!(
+                row.starts_with("held|refused boxes-unsettled:")
+                    && row.contains(r#"("cause", "pr-unread")"#),
+                "{row}"
+            );
+        }
+        assert_eq!(world.fleet()["lanes"][0]["status"], "parked");
+        let provider_calls = lines(&world.dir.path().join("provider.log"));
+        assert!(
+            !provider_calls
+                .iter()
+                .any(|call| call.starts_with("stop ") || call.starts_with("close ")),
+            "{provider_calls:?}"
+        );
+        assert!(
+            !world
+                .linear_calls()
+                .iter()
+                .any(|call| call.starts_with("issues complete KEN-1 "))
+        );
 
-    let said = rendered(&pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap());
-    assert_eq!(
-        said.last().map(String::as_str),
-        Some("EVENT lane-closed KEN-1"),
-        "{said:?}"
-    );
-    assert_eq!(world.fleet()["lanes"][0]["status"], "done");
-    assert_eq!(baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1"), None);
-    let calls = world.linear_calls();
-    let complete = calls
-        .iter()
-        .find(|c| c.starts_with("issues complete KEN-1 "))
-        .unwrap_or_else(|| panic!("no completion: {calls:?}"));
-    assert!(complete.contains(" --done-when-met 1,2 "), "{complete}");
+        let said = rendered(&pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap());
+        assert_eq!(
+            said.last().map(String::as_str),
+            Some("EVENT lane-closed KEN-1"),
+            "{said:?}"
+        );
+        assert_eq!(world.fleet()["lanes"][0]["status"], "done");
+        assert_eq!(baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1"), None);
+        let calls = world.linear_calls();
+        let complete = calls
+            .iter()
+            .find(|c| c.starts_with("issues complete KEN-1 "))
+            .unwrap_or_else(|| panic!("no completion: {calls:?}"));
+        assert!(complete.contains(" --done-when-met 1,2 "), "{complete}");
+    }
 }
 
 #[test]

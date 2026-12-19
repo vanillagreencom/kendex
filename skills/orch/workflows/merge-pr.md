@@ -440,15 +440,15 @@ Use `-C` and absolute paths, never `cd &&` chains.
    Require a readable body and `merged_at` for the confirmed PR before sending anything. Take § 7's unfinished close-out route on an unreadable response. Apply the timing declarations of [publication.md § PR body](../references/publication.md#pr-body) to `## Callers`.
 
    - For notices due before merge, check that each confirmed receipt precedes `merged_at`. Report missing, unreadable or late receipts and carry them to the overseer. Receipts sent before merge prove delivery before the merge-triggered refresh.
-   - For each consumer whose declarations are all explicitly deferred, reuse only receipts for the same PR, consumer and final notice text whose time is at or after `merged_at`. The consumer's receipt with a reader (including `reader-unjudged`) completes delivery. If the consumer's overseer is absent, require Jarvis's confirmed receipt. A consumer receipt marked `reader=offline` confirms the append alone: keep it, and send only the outstanding Jarvis fallback. A Jarvis receipt marked offline does not complete delivery either. Require every owed destination's receipt at the declared time.
+   - For each consumer whose declarations are all explicitly deferred, reuse only receipts for the same PR, consumer and final notice text whose time is at or after `merged_at`. The consumer's receipt with a reader (including `reader-unjudged`) completes delivery. If the consumer's overseer is absent, require Jarvis's confirmed receipt. A consumer receipt marked `reader=offline` confirms the append alone: keep it, and send only the outstanding fallback unless delivery already stands. A confirmed direct consumer receipt completes delivery even after an offline Jarvis append. A Jarvis receipt marked offline alone does not complete delivery. Require a confirmed direct or Jarvis receipt at the declared time for each consumer, preserving both earlier offline append receipts and the successful final receipt.
    - Send each outstanding delivery with the merged PR link using step 1's peer-mail, lane handback, Jarvis fallback, receipt and uncertain-send/body-write rules. Keep confirmed receipts beside the final notice in the merged PR body.
-   - Reread the live merged PR response, then feed that JSON to the same receipt check the terminal watch uses:
+   - Reread the live merged PR response. Only where its `## Callers` contains an explicit deferred notice, feed that JSON to the same receipt check the terminal watch uses. A legacy-only or no-notice body needs no new parser, including while the base checkout has yet to install this command.
 
      ```bash
      env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --check-consumer-notices < [LIVE_PR_JSON]
      ```
 
-     `[LIVE_PR_JSON]` is the saved response from the successful `gh api` read above, after the final body edit. Exit 0 confirms all deferred destination receipts at or after the confirmed merge. Confirm the final text matches the receipts. An unreadable body or time, or any unresolved deferred delivery, takes § 7's unfinished close-out route immediately, including for quick changes. Keep the worktree and receipts for the next attempt.
+     `[LIVE_PR_JSON]` is the saved response from the successful `gh api` read above, after the final body edit. Exit 0 confirms all deferred consumer deliveries at or after the confirmed merge. Confirm the final text matches the receipts. An unreadable body or time, or any unresolved deferred delivery, takes § 7's unfinished close-out route immediately, including for quick changes. Keep the worktree and receipts for the next attempt.
 
    **Post the merge comment, complete the issue and close a finished container.** **Skip this tracker completion if** `TRACKER=none`, as for a directed change ([SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution)), which has no tracker item to post to or complete.
 
@@ -636,6 +636,8 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - This read happens once: nothing reads a merged PR's threads after it.
 
 6. **Verify the project and close the item out.**
+
+   For every confirmed PR merge, including a directive entering here directly with no handoff, run step 2's Consumer notice close-out before stamping or removing any record. Reuse the live confirmed receipts from that step on repeat entry and send only outstanding delivery. A direct delivery with no PR skips this notice check.
 
    If verification, a required record read or copy, or close-out fails, keep the worktree. Report the diagnostic in § 6 and take § 7's unfinished close-out route.
 
