@@ -117,9 +117,9 @@ sk_lm "$ROOT" ask --item overseer --to owner --ref "$DIRECTIVE" --file "$(sk_tex
   --options cut,keep --recommend cut --effect none --wait 30 >"$SK_TMP/ask.out" || exit 1
 ASK="$(sed 's/^id=//' "$SK_TMP/ask.out")"
 sk_poll "$ROOT"
-ASK_TS="$(sk_state '.messages.C001[] | select(.text | startswith("<@U001> <@U002> Question")) | .ts')"
+ASK_TS="$(sk_state '.messages.C001[] | select(.text | startswith("<@U001> <@U002> Owner Task")) | .ts')"
 assert_has "$(sk_state ".messages.C001[] | select(.ts == \"$ASK_TS\") | .text")" \
-  "Question from overseer:
+  "Owner Task from overseer:
 
 Cut the scanner?
 
@@ -154,7 +154,7 @@ ASK_QUESTION='Cut the scanner?'
 assert_has "$ASK_BODY" "[Referenced conversation](https://workspace.slack.com/archives/C001/p${TS1/./})" "the original ask links its referenced Slack conversation"
 CONFIRMED_BODY="${ASK_BODY/"$ASK_QUESTION"/$ASK_QUESTION
 
-[Ask issue]($ISSUE_URL)}"
+[Owner Task issue]($ISSUE_URL)}"
 confirm_ask_issue "$ROOT" "$ASK" "$ISSUE_URL" || exit 1
 sk_ctl /_test/calls-reset >/dev/null || exit 1
 sk_poll "$ROOT"
@@ -1237,7 +1237,7 @@ chmod +x "$OLDMAIL/.agents/skills/mailbox/scripts/lane-mail"
 sk_lm "$OLDMAIL" ask --item overseer --to owner --file "$(sk_text oldmail-q 'Keep the scanner?')" --options cut,keep --recommend cut --effect none --wait 30 >"$SK_TMP/oldmail.out"
 OLDMAIL_ASK="$(sed 's/^id=//' "$SK_TMP/oldmail.out")"
 sk_poll "$OLDMAIL"
-OLDMAIL_TS="$(sk_state ".messages.${OLDMAIL_CH}[] | select(.text | startswith(\"<@U001> <@U002> Question\")) | .ts")"
+OLDMAIL_TS="$(sk_state ".messages.${OLDMAIL_CH}[] | select(.text | startswith(\"<@U001> <@U002> Owner Task\")) | .ts")"
 OLDMAIL_R="$(sk_inject "$OLDMAIL_CH" U001 'keep' "$OLDMAIL_TS")"
 sk_poll "$OLDMAIL"
 assert_eq "$RC=$(answers "$OLDMAIL")" "0=$OLDMAIL_ASK text  $OLDMAIL_CH:$OLDMAIL_R keep" \
@@ -1274,7 +1274,7 @@ confirm_delegated_issue "$REPLACEMENT" 3 "$DELEGATED_URL" || exit 1
 sk_ctl /_test/calls-reset >/dev/null || exit 1
 sk_poll "$ISSUE_ROOT"
 assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"$DELEGATED_URL\")) | [.ts, .text] | join(\"|\")")" \
-  "0|1|0|$REPLACEMENT_TS|<@U001> <@U002> Question from overseer:
+  "0|1|0|$REPLACEMENT_TS|<@U001> <@U002> Owner Task from overseer:
 
 Revised delegated question?
 
@@ -1418,6 +1418,13 @@ expire_issue_ask "$RECOVERY_ROOT" "$OVERDUE_ASK" || exit 1
 sk_poll "$RECOVERY_ROOT"
 OVERDUE_TS="$(sk_state ".messages.${RECOVERY_CH}[] | select(.text | contains(\"Approve the overdue plan?\")) | .ts")"
 [ -n "$OVERDUE_TS" ] && [ "$OVERDUE_TS" != "$OVERDUE_FIRST" ] || exit 1
+# A retained Slack post can predate the task label and presentation metadata.
+# Keep the original stamp that the mailbox binding names.
+OLD_OVERDUE="$(sk_state ".messages.${RECOVERY_CH}[] | select(.ts == \"$OVERDUE_TS\")" |
+  jq -ce --arg channel "$RECOVERY_CH" 'del(.metadata) | .channel = $channel
+    | .text |= sub("Overdue, no default. Owner Task from "; "Overdue, no default. Question from ")')" || exit 1
+sk_ctl /_test/delete "{\"channel\":\"$RECOVERY_CH\",\"ts\":\"$OVERDUE_TS\"}" >/dev/null || exit 1
+sk_ctl /_test/message "$OLD_OVERDUE" >/dev/null || exit 1
 mv -- "$(sk_journal "$RECOVERY_ROOT")" "$SK_TMP/issue-overdue.aside" || exit 1
 sk_poll "$RECOVERY_ROOT"
 assert_eq "$RC|$(jq -r --arg id "$OVERDUE_ASK" --arg ts "$OVERDUE_TS" 'select(.id == $id and .thread == $ts and .parent) | .parent.excerpt' "$(sk_journal "$RECOVERY_ROOT")")" \
@@ -1431,7 +1438,7 @@ assert_eq "${ERR1%%=*}|$(calls_of chat.update)|$(calls_of chat.postMessage)" \
   "slack: slack-api-failed|0|0" "a temporary recovered-post read failure waits without sending an edit or a reply"
 sk_poll "$RECOVERY_ROOT" SLACK_INBOUND=queue
 assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.${RECOVERY_CH}[] | select(.text | contains(\"$OVERDUE_URL\")) | [.ts, (.text | split(\"\\n\")[0])] | join(\"|\")")" \
-  "0|1|0|$OVERDUE_TS|<@U001> <@U002> Overdue, no default. Question from overseer:" "an issue edit preserves the recovered overdue question's header"
+  "0|1|0|$OVERDUE_TS|<@U001> <@U002> Overdue, no default. Owner Task from overseer:" "an issue edit preserves the recovered overdue question's header"
 
 # --- controls, one mutant per rule ------------------------------------------------------------
 sk_mutant answer-origin relay.py 'envelope\.get\("re"\) in slack_answered' 'envelope.get("re") in slack_answered and False'

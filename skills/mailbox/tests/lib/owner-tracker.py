@@ -221,6 +221,37 @@ def projection_presentation(fixture, case, presentation_steps, thread):
         assert fixture.tracker_calls().count("owner-ask reserve") == 1, case
 
 
+def private_projection(fixture, form):
+    fixture.configure()
+    private_text = "Private request wording"
+    private_source = "Private source reference"
+    draft_text = "Private draft wording"
+    recipient = "recipient@example.test"
+    fixture.question.write_text(private_text + "\n")
+    args = ("--file", str(fixture.question), "--source-ref", private_source, "--to", "owner")
+    if form == "draft":
+        draft = fixture.scratch / "draft.json"
+        draft.write_text(json.dumps({"text": draft_text, "recipient": recipient, "medium": "email"}))
+        args += ("--draft", str(draft))
+    else:
+        args += ("--purpose", "memory", "--options", "first,both", "--reserved")
+    ask = fixture.call("ask", *args).stdout.strip().removeprefix("id=")
+    fixture.present(ask)
+    fixture.pass_()
+    row = fixture.row(ask)
+    assert row["text"] == private_text and row["source_ref"] == private_source, row
+    key = row["projection"]["binding"]["key"]
+    request = json.loads((fixture.scratch / ("projection-" + key)).read_text())
+    label = "Owner Task: Review the request in the originating conversation"
+    assert request["text"] == label, request
+    assert not any(field in request for field in ("reference", "draft", "recommend", "options")), request
+    assert not any(field in request for field in ("do", "evidence")), request
+    if form == "draft":
+        assert row["draft"]["text"] == draft_text and row["draft"]["recipient"] == recipient, row
+    for private in (private_text, private_source, draft_text, recipient):
+        assert private not in json.dumps(request), request
+
+
 def projection_recovery(fixture):
     fixture.configure()
     keys = {}
@@ -265,10 +296,13 @@ REPLACEMENT_CASES = (
     ("keyed", "incomplete"),
     ("presented", "incomplete"),
     ("bound", "incomplete"),
+    ("bound", "incomplete", "Replaced by a newer owner question.", True),
+    ("bound", "incomplete", "Replaced by a newer owner question.", False),
+    ("bound", "incomplete", "Replaced by a newer Owner Task.", False),
 )
 
 
-def replacement(fixture, state, expected):
+def replacement(fixture, state, expected, retained_reason=None, linked=True):
     fixture.configure()
     predecessor = fixture.ask()
     if state == "keyed":
@@ -297,16 +331,32 @@ def replacement(fixture, state, expected):
     assert following in pending and (predecessor in pending) == (expected == "incomplete"), pending
     if expected == "in-force":
         close, = [row for row in fixture.read() if row["kind"] == "resolution" and row.get("re") == predecessor]
-        assert close["replaced_by"] == following, close
+        assert close["replaced_by"] == following and close["reason"] == "Replaced by a newer Owner Task.", close
     if state == "bound":
-        fixture.present(following)
+        # A retained resolution can have been saved before the tracker close.
+        if retained_reason:
+            fixture.call("resolve", "--id", predecessor, "--delivery-id", "replacement:" + following,
+                         "--reason", retained_reason, "--replaced-by", following)
+        if linked:
+            fixture.present(following)
         fixture.pass_()
         prior = fixture.row(predecessor)["projection"]["binding"]
-        replacement = fixture.row(following)["projection"]["binding"]
-        assert prior["completed"] is True and replacement.get("completed") is not True
+        assert prior["completed"] is True
+        close, = [row for row in fixture.read() if row["kind"] == "resolution" and row.get("re") == predecessor]
+        expected_reason = retained_reason or "Replaced by a newer Owner Task."
+        assert close["reason"] == expected_reason and close["replaced_by"] == following, close
         outcome = json.loads((fixture.scratch / ("closed-" + prior["key"])).read_text())
-        assert "newer owner question" in outcome["outcome"] and replacement["url"] in outcome["outcome"]
-        assert prior["url"] not in outcome["outcome"], outcome
+        if linked:
+            replacement = fixture.row(following)["projection"]["binding"]
+            assert replacement.get("completed") is not True
+            label = "a newer owner question" if retained_reason == "Replaced by a newer owner question." else "a newer Owner Task"
+            expected_outcome = f"Replaced by [{label}]({replacement['url']})."
+        else:
+            assert fixture.row(following).get("projection") is None
+            expected_outcome = expected_reason
+        assert outcome["outcome"] == expected_outcome and prior["url"] not in outcome["outcome"], outcome
+        if not linked or retained_reason:
+            return
         fixture.call("resolve", "--id", following)
         fixture.pass_()
         assert fixture.row(following)["projection"]["binding"]["completed"] is True
@@ -539,10 +589,14 @@ if __name__ == "__main__":
             with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
                 projection_presentation(Fixture(Path(scratch), root, bash), *case)
                 print(f"owner projection presentation: {case[0]} passed")
+        for form in ("draft", "memory-decision"):
+            with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
+                private_projection(Fixture(Path(scratch), root, bash), form)
+                print(f"private owner projection: {form} passed")
         for case in REPLACEMENT_CASES:
             with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
                 replacement(Fixture(Path(scratch), root, bash), *case)
-                print(f"owner replacement: {case[0]} passed")
+                print(f"owner replacement: {case} passed")
         with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:
             projection_recovery(Fixture(Path(scratch), root, bash))
     with tempfile.TemporaryDirectory(dir=root / "tmp") as scratch:

@@ -138,7 +138,7 @@ draft_issue() {
          teamId: $env.team_id, assigneeId: $env.owner_id, projectId: $env.project_id, stateId: $env.open_state_id,
          description: ([
            ($marker + $key + " -->"),
-           (if .ask_type == "task" then (if $text == $question then $text else $question + "\n\n" + $text end)
+           (if .ask_type == "task" then (if $text == $question or ($text | split("\n")[0] | sub("\r\\z"; "")) == $question then $text else $question + "\n\n" + $text end)
                + "\n\nCompletion evidence: " + .evidence else $text end),
            ((.options // []) | map(present) | select(length > 0) | "Options\n\n" + (map("- " + .) | join("\n"))),
            (.recommend | present | "Recommendation: " + .),
@@ -375,7 +375,7 @@ events() {
                 | ($position == ($transitions | length) - 1 and .toStateId == $issue.state.id) as $current
                 | ([$transitions[:$position][] | select(.toState.type != null and (.toState.type | state_type_closed | not))]
                     | last | .createdAt // $issue.createdAt // "") as $opened
-                | event($entry; $issue; $owner; "bare_close"; "What was decided or done when you moved this issue to Done?")
+                | event($entry; $issue; $owner; "bare_close"; ("Owner Task on " + $issue.identifier + ": what did you decide or do when you moved this issue to Done?"))
                   + {current:$current, candidate_ids: [$comments[] | select(.createdAt >= $opened
                      and ($current or .createdAt <= $close.createdAt)) | "linear:" + .id]}
                end)
@@ -415,10 +415,14 @@ confirm_outcome() {
         write_once 'mutation OwnerAskOutcome($input: CommentCreateInput!) { commentCreate(input: $input) { success } }' "$input"
         comment=$(read_by_id comment "$id" 'id body parent { id } issue { id }') || return 1
     fi
+    # A retry can find an outcome written before the label changed.
     jq -es "$OWNER_RULING_JQ"'
       def clean: gsub("\r\n"; "\n") | sub("\n+\\z"; "");
       .[0].input as $input | .[1] | .id == $input.id and .issue.id == $input.issueId and .parent.id == $input.parentId
-        and ((.body | strings | clean) == ($input.body | clean) or ($input.parentId != null and (.body | ruling_body)))
+        and ((.body | strings | clean) as $actual | ($input.body | clean) as $expected
+          | $actual == $expected
+            or $actual == ($expected | sub("\\A(?<prefix>[^\n]+\n\n)Owner Task outcome "; "\(.prefix)Owner ask outcome "))
+            or ($input.parentId != null and (.body | ruling_body)))
       ' <<<"$input"$'\n'"$comment" >/dev/null || refuse outcome-write-unconfirmed-or-conflicting "$id"
 }
 
@@ -437,7 +441,7 @@ settle_legacy() {
       def nonempty: strings | select(test("\\S"));
       (.outcome | nonempty) as $outcome | (.actor | nonempty) as $actor
       | {input: {id:$id, issueId:$source, parentId:$parent,
-         body:("This question closed on its answer.\n\nOwner ask outcome (reported by " + $actor + "):\n\n" + $outcome)}}
+         body:("This question closed on its answer.\n\nOwner Task outcome (reported by " + $actor + "):\n\n" + $outcome)}}
       ' <<<"$request") || { refuse missing-outcome-text-or-attribution; return 1; }
     confirm_outcome "$input" || return 1
     jq -cn --arg parent "$parent" --arg id "$id" '{comment_id:$parent,outcome_id:$id}'
@@ -463,7 +467,7 @@ close() {
         input=$(jq -ce --arg id "$outcome_id" --arg source "$source" --arg marker "$OWNER_ASK_OUTCOME_MARKER$key -->" '
           def nonempty: strings | select(test("\\S"));
           (.outcome | nonempty) as $outcome | (.actor | nonempty) as $actor
-          | {input: {id:$id, issueId:$source, body:($marker + "\n\nOwner ask outcome (reported by " + $actor + "):\n\n" + $outcome)}}
+          | {input: {id:$id, issueId:$source, body:($marker + "\n\nOwner Task outcome (reported by " + $actor + "):\n\n" + $outcome)}}
           ' <<<"$request") || { refuse missing-outcome-text-or-attribution; return 1; }
         confirm_outcome "$input" || return 1
     fi

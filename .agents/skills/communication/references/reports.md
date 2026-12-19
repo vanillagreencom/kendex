@@ -56,7 +56,7 @@ Put the whole Jarvis or overseer report in one standard Markdown file. Send the 
 - Name each worker past 3.5 hours, why the work is taking that long and what is being done. For other blockers, give the cause and next action.
 - Give the next report time when scheduled, using the reader's [time zone](messages.md#times).
 
-### Waiting on you
+### Owner Tasks
 
 - Read current open owner requests and replies since the last report. Explain a failed read if it affects a decision.
 - Include only decisions or actions the reader owes. Name each decision or action, link to its thread and state when a deadline applies and what it does.
@@ -80,7 +80,7 @@ Use the Markdown below for the attachment. Include sections with material to rep
 
 [Significant outcomes and delays. Name each worker past 3.5 hours with the reason and action.]
 
-## Waiting on you
+## Owner Tasks
 
 - [Decision or action the reader owes, linked to its source.]
 

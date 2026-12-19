@@ -172,7 +172,7 @@ def overdue_thread_case():
     relay.api.requests.clear()
     relay.post_overdue(dict(ask, deadline=format_at(now - 300)))
     reminders = [(part.get('thread_ts'), part['markdown_text']) for part in payloads(relay.api)]
-    assert reminders == [(thread, '<@U001> This question is overdue and still waiting for your answer.')], reminders
+    assert reminders == [(thread, '<@U001> This Owner Task is overdue and still waiting for your answer.')], reminders
     print(json.dumps({'overdue_thread': thread, 'reminders': reminders}))
 
 def question_cases(only=None):
@@ -194,8 +194,8 @@ def question_cases(only=None):
                 ask['deadline'] = format_at(now - 300)
             if draft:
                 ask['draft'] = {'recipient': 'owner', 'medium': 'email', 'text': 'Literal KEN-123\nrun ```make```'}
-            header = ('<@U001> Question from overseer:' if origin == 'ask'
-                      else '<@U001> Overdue, no default. Question from overseer:')
+            header = ('<@U001> Owner Task from overseer:' if origin == 'ask'
+                      else '<@U001> Overdue, no default. Owner Task from overseer:')
             pieces = relay.ask_pieces(ask, header)
             # Size the fixture using the real preparation; assertions below
             # hold the transmitted size/refusal to the independent cap table.

@@ -2,10 +2,13 @@
 
 Read when requesting a decision or action. The caller decides whether to ask and which options it can offer.
 
+- Call each decision or action the owner owes an Owner Task. Use Owner Tasks for a list.
+- Open each Owner Task with that name and the first sentence stating what the owner must decide or do and on which item. For other readers, use the same request formats without the Owner Task label.
+
 ## Decision requests
 
 - Ask one question per message.
-- When a chat or relay may show only the ask's first sentence, name the person's decision and its subject in that sentence, for example 'Decision for you on ITEM, SUBJECT: ...'.
+- When a chat or relay may show only the ask's first sentence, name the person's decision and its subject in that sentence, for example 'Owner Task on ITEM: decide whether to ...'.
 - Give the options and a recommendation.
 - Use the [visible comparison](#today-and-after).
 - Each option states its gain, its cost and the likelihood of that cost.
@@ -21,7 +24,7 @@ Read when requesting a decision or action. The caller decides whether to ask and
 ## CEO questions
 
 ```text
-Decision for you on [ITEM], [SUBJECT]: [WHAT THIS CHANGES FOR THE USER, ONE SENTENCE]
+Owner Task on [ITEM], [SUBJECT]: [DECISION NEEDED AND WHAT IT CHANGES FOR THE USER, ONE SENTENCE]
 
 **A. [OUTCOME OF THE FIRST PATH]**
 
@@ -40,11 +43,12 @@ Decision for you on [ITEM], [SUBJECT]: [WHAT THIS CHANGES FOR THE USER, ONE SENT
 ## Engineer questions
 
 ```text
-[QUESTION]: [OPTION_A] | [OPTION_B], with [RECOMMENDED_OPTION] recommended.
+Owner Task on [ITEM], [SUBJECT]: [QUESTION] [OPTION_A] | [OPTION_B], with [RECOMMENDED_OPTION] recommended.
 ```
 
 ## Action requests
 
+- Open the request with 'Owner Task on [ITEM], [SUBJECT]: [ACTION THE OWNER MUST TAKE, ONE SENTENCE]'. Use that same sentence for the mailbox's `--do` value, which becomes the title of the Linear issue.
 - Give numbered steps in plain words, with one action per step.
 - Say what evidence closes the request.
 - State what the deadline does.
@@ -55,5 +59,5 @@ Decision for you on [ITEM], [SUBJECT]: [WHAT THIS CHANGES FOR THE USER, ONE SENT
 When the caller offers `idle` and `tracker` for an empty work queue, use:
 
 ```text
-What do you want to work on? Reply with issue ids or describe it, or answer tracker to take work from the tracker. With no answer by the deadline I wait for your reply.
+Owner Task: choose what to work on next. Reply with issue ids or describe it, or answer tracker to take work from the tracker. With no answer by the deadline I wait for your reply.
 ```

@@ -470,7 +470,7 @@ Stop when the queue is empty or the user stops the fleet. An empty queue under a
    .agents/skills/orch/scripts/orch-runtime --state-dir [OVERSEE_STATE_DIR] cycle rollup
    ```
 
-4. Prepare and deliver the stop report under [Status report](../references/communication-modes.md#status-report). Use [Save a report](../references/communication-modes.md#save-a-report) for a chat-only stop. Put only current owner decisions and actions under Waiting on you.
+4. Prepare and deliver the stop report under [Status report](../references/communication-modes.md#status-report). Use [Save a report](../references/communication-modes.md#save-a-report) for a chat-only stop. Put only current owner decisions and actions under Owner Tasks.
 5. Reapply the [takeover path check](oversee-takeover.md#1-read-the-mailbox-and-handoff).
    - Rewrite the handoff's State and Workarounds sections under [communication-modes.md § Handoff](../references/communication-modes.md#handoff).
    - Before the rewrite, lift each `standing[]` row whose end has come ([communication-modes.md § Recording](../references/communication-modes.md#recording)).

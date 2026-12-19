@@ -234,7 +234,7 @@ TRIGGER = re.compile(r"[0-9A-Za-z._-]{1,255}")
 # The orch watch's report notice names no directive: an ordinary notice.
 COMMAND_KEY = "command:"
 OVERDUE_HISTORY_UNKNOWN = "overdue-history-unknown"
-OVERDUE_ASK_TITLE = "Overdue, no default. Question from "
+OVERDUE_ASK_TITLE = "Overdue, no default. Owner Task from "
 # Jarvis keys each answer its session sends, the owner's words or its own
 # ruling, with this prefix so its watch can pass over its own sends. Those
 # words are a chat answer, as an unkeyed answer's are, never a program's
@@ -430,7 +430,7 @@ def owner_ask_line(row: Dict, label: str) -> str:
 
 
 def owner_ask_unavailable(cause: str, limit: int) -> List[str]:
-    return [bounded(f"Owner asks unavailable. {escape(cause)}", limit)]
+    return [bounded(f"Owner Tasks unavailable. {escape(cause)}", limit)]
 
 
 def owner_ask_sections(output: str, limit: int, block_limit: int, hint: str = "") -> Optional[List[str]]:
@@ -449,7 +449,7 @@ def owner_ask_sections(output: str, limit: int, block_limit: int, hint: str = ""
         omitted = {"active": active, "snoozed": snoozed}
         if any(type(count) is not int or count < 0 for count in omitted.values()):
             raise ValueError("counts")
-        heading = (f"*Owner asks* · Read {escape(document['observedAt'])}\n"
+        heading = (f"*Owner Tasks* · Read {escape(document['observedAt'])}\n"
                    f"Revision `{revision}`\n*Active* {active} · *Set aside* {snoozed}")
         unread = document.get("unread", [])
         if not isinstance(unread, list) or any(not isinstance(warning, str) for warning in unread):
@@ -462,7 +462,7 @@ def owner_ask_sections(output: str, limit: int, block_limit: int, hint: str = ""
         if any(count < sum(view == scope for view, _ in lines) for scope, count in omitted.items()):
             raise ValueError("rows exceed counts")
     except (KeyError, TypeError, ValueError, AttributeError):
-        return ["Owner asks unavailable. The configured command returned an invalid owner-ask reading."]
+        return ["Owner Tasks unavailable. The configured command returned an invalid task list."]
 
     def omission() -> str:
         return f"\n\nOmitted rows · {omitted['active']} active · {omitted['snoozed']} set aside.{hint}"
@@ -520,7 +520,7 @@ def checked_owner_ask_sections(output: str, name: str, setting: str, limit: int,
 def projected_ask_link(envelope: Dict) -> str:
     binding = (envelope.get("projection") or {}).get("binding") or {}
     url = binding.get("url")
-    return f"[Ask issue]({url})" if isinstance(url, str) and re.fullmatch(r"https://[^()\s]+", url) else ""
+    return f"[Owner Task issue]({url})" if isinstance(url, str) and re.fullmatch(r"https://[^()\s]+", url) else ""
 
 
 def ask_issue(envelope: Dict) -> str:
@@ -1890,9 +1890,11 @@ class RootRelay:
         options = ", ".join(envelope.get("options") or [])
         question = envelope.get("text", "")
         action = envelope.get("do") if envelope.get("ask_type") == "task" else None
-        lines = [header, action or question]
-        if action and question != action:
-            lines.append(question)
+        lines = [header]
+        if (action and action != question
+                and re.sub(r"\r\Z", "", action) != re.sub(r"\r\Z", "", question.split("\n", 1)[0])):
+            lines.append(action)
+        lines.append(question)
         link = ask_issue(envelope) if issue_link is None else issue_link
         if link:
             lines.append(link)
@@ -1949,8 +1951,7 @@ class RootRelay:
         return True
 
     def ask_header(self, envelope: Dict, *, overdue: bool = False) -> str:
-        label = "Task" if envelope.get("ask_type") == "task" else "Question"
-        title = OVERDUE_ASK_TITLE if overdue else f"{label} from "
+        title = OVERDUE_ASK_TITLE if overdue else "Owner Task from "
         return f"{mention(self.binding)} {title}{envelope.get('from', 'overseer')}:"
 
     def ask_post_content(
@@ -1993,7 +1994,9 @@ class RootRelay:
                 if posted_id:
                     return posted_id == overdue_id(ask_id)
             excerpt = message.get("text") or ""
-        return re.sub(r"^(?:<@[^>]+> )*", "", excerpt).startswith(OVERDUE_ASK_TITLE)
+        # Retained Slack posts may still carry the previous overdue title.
+        return re.sub(r"^(?:<@[^>]+> )*", "", excerpt).startswith(
+            (OVERDUE_ASK_TITLE, "Overdue, no default. Question from "))
 
     def post_ask_issue(self, followup: Dict, question: Optional[Dict]) -> None:
         ref = str(followup["ref"])
@@ -2095,7 +2098,7 @@ class RootRelay:
         reminder = dict(envelope, id=overdue_id(ask_id))
         thread_ts = self.state.post_thread(ask_id)
         if thread_ts is not None:
-            text = f"{mention(self.binding)} This question is overdue and still waiting for your answer."
+            text = f"{mention(self.binding)} This Owner Task is overdue and still waiting for your answer."
             link = ask_issue(envelope)
             if link:
                 text = f"{text} {link}"
