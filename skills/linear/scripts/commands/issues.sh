@@ -4195,11 +4195,10 @@ complete_issue() {
             viewer=$(graphql_query 'query { viewer { id } }' '{}') || return 1
             # Linear has returned fleet comments as both botActor and, for
             # legacy app comments, an explicit null botActor plus app user ID.
-            if ! jq -es --arg issue "$identifier" --arg uuid "$uuid" --arg auth "$LINEAR_AUTH_KIND" '
+            if ! jq -es --arg auth "$LINEAR_AUTH_KIND" '
                     .[0] as $c | .[1].viewer.id as $actor
                     | ($actor | type == "string" and length > 0) and $c.author == $actor
                     and (($auth | IN("app", "app-token")) or ($auth == "api-key" and $c.bound and $c.human))
-                    and ($c.checklist | split("\n") | any(. == "<!-- triage-decision \($issue) \($uuid) -->"))
                 ' <<<"$contract"$'\n'"$viewer" >/dev/null; then
                 jq -cn --arg issue "$identifier" --arg id "$contract_id" \
                     '{error: "done-when-comment-author-unverified", issue: $issue, comment_id: $id}' >&2

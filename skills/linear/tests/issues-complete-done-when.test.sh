@@ -165,7 +165,7 @@ fi
 jq -cn --argjson value "$TRIAGE_DECISION" '{ok:true,result:{$value}}'
 SH
 chmod +x "$TMP_ROOT/.agents/skills/orch/scripts/orch-runtime"
-while IFS='|' read -r name remaining bot user input expected mode; do
+while IFS='|' read -r name remaining bot user input expected marker mode; do
   log="$TMP_ROOT/contract-$name.jsonl"
   description="$TMP_ROOT/contract-description.md"
   comments="$TMP_ROOT/contract-comments.json"
@@ -178,7 +178,9 @@ while IFS='|' read -r name remaining bot user input expected mode; do
     outside) body=$'Triage contract:\n\n## Notes\n- [ ] Read the event' ;;
     location) body=$'Triage contract:\n\n**Location**: `src/file.sh`' ;;
   esac
-  body+=$'\n\n<!-- triage-decision CC-720 issue-uuid -->\n\n'
+  if [[ "$marker" == yes ]]; then
+    body+=$'\n\n<!-- triage-decision CC-720 issue-uuid -->\n\n'
+  fi
   jq -cn --arg body "$body" --argjson bot "$bot" --arg user "$user" --arg mode "$mode" '
     [{id: "contract-id", $body, createdAt: "2026-07-14T00:00:00.000Z", user: {id: $user}, botActor: $bot}]
     | if $mode | IN("shadow", "bound-shadow") then . + [{id: "newer-comment", body: "Triage contract:",
@@ -234,20 +236,20 @@ while IFS='|' read -r name remaining bot user input expected mode; do
       ;;
   esac
 done <<'ROWS'
-last|no|null|fleet-app-id|GitHub text|Done
-remaining|yes|{"id":"fleet-app-id"}|other-id|GitHub text|Verifying
-foreign|no|{"id":"other-app"}|fleet-app-id|GitHub text|done-when-comment-author-unverified
-dual|no|null|fleet-app-id|## Done when\n- [ ] description source|done-when-checklist-conflict
-readback|no|null|fleet-app-id|GitHub text|done-when-comment-readback
-bound-shadow|no|{"id":"fleet-app-id"}|other-id|GitHub text|Done|bound-shadow
-unbound-shadow|no|null|fleet-app-id|GitHub text|done-when-comment-ambiguous|shadow
-orphan|no|null|fleet-app-id|GitHub text|done-when-comment-unread|orphan
-unread-bound|no|null|fleet-app-id|GitHub text|done-when-comment-unread|unread-bound
-bound-human|no|null|fleet-app-id|GitHub text|Done|human
-unbound-human|no|null|fleet-app-id|GitHub text|done-when-comment-author-unverified|unbound-human
-description-outside|no|null|fleet-app-id|## Post-merge\n- [ ] Read the service|done-when-outside
-contract-outside|no|null|fleet-app-id|GitHub text|done-when-outside|outside
-location-only|no|null|fleet-app-id|## Done when\n- [x] Description checklist\n  Evidence: observed outcome|description-done|location
+last|no|null|fleet-app-id|GitHub text|Done|no
+remaining|yes|{"id":"fleet-app-id"}|other-id|GitHub text|Verifying|yes
+foreign|no|{"id":"other-app"}|fleet-app-id|GitHub text|done-when-comment-author-unverified|no
+dual|no|null|fleet-app-id|## Done when\n- [ ] description source|done-when-checklist-conflict|yes
+readback|no|null|fleet-app-id|GitHub text|done-when-comment-readback|yes
+bound-shadow|no|{"id":"fleet-app-id"}|other-id|GitHub text|Done|no|bound-shadow
+unbound-shadow|no|null|fleet-app-id|GitHub text|done-when-comment-ambiguous|yes|shadow
+orphan|no|null|fleet-app-id|GitHub text|done-when-comment-unread|yes|orphan
+unread-bound|no|null|fleet-app-id|GitHub text|done-when-comment-unread|yes|unread-bound
+bound-human|no|null|fleet-app-id|GitHub text|Done|yes|human
+unbound-human|no|null|fleet-app-id|GitHub text|done-when-comment-author-unverified|yes|unbound-human
+description-outside|no|null|fleet-app-id|## Post-merge\n- [ ] Read the service|done-when-outside|yes
+contract-outside|no|null|fleet-app-id|GitHub text|done-when-outside|yes|outside
+location-only|no|null|fleet-app-id|## Done when\n- [x] Description checklist\n  Evidence: observed outcome|description-done|yes|location
 ROWS
 
 # Reported Linear callers select boxes under level-three or hyphenated
