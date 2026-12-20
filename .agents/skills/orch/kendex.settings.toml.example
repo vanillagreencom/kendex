@@ -629,10 +629,9 @@ ORCH_REPORT_REPEAT_MISSES = "3"
 # then does: references/overseer-session-events.md.
 # ORCH_OVERSEER_DEAD_PASSES = "2"
 
-# The allowance left on an account at which the overseer hands over. No
-# replacement is started on an account at or below it. An overseer's seat
-# keeps this room for it; references/settings.md states how a worker's pick
-# keeps it.
+# The allowance left at which the overseer hands over. A projected model
+# window also needs an opening reserve equal to this allowance, capped at
+# half the usable range, because its burn is unmeasured.
 # AGENT_RUNTIME_CONTROLLER_HEADROOM_PCT = "5"
 
 # The percent of the memory cap at which the overseer's harness process
