@@ -9,6 +9,8 @@
 //! of the runtime reads: `main.rs` builds it and hands it to the operation
 //! handle and the runner alike, so a test supplies one fake and drives both.
 
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -59,8 +61,30 @@ impl Duty {
         Duty::Retention,
     ];
 
-    pub(crate) fn cadence_source(self) -> Option<Self> {
-        (self == Self::Verification).then_some(Self::GitHub)
+    fn slot(self) -> Self {
+        if self == Self::Verification {
+            Self::GitHub
+        } else {
+            self
+        }
+    }
+
+    pub(crate) fn is_long(self) -> bool {
+        matches!(self.cadence_kind(), CadenceKind::Long)
+    }
+
+    fn cadence_kind(self) -> CadenceKind {
+        match self {
+            Self::NativeObservation
+            | Self::Tracker
+            | Self::Verification
+            | Self::Report
+            | Self::Reconcile
+            | Self::GitHub
+            | Self::Retention => CadenceKind::Long,
+            Self::Mail | Self::Wake => CadenceKind::Mail,
+            Self::Heartbeat => CadenceKind::Heartbeat,
+        }
     }
 
     /// The duty's word in a reply or a diagnostic.
@@ -80,11 +104,16 @@ impl Duty {
     }
 }
 
+enum CadenceKind {
+    Mail,
+    Long,
+    Heartbeat,
+}
+
 /// Where a cadence counts from once the duty ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Anchor {
-    /// The next due time is the run's start plus the cadence (the long
-    /// pass).
+    /// The run's start is recorded (the long pass and heartbeat).
     Start,
     /// The next due time is the run's end plus the cadence (the mail turn).
     End,
@@ -106,7 +135,7 @@ pub struct Cadences {
 
 impl Cadences {
     /// The cadences the watch settings name: the mail interval
-    /// end to start; every long-pass duty at `interval` start to start; the
+    /// end to start; every long-pass duty on an `interval` grid; the
     /// heartbeat every `max_loops × interval` from the last heartbeat.
     pub fn of_settings(mail: Duration, interval: Duration, max_loops: u32) -> Cadences {
         Cadences {
@@ -132,19 +161,77 @@ impl Cadences {
     }
 
     pub fn of(&self, duty: Duty) -> Cadence {
-        match duty {
-            Duty::Mail => self.mail,
-            Duty::NativeObservation
-            | Duty::Tracker
-            | Duty::Verification
-            | Duty::Report
-            | Duty::Reconcile => self.long,
-            Duty::Heartbeat => self.heartbeat,
-            Duty::Wake => self.mail,
-            Duty::GitHub => self.long,
-            Duty::Retention => self.long,
+        match duty.cadence_kind() {
+            CadenceKind::Mail => self.mail,
+            CadenceKind::Long => self.long,
+            CadenceKind::Heartbeat => self.heartbeat,
         }
     }
+
+    pub(crate) fn recorded_due(
+        &self,
+        state: &Path,
+        passes: &BTreeMap<Duty, u64>,
+    ) -> BTreeMap<Duty, u64> {
+        let phase = Phase::of(state, self.long.every);
+        passes
+            .keys()
+            .map(|&duty| {
+                let at = passes
+                    .iter()
+                    .filter(|(member, _)| member.slot() == duty.slot())
+                    .map(|(_, &at)| at)
+                    .max()
+                    .expect("the stamped duty belongs to its slot");
+                let delay = match &phase {
+                    Some(phase) if duty.is_long() => phase.delay_after(Duration::from_secs(at)),
+                    _ => self.of(duty).every,
+                };
+                (duty, at.saturating_add(delay.as_secs()))
+            })
+            .collect()
+    }
+}
+
+/// Long passes are dispersed by the watch's canonical fleet state path.
+/// Use whole-second offsets so pass stamps can recover the same slots.
+pub(crate) struct Phase {
+    offset: Duration,
+    every: Duration,
+}
+
+impl Phase {
+    pub(crate) fn of(state: &Path, every: Duration) -> Option<Self> {
+        if every.is_zero() {
+            return None;
+        }
+        // FNV-1a keeps the phase stable across processes and runtime upgrades.
+        let hash = state
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .fold(0xcbf29ce484222325_u64, |hash, &byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            });
+        let offset = Duration::from_secs(hash % every.as_secs().max(1));
+        Some(Self { offset, every })
+    }
+
+    pub(crate) fn delay_after(&self, wall: Duration) -> Duration {
+        match wall.checked_sub(self.offset) {
+            Some(elapsed) => until_next_slot(elapsed, self.every),
+            None => self.offset - wall,
+        }
+    }
+}
+
+fn until_next_slot(elapsed: Duration, every: Duration) -> Duration {
+    let remainder = elapsed.as_nanos() % every.as_nanos();
+    every
+        - Duration::new(
+            (remainder / 1_000_000_000) as u64,
+            (remainder % 1_000_000_000) as u32,
+        )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +239,7 @@ struct Entry {
     duty: Duty,
     cadence: Cadence,
     due: Instant,
+    recheck: Option<Instant>,
 }
 
 /// The due time of a set of duties: the duties one thread of the runner
@@ -172,6 +260,7 @@ impl Schedule {
                     duty: *duty,
                     cadence: cadences.of(*duty),
                     due: start,
+                    recheck: None,
                 })
                 .collect(),
         }
@@ -200,13 +289,28 @@ impl Schedule {
     }
 
     fn due_for(&self, entry: &Entry) -> Instant {
-        // A persisted verification stamp can predate GitHub's slot.
-        // Judge the combined inventory after its producer runs again.
-        entry
-            .duty
-            .cadence_source()
-            .and_then(|source| self.entries.iter().find(|e| e.duty == source))
-            .map_or(entry.due, |source| source.due)
+        let slot = entry.duty.slot();
+        let regular = self
+            .entries
+            .iter()
+            .find(|e| e.duty == slot)
+            .unwrap_or(entry)
+            .due;
+        self.entries
+            .iter()
+            .filter(|other| other.duty.slot() == slot)
+            .filter_map(|other| other.recheck)
+            .fold(regular, Instant::min)
+    }
+
+    fn slot_mut(&mut self, duty: Duty) -> &mut Entry {
+        let slot = duty.slot();
+        let owner = if self.entries.iter().any(|entry| entry.duty == slot) {
+            slot
+        } else {
+            duty
+        };
+        self.entry_mut(owner)
     }
 
     /// Where `duty` counts its next run from once it ran: its anchor.
@@ -239,20 +343,27 @@ impl Schedule {
             .collect()
     }
 
-    /// The duty ran; its next due time counts from `ran_at`, the instant its
-    /// anchor names. Verification follows GitHub's slot where both run.
+    /// Consume regular slots elapsed at this run. Every member of a shared
+    /// slot is in the captured batch, so the last member advances it past
+    /// the latest start. Each member keeps its own request until it runs.
     pub fn advance(&mut self, duty: Duty, ran_at: Instant) {
-        let entry = self.entry_mut(duty);
-        entry.due = ran_at + entry.cadence.every;
+        self.entry_mut(duty).recheck = None;
+        let entry = self.slot_mut(duty);
+        let every = entry.cadence.every;
+        if entry.duty.is_long() && !every.is_zero() {
+            if let Some(elapsed) = ran_at.checked_duration_since(entry.due) {
+                entry.due = ran_at + until_next_slot(elapsed, every);
+            }
+        } else {
+            entry.due = ran_at + every;
+        }
     }
 
     /// The duty asks for its next run at `at` (`Produced::next_due`): its
     /// due time moves earlier to `at`, never later.
     pub fn wake(&mut self, duty: Duty, at: Instant) {
         let entry = self.entry_mut(duty);
-        if at < entry.due {
-            entry.due = at;
-        }
+        entry.recheck = Some(entry.recheck.map_or(at, |earlier| at.min(earlier)));
     }
 }
 

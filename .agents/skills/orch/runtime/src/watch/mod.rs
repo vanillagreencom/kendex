@@ -6,8 +6,8 @@
 //! Owner mail and lane mail each have their own thread. The other duties
 //! share a thread. A slow hosted read can delay the duties on its own
 //! thread while owner mail continues polling. `schedule` sets the due times,
-//! including verification after GitHub. Scheduled duties resume from
-//! them after a restart. The heartbeat is due every `max-loops × interval` seconds
+//! including verification after GitHub. Long duties return to their phase
+//! after a restart. The heartbeat is due every `max-loops × interval` seconds
 //! from the last heartbeat, never moved by an event.
 //! Between heartbeats the shared thread also reads accounts and checks
 //! the launch queue at the next reset the roster reported.
@@ -20,8 +20,8 @@
 //!
 //! Failure policy: a duty body that fails, whole or in part, is loud in the
 //! log, `EVENT watch-step-failed step=<duty> count=N` with the consecutive
-//! count, its cause on stderr, and its due time moves one cadence on from
-//! its anchor. Owner mail records its failure on stderr only. The line goes
+//! count and its cause on stderr. The schedule advances after the run.
+//! Owner mail records its failure on stderr only. The line goes
 //! out on the first failure and every `ORCH_OVERSEER_MARK_REPEAT`th after,
 //! so a standing failure does not wake the session it follows every pass;
 //! a run with no failure ends the count. Only the runner's own records
@@ -88,7 +88,7 @@ use serde::Serialize;
 use crate::error::{Error, Result, WatchError};
 use agent_runtime::clock::Clock;
 
-use crate::schedule::{Anchor, Cadences, Duty, Schedule};
+use crate::schedule::{Anchor, Cadences, Duty, Phase, Schedule};
 use crate::settings::Settings;
 use program::{Current, Program};
 
@@ -209,23 +209,24 @@ pub struct Recorded {
     pub cwd: String,
 }
 
-/// The epoch second the clock's wall reads: what a baseline row holds.
+/// The epoch time the injected wall clock reads.
 #[allow(
     clippy::disallowed_methods,
     reason = "the runner's one wall-clock read of the injected clock, for the epoch second its rows record"
 )]
+fn wall_since_epoch(clock: &dyn Clock) -> Duration {
+    clock.wall().duration_since(UNIX_EPOCH).unwrap_or_default()
+}
+
+/// The whole epoch second a baseline row holds.
 fn epoch(clock: &dyn Clock) -> u64 {
-    clock
-        .wall()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    wall_since_epoch(clock).as_secs()
 }
 
 /// The instant a duty is due at, from the epoch second its row recorded and
 /// its cadence: `now` plus what remains of the cadence, or `now` where the
-/// cadence has passed. With no row, `first`: the mail turn and the long
-/// duties run at once, the heartbeat one period out.
+/// cadence has passed. With no row, `first`: the mail turn runs at once
+/// and the heartbeat one period out.
 fn due_from_row(
     now: Instant,
     wall: u64,
@@ -484,8 +485,10 @@ impl<'a> Runner<'a> {
         if let Some(event) = opening {
             log.append(&[event])?;
         }
+        let wall = wall_since_epoch(self.clock);
         let now = self.clock.now();
-        let wall = epoch(self.clock);
+        let long_due = Phase::of(&self.paths.state, self.cadences.long.every)
+            .map_or(now, |phase| now + phase.delay_after(wall));
         let registered: Vec<Duty> = bodies.iter().map(|(d, _)| *d).collect();
         let (mail_duties, shared_duties): (Vec<Duty>, Vec<Duty>) =
             registered.iter().partition(|d| **d == Duty::Mail);
@@ -499,21 +502,19 @@ impl<'a> Runner<'a> {
         });
         for schedule in [&mut mail, &mut shared] {
             for duty in schedule.duties() {
-                let every = self.cadences.of(duty).every;
-                let first = match duty {
-                    Duty::Heartbeat => every,
-                    Duty::Wake
-                    | Duty::GitHub
-                    | Duty::Retention
-                    | Duty::Mail
-                    | Duty::NativeObservation
-                    | Duty::Tracker
-                    | Duty::Verification
-                    | Duty::Report
-                    | Duty::Reconcile => Duration::ZERO,
+                let due = if duty.is_long() {
+                    long_due
+                } else {
+                    let every = self.cadences.of(duty).every;
+                    let first = if duty == Duty::Heartbeat {
+                        every
+                    } else {
+                        Duration::ZERO
+                    };
+                    let last = baseline.passes.get(&duty).copied();
+                    due_from_row(now, wall.as_secs(), last, every, first)
                 };
-                let last = baseline.passes.get(&duty).copied();
-                schedule.set_due(duty, due_from_row(now, wall, last, every, first));
+                schedule.set_due(duty, due);
             }
         }
         // A new process's tracker slot is empty until its first tracker
@@ -536,7 +537,6 @@ impl<'a> Runner<'a> {
             bodies.into_iter().partition(|(d, _)| *d == Duty::Mail);
         let follow = self.program.as_ref().map(|program| Follow {
             program,
-            cadences: self.cadences,
             said: Mutex::new(None),
             unread: Mutex::new(None),
             placed: Mutex::new(None),
@@ -658,7 +658,6 @@ impl Batches<'_> {
 /// the shared thread at the start of each long pass.
 struct Follow<'p> {
     program: &'p Program,
-    cadences: Cadences,
     /// The checkout key and cause the last `watch-stale` line named, so
     /// each is said once.
     said: Mutex<Option<(String, &'static str)>>,
@@ -675,8 +674,7 @@ struct Follow<'p> {
 impl Follow<'_> {
     /// Whether `due` opens a long pass, where the comparison is made.
     fn opens_pass(&self, due: &[Duty]) -> bool {
-        due.iter()
-            .any(|duty| self.cadences.of(*duty) == self.cadences.long)
+        due.iter().any(|duty| duty.is_long())
     }
 
     /// Compare the program with its sources now: `true` where a placed
@@ -983,8 +981,8 @@ fn commit(store: &Mutex<Store>, produced: Produced, stamp: Option<Change>) -> Re
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Status {
     pub claim: Option<ClaimStatus>,
-    /// The next due epoch second for each stamped duty whose cadence source
-    /// also has a stamp, using the recorded cadences.
+    /// The next regular due epoch second implied by each duty's pass stamp
+    /// and recorded cadence. In-memory rechecks and restarts can change it.
     pub due: BTreeMap<Duty, u64>,
     pub events: u64,
     /// The event log beside the fleet state, the file a reader follows.
@@ -1029,27 +1027,12 @@ pub fn status(paths: &Paths) -> Result<Status> {
     };
     let baseline = Baseline::load(&paths.baseline)?;
     let due = match &baseline.cadences {
-        Some(c) => baseline
-            .passes
-            .iter()
-            .filter_map(|(duty, at)| {
-                let at = match duty.cadence_source() {
-                    Some(source) => baseline.passes.get(&source)?,
-                    None => at,
-                };
-                let every = match duty {
-                    Duty::Mail | Duty::Wake => c.mail_secs,
-                    Duty::GitHub | Duty::Retention => c.interval_secs,
-                    Duty::Heartbeat => c.interval_secs * u64::from(c.max_loops),
-                    Duty::NativeObservation
-                    | Duty::Tracker
-                    | Duty::Verification
-                    | Duty::Report
-                    | Duty::Reconcile => c.interval_secs,
-                };
-                Some((*duty, at + every))
-            })
-            .collect(),
+        Some(c) => {
+            let interval = Duration::from_secs(c.interval_secs);
+            let cadences =
+                Cadences::of_settings(Duration::from_secs(c.mail_secs), interval, c.max_loops);
+            cadences.recorded_due(&paths.state, &baseline.passes)
+        }
         None => BTreeMap::new(),
     };
     Ok(Status {
@@ -1104,7 +1087,7 @@ mod tests {
                 .unwrap();
             }
             assert!(
-                *elapsed <= Duration::from_secs(41),
+                *elapsed <= Duration::from_secs(50),
                 "watch did not reach its second heartbeat"
             );
         }
@@ -1227,6 +1210,7 @@ printf '%s\n' '{"id":"KEN-1","uuid":"uuid-KEN-1","state":"Done","state_type":"co
             panic!("test process identity is unreadable");
         };
         let tracker_times = Mutex::new(Vec::new());
+        let mut checked_reset = false;
         let mut runner = Runner::new(
             paths.clone(),
             &clock,
@@ -1250,7 +1234,8 @@ printf '%s\n' '{"id":"KEN-1","uuid":"uuid-KEN-1","state":"Done","state_type":"co
             Duty::Tracker,
             Box::new(|tick| {
                 lock(&tracker_times).push(tick.wall);
-                if tick.wall == 1_030 {
+                if tick.wall > RESET_WALL && !checked_reset {
+                    checked_reset = true;
                     let lines: Vec<_> = events::read_since(&paths.log, 1)
                         .unwrap()
                         .into_iter()
@@ -1268,7 +1253,7 @@ printf '%s\n' '{"id":"KEN-1","uuid":"uuid-KEN-1","state":"Done","state_type":"co
                     }), "{lines:?}");
                     assert_eq!(tick.baseline.passes.get(&Duty::Heartbeat), Some(&1_020));
                 }
-                if tick.wall == 1_040 {
+                if tick.wall >= 1_040 {
                     claim::request_stop(&paths, &identity).unwrap();
                 }
                 Ok(Produced::default())
@@ -1313,9 +1298,8 @@ printf '%s\n' '{"id":"KEN-1","uuid":"uuid-KEN-1","state":"Done","state_type":"co
                 .get(&Duty::Heartbeat),
             Some(&1_040)
         );
-        assert_eq!(
-            *lock(&tracker_times),
-            vec![1_000, 1_010, 1_020, 1_030, 1_040]
-        );
+        let tracker_times = lock(&tracker_times);
+        assert!((1_001..=1_010).contains(&tracker_times[0]));
+        assert!(tracker_times.windows(2).all(|pair| pair[1] - pair[0] == 10));
     }
 }

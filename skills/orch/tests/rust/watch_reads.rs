@@ -575,6 +575,7 @@ fn the_quota_receipt_holds_tracker_reads_until_its_reset_and_nothing_else() {
     runner.register(Duty::Tracker, tracker::body(ctx));
     let ended = run_driven(runner, &clock, &paths, &identity, || {
         clock.await_sleepers(2);
+        clock.pass(secs(240));
         let calls_after_first = world.linear_calls().len();
         assert_eq!(calls_after_first, 1, "one refused call");
         // Two long cadences under the hold: no tracker call, mail on.
@@ -691,6 +692,8 @@ fn a_tracker_read_held_on_the_fifo_delays_no_mail_run() {
     );
     let hold_log = world.dir.path().join("linear-hold.log");
     let ended = run_driven(runner, &clock, &paths, &identity, || {
+        clock.await_sleepers(2);
+        clock.release(secs(240));
         let deadline = Instant::now() + secs(10);
         while lines(&hold_log).is_empty() || mail.load(Ordering::SeqCst) == 0 {
             assert!(
@@ -10214,6 +10217,7 @@ fn a_github_refusal_leaves_the_trackers_triage_line_and_close_intact() {
     );
     let ended = run_driven(runner, &clock, &paths, &identity, || {
         clock.await_sleepers(1);
+        clock.pass(secs(240));
     });
     assert!(ended.is_ok(), "{ended:?}");
     let log = lines(&paths.log);

@@ -38,7 +38,9 @@ pub struct Baseline {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cadences: Option<Cadences>,
     /// Each duty's last recorded pass time, in epoch seconds.
-    /// The scheduler chooses which stamp sets the next due time.
+    /// `watch status` estimates deadlines from these stamps. The scheduler
+    /// uses them to resume mail, wake and heartbeat. Long duties restart on
+    /// the fleet's first future phase slot.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub passes: BTreeMap<Duty, u64>,
     #[serde(default)]

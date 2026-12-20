@@ -554,7 +554,12 @@ fn a_deadline_row_moves_only_after_its_event_line_is_durable() {
     std::fs::create_dir(&blocked).unwrap();
     let mut first = runner(&world, &clock);
     first.register(Duty::Verification, body(Lines::default()));
-    let crashed = first.run();
+    let crashed = std::thread::scope(|scope| {
+        let run = scope.spawn(move || first.run());
+        clock.await_sleepers(1);
+        clock.release(secs(240));
+        run.join().unwrap()
+    });
     assert!(
         matches!(&crashed, Err(e) if e.key() == "watch-record"),
         "{crashed:?}"
@@ -565,15 +570,13 @@ fn a_deadline_row_moves_only_after_its_event_line_is_durable() {
         "the row never moved: no baseline was written"
     );
     std::fs::remove_dir(&blocked).unwrap();
-    for (round, advance) in [(2, None), (3, Some(secs(240)))] {
+    for round in 2..=3 {
         let mut again = runner(&world, &clock);
         again.register(Duty::Verification, body(Lines::default()));
         let identity = me();
         let ended = run_driven(again, &clock, &paths, &identity, || {
             clock.await_sleepers(1);
-            if let Some(advance) = advance {
-                clock.pass(advance);
-            }
+            clock.pass(secs(240));
         });
         assert!(ended.is_ok(), "round {round}: {ended:?}");
         let twice: Vec<String> = block.iter().chain(block.iter()).cloned().collect();
@@ -3002,6 +3005,7 @@ fn retention_leaves_a_standing_instruction_older_than_the_cutoff_byte_for_byte()
     let identity = me();
     let ended = run_driven(runner, &clock, &paths, &identity, || {
         clock.await_sleepers(1);
+        clock.pass(secs(240));
     });
     assert!(ended.is_ok(), "{ended:?}");
     let fleet = world.fleet();
@@ -3057,12 +3061,13 @@ fn the_retention_duty_prints_nothing_and_removes_through_the_runner() {
     let identity = me();
     let ended = run_driven(runner, &clock, &paths, &identity, || {
         clock.await_sleepers(1);
+        clock.pass(secs(240));
     });
     assert!(ended.is_ok(), "{ended:?}");
     assert!(std::fs::symlink_metadata(support::item_record(world.path(), "KEN-A")).is_err());
     assert_eq!(lines(&paths.log), Vec::<String>::new(), "nothing printed");
     let baseline = Baseline::load(&paths.baseline).unwrap();
-    assert_eq!(baseline.passes.get(&Duty::Retention), Some(&wall));
+    assert_eq!(baseline.passes.get(&Duty::Retention), Some(&(wall + 240)));
 }
 
 /// `state init --fleet` writes no `lanes` and no `fleet_log`, and an array
@@ -3091,12 +3096,13 @@ fn a_first_retention_pass_over_a_fresh_fleet_record_writes_nothing() {
     let identity = me();
     let ended = run_driven(runner, &clock, &paths, &identity, || {
         clock.await_sleepers(1);
+        clock.pass(secs(240));
     });
     assert!(ended.is_ok(), "{ended:?}");
     let baseline = Baseline::load(&paths.baseline).unwrap();
     assert_eq!(
         baseline.passes.get(&Duty::Retention),
-        Some(&wall),
+        Some(&(wall + 240)),
         "the pass ran"
     );
     assert_eq!(
@@ -3374,6 +3380,7 @@ fn the_retention_duty_compacts_the_overseer_mailbox_and_says_a_refusal() {
     let identity = me();
     let ended = run_driven(runner, &clock, &paths, &identity, || {
         clock.await_sleepers(1);
+        clock.pass(secs(240));
     });
     assert!(ended.is_ok(), "{ended:?}");
     assert_eq!(
@@ -3473,6 +3480,7 @@ fn a_record_whose_lock_stays_held_keeps_its_item_and_the_pass_takes_the_rest() {
     let identity = me();
     let ended = run_driven(runner, &clock, &paths, &identity, || {
         clock.await_sleepers(1);
+        clock.pass(secs(240));
     });
     assert!(ended.is_ok(), "{ended:?}");
     assert_eq!(

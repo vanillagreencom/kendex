@@ -9237,7 +9237,10 @@ exec '{ssh}' "$@"
             Duty::NativeObservation,
             Box::new(move |_| Ok(std::mem::take(&mut produced))),
         );
-        run_driven(runner, &clock, &paths, &identity, || clock.await_sleepers(1)).unwrap();
+        run_driven(runner, &clock, &paths, &identity, || {
+            clock.await_sleepers(1);
+            clock.pass(secs(240));
+        }).unwrap();
         let log = std::fs::read_to_string(&paths.log).unwrap();
         assert_eq!(
             log.contains("EVENT lane-closed issue-1"),
@@ -9322,6 +9325,186 @@ esac
             (_, failure) => panic!("closed={closed}: {failure:?}"),
         }
     }
+}
+
+#[test]
+fn a_busy_mail_snapshot_defers_a_host_until_its_consecutive_turn_limit() {
+    use orch_runtime::provider::{self, Dispatch};
+    use orch_runtime::watch::{self, mail};
+
+    const ROOT: &str = "ORCH_TEST_BUSY_MAIL_ROOT";
+    const MAILBOX: &str = "ORCH_TEST_BUSY_MAILBOX";
+    const ROW: &str = "a_busy_mail_snapshot_defers_a_host_until_its_consecutive_turn_limit";
+    let Some(root) = std::env::var_os(ROOT) else {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let out = program(std::env::current_exe().unwrap())
+            .args([ROW, "--exact", "--nocapture"])
+            .env(ROOT, &root)
+            .env(MAILBOX, lane_mail())
+            .output()
+            .unwrap();
+        let err = stderr(&out);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{stdout}\n{err}"
+        );
+        let cause = format!(
+            "  item=read-many host={} host-busy count=1 cap=1 verb=read-many item=-",
+            provider(&root)
+        );
+        let lines: Vec<_> = err.lines().collect();
+        let headers: Vec<_> = lines
+            .windows(2)
+            .filter_map(|pair| (pair[1] == cause).then_some(pair[0]))
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                "watch-step-failed step=mail count=1",
+                "watch-step-failed step=mail count=2"
+            ],
+            "{err}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("host-busy"))
+                .count(),
+            2,
+            "{err}"
+        );
+        return;
+    };
+    let root = PathBuf::from(root);
+    let scripts = provider_world(&root);
+    let slots = root.join(".cache/orch/host-slots/short");
+    std::fs::create_dir_all(&slots).unwrap();
+    provider::install(Dispatch::read(|key| match key {
+        "HOME" => Some(root.display().to_string()),
+        "ORCH_LANE_HOST_SHORT_MAX_CALLS" => Some("1".into()),
+        "ORCH_LANE_HOST_SHORT_BUSY_WAIT_SECS" => Some("0".into()),
+        _ => None,
+    }));
+    let pid = std::process::id();
+    let identity = Identity {
+        pid,
+        start: start_of(pid),
+    };
+    let held = slots.join(format!("slot.{pid}.held"));
+    let hold = || std::fs::write(&held, &identity.start).unwrap();
+    let notice = |item: &str| {
+        format!(
+            "{}\n",
+            json!({"id": item, "kind": "notice", "from": item, "text": "Ready."})
+        )
+    };
+    let boxes = "tmp/lane-mail";
+    for item in ["KEN-1", "KEN-2"] {
+        on_disk(
+            &scripts.join("disk"),
+            &format!("/remote/{boxes}/{item}/to-overseer.jsonl"),
+            &notice(item),
+        );
+    }
+    on_disk(
+        &root,
+        &format!("{boxes}/KEN-3/to-overseer.jsonl"),
+        &notice("KEN-3"),
+    );
+    let paths = watch::Paths::of(&root.join(record::FLEET_FILE_NAME)).unwrap();
+    let fleet = json!({"issue_id": "oversee", "lanes": [
+        hosted_lane(&root, "KEN-1", "unused", "/remote"),
+        hosted_lane(&root, "KEN-2", "unused", "/remote"),
+        {"item": "KEN-3", "harness": "claude", "mail_root": root, "status": "running"}
+    ]})
+    .to_string();
+    std::fs::write(&paths.state, &fleet).unwrap();
+    let settings = settings_with(&root, &[("ORCH_OVERSEER_MARK_REPEAT", "2")]);
+    let config = mail::Config {
+        fleet: paths.state.clone(),
+        common_root: root.clone(),
+        request: root.join("mail-request"),
+        snapshots: root.join("mail-snapshots"),
+        interval: secs(20),
+        mark_repeat: 2,
+        unread: secs(600),
+        tracker_asks: false,
+    };
+    let mailbox = PathBuf::from(std::env::var_os(MAILBOX).unwrap());
+    let clock = FakeClock::new();
+    let mut runner = watch::Runner::new(
+        paths.clone(),
+        &clock,
+        &settings,
+        watch::Flags {
+            interval: secs(240),
+            max_loops: 25,
+            since: None,
+            repos: Vec::new(),
+            fresh: false,
+        },
+        identity.clone(),
+        watch::Recorded {
+            pane: "none".into(),
+            script: "orch-runtime".into(),
+            cwd: root.display().to_string(),
+        },
+    )
+    .unwrap();
+    mail::register_duty(
+        &mut runner,
+        mail::MailDuty::new(Mailbox::new(mailbox), config),
+    );
+    let log = || std::fs::read_to_string(&paths.log).unwrap();
+    let failures = || {
+        log()
+            .lines()
+            .filter(|line| line.starts_with("EVENT watch-step-failed step=mail"))
+            .count()
+    };
+    let attempts = || std::fs::read_to_string(scripts.join("lane-host.log")).unwrap_or_default();
+    let turn = || clock.pass(secs(20));
+    hold();
+    run_driven(runner, &clock, &paths, &identity, || {
+        clock.await_sleepers(3);
+        assert_eq!(failures(), 0);
+        assert!(!attempts().contains(" read-many"));
+        assert!(log().contains("EVENT lane-notice KEN-3 KEN-3"));
+        assert!(!log().contains("EVENT lane-notice KEN-1"));
+        std::fs::remove_file(&held).unwrap();
+        turn();
+        assert_eq!(failures(), 0);
+        for item in ["KEN-1", "KEN-2"] {
+            assert!(log().contains(&format!("EVENT lane-notice {item} {item}")));
+        }
+        assert_eq!(
+            attempts()
+                .lines()
+                .filter(|line| line.ends_with(" read-many"))
+                .count(),
+            1
+        );
+
+        hold();
+        turn();
+        assert_eq!(failures(), 0);
+        std::fs::write(&paths.state, "malformed").unwrap();
+        turn();
+        assert_eq!(failures(), 1);
+        std::fs::write(&paths.state, &fleet).unwrap();
+        turn();
+        assert_eq!(failures(), 1);
+        turn();
+        assert_eq!(
+            failures(),
+            2,
+            "the second busy turn reaches the host threshold"
+        );
+        turn();
+    })
+    .unwrap();
 }
 
 #[test]

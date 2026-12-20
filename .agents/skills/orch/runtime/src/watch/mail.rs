@@ -29,7 +29,7 @@
 //! verbs that read it either move a stale one (`inbox --peek`) or read
 //! another box's envelopes (`drain`).
 //!
-//! A target whose read refuses, or an owner ask whose default close fails,
+//! A target whose individual drain refuses, or an owner ask whose default close fails,
 //! stops that target alone: every other box's
 //! lines and rows are delivered, the refused target's rows stay where they
 //! were so the next turn reads it again, and the turn is reported failed,
@@ -40,6 +40,9 @@
 //! provider's list first ([`Unread::listed`]): a sandbox it no longer lists
 //! took its box with it, so nothing of that lane is delivered and it is
 //! not refused; it is read again each turn until the overseer's close.
+//! A busy short pool defers that host's whole snapshot to the next full
+//! lane turn. Sustained saturation reports one cause per host once its
+//! streak reaches `ORCH_OVERSEER_MARK_REPEAT`.
 //!
 //! A provider's `sandbox-stopped` notice from a sender on the owner's
 //! channel, or in a `data` envelope whose `source` is `reap`, in the
@@ -207,7 +210,7 @@ pub fn register(runner: &mut Runner<'_>, fleet: &Path, settings: &Settings) -> R
 }
 
 /// Register the two mail bodies with the mailbox program they share.
-pub fn register_duty(runner: &mut Runner<'_>, duty: MailDuty) {
+pub fn register_duty(runner: &mut Runner<'_>, mut duty: MailDuty) {
     let mut owner = MailDuty::new(duty.mailbox.clone(), duty.config.clone());
     runner.register_owner_mail(Box::new(move |tick| Ok(owner.run_owner(tick))));
     runner.register_with_reads(
@@ -225,10 +228,11 @@ pub struct MailDuty {
     last_full: Option<Instant>,
     /// The overseer box's inbound and outbound byte sizes at the last read.
     box_sizes: Option<[Option<u64>; 2]>,
+    busy_hosts: BTreeMap<String, u32>,
 }
 
 /// One target a turn could not read: the item key, [`OVERSEER_TARGET`] or
-/// the batched verb where no lane is left to name, and the cause as the
+/// the batched verb for a host-wide refusal, and the cause as the
 /// mailbox client or the record reader stated it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
@@ -840,6 +844,7 @@ impl MailDuty {
             publication_gh: PathBuf::from("gh"),
             last_full: None,
             box_sizes: None,
+            busy_hosts: BTreeMap::new(),
         }
     }
 
@@ -859,7 +864,7 @@ impl MailDuty {
         Ok(turn.deliver(self.next_poll(tick.now), !full))
     }
 
-    fn run_lanes(&self, tick: &Tick, reads: &super::hosted::PassReads) -> Result<Produced> {
+    fn run_lanes(&mut self, tick: &Tick, reads: &super::hosted::PassReads) -> Result<Produced> {
         let mut turn = Turn::default();
         self.lanes_turn(tick, &mut turn, reads)?;
         Ok(Turn::report(
@@ -1054,11 +1059,13 @@ impl MailDuty {
     /// host, a replaced box read whole once; a lane whose read refuses is
     /// named and left for the next turn.
     fn lanes_turn(
-        &self,
+        &mut self,
         tick: &Tick,
         turn: &mut Turn,
         reads: &super::hosted::PassReads,
     ) -> Result<()> {
+        // A failed fleet read leaves no evidence of consecutive saturation.
+        let prior_busy = std::mem::take(&mut self.busy_hosts);
         let fleet = fleet(&self.config.fleet, |intent| {
             intent.op == EffectOp::LaunchSession
                 && intent.outcome == Outcome::Confirmed
@@ -1117,7 +1124,7 @@ impl MailDuty {
             .into_iter()
             .map(|(lane, drained)| (lane, drained, None))
             .collect();
-        let snapshots = self.snapshots(&hosted, turn);
+        let snapshots = self.snapshots(&hosted, &prior_busy, turn);
         let mut listings = Listings::new();
         read.extend(
             self.drain_hosted(&hosted, &snapshots, &mut listings, turn)
@@ -1354,9 +1361,14 @@ impl MailDuty {
     /// One provider snapshot per host the hosted lanes name, the files each
     /// lane's drain reads, made once per pass: the directory of each host
     /// whose snapshot was written, a failed batch among them, which the
-    /// drain refuses by its own reading. A host whose directory could not
-    /// be written has its lanes named and left for the next turn.
-    fn snapshots(&self, hosted: &[(Drain, String)], turn: &mut Turn) -> BTreeMap<String, PathBuf> {
+    /// drain refuses by its own reading. A busy host is omitted from the
+    /// drain, and a directory write failure is reported for its lanes.
+    fn snapshots(
+        &mut self,
+        hosted: &[(Drain, String)],
+        prior_busy: &BTreeMap<String, u32>,
+        turn: &mut Turn,
+    ) -> BTreeMap<String, PathBuf> {
         let mut files: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
         for (lane, host) in hosted {
             let rows = files.entry(host.as_str()).or_default();
@@ -1369,8 +1381,15 @@ impl MailDuty {
         for (n, (host, rows)) in files.into_iter().enumerate() {
             let dir = self.config.snapshots.join(n.to_string());
             match crate::provider::snapshot(host, &rows, &dir, SNAPSHOT_TAG) {
-                Ok(()) => {
+                Ok(crate::provider::Snapshot::Written) => {
                     dirs.insert(host.to_owned(), dir);
+                }
+                Ok(crate::provider::Snapshot::Busy(cause)) => {
+                    let count = prior_busy.get(host).copied().unwrap_or(0).saturating_add(1);
+                    self.busy_hosts.insert(host.to_owned(), count);
+                    if count >= self.config.mark_repeat {
+                        turn.refuse("read-many", format!("host={host} {cause}"));
+                    }
                 }
                 Err(e) => {
                     for (lane, _) in hosted.iter().filter(|(_, h)| h == host) {
