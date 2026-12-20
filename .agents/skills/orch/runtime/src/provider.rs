@@ -749,28 +749,34 @@ const SNAPSHOT_BOUND: Duration = Duration::from_secs(120);
 /// `item<TAB>path<TAB>status<TAB>n` rows. A batch that failed or answered a
 /// reply that is not whole writes `failed` and `error` instead, which the
 /// reader refuses whatever it asks, never reconnecting: neither is evidence
-/// of an absent file. `Err` is a directory that could not be written.
+/// of an absent file. Slot saturation leaves no directory for the reader.
+/// `Err` is a directory that could not be written.
 #[allow(
     clippy::disallowed_methods,
     reason = "the mail pass's snapshot directory, replaced whole each pass beside the watch's own records"
 )]
-pub fn snapshot(
+pub(crate) fn snapshot(
     host: &str,
     files: &[(String, String)],
     dir: &Path,
     tag: &'static str,
-) -> std::io::Result<()> {
+) -> std::io::Result<Snapshot> {
     match std::fs::remove_dir_all(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
+    let answer = read_many_typed(host, files, SNAPSHOT_BOUND, tag);
+    if let Err(ReadManyError::Call(cause @ Failure::Busy { .. })) = answer {
+        return Ok(Snapshot::Busy(cause));
+    }
     std::fs::create_dir_all(dir)?;
-    let rows = match read_many(host, files, SNAPSHOT_BOUND, tag) {
+    let rows = match answer {
         Ok(rows) => rows,
         Err(cause) => {
             std::fs::write(dir.join("error"), format!("{cause}\n"))?;
-            return std::fs::write(dir.join("failed"), "1\n");
+            std::fs::write(dir.join("failed"), "1\n")?;
+            return Ok(Snapshot::Written);
         }
     };
     let mut index = String::new();
@@ -779,7 +785,13 @@ pub fn snapshot(
         std::fs::write(dir.join(format!("{n}.error")), error)?;
         index.push_str(&format!("{item}\t{path}\t{status}\t{n}\n"));
     }
-    std::fs::write(dir.join("index"), index)
+    std::fs::write(dir.join("index"), index)?;
+    Ok(Snapshot::Written)
+}
+
+pub(crate) enum Snapshot {
+    Written,
+    Busy(Failure),
 }
 
 /// A file reply's status, bytes and error text.
@@ -792,23 +804,49 @@ pub(crate) fn read_many(
     bound: Duration,
     tag: &'static str,
 ) -> Result<Vec<Read>, String> {
+    read_many_typed(host, files, bound, tag).map_err(|cause| cause.to_string())
+}
+
+enum ReadManyError {
+    Call(Failure),
+    Reply(String),
+}
+
+impl fmt::Display for ReadManyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Call(cause) => write!(f, "orch-runtime: {cause}"),
+            Self::Reply(cause) => f.write_str(cause),
+        }
+    }
+}
+
+fn read_many_typed(
+    host: &str,
+    files: &[(String, String)],
+    bound: Duration,
+    tag: &'static str,
+) -> Result<Vec<Read>, ReadManyError> {
     let request: Vec<Value> = files
         .iter()
         .map(|(item, path)| json!({"item": item, "path": path}))
         .collect();
     let request = Value::Array(request).to_string();
     let out = call(host, &["read-many"], Some(request.as_bytes()), bound, tag)
-        .map_err(|failure| format!("orch-runtime: {failure}"))?;
+        .map_err(ReadManyError::Call)?;
     if !out.status.success() {
         let stderr = host::stderr_text(&out);
-        return Err(if stderr.trim().is_empty() {
+        return Err(ReadManyError::Reply(if stderr.trim().is_empty() {
             format!("exit={} stderr=empty", out.status.code().unwrap_or(-1))
         } else {
             stderr.trim_end().to_owned()
-        });
+        }));
     }
-    unpack(&out.stdout, files)
-        .map_err(|cause| format!("orch-runtime: snapshot-invalid host={host} cause={cause}"))
+    unpack(&out.stdout, files).map_err(|cause| {
+        ReadManyError::Reply(format!(
+            "orch-runtime: snapshot-invalid host={host} cause={cause}"
+        ))
+    })
 }
 
 /// The `read-many` reply read whole: one row per requested file, in order,

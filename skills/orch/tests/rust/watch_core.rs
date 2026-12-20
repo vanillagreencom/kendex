@@ -499,24 +499,10 @@ fn busy_mail_run(dir: &Path, clock: &FakeClock, ticks: usize) -> (Counting, Coun
     (mail, verification)
 }
 
-/// The simulated verification run times under the busy-mail sequence up to
-/// `until` seconds: each run at the first 7 s tick at or past its due time,
-/// counted from its last start.
-fn verification_ticks(until: u64) -> Vec<u64> {
-    let mut expected = Vec::new();
-    let mut due: u64 = 0;
-    while due <= until {
-        let tick = due.div_ceil(7) * 7;
-        expected.push(tick);
-        due = tick + 240;
-    }
-    expected
-}
-
 /// Under one mail event every 7 s for 7000 s of fake time, the heartbeat
 /// fires once, at the first tick at or past its due time (6000 s), and the
 /// verification slot runs at every first tick at or past each 240 s due
-/// time, counted from its last start.
+/// time on its phase.
 #[test]
 fn busy_mail_moves_neither_the_heartbeat_nor_the_verification_due_times() {
     let dir = tempfile::tempdir().unwrap();
@@ -548,69 +534,96 @@ fn busy_mail_moves_neither_the_heartbeat_nor_the_verification_due_times() {
         baseline.passes.get(&Duty::Heartbeat),
         Some(&(start_wall + 6006))
     );
-    let expected: Vec<u64> = verification_ticks(7000)
-        .into_iter()
-        .map(|t| start_wall + t)
+    let due = watch::status(&paths).unwrap().due[&Duty::Verification];
+    let first = (due - start_wall - 1) % 240 + 1;
+    let expected: Vec<u64> = (first..=7000)
+        .step_by(240)
+        .map(|at| start_wall + at.div_ceil(7) * 7)
         .collect();
     assert_eq!(verification.at(), expected);
-    assert_eq!(expected.len(), 29);
 }
 
-/// Each long duty keeps a pass stamp of its own, which the heartbeat never
-/// moves, so a restart resumes each duty from its own stamp.
+/// Different fleet paths disperse same-second startups. The paired duties
+/// share a slot even when GitHub delays verification across another slot.
 #[test]
-fn a_restart_resumes_each_duty_from_its_own_stamp() {
+fn long_passes_keep_their_phase_through_delay_and_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let paths = paths_in(dir.path());
-    let settings = settings_in(dir.path(), 5);
-    let clock = FakeClock::new();
-    let start_wall = clock.wall_secs();
-    // The busy-mail sequence to 6006 s: the heartbeat has fired, and the
-    // verification slot last ran at 5880 s with its next due at 6120 s.
-    let (_, verification) = busy_mail_run(dir.path(), &clock, 858);
-    let last = *verification.at().last().unwrap();
-    assert_eq!(last, start_wall + 5880);
-    let baseline = watch::Baseline::load(&paths.baseline).unwrap();
-    assert_eq!(
-        baseline.passes.get(&Duty::Heartbeat),
-        Some(&(start_wall + 6006))
-    );
-    assert_eq!(baseline.passes.get(&Duty::Verification), Some(&last));
-    // The restart, a few seconds on (the stop's releases moved the clock).
-    let restarted_at = clock.wall_secs();
-    assert!(restarted_at > start_wall + 6006 && restarted_at < start_wall + 6120);
-    let verification = Counting::new();
-    let mail = Counting::new();
-    let mut again = runner(dir.path(), &clock, &settings, me());
-    again.register(Duty::Mail, mail.body(|_| Produced::default()));
-    again.register(
-        Duty::Verification,
-        verification.body(|_| Produced::default()),
-    );
-    let identity = me();
-    let ended = run_driven(again, &clock, &paths, &identity, || {
-        clock.await_sleepers(2);
-        assert_eq!(
-            verification.at(),
-            Vec::<u64>::new(),
-            "not due at the restart"
+    let mut starts = Vec::new();
+    for name in ["a", "b"] {
+        let root = dir.path().join(name);
+        std::fs::create_dir(&root).unwrap();
+        let paths = paths_in(&root);
+        let settings = settings_in(&root, 20);
+        let clock = FakeClock::new();
+        let start = clock.wall_secs();
+        let identity = me();
+        let github = Counting::new();
+        let verification = Counting::new();
+        let mut first = runner(&root, &clock, &settings, identity.clone());
+        let drive = &clock;
+        let mut body = github.body(|_| Produced::default());
+        first.register(
+            Duty::GitHub,
+            Box::new(move |tick| {
+                let produced = body(tick)?;
+                drive.release(secs(247));
+                Ok(produced)
+            }),
         );
-        clock.pass(secs(start_wall + 6120 - restarted_at));
-    });
-    assert!(ended.is_ok(), "{ended:?}");
-    assert_eq!(
-        verification.at(),
-        vec![start_wall + 6120],
-        "verification ran at its own next due"
-    );
-    assert_eq!(
-        log_lines(&paths)
-            .iter()
-            .filter(|l| l.starts_with("EVENT heartbeat "))
-            .count(),
-        1,
-        "the heartbeat's own stamp stands: no second heartbeat"
-    );
+        first.register(
+            Duty::Verification,
+            verification.body(|_| Produced::default()),
+        );
+        run_driven(first, &clock, &paths, &identity, || {
+            clock.await_sleepers(1);
+            assert_eq!(github.runs(), 0, "startup waits for a future slot");
+            for _ in 0..240 {
+                clock.pass(secs(1));
+                if verification.runs() > 0 {
+                    break;
+                }
+            }
+            let first = github.at()[0];
+            assert!((1..=240).contains(&(first - start)));
+            starts.push(first);
+            let stamps = watch::Baseline::load(&paths.baseline).unwrap().passes;
+            assert_eq!(stamps[&Duty::GitHub], first);
+            assert_eq!(stamps[&Duty::Verification], first + 247);
+            let due = watch::status(&paths).unwrap().due;
+            assert_eq!(due[&Duty::GitHub], first + 480);
+            assert_eq!(due[&Duty::Verification], first + 480);
+            clock.pass(secs(1));
+            assert_eq!(github.runs(), 1, "the pair skipped the elapsed slot");
+            clock.pass(secs(first + 480 - clock.wall_secs() - 1));
+            assert_eq!(
+                github.runs(),
+                1,
+                "the pair still waits for its regular slot"
+            );
+            clock.pass(secs(1));
+            assert_eq!(github.at()[1], first + 480);
+            assert_eq!(verification.at()[1], first + 727);
+        })
+        .unwrap();
+
+        let mut again = runner(&root, &clock, &settings, identity.clone());
+        again.register(Duty::GitHub, github.body(|_| Produced::default()));
+        again.register(
+            Duty::Verification,
+            verification.body(|_| Produced::default()),
+        );
+        let expected = starts.last().unwrap() + 960;
+        run_driven(again, &clock, &paths, &identity, || {
+            clock.await_sleepers(1);
+            clock.pass(secs(expected - clock.wall_secs() - 1));
+            assert_eq!(github.runs(), 2);
+            clock.pass(secs(1));
+        })
+        .unwrap();
+        assert_eq!(github.at()[2], expected);
+        assert_eq!(verification.at()[2], expected);
+    }
+    assert_ne!(starts[0], starts[1]);
 }
 
 /// The tracker body blocks on a FIFO while the clock passes 60 s in three
@@ -644,6 +657,8 @@ fn a_tracker_duty_held_on_a_fifo_delays_no_mail_run() {
     );
     let identity = me();
     let ended = run_driven(runner, &clock, &paths, &identity, || {
+        clock.await_sleepers(2);
+        clock.release(secs(240));
         // The tracker is in its body and the first mail turn is done.
         let deadline = Instant::now() + secs(10);
         while held.load(Ordering::SeqCst) == 0 || mail.runs() == 0 {
@@ -738,6 +753,7 @@ fn a_failing_body_is_a_counted_line_and_the_run_goes_on() {
         clock.await_sleepers(2);
         clock.pass(secs(240));
         clock.pass(secs(240));
+        clock.pass(secs(240));
     });
     assert!(ended.is_ok(), "{ended:?}");
     assert_eq!(
@@ -766,7 +782,7 @@ fn a_failing_body_is_a_counted_line_and_the_run_goes_on() {
 /// third runs hand back a line and a cause has its line, then the failure
 /// line, and its pass stamped before any clean run; its clean second run
 /// ends the count, so the third is said as a first failure again. The
-/// failing duty keeps its cadence from its anchor.
+/// failing duty keeps its cadence.
 #[test]
 fn a_standing_failure_repeats_its_line_on_the_mark_repeat_rule() {
     let dir = tempfile::tempdir().unwrap();
@@ -822,6 +838,7 @@ fn a_standing_failure_repeats_its_line_on_the_mark_repeat_rule() {
     let identity = me();
     let ended = run_driven(runner, &clock, &paths, &identity, || {
         clock.await_sleepers(2);
+        clock.pass(secs(240));
         let baseline = watch::Baseline::load(&paths.baseline).unwrap();
         assert_eq!(
             baseline.passes.get(&Duty::Report),
@@ -834,7 +851,7 @@ fn a_standing_failure_repeats_its_line_on_the_mark_repeat_rule() {
         }
     });
     assert!(ended.is_ok(), "{ended:?}");
-    assert_eq!(tracker.runs(), 7, "one run at start and one per cadence");
+    assert_eq!(tracker.runs(), 7, "one run per cadence");
     assert_eq!(report.runs(), 7);
     assert_eq!(
         log_lines(&paths),
@@ -857,42 +874,49 @@ fn a_standing_failure_repeats_its_line_on_the_mark_repeat_rule() {
     assert_eq!(
         tracker.at()[1] - tracker.at()[0],
         240,
-        "the failing duty keeps its cadence from its anchor"
+        "the failing duty keeps its cadence"
     );
 }
 
-/// A body asking for a run 1 s later gets it, and the regular cadence
-/// resumes from that run.
+/// The pair honours its earliest requested recheck and keeps its regular slot.
 #[test]
 fn a_body_asking_for_an_earlier_run_gets_it_and_the_cadence_resumes() {
     let dir = tempfile::tempdir().unwrap();
     let paths = paths_in(dir.path());
     let settings = settings_in(dir.path(), 20);
     let clock = FakeClock::new();
-    let start_wall = clock.wall_secs();
-    let tracker = Counting::new();
+    let github = Counting::new();
+    let verification = Counting::new();
     let mut runner = runner(dir.path(), &clock, &settings, me());
-    let asked = Arc::new(AtomicUsize::new(0));
-    let asking = asked.clone();
-    runner.register(
-        Duty::Tracker,
-        tracker.body(move |tick| Produced {
-            next_due: (asking.fetch_add(1, Ordering::SeqCst) == 0).then(|| tick.now + secs(1)),
-            ..Produced::default()
-        }),
-    );
+    for (duty, counter, delay) in [
+        (Duty::GitHub, &github, 1),
+        (Duty::Verification, &verification, 2),
+    ] {
+        let mut first = true;
+        runner.register(
+            duty,
+            counter.body(move |tick| Produced {
+                next_due: std::mem::take(&mut first).then(|| tick.now + secs(delay)),
+                ..Produced::default()
+            }),
+        );
+    }
     let identity = me();
     let ended = run_driven(runner, &clock, &paths, &identity, || {
         clock.await_sleepers(1);
+        for _ in 0..240 {
+            clock.pass(secs(1));
+            if verification.runs() > 0 {
+                break;
+            }
+        }
         clock.pass(secs(1));
         clock.pass(secs(239));
-        clock.pass(secs(1));
     });
     assert!(ended.is_ok(), "{ended:?}");
-    assert_eq!(
-        tracker.at(),
-        vec![start_wall, start_wall + 1, start_wall + 241]
-    );
+    let at = github.at();
+    assert_eq!(at, [at[0], at[0] + 1, at[0] + 240]);
+    assert_eq!(verification.at(), at);
 }
 
 /// The baseline write is made to fail where a crash would land, after the
@@ -931,7 +955,12 @@ fn an_event_line_is_durable_before_its_baseline_row_and_a_crash_between_reprints
     std::fs::create_dir(&blocked).unwrap();
     let mut first = runner(dir.path(), &clock, &settings, me());
     first.register(Duty::Tracker, body());
-    let crashed = first.run();
+    let crashed = std::thread::scope(|scope| {
+        let run = scope.spawn(move || first.run());
+        clock.await_sleepers(1);
+        clock.release(secs(240));
+        run.join().unwrap()
+    });
     assert!(
         matches!(&crashed, Err(e) if e.key() == "watch-record"),
         "{crashed:?}"
@@ -943,18 +972,15 @@ fn an_event_line_is_durable_before_its_baseline_row_and_a_crash_between_reprints
     );
     assert_eq!(tracker.runs(), 1);
     std::fs::remove_dir(&blocked).unwrap();
-    // The second run reprints at once (no stamp survived the crash); the
-    // third is due one cadence after the second's stamp.
-    for (round, advance) in [(2, None), (3, Some(secs(240)))] {
+    // The second run reprints on its first slot; the third sees that baseline.
+    for round in 2..=3 {
         let mut again = runner(dir.path(), &clock, &settings, me());
         again.register(Duty::Tracker, body());
         let identity = me();
         let ended = run_driven(again, &clock, &paths, &identity, || {
             clock.await_sleepers(1);
-            if let Some(advance) = advance {
-                assert_eq!(tracker.runs(), 2, "round 3: not due at the restart");
-                clock.pass(advance);
-            }
+            assert_eq!(tracker.runs(), round - 1, "not due at the restart");
+            clock.pass(secs(240));
         });
         assert!(ended.is_ok(), "round {round}: {ended:?}");
         assert_eq!(tracker.runs(), round, "round {round}: the body ran");

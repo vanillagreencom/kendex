@@ -188,6 +188,7 @@ A lane whose mail, clone or state read fails draws no other line; this one names
 - `snapshot-unwritten host=[HOST] path=[DIR] cause=[CAUSE]` under `step=mail`: the mail duty could not write its local copy of that host's lane mail files, so those lanes' mail is unread this pass. Correct the cause at the named path.
 - `host-capabilities-unread host=[HOST] cause=[CAUSE]`: the provider's capability line did not read, so the watch judges none of that host's lanes this pass. Correct the provider or its host.
 - `host-busy count=[N] cap=[N] verb=[VERB] item=[ITEM]`: every slot of the provider's call pool stayed taken past its wait, so the call ran nothing ([settings.md](settings.md), `ORCH_LANE_HOST_MAX_CALLS`). The next pass asks again.
+- For `step=mail`, a busy `read-many` defers that host's lanes to the next full lane mail turn. Other mail reads continue. From `ORCH_OVERSEER_MARK_REPEAT` consecutive full lane turns with a busy read for that host, each busy turn records one cause for the host in `oversee-watch.err`. The duty's usual failure count controls when the event wakes the overseer.
 
 ### `tracker-quota`
 
