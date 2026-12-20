@@ -70,6 +70,9 @@ single_issue() {
   if [[ "$id" == CC-930 && -n "${CONTAINER_CHECKLIST_FILE:-}" ]]; then
     description="$(jq -Rs . "$CONTAINER_CHECKLIST_FILE")"
   fi
+  if [[ "$id" == CC-960 ]]; then
+    description="$(jq -Rs . "$LARGE_CHECKLIST_FILE")"
+  fi
   branch="$(printf '%s' "$id" | tr '[:upper:]' '[:lower:]')"
   if [[ -n "$parent" ]]; then
     parent_json="{\"id\":\"uuid-$parent\",\"identifier\":\"$parent\",\"title\":\"parent\"}"
@@ -172,6 +175,7 @@ elif [[ "$query" == *"GetIssue"* ]]; then
   CC-941) single_issue CC-941 Done completed CC-940 ;;
   CC-942) single_issue CC-942 'In Progress' started CC-940 ;;
   CC-950 | CC-951) single_issue "$vid" 'In Review' started "" ;;
+  CC-960) single_issue CC-960 'In Review' started "" ;;
   *) emit '{"errors":[{"message":"unknown issue"}]}' ;;
   esac
 else
@@ -365,3 +369,22 @@ out="$(CHILD_SUMMARY=false run_validate CC-910 --include-children-of CC-910)"
 check "started child still needs its summary" "$out" '.all_ok == false and (.results[] | select(.id == "CC-912") | .state_ok == true and .has_summary == false and .ok == false)'
 out="$(CHILD_STATE=Verifying run_validate CC-912)"
 check "Verifying remains invalid for a session root" "$out" '.all_ok == false and .results[0].state_ok == false'
+
+# The CLI must report every post-merge error and keep appending after a large row.
+export LARGE_CHECKLIST_FILE="$TMP_ROOT/large-checklist.md"
+post_box='Post-merge: the job concluded success; Where: the run list; Why after merge: it runs on main; Deadline: +100h'
+box_count=850
+jq -nr --arg text "$post_box" --argjson count "$box_count" \
+  '"## Done when\n", (range($count) | "- [ ] " + $text)' >"$LARGE_CHECKLIST_FILE"
+run_output out rc run_validate CC-960 CC-900
+assert_eq "large session-root checklist returns a verdict" "$rc" 0
+assert "serialized errors exceed 128 KiB" jq -e \
+  '(.results[0].errors | tojson | utf8bytelength) > 131072' <<<"$out"
+assert "large verdict keeps each error and the next result" jq -e \
+  --arg text "$post_box" --argjson count "$box_count" '
+    .all_ok == false and (.results | length) == 2 and
+    (.results[0] | .id == "CC-960" and .state_ok == true and .has_summary == true and .ok == false and
+      (.errors as $errors | ($errors | length) == $count and all(range($count);
+        . as $index | $errors[$index] == {box: ($index + 1), rule: "post-merge-window", text: $text}))) and
+    (.results[1] | .id == "CC-900" and .ok == true)
+  ' <<<"$out"
