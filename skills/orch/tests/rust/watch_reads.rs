@@ -11842,6 +11842,53 @@ fn lane_status_carries_the_lane_long_counts_read_from_the_items_state() {
     }
 }
 
+#[test]
+fn lane_status_counts_zero_reviews_and_fixes_before_the_first_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = support::Server::start(dir.path(), "fleet");
+    let runner = support::Runner::new(&server, "stub-confirm");
+    runner.init_fleet();
+    let checkout = dir.path();
+    let pane = server.open_stub("gh-2", "stub-confirm", checkout, checkout);
+    server.await_composer(&pane);
+
+    let item = "KEN-2";
+    let mailbox = orch_runtime::marker::mailbox_path(checkout, item);
+    std::fs::create_dir_all(&mailbox).unwrap();
+    std::fs::write(
+        mailbox.join(agent_runtime::rows::LANE_FILE),
+        "{\"harness\":\"claude\",\"event\":\"UserPromptSubmit\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        support::item_record(&checkout.join("tmp"), item),
+        r#"{"rereview_cycles":0,"pr_comment_review":{"iterations":0}}"#,
+    )
+    .unwrap();
+    let mut fleet = runner.fleet();
+    fleet["lanes"] = json!([{
+        "item": item, "window": "gh-2", "harness": "claude", "status": "running",
+        "mail_root": checkout,
+        "launch": {"pane": pane, "server": server.pid},
+    }]);
+    runner.write_fleet(&fleet);
+
+    let out = runner.run(&["lane", "status", "--item", item]);
+    let answer = reply(&out);
+    assert_eq!(out.status.code(), Some(0), "{answer}");
+    for (key, want) in [
+        ("state", "working"),
+        ("review_rounds", "0"),
+        ("review_rounds_with_findings", "0"),
+        ("review_rounds_without_findings", "0"),
+        ("review_round_coverage", "complete"),
+        ("fix_receipts", "0"),
+    ] {
+        assert_eq!(answer["result"][key], want, "{key}: {answer}");
+    }
+    assert_eq!(answer["result"]["counts_cause"], Value::Null, "{answer}");
+}
+
 /// The facts name the item's newest stage still open in the lane's current
 /// session, the record's `session_since`, with its start: a closed stage, a
 /// superseded one and one an earlier session left open name none.
