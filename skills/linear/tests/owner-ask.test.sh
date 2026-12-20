@@ -347,8 +347,8 @@ for title_case in action markdown wildcards literal-markers long; do
             expected='[KEN-1] asks for approval.'
             ;;
         wildcards)
-            body=$'Check `src/*`\nand `dist/*`. Details follow.'
-            expected='Check `src/*` and `dist/*`.'
+            body=$'Check `src/*`,\n`dist/*`,\nand `dist/**/assets/**`. Details follow.'
+            expected='Check `src/*`, `dist/*`, and `dist/**/assets/**`.'
             ;;
         literal-markers)
             body=$'Keep \\**escaped\\**, *single*, ***triple*** and **line\nwrap** before __approval__.'
