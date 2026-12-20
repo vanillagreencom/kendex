@@ -837,8 +837,6 @@ impl Thread<'_, '_> {
             // Check the wall clock at each stop-check slice. A regular
             // heartbeat due in the same pass already reads the accounts.
             let reset_due = reset_due && !due.contains(&Duty::Heartbeat);
-            let paired = due.contains(&Duty::GitHub) && due.contains(&Duty::Verification);
-            let mut github_recheck = None;
             let passes = due
                 .into_iter()
                 .map(|duty| match shared_reads {
@@ -932,18 +930,8 @@ impl Thread<'_, '_> {
                     };
                 }
                 if !reset_only {
-                    // Advance the paired slot at verification's later start.
-                    if paired && duty == Duty::GitHub {
-                        github_recheck = next_due;
-                        continue;
-                    }
                     schedule.advance(duty, anchor);
-                    let recheck = if duty == Duty::Verification {
-                        github_recheck.take().into_iter().chain(next_due).min()
-                    } else {
-                        next_due
-                    };
-                    if let Some(at) = recheck {
+                    if let Some(at) = next_due {
                         schedule.wake(duty, at);
                     }
                 }
@@ -1043,24 +1031,7 @@ pub fn status(paths: &Paths) -> Result<Status> {
             let interval = Duration::from_secs(c.interval_secs);
             let cadences =
                 Cadences::of_settings(Duration::from_secs(c.mail_secs), interval, c.max_loops);
-            let phase = Phase::of(&paths.state, interval);
-            baseline
-                .passes
-                .iter()
-                .map(|(&duty, &at)| {
-                    let paired = match duty {
-                        Duty::GitHub => baseline.passes.get(&Duty::Verification),
-                        Duty::Verification => baseline.passes.get(&Duty::GitHub),
-                        _ => None,
-                    };
-                    let at = paired.map_or(at, |other| at.max(*other));
-                    let delay = match &phase {
-                        Some(phase) if duty.is_long() => phase.delay_after(Duration::from_secs(at)),
-                        _ => cadences.of(duty).every,
-                    };
-                    (duty, at.saturating_add(delay.as_secs()))
-                })
-                .collect()
+            cadences.recorded_due(&paths.state, &baseline.passes)
         }
         None => BTreeMap::new(),
     };

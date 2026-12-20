@@ -9,6 +9,7 @@
 //! of the runtime reads: `main.rs` builds it and hands it to the operation
 //! handle and the runner alike, so a test supplies one fake and drives both.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -60,11 +61,19 @@ impl Duty {
         Duty::Retention,
     ];
 
-    pub(crate) fn cadence_source(self) -> Option<Self> {
-        (self == Self::Verification).then_some(Self::GitHub)
+    fn slot(self) -> Self {
+        if self == Self::Verification {
+            Self::GitHub
+        } else {
+            self
+        }
     }
 
     pub(crate) fn is_long(self) -> bool {
+        matches!(self.cadence_kind(), CadenceKind::Long)
+    }
+
+    fn cadence_kind(self) -> CadenceKind {
         match self {
             Self::NativeObservation
             | Self::Tracker
@@ -72,8 +81,9 @@ impl Duty {
             | Self::Report
             | Self::Reconcile
             | Self::GitHub
-            | Self::Retention => true,
-            Self::Mail | Self::Heartbeat | Self::Wake => false,
+            | Self::Retention => CadenceKind::Long,
+            Self::Mail | Self::Wake => CadenceKind::Mail,
+            Self::Heartbeat => CadenceKind::Heartbeat,
         }
     }
 
@@ -92,6 +102,12 @@ impl Duty {
             Duty::Retention => "retention",
         }
     }
+}
+
+enum CadenceKind {
+    Mail,
+    Long,
+    Heartbeat,
 }
 
 /// Where a cadence counts from once the duty ran.
@@ -145,17 +161,35 @@ impl Cadences {
     }
 
     pub fn of(&self, duty: Duty) -> Cadence {
-        match duty {
-            Duty::Mail | Duty::Wake => self.mail,
-            Duty::Heartbeat => self.heartbeat,
-            Duty::NativeObservation
-            | Duty::Tracker
-            | Duty::Verification
-            | Duty::Report
-            | Duty::Reconcile
-            | Duty::GitHub
-            | Duty::Retention => self.long,
+        match duty.cadence_kind() {
+            CadenceKind::Mail => self.mail,
+            CadenceKind::Long => self.long,
+            CadenceKind::Heartbeat => self.heartbeat,
         }
+    }
+
+    pub(crate) fn recorded_due(
+        &self,
+        state: &Path,
+        passes: &BTreeMap<Duty, u64>,
+    ) -> BTreeMap<Duty, u64> {
+        let phase = Phase::of(state, self.long.every);
+        passes
+            .keys()
+            .map(|&duty| {
+                let at = passes
+                    .iter()
+                    .filter(|(member, _)| member.slot() == duty.slot())
+                    .map(|(_, &at)| at)
+                    .max()
+                    .expect("the stamped duty belongs to its slot");
+                let delay = match &phase {
+                    Some(phase) if duty.is_long() => phase.delay_after(Duration::from_secs(at)),
+                    _ => self.of(duty).every,
+                };
+                (duty, at.saturating_add(delay.as_secs()))
+            })
+            .collect()
     }
 }
 
@@ -208,12 +242,6 @@ struct Entry {
     recheck: Option<Instant>,
 }
 
-impl Entry {
-    fn next_due(&self) -> Instant {
-        self.recheck.map_or(self.due, |at| at.min(self.due))
-    }
-}
-
 /// The due time of a set of duties: the duties one thread of the runner
 /// owns (mail on its own thread, the rest on one).
 #[derive(Debug, Clone)]
@@ -261,16 +289,27 @@ impl Schedule {
     }
 
     fn due_for(&self, entry: &Entry) -> Instant {
-        self.source(entry.duty).unwrap_or(entry).next_due()
-    }
-
-    fn source(&self, duty: Duty) -> Option<&Entry> {
-        duty.cadence_source()
-            .and_then(|source| self.entries.iter().find(|e| e.duty == source))
+        let slot = entry.duty.slot();
+        let regular = self
+            .entries
+            .iter()
+            .find(|e| e.duty == slot)
+            .unwrap_or(entry)
+            .due;
+        self.entries
+            .iter()
+            .filter(|other| other.duty.slot() == slot)
+            .filter_map(|other| other.recheck)
+            .fold(regular, Instant::min)
     }
 
     fn slot_mut(&mut self, duty: Duty) -> &mut Entry {
-        let owner = self.source(duty).map_or(duty, |entry| entry.duty);
+        let slot = duty.slot();
+        let owner = if self.entries.iter().any(|entry| entry.duty == slot) {
+            slot
+        } else {
+            duty
+        };
         self.entry_mut(owner)
     }
 
@@ -304,11 +343,12 @@ impl Schedule {
             .collect()
     }
 
-    /// Consume a regular slot only if the run has reached it. The caller
-    /// passes the later start when GitHub and verification share a slot.
+    /// Consume regular slots elapsed at this run. Every member of a shared
+    /// slot is in the captured batch, so the last member advances it past
+    /// the latest start. Each member keeps its own request until it runs.
     pub fn advance(&mut self, duty: Duty, ran_at: Instant) {
+        self.entry_mut(duty).recheck = None;
         let entry = self.slot_mut(duty);
-        entry.recheck = None;
         let every = entry.cadence.every;
         if entry.duty.is_long() && !every.is_zero() {
             if let Some(elapsed) = ran_at.checked_duration_since(entry.due) {
@@ -322,10 +362,8 @@ impl Schedule {
     /// The duty asks for its next run at `at` (`Produced::next_due`): its
     /// due time moves earlier to `at`, never later.
     pub fn wake(&mut self, duty: Duty, at: Instant) {
-        let entry = self.slot_mut(duty);
-        if at < entry.next_due() {
-            entry.recheck = Some(at);
-        }
+        let entry = self.entry_mut(duty);
+        entry.recheck = Some(entry.recheck.map_or(at, |earlier| at.min(earlier)));
     }
 }
 

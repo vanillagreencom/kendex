@@ -541,6 +541,21 @@ fn busy_mail_moves_neither_the_heartbeat_nor_the_verification_due_times() {
         .map(|at| start_wall + at.div_ceil(7) * 7)
         .collect();
     assert_eq!(verification.at(), expected);
+
+    let settings = settings_in(dir.path(), 5);
+    let identity = me();
+    let again = runner(dir.path(), &clock, &settings, identity.clone());
+    let heartbeat_due = start_wall + 6006 + 6000;
+    run_driven(again, &clock, &paths, &identity, || {
+        clock.await_sleepers(1);
+        clock.pass(secs(heartbeat_due - clock.wall_secs() - 1));
+        let last = watch::Baseline::load(&paths.baseline).unwrap().passes;
+        assert_eq!(last[&Duty::Heartbeat], start_wall + 6006);
+        clock.pass(secs(1));
+        let current = watch::Baseline::load(&paths.baseline).unwrap().passes;
+        assert_eq!(current[&Duty::Heartbeat], heartbeat_due);
+    })
+    .unwrap();
 }
 
 /// Different fleet paths disperse same-second startups. The paired duties
@@ -878,7 +893,8 @@ fn a_standing_failure_repeats_its_line_on_the_mark_repeat_rule() {
     );
 }
 
-/// The pair honours its earliest requested recheck and keeps its regular slot.
+/// The pair honours its earliest requested recheck. A standalone duty has
+/// its own recheck, and both regular slots stand.
 #[test]
 fn a_body_asking_for_an_earlier_run_gets_it_and_the_cadence_resumes() {
     let dir = tempfile::tempdir().unwrap();
@@ -887,10 +903,12 @@ fn a_body_asking_for_an_earlier_run_gets_it_and_the_cadence_resumes() {
     let clock = FakeClock::new();
     let github = Counting::new();
     let verification = Counting::new();
+    let observation = Counting::new();
     let mut runner = runner(dir.path(), &clock, &settings, me());
     for (duty, counter, delay) in [
         (Duty::GitHub, &github, 1),
         (Duty::Verification, &verification, 2),
+        (Duty::NativeObservation, &observation, 2),
     ] {
         let mut first = true;
         runner.register(
@@ -911,12 +929,15 @@ fn a_body_asking_for_an_earlier_run_gets_it_and_the_cadence_resumes() {
             }
         }
         clock.pass(secs(1));
-        clock.pass(secs(239));
+        assert_eq!(observation.runs(), 1);
+        clock.pass(secs(1));
+        clock.pass(secs(238));
     });
     assert!(ended.is_ok(), "{ended:?}");
     let at = github.at();
     assert_eq!(at, [at[0], at[0] + 1, at[0] + 240]);
     assert_eq!(verification.at(), at);
+    assert_eq!(observation.at(), [at[0], at[0] + 2, at[0] + 240]);
 }
 
 /// The baseline write is made to fail where a crash would land, after the
@@ -2456,7 +2477,7 @@ fn a_refused_intent_reaches_the_log_once_through_watch_run() {
     let reducer = real_github_script(&bin.join("pr-watch"), "pr-watch.sh");
     plant_github(&bin, json!({"expired": [], "stored": "valid"}));
     let mut child = Owned(
-        watch_run_command(&state_dir, &["--repo", SIGN_IN_REPO])
+        watch_run_command(&state_dir, &["--interval", "1", "--repo", SIGN_IN_REPO])
             .env("OVERSEE_WATCH_PR_WATCH", reducer)
             .env("ORCH_REPORT_EVERY_MINUTES", "120")
             .spawn()

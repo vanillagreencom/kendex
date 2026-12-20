@@ -29,7 +29,7 @@
 //! verbs that read it either move a stale one (`inbox --peek`) or read
 //! another box's envelopes (`drain`).
 //!
-//! A target whose read refuses, or an owner ask whose default close fails,
+//! A target whose individual drain refuses, or an owner ask whose default close fails,
 //! stops that target alone: every other box's
 //! lines and rows are delivered, the refused target's rows stay where they
 //! were so the next turn reads it again, and the turn is reported failed,
@@ -40,6 +40,9 @@
 //! provider's list first ([`Unread::listed`]): a sandbox it no longer lists
 //! took its box with it, so nothing of that lane is delivered and it is
 //! not refused; it is read again each turn until the overseer's close.
+//! A busy short pool defers that host's whole snapshot to the next full
+//! lane turn. Sustained saturation reports one cause per host once its
+//! streak reaches `ORCH_OVERSEER_MARK_REPEAT`.
 //!
 //! A provider's `sandbox-stopped` notice from a sender on the owner's
 //! channel, or in a `data` envelope whose `source` is `reap`, in the
@@ -229,7 +232,7 @@ pub struct MailDuty {
 }
 
 /// One target a turn could not read: the item key, [`OVERSEER_TARGET`] or
-/// the batched verb where no lane is left to name, and the cause as the
+/// the batched verb for a host-wide refusal, and the cause as the
 /// mailbox client or the record reader stated it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {

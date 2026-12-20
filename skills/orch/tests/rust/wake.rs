@@ -3177,12 +3177,22 @@ fn scheduled_accounts_share_the_hosted_duties_capability_read() {
     );
     std::fs::write(fleet.record_file(), serde_json::to_vec(&record).unwrap()).unwrap();
 
-    let interval = secs(20);
+    let interval = secs(1);
+    let mail_interval = fleet.settings.watch.get().unwrap().mail_interval;
     let mut baseline = Baseline::default();
-    baseline.apply(Change::Pass {
-        duty: Duty::Heartbeat,
-        at: clock.wall_secs() - interval.as_secs(),
-    });
+    // A one-second grid puts the first long duty on the next tick. Seed
+    // the other duties to meet it and share that batch.
+    let first = clock.wall_secs() + 1;
+    for (duty, every) in [
+        (Duty::Mail, mail_interval),
+        (Duty::Wake, mail_interval),
+        (Duty::Heartbeat, interval),
+    ] {
+        baseline.apply(Change::Pass {
+            duty,
+            at: first - every.as_secs(),
+        });
+    }
     baseline.store(&fleet.paths.baseline).unwrap();
     let identity = me();
     let fleet_path = fleet.fleet_file();
@@ -3257,6 +3267,7 @@ fn scheduled_accounts_share_the_hosted_duties_capability_read() {
     };
     let ended = run_driven(runner, &clock, &fleet.paths, &identity, || {
         clock.await_sleepers(3);
+        clock.pass(interval);
         assert!(
             watch::claim::names_runner(&fleet.paths, &identity).unwrap(),
             "the watch owns its claim while serving the passes"
@@ -3287,7 +3298,7 @@ fn scheduled_accounts_share_the_hosted_duties_capability_read() {
         let mut answers: Value = serde_json::from_slice(&std::fs::read(&replies).unwrap()).unwrap();
         answers[root_read]["stdout"] = json!(format!("running\n{}\n", next_root.display()));
         std::fs::write(replies, serde_json::to_vec(&answers).unwrap()).unwrap();
-        clock.pass(interval);
+        clock.pass(mail_interval);
         let both = calls(&log);
         assert!(matches!(
             fleet.mark("KEN-1").unwrap().outcome,
@@ -3331,15 +3342,11 @@ fn watch_stop_reaps_a_held_capability_read_shared_with_accounts() {
     fleet.settings = settings_with(&fleet.root, agent_runtime(), &[("ORCH_LANE_HOST", host)]);
     fleet.set_lanes(vec![hosted_lane(&fleet, host)]);
 
-    let interval = secs(240);
+    // A zero interval opens one batch with both duties. The stop request
+    // arrives while its provider read is still held.
+    let interval = Duration::ZERO;
     let clock = SystemClock;
     let env = Env::system().unwrap();
-    let mut baseline = Baseline::default();
-    baseline.apply(Change::Pass {
-        duty: Duty::Heartbeat,
-        at: env.now_secs - interval.as_secs(),
-    });
-    baseline.store(&fleet.paths.baseline).unwrap();
     let fleet_path = fleet.fleet_file();
     let identity = me();
     let mut runner = Runner::new(

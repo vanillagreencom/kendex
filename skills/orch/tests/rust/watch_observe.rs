@@ -9330,14 +9330,54 @@ esac
 #[test]
 fn a_busy_mail_snapshot_defers_a_host_until_its_consecutive_turn_limit() {
     use orch_runtime::provider::{self, Dispatch};
-    use orch_runtime::schedule::Duty;
     use orch_runtime::watch::{self, mail};
 
-    if !isolated_row("a_busy_mail_snapshot_defers_a_host_until_its_consecutive_turn_limit") {
+    const ROOT: &str = "ORCH_TEST_BUSY_MAIL_ROOT";
+    const MAILBOX: &str = "ORCH_TEST_BUSY_MAILBOX";
+    const ROW: &str = "a_busy_mail_snapshot_defers_a_host_until_its_consecutive_turn_limit";
+    let Some(root) = std::env::var_os(ROOT) else {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let out = program(std::env::current_exe().unwrap())
+            .args([ROW, "--exact", "--nocapture"])
+            .env(ROOT, &root)
+            .env(MAILBOX, lane_mail())
+            .output()
+            .unwrap();
+        let err = stderr(&out);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{stdout}\n{err}"
+        );
+        let cause = format!(
+            "  item=read-many host={} host-busy count=1 cap=1 verb=read-many item=-",
+            provider(&root)
+        );
+        let lines: Vec<_> = err.lines().collect();
+        let headers: Vec<_> = lines
+            .windows(2)
+            .filter_map(|pair| (pair[1] == cause).then_some(pair[0]))
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                "watch-step-failed step=mail count=1",
+                "watch-step-failed step=mail count=2"
+            ],
+            "{err}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("host-busy"))
+                .count(),
+            2,
+            "{err}"
+        );
         return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    };
+    let root = PathBuf::from(root);
     let scripts = provider_world(&root);
     let slots = root.join(".cache/orch/host-slots/short");
     std::fs::create_dir_all(&slots).unwrap();
@@ -9392,9 +9432,7 @@ fn a_busy_mail_snapshot_defers_a_host_until_its_consecutive_turn_limit() {
         unread: secs(600),
         tracker_asks: false,
     };
-    let mut mail = mail::MailDuty::new(Mailbox::new(lane_mail().to_path_buf()), config);
-    let partial_causes = std::sync::Mutex::new(Vec::new());
-    let recorded_causes = &partial_causes;
+    let mailbox = PathBuf::from(std::env::var_os(MAILBOX).unwrap());
     let clock = FakeClock::new();
     let mut runner = watch::Runner::new(
         paths.clone(),
@@ -9415,15 +9453,9 @@ fn a_busy_mail_snapshot_defers_a_host_until_its_consecutive_turn_limit() {
         },
     )
     .unwrap();
-    runner.register(
-        Duty::Mail,
-        Box::new(move |tick| {
-            let produced = mail.run(tick)?;
-            if let Some(cause) = &produced.failed {
-                recorded_causes.lock().unwrap().push(cause.clone());
-            }
-            Ok(produced)
-        }),
+    mail::register_duty(
+        &mut runner,
+        mail::MailDuty::new(Mailbox::new(mailbox), config),
     );
     let log = || std::fs::read_to_string(&paths.log).unwrap();
     let failures = || {
@@ -9436,7 +9468,7 @@ fn a_busy_mail_snapshot_defers_a_host_until_its_consecutive_turn_limit() {
     let turn = || clock.pass(secs(20));
     hold();
     run_driven(runner, &clock, &paths, &identity, || {
-        clock.await_sleepers(2);
+        clock.await_sleepers(3);
         assert_eq!(failures(), 0);
         assert!(!attempts().contains(" read-many"));
         assert!(log().contains("EVENT lane-notice KEN-3 KEN-3"));
@@ -9464,16 +9496,13 @@ fn a_busy_mail_snapshot_defers_a_host_until_its_consecutive_turn_limit() {
         std::fs::write(&paths.state, &fleet).unwrap();
         turn();
         assert_eq!(failures(), 1);
-        assert!(partial_causes.lock().unwrap().is_empty());
         turn();
-        assert_eq!(failures(), 2);
+        assert_eq!(
+            failures(),
+            2,
+            "the second busy turn reaches the host threshold"
+        );
         turn();
-        let causes = partial_causes.lock().unwrap();
-        assert_eq!(causes.len(), 2, "one cause on each sustained busy turn");
-        for cause in causes.iter() {
-            assert!(cause.contains(&format!("host={} host-busy", provider(&root))));
-            assert_eq!(cause.lines().count(), 1, "{cause}");
-        }
     })
     .unwrap();
 }
