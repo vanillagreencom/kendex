@@ -165,7 +165,8 @@ build_completion_validation_result() {
 		fi
 	fi
 
-	jq -n \
+	# The parsed checklist can exceed the operating system's argument limit.
+	jq \
 		--arg id "$issue_id" \
 		--arg state "$state" \
 		--arg state_type "$state_type" \
@@ -173,14 +174,14 @@ build_completion_validation_result() {
 		--argjson has_summary "$has_summary" \
 		--argjson ok "$ok" \
 		--arg role "$role" \
-		--argjson checklist "$checklist" \
-		'{id: $id, state: $state, state_type: $state_type, state_ok: $state_ok, has_summary: $has_summary, ok: $ok}
+		'. as $checklist
+		| {id: $id, state: $state, state_type: $state_type, state_ok: $state_ok, has_summary: $has_summary, ok: $ok}
 		| if $role == "container" then
 			. + ($checklist | {errors, unmet_branch_boxes, missing_evidence_boxes, child_box, container_open_boxes})
 		  elif $role == "session-root" then
 			. + {errors: [$checklist.errors[] | .box as $n
 				| . + {text: ([$checklist.boxes[] | select(.number == $n) | .text] | first)}]}
-		  else . end'
+		  else . end' <<<"$checklist"
 }
 
 # --- Blocking-relation hierarchy guard (add-relation / block) ---

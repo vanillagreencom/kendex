@@ -146,3 +146,15 @@ merge trigger in the window|Trigger: merge; Deadline: +24h|true|
 absolute deadline before any merge time|Deadline: 2026-11-20T00:00:00Z|true|
 release trigger with a repository|Trigger: release acme/tool v1.*; Deadline: +24h|true|
 ROWS
+
+# --- Case 7: a session root with a checklist larger than Linux's single-argument limit ---
+description=$(jq -nr '"## Done when\n\n" +
+    ([range(100) | "- [ ] Branch: verify step \(.) " + ("detail " * 128) + "\n"] | join(""))')
+checklist=$(done_when_parse "$description" '[]')
+checklist_bytes=$(printf '%s' "$checklist" | wc -c)
+assert "case7 parsed checklist exceeds 128 KiB ($checklist_bytes bytes)" test "$checklist_bytes" -gt 131072
+
+run_output out rc build_completion_validation_result CC-R5 "In Review" CC-PARENT true session-root started "$description"
+got=$(jq -cS '.' <<<"$out" 2>/dev/null) || got=unreadable
+assert_eq "case7 large checklist returns a session-root verdict" "rc=$rc $got" \
+    'rc=0 {"errors":[],"has_summary":true,"id":"CC-R5","ok":true,"state":"In Review","state_ok":true,"state_type":"started"}'

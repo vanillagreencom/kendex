@@ -4591,8 +4591,8 @@ validate_completion() {
             all_ok="false"
         fi
 
-        # Append to results
-        results=$(echo "$results" | jq --argjson result "$result" '. + [$result]')
+        # A row with many checklist errors can exceed the argument limit.
+        results=$(jq -s '.[0] + [.[1]]' <<<"$results"$'\n'"$result") || return 1
     done
 
     echo "$results" | jq --argjson all_ok "$all_ok" '{results: ., all_ok: $all_ok}'
