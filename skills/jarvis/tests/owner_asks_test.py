@@ -1734,7 +1734,7 @@ class PublicOwnerAsks(MailWorld):
               "--effect", "none", "--source-ref", "private source"], True, True),
             ("Choose the next plan.", "Which plan? Choose today.", [*decision, "--do", "Choose the next plan."], True, False),
             ("[KEN-1] asks for approval.",
-             "**[\\[KEN-1\\]](https://linear.app/fixture/issue/KEN-1) asks\nfor** _approval_.\nDetails follow.", decision, True, False),
+             "**[\\[KEN-1\\]](https://linear.app/fixture/issue/KEN-1)** asks for approval.\nDetails follow.", decision, True, False),
             (long_prefix + "…", long_prefix + " internationalization details. Another sentence.", decision, True, False),
             ("Owner Task: Review the request in the originating conversation", " \n", ["--draft", draft], True, True),
         ]

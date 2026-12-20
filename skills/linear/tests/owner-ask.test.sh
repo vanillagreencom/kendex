@@ -338,13 +338,21 @@ assert_eq "an unread API lookup prints no partial snapshot" "$(<unread)" ""
 
 printf -v long_prefix 'Review the plan and %.0s' {1..12}
 long_prefix=${long_prefix% }
-for title_case in action markdown long; do
+for title_case in action markdown wildcards literal-markers long; do
     action=""
     case "$title_case" in
         action) body='Which plan? Choose today.'; action='Choose the next plan.'; expected="$action" ;;
         markdown)
-            body=$'**[\\[KEN-1\\]](https://linear.app/fixture/issue/KEN-1)** asks for _your\napproval_.\nDetails follow.'
-            expected='[KEN-1] asks for your approval.'
+            body=$'**[\\[KEN-1\\]](https://linear.app/fixture/issue/KEN-1)** asks for approval.\nDetails follow.'
+            expected='[KEN-1] asks for approval.'
+            ;;
+        wildcards)
+            body=$'Check `src/*`\nand `dist/*`. Details follow.'
+            expected='Check `src/*` and `dist/*`.'
+            ;;
+        literal-markers)
+            body=$'Keep \\**escaped\\**, *single*, ***triple*** and **line\nwrap** before __approval__.'
+            expected='Keep \**escaped\**, *single*, ***triple*** and **line wrap** before approval.'
             ;;
         long) body="$long_prefix internationalization details. Another sentence."; expected="$long_prefix…" ;;
     esac

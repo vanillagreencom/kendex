@@ -2,9 +2,12 @@
 def owner_ask_private_prompt: "Owner Task: Review the request in the originating conversation";
 def ask_present: strings | gsub("^\\s+|\\s+$"; "") | select(length > 0);
 def first_ask_sentence:
-    gsub("\\[(?<label>(?:\\\\.|[^\\[\\]\\\\])*)\\]\\((?:\\\\.|[^()\\\\]|\\([^()]*\\))*\\)"; .label)
-    | gsub("(?<mark>\\*{1,3})(?<text>\\S(?:(?:[^\\n]|\\n(?![ \\t\\r]*\\n))*?\\S)?)\\k<mark>"; .text)
-    | gsub("(?<!\\w)(?<mark>_{1,3})(?<text>\\S(?:(?:[^\\n]|\\n(?![ \\t\\r]*\\n))*?\\S)?)\\k<mark>(?!\\w)"; .text)
+    contains("`") as $has_code
+    | gsub("\\[(?<label>(?:\\\\.|[^\\[\\]\\\\])*)\\]\\((?:\\\\.|[^()\\\\]|\\([^()]*\\))*\\)"; .label)
+    | if $has_code then . else
+        gsub("(?<![\\w\\\\*])\\*\\*(?![\\s*])(?<text>[^*\\r\\n]+?)(?<![\\s\\\\])\\*\\*(?![\\w*])"; .text)
+        | gsub("(?<![\\w\\\\])__(?![\\s_])(?<text>[^_\\r\\n]+?)(?<![\\s\\\\])__(?!\\w)"; .text)
+      end
     | gsub("\\\\(?<bracket>\\[|\\])"; .bracket)
     | gsub("\\s+"; " ") | ask_present
     | (capture("^(?<sentence>.*?[.!?][\"'”’)]*(?= |$))").sentence // .);
