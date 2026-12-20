@@ -1,6 +1,22 @@
 # Owner reading text. Linear adds its own source-reference and identity lines.
 def owner_ask_private_prompt: "Owner Task: Review the request in the originating conversation";
 def ask_present: strings | gsub("^\\s+|\\s+$"; "") | select(length > 0);
+def first_ask_sentence:
+    contains("`") as $has_code
+    | gsub("\\[(?<label>(?:\\\\.|[^\\[\\]\\\\])*)\\]\\((?:\\\\.|[^()\\\\]|\\([^()]*\\))*\\)"; .label)
+    | if $has_code then . else
+        gsub("(?<![\\w\\\\*])\\*\\*(?![\\s*])(?<text>[^*\\r\\n]+?)(?<![\\s\\\\])\\*\\*(?![\\w*])"; .text)
+        | gsub("(?<![\\w\\\\])__(?![\\s_])(?<text>[^_\\r\\n]+?)(?<![\\s\\\\])__(?!\\w)"; .text)
+      end
+    | gsub("\\\\(?<bracket>\\[|\\])"; .bracket)
+    | gsub("\\s+"; " ") | ask_present
+    | (capture("^(?<sentence>.*?[.!?][\"'”’)]*(?= |$))").sentence // .);
+def fit_ask_title:
+    gsub("\\s+"; " ")
+    | if length > 255 then
+        .[:254] as $prefix
+        | (if .[254:255] == " " then $prefix else ($prefix | sub(" [^ ]*$"; "")) end) + "…"
+      else . end;
 # The projection supplies the decision before private recommendation values are removed.
 def owner_ask_default_stands:
     (.ask_type // "decision") == "decision" and .reserved != true and .clarification == null
@@ -16,10 +32,9 @@ def owner_ask_text($bound):
     | if $bound then
         (.draft != null or .purpose == "memory") as $private
         | (.text | ask_present // (if $private then owner_ask_private_prompt else error("missing ask text") end)) as $text
-        | ((if $type == "task" then .do else ($text | split("\n")[0]) end)
-           | ask_present // error("missing ask title")) as $question
+        | ((.do | ask_present) // ($text | first_ask_sentence) // error("missing ask title")) as $question
         | if $type == "task" then (.evidence | ask_present // error("missing completion evidence")) as $evidence | . else . end
-        | {title: ($question | gsub("\\s+"; " ") | if length > 255 then .[:254] + "…" else . end),
+        | {title: ($question | fit_ask_title),
            body: ([
              (if $type == "task" then
                 (if $text == $question or ($text | split("\n")[0] | sub("\\r\\z"; "")) == $question

@@ -1719,6 +1719,7 @@ class PublicOwnerAsks(MailWorld):
         draft = self.root / "approval.json"
         draft.write_text(json.dumps({"medium": "email", "recipient": "owner@example.test", "text": "Approved wording."}))
         decision = ["--options", "A,B", "--recommend", "A", "--effect", "none"]
+        long_prefix = ("Review the plan and " * 12).rstrip()
         cases = [
             ("Read the monitor.", "Look at the display.\nReport its status.",
              ["--ask-type", "task", "--do", "Read the monitor.", "--evidence", "The display status.",
@@ -1731,6 +1732,10 @@ class PublicOwnerAsks(MailWorld):
             ("Remember the preferred plan?", "Remember the preferred plan?",
              ["--purpose", "memory", "--options", "memory-choice-a,memory-choice-b", "--recommend", "memory-choice-a",
               "--effect", "none", "--source-ref", "private source"], True, True),
+            ("Choose the next plan.", "Which plan? Choose today.", [*decision, "--do", "Choose the next plan."], True, False),
+            ("[KEN-1] asks for approval.",
+             "**[\\[KEN-1\\]](https://linear.app/fixture/issue/KEN-1)** asks for approval.\nDetails follow.", decision, True, False),
+            (long_prefix + "…", long_prefix + " internationalization details. Another sentence.", decision, True, False),
             ("Owner Task: Review the request in the originating conversation", " \n", ["--draft", draft], True, True),
         ]
         ids = [self.mail(self.home, "ask", text, "--to", "owner", *flags) for _, text, flags, _, _ in cases]

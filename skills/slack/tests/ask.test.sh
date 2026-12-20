@@ -15,6 +15,33 @@ set -uo pipefail
 . "$(dirname "$0")/lib/harness.sh"
 
 sk_fake_start
+echo "=== slack owner task asker ==="
+HOME_ROOT="$(sk_new_root jarvis-home)" || exit 1
+REPO_ROOT="$(sk_new_root research)" || exit 1
+for ROOT in "$HOME_ROOT" "$REPO_ROOT"; do
+  sk_bind "$ROOT"
+  sk_lm "$ROOT" ask --item overseer --to owner --file "$(sk_text "${ROOT##*/}-question" 'Which plan?')" \
+    --options approve,hold --recommend hold --effect none >/dev/null || exit 1
+done
+FORWARDED_ID="jarvis-$(printf '%064d' 1)"
+jq -cn --arg root "$REPO_ROOT" --arg id "$FORWARDED_ID" \
+  '{route:{destination:"local",root:$root,ask:$id},question:{id:$id,from:"overseer",text:"Which plan was forwarded?"}}' \
+  >"$SK_TMP/forwarded-ask"
+sk_lm "$HOME_ROOT" present --item overseer --id "$FORWARDED_ID" --presenter "$FORWARDED_ID" \
+  --file "$SK_TMP/forwarded-ask" >/dev/null || exit 1
+OWNER_ASKS="'$SK_ROOT/skills/jarvis/scripts/jarvis-session' owner-asks render --home '$HOME_ROOT'"
+sk_run SLACK_ASKS_COMMAND="$OWNER_ASKS" SLACK_REPORT_ROOT="$REPO_ROOT" -- listen --root "$REPO_ROOT" --root "$HOME_ROOT" --once
+for ROOT in "$HOME_ROOT" "$REPO_ROOT"; do
+  CH="$(sk_channel "$ROOT")" || exit 1
+  ASKER='research overseer'
+  if [ "$ROOT" = "$HOME_ROOT" ]; then ASKER=Jarvis; fi
+  assert_eq "$(sk_state ".messages.${CH}[] | select(.text | contains(\"Which plan?\")) | .text | split(\"\\n\")[0]")" \
+    "<@U001> <@U002> Owner Task from $ASKER:" "${ROOT##*/}: the owner task names its asker"
+done
+CH="$(sk_channel "$HOME_ROOT")" || exit 1
+assert_eq "$(sk_state ".messages.${CH}[] | select(.text | contains(\"Which plan was forwarded?\")) | .text | split(\"\\n\")[0]")" \
+  '<@U001> <@U002> Owner Task from research overseer:' 'the forwarded task names its origin repository'
+
 echo "=== slack draft ask ==="
 
 LINK='**[\[KEN-1\]](https://linear.app/workspace/issue/KEN-1)**'
@@ -44,7 +71,7 @@ draft_ask() {
   ASK="${ASK#id=}"
   sk_event_filter "$root" "if .kind == \"ask\" then .draft = $draft else . end"
   sk_poll "$root"
-  POSTED="$(sk_state ".messages.$(sk_channel "$root")[] | select(.text | contains(\"Send this email for\")) | .body_arg + \"|\" + (.text | sub(\"^[^\\n]* Owner Task from overseer:\\n\\n\"; \"\") | sub(\" It stands at [^\\n]* unless you reply in this thread[.]$\"; \"\"))")"
+  POSTED="$(sk_state ".messages.$(sk_channel "$root")[] | select(.text | contains(\"Send this email for\")) | .body_arg + \"|\" + (.text | sub(\"^[^\\n]* Owner Task from $1 overseer:\\n\\n\"; \"\") | sub(\" It stands at [^\\n]* unless you reply in this thread[.]$\"; \"\"))")"
 }
 
 draft_ask markdown "$MARKDOWN_DRAFT"
@@ -112,7 +139,7 @@ The action updates the release checklist.'
   deadline="$(ask_deadline "$ROOT" "$ASK")" || { bad "$1 records a deadline"; return; }
   sk_poll "$ROOT"
   actual="$(sk_state ".messages.${CH}[] | select(.text | contains(\"Approve action?\")) | .text")"
-  expected="<@U001> <@U002> Owner Task from overseer:
+  expected="<@U001> <@U002> Owner Task from $1 overseer:
 
 $question"
   if [ -z "$phase" ]; then
@@ -142,7 +169,7 @@ task_deadline() {
     "$(sk_box "$root")/to-overseer.jsonl")" || exit 1
   sk_poll "$root"
   post="$(sk_state ".messages.${channel}[] | select(.user == \"UBOT\") | .text")" || exit 1
-  assert_eq "$post" "<@U001> <@U002> Owner Task from overseer:
+  assert_eq "$post" "<@U001> <@U002> Owner Task from $name overseer:
 
 $expected
 
@@ -205,7 +232,7 @@ referenced_ask() {
 referenced_ask referenced
 assert_eq "$RC" 0 'the fake Slack server supports the permalink request'
 DEADLINE="$(ask_deadline "$ROOT" "$ASK")" || bad 'the itemless ask records a deadline'
-assert_eq "$POSTED" "<@U001> <@U002> Owner Task from overseer:
+assert_eq "$POSTED" "<@U001> <@U002> Owner Task from referenced overseer:
 
 $REFERENCED_QUESTION
 
@@ -315,9 +342,9 @@ LONG_TRACKER_ASK="$(awk 'BEGIN {print "Approve action?"; for (n=100; n<215; n++)
 if create_tracker_ask tracker-overflow '' "$LONG_TRACKER_ASK" referenced --recommend approve --effect none; then
   DEADLINE="$(ask_deadline "$ROOT" "$ASK")" || bad 'the oversized item ask records a deadline'
   sk_poll "$ROOT"
-  OVERFLOW_POST="$(sk_state ".messages.${CH}[] | select(.text | contains(\"Owner Task from overseer:\"))")"
+  OVERFLOW_POST="$(sk_state ".messages.${CH}[] | select(.text | contains(\"Owner Task from ${ROOT##*/} overseer:\"))")"
   assert_eq "$(jq -r '.text' <<<"$OVERFLOW_POST")" \
-    "<@U001> <@U002> Owner Task from overseer: Approve action? $PROJECTED_LINK $DEADLINE
+    "<@U001> <@U002> Owner Task from ${ROOT##*/} overseer: Approve action? $PROJECTED_LINK $DEADLINE
 
 [Referenced conversation]($TRACKER_REF_LINK)" \
     'the short root keeps the first line, item link, deadline and referenced conversation'
@@ -331,13 +358,13 @@ fi
 
 if create_tracker_ask tracker-overflow-replacement '' "$LONG_TRACKER_ASK" --reserved; then
   sk_poll "$ROOT"
-  ASK_TS="$(sk_state ".messages.${CH}[] | select(.text | contains(\"Owner Task from overseer:\")) | .ts")"
+  ASK_TS="$(sk_state ".messages.${CH}[] | select(.text | contains(\"Owner Task from ${ROOT##*/} overseer:\")) | .ts")"
   if [ -n "$ASK_TS" ]; then
     sk_ctl /_test/delete "{\"channel\":\"$CH\",\"ts\":\"$ASK_TS\"}" >/dev/null
     sk_poll "$ROOT"
     past_deadline
     assert_eq "$(sk_state ".messages.${CH}[] | select(.text | contains(\"Overdue, no default\")) | .text")" \
-      "<@U001> <@U002> Overdue, no default. Owner Task from overseer: Approve action? $PROJECTED_LINK No default: this decision waits for your reply in this thread, due <!date^946684800^{date_short_pretty} at {time}|2000-01-01T00:00:00Z>. $READBACK" \
+      "<@U001> <@U002> Overdue, no default. Owner Task from ${ROOT##*/} overseer: Approve action? $PROJECTED_LINK No default: this decision waits for your reply in this thread, due <!date^946684800^{date_short_pretty} at {time}|2000-01-01T00:00:00Z>. $READBACK" \
       'a replacement root preserves the short question, item link and reserved deadline'
     reply_to_reminder
     assert_eq "$(answers_to_ask)" 1 'a reply in the replacement thread answers the original item ask'
@@ -348,7 +375,7 @@ fi
 
 if create_tracker_ask tracker-overflow-reminder '' "$LONG_TRACKER_ASK" --reserved; then
   sk_poll "$ROOT"
-  ASK_TS="$(sk_state ".messages.${CH}[] | select(.text | contains(\"Owner Task from overseer:\")) | .ts")"
+  ASK_TS="$(sk_state ".messages.${CH}[] | select(.text | contains(\"Owner Task from ${ROOT##*/} overseer:\")) | .ts")"
   if [ -n "$ASK_TS" ]; then
     past_deadline
     assert_eq "$(reminders)" 1 'an oversized reserved ask gets one reminder in its original thread'
@@ -365,8 +392,8 @@ LONG_TRACKER_LINE="Approve action? $(printf '%11700s' '' | tr ' ' x)"
 if create_tracker_ask tracker-overflow-line '' "$LONG_TRACKER_LINE" referenced --recommend approve --effect none; then
   DEADLINE="$(ask_deadline "$ROOT" "$ASK")" || bad 'the long-first-line item ask records a deadline'
   sk_poll "$ROOT"
-  assert_eq "$(sk_state ".messages.${CH}[] | select(.text | contains(\"Owner Task from overseer:\")) | .text")" \
-    "<@U001> <@U002> Owner Task from overseer: $PROJECTED_LINK $DEADLINE
+  assert_eq "$(sk_state ".messages.${CH}[] | select(.text | contains(\"Owner Task from ${ROOT##*/} overseer:\")) | .text")" \
+    "<@U001> <@U002> Owner Task from ${ROOT##*/} overseer: $PROJECTED_LINK $DEADLINE
 
 [Referenced conversation]($TRACKER_REF_LINK)" \
     'the permalink takes precedence over the first line when the short root would exceed the cap'
@@ -374,7 +401,7 @@ fi
 
 if create_tracker_ask tracker-overflow-unconfirmed unavailable "$LONG_TRACKER_ASK" --recommend approve --effect none; then
   sk_poll "$ROOT"
-  assert_eq "$(asks "$CH" 'Owner Task from overseer:')|$(jq -r --arg id "$ASK" \
+  assert_eq "$(asks "$CH" "Owner Task from ${ROOT##*/} overseer:")|$(jq -r --arg id "$ASK" \
     'select(.t == "out" and .id == $id and .state == "refused") | .reason' "$(sk_journal "$ROOT")")" \
     '0|text-too-long' 'an unconfirmed issue leaves the oversized ask refused without a short post'
 fi
@@ -382,7 +409,7 @@ fi
 SECRET_ASK="$(printf 'Approve action?\n%12000s\n%s%s' '' 'xoxb-' '0123456789abcdefghij')"
 if create_tracker_ask tracker-overflow-secret '' "$SECRET_ASK" --recommend approve --effect none; then
   sk_poll "$ROOT"
-  assert_eq "$(asks "$CH" 'Owner Task from overseer:')|$(jq -r --arg id "$ASK" \
+  assert_eq "$(asks "$CH" "Owner Task from ${ROOT##*/} overseer:")|$(jq -r --arg id "$ASK" \
     'select(.t == "out" and .id == $id and .state == "refused") | .reason' "$(sk_journal "$ROOT")")" \
     '0|secret-value' 'a value matching the secret pattern in the discarded tail refuses the whole ask'
 fi

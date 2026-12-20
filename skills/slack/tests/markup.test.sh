@@ -194,8 +194,8 @@ def question_cases(only=None):
                 ask['deadline'] = format_at(now - 300)
             if draft:
                 ask['draft'] = {'recipient': 'owner', 'medium': 'email', 'text': 'Literal KEN-123\nrun ```make```'}
-            header = ('<@U001> Owner Task from overseer:' if origin == 'ask'
-                      else '<@U001> Overdue, no default. Owner Task from overseer:')
+            header = (f'<@U001> Owner Task from {relay.path.name} overseer:' if origin == 'ask'
+                      else f'<@U001> Overdue, no default. Owner Task from {relay.path.name} overseer:')
             pieces = relay.ask_pieces(ask, header)
             # Size the fixture using the real preparation; assertions below
             # hold the transmitted size/refusal to the independent cap table.
