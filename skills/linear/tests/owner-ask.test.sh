@@ -199,6 +199,10 @@ projected=$("$BASH" .agents/skills/linear/scripts/linear.sh issues get "$first_k
 assert_jq "the decision issue includes the question and choices" "$projected" \
     '.issue.title == "Should we continue?" and (.issue.description | contains("- Continue") and
        contains("Recommendation: Continue"))'
+adapter project <<<"$(jq -c '.do = "Decide whether to continue."' <<<"$first")" >/dev/null
+assert_eq "reprojecting an existing issue keeps its original title" \
+    "$("$BASH" .agents/skills/linear/scripts/linear.sh issues get "$first_key" --format raw | jq -r '.issue.title')" \
+    "Should we continue?"
 assert_jq "the projection binds the one verified conversation URL" "$first_binding" \
     '.conversation.url == "https://slack.example.test/thread" and (.conversation.id | length) > 0'
 
@@ -331,3 +335,22 @@ if OWNER_ASK_FAIL_LOOKUP="$second_key" adapter events <<<"$settled" >unread 2>un
     exit 1
 fi
 assert_eq "an unread API lookup prints no partial snapshot" "$(<unread)" ""
+
+printf -v long_prefix 'Review the plan and %.0s' {1..12}
+long_prefix=${long_prefix% }
+for title_case in action markdown long; do
+    action=""
+    case "$title_case" in
+        action) body='Which plan? Choose today.'; action='Choose the next plan.'; expected="$action" ;;
+        markdown)
+            body=$'**[\\[KEN-1\\]](https://linear.app/fixture/issue/KEN-1)** asks\nfor _approval_.\nDetails follow.'
+            expected='[KEN-1] asks for approval.'
+            ;;
+        long) body="$long_prefix internationalization details. Another sentence."; expected="$long_prefix…" ;;
+    esac
+    request=$(ask "title-$title_case" "$body" | jq -c --arg action "$action" 'del(.issue,.blocked_refs)
+      | if $action == "" then . else .do = $action end')
+    binding=$(adapter project <<<"$request")
+    issue=$("$BASH" .agents/skills/linear/scripts/linear.sh issues get "$(jq -r '.issue_id' <<<"$binding")" --format raw)
+    assert_eq "$title_case: new decision issue title" "$(jq -r '.issue.title' <<<"$issue")" "$expected"
+done

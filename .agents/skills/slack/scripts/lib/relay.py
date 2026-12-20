@@ -687,8 +687,10 @@ def closes_ask(events: EventView, env_id: str) -> bool:
 class RootRelay:
     def __init__(self, path: Path, settings: Settings, presence: Presence, api: Slack, clock: Callable[[], float],
                  bot_user: str = "", *, bot_id: str = "",
+                 owner_home: Optional[Path] = None,
                  post_identity: Optional[Union[Dict[str, str], Refusal]] = None) -> None:
         self.path = path
+        self.owner_home = owner_home
         self.settings = settings
         self.presence = presence
         self.presence_files = self.presence_stamp()
@@ -1971,7 +1973,14 @@ class RootRelay:
 
     def ask_header(self, envelope: Dict, *, overdue: bool = False) -> str:
         title = OVERDUE_ASK_TITLE if overdue else "Owner Task from "
-        return f"{mention(self.binding)} {title}{envelope.get('from', 'overseer')}:"
+        route = (envelope.get("presentation") or {}).get("route")
+        root = Path(route["root"]) if route else self.path
+        if root == self.owner_home and (route is None or route["destination"] == "local"):
+            asker = "Jarvis"
+        else:
+            segment = "".join(char if char.isprintable() else ascii(char)[1:-1] for char in root.name)
+            asker = segment + " overseer"
+        return f"{mention(self.binding)} {title}{escape(asker)}:"
 
     def ask_post_content(
         self, envelope: Dict, issue_link: Optional[str] = None, *, overdue: bool = False,
@@ -2087,7 +2096,9 @@ class RootRelay:
         return None
 
     def presentation_question(self, envelope: Dict) -> Dict:
-        return dict(envelope["presentation"]["question"], id=envelope["id"], at=envelope["at"])
+        presentation = envelope["presentation"]
+        return dict(presentation["question"], id=envelope["id"], at=envelope["at"],
+                    presentation={"route": presentation["route"]})
 
     def post_presentation(self, envelope: Dict, notices: EventView) -> None:
         question = self.presentation_question(envelope)
@@ -2341,7 +2352,7 @@ class Relay:
             except Refusal as err:
                 post_identity = err.with_traceback(None)
             root = RootRelay(path, self.settings, load_presence(path), self.api, self.clock, self.bot_user,
-                             bot_id=self.bot_id, post_identity=post_identity)
+                             bot_id=self.bot_id, owner_home=self.report_root, post_identity=post_identity)
             if previous is not None:
                 root.pending_live = previous.pending_live
             self.claim_channel(path, root.channel)

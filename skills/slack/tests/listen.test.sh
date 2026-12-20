@@ -119,7 +119,7 @@ ASK="$(sed 's/^id=//' "$SK_TMP/ask.out")"
 sk_poll "$ROOT"
 ASK_TS="$(sk_state '.messages.C001[] | select(.text | startswith("<@U001> <@U002> Owner Task")) | .ts')"
 assert_has "$(sk_state ".messages.C001[] | select(.ts == \"$ASK_TS\") | .text")" \
-  "Owner Task from overseer:
+  "Owner Task from alpha overseer:
 
 Cut the scanner?
 
@@ -1274,7 +1274,7 @@ confirm_delegated_issue "$REPLACEMENT" 3 "$DELEGATED_URL" || exit 1
 sk_ctl /_test/calls-reset >/dev/null || exit 1
 sk_poll "$ISSUE_ROOT"
 assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"$DELEGATED_URL\")) | [.ts, .text] | join(\"|\")")" \
-  "0|1|0|$REPLACEMENT_TS|<@U001> <@U002> Owner Task from overseer:
+  "0|1|0|$REPLACEMENT_TS|<@U001> <@U002> Owner Task from issue-links overseer:
 
 Revised delegated question?
 
@@ -1438,7 +1438,7 @@ assert_eq "${ERR1%%=*}|$(calls_of chat.update)|$(calls_of chat.postMessage)" \
   "slack: slack-api-failed|0|0" "a temporary recovered-post read failure waits without sending an edit or a reply"
 sk_poll "$RECOVERY_ROOT" SLACK_INBOUND=queue
 assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.${RECOVERY_CH}[] | select(.text | contains(\"$OVERDUE_URL\")) | [.ts, (.text | split(\"\\n\")[0])] | join(\"|\")")" \
-  "0|1|0|$OVERDUE_TS|<@U001> <@U002> Overdue, no default. Owner Task from overseer:" "an issue edit preserves the recovered overdue question's header"
+  "0|1|0|$OVERDUE_TS|<@U001> <@U002> Overdue, no default. Owner Task from recovered-issue overseer:" "an issue edit preserves the recovered overdue question's header"
 
 # --- controls, one mutant per rule ------------------------------------------------------------
 sk_mutant answer-origin relay.py 'envelope\.get\("re"\) in slack_answered' 'envelope.get("re") in slack_answered and False'
