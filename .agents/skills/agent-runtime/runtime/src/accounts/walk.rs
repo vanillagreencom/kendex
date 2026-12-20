@@ -434,6 +434,7 @@ fn classify(
 /// model its pick is judged on, the class, kendex's warning, and the
 /// deprecation it carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
 struct Resolved {
     model: String,
     class: Option<String>,
@@ -782,6 +783,16 @@ pub type PickUnder<'a> = dyn FnMut(&PickRequest, Option<&str>) -> PickAnswer + '
 /// account the judge could not judge): that is no answer of room, and
 /// `none` would read as one.
 pub fn walk(settings: &Env, ground: Ground, req: &WalkRequest, now: u64) -> Result<Walked> {
+    walk_with_resolution(settings, ground, req, now, resolve)
+}
+
+fn walk_with_resolution(
+    settings: &Env,
+    ground: Ground,
+    req: &WalkRequest,
+    now: u64,
+    resolve: impl Fn(&Entry, &str) -> std::result::Result<Resolved, String>,
+) -> Result<Walked> {
     let accounts = settings.accounts.get()?;
     let text = req.preference.clone().unwrap_or_else(|| match req.scope {
         Scope::Lane => String::new(),
@@ -1326,6 +1337,107 @@ fn word(answer: &PickAnswer) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::Judged;
+
+    #[test]
+    fn an_overseer_walk_leaves_opening_room_on_the_selected_model() {
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let accounts = Judged::of("accounts", Ok(accounts::tests::settings()));
+        let settings = &accounts.get().unwrap();
+        let tokens = Judged::of("tokens", Ok(Vec::new()));
+        let env = Env {
+            accounts: &accounts,
+            account_state: &Judged::of("state", Ok(dir.path().to_owned())),
+            home: None,
+            copilot_home: None,
+            controller_preference: "claude:top:medium,claude:standard:high",
+            account_tokens: &tokens,
+        };
+        let credential = r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#;
+        let account = |alias: &str, fable, session, stale: bool| {
+            let path = dir.path().join(alias);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join(".credentials.json"), credential).unwrap();
+            let raw = json!({
+                "alias": alias, "harness": "claude", "config_dir": path, "verdict": "room",
+                "measured_through": "local", "status": if stale { "rate_limited" } else { "ok" },
+                "headroom_pct": 22, "binding_bucket": "weekly", "weekly_pct": 78,
+                "session_5h_pct": session,
+                "model_buckets": [{"label": "Fable", "pct": fable, "resets_at": "1970-01-03T00:00:00Z"}],
+                "resets": {"session": "1970-01-01T05:00:00Z", "weekly": "1970-01-03T00:00:00Z"},
+                "refused_endpoint": stale.then_some("usage"), "usage_age_s": stale.then_some(7200)
+            });
+            accounts::AccountRow::parse(&raw, settings).unwrap()
+        };
+        let mut req = WalkRequest {
+            scope: Scope::Overseer,
+            preference: None,
+            lane: None,
+            exclude: Vec::new(),
+            max_pct: None,
+            min_headroom_pct: None,
+            source: None,
+            caller: None,
+            keep_unmeasured: true,
+        };
+        let hosted = Hosted::Judge {
+            host: None,
+            launch: None,
+        };
+        // Selectors returned by `kendex tier-model claude --model top|standard --json`.
+        let selectors = std::collections::BTreeMap::from([("top", "fable"), ("standard", "opus")]);
+        for (a, b, session, chosen_entry, alias, qualifying) in [
+            (94, Some(40), 20.0, "claude:top:medium", "b", Some(1)),
+            (94, Some(94), 89.5, "claude:standard:high", "a", Some(2)),
+            (60, None, 20.0, "claude:top:medium", "a", Some(1)),
+            (94, None, 89.0, "claude:top:medium", "a", None),
+        ] {
+            let stale = qualifying.is_none();
+            req.preference = stale.then(|| "claude:top:medium".to_owned());
+            let mut rows = vec![account("a", a, session, stale)];
+            rows.extend(b.map(|pct| account("b", pct, session, false)));
+            let walked = walk_with_resolution(
+                &env,
+                Ground {
+                    host: &mut |_, _, _| Ok(hosted.clone()),
+                    pick: &mut |req, _| {
+                        accounts::pick(
+                            &rows,
+                            req,
+                            accounts::Naming::Judge,
+                            &accounts::FleetFacts::default(),
+                            settings,
+                            &tokens,
+                            7200,
+                        )
+                    },
+                    controller_launch: None,
+                },
+                &req,
+                7200,
+                |entry, _| {
+                    Ok(Resolved {
+                        model: selectors[entry.model.as_str()].to_owned(),
+                        ..Resolved::default()
+                    })
+                },
+            )
+            .unwrap()
+            .reply();
+            let chosen = &walked["chosen"];
+            assert_eq!(chosen["entry"], chosen_entry);
+            assert_eq!(chosen["account"], json!(dir.path().join(alias)));
+            assert_eq!(chosen["record"]["qualifying_count"], json!(qualifying));
+            assert_eq!(chosen["kept_unmeasured"], stale);
+            if chosen_entry == "claude:standard:high" {
+                // The shared 5-hour window projects to 94.5 and still passes.
+                assert_eq!(walked["skipped"], json!(["a", "b"].map(|alias| json!({
+                    "entry": "claude:top:medium", "reason": "walled", "lane": dir.path().join(alias),
+                    "detail": "model-window label=Fable pct=94"
+                }))));
+            }
+        }
+    }
 
     #[test]
     fn the_preference_grammar_admits_the_settings_forms_and_refuses_the_rest() {

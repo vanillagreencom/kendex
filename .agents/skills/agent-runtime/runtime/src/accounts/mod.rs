@@ -2291,7 +2291,7 @@ pub enum PickAnswer {
         /// refusal: the read a caller repairs before a retry.
         refusals: Vec<(String, Value)>,
         exclusions: Vec<(String, String)>,
-        /// Details behind a Claude successor's rejected or unread accounts.
+        /// Details behind an overseer's account refusals or unread Claude accounts.
         diagnostics: BTreeMap<String, String>,
         provider_diagnostic: Option<ProviderDiagnostic>,
         /// An eligible unmeasured account an overseer can take as a fallback.
@@ -2548,6 +2548,7 @@ struct Judgment {
     measured: Judged,
     standing: Standing,
     cloud_repo_unset: bool,
+    model_wall: Option<String>,
 }
 
 /// Judge one row for `req`: the one limit every pick, handoff mark and
@@ -2651,9 +2652,6 @@ fn judge(
         None => Vec::new(),
     };
     let projections: Vec<Projection> = windows.iter().map(project).collect();
-    let projection = projections
-        .iter()
-        .min_by(|a, b| a.headroom.total_cmp(&b.headroom));
     let monthly_verdict = monthly.map(|monthly| {
         if !running_mark {
             monthly.verdict(max)
@@ -2708,6 +2706,21 @@ fn judge(
     } else {
         None
     };
+    let overseer_opening = launch && req.for_overseer && req.opens_here;
+    // Labelled windows lack measured burn. Reserve room for the first turns,
+    // up to half the usable range. Stale readings keep the ordinary bound for
+    // unmeasured fallback.
+    let model_opening_reserve = req
+        .min_headroom_pct
+        .filter(|_| overseer_opening && stale.is_none())
+        .map_or(0.0, |mark| f64::from(mark).min(max / 2.0));
+    let opening_room = |p: &Projection| match p.window.label {
+        Some(_) => p.headroom - model_opening_reserve,
+        None => p.headroom,
+    };
+    let least_opening_room =
+        |a: &&Projection, b: &&Projection| opening_room(a).total_cmp(&opening_room(b));
+    let projection = projections.iter().min_by(least_opening_room);
     // A spent 5-hour window admits no start until its reset, whatever the
     // other figures hold.
     let spent = launch.then(|| row.session_spent_until(now)).flatten();
@@ -2715,14 +2728,14 @@ fn judge(
         projections
             .iter()
             .filter(|p| ordinary(&p.window))
-            .min_by(|a, b| a.headroom.total_cmp(&b.headroom))
+            .min_by(least_opening_room)
     } else {
         projection
     };
     let projection = match &spent {
         Some(reset) => binding.as_ref().map(|_| Projection::spent(reset)),
         None => ordinary_projection
-            .filter(|p| 100.0 - p.headroom >= max)
+            .filter(|p| 100.0 - opening_room(p) >= max)
             .or(projection)
             .cloned(),
     };
@@ -2732,7 +2745,7 @@ fn judge(
         } else {
             ordinary_projection
         }
-        .map(|p| 100.0 - p.headroom)
+        .map(|p| 100.0 - opening_room(p))
     } else if binding.as_ref().is_some_and(|window| !ordinary(window)) {
         windows
             .iter()
@@ -2836,6 +2849,15 @@ fn judge(
         }
         row.detail = Some(detail);
     }
+    let model_wall = projection.as_ref().and_then(|p| {
+        let label = p.window.label.as_deref()?;
+        (overseer_opening
+            && verdict == "walled"
+            && !row.rejected
+            && matches!(reads, Reads::Wall(_))
+            && judged_wall.is_some_and(|wall| wall >= max))
+        .then(|| format!("model-window label={label} pct={}", p.window.pct))
+    });
     let measured = Judged {
         row,
         verdict: verdict.to_owned(),
@@ -2854,6 +2876,7 @@ fn judge(
         measured,
         standing,
         cloud_repo_unset,
+        model_wall,
     }
 }
 
@@ -3060,11 +3083,15 @@ pub fn pick(
         };
     }
     let candidates = rows.iter().filter(|r| candidate(r, billed, req)).count();
+    let mut model_walls = BTreeMap::new();
     let judged: Vec<Judged> = choosable(rows, billed, req)
         .map(|row| {
             let judgment = judge(row, req, facts, settings, &today, now);
             if !judgment.cloud_repo_unset {
                 retirement_notice(&judgment.measured.row, &judgment.standing);
+            }
+            if let Some(detail) = judgment.model_wall {
+                model_walls.insert(row.config_dir.clone(), detail);
             }
             judgment.measured
         })
@@ -3153,6 +3180,7 @@ pub fn pick(
             diagnostics.insert(j.row.config_dir.clone(), detail);
         }
     }
+    diagnostics.extend(model_walls);
     PickAnswer::None {
         walled: walled.len() as u32,
         unmeasured,
