@@ -1354,23 +1354,22 @@ mod tests {
             account_tokens: &tokens,
         };
         let credential = r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#;
-        let account = |alias: &str, fable, session| {
+        let account = |alias: &str, fable, session, stale: bool| {
             let path = dir.path().join(alias);
             std::fs::create_dir_all(&path).unwrap();
             std::fs::write(path.join(".credentials.json"), credential).unwrap();
-            accounts::AccountRow::parse(
-                &json!({
-                    "alias": alias, "harness": "claude", "config_dir": path,
-                    "measured_through": "local", "status": "ok", "verdict": "room",
-                    "headroom_pct": 22, "binding_bucket": "weekly", "weekly_pct": 78,
-                    "session_5h_pct": session,
-                    "model_buckets": [{"label": "Fable", "pct": fable}]
-                }),
-                settings,
-            )
-            .unwrap()
+            let raw = json!({
+                "alias": alias, "harness": "claude", "config_dir": path, "verdict": "room",
+                "measured_through": "local", "status": if stale { "rate_limited" } else { "ok" },
+                "headroom_pct": 22, "binding_bucket": "weekly", "weekly_pct": 78,
+                "session_5h_pct": session,
+                "model_buckets": [{"label": "Fable", "pct": fable, "resets_at": "1970-01-03T00:00:00Z"}],
+                "resets": {"session": "1970-01-01T05:00:00Z", "weekly": "1970-01-03T00:00:00Z"},
+                "refused_endpoint": stale.then_some("usage"), "usage_age_s": stale.then_some(7200)
+            });
+            accounts::AccountRow::parse(&raw, settings).unwrap()
         };
-        let req = WalkRequest {
+        let mut req = WalkRequest {
             scope: Scope::Overseer,
             preference: None,
             lane: None,
@@ -1379,19 +1378,24 @@ mod tests {
             min_headroom_pct: None,
             source: None,
             caller: None,
-            keep_unmeasured: false,
+            keep_unmeasured: true,
         };
         let hosted = Hosted::Judge {
             host: None,
             launch: None,
         };
+        // Selectors returned by `kendex tier-model claude --model top|standard --json`.
+        let selectors = std::collections::BTreeMap::from([("top", "fable"), ("standard", "opus")]);
         for (a, b, session, chosen_entry, alias, qualifying) in [
-            (94, Some(40), 20.0, "claude:top:medium", "b", 1),
-            (94, Some(94), 89.5, "claude:standard:high", "a", 2),
-            (60, None, 20.0, "claude:top:medium", "a", 1),
+            (94, Some(40), 20.0, "claude:top:medium", "b", Some(1)),
+            (94, Some(94), 89.5, "claude:standard:high", "a", Some(2)),
+            (60, None, 20.0, "claude:top:medium", "a", Some(1)),
+            (94, None, 89.0, "claude:top:medium", "a", None),
         ] {
-            let mut rows = vec![account("a", a, session)];
-            rows.extend(b.map(|pct| account("b", pct, session)));
+            let stale = qualifying.is_none();
+            req.preference = stale.then(|| "claude:top:medium".to_owned());
+            let mut rows = vec![account("a", a, session, stale)];
+            rows.extend(b.map(|pct| account("b", pct, session, false)));
             let walked = walk_with_resolution(
                 &env,
                 Ground {
@@ -1404,22 +1408,16 @@ mod tests {
                             &accounts::FleetFacts::default(),
                             settings,
                             &tokens,
-                            0,
+                            7200,
                         )
                     },
                     controller_launch: None,
                 },
                 &req,
-                0,
-                // Selectors returned by `kendex tier-model claude --model top|standard --json`.
+                7200,
                 |entry, _| {
                     Ok(Resolved {
-                        model: match entry.model.as_str() {
-                            "top" => "fable",
-                            "standard" => "opus",
-                            model => panic!("unexpected preference model {model}"),
-                        }
-                        .to_owned(),
+                        model: selectors[entry.model.as_str()].to_owned(),
                         ..Resolved::default()
                     })
                 },
@@ -1429,7 +1427,8 @@ mod tests {
             let chosen = &walked["chosen"];
             assert_eq!(chosen["entry"], chosen_entry);
             assert_eq!(chosen["account"], json!(dir.path().join(alias)));
-            assert_eq!(chosen["record"]["qualifying_count"], qualifying);
+            assert_eq!(chosen["record"]["qualifying_count"], json!(qualifying));
+            assert_eq!(chosen["kept_unmeasured"], stale);
             if chosen_entry == "claude:standard:high" {
                 // The shared 5-hour window projects to 94.5 and still passes.
                 assert_eq!(walked["skipped"], json!(["a", "b"].map(|alias| json!({

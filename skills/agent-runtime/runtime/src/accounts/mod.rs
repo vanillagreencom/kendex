@@ -2652,20 +2652,6 @@ fn judge(
         None => Vec::new(),
     };
     let projections: Vec<Projection> = windows.iter().map(project).collect();
-    let overseer_opening = launch && req.for_overseer && req.opens_here;
-    // With no measured burn, reserve another handover allowance for the first
-    // turns. Cap it at half the usable range to keep fresh windows eligible.
-    let model_opening_reserve = req
-        .min_headroom_pct
-        .filter(|_| overseer_opening)
-        .map_or(0.0, |mark| f64::from(mark).min(max / 2.0));
-    let opening_room = |p: &Projection| match p.window.label {
-        Some(_) => p.headroom - model_opening_reserve,
-        None => p.headroom,
-    };
-    let least_opening_room =
-        |a: &&Projection, b: &&Projection| opening_room(a).total_cmp(&opening_room(b));
-    let projection = projections.iter().min_by(least_opening_room);
     let monthly_verdict = monthly.map(|monthly| {
         if !running_mark {
             monthly.verdict(max)
@@ -2720,6 +2706,21 @@ fn judge(
     } else {
         None
     };
+    let overseer_opening = launch && req.for_overseer && req.opens_here;
+    // Labelled windows lack measured burn. Reserve room for the first turns,
+    // up to half the usable range. Stale readings keep the ordinary bound for
+    // unmeasured fallback.
+    let model_opening_reserve = req
+        .min_headroom_pct
+        .filter(|_| overseer_opening && stale.is_none())
+        .map_or(0.0, |mark| f64::from(mark).min(max / 2.0));
+    let opening_room = |p: &Projection| match p.window.label {
+        Some(_) => p.headroom - model_opening_reserve,
+        None => p.headroom,
+    };
+    let least_opening_room =
+        |a: &&Projection, b: &&Projection| opening_room(a).total_cmp(&opening_room(b));
+    let projection = projections.iter().min_by(least_opening_room);
     // A spent 5-hour window admits no start until its reset, whatever the
     // other figures hold.
     let spent = launch.then(|| row.session_spent_until(now)).flatten();
