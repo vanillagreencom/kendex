@@ -46,7 +46,10 @@ An exit `75` means GitHub queued or armed the PR. Run the wait through [Waiter l
 ```
 
 - Keep the `--max-wait` budget above `QUEUE_WAIT_ARM_GRACE` ([settings.md § Review and CI](settings.md#review-and-ci)).
+- When a hosted lane starts the wait, take [The lane's steps before a park](oversee-lanes.md#the-lanes-steps-before-a-park) once per `[PREPARED_HEAD]`. Use the step 4 notice as the queue-wait notice and name `[MERGE_REPO_SLUG]#[PR_NUMBER]` as the queued pull request.
+  - Repeated waits on the same head, including `armed_awaiting_checks`, [§ Entry-ahead wait](#entry-ahead-wait) and `queued` with `cause: still_progressing`, continue under the existing park request. After a restack changes the head, take the steps again when its wait starts.
 - Keep the lane active while you poll the completion file.
+  - After the notice, the hosted lane keeps its `queue-watch` wait under ignored `tmp/` until the park ends its harness or a verdict routes it out of the wait. A refused park leaves the wait and verdict routing in effect.
 - An exit other than `0` is a refusal with its keyed line. Report it and stop.
 - Where the completion file records no exit, follow Waiter launch § Completion.
 - Route a completed log's `result.verdict` by the table, then its `result.cause` or `reach` by the list under the table.
