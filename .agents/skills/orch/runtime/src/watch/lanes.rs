@@ -5278,10 +5278,10 @@ pub fn validation_runs_of(text: &str) -> Option<usize> {
 /// review rounds as the `stages` of kind `review`, or the first panel,
 /// re-review cycles and comment-review iterations without a stages list;
 /// fix receipts as the `stages` of kind `fix`,
-/// unread without a `stages` list; the restacks; repeated class rounds as the
-/// later distinct patch commits that repeat an equal cause or a shared
-/// location or owner key, unread without any patch. `None` where a field has a
-/// shape the count cannot read.
+/// unread without a `stages` list when review rounds exist; the restacks;
+/// repeated class rounds as the later distinct patch commits that repeat an
+/// equal cause or a shared location or owner key, unread without any patch.
+/// `None` where a field has a shape the count cannot read.
 pub fn counters_of(doc: &Document, validation_runs: Option<usize>) -> Option<Counters> {
     fn count(value: Option<&Value>) -> Option<u64> {
         match value {
@@ -5302,7 +5302,8 @@ pub fn counters_of(doc: &Document, validation_runs: Option<usize>) -> Option<Cou
             let rounds = first_panel
                 + count(doc.get("rereview_cycles"))?
                 + count(review.and_then(|r| r.get("iterations")))?;
-            (rounds, "unread".to_owned())
+            let fixes = if rounds == 0 { "0" } else { "unread" };
+            (rounds, fixes.to_owned())
         }
         Some(Value::Array(stages)) => {
             let mut review_stages = 0;
@@ -5356,7 +5357,7 @@ pub fn counters_of(doc: &Document, validation_runs: Option<usize>) -> Option<Cou
         }
         repeated.len().to_string()
     };
-    let incomplete = !doc.get("stages").is_some_and(Value::is_array) || rounds > positive + quiet;
+    let incomplete = rounds > positive + quiet;
     let tally = |n: u64| {
         if n == 0 && incomplete {
             "unread".to_owned()
@@ -6440,6 +6441,8 @@ mod tests {
         let no_stages = edited(COUNTS_STATE, |v| {
             v.as_object_mut().unwrap().remove("stages");
         });
+        let initial_state =
+            r#"{"rereview_cycles":0,"pr_comment_review":{"iterations":0,"patched_causes":[]}}"#;
         let rows: Vec<Row> = vec![
             (
                 "separate_counts",
@@ -6569,9 +6572,9 @@ mod tests {
             ),
             (
                 "initial_state",
-                r#"{"rereview_cycles":0,"pr_comment_review":{"iterations":0,"patched_causes":[]}}"#,
+                initial_state,
                 none,
-                Some(["0", "unread", "0", "0", "unread"]),
+                Some(["0", "0", "0", "0", "unread"]),
             ),
             (
                 "invalid_rounds",
@@ -6595,6 +6598,13 @@ mod tests {
         }
 
         for (name, state, want) in [
+            ("initial_state", initial_state, ["0", "0", "complete"]),
+            ("no_stages", &no_stages, ["unread", "unread", "incomplete"]),
+            (
+                "review stage without a finding count",
+                COUNTS_STATE,
+                ["unread", "unread", "incomplete"],
+            ),
             (
                 "quiet rounds prove zero findings",
                 r#"{"stages":[{"kind":"review","review_completion":{"finding_count":0}},{"kind":"review","review_completion":{"finding_count":0}}]}"#,
