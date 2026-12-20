@@ -343,8 +343,8 @@ for title_case in action markdown long; do
     case "$title_case" in
         action) body='Which plan? Choose today.'; action='Choose the next plan.'; expected="$action" ;;
         markdown)
-            body=$'**[\\[KEN-1\\]](https://linear.app/fixture/issue/KEN-1)** asks\nfor _approval_.\nDetails follow.'
-            expected='[KEN-1] asks for approval.'
+            body=$'**[\\[KEN-1\\]](https://linear.app/fixture/issue/KEN-1)** asks for _your\napproval_.\nDetails follow.'
+            expected='[KEN-1] asks for your approval.'
             ;;
         long) body="$long_prefix internationalization details. Another sentence."; expected="$long_prefix…" ;;
     esac

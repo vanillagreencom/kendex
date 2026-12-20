@@ -23,7 +23,14 @@ for ROOT in "$HOME_ROOT" "$REPO_ROOT"; do
   sk_lm "$ROOT" ask --item overseer --to owner --file "$(sk_text "${ROOT##*/}-question" 'Which plan?')" \
     --options approve,hold --recommend hold --effect none >/dev/null || exit 1
 done
-sk_run SLACK_REPORT_ROOT="$HOME_ROOT" -- listen --root "$REPO_ROOT" --root "$HOME_ROOT" --once
+FORWARDED_ID="jarvis-$(printf '%064d' 1)"
+jq -cn --arg root "$REPO_ROOT" --arg id "$FORWARDED_ID" \
+  '{route:{destination:"local",root:$root,ask:$id},question:{id:$id,from:"overseer",text:"Which plan was forwarded?"}}' \
+  >"$SK_TMP/forwarded-ask"
+sk_lm "$HOME_ROOT" present --item overseer --id "$FORWARDED_ID" --presenter "$FORWARDED_ID" \
+  --file "$SK_TMP/forwarded-ask" >/dev/null || exit 1
+OWNER_ASKS="'$SK_ROOT/skills/jarvis/scripts/jarvis-session' owner-asks render --home '$HOME_ROOT'"
+sk_run SLACK_ASKS_COMMAND="$OWNER_ASKS" SLACK_REPORT_ROOT="$REPO_ROOT" -- listen --root "$REPO_ROOT" --root "$HOME_ROOT" --once
 for ROOT in "$HOME_ROOT" "$REPO_ROOT"; do
   CH="$(sk_channel "$ROOT")" || exit 1
   ASKER='research overseer'
@@ -31,6 +38,9 @@ for ROOT in "$HOME_ROOT" "$REPO_ROOT"; do
   assert_eq "$(sk_state ".messages.${CH}[] | select(.text | contains(\"Which plan?\")) | .text | split(\"\\n\")[0]")" \
     "<@U001> <@U002> Owner Task from $ASKER:" "${ROOT##*/}: the owner task names its asker"
 done
+CH="$(sk_channel "$HOME_ROOT")" || exit 1
+assert_eq "$(sk_state ".messages.${CH}[] | select(.text | contains(\"Which plan was forwarded?\")) | .text | split(\"\\n\")[0]")" \
+  '<@U001> <@U002> Owner Task from research overseer:' 'the forwarded task names its origin repository'
 
 echo "=== slack draft ask ==="
 

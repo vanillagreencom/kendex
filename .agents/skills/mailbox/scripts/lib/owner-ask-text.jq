@@ -3,8 +3,8 @@ def owner_ask_private_prompt: "Owner Task: Review the request in the originating
 def ask_present: strings | gsub("^\\s+|\\s+$"; "") | select(length > 0);
 def first_ask_sentence:
     gsub("\\[(?<label>(?:\\\\.|[^\\[\\]\\\\])*)\\]\\((?:\\\\.|[^()\\\\]|\\([^()]*\\))*\\)"; .label)
-    | gsub("(?<mark>\\*{1,3})(?<text>\\S(?:.*?\\S)?)\\k<mark>"; .text)
-    | gsub("(?<!\\w)(?<mark>_{1,3})(?<text>\\S(?:.*?\\S)?)\\k<mark>(?!\\w)"; .text)
+    | gsub("(?<mark>\\*{1,3})(?<text>\\S(?:(?:[^\\n]|\\n(?![ \\t\\r]*\\n))*?\\S)?)\\k<mark>"; .text)
+    | gsub("(?<!\\w)(?<mark>_{1,3})(?<text>\\S(?:(?:[^\\n]|\\n(?![ \\t\\r]*\\n))*?\\S)?)\\k<mark>(?!\\w)"; .text)
     | gsub("\\\\(?<bracket>\\[|\\])"; .bracket)
     | gsub("\\s+"; " ") | ask_present
     | (capture("^(?<sentence>.*?[.!?][\"'”’)]*(?= |$))").sentence // .);

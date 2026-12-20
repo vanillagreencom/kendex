@@ -2287,6 +2287,7 @@ class Relay:
         self.progress: Callable = lambda stage, done=False: None
         self.paths = roots
         self.report_root = self.served("SLACK_REPORT_ROOT", settings.report_root)
+        self.owner_home = self.configured_owner_home()
         # SLACK_OWNERS as Slack ids for commands and the Home tab, resolved
         # on first use; a root's binding can hold an owner since removed.
         self.owner_set: Optional[Set[str]] = None
@@ -2323,6 +2324,16 @@ class Relay:
         for path in self.paths:
             self.start_root(path)
 
+    def configured_owner_home(self) -> Optional[Path]:
+        for argv in (self.settings.asks_command, self.settings.home_command):
+            if not argv or Path(argv[0]).name != "jarvis-session" or argv[1:3] != ("owner-asks", "render"):
+                continue
+            if len(argv) == 5 and argv[3] == "--home" and argv[4]:
+                return Path(os.path.realpath(argv[4]))
+            if len(argv) == 4 and argv[3].startswith("--home=") and argv[3][7:]:
+                return Path(os.path.realpath(argv[3][7:]))
+        return None
+
     def served(self, name: str, path: Optional[Path]) -> Optional[Path]:
         """A setting's checkout as the root this relay serves under that
         path, refused at start when it is none of them: an overseer the
@@ -2352,7 +2363,7 @@ class Relay:
             except Refusal as err:
                 post_identity = err.with_traceback(None)
             root = RootRelay(path, self.settings, load_presence(path), self.api, self.clock, self.bot_user,
-                             bot_id=self.bot_id, owner_home=self.report_root, post_identity=post_identity)
+                             bot_id=self.bot_id, owner_home=self.owner_home, post_identity=post_identity)
             if previous is not None:
                 root.pending_live = previous.pending_live
             self.claim_channel(path, root.channel)
