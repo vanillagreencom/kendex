@@ -674,6 +674,7 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	}));
 	await parent.models.refresh({ allowNetwork: false });
 	assert.equal(probes, 0);
+	assert.equal(parent.provider.accountModelCheck, "skipped");
 	assert.equal(parent.models.getModel("pi-claude", staleModel.id), undefined);
 	assert.equal(parent.models.getModel("pi-claude", bundledOverlap.id).offeredByAccount, undefined);
 	setLiveCatalog(parent, [liveFamily, { ...bundledOverlap, contextWindow: 310_000 }]);
@@ -703,6 +704,7 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	assert.equal((await pending).errors.size, 0);
 	await closed.promise;
 
+	assert.equal(parent.provider.accountModelCheck, "succeeded");
 	const refreshed = parent.provider.getModels();
 	assert.deepEqual(new Set(refreshed.map(({ id }) => id)), new Set([
 		...BUNDLED_MODELS.map(({ id }) => id), liveFamily.id, newId, newSonnet, newHaiku, "claude-fable-7-3",
@@ -745,6 +747,7 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	assert.equal(sibling.models.getModel("pi-claude", bundledOverlap.id).offeredByAccount, false);
 	assert.equal(sibling.models.getModel("pi-claude", liveFamily.id), undefined);
 	await parent.models.refresh({ allowNetwork: false });
+	assert.equal(parent.provider.accountModelCheck, "skipped");
 	assert.deepEqual(parent.provider.getModels(), refreshed);
 	assert.deepEqual(storedOverlay, stored);
 
@@ -767,6 +770,7 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	assert.equal((await started.promise).cwd, parentCwd);
 	answer.resolve(discoveredRows);
 	assert.equal((await pending).errors.size, 0);
+	assert.equal(parent.provider.accountModelCheck, "succeeded");
 	assert.deepEqual(parent.provider.getModels(), refreshed);
 
 	pending = refresh(parent);
@@ -774,6 +778,7 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	answer.reject(new Error("SDK read refused"));
 	assert.equal((await pending).errors.size, 0);
 	await closed.promise;
+	assert.equal(parent.provider.accountModelCheck, "failed");
 	assert.deepEqual(parent.provider.getModels(), refreshed);
 
 	t.mock.timers.enable({ apis: ["setTimeout"] });

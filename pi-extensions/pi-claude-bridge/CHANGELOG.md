@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.5.0
+
+- Apps that embed the bridge can read `accountModelCheck` to tell whether the Claude account check succeeded, failed or was skipped. The bridge keeps the current catalog when the check fails or is skipped.
+
 ### 5.4.1
 
 - The bridge registers its bundled models without contacting Claude when Pi starts offline.
