@@ -18682,7 +18682,8 @@ fn one_watch_pass_fetches_usage_only_for_the_overseers_account() {
         .args(["--state-dir", &work.display().to_string()])
         .args(["watch", "run", "--file", &state.display().to_string()])
         .args(watch_reach(&runner, &work))
-        .args(["--interval", "240"])
+        // A one-second interval gives every state path the same phase.
+        .args(["--interval", "1"])
         .current_dir(&work)
         .stdout(std::process::Stdio::null())
         .stderr(std::fs::File::create(work.join("watch.err")).unwrap());
