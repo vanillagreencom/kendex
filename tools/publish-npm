@@ -22,9 +22,10 @@
 #   MAIN_REF                   the default branch as fetched (default
 #                              origin/main); only a commit on it is published
 #   PUBLISH_NPM_VIEW_ATTEMPTS  reads of the served version after the publish
-#                              (default 18)
-#   PUBLISH_NPM_VIEW_INTERVAL  seconds between those reads (default 10); the
-#                              registry can take a minute to serve a version
+#                              (default 61, with the first read immediate)
+#   PUBLISH_NPM_VIEW_INTERVAL  seconds between those reads (default 10).
+#                              npm has taken six to seven minutes to serve
+#                              a newly published version.
 #
 # Each outcome is one line `publish-npm: <key>=<value>`, which may be
 # followed by unkeyed explanation lines and npm's own output:
@@ -53,7 +54,7 @@ set -euo pipefail
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 main_ref="${MAIN_REF:-origin/main}"
-attempts="${PUBLISH_NPM_VIEW_ATTEMPTS:-18}"
+attempts="${PUBLISH_NPM_VIEW_ATTEMPTS:-61}"
 interval="${PUBLISH_NPM_VIEW_INTERVAL:-10}"
 npm_floor=11.5.1
 scope=@vanillagreen
@@ -240,6 +241,7 @@ while :; do
     exit 1
   fi
   attempt=$((attempt + 1))
-  # The registry serves a new version up to a minute after the publish.
+  # npm has taken six to seven minutes to serve a newly published version.
+  # The first read is immediate, so 60 intervals give the default ten minutes.
   sleep "$interval"
 done
