@@ -223,7 +223,9 @@ A dev-return round that stalled takes [§ Stalled round](#stalled-round) instead
 
 ### Stalled round
 
-A round is stalled when the watchdog returned `wait`, the harness reports the agent idle, and none of the round's transcripts have changed since the idle notice. A leftover live process alone is no evidence of progress.
+A dev-return round is stalled when its current watchdog completed with exit `1`, `verdict: wait` and `reason: missing`, and the wake's receipt check (A) still returns `wait`. Run recovery before any further wait, even without a harness idle notice or with a changing transcript.
+
+On an ordinary wake with A still at `wait` and the watchdog running, keep the current watchdog. Apply [§ Directive During A Round](#directive-during-a-round) first for any unconfirmed directive. CI tokens follow the CI rounds route in [§ Round Closure](#round-closure).
 
 - Do not re-message the stalled task.
 - Finish recovery before choosing a thread under [Codex thread reuse](#codex-thread-reuse).

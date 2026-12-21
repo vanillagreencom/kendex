@@ -338,6 +338,20 @@ mod dev_artifacts {
                 &["--expect-items-from-round"],
             ))
         }
+        fn assert_watchdog_wait(&self, round: &str, flags: &[&str]) {
+            let out = self
+                .command()
+                .args(["dev-return", "--text", "check", "--wait", "1"])
+                .args(self.identity(round))
+                .args(flags)
+                .output()
+                .unwrap();
+            let answer: Value = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|e| panic!("watchdog output: {e}: {}", stderr(&out)));
+            assert_eq!(out.status.code(), Some(1), "{answer}");
+            assert_eq!(answer["verdict"], "wait", "{answer}");
+            assert_eq!(answer["reason"], "missing", "{answer}");
+        }
         fn write(&self, round: &str, kind: &str, validate: &str, extra: &[&str]) -> Output {
             let head = self.head();
             let mut args = vec![
@@ -2654,6 +2668,7 @@ mod dev_artifacts {
                 .join("\n"),
         )
         .unwrap();
+        w.assert_watchdog_wait("r1", &["--expect-items-from-round"]);
         let out = w
             .command()
             .args(["round", "--text", "recover"])
@@ -2662,6 +2677,7 @@ mod dev_artifacts {
             .arg(&transcript)
             .output()
             .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         let artifact = text
             .trim()
@@ -4913,8 +4929,11 @@ mod dev_artifacts {
     }
 
     #[test]
-    fn recovery_redelegates_an_unchanged_transcript_with_a_live_leftover_process() {
+    fn recovery_redelegates_without_a_report_and_keeps_dirty_work() {
         let w = World::new();
+        w.stamp("r1");
+        let pending_edit = "unfinished fix\n";
+        fs::write(w.wt.join("app.txt"), pending_edit).unwrap();
         let mut leftover = Owned(
             program("sleep")
                 .current_dir(&w.wt)
@@ -4923,12 +4942,13 @@ mod dev_artifacts {
                 .unwrap(),
         );
         let transcript = w.root.join("transcript.jsonl");
-        let at_idle = format!(
+        let progress = format!(
             "{}\n{}\n",
             json!({"message":{"role":"user","content":"Round ID: r1"}}),
             json!({"message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"sleep 30"}}]}})
         );
-        fs::write(&transcript, &at_idle).unwrap();
+        fs::write(&transcript, &progress).unwrap();
+        w.assert_watchdog_wait("r1", &["--expect-items-from-round"]);
         assert!(leftover.0.try_wait().unwrap().is_none());
 
         let out = w.call(
@@ -4943,7 +4963,12 @@ mod dev_artifacts {
         assert_ne!(answer["round_id"], "r1");
         assert_eq!(w.doc()["dev_round_id"], answer["round_id"]);
         assert!(!w.receipt_path("r1").exists());
-        assert_eq!(fs::read_to_string(&transcript).unwrap(), at_idle);
+        assert_eq!(fs::read_to_string(&transcript).unwrap(), progress);
+        assert_eq!(
+            fs::read_to_string(w.wt.join("app.txt")).unwrap(),
+            pending_edit
+        );
+        assert_eq!(git(&w.wt, &["diff", "--name-only"]), "app.txt");
         assert!(leftover.0.try_wait().unwrap().is_none());
     }
 
@@ -4963,6 +4988,7 @@ mod dev_artifacts {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+        w.assert_watchdog_wait("r1", &[]);
         let out = w.call(&["round", "recover"], "r1", &[]);
         assert_eq!(out.status.code(), Some(4));
         assert_eq!(result(&out)["state"], "round-live");
