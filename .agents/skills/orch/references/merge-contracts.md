@@ -45,8 +45,38 @@ An exit `75` means GitHub queued or armed the PR. Run the wait through [Waiter l
 [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime queue-watch --item [STATE_KEY] --repo [MERGE_REPO_SLUG] --pr [PR_NUMBER] --poll 180 --max-wait 540
 ```
 
+After launching the wait, run this test from the lane's worktree with `[STATE_KEY]` as its item key. The lane's own [launch record](../schemas/lane-host.md#launch-record) uses the same placement rule as `identity_file` in `runtime/src/turnend/model.rs`. `orch-runtime host resolve` reads the overseer's fleet launch setting, which can be unset inside a hosted sandbox.
+
+```bash
+(
+  common_git_dir=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+  launch_record=$(.agents/skills/orch/scripts/lane-marker --launch-path "$common_git_dir" "[STATE_KEY]") || exit 1
+  launch_dir=${launch_record%/*}
+  if [[ ! -d $common_git_dir || ! -x $common_git_dir || -L $launch_dir ||
+    ( -e $launch_dir && ( ! -d $launch_dir || ! -x $launch_dir ) ) ]]; then
+    printf 'queue-placement: cannot inspect launch directory %s\n' "$launch_dir" >&2
+    exit 1
+  fi
+  if [[ ! -e $launch_record && ! -L $launch_record ]]; then
+    printf '%s\n' local
+    exit 0
+  fi
+  if [[ ! -f $launch_record || -L $launch_record ]]; then
+    printf 'queue-placement: expected a regular launch record at %s\n' "$launch_record" >&2
+    exit 1
+  fi
+  jq -ers '
+    if length != 1 or (.[0] | type != "object") then error("expected one launch record object")
+    elif any(.[0].identity_file | strings; startswith("/")) then "hosted"
+    else "local" end
+  ' -- "$launch_record"
+)
+```
+
+A missing launch record or one holding only `model` prints `local`. A hosted record with an absolute `identity_file` prints `hosted`. If the probe fails, report the diagnostic, stop the park preparation and keep the wait active.
+
 - Keep the `--max-wait` budget above `QUEUE_WAIT_ARM_GRACE` ([settings.md § Review and CI](settings.md#review-and-ci)).
-- When a hosted lane starts the wait, take [The lane's steps before a park](oversee-lanes.md#the-lanes-steps-before-a-park) once per `[PREPARED_HEAD]`. Use the step 4 notice as the queue-wait notice and name `[MERGE_REPO_SLUG]#[PR_NUMBER]` as the queued pull request.
+- When the probe prints `hosted`, take [The lane's steps before a park](oversee-lanes.md#the-lanes-steps-before-a-park) once per `[PREPARED_HEAD]`. Use the step 4 notice as the queue-wait notice, name `[MERGE_REPO_SLUG]#[PR_NUMBER]` as the queued pull request and send it in step 5.
   - Repeated waits on the same head, including `armed_awaiting_checks`, [§ Entry-ahead wait](#entry-ahead-wait) and `queued` with `cause: still_progressing`, continue under the existing park request. After a restack changes the head, take the steps again when its wait starts.
 - Keep the lane active while you poll the completion file.
   - After the notice, the hosted lane keeps its `queue-watch` wait under ignored `tmp/` until the park ends its harness or a verdict routes it out of the wait. A refused park leaves the wait and verdict routing in effect.
