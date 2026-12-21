@@ -94,7 +94,7 @@ Before publication:
 - It refuses held render edits before workflow adoption or publication.
 - It preserves workflow edits under the [caller adoption contract](#caller-adoption-contract).
 
-With an identical rolling tree and passing verify, the script keeps the exact head. A fresh GitHub read must show an open, ready, unarmed and unqueued pull request at that head before it retries the same merge or arm route. That retry leaves the branch, pull request body and draft state untouched. A queue removal or a person's deliberate disarm at or after the retained commit's committer time keeps the head on hold. A confirmed arm on a retained head reports `refresh-state=armed pr=NUMBER class=CLASS head=REVISION published=false`.
+With an identical rolling tree and passing verify, the script keeps the exact head. A fresh GitHub read must show an open, ready, unarmed and unqueued pull request from that head into the default branch before it retries the same merge or arm route. That retry leaves the branch, pull request body and draft state untouched. A queue removal at or after the retained commit's committer time keeps the head on hold. A reasonless disarm at or after that time also holds the head when a person disabled the arm or GitHub no longer identifies the actor. A confirmed arm on a retained head reports `refresh-state=armed pr=NUMBER class=CLASS head=REVISION published=false`. A confirmed merge reports `refresh-state=merged`.
 
 - The script reads lifecycle again before it disarms an armed pull request for a replacement push or a verify hold. A disarm GitHub refuses stops the run, unless the pull request is queued, merged or closed.
 - If the rolling pull request is already queued, the run defers with `refresh-state=deferred reason=queued` and leaves its head in the queue.
@@ -102,7 +102,7 @@ With an identical rolling tree and passing verify, the script keeps the exact he
 - If successful branch reads show no rules and no protection, it merges that head directly and reports `refresh-state=merged`. A failed direct merge reports `refresh-error=merge` and exits with the merge status.
 - A branch with rules or protection, or a failed branch read, keeps app-token auto-merge.
 - A head that stays unseen produces an unarmed warning.
-- If GitHub refuses the arm and calls the pull request clean, it merges the pull request directly on that head.
+- If GitHub refuses the arm and calls the pull request clean, it attempts to merge the pull request directly on that head. A failed attempt reports `refresh-error=merge`.
 - It confirms that the arm enabled auto-merge, queued or merged the pull request.
 
 The merge queue merges the pull request once the required approval, thread resolution and checks pass. The pull request body names the class, classifier cause and path. An unmeasured standard class uses full review and CI. A failed classifier or missing class line stops publication. Render publication requires measurement.

@@ -413,16 +413,13 @@ refresh_class_matches() { # CLASS STATE REASON METHOD [MEASURED]
     [ -f "$TMP/state/armed" ]
 }
 
-# The actual caller and shared armer decide every mutation. The historical
-# caller leaves the failed direct merge open on the next refresh.
+# The actual caller and shared armer decide every mutation.
 run_admission_rows() {
   local saved_runner="$runner" old_head old_epoch event_epoch name has_pr armed content lifecycle disarm expected
-  local matched remote_head expected_pr summary_lines line
-  mkdir -p "$TMP/admission-release" "$TMP/admission-control" "$TMP/admission-summary-control"
+  local matched remote_head expected_pr summary_lines line event_actor event_reason merge_calls
+  mkdir -p "$TMP/admission-release" "$TMP/admission-summary-control"
   cp -RL "$repo/refresh" "$repo/skills" "$TMP/admission-release/"
-  cp -RL "$repo/refresh" "$repo/skills" "$TMP/admission-control/"
   cp -RL "$repo/refresh" "$repo/skills" "$TMP/admission-summary-control/"
-  historical_refresh_files f3abb71a7d3a8f721b966902c43cd1c784094390 "$TMP/admission-control" refresh/refresh-consumer.sh
   # Drops the retained-head summary's version, class and settings appends.
   python3 - "$TMP/admission-summary-control/refresh/refresh-consumer.sh" <<'UNCHANGED_SUMMARY_CONTROL'
 from pathlib import Path
@@ -458,7 +455,6 @@ UNCHANGED_SUMMARY_CONTROL
   while IFS='|' read -r name has_pr armed content lifecycle disarm expected; do
     reset_default
     runner="$TMP/admission-release/refresh/refresh-consumer.sh"
-    [ "$name" != unchanged-control ] || runner="$TMP/admission-control/refresh/refresh-consumer.sh"
     [ "$name" != unchanged-summary-control ] || runner="$TMP/admission-summary-control/refresh/refresh-consumer.sh"
     git --git-dir="$TMP/remote" update-ref refs/heads/kendex/refresh "$old_head"
     if [ "$name" = first ]; then git --git-dir="$TMP/remote" update-ref -d refs/heads/kendex/refresh; fi
@@ -470,15 +466,19 @@ UNCHANGED_SUMMARY_CONTROL
     cp "$TMP/state/start-state.json" "$TMP/state/prepush-state.json"
     case "$lifecycle" in
       draft) : >"$TMP/state/pr-draft" ;;
-      already-queued) jq '.data.repository.pullRequest.isInMergeQueue = true' "$TMP/state/prepush-state.json" >"$TMP/state/start-state.json" ;;
+      retargeted) printf '{"baseRefName":"dev"}\n' >"$TMP/state/retained-facts.json" ;;
       removed|old-removal)
         event_epoch="$old_epoch"
         [ "$lifecycle" != old-removal ] || event_epoch=$((old_epoch - 1))
         jq -cn --argjson at "$event_epoch" \
           '{removals:{nodes:[{createdAt:($at | todateiso8601)}]}}' >"$TMP/state/retained-facts.json" ;;
-      person-disarm)
-        jq -cn --argjson at "$old_epoch" \
-          '{disarms:{nodes:[{createdAt:($at | todateiso8601),reason:null,reasonCode:null,actor:{__typename:"User"}}]}}' >"$TMP/state/retained-facts.json" ;;
+      person-disarm|deleted-disarmer|system-disarm)
+        event_actor='{"__typename":"User"}'
+        event_reason=null
+        [ "$lifecycle" != deleted-disarmer ] || event_actor=null
+        [ "$lifecycle" != system-disarm ] || event_reason='"CHECK_FAILED"'
+        jq -cn --argjson at "$old_epoch" --argjson actor "$event_actor" --argjson code "$event_reason" \
+          '{disarms:{nodes:[{createdAt:($at | todateiso8601),reason:null,reasonCode:$code,actor:$actor}]}}' >"$TMP/state/retained-facts.json" ;;
       queued) jq '.data.repository.pullRequest.isInMergeQueue = true' "$TMP/state/start-state.json" >"$TMP/state/prepush-state.json" ;;
       merged|closed) jq --arg state "$(printf '%s' "$lifecycle" | tr '[:lower:]' '[:upper:]')" '.data.repository.pullRequest.state = $state' "$TMP/state/start-state.json" >"$TMP/state/prepush-state.json" ;;
       branch-gone) jq '.data.repository.ref = null' "$TMP/state/start-state.json" >"$TMP/state/prepush-state.json" ;;
@@ -494,11 +494,12 @@ UNCHANGED_SUMMARY_CONTROL
       printf '[]\n' >"$TMP/state/branch-rules"
       printf 'false\n' >"$TMP/state/branch-protected"
     fi
+    [ "$expected" != fallback ] || ARM_MODE=clean
     : >"$TMP/state/calls"
     # A setting note gives every row a settings report to carry.
     CLASS_NOTES='setting-unset: setting=HARNESS_CI_QUEUE_PATHS'
     run_refresh "$content" pass render
-    unset CLASS_NOTES
+    unset CLASS_NOTES ARM_MODE
     remote_head="$(git --git-dir="$TMP/remote" rev-parse refs/heads/kendex/refresh)"
     summary_lines=0
     for line in 'Engine version: `kendex 7.8.9 (release-build)`.' \
@@ -518,17 +519,23 @@ UNCHANGED_SUMMARY_CONTROL
           matched=retained
           [ "$summary_lines" -ne 3 ] || matched=true
         fi ;;
-      armed|direct)
+      armed|direct|fallback)
+        merge_calls=1
+        [ "$expected" != fallback ] || merge_calls=2
         if [ "$RC" -eq 0 ] && [ "$remote_head" = "$old_head" ] && [ "$summary_lines" -eq 3 ] &&
             ! grep -qE '^git push|^api --method (POST|PATCH)|^pr (close|ready) |--disable-auto$' "$TMP/state/calls" &&
-            [ "$(grep -c '^pr merge ' "$TMP/state/calls" || :)" -eq 1 ]; then
-          if [ "$expected" = direct ]; then
+            [ "$(grep -c '^pr merge ' "$TMP/state/calls" || :)" -eq "$merge_calls" ]; then
+          if [ "$expected" = armed ]; then
+            if [ -e "$TMP/state/armed" ] &&
+                grep -qxF "refresh-state=armed pr=1 class=render head=$old_head published=false" <<<"$OUT" &&
+                grep -qxF "pr merge 1 --repo acme/test --auto --squash --match-head-commit $old_head" "$TMP/state/calls"; then matched=true; fi
+          else
             if [ -e "$TMP/state/merged" ] &&
                 grep -qxF 'refresh-state=merged pr=1 class=render' <<<"$OUT" &&
-                grep -qxF "pr merge 1 --repo acme/test --squash --match-head-commit $old_head" "$TMP/state/calls"; then matched=true; fi
-          elif [ -e "$TMP/state/armed" ] &&
-              grep -qxF "refresh-state=armed pr=1 class=render head=$old_head published=false" <<<"$OUT" &&
-              grep -qxF "pr merge 1 --repo acme/test --auto --squash --match-head-commit $old_head" "$TMP/state/calls"; then matched=true; fi
+                grep -qxF "pr merge 1 --repo acme/test --squash --match-head-commit $old_head" "$TMP/state/calls" &&
+                { [ "$expected" != fallback ] ||
+                  grep -qxF "pr merge 1 --repo acme/test --auto --squash --match-head-commit $old_head" "$TMP/state/calls"; }; then matched=true; fi
+          fi
         fi ;;
       published)
         if [ "$RC" -eq 0 ] && [ "$remote_head" != "$old_head" ] &&
@@ -546,17 +553,11 @@ UNCHANGED_SUMMARY_CONTROL
           case "$expected" in
             query|output|disarm)
               if [ "$RC" -eq 1 ] && grep -qE "^refresh-error=($expected|push-state value=$expected)( |$)" <<<"$OUT"; then matched=true; fi ;;
-            *) if [ "$RC" -eq 0 ] && grep -qxF "refresh-state=deferred reason=$expected" <<<"$OUT" &&
-                { [ "$lifecycle" != already-queued ] || ! grep -q '^pr merge ' "$TMP/state/calls"; }; then matched=true; fi ;;
+            *) if [ "$RC" -eq 0 ] && grep -qxF "refresh-state=deferred reason=$expected" <<<"$OUT"; then matched=true; fi ;;
           esac
         fi ;;
     esac
-    if [ "$name" = unchanged-control ]; then
-      if [ "$matched" = false ] && [ "$RC" -eq 0 ] && [ ! -e "$TMP/state/merged" ] &&
-          grep -qxF "refresh-state=unchanged pr=1 class=render head=$old_head published=false" <<<"$OUT"; then
-        ok 'control: the previous caller leaves a failed direct merge open'
-      else bad "$name admission control" "$OUT"; fi
-    elif [ "$name" = unchanged-summary-control ]; then
+    if [ "$name" = unchanged-summary-control ]; then
       # Every summary line must vanish, so each line's assertion is proved.
       if [ "$matched" = retained ] && [ "$summary_lines" -eq 0 ]; then
         ok 'control: dropped retained-head summary appends turn the unchanged assertion red'
@@ -569,13 +570,16 @@ UNCHANGED_SUMMARY_CONTROL
 unchanged-ready|yes|false|admission-original|active|pass|armed
 unchanged-armed|yes|true|admission-original|active|pass|unchanged
 unchanged-direct|yes|false|admission-original|active|pass|direct
+unchanged-fallback|yes|false|admission-original|active|pass|fallback
 unchanged-draft|yes|false|admission-original|draft|pass|unchanged
-unchanged-queued|yes|false|admission-original|already-queued|pass|queued
+unchanged-late-queue|yes|false|admission-original|queued|pass|unchanged
+unchanged-retargeted|yes|false|admission-original|retargeted|pass|unchanged
 unchanged-removed|yes|false|admission-original|removed|pass|unchanged
 unchanged-old-removal|yes|false|admission-original|old-removal|pass|armed
 unchanged-person-disarm|yes|false|admission-original|person-disarm|pass|unchanged
+unchanged-deleted-disarmer|yes|false|admission-original|deleted-disarmer|pass|unchanged
+unchanged-system-disarm|yes|false|admission-original|system-disarm|pass|armed
 retained-no-pr|no|false|admission-original|active|pass|unchanged
-unchanged-control|yes|false|admission-original|active|pass|direct
 unchanged-summary-control|yes|false|admission-original|draft|pass|unchanged
 changed-armed|yes|true|admission-changed|active|pass|published
 changed-active|yes|false|admission-changed|active|pass|published
@@ -639,6 +643,10 @@ refresh_arm_matches() { # EXIT OUTCOME READS
       grep -qxF "refresh-error=arm pr=1 pushed=$head head=$head value=73" <<<"$OUT" &&
         grep -qxF "pr merge 1 --repo acme/test --auto --squash --match-head-commit $head" "$TMP/state/calls" &&
         ! grep -q '^refresh-state=' <<<"$OUT" ;;
+    fallback-refused)
+      grep -qxF "refresh-error=merge pr=1 pushed=$head value=$1" <<<"$OUT" &&
+        grep -qxF "pr merge 1 --repo acme/test --auto --squash --match-head-commit $head" "$TMP/state/calls" &&
+        ! grep -q '^refresh-state=\|^refresh-error=arm ' <<<"$OUT" ;;
     active | closed)
       grep -qxF "refresh-error=arm-state pr=1 pushed=$head value=$2" <<<"$OUT" &&
         [ ! -f "$TMP/state/armed" ] && [ ! -f "$TMP/state/queued" ] &&

@@ -123,7 +123,7 @@ refresh_lifecycle() {
         pullRequest(number: $number) @include(if: $hasPR) {
           state isInMergeQueue autoMergeRequest { enabledAt }
           ... @include(if: $retained) {
-            isDraft headRefOid
+            isDraft headRefOid baseRefName
             removals: timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
               nodes { ... on RemovedFromMergeQueueEvent { createdAt } }
             }
@@ -138,7 +138,7 @@ refresh_lifecycle() {
     exit 1
   fi
   if ! reason="$(jq -er -s --argjson has_pr "$has_pr" --arg old "$old" \
-    --argjson retained "$retained" --argjson head_epoch "$head_epoch" '
+    --arg default "$default" --argjson retained "$retained" --argjson head_epoch "$head_epoch" '
     def since_head:
       .nodes | if type != "array" or length > 1 then error("incomplete refresh timeline") else .[] end |
       select((.createdAt | fromdateiso8601) >= $head_epoch);
@@ -158,9 +158,9 @@ refresh_lifecycle() {
     elif .pullRequest.autoMergeRequest != null then "armed"
     elif .ref == null and $old != "" then "branch-gone"
     elif $retained and (.ref.target.oid != $old or (.pullRequest |
-      .headRefOid != $old or .isDraft != false or
+      .headRefOid != $old or .baseRefName != $default or .isDraft != false or
       any(.removals | since_head; true) or
-      any(.disarms | since_head; .actor.__typename == "User" and .reason == null and .reasonCode == null)))
+      any(.disarms | since_head; (.actor == null or .actor.__typename == "User") and .reason == null and .reasonCode == null)))
     then "held"
     else "active" end
   ' <<<"$push_state")"; then
@@ -756,7 +756,7 @@ refresh_merge() {
   fi
   rg_arm_published_head "$GH_REPO" "$pr" "$head" "$merge_method" "$merge_route" || arm_status=$?
   if [ "$arm_status" -ne 0 ]; then
-    if [ "$RG_ARM_RESULT" = merged ]; then
+    if [ "$RG_ARM_RESULT" = merged ] || [ "$RG_ARM_RESULT" = fallback ]; then
       printf 'refresh-error=merge pr=%s pushed=%s value=%s\n' "$pr" "$head" "$arm_status" >&2
       return "$arm_status"
     fi
@@ -781,7 +781,11 @@ refresh_merge() {
       return 1 ;;
   esac
   if [ "$state" = unchanged ]; then
-    printf 'refresh-state=armed pr=%s class=%s head=%s published=false\n' "$pr" "$class" "$head"
+    if [ "$reason" = merged ]; then
+      printf 'refresh-state=merged pr=%s class=%s\n' "$pr" "$class"
+    else
+      printf 'refresh-state=armed pr=%s class=%s head=%s published=false\n' "$pr" "$class" "$head"
+    fi
   else
     printf 'refresh-state=%s pr=%s class=%s\n' "$state" "$pr" "$class"
   fi

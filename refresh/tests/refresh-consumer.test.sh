@@ -305,7 +305,9 @@ case "$*" in
       case "$query" in *"$selection"*) ;; *) exit 86 ;; esac
     done
     if [[ " $* " == *' retained=true '* ]]; then
-      for selection in 'isDraft headRefOid' 'REMOVED_FROM_MERGE_QUEUE_EVENT' 'AUTO_MERGE_DISABLED_EVENT'; do
+      for selection in 'isDraft headRefOid baseRefName' 'REMOVED_FROM_MERGE_QUEUE_EVENT' 'AUTO_MERGE_DISABLED_EVENT' \
+        'nodes { ... on RemovedFromMergeQueueEvent { createdAt } }' \
+        'nodes { ... on AutoMergeDisabledEvent { createdAt reason reasonCode actor { __typename } } }'; do
         case "$query" in *"$selection"*) ;; *) exit 86 ;; esac
       done
       head="$("$TEST_REAL_GIT" --git-dir="$TEST_LEASE_REMOTE" rev-parse refs/heads/kendex/refresh)"
@@ -316,7 +318,7 @@ case "$*" in
       jq --arg head "$head" --argjson draft "$draft" --argjson facts "$facts" '
         if .data.repository.ref != null then .data.repository.ref.target.oid = $head else . end |
         .data.repository.pullRequest += ({
-          headRefOid: $head, isDraft: $draft, removals: {nodes: []}, disarms: {nodes: []}
+          headRefOid: $head, baseRefName: "main", isDraft: $draft, removals: {nodes: []}, disarms: {nodes: []}
         } + $facts)
       ' "$state"
     else
@@ -334,7 +336,7 @@ case "$*" in
     printf '%s\n' "$head" ;;
   'pr view 1 --repo acme/test --json mergeStateStatus --jq .mergeStateStatus')
     case "${TEST_ARM_MODE:-armed}" in
-      clean | clean-open) printf 'CLEAN\n' ;;
+      clean | clean-open | clean-refused) printf 'CLEAN\n' ;;
       merge-state-read) exit 87 ;;
       *) printf 'BLOCKED\n' ;;
     esac ;;
@@ -351,7 +353,7 @@ case "$*" in
         arm_state=OPEN queued=false armed=false
         case "${TEST_ARM_MODE:-armed}" in
           refused | blocked | merge-state-read) printf 'GraphQL: arm refused\n' >&2; exit 73 ;;
-          clean | clean-open) printf 'GraphQL: Pull request Pull request is in clean status (enablePullRequestAutoMerge)\n' >&2; exit 1 ;;
+          clean | clean-open | clean-refused) printf 'GraphQL: Pull request Pull request is in clean status (enablePullRequestAutoMerge)\n' >&2; exit 1 ;;
           armed) : >"$TEST_STATE/armed"; armed=true ;;
           queued) : >"$TEST_STATE/queued"; queued=true ;;
           merged) : >"$TEST_STATE/merged"; arm_state=MERGED ;;
@@ -368,10 +370,9 @@ case "$*" in
       *)
         head="$(shown_head)"
         case " $* " in *" --match-head-commit $head "*) ;; *) exit 1 ;; esac
-        if [ "${TEST_ARM_MODE:-armed}" = merge-refused ]; then
-          printf 'GraphQL: Base branch was modified\n' >&2
-          exit 74
-        fi
+        case "${TEST_ARM_MODE:-armed}" in
+          merge-refused | clean-refused) printf 'GraphQL: Base branch was modified\n' >&2; exit 74 ;;
+        esac
         arm_state=MERGED
         if [ "${TEST_ARM_MODE:-armed}" = clean-open ]; then arm_state=OPEN
         else : >"$TEST_STATE/merged"; fi
@@ -995,6 +996,7 @@ for row in \
   'empty-head|empty|armed|pass|1|read-failed|0|' \
   'refused|matched|refused|pass|73|refused|1|ignore-refusal' \
   'clean|matched|clean|pass|0|merged|1|old-helper' \
+  'clean-refused|matched|clean-refused|pass|74|fallback-refused|1|' \
   'blocked|matched|blocked|pass|73|refused|1|merge-any-refusal' \
   'merge-state-read|matched|merge-state-read|pass|73|refused|1|merge-any-refusal' \
   'clean-open|matched|clean-open|pass|1|active|1|' \
@@ -1111,11 +1113,11 @@ ARM_CONTROL
       fi
     elif refresh_arm_matches "$expected" "$outcome" "$reads"; then arm_matches=true; fi
     case "$name" in
-      clean | clean-open | blocked | merge-state-read)
+      clean | clean-open | clean-refused | blocked | merge-state-read)
         head="$(git --git-dir="$TMP/remote" rev-parse refs/heads/kendex/refresh)"
         direct_merges="$(awk '/^pr merge / && !/ --auto / && !/ --disable-auto/ { count++ } END { print count+0 }' "$TMP/state/calls")"
         expected_direct=0
-        case "$name" in clean | clean-open) expected_direct=1 ;; esac
+        case "$name" in clean | clean-open | clean-refused) expected_direct=1 ;; esac
         if [ "$direct_merges" -ne "$expected_direct" ] ||
             [ "$(awk '$0 == "pr view 1 --repo acme/test --json mergeStateStatus --jq .mergeStateStatus" { count++ } END { print count+0 }' "$TMP/state/calls")" -ne 1 ]; then
           arm_matches=false
