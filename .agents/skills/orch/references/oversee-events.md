@@ -689,7 +689,7 @@ The verdict, `headroom_pct` and `binding_bucket` read the windows every model on
 - Leave a lane on a named model, or one that names no model, parked on this account.
 - A lane on a model the field does not name follows the verdict's arm below.
 
-A provider's `plan-ends` date supplies the account's end even when it matches `AGENT_RUNTIME_ACCOUNT_RETIRE`. When the account's end comes from the setting, the pick refusal is the record. Send no notice for a credential that still answers on or after a settings-sourced end.
+A provider's `plan-ends` date supplies the account's end even when it matches `AGENT_RUNTIME_ACCOUNT_RETIRE`. When a pick refuses an account for retirement, its `account-retired` line records the end date and source. For an account named by `AGENT_RUNTIME_ACCOUNT_EXCLUDE`, read the effective end date at `result.rows[].record.retire_date` in the JSON output of `agent-runtime accounts roster`. Send no notice for a credential that still answers on or after a settings-sourced end.
 
 An `account-end-contradicted [ALIAS] ...` line under the roster names a provider-stated end. Take each arm whose fields the line carries:
 
