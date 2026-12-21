@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.4.1
+
+- The bridge registers its bundled models without contacting Claude when Pi starts offline.
+
 ### 5.4.0
 
 - Apps that embed the bridge can use `offeredByAccount` on refreshed models to show only models offered by each Claude account. The bridge still returns the full merged catalog.
