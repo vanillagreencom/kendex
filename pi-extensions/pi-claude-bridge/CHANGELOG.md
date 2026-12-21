@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.4.0
+
+- Apps that embed the bridge can use `offeredByAccount` on refreshed models to show only models offered by each Claude account. The bridge still returns the full merged catalog.
+
 ### 5.3.1
 
 - Callers can start a fresh turn with `persistSession: false` immediately after a Claude usage-limit error or a stream idle timeout on the same Pi session.

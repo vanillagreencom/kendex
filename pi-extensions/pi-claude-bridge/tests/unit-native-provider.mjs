@@ -631,7 +631,7 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	await parent.start();
 	assert.equal(parent.models.getProvider("pi-claude"), parent.provider);
 
-	const bundledOverlap = BUNDLED_MODELS.find(({ id }) => id.startsWith("claude-haiku"));
+	const bundledOverlap = BUNDLED_MODELS.find(({ id }) => id.startsWith("claude-opus"));
 	const liveFamily = {
 		...MODELS[0], id: "claude-fable-7-1", reasoning: true,
 		input: ["text", "image"], contextWindow: 900_000, maxTokens: 90_000,
@@ -644,6 +644,7 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	const discoveredRows = [
 		{ value: "default", resolvedModel: newId, displayName: "Default" },
 		{ value: "fable", resolvedModel: newId, displayName: "New Fable", supportedEffortLevels: ["medium", "xhigh"] },
+		{ value: "opus", resolvedModel: bundledOverlap.id, displayName: bundledOverlap.name },
 		{ value: "claude-fable-7-3", displayName: "Other Fable" },
 		{ value: "sonnet", resolvedModel: newSonnet, displayName: "New Sonnet", supportedEffortLevels: ["low", "high"] },
 		{ value: "haiku", resolvedModel: newHaiku, displayName: "New Haiku", supportedEffortLevels: ["medium", "max"] },
@@ -674,6 +675,7 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	await parent.models.refresh({ allowNetwork: false });
 	assert.equal(probes, 0);
 	assert.equal(parent.models.getModel("pi-claude", staleModel.id), undefined);
+	assert.equal(parent.models.getModel("pi-claude", bundledOverlap.id).offeredByAccount, undefined);
 	setLiveCatalog(parent, [liveFamily, { ...bundledOverlap, contextWindow: 310_000 }]);
 	let pending = refresh(parent);
 	const options = await started.promise;
@@ -707,7 +709,10 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	]));
 	assert.equal(refreshed.length, new Set(refreshed.map(({ id }) => id)).size);
 	assert.equal(parent.models.getModel("pi-claude", bundledOverlap.id).contextWindow, 310_000);
+	assert.equal(parent.models.getModel("pi-claude", bundledOverlap.id).offeredByAccount, true);
+	assert.equal(parent.models.getModel("pi-claude", MODELS[0].id).offeredByAccount, false);
 	const discovered = parent.models.getModel("pi-claude", newId);
+	assert.equal(discovered.offeredByAccount, true);
 	assert.equal(discovered.name, "New Fable");
 	assert.equal(discovered.contextWindow, 900_000);
 	assert.equal(discovered.maxTokens, 90_000);
@@ -716,7 +721,9 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	assert.deepEqual(piAi.getSupportedThinkingLevels(discovered), ["medium", "xhigh"]);
 	assert.deepEqual(piAi.getSupportedThinkingLevels(parent.models.getModel("pi-claude", newSonnet)), ["low", "high"]);
 	assert.deepEqual(piAi.getSupportedThinkingLevels(parent.models.getModel("pi-claude", newHaiku)), ["medium", "max"]);
-	assert.deepEqual(parent.models.getModel("pi-claude", "claude-fable-7-3").thinkingLevelMap, liveFamily.thinkingLevelMap);
+	const directModel = parent.models.getModel("pi-claude", "claude-fable-7-3");
+	assert.deepEqual(directModel.thinkingLevelMap, liveFamily.thinkingLevelMap);
+	assert.equal(directModel.offeredByAccount, true);
 	assert.equal(discovered.provider, "pi-claude");
 	assert.equal(discovered.api, "claude-bridge");
 
@@ -735,6 +742,7 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	answer.resolve([]);
 	assert.equal((await pending).errors.size, 0);
 	assert.equal(sibling.models.getModel("pi-claude", siblingOnly.id).contextWindow, 900_000);
+	assert.equal(sibling.models.getModel("pi-claude", bundledOverlap.id).offeredByAccount, false);
 	assert.equal(sibling.models.getModel("pi-claude", liveFamily.id), undefined);
 	await parent.models.refresh({ allowNetwork: false });
 	assert.deepEqual(parent.provider.getModels(), refreshed);

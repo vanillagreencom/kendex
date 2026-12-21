@@ -105,5 +105,8 @@ export function mergeBridgeModels(
 			reasoning: metadata.reasoning || Boolean(row.supportedEffortLevels?.length),
 		});
 	}
-	return buildModels([...catalog.values()]);
+	return buildModels([...catalog.values()]).map((model) => ({
+		...model,
+		offeredByAccount: rows.has(model.id),
+	}));
 }
