@@ -290,6 +290,11 @@ pub struct Mailbox {
     bound: Duration,
 }
 
+pub(crate) enum LaneSend<'a> {
+    Directive,
+    Data(&'a str),
+}
+
 /// Where a directive to a lane goes, handed to the program whole: it reads
 /// no record of the lane's.
 #[derive(Debug, Clone, Copy)]
@@ -1520,11 +1525,26 @@ impl Mailbox {
         delivery_id: Option<&str>,
         cwd: Option<&Path>,
     ) -> Result<Sent, Refusal> {
+        self.send_lane(item, route, file, delivery_id, cwd, LaneSend::Directive)
+    }
+
+    pub(crate) fn send_lane(
+        &self,
+        item: &str,
+        route: Route<'_>,
+        file: &Path,
+        delivery_id: Option<&str>,
+        cwd: Option<&Path>,
+        kind: LaneSend<'_>,
+    ) -> Result<Sent, Refusal> {
         const VERB: &str = "send";
         let file = file.display().to_string();
-        let mut args: Vec<String> = ["--item", item, "--directive", "--file", &file]
-            .map(str::to_owned)
-            .to_vec();
+        let mut args = ["--item", item].map(str::to_owned).to_vec();
+        match kind {
+            LaneSend::Directive => args.push("--directive".to_owned()),
+            LaneSend::Data(source) => args.extend(["--data", source].map(str::to_owned)),
+        }
+        args.extend(["--file", &file].map(str::to_owned));
         let (root, host) = match route {
             Route::Local { root } => (root, None),
             Route::Hosted { host, root } => {

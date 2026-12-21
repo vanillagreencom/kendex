@@ -1783,7 +1783,6 @@ send --item overseer --file $F --data|2=lane-mail: missing-value=--data
 send --item overseer --data mail-watch --directive --file $F|2=lane-mail: option-conflict=--directive,--data
 send --item overseer --data mail-watch --halt --file $F|2=lane-mail: option-conflict=--halt,--data
 send --item overseer --data mail-watch --re 1790000000-1-1 --file $F|2=lane-mail: option-conflict=--re,--data
-send --item KEN-1 --data mail-watch --file $F|2=lane-mail: option-unknown=--data
 notice --item overseer --to owner --data mail-watch --file $F|2=lane-mail: option-unknown=--data
 ROWS
 # A row's source and expected first stderr line hold printf %b escapes, so a
