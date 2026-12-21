@@ -8522,7 +8522,7 @@ fn assert_job_notice_wakes_without_directive_events(
     };
     let mut monitor = Owned(
         lane_mail(&["watch", "--once"])
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
@@ -8532,6 +8532,22 @@ fn assert_job_notice_wakes_without_directive_events(
             true
         })
     });
+    let announcement = std::io::read_to_string(monitor.0.stdout.take().unwrap()).unwrap();
+    let mut lines = announcement.lines();
+    assert_eq!(lines.next(), Some("lane-mail: mail=KEN-1 new=1"));
+    let read = lines.last().expect("the monitor's inbox command");
+    let expected = program("/bin/bash")
+        .args([
+            "-c",
+            "printf '%q inbox --item KEN-1 --root %q' \"$1\" \"$2\"",
+            "bash",
+        ])
+        .arg(shipped_mail())
+        .arg(root.canonicalize().unwrap())
+        .output()
+        .unwrap();
+    assert!(expected.status.success(), "{}", stderr(&expected));
+    assert_eq!(read.as_bytes(), expected.stdout);
 
     let mut duty = MailDuty::new(
         Mailbox::new(mail.to_owned()),
@@ -8586,7 +8602,11 @@ fn assert_job_notice_wakes_without_directive_events(
         .output()
         .unwrap();
     assert!(sent.status.success(), "{}", stderr(&sent));
-    let inbox = lane_mail(&["inbox"]).output().unwrap();
+    let inbox = program("/bin/bash")
+        .args(["-c", read])
+        .current_dir(root)
+        .output()
+        .unwrap();
     assert!(inbox.status.success(), "{}", stderr(&inbox));
     let mail: Vec<Value> = String::from_utf8(inbox.stdout)
         .unwrap()
@@ -8646,7 +8666,7 @@ fn a_job_whose_end_notice_is_refused_keeps_its_exit_and_says_unsent_in_its_log()
     let calls = lines_of(&dir.path().join("lane-mail.log"));
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert!(
-        calls[0].starts_with("send --item KEN-1 --directive --file ")
+        calls[0].starts_with("send --item KEN-1 --data launch-job --file ")
             && calls[0].ends_with(" --delivery-id job-refused-row"),
         "{calls:?}"
     );
@@ -15502,15 +15522,19 @@ fn the_marks_judge_reads_the_context_mark_before_the_account_and_the_rest_below_
     assert_eq!(alone["headroom"], json!("90"));
 }
 
+fn shipped_mail() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../mailbox/scripts/lane-mail")
+        .canonicalize()
+        .unwrap()
+}
+
 /// The shipped mailbox reader, run under an environment of its own rooted
 /// at `root`, a git checkout of its own whose parent is the ceiling, so the
 /// asks a row plants are the reader's own writes.
 fn real_mail(root: &Path) -> std::path::PathBuf {
     let path = root.join("real-lane-mail");
-    let actual = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../mailbox/scripts/lane-mail")
-        .canonicalize()
-        .unwrap();
+    let actual = shipped_mail();
     write_executable(
         &path,
         format!(

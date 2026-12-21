@@ -940,6 +940,13 @@ refuse() { # KEY VALUE [CAUSE] [EXIT]; REFUSE_EXTRA closes the keyed line
   exit "${4:-2}"
 }
 
+# The watch reports the source as one whitespace-separated field. In the C
+# locale, graph permits exactly the printable ASCII characters above space.
+lm_data_source_valid() {
+  local LC_ALL=C
+  [[ "$1" != *[![:graph:]]* ]]
+}
+
 case "${1:-}" in
   --help | -h | help | '') usage; exit 0 ;;
   presentation-retention)
@@ -1289,13 +1296,9 @@ for given in $OPTS_GIVEN; do
       esac ;;
     --require-reader)
       [ "$VERB:$ITEM:$DIRECTIVE:$HOST" = send:overseer:1:0 ] || refuse option-unknown "$given" ;;
-    # The watch reports the source as one field of a whitespace-separated
-    # event line, so a space or a control character would split that line.
     --data)
       [ "$VERB" = send ] || refuse option-unknown --data
-      # \A and \z anchor the whole value: jq's `$` also matches before a
-      # final newline, which would split the watch's one-line event.
-      jq -en --arg source "$DATA_SOURCE" '$source | test("\\A[!-~]+\\z")' >/dev/null || refuse source-invalid "$DATA_SOURCE" ;;
+      lm_data_source_valid "$DATA_SOURCE" || refuse source-invalid "$DATA_SOURCE" ;;
     --thread-ts | --parent)
       if [ "$given:$VERB:$ITEM" = --thread-ts:present:overseer ] && [ -n "$THREAD_URL" ]; then
         continue
