@@ -721,7 +721,9 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	assert.deepEqual(piAi.getSupportedThinkingLevels(discovered), ["medium", "xhigh"]);
 	assert.deepEqual(piAi.getSupportedThinkingLevels(parent.models.getModel("pi-claude", newSonnet)), ["low", "high"]);
 	assert.deepEqual(piAi.getSupportedThinkingLevels(parent.models.getModel("pi-claude", newHaiku)), ["medium", "max"]);
-	assert.deepEqual(parent.models.getModel("pi-claude", "claude-fable-7-3").thinkingLevelMap, liveFamily.thinkingLevelMap);
+	const directModel = parent.models.getModel("pi-claude", "claude-fable-7-3");
+	assert.deepEqual(directModel.thinkingLevelMap, liveFamily.thinkingLevelMap);
+	assert.equal(directModel.offeredByAccount, true);
 	assert.equal(discovered.provider, "pi-claude");
 	assert.equal(discovered.api, "claude-bridge");
 
