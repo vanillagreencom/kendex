@@ -31,17 +31,22 @@ A hosted lane can wait for its own queued pull request, for another pull request
 
 ### The lane's steps before a park
 
+- At merged close-out, use only the recovery pushes and drops under step 2 of [Proof for a dependency, ask or hold park](#proof-for-a-dependency-ask-or-hold-park).
+- For the lane's own queue wait, start [Queue wait](merge-contracts.md#queue-wait). `queue-watch` writes `tmp/park-status.json` atomically on hosted startup after it verifies a clean tree, an empty stash list and HEAD on `origin`'s remote-tracking ref. It logs `queue-park-ready head=[SHA]` once the record is ready. Use the full proof procedure for a dependency, ask or hold park.
+
+Once the proof is ready, write a notice to `tmp/park-request.md`. Name the repository, the lane's own pull request if any, and the queue wait, blocking pull request and the step it holds, ask or hold that the lane waits on. Send it with `.agents/skills/mailbox/scripts/lane-mail notice --item [ITEM_KEY] --file tmp/park-request.md`. Then change no file while waiting.
+
+### Proof for a dependency, ask or hold park
+
 1. Commit the work and push the branch to `origin`.
 2. In the worktree, read `git status --porcelain` and `git stash list`. Continue once both commands succeed and both outputs are empty.
    - Clear a nonempty stash list from oldest to newest. Drop an entry directly if its work is already merged. For each other entry, resolve its commit with `git rev-parse --verify 'stash@{N}^{commit}'`. Use that SHA as `[STASH_SHA]`.
    - Create a fresh scratch directory under the lane worktree's `tmp/` and use its absolute path as `[SCRATCH_WORKTREE]`. Run `git worktree add --detach "[SCRATCH_WORKTREE]" [STASH_SHA]` from the lane worktree so the push hook can check the stash commit and its index.
    - Choose an unused numeric suffix `M` for the recovery ref. From the lane worktree, run `.agents/skills/github/scripts/git-https-auth -C "[SCRATCH_WORKTREE]" push origin HEAD:refs/heads/recovery/[ITEM]/stash-M`.
    - Read the recovery ref with `.agents/skills/github/scripts/git-https-auth ls-remote --exit-code origin refs/heads/recovery/[ITEM]/stash-M` and check that it names `[STASH_SHA]`. Remove only the scratch checkout with `git worktree remove "[SCRATCH_WORKTREE]"`.
-   - Drop the original entry with `git stash drop 'stash@{N}'` only after the push succeeds, the remote ref names `[STASH_SHA]` and `git rev-parse --verify 'stash@{N}^{commit}'` still names that SHA. If a push or verification fails, keep the stash. Recheck both readings before continuing.
+   - Drop the original entry with `git stash drop 'stash@{N}'` only after the push succeeds, the remote ref names `[STASH_SHA]` and `git rev-parse --verify 'stash@{N}^{commit}'` still names that SHA. If a push or verification fails, keep the stash.
    - Read `git rev-parse HEAD`, `git branch --show-current` and `date -u +%Y-%m-%dT%H:%M:%SZ`.
 3. With the harness file tool, write `tmp/park-status.json` as `{ "head": "[SHA]", "branch": "[BRANCH]", "porcelain": "", "at": "[UTC_TIME]" }` from those readings.
-4. Write a notice to `tmp/park-request.md`. Name the repository, the lane's own pull request if any, and what the lane waits on: the blocking pull request and the step it holds, its ask, or a hold with no wait.
-5. Send it with `.agents/skills/mailbox/scripts/lane-mail notice --item [ITEM_KEY] --file tmp/park-request.md`. Then change no file while it waits.
 
 ### The judge
 
@@ -54,7 +59,7 @@ The close judges a park before it signals anything, and refuses one that fails a
 - `tmp/park-status.json` under the lane's `mail_root` names that branch and head with an empty status and a time.
   - File reads cannot prove current cleanliness: the lane owns the status reading and its quiet wait after the notice.
   - A hold park needs this pushed-head and clean-status proof too.
-  - On `clean-status-unread` with `cause` starting with `missing`, or on `clean-status-invalid`, ask the lane to run [The lane's steps before a park](#the-lanes-steps-before-a-park). Park again after its notice.
+  - On `clean-status-unread` with `cause` starting with `missing`, or on `clean-status-invalid`, ask the lane to renew its proof through [The lane's steps before a park](#the-lanes-steps-before-a-park). For a queue wait, read the new wait's `queue-park-ready` line before retrying the park. For other waits, park again after the lane's notice.
   - On `clean-status-unread` with a provider read failure, resolve the reported `cause` and retry.
 - for a queue park:
   - the pull request's head branch and commit match the lane;

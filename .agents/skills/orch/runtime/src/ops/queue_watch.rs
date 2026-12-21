@@ -25,11 +25,12 @@
 use agent_runtime::record::{self, Document, Locking};
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use agent_runtime::host::{self, Place};
+use agent_runtime::reading::Reading;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -37,6 +38,7 @@ use super::progress::RecordPrProgress;
 use super::records::{self, Record};
 use super::{Request, Verdict as CiVerdict, VerifyPr, verify_pr};
 use crate::error::{Error, Result};
+use crate::marker;
 use crate::settings::Settings;
 use crate::state::{self, Stage, StageKind};
 use crate::validate::files::RunFile;
@@ -1899,6 +1901,132 @@ fn invalid(field: &str, value: &str) -> Error {
         .into()
 }
 
+fn park_refusal(cause: &'static str, detail: &str) -> Error {
+    agent_runtime::Error::refused(cause, &[("detail", detail)]).into()
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "queue wait startup reads local git evidence before publishing its own park record"
+)]
+fn park_git(project: &Path, args: &[&str]) -> Result<String> {
+    let command = [&["--no-optional-locks"][..], args].concat();
+    let unread = |cause: &str| park_refusal("git-unreadable", &format!("git {}: {cause}", args[0]));
+    let output = host::run_tagged_in(
+        "queue-watch",
+        "git",
+        Path::new("git"),
+        "park-proof",
+        &command,
+        Place {
+            cwd: Some(project),
+            env: &[],
+        },
+        CALL_TIMEOUT,
+    )
+    .map_err(|e| unread(&e.to_string()))?;
+    let stderr = host::stderr_text(&output);
+    if !output.status.success() || !stderr.is_empty() {
+        return Err(unread(&format!("{} {}", output.status, stderr.trim())));
+    }
+    Ok(host::stdout_text(&output))
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "queue wait startup checks its launch record and replaces the park judge's proof in its own worktree"
+)]
+fn prepare_park(path: &Path, project: &Path, now: u64) -> Result<Option<String>> {
+    let item = marker::item_name(state::item_of(path).unwrap_or_default())?;
+    let checkout = marker::checkout(project)?;
+    let launch = marker::launch_path(&checkout.common, item);
+    let unread = |path: &Path, cause: &dyn std::fmt::Display| {
+        park_refusal("launch-unreadable", &format!("{}: {cause}", path.display()))
+    };
+    let launch_dir = launch.parent().expect("launch records have a directory");
+    match std::fs::symlink_metadata(launch_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(unread(launch_dir, &"expected a directory")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && checkout.common.is_dir() => {
+            return Ok(None);
+        }
+        Err(e) => return Err(unread(launch_dir, &e)),
+    }
+    match std::fs::symlink_metadata(&launch) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(unread(&launch, &"expected a regular file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unread(&launch, &e)),
+    }
+    let Some(Value::Object(record)) =
+        record::read_value(&launch).map_err(|e| unread(&launch, &e))?
+    else {
+        return Err(unread(&launch, &"expected one launch record object"));
+    };
+    if !record
+        .get("identity_file")
+        .and_then(Value::as_str)
+        .is_some_and(|file| file.starts_with('/'))
+    {
+        return Ok(None);
+    }
+    let root = marker::read_in(&checkout.common, item);
+    if !matches!(&root, Reading::Live(root) if Path::new(root) == checkout.root) {
+        return Err(park_refusal(
+            "launch-worktree-mismatch",
+            &format!("{root:?}"),
+        ));
+    }
+
+    // A later wait can start on the same head after the worktree changed.
+    let proof = project.join("tmp/park-status.json");
+    match std::fs::remove_file(&proof) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(agent_runtime::Error::io("remove-park-proof", &proof, e).into()),
+    }
+    let git = |args: &[&str]| park_git(project, args);
+    let branch_args = ["branch", "--show-current"];
+    let head_args = ["rev-parse", "--verify", "HEAD^{commit}"];
+    let branch = git(&branch_args)?;
+    if branch.is_empty() {
+        return Err(park_refusal("unpushed", "HEAD is detached"));
+    }
+    let head = git(&head_args)?;
+    if !git(&[
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+        "--ignore-submodules=none",
+    ])?
+    .is_empty()
+    {
+        return Err(park_refusal("dirty", "git status --porcelain is nonempty"));
+    }
+    if !git(&["stash", "list"])?.is_empty() {
+        return Err(park_refusal("stashed", "git stash list is nonempty"));
+    }
+    let remote = format!("refs/remotes/origin/{branch}");
+    let refs = git(&["for-each-ref", "--format=%(objectname) %(refname)", &remote])?;
+    if refs != format!("{head} {remote}") {
+        return Err(park_refusal(
+            "unpushed",
+            &format!("{remote} does not name {head}"),
+        ));
+    }
+    if git(&branch_args)? != branch || git(&head_args)? != head {
+        return Err(park_refusal(
+            "head-changed",
+            "the checkout changed during park preparation",
+        ));
+    }
+    let status = serde_json::json!({
+        "head": head, "branch": branch, "porcelain": "", "at": clock::iso_utc(now),
+    });
+    record::replace_atomically(&proof, &status)?;
+    Ok(Some(head))
+}
+
 /// Wait on the pull request `r` names for the item at `path`: the request
 /// refused before any read, the memory read from the item, the poll loop
 /// on `clock` under the budget, the reply the deadline or a verdict ends it
@@ -1955,6 +2083,13 @@ pub fn run(
         })
     })?;
     let memory: Option<Memory> = record::field(path, &snapshot.doc, MEMORY_KEY)?;
+    let start = clock.now();
+    let mut log = io::stderr();
+    let _ = match prepare_park(path, project, env.now_secs) {
+        Ok(Some(head)) => writeln!(log, "queue-park-ready head={head}"),
+        Ok(None) => writeln!(log, "queue-park-local"),
+        Err(cause) => writeln!(log, "queue-park-unavailable cause={} {cause}", cause.key()),
+    };
     let mut wait = Wait {
         path,
         r,
@@ -1966,7 +2101,7 @@ pub fn run(
         locking,
         owner,
         name,
-        start: clock.now(),
+        start,
         polls: 0,
         last_poll_at: None,
         pr_state: String::new(),

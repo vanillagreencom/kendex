@@ -11,7 +11,7 @@
 
 use agent_runtime::record::Locking;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -475,6 +475,10 @@ impl World {
     }
 
     fn binary_env(&self, repo: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
+        self.binary_in(&self.root(), repo, args, env)
+    }
+
+    fn binary_in(&self, project: &Path, repo: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
         self.write();
         let root = self.root();
         support::isolated()
@@ -489,10 +493,127 @@ impl World {
             .env("GH_FAKE_REPLIES", root.join("gh.json"))
             .env("GH_FAKE_LOG", root.join("gh.log"))
             .envs(env.iter().copied())
-            .current_dir(&root)
+            .current_dir(project)
             .output()
             .unwrap()
     }
+}
+
+#[test]
+fn queue_watch_publishes_fresh_park_proof_only_for_a_clean_pushed_hosted_worktree() {
+    let mut world = World::new();
+    world.pull("MERGED", "MERGEABLE");
+    let root = world.root();
+    let repo = root.join("repo");
+    let worktree = root.join("lane");
+    let git = |cwd: &Path, args: &[&str]| {
+        let out = support::program("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            support::stderr(&out)
+        );
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    };
+    git(&root, &["init", "-q", "-b", "main", "repo"]);
+    git(&repo, &["config", "gc.auto", "0"]);
+    git(&repo, &["config", "maintenance.auto", "false"]);
+    fs::write(repo.join(".gitignore"), "tmp/\n").unwrap();
+    git(&repo, &["add", ".gitignore"]);
+    git(&repo, &["commit", "-qm", "base"]);
+    git(&repo, &["worktree", "add", "-qb", "worker", "../lane"]);
+    let head = git(&worktree, &["rev-parse", "HEAD"]);
+    git(
+        &worktree,
+        &["update-ref", "refs/remotes/origin/worker", &head],
+    );
+    let launch = orch_runtime::marker::launch_path(&repo.join(".git"), ITEM_ID);
+    let proof = worktree.join("tmp/park-status.json");
+    let wait_in = |project: &Path| {
+        let out = world.binary_in(project, REPO, &["--poll", "1", "--max-wait", "1"], &[]);
+        assert!(out.status.success(), "{}", support::stderr(&out));
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["result"]["verdict"], "merged");
+        support::stderr(&out)
+    };
+    let wait = || wait_in(&worktree);
+
+    fs::create_dir(launch.parent().unwrap()).unwrap();
+    for record in [None, Some(r#"{"model":"gpt-6"}"#), Some("[]")] {
+        if let Some(record) = record {
+            fs::write(&launch, record).unwrap();
+        }
+        let log = wait();
+        let expected = if record == Some("[]") {
+            "cause=launch-unreadable"
+        } else {
+            "queue-park-local"
+        };
+        assert!(log.contains(expected), "{log}");
+        assert!(!proof.exists());
+    }
+    fs::create_dir(proof.parent().unwrap()).unwrap();
+    fs::write(&proof, "existing proof").unwrap();
+    fs::write(&launch, r#"{"model":"gpt-6"}"#).unwrap();
+    wait();
+    assert_eq!(fs::read_to_string(&proof).unwrap(), "existing proof");
+
+    let marker = orch_runtime::marker::marker_path(&repo.join(".git"), ITEM_ID);
+    fs::create_dir(marker.parent().unwrap()).unwrap();
+    fs::write(marker, format!("{}\n", worktree.display())).unwrap();
+    fs::write(&launch, r#"{"identity_file":"/hosted/identity.json"}"#).unwrap();
+    assert!(wait_in(&repo).contains("cause=launch-worktree-mismatch"));
+    assert!(!repo.join("tmp/park-status.json").exists());
+    let ready = || {
+        let log = wait();
+        assert!(
+            log.contains(&format!("queue-park-ready head={head}")),
+            "{log}"
+        );
+        let record: Value = serde_json::from_slice(&fs::read(&proof).unwrap()).unwrap();
+        assert_eq!(record["head"], head);
+        assert_eq!(record["branch"], "worker");
+        assert_eq!(record["porcelain"], "");
+        assert!(agent_runtime::clock::epoch_secs(record["at"].as_str().unwrap()).is_some());
+    };
+    let unready = |cause: &str| {
+        let log = wait();
+        assert!(
+            log.contains(&format!("queue-park-unavailable cause={cause}")),
+            "{log}"
+        );
+        assert!(!proof.exists());
+    };
+    ready();
+    fs::write(worktree.join(".gitignore"), "tmp/\nchange\n").unwrap();
+    unready("dirty");
+    git(&worktree, &["restore", ".gitignore"]);
+    ready();
+    fs::write(worktree.join(".gitignore"), "tmp/\nchange\n").unwrap();
+    git(&worktree, &["stash", "push", "-q"]);
+    unready("stashed");
+    git(&worktree, &["stash", "drop", "-q"]);
+    ready();
+    git(
+        &worktree,
+        &["update-ref", "-d", "refs/remotes/origin/worker"],
+    );
+    unready("unpushed");
+    git(
+        &worktree,
+        &["update-ref", "refs/remotes/origin/worker", &head],
+    );
+    ready();
+    let index = git(
+        &worktree,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    );
+    fs::write(index, "corrupt index").unwrap();
+    unready("git-unreadable");
 }
 
 /// A later run reads the membership an earlier run recorded on the item,
