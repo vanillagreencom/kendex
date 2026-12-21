@@ -934,9 +934,6 @@ fn the_providers_stated_end_is_the_accounts_end_wherever_its_row_states_one() {
             format!(
                 "account-end-contradicted late config_dir=/home/me/.late ends={tomorrow} source=provider status=ok ignored=AGENT_RUNTIME_ACCOUNT_RETIRE ignored_ends={yesterday}"
             ),
-            format!(
-                "account-end-contradicted absent config_dir=/home/me/.absent ends={yesterday} source=AGENT_RUNTIME_ACCOUNT_RETIRE status=ok"
-            ),
         ],
         "{roster}"
     );

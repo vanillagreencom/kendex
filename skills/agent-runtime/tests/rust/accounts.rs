@@ -1220,14 +1220,11 @@ fn a_reserve_account_is_never_picked_and_keeps_its_figures_in_the_roster() {
     );
 }
 
-/// An account renewed, retired, reserved. A `retired <date>` account is
-/// picked until the date; from the date on it is not picked, its row keeps
-/// the figures the listing measured, and its credential still answering is
-/// one `account-end-contradicted` line under the roster. The listing
-/// measures the retired account like any other: the setting is the judge's
-/// to apply.
+/// The retire setting governs new picks from its stated day. The listing
+/// still measures the retired account, and the roster keeps its figures
+/// without reporting an answering credential as a contradiction.
 #[test]
-fn a_retired_account_is_picked_until_its_date_and_measured_after_it_with_the_contradiction_said() {
+fn a_retired_account_is_picked_until_its_date_and_measured_without_a_contradiction() {
     let today = accounts::today(now());
     let tomorrow = accounts::today(now() + 86_400);
     let mut world = World::new(&[(
@@ -1276,9 +1273,6 @@ fn a_retired_account_is_picked_until_its_date_and_measured_after_it_with_the_con
             ),
             format!(
                 "account 7claude config_dir={d7} harness=claude through=local status=ok verdict=room headroom_pct=40 binding_bucket=weekly binding_resets_at={weekly}"
-            ),
-            format!(
-                "account-end-contradicted 4claude config_dir={d4} ends={today} source=AGENT_RUNTIME_ACCOUNT_RETIRE status=ok"
             ),
         ])
     );
@@ -2719,13 +2713,7 @@ fn the_pick_verb_answers_the_judgement_with_the_released_exit_by_number() {
     );
     assert_eq!(reply["result"]["rows"][0]["ended"], json!(true));
     let lines = reply["result"]["lines"].as_array().unwrap();
-    assert!(
-        lines[1]
-            .as_str()
-            .unwrap()
-            .starts_with("account-end-contradicted aclaude "),
-        "{lines:?}"
-    );
+    assert_eq!(lines.len(), 1, "{lines:?}");
 }
 
 #[test]
