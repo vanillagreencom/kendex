@@ -1733,6 +1733,86 @@ mod herdr {
         }
 
         #[test]
+        fn herdr_launch_rechecks_stale_terminal_details_after_process_exit() {
+            let attempt = "1-1";
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("hc");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let terminal: TerminalRef = serde_json::from_value(json!({
+                "core": {"id": "fixture", "socket": socket}, "address": "t7",
+            }))
+            .unwrap();
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 3"])
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            // Keep the exited child unreaped until the launch read is done,
+            // so its PID cannot be reused between the process and core reads.
+            let deadline = Instant::now() + READ_TIMEOUT;
+            while !matches!(process::identity(pid), Reading::Gone) {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    child.wait().unwrap();
+                    panic!("the fixture process did not exit");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let peer = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+                let mut stream = BufReader::new(stream);
+                let argv = json!([
+                    "guard",
+                    "--first-start",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "exit 3",
+                    RECEIPT_ARG0,
+                    attempt,
+                ]);
+                let live = json!({
+                    "address": "t7", "pid": pid, "state": "live", "argv": argv, "labels": {},
+                });
+                let exited = json!({
+                    "address": "t7", "state": "finished", "reason": "exited", "exit_code": 3,
+                    "argv": argv, "labels": {},
+                });
+                let hello = json!({
+                    "core": {"id": "fixture"}, "version": "0.1.21", "generation": 1,
+                    "framed": false,
+                });
+                let mut line = String::new();
+                for result in [hello, live.clone(), live, exited] {
+                    line.clear();
+                    if stream.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    writeln!(
+                        stream.get_mut(),
+                        "{}",
+                        json!({
+                            "jsonrpc": "2.0", "id": request["id"], "result": result,
+                        })
+                    )
+                    .unwrap();
+                }
+            });
+
+            let result = terminal.launch_disposition(attempt, pid, false);
+            assert_eq!(child.wait().unwrap().code(), Some(3));
+            match result {
+                Ok(LaunchDisposition::Ended(cause)) => assert_eq!(cause, "hc-program-exited"),
+                Ok(LaunchDisposition::Live(_)) => panic!("the exited launch was reported live"),
+                Err(error) => panic!("launch exit refused as {}", error.key()),
+            }
+            peer.join().unwrap();
+        }
+
+        #[test]
         fn herdr_records_reject_names_and_remote_addresses() {
             for (address, local) in [
                 ("t7", true),
