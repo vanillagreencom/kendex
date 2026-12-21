@@ -31,7 +31,8 @@ A hosted lane can wait for its own queued pull request, for another pull request
 
 ### The lane's steps before a park
 
-For the lane's own queue wait, start [Queue wait](merge-contracts.md#queue-wait). `queue-watch` writes `tmp/park-status.json` atomically on hosted startup after it verifies a clean tree, an empty stash list and HEAD on `origin`'s remote-tracking ref. It logs `queue-park-ready head=[SHA]` once the record is ready. For a dependency, ask or hold park, or for stash recovery, use [Proof for a dependency, ask or hold park](#proof-for-a-dependency-ask-or-hold-park).
+- At merged close-out, use only the recovery pushes and drops under step 2 of [Proof for a dependency, ask or hold park](#proof-for-a-dependency-ask-or-hold-park).
+- For the lane's own queue wait, start [Queue wait](merge-contracts.md#queue-wait). `queue-watch` writes `tmp/park-status.json` atomically on hosted startup after it verifies a clean tree, an empty stash list and HEAD on `origin`'s remote-tracking ref. It logs `queue-park-ready head=[SHA]` once the record is ready. Use the full proof procedure for a dependency, ask or hold park.
 
 Once the proof is ready, write a notice to `tmp/park-request.md`. Name the repository, the lane's own pull request if any, and the queue wait, blocking pull request and the step it holds, ask or hold that the lane waits on. Send it with `.agents/skills/mailbox/scripts/lane-mail notice --item [ITEM_KEY] --file tmp/park-request.md`. Then change no file while waiting.
 
@@ -43,7 +44,7 @@ Once the proof is ready, write a notice to `tmp/park-request.md`. Name the repos
    - Create a fresh scratch directory under the lane worktree's `tmp/` and use its absolute path as `[SCRATCH_WORKTREE]`. Run `git worktree add --detach "[SCRATCH_WORKTREE]" [STASH_SHA]` from the lane worktree so the push hook can check the stash commit and its index.
    - Choose an unused numeric suffix `M` for the recovery ref. From the lane worktree, run `.agents/skills/github/scripts/git-https-auth -C "[SCRATCH_WORKTREE]" push origin HEAD:refs/heads/recovery/[ITEM]/stash-M`.
    - Read the recovery ref with `.agents/skills/github/scripts/git-https-auth ls-remote --exit-code origin refs/heads/recovery/[ITEM]/stash-M` and check that it names `[STASH_SHA]`. Remove only the scratch checkout with `git worktree remove "[SCRATCH_WORKTREE]"`.
-   - Drop the original entry with `git stash drop 'stash@{N}'` only after the push succeeds, the remote ref names `[STASH_SHA]` and `git rev-parse --verify 'stash@{N}^{commit}'` still names that SHA. If a push or verification fails, keep the stash. Recheck both readings before continuing.
+   - Drop the original entry with `git stash drop 'stash@{N}'` only after the push succeeds, the remote ref names `[STASH_SHA]` and `git rev-parse --verify 'stash@{N}^{commit}'` still names that SHA. If a push or verification fails, keep the stash.
    - Read `git rev-parse HEAD`, `git branch --show-current` and `date -u +%Y-%m-%dT%H:%M:%SZ`.
 3. With the harness file tool, write `tmp/park-status.json` as `{ "head": "[SHA]", "branch": "[BRANCH]", "porcelain": "", "at": "[UTC_TIME]" }` from those readings.
 

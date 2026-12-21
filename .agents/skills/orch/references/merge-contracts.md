@@ -46,9 +46,8 @@ An exit `75` means GitHub queued or armed the PR. Run the wait through [Waiter l
 ```
 
 - Keep the `--max-wait` budget above `QUEUE_WAIT_ARM_GRACE` ([settings.md § Review and CI](settings.md#review-and-ci)).
-- Before ending the turn, read the startup line in `[RUN_DIR]/wait.log`. The waiter reads the lane's [launch record](../schemas/lane-host.md#launch-record) in its worktree and prepares the hosted park proof before polling GitHub.
-  - On `queue-park-ready head=[PREPARED_HEAD]`, record the queue wait in the lane's status and use [The lane's steps before a park](oversee-lanes.md#the-lanes-steps-before-a-park) to send the park notice. Name `[MERGE_REPO_SLUG]#[PR_NUMBER]` as the queued pull request.
-  - Send the notice once per `[PREPARED_HEAD]`. Repeated waits on the same head, including `armed_awaiting_checks`, [§ Entry-ahead wait](#entry-ahead-wait) and `queued` with `cause: still_progressing`, continue under the existing park request. After a restack, send the notice when the new head is ready.
+- On every launch, including retries, read the startup line in `[RUN_DIR]/wait.log` before ending the turn. The waiter reads the lane's [launch record](../schemas/lane-host.md#launch-record) and prepares the hosted park proof before polling GitHub.
+  - On `queue-park-ready head=[PREPARED_HEAD]`, record the queue wait in the lane's status. If a park notice was already sent for that head, continue under that request. Otherwise, send the notice for `[MERGE_REPO_SLUG]#[PR_NUMBER]` through [The lane's steps before a park](oversee-lanes.md#the-lanes-steps-before-a-park).
   - On `queue-park-local`, continue to the completion wait. On `queue-park-unavailable`, report its cause, keep the wait active and resume park preparation at the next permitted queue wait after correcting the cause.
 - Keep the lane active while you poll the completion file.
   - After the notice, the hosted lane keeps its `queue-watch` wait under ignored `tmp/` until the park ends its harness or a verdict routes it out of the wait. A refused park leaves the wait and verdict routing in effect.
@@ -127,7 +126,7 @@ Record the time of the first such result on this head. Read the budget once:
 Read when the wait answers `queued` with `cause: blocked_by_entry_ahead`, or when a workflow reads a PR's merge-queue entry.
 
 1. Save `queue_ahead_pr` as `[AHEAD_PR]`.
-2. Repeat the same `queue-watch` command through Waiter launch.
+2. Repeat the same `queue-watch` command through Waiter launch and handle its startup line as in [Queue wait](#queue-wait).
 3. Route `merged`, `closed`, `dequeued` and `status: error` by the table at once.
 4. For any other result, read whether the saved entry is still in the queue:
 
