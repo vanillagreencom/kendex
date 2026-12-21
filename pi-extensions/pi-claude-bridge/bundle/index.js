@@ -46085,7 +46085,10 @@ function mergeBridgeModels(bundled, live, supported) {
       reasoning: metadata.reasoning || Boolean(row.supportedEffortLevels?.length)
     });
   }
-  return buildModels([...catalog.values()]);
+  return buildModels([...catalog.values()]).map((model) => ({
+    ...model,
+    offeredByAccount: rows.has(model.id)
+  }));
 }
 
 // src/extract-tool-results.ts
