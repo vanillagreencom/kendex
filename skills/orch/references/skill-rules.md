@@ -173,7 +173,9 @@ The orchestrator owns round closure. Every dev or QA delegation runs these steps
 4. **Record the delegation time** with the `record-round` request, step `delegated`, after any prune. The escalation's 10-minute quiet window runs from it.
 5. **Arm a single-shot watchdog** at the delegation: `orch-runtime dev-return --text check --wait 600 --worktree [WORKTREE] --issue [ISSUE_ID] --round-id [dev_round_id]`, with `--expect-items-from-round` on a fix round.
    - Start it as one waiter through [waiter-launch.md](waiter-launch.md). In a lane its `orch-runtime launch-job` carries `--owner [ISSUE_ID]`, so the job's end reaches the lane as a `job-end` directive.
-   - Act on its return through steps A and B of the workflow's acceptance table. Re-arm only on a new escalation step, and never poll.
+   - Apply [§ Directive During A Round](#directive-during-a-round) first for any unconfirmed directive.
+   - In a dev-return round, run Check A when the current watchdog completes. When the watchdog and Check A both return `wait`, take [§ Stalled round](#stalled-round) before either acceptance table. Route the other verdicts through the delegating workflow's acceptance table.
+   - Never poll the watchdog.
    - [artifact-checks.md](artifact-checks.md) routes a printed verdict and a keyed refusal.
    - A watchdog that returned no verdict, a keyed refusal or another exit status stopped clocking the round. Replace it at once: ONE replacement, never two.
    - A replacement that also ends without a verdict is an environment failure, such as an unbuilt runtime or a machine out of processes. Stop and report it with the status and any keyed line.
