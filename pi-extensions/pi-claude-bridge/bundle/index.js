@@ -53249,7 +53249,9 @@ function applyProviderRegistration(pi4, registration, trigger) {
   }
   const credentialed = hasClaudeCredentials() || Boolean(resolveClaudeAccountRouter());
   debug(`${trigger}: native registration upsert, credentialed=${credentialed} (module=${moduleInstanceId})`);
-  if (hasClaudeCredentials() && connectorsEnabledFor(loadConfig(process.cwd()))) primeConnectorServers();
+  if (process.env.PI_OFFLINE === void 0 && hasClaudeCredentials() && connectorsEnabledFor(loadConfig(process.cwd()))) {
+    primeConnectorServers();
+  }
   g3[ACTIVE_STREAM_SIMPLE_KEY] = streamClaudeAgentSdk;
   try {
     const owner = new WeakRef(pi4);

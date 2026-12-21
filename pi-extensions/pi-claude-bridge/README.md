@@ -58,6 +58,8 @@ The bridge sends the nearest context file and Pi's skills list with the prompt.
 
 Connectors are disabled by default. Set `enableConnectors` in user settings, user `claude-bridge.json`, or the `CLAUDE_BRIDGE_ENABLE_CONNECTORS` environment variable. Project settings cannot enable them.
 
+Set `PI_OFFLINE=1` before launching Pi to list the bridge's bundled models without contacting Claude during registration. Online registration primes connectors when they are enabled and Claude credentials are present.
+
 Connector access is read-only unless `connectorWriteMode` is exactly `allow`.
 
 - Set `CLAUDE_BRIDGE_CONNECTOR_WRITE=allow` only for a dedicated process running an approved write.

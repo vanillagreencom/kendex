@@ -576,7 +576,10 @@ function applyProviderRegistration(pi: ExtensionAPI, registration: ProviderRegis
 	// Account-default children read a synchronous snapshot, so prime the
 	// default account without delaying registration. Managed profiles prime
 	// per account. Required Calendar joins or starts a live read at child launch.
-	if (hasClaudeCredentials() && connectorsEnabledFor(loadConfig(process.cwd()))) primeConnectorServers();
+	// Pi's ModelRuntime disables catalog networking whenever PI_OFFLINE is set.
+	if (process.env.PI_OFFLINE === undefined && hasClaudeCredentials() && connectorsEnabledFor(loadConfig(process.cwd()))) {
+		primeConnectorServers();
+	}
 	// Claim ordering: stream guard BEFORE registerProvider so a concurrent
 	// subagent can never observe a registered provider without an owner.
 	g[ACTIVE_STREAM_SIMPLE_KEY] = streamClaudeAgentSdk;
