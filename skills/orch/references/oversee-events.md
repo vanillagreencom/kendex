@@ -689,10 +689,12 @@ The verdict, `headroom_pct` and `binding_bucket` read the windows every model on
 - Leave a lane on a named model, or one that names no model, parked on this account.
 - A lane on a model the field does not name follows the verdict's arm below.
 
-An `account-end-contradicted [ALIAS] ...` line under the roster names a stated end that something contradicts. Take each arm whose fields the line carries:
+A retire date from `AGENT_RUNTIME_ACCOUNT_RETIRE` governs new picks. The pick refusal is the record. Send no notice for a credential that still answers on or after that date.
+
+An `account-end-contradicted [ALIAS] ...` line under the roster names a provider-stated end. Take each arm whose fields the line carries:
 
 - `ignored=AGENT_RUNTIME_ACCOUNT_RETIRE`: the provider's `ends=` is the account's end, and this machine's setting states another day, `ignored_ends=`. Remove the account's entry from that setting. While the `ends=` day is ahead, the judge picks the account as any other.
-- An `ends=` day that has come, with `status=ok` or `status=rate_limited`: the account is retired while its credential still answers. Correct the retire statement its `source=` names, or take the account out of the fleet. Launch nothing on it meanwhile.
+- If the provider's `ends=` day has come and `status=ok` or `status=rate_limited`, the credential still answers. Correct the provider's end date or take the account out of the fleet. Launch nothing on it meanwhile.
 
 Take the first arm that matches the new reading:
 

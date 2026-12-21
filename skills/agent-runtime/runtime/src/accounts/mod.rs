@@ -20,10 +20,10 @@
 //! still measured, the provider's `reserved=1`; `retired <date>`, picked
 //! until that UTC day and measured after it, from the provider's
 //! `plan-ends` wherever its row states one, else from the machine's own
-//! `AGENT_RUNTIME_ACCOUNT_RETIRE`: a stated end that a live reading
-//! contradicts (a credential that answers after its end), and a machine's
-//! end the provider's stated day overrides, are reported lines, never a
-//! silent absence. An account `AGENT_RUNTIME_ACCOUNT_EXCLUDE`
+//! `AGENT_RUNTIME_ACCOUNT_RETIRE`. The roster reports a provider end
+//! when the credential still answers on or after that day, or when the
+//! provider's day overrides the machine's setting.
+//! An account `AGENT_RUNTIME_ACCOUNT_EXCLUDE`
 //! names is measured like any other and refused by that word for every
 //! choice, a lane's or an overseer's, from this machine's listing, a
 //! provider's rows or the owner's statement; what a read of a named
@@ -548,8 +548,7 @@ impl AccountRow {
         self.detail = detail;
     }
 
-    /// Whether the credential answered: a stated end a measured reading
-    /// contradicts.
+    /// Whether the credential answered and can contradict a provider end.
     pub fn answers(&self) -> bool {
         self.status == "ok" || self.usage_refused_429()
     }
@@ -742,9 +741,9 @@ impl Roster {
 
     /// The `account <fields>` line of each record, with the word a reader
     /// is shown after the fields where it is not `pick`, and under the
-    /// roster one `account-end-contradicted` line per account whose stated
+    /// roster one `account-end-contradicted` line per account whose provider
     /// end has come while its credential still answers, or whose
-    /// provider's stated day overrides another this machine states (named
+    /// provider end overrides a day this machine states (named
     /// by `ignored=` and `ignored_ends=`), and one
     /// `account-plan-end-invalid` line per account whose provider end
     /// names no calendar day, and the listing's own keyed lines.
@@ -760,9 +759,10 @@ impl Roster {
         for row in &self.rows {
             let ignored = row.ignored_setting();
             match row.stated(false) {
-                Word::Retired { date, source }
-                    if ignored.is_some() || (row.ended(today) && row.answers()) =>
-                {
+                Word::Retired {
+                    date,
+                    source: source @ EndSource::Provider,
+                } if ignored.is_some() || (row.ended(today) && row.answers()) => {
                     let mut line = format!(
                         "account-end-contradicted {} config_dir={} ends={date} source={} status={}",
                         row.alias,
@@ -3655,14 +3655,14 @@ mod tests {
             provider_failure: None,
             notes: Vec::new(),
         };
-        assert_eq!(
-            roster.lines("2026-10-19"),
-            vec![
-                "account a config_dir=/h/.a harness=claude through=local status=ok verdict=room headroom_pct=0 binding_bucket=weekly binding_resets_at=2026-10-01T00:00:00Z",
-                "account oldclaude config_dir=/h/.oldclaude harness=claude through=local status=ok verdict=room headroom_pct=40 binding_bucket=weekly binding_resets_at=- word=retired:2026-10-20",
-                "account r config_dir=/h/.r harness=claude through=host status=ok verdict=room headroom_pct=90 binding_bucket=weekly binding_resets_at=- word=reserve",
-            ]
-        );
+        let expected = [
+            "account a config_dir=/h/.a harness=claude through=local status=ok verdict=room headroom_pct=0 binding_bucket=weekly binding_resets_at=2026-10-01T00:00:00Z",
+            "account oldclaude config_dir=/h/.oldclaude harness=claude through=local status=ok verdict=room headroom_pct=40 binding_bucket=weekly binding_resets_at=- word=retired:2026-10-20",
+            "account r config_dir=/h/.r harness=claude through=host status=ok verdict=room headroom_pct=90 binding_bucket=weekly binding_resets_at=- word=reserve",
+        ];
+        for today in ["2026-10-19", "2026-10-20", "2026-10-21"] {
+            assert_eq!(roster.lines(today), expected, "{today}");
+        }
         assert_eq!(roster.rows[0].word(), Word::Pick);
         assert_eq!(
             roster.rows[1].word(),
@@ -3682,15 +3682,6 @@ mod tests {
         assert!(roster.bills(Harness::Claude, "plan"));
         assert!(!roster.bills(Harness::Codex, "plan"));
         assert!(!roster.bills(Harness::Claude, "api-credit"));
-        // The stated end come and the credential still answering: the
-        // contradiction line under the roster, and the account not picked.
-        let lines = roster.lines("2026-10-20");
-        assert_eq!(
-            lines.last().map(String::as_str),
-            Some(
-                "account-end-contradicted oldclaude config_dir=/h/.oldclaude ends=2026-10-20 source=AGENT_RUNTIME_ACCOUNT_RETIRE status=ok"
-            )
-        );
         assert!(names("x", "/h/.oldclaude", "oldclaude"));
         assert!(names("x", "/h/.oldclaude", ".oldclaude"));
         assert!(names("oldclaude", "/h/.y", "oldclaude"));
@@ -3713,44 +3704,56 @@ mod tests {
             date: date.to_owned(),
             source,
         };
-        let said = |ends: &str, source: &str, ignored: bool| {
+        let said = |ends: &str, ignored: bool| {
             let ignored = if ignored {
                 " ignored=AGENT_RUNTIME_ACCOUNT_RETIRE ignored_ends=2026-10-20"
             } else {
                 ""
             };
             format!(
-                "account-end-contradicted oldclaude config_dir=/h/.oldclaude ends={ends} source={source} status=ok{ignored}"
+                "account-end-contradicted oldclaude config_dir=/h/.oldclaude ends={ends} source=provider status=ok{ignored}"
             )
         };
-        // provider's plan-ends, word, standing today, lines under the roster
-        let table: [(Option<&str>, Word, Standing, Vec<String>); 5] = [
+        // provider's plan-ends, credential status, word, standing today, roster notices
+        let table = [
             (
                 Some("2026-12-01"),
+                "ok",
                 retired("2026-12-01", EndSource::Provider),
                 Standing::Open,
-                vec![said("2026-12-01", "provider", true)],
+                vec![said("2026-12-01", true)],
             ),
             (
                 Some("2026-10-15"),
+                "ok",
                 retired("2026-10-15", EndSource::Provider),
                 ended("2026-10-15", EndSource::Provider),
-                vec![said("2026-10-15", "provider", true)],
+                vec![said("2026-10-15", true)],
             ),
             (
                 Some("2026-10-20"),
+                "ok",
                 retired("2026-10-20", EndSource::Provider),
                 ended("2026-10-20", EndSource::Provider),
-                vec![said("2026-10-20", "provider", false)],
+                vec![said("2026-10-20", false)],
             ),
             (
                 None,
+                "ok",
                 retired("2026-10-20", EndSource::Setting),
                 ended("2026-10-20", EndSource::Setting),
-                vec![said("2026-10-20", "AGENT_RUNTIME_ACCOUNT_RETIRE", false)],
+                vec![],
+            ),
+            (
+                None,
+                "rate_limited",
+                retired("2026-10-20", EndSource::Setting),
+                ended("2026-10-20", EndSource::Setting),
+                vec![],
             ),
             (
                 Some("someday"),
+                "ok",
                 Word::PlanEndInvalid {
                     value: "someday".to_owned(),
                 },
@@ -3760,8 +3763,11 @@ mod tests {
                 vec!["account-plan-end-invalid alias=oldclaude value=someday".to_owned()],
             ),
         ];
-        for (provider, word, standing, said) in table {
-            let mut raw = json!({"alias":"oldclaude","harness":"claude","config_dir":"/h/.oldclaude","measured_through":"host","status":"ok","verdict":"room","headroom_pct":40,"binding_bucket":"weekly","binding_resets_at":null});
+        for (provider, status, word, standing, said) in table {
+            let mut raw = json!({"alias":"oldclaude","harness":"claude","config_dir":"/h/.oldclaude","measured_through":"host","status":status,"verdict":"room","headroom_pct":40,"binding_bucket":"weekly","binding_resets_at":null});
+            if status == "rate_limited" {
+                raw["refused_endpoint"] = json!("usage");
+            }
             if let Some(day) = provider {
                 raw["plan-ends"] = json!(day);
             }
@@ -3773,7 +3779,11 @@ mod tests {
             let account = &roster.rows[0];
             assert_eq!(account.word(), word, "provider={provider:?}");
             assert_eq!(account.standing(today), standing, "provider={provider:?}");
-            assert_eq!(roster.lines(today)[1..], said, "provider={provider:?}");
+            assert_eq!(
+                roster.lines(today)[1..],
+                said,
+                "provider={provider:?} {status}"
+            );
         }
     }
 
