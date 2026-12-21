@@ -689,7 +689,7 @@ The verdict, `headroom_pct` and `binding_bucket` read the windows every model on
 - Leave a lane on a named model, or one that names no model, parked on this account.
 - A lane on a model the field does not name follows the verdict's arm below.
 
-A retire date from `AGENT_RUNTIME_ACCOUNT_RETIRE` governs new picks. The pick refusal is the record. Send no notice for a credential that still answers on or after that date.
+A provider's `plan-ends` date supplies the account's end even when it matches `AGENT_RUNTIME_ACCOUNT_RETIRE`. When the account's end comes from the setting, the pick refusal is the record. Send no notice for a credential that still answers on or after a settings-sourced end.
 
 An `account-end-contradicted [ALIAS] ...` line under the roster names a provider-stated end. Take each arm whose fields the line carries:
 
