@@ -28,6 +28,8 @@ import { PROVIDER_ID } from "./convert.js";
 import { debug } from "./debug.js";
 import { mergeBridgeModels, type BridgeModelMetadata, type buildModels } from "./models.js";
 
+type AccountModelCheck = "succeeded" | "failed" | "skipped";
+
 export const NATIVE_PROVIDER_UNSUPPORTED_MESSAGE =
 	"Claude bridge 4.x requires pi >= 0.86 (native provider API and the transcript prompt/tool helpers). Upgrade the host pi.";
 
@@ -77,7 +79,7 @@ export function buildNativeProvider(
 		live: readonly BridgeModelMetadata[];
 		supported: readonly ModelInfo[];
 	}>,
-): Provider {
+): Provider & { readonly accountModelCheck: AccountModelCheck } {
 	if (!supportsNativeProvider(piAi)) {
 		throw Object.assign(new Error(NATIVE_PROVIDER_UNSUPPORTED_MESSAGE), { code: "CLAUDE_BRIDGE_NATIVE_PROVIDER_UNSUPPORTED" });
 	}
@@ -94,6 +96,7 @@ export function buildNativeProvider(
 		streamSimple,
 	};
 	const probeFailed = Symbol("Claude model probe failed");
+	let accountModelCheck: AccountModelCheck = "skipped";
 	const provider = (piAi as { createProvider: (input: unknown) => Provider }).createProvider({
 		id: PROVIDER_ID,
 		name: "Pi Claude",
@@ -125,16 +128,26 @@ export function buildNativeProvider(
 		// Pi's store is keyed by provider ID. The registering session owns this
 		// catalog, so use Pi's generation check without reading or writing an overlay.
 		provider.refreshModels = async (context) => {
+			if (!context.allowNetwork) {
+				await context.publish({ update: () => { accountModelCheck = "skipped"; } });
+				return;
+			}
 			try {
 				await refreshModels({
 					...context,
 					stored: undefined,
-					publish: ({ update }) => context.publish({ update }),
+					publish: ({ update }) => context.publish({ update: () => {
+						update?.();
+						accountModelCheck = "succeeded";
+					} }),
 				});
 			} catch (error) {
 				if (error !== probeFailed) throw error;
+				await context.publish({ update: () => { accountModelCheck = "failed"; } });
 			}
 		};
 	}
-	return provider;
+	return Object.defineProperty(provider, "accountModelCheck", {
+		get: () => accountModelCheck,
+	}) as Provider & { readonly accountModelCheck: AccountModelCheck };
 }

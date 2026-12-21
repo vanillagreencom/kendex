@@ -47272,6 +47272,7 @@ function buildNativeProvider(piAi3, models, streamSimple, env = process.env, has
     streamSimple
   };
   const probeFailed = /* @__PURE__ */ Symbol("Claude model probe failed");
+  let accountModelCheck = "skipped";
   const provider = piAi3.createProvider({
     id: PROVIDER_ID,
     name: "Pi Claude",
@@ -47299,18 +47300,32 @@ function buildNativeProvider(piAi3, models, streamSimple, env = process.env, has
   const refreshModels = provider.refreshModels;
   if (refreshModels) {
     provider.refreshModels = async (context) => {
+      if (!context.allowNetwork) {
+        await context.publish({ update: () => {
+          accountModelCheck = "skipped";
+        } });
+        return;
+      }
       try {
         await refreshModels({
           ...context,
           stored: void 0,
-          publish: ({ update }) => context.publish({ update })
+          publish: ({ update }) => context.publish({ update: () => {
+            update?.();
+            accountModelCheck = "succeeded";
+          } })
         });
       } catch (error62) {
         if (error62 !== probeFailed) throw error62;
+        await context.publish({ update: () => {
+          accountModelCheck = "failed";
+        } });
       }
     };
   }
-  return provider;
+  return Object.defineProperty(provider, "accountModelCheck", {
+    get: () => accountModelCheck
+  });
 }
 
 // src/typebox-to-zod.ts
