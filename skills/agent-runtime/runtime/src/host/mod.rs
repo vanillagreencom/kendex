@@ -467,34 +467,36 @@ mod herdr {
         ) -> Result<LaunchDisposition> {
             let unreadable = || self.launch_identity_unreadable();
             with_connection(Some(&self.core), |rpc, core| {
-                let first = self.detail_on(rpc);
-                if let LaunchDetail::Ended(cause) =
-                    self.launch_detail(rpc, &core, first, attempt, receipt_pid, controller)?
-                {
+                let detail = |rpc: &mut Rpc| {
+                    self.launch_detail(rpc, &core, attempt, receipt_pid, controller)
+                };
+                if let LaunchDetail::Ended(cause) = detail(rpc)? {
                     return Ok(LaunchDisposition::Ended(cause));
                 }
-                let Reading::Live(id) = process::identity(receipt_pid) else {
-                    let detail = self.detail_on(rpc);
-                    return match self.launch_detail(
-                        rpc,
-                        &core,
-                        detail,
-                        attempt,
-                        receipt_pid,
-                        controller,
-                    )? {
-                        LaunchDetail::Ended(cause) => Ok(LaunchDisposition::Ended(cause)),
-                        LaunchDetail::Live => Err(unreadable()),
-                    };
-                };
-                let detail = self.detail_on(rpc);
-                match self.launch_detail(rpc, &core, detail, attempt, receipt_pid, controller)? {
-                    LaunchDetail::Live if matches!(process::still_runs(&id), Reading::Live(_)) => {
-                        Ok(LaunchDisposition::Live(id))
-                    }
-                    LaunchDetail::Live => Err(unreadable()),
-                    LaunchDetail::Ended(cause) => Ok(LaunchDisposition::Ended(cause)),
+                let original = process::identity(receipt_pid);
+                if let LaunchDetail::Ended(cause) = detail(rpc)? {
+                    return Ok(LaunchDisposition::Ended(cause));
                 }
+                let original = match original {
+                    Reading::Live(id) => process::still_runs(&id),
+                    Reading::Gone => Reading::Gone,
+                    Reading::Unreadable { cause } => Reading::Unreadable { cause },
+                };
+                match original {
+                    Reading::Live(id) => return Ok(LaunchDisposition::Live(id)),
+                    Reading::Unreadable { .. } => return Err(unreadable()),
+                    Reading::Gone => {}
+                }
+                // The kernel can see the exit before Herdr publishes it.
+                // Only a terminal read can establish why the attempt ended.
+                let poll = Duration::from_millis(10);
+                while Instant::now() + poll < rpc.deadline {
+                    std::thread::sleep(poll);
+                    if let LaunchDetail::Ended(cause) = detail(rpc)? {
+                        return Ok(LaunchDisposition::Ended(cause));
+                    }
+                }
+                Err(unreadable())
             })
         }
 
@@ -502,12 +504,11 @@ mod herdr {
             &self,
             rpc: &mut Rpc,
             core: &Core,
-            detail: Result<Detail>,
             attempt: &str,
             receipt_pid: u32,
             controller: bool,
         ) -> Result<LaunchDetail> {
-            let cause = match detail {
+            let cause = match self.detail_on(rpc) {
                 Ok(detail) => {
                     if controller {
                         detail.require_attempt(attempt)?;
