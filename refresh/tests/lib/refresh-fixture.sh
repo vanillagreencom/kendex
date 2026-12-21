@@ -413,26 +413,16 @@ refresh_class_matches() { # CLASS STATE REASON METHOD [MEASURED]
     [ -f "$TMP/state/armed" ]
 }
 
-# The actual caller and shared armer decide every mutation. The control only
-# bypasses the unchanged-publication return on a disposable release copy.
+# The actual caller and shared armer decide every mutation. The historical
+# caller leaves the failed direct merge open on the next refresh.
 run_admission_rows() {
-  local saved_runner="$runner" old_head name has_pr armed content lifecycle disarm expected
+  local saved_runner="$runner" old_head old_epoch event_epoch name has_pr armed content lifecycle disarm expected
   local matched remote_head expected_pr summary_lines line
   mkdir -p "$TMP/admission-release" "$TMP/admission-control" "$TMP/admission-summary-control"
   cp -RL "$repo/refresh" "$repo/skills" "$TMP/admission-release/"
   cp -RL "$repo/refresh" "$repo/skills" "$TMP/admission-control/"
   cp -RL "$repo/refresh" "$repo/skills" "$TMP/admission-summary-control/"
-  python3 - "$TMP/admission-control/refresh/refresh-consumer.sh" <<'UNCHANGED_CONTROL'
-from pathlib import Path
-import sys
-path = Path(sys.argv[1]).resolve()
-source = path.read_text()
-old = 'if [ "$state" = unchanged ] && [ -z "$verify_report" ]; then'
-assert source.count(old) == 1
-changed = source.replace(old, 'if false; then # ' + old)
-assert changed != source
-path.write_text(changed)
-UNCHANGED_CONTROL
+  historical_refresh_files f3abb71a7d3a8f721b966902c43cd1c784094390 "$TMP/admission-control" refresh/refresh-consumer.sh
   # Drops the retained-head summary's version, class and settings appends.
   python3 - "$TMP/admission-summary-control/refresh/refresh-consumer.sh" <<'UNCHANGED_SUMMARY_CONTROL'
 from pathlib import Path
@@ -453,9 +443,18 @@ assert changed != source
 path.write_text(changed)
 UNCHANGED_SUMMARY_CONTROL
   runner="$TMP/admission-release/refresh/refresh-consumer.sh"
+  printf '[]\n' >"$TMP/state/branch-rules"
+  ARM_MODE=merge-refused
   run_refresh admission-original pass render
-  [ "$RC" -eq 0 ] || { bad 'admission fixture first publication' "$OUT"; return 1; }
+  unset ARM_MODE
+  rm -f -- "$TMP/state/branch-rules"
   old_head="$(git --git-dir="$TMP/remote" rev-parse refs/heads/kendex/refresh)"
+  old_epoch="$(git --git-dir="$TMP/remote" show -s --format=%ct "$old_head")"
+  if [ "$RC" -ne 74 ] || ! grep -qxF "pr merge 1 --repo acme/test --squash --match-head-commit $old_head" "$TMP/state/calls" ||
+      ! grep -qxF "refresh-error=merge pr=1 pushed=$old_head value=74" <<<"$OUT"; then
+    bad 'admission fixture first publication' "$OUT"
+    return 1
+  fi
   while IFS='|' read -r name has_pr armed content lifecycle disarm expected; do
     reset_default
     runner="$TMP/admission-release/refresh/refresh-consumer.sh"
@@ -470,6 +469,16 @@ UNCHANGED_SUMMARY_CONTROL
       '{data:{repository:{ref:{target:{oid:"abc"}},pullRequest:{state:"OPEN",isInMergeQueue:false,autoMergeRequest:(if $armed then {enabledAt:"2026-10-02T01:09:07Z"} else null end)}}}}' >"$TMP/state/start-state.json"
     cp "$TMP/state/start-state.json" "$TMP/state/prepush-state.json"
     case "$lifecycle" in
+      draft) : >"$TMP/state/pr-draft" ;;
+      already-queued) jq '.data.repository.pullRequest.isInMergeQueue = true' "$TMP/state/prepush-state.json" >"$TMP/state/start-state.json" ;;
+      removed|old-removal)
+        event_epoch="$old_epoch"
+        [ "$lifecycle" != old-removal ] || event_epoch=$((old_epoch - 1))
+        jq -cn --argjson at "$event_epoch" \
+          '{removals:{nodes:[{createdAt:($at | todateiso8601)}]}}' >"$TMP/state/retained-facts.json" ;;
+      person-disarm)
+        jq -cn --argjson at "$old_epoch" \
+          '{disarms:{nodes:[{createdAt:($at | todateiso8601),reason:null,reasonCode:null,actor:{__typename:"User"}}]}}' >"$TMP/state/retained-facts.json" ;;
       queued) jq '.data.repository.pullRequest.isInMergeQueue = true' "$TMP/state/start-state.json" >"$TMP/state/prepush-state.json" ;;
       merged|closed) jq --arg state "$(printf '%s' "$lifecycle" | tr '[:lower:]' '[:upper:]')" '.data.repository.pullRequest.state = $state' "$TMP/state/start-state.json" >"$TMP/state/prepush-state.json" ;;
       branch-gone) jq '.data.repository.ref = null' "$TMP/state/start-state.json" >"$TMP/state/prepush-state.json" ;;
@@ -481,7 +490,7 @@ UNCHANGED_SUMMARY_CONTROL
     if [ "$name" = disarm-race ]; then
       jq '.data.repository.pullRequest.isInMergeQueue = true' "$TMP/state/start-state.json" >"$TMP/state/disarm-state.json"
     fi
-    if [ "$name" = unchanged-direct ]; then
+    if [ "$expected" = direct ]; then
       printf '[]\n' >"$TMP/state/branch-rules"
       printf 'false\n' >"$TMP/state/branch-protected"
     fi
@@ -502,12 +511,24 @@ UNCHANGED_SUMMARY_CONTROL
       unchanged)
         if [ "$RC" -eq 0 ] && [ "$remote_head" = "$old_head" ] &&
             grep -qxF "refresh-state=unchanged pr=$expected_pr class=render head=$old_head published=false" <<<"$OUT" &&
-            ! grep -qE '^git push$|^api --method (POST|PATCH)|^pr (merge|close) ' "$TMP/state/calls" &&
+            ! grep -qE '^git push|^api --method (POST|PATCH)|^pr (merge|close|ready) ' "$TMP/state/calls" &&
             [ ! -e "$TMP/state/arm-attempted" ] &&
             { { [ "$armed" = true ] && [ -e "$TMP/state/armed" ]; } ||
               { [ "$armed" = false ] && [ ! -e "$TMP/state/armed" ]; }; }; then
           matched=retained
           [ "$summary_lines" -ne 3 ] || matched=true
+        fi ;;
+      armed|direct)
+        if [ "$RC" -eq 0 ] && [ "$remote_head" = "$old_head" ] && [ "$summary_lines" -eq 3 ] &&
+            ! grep -qE '^git push|^api --method (POST|PATCH)|^pr (close|ready) |--disable-auto$' "$TMP/state/calls" &&
+            [ "$(grep -c '^pr merge ' "$TMP/state/calls" || :)" -eq 1 ]; then
+          if [ "$expected" = direct ]; then
+            if [ -e "$TMP/state/merged" ] &&
+                grep -qxF 'refresh-state=merged pr=1 class=render' <<<"$OUT" &&
+                grep -qxF "pr merge 1 --repo acme/test --squash --match-head-commit $old_head" "$TMP/state/calls"; then matched=true; fi
+          elif [ -e "$TMP/state/armed" ] &&
+              grep -qxF "refresh-state=armed pr=1 class=render head=$old_head published=false" <<<"$OUT" &&
+              grep -qxF "pr merge 1 --repo acme/test --auto --squash --match-head-commit $old_head" "$TMP/state/calls"; then matched=true; fi
         fi ;;
       published)
         if [ "$RC" -eq 0 ] && [ "$remote_head" != "$old_head" ] &&
@@ -521,18 +542,19 @@ UNCHANGED_SUMMARY_CONTROL
             ' "$TMP/state/calls"; then matched=true; fi ;;
       *)
         if [ "$remote_head" = "$old_head" ] &&
-            ! grep -qE '^git push$|^api --method (POST|PATCH)|^pr merge .*--auto' "$TMP/state/calls"; then
+            ! grep -qE '^git push|^api --method (POST|PATCH)|^pr (close|ready) |^pr merge .*--auto' "$TMP/state/calls"; then
           case "$expected" in
             query|output|disarm)
               if [ "$RC" -eq 1 ] && grep -qE "^refresh-error=($expected|push-state value=$expected)( |$)" <<<"$OUT"; then matched=true; fi ;;
-            *) if [ "$RC" -eq 0 ] && grep -qxF "refresh-state=deferred reason=$expected" <<<"$OUT"; then matched=true; fi ;;
+            *) if [ "$RC" -eq 0 ] && grep -qxF "refresh-state=deferred reason=$expected" <<<"$OUT" &&
+                { [ "$lifecycle" != already-queued ] || ! grep -q '^pr merge ' "$TMP/state/calls"; }; then matched=true; fi ;;
           esac
         fi ;;
     esac
     if [ "$name" = unchanged-control ]; then
-      if [ "$matched" = false ] && [ "$RC" -eq 0 ] && [ -e "$TMP/state/arm-attempted" ] &&
-          grep -qxF "pr merge 1 --repo acme/test --auto --squash --match-head-commit $old_head" "$TMP/state/calls"; then
-        ok 'control: unconditional old-head admission turns the unchanged assertion red'
+      if [ "$matched" = false ] && [ "$RC" -eq 0 ] && [ ! -e "$TMP/state/merged" ] &&
+          grep -qxF "refresh-state=unchanged pr=1 class=render head=$old_head published=false" <<<"$OUT"; then
+        ok 'control: the previous caller leaves a failed direct merge open'
       else bad "$name admission control" "$OUT"; fi
     elif [ "$name" = unchanged-summary-control ]; then
       # Every summary line must vanish, so each line's assertion is proved.
@@ -542,14 +564,19 @@ UNCHANGED_SUMMARY_CONTROL
     elif [ "$matched" = true ]; then ok "$name publication admission"
     else bad "$name publication admission" "$OUT"; fi
     rm -f -- "${TMP:?}/state/prepush-state.json" "${TMP:?}/state/disarm-state.json" "${TMP:?}/state/prepush-query-failed" \
-      "${TMP:?}/state/branch-rules" "${TMP:?}/state/branch-protected"
+      "${TMP:?}/state/branch-rules" "${TMP:?}/state/branch-protected" "${TMP:?}/state/pr-draft" "${TMP:?}/state/retained-facts.json"
   done <<'ADMISSION_ROWS'
-unchanged|yes|false|admission-original|active|pass|unchanged
+unchanged-ready|yes|false|admission-original|active|pass|armed
 unchanged-armed|yes|true|admission-original|active|pass|unchanged
-unchanged-direct|yes|false|admission-original|active|pass|unchanged
+unchanged-direct|yes|false|admission-original|active|pass|direct
+unchanged-draft|yes|false|admission-original|draft|pass|unchanged
+unchanged-queued|yes|false|admission-original|already-queued|pass|queued
+unchanged-removed|yes|false|admission-original|removed|pass|unchanged
+unchanged-old-removal|yes|false|admission-original|old-removal|pass|armed
+unchanged-person-disarm|yes|false|admission-original|person-disarm|pass|unchanged
 retained-no-pr|no|false|admission-original|active|pass|unchanged
-unchanged-control|yes|false|admission-original|active|pass|unchanged
-unchanged-summary-control|yes|false|admission-original|active|pass|unchanged
+unchanged-control|yes|false|admission-original|active|pass|direct
+unchanged-summary-control|yes|false|admission-original|draft|pass|unchanged
 changed-armed|yes|true|admission-changed|active|pass|published
 changed-active|yes|false|admission-changed|active|pass|published
 first|no|false|admission-first|active|pass|published
