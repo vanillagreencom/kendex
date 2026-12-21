@@ -300,10 +300,30 @@ case "$*" in
     # to a query that omits the branch or pull-request state selections.
     for selection in \
       'ref(qualifiedName: "refs/heads/kendex/refresh") { target { oid } }' \
-      'pullRequest(number: $number) @include(if: $hasPR) { state isInMergeQueue autoMergeRequest { enabledAt } }'; do
+      'pullRequest(number: $number) @include(if: $hasPR)' \
+      'state isInMergeQueue autoMergeRequest { enabledAt }'; do
       case "$query" in *"$selection"*) ;; *) exit 86 ;; esac
     done
-    cat "$state" ;;
+    if [[ " $* " == *' retained=true '* ]]; then
+      for selection in 'isDraft headRefOid baseRefName' 'REMOVED_FROM_MERGE_QUEUE_EVENT' 'AUTO_MERGE_DISABLED_EVENT' \
+        'nodes { ... on RemovedFromMergeQueueEvent { createdAt } }' \
+        'nodes { ... on AutoMergeDisabledEvent { createdAt reason reasonCode actor { __typename } } }'; do
+        case "$query" in *"$selection"*) ;; *) exit 86 ;; esac
+      done
+      head="$("$TEST_REAL_GIT" --git-dir="$TEST_LEASE_REMOTE" rev-parse refs/heads/kendex/refresh)"
+      draft=false
+      [ ! -f "$TEST_STATE/pr-draft" ] || draft=true
+      facts='{}'
+      [ ! -f "$TEST_STATE/retained-facts.json" ] || facts="$(cat "$TEST_STATE/retained-facts.json")"
+      jq --arg head "$head" --argjson draft "$draft" --argjson facts "$facts" '
+        if .data.repository.ref != null then .data.repository.ref.target.oid = $head else . end |
+        .data.repository.pullRequest += ({
+          headRefOid: $head, baseRefName: "main", isDraft: $draft, removals: {nodes: []}, disarms: {nodes: []}
+        } + $facts)
+      ' "$state"
+    else
+      cat "$state"
+    fi ;;
   'auth setup-git') : >"$TEST_STATE/auth" ;;
   'pr view 1 --repo acme/test --json headRefOid --jq .headRefOid')
     [ "${TEST_HEAD_MODE:-matched}" != failed ] || exit 87
@@ -316,7 +336,7 @@ case "$*" in
     printf '%s\n' "$head" ;;
   'pr view 1 --repo acme/test --json mergeStateStatus --jq .mergeStateStatus')
     case "${TEST_ARM_MODE:-armed}" in
-      clean | clean-open) printf 'CLEAN\n' ;;
+      clean | clean-open | clean-refused) printf 'CLEAN\n' ;;
       merge-state-read) exit 87 ;;
       *) printf 'BLOCKED\n' ;;
     esac ;;
@@ -333,7 +353,7 @@ case "$*" in
         arm_state=OPEN queued=false armed=false
         case "${TEST_ARM_MODE:-armed}" in
           refused | blocked | merge-state-read) printf 'GraphQL: arm refused\n' >&2; exit 73 ;;
-          clean | clean-open) printf 'GraphQL: Pull request Pull request is in clean status (enablePullRequestAutoMerge)\n' >&2; exit 1 ;;
+          clean | clean-open | clean-refused) printf 'GraphQL: Pull request Pull request is in clean status (enablePullRequestAutoMerge)\n' >&2; exit 1 ;;
           armed) : >"$TEST_STATE/armed"; armed=true ;;
           queued) : >"$TEST_STATE/queued"; queued=true ;;
           merged) : >"$TEST_STATE/merged"; arm_state=MERGED ;;
@@ -350,7 +370,9 @@ case "$*" in
       *)
         head="$(shown_head)"
         case " $* " in *" --match-head-commit $head "*) ;; *) exit 1 ;; esac
-        [ "${TEST_ARM_MODE:-armed}" != merge-refused ] || exit 74
+        case "${TEST_ARM_MODE:-armed}" in
+          merge-refused | clean-refused) printf 'GraphQL: Base branch was modified\n' >&2; exit 74 ;;
+        esac
         arm_state=MERGED
         if [ "${TEST_ARM_MODE:-armed}" = clean-open ]; then arm_state=OPEN
         else : >"$TEST_STATE/merged"; fi
@@ -832,11 +854,11 @@ catalog_refresh_matches() { # EXPECTED
         [ "$(grep -c '^catalog-held ' <<<"$OUT")" -eq 1 ] &&
         grep -qxF 'catalog-held min=7.9.0 engine=7.8.9' <<<"$OUT" &&
         grep -qF 'catalog-held min=7.9.0 engine=7.8.9' "$TMP/state/summary" &&
-        grep -qxF "refresh-state=unchanged pr=1 class=render head=$catalog_head published=false" <<<"$OUT" &&
+        grep -qxF "refresh-state=armed pr=1 class=render head=$catalog_head published=false" <<<"$OUT" &&
         grep -qF "$catalog_head" "$TMP/state/summary" &&
         [ "$catalog_head" = "$(git --git-dir="$TMP/remote" rev-parse refs/heads/kendex/refresh)" ] &&
-        ! grep -qE '^api --method (POST|PATCH)|^pr merge ' "$TMP/state/calls" &&
-        [ ! -e "$TMP/state/arm-attempted" ] ;;
+        ! grep -qE '^git push|^api --method (POST|PATCH)|^pr (ready|close) ' "$TMP/state/calls" &&
+        grep -qxF "pr merge 1 --repo acme/test --auto --squash --match-head-commit $catalog_head" "$TMP/state/calls" ;;
     refused)
       [ "$RC" -eq 1 ] && [ "$calls" = 'refresh --scope project --yes --leave|main' ] &&
         ! grep -q '^catalog-held ' <<<"$OUT" &&
@@ -974,6 +996,7 @@ for row in \
   'empty-head|empty|armed|pass|1|read-failed|0|' \
   'refused|matched|refused|pass|73|refused|1|ignore-refusal' \
   'clean|matched|clean|pass|0|merged|1|old-helper' \
+  'clean-refused|matched|clean-refused|pass|74|fallback-refused|1|' \
   'blocked|matched|blocked|pass|73|refused|1|merge-any-refusal' \
   'merge-state-read|matched|merge-state-read|pass|73|refused|1|merge-any-refusal' \
   'clean-open|matched|clean-open|pass|1|active|1|' \
@@ -1033,8 +1056,8 @@ import sys
 p = Path(sys.argv[1]).resolve()
 s = p.read_text()
 if sys.argv[2] == 'direct':
-    start = s.index('arm_status=0\n')
-    end = s.index("printf 'refresh-state=%s pr=%s class=%s")
+    start = s.index('  rg_arm_published_head "$GH_REPO"')
+    end = s.index('  if [ "$state" = unchanged ]; then', start)
     old = s[start:end]
     new = 'gh pr merge "$pr" --repo "$GH_REPO" --auto --squash --match-head-commit "$head"\n'
 elif sys.argv[2] == 'skip-rules':
@@ -1042,9 +1065,9 @@ elif sys.argv[2] == 'skip-rules':
     new = 'if false && # ' + old
 elif sys.argv[2] in ('ignore-rules', 'ignore-protection'):
     old = '''if branch_rules="$(gh api "repos/$GH_REPO/rules/branches/$default")" &&
-    branch_protected="$(gh api "repos/$GH_REPO/branches/$default" --jq .protected)" &&
-    [ "$branch_protected" = false ] &&
-    jq -e 'type == "array" and length == 0' <<<"$branch_rules" >/dev/null; then'''
+      branch_protected="$(gh api "repos/$GH_REPO/branches/$default" --jq .protected)" &&
+      [ "$branch_protected" = false ] &&
+      jq -e 'type == "array" and length == 0' <<<"$branch_rules" >/dev/null; then'''
     if sys.argv[2] == 'ignore-rules':
         new = old.replace(
             'if branch_rules="$(gh api "repos/$GH_REPO/rules/branches/$default")" &&',
@@ -1060,8 +1083,8 @@ elif sys.argv[2] in ('ignore-rules', 'ignore-protection'):
         ).replace('[ "$branch_protected" = false ] &&', ': &&')
     new = '# ' + old.replace('\n', '\n# ') + '\n' + new
 else:
-    old = '  exit "$arm_status"\nfi'
-    new = '  exit 0 # ' + old.strip()
+    old = '    return "$arm_status"\n  fi'
+    new = '    return 0 # return "$arm_status"\n  fi'
 assert s.count(old) == 1
 changed = s.replace(old, new)
 assert changed != s
@@ -1090,11 +1113,11 @@ ARM_CONTROL
       fi
     elif refresh_arm_matches "$expected" "$outcome" "$reads"; then arm_matches=true; fi
     case "$name" in
-      clean | clean-open | blocked | merge-state-read)
+      clean | clean-open | clean-refused | blocked | merge-state-read)
         head="$(git --git-dir="$TMP/remote" rev-parse refs/heads/kendex/refresh)"
         direct_merges="$(awk '/^pr merge / && !/ --auto / && !/ --disable-auto/ { count++ } END { print count+0 }' "$TMP/state/calls")"
         expected_direct=0
-        case "$name" in clean | clean-open) expected_direct=1 ;; esac
+        case "$name" in clean | clean-open | clean-refused) expected_direct=1 ;; esac
         if [ "$direct_merges" -ne "$expected_direct" ] ||
             [ "$(awk '$0 == "pr view 1 --repo acme/test --json mergeStateStatus --jq .mergeStateStatus" { count++ } END { print count+0 }' "$TMP/state/calls")" -ne 1 ]; then
           arm_matches=false
@@ -1234,8 +1257,9 @@ land_matches() { # OUTCOME CLASS CLOSE SAID
         ! grep -q '^git push\|^pr \|^api --method ' "$TMP/state/calls" ;;
     retained)
       [ "$main" = "$land_base" ] && [ "$rolling" = "$land_rolling" ] &&
-        grep -qxF "refresh-state=unchanged pr=1 class=render head=$land_rolling published=false" <<<"$OUT" &&
-        ! grep -q '^git push\|^pr \(merge\|close\) \|^api --method ' "$TMP/state/calls" ;;
+        grep -qxF "refresh-state=armed pr=1 class=render head=$land_rolling published=false" <<<"$OUT" &&
+        grep -qxF "pr merge 1 --repo acme/test --auto --squash --match-head-commit $land_rolling" "$TMP/state/calls" &&
+        ! grep -qE '^git push|^pr (ready|close) |^api --method |--disable-auto$' "$TMP/state/calls" ;;
     pull | refused | unasked)
       [ "$main" = "$land_base" ] && [ "$rolling" != "$land_rolling" ] &&
         grep -qxF "refresh-state=pushed pr=1 class=$2" <<<"$OUT" &&
@@ -1387,9 +1411,8 @@ for row in \
   # A comment line, which the landed row's manifest still parses.
   content="# land-$name"
   if [ "$name" = retained ]; then
-    # The rolling head a run published on this base after a ruleset
-    # refused its landing push, kept open as after a failed merge group.
-    # The run under test renders the same tree.
+    # A landing refusal keeps this head on the rolling pull request.
+    # The next run renders the same tree with an open, unarmed pull request.
     printf 'rejected\n' >"$TMP/state/land-mode"
     run_refresh "$content" pass "$class"
     rm -f -- "${TMP:?}/state/land-mode"
@@ -2484,7 +2507,7 @@ mutations = {
     'query-open': ("printf 'refresh-error=push-state value=query\\n' >&2\n    exit 1", "printf 'refresh-error=push-state value=query\\n' >&2\n    exit 0"),
     'output-open': ("printf 'refresh-error=push-state value=output\\n' >&2\n    exit 1", "printf 'refresh-error=push-state value=output\\n' >&2\n    exit 0"),
     'ordering': ('  push_status=0', "  gh api graphql -f query='query { viewer { login } }'\n  push_status=0"),
-    'queue-field': ('{ state isInMergeQueue autoMergeRequest { enabledAt } }', '{ state autoMergeRequest { enabledAt } }'),
+    'queue-field': ('state isInMergeQueue autoMergeRequest { enabledAt }', 'state autoMergeRequest { enabledAt }'),
     'no-old': ('elif .ref == null and $old != "" then "branch-gone"', 'elif .ref == null then "branch-gone"'),
     'refusal-text': ('        case "$reason" in active | armed) reason=queued ;; esac ;;', '        : ;;'),
     'refusal-armed': ('        case "$reason" in active | armed) reason=queued ;; esac ;;', '        case "$reason" in active) reason=queued ;; esac ;;'),

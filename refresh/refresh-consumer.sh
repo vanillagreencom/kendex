@@ -19,6 +19,7 @@
 # Output records: refresh-state=current pr=none class=none, or
 # refresh-state=landed pr=none class=render head=REVISION, or
 # refresh-state=pushed|merged pr=NUMBER class=CLASS, or
+# refresh-state=armed pr=NUMBER class=CLASS head=REVISION published=false, or
 # refresh-state=unchanged pr=NUMBER|none class=CLASS head=REVISION published=false, or
 # refresh-state=unarmed pr=NUMBER pushed=REVISION head=REVISION, or
 # refresh-state=held pr=NUMBER class=CLASS head=REVISION, or
@@ -104,17 +105,43 @@ fi
 # the queue already holds; only a read after GitHub refuses a write, or the
 # refusal itself, can establish the lifecycle at that write. Sets reason to
 # merged, closed, queued, armed, branch-gone or active for the pull request
-# in pr; a failed or malformed read exits.
+# in pr; a failed or malformed read exits. The retained-head read can also
+# answer held. A queue removal can name a merge-group SHA, so use the
+# retained commit's time to exclude events from earlier publications.
 refresh_lifecycle() {
-  local has_pr=false push_state
+  local has_pr=false retained="${1:-false}" head_epoch=0 push_state
   if [ -n "$pr" ]; then has_pr=true; fi
+  if [ "$retained" = true ] && ! head_epoch="$(git show -s --format=%ct "$old")"; then
+    printf 'refresh-error=read value=head-time\n' >&2
+    exit 1
+  fi
   if ! push_state="$(gh api graphql -f owner="${GH_REPO%%/*}" -f repo="${GH_REPO#*/}" \
-    -F number="${pr:-0}" -F hasPR="$has_pr" \
-    -f query='query($owner: String!, $repo: String!, $number: Int!, $hasPR: Boolean!) { repository(owner: $owner, name: $repo) { ref(qualifiedName: "refs/heads/kendex/refresh") { target { oid } } pullRequest(number: $number) @include(if: $hasPR) { state isInMergeQueue autoMergeRequest { enabledAt } } } }')"; then
+    -F number="${pr:-0}" -F hasPR="$has_pr" -F retained="$retained" \
+    -f query='query($owner: String!, $repo: String!, $number: Int!, $hasPR: Boolean!, $retained: Boolean!) {
+      repository(owner: $owner, name: $repo) {
+        ref(qualifiedName: "refs/heads/kendex/refresh") { target { oid } }
+        pullRequest(number: $number) @include(if: $hasPR) {
+          state isInMergeQueue autoMergeRequest { enabledAt }
+          ... @include(if: $retained) {
+            isDraft headRefOid baseRefName
+            removals: timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+              nodes { ... on RemovedFromMergeQueueEvent { createdAt } }
+            }
+            disarms: timelineItems(last: 1, itemTypes: [AUTO_MERGE_DISABLED_EVENT]) {
+              nodes { ... on AutoMergeDisabledEvent { createdAt reason reasonCode actor { __typename } } }
+            }
+          }
+        }
+      }
+    }')"; then
     printf 'refresh-error=push-state value=query\n' >&2
     exit 1
   fi
-  if ! reason="$(jq -er -s --argjson has_pr "$has_pr" --arg old "$old" '
+  if ! reason="$(jq -er -s --argjson has_pr "$has_pr" --arg old "$old" \
+    --arg default "$default" --argjson retained "$retained" --argjson head_epoch "$head_epoch" '
+    def since_head:
+      .nodes | if type != "array" or length > 1 then error("incomplete refresh timeline") else .[] end |
+      select((.createdAt | fromdateiso8601) >= $head_epoch);
     if length != 1 then error("expected one response") else .[0] end |
     if (.errors // [] | length) != 0 then error("GraphQL errors") else .data.repository end |
     if type != "object" or (has("ref") | not) or
@@ -130,6 +157,11 @@ refresh_lifecycle() {
     elif .pullRequest.isInMergeQueue == true then "queued"
     elif .pullRequest.autoMergeRequest != null then "armed"
     elif .ref == null and $old != "" then "branch-gone"
+    elif $retained and (.ref.target.oid != $old or (.pullRequest |
+      .headRefOid != $old or .baseRefName != $default or .isDraft != false or
+      any(.removals | since_head; true) or
+      any(.disarms | since_head; (.actor == null or .actor.__typename == "User") and .reason == null and .reasonCode == null)))
+    then "held"
     else "active" end
   ' <<<"$push_state")"; then
     printf 'refresh-error=push-state value=output\n' >&2
@@ -706,16 +738,74 @@ if [ "$class_result" -ne 0 ] || [ -z "$class" ] ||
   exit 1
 fi
 [ -z "${setting_notes[0]:-}" ] || report_settings
-# An identical tree publishes no new head. Only a new publication belongs to
-# this automatic admission route; absence of an open PR proves no first arm.
-# A held run still names its findings on the retained head and keeps it a
-# draft.
+refresh_merge_method() {
+  if ! merge_method="$(kendex_github_merge_method "$GH_REPO" "$default" squash merge rebase)"; then
+    printf 'refresh-error=merge-method base=%s value=%s\n' "$default" "$merge_method" >&2
+    exit 1
+  fi
+}
+refresh_merge() {
+  local merge_route=auto arm_status=0 branch_rules branch_protected
+  # The completed render proof permits a direct merge only when GitHub confirms
+  # that the base requires nothing else. Unreadable evidence keeps the arm route.
+  if branch_rules="$(gh api "repos/$GH_REPO/rules/branches/$default")" &&
+      branch_protected="$(gh api "repos/$GH_REPO/branches/$default" --jq .protected)" &&
+      [ "$branch_protected" = false ] &&
+      jq -e 'type == "array" and length == 0' <<<"$branch_rules" >/dev/null; then
+    merge_route=direct
+  fi
+  rg_arm_published_head "$GH_REPO" "$pr" "$head" "$merge_method" "$merge_route" || arm_status=$?
+  if [ "$arm_status" -ne 0 ]; then
+    if [ "$RG_ARM_RESULT" = merged ] || [ "$RG_ARM_RESULT" = fallback ]; then
+      printf 'refresh-error=merge pr=%s pushed=%s value=%s\n' "$pr" "$head" "$arm_status" >&2
+      return "$arm_status"
+    fi
+    printf 'refresh-error=arm pr=%s pushed=%s head=%s value=%s\n' "$pr" "$head" "$RG_ARM_SEEN" "$arm_status" >&2
+    return "$arm_status"
+  fi
+  if [ "$RG_ARM_RESULT" = unmatched ]; then
+    printf 'refresh-state=unarmed pr=%s pushed=%s head=%s\n' "$pr" "$head" "$RG_ARM_SEEN"
+    printf '::warning title=refresh unarmed::pull request %s left unarmed: GitHub showed %s, pushed %s\n' "$pr" "$RG_ARM_SEEN" "$head"
+    return 0
+  fi
+  if [ "$RG_ARM_RESULT" = merged ]; then
+    printf 'refresh-state=merged pr=%s class=%s\n' "$pr" "$class"
+    return 0
+  fi
+  # gh can succeed on a merge-queue repository without enabling auto-merge.
+  refresh_lifecycle
+  case "$reason" in
+    armed | queued | merged) ;;
+    *)
+      printf 'refresh-error=arm-state pr=%s pushed=%s value=%s\n' "$pr" "$head" "$reason" >&2
+      return 1 ;;
+  esac
+  if [ "$state" = unchanged ]; then
+    if [ "$reason" = merged ]; then
+      printf 'refresh-state=merged pr=%s class=%s\n' "$pr" "$class"
+    else
+      printf 'refresh-state=armed pr=%s class=%s head=%s published=false\n' "$pr" "$class" "$head"
+    fi
+  else
+    printf 'refresh-state=%s pr=%s class=%s\n' "$state" "$pr" "$class"
+  fi
+}
+# Verify holds still use the draft publication path. Ready retained heads
+# can reach only the shared merge tail.
 if [ "$state" = unchanged ] && [ -z "$verify_report" ]; then
-  printf 'refresh-state=unchanged pr=%s class=%s head=%s published=false\n' "${pr:-none}" "$class" "$head"
-  printf 'Refresh retained head `%s`; no new head was published. Automatic admission was deferred.\n\n%s\n\n%s\n' "$head" "$version_report" "$class_line" >>"${GITHUB_STEP_SUMMARY:?GITHUB_STEP_SUMMARY names the run summary}"
+  printf 'Refresh retained head `%s`.\n\n%s\n\n%s\n' "$head" "$version_report" "$class_line" >>"${GITHUB_STEP_SUMMARY:?GITHUB_STEP_SUMMARY names the run summary}"
   [ -z "$catalog_report" ] || printf '\n%s\n' "$catalog_report" >>"$GITHUB_STEP_SUMMARY"
   [ -z "$settings_report" ] || printf '\n%s\n' "$settings_report" >>"$GITHUB_STEP_SUMMARY"
   [ -z "$changelog_report" ] || printf '\n%s\n' "$changelog_report" >>"$GITHUB_STEP_SUMMARY"
+  if [ -n "$pr" ]; then
+    refresh_lifecycle true
+    if [ "$reason" = active ]; then
+      refresh_merge_method
+      refresh_merge
+      exit 0
+    fi
+  fi
+  printf 'refresh-state=unchanged pr=%s class=%s head=%s published=false\n' "${pr:-none}" "$class" "$head"
   exit 0
 fi
 # Writes the emitted paths of the root .kendex-lock.json to FILE, one per
@@ -898,11 +988,7 @@ path.write_text(body + report, encoding="utf-8")
 ' "$pull_body" "$report_location" "$merge_note"
 # Resolve the method before publishing so an unreadable policy leaves the
 # proposed head available for the next run to publish and arm.
-if [ -z "$verify_report" ] &&
-    ! merge_method="$(kendex_github_merge_method "$GH_REPO" "$default" squash merge rebase)"; then
-  printf 'refresh-error=merge-method base=%s value=%s\n' "$default" "$merge_method" >&2
-  exit 1
-fi
+if [ -z "$verify_report" ]; then refresh_merge_method; fi
 if [ "$state" = pushed ] || [ -n "$verify_report" ]; then
   # An old arm survives a push and could merge the replacement before review,
   # and a held head must not merge at all. Read lifecycle again after
@@ -982,40 +1068,4 @@ if [ -n "$verify_report" ]; then
   printf 'Held pull request %s at `%s` as a draft.\n\n%s\n' "$pr" "$head" "$verify_note" >>"${GITHUB_STEP_SUMMARY:?GITHUB_STEP_SUMMARY names the run summary}"
   exit 0
 fi
-merge_route=auto
-# The completed render proof permits a direct merge only when GitHub confirms
-# that the base requires nothing else. Unreadable evidence keeps the arm route.
-if branch_rules="$(gh api "repos/$GH_REPO/rules/branches/$default")" &&
-    branch_protected="$(gh api "repos/$GH_REPO/branches/$default" --jq .protected)" &&
-    [ "$branch_protected" = false ] &&
-    jq -e 'type == "array" and length == 0' <<<"$branch_rules" >/dev/null; then
-  merge_route=direct
-fi
-arm_status=0
-rg_arm_published_head "$GH_REPO" "$pr" "$head" "$merge_method" "$merge_route" || arm_status=$?
-if [ "$arm_status" -ne 0 ]; then
-  if [ "$RG_ARM_RESULT" = merged ]; then
-    printf 'refresh-error=merge pr=%s pushed=%s value=%s\n' "$pr" "$head" "$arm_status" >&2
-    exit "$arm_status"
-  fi
-  printf 'refresh-error=arm pr=%s pushed=%s head=%s value=%s\n' "$pr" "$head" "$RG_ARM_SEEN" "$arm_status" >&2
-  exit "$arm_status"
-fi
-if [ "$RG_ARM_RESULT" = unmatched ]; then
-  printf 'refresh-state=unarmed pr=%s pushed=%s head=%s\n' "$pr" "$head" "$RG_ARM_SEEN"
-  printf '::warning title=refresh unarmed::pull request %s left unarmed: GitHub showed %s, pushed %s\n' "$pr" "$RG_ARM_SEEN" "$head"
-  exit 0
-fi
-if [ "$RG_ARM_RESULT" = merged ]; then
-  printf 'refresh-state=merged pr=%s class=%s\n' "$pr" "$class"
-  exit 0
-fi
-# gh can succeed on a merge-queue repository without enabling auto-merge.
-refresh_lifecycle
-case "$reason" in
-  armed | queued | merged) ;;
-  *)
-    printf 'refresh-error=arm-state pr=%s pushed=%s value=%s\n' "$pr" "$head" "$reason" >&2
-    exit 1 ;;
-esac
-printf 'refresh-state=%s pr=%s class=%s\n' "$state" "$pr" "$class"
+refresh_merge
