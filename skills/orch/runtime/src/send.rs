@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Error, Result};
-use crate::mailbox::{Mailbox, Route, Sent};
+use crate::mailbox::{LaneSend, Mailbox, Route, Sent};
 use crate::ops::mail::{
     Credit, DirectiveSend, DirectiveSendRecorded, DirectiveWrite, KeyedSend, RecordDirectiveSend,
     SendResult, Word, owed,
@@ -161,15 +161,54 @@ pub(crate) enum NoticeSend {
     Held,
 }
 
-/// Send the end notice `text` to the lane of `item` and answer the word its
+struct Notice<'a> {
+    key: &'a str,
+    text: &'a str,
+    kind: LaneSend<'a>,
+}
+
+pub(crate) fn send_notice(
+    settings: &Settings,
+    reach: &Reach,
+    item: &str,
+    key: &str,
+    text: &str,
+    env: &Env,
+    locking: Locking,
+) -> NoticeSend {
+    let notice = Notice {
+        key,
+        text,
+        kind: LaneSend::Directive,
+    };
+    send_end_notice(settings, reach, item, notice, env, locking)
+}
+
+pub(crate) fn send_job_notice(
+    settings: &Settings,
+    reach: &Reach,
+    item: &str,
+    name: &str,
+    text: &str,
+    env: &Env,
+    locking: Locking,
+) -> NoticeSend {
+    let notice = Notice {
+        key: &format!("job-{name}"),
+        text,
+        kind: LaneSend::Data("launch-job"),
+    };
+    send_end_notice(settings, reach, item, notice, env, locking)
+}
+
+/// Send the end notice to the lane of `item` and answer the word its
 /// mark records: a validation run's close and a launched job's end
 /// (`job_end`) each tell their lane through here. The fleet record picks the
 /// route. A session lane takes the
 /// `orch-runtime send` owner, which records the directive owed before the
 /// CLI and settles it under its own reconcile, so an irreversible send is
-/// never retried blindly. Every other lane takes the mailbox's outbound
-/// directive route, `lane-mail send --item ITEM --directive --file F
-/// --delivery-id <key>`, which writes the lane's own inbox (`to-lane.jsonl`)
+/// never retried blindly. Every other lane takes `lane-mail send` with the
+/// notice's kind and delivery key. It writes the lane's own inbox (`to-lane.jsonl`)
 /// and judges the key under the lock, so a replay after a lost mark lands
 /// once and answers `delivery-repeated`. The mark is `sent` on a receipt or
 /// a repeated delivery, and `unsent:<cause>` where the route refused or
@@ -189,16 +228,16 @@ pub(crate) enum NoticeSend {
     clippy::disallowed_methods,
     reason = "the end notice's file, this walker's own under its checkout's tmp, created exclusively for the mailbox program to read and removed by this walker after its send"
 )]
-pub(crate) fn send_notice(
+fn send_end_notice(
     settings: &Settings,
     reach: &Reach,
     item: &str,
-    key: &str,
-    text: &str,
+    notice: Notice<'_>,
     env: &Env,
     locking: Locking,
 ) -> NoticeSend {
     use std::io::Write;
+    let Notice { key, text, kind } = notice;
     let dir = settings.roots.project.join("tmp").join("validate");
     if let Err(e) = fs::create_dir_all(&dir) {
         return NoticeSend::Marked(format!("unsent:notice-dir:{e}"));
@@ -216,8 +255,8 @@ pub(crate) fn send_notice(
         Ok(Some(lane)) if lane.session_channel() => {
             send_session(settings, reach, &lane, key, &path, env, locking)
         }
-        Ok(Some(lane)) => send_directive(reach, item, Route::of(&lane), key, &path),
-        Ok(None) => send_directive(reach, item, Route::Local { root: None }, key, &path),
+        Ok(Some(lane)) => send_mailbox(reach, item, Route::of(&lane), key, &path, kind),
+        Ok(None) => send_mailbox(reach, item, Route::Local { root: None }, key, &path, kind),
         Err(_) => NoticeSend::Held,
     };
     let _ = fs::remove_file(&path);
@@ -269,23 +308,24 @@ pub(crate) fn lead_call(settings: &Settings, lane: &Lane) -> Option<Reading<Iden
     })
 }
 
-/// The mailbox's outbound directive to a non-session lane by `route`, keyed
+/// The mailbox send to a non-session lane by `route`, keyed
 /// by the run: `reach`'s program run in its root, a local lane's box left to
 /// the program's own lookup from there.
 #[allow(
     clippy::disallowed_methods,
     reason = "the validation job's one outbound send of the lane's end notice through the mailbox program, keyed by the run so a replay lands once"
 )]
-fn send_directive(
+fn send_mailbox(
     reach: &Reach,
     item: &str,
     route: Route<'_>,
     key: &str,
     file: &Path,
+    kind: LaneSend<'_>,
 ) -> NoticeSend {
     match Mailbox::new(reach.mail_program.clone())
         .bounded(NOTICE_TIMEOUT)
-        .send_directive(item, route, file, Some(key), Some(&reach.mail_root))
+        .send_lane(item, route, file, Some(key), Some(&reach.mail_root), kind)
     {
         Ok(Sent::Mailbox { .. } | Sent::Repeated { .. }) => NoticeSend::Marked("sent".to_owned()),
         // The program routed the lane to its session itself: the send's own

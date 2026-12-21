@@ -8412,19 +8412,31 @@ fn a_review_deadline_records_only_a_confirmed_stop_and_preserves_the_original_lo
 }
 
 /// A job launched for its owner writes the runner line, the command's
-/// output and its exit code, then appends one `job-end` directive naming
-/// them to the owner lane's inbox through the shipped mailbox, and says so
+/// output and its exit code, then appends one `job-end` note naming them
+/// to the owner lane's inbox through the shipped mailbox, and says so
 /// on its log's last line. A job launched for no owner writes the same
 /// files and sends nothing.
 #[test]
 fn a_job_launched_for_its_owner_appends_one_end_notice_to_the_owners_inbox_and_one_for_none_sends_nothing()
  {
+    if !isolated_row(
+        "a_job_launched_for_its_owner_appends_one_end_notice_to_the_owners_inbox_and_one_for_none_sends_nothing",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("work");
     std::fs::create_dir_all(root.join("home")).unwrap();
     let mail = real_mail(&root);
     let out = job_verb(&root, None, &["state", "init", "--fleet"]);
     assert!(out.status.success(), "{}", stderr(&out));
+    let fleet = agent_runtime::record::fleet_path(&root.join("tmp"));
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&fleet).unwrap()).unwrap();
+    state["lanes"] = json!([{
+        "item": "KEN-1", "harness": "claude", "kind": "local",
+        "status": "running", "mail_root": root,
+    }]);
+    std::fs::write(&fleet, serde_json::to_vec(&state).unwrap()).unwrap();
     let inbox = root.join("tmp/lane-mail/KEN-1/to-lane.jsonl");
     let command = ["--", "sh", "-c", "echo hi; exit 3"];
     let unowned = [
@@ -8483,6 +8495,133 @@ fn a_job_launched_for_its_owner_appends_one_end_notice_to_the_owners_inbox_and_o
         "{notice}"
     );
     assert_eq!(notice["delivery_id"], "job-owned-row", "{notice}");
+    assert_job_notice_wakes_without_directive_events(&root, &mail, &fleet, &notice);
+}
+
+fn assert_job_notice_wakes_without_directive_events(
+    root: &Path,
+    mail: &Path,
+    fleet: &Path,
+    notice: &Value,
+) {
+    use std::process::Stdio;
+
+    use agent_runtime::clock::epoch_secs;
+    use orch_runtime::mailbox::Mailbox;
+    use orch_runtime::schedule::Duty;
+    use orch_runtime::watch::mail::{Config, MailDuty};
+    use orch_runtime::watch::{Baseline, Event, Tick};
+
+    let lane_mail = |args: &[&str]| {
+        let mut command = program(mail);
+        command
+            .current_dir(root)
+            .args(args)
+            .args(["--item", "KEN-1"]);
+        command
+    };
+    let mut monitor = Owned(
+        lane_mail(&["watch", "--once"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_until("the job note woke the mailbox monitor", secs(30), || {
+        monitor.0.try_wait().unwrap().is_some_and(|status| {
+            assert!(status.success(), "lane-mail watch: {status}");
+            true
+        })
+    });
+    let announcement = std::io::read_to_string(monitor.0.stdout.take().unwrap()).unwrap();
+    let mut lines = announcement.lines();
+    assert_eq!(lines.next(), Some("lane-mail: mail=KEN-1 new=1"));
+    let read = lines.last().expect("the monitor's inbox command");
+    let expected = program("/bin/bash")
+        .args([
+            "-c",
+            "printf '%q inbox --item KEN-1 --root %q' \"$1\" \"$2\"",
+            "bash",
+        ])
+        .arg(shipped_mail())
+        .arg(root.canonicalize().unwrap())
+        .output()
+        .unwrap();
+    assert!(expected.status.success(), "{}", stderr(&expected));
+    assert_eq!(read.as_bytes(), expected.stdout);
+
+    let mut duty = MailDuty::new(
+        Mailbox::new(mail.to_owned()),
+        Config {
+            fleet: fleet.to_owned(),
+            common_root: root.to_owned(),
+            request: root.join("mail-request"),
+            snapshots: root.join("mail-snapshots"),
+            interval: secs(1),
+            mark_repeat: 1,
+            unread: secs(1),
+            tracker_asks: false,
+        },
+    );
+    let clock = FakeClock::new();
+    let start = Instant::now();
+    let wall = epoch_secs(notice["at"].as_str().unwrap()).unwrap() + 1;
+    let mut baseline = Baseline::default();
+    let mut directive_events = |elapsed| {
+        let (pass, refused) = duty
+            .turn(&Tick {
+                duty: Duty::Mail,
+                now: start + secs(elapsed),
+                wall: wall + elapsed,
+                baseline: &baseline,
+                clock: &clock,
+            })
+            .unwrap();
+        assert!(refused.is_empty(), "mail duty: {refused:?}");
+        for change in pass.changes {
+            baseline.apply(change);
+        }
+        pass.events
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Event::DirectiveRead { .. } | Event::DirectiveUnread { .. }
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        directive_events(0),
+        [],
+        "the unread job note has no directive event"
+    );
+
+    let directive = root.join("directive.txt");
+    std::fs::write(&directive, "Rebase onto main.\n").unwrap();
+    let sent = lane_mail(&["send", "--directive", "--file", directive.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(sent.status.success(), "{}", stderr(&sent));
+    let inbox = program("/bin/bash")
+        .args(["-c", read])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(inbox.status.success(), "{}", stderr(&inbox));
+    let mail: Vec<Value> = String::from_utf8(inbox.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(mail[0]["id"], notice["id"]);
+    assert_eq!(mail[1]["kind"], "directive");
+    assert_eq!(
+        directive_events(1),
+        [Event::DirectiveRead {
+            item: "KEN-1".into(),
+            id: mail[1]["id"].as_str().unwrap().into()
+        }],
+    );
 }
 
 /// A job whose owner's mailbox refuses the notice by its keyed line still
@@ -8527,7 +8666,7 @@ fn a_job_whose_end_notice_is_refused_keeps_its_exit_and_says_unsent_in_its_log()
     let calls = lines_of(&dir.path().join("lane-mail.log"));
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert!(
-        calls[0].starts_with("send --item KEN-1 --directive --file ")
+        calls[0].starts_with("send --item KEN-1 --data launch-job --file ")
             && calls[0].ends_with(" --delivery-id job-refused-row"),
         "{calls:?}"
     );
@@ -15383,15 +15522,19 @@ fn the_marks_judge_reads_the_context_mark_before_the_account_and_the_rest_below_
     assert_eq!(alone["headroom"], json!("90"));
 }
 
+fn shipped_mail() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../mailbox/scripts/lane-mail")
+        .canonicalize()
+        .unwrap()
+}
+
 /// The shipped mailbox reader, run under an environment of its own rooted
 /// at `root`, a git checkout of its own whose parent is the ceiling, so the
 /// asks a row plants are the reader's own writes.
 fn real_mail(root: &Path) -> std::path::PathBuf {
     let path = root.join("real-lane-mail");
-    let actual = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../mailbox/scripts/lane-mail")
-        .canonicalize()
-        .unwrap();
+    let actual = shipped_mail();
     write_executable(
         &path,
         format!(

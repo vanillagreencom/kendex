@@ -1783,7 +1783,6 @@ send --item overseer --file $F --data|2=lane-mail: missing-value=--data
 send --item overseer --data mail-watch --directive --file $F|2=lane-mail: option-conflict=--directive,--data
 send --item overseer --data mail-watch --halt --file $F|2=lane-mail: option-conflict=--halt,--data
 send --item overseer --data mail-watch --re 1790000000-1-1 --file $F|2=lane-mail: option-conflict=--re,--data
-send --item KEN-1 --data mail-watch --file $F|2=lane-mail: option-unknown=--data
 notice --item overseer --to owner --data mail-watch --file $F|2=lane-mail: option-unknown=--data
 ROWS
 # A row's source and expected first stderr line hold printf %b escapes, so a
@@ -1800,6 +1799,11 @@ mail\twatch|2=lane-mail: source-invalid=mail\twatch
 mail-watch\n|2=lane-mail: source-invalid=mail-watch
 ROWS
 assert_eq "$(cat "$BOX/to-lane.jsonl" 2>/dev/null)" "" "a refused data notice appends nothing"
+
+RC=0
+(cd "$LANE" && env -i GIT_CEILING_DIRECTORIES="$GIT_CEILING_DIRECTORIES" PATH= "$BASH_BIN" "$LANE_MAIL" \
+  send --item KEN-1 --data launch-job --file "$F" --delivery-id job-missing-jq) 2>"$TMP_ROOT/err" || RC=$?
+assert_eq "$RC=$(sed -n '1p' "$TMP_ROOT/err")" "2=lane-mail: command-missing=jq" "a data send names missing jq"
 
 new_repo control_data_class
 CLASS_DIR="$(mutant_scripts mutants/data-class lib/mailbox-append.sh)" || exit 1

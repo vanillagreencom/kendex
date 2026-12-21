@@ -194,7 +194,7 @@ enum Verb {
     /// `PATH.runner` written whole before the start. The job writes the
     /// runner line and the command's output to `PATH.log` and its exit code
     /// to `PATH.exit`; with `--owner`, it then sends that lane a `job-end`
-    /// directive and writes how the send went as the log's last line.
+    /// note and writes how the send went as the log's last line.
     /// An unconfined launch without an owner reports the exit to the watch
     /// from the main checkout when its log stands, or when `--state-dir`
     /// names the watch directory. Exit 0 started, 75 possibly started

@@ -1,7 +1,7 @@
 //! A launched job's end, told to its owner or to the watch. `launch-job` starts the
 //! caller's command under [`VERB`], which runs it with its output in the
 //! run's log, writes its exit code, and only then, where the launch named an
-//! owner, sends the owner's lane one directive naming the end through the
+//! owner, sends the owner's lane one note naming the end through the
 //! lane notice sender. The exit file is written before the send, so a
 //! notice the mailbox refuses or never answers loses no result; the log's
 //! last line says how the send went. An overseer job bound to the watch
@@ -130,8 +130,7 @@ pub fn run(
                 log_path.display(),
                 exit_path.display()
             );
-            let key = format!("job-{name}");
-            match send::send_notice(&settings, &reach, item, &key, &text, &env, locking) {
+            match send::send_job_notice(&settings, &reach, item, name, &text, &env, locking) {
                 NoticeSend::Marked(mark) => mark,
                 NoticeSend::Held => "held".to_owned(),
             }

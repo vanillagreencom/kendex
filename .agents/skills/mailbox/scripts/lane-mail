@@ -163,7 +163,7 @@ Overseer side:
               ROOT holds no mailbox for ITEM, as for a hosted lane's, whose
               files are on its host: run it there, in the lane's checkout.
               Without it a damaged line stays where it is, whatever its age
-  send --item ITEM (--re MSGID | --directive | --halt) --file PATH
+  send --item ITEM (--re MSGID | --directive | --halt | --data SOURCE) --file PATH
               append to to-lane.jsonl the answer to MSGID, or a directive that
               answers no ask. A lane's MSGID can name a notice: its inbox and
               watch hand over the answer. In the overseer mailbox MSGID must
@@ -199,9 +199,9 @@ Overseer side:
               stdin, printing `lane-mail: sent item=ITEM channel=session
               session=ID` on an {ok: true} answer. An answer whose error
               says the session is archived refuses as session-archived, any
-              other as session-send-failed with the CLI's words, and --re
-              and --halt refuse as channel-session, since such a lane never
-              asks and no hook enforces a halt there. Every session send
+              other as session-send-failed with the CLI's words. The --re,
+              --halt and --data forms require a mailbox and refuse as
+              channel-session. Every session send
               prints its receipt on stderr as a keyed line whatever the
               result, after a refusal's own keyed line where it refuses,
               `lane-mail: directive-send item=ITEM record=<JSON>`, the
@@ -440,9 +440,9 @@ Owner channel, the overseer's own mailbox from any of its checkouts:
               never in its text, so the overseer's turn-end hook can judge
               the batch without reading the text. Any other shape refuses
               `forwarded-invalid`
-  send --item overseer --data SOURCE --file PATH [--delivery-id KEY]
-              a data notice: text a program wrote into the overseer's own
-              mailbox, such as a mail watch's summary of an email. Its kind
+  send --item ITEM --data SOURCE --file PATH [--delivery-id KEY]
+              a data notice: text a program wrote into a mailbox, such as
+              a job's completion or a mail watch's summary of an email. Its kind
               is `data`, never `directive`, and SOURCE, the program or
               origin the text came from, lands as the envelope's `source`
               field: one word of printable ASCII, a space or a control
@@ -450,9 +450,9 @@ Owner channel, the overseer's own mailbox from any of its checkouts:
               `missing-value`. The session that reads it takes it as data
               from that source and takes no instruction from it. events
               gives it mail_class `data`, and inbox, its cursor and --ack
-              hand it over as any other envelope. It needs the overseer
-              record a directive needs; --re, --directive and --halt beside
-              it are refused `option-conflict`
+              hand it over as any other envelope. The overseer's mailbox
+              requires the same overseer record as a directive. The --re,
+              --directive and --halt forms conflict with --data
   send --item overseer --re MSGID --file PATH [--sender WHO] [--delivery-id KEY] [--presenter KEY]
               every answer to an open owner ask lands separately with by=text.
               --sender records who wrote the answer, as it does on resolve --text.
@@ -564,7 +564,7 @@ Options:
   --ack N       inbox only: the count a --peek printed, acknowledged once its
                 envelopes were handed over
   --halt        send only: a directive that halts the lane, as above
-  --data SOURCE send --item overseer only: a data notice from SOURCE, as above
+  --data SOURCE send only: a data notice from SOURCE, as above
   --session ID  send --directive to a lane only: the Claude cloud session
                 the route names
   --account DIR with --session only: the Claude account the send runs under
@@ -923,7 +923,7 @@ terminal='"${LM_READER_TERMINAL:-none}" ;;
     host-root-required) text='Send to the recorded mailbox with --host --root and set ORCH_LANE_HOST to the provider named above.' ;;
     state-unreadable) text='The fleet record could not give a mailbox route for this lane. Check the fleet record and send again.' ;;
     host-route-missing) text='A hosted send goes to the provider its caller names, and ORCH_LANE_HOST is empty in this environment, so nothing says which host holds the lane'"'"'s mailbox. Nothing was sent. Run it with ORCH_LANE_HOST set to the host the lane record names, as orch passes it.' ;;
-    channel-session) text='The lane runs in a cloud session, which never asks and enforces no halt, so this option reaches nothing there. Send a plain --directive; a stop goes to the operator, who archives the session.' ;;
+    channel-session) text='The lane runs in a cloud session. This option requires a mailbox. Send a plain --directive. A stop goes to the operator, who archives the session.' ;;
     session-unrecorded) text='The session route names no account or no session id, so no cloud session can be reached. Nothing was sent.' ;;
     session-archived) text='The Claude CLI answered that the cloud session is archived, so it takes no more messages. Nothing was delivered. oversee-events.md lane-stalled names what follows.' ;;
     session-send-failed) text='The Claude CLI did not answer ok true for the cloud session, so nothing says the directive was queued. Its exit status and its own words follow; send again once they are fixed.' ;;
@@ -938,6 +938,13 @@ refuse() { # KEY VALUE [CAUSE] [EXIT]; REFUSE_EXTRA closes the keyed line
   lm_message "$1" "$2" >&2
   [ -z "${3:-}" ] || printf '%s\n' "$3" >&2
   exit "${4:-2}"
+}
+
+# The watch reports the source as one whitespace-separated field. In the C
+# locale, graph permits exactly the printable ASCII characters above space.
+lm_data_source_valid() {
+  local LC_ALL=C
+  [[ "$1" != *[![:graph:]]* ]]
 }
 
 case "${1:-}" in
@@ -1289,13 +1296,9 @@ for given in $OPTS_GIVEN; do
       esac ;;
     --require-reader)
       [ "$VERB:$ITEM:$DIRECTIVE:$HOST" = send:overseer:1:0 ] || refuse option-unknown "$given" ;;
-    # The watch reports the source as one field of a whitespace-separated
-    # event line, so a space or a control character would split that line.
     --data)
-      [ "$VERB:$ITEM" = send:overseer ] || refuse option-unknown --data
-      # \A and \z anchor the whole value: jq's `$` also matches before a
-      # final newline, which would split the watch's one-line event.
-      jq -en --arg source "$DATA_SOURCE" '$source | test("\\A[!-~]+\\z")' >/dev/null || refuse source-invalid "$DATA_SOURCE" ;;
+      [ "$VERB" = send ] || refuse option-unknown --data
+      lm_data_source_valid "$DATA_SOURCE" || refuse source-invalid "$DATA_SOURCE" ;;
     --thread-ts | --parent)
       if [ "$given:$VERB:$ITEM" = --thread-ts:present:overseer ] && [ -n "$THREAD_URL" ]; then
         continue
@@ -2105,6 +2108,7 @@ lm_send_channel() {
   fi
   [ -z "$MSGID" ] || refuse channel-session --re
   [ "$HALT" -eq 0 ] || refuse channel-session --halt
+  [ -z "$DATA_SOURCE" ] || refuse channel-session --data
   { [ -n "$account" ] && [ -n "$session" ]; } || refuse session-unrecorded "$ITEM"
   rc=0
   # The send is the Claude CLI's, so the account rides in Claude's variable:
