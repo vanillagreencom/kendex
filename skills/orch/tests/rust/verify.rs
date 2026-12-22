@@ -5561,19 +5561,13 @@ fn a_standing_request_with_a_no_files_review_falls_back_when_work_ends() {
 /// push-first head's request is.
 #[test]
 fn a_request_whose_work_ended_with_no_review_is_sent_once_more_then_falls_back() {
-    let mut gh = Github::review_world();
-    gh.answer(
-        &format!("pr view {PR}"),
-        review_view("APPROVED", &[("colleague", "APPROVED")], false),
-    );
-    let first = ok_result(&gh.review(false, &[]));
-    assert_eq!(first["status"], "pending", "{first}");
-    assert_eq!(first["request"]["outcome"], "requested", "{first}");
-    assert_eq!(gh.requests(), 1, "{:?}", gh.log());
-    let acts_path = gh.dir.path().join("replies.acts.json");
-    let mut acts: Value = serde_json::from_str(&fs::read_to_string(&acts_path).unwrap()).unwrap();
-    acts["events"][PR.to_string()][0]["created_at"] = json!("2026-01-29T15:00:00Z");
-    fs::write(&acts_path, acts.to_string()).unwrap();
+    let remove = format!("pr edit {PR} --repo {REPO} --remove-reviewer @copilot");
+    let request_calls = |lines: Vec<String>| -> Vec<String> {
+        lines
+            .into_iter()
+            .filter(|line| line == REQUEST_LINE || line.starts_with("pr edit "))
+            .collect()
+    };
     let cancelled = |id: u64, started: &str| {
         with(
             with(
@@ -5585,33 +5579,91 @@ fn a_request_whose_work_ended_with_no_review_is_sent_once_more_then_falls_back()
             json!(started),
         )
     };
-    gh.answer(
-        &check_runs(HEAD, 1),
-        check_runs_page(1, vec![cancelled(31, "2026-01-29T15:00:30Z")]),
-    );
-    let resent = ok_result(&gh.review(false, &[]));
-    assert_eq!(resent["status"], "pending", "{resent}");
-    assert_eq!(resent["copilot"]["state"], "pending", "{resent}");
-    assert_eq!(resent["request"]["outcome"], "requested", "{resent}");
-    assert_eq!(gh.requests(), 2, "{:?}", gh.log());
-    assert_eq!(gh.head_record()["request"]["resent"], true);
-    let acts: Value = serde_json::from_str(&fs::read_to_string(&acts_path).unwrap()).unwrap();
-    let again = acts["events"][PR.to_string()][1]["created_at"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    gh.answer(
-        &check_runs(HEAD, 1),
-        check_runs_page(
-            2,
-            vec![cancelled(31, "2026-01-29T15:00:30Z"), cancelled(32, &again)],
-        ),
-    );
-    let fell_back = ok_result(&gh.review(false, &[]));
-    assert_eq!(fell_back["request"]["outcome"], "fallback", "{fell_back}");
-    assert_eq!(fell_back["request"]["cause"], "unconfirmed", "{fell_back}");
-    assert_eq!(fell_back["request"]["recorded_now"], true, "{fell_back}");
-    assert_eq!(gh.requests(), 2, "{:?}", gh.log());
+    for (standing, remove_exit) in [(true, 0), (true, 1), (false, 0)] {
+        let mut gh = Github::review_world();
+        gh.answer(
+            &format!("pr view {PR}"),
+            review_view("APPROVED", &[("colleague", "APPROVED")], false),
+        );
+        let bin = gh.dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let (owner, name) = REPO.split_once('/').unwrap();
+        support::write_executable(
+            &bin.join("gh"),
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+    "api graphql "*reviewRequests*|"api graphql "*reviewThreads*)
+        for field in "-f owner={owner}" "-f name={name}" "-F number={PR}"; do
+            case " $* " in *" $field "*) ;; *) exit 1 ;; esac
+        done ;;
+esac
+case "$*" in
+    "pr edit "*)
+        printf '%s\n' "$*" >> "$GH_FAKE_LOG"
+        exit {remove_exit} ;;
+    "api graphql "*reviewRequests*)
+        printf '%s\n' "$*" >> "$GH_FAKE_LOG"
+        exec jq -c '."review requests".body' "$GH_FAKE_REPLIES" ;;
+esac
+exec '{}' "$@"
+"#,
+                fixtures().join("gh").display()
+            ),
+        );
+        let path = support::tool_path(&[bin.as_path()]);
+        let env = [("PATH", path.as_str())];
+        let first = ok_result(&gh.review(false, &env));
+        assert_eq!(first["status"], "pending", "{first}");
+        assert_eq!(first["request"]["outcome"], "requested", "{first}");
+        let first_log = gh.log();
+        assert!(!first_log.iter().any(|line| line.contains("reviewRequests")));
+        assert_eq!(request_calls(first_log.clone()), [REQUEST_LINE]);
+
+        let mut requests = vec![json!({"requestedReviewer": {"__typename": "User"}})];
+        if standing {
+            requests.push(json!({"requestedReviewer": {"__typename": "Bot", "login": COPILOT}}));
+        }
+        gh.answer(
+            "review requests",
+            json!({"data": {"repository": {"pullRequest": {"reviewRequests": {"nodes": requests}}}}}),
+        );
+        let acts_path = gh.dir.path().join("replies.acts.json");
+        let mut acts: Value = serde_json::from_slice(&fs::read(&acts_path).unwrap()).unwrap();
+        acts["events"][PR.to_string()][0]["created_at"] = json!("2026-01-29T15:00:00Z");
+        fs::write(&acts_path, acts.to_string()).unwrap();
+        gh.answer(
+            &check_runs(HEAD, 1),
+            check_runs_page(1, vec![cancelled(31, "2026-01-29T15:00:30Z")]),
+        );
+        let resent = ok_result(&gh.review(false, &env));
+        let expected = if standing {
+            vec![remove.as_str(), REQUEST_LINE]
+        } else {
+            vec![REQUEST_LINE]
+        };
+        assert_eq!(request_calls(gh.log_since(first_log.len())), expected);
+        assert_eq!(resent["status"], "pending", "{resent}");
+        assert_eq!(resent["copilot"]["state"], "pending", "{resent}");
+        assert_eq!(resent["request"]["outcome"], "requested", "{resent}");
+        assert_eq!(gh.head_record()["request"]["resent"], true);
+        let acts: Value = serde_json::from_slice(&fs::read(&acts_path).unwrap()).unwrap();
+        let again = acts["events"][PR.to_string()][1]["created_at"]
+            .as_str()
+            .unwrap();
+        gh.answer(
+            &check_runs(HEAD, 1),
+            check_runs_page(
+                2,
+                vec![cancelled(31, "2026-01-29T15:00:30Z"), cancelled(32, again)],
+            ),
+        );
+        let fell_back = ok_result(&gh.review(false, &env));
+        assert_eq!(fell_back["request"]["outcome"], "fallback", "{fell_back}");
+        assert_eq!(fell_back["request"]["cause"], "unconfirmed", "{fell_back}");
+        assert_eq!(fell_back["request"]["recorded_now"], true, "{fell_back}");
+        assert_eq!(gh.requests(), 2, "{:?}", gh.log());
+    }
 
     // Copilot's run in flight stood for the request, and ended cancelled
     // with no review: the next call claims the request and sends it, under

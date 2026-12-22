@@ -1,8 +1,8 @@
 //! The review gate's reads for one pull request: the view the verdict is
 //! judged over, the gate mode a base's rules set, the pull request object
 //! the refresh route compares, Copilot's reviews bound to the head by the
-//! timeline's arrival time, the unresolved-thread walk, and the two acts
-//! the gate makes through `gh`, the Copilot request and the ready mark.
+//! timeline's arrival time, the unresolved-thread walk, and the gate's
+//! Copilot request, request removal and ready mark through `gh`.
 //! Every read answers a closed wire type or a refusal with its cause; a
 //! failed read is never a verdict, a count or an empty requirement.
 
@@ -771,15 +771,15 @@ pub(crate) fn unresolved_threads(gh: &Gh, repo: &str, pr: u64) -> Read<usize> {
             "graphql",
             "-f",
             THREADS_QUERY,
-            "-F",
+            "-f",
             &owner,
-            "-F",
+            "-f",
             &name,
             "-F",
             &number,
         ];
         if !cursor.is_empty() {
-            args.extend(["-F", after.as_str()]);
+            args.extend(["-f", after.as_str()]);
         }
         let bytes = gh.call(endpoint, &args)?.printed(endpoint)?;
         let reply: GraphReply<ThreadsData> =
@@ -833,6 +833,52 @@ pub(crate) fn request_review(gh: &Gh, repo: &str, pr: u64) -> Read<Acted> {
         }),
         acted => Ok(acted),
     }
+}
+
+/// GitHub exposes the standing Copilot request as a GraphQL Bot. The REST
+/// reviewer list hides it, and REST DELETE refuses its login. Use GitHub
+/// CLI's documented `--remove-reviewer @copilot` to clear only that request.
+pub(crate) fn remove_standing_request(gh: &Gh, repo: &str, pr: u64) -> Read<Option<Acted>> {
+    let endpoint = Endpoint::ReviewRequests;
+    let invalid = || Cause::ResponseInvalid(endpoint);
+    let (owner, name) = repo.split_once('/').ok_or_else(invalid)?;
+    let args = [
+        "api",
+        "graphql",
+        "-f",
+        "query=query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviewRequests(first: 100) { nodes { requestedReviewer { __typename ... on Bot { login } } } } } } }",
+        "-f",
+        &format!("owner={owner}"),
+        "-f",
+        &format!("name={name}"),
+        "-F",
+        &format!("number={pr}"),
+    ];
+    let bytes = gh.call(endpoint, &args)?.printed(endpoint)?;
+    let reply: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let requests = reply
+        .pointer("/data/repository/pullRequest/reviewRequests/nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    if !requests.iter().any(|request| {
+        let reviewer = &request["requestedReviewer"];
+        reviewer["__typename"] == "Bot" && reviewer["login"] == COPILOT_REVIEWER
+    }) {
+        return Ok(None);
+    }
+    gh.act(
+        Endpoint::RemoveReviewRequest,
+        &[
+            "pr",
+            "edit",
+            &pr.to_string(),
+            "--repo",
+            repo,
+            "--remove-reviewer",
+            "@copilot",
+        ],
+    )
+    .map(Some)
 }
 
 /// Mark an open draft ready for review: GitHub exposes the transition
