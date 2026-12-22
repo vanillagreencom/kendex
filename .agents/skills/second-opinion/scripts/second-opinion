@@ -1522,15 +1522,17 @@ target_available() { command_program "$(target_cmd "$1")" "$CWD"; }
 ROOM_ENV=""
 ROOM_NOTE=""
 ROOM_PACED=6
-# Only the stock Claude namespace can acquire a selected lane directory.
-CLAUDE_LANE_PICKED=false
+# Only stock Claude can acquire a lane directory or spend the inherited token.
+CLAUDE_LANE_PICK=""
 # Mirror agent-runtime launch::CLAUDE_OUTRANKING, as mailbox's stored-login
 # send does. These credentials and provider choices outrank a stored login.
 clear_claude_outranking() {
-  if ! unset -v CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY \
+  local -a names=(CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY \
     CLAUDE_CODE_USE_ANTHROPIC_AWS CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD CLAUDE_CODE_USE_MANTLE \
-    ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_PROFILE \
-    ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_BASE_URL; then
+    ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_PROFILE \
+    ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_BASE_URL)
+  [[ "$2" == token ]] || names+=(CLAUDE_CODE_OAUTH_TOKEN)
+  if ! unset -v "${names[@]}"; then
     echo "second-opinion: claude-stored-login-env phase=$1 action=clear-failed" >&2
     return 1
   fi
@@ -1607,7 +1609,7 @@ target_room() {
   out="$(
     cd -- "${PROJECT_ROOT:-.}" || exit 1
     if $lane && [[ "$account_var" == CLAUDE_CONFIG_DIR ]]; then
-      clear_claude_outranking picker || exit 1
+      clear_claude_outranking picker token || exit 1
     fi
     $cmd </dev/null
   )" || rc=$?
@@ -1624,12 +1626,14 @@ target_room() {
     ROOM_ENV="$ROOM_ENV$line"$'\n'
     shown="${shown:+$shown }$line"
   done <<<"$out"
-  if $lane && [[ "$out" != "$account_var="?* ]]; then
+  # The stock picker returns room with no launch prefix for its verified token.
+  if $lane && [[ "$account_var" == CLAUDE_CONFIG_DIR && "$rc" -eq 0 && -z "$out" && -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; then
+    CLAUDE_LANE_PICK=token
+  elif $lane && [[ "$out" != "$account_var="?* ]]; then
     skip_target "$t" "room check refused — lane account pick returned no $account_var directory"
     return 1
-  fi
-  if $lane && [[ "$account_var" == CLAUDE_CONFIG_DIR ]]; then
-    CLAUDE_LANE_PICKED=true
+  elif $lane && [[ "$account_var" == CLAUDE_CONFIG_DIR ]]; then
+    CLAUDE_LANE_PICK=directory
   fi
   if [[ "$rc" -eq "$ROOM_PACED" ]]; then
     ROOM_NOTE="→ room: $t runs paced by $from${shown:+; runs under $shown}"
@@ -3240,8 +3244,8 @@ run_target_cli() {
     while IFS= read -r assignment; do
       [[ -z "$assignment" ]] || export "${assignment?}"
     done <<<"$TARGET_CLI_ENV"
-    if $CLAUDE_LANE_PICKED && [[ $(stock_harness "$TARGET_CLI") == claude ]]; then
-      clear_claude_outranking reviewer || exit 1
+    if [[ -n "$CLAUDE_LANE_PICK" && $(stock_harness "$TARGET_CLI") == claude ]]; then
+      clear_claude_outranking reviewer "$CLAUDE_LANE_PICK" || exit 1
     fi
     run_with_timeout "$TIMEOUT" "$STDERR_TMP" $cmd < "$prompt_file"
   ) || rc=$?
