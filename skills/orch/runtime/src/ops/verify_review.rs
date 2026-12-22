@@ -1091,7 +1091,12 @@ impl Gate<'_> {
                 }
             }
             Unconfirmed::Resend => match eligible {
-                Some(eligible) => self.post_request(head, eligible),
+                Some(eligible) => {
+                    // A standing request can absorb another POST. Clearing it
+                    // is best effort so the POST keeps its existing fallback.
+                    let _ = review::remove_standing_request(&self.gh, &self.r.repo, self.r.pr);
+                    self.post_request(head, eligible)
+                }
                 None => Ok(head),
             },
             Unconfirmed::FellBack => {

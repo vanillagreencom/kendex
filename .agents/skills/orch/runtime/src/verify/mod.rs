@@ -590,6 +590,10 @@ pub(crate) enum Endpoint {
     ClassicProtection,
     /// `pulls/{number}/requested_reviewers`, POST: the Copilot request.
     RequestReview,
+    /// GraphQL `reviewRequests`, for a request still standing on the PR.
+    ReviewRequests,
+    /// `gh pr edit --remove-reviewer @copilot`: clear a standing request.
+    RemoveReviewRequest,
     /// `gh pr ready {number}`: the draft marked ready.
     Ready,
 }
@@ -618,6 +622,8 @@ impl Endpoint {
             Endpoint::Threads => "threads",
             Endpoint::ClassicProtection => "classic-protection",
             Endpoint::RequestReview => "request-review",
+            Endpoint::ReviewRequests => "review-requests",
+            Endpoint::RemoveReviewRequest => "remove-review-request",
             Endpoint::Ready => "ready",
         }
     }
@@ -625,7 +631,7 @@ impl Endpoint {
     /// The runner's operation word: the call's first argument.
     fn operation(self) -> &'static str {
         match self {
-            Endpoint::PullRequest | Endpoint::Ready => "pr",
+            Endpoint::PullRequest | Endpoint::RemoveReviewRequest | Endpoint::Ready => "pr",
             Endpoint::Visibility => "repo",
             Endpoint::CheckRuns
             | Endpoint::CheckSuites
@@ -645,6 +651,7 @@ impl Endpoint {
             | Endpoint::Timeline
             | Endpoint::Threads
             | Endpoint::ClassicProtection
+            | Endpoint::ReviewRequests
             | Endpoint::RequestReview => "api",
         }
     }
