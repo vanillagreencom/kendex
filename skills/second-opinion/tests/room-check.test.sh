@@ -170,14 +170,17 @@ while IFS='|' read -r reviewer current account_var model flag outcome context; d
     W_ENV+=("$(so_var "$reviewer" ROOM_CMD)=")
   fi
   if [[ "$reviewer" == claude ]]; then
-    for name in "${CLAUDE_OVERRIDE_NAMES[@]}"; do W_ENV+=("$name=fixture-override-sentinel"); done
+    for name in "${CLAUDE_OVERRIDE_NAMES[@]}"; do
+      [[ "$context" != empty || "$name" != CLAUDE_CODE_OAUTH_TOKEN ]] || continue
+      W_ENV+=("$name=fixture-override-sentinel")
+    done
   fi
   if [[ "$context" == readonly ]]; then
     printf 'readonly ANTHROPIC_API_KEY\n' >"$ROW/readonly-env"
     W_ENV+=("BASH_ENV=$ROW/readonly-env")
   fi
-  # Both stub processes record presence of names alone, never credential
-  # values. The picker also models its documented OAuth-token room path.
+  # Both stub processes record presence of names alone, never credential values.
+  # A directory pick must clear the inherited token at launch.
   cat >"$ROW/bin/override-names" <<SH
 #!$BASH
 for name in ${CLAUDE_OVERRIDE_NAMES[*]}; do
@@ -189,7 +192,7 @@ SH
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >>"$ROW/runtime-argv"
 "$ROW/bin/override-names" >"$ROW/picker-overrides"
-if [[ "$context" == empty || ( "$reviewer" == claude && -n "\${CLAUDE_CODE_OAUTH_TOKEN:-}" ) ]]; then exit 0; fi
+if [[ "$context" == empty || "$context" == outside ]]; then exit 0; fi
 printf '%s=%s\n' "$account_var" "$ROW/.picked-$reviewer"
 SH
   cat >"$ROW/bin/$reviewer" <<SH
@@ -227,10 +230,13 @@ SH
   if [[ "$context" == outside ]]; then expected_dir="" expected_basename=""; fi
   assert_eq "$(cat "$ROW/actual-account")" "$expected_dir" "$reviewer/$context: CLI uses its expected account directory"
   if [[ "$reviewer" == claude ]]; then
-    expected_overrides=""
-    if [[ "$context" == outside ]]; then expected_overrides="$(printf '%s\n' "${CLAUDE_OVERRIDE_NAMES[@]}")"; fi
-    assert_eq "$(cat "$ROW/picker-overrides")" "$expected_overrides" "$reviewer/$context: picker override names"
-    assert_eq "$(cat "$ROW/launch-overrides")" "$expected_overrides" "$reviewer/$context: launch override names"
+    picker_overrides=CLAUDE_CODE_OAUTH_TOKEN launch_overrides=""
+    if [[ "$context" == outside ]]; then
+      picker_overrides="$(printf '%s\n' "${CLAUDE_OVERRIDE_NAMES[@]}")"
+      launch_overrides="$picker_overrides"
+    fi
+    assert_eq "$(cat "$ROW/picker-overrides")" "$picker_overrides" "$reviewer/$context: picker override names"
+    assert_eq "$(cat "$ROW/launch-overrides")" "$launch_overrides" "$reviewer/$context: launch override names"
     expected_clear_count=2
     [[ "$context" != outside ]] || expected_clear_count=0
     assert_eq "$(grep -c 'claude-stored-login-env.*action=cleared' "$ROW/stderr" || :)" "$expected_clear_count" "$reviewer/$context: stored-login action recorded"
@@ -362,7 +368,7 @@ done <<<"$CLAUDE_ROWS"
 
 # Fleet's login-shell exports give the inherited token an account identity
 # even without a config directory or on-disk credentials for that login.
-# label|measured account|host verdict|headroom|host max|local max|excluded alias|claude:extra calls|picker stderr
+# label|measured account|host verdict|headroom|host max|local max|excluded alias|claude:extra calls|picker stderr|context
 TOKEN_UNJUDGED='unjudged harness=claude exit=1 cause=claude-oauth-token-room-unmeasured'
 TOKEN_ROWS="
 the inherited token's room reading launches Claude|firstclaude|room|10.5|95|90||1:0|
@@ -372,9 +378,11 @@ a host wall refuses above its ceiling even with a looser local ceiling|firstclau
 an unmeasured host reading refuses Claude|firstclaude|unmeasured|null|95|95||0:1|unmeasured harness=claude exit=5
 a different account's reading leaves the inherited token unjudged|secondclaude|room|50|95|95||0:1|$TOKEN_UNJUDGED
 the token alone leaves its room unjudged|-|-|-|-|95||0:1|$TOKEN_UNJUDGED
+a lane uses its seeded token|firstclaude|room|10.5|95|90||1:0||lane
+a lane refuses an unmatched inherited token|secondclaude|room|50|95|95||0:1|$TOKEN_UNJUDGED|lane
 "
 token_row=0
-while IFS='|' read -r label account verdict headroom host_max local_max excluded calls diagnostic; do
+while IFS='|' read -r label account verdict headroom host_max local_max excluded calls diagnostic context; do
   [[ -n "$label" ]] || continue
   token_row=$((token_row + 1))
   build "claude-token-$token_row" ps:none current:codex models:claude+codex+my-model count:1 \
@@ -383,11 +391,18 @@ while IFS='|' read -r label account verdict headroom host_max local_max excluded
   mkdir -p "$H/.firstclaude" "$H/.secondclaude" "$PROJ/.agents/skills"
   printf '[env]\nAGENT_RUNTIME_ACCOUNT_DIRS = "%s:%s"\n' "$H/.firstclaude" "$H/.secondclaude" > "$PROJ/kendex.settings.toml"
   ln -s "$SKILL_DIR/../agent-runtime" "$PROJ/.agents/skills/agent-runtime"
+  if [[ "$context" == lane ]]; then
+    mkdir -p "$PROJ/.git/lane-mail"
+    printf '%s\n' "$PROJ" > "$PROJ/.git/lane-mail/ken-1"
+    W_ENV+=("ANTHROPIC_API_KEY=fixture-override-sentinel")
+  fi
   mv "$ROW/bin/lane-claude" "$ROW/bin/claude-response"
   cat > "$ROW/bin/lane-claude" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
+: > "${0%/*}/claude-invoked"
 [[ "${CLAUDE_CODE_OAUTH_TOKEN:-}" == fixture-ambient-claude-login ]]
+[[ -z "${ANTHROPIC_API_KEY+x}" ]]
 exec "${0%/*}/claude-response"
 SH
   chmod +x "$ROW/bin/lane-claude"
@@ -403,6 +418,7 @@ SH
   fi
   got="$(run review)"
   assert_eq "${got%% *}:$(count claude):$(count extra)" "rc=0:$calls" "$label: review invokes the expected CLI"
+  assert_eq "$(test -f "$ROW/bin/claude-invoked" && printf 1 || printf 0)" "${calls%%:*}" "$label: Claude launch"
   assert_eq "$(sed -n 's/^agent-runtime: account-//p' "$ROW/stderr")" "$diagnostic" "$label: picker verdict"
 done <<<"$TOKEN_ROWS"
 
