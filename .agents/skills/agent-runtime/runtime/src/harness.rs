@@ -595,24 +595,18 @@ impl Harness {
         }
     }
 
-    /// The fallback context capacity for a model, in tokens. A session's
-    /// declared limit takes precedence. The fleet's Claude fallback table is
-    /// `CLAUDE_CONTEXT_CAPACITY`, walked in order on the lowercased model,
-    /// the first row that matches, the default for a model matching none:
-    /// an exact id first, so a model with a measured window is read at it,
-    /// then the family word anywhere in the model, so an alias or an
-    /// undeclared id of that family reads the family's budget. Codex,
-    /// Copilot and Pi declare no capacity here: each
-    /// names its window in its own session record, which the adapter reads.
-    /// A harness update re-reads this table beside the launch words.
+    /// The fallback context capacity in tokens, used when the session
+    /// declares no limit. Codex, Copilot and Pi report their windows in
+    /// their session records.
     pub fn context_capacity(self, model: &str) -> Option<u64> {
         match self {
             Harness::Claude => {
                 let model = model.to_ascii_lowercase();
+                let model = model.strip_suffix("[1m]").unwrap_or(&model);
                 Some(
                     CLAUDE_CONTEXT_CAPACITY
                         .iter()
-                        .find(|(row, _)| row.matches(&model))
+                        .find(|(row, _)| row.matches(model))
                         .map_or(CLAUDE_CONTEXT_DEFAULT, |(_, capacity)| *capacity),
                 )
             }
@@ -754,36 +748,45 @@ pub fn claude_model_id(word: &str, side: ModelWord<'_>) -> Option<String> {
     Some(model)
 }
 
-/// What a row of Claude Code's capacity table matches a lowercased model
-/// on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelMatch {
-    /// The whole model id.
-    Id(&'static str),
-    /// A family word anywhere in the model.
+    Alias(&'static str),
     Family(&'static str),
+    VersionAtLeast(&'static str, (u32, u32)),
 }
 
 impl ModelMatch {
     fn matches(self, model: &str) -> bool {
         match self {
-            ModelMatch::Id(id) => model == id,
+            ModelMatch::Alias(alias) => model == alias,
             ModelMatch::Family(word) => model.contains(word),
+            ModelMatch::VersionAtLeast(family, minimum) => {
+                let id = model.split_once("claude-").map_or(model, |(_, id)| id);
+                let Some(version) = id
+                    .strip_prefix(family)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                else {
+                    return false;
+                };
+                let version = version.split_once(['@', ':']).map_or(version, |(v, _)| v);
+                let mut parts = version.split('-');
+                let major = parts.next().and_then(|part| part.parse().ok());
+                let minor = parts.next().map_or(Some(0), |part| part.parse().ok());
+                major.zip(minor).is_some_and(|version| version >= minimum)
+            }
         }
     }
 }
 
-/// The fleet's fallback capacity per Claude model, in the order the walk reads
-/// them: the ids with a measured 1,000,000-token window before the family
-/// that would read them at 200,000.
-const CLAUDE_CONTEXT_CAPACITY: [(ModelMatch, u64); 7] = [
-    (ModelMatch::Id("claude-sonnet-5-5"), 1_000_000),
-    (ModelMatch::Id("claude-sonnet-5"), 1_000_000),
-    (ModelMatch::Id("claude-haiku-5-5"), 1_000_000),
+/// Native windows: https://code.claude.com/docs/en/model-config#extended-context
+/// The current `sonnet` alias defaults to Sonnet 5.6. Bare `haiku` uses the
+/// 200K fallback because it can select Haiku 4.5 outside the Anthropic API.
+const CLAUDE_CONTEXT_CAPACITY: [(ModelMatch, u64); 5] = [
+    (ModelMatch::Alias("sonnet"), 1_000_000),
+    (ModelMatch::VersionAtLeast("sonnet", (5, 0)), 1_000_000),
+    (ModelMatch::VersionAtLeast("haiku", (5, 5)), 1_000_000),
     (ModelMatch::Family("fable"), 1_000_000),
     (ModelMatch::Family("opus"), 1_000_000),
-    (ModelMatch::Family("sonnet"), 200_000),
-    (ModelMatch::Family("haiku"), 200_000),
 ];
 
 /// The fleet's fallback for a Claude model matching no row of the table.
@@ -1081,24 +1084,24 @@ mod tests {
         }
     }
 
-    /// The rows are the spellings orch records: a measured id, a family word
-    /// inside a full id or a class alias, a measured id with the `[1m]`
-    /// suffix (an alias, which an id matched by containment would read at the
-    /// measured figure), case ignored, the default for a model naming no
-    /// family, and `None` for every other harness.
     #[test]
-    fn the_declared_capacity_follows_the_model_id_then_its_family_and_only_claude_declares_one() {
+    fn claude_fallback_capacity_follows_model_family_and_version() {
         let rows = [
-            ("claude-fable-5-1", Some(1_000_000)),
+            ("claude-haiku-5-10", Some(1_000_000)),
+            ("claude-fable-5-2", Some(1_000_000)),
             ("Fable", Some(1_000_000)),
+            ("claude-opus-5-6", Some(1_000_000)),
+            ("claude-opus-5-5", Some(1_000_000)),
             ("opus[1m]", Some(1_000_000)),
-            ("claude-sonnet-5-5", Some(1_000_000)),
-            ("Claude-Sonnet-5-5", Some(1_000_000)),
+            ("claude-sonnet-5-6", Some(1_000_000)),
+            ("Claude-Sonnet-6-1", Some(1_000_000)),
+            ("us.anthropic.claude-sonnet-5-6", Some(1_000_000)),
             ("claude-sonnet-5", Some(1_000_000)),
-            ("sonnet", Some(200_000)),
+            ("sonnet", Some(1_000_000)),
             ("claude-sonnet-4-5", Some(200_000)),
-            ("claude-sonnet-5-5[1m]", Some(200_000)),
+            ("claude-sonnet-5-5[1m]", Some(1_000_000)),
             ("claude-haiku-5-5", Some(1_000_000)),
+            ("claude-haiku-5-4", Some(200_000)),
             ("claude-haiku-4-5", Some(200_000)),
             ("haiku", Some(200_000)),
             ("", Some(200_000)),
