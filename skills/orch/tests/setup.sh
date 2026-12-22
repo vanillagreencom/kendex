@@ -310,6 +310,15 @@ if [ -x "$READ_CACHE/bin/orch-runtime-$READ_KEY" ]; then
   pass 'releasing Cargo installs the moved key'
 else
   fail 'releasing Cargo installs the moved key' "$READ_KEY"
+  read_build="$READ_CACHE/build/orch-runtime/$READ_KEY"
+  for claim in "$read_build/.owner" "$read_build.lock"; do
+    target="$(readlink -- "$claim" 2>/dev/null)" || target='absent or unreadable'
+    printf '        %s: %s\n' "$claim" "$target"
+  done
+  for record in "$read_build.log" "$read_build.failed"; do
+    printf '        %s:\n' "$record"
+    sed 's/^/          /' "$record" 2>/dev/null || printf '          absent or unreadable\n'
+  done
 fi
 if [ "${1:-}" = held-reader ]; then
   exit "$((FAIL != 0))"
