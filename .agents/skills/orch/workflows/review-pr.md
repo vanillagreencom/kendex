@@ -190,11 +190,11 @@ STATE_READ="$(.agents/skills/orch/scripts/orch-runtime state get --item [ISSUE_I
    ```
 
    - `result.answer` `skip` sets `EXTERNAL_REVIEW_REQUESTED=false`, with `EXTERNAL_SKIP_REASON` `policy: skip`.
-   - A nonzero exit reports its keyed line and sets it false, with that line as `EXTERNAL_SKIP_REASON`.
-   - On `run`, continue.
+   - A nonzero exit sets `EXTERNAL_REVIEW_REQUESTED=false`, with the keyed diagnostic as `EXTERNAL_SKIP_REASON`.
+   - On `run`, go to step 2. Otherwise go to step 4.
 
-2. When `.agents/skills/second-opinion/scripts/second-opinion` is absent, report in one line that the chosen external review has no installed tool. Set `EXTERNAL_REVIEW_REQUESTED=false`, with `EXTERNAL_SKIP_REASON` `second-opinion not installed`, and continue.
-3. Detect the available targets:
+2. When `.agents/skills/second-opinion/scripts/second-opinion` is absent, set `EXTERNAL_REVIEW_REQUESTED=false` with `EXTERNAL_SKIP_REASON` `second-opinion not installed` and go to step 4. Otherwise go to step 3.
+3. Detect the available targets. Read stdout, stderr and the exit status:
 
    ```bash
    .agents/skills/second-opinion/scripts/second-opinion detect
@@ -202,8 +202,8 @@ STATE_READ="$(.agents/skills/orch/scripts/orch-runtime state get --item [ISSUE_I
 
    - A failure, `none` or empty output sets `EXTERNAL_REVIEW_REQUESTED=false`.
    - Anything else sets it `true`. The output signals availability only; the review runs without `--target`.
-   - On `none`, the error JSON's `candidates` carry a reason per target. Tell the user once, `External review skipped — [CANDIDATE_REASONS]. Fix: [FIX]`, where `[FIX]` is each reason's remedy in the second-opinion skill's references/error-handling.md.
-   - `EXTERNAL_SKIP_REASON` is `[CANDIDATE_REASONS]` on `none`, the error JSON's `error` or first stderr line on another failure, and `detect: no output` on empty output.
+   - On `none`, set `EXTERNAL_SKIP_REASON` to the error JSON's `candidates`, quoting each target and its full reason. Include those reasons and any underlying room-check diagnostic in the notice below. For remedies, read the second-opinion skill's `references/error-handling.md`.
+   - On another failure, use the error JSON's `error` or the first stderr line as `EXTERNAL_SKIP_REASON`. If neither exists, use the exit status. On empty stdout with a successful exit, use `detect: no output`.
 
 4. **Record the panel** on a fresh § 1 entry, before any spawn. Set `external` to `EXTERNAL_REVIEW_REQUESTED` and, when it is false, `external_skip` to `EXTERNAL_SKIP_REASON`. A `small` item's panel holds three reviewers at most, the external lane counted.
    1. The reason is tool output, so write the request to `[WORKTREE_PATH]/tmp/record-panel-[ISSUE_ID].json` with the harness file tool. Leave out `external_skip` when `external` is true:
@@ -217,6 +217,14 @@ STATE_READ="$(.agents/skills/orch/scripts/orch-runtime state get --item [ISSUE_I
       ```bash
       .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/record-panel-[ISSUE_ID].json
       ```
+
+**External review skip notice.** Use this step when `EXTERNAL_REVIEW_REQUESTED=false` and `EXTERNAL_SKIP_REASON` differs from `policy: skip`, or when § 2.2 resolves a failed review. In a mailbox lane, write the reason and supporting diagnostics verbatim to a notice file under `[WORKTREE_PATH]/tmp/`. Send it once by [Lane mail](../references/skill-rules.md#lane-mail) before requesting or arming the merge:
+
+```bash
+.agents/skills/mailbox/scripts/lane-mail notice --item [ISSUE_ID] --file [NOTICE_PATH]
+```
+
+Continue after the notice attempt. In a standalone review, report the same diagnostic in the review summary.
 
 ### 2.2 Launch And Delegate
 
@@ -342,9 +350,9 @@ mkdir -p [WORKTREE_PATH]/tmp
 
 The timestamped `[EXTERNAL_OUTPUT]` is `[WORKTREE_PATH]/tmp/review-external-[TIMESTAMP_FROM_PREVIOUS_COMMAND].json`.
 
-1. Run the exact command printed after `wait:`, and repeat it by its exit code (`second-opinion --help`) until it ends.
+1. When the launch prints `wait:`, run the exact command it names and repeat it by its exit code (`second-opinion --help`) until it ends.
 2. Handle other reviewer events in between.
-3. Then validate its artifact like a reviewer's, with `review_delegated_at` as the boundary. § 3.1's sweep also covers a silent finisher:
+3. Resolve a terminal nonzero launch or wait exit as failed before considering an artifact. Otherwise validate its artifact like a reviewer's, with `review_delegated_at` as the boundary. § 3.1's sweep also covers a silent finisher:
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime review-artifact --text check --file "$EXTERNAL_OUTPUT" --worktree [WORKTREE_PATH] --delegated-at [BOUND_REVIEW_DELEGATED_AT] --issue [ISSUE_ID]
@@ -353,8 +361,8 @@ The timestamped `[EXTERNAL_OUTPUT]` is `[WORKTREE_PATH]/tmp/review-external-[TIM
 - `ok == true`: append the path to `json_paths` (§ 3.1's write), carry its `repeats` to § 4, and keep `checked` for this panel's completion after the wait succeeds.
 - `reason == "valid_undermeasured"`: report its `measurement_failed` string, and `measurement_suppressed` when present, beside the path. Never present the external pass as clean.
 - `coverage == "degraded"`: report degraded coverage beside the path and keep any accepted findings. An empty degraded report is unread, not a clean pass.
-- `ok == false`, `moving_tree` included, or any nonzero exit: report the `reason`, and `detail` when present, and continue. External review is advisory. It never blocks and never stands in for a pass.
-- A detached run that already exited nonzero, or an artifact that does not validate, resolves at once as `external: failed — [REASON]` and leaves `OUTSTANDING`.
+- A terminal nonzero launch or wait exit, or an artifact check with `ok == false` or a nonzero exit, resolves the external review as `external: failed` and removes it from `OUTSTANDING`. Apply the same resolution when § 3.1's sweep finds a detached run already failed or finished without a valid artifact.
+- For that outcome, send the single [external review skip notice](#21-external-review-availability) before requesting or arming the merge. Quote the launch or wait diagnostic verbatim, including any candidate reasons and replayed worker cause. Include the artifact check's `reason` and `detail` verbatim when it supplies them, including `moving_tree`. Give the exit status if the tool prints no diagnostic. Send one notice for the outcome even when both the run and the artifact check failed. Continue with external review advisory.
 
 ## 3. Collect Results
 
