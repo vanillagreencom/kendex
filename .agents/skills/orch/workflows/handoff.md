@@ -48,9 +48,9 @@ Output: [Lane Output](../references/skill-rules.md#lane-output).
 **Skip if** `harness == codex-app`.
 
 1. Read `orch-env ORCH_LANE_PREFERENCE ""` for the program's default harness, model and effort. Select the model class and effort through [Model class](../references/skill-rules.md#model-class), and keep a model the brief names.
-2. Choose each item's account through the preference walk or the account judge, under [lane-launch.md](../references/lane-launch.md) § Lane directive step 3. The permission posture is `AGENT_RUNTIME_LAUNCH_PERMISSION` ([settings.md § Fleet lanes](../references/settings.md#fleet-lanes)), or a `permission` word in the request.
+2. Choose each item's account through the preference walk or the account judge under [oversee.md § Caller steps](oversee.md#caller-steps) step 3. The permission posture is `AGENT_RUNTIME_LAUNCH_PERMISSION` ([settings.md § Fleet lanes](../references/settings.md#fleet-lanes)), or a `permission` word in the request.
 3. Where `orch-runtime state exists --fleet` answers false, run `orch-runtime state init --fleet`.
-4. Compose each item's `launch-lane` request and start it under [lane-launch.md § Lane directive](../references/lane-launch.md#lane-directive) step 4. Use its detached `orch-runtime launch-job` route for provider-hosted requests. Fill that batch under the same pool and memory bounds.
+4. Compose each item's `launch-lane` request and start it under [oversee.md § Caller steps](oversee.md#caller-steps) step 4. Use its detached `orch-runtime launch-job` route for provider-hosted requests. Fill that batch under the same pool and memory bounds.
 5. Before returning, read each hosted job's `.exit` and result log. Follow the same step for retries and count the resulting outcomes in the handoff.
 
 A refresh lane is an item whose brief authorizes a project-scope `kendex refresh` or `kendex apply` in its lane. Its request takes `refresh: true` at its launch and at every relaunch. The lane's session-start drift notice then says those commands run there with the CLI's own `--lane-refresh`.

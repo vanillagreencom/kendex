@@ -6,7 +6,7 @@ Read the matching section when [lane-launch.md § Lane directive](lane-launch.md
 
 The account judge is `.agents/skills/orch/scripts/orch-runtime lane pick --fleet --harness [HARNESS] --native-model [MODEL]`; `--lane [CONFIG_DIR]` judges one named account. A request with `judge_account: true` checks its named account through the same judge. Like `--lane`, it judges an account the owner excludes on its room ([settings.md](settings.md) `AGENT_RUNTIME_ACCOUNT_EXCLUDE`). The two can still answer differently:
 
-- The launch charges the candidate on the projection; `--lane` does only with `--projected`, as [lane-launch.md § Lane directive](lane-launch.md#lane-directive) step 3 adds it.
+- The launch charges the candidate on the projection. The `--lane` flag does so only with `--projected`, as shown in [oversee.md § Caller steps](../workflows/oversee.md#caller-steps) step 3.
 - The launch judges on the host the request names, and the pick on the fleet's.
 - The launch leaves out the charge of the lane it replaces; the pick does only with `--replaces [ITEM_KEY]`.
 
@@ -112,7 +112,7 @@ A transition refusal exits 1 with `ok: false` and records nothing. Fix what the 
 - `launch-class-missed`: launch at `standard` or above.
 - `launch-model-missing`, `launch-effort-missing`: name the model and effort the account was judged on.
 - `permission-unrepresentable`: name a spelling the harness takes, or leave `permission` out to run the `AGENT_RUNTIME_LAUNCH_PERMISSION` posture.
-- `account-spent`, `account-walled`, `account-reserved`, `account-retired`, `account-unmeasured`, `account-excluded`, `account-unjudged`: read the answer as § No lane has room does. Then choose another account, never the same one, through [lane-launch.md § Lane directive](lane-launch.md#lane-directive) step 3.
+- `account-spent`, `account-walled`, `account-reserved`, `account-retired`, `account-unmeasured`, `account-excluded`, `account-unjudged`: read the answer as § No lane has room does. Then choose another account, never the same one, through [oversee.md § Caller steps](../workflows/oversee.md#caller-steps) step 3.
 - `cap-reached`: § Caps.
 
 ### A joined launch
@@ -126,7 +126,7 @@ A joined item the holder has not started goes back to the launch queue with one 
 1. The lane confirms by [mailbox notice](skill-rules.md#lane-mail) that no commit, active dev round or pull request of its holds the item's work.
 2. After the confirmation, the overseer writes `{"item": "[HOLDER_KEY]", "unjoin": "[ITEM_KEY]"}` and runs `orch-runtime admit --fleet --request [REQUEST_FILE]` ([lane-launch.md § Shared files](lane-launch.md#shared-files)).
 3. The runtime removes the item's carried row under the launch lock. It removes each path and `in_scope` entry the carrier and any remaining items no longer hold. It restores releases that the remaining hold still covers and no owner still lifts. It tells the holder's mailbox `unjoined item=[ITEM_KEY] holder=[HOLDER_KEY]`, followed by the holder's narrowed `Admitted paths:` line where its record renders one. A send that does not land refuses `unjoin-unsent` and writes nothing.
-4. Where [lane-launch.md § Lane directive](lane-launch.md#lane-directive) step 4 created the item's worktree for the joined launch, remove it: `.agents/skills/worktree/scripts/worktree remove [ITEM_KEY]`. That claim is unused, and its next dispatch's `worktree create` would otherwise exit 75 and skip the item. A refused removal names what holds the worktree: report it.
+4. Where [oversee.md § Caller steps](../workflows/oversee.md#caller-steps) step 4 created the item's worktree for the joined launch, remove it: `.agents/skills/worktree/scripts/worktree remove [ITEM_KEY]`. That claim is unused, and its next dispatch's `worktree create` would otherwise exit 75 and skip the item. A refused removal names what holds the worktree: report it.
 5. The queue's read no longer skips the item, so its next launch is judged as a first launch. The item can rejoin if that lane still carries every blocker and remains eligible.
 
 `admit-unjoin` refuses, writing nothing, with `cause`:
