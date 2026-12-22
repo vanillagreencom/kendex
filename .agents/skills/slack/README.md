@@ -109,7 +109,7 @@ Only `SLACK_OWNERS` steer. Anyone in the channel can read what the overseer post
 
 - [Parent pointers](schemas/journal.md#parent-pointers) define the thread context.
 - A failed file download does not hold back the message.
-- The relay replies once to an owner's message with no text and no file, or to a nonowner's direct message. Moving its journal aside allows that reply again. App and bot posts from nonowners receive no reply.
+- The relay replies once to an owner's message with no text and no file, or to a nonowner's direct message. App and bot posts from nonowners receive no reply.
 
 An :eyes: reaction means delivered; :white_check_mark: means read. These marks post no text. Refused marks retry on the next poll. Owner text reaches the overseer as plain text: Slack links, mentions, channel names and dates expand; emoji stay `:name:`. An owner's post through an app starts with `[Via <app name>]`, using the app or bot ID if Slack provides no name.
 

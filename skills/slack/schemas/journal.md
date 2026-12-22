@@ -30,6 +30,7 @@ What one checkout keeps under `tmp/slack/`. The journal holds identifiers and bo
 | `owner_ids` | Email address to Slack user id, one entry per owner |
 
 - Repeat setup and owner changes retain `bound_at`. Only a journal reset starts a new time.
+- Moving the journal aside allows the relay to repeat a once-only reply if it sees the same message again.
 - A relay whose `SLACK_OWNERS` differs from `owners` re-resolves the ids and rewrites the binding before it delivers anything more.
 - `listen --presentation-threads` returns each confirmed presentation in the configured channel by envelope id, with its stamp, presenter and Slack permalink. Jarvis matches the stamp and presenter to its mailbox receipt before using the link. The optional top-level `skipped` list records definite skips before posting. If an envelope appears in neither, the read supplies no outcome for it. Binding or journal read failures return a keyed refusal.
 - Direct asks use presentation receipts when the bound mailbox's installed compactor retains them. An older compactor keeps the pre-presentation direct Slack route until the mailbox package is upgraded.
