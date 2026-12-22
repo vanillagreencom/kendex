@@ -771,15 +771,15 @@ pub(crate) fn unresolved_threads(gh: &Gh, repo: &str, pr: u64) -> Read<usize> {
             "graphql",
             "-f",
             THREADS_QUERY,
-            "-F",
+            "-f",
             &owner,
-            "-F",
+            "-f",
             &name,
             "-F",
             &number,
         ];
         if !cursor.is_empty() {
-            args.extend(["-F", after.as_str()]);
+            args.extend(["-f", after.as_str()]);
         }
         let bytes = gh.call(endpoint, &args)?.printed(endpoint)?;
         let reply: GraphReply<ThreadsData> =
@@ -847,9 +847,9 @@ pub(crate) fn remove_standing_request(gh: &Gh, repo: &str, pr: u64) -> Read<Opti
         "graphql",
         "-f",
         "query=query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { reviewRequests(first: 100) { nodes { requestedReviewer { __typename ... on Bot { login } } } } } } }",
-        "-F",
+        "-f",
         &format!("owner={owner}"),
-        "-F",
+        "-f",
         &format!("name={name}"),
         "-F",
         &format!("number={pr}"),

@@ -5587,10 +5587,17 @@ fn a_request_whose_work_ended_with_no_review_is_sent_once_more_then_falls_back()
         );
         let bin = gh.dir.path().join("bin");
         fs::create_dir(&bin).unwrap();
+        let (owner, name) = REPO.split_once('/').unwrap();
         support::write_executable(
             &bin.join("gh"),
             format!(
                 r#"#!/bin/sh
+case "$*" in
+    "api graphql "*reviewRequests*|"api graphql "*reviewThreads*)
+        for field in "-f owner={owner}" "-f name={name}" "-F number={PR}"; do
+            case " $* " in *" $field "*) ;; *) exit 1 ;; esac
+        done ;;
+esac
 case "$*" in
     "pr edit "*)
         printf '%s\n' "$*" >> "$GH_FAKE_LOG"
