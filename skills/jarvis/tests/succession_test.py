@@ -242,14 +242,18 @@ class SuccessionContract(SessionContract):
         self.assertEqual(list((self.home / "state/archive").glob("handoff-*.md")), [])
 
     def test_usage_wall_hands_over_before_the_first_handoff(self):
-        alternative = self.plant_account("claude-b", 20)
         before = self.running()
         (self.home / "state/handoff.md").unlink()
-        answer, code = self.succeed(account_walled=True, usage_wall=before)
-        self.assertEqual((answer["state"], answer["account"], code), ("running", str(alternative), 0),
-                         self.stderr + self.diagnostics())
-        self.assertNotEqual(self.handed_over(before)["session_id"], before["session_id"])
-        self.assert_recovery_handoff(before)
+        # The first successor can also hit its limit before writing a handoff.
+        for name in ("claude-b", "claude-c"):
+            alternative = self.plant_account(name, 5)
+            answer, code = self.succeed(account_walled=True, usage_wall=before)
+            self.assertEqual((answer["state"], answer["account"], code), ("running", str(alternative), 0),
+                             self.stderr + self.diagnostics())
+            after = self.handed_over(before)
+            self.assertNotEqual(after["session_id"], before["session_id"])
+            self.assert_recovery_handoff(before)
+            before = after
 
     def assert_recovery_handoff(self, before):
         scripts = session_test.SKILLS / "jarvis/scripts"
@@ -280,6 +284,34 @@ class SuccessionContract(SessionContract):
                                  ("blocked", "record-unreadable", cause, 1), self.stderr)
                 self.assertEqual(self.controller()["session_id"], before["session_id"])
                 self.assertEqual(handoff.read_text() if handoff.exists() else None, contents)
+
+    def test_planned_succession_requires_more_than_the_note_from_a_failed_recovery(self):
+        alternative = self.plant_account("claude-b", 20)
+        before = self.running()
+        self.sign_out(alternative)
+        handoff = self.home / "state/handoff.md"
+        handoff.unlink()
+        answer, code = self.succeed(account_walled=True, usage_wall=before)
+        self.assertEqual((answer["state"], answer["reason"], code), ("failed", "handover-failed", 1), self.stderr)
+        contents = handoff.read_bytes()
+
+        answer, code = self.succeed()
+        self.assertEqual((answer["state"], answer["reason"], answer["detail"], code),
+                         ("blocked", "record-unreadable", "handoff-missing", 1), self.stderr)
+        self.assertEqual(self.controller()["session_id"], before["session_id"])
+        self.assertEqual(handoff.read_bytes(), contents)
+
+        # A progress write makes the handoff usable even without a checked checkpoint.
+        progress = subprocess.run([session_test.SKILLS / "jarvis/scripts/progress-log",
+                                   "--operation", "Read queue", "--result", "No new items in the queue",
+                                   "--decision", "Keep waiting", "--state-change", "none"],
+                                  cwd=self.home, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(progress.returncode, 0, progress.stderr)
+        body = handoff.read_bytes().partition(b"\n")[2]
+        answer, code = self.succeed()
+        self.assertEqual((answer["state"], answer["account"], code), ("running", str(self.account), 0), self.stderr)
+        self.assertNotEqual(self.handed_over(before)["session_id"], before["session_id"])
+        self.assertEqual(handoff.read_bytes().partition(b"\n\n")[2], body)
 
     def test_resume_distinguishes_failures_before_and_after_the_child_starts(self):
         with patch.dict(os.environ, self.env | {"JARVIS_BASH": self.env["JARVIS_TEST_BASH"]}, clear=True):
