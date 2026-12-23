@@ -59,9 +59,11 @@ harness-ci selects a workflow lane when a changed file reaches a command that la
 
 ### Lane file cut-over
 
-The first eligible major kendex release after at least one released minor of overlap is the hand-list removal date. A calendar date has yet to be scheduled. Until then, a reasonless claim keeps the legacy reader active and prints a warning. Reasoned exceptions stay supported.
+harness-ci supports hand-written lane claims and derived workflow lane selection. If a valid `.github/ci-lanes.conf` contains any claim without an inline `# reason: …`, the picker uses hand-written claims. If every claim has a reason, or the file is empty or absent, the picker can derive lane reach from the workflow. Reasoned claims add coverage for inputs the derived reader cannot see.
 
-In each consumer's cut-over:
+A hand-written list can skip a needed check if its lane's claims omit a changed input.
+
+If you choose derived workflow lane selection, follow these steps.
 
 1. Record the old and new line and path-claim counts for `.github/ci-lanes.conf`. Both counts must fall.
 2. Keep only claims for inputs derivation cannot see. Add `# reason: …` to each retained line and name the missing read.
