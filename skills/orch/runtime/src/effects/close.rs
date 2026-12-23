@@ -3047,7 +3047,13 @@ impl Close<'_> {
                 &[("item", self.item()), ("reason", "local")],
             ));
         }
-        match hosted::stop_sandbox(self.scripts, self.host, self.item(), true) {
+        match hosted::stop_sandbox(
+            self.scripts,
+            self.host,
+            self.item(),
+            true,
+            hosted::READ_BOUND,
+        ) {
             Ok(()) => Ok(()),
             Err(Asked::Failed(cause)) if cause.starts_with(hosted::BUSY) => Err(refused(
                 hosted::BUSY,
@@ -3422,21 +3428,7 @@ impl Close<'_> {
     /// stop that fails or answers without its line refuses with the record
     /// stopped, and only the confirmed line records parked.
     fn park_sandbox(&self, park: &ParkLane, notes: Vec<String>) -> Result<Closed> {
-        match hosted::stop_sandbox(self.scripts, self.host, self.item(), false) {
-            Ok(()) => {}
-            Err(Asked::Failed(cause)) if cause.starts_with(hosted::BUSY) => {
-                return Err(refused(
-                    hosted::BUSY,
-                    &[("item", self.item()), ("step", "stop-sandbox")],
-                ));
-            }
-            Err(Asked::Failed(cause) | Asked::Unknown(cause)) => {
-                return Err(refused(
-                    "park-failed",
-                    &[("item", self.item()), ("cause", &cause)],
-                ));
-            }
-        }
+        stop_for_park(self.scripts, self.host, self.item())?;
         let applied = super::lane_operation::apply_request(
             self.path,
             &Request::ParkLane(park.clone()),
@@ -3456,6 +3448,33 @@ impl Close<'_> {
     }
 }
 
+fn stop_for_park(scripts: &Path, host: &str, item: &str) -> Result<()> {
+    match hosted::stop_sandbox(scripts, host, item, false, hosted::CLOSE_BOUND) {
+        Ok(()) => Ok(()),
+        Err(Asked::Failed(cause)) if cause.starts_with(hosted::BUSY) => Err(refused(
+            hosted::BUSY,
+            &[("item", item), ("step", "stop-sandbox")],
+        )),
+        Err(Asked::Failed(cause)) if cause.starts_with(hosted::TEARDOWN_BUSY) => {
+            let detail = cause.trim_start_matches(hosted::TEARDOWN_BUSY).trim_start();
+            Err(refused(
+                hosted::TEARDOWN_BUSY,
+                &[("item", item), ("cause", detail)],
+            ))
+        }
+        Err(Asked::Failed(cause) | Asked::Unknown(cause)) => Err(refused(
+            "park-failed",
+            &[
+                ("item", item),
+                ("session", "ended"),
+                ("status", "stopped"),
+                ("park", "owed"),
+                ("cause", &cause),
+            ],
+        )),
+    }
+}
+
 /// The cause word a refusal carries, for a note that names it.
 fn cause_word(error: &Error) -> String {
     let text = error.to_string();
@@ -3463,4 +3482,33 @@ fn cause_word(error: &Error) -> String {
         .find_map(|w| w.strip_prefix("cause="))
         .unwrap_or_else(|| error.key())
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hosted, stop_for_park};
+    use crate::provider::Failure;
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::Path;
+    use std::process::{ExitStatus, Output};
+    use std::time::Duration;
+
+    #[test]
+    fn park_stop_allows_a_provider_answer_after_the_read_bound() {
+        hosted::NEXT_PROVIDER_CALL.set(Some(|host, args, _, bound, _| {
+            assert_eq!(host, "fleet");
+            assert_eq!(args, ["stop-sandbox", "--item", "KEN-1"]);
+            if Duration::from_secs(121) > bound {
+                return Err(Failure::Unanswered("fixture deadline elapsed".to_owned()));
+            }
+            assert_eq!(bound, Duration::from_secs(900));
+            Ok(Output {
+                status: ExitStatus::from_raw(0),
+                stdout: b"sandbox-stopped item=KEN-1\n".to_vec(),
+                stderr: Vec::new(),
+            })
+        }));
+        stop_for_park(Path::new("."), "fleet", "KEN-1").unwrap();
+        assert!(hosted::NEXT_PROVIDER_CALL.take().is_none());
+    }
 }

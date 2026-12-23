@@ -7727,40 +7727,63 @@ fn a_stopped_record_owing_a_park_is_asked_it_each_pass_and_each_new_result_told_
             "state": state, "headRefOid": "h2", "headRefName": "ken-1", "autoMergeRequest": null,
             "mergeStateStatus": "CLEAN", "isInMergeQueue": false, "mergeQueueEntry": null}}}}}})
     };
+    let busy = json!({"exit": 75, "stderr": "lane-host-fixture: checking sandbox\nlane-host-fixture: teardown-busy item=KEN-1 holder_pid=123 holder_verb=stop-sandbox\n"});
     let refused = json!({"exit": 3, "stderr": "lane-host-fixture: sandbox-stopping item=KEN-1\nlane-host-fixture: sandbox-stop-refused item=KEN-1 fix=retry-park\n"});
     world.plant_host(&[
-        ("stop-sandbox --item KEN-1#1", refused.clone()),
-        ("stop-sandbox --item KEN-1#2", refused),
+        ("stop-sandbox --item KEN-1#1", busy.clone()),
+        ("stop-sandbox --item KEN-1#2", busy),
+        ("stop-sandbox --item KEN-1#3", refused.clone()),
+        ("stop-sandbox --item KEN-1#4", refused),
         (
-            "stop-sandbox --item KEN-1#3",
+            "stop-sandbox --item KEN-1#5",
             ok("sandbox-stopped item=KEN-1\n"),
         ),
     ]);
+    let assert_owed = || {
+        let lane = &fleet.read().lanes[0];
+        assert_eq!(lane.status, state::LaneStatus::Stopped);
+        assert_eq!(lane.extra.get(state::PARK_OWED), lanes[0].get("park_owed"));
+    };
     world.plant_gh(pull("OPEN"));
     let first = driver.pass(&state);
     assert_eq!(
         told(&first),
         vec![
-            "EVENT park-owed KEN-1 result=park-failed cause=exit=3 lane-host-fixture: sandbox-stop-refused item=KEN-1 fix=retry-park"
+            "EVENT park-owed KEN-1 result=teardown-busy cause=exit=75 lane-host-fixture: teardown-busy item=KEN-1 holder_pid=123 holder_verb=stop-sandbox"
         ],
         "{:?}",
         first.failed
     );
     assert_eq!(stops("KEN-1"), 1);
+    assert_owed();
     let again = driver.pass(&state);
     assert!(told(&again).is_empty(), "{:?}", lines(&again));
     assert_eq!(stops("KEN-1"), 2);
+    assert_owed();
+    let failed = driver.pass(&state);
+    assert_eq!(
+        told(&failed),
+        vec![
+            "EVENT park-owed KEN-1 result=park-failed session=ended status=stopped park=owed cause=exit=3 lane-host-fixture: sandbox-stop-refused item=KEN-1 fix=retry-park"
+        ]
+    );
+    assert_eq!(stops("KEN-1"), 3);
+    assert_owed();
+    let again = driver.pass(&state);
+    assert!(told(&again).is_empty(), "{:?}", lines(&again));
+    assert_eq!(stops("KEN-1"), 4);
+    assert_owed();
     world.plant_gh(pull("MERGED"));
     let merged = driver.pass(&state);
     assert_eq!(
         told(&merged),
         vec!["EVENT park-owed KEN-1 result=park-refused reason=pr-not-open pr=1400 state=MERGED"]
     );
-    assert_eq!(stops("KEN-1"), 2, "a refused park stops nothing");
+    assert_eq!(stops("KEN-1"), 4, "a refused park stops nothing");
     world.plant_gh(pull("OPEN"));
     let parked = driver.pass(&state);
     assert_eq!(told(&parked), vec!["EVENT park-owed KEN-1 result=parked"]);
-    assert_eq!(stops("KEN-1"), 3);
+    assert_eq!(stops("KEN-1"), 5);
     assert_eq!(
         fleet.read().lanes[0].status,
         state::LaneStatus::Parked,
@@ -7774,7 +7797,7 @@ fn a_stopped_record_owing_a_park_is_asked_it_each_pass_and_each_new_result_told_
     let quiet = driver.pass(&fleet.read());
     assert!(told(&quiet).is_empty(), "{:?}", lines(&quiet));
     assert_eq!(driver.baseline.get(hosted::PARK_OWED_ROW, "KEN-1"), None);
-    assert_eq!(stops("KEN-1"), 3);
+    assert_eq!(stops("KEN-1"), 5);
     for item in ["KEN-2", "KEN-3"] {
         assert_eq!(
             (stops(item), closes(&fleet, item)),

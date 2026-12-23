@@ -69,9 +69,9 @@ The close judges a park before it signals anything, and refuses one that fails a
 
 ### What a park records
 
-The park ends the lane's harness through its provider, then stops its sandbox; the reply's `result.word` reads `parked`. A hold keeps the item's state and work.
+The park ends the lane's harness through its provider, then stops its sandbox. The provider has 900 seconds to archive the lane's records and stop the sandbox. On confirmation, the reply's `result.word` reads `parked`. A hold keeps the item's state and work.
 
-A failed sandbox stop leaves the record `stopped` with the park owed. The kept sandbox alone holds no worker place.
+A failed sandbox stop reports `park-failed session=ended status=stopped park=owed`. The kept sandbox alone holds no worker place.
 
 - The watch asks for an owed park each pass and reports `park-owed [ITEM] result=` once per distinct result ([oversee-events.md § `park-owed`](oversee-events.md#park-owed)).
 - A confirmed park, relaunch or close clears it.
@@ -81,12 +81,14 @@ The `result` reads:
 | `result` | Meaning |
 |---|---|
 | `parked` | The park completed: the record reads `parked`. |
+| `teardown-busy` | The provider reports another operation holds the sandbox's teardown lock. The park remains owed. |
 | A refusal key with its fields, such as `park-refused reason=attention pr= kinds=` | The close refused the park, or its effect failed or stood open, naming its key or cause. |
 | `deferred` | The tracker's quota hold refused the verdict the close needs. |
 | `refused path=[PATH]` | The provider refused its close, naming the checkout it kept (`unknown` without one). |
 | `unanswered [CAUSE]` | The close gave no answer and may have acted. |
 
-- After a refusal key, the watch asks again next pass. Answer the cause as § The judge says.
+- After `teardown-busy`, the watch asks again next pass without reporting a failed park. Providers without the teardown lock may receive overlapping requests.
+- After another refusal key, the watch asks again next pass. Answer the cause as § The judge says.
 - After `deferred`, nothing closed; the watch asks again once the hold ends.
 - After `unanswered`, the watch leaves the lane to the operator. Read the lane's record and intents before acting.
 
