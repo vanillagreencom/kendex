@@ -808,22 +808,17 @@ fn complete_review(
         report["finding_count"] = json!(count);
         return Ok(report);
     }
-    let worktree = doc
-        .get("worktree")
-        .and_then(Value::as_str)
-        .map_or(Path::new("."), Path::new);
     let records = batch.get("records").and_then(Value::as_array);
     for report in assignments
         .iter()
         .filter(|assignment| assignment.checked.is_none())
         .filter_map(|assignment| assignment.path.as_deref())
     {
-        let assigned = crate::archive::resolve(report);
         let cited = records
             .into_iter()
             .flatten()
             .filter_map(|finding| finding.pointer("/source/artifact").and_then(Value::as_str))
-            .any(|artifact| crate::archive::resolve(&worktree.join(artifact)) == assigned);
+            .any(|artifact| !artifact.is_empty() && report.ends_with(artifact));
         if cited {
             return Err(agent_runtime::Error::refused(
                 "review-assignment-unchecked",

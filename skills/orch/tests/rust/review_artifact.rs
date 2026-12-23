@@ -2036,7 +2036,7 @@ fn checked_reports_complete_their_original_round_without_rereading_the_artifact(
         isolated()
             .arg("--state-dir")
             .arg(&state)
-            .current_dir(&w.wt)
+            .current_dir(&w.root)
             .args(args)
             .output()
             .unwrap()
@@ -2054,14 +2054,7 @@ fn checked_reports_complete_their_original_round_without_rereading_the_artifact(
         serde_json::from_slice::<Value>(&fs::read(support::item_record(&state, issue)).unwrap())
             .unwrap()
     };
-    let init = run(&[
-        "state",
-        "init",
-        "--item",
-        issue,
-        "--worktree",
-        w.wt.to_str().unwrap(),
-    ]);
+    let init = run(&["state", "init", "--item", issue]);
     assert!(init.status.success(), "{}", stderr(&init));
     let begin = || {
         let out = op(&json!({"op":"begin-round","kind":"review"}));
