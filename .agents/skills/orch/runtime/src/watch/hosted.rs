@@ -2142,15 +2142,17 @@ fn call(
     key: &str,
 ) -> Result<std::process::Output, Asked> {
     use crate::provider::Failure;
-    let out =
-        crate::provider::call(host, args, None, bound, TAG).map_err(|failure| match failure {
-            Failure::Busy { .. } => Asked::Failed(failure.to_string()),
-            Failure::Unanswered(cause) => Asked::Unknown(format!("{key}-unanswered cause={cause}")),
-            Failure::Refused { .. }
-            | Failure::Invalid(_)
-            | Failure::Exit { .. }
-            | Failure::NotStarted(_) => Asked::Failed(format!("{key}-failed cause={failure}")),
-        })?;
+    let dispatch = crate::provider::call;
+    #[cfg(test)]
+    let dispatch = NEXT_PROVIDER_CALL.take().unwrap_or(dispatch);
+    let out = dispatch(host, args, None, bound, TAG).map_err(|failure| match failure {
+        Failure::Busy { .. } => Asked::Failed(failure.to_string()),
+        Failure::Unanswered(cause) => Asked::Unknown(format!("{key}-unanswered cause={cause}")),
+        Failure::Refused { .. }
+        | Failure::Invalid(_)
+        | Failure::Exit { .. }
+        | Failure::NotStarted(_) => Asked::Failed(format!("{key}-failed cause={failure}")),
+    })?;
     if out.status.code().is_none_or(|code| code >= 128) {
         return Err(Asked::Unknown(format!(
             "{key}-unanswered {}",
@@ -2158,6 +2160,21 @@ fn call(
         )));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+type ProviderCall = fn(
+    &str,
+    &[&str],
+    Option<&[u8]>,
+    Duration,
+    &'static str,
+) -> Result<std::process::Output, crate::provider::Failure>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NEXT_PROVIDER_CALL: std::cell::Cell<Option<ProviderCall>> =
+        const { std::cell::Cell::new(None) };
 }
 
 // --- the one close ------------------------------------------------------------

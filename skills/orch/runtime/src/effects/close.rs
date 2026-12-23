@@ -14,7 +14,6 @@
 use agent_runtime::record::{Document, Locking};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -3437,9 +3436,7 @@ impl Close<'_> {
     /// stop that fails or answers without its line refuses with the record
     /// stopped, and only the confirmed line records parked.
     fn park_sandbox(&self, park: &ParkLane, notes: Vec<String>) -> Result<Closed> {
-        stop_for_park(self.item(), |bound| {
-            hosted::stop_sandbox(self.scripts, self.host, self.item(), false, bound)
-        })?;
+        stop_for_park(self.scripts, self.host, self.item())?;
         let applied = super::lane_operation::apply_request(
             self.path,
             &Request::ParkLane(park.clone()),
@@ -3459,11 +3456,8 @@ impl Close<'_> {
     }
 }
 
-fn stop_for_park(
-    item: &str,
-    stop: impl FnOnce(Duration) -> std::result::Result<(), SandboxStopError>,
-) -> Result<()> {
-    match stop(hosted::CLOSE_BOUND) {
+fn stop_for_park(scripts: &Path, host: &str, item: &str) -> Result<()> {
+    match hosted::stop_sandbox(scripts, host, item, false, hosted::CLOSE_BOUND) {
         Ok(()) => Ok(()),
         Err(SandboxStopError::TeardownBusy(cause)) => Err(refused(
             hosted::TEARDOWN_BUSY,
@@ -3499,20 +3493,29 @@ fn cause_word(error: &Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{hosted, stop_for_park};
+    use crate::provider::Failure;
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::Path;
+    use std::process::{ExitStatus, Output};
+    use std::time::Duration;
 
     #[test]
     fn park_stop_allows_a_provider_answer_after_the_read_bound() {
-        let reply_after = Duration::from_secs(121);
-        stop_for_park("KEN-1", |bound| {
-            if reply_after > bound {
-                return Err(SandboxStopError::Asked(Asked::Unknown(
-                    "stop-sandbox-unanswered".to_owned(),
-                )));
+        hosted::NEXT_PROVIDER_CALL.set(Some(|host, args, _, bound, _| {
+            assert_eq!(host, "fleet");
+            assert_eq!(args, ["stop-sandbox", "--item", "KEN-1"]);
+            if Duration::from_secs(121) > bound {
+                return Err(Failure::Unanswered("fixture deadline elapsed".to_owned()));
             }
             assert_eq!(bound, Duration::from_secs(900));
-            Ok(())
-        })
-        .unwrap();
+            Ok(Output {
+                status: ExitStatus::from_raw(0),
+                stdout: b"sandbox-stopped item=KEN-1\n".to_vec(),
+                stderr: Vec::new(),
+            })
+        }));
+        stop_for_park(Path::new("."), "fleet", "KEN-1").unwrap();
+        assert!(hosted::NEXT_PROVIDER_CALL.take().is_none());
     }
 }

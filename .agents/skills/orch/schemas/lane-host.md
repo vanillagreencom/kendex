@@ -72,10 +72,11 @@ Exit statuses:
 The recorded cause:
 
 - A failed `capabilities`, `create`, `wait`, `start`, `admit`, `cat`, `touch`, `put`, `status`, `ownership`, `capture`, `send`, `list`, `close`, `stop`, `stop-sandbox`, `validate` or `viewer-prefix` records one stderr line as its cause: the last line carrying a `fix=` field, else the first non-blank line, else `stderr=empty`.
+- A `stop-sandbox` refusal with `teardown-busy` records that line instead of using the general stderr rule. This exception does not apply to `--check`.
 - A `create` that exits `75` without `state=preparing` records `item-owned exit=75` and no stderr line, unless its stderr holds `lane-host-ssh: ownership-busy`, the ssh provider's lock: that create records `host-create-busy create exit=75` and its cause line.
 - An `ownership` refusal records the verb, exit status and the selected stderr line. A named foreign reply uses its answer line when stderr is empty. Exit `2` and an exit `75` without the named foreign answer are unread results.
 - A `close` that exits `3` or returns one of the named Fleet exit-`75` refusals uses the same stderr selection for its `cause`. The cause keeps at most 2048 UTF-8 bytes. A longer line keeps its beginning and end with ` … ` between them.
-- Print any notice before a `fix=` refusal; a refusal without `fix=` that follows other stderr output is not recorded.
+- Under the general rule, print any notice before a `fix=` refusal; a refusal without `fix=` that follows other stderr output is not recorded.
 - A `create` that answers, exit `0` or an accepted preparation, keeps its stderr in the launch observation's `create_stderr`, whatever later step of the launch fails. Each line is trimmed and blank lines are dropped, with no line parsed. Over 20 lines, it keeps the first 10 and the last 10, and `create_stderr_elided` counts the lines between.
 
 The runtime reads a status of `128` or more, or no answer within its bound, as a call that may have acted. A launch that meets one on `create`, `wait` or `start` stays held at that step until a close supersedes it.
@@ -172,7 +173,8 @@ Each verb, its arguments, and its answer:
   - `--if-unstarted` requires the instance and generation from `ownership` and no admitted start. Under the same teardown lock the provider checks the proof, runs any requested preservation check, and releases the sandbox. On a changed proof it exits `75` with `close-proof-changed item=ID expected=P found=P2|none started=yes|no|unknown fix=lane-host-daytona ownership --item ID`. On a Fleet preservation refusal it exits `75` with `close-preserve-failed item=ID cause=C fix=REPAIR`. Either refusal keeps the sandbox.
 - `stop-sandbox --item ID` or `stop-sandbox --check --item ID`.
   - Stops the sandbox's compute and keeps its disk whole: worktree, harness session store, mailbox and `tmp`.
-  - Print exactly `sandbox-stopped item=ID`.
+  - Print exactly `sandbox-stopped item=ID`, including when the sandbox is already down.
+  - A provider with a teardown lock can refuse a stop at once if a stop, close or create already holds the item's lock. This request stops nothing. Exit nonzero and print `teardown-busy` on stderr, after any provider prefix, naming the holder's PID and verb. This reply is optional; providers without it remain valid.
   - `--check` changes nothing and prints `sandbox-stoppable item=ID` where the provider implements `stop-sandbox` and `start` for the item; a provider without the pair exits `2`.
   - A park ends a running harness before it stops compute.
 - `start --item ID`.
