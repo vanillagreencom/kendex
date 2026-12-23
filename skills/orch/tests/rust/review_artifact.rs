@@ -2036,7 +2036,7 @@ fn checked_reports_complete_their_original_round_without_rereading_the_artifact(
         isolated()
             .arg("--state-dir")
             .arg(&state)
-            .current_dir(&w.wt)
+            .current_dir(&w.root)
             .args(args)
             .output()
             .unwrap()
@@ -2155,14 +2155,33 @@ fn checked_reports_complete_their_original_round_without_rereading_the_artifact(
     let replacement = check(&path)["checked"].clone();
     assert_ne!(replacement["identity"], checked["identity"]);
     assert_eq!(replacement["finding_count"], 0);
-    let missing = json!({"agent":"reviewer-error","path":null,"checked":null});
+    let missing = json!({"agent":"reviewer-error",
+        "path":w.wt.join("tmp/review-reviewer-error-unread.json"),"checked":null});
     let accepted = json!({"agent":agent,"path":path,"checked":checked});
+    let source = path.strip_prefix(&w.wt).unwrap();
     let occurrence = json!({"kind":"review","location":BLK,"priority":3,
-        "source":{"round_id":positive,"artifact":path,"array":"blockers","index":0,
-                  "identity":["artifact",path,"blockers",0]}});
+        "source":{"round_id":positive,"artifact":source,"array":"blockers","index":0,
+                  "identity":["artifact",source,"blockers",0]}});
     let second_assignment = json!({"agent":second_agent,"path":second_path,"checked":second});
     let complete = json!({"op":"record-round","step":"completed","round_id":positive,
-        "batch":{"records":[occurrence]},"assignments":[missing,accepted,accepted,second_assignment]});
+        "batch":{"records":[occurrence]},"assignments":[missing,accepted,second_assignment]});
+    let mut unchecked = complete.clone();
+    unchecked["assignments"][1]["checked"] = Value::Null;
+    let out = op(&unchecked);
+    assert!(
+        !out.status.success(),
+        "unchecked report's findings were saved"
+    );
+    let refusal = &support::reply(&out)["refusal"];
+    assert_eq!(refusal["key"], "review-assignment-unchecked");
+    assert!(
+        refusal["fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["path", path]))
+    );
+    assert_eq!(read(), before);
+
     let mut unassigned = complete.clone();
     unassigned["assignments"][1]["path"] = json!(clean_path);
     assert!(!op(&unassigned).status.success());
@@ -2174,7 +2193,14 @@ fn checked_reports_complete_their_original_round_without_rereading_the_artifact(
     assert_eq!(saved["stages"][0]["round_id"], positive);
     assert_eq!(saved["stages"][0]["review_completion"]["finding_count"], 3);
 
-    assert!(op(&complete).status.success());
+    let mut replay = complete.clone();
+    replay["assignments"].as_array_mut().unwrap().push(accepted);
+    assert!(op(&replay).status.success());
+    let out = op(&unchecked);
+    assert_eq!(
+        support::reply(&out)["refusal"]["key"],
+        "review-completion-conflict"
+    );
     let mut conflict = complete;
     conflict["assignments"] =
         json!([missing, {"agent":agent,"path":path,"checked":replacement}, second_assignment]);
