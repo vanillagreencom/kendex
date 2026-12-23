@@ -43,8 +43,13 @@ function startScratchServer(env: NodeJS.ProcessEnv = process.env): TmuxWorld {
 	const name = `pi-agents-tmux-control-${process.pid}`;
 	const started = spawnSync("tmux", ["-L", name, "-f", "/dev/null", "new-session", "-d", "-s", "launching", "sh", "-c", `while kill -0 ${process.pid} 2>/dev/null; do sleep 5; done`], { encoding: "utf8", env });
 	assert.equal(started.status, 0, `scratch tmux server: ${started.stderr}`);
-	const [TMUX, TMUX_PANE] = spawnSync("tmux", ["-L", name, "display-message", "-p", "#{socket_path},#{pid},#{session_id}\t#{pane_id}"], { encoding: "utf8", env }).stdout.trim().split("\t");
-	return worldFromEnv(TMUX!.replace(",$", ","), TMUX_PANE!);
+	const identity = spawnSync("tmux", ["-u", "-L", name, "display-message", "-p", "#{socket_path},#{pid},#{session_id}\t#{pane_id}"], { encoding: "utf8", env });
+	const [TMUX, TMUX_PANE] = identity.stdout?.trim().split("\t") ?? [];
+	if (identity.status !== 0 || !TMUX || !TMUX_PANE) {
+		spawnSync("tmux", ["-L", name, "kill-server"], { stdio: "ignore", env });
+		assert.fail("scratch tmux identity did not return both TMUX and TMUX_PANE");
+	}
+	return worldFromEnv(TMUX.replace(",$", ","), TMUX_PANE);
 }
 
 const launchCases = ["started", "split failed", "launcher killed", "incomplete handover", "missing handover"] as const;
