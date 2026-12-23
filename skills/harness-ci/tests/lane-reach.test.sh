@@ -902,6 +902,22 @@ git -C "$repo" checkout -qb fixture-runner-render-no-claim fixture-runner-render
 sed -n '/^inventory /p' "$repo/.github/ci-lanes.conf" >"$SANDBOX/inventory-claim"
 mv "$SANDBOX/inventory-claim" "$repo/.github/ci-lanes.conf"
 git -C "$repo" commit -qam 'the fallback runner has no web claim'
+git -C "$repo" checkout -qb fixture-runner-render-temp-undeclared fixture-runner-render
+runner_scratch='      - run: |\n          mkdir -p "$RUNNER_TEMP/bin"\n'
+edit_workflow "$runner_prep" '' "$runner_read" "$runner_read$runner_scratch"
+git -C "$repo" commit -qam 'the web check uses the runner scratch directory'
+git -C "$repo" checkout -qb fixture-runner-render-temp-fresh
+printf 'HARNESS_CI_FRESH_RUNNER_VARS = "CI_RUNNER_8V"\n' >>"$repo/kendex.settings.toml"
+git -C "$repo" commit -qam 'declare the fallback runner fresh on the base'
+git -C "$repo" checkout -qb fixture-runner-render-temp-tail
+edit_workflow "$runner_scratch" "$runner_scratch"'          cat ./.github/agents/auditor.agent.md\n'
+git -C "$repo" commit -qam 'the scratch command precedes a checkout read in the same step'
+git -C "$repo" checkout -qb fixture-runner-render-temp-unsupported fixture-runner-render-temp-fresh
+edit_workflow "$runner_fallback" "${runner_fallback/ubuntu-latest/macos-latest}"
+git -C "$repo" commit -qam 'an unsupported fallback label cannot prove a fresh Ubuntu runner'
+git -C "$repo" checkout -qb fixture-runner-render-fresh-condition fixture-runner-render
+printf 'HARNESS_CI_FRESH_RUNNER_VARS = "CI_RUNNER_8V"\n' >>"$repo/kendex.settings.toml"
+git -C "$repo" commit -qam 'a fresh-runner declaration does not evaluate the disk cleanup condition'
 
 while IFS='|' read -r variant old new; do
   git -C "$repo" checkout -qb "fixture-$variant" "$literal_job_base"
@@ -911,7 +927,7 @@ while IFS='|' read -r variant old new; do
       printf '%s\n' 'web tools/ci.config # reason: the web check reads its protected setting' \
         >"$repo/.github/ci-lanes.conf"
       if [ "$variant" = literal-runner-fixed-after-pnpm ]; then
-        # Reach the pnpm refusal despite the claim for the later fixed script.
+        # Reach the pnpm refusal before the reader can rule out the later script.
         printf 'HARNESS_CI_FRESH_RUNNER_VARS = "CI_RUNNER_2V"\n' >>"$repo/kendex.settings.toml"
       fi ;;
     literal-runner-script-args)
@@ -2533,7 +2549,10 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     web-site-proved-*) base="$(git -C "$repo" rev-parse fixture-web-site-proved)" ;;
     web-site-render-*) base="$(git -C "$repo" rev-parse fixture-web-site-render-gate)" ;;
     web-site-upstream|web-site-setup-*|npm-fresh-*) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
-    runner-render-shell|runner-render-no-claim) base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
+    runner-render-shell|runner-render-no-claim|runner-render-fresh-condition|\
+    runner-render-temp-undeclared|runner-render-temp-unsupported|runner-render-temp-tail)
+      base="$(git -C "$repo" rev-parse "fixture-$label")" ;;
+    runner-render-temp-fresh-*) base="$(git -C "$repo" rev-parse fixture-runner-render-temp-fresh)" ;;
     runner-render-shape-*)
       base="$(git -C "$repo" rev-parse fixture-runner-render-shape)" ;;
     runner-render-*) base="$(git -C "$repo" rev-parse fixture-runner-render)" ;;
@@ -2936,7 +2955,7 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     pnpm-proof-boot-mismatch|pnpm-proof-peer-unresolved)
       refused_jobs='job=web cause=pnpm-config-unread' ;;
     web-site-upstream)
-      refused_jobs='job=build cause=pnpm-config-unread,job=guards cause=opaque-runner,job=lint-typecheck cause=pnpm-config-unread,job=test cause=pnpm-config-unread' ;;
+      refused_jobs='job=build cause=pnpm-config-unread,job=guards cause=opaque-step-env,job=lint-typecheck cause=pnpm-config-unread,job=test cause=pnpm-config-unread' ;;
     web-site-setup-undeclared|web-site-setup-other-runner|web-site-setup-quoted-runner|web-site-setup-unrelated-runner)
       refused_jobs='job=lint-typecheck cause=opaque-runner' ;;
     npm-fresh-undeclared) refused_jobs='job=web cause=opaque-runner' ;;
@@ -2946,8 +2965,11 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-matrix-computed) refused_jobs='job=web cause=opaque-matrix' ;;
     literal-runner-os|literal-runner-arch|literal-runner-shell|literal-runner-label|literal-runner-computed)
       refused_jobs='job=web cause=opaque-runner' ;;
-    runner-render-miss|runner-render-read|runner-render-claim|runner-render-shell|runner-render-no-claim)
+    runner-render-miss|runner-render-read|runner-render-claim|runner-render-shell|runner-render-no-claim|\
+    runner-render-temp-undeclared|runner-render-temp-unsupported)
       refused_jobs='job=web cause=opaque-runner' ;;
+    runner-render-temp-fresh-*|runner-render-temp-tail) refused_jobs='job=web cause=computed-command' ;;
+    runner-render-fresh-condition) refused_jobs='job=web cause=opaque-step-condition' ;;
     runner-render-shape-*) refused_jobs='job=web cause=opaque-action' ;;
     literal-runner-cache-restore) refused_jobs='job=web cause=opaque-action' ;;
     literal-runner-cache-install) refused_jobs='job=web cause=opaque-gitleaks-cache-restore' ;;
@@ -3065,8 +3087,11 @@ SH
   case "$label" in
     runner-render-*)
       case "$label" in
-        runner-render-miss|runner-render-shape-miss) expected='false cause=render-unreached' ;;
-        runner-render-shell|runner-render-no-claim) expected='true cause=derived-reach evidence=unread' ;;
+        runner-render-miss|runner-render-shape-miss|runner-render-temp-fresh-miss)
+          expected='false cause=render-unreached' ;;
+        runner-render-shell|runner-render-no-claim|runner-render-temp-undeclared|\
+        runner-render-temp-unsupported|runner-render-temp-tail|runner-render-fresh-condition)
+          expected='true cause=derived-reach evidence=unread' ;;
         runner-render-unread-claim) expected='' ;;
         *) expected='true cause=derived-reach evidence=hit' ;;
       esac
@@ -3256,6 +3281,12 @@ runner-render-shape-miss|.github/agents/auditor.agent.md .kendex-generated.json|
 runner-render-shape-claim|.codex/agents/auditor.toml .kendex-generated.json|||true||merge_group|true,derived-reach
 runner-render-no-claim|.github/agents/auditor.agent.md .kendex-generated.json|||true||merge_group|true,derived-reach
 runner-render-unread-claim|.github/agents/auditor.agent.md .kendex-generated.json|||||merge_group|true,lane-reach-unreadable
+runner-render-temp-fresh-miss|.github/agents/auditor.agent.md .kendex-generated.json|||false||merge_group|true,derived-reach
+runner-render-temp-fresh-hit|.codex/agents/auditor.toml .kendex-generated.json|||true||merge_group|true,derived-reach
+runner-render-temp-undeclared|.github/agents/auditor.agent.md .kendex-generated.json|||true||merge_group|true,derived-reach
+runner-render-temp-unsupported|.github/agents/auditor.agent.md .kendex-generated.json|||true||merge_group|true,derived-reach
+runner-render-temp-tail|.github/agents/auditor.agent.md .kendex-generated.json|||true||merge_group|true,derived-reach
+runner-render-fresh-condition|.github/agents/auditor.agent.md .kendex-generated.json|||true||merge_group|true,derived-reach
 indexed-render|.codex/skills/math/SKILL.md|||||merge_group|true,lane-reach-unreadable
 aliased-render|.codex/skills/math/SKILL.md|||||merge_group|true,lane-reach-unreadable
 unplaced-addition|unplaced.txt|false|true|false|false
