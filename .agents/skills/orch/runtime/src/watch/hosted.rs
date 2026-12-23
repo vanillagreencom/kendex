@@ -69,14 +69,16 @@ use agent_runtime::accounts::Roster;
 const TAG: &str = "lanes";
 /// The bound on one provider read: an ssh round trip behind the slot wait
 /// (`ORCH_LANE_HOST_SHORT_BUSY_WAIT_SECS`, 30 s).
-/// The close's fetch of the landed base takes it too: one network read.
+/// The close's fetch of the landed base, sandbox stop check and mail power
+/// restore take it too.
 pub(crate) const READ_BOUND: Duration = Duration::from_secs(120);
-/// The bound on the provider's close: a host close archives the lane's
-/// records and removes its worktree before it answers.
-const CLOSE_BOUND: Duration = Duration::from_secs(900);
+/// The bound on a provider close or park's sandbox stop: both archive the
+/// lane's records before answering.
+pub(crate) const CLOSE_BOUND: Duration = Duration::from_secs(900);
 /// The bound on the close verb: its provider reads, each under
-/// [`READ_BOUND`], the tracker's verdict and the mailbox, then the
-/// provider's close under [`CLOSE_BOUND`].
+/// [`READ_BOUND`], the tracker's verdict and the mailbox, then at most one
+/// provider archive under [`CLOSE_BOUND`]. A park keeps the worktree and
+/// stops its sandbox instead of calling the provider's close.
 const CLOSE_VERB_BOUND: Duration = Duration::from_secs(1800);
 /// The runtime's own entry under the scripts directory the pass carries,
 /// which the close verb runs through as its own process.
@@ -1438,12 +1440,25 @@ fn close_answer(
     }
 }
 
+#[derive(Debug)]
+pub enum SandboxStopError {
+    Asked(Asked),
+    TeardownBusy(String),
+}
+
+pub(crate) const TEARDOWN_BUSY: &str = "teardown-busy";
+
 /// `stop-sandbox [--check] --item ITEM`: the check confirmed by
 /// `sandbox-stoppable item=ITEM`, the stop by `sandbox-stopped item=ITEM`.
-/// A refusal is `Asked::Failed` with `exit=N` (2 the absent-verb status of a
-/// provider without the pair) and its refusal line
-/// ([`crate::provider::cause_line`]), `cause=answer-unparsed` or [`BUSY`].
-pub fn stop_sandbox(scripts: &Path, host: &str, item: &str, check: bool) -> Result<(), Asked> {
+/// A nonzero stop with `teardown-busy` on stderr did not take the provider's
+/// teardown lock. Other refusals keep the ordinary `Asked` cause.
+pub fn stop_sandbox(
+    scripts: &Path,
+    host: &str,
+    item: &str,
+    check: bool,
+    bound: Duration,
+) -> Result<(), SandboxStopError> {
     let mut args = vec!["stop-sandbox"];
     if check {
         args.push("--check");
@@ -1454,14 +1469,31 @@ pub fn stop_sandbox(scripts: &Path, host: &str, item: &str, check: bool) -> Resu
     } else {
         ("stop-sandbox", "sandbox-stopped")
     };
-    let out = call(scripts, host, "stop-sandbox", &args, READ_BOUND, step)?;
+    let out =
+        call(scripts, host, "stop-sandbox", &args, bound, step).map_err(SandboxStopError::Asked)?;
     if !out.status.success() {
-        return Err(Asked::Failed(status_cause(&out)));
+        if !check
+            && let Some(line) = host::stderr_text(&out).lines().map(str::trim).find(|line| {
+                let mut fields = line.split_ascii_whitespace();
+                let first = fields.next();
+                first == Some(TEARDOWN_BUSY)
+                    || first.is_some_and(|word| word.ends_with(':'))
+                        && fields.next() == Some(TEARDOWN_BUSY)
+            })
+        {
+            return Err(SandboxStopError::TeardownBusy(format!(
+                "exit={} {line}",
+                exit_code(&out)
+            )));
+        }
+        return Err(SandboxStopError::Asked(Asked::Failed(status_cause(&out))));
     }
     if host::stdout_text(&out) == format!("{word} item={item}") {
         Ok(())
     } else {
-        Err(Asked::Failed("cause=answer-unparsed".to_owned()))
+        Err(SandboxStopError::Asked(Asked::Failed(
+            "cause=answer-unparsed".to_owned(),
+        )))
     }
 }
 

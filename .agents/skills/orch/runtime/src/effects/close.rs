@@ -14,6 +14,7 @@
 use agent_runtime::record::{Document, Locking};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -29,7 +30,8 @@ use crate::verify::Answer;
 use crate::verify::wire::{Nullable, ParkPull, ParkPullAnswer};
 use crate::watch::hosted::{
     self, Answer as HostAnswer, Asked, Capabilities, CloseOutProof, HostOwnership, HostStopped,
-    PaneKind, ParkKind, ParkWorktree, SandboxProof, Status, StopKind, WorktreeHead,
+    PaneKind, ParkKind, ParkWorktree, SandboxProof, SandboxStopError, Status, StopKind,
+    WorktreeHead,
 };
 use crate::watch::lanes::{self, LaneState};
 use crate::watch::tracker::{self, CloseRead, TerminalState};
@@ -3047,13 +3049,26 @@ impl Close<'_> {
                 &[("item", self.item()), ("reason", "local")],
             ));
         }
-        match hosted::stop_sandbox(self.scripts, self.host, self.item(), true) {
+        match hosted::stop_sandbox(
+            self.scripts,
+            self.host,
+            self.item(),
+            true,
+            hosted::READ_BOUND,
+        ) {
             Ok(()) => Ok(()),
-            Err(Asked::Failed(cause)) if cause.starts_with(hosted::BUSY) => Err(refused(
-                hosted::BUSY,
-                &[("item", self.item()), ("step", "stop-sandbox-check")],
-            )),
-            Err(Asked::Failed(cause) | Asked::Unknown(cause)) => Err(refused(
+            Err(SandboxStopError::Asked(Asked::Failed(cause)))
+                if cause.starts_with(hosted::BUSY) =>
+            {
+                Err(refused(
+                    hosted::BUSY,
+                    &[("item", self.item()), ("step", "stop-sandbox-check")],
+                ))
+            }
+            Err(
+                SandboxStopError::Asked(Asked::Failed(cause) | Asked::Unknown(cause))
+                | SandboxStopError::TeardownBusy(cause),
+            ) => Err(refused(
                 "park-refused",
                 &[
                     ("item", self.item()),
@@ -3422,21 +3437,9 @@ impl Close<'_> {
     /// stop that fails or answers without its line refuses with the record
     /// stopped, and only the confirmed line records parked.
     fn park_sandbox(&self, park: &ParkLane, notes: Vec<String>) -> Result<Closed> {
-        match hosted::stop_sandbox(self.scripts, self.host, self.item(), false) {
-            Ok(()) => {}
-            Err(Asked::Failed(cause)) if cause.starts_with(hosted::BUSY) => {
-                return Err(refused(
-                    hosted::BUSY,
-                    &[("item", self.item()), ("step", "stop-sandbox")],
-                ));
-            }
-            Err(Asked::Failed(cause) | Asked::Unknown(cause)) => {
-                return Err(refused(
-                    "park-failed",
-                    &[("item", self.item()), ("cause", &cause)],
-                ));
-            }
-        }
+        stop_for_park(self.item(), |bound| {
+            hosted::stop_sandbox(self.scripts, self.host, self.item(), false, bound)
+        })?;
         let applied = super::lane_operation::apply_request(
             self.path,
             &Request::ParkLane(park.clone()),
@@ -3456,6 +3459,35 @@ impl Close<'_> {
     }
 }
 
+fn stop_for_park(
+    item: &str,
+    stop: impl FnOnce(Duration) -> std::result::Result<(), SandboxStopError>,
+) -> Result<()> {
+    match stop(hosted::CLOSE_BOUND) {
+        Ok(()) => Ok(()),
+        Err(SandboxStopError::TeardownBusy(cause)) => Err(refused(
+            hosted::TEARDOWN_BUSY,
+            &[("item", item), ("cause", &cause)],
+        )),
+        Err(SandboxStopError::Asked(Asked::Failed(cause))) if cause.starts_with(hosted::BUSY) => {
+            Err(refused(
+                hosted::BUSY,
+                &[("item", item), ("step", "stop-sandbox")],
+            ))
+        }
+        Err(SandboxStopError::Asked(Asked::Failed(cause) | Asked::Unknown(cause))) => Err(refused(
+            "park-failed",
+            &[
+                ("item", item),
+                ("session", "ended"),
+                ("status", "stopped"),
+                ("park", "owed"),
+                ("cause", &cause),
+            ],
+        )),
+    }
+}
+
 /// The cause word a refusal carries, for a note that names it.
 fn cause_word(error: &Error) -> String {
     let text = error.to_string();
@@ -3463,4 +3495,24 @@ fn cause_word(error: &Error) -> String {
         .find_map(|w| w.strip_prefix("cause="))
         .unwrap_or_else(|| error.key())
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn park_stop_allows_a_provider_answer_after_the_read_bound() {
+        let reply_after = Duration::from_secs(121);
+        stop_for_park("KEN-1", |bound| {
+            if reply_after > bound {
+                return Err(SandboxStopError::Asked(Asked::Unknown(
+                    "stop-sandbox-unanswered".to_owned(),
+                )));
+            }
+            assert_eq!(bound, Duration::from_secs(900));
+            Ok(())
+        })
+        .unwrap();
+    }
 }

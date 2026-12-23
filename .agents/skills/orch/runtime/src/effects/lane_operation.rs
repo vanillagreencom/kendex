@@ -1282,8 +1282,13 @@ impl<'a> LaneOperation<'a> {
             Ok(Some(_)) => {
                 let _signalled = self.engine.signal()?;
                 self.reads.invalidate_sandbox();
-                if let Err(answer) = hosted::stop_sandbox(&scripts, host, &lane.item, false) {
-                    let (hosted::Asked::Failed(cause) | hosted::Asked::Unknown(cause)) = answer;
+                if let Err(answer) =
+                    hosted::stop_sandbox(&scripts, host, &lane.item, false, hosted::READ_BOUND)
+                {
+                    let (hosted::SandboxStopError::Asked(
+                        hosted::Asked::Failed(cause) | hosted::Asked::Unknown(cause),
+                    )
+                    | hosted::SandboxStopError::TeardownBusy(cause)) = answer;
                     return Ok(Err(cause));
                 }
             }

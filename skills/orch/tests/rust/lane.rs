@@ -7018,6 +7018,14 @@ fn a_park_of_a_kept_sandbox_whose_stop_fails_stays_owed_until_a_park_confirms() 
     fleet.answer("SANDBOX_STOP_STATUS", "3");
     let refused = fleet.close(park.clone());
     assert_eq!(refused["refusal"]["key"], "park-failed", "{refused}");
+    let fields = refused["refusal"]["fields"].as_array().unwrap();
+    for field in [
+        json!(["session", "ended"]),
+        json!(["status", "stopped"]),
+        json!(["park", "owed"]),
+    ] {
+        assert!(fields.contains(&field), "{refused}");
+    }
     let lane = fleet.lane("KEN-1");
     assert_eq!(lane["status"], "stopped", "{lane}");
     assert_eq!(lane["sandbox"], "standing", "{lane}");
@@ -7187,6 +7195,13 @@ fn a_park_of_a_record_naming_no_repository_reads_the_fleets_own() {
 fn a_park_stops_the_sandbox_and_records_parked() {
     for (case, status, harness, state, expected_stop) in [
         ("stopped", "stopped", "claude", "running", None),
+        (
+            "running",
+            "running",
+            "claude",
+            "running",
+            Some("stop --item KEN-1 --harness claude"),
+        ),
         ("exited", "running", "claude", "exited", None),
         (
             "exited Pi",
@@ -7213,10 +7228,18 @@ fn a_park_stops_the_sandbox_and_records_parked() {
         assert_eq!(answer["result"]["word"], "parked", "{case}: {answer}");
         assert_eq!(fleet.lane("KEN-1")["status"], "parked", "{case}");
         let calls = fleet.provider_calls();
-        let sandbox_stop = calls
+        let sandbox_stops: Vec<_> = calls
             .iter()
-            .position(|c| c == "stop-sandbox --item KEN-1")
-            .unwrap_or_else(|| panic!("{case}: sandbox stop missing from {calls:?}"));
+            .enumerate()
+            .filter_map(|(position, call)| {
+                (call == "stop-sandbox --item KEN-1").then_some(position)
+            })
+            .collect();
+        assert_eq!(sandbox_stops.len(), 1, "{case}: {calls:?}");
+        assert!(
+            !calls.iter().any(|call| call.starts_with("close --")),
+            "{case}: {calls:?}"
+        );
         let harness_stop = calls
             .iter()
             .enumerate()
@@ -7227,7 +7250,7 @@ fn a_park_stops_the_sandbox_and_records_parked() {
             "{case}: {calls:?}"
         );
         if let Some((position, _)) = harness_stop {
-            assert!(position < sandbox_stop, "{case}: {calls:?}");
+            assert!(position < sandbox_stops[0], "{case}: {calls:?}");
         }
     }
 }
