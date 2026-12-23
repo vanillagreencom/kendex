@@ -975,10 +975,10 @@ impl<'a> Close<'a> {
             let pane = match operation.engine().observe_target_pane(self.overseer)? {
                 Some(Observed::Present(pane)) => pane,
                 Some(Observed::Gone { cause } | Observed::Unobservable { cause }) => {
-                    return Ok(Err(("idle-unproved", json!({"pane": cause}))));
+                    return Ok(Err(("idle-unproved", json!({"pane_cause": cause}))));
                 }
                 None => {
-                    return Ok(Err(("idle-unproved", json!({"pane": "unrecorded"}))));
+                    return Ok(Err(("idle-unproved", json!({"pane_cause": "unrecorded"}))));
                 }
             };
             match operation.engine().read_pane(
@@ -1006,10 +1006,10 @@ impl<'a> Close<'a> {
                     )));
                 }
                 Reading::Gone => {
-                    return Ok(Err(("idle-unproved", json!({"pane": "pane-gone"}))));
+                    return Ok(Err(("idle-unproved", json!({"pane_cause": "pane-gone"}))));
                 }
                 Reading::Unreadable { cause } => {
-                    return Ok(Err(("idle-unproved", json!({"pane": cause}))));
+                    return Ok(Err(("idle-unproved", json!({"pane_cause": cause}))));
                 }
             }
         }
@@ -1051,7 +1051,7 @@ impl<'a> Close<'a> {
                 ));
             }
             LaneState::Unreadable { cause } | LaneState::Unjudged { cause } => {
-                return Err(("idle-unproved", json!({"pane": cause})));
+                return Err(("idle-unproved", json!({"pane_cause": cause})));
             }
         }
         self.no_ask(operation)
