@@ -1439,7 +1439,7 @@ def scratch_cache_key_paths(given):
     return paths
 
 
-def scanner_commands(run):
+def shell_commands(run):
     # Actions interpolates expressions before Bash parses comments. Keep an
     # interpolated line in the match so a value cannot hide extra commands.
     return "\n".join(line for line in run.split("\n")
@@ -1448,7 +1448,7 @@ def scanner_commands(run):
 
 def scanner_step(steps, reads):
     installers = [number for number, step in enumerate(steps, 1)
-                  if GITLEAKS_PATH_SETUP.fullmatch(scanner_commands(step.get("run", "")))]
+                  if GITLEAKS_PATH_SETUP.fullmatch(shell_commands(step.get("run", "")))]
     if not installers:
         return None
     for step in steps[:installers[-1] - 1]:
@@ -1493,7 +1493,7 @@ def require_bounded_runner_inputs(job, variable, scanner, *, unproved_fallback):
     opaque_actions = set()
     for number, step in enumerate(job["steps"], 1):
         condition = step.get("if", "")
-        if isinstance(condition, str) and reads_runner(condition):
+        if unproved_fallback and isinstance(condition, str) and reads_runner(condition):
             # Bound the workflow's use of the variable, not the action's
             # reads. The opaque action can only be covered by claims.
             action = step.get("uses", "")
@@ -1638,9 +1638,9 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, fr
     runner_opaque_actions = (require_bounded_runner_inputs(job, fallback_variable, scanner,
                                                           unproved_fallback=unproved_fallback)
                              if fallback_variable is not None else set())
-    # An unproved fallback can add runner-dependent reads to an unread run step.
+    # Keep fallback run steps pending until the ordinary reader accounts for them.
     pending_runner = {number for number, step in enumerate(job["steps"], 1)
-                      if unproved_fallback and "run" in step}
+                      if fallback_variable is not None and "run" in step}
     matrix = matrix_words(job, runner, unproved_fallback)
     job_env = job.get("env", {})
     job_words = env_words(job_env, "job")
@@ -1825,7 +1825,7 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, fr
         return read_job_steps(evidence, job["steps"], step_inputs, step_keys, default,
                               inherited, setup_env, npm_scripts, pending_pnpm, node_lines, ordinary,
                               readers, scanner, bool(PNPM_RUNNER.fullmatch(runner)),
-                              runner_opaque_actions, pending_runner)
+                              runner_opaque_actions, pending_runner, fresh_runner is not None)
     except Unreadable as error:
         # Claims can describe a refused shape only after the runner and
         # pnpm inputs have reached their readers.
@@ -1844,7 +1844,7 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, fr
 
 def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, setup_env, npm_scripts,
                    pending_pnpm, node_lines, ordinary, readers, scanner, hosted_ubuntu,
-                   runner_opaque_actions, pending_runner):
+                   runner_opaque_actions, pending_runner, proved_fallback):
     covered = []
     visited = set()
     opaque_action = None
@@ -1890,7 +1890,8 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
             verified_scanner_reads(evidence, ordinary)
             pending_runner.discard(step_number)
             continue
-        for line_number, line in enumerate(step["run"].splitlines(), 1):
+        lines = step["run"].splitlines()
+        for line_number, line in enumerate(lines, 1):
             node_line = bool({"npm", "vercel"}.intersection(node_lines.get((step_number, line_number), ())))
             if npm_shape and not node_line:
                 continue
@@ -1899,6 +1900,10 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
             except ComputedCommand as error:
                 if node_line:
                     raise Unreadable(str(error)) from error
+                # Claims can cover the computed command on a proved runner.
+                # Keep any later command or run step pending.
+                if proved_fallback and not shell_commands("\n".join(lines[line_number:])):
+                    pending_runner.discard(step_number)
                 raise
             if not args:
                 continue
