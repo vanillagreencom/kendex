@@ -15844,6 +15844,47 @@ fn a_direct_close_of_a_live_detached_viewer_stops_its_harness_through_its_provid
     }
 }
 
+#[test]
+fn a_hosted_close_records_the_pane_and_why_idle_could_not_be_proved() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let record = json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"});
+    let world = HostedLaunch::new(&server, dir.path(), record);
+    world.plant_detached("exec true", json!({}));
+    let panes = server.panes();
+    let launched = effect_report(&world.runner.op_fleet(&world.request()));
+    assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
+    let viewer = new_panes(&server, &panes);
+    assert_eq!(viewer.len(), 1, "{viewer:?}");
+
+    world.plant_detached(
+        "exec true",
+        json!({"capture --item KEN-2134": {"exit": 1, "stderr": "lane-host: ssh-failed"}}),
+    );
+    let closed = effect_report(&world.runner.op_fleet(&json!({
+        "op": "close-owned-resources", "item": "KEN-2134",
+        "no_landing": {"reason": "model-switch", "source": "overseer", "interrupt": false},
+    })));
+    let intent = &closed["intent"];
+    let fleet = world.runner.fleet();
+    let recorded = fleet["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == intent["id"])
+        .expect("the close intent is recorded");
+    assert_eq!(recorded["outcome"], "failed", "{recorded}");
+    let observation = &recorded["observation"];
+    assert_eq!(observation["cause"], "idle-unproved", "{observation}");
+    assert_eq!(observation["pane"], viewer[0], "{observation}");
+    assert_eq!(
+        observation["pane_cause"],
+        "capture-failed item=KEN-2134 capture exit=1 lane-host: ssh-failed",
+        "{observation}"
+    );
+    assert_eq!(intent["observation"], *observation, "{closed}");
+}
+
 /// A second launch on the record the first left: the provider is asked to
 /// reuse the worktree it holds, and the lane opens in the tree the first
 /// launch's work stands in.
