@@ -63,7 +63,6 @@ change_class_lanes() { # CLASS DOCS EVENT REPO HEAD QUEUE_ONLY WORK LANES_FROM Q
   local declared_paths=""
   local unread_globs unread_hit queue_globs
   local class_cause render_refusal=""
-  local legacy_warning='::warning title=Legacy lane claims::Use derived workflow lane selection and retain only exceptions with an inline reason.'
   # Older library callers do not write declaration evidence.
   if [ -e "${work:?}/declared" ] || [ -L "$work/declared" ]; then
     declared_paths="$(cat -- "${work:?}/declared" 2>/dev/null)" ||
@@ -176,9 +175,6 @@ if [ -n "$declaration" ]; then
   printf 'lane-declaration: state=%s path=%s%s\n' "$lane_state" \
     "$declaration" "${declaration_note:+ $declaration_note}" >&2
 fi
-if [ "$lane_state" = read ] && [ "${lane_legacy:-false}" = true ]; then
-  printf '%s\n' "$legacy_warning" >&2
-fi
 # This local comparison needs no decision record: branch claims cannot
 # stand down checks for other paths, since the author controls those claims.
 declaration_delta() {
@@ -276,7 +272,7 @@ derive_lanes() {
     # Leave the working declaration intact until a derived roster succeeds.
     (
       if ci_lanes_read "$exact"; then
-        [ "$lane_legacy" = false ] || exit 4
+        [ "$lane_legacy" = false ] || exit 3
       elif [ "$declaration_note" = "cause=no-lanes" ]; then
         exit 5
       else
@@ -285,7 +281,6 @@ derive_lanes() {
     ) || declaration_status=$?
     case "$declaration_status" in
       0) ;;
-      4) printf '%s\n' "$legacy_warning" >&2; return 3 ;;
       5) : >"$exact" || return 2 ;;
       *) return 3 ;;
     esac
