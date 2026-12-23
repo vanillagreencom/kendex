@@ -910,14 +910,14 @@ git -C "$repo" checkout -qb fixture-runner-render-temp-fresh
 printf 'HARNESS_CI_FRESH_RUNNER_VARS = "CI_RUNNER_8V"\n' >>"$repo/kendex.settings.toml"
 git -C "$repo" commit -qam 'declare the fallback runner fresh on the base'
 git -C "$repo" checkout -qb fixture-runner-render-temp-tail
-edit_workflow "$runner_scratch" "$runner_scratch"'          cat ./.github/agents/auditor.agent.md\n'
-git -C "$repo" commit -qam 'the scratch command precedes a checkout read in the same step'
+edit_workflow "$runner_scratch" "$runner_scratch"'          cat ./.codex/agents/auditor.toml\n'
+git -C "$repo" commit -qam 'the scratch command precedes a claimed checkout read in the same step'
 git -C "$repo" checkout -qb fixture-runner-render-temp-unsupported fixture-runner-render-temp-fresh
 edit_workflow "$runner_fallback" "${runner_fallback/ubuntu-latest/macos-latest}"
 git -C "$repo" commit -qam 'an unsupported fallback label cannot prove a fresh Ubuntu runner'
 git -C "$repo" checkout -qb fixture-runner-render-fresh-condition fixture-runner-render
 printf 'HARNESS_CI_FRESH_RUNNER_VARS = "CI_RUNNER_8V"\n' >>"$repo/kendex.settings.toml"
-git -C "$repo" commit -qam 'a fresh-runner declaration does not evaluate the disk cleanup condition'
+git -C "$repo" commit -qam 'declare the runner fresh for the same conditional cleanup'
 
 while IFS='|' read -r variant old new; do
   git -C "$repo" checkout -qb "fixture-$variant" "$literal_job_base"
@@ -927,7 +927,7 @@ while IFS='|' read -r variant old new; do
       printf '%s\n' 'web tools/ci.config # reason: the web check reads its protected setting' \
         >"$repo/.github/ci-lanes.conf"
       if [ "$variant" = literal-runner-fixed-after-pnpm ]; then
-        # Reach the pnpm refusal before the reader can rule out the later script.
+        # The declared fallback uses the same claim rule as literal Ubuntu.
         printf 'HARNESS_CI_FRESH_RUNNER_VARS = "CI_RUNNER_2V"\n' >>"$repo/kendex.settings.toml"
       fi ;;
     literal-runner-script-args)
@@ -2966,10 +2966,9 @@ while IFS='|' read -r label path shell cargo web installed event expected_gate s
     literal-runner-os|literal-runner-arch|literal-runner-shell|literal-runner-label|literal-runner-computed)
       refused_jobs='job=web cause=opaque-runner' ;;
     runner-render-miss|runner-render-read|runner-render-claim|runner-render-shell|runner-render-no-claim|\
-    runner-render-temp-undeclared|runner-render-temp-unsupported)
+    runner-render-temp-undeclared|runner-render-temp-unsupported|runner-render-fresh-condition)
       refused_jobs='job=web cause=opaque-runner' ;;
     runner-render-temp-fresh-*|runner-render-temp-tail) refused_jobs='job=web cause=computed-command' ;;
-    runner-render-fresh-condition) refused_jobs='job=web cause=opaque-step-condition' ;;
     runner-render-shape-*) refused_jobs='job=web cause=opaque-action' ;;
     literal-runner-cache-restore) refused_jobs='job=web cause=opaque-action' ;;
     literal-runner-cache-install) refused_jobs='job=web cause=opaque-gitleaks-cache-restore' ;;
@@ -3087,10 +3086,11 @@ SH
   case "$label" in
     runner-render-*)
       case "$label" in
-        runner-render-miss|runner-render-shape-miss|runner-render-temp-fresh-miss)
+        runner-render-miss|runner-render-shape-miss|runner-render-temp-fresh-miss|\
+        runner-render-temp-tail|runner-render-fresh-condition)
           expected='false cause=render-unreached' ;;
         runner-render-shell|runner-render-no-claim|runner-render-temp-undeclared|\
-        runner-render-temp-unsupported|runner-render-temp-tail|runner-render-fresh-condition)
+        runner-render-temp-unsupported)
           expected='true cause=derived-reach evidence=unread' ;;
         runner-render-unread-claim) expected='' ;;
         *) expected='true cause=derived-reach evidence=hit' ;;
@@ -3285,8 +3285,8 @@ runner-render-temp-fresh-miss|.github/agents/auditor.agent.md .kendex-generated.
 runner-render-temp-fresh-hit|.codex/agents/auditor.toml .kendex-generated.json|||true||merge_group|true,derived-reach
 runner-render-temp-undeclared|.github/agents/auditor.agent.md .kendex-generated.json|||true||merge_group|true,derived-reach
 runner-render-temp-unsupported|.github/agents/auditor.agent.md .kendex-generated.json|||true||merge_group|true,derived-reach
-runner-render-temp-tail|.github/agents/auditor.agent.md .kendex-generated.json|||true||merge_group|true,derived-reach
-runner-render-fresh-condition|.github/agents/auditor.agent.md .kendex-generated.json|||true||merge_group|true,derived-reach
+runner-render-temp-tail|.github/agents/auditor.agent.md .kendex-generated.json|||false||merge_group|true,derived-reach
+runner-render-fresh-condition|.github/agents/auditor.agent.md .kendex-generated.json|||false||merge_group|true,derived-reach
 indexed-render|.codex/skills/math/SKILL.md|||||merge_group|true,lane-reach-unreadable
 aliased-render|.codex/skills/math/SKILL.md|||||merge_group|true,lane-reach-unreadable
 unplaced-addition|unplaced.txt|false|true|false|false
@@ -3398,7 +3398,7 @@ literal-runner-shell|tools/unrelated.txt|||true|
 literal-runner-script-args|tools/ARM64.config|||true|
 literal-runner-script-read|tools/ARM64.config|||true|
 literal-runner-script-early|tools/ARM64.config|||true|
-literal-runner-fixed-after-pnpm|tools/unrelated.txt|||true|
+literal-runner-fixed-after-pnpm|tools/unrelated.txt|||false|
 literal-runner-label|tools/unrelated.txt|||true|
 literal-runner-computed|tools/unrelated.txt|||true|
 literal-runner-cache-restore|tools/unrelated.txt|||true|
