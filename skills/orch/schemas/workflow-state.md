@@ -734,7 +734,7 @@ This is the admission and completion contract for a review producer that feeds a
 {"records":[{"kind":"review","location":"src/x.rs (`f`)","owner":"src/shared.rs (`rule`)","priority":2,"source":{"round_id":"R","artifact":"tmp/review-reviewer-correctness-T.json","array":"blockers","index":0,"identity":["artifact","tmp/review-reviewer-correctness-T.json","blockers",0]}}]}
 ```
 
-Leave out an absent `owner`. Copy `priority` from the accepted artifact item the finding came from: the record keeps it once the artifact is gone. Set `source.round_id` from the original batch token. The identity takes one of these forms:
+Leave out an absent `owner`. Copy `priority` from the accepted artifact item the finding came from: the record keeps it once the artifact is gone. Set `source.round_id` from the original batch token and `source.artifact` to the report's worktree-relative path. The identity takes one of these forms:
 
 - an original local review: `["artifact", original_path, array, index]`;
 - an inline or PR-level copy: `["native", source_type, original_id]`, preferring the original comment id and using a thread-only id once;
@@ -749,10 +749,27 @@ The batch's identity rules:
 Outside dry-run, put the batch in the existing completion request file, as `batch` in:
 
 ```json
-{"op":"record-round","step":"completed","round_id":"R","batch":{"records":[]},"assignments":[{"agent":"reviewer-correctness","path":"[ASSIGNED_ARTIFACT_PATH]","checked":null}]}
+{
+  "op": "record-round",
+  "step": "completed",
+  "round_id": "R",
+  "batch": {"records": []},
+  "assignments": [{
+    "agent": "reviewer-correctness",
+    "path": "[ABSOLUTE_ARTIFACT_PATH]",
+    "checked": {
+      "path": "[ABSOLUTE_ARTIFACT_PATH]",
+      "head": "[REVIEWED_HEAD]",
+      "agent": "reviewer-correctness",
+      "round_id": "R",
+      "identity": [123456789, 512],
+      "finding_count": 0
+    }
+  }]
+}
 ```
 
-- List all expected fresh assignments for this pass, including unresolved ones. Set `path` to `null` if no path was assigned. Use `checked: null` for a failed or unread assignment. Leave tier-kept results with their original batch.
+- List all expected fresh assignments for this pass, including unresolved ones. Use the absolute assigned `path`, or `null` if no path was assigned. Use `checked: null` for a failed or unread assignment whose report the batch never cites. `review-assignment-unchecked` names a cited report whose assignment has `checked: null`. Copy the `checked` object from that report's accepted reply and repeat completion. Leave tier-kept results with their original batch.
 - Copy each accepted `checked` object unchanged. Do not reread the report to produce it or count its findings again.
 - Complete each pass under its own token. Use the panel's token for its second opinion. Complete a native domain and synthesis pass together under its triage token; complete a focused verification collected through `review-pr.md` under its verification token, with its own dispositions, even when it finds nothing.
 
