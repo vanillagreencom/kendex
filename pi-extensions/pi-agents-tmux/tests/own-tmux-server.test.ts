@@ -39,15 +39,15 @@ function paneLabel(world: TmuxWorld): string {
 	return tmuxAt(world.socket, ["display-message", "-p", "-t", world.TMUX_PANE, "#{window_name}\t#{pane_title}"]);
 }
 
-function startScratchServer(): TmuxWorld {
+function startScratchServer(env: NodeJS.ProcessEnv = process.env): TmuxWorld {
 	const name = `pi-agents-tmux-control-${process.pid}`;
-	const started = spawnSync("tmux", ["-L", name, "-f", "/dev/null", "new-session", "-d", "-s", "launching", "sh", "-c", `while kill -0 ${process.pid} 2>/dev/null; do sleep 5; done`], { encoding: "utf8" });
+	const started = spawnSync("tmux", ["-L", name, "-f", "/dev/null", "new-session", "-d", "-s", "launching", "sh", "-c", `while kill -0 ${process.pid} 2>/dev/null; do sleep 5; done`], { encoding: "utf8", env });
 	assert.equal(started.status, 0, `scratch tmux server: ${started.stderr}`);
-	const [TMUX, TMUX_PANE] = spawnSync("tmux", ["-L", name, "display-message", "-p", "#{socket_path},#{pid},#{session_id}\t#{pane_id}"], { encoding: "utf8" }).stdout.trim().split("\t");
+	const [TMUX, TMUX_PANE] = spawnSync("tmux", ["-L", name, "display-message", "-p", "#{socket_path},#{pid},#{session_id}\t#{pane_id}"], { encoding: "utf8", env }).stdout.trim().split("\t");
 	return worldFromEnv(TMUX!.replace(",$", ","), TMUX_PANE!);
 }
 
-const launchCases = ["started", "split failed", "launcher killed", "incomplete handover"] as const;
+const launchCases = ["started", "split failed", "launcher killed", "incomplete handover", "missing handover"] as const;
 
 test.each(launchCases)("new pane environment: %s", async (scenario) => {
 	const root = tempRuntime();
@@ -59,15 +59,22 @@ test.each(launchCases)("new pane environment: %s", async (scenario) => {
 	writeFileSync(entry, `#!/bin/sh
 set -eu
 printf '%s\\0' "\${ORCH_STATE_DIR-}" "\${KENDEX_PANE_ENV_TEST-}" "$TMUX_PANE" "\${PI_SUBAGENT_ENV_TEST-}" "\${PI_BRIDGE_ENV_TEST-}" > pane-env
+if ( : <&3 ) 2>/dev/null; then exit 1; fi
 printf '%s\\0' "$@" > pane-argv
-tmux wait-for -S lane-env-ready
-exec sleep 60
+${scenario === "started" ? "tmux wait-for -S lane-env-ready\nexec sleep 60" : "exit 0"}
 `, { mode: 0o700 });
 	// Give the launcher an immediate bridge discovery result without querying an installed bridge.
 	const bridge = join(root, "pi-bridge");
 	writeFileSync(bridge, '#!/bin/sh\ncat "${0%/*}/bridge.json"\n', { mode: 0o700 });
 	writeFileSync(join(root, "bridge.json"), JSON.stringify([{ sessionFile: paneSessionPath(root, agent.name), socketPath: join(root, "bridge.sock") }]));
-	const world = startScratchServer();
+	const world = startScratchServer({
+		PATH: process.env.PATH,
+		HOME: root,
+		XDG_CONFIG_HOME: join(root, "config"),
+		XDG_DATA_HOME: join(root, "data"),
+		XDG_STATE_HOME: join(root, "state"),
+		XDG_CACHE_HOME: join(root, "cache"),
+	});
 	const bootstrap = join(root, "bash-env");
 	writeFileSync(bootstrap, scenario === "launcher killed" ? 'kill -KILL "$$"\n' : "set -xv\n");
 	const env = {
@@ -85,8 +92,9 @@ exec sleep 60
 		tmuxAt(world.socket, ["set-hook", "-t", "launching", "pane-died", "wait-for -S lane-env-dead"]);
 		const sessionEnv = () => tmuxAt(world.socket, ["show-environment", "-t", "launching"]);
 		const before = sessionEnv();
-		assert.doesNotMatch(before, /^KENDEX_PANE_ENV_TEST=/m);
-		assert.doesNotMatch(tmuxAt(world.socket, ["show-environment", "-g"]), /^KENDEX_PANE_ENV_TEST=/m);
+		const hasSyntheticVariable = (text: string) => /^KENDEX_PANE_ENV_TEST=/m.test(text);
+		assert.equal(hasSyntheticVariable(before), false, "the copy probe must be absent from the initial tmux session");
+		assert.equal(hasSyntheticVariable(tmuxAt(world.socket, ["show-environment", "-g"])), false, "the copy probe must be absent from the initial tmux server");
 		let handover = "";
 		let splitCode: number | null = null;
 		setPaneExecCaptureForTests(async (command, args, options) => {
@@ -102,6 +110,7 @@ exec sleep 60
 					args[args.indexOf("-t") + 1] = "%10000";
 				}
 				if (scenario === "incomplete handover") writeFileSync(handover, "KENDEX_PANE_ENV_TEST=incomplete\0");
+				if (scenario === "missing handover") rmSync(handover);
 			}
 			const result = spawnSync(command, args, { cwd: options?.cwd, env: options?.env ?? process.env, input: options?.input, encoding: "utf8", timeout: 3000 });
 			if (split) splitCode = result.status;
@@ -128,7 +137,7 @@ exec sleep 60
 				const terminal = tmuxAt(world.socket, ["capture-pane", "-p", "-S", "-", "-t", pane.paneId]);
 				assert.equal([argv, script, terminal].some(containsTestValue), false);
 			} else {
-				assert.equal(existsSync(join(root, "pane-env")), false);
+				assert.equal(existsSync(join(root, "pane-env")), false, "Pi ran after the launcher failed");
 				if (scenario === "launcher killed") {
 					assert.equal(tmuxAt(world.socket, ["display-message", "-p", "-t", pane.paneId, "#{pane_dead_signal}"]), "9");
 					assert.equal(existsSync(handover), true, "the launcher died before taking the file");
@@ -141,7 +150,7 @@ exec sleep 60
 		}
 		assert.ok(handover);
 		assert.equal(existsSync(handover), false);
-		assert.equal(sessionEnv(), before);
+		assert.equal(sessionEnv() === before, true, "the split changed the tmux session environment");
 	} finally {
 		setPaneExecCaptureForTests();
 		for (const [key, value] of Object.entries(previous)) {

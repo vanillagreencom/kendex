@@ -916,19 +916,18 @@ export async function writeLauncher(
 	const script = `#!/usr/bin/env bash
 set +x +v
 set -euo pipefail
-# Open the handover before unlinking it. If either operation fails, stop.
-{
-    command rm -- "$${PANE_ENV_FILE}"
-    while :; do
-        IFS= builtin read -r -d '' PI_SUBAGENT_PANE_ENV
-        [[ -n "\$PI_SUBAGENT_PANE_ENV" ]] || break
-        # Drop Bash's own variable attributes before assigning literal data.
-        builtin unset -v -- "\${PI_SUBAGENT_PANE_ENV%%=*}" 2>/dev/null
-        builtin export -- "\$PI_SUBAGENT_PANE_ENV" 2>/dev/null
-    done
-    unset PI_SUBAGENT_PANE_ENV
-} < "$${PANE_ENV_FILE}"
-unset ${PANE_ENV_FILE}
+# Bash 3.2 can continue after a compound command's redirection fails.
+3< "$${PANE_ENV_FILE}" exec || exit 1
+command rm -- "$${PANE_ENV_FILE}" || exit 1
+while :; do
+    IFS= builtin read -r -d '' -u 3 PI_SUBAGENT_PANE_ENV
+    [[ -n "\$PI_SUBAGENT_PANE_ENV" ]] || break
+    # Drop Bash's own variable attributes before assigning literal data.
+    builtin unset -v -- "\${PI_SUBAGENT_PANE_ENV%%=*}" 2>/dev/null
+    builtin export -- "\$PI_SUBAGENT_PANE_ENV" 2>/dev/null
+done
+3<&- exec
+unset PI_SUBAGENT_PANE_ENV ${PANE_ENV_FILE}
 cd ${shellQuote(cwd)}
 export ${PI_SUBAGENT_DEPTH_ENV}=${invocation.childDepth}
 ${invocation.childEntryOverride ? `export ${PI_SUBAGENT_ENTRY_ENV}=${shellQuote(invocation.childEntryOverride)}` : `unset ${PI_SUBAGENT_ENTRY_ENV}`}
