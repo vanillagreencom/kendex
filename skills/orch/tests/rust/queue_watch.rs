@@ -525,19 +525,31 @@ fn queue_watch_publishes_fresh_park_proof_only_for_a_clean_pushed_hosted_worktre
     fs::write(repo.join(".gitignore"), "tmp/\n").unwrap();
     git(&repo, &["add", ".gitignore"]);
     git(&repo, &["commit", "-qm", "base"]);
+    let main_head = git(&repo, &["rev-parse", "HEAD"]);
+    git(
+        &repo,
+        &["update-ref", "refs/remotes/origin/main", &main_head],
+    );
     git(&repo, &["worktree", "add", "-qb", "worker", "../lane"]);
+    git(&worktree, &["commit", "-qm", "lane head", "--allow-empty"]);
     let head = git(&worktree, &["rev-parse", "HEAD"]);
+    assert_ne!(main_head, head);
     git(
         &worktree,
         &["update-ref", "refs/remotes/origin/worker", &head],
     );
     let launch = orch_runtime::marker::launch_path(&repo.join(".git"), ITEM_ID);
     let proof = worktree.join("tmp/park-status.json");
+    let main_proof = repo.join("tmp/park-status.json");
     let wait_in = |project: &Path| {
         let out = world.binary_in(project, REPO, &["--poll", "1", "--max-wait", "1"], &[]);
         assert!(out.status.success(), "{}", support::stderr(&out));
         let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(reply["result"]["verdict"], "merged");
+        assert_eq!(
+            fs::symlink_metadata(&main_proof).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
         support::stderr(&out)
     };
     let wait = || wait_in(&worktree);
@@ -564,12 +576,21 @@ fn queue_watch_publishes_fresh_park_proof_only_for_a_clean_pushed_hosted_worktre
 
     let marker = orch_runtime::marker::marker_path(&repo.join(".git"), ITEM_ID);
     fs::create_dir(marker.parent().unwrap()).unwrap();
-    fs::write(marker, format!("{}\n", worktree.display())).unwrap();
     fs::write(&launch, r#"{"identity_file":"/hosted/identity.json"}"#).unwrap();
-    assert!(wait_in(&repo).contains("cause=launch-worktree-mismatch"));
-    assert!(!repo.join("tmp/park-status.json").exists());
-    let ready = || {
-        let log = wait();
+    let foreign = root.join("foreign");
+    git(&root, &["init", "-q", "-b", "main", "foreign"]);
+    let foreign_marker = format!("{}\n", foreign.display());
+    for contents in [None, Some(&[0xff][..]), Some(foreign_marker.as_bytes())] {
+        if let Some(contents) = contents {
+            fs::write(&marker, contents).unwrap();
+        }
+        let log = wait_in(&repo);
+        assert!(log.contains("cause=launch-worktree-mismatch"), "{log}");
+        assert_eq!(fs::read_to_string(&proof).unwrap(), "existing proof");
+    }
+    fs::write(&marker, format!("{}\n", worktree.display())).unwrap();
+    let ready = |project: &Path| {
+        let log = wait_in(project);
         assert!(
             log.contains(&format!("queue-park-ready head={head}")),
             "{log}"
@@ -581,23 +602,32 @@ fn queue_watch_publishes_fresh_park_proof_only_for_a_clean_pushed_hosted_worktre
         assert!(agent_runtime::clock::epoch_secs(record["at"].as_str().unwrap()).is_some());
     };
     let unready = |cause: &str| {
-        let log = wait();
+        assert!(fs::metadata(&proof).unwrap().is_file());
+        assert!(git(&repo, &["status", "--porcelain"]).is_empty());
+        let log = wait_in(&repo);
         assert!(
             log.contains(&format!("queue-park-unavailable cause={cause}")),
             "{log}"
         );
-        assert!(!proof.exists());
+        assert_eq!(
+            fs::symlink_metadata(&proof).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
     };
-    ready();
+    ready(&repo);
+    fs::write(repo.join(".gitignore"), "tmp/\nmain change\n").unwrap();
+    ready(&repo);
+    git(&repo, &["restore", ".gitignore"]);
     fs::write(worktree.join(".gitignore"), "tmp/\nchange\n").unwrap();
     unready("dirty");
     git(&worktree, &["restore", ".gitignore"]);
-    ready();
+    ready(&repo);
     fs::write(worktree.join(".gitignore"), "tmp/\nchange\n").unwrap();
     git(&worktree, &["stash", "push", "-q"]);
+    assert_eq!(git(&worktree, &["rev-parse", "refs/stash^1"]), head);
     unready("stashed");
     git(&worktree, &["stash", "drop", "-q"]);
-    ready();
+    ready(&repo);
     git(
         &worktree,
         &["update-ref", "-d", "refs/remotes/origin/worker"],
@@ -607,7 +637,7 @@ fn queue_watch_publishes_fresh_park_proof_only_for_a_clean_pushed_hosted_worktre
         &worktree,
         &["update-ref", "refs/remotes/origin/worker", &head],
     );
-    ready();
+    ready(&worktree);
     let index = git(
         &worktree,
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],

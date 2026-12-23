@@ -1970,22 +1970,38 @@ fn prepare_park(path: &Path, project: &Path, now: u64) -> Result<Option<String>>
     {
         return Ok(None);
     }
-    let root = marker::read_in(&checkout.common, item);
-    if !matches!(&root, Reading::Live(root) if Path::new(root) == checkout.root) {
+    let reading = marker::read_in(&checkout.common, item);
+    let Reading::Live(root) = reading else {
         return Err(park_refusal(
             "launch-worktree-mismatch",
-            &format!("{root:?}"),
+            &format!("{reading:?}"),
         ));
+    };
+    let worktree = Path::new(&root);
+    if worktree != checkout.root {
+        let mismatch = |detail: &str| park_refusal("launch-worktree-mismatch", detail);
+        let listing = park_git(project, &["worktree", "list", "--porcelain", "-z"])?;
+        if !listing
+            .split('\0')
+            .filter_map(|field| field.strip_prefix("worktree "))
+            .any(|listed| listed == root)
+        {
+            return Err(mismatch(&root));
+        }
+        let lane = marker::checkout(worktree).map_err(|e| mismatch(&format!("{root}: {e}")))?;
+        if lane.root != worktree || lane.common != checkout.common {
+            return Err(mismatch(&root));
+        }
     }
 
     // A later wait can start on the same head after the worktree changed.
-    let proof = project.join("tmp/park-status.json");
+    let proof = worktree.join("tmp/park-status.json");
     match std::fs::remove_file(&proof) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(agent_runtime::Error::io("remove-park-proof", &proof, e).into()),
     }
-    let git = |args: &[&str]| park_git(project, args);
+    let git = |args: &[&str]| park_git(worktree, args);
     let branch_args = ["branch", "--show-current"];
     let head_args = ["rev-parse", "--verify", "HEAD^{commit}"];
     let branch = git(&branch_args)?;
