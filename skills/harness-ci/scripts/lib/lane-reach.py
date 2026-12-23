@@ -1439,7 +1439,7 @@ def scratch_cache_key_paths(given):
     return paths
 
 
-def shell_commands(run):
+def scanner_commands(run):
     # Actions interpolates expressions before Bash parses comments. Keep an
     # interpolated line in the match so a value cannot hide extra commands.
     return "\n".join(line for line in run.split("\n")
@@ -1448,7 +1448,7 @@ def shell_commands(run):
 
 def scanner_step(steps, reads):
     installers = [number for number, step in enumerate(steps, 1)
-                  if GITLEAKS_PATH_SETUP.fullmatch(shell_commands(step.get("run", "")))]
+                  if GITLEAKS_PATH_SETUP.fullmatch(scanner_commands(step.get("run", "")))]
     if not installers:
         return None
     for step in steps[:installers[-1] - 1]:
@@ -1466,7 +1466,7 @@ def scanner_step(steps, reads):
     return installers[0]
 
 
-def require_bounded_runner_inputs(job, variable, scanner, *, unproved_fallback):
+def require_bounded_runner_inputs(job, variable, scanner):
     # The runner context supports both property and index syntax. A step's
     # if also accepts an expression without braces.
     # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts
@@ -1493,7 +1493,7 @@ def require_bounded_runner_inputs(job, variable, scanner, *, unproved_fallback):
     opaque_actions = set()
     for number, step in enumerate(job["steps"], 1):
         condition = step.get("if", "")
-        if unproved_fallback and isinstance(condition, str) and reads_runner(condition):
+        if isinstance(condition, str) and reads_runner(condition):
             # Bound the workflow's use of the variable, not the action's
             # reads. The opaque action can only be covered by claims.
             action = step.get("uses", "")
@@ -1510,7 +1510,7 @@ def require_bounded_runner_inputs(job, variable, scanner, *, unproved_fallback):
         run = step.get("run", "")
         # GitHub exports runner properties to shell steps as RUNNER_*.
         # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
-        if unproved_fallback and isinstance(run, str) and re.search(r"\bRUNNER_[A-Z0-9_]+\b", run):
+        if isinstance(run, str) and re.search(r"\bRUNNER_[A-Z0-9_]+\b", run):
             require(number == scanner, "opaque-runner")
         metadata_keys = {"if", "name", "id"}
         # The scratch path and cache key do not select repository paths from
@@ -1526,18 +1526,14 @@ def require_bounded_runner_inputs(job, variable, scanner, *, unproved_fallback):
     return opaque_actions
 
 
-def runner_fallback(runner, fresh_variables):
+def runner_fallback(job):
+    runner = job.get("runs-on")
     if isinstance(runner, str):
         match = re.fullmatch(
             rf"\$\{{\{{\s*vars\.({RUNNER_VARIABLE})\s*\|\|\s*'([^']+)'\s*\}}\}}", runner,
         )
         if match and literal(match[2]):
-            variable, label = match.groups()
-            # The declaration proves the runner class, not the variable's
-            # value or any expression that uses it outside runs-on.
-            if variable.upper() in fresh_variables and PNPM_RUNNER.fullmatch(label):
-                return variable, label
-            return variable, None
+            return match[1], match[2]
     return None, None
 
 
@@ -1565,7 +1561,7 @@ printf '%s' "${HARNESS_CI_FRESH_RUNNER_VARS-}"
     return {name.upper() for name in names}
 
 
-def matrix_words(job, runners, unproved_fallback):
+def matrix_words(job, fallback_variable):
     strategy = job.get("strategy", {})
     require(isinstance(strategy, dict) and set(strategy) <= {"matrix", "fail-fast", "max-parallel"}
             and strategy.get("fail-fast", "true") in ("true", "false")
@@ -1584,6 +1580,7 @@ def matrix_words(job, runners, unproved_fallback):
             values[key].extend(axis)
     require(all(isinstance(value, str) and literal(value) for axis in values.values() for value in axis),
             "opaque-matrix")
+    runners = job.get("runs-on", "")
     if isinstance(runners, str):
         runners = [runners]
     require(isinstance(runners, list), "opaque-runner")
@@ -1593,7 +1590,7 @@ def matrix_words(job, runners, unproved_fallback):
             continue
         # The template's fallback only proves the expression's shape. A
         # configured value can choose a runner with different properties.
-        if unproved_fallback:
+        if fallback_variable is not None:
             continue
         reference = re.fullmatch(r"matrix\.([A-Za-z_][A-Za-z0-9_-]*)", expression(runner))
         require(reference and values.get(reference[1]), "opaque-runner")
@@ -1626,22 +1623,19 @@ def claimed_paths(work):
     return claimed
 
 
-def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, fresh_variables):
+def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, runner_inputs):
     """Fill ordinary with the job's shell reads and readers with one read set
     per graph reader, so a shape refusal keeps what was proved before it.
     Return each graph reader's covered paths."""
     scanner = scanner_step(job["steps"], ordinary)
-    runner = job.get("runs-on", "")
-    fallback_variable, fresh_runner = runner_fallback(runner, fresh_variables)
-    unproved_fallback = fallback_variable is not None and fresh_runner is None
-    runner = fresh_runner or runner
-    runner_opaque_actions = (require_bounded_runner_inputs(job, fallback_variable, scanner,
-                                                          unproved_fallback=unproved_fallback)
+    fallback_variable, fallback_label, fresh_variables = runner_inputs
+    runner_opaque_actions = (require_bounded_runner_inputs(job, fallback_variable, scanner)
                              if fallback_variable is not None else set())
-    # Keep fallback run steps pending until the ordinary reader accounts for them.
+    # A claim cannot account for runner-dependent reads in a run step the
+    # ordinary reader failed to finish or never reached.
     pending_runner = {number for number, step in enumerate(job["steps"], 1)
                       if fallback_variable is not None and "run" in step}
-    matrix = matrix_words(job, runner, unproved_fallback)
+    matrix = matrix_words(job, fallback_variable)
     job_env = job.get("env", {})
     job_words = env_words(job_env, "job")
     inherited = workflow_words + job_words
@@ -1661,9 +1655,12 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, fr
     }
     npm_job = any("npm" in names for names in node_lines.values())
     pnpm_job = any("pnpm" in names for names in node_lines.values())
-    # The package-manager proofs rely on fresh runner PATH and global configuration.
-    require(not unproved_fallback or not (npm_job or pnpm_job), "opaque-runner")
-    runner = str(runner)
+    runner = str(job.get("runs-on", ""))
+    if fallback_variable is not None and (npm_job or pnpm_job):
+        # The package-manager proofs rely on fresh runner PATH and global configuration.
+        require(fallback_variable.upper() in fresh_variables and PNPM_RUNNER.fullmatch(fallback_label),
+                "opaque-runner")
+        runner = fallback_label
     npm_scripts = {}
     pending_pnpm = set()
     npm_checkout = False
@@ -1825,7 +1822,7 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, fr
         return read_job_steps(evidence, job["steps"], step_inputs, step_keys, default,
                               inherited, setup_env, npm_scripts, pending_pnpm, node_lines, ordinary,
                               readers, scanner, bool(PNPM_RUNNER.fullmatch(runner)),
-                              runner_opaque_actions, pending_runner, fresh_runner is not None)
+                              runner_opaque_actions, pending_runner)
     except Unreadable as error:
         # Claims can describe a refused shape only after the runner and
         # pnpm inputs have reached their readers.
@@ -1844,7 +1841,7 @@ def job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, fr
 
 def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, setup_env, npm_scripts,
                    pending_pnpm, node_lines, ordinary, readers, scanner, hosted_ubuntu,
-                   runner_opaque_actions, pending_runner, proved_fallback):
+                   runner_opaque_actions, pending_runner):
     covered = []
     visited = set()
     opaque_action = None
@@ -1890,8 +1887,7 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
             verified_scanner_reads(evidence, ordinary)
             pending_runner.discard(step_number)
             continue
-        lines = step["run"].splitlines()
-        for line_number, line in enumerate(lines, 1):
+        for line_number, line in enumerate(step["run"].splitlines(), 1):
             node_line = bool({"npm", "vercel"}.intersection(node_lines.get((step_number, line_number), ())))
             if npm_shape and not node_line:
                 continue
@@ -1900,10 +1896,6 @@ def read_job_steps(evidence, steps, step_inputs, step_keys, default, inherited, 
             except ComputedCommand as error:
                 if node_line:
                     raise Unreadable(str(error)) from error
-                # Claims can cover the computed command on a proved runner.
-                # Keep any later command or run step pending.
-                if proved_fallback and not shell_commands("\n".join(lines[line_number:])):
-                    pending_runner.discard(step_number)
                 raise
             if not args:
                 continue
@@ -2571,8 +2563,10 @@ def derived(evidence, claimed, settings, declared, nightly, render_refusal):
     def job_reach(name, lane):
         ordinary, readers = set(), []
         job = jobs[name]
+        fallback_variable, fallback_label = runner_fallback(job)
         try:
-            covered = job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers, fresh_variables)
+            covered = job_reads(evidence, job, workflow_env, workflow_words, ordinary, readers,
+                                (fallback_variable, fallback_label, fresh_variables))
             unresolved = set().union(*(evidence.changed - paths for paths in covered))
         except UNAVAILABLE as error:
             cause = str(error).splitlines()
