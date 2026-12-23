@@ -8415,7 +8415,8 @@ fn a_review_deadline_records_only_a_confirmed_stop_and_preserves_the_original_lo
 /// output and its exit code, then appends one `job-end` note naming them
 /// to the owner lane's inbox through the shipped mailbox, and says so
 /// on its log's last line. A job launched for no owner writes the same
-/// files and sends nothing.
+/// files and sends nothing. A launched job and a validation run both wake
+/// the lane on completion without generating directive events.
 #[test]
 fn a_job_launched_for_its_owner_appends_one_end_notice_to_the_owners_inbox_and_one_for_none_sends_nothing()
  {
@@ -8425,7 +8426,7 @@ fn a_job_launched_for_its_owner_appends_one_end_notice_to_the_owners_inbox_and_o
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("work");
+    let root = dir.path().canonicalize().unwrap().join("work");
     std::fs::create_dir_all(root.join("home")).unwrap();
     let mail = real_mail(&root);
     let out = job_verb(&root, None, &["state", "init", "--fleet"]);
@@ -8495,14 +8496,73 @@ fn a_job_launched_for_its_owner_appends_one_end_notice_to_the_owners_inbox_and_o
         "{notice}"
     );
     assert_eq!(notice["delivery_id"], "job-owned-row", "{notice}");
-    assert_job_notice_wakes_without_directive_events(&root, &mail, &fleet, &notice);
+    assert_end_notice_wakes_without_directive_events(&root, &mail, &fleet, &notice, "launch-job");
+
+    install_orch_scripts(&root);
+    let round = "1769600000123456789-1837";
+    let item = item_record(&root.join("tmp"), "KEN-1");
+    let state = json!({
+        "issue_id": "KEN-1", "worktree": root, "dev_round_id": round,
+        "stages": [{"kind": "dev", "round_id": round, "start": 1769600000}],
+    });
+    std::fs::write(&item, state.to_string()).unwrap();
+    let request = root.join("tmp/admit-validation.json");
+    std::fs::write(
+        &request,
+        json!({"op": "record-validation-admission", "round_id": round}).to_string(),
+    )
+    .unwrap();
+    let admitted = job_verb(
+        &root,
+        None,
+        &[
+            "op",
+            "--item",
+            "KEN-1",
+            "--request",
+            request.to_str().unwrap(),
+        ],
+    );
+    assert!(admitted.status.success(), "{}", stderr(&admitted));
+    let admission = reply(&admitted);
+    let run_id = admission["result"]["report"]["run_id"].as_str().unwrap();
+    let validated = isolated()
+        .args([
+            "validate",
+            "entry",
+            "--worktree",
+            root.to_str().unwrap(),
+            "--foreground",
+            "--validate-mode",
+            "full",
+            "--poll",
+            "1",
+            "--run-id",
+            run_id,
+        ])
+        .current_dir(&root)
+        .env("DEV_VALIDATE_CMD", "true")
+        .env("LANE_MAIL_CLI", &mail)
+        .output()
+        .unwrap();
+    assert!(validated.status.success(), "{}", stderr(&validated));
+    let sent = lines_of(&inbox);
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    let notice: Value = serde_json::from_str(&sent[2]).unwrap();
+    assert_eq!(
+        notice["delivery_id"],
+        format!("validate-{run_id}"),
+        "{notice}"
+    );
+    assert_end_notice_wakes_without_directive_events(&root, &mail, &fleet, &notice, "validate");
 }
 
-fn assert_job_notice_wakes_without_directive_events(
+fn assert_end_notice_wakes_without_directive_events(
     root: &Path,
     mail: &Path,
     fleet: &Path,
     notice: &Value,
+    source: &str,
 ) {
     use std::process::Stdio;
 
@@ -8510,6 +8570,7 @@ fn assert_job_notice_wakes_without_directive_events(
     use orch_runtime::mailbox::Mailbox;
     use orch_runtime::schedule::Duty;
     use orch_runtime::watch::mail::{Config, MailDuty};
+    use orch_runtime::watch::wake::UNREAD_KIND;
     use orch_runtime::watch::{Baseline, Event, Tick};
 
     let lane_mail = |args: &[&str]| {
@@ -8526,7 +8587,7 @@ fn assert_job_notice_wakes_without_directive_events(
             .spawn()
             .unwrap(),
     );
-    wait_until("the job note woke the mailbox monitor", secs(30), || {
+    wait_until("the end note woke the mailbox monitor", secs(30), || {
         monitor.0.try_wait().unwrap().is_some_and(|status| {
             assert!(status.success(), "lane-mail watch: {status}");
             true
@@ -8566,13 +8627,13 @@ fn assert_job_notice_wakes_without_directive_events(
     let start = Instant::now();
     let wall = epoch_secs(notice["at"].as_str().unwrap()).unwrap() + 1;
     let mut baseline = Baseline::default();
-    let mut directive_events = |elapsed| {
+    let mut directive_events = |baseline: &mut Baseline, elapsed| {
         let (pass, refused) = duty
             .turn(&Tick {
                 duty: Duty::Mail,
                 now: start + secs(elapsed),
                 wall: wall + elapsed,
-                baseline: &baseline,
+                baseline,
                 clock: &clock,
             })
             .unwrap();
@@ -8591,13 +8652,17 @@ fn assert_job_notice_wakes_without_directive_events(
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        directive_events(0),
+        directive_events(&mut baseline, 0),
         [],
-        "the unread job note has no directive event"
+        "the unread {source} note has no directive event"
+    );
+    assert!(
+        baseline.get(UNREAD_KIND, "KEN-1").is_some(),
+        "{source} wakes the lane"
     );
 
     let directive = root.join("directive.txt");
-    std::fs::write(&directive, "Rebase onto main.\n").unwrap();
+    std::fs::write(&directive, format!("Read the {source} log.\n")).unwrap();
     let sent = lane_mail(&["send", "--directive", "--file", directive.to_str().unwrap()])
         .output()
         .unwrap();
@@ -8616,12 +8681,15 @@ fn assert_job_notice_wakes_without_directive_events(
     assert_eq!(mail[0]["id"], notice["id"]);
     assert_eq!(mail[1]["kind"], "directive");
     assert_eq!(
-        directive_events(1),
+        directive_events(&mut baseline, 1),
         [Event::DirectiveRead {
             item: "KEN-1".into(),
             id: mail[1]["id"].as_str().unwrap().into()
         }],
+        "only the instruction has a directive-read event after {source}"
     );
+    assert_eq!(notice["kind"], "data", "{notice}");
+    assert_eq!(notice["source"], source, "{notice}");
 }
 
 /// A job whose owner's mailbox refuses the notice by its keyed line still

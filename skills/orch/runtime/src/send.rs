@@ -161,44 +161,10 @@ pub(crate) enum NoticeSend {
     Held,
 }
 
-struct Notice<'a> {
-    key: &'a str,
-    text: &'a str,
-    kind: LaneSend<'a>,
-}
-
-pub(crate) fn send_notice(
-    settings: &Settings,
-    reach: &Reach,
-    item: &str,
-    key: &str,
-    text: &str,
-    env: &Env,
-    locking: Locking,
-) -> NoticeSend {
-    let notice = Notice {
-        key,
-        text,
-        kind: LaneSend::Directive,
-    };
-    send_end_notice(settings, reach, item, notice, env, locking)
-}
-
-pub(crate) fn send_job_notice(
-    settings: &Settings,
-    reach: &Reach,
-    item: &str,
-    name: &str,
-    text: &str,
-    env: &Env,
-    locking: Locking,
-) -> NoticeSend {
-    let notice = Notice {
-        key: &format!("job-{name}"),
-        text,
-        kind: LaneSend::Data("launch-job"),
-    };
-    send_end_notice(settings, reach, item, notice, env, locking)
+pub(crate) struct EndNotice<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) text: &'a str,
+    pub(crate) source: &'a str,
 }
 
 /// Send the end notice to the lane of `item` and answer the word its
@@ -207,8 +173,8 @@ pub(crate) fn send_job_notice(
 /// route. A session lane takes the
 /// `orch-runtime send` owner, which records the directive owed before the
 /// CLI and settles it under its own reconcile, so an irreversible send is
-/// never retried blindly. Every other lane takes `lane-mail send` with the
-/// notice's kind and delivery key. It writes the lane's own inbox (`to-lane.jsonl`)
+/// never retried blindly. Every other lane takes `lane-mail send --data`
+/// with the notice's source and delivery key. It writes the lane's own inbox (`to-lane.jsonl`)
 /// and judges the key under the lock, so a replay after a lost mark lands
 /// once and answers `delivery-repeated`. The mark is `sent` on a receipt or
 /// a repeated delivery, and `unsent:<cause>` where the route refused or
@@ -228,16 +194,16 @@ pub(crate) fn send_job_notice(
     clippy::disallowed_methods,
     reason = "the end notice's file, this walker's own under its checkout's tmp, created exclusively for the mailbox program to read and removed by this walker after its send"
 )]
-fn send_end_notice(
+pub(crate) fn send_end_notice(
     settings: &Settings,
     reach: &Reach,
     item: &str,
-    notice: Notice<'_>,
+    notice: EndNotice<'_>,
     env: &Env,
     locking: Locking,
 ) -> NoticeSend {
     use std::io::Write;
-    let Notice { key, text, kind } = notice;
+    let EndNotice { key, text, source } = notice;
     let dir = settings.roots.project.join("tmp").join("validate");
     if let Err(e) = fs::create_dir_all(&dir) {
         return NoticeSend::Marked(format!("unsent:notice-dir:{e}"));
@@ -255,8 +221,8 @@ fn send_end_notice(
         Ok(Some(lane)) if lane.session_channel() => {
             send_session(settings, reach, &lane, key, &path, env, locking)
         }
-        Ok(Some(lane)) => send_mailbox(reach, item, Route::of(&lane), key, &path, kind),
-        Ok(None) => send_mailbox(reach, item, Route::Local { root: None }, key, &path, kind),
+        Ok(Some(lane)) => send_mailbox(reach, item, Route::of(&lane), key, &path, source),
+        Ok(None) => send_mailbox(reach, item, Route::Local { root: None }, key, &path, source),
         Err(_) => NoticeSend::Held,
     };
     let _ = fs::remove_file(&path);
@@ -321,12 +287,18 @@ fn send_mailbox(
     route: Route<'_>,
     key: &str,
     file: &Path,
-    kind: LaneSend<'_>,
+    source: &str,
 ) -> NoticeSend {
     match Mailbox::new(reach.mail_program.clone())
         .bounded(NOTICE_TIMEOUT)
-        .send_lane(item, route, file, Some(key), Some(&reach.mail_root), kind)
-    {
+        .send_lane(
+            item,
+            route,
+            file,
+            Some(key),
+            Some(&reach.mail_root),
+            LaneSend::Data(source),
+        ) {
         Ok(Sent::Mailbox { .. } | Sent::Repeated { .. }) => NoticeSend::Marked("sent".to_owned()),
         // The program routed the lane to its session itself: the send's own
         // result marks it.

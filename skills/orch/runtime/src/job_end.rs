@@ -130,7 +130,12 @@ pub fn run(
                 log_path.display(),
                 exit_path.display()
             );
-            match send::send_job_notice(&settings, &reach, item, name, &text, &env, locking) {
+            let notice = send::EndNotice {
+                key: &format!("job-{name}"),
+                text: &text,
+                source: "launch-job",
+            };
+            match send::send_end_notice(&settings, &reach, item, notice, &env, locking) {
                 NoticeSend::Marked(mark) => mark,
                 NoticeSend::Held => "held".to_owned(),
             }

@@ -21,7 +21,7 @@ use super::{KILL_GRACE, apply, ci_env, item_of_run_dir, load};
 use crate::error::{Error, Result};
 use crate::ops::validate::{self, MarkNotice, RecordEnd, RecordStop, Validate, Validated};
 use crate::ops::{self, ReconcileRound, Request, job_ended};
-use crate::send::{NoticeSend, send_notice};
+use crate::send::{EndNotice, NoticeSend, send_end_notice};
 use crate::settings::Settings;
 use crate::state::{self, ItemState, Stage, StageKind, StageOutcome, Stop, ValidateJob};
 use agent_runtime::journal::Env;
@@ -1245,7 +1245,12 @@ fn send_and_mark(
         return Ok(String::new());
     };
     let to = notice.to.as_deref().unwrap_or(item);
-    let mark = match send_notice(settings, reach, to, &notice.key, &notice.text, env, locking) {
+    let notice = EndNotice {
+        key: &notice.key,
+        text: &notice.text,
+        source: "validate",
+    };
+    let mark = match send_end_notice(settings, reach, to, notice, env, locking) {
         NoticeSend::Marked(mark) => mark,
         NoticeSend::Held => return Ok(agent_runtime::intent::NOTICE_OWED.to_owned()),
     };
