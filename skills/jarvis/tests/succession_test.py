@@ -241,6 +241,78 @@ class SuccessionContract(SessionContract):
         self.assertEqual(handoff.read_text().partition("\n\n")[2], contents)
         self.assertEqual(list((self.home / "state/archive").glob("handoff-*.md")), [])
 
+    def test_usage_wall_hands_over_before_the_first_handoff(self):
+        before = self.running()
+        (self.home / "state/handoff.md").unlink()
+        # The first successor can also hit its limit before writing a handoff.
+        for name in ("claude-b", "claude-c"):
+            alternative = self.plant_account(name, 5)
+            answer, code = self.succeed(account_walled=True, usage_wall=before)
+            self.assertEqual((answer["state"], answer["account"], code), ("running", str(alternative), 0),
+                             self.stderr + self.diagnostics())
+            after = self.handed_over(before)
+            self.assertNotEqual(after["session_id"], before["session_id"])
+            self.assert_recovery_handoff(before)
+            before = after
+
+    def assert_recovery_handoff(self, before):
+        scripts = session_test.SKILLS / "jarvis/scripts"
+        handoff = self.home / "state/handoff.md"
+        for heading in ("State", "Sub-agents", "Instructions in force", "Progress log"):
+            section = subprocess.run([scripts / "jarvis-section", handoff, heading],
+                                     capture_output=True, text=True, timeout=10)
+            self.assertEqual(section.returncode, 0, section.stderr)
+            if heading == "State":
+                # Start reads this note as the result of recovering without a handoff.
+                self.assertIn("The last session wrote no handoff.", section.stdout)
+                self.assertIn(before["session_id"], section.stdout)
+        coverage = subprocess.run([scripts / "progress-log", "--check-coverage", "--handoff", handoff],
+                                  cwd=self.home, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual((coverage.returncode, coverage.stdout.strip()), (1, "progress-log: coverage=invalid"),
+                         coverage.stderr)
+
+    def test_planned_succession_requires_a_handoff_from_the_running_session(self):
+        before = self.running()
+        handoff = self.home / "state/handoff.md"
+        handoff.unlink()
+        for contents, cause in ((None, "handoff-missing"), (" \n", "handoff-empty")):
+            with self.subTest(cause=cause):
+                if contents is not None:
+                    handoff.write_text(contents)
+                answer, code = self.succeed()
+                self.assertEqual((answer["state"], answer["reason"], answer["detail"], code),
+                                 ("blocked", "record-unreadable", cause, 1), self.stderr)
+                self.assertEqual(self.controller()["session_id"], before["session_id"])
+                self.assertEqual(handoff.read_text() if handoff.exists() else None, contents)
+
+    def test_planned_succession_requires_more_than_the_note_from_a_failed_recovery(self):
+        alternative = self.plant_account("claude-b", 20)
+        before = self.running()
+        self.sign_out(alternative)
+        handoff = self.home / "state/handoff.md"
+        handoff.unlink()
+        answer, code = self.succeed(account_walled=True, usage_wall=before)
+        self.assertEqual((answer["state"], answer["reason"], code), ("failed", "handover-failed", 1), self.stderr)
+        contents = handoff.read_bytes()
+
+        answer, code = self.succeed()
+        self.assertEqual((answer["state"], answer["reason"], answer["detail"], code),
+                         ("blocked", "record-unreadable", "handoff-missing", 1), self.stderr)
+        self.assertEqual(self.controller()["session_id"], before["session_id"])
+        self.assertEqual(handoff.read_bytes(), contents)
+
+        # A progress write makes the handoff usable even without a checked checkpoint.
+        progress = subprocess.run([session_test.SKILLS / "jarvis/scripts/progress-log",
+                                   "--operation", "Read queue", "--result", "No new items in the queue",
+                                   "--decision", "Keep waiting", "--state-change", "none"],
+                                  cwd=self.home, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(progress.returncode, 0, progress.stderr)
+        body = handoff.read_bytes().partition(b"\n")[2]
+        answer, code = self.succeed()
+        self.assertEqual((answer["state"], answer["account"], code), ("running", str(self.account), 0), self.stderr)
+        self.assertNotEqual(self.handed_over(before)["session_id"], before["session_id"])
+        self.assertEqual(handoff.read_bytes().partition(b"\n\n")[2], body)
+
     def test_resume_distinguishes_failures_before_and_after_the_child_starts(self):
         with patch.dict(os.environ, self.env | {"JARVIS_BASH": self.env["JARVIS_TEST_BASH"]}, clear=True):
             session_type = runpy.run_path(str(session_test.SKILLS / "jarvis/scripts/lib/session.py"))["Session"]
@@ -401,11 +473,13 @@ class SuccessionContract(SessionContract):
                          ("record-unreadable", "controller-not-running state=stopped reason=ended"))
         self.call("start", keep_brief=True)
         self.wait("blocked", "sign-in-required")
+        (self.home / "state/handoff.md").write_text(" \n")
         answer, code = self.succeed(exited=True)
         self.assertEqual((answer["state"], answer["account"], code), ("running", str(second), 0),
                          self.stderr + self.diagnostics())
         after = self.handed_over(before)
         self.assertEqual((after["account"], after.get("seat")), (str(second), "jarvis"))
+        self.assert_recovery_handoff(before)
         successor = self.started()[-1]
         self.assertEqual(successor["account"], str(second))
         prompts = [json.loads(line) for line in self.rows.read_text().splitlines() if "prompt" in json.loads(line)]
@@ -1114,6 +1188,11 @@ class ProviderStopDecision(unittest.TestCase):
                         if args[:2] == ("deliver", "--line"):
                             calls["lines"] += 1
                             return {"delivery": "confirmed"}, 0, {}, ""
+                        if args[:2] == ("controller", "handoff"):
+                            body = Path(args[args.index("--body") + 1]).read_bytes()
+                            handoff = Path(args[args.index("--handoff") + 1])
+                            handoff.parent.mkdir(exist_ok=True)
+                            handoff.write_bytes(b"Start here: fixture generation=1\n\n" + body)
                         if args[:2] == ("controller", "transfer"):
                             calls["transfers"].append(json.loads(Path(args[args.index("--request") + 1]).read_text()))
                             if len(calls["transfers"]) < len(successors):
@@ -1126,8 +1205,6 @@ class ProviderStopDecision(unittest.TestCase):
 
                 with tempfile.TemporaryDirectory() as home:
                     home = Path(home)
-                    (home / "state").mkdir()
-                    (home / "state/handoff.md").write_text("handoff\n")
                     try:
                         answer, code = World(home).provider_stop({}, {"recorded": recorded}, (100, 130))
                         got = (answer["provider_recovery"], answer.get("provider_walk"))

@@ -41,6 +41,9 @@ START_BRIEF = (
     "`.agents/skills/jarvis/scripts/jarvis-section .agents/skills/jarvis/workflows/session.md 'Start'`. "
     "Read each other named section with `jarvis-section` when its step comes, using its owning file and exact heading."
 )
+# Without a checkpoint, Start reconciles against the live homes.
+RECOVERY_HANDOFF = ("## State\n\nPredecessor: The last session wrote no handoff.{}\n\n"
+                    "## Sub-agents\n\n## Instructions in force\n\n## Progress log\n")
 # The line a provider-stopped session resumes on.
 PROVIDER_RESUME = "Continue your work: your last turn ended on a provider error."
 STATE_REASONS = {
@@ -1459,19 +1462,32 @@ class Session:
                     "wall_resume": {"cause": result["cause"], "turns_before": result["turns_before"]}}
         return {"wall_recovery": "confirmed"}
 
-    def prepare_handoff(self, record, handoff, policy_binding):
-        contents = handoff.read_bytes()
-        if not contents.strip():
-            raise Refusal("record-unreadable", "handoff-empty")
+    def prepare_handoff(self, record, handoff, cause, policy_binding):
+        try:
+            contents = handoff.read_bytes()
+        except FileNotFoundError:
+            contents = None
+        digest = sha256(contents).hexdigest() if contents is not None else None
         if policy_binding is not None:
             prepared = record.get("policy_handoff")
             generation = policy_binding["generation"]
-            if prepared == {"generation": generation, "sha256": sha256(contents).hexdigest()}:
+            if contents and prepared == {"generation": generation, "sha256": digest}:
                 return
+        # Confirmation changes the fleet generation without rewriting the note.
+        missing = contents is None or digest == record.get("recovery_handoff_sha256")
+        recovery = missing or not contents.strip()
+        if recovery:
+            if cause not in ("walled", "dead"):
+                raise Refusal("record-unreadable", "handoff-missing" if missing else "handoff-empty")
+            recorded = (self.status(reconcile=False) or {}).get("recorded") or {}
+            session_id = printable_detail(recorded.get("session_id") or "")
+            text = RECOVERY_HANDOFF.format(f" Recorded session ID: {session_id}." if session_id else "")
+        else:
+            text = contents.decode("utf-8")
         # The header an earlier attempt put on the handoff is agent-runtime's
         # to write again: the body it takes holds none.
         body = self.path.parent / ("succeed-body-" + uuid.uuid4().hex + ".md")
-        body.write_text("".join(line for line in contents.decode("utf-8").splitlines(keepends=True)
+        body.write_text("".join(line for line in text.splitlines(keepends=True)
                                 if not line.startswith("Start here:")))
         try:
             _, code, _, errors = self.runtime("controller", "handoff", "--record", self.fleet(), "--body", body,
@@ -1481,9 +1497,13 @@ class Session:
         if code:
             sys.stderr.write(errors)
             raise Refusal("record-unreadable", "handoff-refused")
-        if policy_binding is not None:
+        if recovery or policy_binding is not None:
             # Cache the installed bytes, not the walk or transfer outcome.
-            record["policy_handoff"] = {"generation": generation, "sha256": sha256(handoff.read_bytes()).hexdigest()}
+            installed = sha256(handoff.read_bytes()).hexdigest()
+            if recovery:
+                record["recovery_handoff_sha256"] = installed
+            if policy_binding is not None:
+                record["policy_handoff"] = {"generation": generation, "sha256": installed}
             self.write(record)
 
     def _hand_over(self, record, mark, socket, posture=None, choice=None, cause=None, choose=None, *,
@@ -1491,14 +1511,14 @@ class Session:
         # The caller holds the lock. Every successor takes the record's stored
         # private brief and `posture` over the one the walk carried.
         handoff = Path(self.home) / "state/handoff.md"
-        self.prepare_handoff(record, handoff, policy_binding)
+        cause = cause or ("walled" if mark == "headroom" else "live")
+        self.prepare_handoff(record, handoff, cause, policy_binding)
         brief = self.path.parent / ("succeed-brief-" + uuid.uuid4().hex + ".txt")
         request = self.path.parent / ("succeed-request-" + uuid.uuid4().hex + ".json")
         # The accounts this call already tried: a mark the walk let expire
         # while later attempts ran must not send it back to one, so each
         # account is tried at most once and the call ends.
         tried = set()
-        cause = cause or ("walled" if mark == "headroom" else "live")
         kept = "" if cause == "dead" else " Jarvis keeps running."
         try:
             while True:
