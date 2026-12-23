@@ -1459,10 +1459,20 @@ class Session:
                     "wall_resume": {"cause": result["cause"], "turns_before": result["turns_before"]}}
         return {"wall_recovery": "confirmed"}
 
-    def prepare_handoff(self, record, handoff, policy_binding):
-        contents = handoff.read_bytes()
-        if not contents.strip():
-            raise Refusal("record-unreadable", "handoff-empty")
+    def prepare_handoff(self, record, handoff, cause, policy_binding):
+        try:
+            contents = handoff.read_bytes()
+        except FileNotFoundError:
+            contents = None
+        if not contents or not contents.strip():
+            if cause not in ("walled", "dead"):
+                raise Refusal("record-unreadable", "handoff-missing" if contents is None else "handoff-empty")
+            recorded = (self.status(reconcile=False) or {}).get("recorded") or {}
+            session_id = printable_detail(recorded.get("session_id") or "")
+            session = f" Recorded session ID: {session_id}." if session_id else ""
+            # Without a checkpoint, Start reconciles against the live homes.
+            contents = ("## State\n\nPredecessor: The last session wrote no handoff." + session
+                        + "\n\n## Sub-agents\n\n## Instructions in force\n\n## Progress log\n").encode("utf-8")
         if policy_binding is not None:
             prepared = record.get("policy_handoff")
             generation = policy_binding["generation"]
@@ -1491,14 +1501,14 @@ class Session:
         # The caller holds the lock. Every successor takes the record's stored
         # private brief and `posture` over the one the walk carried.
         handoff = Path(self.home) / "state/handoff.md"
-        self.prepare_handoff(record, handoff, policy_binding)
+        cause = cause or ("walled" if mark == "headroom" else "live")
+        self.prepare_handoff(record, handoff, cause, policy_binding)
         brief = self.path.parent / ("succeed-brief-" + uuid.uuid4().hex + ".txt")
         request = self.path.parent / ("succeed-request-" + uuid.uuid4().hex + ".json")
         # The accounts this call already tried: a mark the walk let expire
         # while later attempts ran must not send it back to one, so each
         # account is tried at most once and the call ends.
         tried = set()
-        cause = cause or ("walled" if mark == "headroom" else "live")
         kept = "" if cause == "dead" else " Jarvis keeps running."
         try:
             while True:
