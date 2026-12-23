@@ -29,8 +29,7 @@ use crate::verify::Answer;
 use crate::verify::wire::{Nullable, ParkPull, ParkPullAnswer};
 use crate::watch::hosted::{
     self, Answer as HostAnswer, Asked, Capabilities, CloseOutProof, HostOwnership, HostStopped,
-    PaneKind, ParkKind, ParkWorktree, SandboxProof, SandboxStopError, Status, StopKind,
-    WorktreeHead,
+    PaneKind, ParkKind, ParkWorktree, SandboxProof, Status, StopKind, WorktreeHead,
 };
 use crate::watch::lanes::{self, LaneState};
 use crate::watch::tracker::{self, CloseRead, TerminalState};
@@ -3056,18 +3055,11 @@ impl Close<'_> {
             hosted::READ_BOUND,
         ) {
             Ok(()) => Ok(()),
-            Err(SandboxStopError::Asked(Asked::Failed(cause)))
-                if cause.starts_with(hosted::BUSY) =>
-            {
-                Err(refused(
-                    hosted::BUSY,
-                    &[("item", self.item()), ("step", "stop-sandbox-check")],
-                ))
-            }
-            Err(
-                SandboxStopError::Asked(Asked::Failed(cause) | Asked::Unknown(cause))
-                | SandboxStopError::TeardownBusy(cause),
-            ) => Err(refused(
+            Err(Asked::Failed(cause)) if cause.starts_with(hosted::BUSY) => Err(refused(
+                hosted::BUSY,
+                &[("item", self.item()), ("step", "stop-sandbox-check")],
+            )),
+            Err(Asked::Failed(cause) | Asked::Unknown(cause)) => Err(refused(
                 "park-refused",
                 &[
                     ("item", self.item()),
@@ -3459,17 +3451,18 @@ impl Close<'_> {
 fn stop_for_park(scripts: &Path, host: &str, item: &str) -> Result<()> {
     match hosted::stop_sandbox(scripts, host, item, false, hosted::CLOSE_BOUND) {
         Ok(()) => Ok(()),
-        Err(SandboxStopError::TeardownBusy(cause)) => Err(refused(
-            hosted::TEARDOWN_BUSY,
-            &[("item", item), ("cause", &cause)],
+        Err(Asked::Failed(cause)) if cause.starts_with(hosted::BUSY) => Err(refused(
+            hosted::BUSY,
+            &[("item", item), ("step", "stop-sandbox")],
         )),
-        Err(SandboxStopError::Asked(Asked::Failed(cause))) if cause.starts_with(hosted::BUSY) => {
+        Err(Asked::Failed(cause)) if cause.starts_with(hosted::TEARDOWN_BUSY) => {
+            let detail = cause.trim_start_matches(hosted::TEARDOWN_BUSY).trim_start();
             Err(refused(
-                hosted::BUSY,
-                &[("item", item), ("step", "stop-sandbox")],
+                hosted::TEARDOWN_BUSY,
+                &[("item", item), ("cause", detail)],
             ))
         }
-        Err(SandboxStopError::Asked(Asked::Failed(cause) | Asked::Unknown(cause))) => Err(refused(
+        Err(Asked::Failed(cause) | Asked::Unknown(cause)) => Err(refused(
             "park-failed",
             &[
                 ("item", item),

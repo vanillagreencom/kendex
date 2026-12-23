@@ -1440,12 +1440,6 @@ fn close_answer(
     }
 }
 
-#[derive(Debug)]
-pub enum SandboxStopError {
-    Asked(Asked),
-    TeardownBusy(String),
-}
-
 pub(crate) const TEARDOWN_BUSY: &str = "teardown-busy";
 
 /// `stop-sandbox [--check] --item ITEM`: the check confirmed by
@@ -1458,7 +1452,7 @@ pub fn stop_sandbox(
     item: &str,
     check: bool,
     bound: Duration,
-) -> Result<(), SandboxStopError> {
+) -> Result<(), Asked> {
     let mut args = vec!["stop-sandbox"];
     if check {
         args.push("--check");
@@ -1469,8 +1463,7 @@ pub fn stop_sandbox(
     } else {
         ("stop-sandbox", "sandbox-stopped")
     };
-    let out =
-        call(scripts, host, "stop-sandbox", &args, bound, step).map_err(SandboxStopError::Asked)?;
+    let out = call(scripts, host, "stop-sandbox", &args, bound, step)?;
     if !out.status.success() {
         if !check
             && let Some(line) = host::stderr_text(&out).lines().map(str::trim).find(|line| {
@@ -1481,19 +1474,17 @@ pub fn stop_sandbox(
                         && fields.next() == Some(TEARDOWN_BUSY)
             })
         {
-            return Err(SandboxStopError::TeardownBusy(format!(
-                "exit={} {line}",
+            return Err(Asked::Failed(format!(
+                "{TEARDOWN_BUSY} exit={} {line}",
                 exit_code(&out)
             )));
         }
-        return Err(SandboxStopError::Asked(Asked::Failed(status_cause(&out))));
+        return Err(Asked::Failed(status_cause(&out)));
     }
     if host::stdout_text(&out) == format!("{word} item={item}") {
         Ok(())
     } else {
-        Err(SandboxStopError::Asked(Asked::Failed(
-            "cause=answer-unparsed".to_owned(),
-        )))
+        Err(Asked::Failed("cause=answer-unparsed".to_owned()))
     }
 }
 

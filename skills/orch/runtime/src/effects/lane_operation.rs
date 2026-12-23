@@ -1285,10 +1285,7 @@ impl<'a> LaneOperation<'a> {
                 if let Err(answer) =
                     hosted::stop_sandbox(&scripts, host, &lane.item, false, hosted::READ_BOUND)
                 {
-                    let (hosted::SandboxStopError::Asked(
-                        hosted::Asked::Failed(cause) | hosted::Asked::Unknown(cause),
-                    )
-                    | hosted::SandboxStopError::TeardownBusy(cause)) = answer;
+                    let (hosted::Asked::Failed(cause) | hosted::Asked::Unknown(cause)) = answer;
                     return Ok(Err(cause));
                 }
             }
