@@ -1090,12 +1090,12 @@ fn revalidate(plan: &Plan, abandoned: &mut BTreeSet<String>) -> Result<()> {
 }
 
 /// The units that still go: none of their items abandoned.
-fn going(
-    plan: &Plan,
+fn going<'a>(
+    plan: &'a Plan,
     abandoned: &BTreeSet<String>,
     intent_selected: impl Fn(&str) -> bool,
-) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
+) -> Result<Vec<&'a Unit>> {
+    let mut units = Vec::new();
     for unit in &plan.units {
         if unit.item().is_some_and(|item| abandoned.contains(item))
             || unit.intent().is_some_and(|id| !intent_selected(id))
@@ -1107,9 +1107,29 @@ fn going(
         {
             continue;
         }
-        paths.push(unit.path().to_path_buf());
+        units.push(unit);
     }
-    Ok(paths)
+    Ok(units)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "removed scratch is recorded in the watch's own bounded stderr file"
+)]
+fn record_scratch_removal(stderr: &Path, path: &Path) {
+    let line = format!("scratch-removed path={path:?} reason=past retention and unused\n");
+    let append = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(stderr)
+        .and_then(|mut file| file.write_all(line.as_bytes()));
+    if let Err(e) = append {
+        let cause = agent_runtime::Error::io("append", stderr, e);
+        let _ = writeln!(
+            std::io::stderr(),
+            "scratch-removal-unrecorded path={path:?} {cause}"
+        );
+    }
 }
 
 struct WatchPass<'a> {
@@ -1211,7 +1231,10 @@ fn judged_pass(
             .iter()
             .filter_map(|row| field(row, "id"))
             .collect();
-        let archived_paths = going(&plan, &abandoned, |id| selected_intents.contains(id))?;
+        let archived_paths: Vec<_> = going(&plan, &abandoned, |id| selected_intents.contains(id))?
+            .into_iter()
+            .map(|unit| unit.path().to_path_buf())
+            .collect();
         let (archive, needs_commit) = archive(
             &mut plan,
             fleet,
@@ -1233,9 +1256,32 @@ fn judged_pass(
                 .map(|r| r.item.clone()),
         );
         let removal = going(&plan, &abandoned, |id| confirmed.intents.contains(id))?;
-        crate::archive::remove(&removal)?;
+        let other_paths: Vec<_> = removal
+            .iter()
+            .filter(|unit| !matches!(unit, Unit::Scratch(_)))
+            .map(|unit| unit.path().to_path_buf())
+            .collect();
+        crate::archive::remove(&other_paths)?;
+        let stderr = paths.dir.join(crate::effects::WATCH_ERR_FILE);
+        for unit in &removal {
+            let Unit::Scratch(path) = unit else {
+                continue;
+            };
+            // The shared remover accepts a missing path. Skip an entry already
+            // gone so it does not get a removal line.
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(agent_runtime::Error::io("remove", path, e).into()),
+            }
+            crate::archive::remove(std::slice::from_ref(path))?;
+            record_scratch_removal(&stderr, path);
+        }
         Ok(Pruned {
-            paths: removal,
+            paths: removal
+                .into_iter()
+                .map(|unit| unit.path().to_path_buf())
+                .collect(),
             records: confirmed.dropped,
             rows: live_rows(&plan.rows, &abandoned),
             archive,
@@ -2229,6 +2275,57 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    #[test]
+    fn scratch_removal_writes_one_line_to_watch_stderr() {
+        let world = tempfile::tempdir().unwrap();
+        let top = world.path().canonicalize().unwrap();
+        let root = top.join("check\nout");
+        let tmp = root.join("tmp");
+        let fleet = tmp.join(record::FLEET_FILE_NAME);
+        let removed = tmp.join(format!("scratch-{}.md", name_of(&top)));
+        let kept = tmp.join("kept.md");
+        plant(
+            &fleet,
+            &json!({"issue_id": "oversee", "standing": ["Read tmp/kept.md"]}).to_string(),
+        );
+        plant(&removed, "old scratch\n");
+        plant(&kept, "old scratch still in use\n");
+        let paths = Paths::of(&fleet).unwrap();
+        let stderr = tmp.join(crate::effects::WATCH_ERR_FILE);
+        plant(&stderr, "previous diagnostic\n");
+        plant(&paths.log, "previous event\n");
+        let ctx = Context {
+            fleet,
+            paths,
+            settings: settings_at(&root, &tmp, &[]),
+            locking: Locking::FLOCK,
+        };
+        let pruned = prune(
+            &ctx,
+            &Tick {
+                duty: crate::schedule::Duty::Retention,
+                now: Instant::now(),
+                wall: NOW,
+                baseline: &Baseline::default(),
+                clock: &agent_runtime::clock::SystemClock,
+            },
+        )
+        .unwrap();
+        assert_eq!(pruned.paths, vec![removed.clone()]);
+        assert!(!removed.exists());
+        assert!(kept.exists());
+        assert_eq!(
+            std::fs::read_to_string(stderr).unwrap(),
+            format!(
+                "previous diagnostic\nscratch-removed path={removed:?} reason=past retention and unused\n"
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(ctx.paths.log).unwrap(),
+            "previous event\n"
+        );
     }
 
     /// A prune that fails, here on a retention of none, still bounds the
