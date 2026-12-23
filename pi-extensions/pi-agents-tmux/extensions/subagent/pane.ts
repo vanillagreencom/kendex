@@ -11,6 +11,7 @@ import { atomicWriteFile } from "./file-lock.js";
 import type { AgentConfig } from "./agents.js";
 import { delay, paneSessionModeToRecordMode } from "./format.js";
 import { safeFileName, shellQuote } from "./names.js";
+import { randomHex } from "./random.js";
 import { livePaneRefusal, messageRecord, piBridgeResolverNotice, unknownAgentRefusal } from "./messages.js";
 import {
 	archivedPaneSessionDir,
@@ -829,6 +830,51 @@ export async function mapWithConcurrencyLimit<TIn, TOut>(
 	return results;
 }
 
+const PANE_ENV_EXCLUDED = new Set([
+	"TMUX", "TMUX_PANE", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION",
+	"PWD", "OLDPWD", "SHLVL", "_",
+	// Bash's read-only variables cannot be assigned by the launcher.
+	"BASHOPTS", "BASH_VERSINFO", "EUID", "PPID", "SHELLOPTS", "UID",
+]);
+const PANE_ENV_HANDOVER_MS = 5000;
+const PANE_ENV_FILE = "PI_SUBAGENT_PANE_ENV_FILE";
+
+async function removeUnreadPaneEnvironment(envFile: string): Promise<void> {
+	const deadline = performance.now() + PANE_ENV_HANDOVER_MS;
+	while (fs.existsSync(envFile) && performance.now() < deadline) await delay(50);
+	await fs.promises.rm(envFile, { force: true });
+}
+
+async function splitPaneWithEnvironment(args: string[], launcherFile: string, agentName: string): Promise<string> {
+	const envFile = path.join(path.dirname(launcherFile), `.pane-env-${randomHex(16)}`);
+	const records = Object.entries(process.env)
+		.filter(([name, value]) => value !== undefined && /^[a-zA-Z_][a-zA-Z_0-9]*$/.test(name)
+			&& !PANE_ENV_EXCLUDED.has(name) && !name.startsWith("PI_SUBAGENT_") && !name.startsWith("PI_BRIDGE_"))
+		.map(([name, value]) => `${name}=${value}\0`);
+	const file = await fs.promises.open(envFile, "wx", 0o600);
+	let paneId: string;
+	try {
+		try {
+			// An empty record ends the stream so an incomplete write cannot start Pi.
+			await file.writeFile(records.join("") + "\0");
+		} finally {
+			await file.close();
+		}
+		const result = await tmux([...args, "-e", `${PANE_ENV_FILE}=${envFile}`, "bash", launcherFile]);
+		if (result.code !== 0) throw new Error(`Failed to launch tmux pane for ${agentName}: ${result.stderr || result.stdout}`.trim());
+		paneId = result.stdout.trim();
+	} catch (error) {
+		await fs.promises.rm(envFile, { force: true });
+		throw error;
+	}
+	// Keep the opener alive until the launcher unlinks the file or the
+	// deadline passes. A pane may die before it starts running the script.
+	void removeUnreadPaneEnvironment(envFile).catch((error: unknown) => {
+		console.warn("Could not remove the pane environment file.", error);
+	});
+	return paneId;
+}
+
 export async function writeLauncher(
 	runtimeRoot: string,
 	parentSessionId: string,
@@ -868,7 +914,21 @@ export async function writeLauncher(
 	const invocation = getPiInvocation(args);
 	const command = [invocation.command, ...invocation.args].map(shellQuote).join(" ");
 	const script = `#!/usr/bin/env bash
+set +x +v
 set -euo pipefail
+# Open the handover before unlinking it. If either operation fails, stop.
+{
+    command rm -- "$${PANE_ENV_FILE}"
+    while :; do
+        IFS= builtin read -r -d '' PI_SUBAGENT_PANE_ENV
+        [[ -n "\$PI_SUBAGENT_PANE_ENV" ]] || break
+        # Drop Bash's own variable attributes before assigning literal data.
+        builtin unset -v -- "\${PI_SUBAGENT_PANE_ENV%%=*}" 2>/dev/null
+        builtin export -- "\$PI_SUBAGENT_PANE_ENV" 2>/dev/null
+    done
+    unset PI_SUBAGENT_PANE_ENV
+} < "$${PANE_ENV_FILE}"
+unset ${PANE_ENV_FILE}
 cd ${shellQuote(cwd)}
 export ${PI_SUBAGENT_DEPTH_ENV}=${invocation.childDepth}
 ${invocation.childEntryOverride ? `export ${PI_SUBAGENT_ENTRY_ENV}=${shellQuote(invocation.childEntryOverride)}` : `unset ${PI_SUBAGENT_ENTRY_ENV}`}
@@ -936,10 +996,7 @@ export async function ensurePersistentPane(
 		const splitHorizontally = groupEntries.length === 0;
 		const splitTarget = splitHorizontally ? primaryPaneId : groupEntries[0].paneId;
 		const splitPercent = splitHorizontally ? "50" : String(Math.max(10, Math.floor(100 / (groupEntries.length + 1))));
-		// Pass the lane's state directory across the tmux session boundary. tmux treats a trailing semicolon as a command separator.
-		const orchStateDir = process.env.ORCH_STATE_DIR;
-		const paneStateDir = orchStateDir?.endsWith(";") ? `${orchStateDir.slice(0, -1)}\\;` : orchStateDir;
-		const result = await tmux([
+		const paneId = await splitPaneWithEnvironment([
 			"split-window",
 			splitHorizontally ? "-h" : "-v",
 			"-d",
@@ -952,12 +1009,7 @@ export async function ensurePersistentPane(
 			splitTarget,
 			"-c",
 			cwd,
-			...(paneStateDir === undefined ? [] : ["-e", `ORCH_STATE_DIR=${paneStateDir}`]),
-			"bash",
-			paths.launcherFile,
-		]);
-		if (result.code !== 0) throw new Error(`Failed to launch tmux pane for ${agent.name}: ${result.stderr || result.stdout}`.trim());
-		const paneId = result.stdout.trim();
+		], paths.launcherFile, agent.name);
 		await tmux(["select-pane", "-t", paneId, "-T", windowName]);
 		await tmux(["set-window-option", "-t", paneId, "pane-border-status", "top"]);
 		await tmux([

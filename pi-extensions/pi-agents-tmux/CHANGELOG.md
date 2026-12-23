@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 3.7.2
+
+- New Pi agent panes inherit environment settings from the Pi session that opens them, including settings the tmux server never received.
+
 ### 3.7.1
 
 - The README and `delegate_subagent` descriptions now explain that an agent can delegate only to targets listed in its `allowed-subagents` frontmatter.
