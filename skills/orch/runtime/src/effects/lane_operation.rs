@@ -2612,7 +2612,7 @@ mod tests {
         let calls = Detached::calls(&w.named);
         assert!(
             calls.iter().any(|c| c.starts_with(&format!(
-                "{} send --item {ITEM} --directive ",
+                "{} send --item {ITEM} --data validate ",
                 w.named.display()
             ))),
             "{calls:?}"

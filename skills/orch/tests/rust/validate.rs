@@ -9886,7 +9886,7 @@ impl World {
             calls
                 .iter()
                 .filter(|c| c.starts_with(&format!(
-                    "{} send --item {ITEM_ID} --directive ",
+                    "{} send --item {ITEM_ID} --data validate ",
                     checkout.display()
                 )))
                 .count(),
