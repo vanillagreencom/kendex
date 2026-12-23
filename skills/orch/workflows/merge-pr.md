@@ -641,14 +641,14 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
    If verification, a required record read or copy, or close-out fails, keep the worktree. Report the diagnostic in § 6 and take § 7's unfinished close-out route.
 
-   Choose one close-out route and run it once. A hosted lane is unconfined and takes **The close-out elsewhere**, which copies the record before the archived close-out. For other runs, take **The close-out in a confined lane** if the environment has `AGENT_RUNTIME_CONFINED=1`. Otherwise take **The close-out elsewhere**.
+   Choose one close-out route and run it once. A hosted lane is unconfined and takes **The close-out elsewhere**, which copies the record before closing the item out. For other runs, take **The close-out in a confined lane** if the environment has `AGENT_RUNTIME_CONFINED=1`. Otherwise take **The close-out elsewhere**.
 
    - Run the build, install and verification work the project's own instructions require after a merge. This workflow defines no generic command and infers none.
    - The route the project's own instructions name records its install record (`.kendex-lock.json`). The lane never records it after a merge or a restack.
    - Report the command and its diagnostic on a verification failure.
    - In a hosted lane, run `git stash list` in the lane worktree before close-out. Clear a nonempty list using the recovery pushes and drops in [The lane's steps before a park](../references/oversee-lanes.md#the-lanes-steps-before-a-park). Continue once the read succeeds with an empty list. If the read or cleanup fails, take § 7's unfinished close-out route.
 
-   **The close-out in a confined lane.** Skip the copy and the archived close-out below. Where the verification passed, run the close-out with no `--archive` pair:
+   **The close-out in a confined lane.** Skip the copy below. Where the verification passed, run the close-out with no `--archive` pair:
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime state remove --item [STATE_KEY] --merged "[MERGE_REPO_SLUG]#[PR_NUMBER]"
@@ -673,14 +673,14 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - An `unconfirmed` receipt entry means the remote deletion result is unknown. Repeat the named merged close to check the recorded ref and retry only at its recorded tip.
    - The overseer's close never runs it for an open item: it refuses `lane-live` while the record stands.
    - Pass no `--state-dir`: the runtime resolves the state folder the run's launch names.
-   - Where § 4 found an issue worktree, pass its `tmp/` as input to `--archive`. Otherwise omit the `--archive` pair. When an archive root is configured, the command writes the tarball there without path admission.
+   - Append `--archive [WORKTREE_PATH]/tmp` only when this run will remove the issue worktree in **The worktree** below. A hosted lane leaves the worktree's `tmp/` for the provider's close to archive. When an archive root is configured, the command writes the tarball there without path admission.
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime state remove --item [STATE_KEY] --merged "[MERGE_REPO_SLUG]#[PR_NUMBER]" --archive [WORKTREE_PATH]/tmp
+   .agents/skills/orch/scripts/orch-runtime state remove --item [STATE_KEY] --merged "[MERGE_REPO_SLUG]#[PR_NUMBER]"
    ```
 
    - A successful call completes close-out. Use its `result.kept` on § 6's `tmp/ close-out` line. [schemas/workflow-state.md § Item close-out](../schemas/workflow-state.md#item-close-out) owns the archive and reply.
-   - A refusal keeps the worktree, since the worktree's records may be in no archive. The refusal's key goes on that line, and the worktree line reads `standing — close-out refused`.
+   - A refusal keeps the worktree for close-out recovery. The refusal's key goes on that line, and the worktree line reads `standing — close-out refused`.
 
    **The worktree.**
 

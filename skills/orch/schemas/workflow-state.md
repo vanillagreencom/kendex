@@ -628,7 +628,7 @@ These stay:
 
 Before it removes anything, `remove` writes one archive at `ORCH_ARCHIVE_ROOT/[REPO]/oversee/close-[ITEM]-[EPOCH]-[SUFFIX].tgz`:
 
-- The archive holds every path `remove` removes, the lane mailbox, and each `--archive PATH` that stands, which the caller removes after.
+- The archive holds every path `remove` removes, the lane mailbox, and each standing path supplied with `--archive`. The option adds no removal target.
 - A relative `--archive` path is the caller's directory's.
 - The archive's `records.json` lists each packed path as a member, with role `state` for the item's record and `along` for the rest.
 - With `ORCH_ARCHIVE_ROOT` empty, `remove` removes with no copy.
@@ -636,7 +636,7 @@ Before it removes anything, `remove` writes one archive at `ORCH_ARCHIVE_ROOT/[R
 
 The reply's `result` carries `removed`, the paths that left; `kept`, the archive or null; and `pruned`, the retention pass it ran where no fleet record stands, else null. A configured root a removal would take along, or an archive `remove` cannot build, refuses the call, and nothing is removed.
 
-A lane runs `remove` at [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 6:
+A lane runs `remove` with no `--archive` pair at [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 6:
 
 - A confined lane writes `closed_out_at`, the selected `close_out_delivery` and `close_out_attempt` under the item lock. The attempt comes from the launch intent through the worker's launch environment. The command answers `state-remove: left cause=confined owner=overseer` and exits 0.
 - An unconfined lane writes these members to `items/[ITEM]/close-out.json` under the same lock before unlinking its live state, including with archives disabled.
