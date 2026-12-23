@@ -1188,6 +1188,11 @@ class ProviderStopDecision(unittest.TestCase):
                         if args[:2] == ("deliver", "--line"):
                             calls["lines"] += 1
                             return {"delivery": "confirmed"}, 0, {}, ""
+                        if args[:2] == ("controller", "handoff"):
+                            body = Path(args[args.index("--body") + 1]).read_bytes()
+                            handoff = Path(args[args.index("--handoff") + 1])
+                            handoff.parent.mkdir(exist_ok=True)
+                            handoff.write_bytes(b"Start here: fixture generation=1\n\n" + body)
                         if args[:2] == ("controller", "transfer"):
                             calls["transfers"].append(json.loads(Path(args[args.index("--request") + 1]).read_text()))
                             if len(calls["transfers"]) < len(successors):
