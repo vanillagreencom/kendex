@@ -789,7 +789,7 @@ Run the checks below for one filing or one Triage batch, then § 12 and § 13. S
    - Check every input `supersedes[].identifier`, every `blocks_issues` and `blocked_by_issues` identifier, and every issue the item's text names as work it builds on or waits for against this same read, with no second tracker list.
    - A Verifying row confirms a relation, never a supersession.
    - Echo each confirmed `supersedes[]` identifier, its title, reason and `when` into the create row's `supersedes[]`.
-   - Echo each confirmed `blocks_issues` identifier into its `add_relations.blocks`, and each confirmed `blocked_by_issues` identifier or text-named prerequisite into `add_relations.blocked_by`.
+   - Echo each confirmed `blocks_issues` identifier into its `add_relations.blocks`, and each confirmed `blocked_by_issues` identifier or text-named prerequisite into `add_relations.blocked_by`. For a proposed filing, emit these relations only on the `create` row.
    - Report each absent identifier in the row's `reason` as not touched, and omit it from `supersedes[]` and `add_relations`.
    - A confirmed explicit supersession is disposed by its `when`, not treated as a duplicate title.
    - Read a candidate's body (`issues get [ISSUE_ID]`, or `gh issue view [N] --repo [REPOSITORY] --json body`) only when its title suggests a plausible coverage match or, for a proposed filing, a plausible match under the [one-landing rule](../references/filing.md#one-landing-per-subsystem), and leaves the decision open.
@@ -799,8 +799,9 @@ Run the checks below for one filing or one Triage batch, then § 12 and § 13. S
 
    For every `create` and any Triage `skip` that may be kept, use this read for `create_fields.supersession` in the § 6.1 form: each confirmed `supersedes[]` entry by its `when`, else `none found; searched: [TERMS]` with the title terms checked against the open titles.
 
-5. **Action.** Apply § 10.1 and keep any `skip` from step 4. Otherwise use `create`, subject to the proposed-filing route below.
-   - For a proposed filing that the [one-landing rule](../references/filing.md#one-landing-per-subsystem) joins to an open issue, use `expand` if the target preserves any required hierarchy and the filing has no confirmed supersession. Set `target` to that issue, give the reason for the fit in `reason`, and carry the added scope and evidence in `create_fields.description`.
+5. **Action.** Keep `skip` when step 4 finds coverage or § 10.1 rejects the filing. Otherwise use `create` unless a proposed filing qualifies for `expand` below.
+   - Use `expand` only when a proposed filing passes § 10.1, the [one-landing rule](../references/filing.md#one-landing-per-subsystem) calls for a join, live evidence confirms a Backlog or Todo target that no lane holds (use `orch-runtime state get --fleet --view launch-holders` where orch runs), the target already carries any required hierarchy and relations, the filing has no confirmed supersession, and the caller needs neither a distinct related filing nor a newly created ID.
+   - On `expand`, set `target` to the kept issue, explain the fit in `reason`, and carry the added scope and filing evidence under [One landing per subsystem](../references/filing.md#one-landing-per-subsystem) in `create_fields.description`.
    - A proposed `create` fills `create_fields` per § 10.2.
    - The create's `hierarchy` is `{"action": "make_child", "parent": null}` when the input's `parent_issue` names a container whose one deliverable the item is a part of, or when the input's `in_pr_bundle` is true and its `parent_issue` is the issue being worked (§ 7.1's in-PR bundle case). Otherwise it is `{"action": "none", "parent": null}`.
    - When the input `description` has `## Owner directive (verbatim)`, copy its block unchanged into `create_fields.description`. Restated Requirements and Done when may add detail, never replace, shorten or reorder it.

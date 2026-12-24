@@ -22,6 +22,8 @@ At every filing and every launch read, judge the approach against the item's own
    - Escalate only a boundary the owner reserves.
    - Apply [orch SKILL.md § Skill Rules](../../orch/SKILL.md#skill-rules) and the code-quality skill's SKILL.md § Correctness and § Over-Engineering.
 
+At a launch read, apply [One landing per subsystem](#one-landing-per-subsystem) to the item and its eligible queued peers before deciding go, change or drop. When the rule calls for a join, use the [issue audit](../workflows/audit-issues.md) and launch only the kept item after the join is verified.
+
 Then:
 
 1. Decide go, change or drop.
@@ -130,7 +132,9 @@ Split the work into items no further than one reasonable pull request:
 - Between the items, add a blocking relation only where one item needs another's change.
 - An item that cannot land in parts says why in its body.
 
-At filing, at each issue audit and at the launch read, join small, clearly similar open items in one subsystem into one item and one pull request when the combined work still fits one reasonable pull request. Keep every required split above and exclude items with a worker already running. Keep each absorbed item's source, `Reached by:` line and Done-when boxes in the joined item.
+At filing, at each issue audit and at the launch read, join small, clearly similar open items in one subsystem into one item and one pull request when the combined work still fits one reasonable pull request. Keep every required split above and exclude items with a worker already running.
+
+Write the added scope and each joined item's source, `Reached by:` line and Done-when boxes in the kept item's description, then read it back to confirm the transfer before closing any absorbed item.
 
 Example: an approved design makes six decisions that edit two files. It is never filed as six items, one per decision.
 
