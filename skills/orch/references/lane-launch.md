@@ -80,7 +80,9 @@ File a stopped directed run through [directed-change.md § Escape](directed-chan
 A running lane that asks for a path outside its admitted set meets the same judge. One ask lists every path a round needs.
 
 1. Write an `admit-paths` request, `{"item": "[ITEM_KEY]", "paths": ["[PATH]"]}`, with every asked path, with the harness file tool, and run it.
+   - Leave paths under the repository root's `changelog.d/` out of the ask. Each lane adds its own fragment there, so the overlap judge skips those paths and they need no admission.
 2. Read `result.admitted_paths`. A bounded lane's reply contains its complete checkout edit bound as an object with `include` and `exclude`, even when there are no exclusions. A refusal names its key in `refusal.key`.
+   - `result.admitted_paths` always omits `changelog.d/` paths, including when `ok: true`, so treat the omission as expected.
 3. Answer the lane's ask with the entire `result.admitted_paths` object as an `Admitted paths:` line. If the field is absent, the reply supplies no edit bound. Answer a refusal with its key.
 
 Narrowing is available to a bounded mailbox lane running the `small` or `standard` workflow on the tmux surface, including hosted tmux. The overseer and lane use the narrowing-capable runtime and dev instructions.
