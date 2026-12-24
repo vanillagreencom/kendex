@@ -6,7 +6,7 @@ Analyze issues and projects for relations, labels, hierarchy, placement, duplica
 
 **Hold the creation bar** ([filing.md](../references/filing.md) § Creation bar).
 
-- An observation that clears it is a `create`. Everything else is `skip` with a one-line reason.
+- An observation that clears it is a `create` unless the mode assigns another action. A failure is `skip` with a one-line reason.
 - Every run that reads an issue backlog also completes the § 6 cancellation sweep.
 - A `single` run reads open titles, not the backlog, and does not sweep (§ 14).
 
@@ -591,6 +591,7 @@ Record findings:
 Add to `combine[]`, with `target` (kept) and `absorb[]` (merged in), when:
 
 - Small issues together form one logical unit.
+- The [one-landing rule](../references/filing.md#one-landing-per-subsystem) calls for joining the items.
 - Overlapping creates/consumes fragment one change across issues.
 - One scope subsumes the other.
 
@@ -764,7 +765,7 @@ File: tmp/audit-[MODE]-YYYYMMDD-HHMMSS.json
 
 ## 14. Single-Item Mode
 
-Run the checks below for one filing or one Triage batch, then § 12 and § 13. Skip contracts, inferred relation or hierarchy analysis, comparison-set bodies outside step 4's title check, and the § 6 cancellation sweep.
+Run the checks below for one filing or one Triage batch, then § 12 and § 13. Skip contracts, inferred relation or hierarchy analysis, comparison-set bodies outside step 4, and the § 6 cancellation sweep.
 
 1. **Input.** Read the file as § 1.1 reads `issues` mode.
    - It holds one proposed entry, or for `source: "triage"`, one or more distinct existing Linear identifiers. Neither form takes a `hierarchy_contract`.
@@ -776,7 +777,7 @@ Run the checks below for one filing or one Triage batch, then § 12 and § 13. S
      - When no sentence admits that Location, apply § Routing § No fit and explain the missing fit in `reason`. The examples are in § Routing.
      - Reuse that project read.
    - GitHub: § 1.3's degradation.
-4. **Duplicates by title, explicit supersession and relation confirmation.** One read of the open titles; keep only rows § 1.1.1 scopes in:
+4. **Open issue comparison, explicit supersession and relation confirmation.** Read the open titles once and keep only rows § 1.1.1 scopes in:
 
    ```bash
    .agents/skills/linear/scripts/linear.sh issues list --team "[TEAM]" --all-projects --state "Backlog,Todo,In Progress,In Review,Verifying" --max --format=compact   # TRACKER=linear
@@ -788,17 +789,19 @@ Run the checks below for one filing or one Triage batch, then § 12 and § 13. S
    - Check every input `supersedes[].identifier`, every `blocks_issues` and `blocked_by_issues` identifier, and every issue the item's text names as work it builds on or waits for against this same read, with no second tracker list.
    - A Verifying row confirms a relation, never a supersession.
    - Echo each confirmed `supersedes[]` identifier, its title, reason and `when` into the create row's `supersedes[]`.
-   - Echo each confirmed `blocks_issues` identifier into its `add_relations.blocks`, and each confirmed `blocked_by_issues` identifier or text-named prerequisite into `add_relations.blocked_by`.
+   - Echo each confirmed `blocks_issues` identifier into its `add_relations.blocks`, and each confirmed `blocked_by_issues` identifier or text-named prerequisite into `add_relations.blocked_by`. For a proposed filing, emit these relations only on the `create` row.
    - Report each absent identifier in the row's `reason` as not touched, and omit it from `supersedes[]` and `add_relations`.
    - A confirmed explicit supersession is disposed by its `when`, not treated as a duplicate title.
-   - Another title naming the item's problem makes the item `skip` with that issue as `target` and reason `covered by [ISSUE_ID]`.
-   - Read a matched issue's body (`issues get [ISSUE_ID]`, or `gh issue view [N] --repo [REPOSITORY] --json body`) only when its title alone leaves the match open. Read no other body.
+   - Read a candidate's body (`issues get [ISSUE_ID]`, or `gh issue view [N] --repo [REPOSITORY] --json body`) only when its title suggests a plausible coverage match or, for a proposed filing, a plausible match under the [one-landing rule](../references/filing.md#one-landing-per-subsystem), and leaves the decision open.
+   - If another issue covers the item, use `skip` with that issue as `target` and reason `covered by [ISSUE_ID]`.
 
    For Triage, also compare the batch against itself. If two inputs describe the same problem and both clear the bar, choose one to accept and name it as the duplicate target. A duplicate must point to an active kept issue or a batch entry that will be accepted.
 
    For every `create` and any Triage `skip` that may be kept, use this read for `create_fields.supersession` in the § 6.1 form: each confirmed `supersedes[]` entry by its `when`, else `none found; searched: [TERMS]` with the title terms checked against the open titles.
 
-5. **Action.** § 10.1, then `create` or `skip`. No other action.
+5. **Action.** Keep `skip` when step 4 finds coverage or § 10.1 rejects the filing. Otherwise use `create` unless a proposed filing qualifies for `expand` below.
+   - Use `expand` only when a proposed filing passes § 10.1, the [one-landing rule](../references/filing.md#one-landing-per-subsystem) calls for a join, live evidence confirms a Backlog or Todo target that no lane holds (use `orch-runtime state get --fleet --view launch-holders` where orch runs), the target already carries any required hierarchy and relations, the filing has no confirmed supersession, and the caller needs neither a distinct related filing nor a newly created ID.
+   - On `expand`, set `target` to the kept issue, explain the fit in `reason`, and carry the added scope and filing evidence under [One landing per subsystem](../references/filing.md#one-landing-per-subsystem) in `create_fields.description`.
    - A proposed `create` fills `create_fields` per § 10.2.
    - The create's `hierarchy` is `{"action": "make_child", "parent": null}` when the input's `parent_issue` names a container whose one deliverable the item is a part of, or when the input's `in_pr_bundle` is true and its `parent_issue` is the issue being worked (§ 7.1's in-PR bundle case). Otherwise it is `{"action": "none", "parent": null}`.
    - When the input `description` has `## Owner directive (verbatim)`, copy its block unchanged into `create_fields.description`. Restated Requirements and Done when may add detail, never replace, shorten or reorder it.

@@ -17,7 +17,7 @@ Audit tracked issues and projects, apply mechanical corrections, and authorize c
 | `audit-issues --analyzed [file]` | `analyzed` | Pre-analyzed [audit-output.md](../schemas/audit-output.md) issue-mode JSON |
 
 - `analyzed` skips § 4.
-- A `single` run performs no cancellation sweep. It can dispose only the filing's confirmed `supersedes[]` entries or the input's own Triage identifiers through § 7.2, with § 7.4 applying to its cancellations.
+- A `single` run performs no cancellation sweep. For § 7.2, limit dispositions to the filing's confirmed `supersedes[]` entries and the input's own Triage identifiers, apply § 7.4 to cancellations, and execute a proposed `expand` after showing its target and added scope as a widening in § 5's Create, approving it in § 6's creation set and confirming [single-item eligibility](tpm-audit.md#14-single-item-mode) again at execution.
 - `team` follows every `project`-mode rule in §§ 4-8, a rule added later included. Only a rule naming `team` overrides one.
 
 ---
@@ -387,6 +387,7 @@ Order per issue: relations first, then priority and labels, then project/state, 
 - Process creates in dependency order: every issue after the issues it is blocked by and its parent.
 - Attach each issue's relations and parent immediately after its own create, never after the whole batch.
 - The route comes from `TRACKER`.
+- Before executing an approved `combine` through either tracker route below, update and verify the kept issue's description under [One landing per subsystem](../references/filing.md#one-landing-per-subsystem).
 
 **Contract-parent scope transfer.** With a `hierarchy_contract`:
 

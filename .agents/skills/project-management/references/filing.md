@@ -21,6 +21,7 @@ At every filing and every launch read, judge the approach against the item's own
    - Fix the cause: change this item into the fix at the source, or drop it for the open item that already fixes it there.
    - Escalate only a boundary the owner reserves.
    - Apply [orch SKILL.md § Skill Rules](../../orch/SKILL.md#skill-rules) and the code-quality skill's SKILL.md § Correctness and § Over-Engineering.
+   - At a launch read, apply [One landing per subsystem](#one-landing-per-subsystem) to the item and its eligible queued peers before deciding go, change or drop. When the rule calls for a join, use the [issue audit](../workflows/audit-issues.md). After verifying the join, restart selection with the kept issue, assign its tier again and rebuild its brief from the live issue before starting a worker.
 
 Then:
 
@@ -123,12 +124,16 @@ File one approved design or plan as one group when it needs several items.
 
 Split the work into items no further than one reasonable pull request:
 
-- A body that lists batches, each able to land alone, is filed as one item per batch.
+- File each batch that can land alone as its own item unless the joining rule below applies.
 - An item whose work changes more than one subsystem is filed as one item per subsystem, each able to land and take review alone. The change-scope skill's SKILL.md § Classes defines a subsystem, under the `small` class.
 - Parts that change the same files, or that cannot be reviewed apart, stay one item.
 - A design whose parts all stay one item is filed as that one item, with no parent.
 - Between the items, add a blocking relation only where one item needs another's change.
 - An item that cannot land in parts says why in its body.
+
+At filing, at each issue audit and at the launch read, join small, clearly similar open items in one subsystem into one item and one pull request when the combined work still fits one reasonable pull request. Keep every required split above. Exclude items with a worker already running or whose work scope comes from an owner-approved contribution brief.
+
+Keep the items separate if transferring their open external blocking relations would create a cycle, and otherwise write the added scope and each joined item's source, `Reached by:` line and Done-when boxes in the kept item's description, transfer every absorbed item's open incoming and outgoing blocking relation to the kept item except links within the joined group, and read back the description and relations to confirm the transfer before closing any absorbed item.
 
 Example: an approved design makes six decisions that edit two files. It is never filed as six items, one per decision.
 
