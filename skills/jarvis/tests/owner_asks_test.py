@@ -1791,10 +1791,15 @@ class PublicOwnerAsks(MailWorld):
                 console = rendered[title]["summary"]
                 for reading in (body, console):
                     self.assertEqual("Deadline:" in reading, shows_deadline)
-                    if shows_deadline:
-                        self.assertIn(DEADLINE_READING.format(ask["deadline"]), reading.splitlines())
                     if ask.get("draft"):
-                        self.assertIn("Recommendation: deny", reading)
+                        self.assertIn(f"Deadline: {ask['deadline']}. If you do not answer by then, "
+                                      "the message will not be sent.", reading.splitlines())
+                        self.assertNotIn("Recommendation:", reading)
+                        self.assertNotIn("the recommended answer stands", reading)
+                    elif shows_deadline:
+                        self.assertIn(DEADLINE_READING.format(ask["deadline"]), reading.splitlines())
+                        if not private:
+                            self.assertIn("Recommendation: " + ask["recommend"], reading.splitlines())
                 self.assertIn(text.strip(), console)
                 if private:
                     for value in filter(None, (text.strip(), "Approved wording.", "private source", "owner@example.test")):

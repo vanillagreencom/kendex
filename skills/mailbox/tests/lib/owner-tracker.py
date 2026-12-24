@@ -232,7 +232,7 @@ def private_projection(fixture, form):
     if form == "draft":
         draft = fixture.scratch / "draft.json"
         draft.write_text(json.dumps({"text": draft_text, "recipient": recipient, "medium": "email"}))
-        args += ("--draft", str(draft))
+        args += ("--draft", str(draft), "--wait", "0")
     else:
         args += ("--purpose", "memory", "--options", "memory-choice-a,memory-choice-b")
         args += ("--recommend", "memory-choice-a", "--effect", "none") if form == "memory-recommended" else ("--reserved",)
@@ -249,11 +249,20 @@ def private_projection(fixture, form):
     assert request["default_stands_at_deadline"] is (form != "memory-decision"), request
     assert request["deadline"] == row["deadline"], request
     assert "default_stands_at_deadline" not in row, row
+    assert "send_approval" not in row, row
+    assert "recommend" not in request, request
     if form == "draft":
-        assert request["recommend"] == "deny", request
+        assert request["send_approval"] is True, request
+        assert row["recommend"] == "deny", row
         assert row["draft"]["text"] == draft_text and row["draft"]["recipient"] == recipient, row
+        assert ask in {pending["id"] for pending in fixture.read("pending", "--to", "owner", "--due", "--unanswered")}
+        fixture.call("resolve", "--id", ask, "--default", "--unanswered")
+        exchange = fixture.read()
+        assert [(event["by"], event["text"]) for event in exchange
+                if event["kind"] == "answer" and event["re"] == ask] == [("default", "deny")], exchange
+        assert all(pending["id"] != ask for pending in fixture.read("pending", "--to", "owner"))
     else:
-        assert "recommend" not in request, request
+        assert "send_approval" not in request, request
     for private in (private_text, private_source, draft_text, recipient, "memory-choice-a", "memory-choice-b"):
         assert private not in json.dumps(request), request
 
