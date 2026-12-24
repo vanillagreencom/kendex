@@ -35,6 +35,7 @@ from session import Refusal, Session
 
 FAILURE_PREFIX = "jarvis-session: owner-asks-failure="
 DEADLINE_READING = "Deadline: {}. If you do not answer by then, the recommended answer stands."
+DRAFT_DEADLINE_READING = "Deadline: {}. If you do not answer by then, the message will not be sent."
 
 
 def failure_records(stderr):
@@ -1685,7 +1686,7 @@ class PublicOwnerAsks(MailWorld):
                          {question: (link, status) for question, (_, _, link, status, _) in expected.items()})
         draft_ask = next(row for row in self.box(self.home, "to-overseer") if row.get("draft"))
         approval = next(row for row in rendered["rows"] if row["question"] == draft_ask["text"])
-        self.assertEqual(approval["summary"], DEADLINE_READING.format(draft_ask["deadline"]))
+        self.assertEqual(approval["summary"], DRAFT_DEADLINE_READING.format(draft_ask["deadline"]))
 
         first_ask, _, first_link, _, _ = expected[cases[0][0]]
         args = ("--destination", "local", "--root", self.home, "--id", first_ask)
@@ -1791,10 +1792,14 @@ class PublicOwnerAsks(MailWorld):
                 console = rendered[title]["summary"]
                 for reading in (body, console):
                     self.assertEqual("Deadline:" in reading, shows_deadline)
-                    if shows_deadline:
-                        self.assertIn(DEADLINE_READING.format(ask["deadline"]), reading.splitlines())
                     if ask.get("draft"):
-                        self.assertIn("Recommendation: deny", reading)
+                        self.assertIn(DRAFT_DEADLINE_READING.format(ask["deadline"]), reading.splitlines())
+                        self.assertNotIn("Recommendation:", reading)
+                        self.assertNotIn("the recommended answer stands", reading)
+                    elif shows_deadline:
+                        self.assertIn(DEADLINE_READING.format(ask["deadline"]), reading.splitlines())
+                        if not private:
+                            self.assertIn("Recommendation: " + ask["recommend"], reading.splitlines())
                 self.assertIn(text.strip(), console)
                 if private:
                     for value in filter(None, (text.strip(), "Approved wording.", "private source", "owner@example.test")):

@@ -58,20 +58,22 @@ Draft to release-list@example.com by email:
 $MARKDOWN_DRAFT
 \`\`\`\`
 
-Options: approve, deny. Recommended: deny."
+Options: approve, deny. If you do not answer by <deadline>, the message will not be sent."
 # draft_ask NAME DRAFT_TEXT — one draft ask posted from a fresh root. Sets ASK
-# to its id, POSTED to its body argument and its text between the owner
-# mention's header line and the deadline sentence, `<arg>|<text>`.
+# to its id and POSTED to its body argument and text, with the header removed
+# and the expected Slack date token replaced by <deadline>.
 draft_ask() {
-  local root draft
+  local root draft deadline
   root="$(sk_tracker_root "$1" Team '')"
   sk_bind "$root"
   draft="$(jq -cn --arg text "$2" '{recipient: "release-list@example.com", medium: "email", text: $text, text_hash: "sha256:0f"}')"
   ASK="$(sk_lm "$root" ask --item overseer --to owner --file "$(sk_text "$1" 'Send this email for KEN-1?')" --options approve,deny --recommend deny --effect none)"
   ASK="${ASK#id=}"
+  deadline="$(jq -er --arg id "$ASK" 'select(.id == $id) | .deadline
+    | "<!date^\(fromdateiso8601)^{date_short_pretty} at {time}|\(.)>"' "$(sk_box "$root")/to-overseer.jsonl")" || return 1
   sk_event_filter "$root" "if .kind == \"ask\" then .draft = $draft else . end"
   sk_poll "$root"
-  POSTED="$(sk_state ".messages.$(sk_channel "$root")[] | select(.text | contains(\"Send this email for\")) | .body_arg + \"|\" + (.text | sub(\"^[^\\n]* Owner Task from $1 overseer:\\n\\n\"; \"\") | sub(\" It stands at [^\\n]* unless you reply in this thread[.]$\"; \"\"))")"
+  POSTED="$(sk_state ".messages.$(sk_channel "$root")[] | select(.text | contains(\"Send this email for\")) | .body_arg + \"|\" + (.text | sub(\"^[^\\n]* Owner Task from $1 overseer:\\n\\n\"; \"\") | split(\"$deadline\") | join(\"<deadline>\"))")"
 }
 
 draft_ask markdown "$MARKDOWN_DRAFT"

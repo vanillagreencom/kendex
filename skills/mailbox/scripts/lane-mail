@@ -336,9 +336,9 @@ Owner channel, the overseer's own mailbox from any of its checkouts:
               is the question the owner reads; --draft names a JSON object
               of exactly recipient, medium (slack-channel, slack-thread or
               email) and text, all strings. The ask's options are
-              approve,deny and its recommendation deny, so the deadline
-              never approves a send; --options, --recommend or --reserved
-              beside it is refused `option-conflict`. The record carries
+              approve,deny. With no answer by the deadline, the message is
+              not sent. --options, --recommend or --reserved beside it is
+              refused `option-conflict`. The record carries
               `draft`: those three fields, text exactly as the file holds
               it, and
               text_hash, the lowercase hex SHA-256 of text's UTF-8 bytes
@@ -1739,7 +1739,8 @@ owner_project() { # ASK_JSON
   request="$(jq -c --arg key "$key" '
     {origin, id, key: $key, issue: (.projection.binding.origin_issue_id // .identity.uuid // .issue), at, ask_type,
       reference: .source_ref, blocked_refs: (.blocked_refs // []), do, evidence, options,
-      text, recommend, deadline, reserved, default_stands_at_deadline, url: .presentation.thread, binding: .projection.binding}
+      text, recommend, deadline, reserved, default_stands_at_deadline, send_approval,
+      url: .presentation.thread, binding: .projection.binding}
     | if .reserved then del(.recommend) else . end
     | with_entries(select(.value != null))' <<<"$ask")" || return 1
   if ! binding="$(owner_adapter "$action" "$request")" ||
@@ -2000,9 +2001,9 @@ owner_answers() {
     | .resolved = any($lane[0][]; .kind == "resolution" and .re == $ask.id)
     | .default_stands_at_deadline = owner_ask_default_stands
     | if .draft != null or .purpose == "memory" then
-        .text = owner_ask_private_prompt
+        (if .draft != null then .send_approval = true else . end)
+        | .text = owner_ask_private_prompt
         | del(.source_ref, .evidence, .do, .options, .recommend)
-        | if .draft != null then .recommend = "deny" else . end
         | if .ask_type == "task" then .do = .text | .evidence = "Report completion in the originating conversation."
           else . end
       else . end' "$WORK_DIR/owner-asks" >"$WORK_DIR/project-asks" || { owner_pass_failure asks-format; return 0; }

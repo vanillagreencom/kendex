@@ -371,6 +371,9 @@ def deadline_clause(envelope: Dict) -> str:
     if envelope.get("deadline"):
         if envelope.get("ask_type") == "task":
             return f"Due {local_time(str(envelope['deadline']))}."
+        if envelope.get("draft"):
+            deadline = local_time(str(envelope["deadline"]))
+            return f"If you do not answer by {deadline}, the message will not be sent."
         return f"It stands at {local_time(str(envelope['deadline']))} unless you reply in this thread."
     return ""
 
@@ -1930,7 +1933,7 @@ class RootRelay:
         tail = []
         if options:
             tail.append(f"Options: {options}.")
-        if envelope.get("recommend"):
+        if envelope.get("recommend") and not draft:
             tail.append(f"Recommended: {envelope['recommend']}.")
         deadline = deadline_clause(envelope)
         if deadline:
