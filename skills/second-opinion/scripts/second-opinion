@@ -2600,10 +2600,10 @@ Review scope (derived from the worktree by the calling wrapper — this is autho
 - Changed files:
 $REVIEW_CHANGED_FILES
 
-Run this command to see the changes:
+Read the complete diff. Use the inline copy if complete, the full diff file if named in a truncation marker, or this command:
   $diff_cmd
 ${REVIEW_DIFF:+
-Its full output, embedded for a reviewer that cannot run it:
+Inline diff:
 --- begin diff ---
 $REVIEW_DIFF
 --- end diff ---
@@ -2630,6 +2630,14 @@ Repository review instructions — these files define this repo's own review rul
 $instructions
 PROMPT
   fi
+
+  cat <<'INPUTS'
+
+Wrapper input requirements take precedence over the repository instructions for this review.
+The only required inputs are the complete diff and each file embedded under Repository review instructions. In qa_metadata.required_inputs, name the diff "diff" and list each embedded file by the path in its header. Read other sources for context as available.
+
+The wrapper does not supply GitHub PR decline replies. This overrides any repository instruction to read them. Review without them and state in the summary that the decline replies were not read.
+INPUTS
 
   printf '\n%s\n' "$schema"
 }
