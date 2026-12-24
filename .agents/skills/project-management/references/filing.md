@@ -123,12 +123,14 @@ File one approved design or plan as one group when it needs several items.
 
 Split the work into items no further than one reasonable pull request:
 
-- A body that lists batches, each able to land alone, is filed as one item per batch.
+- File each batch that can land alone as its own item unless the joining rule below applies.
 - An item whose work changes more than one subsystem is filed as one item per subsystem, each able to land and take review alone. The change-scope skill's SKILL.md § Classes defines a subsystem, under the `small` class.
 - Parts that change the same files, or that cannot be reviewed apart, stay one item.
 - A design whose parts all stay one item is filed as that one item, with no parent.
 - Between the items, add a blocking relation only where one item needs another's change.
 - An item that cannot land in parts says why in its body.
+
+At filing, at each issue audit and at the launch read, join small, clearly similar open items in one subsystem into one item and one pull request when the combined work still fits one reasonable pull request. Keep every required split above and exclude items with a worker already running. Keep each absorbed item's source, `Reached by:` line and Done-when boxes in the joined item.
 
 Example: an approved design makes six decisions that edit two files. It is never filed as six items, one per decision.
 

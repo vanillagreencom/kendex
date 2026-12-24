@@ -17,7 +17,7 @@ Audit tracked issues and projects, apply mechanical corrections, and authorize c
 | `audit-issues --analyzed [file]` | `analyzed` | Pre-analyzed [audit-output.md](../schemas/audit-output.md) issue-mode JSON |
 
 - `analyzed` skips § 4.
-- A `single` run performs no cancellation sweep. It can dispose only the filing's confirmed `supersedes[]` entries or the input's own Triage identifiers through § 7.2, with § 7.4 applying to its cancellations.
+- A `single` run performs no cancellation sweep. For § 7.2, limit dispositions to the filing's confirmed `supersedes[]` entries and the input's own Triage identifiers, apply § 7.4 to cancellations, and execute a proposed `expand` after showing its target and added scope as a widening in § 5's Create and approving it in § 6's creation set.
 - `team` follows every `project`-mode rule in §§ 4-8, a rule added later included. Only a rule naming `team` overrides one.
 
 ---
