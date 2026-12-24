@@ -31,8 +31,6 @@ For an ordinary branch push, the selector gate holds if the judged declaration, 
 
 When the candidate worktree sends the request, its settings are the publisher's settings. A gated branch push from there refuses `selector-worker-unproved` with `cause=publisher-is-candidate` and `publisher-root=` naming the lane host's main checkout. Resend from that directory with its installed runtime so the publisher reads its own settings and programs.
 
-For a [directed quick change](directed-change.md#who-makes-it), the main checkout publishes the linked scratch branch at its accepted directive head. The runtime checks the pinned range without a selector or validation run. A difference in the base and head's committed `DEV_VALIDATE_*` or `ORCH_DELIVERY` values refuses publication.
-
 The private env file is read as data and never run, one `KEY=VALUE` line at a time, with an optional leading `export`. Its two readers differ on a value outside a plain form:
 
 - The runtime (`orch-runtime`, `agent-runtime`) reads a single-quoted string, a double-quoted string or a bare word.
