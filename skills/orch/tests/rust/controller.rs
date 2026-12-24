@@ -527,8 +527,12 @@ fn a_self_succession_from_the_predecessors_own_pane_completes() {
         effect["handed_from"]["pid"].as_u64().unwrap() as u32,
         "the job, not the op, owns the intent"
     );
+    // An early claim makes the launcher's next write yield to the job, so
+    // the reply carries the claimant's identity and an empty job string.
     assert!(
-        effect["job"].as_str().unwrap().starts_with("runner="),
+        effect["job"]
+            .as_str()
+            .is_some_and(|job| job.is_empty() || job.starts_with("runner=")),
         "{effect}"
     );
     assert_eq!(runner.fleet()["intents"][0]["owner"], owner);
