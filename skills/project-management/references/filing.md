@@ -133,7 +133,7 @@ Split the work into items no further than one reasonable pull request:
 
 At filing, at each issue audit and at the launch read, join small, clearly similar open items in one subsystem into one item and one pull request when the combined work still fits one reasonable pull request. Keep every required split above. Exclude items with a worker already running or whose work scope comes from an owner-approved contribution brief.
 
-Write the added scope and each joined item's source, `Reached by:` line and Done-when boxes in the kept item's description, then read it back to confirm the transfer before closing any absorbed item.
+Keep the items separate if transferring their open external blocking relations would create a cycle, and otherwise write the added scope and each joined item's source, `Reached by:` line and Done-when boxes in the kept item's description, transfer every absorbed item's open incoming and outgoing blocking relation to the kept item except links within the joined group, and read back the description and relations to confirm the transfer before closing any absorbed item.
 
 Example: an approved design makes six decisions that edit two files. It is never filed as six items, one per decision.
 
