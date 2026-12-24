@@ -334,6 +334,51 @@ fn run_quick_classifier(
     })
 }
 
+/// Read the installed classifier's proof for exact Git endpoints.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "both classifier invocations spend one monotonic process deadline"
+)]
+pub(crate) fn quick_range(
+    checkout: &Path,
+    base: &str,
+    head: &str,
+    review: Option<(&OsStr, Instant)>,
+) -> Result<Option<String>, QuickUnread> {
+    // Keep the executable argument independent of checkout names containing '='.
+    let script = Path::new("./.agents/skills/change-scope/scripts/change-scope");
+    let repo = checkout.to_string_lossy();
+    let mut args = [
+        "--event",
+        "pull_request",
+        "--base",
+        base,
+        "--head",
+        head,
+        "--repo",
+        &repo,
+    ]
+    .to_vec();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let (path, deadline) =
+        review.unwrap_or_else(|| (&path, Instant::now() + Duration::from_secs(120)));
+    if review.is_none() {
+        args.push("--needs-render-verifier");
+        let probe = run_quick_classifier(script, checkout, &args, path, deadline)?;
+        if !probe.status.success() {
+            return quick_verdict(&probe, base);
+        }
+        if host::stdout_text(&probe) != "needs_render_verifier=false" {
+            return Err("render-verifier-not-excluded".into());
+        }
+        args.pop();
+    }
+    quick_verdict(
+        &run_quick_classifier(script, checkout, &args, path, deadline)?,
+        base,
+    )
+}
+
 /// The base of a current, proved quick range. `None` is a negative proof
 /// and an error retains the cause without withholding the ordinary request.
 /// The installed producer in the main checkout reads both endpoints as Git
@@ -372,9 +417,7 @@ pub(crate) fn quick(
     }
     // Keep both utility arguments independent of checkout names containing
     // '=', which env parses as assignments.
-    let script = Path::new("./.agents/skills/change-scope/scripts/change-scope");
     let git_auth = "./.agents/skills/github/scripts/git-https-auth";
-    let repo = checkout.to_string_lossy();
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut range_env = QUICK_GIT_FENCE
         .map(|(key, value)| (key, OsStr::new(value)))
@@ -470,25 +513,7 @@ pub(crate) fn quick(
             return Err("test-merge-objects-missing".into());
         }
     }
-    let classify = || {
-        let answer = run_quick_classifier(
-            script,
-            checkout,
-            &[
-                "--event",
-                "pull_request",
-                "--base",
-                &base.sha,
-                "--head",
-                &head.sha,
-                "--repo",
-                &repo,
-            ],
-            &path,
-            deadline,
-        )?;
-        quick_verdict(&answer, &base.sha)
-    };
+    let classify = || quick_range(checkout, &base.sha, &head.sha, Some((&path, deadline)));
     // Some reads depend on policy and cannot name their inputs until the
     // previous proof phase is readable. Every batch spends the same budget
     // and requests each object at most once.

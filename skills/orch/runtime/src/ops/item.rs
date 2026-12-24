@@ -79,7 +79,7 @@ pub struct BeginRound {
     /// cites it.
     #[serde(default)]
     pub exception: Option<Exception>,
-    /// The exact head this fix round began at, for changed-round publication.
+    /// The starting fix head, or the committed head a directive round accepts.
     #[serde(default)]
     pub checkpoint_base: Option<String>,
 }

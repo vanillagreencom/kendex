@@ -109,7 +109,7 @@ Check only the receipt at the returned `path` with `orch-runtime dev-return --te
   - Its receipt comes from a [foreground validation record](../schemas/dev-return.md#foreground-validation-record).
   - Ask the runtime nothing and start no run.
 
-**Proof rows.** For any other dev result, or none, ask the runtime, read-only, whether the item's proof rows already prove the current commit under its judged declaration ([settings.md](../references/settings.md#where-a-setting-is-set)). Where that selector gate holds, a quick change takes [micro.md § Escape](micro.md#escape) condition 11. On a publication refusal with `cause=publisher-is-candidate`, an ordinary lane binds `[PUBLISHER_ROOT]` to the refusal's `publisher-root=` and takes [merge-pr-restack.md](merge-pr-restack.md) step 3's one-resend route with § 2 step 1's request:
+**Proof rows.** For any other dev result, or none, ask the runtime, read-only, whether the item's proof rows already prove the current commit under its judged declaration ([settings.md](../references/settings.md#where-a-setting-is-set)). On a publication refusal with `cause=publisher-is-candidate`, an ordinary lane binds `[PUBLISHER_ROOT]` to the refusal's `publisher-root=` and takes [merge-pr-restack.md](merge-pr-restack.md) step 3's one-resend route with § 2 step 1's request:
 
 ```bash
 SUBMIT_TREE="$(git -C "[WORKTREE_PATH]" rev-parse "$SUBMIT_CANDIDATE_HEAD^{tree}")" || exit 1
@@ -266,7 +266,7 @@ If dev-fix applied nothing, go to § 2.
 
 **Quick-change triage.** Carry the calling micro run's quick-change context through submit and its nested routes. Keep the live review and required-check reads. If a step would start PR-comment triage for a quick change, take [micro.md § Escape](micro.md#escape) before entering triage.
 
-Read the delivery setting in `[WORKTREE_PATH]` before any pull-request read or push:
+Read the delivery setting in `[WORKTREE_PATH]` before any pull-request read or push. For a quick change, read it in `[PUBLISHER_ROOT]` and take the directive escape on `push-base`:
 
 ```bash
 .agents/skills/orch/scripts/orch-env ORCH_DELIVERY pr
@@ -311,6 +311,7 @@ Record whether `autoMergeRequest` is set. Keep an existing pull request's number
    ```
 
    - `args` are the worktree skill's own push flags, passed as written.
+   - For a quick change, the main checkout's request uses the controller record's accepted directive head and change-scope's quick proof. It starts no validation or selector. Take the directive escape on a publication proof refusal or a candidate base conflict.
    - The branch push selects an eligible queue-only candidate automatically. Other sends keep the exact-head proof or rebase rules in [merge-pr-restack.md](merge-pr-restack.md) step 3. The request reconciles every SHA workflow state records.
    - A merge-queue base takes the rule of `worktree push --help` § Merge-queue base.
    - Route the exit and match the confirmed publication as [merge-pr-restack.md](merge-pr-restack.md) step 3 does. The reply's `push` carries the worktree skill's own exit and output. Retain the matched reply for the validation refresh. Advance PR order, refresh proof and use the published head only after `result.attempt` confirms the commit, branch ref and destination this submit needs.

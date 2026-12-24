@@ -102,7 +102,7 @@ A container, a blocked child or a bundle escapes here (§ Escape condition 1).
 git -C [MAIN_REPO_ROOT] checkout -b [BRANCH]
 ```
 
-For a quick change, resolve `[BASE_BRANCH]` from `[MAIN_REPO_ROOT]` with `resolve-base-branch`. Fetch `origin/[BASE_BRANCH]` and create the scratch checkout from it on the item key in lower case. Use a linked worktree if arming the hooks in a fresh clone would also build, install project dependencies or run tests. Bind the scratch checkout's root as `[WT_PATH]` and run from there. Run all directive state operations from `[WT_PATH]`, including those in called workflows. Keep `[MAIN_REPO_ROOT]` for the base policy and repository reads that name it.
+For a quick change, resolve `[BASE_BRANCH]` from `[MAIN_REPO_ROOT]` with `resolve-base-branch`. Fetch `origin/[BASE_BRANCH]` and create a linked scratch worktree from it on the item key in lower case. Bind its root as `[WT_PATH]` for edits and commits. Run directive state operations and publication from `[MAIN_REPO_ROOT]`, including in called workflows.
 
 In a lane worktree the branch already exists. Gate on base freshness through [start-worktree.md](start-worktree.md) § 1 step 7 instead, and stop if it fails.
 
@@ -128,7 +128,6 @@ Create the record unless it stands, by [start-worktree.md § 1](start-worktree.m
 
    - If `result.answer` is `skip`, the repository runs no commit chain, and this step checks nothing more.
    - If it is `run`, the chain is this tier's check: the diff-scoped guard, in place of `DEV_VALIDATE_CMD`. Confirm that the chain is armed. Where the `commit-guards` package is installed, this command answers. Elsewhere the project's own setup instructions name the command.
-   - When the stage answers `run` in a fresh scratch clone, arm its hooks with the repository's declared hook setup from `[WT_PATH]` before the check below. A failed setup takes the same escape as a failed check.
 
    ```bash
    .agents/skills/commit-guards/scripts/install-git-hooks --check --repo [WT_PATH]
@@ -183,7 +182,7 @@ Create the record unless it stands, by [start-worktree.md § 1](start-worktree.m
    A rate-limited post is held under the linear skill's `patterns/workflow-actions.md` § Quota Holds.
 
 7. **Record the directive as the acceptance.** **Skip if** the item is a tracker item. A directed change's round closes under the owner's directive before anything is pushed.
-   1. Write `[WT_PATH]/tmp/orch-op-[ISSUE_ID].json` with the harness file tool as `{"op": "begin-round", "kind": "dev"}`, and run it:
+   1. For a quick change, bind `[HEAD_SHA]` from `git -C [WT_PATH] rev-parse HEAD`. Write `[WT_PATH]/tmp/orch-op-[ISSUE_ID].json` as `{"op":"begin-round","kind":"dev","checkpoint_base":"[HEAD_SHA]"}`. For an ordinary directive omit `checkpoint_base`. Run it from `[MAIN_REPO_ROOT]`:
 
       ```bash
       .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WT_PATH]/tmp/orch-op-[ISSUE_ID].json
@@ -196,16 +195,15 @@ Create the record unless it stands, by [start-worktree.md § 1](start-worktree.m
 
 **Run Workflow**: `⤵ workflows/submit-pr.md § 2 steps 1-4 → § 3 tail` with context `worktree`, `lifecycle: "managed"`, `issue_id`.
 
-Bind submit's `[PUBLISHER_ROOT]` as `[MAIN_REPO_ROOT]`. For a quick change, bind it as `[WT_PATH]`, where its state operations run.
+Bind submit's `[PUBLISHER_ROOT]` as `[MAIN_REPO_ROOT]`.
 
-A `selector-worker-unproved` refusal from § 2 step 1 takes § Escape condition 11 before submit routes it to a restack or a validation-only round, a quick change's `cause=publisher-is-candidate` ([submit-pr.md](submit-pr.md) § 1 Proof rows) included.
+A publication proof refusal takes § Escape condition 11 before any restack or validation-only round.
 
-For a quick change, pass that context to [submit-pr.md § 2](submit-pr.md#2-push-and-submit) for its quick-change triage rule. Take the directive escape on § 2 step 1's `worktree-push-base-conflict` before calling the restack.
+For a quick change, pass that context to [submit-pr.md § 2](submit-pr.md#2-push-and-submit). Take the directive escape on a base conflict before calling the restack.
 
 Under `ORCH_DELIVERY=push-base`, that range's entry takes [base-publication.md](base-publication.md).
 
 - If base-publication.md refuses a wider tier, take § Escape condition 3.
-- For a quick change, take the directive escape before § 4 would run range validation or enter a restack on a publication refusal.
 - If the direct delivery succeeds, restore the main checkout as below. Report `[PUSHED_SHA]` and `[BASE]` in place of the pull request and merge rows. Skip § 4 and go to § 5.
 
 On the pull-request route, the body consists of the three lines below plus any product string list and `## Callers` section required by [publication.md § PR body](../references/publication.md#pr-body).
@@ -260,7 +258,7 @@ Check the pushed range's paths and production lines against the tier:
 The accepted answer is the line that opens `tier=micro`. Any other `tier=` answer, or a refusal at exit 1 or 2, escapes (§ Escape condition 6).
 
 1. Bind `[REVIEW_BASE_CHECKOUT]` to the consumer base per [Gate-mode routing](../references/gates.md#gate-mode-routing).
-2. Read the gate mode through [the review call](../references/gates.md#the-review-call), run once from `[MAIN_REPO_ROOT]` with `[MARK_READY]` `false`. For a quick change, run it from `[WT_PATH]`. The call is not a pure read: under `approval` it also settles the pushed head's Copilot request ([Copilot requests](../references/gates.md#copilot-requests)).
+2. Read the gate mode through [the review call](../references/gates.md#the-review-call), run once from `[MAIN_REPO_ROOT]` with `[MARK_READY]` `false`. The call is not a pure read: under `approval` it also settles the pushed head's Copilot request ([Copilot requests](../references/gates.md#copilot-requests)).
 3. For a reply whose `head` equals `[HEAD_SHA]`, take the [micro escape read](../references/gates.md#micro-escape-read) with `[STATE_KEY]` set to `[ISSUE_ID]`.
 4. Continue only on `approval`. `off`, a command refusal or an `unreadable` reply escapes (§ Escape condition 6).
 
@@ -298,7 +296,7 @@ A `dequeued` verdict routes to [merge-contracts.md § Late-findings triage](../r
 - A finding in a Copilot review body takes the body-finding route above, never a reply alone.
 - Judge a finding that needs a change by the paths the fix touches:
   - A fix inside the admitted paths keeps the tier while the range stays within the `micro` ceiling. Past that ceiling, this section's tier check escapes the run (condition 6).
-    1. Make the fix through § 2 steps 2 to 5 on this branch.
+    1. Make the fix through § 2 steps 2 to 5 on this branch. For a quick change, accept its new head through § 2 step 7.
     2. Push it through § 3's submit-pr range, whose step 2 finds the open pull request.
     3. Re-enter this section from its top on the new head. `[HEAD_SHA]` and `[MICRO_HEAD]` bind again, and the new head gets only the repository's own review.
   - A fix that needs a path outside the admitted set asks the admission for that path before any edit.
@@ -313,7 +311,7 @@ For a confirmed PR merge on the regular route, use the close-out outcome of [mer
 
 **Quick change.**
 
-After a quick change's confirmed merge or direct delivery, close out from `[WT_PATH]`. Read the directive's record path with `orch-runtime state path --item [ISSUE_ID]`. Keep a readable copy under `[MAIN_REPO_ROOT]/tmp/cycle-state/workflow-state-[ISSUE_ID].json` before running the item record close-out:
+After a quick change's confirmed merge, close out from `[MAIN_REPO_ROOT]`. Read the directive's record path with `orch-runtime state path --item [ISSUE_ID]`. Keep a readable copy under `[MAIN_REPO_ROOT]/tmp/cycle-state/workflow-state-[ISSUE_ID].json` before running the item record close-out:
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime state remove --item [ISSUE_ID] --archive [WT_PATH]/tmp
@@ -356,7 +354,7 @@ The tier holds only while the item and its change stay inside it. Each condition
 8. merge-pr.md § 5 step 1 refuses: the `orch-runtime tier` answer it reads over the prepared endpoints is not `tier=micro`, the gate mode its review call reads is not `approval`, or `[PREPARED_HEAD]` is not `[MICRO_HEAD]`. A fix this run pushed re-enters § 4 first, so it is not this condition.
 9. [The review call](../references/gates.md#the-review-call) returns the pushed head with `request.outcome` `fallback` and `request.cause` `no-files`.
 10. The same call returns the pushed head with `request.outcome` `fallback` and `request.cause` `refused`, or the [micro escape read](../references/gates.md#micro-escape-read) finds the head's saved refusal of the error retry.
-11. [submit-pr.md](submit-pr.md) § 2 step 1's publication request refuses `selector-worker-unproved`.
+11. [submit-pr.md](submit-pr.md) § 2 step 1's publication request refuses `selector-worker-unproved` for a tracker item or `directive-publication-unproved` for a quick change.
 
 The § 1 control-host refusal also ends the run, before any condition above can apply. It is no escape: the item stays at the `micro` tier and launches as a hosted lane.
 

@@ -1516,7 +1516,7 @@ fn current_checkpoint(
 }
 
 /// What a round checkpoint request publishes for the open dev round it
-/// names. A fix round, one begun with `checkpoint_base`, publishes its
+/// names. A fix round publishes its
 /// review checkpoint once its dev return stands. Before that, and in a
 /// build round, the request saves the checkout's head, so the round's
 /// commits reach origin while the pull request and the item branch stay
@@ -1545,6 +1545,9 @@ fn round_request(
         .ok_or_else(inactive)?;
     if checkpoint_worktree(doc, item)? != worktree {
         return Err(refuse("checkpoint-worktree", &[("issue", item)]));
+    }
+    if stage.checkpoint_base.is_some() && state::directive_of(path).is_some() {
+        return Err(refuse("checkpoint-options", &[("round", &round.id)]));
     }
     if let Some(base) = stage.checkpoint_base
         && super::artifact::returned(settings, &round_identity(worktree, item, &round.id))?
@@ -1591,6 +1594,11 @@ pub(super) fn confirm_checkpoint(
     let item = state::item_of(path).unwrap_or_default();
     let worktree = checkpoint_worktree(doc, item)?;
     bind(doc, item, &worktree)?;
+    if state::directive_of(path).is_some() {
+        return (head(&worktree)? == base)
+            .then_some(())
+            .ok_or_else(|| directive_unproved(item, "head-moved"));
+    }
     let round = RoundSend::Review(current_checkpoint(settings, &worktree, item, id)?);
     if round.head() == base {
         return Ok(());
@@ -1652,7 +1660,7 @@ fn live_round(path: &Path, doc: &Document, item: &str, worktree: &Path) -> Resul
     let stamped = stands(&tmp.join(format!("dev-round-{item}-{round}.json")))?;
     let build_stage = stage.is_some_and(|s| {
         matches!(s.kind, state::StageKind::Dev | state::StageKind::Implement)
-            && s.checkpoint_base.is_none()
+            && (s.checkpoint_base.is_none() || state::directive_of(path).is_some())
     });
     if !stamped && !build_stage {
         return Ok(None);
@@ -3679,6 +3687,79 @@ fn queue_only_ineligible(item: &str) -> Error {
     )
 }
 
+fn directive_unproved(item: &str, cause: &str) -> Error {
+    refuse(
+        "directive-publication-unproved",
+        &[("issue", item), ("cause", cause)],
+    )
+}
+
+fn directive_checkpoint(
+    path: &Path,
+    settings: &Settings,
+    (worktree, item): (&Path, &str),
+    doc: Option<&Document>,
+    (candidate, confined): (&str, bool),
+) -> Result<()> {
+    use crate::marker::{checkout, launch_path, marker_path};
+    use agent_runtime::settings::read_text;
+    let refused = |cause| directive_unproved(item, cause);
+    let main = &settings.roots.common;
+    if confined || settings.reads.lane_origin.is_some() || settings.roots.project != *main {
+        return Err(refused("publisher-not-controller"));
+    }
+    let scratch = checkout(worktree)?;
+    if scratch.root != worktree
+        || scratch.git_dir == scratch.common
+        || scratch.common != main.join(".git")
+        || stands(&marker_path(&scratch.common, item))?
+        || stands(&launch_path(&scratch.common, item))?
+    {
+        return Err(refused("scratch-unowned"));
+    }
+    // Use the controller's project settings independently of CLI flags and
+    // caller environment, which can both select a worker-writable record.
+    let dir = main.join(settings::state_dir_named(main, &read_text)?);
+    let record = state::item_path(&dir, item);
+    let doc = doc.ok_or_else(|| refused("acceptance-missing"))?;
+    if path != record
+        || record.canonicalize().ok().as_ref() != Some(&record)
+        || doc
+            .get("worktree")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return Err(refused("record-unowned"));
+    }
+    let state = state::ItemState::view(path, doc)?;
+    let accepted = state
+        .dev_round_id
+        .as_deref()
+        .and_then(|id| state::round_stage(&state.stages, id))
+        .filter(|stage| {
+            stage.kind == state::StageKind::Dev
+                && stage.end.is_some()
+                && stage.outcome == Some(state::StageOutcome::Pass)
+                && stage.superseded != Some(true)
+                && stage.authorization.as_ref().is_some_and(|auth| {
+                    auth.by == state::AuthorizedBy::OwnerDirective
+                        && state::directive_of(path) == Some(auth.id.as_str())
+                })
+        })
+        .and_then(|stage| stage.checkpoint_base.as_deref())
+        .ok_or_else(|| refused("acceptance-missing"))?;
+    if accepted != candidate {
+        return Err(refused("head-moved"));
+    }
+    let branch = format!("refs/heads/{}", item.to_ascii_lowercase());
+    if !matches_branch_tip(worktree, &branch, candidate)
+        .map_err(|e| directive_unproved(item, &e))?
+    {
+        return Err(refused("branch-mismatch"));
+    }
+    Ok(())
+}
+
 /// A gated publication sends the exact head authorized by a local proof or
 /// a live queue deferral. A local proof requires the current base in the
 /// candidate. A queue deferral requires the same branch delta and a clean
@@ -3699,7 +3780,7 @@ fn worker_candidate(
     item: &str,
     worktree: &Path,
     record: Option<&Document>,
-    (args, queue_only): (&[String], bool),
+    (args, queue_only, directive, confined): (&[String], bool, bool, bool),
     env: &Env,
 ) -> Result<Option<WorkerPublication>> {
     use crate::validate::Gate;
@@ -3717,6 +3798,19 @@ fn worker_candidate(
         )
     };
     let unread = |cause: String| unproved(&[("cause", "unread"), ("read", &cause)]);
+    let candidate = &judgement.commit;
+    if directive {
+        if queue_only || judgement.delivery == settings::Delivery::PushBase {
+            return Err(directive_unproved(item, "branch-publication-required"));
+        }
+        directive_checkpoint(
+            path,
+            settings,
+            (worktree, item),
+            record,
+            (candidate, confined),
+        )?;
+    }
     let common = publication_common(worktree)
         .map_err(|cause| unread(format!("publication-base: {cause}")))?;
     let reference = crate::repo::publication_base(&settings.roots.project, &common)
@@ -3725,7 +3819,8 @@ fn worker_candidate(
         .map(|doc| validate::stages(path, doc))
         .transpose()?
         .unwrap_or_default();
-    let refreshed = if judgement.delivery != crate::settings::Delivery::PushBase
+    let refreshed = if !directive
+        && judgement.delivery != crate::settings::Delivery::PushBase
         && common == settings.roots.common
         && stages
             .iter()
@@ -3753,11 +3848,37 @@ fn worker_candidate(
         None
     };
     let tip = git(
-        worktree,
+        if directive { &common } else { worktree },
         "publication-base",
         &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
     )
     .map_err(|cause| unread(format!("publication-base: {cause}")))?;
+    let publication = |flag: &str, base, queue_run| {
+        let mut publication = vec![flag.to_owned(), candidate.clone(), base];
+        publication.extend(args.iter().filter(|arg| *arg != "--no-rebase").cloned());
+        Some(WorkerPublication {
+            args: publication,
+            queue_run,
+        })
+    };
+    if directive {
+        let read = |commit| {
+            let mut rung =
+                super::artifact::committed_rung(&common, commit, "directive-settings-unreadable")?;
+            rung.values
+                .retain(|k, _| k == settings::DELIVERY_KEY || k.starts_with("DEV_VALIDATE_"));
+            Ok::<_, Error>(rung.values)
+        };
+        if read(&tip)? != read(candidate)? {
+            return Err(directive_unproved(item, "protected-settings-changed"));
+        }
+        let proof = crate::verify::review::quick_range(&common, &tip, candidate, None);
+        match proof {
+            Ok(Some(_)) => return Ok(publication("--publish-candidate", tip, None)),
+            Ok(None) => return Err(directive_unproved(item, "quick-proof-false")),
+            Err(error) => return Err(directive_unproved(item, &error.reason)),
+        }
+    }
     let conflict = match judgement.gate(settings, worktree, &tip)? {
         Gate::Open => return open_gate(),
         Gate::Held => false,
@@ -3772,7 +3893,6 @@ fn worker_candidate(
     if judgement.delivery == crate::settings::Delivery::PushBase {
         return open_gate();
     }
-    let candidate = &judgement.commit;
     let Some(doc) = record else {
         if queue_only {
             return Err(queue_only_ineligible(item));
@@ -3791,14 +3911,6 @@ fn worker_candidate(
         &["rev-parse", "--verify", &format!("{candidate}^{{tree}}")],
     )
     .map_err(|cause| unread(format!("rev-parse-tree: {cause}")))?;
-    let publication = |flag: &str, base, queue_run| {
-        let mut publication = vec![flag.to_owned(), candidate.clone(), base];
-        publication.extend(args.iter().filter(|arg| *arg != "--no-rebase").cloned());
-        Some(WorkerPublication {
-            args: publication,
-            queue_run,
-        })
-    };
     if !conflict
         && let Some(branch) = refreshed
         && let Ok(Some(run_dir)) =
@@ -4175,6 +4287,10 @@ fn run_resolved(
     if let Some(doc) = &record {
         bind(doc, &item, &worktree)?;
     }
+    let directive = matches!(r, RecordPush::Branch { .. })
+        && !preserve
+        && worktree != settings.roots.common
+        && state::directive_of(path).is_some();
     // A caller without an item record keeps its attempt in the Git directory.
     let standalone_path = state::item_path(&git_dir.join("kendex-push-recovery"), &item);
     if let RecordPush::CheckShared { send, .. } = r {
@@ -4538,6 +4654,9 @@ fn run_resolved(
         RecordPush::Branch { args, .. }
             if let Some(marker) = conflict_marker(&worktree, &item)? =>
         {
+            if directive {
+                return Err(directive_unproved(&item, "restack-conflict"));
+            }
             if queue_only {
                 return Err(queue_only_ineligible(&item));
             }
@@ -4606,7 +4725,7 @@ fn run_resolved(
             &item,
             &worktree,
             record.as_ref(),
-            (args, queue_only),
+            (args, queue_only, directive, confined),
             env,
         )?,
         _ => None,
@@ -4836,7 +4955,7 @@ fn run_resolved(
         None,
         locking,
     )?;
-    let cwd = if preserve || pr_number.is_some() {
+    let cwd = if preserve || pr_number.is_some() || directive {
         common
     } else {
         &worktree

@@ -14,7 +14,7 @@ Read when an owner note asks for a small change that has no tracker item.
 - The directive is the acceptance. micro.md § 2 step 7 records it on the item's round.
 - The repository's own rules still apply: its commit chain, its required review and checks, and the paths micro.md § Escape condition 3 refuses.
 
-A note from the owner or Jarvis that says "quick change" takes this directive route for Markdown or settings that run nothing themselves. On any host, the overseer makes the edit in a throwaway worktree or scratch clone. Keep edits out of the main checkout. Only the commit hooks' light checks run locally for the edit. If the request needs a script, workflow, hook, test or source file, or needs a separate local check, file it as a tracker item by the two steps below. If a later step would need a path outside that scope, a separate local check or a worker, take [§ Escape](#escape).
+A note from the owner or Jarvis that says "quick change" takes this directive route for Markdown or settings that run nothing themselves. The overseer edits in a linked scratch worktree and publishes its accepted commit from the main checkout. Keep the directive record under the main checkout's configured state root outside lane write grants. The commit hooks run the local checks. Publication requires change-scope's quick proof with no render verifier and keeps committed `DEV_VALIDATE_*` and `ORCH_DELIVERY` values fixed. If the change needs a wider path, a local validation run or a worker, take [§ Escape](#escape).
 
 When the overseer app authors a proved quick change's pull request, follow [micro.md § 4](../workflows/micro.md#4-arm-and-wait) for Copilot approval and the repository's merge route.
 
