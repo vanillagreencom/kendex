@@ -21,7 +21,7 @@ import { installSettingsCacheRefresh, recordProjectTrust } from "./tool-renderer
 import { settingBoolean } from "./tool-renderer/settings.js";
 import { registerStackEvents } from "./tool-renderer/stack.js";
 import { registerBlinkEvents } from "./tool-renderer/text.js";
-import { createBashRenderers, createEditRenderers, createReadRenderers, createReadOnlyRenderers, createWriteRenderers, registerWriteDiffEvents } from "./tool-renderer/tools.js";
+import { createBashRenderers, createEditRenderers, createReadRenderers, createReadOnlyRenderers, createWriteRenderers, registerWholeFileEvents, registerWriteDiffEvents } from "./tool-renderer/tools.js";
 
 const INSTALL_SYMBOL = Symbol.for("kendex.pi-tool-renderer.installed");
 
@@ -58,7 +58,10 @@ export default async function toolRenderer(pi: ExtensionAPI): Promise<void> {
 	const renderMutationTools = settingBoolean("renderMutationTools", false, cwd);
 	const edit = renderMutationTools ? createEditRenderers(cwd) : undefined;
 	const write = renderMutationTools ? createWriteRenderers(cwd) : undefined;
-	if (renderMutationTools) registerWriteDiffEvents(pi);
+	if (renderMutationTools) {
+		registerWriteDiffEvents(pi);
+		registerWholeFileEvents(pi);
+	}
 	pi.registerToolRenderer((toolName, next) => {
 		switch (toolName) {
 			case "read": return read;

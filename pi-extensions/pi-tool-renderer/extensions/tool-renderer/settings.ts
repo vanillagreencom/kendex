@@ -100,6 +100,12 @@ export function diffBackgroundEnabled(cwd?: string): boolean {
 	return settingBoolean("diffBackgrounds", true, cwd);
 }
 
+export type DiffExpandedContext = "hunks" | "file";
+
+export function diffExpandedContext(cwd?: string): DiffExpandedContext {
+	return settingEnum("diffExpandedContext", ["hunks", "file"] as const, "hunks", cwd);
+}
+
 export function bashDiffRenderingEnabled(cwd?: string): boolean {
 	return settingBoolean("renderBashDiffs", false, cwd);
 }
