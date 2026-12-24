@@ -56,7 +56,7 @@ Rules:
 - No speculative warnings.
 - If the code is clean, return verdict "pass" with empty arrays.
 - qa_metadata: {}, or only the required_inputs list below, when you actually reviewed the changes.
-  - If you could NOT review them (the diff command failed, the diff is empty, or the scope is otherwise missing), set qa_metadata to {"review_performed": false, "reason": "<short_snake_case_reason>"} and verdict to "action_required".
+  - If you could NOT review them (the complete diff is unreadable in every supplied form, the diff is empty, or the scope is otherwise missing), set qa_metadata to {"review_performed": false, "reason": "<short_snake_case_reason>"} and verdict to "action_required".
   - NEVER report "pass" for changes you did not review.
 - qa_metadata.required_inputs: when the request names required inputs (sources, standards, a diff or range), list each as {"input": "<path or name>", "read": true|false}.
   - An audit always lists them, and an audit response without the list is rejected.
