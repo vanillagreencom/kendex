@@ -198,11 +198,11 @@ Create the record unless it stands, by [start-worktree.md § 1](start-worktree.m
 
 Bind submit's `[PUBLISHER_ROOT]` as `[MAIN_REPO_ROOT]`. For a quick change, bind it as `[WT_PATH]`, where its state operations run.
 
-A `selector-worker-unproved` refusal from § 2 step 1 takes § Escape condition 11 before submit routes it to a restack or a validation-only round, a quick change's `cause=publisher-is-candidate` ([submit-pr.md](submit-pr.md) § 1 Proof rows) included.
+A `selector-worker-unproved` refusal from § 2 step 1's worker publication request takes § Escape condition 11 before submit routes it to a restack or a validation-only round.
 
-For a quick change, pass that context to [submit-pr.md § 2](submit-pr.md#2-push-and-submit) for its quick-change triage rule. Take the directive escape on § 2 step 1's `worktree-push-base-conflict` before calling the restack.
+For a quick change, pass that context to [submit-pr.md § 2](submit-pr.md#2-push-and-submit). On the pull-request route, use its quick-change branch push and triage rule.
 
-Under `ORCH_DELIVERY=push-base`, that range's entry takes [base-publication.md](base-publication.md).
+Under `ORCH_DELIVERY=push-base`, that range's entry takes [base-publication.md](base-publication.md) for quick and ordinary changes.
 
 - If base-publication.md refuses a wider tier, take § Escape condition 3.
 - For a quick change, take the directive escape before § 4 would run range validation or enter a restack on a publication refusal.
@@ -282,7 +282,7 @@ A Copilot finding that only a review body carries takes the body-finding route o
 
 **Run Workflow**: `⤵ workflows/merge-pr.md [PR_NUMBER] § 4-7 → § 5` with `[ISSUE]` as `[ISSUE_ID]`, `[PR_BRANCH]` as `[BRANCH]` and `[STATE_KEY]` as `[ISSUE_ID]`.
 
-- Bind `[MICRO_ENTRY]` to `true` and `[MICRO_HEAD]` to `[HEAD_SHA]`. merge-pr's § 5 step 1 refuses a prepared head that is not this one.
+- Bind `[MICRO_ENTRY]` to `true` and `[MICRO_HEAD]` to `[HEAD_SHA]`. For a quick change, bind `[MICRO_HEAD]` to the `[COMMIT]` pinned by submit's branch push. merge-pr's § 5 step 1 refuses a prepared head that is not this one.
 - In a lane, merge-pr skips its § 5 steps 3 and 4. After a confirmed merge, run [merge-pr.md § 5 step 6](merge-pr.md#5-execute-the-merge) on the regular route before going to § 5, including in a hosted lane.
 - For a quick change, keep `[WORKTREE_PATH]` bound to `[WT_PATH]` in merge-pr.md § 4 instead of looking up a managed worktree. In § 5 step 1, take the directive escape before entering [merge-contracts.md § Recovery cycle](../references/merge-contracts.md#recovery-cycle) or [§ Restack cycle](../references/merge-contracts.md#restack-cycle). Keep merge-pr.md § 3.3's live thread read. If it routes to PR-comment triage, take the directive escape before that triage starts. Handle a `dequeued` verdict by the path rules below.
 - For a quick change, skip merge-pr.md § 5 steps 3, 4 and 6. Leave project-required post-merge work to its normal owner and close the directive out in § 5 below.

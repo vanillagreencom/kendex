@@ -109,7 +109,7 @@ Check only the receipt at the returned `path` with `orch-runtime dev-return --te
   - Its receipt comes from a [foreground validation record](../schemas/dev-return.md#foreground-validation-record).
   - Ask the runtime nothing and start no run.
 
-**Proof rows.** For any other dev result, or none, ask the runtime, read-only, whether the item's proof rows already prove the current commit under its judged declaration ([settings.md](../references/settings.md#where-a-setting-is-set)). Where that selector gate holds, a quick change takes [micro.md § Escape](micro.md#escape) condition 11. On a publication refusal with `cause=publisher-is-candidate`, an ordinary lane binds `[PUBLISHER_ROOT]` to the refusal's `publisher-root=` and takes [merge-pr-restack.md](merge-pr-restack.md) step 3's one-resend route with § 2 step 1's request:
+**Proof rows.** For any other dev result, or none, ask the runtime, read-only, whether the item's proof rows already prove the current commit under its judged declaration ([settings.md](../references/settings.md#where-a-setting-is-set)). On a publication refusal with `cause=publisher-is-candidate`, an ordinary lane binds `[PUBLISHER_ROOT]` to the refusal's `publisher-root=` and takes [merge-pr-restack.md](merge-pr-restack.md) step 3's one-resend route with § 2 step 1's request:
 
 ```bash
 SUBMIT_TREE="$(git -C "[WORKTREE_PATH]" rev-parse "$SUBMIT_CANDIDATE_HEAD^{tree}")" || exit 1
@@ -282,11 +282,19 @@ Read the delivery setting in `[WORKTREE_PATH]` before any pull-request read or p
 - Route exactly once through [review-pr.md § Bounded Re-Review](review-pr.md#bounded-re-review) before the push.
 - Keep the cut in a commit whose parent holds everything it deletes.
 
-**Before every push**, read the pull request and whether auto-merge is armed:
+**Before every push**, read the pull request and whether auto-merge is armed. For an ordinary submission, run the worktree reader:
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" --json number,state,autoMergeRequest,baseRefName
 ```
+
+For a quick change, read the directive's branch explicitly:
+
+```bash
+env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-view "[BRANCH]" --json number,state,autoMergeRequest,baseRefName
+```
+
+A `no_pr` status means no pull request exists, including when the GitHub reader exits nonzero. Stop and report any other failed read.
 
 Record whether `autoMergeRequest` is set. Keep an existing pull request's number and base branch for the validation refresh.
 
@@ -294,7 +302,15 @@ Record whether `autoMergeRequest` is set. Keep an existing pull request's number
 - After § 6.1 confirms every merge gate, an armed standalone submit enters [merge-pr.md](merge-pr.md) from its entry point.
 - An armed managed submit returns that recorded decision with its final result, and the caller's merge stage owns the lifecycle.
 
-1. **Push.** With workflow state `pr_order` reading `open-first-returned` or `push-first-returned`, the first pass after the internal review of the pull request [start-worktree.md](start-worktree.md) § 2.1 opened runs § 3's triage first.
+1. **Push.** For a quick change accepted in [micro.md § 2](micro.md#2-edit-and-commit), apply [publication.md § Before pushing a revised head](../references/publication.md#before-pushing-a-revised-head) with `[STATE_KEY]` set to `[ISSUE_ID]` and `[STOP_DIR]` set to `[WORKTREE_PATH]/tmp`. From the scratch checkout, bind `[COMMIT]` to the full SHA from `git rev-parse --verify HEAD` and push it to the directive's branch:
+
+   ```bash
+   .agents/skills/github/scripts/git-https-auth push --no-follow-tags --recurse-submodules=no origin "[COMMIT]:refs/heads/[BRANCH]"
+   ```
+
+   This route sends one ref and starts no worker validation. On success, pass `[COMMIT]` back to micro and continue to step 2. A failed push stops publication.
+
+   With workflow state `pr_order` reading `open-first-returned` or `push-first-returned`, the first pass after the internal review of the pull request [start-worktree.md](start-worktree.md) § 2.1 opened runs § 3's triage first.
 
    - Apply this section's quick-change triage rule before running `⤵ workflows/review-pr-comments.md [PR_NUMBER] § 1-8 → § 2 step 1 push` with managed context. `[PR_NUMBER]` is the `number` the `pr view` read above printed.
    - Its fix round commits on top of the internal review's, and its `record-push` request (that workflow's § 6.1) carries both.
@@ -340,13 +356,13 @@ Record whether `autoMergeRequest` is set. Keep an existing pull request's number
    - With no Copilot review, the head takes **Head moved**, an unchanged push-first head included.
    - That section's review call settles its request by [gates.md § Copilot requests](../references/gates.md#copilot-requests).
 
-2. **Check for an existing pull request**:
+2. **Check for an existing pull request.** For an ordinary submission, run the worktree reader:
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime pr view "[WORKTREE_PATH]" --json number,state
    ```
 
-   `{"status":"no_pr","number":null}` means create one in step 4. A failed read exits 1: stop and report it.
+   For a quick change, use the explicit branch read above with `--json number,state`. A `no_pr` status means create a pull request in step 4. Stop and report any other failed read.
 
 3. **Build and check the PR body** by [publication.md § PR body](../references/publication.md#pr-body). Before step 4 publishes it, the agent running this workflow checks the body's claims and uses the diff and the repository's release policy to check for any required `## Callers` section. Bind the file's path as `BODY_FILE`.
 
