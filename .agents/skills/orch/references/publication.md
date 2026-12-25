@@ -1,6 +1,6 @@
 # Pull-request publication
 
-Read when [submit-pr.md](../workflows/submit-pr.md) builds the pull request body, arms auto-merge, reruns a failed CI run or judges the merge gates, and when another workflow looks up one of those contracts. `[ISSUE_ID]` is the item's workflow-state key, and `[WORKTREE_PATH]` is the item's worktree.
+Read when a workflow builds the pull request body, publishes or arms a head, reruns a failed CI run or judges the merge gates. `[ISSUE_ID]` is the item's workflow-state key, and `[WORKTREE_PATH]` is the item's worktree.
 
 ## PR body
 
@@ -82,6 +82,22 @@ git -C "[WORKTREE_PATH]" diff "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]"...HEA
 ## Before pushing a revised head
 
 Before any push to an existing PR, read its live `## Callers` and judge the candidate diff and release policy under § PR body, including its caller search where required. If the live body or candidate caller search names a consumer notice or unread repository that requires one, confirm the PR is neither armed nor queued through [Unarm at a stop](../workflows/merge-pr-restack.md#unarm-at-a-stop) before publishing the new head, even if its earlier final arm allowed deferred delivery. A failed read or unconfirmed unarm hands back without pushing. Check the revised body under § PR body and let the final merge attempt reevaluate the notices before a renewed arm.
+
+## Final head proof
+
+The final branch push and every merge attempt for a queue-only target with a declared selector and required merge-group CI require a controller-admitted selector pass for the head, tree and whole-branch comparison. The published head keeps its pass when the live tip advances and the comparison stays the same. A new comparison or tree needs its own pass. The selector runs the local checks that the consumer's merge-group selection leaves out for that comparison. Unread coverage fails the proof with its cause. Required merge-group CI still owes its own result.
+
+Immediately before the merge or arm command, run the same proof check the branch publisher uses. Set the tool's working directory to `[PUBLISHER_ROOT]`. Bind `[HEAD]` to the SHA the merge command names in `--expected-head`:
+
+```bash
+"[PUBLISHER_ROOT]/.agents/skills/orch/scripts/orch-runtime" op --item [STATE_KEY] --request-json '{"op":"record-push","mode":"check-final-head","worktree":"[WORKTREE_PATH]","pr_number":[PR_NUMBER],"head":"[HEAD]"}'
+```
+
+- Continue on exit 0 with `result.validation.status` `passed` or `not-required`. Keep the same SHA for `--expected-head`.
+- On `selector-worker-unproved cause=missing-final-proof`, confirm the PR is unarmed and out of the queue through [Unarm at a stop](../workflows/merge-pr-restack.md#unarm-at-a-stop). Take the [Validation-only publication round](../workflows/submit-pr.md#validation-only-publication-round) on the refusal's comparison and head. Use the repeated check from that round before the merge command. A moved PR head returns to the caller's head and readiness reads. A failed validation or unresolved refusal goes to the caller's stop route with its cause.
+- Before a raw quick-change push, omit `pr_number` to check the local candidate at `[HEAD]`. A `selector-worker-unproved` refusal takes [micro.md § Escape](../workflows/micro.md#escape) before the push. Any other failed check stops the send.
+
+An intermediate review or recovery push can rely on an admitted deferral while the destination PR is unarmed and out of the queue. Use `intermediate: true` for the review branch request. Checkpoint and preservation requests already use the recovery route. On `selector-worker-unproved cause=pr-armed-or-queued`, confirm [Unarm at a stop](../workflows/merge-pr-restack.md#unarm-at-a-stop) for the PR named by the refusal, then retry the same request once. Hand back a repeated refusal. An immutable round checkpoint uses its own ref.
 
 ## Arm auto-merge
 

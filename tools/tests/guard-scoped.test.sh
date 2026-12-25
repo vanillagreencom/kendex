@@ -1,9 +1,138 @@
 #!/usr/bin/env bash
 # Direct launch coverage stays local; production caller coverage stays in CI.
+# Inputs: tools/guard, tools/ci-job-set, .github/workflows/skill-tests.yml
 set -euo pipefail
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$TEST_DIR/lib/guard-world.sh"
+
+final_publication_coverage() {
+  local base head_tree context="$TMP/final-context.json" paths run workflow marker
+  local trace="$TMP/final-invocations" fixture_bin="$TMP/final-bin" real_cargo
+  reset_world
+  real_cargo=$(command -v cargo)
+  mkdir -p "$fixture_bin" "$R/.github/workflows" "$R/crates/core/src" "$R/crates/cli/tests" "$R/tools/tests" \
+    "$R/skills/orch/runtime/src" "$R/skills/orch/tests/rust" "$R/.agents/skills/orch/runtime/src" \
+    "$R/skills/slack/tests" "$R/pi-extensions/pi-hooks" "$R/pi-extensions/pi-questions" "$R/pi-extensions/uncovered"
+  cp "$REPO/.github/workflows/skill-tests.yml" "$R/.github/workflows/"
+  printf '[workspace]\nresolver = "2"\nmembers = ["crates/core", "crates/cli"]\n' >"$R/Cargo.toml"
+  printf '[package]\nname = "kendex-cli"\nversion = "0.1.0"\n\n[lints]\nworkspace = true\n' >"$R/crates/cli/Cargo.toml"
+  printf '\n[workspace.lints.rust]\n' >>"$R/Cargo.toml"
+  printf 'fn main() {}\n' >"$R/crates/cli/tests/cli_smoke.rs"
+  printf '\n[[test]]\nname = "cli_smoke"\npath = "tests/cli_smoke.rs"\n' >>"$R/crates/cli/Cargo.toml"
+  cat >>"$R/crates/core/Cargo.toml" <<'TOML'
+[[test]]
+name = "existing_temp"
+path = "tests/existing_temp.rs"
+TOML
+  printf 'pub fn fixture() {}\n' >"$R/crates/core/src/lib.rs"
+  printf '\nlet root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pi-extensions/uncovered");\n' >>"$R/crates/core/tests/existing_temp.rs"
+  cat >"$R/skills/orch/runtime/Cargo.toml" <<'TOML'
+[package]
+name = "fixture-runtime"
+version = "0.1.0"
+[workspace]
+[[test]]
+name = "validate"
+path = "../tests/rust/validate.rs"
+TOML
+  printf 'pub fn fixture() {}\n' >"$R/skills/orch/runtime/src/lib.rs"
+  cp "$R/skills/orch/runtime/Cargo.toml" "$R/.agents/skills/orch/runtime/Cargo.toml"
+  cp "$R/skills/orch/runtime/src/lib.rs" "$R/.agents/skills/orch/runtime/src/lib.rs"
+  printf 'fn fixture() {}\n' >"$R/skills/orch/tests/rust/validate.rs"
+  printf '#!/usr/bin/env bash\nprintf "shell\\n" >>"$TRACE"\necho "pass: 1 fail: 0"\n' >"$R/skills/demo/tests/demo.test.sh"
+  printf '\nFIXTURE_SCOPED_KEY = "a"\n' >>"$R/kendex.settings.toml"
+  printf '[env]\nFIXTURE_SCOPED_KEY = "a"\n' >"$R/skills/slack/kendex.settings.toml.example"
+  printf '#!/usr/bin/env bash\nprintf "scoped shell\\n" >>"$TRACE"\necho "pass: 1 fail: 0"\n' >"$R/skills/slack/tests/settings.test.sh"
+  printf '#!/usr/bin/env bash\n# Inputs: kendex.settings.toml\nprintf "settings tool\\n" >>"$TRACE"\necho "pass: 1 fail: 0"\n' >"$R/tools/tests/settings.test.sh"
+  printf '#!/usr/bin/env bash\nprintf "partition %%s\\n" "$*" >>"$TRACE"\necho "pass: 1 fail: 0"\n' >"$R/tools/tests/orch-shard-partition.test.sh"
+  printf '{"scripts":{"test":"fixture"}}\n' >"$R/pi-extensions/pi-questions/package.json"
+  printf '{"scripts":{"test":"fixture","test:ci":"fixture"}}\n' >"$R/pi-extensions/uncovered/package.json"
+  cp "$R/pi-extensions/uncovered/package.json" "$R/pi-extensions/pi-hooks/package.json"
+  printf 'fixture\n' >"$R/pi-extensions/pi-hooks/fixture.ts"
+  printf 'fixture\n' >"$R/pi-extensions/pi-questions/fixture.ts"
+  printf 'fixture\n' >"$R/pi-extensions/uncovered/fixture.ts"
+  cat >"$fixture_bin/cargo" <<'SH'
+#!/usr/bin/env bash
+case "$1" in metadata | read-manifest) exec "$REAL_CARGO" "$@" ;; esac
+printf 'cargo %s\n' "$*" >>"$TRACE"
+SH
+  cat >"$fixture_bin/npm" <<'SH'
+#!/usr/bin/env bash
+if [ "$1" = --version ]; then echo fixture; exit 0; fi
+printf 'npm %s %s\n' "${PWD##*/}" "$*" >>"$TRACE"
+SH
+  chmod +x "$fixture_bin/cargo" "$fixture_bin/npm"
+  git -C "$R" add -A
+  entry_points_executable
+  git -C "$R" commit -qm 'final coverage fixture'
+  base=$(git -C "$R" rev-parse HEAD)
+  for marker in crates/core/src/lib.rs skills/orch/tests/rust/validate.rs skills/demo/tests/demo.test.sh \
+    pi-extensions/pi-hooks/fixture.ts pi-extensions/pi-questions/fixture.ts pi-extensions/uncovered/fixture.ts; do
+    printf '\n' >>"$R/$marker"
+  done
+  # The scoped settings rule reaches Slack through its declared key, which
+  # the hosted path reaches only through the tools suite's direct input note.
+  sed 's/^FIXTURE_SCOPED_KEY = "a"$/FIXTURE_SCOPED_KEY = "b"/' "$R/kendex.settings.toml" >"$TMP/final-settings.toml"
+  mv "$TMP/final-settings.toml" "$R/kendex.settings.toml"
+  git -C "$R" commit -qam 'final coverage candidate'
+  final_fixture_context() {
+    head_tree=$(git -C "$R" rev-parse 'HEAD^{tree}')
+    paths=$(git -C "$R" diff --no-renames --name-only "$base" HEAD --)
+    jq -n --arg base "$base" --arg tree "$head_tree" --arg paths "$paths" '
+      {version: 1, purpose: "final-publication", base: $base, tree: $tree,
+       change_class: "standard", paths: ($paths | split("\n"))}' >"$context"
+  }
+  final_fixture_run() {
+    final_fixture_context
+    : >"$trace"
+    RC=0
+    OUT=$(cd "$R" && PATH="$fixture_bin:$PATH" REAL_CARGO="$real_cargo" TRACE="$trace" DEV_VALIDATE_SCOPED=true DEV_VALIDATE_MODE=ci \
+      DEV_VALIDATE_CI_EVENT=merge_group DEV_VALIDATE_CI_ADMISSION=admitted DEV_VALIDATE_CLASS=standard \
+      DEV_VALIDATE_DOCS_ONLY=false DEV_VALIDATE_MERGE_GROUP_CONTEXT="$context" \
+      "$GUARD" --selection --range "$base" 2>&1) || RC=$?
+    run=$(LC_ALL=C sort "$trace")
+  }
+  final_fixture_run
+  if [ "$RC" -eq 0 ] && [ "$run" = $'cargo tree -p kendex-core -e normal\nnpm pi-hooks run test:ci\nnpm uncovered run test:ci\nscoped shell' ]; then
+    ok 'final publication runs uncovered rows and omits hosted workspace, priority runtime, shell and Pi rows'
+  else
+    bad 'final publication runs uncovered rows and omits hosted workspace, priority runtime, shell and Pi rows' "rc=$RC trace=$run out=$OUT"
+  fi
+
+  git -C "$R" reset -q --hard "$base"
+  printf '\n' >>"$R/tools/tests/orch-shard-partition.test.sh"
+  git -C "$R" commit -qam 'shell partition candidate'
+  final_fixture_run
+  if [ "$RC" -eq 0 ] && [ "$run" = 'partition --cargo-only' ]; then
+    ok 'final publication runs only the uncovered half of the partition suite'
+  else
+    bad 'final publication runs only the uncovered half of the partition suite' "rc=$RC trace=$run out=$OUT"
+  fi
+
+  # A workflow condition that cannot be projected must stop before local
+  # execution. This mutation lives in the fixture checkout.
+  workflow="$R/.github/workflows/skill-tests.yml"
+  awk '/name: pi-questions suite/ { seen++; print; getline; sub(/matrix.shard/, "matrix.dynamic") }
+    { print }
+    END { if (seen != 1) exit 1 }' "$workflow" >"$TMP/final-workflow.yml"
+  mv "$TMP/final-workflow.yml" "$workflow"
+  git -C "$R" commit -qam 'unread Pi coverage condition'
+  final_fixture_run
+  if [ "$RC" -ne 0 ] && [ -z "$run" ] && grep -qx 'guard: merge-group-coverage=selection-refused' <<<"$OUT"; then
+    ok 'final publication refuses an unread hosted row before local work'
+  else
+    bad 'final publication refuses an unread hosted row before local work' "rc=$RC trace=$run out=$OUT"
+  fi
+  reset_world
+}
+
+if [ "${1-}" = --final-publication ]; then
+  final_publication_coverage
+  printf '\npass: %s   fail: %s\n' "$PASS" "$FAIL"
+  [ "$FAIL" -eq 0 ]
+  exit
+fi
 
 mkdir -p "$R/skills/orch/scripts" "$R/skills/orch/tests/lib" "$R/tools/tests"
 printf '#!/usr/bin/env bash\nlaunch_status=0\n' > "$R/skills/orch/scripts/launcher"
@@ -559,5 +688,6 @@ OUT="$(cd "$R" && env -u CARGO_TARGET_DIR -u CARGO_BUILD_BUILD_DIR \
   && ok 'scoped CI compiles a standalone runtime outside the scanned skill tree' \
   || bad 'scoped CI compiles a standalone runtime outside the scanned skill tree' "rc=$RC out=$OUT"
 
+final_publication_coverage
 printf '\npass: %s   fail: %s\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

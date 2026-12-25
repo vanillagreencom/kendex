@@ -216,6 +216,9 @@ fn execute_reading_tree(
         .unwrap_or_default()
         .as_secs();
     let ci_selector = scoped_ci(&start) && !range_worker;
+    let final_publication = field("purpose") == super::FINAL_PUBLICATION;
+    let check_checkout =
+        || super::final_checkout(Path::new(field("worktree")), field("head"), field("tree"));
     let merge_group_path = if ci_selector && field("ci-event") == "merge_group" {
         let path = std::path::absolute(run_dir.join(MERGE_GROUP_CONTEXT_FILE))
             .map_err(|e| fail("merge-group-context", e.to_string()))?;
@@ -224,6 +227,8 @@ fn execute_reading_tree(
             if context.tree != field("tree")
                 || context.base != field("class-base")
                 || context.change_class != field("class")
+                || (context.purpose == Some(super::SelectorPurpose::FinalPublication))
+                    != final_publication
                 || !recorded_paths
                     .lines()
                     .eq(context.paths.iter().map(String::as_str))
@@ -232,9 +237,17 @@ fn execute_reading_tree(
             }
             Ok(())
         });
-        if let Err(reason) = verified {
-            writeln!(log, "merge-group-context: cause={reason}")
-                .map_err(|e| fail("log", e.to_string()))?;
+        let ready = verified
+            .map_err(|cause| ("merge-group-context", cause))
+            .and_then(|()| {
+                if final_publication {
+                    check_checkout().map_err(|cause| ("final-publication-snapshot-before", cause))
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err((reason, cause)) = ready {
+            writeln!(log, "{reason}: cause={cause}").map_err(|e| fail("log", e.to_string()))?;
             let at = clock::iso_utc(started);
             atomic(
                 run_dir,
@@ -380,7 +393,7 @@ fn execute_reading_tree(
     // The verdict is written before the command's tree is ended: a teardown
     // the executor cannot confirm is its own error, and never takes back the
     // verdict the command already gave.
-    let status = match end {
+    let mut status = match end {
         End::Exited => {
             let status = group.reap_leader()?;
             status
@@ -391,6 +404,16 @@ fn execute_reading_tree(
         // The status a kill at a cap gives the leader.
         End::Outgrew { .. } => 137,
     };
+    if status == 0
+        && final_publication
+        && let Err(cause) = check_checkout()
+    {
+        append_log(
+            run_dir,
+            &format!("final-publication-snapshot-after: cause={cause}"),
+        )?;
+        status = 1;
+    }
     let ended = clock
         .wall()
         .duration_since(UNIX_EPOCH)

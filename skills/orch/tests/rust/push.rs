@@ -2579,7 +2579,7 @@ exec '{}' "$@"
         tool_path(&[&tools, &repo.root.join("bin")])
     }
 
-    fn admit_queue_deferral(repo: &Repo, at_moved_base: bool, staged: bool) -> (Value, String) {
+    fn queue_origin(repo: &Repo) {
         repo.link_agents();
         repo.record(json!({}));
         // Git uses the local bare repository. The GitHub rules stub names
@@ -2595,6 +2595,42 @@ exec '{}' "$@"
             ],
         );
         git(&repo.main, &["remote", "set-url", "origin", forge]);
+    }
+
+    fn queue_pull(head: &str, base: &str, target: &str) -> Value {
+        json!({"number": 1, "state": "OPEN", "headRefOid": head, "baseRefName": target, "baseRefOid": base})
+    }
+
+    fn queue_arm(head: &str) -> Value {
+        json!({"body": {"data": {"repository": {"pullRequest": {
+            "state": "OPEN", "headRefOid": head, "headRefName": "ken-1",
+            "autoMergeRequest": null, "mergeStateStatus": "CLEAN",
+            "isInMergeQueue": false, "mergeQueueEntry": null
+        }}}}})
+    }
+
+    fn queue_rules(head: &str, base: &str) -> Value {
+        let pull = queue_pull(head, base, "main");
+        json!({
+            "repo view": {"text": "o/r\n"},
+            "pr view --json": {"body": pull},
+            "pr view 1": {"body": pull},
+            "graphql number=1 cursor=": queue_arm(head),
+            MAIN_RULES: {"body": [
+                {"type": "merge_queue"},
+                {"type": "required_status_checks",
+                 "parameters": {"required_status_checks": [{"context": "CI"}]}},
+            ]},
+            MAIN_REF: {"body": {
+                "commit": {"sha": base, "commit": {"committer": null}},
+                "protected": false,
+                "protection": {"required_status_checks": {"contexts": [], "checks": []}},
+            }},
+        })
+    }
+
+    fn admit_queue_deferral(repo: &Repo, at_moved_base: bool, staged: bool) -> (Value, String) {
+        queue_origin(repo);
         let source = (0..100)
             .map(|n| format!("fn fixture_{n}() {{}}\n"))
             .collect::<String>();
@@ -2616,20 +2652,7 @@ exec '{}' "$@"
         let head = repo.head();
 
         let replies = repo.root.join("gh.json");
-        let rules = json!({
-                "repo view": {"text": "o/r\n"},
-                "pr view --json": {"body": {"state": "OPEN", "baseRefName": "main"}},
-                MAIN_RULES: {"body": [
-                    {"type": "merge_queue"},
-                    {"type": "required_status_checks",
-                     "parameters": {"required_status_checks": [{"context": "CI"}]}},
-                ]},
-                MAIN_REF: {"body": {
-                    "commit": {"sha": base, "commit": {"committer": null}},
-                    "protected": false,
-                    "protection": {"required_status_checks": {"contexts": [], "checks": []}},
-                }},
-        });
+        let rules = queue_rules(&head, &base);
         fs::write(&replies, rules.to_string()).unwrap();
         let gh_log = repo.root.join("gh.log");
         let path = queue_tool_path(repo);
@@ -2692,6 +2715,259 @@ exec '{}' "$@"
         ]
     }
 
+    const FINAL_SELECTOR: &str = r#"
+        set -eu
+        if test "$DEV_VALIDATE_SCOPED" != true; then
+            echo selection=subset
+            exit 0
+        fi
+        test "$DEV_VALIDATE_MODE" = ci
+        test "$DEV_VALIDATE_CI_EVENT/$DEV_VALIDATE_CI_ADMISSION" = merge_group/admitted
+        jq -e --arg base "$DEV_VALIDATE_BASE" --arg tree "$(git rev-parse HEAD^{tree})" '
+            .purpose == "final-publication" and .base == $base and .tree == $tree
+        ' "$DEV_VALIDATE_MERGE_GROUP_CONTEXT" >/dev/null
+        cmp "$DEV_VALIDATE_PATHS" tmp/expected-paths
+        if test "$(wc -l < "$DEV_VALIDATE_PATHS")" = 19; then
+            lane=cargo-clippy-cloud-all-targets
+            cargo clippy -p hyprtrade-app --features cloud --all-targets
+        else
+            lane=cargo-fmt-all-check
+            cargo fmt --all --check
+        fi
+        printf 'validate: lanes=%s selection=subset\n' "$lane"
+    "#;
+
+    const SELECTED_CARGO: &str = r#"#!/bin/sh
+set -eu
+printf 'cargo %s\n' "$*" >> tmp/executed-rows
+test ! -e tmp/fail-final
+if test -e tmp/move-during-final; then
+    echo drift >> "$(head -n 1 "$DEV_VALIDATE_PATHS")"
+fi
+"#;
+
+    struct FinalQueue {
+        repo: Repo,
+        path: String,
+        replies: PathBuf,
+        log: PathBuf,
+        base: String,
+        head: String,
+        tree: String,
+    }
+
+    impl FinalQueue {
+        fn new(paths: &[String]) -> Self {
+            let repo = Repo::new("KEN-1", "ORCH_DELIVERY = \"pr\"\n");
+            queue_origin(&repo);
+            let base = repo.remote("main");
+            git(&repo.wt, &["reset", "--hard", &base]);
+            for path in paths {
+                let file = repo.wt.join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, "pub fn fixture() {}\n".repeat(100)).unwrap();
+            }
+            git(&repo.wt, &["add", "."]);
+            git(&repo.wt, &["commit", "-qm", "selector input"]);
+            fs::write(
+                repo.wt.join("tmp/expected-paths"),
+                format!("{}\n", paths.join("\n")),
+            )
+            .unwrap();
+            let head = repo.head();
+            let tree = git(&repo.wt, &["rev-parse", "HEAD^{tree}"]);
+            let replies = repo.root.join("gh.json");
+            fs::write(&replies, queue_rules(&head, &base).to_string()).unwrap();
+            let path = queue_tool_path(&repo);
+            write_executable(&repo.root.join("queue-tools/cargo"), SELECTED_CARGO);
+            Self {
+                path,
+                log: repo.root.join("gh.log"),
+                repo,
+                replies,
+                base,
+                head,
+                tree,
+            }
+        }
+
+        fn env(&self) -> [(&str, &str); 7] {
+            let mut env = queue_env(&self.path, &self.replies, &self.log);
+            env[6].1 = FINAL_SELECTOR;
+            env
+        }
+
+        fn round(&self, final_round: bool) -> (Output, Value) {
+            let repo = &self.repo;
+            let begun = result(&repo.op(json!({"op": "begin-round", "kind": "dev"})));
+            let round = &begun["report"]["round_id"];
+            let admission = result(&repo.op(json!({
+                "op": "record-validation-admission", "round_id": round,
+            })));
+            let id = admission["report"]["run_id"].as_str().unwrap();
+            let mut cmd = isolated();
+            cmd.args(["--state-dir", repo.state.to_str().unwrap()])
+                .args(["validate", "entry", "--worktree", repo.wt.to_str().unwrap()])
+                .args([
+                    "--run-id",
+                    id,
+                    "--foreground",
+                    "--poll",
+                    "1",
+                    "--base",
+                    &self.base,
+                ]);
+            if final_round {
+                cmd.args([
+                    "--validate-mode",
+                    "ci",
+                    "--final-head",
+                    &self.head,
+                    "--final-target",
+                    "main",
+                ]);
+            }
+            let run = cmd.current_dir(&repo.wt).envs(self.env()).output().unwrap();
+            let doc = repo.read();
+            let stage = doc["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|stage| stage["kind"] == "validate" && stage["round_id"] == *round)
+                .unwrap_or_else(|| panic!("no validation stage: {}", stderr(&run)))
+                .clone();
+            let outcome = if run.status.success() { "pass" } else { "fail" };
+            result(&repo.op(json!({"op": "accept-result", "round_id": round, "outcome": outcome})));
+            (run, stage)
+        }
+
+        fn send(&self, intermediate: bool) -> Output {
+            self.repo.op_env(
+                &self.repo.item,
+                &json!({
+                    "op": "record-push", "mode": "branch", "worktree": self.repo.wt,
+                    "intermediate": intermediate,
+                }),
+                &self.env(),
+            )
+        }
+
+        fn arm_check(&self) -> Output {
+            self.repo.op_env(
+                &self.repo.item,
+                &json!({
+                    "op": "record-push", "mode": "check-final-head", "worktree": self.repo.main,
+                    "pr_number": 1, "head": self.head,
+                }),
+                &self.env(),
+            )
+        }
+    }
+
+    #[test]
+    fn final_queue_selector_runs_the_uncovered_cloud_and_format_rows_before_publication() {
+        for (paths, command) in [
+            (
+                (0..19)
+                    .map(|path| format!("crates/app/src/file_{path:02}.rs"))
+                    .collect(),
+                "cargo clippy -p hyprtrade-app --features cloud --all-targets",
+            ),
+            (
+                vec!["crates/app/tests/test_only.rs".to_owned()],
+                "cargo fmt --all --check",
+            ),
+        ] {
+            let fixture = FinalQueue::new(&paths);
+            let (_, intermediate) = fixture.round(false);
+            assert_eq!(intermediate["job"]["runner"], "none");
+            let receipt = fixture.repo.wt.join("tmp/executed-rows");
+            assert!(!receipt.exists());
+            for answer in [fixture.send(false), fixture.arm_check()] {
+                let error = refusal(&answer);
+                assert!(error.contains("cause=missing-final-proof"), "{error}");
+                assert!(error.contains(&format!("base={}", fixture.base)), "{error}");
+            }
+            assert!(fixture.repo.remote("ken-1").is_empty());
+            let (run, stage) = fixture.round(true);
+            assert!(run.status.success(), "{}", stderr(&run));
+            assert_eq!(stage["job"]["runner"], "attached");
+            assert_eq!(stage["outcome"], "pass");
+            let proof = &stage["proof"];
+            assert_eq!(proof["head"], fixture.head);
+            assert_eq!(proof["tree"], fixture.tree);
+            assert_eq!(proof["base"], fixture.base);
+            assert_eq!(proof["ci_event"], "merge_group");
+            assert_eq!(fs::read_to_string(&receipt).unwrap().trim(), command);
+
+            let tip = fixture.repo.advance("upstream-after-proof");
+            fs::write(
+                &fixture.replies,
+                queue_rules(&fixture.head, &tip).to_string(),
+            )
+            .unwrap();
+            let arm = result(&fixture.arm_check());
+            assert_eq!(arm["validation"]["status"], "passed");
+            assert_eq!(arm["head"], fixture.head);
+            let sent = result(&fixture.send(false));
+            assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
+            assert_eq!(sent["validation"]["required_ci"], "pending");
+            assert_eq!(sent["validation"]["run_dir"], stage["run_dir"]);
+            assert_eq!(fixture.repo.remote("ken-1"), fixture.head);
+            assert_eq!(fs::read_to_string(receipt).unwrap().trim(), command);
+        }
+    }
+
+    #[test]
+    fn a_failed_or_drifted_final_selector_cannot_publish_or_arm_the_head() {
+        for marker in ["fail-final", "move-during-final"] {
+            let fixture = FinalQueue::new(&["crates/app/tests/test_only.rs".to_owned()]);
+            fs::write(fixture.repo.wt.join("tmp").join(marker), "").unwrap();
+            let (run, stage) = fixture.round(true);
+            assert!(!run.status.success());
+            assert_ne!(stage["outcome"], "pass", "{stage}");
+            assert_eq!(stage["job"]["runner"], "attached");
+            let receipt = fs::read_to_string(fixture.repo.wt.join("tmp/executed-rows")).unwrap();
+            assert_eq!(receipt.trim(), "cargo fmt --all --check");
+            for answer in [fixture.send(false), fixture.arm_check()] {
+                let error = refusal(&answer);
+                assert!(error.contains("cause=missing-final-proof"), "{error}");
+            }
+            assert!(fixture.repo.remote("ken-1").is_empty());
+        }
+    }
+
+    #[test]
+    fn intermediate_queue_deferral_requires_the_pull_request_to_be_unarmed_and_unqueued() {
+        let fixture = FinalQueue::new(&["crates/app/tests/test_only.rs".to_owned()]);
+        let (_, intermediate) = fixture.round(false);
+        assert_eq!(intermediate["job"]["runner"], "none");
+        for (field, value) in [
+            (
+                "autoMergeRequest",
+                json!({"enabledAt": "2026-12-25T17:00:00Z"}),
+            ),
+            ("isInMergeQueue", json!(true)),
+        ] {
+            let mut rules = queue_rules(&fixture.head, &fixture.base);
+            rules["graphql number=1 cursor="]["body"]["data"]["repository"]["pullRequest"][field] =
+                value;
+            fs::write(&fixture.replies, rules.to_string()).unwrap();
+            let error = refusal(&fixture.send(true));
+            assert!(error.contains("cause=pr-armed-or-queued"), "{error}");
+            assert!(fixture.repo.remote("ken-1").is_empty());
+        }
+        fs::write(
+            &fixture.replies,
+            queue_rules(&fixture.head, &fixture.base).to_string(),
+        )
+        .unwrap();
+        let sent = result(&fixture.send(true));
+        assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
+        assert_eq!(fixture.repo.remote("ken-1"), fixture.head);
+        assert!(!fixture.repo.wt.join("tmp/executed-rows").exists());
+    }
+
     #[test]
     fn a_queue_deferred_dev_run_without_a_requested_base_proves_branch_publication() {
         let repo = Repo::new("KEN-1", "ORCH_DELIVERY = \"pr\"\n");
@@ -2702,7 +2978,7 @@ exec '{}' "$@"
         let log = repo.root.join("gh.log");
         let sent = result(&repo.op_env(
             &repo.item,
-            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt, "intermediate": true}),
             &queue_env(&path, &replies, &log),
         ));
         assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
@@ -2738,7 +3014,7 @@ exec '{}' "$@"
         env.push(("WORKTREE_CLI", transport.to_str().unwrap()));
         let lost = result(&repo.op_env(
             &repo.item,
-            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt, "intermediate": true}),
             &env,
         ));
         assert_eq!(lost["exit"], 75, "{lost}");
@@ -2857,7 +3133,7 @@ exec '{}' "$@"
         env.push(("WORKTREE_CLI", transport.to_str().unwrap()));
         let sent = result(&repo.op_env(
             &repo.item,
-            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt, "intermediate": true}),
             &env,
         ));
         let seconds = restacked_at.elapsed().as_secs_f64();
@@ -2950,7 +3226,7 @@ exec '{}' "$@"
         }
         let reply = result(&repo.op_env(
             &repo.item,
-            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt, "intermediate": true}),
             &queue_env(&path, &replies, &log),
         ));
         assert_eq!(reply["attempt"]["outcome"], "not-landed", "{reply}");
@@ -3053,7 +3329,8 @@ exec '{}' "$@"
         let replies = repo.root.join("gh.json");
         let mut rules = json!({
             "repo view": {"text": "o/r\n"},
-            "pr view --json": {"body": {"state": "OPEN", "baseRefName": "main"}},
+            "pr view --json": {"body": queue_pull(&previous, &landing, "main")},
+            "graphql number=1 cursor=": queue_arm(&previous),
             "repos/o/r/rules/branches/main?per_page=100&page=1": {"body": [
                 {"type": "required_status_checks",
                  "parameters": {"required_status_checks": [{"context": if range { "Other" } else { "CI" }}]}},
@@ -3169,7 +3446,10 @@ exec '{}' "$@"
             let mut command = repo.op_command_at(
                 &repo.main,
                 &repo.item,
-                &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+                &json!({
+                    "op": "record-push", "mode": "branch", "worktree": repo.wt,
+                    "intermediate": queue_policy,
+                }),
             );
             command.envs(env).env("PATH", path);
             command
@@ -3459,6 +3739,15 @@ PATH="$ORIGINAL_PATH" exec git "$@"
             assert_eq!(repo.remote("ken-1"), previous);
 
             let classifier = repo.root.join("failing-docs-classifier");
+            // Keep change-class readable so this plants a failure only in
+            // the independent docs verdict.
+            write_executable(
+                &repo.root.join("change-scope"),
+                format!(
+                    "#!/bin/sh\nexec '{}' \"$@\"\n",
+                    skills().join("harness-ci/scripts/change-class").display(),
+                ),
+            );
             write_executable(
                 &classifier,
                 "#!/bin/sh\nprintf 'fixture classifier failed\\n' >&2\nexit 19\n",

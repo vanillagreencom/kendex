@@ -1,5 +1,5 @@
 //! The catalog validation entry and its text protocol.
-use super::{StartRequest, files, run};
+use super::{StartPurpose, StartRequest, files, run};
 use crate::error::{Error, Result};
 use crate::settings::{self, Settings};
 use crate::state::ValidateMode;
@@ -45,6 +45,12 @@ pub struct Args {
     pub run_dir: Option<PathBuf>,
     #[arg(long)]
     pub run_id: Option<String>,
+    /// Execute the whole-branch selector for this admitted publication head.
+    #[arg(long, requires_all = ["run_id", "base", "validate_mode"], conflicts_with_all = ["reproduce", "restack", "host"])]
+    pub final_head: Option<String>,
+    /// The publication target branch reported by the proof refusal.
+    #[arg(long, requires = "final_head")]
+    pub final_target: Option<String>,
     #[arg(long)]
     pub wait: bool,
     #[arg(long)]
@@ -201,6 +207,18 @@ fn arguments(args: &Args) -> Result<()> {
     };
     if let Some(option) = unused {
         return Err(files::unread_value("option-unused", "cause", option));
+    }
+    if let Some(head) = &args.final_head {
+        if args.validate_mode.as_deref() != Some("ci") {
+            return Err(files::unread_value(
+                "required",
+                "cause",
+                "--validate-mode ci",
+            ));
+        }
+        if !super::full_object_id(head) {
+            return Err(files::unread_value("invalid-final-head", "head", head));
+        }
     }
     if args.release_host && !args.stop {
         return Err(files::unread_value(
@@ -489,7 +507,15 @@ fn entry(
         let started = super::start_on(
             &settings,
             &req,
-            Some(&worktree),
+            (
+                Some(&worktree),
+                args.final_head
+                    .as_deref()
+                    .map_or(StartPurpose::Round, |head| StartPurpose::FinalPublication {
+                        head,
+                        target: args.final_target.as_deref(),
+                    }),
+            ),
             host.as_deref(),
             env,
             locking,
