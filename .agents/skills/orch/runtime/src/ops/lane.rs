@@ -4626,7 +4626,9 @@ mod tests {
         assert_eq!(fields["judged-pct"], "96.5");
         let message = refusal.to_string();
         assert!(
-            message.contains("reading 94%, judged at 96.5% against a 95% bound"),
+            message.contains(
+                "walled at 94% on its weekly window, judged at 96.5% against a 95% bound"
+            ),
             "{message}"
         );
     }

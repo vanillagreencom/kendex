@@ -179,7 +179,7 @@ pub enum Error {
     /// accounts judge found no room for one more lane on it, the lane this
     /// relaunch replaces left out. The figures are the record's as the
     /// released launcher read them, in its line's words.
-    #[error("the lane for {item} would run on {account}, walled on its {} window (reading {}%{})", window.bucket, window.pct, window.comparison())]
+    #[error("the lane for {item} would run on {account}, walled at {}% on its {} window{}", window.pct, window.bucket, window.comparison())]
     AccountWalled {
         item: String,
         account: String,
