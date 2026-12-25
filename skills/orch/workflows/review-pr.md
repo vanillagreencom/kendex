@@ -540,7 +540,7 @@ The **fix set** is what this section delegates: every item still standing after 
 
 A finding that leaves the fix set is never dropped. Decline it per [finding-disposition](../../reviewer/references/finding-disposition.md) when a cut removed its surface, or record it in `escalated_items` when § 8 is to file it.
 
-Complete [Record verified findings](../schemas/workflow-state.md#record-verified-findings) for the review round after disposition, including a disposition ruled by an overseer answer. On `review-completion-missing`, complete that step for the named `round_id` before retrying the fix delegation's base write. An unread finding count completes with `null`.
+Complete [Record verified findings](../schemas/workflow-state.md#record-verified-findings) for the review round after disposition, including a disposition ruled by an overseer answer. If the fix round mint refuses `review-completion-missing`, complete that step for the named `round_id` before retrying the mint. An unread finding count completes with `null`.
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-round","step":"base","worktree":"[WORKTREE_PATH]","review_fix":true}'
