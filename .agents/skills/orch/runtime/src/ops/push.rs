@@ -3670,7 +3670,7 @@ fn slot_queue_read_only(common: &Path) -> Result<bool> {
 struct WorkerPublication {
     args: Vec<String>,
     queue_run: Option<String>,
-    queue_target: Option<String>,
+    target: Option<String>,
 }
 
 fn final_pull_unread(cause: &str) -> Error {
@@ -3729,14 +3729,14 @@ fn worker_base(
     judgement: &crate::validate::Judgement,
     (worktree, common): (&Path, &Path),
     number: Option<u64>,
-    checked_pull: Option<crate::validate::PublicationPull>,
+    checked_pull: Option<Option<crate::validate::PublicationPull>>,
 ) -> Result<WorkerBase> {
     let unread = |cause: &str| refuse("final-publication-target-unread", &[("cause", cause)]);
     let hosted = judgement.delivery != crate::settings::Delivery::PushBase
         && (settings.private_env || judgement.declares_gate())
         && publication_forge(settings, common)?;
     let pull = match checked_pull {
-        Some(pull) => Some(pull),
+        Some(pull) => pull,
         None if hosted => crate::validate::publication_pull(
             settings,
             if number.is_some() { common } else { worktree },
@@ -3782,45 +3782,119 @@ fn worker_base(
     })
 }
 
-fn final_run(
-    item: &str,
+enum PublicationPolicy {
+    Queue(crate::validate::MergeGroupContext),
+    Ordinary,
+    Open,
+}
+
+fn publication_policy(
     settings: &Settings,
     worktree: &Path,
     judgement: &crate::validate::Judgement,
     base: &WorkerBase,
-    stages: &[state::Stage],
+    (item, record, stages): (&str, Option<&Document>, &[state::Stage]),
+    ordinary_gate: bool,
     env: &Env,
-) -> Result<Option<String>> {
-    match judgement.gate(settings, worktree, &base.tip)? {
-        crate::validate::Gate::Open => return Ok(None),
-        crate::validate::Gate::Conflict => {
-            return Err(refuse(
-                "selector-worker-unproved",
-                &[
-                    ("issue", item),
-                    ("cause", "declaration-conflict"),
-                    ("head", &judgement.commit),
-                ],
-            ));
-        }
-        crate::validate::Gate::Held => {}
+) -> Result<PublicationPolicy> {
+    use crate::validate::Gate;
+    let head = &judgement.commit;
+    let gate = judgement.gate(settings, worktree, &base.tip)?;
+    if gate == Gate::Conflict {
+        return Err(refuse(
+            "selector-worker-unproved",
+            &[
+                ("issue", item),
+                ("cause", "declaration-conflict"),
+                ("head", head),
+            ],
+        ));
     }
-    let Some(target) = &base.live else {
-        return Ok(None);
-    };
-    let Some(context) = crate::validate::publication_context(
-        &judgement.declaration,
+    if gate == Gate::Held
+        && let Some(target) = &base.live
+        && let Some(context) = crate::validate::publication_context(
+            &judgement.declaration,
+            worktree,
+            head,
+            target,
+            env,
+        )?
+    {
+        return Ok(PublicationPolicy::Queue(context));
+    }
+    if (gate == Gate::Held && ordinary_gate) || queue_proof_history(worktree, head, record, stages)?
+    {
+        return Ok(PublicationPolicy::Ordinary);
+    }
+    Ok(PublicationPolicy::Open)
+}
+
+fn publication_tree(worktree: &Path, head: &str) -> Result<String> {
+    git(
         worktree,
-        &judgement.commit,
-        target,
-        env,
-    )?
-    else {
-        return Ok(None);
-    };
-    if let Some(run) = context.final_pass(&judgement.declaration, stages, &judgement.commit) {
-        return Ok(Some(run));
+        "publication-tree",
+        &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+    )
+    .map_err(|cause| final_pull_unread(&cause))
+}
+
+fn queue_proof_history(
+    worktree: &Path,
+    head: &str,
+    record: Option<&Document>,
+    stages: &[state::Stage],
+) -> Result<bool> {
+    if record.is_some_and(|doc| {
+        attempts(doc).any(|attempt| {
+            matches!(attempt["state"].as_str(), Some("attempted" | "confirmed"))
+                && attempt["queue_validation"]["head"].as_str() == Some(head)
+        })
+    }) {
+        return Ok(true);
     }
+    let mut tree = None;
+    for stage in stages {
+        // Explicit restack runs have their own pinned conflict-proof path.
+        // A guarded queue send records its publication evidence separately.
+        if let Some((proof, _)) = proof::queue_deferral(stage)
+            && proof.caller != "restack"
+        {
+            if tree.is_none() {
+                tree = Some(publication_tree(worktree, head)?);
+            }
+            // A dev round may validate the staged tree before committing it.
+            if tree.as_deref() == Some(&proof.tree) {
+                return Ok(true);
+            }
+        }
+        if stage.kind == state::StageKind::Validate
+            && stage.round_id.is_some()
+            && stage.end.is_some()
+            && stage.outcome == Some(state::StageOutcome::Pass)
+            && stage.proof.as_ref().is_some_and(|proof| {
+                proof.caller == crate::validate::FINAL_PUBLICATION && proof.head == head
+            })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn require_final_proof(
+    item: &str,
+    judgement: &crate::validate::Judgement,
+    base: &WorkerBase,
+    stages: &[state::Stage],
+    context: &crate::validate::MergeGroupContext,
+) -> Result<String> {
+    if let Some(run) = context.final_pass(&judgement.declaration, stages, &judgement.commit) {
+        return Ok(run);
+    }
+    let target = base
+        .live
+        .as_ref()
+        .expect("queue admission binds a live target");
     let mut fields = vec![
         ("issue", item),
         ("cause", "missing-final-proof"),
@@ -3868,7 +3942,6 @@ fn worker_candidate(
     (number, intermediate, manual_conflict): (Option<u64>, bool, bool),
     env: &Env,
 ) -> Result<Option<WorkerPublication>> {
-    use crate::validate::Gate;
     let open_gate = || {
         if queue_only {
             Err(queue_only_ineligible(item))
@@ -3901,11 +3974,29 @@ fn worker_candidate(
         .map(|doc| validate::stages(path, doc))
         .transpose()?
         .unwrap_or_default();
-    let conflict = match judgement.gate(settings, worktree, &tip)? {
-        Gate::Open => return open_gate(),
-        Gate::Held => false,
-        Gate::Conflict => true,
+    let policy = publication_policy(
+        settings,
+        &common,
+        judgement,
+        &target,
+        (item, record, &stages),
+        !manual_conflict,
+        env,
+    )?;
+    let conflict_publication = || {
+        target.live.as_ref().map(|live| WorkerPublication {
+            args: args.to_vec(),
+            queue_run: None,
+            target: Some(live.branch.clone()),
+        })
     };
+    if matches!(policy, PublicationPolicy::Open) {
+        return if manual_conflict && !queue_only {
+            Ok(conflict_publication())
+        } else {
+            open_gate()
+        };
+    }
     if publisher_is_candidate {
         return Err(publisher_refusal());
     }
@@ -3913,7 +4004,7 @@ fn worker_candidate(
         return open_gate();
     }
     let candidate = &judgement.commit;
-    let publication = |flag: &str, base, queue_run, queue_target| {
+    let publication = |flag: &str, base, queue_run, target| {
         let mut publication = vec![flag.to_owned(), candidate.clone(), base];
         if !manual_conflict {
             publication.extend(args.iter().filter(|arg| *arg != "--no-rebase").cloned());
@@ -3921,37 +4012,22 @@ fn worker_candidate(
         Some(WorkerPublication {
             args: publication,
             queue_run,
-            queue_target,
+            target,
         })
     };
-    if conflict {
-        return final_run(item, settings, worktree, judgement, &target, &stages, env).map(|_| None);
-    }
-    if let Some(live) = &target.live {
+    if let PublicationPolicy::Queue(context) = policy {
         let run = if intermediate {
-            match crate::validate::publication_context(
-                &judgement.declaration,
-                &common,
-                candidate,
-                live,
-                env,
-            )? {
-                Some(context) => context
-                    .final_pass(&judgement.declaration, &stages, candidate)
-                    .or(crate::proof::queue_deferral_run(
-                        &stages,
-                        &common,
-                        candidate,
-                        &context.tree,
-                        &context.base,
-                        &tip,
-                    )?),
-                None => None,
-            }
+            intermediate_queue_run(judgement, &target, &common, &stages, &context)?
         } else {
-            final_run(item, settings, &common, judgement, &target, &stages, env)?
+            Some(require_final_proof(
+                item, judgement, &target, &stages, &context,
+            )?)
         };
         if let Some(run) = run {
+            let live = target
+                .live
+                .as_ref()
+                .expect("queue admission binds a live target");
             return Ok(publication(
                 "--publish-queue-candidate",
                 tip,
@@ -3959,12 +4035,12 @@ fn worker_candidate(
                 Some(live.branch.clone()),
             ));
         }
+        if manual_conflict && !queue_only {
+            return Ok(conflict_publication());
+        }
     }
     if queue_only {
         return Err(queue_only_ineligible(item));
-    }
-    if manual_conflict {
-        return Ok(None);
     }
     let Some(doc) = record else {
         return Err(unproved(&[("cause", "unrecorded")]));
@@ -3982,26 +4058,94 @@ fn worker_candidate(
             ("base", &tip),
         ]));
     }
-    let tree = git(
-        worktree,
-        "rev-parse-tree",
-        &["rev-parse", "--verify", &format!("{candidate}^{{tree}}")],
-    )
-    .map_err(|cause| unread(format!("rev-parse-tree: {cause}")))?;
-    let need = if RestackLanding::read(doc, item, worktree)?.is_some() {
-        proof::Need::Restack
-    } else {
-        proof::Need::Submit
-    };
     require_ordinary_proof(
         item,
         &judgement.declaration,
         worktree,
         &stages,
-        need,
-        (candidate, &tree, &base),
+        send_proof_need(item, worktree, Some(doc))?,
+        (candidate, &publication_tree(worktree, candidate)?, &base),
     )?;
-    Ok(publication("--publish-candidate", base, None, None))
+    if manual_conflict {
+        return Ok(conflict_publication());
+    }
+    Ok(publication(
+        "--publish-candidate",
+        base,
+        None,
+        target.live.map(|live| live.branch),
+    ))
+}
+
+fn send_ordinary_proof(
+    item: &str,
+    worktree: &Path,
+    record: Option<&Document>,
+    judgement: &crate::validate::Judgement,
+    target: &WorkerBase,
+    stages: &[state::Stage],
+) -> Result<()> {
+    require_ordinary_head(
+        item,
+        judgement,
+        worktree,
+        target,
+        stages,
+        send_proof_need(item, worktree, record)?,
+    )
+}
+
+fn send_proof_need(item: &str, worktree: &Path, record: Option<&Document>) -> Result<proof::Need> {
+    Ok(match record {
+        Some(doc) if RestackLanding::read(doc, item, worktree)?.is_some() => proof::Need::Restack,
+        _ => proof::Need::Submit,
+    })
+}
+
+fn intermediate_queue_run(
+    judgement: &crate::validate::Judgement,
+    target: &WorkerBase,
+    worktree: &Path,
+    stages: &[state::Stage],
+    context: &crate::validate::MergeGroupContext,
+) -> Result<Option<String>> {
+    if let Some(run) = context.final_pass(&judgement.declaration, stages, &judgement.commit) {
+        return Ok(Some(run));
+    }
+    crate::proof::queue_deferral_run(
+        stages,
+        worktree,
+        &judgement.commit,
+        &context.tree,
+        &context.base,
+        &target.tip,
+    )
+}
+
+fn require_ordinary_head(
+    item: &str,
+    judgement: &crate::validate::Judgement,
+    worktree: &Path,
+    target: &WorkerBase,
+    stages: &[state::Stage],
+    need: proof::Need,
+) -> Result<()> {
+    let head = &judgement.commit;
+    let tree = publication_tree(worktree, head)?;
+    let comparison = git(
+        worktree,
+        "publication-merge-base",
+        &["merge-base", head, &target.tip],
+    )
+    .map_err(|cause| final_pull_unread(&cause))?;
+    require_ordinary_proof(
+        item,
+        &judgement.declaration,
+        worktree,
+        stages,
+        need,
+        (head, &tree, &comparison),
+    )
 }
 
 fn require_ordinary_proof(
@@ -4384,56 +4528,35 @@ fn run_resolved(
             &judgement,
             (&worktree, &worktree_roots.common),
             pr_number.map(NonZeroU64::get),
-            pull,
+            pr_number.map(|_| pull),
         )?;
-        let run = final_run(
-            &item,
-            settings,
-            &worktree_roots.common,
-            &judgement,
-            &base,
-            &stages,
-            env,
-        )?;
-        // A head can still hold an aggregate from when the queue covered
-        // the other rows. On policy loss the ordinary proof owns those rows.
-        if run.is_none()
-            && pr_number.is_some()
-            && stages.iter().any(|stage| {
-                stage.kind == state::StageKind::Validate
-                    && stage.end.is_some()
-                    && stage.outcome == Some(state::StageOutcome::Pass)
-                    && stage.proof.as_ref().is_some_and(|proof| {
-                        proof.caller == crate::validate::FINAL_PUBLICATION
-                            && proof.head == *candidate
-                    })
-            })
-        {
-            let tree = git(
-                &worktree,
-                "publication-tree",
-                &["rev-parse", "--verify", &format!("{candidate}^{{tree}}")],
-            )
-            .map_err(|cause| final_pull_unread(&cause))?;
-            let comparison = git(
-                &worktree,
-                "publication-merge-base",
-                &["merge-base", candidate, &base.tip],
-            )
-            .map_err(|cause| final_pull_unread(&cause))?;
-            require_ordinary_proof(
-                &item,
-                &judgement.declaration,
-                &worktree,
-                &stages,
-                proof::Need::Submit,
-                (candidate, &tree, &comparison),
-            )?;
-        }
-        reply.validation = Some(match run {
-            Some(run) => json!({"status": "passed", "run_dir": run}),
-            None => json!({"status": "not-required"}),
-        });
+        reply.validation = Some(
+            match publication_policy(
+                settings,
+                &worktree_roots.common,
+                &judgement,
+                &base,
+                (&item, record.as_ref(), &stages),
+                false,
+                env,
+            )? {
+                PublicationPolicy::Queue(context) => json!({
+                    "status": "passed", "run_dir": require_final_proof(&item, &judgement, &base, &stages, &context)?
+                }),
+                PublicationPolicy::Ordinary => {
+                    require_ordinary_head(
+                        &item,
+                        &judgement,
+                        &worktree,
+                        &base,
+                        &stages,
+                        proof::Need::Submit,
+                    )?;
+                    json!({"status": "not-required"})
+                }
+                PublicationPolicy::Open => json!({"status": "not-required"}),
+            },
+        );
         reply.head = Some(candidate.clone());
         return Ok(reply);
     }
@@ -4470,55 +4593,39 @@ fn run_resolved(
         }
         let number = pull.as_ref().map(|pull| pull.number.get());
         let target = attempt.and_then(|a| a["final_target"].as_str());
+        let intermediate = attempt.is_some_and(|a| a["intermediate"] == true);
         let recovery = matches!(send.transport, PublicationTransport::Branch)
             && attempt.is_some_and(|a| {
-                preserve
-                    || a["intermediate"] == true
-                    || (a["mode"] == "checkpoint" && a.get("round").is_none())
+                preserve || intermediate || (a["mode"] == "checkpoint" && a.get("round").is_none())
             });
-        let judgement = if recovery && publication_forge(settings, &worktree_roots.common)? {
-            let candidate =
+        if target.is_some() || (recovery && publication_forge(settings, &worktree_roots.common)?) {
+            let judgement =
                 crate::validate::publication_judgement(settings, &worktree, &send.head)?;
-            (settings.private_env || candidate.declares_gate()).then_some(candidate)
-        } else {
-            None
-        };
-        let pull = if target.is_some() || judgement.is_some() {
-            crate::validate::publication_pull(
-                settings,
-                if number.is_some() {
-                    &settings.roots.common
+            if target.is_some() || settings.private_env || judgement.declares_gate() {
+                let pull = crate::validate::publication_pull(
+                    settings,
+                    if number.is_some() {
+                        &settings.roots.common
+                    } else {
+                        &worktree
+                    },
+                    number,
+                )
+                .map_err(|cause| final_pull_unread(&cause))?;
+                let armed_pr = if recovery && let Some(pull) = &pull {
+                    let number = pull
+                        .number
+                        .ok_or_else(|| final_pull_unread("pull-request-number-missing"))?;
+                    (!crate::validate::publication_pull_unarmed(
+                        settings,
+                        &worktree_roots.common,
+                        number,
+                    )
+                    .map_err(|cause| final_pull_unread(&cause))?)
+                    .then_some(number)
                 } else {
-                    &worktree
-                },
-                number,
-            )
-            .map_err(|cause| final_pull_unread(&cause))?
-        } else {
-            None
-        };
-        if let Some(target) = target {
-            let moved = if let Some(pull) = &pull {
-                pull.base_ref_name != target
-            } else {
-                crate::repo::publication_base(&settings.roots.project, &worktree_roots.common)
-                    .map_err(|cause| final_pull_unread(&cause.to_string()))?
-                    != format!("refs/remotes/origin/{target}")
-            };
-            if moved {
-                return Err(refuse(
-                    "final-publication-target-moved",
-                    &[("target", target)],
-                ));
-            }
-        }
-        if let (Some(judgement), Some(pull)) = (judgement, pull) {
-            let pr = pull
-                .number
-                .ok_or_else(|| final_pull_unread("pull-request-number-missing"))?;
-            if !crate::validate::publication_pull_unarmed(settings, &worktree_roots.common, pr)
-                .map_err(|cause| final_pull_unread(&cause))?
-            {
+                    None
+                };
                 let stages = record
                     .as_ref()
                     .map(|doc| validate::stages(path, doc))
@@ -4531,26 +4638,75 @@ fn run_resolved(
                     number,
                     Some(pull),
                 )?;
-                if let Err(error) = final_run(
-                    &item,
+                if let Some(target) = target
+                    && base.live.as_ref().map(|live| live.branch.as_str()) != Some(target)
+                {
+                    return Err(refuse(
+                        "final-publication-target-moved",
+                        &[("target", target)],
+                    ));
+                }
+                let ordinary_gate = target.is_some()
+                    && (attempt.is_some_and(|attempt| attempt.get("queue_validation").is_some())
+                        || conflict_marker(&worktree, &item)?.is_none());
+                let policy = publication_policy(
                     settings,
                     &worktree_roots.common,
                     &judgement,
                     &base,
-                    &stages,
+                    (&item, record.as_ref(), &stages),
+                    ordinary_gate,
                     env,
-                ) {
-                    if error.key() != "selector-worker-unproved" {
-                        return Err(error);
+                )?;
+                let ordinary = || {
+                    send_ordinary_proof(
+                        &item,
+                        &worktree,
+                        record.as_ref(),
+                        &judgement,
+                        &base,
+                        &stages,
+                    )
+                };
+                let result = match policy {
+                    PublicationPolicy::Queue(context) if armed_pr.is_some() => {
+                        require_final_proof(&item, &judgement, &base, &stages, &context).map(|_| ())
                     }
-                    return Err(refuse(
-                        "selector-worker-unproved",
-                        &[
-                            ("cause", "pr-armed-or-queued"),
-                            ("pr", &pr.to_string()),
-                            ("head", &send.head),
-                        ],
-                    ));
+                    PublicationPolicy::Queue(context) if target.is_some() => {
+                        if !intermediate {
+                            require_final_proof(&item, &judgement, &base, &stages, &context)
+                                .map(|_| ())
+                        } else if intermediate_queue_run(
+                            &judgement,
+                            &base,
+                            &worktree_roots.common,
+                            &stages,
+                            &context,
+                        )?
+                        .is_none()
+                        {
+                            ordinary()
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    PublicationPolicy::Ordinary => ordinary(),
+                    PublicationPolicy::Queue(_) | PublicationPolicy::Open => Ok(()),
+                };
+                if let Err(error) = result {
+                    if let Some(pr) = armed_pr
+                        && error.key() == "selector-worker-unproved"
+                    {
+                        return Err(refuse(
+                            "selector-worker-unproved",
+                            &[
+                                ("cause", "pr-armed-or-queued"),
+                                ("pr", &pr.to_string()),
+                                ("head", &send.head),
+                            ],
+                        ));
+                    }
+                    return Err(error);
                 }
             }
         }
@@ -5185,10 +5341,8 @@ fn run_resolved(
     if intermediate {
         attempt["intermediate"] = json!(true);
     }
-    let queue_target = worker
-        .as_ref()
-        .and_then(|worker| worker.queue_target.as_deref());
-    if let Some(target) = queue_target {
+    let target = worker.as_ref().and_then(|worker| worker.target.as_deref());
+    if let Some(target) = target {
         attempt["final_target"] = json!(target);
     }
     if let Some(number) = pr_number {
@@ -5209,18 +5363,18 @@ fn run_resolved(
         None,
         locking,
     )?;
-    let cwd = if preserve || pr_number.is_some() {
+    let recovery =
+        preserve || intermediate || matches!(r, RecordPush::Checkpoint { round: None, .. });
+    let cwd = if recovery || pr_number.is_some() || target.is_some() {
         common
     } else {
         &worktree
     };
     // A retiring lane can save its branch after its watch has stopped
     // reading that mailbox. Preservation does not deliver the change.
-    let recovery =
-        preserve || intermediate || matches!(r, RecordPush::Checkpoint { round: None, .. });
     let shared_check = (|| {
         let required = pr_number.is_some()
-            || queue_target.is_some()
+            || target.is_some()
             || (recovery && publication_forge(settings, common)?);
         if preserve && !required {
             return Ok(false);
@@ -5238,9 +5392,9 @@ fn run_resolved(
     let mut push = match shared_check.and_then(|seeded| {
         let pushed = if seeded {
             require_shared_check(cli, cwd, &item, pr_number.is_some())
-                .and_then(|()| push_once(cli, cwd, &worktree, &args, (preserve, queue_target)))
+                .and_then(|()| push_once(cli, cwd, &worktree, &args, (preserve, target)))
         } else {
-            push_once(cli, cwd, &worktree, &args, (preserve, queue_target))
+            push_once(cli, cwd, &worktree, &args, (preserve, target))
         };
         if seeded && pushed.is_err() {
             fs::remove_file(&attempt_path)

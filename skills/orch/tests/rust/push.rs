@@ -2946,6 +2946,26 @@ fi
                 .unwrap();
                 "release"
             };
+            let no_queue = |rules: &mut Value| {
+                rules[format!("repos/o/r/rules/branches/{target}?per_page=100&page=1")]["body"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|rule| rule["type"] != "merge_queue");
+            };
+            if target == "release" {
+                let mut rules = queue_rules_at(&fixture.head, &fixture.base, target);
+                no_queue(&mut rules);
+                fs::write(&fixture.replies, rules.to_string()).unwrap();
+                assert_eq!(
+                    result(&fixture.arm_check())["validation"]["status"],
+                    "not-required"
+                );
+                fs::write(
+                    &fixture.replies,
+                    queue_rules_at(&fixture.head, &fixture.base, target).to_string(),
+                )
+                .unwrap();
+            }
             let receipt = fixture.repo.wt.join("tmp/executed-rows");
             assert!(!receipt.exists());
             for answer in [fixture.send(false), fixture.arm_check()] {
@@ -2991,10 +3011,7 @@ fi
                 // queue. If the queue rule goes away, ordinary worker
                 // coverage is owed on the very same candidate.
                 let mut rules = queue_rules_at(&fixture.head, &fixture.base, target);
-                rules["repos/o/r/rules/branches/release?per_page=100&page=1"]["body"]
-                    .as_array_mut()
-                    .unwrap()
-                    .retain(|rule| rule["type"] != "merge_queue");
+                no_queue(&mut rules);
                 fs::write(&fixture.replies, rules.to_string()).unwrap();
                 for out in [fixture.send(false), fixture.arm_check()] {
                     let held = refusal(&out);
@@ -3008,6 +3025,11 @@ fi
                     result(&fixture.arm_check())["validation"]["status"],
                     "not-required"
                 );
+                let sent = result(&fixture.send(false));
+                assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
+                assert_eq!(sent["attempt"]["commit"], fixture.head);
+                assert_ne!(sent["validation"]["required_ci"], "pending");
+                assert_eq!(fixture.repo.remote("ken-1"), fixture.head);
             }
 
             let tip = fixture.repo.advance("upstream-after-proof");
@@ -3152,6 +3174,41 @@ fi
         assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
         assert_eq!(fixture.repo.remote("ken-1"), fixture.head);
         assert!(!fixture.repo.wt.join("tmp/executed-rows").exists());
+        assert!(refusal(&fixture.arm_check()).contains("cause=missing-final-proof"));
+
+        let mut rules = queue_rules(&fixture.head, &fixture.base);
+        rules[MAIN_RULES]["body"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|rule| rule["type"] != "merge_queue");
+        rules["graphql number=1 cursor="]["body"]["data"]["repository"]["pullRequest"]["autoMergeRequest"] =
+            json!({"enabledAt": "2026-12-25T17:00:00Z"});
+        fs::write(&fixture.replies, rules.to_string()).unwrap();
+        let held = refusal(&fixture.arm_check());
+        assert!(held.contains("cause=unproved"), "{held}");
+        git(
+            &fixture.repo.wt,
+            &["commit", "--allow-empty", "-qm", "recovery candidate"],
+        );
+        for recovery in [
+            json!({"op":"record-push", "mode":"branch", "preserve":true, "worktree":fixture.repo.wt}),
+            json!({"op":"record-push", "mode":"checkpoint", "args":["--no-rebase"], "worktree":fixture.repo.wt}),
+        ] {
+            let held = result(
+                &fixture
+                    .repo
+                    .op_env(&fixture.repo.item, &recovery, &fixture.env()),
+            );
+            assert_eq!(held["attempt"]["outcome"], "not-landed", "{held}");
+            assert!(
+                held["push"]["stderr"]
+                    .as_str()
+                    .unwrap()
+                    .contains("pr-armed-or-queued"),
+                "{held}"
+            );
+        }
+        assert_eq!(fixture.repo.remote("ken-1"), fixture.head);
     }
 
     #[test]
@@ -3483,8 +3540,13 @@ exec '{}' "$@"
         if retargeted {
             // A target with the same commit still has a distinct branch identity.
             git(
-                &repo.wt,
-                &["update-ref", "refs/remotes/origin/release", &landing],
+                &repo.main,
+                &[
+                    "push",
+                    "-q",
+                    "origin",
+                    &format!("{landing}:refs/heads/release"),
+                ],
             );
         }
         let source = (0..100)
@@ -3659,7 +3721,8 @@ exec '{}' "$@"
             }
         );
         accept(&implementation);
-        assert_eq!(result(&push(&path))["attempt"]["commit"], previous);
+        let published = result(&push(&path));
+        assert_eq!(published["attempt"]["commit"], previous, "{published}");
         if retargeted || preview_retry {
             fs::write(repo.wt.join("tmp/preview-bases"), "").unwrap();
             fs::write(repo.wt.join("tmp/selector-runs"), "").unwrap();

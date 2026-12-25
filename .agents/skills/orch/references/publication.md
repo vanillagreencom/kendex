@@ -85,7 +85,7 @@ Before any push to an existing PR, read its live `## Callers` and judge the cand
 
 ## Final head proof
 
-The final branch push and every merge attempt for a queue-only target with a declared selector and required merge-group CI require a controller-admitted selector pass for the head, tree and whole-branch comparison. The published head keeps its pass when the live tip advances and the comparison stays the same. A new head, comparison or tree needs its own pass. [Dev setup](../../dev/README.md#setup) defines the final selector context and the consumer's coverage check. Required merge-group CI still owes its own result.
+When a selector is declared and live merge-group admission covers the candidate comparison, the final branch push and every merge attempt require a controller-admitted local selector pass for the head, tree and whole-branch comparison. Ordinary admitted starts can still defer to required merge-group CI. See [`orch-runtime validate entry --help`](../runtime/src/validate/entry.rs) for the admission limits. The published head keeps its pass when the live tip advances and the comparison stays the same. A new head, comparison or tree needs its own pass. [Dev setup](../../dev/README.md#setup) defines the final selector context and the consumer's coverage check. Required merge-group CI still owes its own result.
 
 Immediately before the merge or arm command, run the same proof check the branch publisher uses. Set the tool's working directory to `[PUBLISHER_ROOT]`. Bind `[HEAD]` to the SHA the merge command names in `--expected-head`:
 

@@ -657,6 +657,7 @@ fi
 
 final_coverage=false
 covered_scans=false covered_roster=false covered_lint=false covered_tests=false covered_partition_cargo=false
+clippy_same_platform=false
 covered_runtimes=$'\n' covered_suites=$'\n' covered_pi=$'\n'
 if [ "$MODE" = range ] && [ "$scoped_only" -eq 1 ] && [ -n "$merge_group_context" ]; then
   purpose=$(jq -ers 'select(length == 1) | .[0] | if has("purpose") then .purpose else "ordinary" end' -- "$merge_group_context") ||
@@ -685,10 +686,10 @@ if [ "$MODE" = range ] && [ "$scoped_only" -eq 1 ] && [ -n "$merge_group_context
         def paths: type == "array" and all(.[]; type == "string" and length > 0 and (test("[[:cntrl:]]") | not));
         select(length == 1) | .[0]
         | select((.guard_scans | boolean) and (.test_roster | boolean) and (.workspace_lint | boolean)
-            and (.workspace_tests | boolean) and (.partition_cargo | boolean)
+            and (.clippy_same_platform | boolean) and (.workspace_tests | boolean) and (.partition_cargo | boolean)
             and (.runtime_packages | paths) and (.suites | paths) and (.pi | paths))
         | "guard_scans\t\(.guard_scans)", "test_roster\t\(.test_roster)", "workspace_lint\t\(.workspace_lint)",
-          "workspace_tests\t\(.workspace_tests)", "partition_cargo\t\(.partition_cargo)",
+          "clippy_same_platform\t\(.clippy_same_platform)", "workspace_tests\t\(.workspace_tests)", "partition_cargo\t\(.partition_cargo)",
           (.runtime_packages[] | "runtime\t" + .), (.suites[] | "suite\t" + .), (.pi[] | "pi\t" + .)' <<<"$coverage") ||
         refuse merge-group-coverage selection-unread
       while IFS=$'\t' read -r kind value; do
@@ -696,6 +697,7 @@ if [ "$MODE" = range ] && [ "$scoped_only" -eq 1 ] && [ -n "$merge_group_context
           guard_scans) covered_scans=$value ;;
           test_roster) covered_roster=$value ;;
           workspace_lint) covered_lint=$value ;;
+          clippy_same_platform) clippy_same_platform=$value ;;
           workspace_tests) covered_tests=$value ;;
           partition_cargo) covered_partition_cargo=$value ;;
           runtime) covered_runtimes+="$value"$'\n' ;;
@@ -1699,14 +1701,18 @@ if [ "$MODE" = range ] && [ "$workspace_every" -eq 0 ] && [ "$covered_tests" = f
   }
 fi
 
-if [ "$standalone_rust" -eq 1 ] && [ "$final_coverage" = true ]; then
+runtime_format_covered() { # MANIFEST
+  local package=${1#skills/}
+  [[ $covered_runtimes == *$'\n'"${package%%/*}"$'\n'* ]]
+}
+
+if [ "$standalone_rust" -eq 1 ] && [ "$clippy_same_platform" = true ]; then
   uncovered_manifests=()
   standalone_rust=0
   for selection in ${rust_manifests[@]+"${rust_manifests[@]}"}; do
     case "$selection" in
       standalone:skills/*/runtime/Cargo.toml)
-        package=${selection#standalone:skills/}
-        [[ $covered_runtimes != *$'\n'"${package%%/*}"$'\n'* ]] || continue
+        runtime_format_covered "${selection#standalone:}" && continue
         standalone_rust=1
         ;;
     esac
@@ -1825,7 +1831,7 @@ if [ "$cargo_available" -eq 1 ] && [ "$workspace_rust" -eq 1 ]; then
 
   # Clippy reports compiler errors for the same targets as cargo check, which
   # would build the check metadata again under a different fingerprint.
-  if [ "$covered_lint" = false ] && rust_tool_available clippy cargo; then
+  if { [ "$covered_lint" = false ] || [ "$clippy_same_platform" = false ]; } && rust_tool_available clippy cargo; then
     if [ "$rust_all" -eq 1 ]; then
       step clippy "cargo clippy --workspace"
       # Default native targets retain production and build-script length checks;
@@ -1856,15 +1862,19 @@ check_skill_runtimes() (
   runtime_snapshot=""
   if [ "$MODE" = default ]; then prepare_runtime_snapshot || exit "$fail"; fi
   runtime_clippy=0
-  runtime_fmt=0
+  runtime_fmt=""
   rust_tool_available clippy runtime_cargo . && runtime_clippy=1
-  rust_tool_available fmt runtime_cargo . && runtime_fmt=1
   for selection in ${rust_manifests[@]+"${rust_manifests[@]}"}; do
     case "$selection" in standalone:*) manifest=${selection#*:} ;; *) continue ;; esac
     runtime_dir="${manifest%/*}"
     if [ "$runtime_clippy" -eq 1 ]; then
       step clippy "cargo clippy --manifest-path $manifest"
       runtime_cargo "$runtime_dir" clippy --all-targets --locked --manifest-path "$manifest" -- -D warnings || say clippy "$manifest"
+    fi
+    runtime_format_covered "$manifest" && continue
+    if [ -z "$runtime_fmt" ]; then
+      runtime_fmt=0
+      rust_tool_available fmt runtime_cargo . && runtime_fmt=1
     fi
     if [ "$runtime_fmt" -eq 1 ]; then
       fmt_out=$(runtime_cargo "$runtime_dir" fmt --check --manifest-path "$manifest" 2>&1) || say cargo-fmt "$manifest"

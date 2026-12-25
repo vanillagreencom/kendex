@@ -2267,17 +2267,18 @@ guard_coverage_rows() { # SELECTION — existing projection of the pinned range
       esac
     done <<<"$direct"
   fi
-  # The remaining runtime leg extracts packages from rust_targets before
-  # partitioning the tests. An orch priority-only test still covers its
-  # package's fmt and Clippy there. A local whole-crate test row needs a
-  # whole-crate run on its own platform, including platform-specific tests.
-  host_os="$(uname -s)" || die guard-platform-unread "could not identify the local Cargo test platform"
+  # The remaining runtime leg extracts packages before partitioning the
+  # tests, so even a priority-only target gives its package formatting credit.
+  # The workflow's cargo-lint and runtime-tests jobs run Clippy on Ubuntu.
+  # Clippy and whole-crate tests need a run on the local platform for native code.
+  host_os="$(uname -s)" || die guard-platform-unread "could not identify the local Cargo platform"
   jq -cn --arg host_os "$host_os" --argjson linux "$linux" --argjson lint "$lint" --argjson cargo_linux "$cargo_linux" \
     --argjson cargo_macos "$cargo_macos" --argjson matrix "$matrix" --argjson rust "$rust" \
     --arg suites "$suites" --arg pi "$pi" '
     def lines: split("\n") | map(select(length > 0)) | unique;
     {guard_scans: ($linux | index("guards-scans") != null), test_roster: $cargo_linux,
-     workspace_lint: $lint, workspace_tests: (($host_os == "Darwin" and $cargo_macos) or
+     workspace_lint: $lint, clippy_same_platform: ($host_os == "Linux"),
+     workspace_tests: (($host_os == "Darwin" and $cargo_macos) or
                                              ($host_os == "Linux" and $cargo_linux and $matrix == null)),
      partition_cargo: $cargo_macos, runtime_packages: ($rust | map(split("/")[0]) | unique),
      suites: ($suites | lines), pi: ($pi | lines)}'

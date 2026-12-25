@@ -8,10 +8,11 @@ source "$TEST_DIR/lib/guard-world.sh"
 
 final_publication_coverage() {
   local base head_tree context="$TMP/final-context.json" paths run workflow marker
-  local trace="$TMP/final-invocations" fixture_bin="$TMP/final-bin" real_cargo
+  local trace="$TMP/final-invocations" fixture_bin="$TMP/final-bin" real_cargo real_uname expected expected_local
   local platform hosted_rows="$TMP/hosted-cargo-rows" hosted_matrix expected_test
   reset_world
   real_cargo=$(command -v cargo)
+  real_uname=$(command -v uname)
   mkdir -p "$fixture_bin" "$R/.github/workflows" "$R/crates/core/src" "$R/crates/cli/tests" "$R/tools/tests" \
     "$R/crates/app/src" "$R/crates/app/tests" "$R/skills/commit-guards/scripts/lib" \
     "$R/skills/orch/runtime/src" "$R/skills/orch/tests/rust" "$R/.agents/skills/orch/runtime/src" \
@@ -77,6 +78,7 @@ TOML
   cat >"$fixture_bin/cargo" <<'SH'
 #!/usr/bin/env bash
 case "$1" in metadata | read-manifest) exec "$REAL_CARGO" "$@" ;; esac
+if [ "$*" = 'clippy --version' ]; then exit 0; fi
 printf 'cargo %s\n' "$*" >>"$TRACE"
 SH
   cat >"$fixture_bin/npm" <<'SH'
@@ -84,7 +86,15 @@ SH
 if [ "$1" = --version ]; then echo fixture; exit 0; fi
 printf 'npm %s %s\n' "${PWD##*/}" "$*" >>"$TRACE"
 SH
-  chmod +x "$fixture_bin/cargo" "$fixture_bin/npm"
+  cat >"$fixture_bin/uname" <<'SH'
+#!/usr/bin/env bash
+if [ "$*" = -s ] && [ -n "$FIXTURE_HOST_OS" ]; then
+  printf '%s\n' "$FIXTURE_HOST_OS"
+else
+  exec "$REAL_UNAME" "$@"
+fi
+SH
+  chmod +x "$fixture_bin/cargo" "$fixture_bin/npm" "$fixture_bin/uname"
   git -C "$R" add -A
   entry_points_executable
   git -C "$R" commit -qm 'final coverage fixture'
@@ -109,18 +119,32 @@ SH
     final_fixture_context
     : >"$trace"
     RC=0
-    OUT=$(cd "$R" && PATH="$fixture_bin:$PATH" REAL_CARGO="$real_cargo" TRACE="$trace" DEV_VALIDATE_SCOPED=true DEV_VALIDATE_MODE=ci \
+    OUT=$(cd "$R" && PATH="$fixture_bin:$PATH" REAL_CARGO="$real_cargo" TRACE="$trace" \
+      REAL_UNAME="$real_uname" FIXTURE_HOST_OS="${1:-}" DEV_VALIDATE_SCOPED=true DEV_VALIDATE_MODE=ci \
       DEV_VALIDATE_CI_EVENT=merge_group DEV_VALIDATE_CI_ADMISSION=admitted DEV_VALIDATE_CLASS=standard \
       DEV_VALIDATE_DOCS_ONLY=false DEV_VALIDATE_MERGE_GROUP_CONTEXT="$context" \
       "$GUARD" --selection --range "$base" 2>&1) || RC=$?
     run=$(LC_ALL=C sort "$trace")
   }
-  final_fixture_run
-  if [ "$RC" -eq 0 ] && [ "$run" = $'cargo tree -p kendex-core -e normal\nnpm pi-hooks run test:ci\nnpm uncovered run test:ci\nscoped shell' ]; then
-    ok 'final publication runs uncovered rows and omits hosted workspace, priority runtime, shell and Pi rows'
-  else
-    bad 'final publication runs uncovered rows and omits hosted workspace, priority runtime, shell and Pi rows' "rc=$RC trace=$run out=$OUT"
-  fi
+  expected_local=$'cargo tree -p kendex-core -e normal\nnpm pi-hooks run test:ci\nnpm uncovered run test:ci\nscoped shell'
+  for platform in Linux Darwin; do
+    expected=$expected_local
+    if [ "$platform" = Darwin ]; then
+      expected=$(LC_ALL=C sort <<EOF
+$expected_local
+cargo clippy --manifest-path crates/core/Cargo.toml --all-targets --quiet
+cargo clippy --manifest-path crates/core/Cargo.toml --quiet -- -D clippy::too_many_lines
+cargo clippy --all-targets --locked --manifest-path skills/orch/runtime/Cargo.toml -- -D warnings
+EOF
+      )
+    fi
+    final_fixture_run "$platform"
+    if [ "$RC" -eq 0 ] && [ "$run" = "$expected" ]; then
+      ok "final publication on $platform keeps uncovered rows and uses hosted formatting and same-platform Clippy"
+    else
+      bad "final publication on $platform keeps uncovered rows and uses hosted formatting and same-platform Clippy" "rc=$RC trace=$run out=$OUT"
+    fi
+  done
 
   git -C "$R" reset -q --hard "$base"
   marker=skills/commit-guards/scripts/lib/skill-roots.sh
