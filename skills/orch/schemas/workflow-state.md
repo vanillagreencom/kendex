@@ -179,6 +179,7 @@ The members' rules, in the table's order:
 A `stages[]` entry is `{kind, round_id, start, end}` in epoch seconds, with `outcome` once closed. `kind` is `dev`, `review`, `implement`, `fix` or `validate`.
 
 - `begin-round {kind, body_revision?, group?, exception?, checkpoint_base?}` opens a `dev` or `review` entry in the same write as the token.
+- For `kind: dev`, `begin-round` refuses `review-completion-missing` if the newest closed review stage lacks `review_completion`. The refusal names its `round_id` and gives `route: record-round-completed`, the `record-round` step `completed` in [§ Record verified findings](#record-verified-findings).
 - A round records the item's `tier` at its start when set. On a `small` to `standard` route change, `record-route` preserves the source tier on the current accepted dev round if that round predates tier stamping. A first-cycle review's `record-round {step: delegated, round: review, review_range: {base, head}}` records its concrete range and `delegated_at` on that stage.
 - `record-round` step `completed` writes `review_completion` on the review stage with the original round token. Its `assignments` preserve the checked evidence; `finding_count` is the recorded count or `null` for unread. A legacy stage without `review_completion` is unread. See [§ Record verified findings](#record-verified-findings).
 - `begin-round` closes every earlier open entry of the kind at the new start, with `superseded: true`.
