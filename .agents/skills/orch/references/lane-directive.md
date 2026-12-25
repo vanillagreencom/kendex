@@ -17,6 +17,8 @@ Read `.result.answer`:
 - `cloud-repo-unset` is a cloud-session account with no access to this checkout's repository under `ORCH_LANE_CLOUD_REPOS`.
 - Any other answer refuses; on a walled one, read the roster.
 
+An `account-walled` launch reports `pct`, the usage reading on the named `bucket`, and `resets-at`, when that window resets. `projected-headroom` is the room left after the launch's projected charges. `judged-pct` is the usage percentage the judge compared with `max-pct`, the effective bound. A window at or above the bound has no room. `judged-pct=none` means a separate rule, such as a provider refusal, decided. `AGENT_RUNTIME_ACCOUNT_MAX_PCT` sets the launch bound and defaults to 95.
+
 The 5-hour window is no wall for a running lane. For a start, on any account, the harness's own session-limit report on a lane holds the account's 5-hour window spent until its reset. A refusal on the 5-hour window names the `session` bucket and its `resets_at` in `projected_window`. A start is judged on the 5-hour window as on the plan windows wherever the reading carries one, including a lane-host provider row's in either form [lane-host.md § Accounts rows](../schemas/lane-host.md#accounts-rows) gives:
 
 - One lane's hour of burn must leave the 5-hour window under the bound.
