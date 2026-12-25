@@ -2,9 +2,9 @@
 
 ## Consumer-impacting changes
 
-### Unreleased
+### 2.0.17
 
-- Expanded diffs wrap long lines instead of cutting them off: edit and write rows and their call previews, `apply_patch` rows, and Bash diffs drawn by `renderBashDiffs` or `renderGitDiffCommandDiffs`. Collapsed previews are unchanged.
+- Expanded edit and write results and call previews, `apply_patch` rows, and Bash diffs wrap long lines so you can read them in full. Thanks to @giladbarnea.
 
 ### 2.0.16
 

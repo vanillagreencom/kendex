@@ -1,6 +1,6 @@
 {
   "name": "@vanillagreen/pi-tool-renderer",
-  "version": "2.0.16",
+  "version": "2.0.17",
   "description": "Compact Claude/opencode-style renderers for Pi tools with rich diffs, apply_patch, generic/MCP rendering, and optional global chrome.",
   "license": "MIT",
   "keywords": [
@@ -227,7 +227,7 @@
         {
           "key": "diffExpandedLines",
           "label": "Expanded diff preview lines",
-          "description": "Maximum rich diff lines rendered when edit/write output is expanded. Set to 0 for no extension cap.",
+          "description": "Maximum source lines shown in an expanded edit or write diff. Long lines can wrap across several rows. Set to 0 for no line limit.",
           "type": "number",
           "default": 4000,
           "category": "Mutation",

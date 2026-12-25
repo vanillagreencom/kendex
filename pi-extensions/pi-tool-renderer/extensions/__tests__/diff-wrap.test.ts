@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as agent from "@earendil-works/pi-coding-agent";
 import { stripAnsi, visibleWidth } from "../tool-renderer/ansi.js";
-import { attachDiffDetails, buildStructuredDiff, renderStructuredDiff, textSnapshot } from "../tool-renderer/diff.js";
+import { attachDiffDetails, buildStructuredDiff, readDiffSnapshot, renderStructuredDiff, textSnapshot } from "../tool-renderer/diff.js";
 import { createEditRenderers, createWriteRenderers } from "../tool-renderer/tools.js";
 import { useWorld } from "./helpers/world.js";
 
@@ -129,24 +129,58 @@ test("wrapping a styled line does not replay its entire ANSI history on every ro
 	expect(stripAnsi(rendered).split("\n").slice(1, -1).map((row) => row.slice(10, -2).trimEnd()).join("")).toBe("x".repeat(4000));
 });
 
-for (const kind of ["edit", "write"] as const) {
-	test(`expanding a native ${kind} result reveals the changed tail without changing the result`, async () => {
-		process.env.COLUMNS = "100";
+const nativeCases = [
+	["edit", 100, "unified"],
+	["write", 100, "unified"],
+	["edit", 180, "split"],
+	["write", 180, "split"],
+] as const;
+
+for (const [kind, columns, layout] of nativeCases) {
+	test(`expanded native ${kind} wraps in the ${layout} diff at ${columns} columns`, async () => {
+		process.env.COLUMNS = String(columns);
 		const { cwd } = world();
-		const before = "const value = [];";
-		writeFileSync(join(cwd, "demo.ts"), before);
-		const args = { path: "demo.ts", content: longLine, edits: [{ oldText: before, newText: longLine }] };
+		const oldLine = "const value = [];";
+		// Short context around the replacement keeps the native diff eligible for split view.
+		const fileWith = (line: string) => [...shortLines.slice(0, 3), line, ...shortLines.slice(3)].join("\n") + "\n";
+		const args = { path: "demo.ts", content: fileWith(longLine), edits: [{ oldText: oldLine, newText: longLine }] };
+		writeFileSync(join(cwd, args.path), fileWith(oldLine));
+		const before = kind === "write" ? await readDiffSnapshot(args.path, cwd) : undefined;
 		const native = kind === "edit" ? agent.createEditTool(cwd) : agent.createWriteTool(cwd);
 		const result = await native.execute("wrap", args);
-		if (kind === "write") attachDiffDetails(result, textSnapshot(before), textSnapshot(longLine), args.path);
+		if (before) attachDiffDetails(result, before, textSnapshot(args.content), args.path);
 		const original = structuredClone(result);
 		const renderer = kind === "edit" ? createEditRenderers(cwd) : createWriteRenderers(cwd);
 		const renderResult = renderer.renderResult!;
 		const context = { args, cwd, state: {} } as Parameters<typeof renderResult>[3];
-		const render = (expanded: boolean) => stripAnsi(renderResult(result, { expanded, isPartial: false }, theme as Parameters<typeof renderResult>[2], context).render(100).join("\n"));
-		expect(render(false)).not.toContain("TAIL");
-		expect(render(true)).toContain("TAIL");
-		expect(render(false)).not.toContain("TAIL");
+		const render = (expanded: boolean) => renderResult(result, { expanded, isPartial: false }, theme as Parameters<typeof renderResult>[2], context)
+			.render(columns).map(stripAnsi);
+		const [collapsedSummary, collapsedRule, ...collapsedRows] = render(false);
+		const [expandedSummary, expandedRule, ...expandedRows] = render(true);
+		const split = layout === "split";
+		const addedRow = split ? 3 : 4;
+		const gutterStart = split ? 91 : 2;
+		const bodyStart = split ? 96 : 10;
+		for (const rule of [collapsedRule, expandedRule]) {
+			expect(rule?.[89]).toBe(split ? "┬" : "─");
+			expect(rule?.length).toBe(columns - 1);
+		}
+		expect(expandedSummary).toBe(collapsedSummary);
+		expect(collapsedRows[addedRow]!.slice(gutterStart, bodyStart)).toBe(split ? " 4 + " : "    4 + ");
+		expect(collapsedRows.join("\n")).not.toContain("TAIL");
+		const changedRows = expandedRows.slice(addedRow, -4);
+		expect(changedRows.map((row) => row.slice(bodyStart, -2)).join("").trimEnd()).toBe(longLine);
+		expect(changedRows[0]!.slice(gutterStart, bodyStart)).toBe(split ? " 4 + " : "    4 + ");
+		for (const row of changedRows.slice(1)) {
+			expect(row.slice(gutterStart, bodyStart)).toBe(" ".repeat(bodyStart - gutterStart));
+			if (split) expect(row.slice(1, 89)).toBe(" ".repeat(88));
+		}
+		for (const row of expandedRows.slice(0, -1)) {
+			expect(visibleWidth(row)).toBe(columns - 1);
+			expect(row.at(-1)).toBe("│");
+			if (split) expect(row[89]).toBe("│");
+		}
+		expect(render(false)).toEqual([collapsedSummary, collapsedRule, ...collapsedRows]);
 		expect(result).toEqual(original);
 	});
 }
