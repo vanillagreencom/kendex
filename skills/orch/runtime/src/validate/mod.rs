@@ -1542,9 +1542,9 @@ pub(crate) struct PublicationPull {
 fn pr_view(
     gh: &Gh<'_>,
     number: Option<u64>,
+    fields: &str,
 ) -> std::result::Result<Option<PublicationPull>, String> {
     use crate::verify::{PullRequestRead, wire::PullRequestState};
-    let fields = "number,headRefOid,baseRefName,state";
     let printed = crate::verify::pull_request_view(gh, number, fields).map_err(|unread| {
         match unread.detail {
             Some(detail) => format!("{} {detail}", unread.reason),
@@ -1607,7 +1607,7 @@ pub(crate) fn publication_pull(
     } else {
         checkout_gh(&gh)
     };
-    pr_view(&gh, number)
+    pr_view(&gh, number, "number,headRefOid,baseRefName,state")
 }
 
 fn publication_origin(settings: &Settings) -> std::result::Result<String, String> {
@@ -1945,7 +1945,7 @@ fn ci_admission(
     let Some(gh) = ladder_gh(settings, worktree, log) else {
         return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved));
     };
-    let base = match pr_view(&checkout_gh(&gh), None) {
+    let base = match pr_view(&checkout_gh(&gh), None, "baseRefName,state") {
         Ok(Some(pull)) => pull.base_ref_name,
         Ok(None) => match base_branch(settings, worktree, log)? {
             Some(branch) => branch,

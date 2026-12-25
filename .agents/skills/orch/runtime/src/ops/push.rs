@@ -4427,10 +4427,12 @@ pub fn run(
     } else {
         run(env, None)
     }?;
-    if let Some(push) = reply
-        .push
-        .as_ref()
-        .filter(|push| push.status == PushStatus::Failed)
+    // Retirement consumes the structured attempt and its captured diagnostic.
+    if !matches!(r, RecordPush::Branch { preserve: true, .. })
+        && let Some(push) = reply
+            .push
+            .as_ref()
+            .filter(|push| push.status == PushStatus::Failed)
     {
         let mut stderr = std::io::stderr().lock();
         let diagnostic = push
