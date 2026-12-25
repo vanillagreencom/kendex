@@ -2214,7 +2214,7 @@ direct_suite_rows() {
         test = command == "npm test" ? "test" : "test:ci"
       } else if (dir != "" && command ~ /(^|[[:space:]])(npm (run )?test|bun test)([[:space:]:]|$)/) {
         failed = 1
-      } else if (dir == "" && command ~ /^node --test [[:alnum:]_./-]+\.test\.mjs$/) {
+      } else if (dir == "" && command ~ /^node --test [[:alnum:]_.\/-]+\.test\.mjs$/) {
         if (test != "") failed = 1
         test = substr(command, 13)
       } else if (dir == "" && command ~ /\.test\.mjs([[:space:]\047"]|$)/) {
