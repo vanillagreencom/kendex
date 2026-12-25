@@ -15,6 +15,7 @@ import {
 	updateActiveAnsiStyle,
 	visibleLength,
 	visibleWidth,
+	wrapAnsiColumns,
 	type AnsiParts,
 } from "./ansi.js";
 import {
@@ -555,16 +556,18 @@ function renderUnifiedLine(
 	path: string | undefined,
 	cwd: string | undefined,
 	ranges: Array<[number, number]> = [],
-): string {
+	expanded = false,
+): string[] {
 	const sign = line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
 	const signToken = line.type === "add" ? "toolDiffAdded" : line.type === "del" ? "toolDiffRemoved" : "toolDiffContext";
 	const gutter = `${theme.fg("muted", `${formatNum(line.oldNum, numWidth)} ${formatNum(line.newNum, numWidth)}`)} ${theme.fg(signToken, sign)} `;
 	const contentWidth = Math.max(10, width - visibleLength(gutter));
-	const rendered = `${gutter}${truncateAnsi(colorDiffText(line, highlightedLineBody(line, theme, path, cwd), theme, ranges, cwd), contentWidth)}`;
-	return padVisible(rendered, width);
+	const body = colorDiffText(line, highlightedLineBody(line, theme, path, cwd), theme, ranges, cwd);
+	const parts = expanded ? wrapAnsiColumns(body, contentWidth) : [truncateAnsi(body, contentWidth)];
+	return parts.map((part, index) => padVisible(`${index === 0 ? gutter : " ".repeat(visibleLength(gutter))}${part}`, width));
 }
 
-function renderUnifiedDiff(diff: StructuredDiff, rows: StructuredDiffLine[], width: number, theme: any, path?: string, cwd?: string): string[] {
+function renderUnifiedDiff(diff: StructuredDiff, rows: StructuredDiffLine[], width: number, theme: any, path?: string, cwd?: string, expanded = false): string[] {
 	const tableWidth = Math.max(40, width);
 	const maxNum = Math.max(1, ...diff.lines.map((line) => Math.max(line.oldNum ?? 0, line.newNum ?? 0)));
 	const numWidth = Math.max(2, String(maxNum).length);
@@ -576,16 +579,18 @@ function renderUnifiedDiff(diff: StructuredDiff, rows: StructuredDiffLine[], wid
 	const contentWidth = Math.max(1, cellWidth - 2);
 	const ruleSegment = border(frame.h.repeat(Math.max(1, cellWidth)));
 	const out: string[] = [`${border(frame.tl)}${ruleSegment}${border(frame.tr)}`];
-	const pushLine = (line: StructuredDiffLine, renderedLine: string) => {
-		const cell = ` ${padVisible(renderedLine, contentWidth)} `;
+	const pushLine = (line: StructuredDiffLine, renderedLines: string[]) => {
 		const bgToken = diffLineBgToken(line);
-		out.push(`${leftBorder}${bgToken ? applyFullLineBg(theme, bgToken, cell, diffBackgroundEnabled(cwd)) : cell}${rightBorder}`);
+		for (const renderedLine of renderedLines) {
+			const cell = ` ${padVisible(renderedLine, contentWidth)} `;
+			out.push(`${leftBorder}${bgToken ? applyFullLineBg(theme, bgToken, cell, diffBackgroundEnabled(cwd)) : cell}${rightBorder}`);
+		}
 	};
 	let index = 0;
 	while (index < rows.length) {
 		const line = rows[index]!;
 		if (line.type === "ctx" || line.type === "sep") {
-			pushLine(line, renderUnifiedLine(line, contentWidth, numWidth, theme, path ?? diff.path, cwd));
+			pushLine(line, renderUnifiedLine(line, contentWidth, numWidth, theme, path ?? diff.path, cwd, [], expanded));
 			index++;
 			continue;
 		}
@@ -597,8 +602,8 @@ function renderUnifiedDiff(diff: StructuredDiff, rows: StructuredDiffLine[], wid
 		for (let i = 0; i < count; i++) {
 			const del = dels[i];
 			const add = adds[i];
-			if (del) pushLine(del, renderUnifiedLine(del, contentWidth, numWidth, theme, path ?? diff.path, cwd, lineWordRanges(del, add ?? null, cwd)));
-			if (add) pushLine(add, renderUnifiedLine(add, contentWidth, numWidth, theme, path ?? diff.path, cwd, lineWordRanges(add, del ?? null, cwd)));
+			if (del) pushLine(del, renderUnifiedLine(del, contentWidth, numWidth, theme, path ?? diff.path, cwd, lineWordRanges(del, add ?? null, cwd), expanded));
+			if (add) pushLine(add, renderUnifiedLine(add, contentWidth, numWidth, theme, path ?? diff.path, cwd, lineWordRanges(add, del ?? null, cwd), expanded));
 		}
 	}
 	out.push(`${border(frame.bl)}${ruleSegment}${border(frame.br)}`);
@@ -634,15 +639,18 @@ function renderDiffHalf(
 	path: string | undefined,
 	cwd: string | undefined,
 	ranges: Array<[number, number]> = [],
-): string {
-	if (!line) return " ".repeat(width);
+	expanded = false,
+): string[] {
+	if (!line) return [" ".repeat(width)];
 	const num = side === "old" ? line.oldNum : line.newNum;
 	const sign = line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
 	const body = highlightedLineBody(line, theme, path, cwd);
 	const prefix = `${formatNum(num, numWidth)} ${sign} `;
 	const raw = `${prefix}${body}`;
 	const shiftedRanges = ranges.map(([start, end]): [number, number] => [start + prefix.length, end + prefix.length]);
-	return padVisible(truncateAnsi(colorDiffText(line, raw, theme, shiftedRanges, cwd), width), width);
+	const colored = colorDiffText(line, raw, theme, shiftedRanges, cwd);
+	const parts = expanded ? wrapAnsiColumns(colored, width, prefix.length) : [truncateAnsi(colored, width)];
+	return parts.map((part) => padVisible(part, width));
 }
 
 function shouldUseSplitDiff(diff: StructuredDiff, rows: StructuredDiffLine[], width: number): boolean {
@@ -674,14 +682,19 @@ function renderDiffCell(
 	path: string | undefined,
 	cwd: string | undefined,
 	ranges: Array<[number, number]> = [],
-): string {
+	expanded = false,
+): string[] {
 	const contentWidth = Math.max(1, cellWidth - 2);
-	const cell = ` ${renderDiffHalf(line, side, contentWidth, numWidth, theme, path, cwd, ranges)} `;
+	return renderDiffHalf(line, side, contentWidth, numWidth, theme, path, cwd, ranges, expanded)
+		.map((half) => diffCellBackground(line, ` ${half} `, cellWidth, theme, cwd));
+}
+
+function diffCellBackground(line: StructuredDiffLine | null, cell: string, cellWidth: number, theme: any, cwd?: string): string {
 	const bgToken = diffLineBgToken(line);
 	return bgToken ? applyFullLineBg(theme, bgToken, padVisible(cell, cellWidth), diffBackgroundEnabled(cwd)) : cell;
 }
 
-function renderSplitDiff(diff: StructuredDiff, rows: StructuredDiffLine[], width: number, theme: any, path?: string, cwd?: string): string[] {
+function renderSplitDiff(diff: StructuredDiff, rows: StructuredDiffLine[], width: number, theme: any, path?: string, cwd?: string, expanded = false): string[] {
 	const tableWidth = Math.max(DIFF_SPLIT_MIN_WIDTH, width);
 	const maxNum = Math.max(1, ...diff.lines.map((line) => Math.max(line.oldNum ?? 0, line.newNum ?? 0)));
 	const numWidth = Math.max(2, String(maxNum).length);
@@ -700,7 +713,13 @@ function renderSplitDiff(diff: StructuredDiff, rows: StructuredDiffLine[], width
 	for (const pair of pairDiffRows(rows)) {
 		const leftRanges = pair.left && pair.right ? lineWordRanges(pair.left, pair.right, cwd) : [];
 		const rightRanges = pair.left && pair.right ? lineWordRanges(pair.right, pair.left, cwd) : [];
-		out.push(`${leftBorder}${renderDiffCell(pair.left, "old", leftCellWidth, numWidth, theme, path ?? diff.path, cwd, leftRanges)}${divider}${renderDiffCell(pair.right, "new", rightCellWidth, numWidth, theme, path ?? diff.path, cwd, rightRanges)}${rightBorder}`);
+		const left = renderDiffCell(pair.left, "old", leftCellWidth, numWidth, theme, path ?? diff.path, cwd, leftRanges, expanded);
+		const right = renderDiffCell(pair.right, "new", rightCellWidth, numWidth, theme, path ?? diff.path, cwd, rightRanges, expanded);
+		for (let index = 0; index < Math.max(left.length, right.length); index++) {
+			const leftCell = left[index] ?? diffCellBackground(pair.left, " ".repeat(leftCellWidth), leftCellWidth, theme, cwd);
+			const rightCell = right[index] ?? diffCellBackground(pair.right, " ".repeat(rightCellWidth), rightCellWidth, theme, cwd);
+			out.push(`${leftBorder}${leftCell}${divider}${rightCell}${rightBorder}`);
+		}
 	}
 	out.push(bottomRule);
 	return out;
@@ -739,7 +758,7 @@ export function renderStructuredDiff(diff: StructuredDiff, theme: any, expanded:
 	const maxRows = configuredLimit === null ? diff.lines.length : Math.max(1, configuredLimit);
 	const rows = diff.lines.slice(0, maxRows);
 	const useSplit = settingBoolean("splitDiffs", true, cwd) && shouldUseSplitDiff(diff, rows, width);
-	const rendered = useSplit ? renderSplitDiff(diff, rows, width, theme, path ?? diff.path, cwd) : renderUnifiedDiff(diff, rows, width, theme, path ?? diff.path, cwd);
+	const rendered = useSplit ? renderSplitDiff(diff, rows, width, theme, path ?? diff.path, cwd, expanded) : renderUnifiedDiff(diff, rows, width, theme, path ?? diff.path, cwd, expanded);
 	const remaining = diff.lines.length - rows.length;
 	if (remaining > 0) rendered.push(theme.fg("dim", collapsedDiffHint(remaining, hiddenHunksAfter(diff.lines, rows), expanded, rows.length, diff.lines.length, width, cwd)));
 	return rendered.join("\n");
