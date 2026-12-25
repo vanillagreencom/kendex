@@ -85,7 +85,7 @@ Before any push to an existing PR, read its live `## Callers` and judge the cand
 
 ## Final head proof
 
-The final branch push and every merge attempt for a queue-only target with a declared selector and required merge-group CI require a controller-admitted selector pass for the head, tree and whole-branch comparison. The published head keeps its pass when the live tip advances and the comparison stays the same. A new comparison or tree needs its own pass. The selector runs the local checks that the consumer's merge-group selection leaves out for that comparison. Unread coverage fails the proof with its cause. Required merge-group CI still owes its own result.
+The final branch push and every merge attempt for a queue-only target with a declared selector and required merge-group CI require a controller-admitted selector pass for the head, tree and whole-branch comparison. The published head keeps its pass when the live tip advances and the comparison stays the same. A new head, comparison or tree needs its own pass. [Dev setup](../../dev/README.md#setup) defines the final selector context and the consumer's coverage check. Required merge-group CI still owes its own result.
 
 Immediately before the merge or arm command, run the same proof check the branch publisher uses. Set the tool's working directory to `[PUBLISHER_ROOT]`. Bind `[HEAD]` to the SHA the merge command names in `--expected-head`:
 
@@ -94,10 +94,10 @@ Immediately before the merge or arm command, run the same proof check the branch
 ```
 
 - Continue on exit 0 with `result.validation.status` `passed` or `not-required`. Keep the same SHA for `--expected-head`.
-- On `selector-worker-unproved cause=missing-final-proof`, confirm the PR is unarmed and out of the queue through [Unarm at a stop](../workflows/merge-pr-restack.md#unarm-at-a-stop). Take the [Validation-only publication round](../workflows/submit-pr.md#validation-only-publication-round) on the refusal's comparison and head. Use the repeated check from that round before the merge command. A moved PR head returns to the caller's head and readiness reads. A failed validation or unresolved refusal goes to the caller's stop route with its cause.
+- On `selector-worker-unproved` with `cause=missing-final-proof` or `cause=unproved`, confirm the PR is unarmed and out of the queue through [Unarm at a stop](../workflows/merge-pr-restack.md#unarm-at-a-stop). Take the [Validation-only publication round](../workflows/submit-pr.md#validation-only-publication-round) on the refusal's comparison and head. Use its ordinary start for `cause=unproved`. Retry the original check before the merge command. A `final-head-moved` refusal returns to the caller's head and readiness reads. A failed validation or unresolved refusal goes to the caller's stop route with its cause.
 - Before a raw quick-change push, omit `pr_number` to check the local candidate at `[HEAD]`. A `selector-worker-unproved` refusal takes [micro.md § Escape](../workflows/micro.md#escape) before the push. Any other failed check stops the send.
 
-An intermediate review or recovery push can rely on an admitted deferral while the destination PR is unarmed and out of the queue. Use `intermediate: true` for the review branch request. Checkpoint and preservation requests already use the recovery route. On `selector-worker-unproved cause=pr-armed-or-queued`, confirm [Unarm at a stop](../workflows/merge-pr-restack.md#unarm-at-a-stop) for the PR named by the refusal, then retry the same request once. Hand back a repeated refusal. An immutable round checkpoint uses its own ref.
+An intermediate review or recovery push can rely on an admitted deferral while the destination PR is unarmed and out of the queue. Use `intermediate: true` for the review branch request. Checkpoint and preservation requests already use the recovery route. On `selector-worker-unproved cause=pr-armed-or-queued`, keep the refusal as evidence that the named PR was armed or queued. Confirm [Unarm at a stop](../workflows/merge-pr-restack.md#unarm-at-a-stop) for that PR, then retry the same request once. Hand back a repeated refusal. An immutable round checkpoint uses its own ref.
 
 ## Arm auto-merge
 

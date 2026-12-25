@@ -431,6 +431,42 @@ pub(crate) fn publication_pull_head(
     Ok(pull.head)
 }
 
+/// The state and queue membership shared by parking and intermediate publication.
+pub(crate) fn park_pull(
+    gh: &Gh<'_>,
+    repo: &str,
+    number: u64,
+) -> std::result::Result<wire::ParkPull, String> {
+    use wire::{Nullable, ParkPullAnswer};
+    let (owner, name) = repo.split_once('/').ok_or("repo-shape")?;
+    let query = "query=query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state headRefOid headRefName autoMergeRequest { enabledAt } mergeStateStatus isInMergeQueue mergeQueueEntry { position } } } }";
+    let args = [
+        "api",
+        "graphql",
+        "-f",
+        query,
+        "-F",
+        &format!("owner={owner}"),
+        "-F",
+        &format!("name={name}"),
+        "-F",
+        &format!("number={number}"),
+    ];
+    let stdout = match gh.run("park-pull", &args, None) {
+        Ok(Answer::Printed { stdout, .. }) => stdout,
+        Ok(Answer::Failed(call)) => return Err(call.detail()),
+        Err(unrun) => return Err(unrun.detail()),
+    };
+    let answer: ParkPullAnswer = serde_json::from_slice(&stdout).map_err(|_| "payload-unparsed")?;
+    let Nullable::Present(repo) = answer.data.repository else {
+        return Err("repo-absent".to_owned());
+    };
+    match repo.pull_request {
+        Nullable::Present(pull) => Ok(pull),
+        Nullable::Absent | Nullable::Null => Err("pr-absent".to_owned()),
+    }
+}
+
 /// What `gh pr view` answered for a checkout: the object it printed, or
 /// that the branch has no pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]

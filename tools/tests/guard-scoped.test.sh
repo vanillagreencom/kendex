@@ -9,13 +9,15 @@ source "$TEST_DIR/lib/guard-world.sh"
 final_publication_coverage() {
   local base head_tree context="$TMP/final-context.json" paths run workflow marker
   local trace="$TMP/final-invocations" fixture_bin="$TMP/final-bin" real_cargo
+  local platform hosted_rows="$TMP/hosted-cargo-rows" hosted_matrix expected_test
   reset_world
   real_cargo=$(command -v cargo)
   mkdir -p "$fixture_bin" "$R/.github/workflows" "$R/crates/core/src" "$R/crates/cli/tests" "$R/tools/tests" \
+    "$R/crates/app/src" "$R/crates/app/tests" "$R/skills/commit-guards/scripts/lib" \
     "$R/skills/orch/runtime/src" "$R/skills/orch/tests/rust" "$R/.agents/skills/orch/runtime/src" \
     "$R/skills/slack/tests" "$R/pi-extensions/pi-hooks" "$R/pi-extensions/pi-questions" "$R/pi-extensions/uncovered"
   cp "$REPO/.github/workflows/skill-tests.yml" "$R/.github/workflows/"
-  printf '[workspace]\nresolver = "2"\nmembers = ["crates/core", "crates/cli"]\n' >"$R/Cargo.toml"
+  printf '[workspace]\nresolver = "2"\nmembers = ["crates/core", "crates/cli", "crates/app"]\n' >"$R/Cargo.toml"
   printf '[package]\nname = "kendex-cli"\nversion = "0.1.0"\n\n[lints]\nworkspace = true\n' >"$R/crates/cli/Cargo.toml"
   printf '\n[workspace.lints.rust]\n' >>"$R/Cargo.toml"
   printf 'fn main() {}\n' >"$R/crates/cli/tests/cli_smoke.rs"
@@ -27,6 +29,26 @@ path = "tests/existing_temp.rs"
 TOML
   printf 'pub fn fixture() {}\n' >"$R/crates/core/src/lib.rs"
   printf '\nlet root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pi-extensions/uncovered");\n' >>"$R/crates/core/tests/existing_temp.rs"
+  cat >"$R/crates/app/Cargo.toml" <<'TOML'
+[package]
+name = "kendex-app"
+version = "0.1.0"
+[lints]
+workspace = true
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+TOML
+  printf '#[cfg(target_os = "linux")]\n#[test]\nfn linux_unit_test() {}\n' >"$R/crates/app/src/lib.rs"
+  cat >"$R/crates/app/tests/integration.rs" <<'RUST'
+#[test]
+fn bundled_guards() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/commit-guards");
+    assert!(root.is_dir());
+}
+RUST
+  printf '# Commit Guards\n' >"$R/skills/commit-guards/SKILL.md"
+  printf '#!/usr/bin/env bash\n' >"$R/skills/commit-guards/scripts/lib/skill-roots.sh"
   cat >"$R/skills/orch/runtime/Cargo.toml" <<'TOML'
 [package]
 name = "fixture-runtime"
@@ -98,6 +120,25 @@ SH
     ok 'final publication runs uncovered rows and omits hosted workspace, priority runtime, shell and Pi rows'
   else
     bad 'final publication runs uncovered rows and omits hosted workspace, priority runtime, shell and Pi rows' "rc=$RC trace=$run out=$OUT"
+  fi
+
+  git -C "$R" reset -q --hard "$base"
+  marker=skills/commit-guards/scripts/lib/skill-roots.sh
+  printf '# changed\n' >>"$R/$marker"
+  git -C "$R" commit -qam 'manifest reader candidate'
+  : >"$hosted_rows"
+  (cd "$R" && CHANGE_CLASS=standard DOCS_ONLY=false CHANGE_BASE="$base" CHANGED_PATHS="$marker" \
+    EVENT=merge_group GITHUB_OUTPUT="$hosted_rows" "$REPO/tools/ci-job-set") >"$TMP/hosted-cargo.log" 2>&1
+  hosted_matrix=$(sed -n 's/^cargo_linux_matrix=//p' "$hosted_rows")
+  platform=$(uname -s)
+  expected_test='cargo test --manifest-path crates/app/Cargo.toml --quiet'
+  [ "$platform" != Darwin ] || expected_test=''
+  final_fixture_run
+  if [ "$RC" -eq 0 ] && [ "$run" = "$expected_test" ] && grep -qx 'cargo_macos=true' "$hosted_rows" &&
+    jq -e '.include == [{crate: "kendex-app", targets: ["--test", "integration"]}]' <<<"$hosted_matrix" >/dev/null; then
+    ok "final publication uses whole-crate test coverage for $platform"
+  else
+    bad "final publication uses whole-crate test coverage for $platform" "rc=$RC matrix=$hosted_matrix trace=$run out=$OUT"
   fi
 
   git -C "$R" reset -q --hard "$base"

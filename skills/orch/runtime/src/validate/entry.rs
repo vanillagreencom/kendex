@@ -51,6 +51,9 @@ pub struct Args {
     /// The publication target branch reported by the proof refusal.
     #[arg(long, requires = "final_head")]
     pub final_target: Option<String>,
+    /// The numbered pull request named by the proof refusal.
+    #[arg(long, requires = "final_head", value_parser=clap::value_parser!(u64).range(1..))]
+    pub final_pr: Option<u64>,
     #[arg(long)]
     pub wait: bool,
     #[arg(long)]
@@ -514,6 +517,7 @@ fn entry(
                     .map_or(StartPurpose::Round, |head| StartPurpose::FinalPublication {
                         head,
                         target: args.final_target.as_deref(),
+                        pr: args.final_pr,
                     }),
             ),
             host.as_deref(),

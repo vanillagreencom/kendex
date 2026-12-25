@@ -2227,6 +2227,7 @@ direct_suite_rows() {
 
 guard_coverage_rows() { # SELECTION — existing projection of the pinned range
   local linux macos rust skipped lint cargo_linux cargo_macos matrix map direct native="" runner shard path kind entry
+  local host_os
   linux="$(sel_get "$1" shards)" && macos="$(sel_get "$1" queue_macos_shards)" &&
     rust="$(sel_get "$1" rust_targets)" && skipped="$(sel_get "$1" skipped_suites)" &&
     lint="$(sel_get "$1" cargo_lint)" && cargo_linux="$(sel_get "$1" cargo_linux)" &&
@@ -2268,14 +2269,16 @@ guard_coverage_rows() { # SELECTION — existing projection of the pinned range
   fi
   # The remaining runtime leg extracts packages from rust_targets before
   # partitioning the tests. An orch priority-only test still covers its
-  # package's fmt and Clippy there. A partial Linux crate matrix does not
-  # replace a local whole-crate test row, regardless of test_scope.
-  jq -cn --argjson linux "$linux" --argjson lint "$lint" --argjson cargo_linux "$cargo_linux" \
+  # package's fmt and Clippy there. A local whole-crate test row needs a
+  # whole-crate run on its own platform, including platform-specific tests.
+  host_os="$(uname -s)" || die guard-platform-unread "could not identify the local Cargo test platform"
+  jq -cn --arg host_os "$host_os" --argjson linux "$linux" --argjson lint "$lint" --argjson cargo_linux "$cargo_linux" \
     --argjson cargo_macos "$cargo_macos" --argjson matrix "$matrix" --argjson rust "$rust" \
     --arg suites "$suites" --arg pi "$pi" '
     def lines: split("\n") | map(select(length > 0)) | unique;
     {guard_scans: ($linux | index("guards-scans") != null), test_roster: $cargo_linux,
-     workspace_lint: $lint, workspace_tests: ($cargo_macos or ($cargo_linux and $matrix == null)),
+     workspace_lint: $lint, workspace_tests: (($host_os == "Darwin" and $cargo_macos) or
+                                             ($host_os == "Linux" and $cargo_linux and $matrix == null)),
      partition_cargo: $cargo_macos, runtime_packages: ($rust | map(split("/")[0]) | unique),
      suites: ($suites | lines), pi: ($pi | lines)}'
 }

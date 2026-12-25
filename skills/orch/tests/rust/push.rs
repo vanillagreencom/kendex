@@ -2567,9 +2567,14 @@ esac
             &tools.join("gh"),
             format!(
                 r#"#!/bin/sh
-if test "$1" = api && test "$2" = 'repos/{{owner}}/{{repo}}/rules/branches/main' && test "$3" = --paginate && test "$4" = --jq; then
-    jq -r '.["{MAIN_RULES}"].body | '"$5" "$GH_FAKE_REPLIES"
-    exit $?
+if test "$1" = api && test "$3" = --paginate && test "$4" = --jq; then
+    case "$2" in
+        'repos/{{owner}}/{{repo}}/rules/branches/'*)
+            branch=${{2##*/}}
+            jq -r --arg path "repos/o/r/rules/branches/$branch?per_page=100&page=1" '.[$path].body | '"$5" "$GH_FAKE_REPLIES"
+            exit $?
+            ;;
+    esac
 fi
 exec '{}' "$@"
 "#,
@@ -2610,18 +2615,24 @@ exec '{}' "$@"
     }
 
     fn queue_rules(head: &str, base: &str) -> Value {
-        let pull = queue_pull(head, base, "main");
+        queue_rules_at(head, base, "main")
+    }
+
+    fn queue_rules_at(head: &str, base: &str, target: &str) -> Value {
+        let pull = queue_pull(head, base, target);
+        let rules = format!("repos/o/r/rules/branches/{target}?per_page=100&page=1");
+        let branch = format!("repos/o/r/branches/{target}");
         json!({
             "repo view": {"text": "o/r\n"},
             "pr view --json": {"body": pull},
             "pr view 1": {"body": pull},
             "graphql number=1 cursor=": queue_arm(head),
-            MAIN_RULES: {"body": [
+            rules: {"body": [
                 {"type": "merge_queue"},
                 {"type": "required_status_checks",
                  "parameters": {"required_status_checks": [{"context": "CI"}]}},
             ]},
-            MAIN_REF: {"body": {
+            branch: {"body": {
                 "commit": {"sha": base, "commit": {"committer": null}},
                 "protected": false,
                 "protection": {"required_status_checks": {"contexts": [], "checks": []}},
@@ -2762,6 +2773,10 @@ fi
             queue_origin(&repo);
             let base = repo.remote("main");
             git(&repo.wt, &["reset", "--hard", &base]);
+            git(
+                &repo.wt,
+                &["commit", "--allow-empty", "-qm", "same-tree comparison"],
+            );
             for path in paths {
                 let file = repo.wt.join(path);
                 fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -2791,13 +2806,18 @@ fi
             }
         }
 
-        fn env(&self) -> [(&str, &str); 7] {
-            let mut env = queue_env(&self.path, &self.replies, &self.log);
+        fn env(&self) -> Vec<(&str, &str)> {
+            let mut env = queue_env(&self.path, &self.replies, &self.log).to_vec();
             env[6].1 = FINAL_SELECTOR;
+            env.push(("DEV_VALIDATE_RANGE_CMD", "echo ordinary-proof"));
             env
         }
 
         fn round(&self, final_round: bool) -> (Output, Value) {
+            self.round_at(final_round, "main")
+        }
+
+        fn round_at(&self, final_round: bool, target: &str) -> (Output, Value) {
             let repo = &self.repo;
             let begun = result(&repo.op(json!({"op": "begin-round", "kind": "dev"})));
             let round = &begun["report"]["round_id"];
@@ -2824,7 +2844,9 @@ fi
                     "--final-head",
                     &self.head,
                     "--final-target",
-                    "main",
+                    target,
+                    "--final-pr",
+                    "1",
                 ]);
             }
             let run = cmd.current_dir(&repo.wt).envs(self.env()).output().unwrap();
@@ -2853,14 +2875,31 @@ fi
         }
 
         fn arm_check(&self) -> Output {
+            self.arm_head(&self.head)
+        }
+
+        fn arm_head(&self, head: &str) -> Output {
+            self.arm_env(head, &self.env())
+        }
+
+        fn arm_env(&self, head: &str, env: &[(&str, &str)]) -> Output {
             self.repo.op_env(
                 &self.repo.item,
                 &json!({
                     "op": "record-push", "mode": "check-final-head", "worktree": self.repo.main,
-                    "pr_number": 1, "head": self.head,
+                    "pr_number": 1, "head": head,
                 }),
-                &self.env(),
+                env,
             )
+        }
+
+        fn refuses_stale(&self, head: &str, comparison: &str) {
+            for out in [self.send(false), self.arm_head(head)] {
+                let refusal = refusal(&out);
+                assert!(refusal.contains("cause=missing-final-proof"), "{refusal}");
+                assert!(refusal.contains(&format!("head={head}")), "{refusal}");
+                assert!(refusal.contains(&format!("base={comparison}")), "{refusal}");
+            }
         }
     }
 
@@ -2879,8 +2918,34 @@ fi
             ),
         ] {
             let fixture = FinalQueue::new(&paths);
-            let (_, intermediate) = fixture.round(false);
-            assert_eq!(intermediate["job"]["runner"], "none");
+            let target = if paths.len() == 19 {
+                let (_, intermediate) = fixture.round(false);
+                assert_eq!(intermediate["job"]["runner"], "none");
+                "main"
+            } else {
+                // The PR targets release while the configured transport
+                // default main has work this candidate has never seen.
+                fixture.repo.advance("main-only");
+                git(
+                    &fixture.repo.main,
+                    &[
+                        "push",
+                        "-q",
+                        "origin",
+                        &format!("{}:refs/heads/release", fixture.base),
+                    ],
+                );
+                git(
+                    &fixture.repo.main,
+                    &["update-ref", "-d", "refs/remotes/origin/release"],
+                );
+                fs::write(
+                    &fixture.replies,
+                    queue_rules_at(&fixture.head, &fixture.base, "release").to_string(),
+                )
+                .unwrap();
+                "release"
+            };
             let receipt = fixture.repo.wt.join("tmp/executed-rows");
             assert!(!receipt.exists());
             for answer in [fixture.send(false), fixture.arm_check()] {
@@ -2889,7 +2954,7 @@ fi
                 assert!(error.contains(&format!("base={}", fixture.base)), "{error}");
             }
             assert!(fixture.repo.remote("ken-1").is_empty());
-            let (run, stage) = fixture.round(true);
+            let (run, stage) = fixture.round_at(true, target);
             assert!(run.status.success(), "{}", stderr(&run));
             assert_eq!(stage["job"]["runner"], "attached");
             assert_eq!(stage["outcome"], "pass");
@@ -2900,10 +2965,61 @@ fi
             assert_eq!(proof["ci_event"], "merge_group");
             assert_eq!(fs::read_to_string(&receipt).unwrap().trim(), command);
 
+            if paths.len() == 19 {
+                git(
+                    &fixture.repo.wt,
+                    &["commit", "--amend", "-qm", "same-tree head"],
+                );
+                let moved = fixture.repo.head();
+                assert_ne!(moved, fixture.head);
+                assert_eq!(
+                    git(&fixture.repo.wt, &["rev-parse", "HEAD^{tree}"]),
+                    fixture.tree
+                );
+                fs::write(
+                    &fixture.replies,
+                    queue_rules(&moved, &fixture.base).to_string(),
+                )
+                .unwrap();
+                fixture.refuses_stale(&moved, &fixture.base);
+                assert!(fixture.repo.remote("ken-1").is_empty());
+                git(&fixture.repo.wt, &["reset", "--hard", &fixture.head]);
+            }
+
+            if target == "release" {
+                // A complementary pass leaves the hosted rows to this
+                // queue. If the queue rule goes away, ordinary worker
+                // coverage is owed on the very same candidate.
+                let mut rules = queue_rules_at(&fixture.head, &fixture.base, target);
+                rules["repos/o/r/rules/branches/release?per_page=100&page=1"]["body"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|rule| rule["type"] != "merge_queue");
+                fs::write(&fixture.replies, rules.to_string()).unwrap();
+                for out in [fixture.send(false), fixture.arm_check()] {
+                    let held = refusal(&out);
+                    assert!(held.contains("cause=unproved"), "{held}");
+                }
+                assert!(fixture.repo.remote("ken-1").is_empty());
+                let (run, ordinary) = fixture.round_at(false, target);
+                assert!(run.status.success(), "{}", stderr(&run));
+                assert_eq!(ordinary["proof"]["mode"], "range");
+                assert_eq!(
+                    result(&fixture.arm_check())["validation"]["status"],
+                    "not-required"
+                );
+            }
+
             let tip = fixture.repo.advance("upstream-after-proof");
+            if target == "release" {
+                git(
+                    &fixture.repo.main,
+                    &["push", "-q", "origin", &format!("{tip}:refs/heads/release")],
+                );
+            }
             fs::write(
                 &fixture.replies,
-                queue_rules(&fixture.head, &tip).to_string(),
+                queue_rules_at(&fixture.head, &tip, target).to_string(),
             )
             .unwrap();
             let arm = result(&fixture.arm_check());
@@ -2914,6 +3030,36 @@ fi
             assert_eq!(sent["validation"]["required_ci"], "pending");
             assert_eq!(sent["validation"]["run_dir"], stage["run_dir"]);
             assert_eq!(fixture.repo.remote("ken-1"), fixture.head);
+            if paths.len() == 19 {
+                let compared = git(&fixture.repo.wt, &["rev-parse", "HEAD^"]);
+                assert_ne!(compared, fixture.base);
+                assert_eq!(
+                    git(
+                        &fixture.repo.wt,
+                        &["rev-parse", &format!("{compared}^{{tree}}")]
+                    ),
+                    git(
+                        &fixture.repo.wt,
+                        &["rev-parse", &format!("{}^{{tree}}", fixture.base)]
+                    ),
+                );
+                git(
+                    &fixture.repo.main,
+                    &[
+                        "push",
+                        "-q",
+                        "--force-with-lease",
+                        "origin",
+                        &format!("{compared}:refs/heads/main"),
+                    ],
+                );
+                fs::write(
+                    &fixture.replies,
+                    queue_rules(&fixture.head, &compared).to_string(),
+                )
+                .unwrap();
+                fixture.refuses_stale(&fixture.head, &compared);
+            }
             assert_eq!(fs::read_to_string(receipt).unwrap().trim(), command);
         }
     }
@@ -2938,6 +3084,26 @@ fi
     }
 
     #[test]
+    fn an_unread_live_target_or_queue_policy_refuses_final_head() {
+        let fixture = FinalQueue::new(&["crates/app/tests/test_only.rs".to_owned()]);
+        let mut rules = queue_rules(&fixture.head, &fixture.base);
+        rules.as_object_mut().unwrap().remove(MAIN_REF);
+        fs::write(&fixture.replies, rules.to_string()).unwrap();
+        let unread = refusal(&fixture.arm_check());
+        assert!(unread.contains("read=final-publication-target"), "{unread}");
+        fs::write(
+            &fixture.replies,
+            queue_rules(&fixture.head, &fixture.base).to_string(),
+        )
+        .unwrap();
+        let missing_reader = fixture.repo.root.join("unavailable").join("harness-only");
+        let mut env = fixture.env().to_vec();
+        env.push(("CHANGE_SCOPE_PATHS_CLI", missing_reader.to_str().unwrap()));
+        let unread = refusal(&fixture.arm_env(&fixture.head, &env));
+        assert!(unread.contains("read=ci-target-policy"), "{unread}");
+    }
+
+    #[test]
     fn intermediate_queue_deferral_requires_the_pull_request_to_be_unarmed_and_unqueued() {
         let fixture = FinalQueue::new(&["crates/app/tests/test_only.rs".to_owned()]);
         let (_, intermediate) = fixture.round(false);
@@ -2953,9 +3119,29 @@ fi
             rules["graphql number=1 cursor="]["body"]["data"]["repository"]["pullRequest"][field] =
                 value;
             fs::write(&fixture.replies, rules.to_string()).unwrap();
-            let error = refusal(&fixture.send(true));
-            assert!(error.contains("cause=pr-armed-or-queued"), "{error}");
+            let held = result(&fixture.send(true));
+            assert_eq!(held["attempt"]["outcome"], "not-landed", "{held}");
+            let error = held["push"]["stderr"].as_str().unwrap();
+            assert!(error.contains("pr-armed-or-queued"), "{error}");
             assert!(fixture.repo.remote("ken-1").is_empty());
+            for recovery in [
+                json!({"op":"record-push", "mode":"branch", "preserve":true, "worktree":fixture.repo.wt}),
+                json!({"op":"record-push", "mode":"checkpoint", "args":["--no-rebase"], "worktree":fixture.repo.wt}),
+            ] {
+                let held = result(&fixture.repo.op_env(
+                    &fixture.repo.item,
+                    &recovery,
+                    &fixture.env(),
+                ));
+                assert_eq!(held["attempt"]["outcome"], "not-landed", "{held}");
+                assert!(
+                    held["push"]["stderr"]
+                        .as_str()
+                        .unwrap()
+                        .contains("pr-armed-or-queued"),
+                    "{held}"
+                );
+            }
         }
         fs::write(
             &fixture.replies,
@@ -3000,7 +3186,7 @@ fi
             format!(
                 r#"#!/bin/sh
 set -eu
-if [ "$1" = push ]; then
+if [ "$1" = push ] && [ "$2" != --help ]; then
     '{}' "$@"
     exit 1
 fi

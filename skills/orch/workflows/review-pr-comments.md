@@ -471,6 +471,7 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    ```
 
    Before either push route below, apply [publication.md § Before pushing a revised head](../references/publication.md#before-pushing-a-revised-head). Bind `[STATE_KEY]` to `[ISSUE_ID]` and `[STOP_DIR]` to `[WORKTREE_PATH]/tmp`.
+   Keep a positive arm or queue observation for this PR across triage passes. Use this step's `autoMergeRequest`, any observation [Unarm at a stop](merge-pr-restack.md#unarm-at-a-stop) returns, and any `pr-armed-or-queued` refusal from the publisher.
 
 2. With workflow state `pr_order` reading `open-first-returned` or `push-first-returned`, publish through the branch-publication owner.
    - Bind the main checkout's root as `[MAIN_REPO_ROOT]`, what `.agents/skills/orch/scripts/git-context common-root "[WORKTREE_PATH]"` prints. Run this step's request, step 3's and any retry from `[MAIN_REPO_ROOT]`, with its runtime.
@@ -497,8 +498,8 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    Continue when Git confirms the push, the PR number, URL and head branch match step 1 and its live `headRefOid` equals `[FIX_HEAD]`. Hand back a failed or mismatching read before any `Fixed in` reply.
 
 4. After § 6.3 finds no new thread and §§ 7-8 finish:
-   - a standalone triage that read a pre-push arm enters [merge-pr.md](merge-pr.md) at its entry point, including after a confirmed unarm for the fix push.
-   - a managed triage returns the recorded pre-push `autoMergeRequest` and any unarm with its § 8 result, so the caller's merge stage owns the lifecycle.
+   - a standalone triage that observed an arm or queue entry before a fix push enters [merge-pr.md](merge-pr.md) at its entry point, including after a confirmed unarm or dequeue.
+   - a managed triage carries the pre-push arm or queue observation to § 8.
 
 **The description matches the head.** At the end of a round, the pull request body describes the commits on the head, and names every issue § 6.2 filed this round. Nothing else regenerates it after the first round.
 
@@ -685,5 +686,5 @@ An issue id is not finding text, and stays inline:
 .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-comment-ledger","entry":"issue","id":"[CREATED_ISSUE_ID]","origin":"triage"}'
 ```
 
-- **Managed**: return to the parent workflow's next section, with the pre-push `autoMergeRequest` and any unarm where § 6.1 pushed.
+- **Managed**: return to the parent workflow's next section. Where § 6.1 pushed, include the pre-push `autoMergeRequest`, any armed-or-queued observation and any confirmed unarm or dequeue.
 - **Standalone**: return `.post_pr_stop` when present. Otherwise the triage session is complete.

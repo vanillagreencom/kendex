@@ -87,7 +87,7 @@ Bind the candidate before reading its validation:
 SUBMIT_CANDIDATE_HEAD="$(git -C "[WORKTREE_PATH]" rev-parse HEAD)" || exit 1
 ```
 
-**Confirmed queue publication.** When [Refresh validation after a push](#refresh-validation-after-a-push) supplies a matched queue deferral for `SUBMIT_CANDIDATE_HEAD`, set `SUBMIT_VALIDATE_MODE=ci` and bind `[RUN_DIR]` to `result.validation.run_dir`. Go directly to the `SUBMIT_HEAD` binding. Apply § 5 and the merge gates to the confirmed head.
+**Confirmed queue publication.** When [Refresh validation after a push](#refresh-validation-after-a-push) supplies the admitted run for `SUBMIT_CANDIDATE_HEAD`, set `SUBMIT_VALIDATE_MODE=ci` and bind `[RUN_DIR]` to `result.validation.run_dir`. Go directly to the `SUBMIT_HEAD` binding. Apply § 5 and the merge gates to the confirmed head.
 
 **Accepted dev round.** Read an accepted dev round's receipt through the runtime's acceptance check. Add `--expect-items-from-round` for a fix round:
 
@@ -183,7 +183,7 @@ SUBMIT_HEAD="$SUBMIT_CANDIDATE_HEAD"
 
 After a confirmed push by this workflow or a workflow it invoked, compare the worktree's HEAD with `SUBMIT_HEAD`. If it changed, run § 1.1 through the accepted head and mode binding, then resume the calling step.
 
-Supply the queue deferral to § 1.1 only from the matched confirmation for this item and worktree. Require all of the following.
+Supply the admitted queue validation run to § 1.1 only from the matched confirmation for this item and worktree. [Final head proof](../references/publication.md#final-head-proof) determines whether the send requires a local pass or can rely on a deferral. The hosted result can be pending in either case. Require all of the following.
 
 - `result.attempt.commit` matches the current HEAD. `result.attempt.ref` and `result.attempt.repositories` match the intended branch ref and effective push destinations.
 - `result.validation.required_ci` is `pending`, `result.validation.head` matches the confirmed commit and `result.validation.run_dir` names the admitted run.
@@ -455,7 +455,7 @@ Once the pull request exists, this run is a continuing action. Before you enter 
 
 A fix round requests validation against its stamped round base. When a fix restores a source file to its landing-base contents and leaves a documentation-only landing diff, the documentation selector receives only the documentation paths. A local fix result can publish the exact tree when its comparison is on the ancestry from the current landing base to the candidate and earlier admitted results prove the comparison tree back to the landing base. A fix that defers to required merge-group CI previews the whole branch comparison. The queue-only route in [merge-pr-restack.md](merge-pr-restack.md) step 3 governs reuse of a deferral across comparisons.
 
-Run this round after a branch publication refuses `selector-worker-unproved cause=unproved`, or a branch publication or arm check refuses `selector-worker-unproved cause=missing-final-proof` under [publication.md § Final head proof](../references/publication.md#final-head-proof). Bind the refusal's `head=` as `[PUBLISH_HEAD]` and its `base=` as `[PUBLISH_BASE]`, and keep the refused request. For a final proof, bind its `target=` as `[PUBLISH_TARGET]`. For a merge caller, use its `[STATE_KEY]` as `[ISSUE_ID]`. Require the worktree to be clean at `[PUBLISH_HEAD]` before starting a final proof.
+Run this round after a branch publication or arm check refuses `selector-worker-unproved` with `cause=unproved` or `cause=missing-final-proof` under [publication.md § Final head proof](../references/publication.md#final-head-proof). Bind the refusal's `head=` as `[PUBLISH_HEAD]` and its `base=` as `[PUBLISH_BASE]`, and keep the refused request. For a final proof, bind its `target=` as `[PUBLISH_TARGET]`. For a merge caller, use its `[STATE_KEY]` as `[ISSUE_ID]`. Require the worktree to be clean at `[PUBLISH_HEAD]` before starting a final proof.
 
 The round delegates a dev round, so only a tier that delegates enters it; micro takes [micro.md § Escape](micro.md#escape) instead. Its worker's admission reads the worktree the item's record names.
 
@@ -473,11 +473,11 @@ The round delegates a dev round, so only a tier that delegates enters it; micro 
    .agents/skills/orch/scripts/orch-runtime validate entry --worktree [WORKTREE_PATH] --validate-mode ci --base [PUBLISH_BASE] --run-id [RUN_ID]
    ```
 
-   - On `cause=missing-final-proof`, add `--final-head [PUBLISH_HEAD] --final-target [PUBLISH_TARGET]` to the start.
+   - On `cause=missing-final-proof`, add `--final-head [PUBLISH_HEAD] --final-target [PUBLISH_TARGET]` to the start. If the refusal reports `pr=`, pass its number as `--final-pr [PR_NUMBER]`.
 
 3. A final proof requires a pass under [publication.md § Final head proof](../references/publication.md#final-head-proof). The ordinary round runs the selector, reuses a pass on the same inputs, or defers to required CI under [dev's validation entry contract](../../dev/references/validation.md#validation-entry).
-4. Close the round through [Round Closure](../references/skill-rules.md#round-closure) and act on its step 6 check's `verdict` through [dev-start.md § 3](dev-start.md#3-accept-the-round). The round begins after a restack's landing, so the landing stands until its push confirms.
-5. Send the refused request again from the same publisher checkout and runtime while the worktree's HEAD is still `[PUBLISH_HEAD]`. A failed run, a moved HEAD or a second proof refusal holds the send or arm and hands back the run's failure or the refusal.
+4. Close the round through [Round Closure](../references/skill-rules.md#round-closure) and act on its step 6 check's `verdict` through [dev-start.md § 3](dev-start.md#3-accept-the-round). If the final start refused `final-publication-target-moved` or `final-publication-comparison-moved`, close the refused round and go to step 5 for fresh bindings. Hand back other failed runs. The round begins after a restack's landing, so the landing stands until its push confirms.
+5. Send the refused request again from the same publisher checkout and runtime while the worktree's HEAD is still `[PUBLISH_HEAD]`. If the repeated request reports `missing-final-proof` for a new target or comparison at the same head, take this round once on the new inputs. A moved HEAD or an unresolved refusal holds the send or arm and hands back its cause.
 
 ---
 

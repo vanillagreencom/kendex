@@ -455,8 +455,9 @@ fn admitted_worker_pass(stage: &Stage) -> Option<&Proof> {
         && stage.round_id.is_some()
         && stage.end.is_some()
         && stage.outcome == Some(StageOutcome::Pass)
-        && proof.reused.is_none())
-    .then_some(proof)
+        && proof.reused.is_none()
+        && proof.caller != crate::validate::FINAL_PUBLICATION)
+        .then_some(proof)
 }
 
 /// An admitted worker deferred its checks to the required merge group.
