@@ -969,8 +969,18 @@ mod tests {
         unread["review_completion"] = json!({"assignments": [], "finding_count": null});
         let mut delegated = latest.clone();
         delegated["review_range"] = json!({"base": "b".repeat(40), "head": head});
+        let mut older_completed = older.clone();
+        older_completed["outcome"] = json!("pass");
+        older_completed["review_completion"] = json!({"assignments": [], "finding_count": null});
+        let mut failed = latest;
+        failed["outcome"] = json!("fail");
         let rows = [
-            ("missing", vec![latest, open.clone()], false, Some("latest")),
+            (
+                "missing",
+                vec![older_completed, failed, open.clone()],
+                false,
+                Some("latest"),
+            ),
             (
                 "positive",
                 vec![older.clone(), positive, open.clone()],
