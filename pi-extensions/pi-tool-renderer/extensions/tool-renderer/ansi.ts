@@ -44,6 +44,74 @@ export function truncateAnsi(text: string, width: number): string {
 	return truncateToWidth(text, Math.max(1, width), "");
 }
 
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const sgrResetSlots = new Map([[23, 3], [24, 4], [25, 5], [27, 7], [28, 8], [29, 9], [39, 38], [49, 48], [59, 58]]);
+
+/** Keeps only active SGR attributes so continuation rows do not replay an ever-growing history. */
+function updateWrapStyle(style: Map<number, string>, code: string): void {
+	const parameters = code.slice(2, -1).split(";");
+	for (let index = 0; index < parameters.length; index++) {
+		const parameter = parameters[index]!;
+		const value = Number(parameter.split(":")[0]);
+		if (value === 0) {
+			style.clear();
+			continue;
+		}
+		if (value === 22) {
+			style.delete(1);
+			style.delete(2);
+			continue;
+		}
+		const resetSlot = sgrResetSlots.get(value);
+		if (resetSlot !== undefined) {
+			style.delete(resetSlot);
+			continue;
+		}
+		const slot = value >= 30 && value <= 37 || value >= 90 && value <= 97 ? 38
+			: value >= 40 && value <= 47 || value >= 100 && value <= 107 ? 48 : value;
+		const colorParameters = !parameter.includes(":") && (value === 38 || value === 48 || value === 58)
+			? parameters[index + 1] === "2" ? 4 : 2 : 0;
+		const sequence = parameters.slice(index, index + colorParameters + 1).join(";");
+		index += colorParameters;
+		if ([1, 2, 3, 4, 5, 7, 8, 9, 38, 48, 58].includes(slot)) style.set(slot, `\x1b[${sequence}m`);
+	}
+}
+
+/** Wraps by terminal column without dropping source whitespace, unlike prose word wrapping.
+ * For example, wrapAnsiColumns("ab  cd", 3) returns ["ab ", " cd"] without styling. */
+export function wrapAnsiColumns(text: string, width: number, indent = 0): string[] {
+	if (visibleWidth(text) <= width) return [text];
+	const rows: string[] = [];
+	let row = "";
+	let rowWidth = 0;
+	const style = new Map<number, string>();
+	const visibleText = stripAnsi(text);
+	const escapes = text.matchAll(ANSI_RE);
+	let escape = escapes.next();
+	let sourceStart = 0;
+	for (const { segment } of graphemeSegmenter.segment(visibleText)) {
+		const segmentWidth = visibleWidth(segment);
+		if (rowWidth > 0 && rowWidth + segmentWidth > width) {
+			rows.push(style.size > 0 ? `${row}\x1b[0m` : row);
+			row = " ".repeat(indent) + [...style.values()].join("");
+			rowWidth = indent;
+		}
+		// A word highlight can place an escape inside a visible grapheme.
+		let sourceEnd = sourceStart + segment.length;
+		while (!escape.done && escape.value.index! < sourceEnd) {
+			const code = escape.value[0];
+			sourceEnd += code.length;
+			if (code.endsWith("m")) updateWrapStyle(style, code);
+			escape = escapes.next();
+		}
+		row += text.slice(sourceStart, sourceEnd);
+		rowWidth += segmentWidth;
+		sourceStart = sourceEnd;
+	}
+	rows.push(row + text.slice(sourceStart));
+	return rows;
+}
+
 export function stableRenderWidth(width: number, cwd?: string): number {
 	const safe = Math.max(1, Math.floor(width || 1));
 	return rightMarginGuardEnabled(cwd) && safe > 1 ? safe - 1 : safe;

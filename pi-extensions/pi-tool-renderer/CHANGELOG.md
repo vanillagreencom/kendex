@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 2.0.17
+
+- Expanded edit and write results and call previews, `apply_patch` rows, and Bash diffs wrap long lines so you can read them in full. Thanks to @giladbarnea.
+
 ### 2.0.16
 
 - Expanded Bash rows show the full command, including continuation lines.
