@@ -184,3 +184,52 @@ for (const [kind, columns, layout] of nativeCases) {
 		expect(result).toEqual(original);
 	});
 }
+
+for (const [columns, codeWidth, dividerColumn] of [[100, 87, null], [180, 81, 89]] as const) {
+	test(`expanded native edit keeps styled keycaps inside the frame at ${columns} columns`, async () => {
+		process.env.COLUMNS = String(columns);
+		agent.initTheme("dark", false);
+		const { cwd } = world();
+		// Leave one cell at the end of the second code row for a two-cell grapheme.
+		const prefix = `${"x".repeat(codeWidth * 2 - 2)} `;
+		const oldText = `${prefix}1️⃣ tail`;
+		const newText = `${prefix}2️⃣ tail`;
+		const args = { path: "keycap.txt", edits: [{ oldText, newText }] };
+		writeFileSync(join(cwd, args.path), [...shortLines.slice(0, 3), oldText, ...shortLines.slice(3)].join("\n") + "\n");
+		const result = await agent.createEditTool(cwd).execute("keycap", args);
+		const ui = { requestRender() {} } as ConstructorParameters<typeof agent.ToolExecutionComponent>[5];
+		const component = new agent.ToolExecutionComponent("edit", "keycap", args, {}, createEditRenderers(cwd), ui, cwd);
+		component.setArgsComplete();
+		component.markExecutionStarted();
+		component.updateResult({ ...result, isError: false });
+
+		const renderFrame = (expanded: boolean) => {
+			component.setExpanded(expanded);
+			const rows = component.render(columns);
+			const start = rows.findIndex((row) => stripAnsi(row).startsWith("┌"));
+			expect(start).toBeGreaterThanOrEqual(0);
+			return rows.slice(start);
+		};
+		const collapsed = renderFrame(false).map(stripAnsi);
+		expect(collapsed.join("\n")).not.toContain(" tail");
+		expect(collapsed.every((row) => visibleWidth(row) === columns - 1)).toBe(true);
+
+		const expanded = renderFrame(true);
+		const frame = expanded.map(stripAnsi);
+		expect(frame.map(visibleWidth)).toEqual(frame.map(() => columns - 1));
+		expect(frame.at(-1)).toMatch(/^└.*┘$/);
+		const cells = frame.slice(1, -1).flatMap((row) => {
+			expect(row).toMatch(/^│.*│$/);
+			if (dividerColumn === null) return [row.slice(2, -2)];
+			const divider = row.indexOf("│", 1);
+			expect(visibleWidth(row.slice(0, divider))).toBe(dividerColumn);
+			return [row.slice(2, divider - 1), row.slice(divider + 2, -2)];
+		});
+		const gutter = " ".repeat(dividerColumn === null ? 8 : 5);
+		for (const keycap of ["1️⃣", "2️⃣"]) {
+			expect(cells.some((cell) => cell.startsWith(`${gutter}${keycap} tail`))).toBe(true);
+		}
+		// The native word highlight changes style between the digit and its suffix.
+		expect(expanded.join("\n")).toMatch(/2(?:\x1b\[[0-9;:]*m)+\uFE0F\u20E3/);
+	});
+}

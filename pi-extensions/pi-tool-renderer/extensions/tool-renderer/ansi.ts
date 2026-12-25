@@ -44,7 +44,6 @@ export function truncateAnsi(text: string, width: number): string {
 	return truncateToWidth(text, Math.max(1, width), "");
 }
 
-const ansiSplitPattern = new RegExp(`(${ANSI_RE.source})`);
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const sgrResetSlots = new Map([[23, 3], [24, 4], [25, 5], [27, 7], [28, 8], [29, 9], [39, 38], [49, 48], [59, 58]]);
 
@@ -86,24 +85,30 @@ export function wrapAnsiColumns(text: string, width: number, indent = 0): string
 	let row = "";
 	let rowWidth = 0;
 	const style = new Map<number, string>();
-	for (const [index, part] of text.split(ansiSplitPattern).entries()) {
-		if (index % 2 === 1) {
-			row += part;
-			if (part.endsWith("m")) updateWrapStyle(style, part);
-			continue;
+	const visibleText = stripAnsi(text);
+	const escapes = text.matchAll(ANSI_RE);
+	let escape = escapes.next();
+	let sourceStart = 0;
+	for (const { segment } of graphemeSegmenter.segment(visibleText)) {
+		const segmentWidth = visibleWidth(segment);
+		if (rowWidth > 0 && rowWidth + segmentWidth > width) {
+			rows.push(style.size > 0 ? `${row}\x1b[0m` : row);
+			row = " ".repeat(indent) + [...style.values()].join("");
+			rowWidth = indent;
 		}
-		for (const { segment } of graphemeSegmenter.segment(part)) {
-			const segmentWidth = visibleWidth(segment);
-			if (rowWidth > 0 && rowWidth + segmentWidth > width) {
-				rows.push(style.size > 0 ? `${row}\x1b[0m` : row);
-				row = " ".repeat(indent) + [...style.values()].join("");
-				rowWidth = indent;
-			}
-			row += segment;
-			rowWidth += segmentWidth;
+		// A word highlight can place an escape inside a visible grapheme.
+		let sourceEnd = sourceStart + segment.length;
+		while (!escape.done && escape.value.index! < sourceEnd) {
+			const code = escape.value[0];
+			sourceEnd += code.length;
+			if (code.endsWith("m")) updateWrapStyle(style, code);
+			escape = escapes.next();
 		}
+		row += text.slice(sourceStart, sourceEnd);
+		rowWidth += segmentWidth;
+		sourceStart = sourceEnd;
 	}
-	rows.push(row);
+	rows.push(row + text.slice(sourceStart));
 	return rows;
 }
 
