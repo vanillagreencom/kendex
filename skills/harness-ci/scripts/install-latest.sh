@@ -33,14 +33,18 @@ if [ "$#" -gt 0 ]; then
   fail invalid-arguments "install-latest.sh takes no arguments but --help, got: $*"
 fi
 repo=vanillagreencom/kendex
+# Bound server-supplied Retry-After delays and the last attempt separately.
+# https://curl.se/docs/manpage.html#--retry-max-time
+curl_args=(-fsSL --retry 2 --retry-delay 1 --retry-max-time 15 --max-time 10)
 # Only the supplied read-only workflow token authorizes API reads. GH_TOKEN
 # may hold an app credential and must not reach any download or installer.
-github_api() { # repository-relative API path
-  local args=(-fsSL)
+github_api() { # repository-relative API path, output file
+  local args=("${curl_args[@]}")
   if [ -n "${GITHUB_TOKEN:-}" ]; then
     args+=(-H "Authorization: Bearer $GITHUB_TOKEN")
   fi
-  env -u GH_TOKEN -u GITHUB_TOKEN curl "${args[@]}" "https://api.github.com/repos/$repo/$1"
+  # curl can discard a partial body before retrying only with a file output.
+  env -u GH_TOKEN -u GITHUB_TOKEN curl "${args[@]}" "https://api.github.com/repos/$repo/$1" -o "$2"
 }
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ||
   fail checkout-read 'Could not find the trusted installer checkout.'
@@ -52,21 +56,23 @@ checkout="${checkout%/.agents}"
   fail caller-library 'The required harness-ci path library is unavailable.'
 . "$skills_dir/harness-ci/scripts/lib/change-class.sh"
 caller="$checkout/$HARNESS_CI_REFRESH_CALLER"
+TMP="$(mktemp -d)" || fail scratch 'Could not create the installer directory.'
+trap 'rm -rf -- "${TMP:?}"' EXIT
 if [ -e "$caller" ]; then
   pin="$(sed -n 's|^    uses: vanillagreencom/kendex/\.github/workflows/refresh-consumer\.yml@\(v[0-9][0-9]*\)$|\1|p' "$caller")" ||
     fail caller-read 'Could not read the trusted refresh caller.'
   [[ $pin =~ ^v[0-9]+$ ]] ||
     fail caller-ref 'The refresh caller must name one major tag.'
 else
-  release="$(github_api releases/latest)" ||
+  github_api releases/latest "$TMP/release.json" ||
     fail release-read 'Could not read the latest release.'
-  version="$(jq -er '.tag_name | select(type == "string" and test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' <<<"$release")" ||
+  version="$(jq -er '.tag_name | select(type == "string" and test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' "$TMP/release.json")" ||
     fail release-version 'The latest release has no stable version tag.'
   pin="$version"
 fi
-commit="$(github_api "commits/$pin")" ||
+github_api "commits/$pin" "$TMP/commit.json" ||
   fail commit-read 'Could not resolve the released tag to its commit.'
-sha="$(jq -er '.sha | select(type == "string" and test("^[0-9a-f]{40}$"))' <<<"$commit")" ||
+sha="$(jq -er '.sha | select(type == "string" and test("^[0-9a-f]{40}$"))' "$TMP/commit.json")" ||
   fail commit-sha 'The released tag has no commit SHA.'
 if [ -e "$caller" ]; then
   tags="$(env -u GH_TOKEN -u GITHUB_TOKEN git ls-remote --tags "https://github.com/$repo.git")" ||
@@ -81,11 +87,9 @@ if [ -e "$caller" ]; then
       if (count == 1) print tag; else exit 1 }' <<<"$tags")" ||
     fail release-tags 'The refresh commit must carry exactly one stable tag for its major version.'
 fi
-TMP="$(mktemp -d)" || fail scratch 'Could not create the installer directory.'
-trap 'rm -rf -- "${TMP:?}"' EXIT
 # Save the complete download before execution. A failed transfer must never
 # execute a partial installer or fall back to another version.
-env -u GH_TOKEN -u GITHUB_TOKEN curl -fsSL "https://raw.githubusercontent.com/$repo/$sha/install.sh" -o "$TMP/install.sh" ||
+env -u GH_TOKEN -u GITHUB_TOKEN curl "${curl_args[@]}" "https://raw.githubusercontent.com/$repo/$sha/install.sh" -o "$TMP/install.sh" ||
   fail installer-read 'Could not fetch the installer at the released commit.'
 # install.sh picks a bin directory from PATH. Put the user directory first
 # so CI never needs sudo and both callers know which binary they received.

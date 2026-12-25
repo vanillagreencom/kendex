@@ -46,6 +46,7 @@ run_install_latest() { # SCRIPT RELEASE COMMIT FAIL_AT INSTALL_RC [GITHUB_ASSIGN
   OUT="$(env -i PATH="$TMP/bin:$PATH" HOME="$TMP" \
     CALLS="$TMP/calls" TRANSPORT_LOG="$TMP/transport" INSTALL_LOG="$TMP/install-log" INSTALL_ENV="$TMP/install-env" \
     GITHUB_PATH="$TMP/github-path" RELEASE="$release" COMMIT="$commit" TAGS="$tags" FAIL_AT="$fail_at" INSTALL_RC="$install_rc" \
+    REAL_CURL="${real_curl:-}" RETRY_SITE="${retry_site:-}" HTTP_STATUS="${retry_status:-}" HTTP_FAILURES="${retry_failures:-}" \
     ${token_env[@]+"${token_env[@]}"} bash "$checkout/.agents/skills/$entry/scripts/install-latest.sh" \
     ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"} 2>&1)" || RC=$?
 }
@@ -85,39 +86,47 @@ https://raw.githubusercontent.com/vanillagreencom/kendex/$sha/install.sh||unset|
 }
 
 mkdir -p "$TMP/bin"
+cat >"$TMP/install-body" <<'INSTALL'
+printf '%s\n' "$*" >"$INSTALL_LOG"
+printf '%s|%s\n' "${GITHUB_TOKEN-unset}" "${GH_TOKEN-unset}" >"$INSTALL_ENV"
+exit "$INSTALL_RC"
+INSTALL
 cat >"$TMP/bin/curl" <<'CURL'
 #!/usr/bin/env bash
 set -euo pipefail
 url= header= output=
+native_args=("$@")
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    -fsSL) shift ;;
+    -fsSL|--retry-all-errors) shift ;;
+    --retry|--retry-delay|--retry-max-time|--max-time) shift 2 ;;
     -H) header="$2"; shift 2 ;;
     -o) output="$2"; shift 2 ;;
-    https://*) url="$1"; shift ;;
+    https://*) [ -z "$url" ] || exit 2; url="$1"; shift ;;
     *) exit 2 ;;
   esac
 done
 printf '%s\n' "$url" >>"$CALLS"
 printf '%s|%s|%s|%s\n' "$url" "$header" "${GITHUB_TOKEN-unset}" "${GH_TOKEN-unset}" >>"$TRANSPORT_LOG"
 case "$url" in
-  */releases/latest)
-    printf '%s\n' "$RELEASE"
-    [ "$FAIL_AT" != release ] || exit 22 ;;
-  */commits/*)
-    printf '%s\n' "$COMMIT"
-    [ "$FAIL_AT" != commit ] || exit 22 ;;
+  */releases/latest) site=release; body="$RELEASE" ;;
+  */commits/*) site=commit; body="$COMMIT" ;;
   */install.sh)
     [ -n "$output" ]
-    cat >"$output" <<'INSTALL'
-printf '%s\n' "$*" >"$INSTALL_LOG"
-printf '%s|%s\n' "${GITHUB_TOKEN-unset}" "${GH_TOKEN-unset}" >"$INSTALL_ENV"
-exit "$INSTALL_RC"
-INSTALL
-    [ "$FAIL_AT" != installer ] || exit 22
+    site=installer
+    body="$(cat "$HOME/install-body")"
     ;;
   *) exit 2 ;;
 esac
+if [ "$site" = "$RETRY_SITE" ]; then
+  exec python3 "$HOME/curl-http.py" "$url" "$body" "${native_args[@]}"
+fi
+if [ -n "$output" ]; then
+  printf '%s\n' "$body" >"$output"
+else
+  printf '%s\n' "$body"
+fi
+[ "$FAIL_AT" != "$site" ] || exit 22
 CURL
 chmod +x "$TMP/bin/curl"
 cat >"$TMP/bin/git" <<'GIT'
@@ -131,6 +140,90 @@ printf '%b\n' "$TAGS"
 GIT
 chmod +x "$TMP/bin/git"
 installer="$HARNESS_DIR/scripts/install-latest.sh"
+
+# Send actual HTTP responses to curl. The wrapper replaces only the selected
+# request's URL and keeps its flags and all existing transport records.
+cat >"$TMP/curl-http.py" <<'PY'
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import os
+from pathlib import Path
+import subprocess
+import sys
+from threading import Thread
+
+url, body, *curl_args = sys.argv[1:]
+requests = Path.home() / "requests"
+status = int(os.environ["HTTP_STATUS"])
+failures = int(os.environ["HTTP_FAILURES"])
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        attempts = len(requests.read_text().splitlines())
+        with requests.open("a") as log:
+            log.write(f"{self.path}\n")
+        if failures < 0 or attempts < failures:
+            self.send_error(status)
+        else:
+            payload = body.encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    def log_message(self, *_):
+        pass
+
+
+with HTTPServer(("127.0.0.1", 0), Handler) as server:
+    local_url = f"http://127.0.0.1:{server.server_port}/fixture"
+    worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+    worker.start()
+    try:
+        args = [local_url if arg == url else arg for arg in curl_args]
+        result = subprocess.run([os.environ["REAL_CURL"], *args], timeout=30)
+    finally:
+        server.shutdown()
+        worker.join()
+sys.exit(result.returncode)
+PY
+
+retry_rows() {
+  local real_curl retry_site retry_status retry_failures requests expected key
+  local sha=0123456789abcdef0123456789abcdef01234567
+  real_curl="$(command -v curl)" || { bad 'retry fixture needs curl'; return; }
+  for retry_site in release commit installer; do
+    while IFS='|' read -r retry_status retry_failures expected; do
+      : >"$TMP/requests"
+      run_install_latest "$installer" '{"tag_name":"v7.8.9"}' "{\"sha\":\"$sha\"}" '' 0 \
+        GITHUB_TOKEN=fixture-read-token GH_TOKEN=fixture-app-token
+      requests="$(wc -l <"$TMP/requests")"
+      if [ "$retry_failures" = 1 ]; then
+        key="kendex-install: version=v7.8.9 commit=$sha"
+        if [ "$RC" = 0 ] && [ "$requests" -eq "$expected" ] && grep -qxF -- "$key" <<<"$OUT" &&
+            install_latest_matches v7.8.9 "$sha" 'Authorization: Bearer fixture-read-token'; then
+          ok "$retry_site recovers from HTTP $retry_status on request $expected"
+        else
+          bad "$retry_site recovery (exit=$RC requests=$requests)" "$OUT"
+        fi
+      else
+        key="kendex-install: cause=$retry_site-read"
+        if [ "$RC" = 1 ] && [ "$requests" -eq "$expected" ] && grep -qxF -- "$key" <<<"$OUT" &&
+            [ ! -e "$TMP/install-log" ] && [ ! -s "$TMP/github-path" ]; then
+          ok "$retry_site refuses HTTP $retry_status after $expected request(s)"
+        else
+          bad "$retry_site HTTP $retry_status refusal (exit=$RC requests=$requests)" "$OUT"
+        fi
+      fi
+    done <<'RETRY_CASES'
+503|1|2
+503|-1|3
+401|-1|1
+404|-1|1
+RETRY_CASES
+  done
+}
+
 # The CLI catalog test supplies a real package installation. Reuse the
 # transport assertion against that payload without copying its dependencies.
 if [ "${1:-}" = --installed ]; then
@@ -157,6 +250,7 @@ if [ "${1:-}" = --installed ]; then
   exit
 fi
 [ "$#" = 0 ] || exit 2
+retry_rows
 while IFS='|' read -r name release commit fail_at install_rc expected key github_env gh_env authorization pin tags selected; do
   run_install_latest "$installer" "$release" "$commit" "$fail_at" "$install_rc" "$github_env" "$gh_env" "$pin" "$tags"
   if [ "$RC" = "$expected" ] && grep -qF -- "$key" <<<"$OUT"; then
@@ -353,7 +447,7 @@ done <<'TOKEN_CONTROLS'
 missing API authorization|GITHUB_TOKEN=fixture-read-token|GH_TOKEN=fixture-app-token|Authorization: Bearer fixture-read-token|^  if .*GITHUB_TOKEN|s/; then/ \&\& false; then/
 empty token sends authorization|GITHUB_TOKEN=|||^  if .*GITHUB_TOKEN|s/-n /-z /
 app token authorizes API reads|GITHUB_TOKEN=fixture-read-token|GH_TOKEN=fixture-app-token|Authorization: Bearer fixture-read-token|^    args\+=|s/\$GITHUB_TOKEN/\$GH_TOKEN/
-authorization reaches raw download|GITHUB_TOKEN=fixture-read-token|GH_TOKEN=fixture-app-token|Authorization: Bearer fixture-read-token|^env .* curl .*raw.githubusercontent|s/curl -fsSL /curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" /
+authorization reaches raw download|GITHUB_TOKEN=fixture-read-token|GH_TOKEN=fixture-app-token|Authorization: Bearer fixture-read-token|^env .* curl .*raw.githubusercontent|s/curl /curl -H "Authorization: Bearer $GITHUB_TOKEN" /
 credentials reach raw download|GITHUB_TOKEN=fixture-read-token|GH_TOKEN=fixture-app-token|Authorization: Bearer fixture-read-token|^env .* curl .*raw.githubusercontent|s/env -u GH_TOKEN -u GITHUB_TOKEN /env /
 workflow token reaches installer|GITHUB_TOKEN=fixture-read-token|GH_TOKEN=fixture-app-token|Authorization: Bearer fixture-read-token|^env .* sh |s/-u GITHUB_TOKEN //
 app token reaches installer|GITHUB_TOKEN=fixture-read-token|GH_TOKEN=fixture-app-token|Authorization: Bearer fixture-read-token|^env .* sh |s/-u GH_TOKEN //
