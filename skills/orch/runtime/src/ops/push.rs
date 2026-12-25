@@ -20,7 +20,7 @@
 use agent_runtime::record::{self, Document, Locking};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -39,6 +39,7 @@ use crate::mailbox::{
 use crate::policy::{Stage, Stages};
 use crate::settings::{self, Settings};
 use crate::state::{self, Record};
+use crate::validate::Gate;
 use crate::validate::files::{self, RunFile};
 use agent_runtime::journal::Env;
 
@@ -1365,6 +1366,7 @@ fn check_branch_pull(
     worktree: &Path,
     send: &SharedSend,
     pull: &BranchPull,
+    queue_proof_applies: impl FnOnce() -> Result<bool>,
 ) -> Result<bool> {
     let number = pull.number.to_string();
     let refused = |cause: &str| refuse("push-pr-binding", &[("pr", &number), ("cause", cause)]);
@@ -1431,6 +1433,9 @@ fn check_branch_pull(
             return Err(refused("push-destination-mismatch"));
         }
     }
+    if !queue_proof_applies()? {
+        return Ok(true);
+    }
     crate::validate::pull_unarmed(&gh, repo, pull.number.get())
         .map_err(|cause| final_pull_unread(&cause))
 }
@@ -1438,6 +1443,12 @@ fn check_branch_pull(
 fn active_attempt(doc: &Document) -> Option<&Value> {
     doc.get("push_attempt")
         .filter(|attempt| attempt["state"] == "attempted")
+}
+
+fn branch_recovery(attempt: &Value) -> bool {
+    attempt["preserve"] == true
+        || attempt["intermediate"] == true
+        || (attempt["mode"] == "checkpoint" && attempt.get("round").is_none())
 }
 
 /// A record resolved for other arguments would have another item's commits
@@ -3678,6 +3689,10 @@ fn final_pull_unread(cause: &str) -> Error {
     refuse("final-head-pr-unread", &[("cause", cause)])
 }
 
+fn final_target_unread(cause: &str) -> Error {
+    refuse("final-publication-target-unread", &[("cause", cause)])
+}
+
 pub(crate) fn fetch_object(
     settings: &Settings,
     checkout: &Path,
@@ -3708,14 +3723,22 @@ pub(crate) fn fetch_object(
 }
 
 fn publication_forge(settings: &Settings, common: &Path) -> Result<bool> {
-    let resolver = crate::repo::resolver(&settings.roots.project);
+    let installed = crate::repo::resolver(common);
+    let resolver = if installed
+        .try_exists()
+        .map_err(|cause| final_target_unread(&cause.to_string()))?
+    {
+        installed
+    } else {
+        // Use the GitHub library the configured worktree transport loads.
+        settings
+            .worktree_cli
+            .with_file_name("../../github/scripts/lib/gh-repo.sh")
+    };
     match crate::repo::forge_origin(&resolver, common) {
         Ok(origin) => Ok(origin.starts_with("github.com/")),
         Err(crate::repo::Unread::Unresolved) => Ok(false),
-        Err(cause) => Err(refuse(
-            "final-publication-target-unread",
-            &[("cause", &cause.to_string())],
-        )),
+        Err(cause) => Err(final_target_unread(&cause.to_string())),
     }
 }
 
@@ -3731,9 +3754,11 @@ fn worker_base(
     (worktree, common): (&Path, &Path),
     number: Option<u64>,
     checked_pull: Option<Option<crate::validate::PublicationPull>>,
+    unread_base: impl Fn(&str) -> Error,
+    local_only: bool,
 ) -> Result<WorkerBase> {
-    let unread = |cause: &str| refuse("final-publication-target-unread", &[("cause", cause)]);
-    let hosted = judgement.delivery != crate::settings::Delivery::PushBase
+    let hosted = !local_only
+        && judgement.delivery != crate::settings::Delivery::PushBase
         && (settings.private_env || judgement.declares_gate())
         && publication_forge(settings, common)?;
     let pull = match checked_pull {
@@ -3748,18 +3773,18 @@ fn worker_base(
     };
     let reference = || {
         crate::repo::publication_base(&settings.roots.project, common)
-            .map_err(|cause| unread(&cause.to_string()))
+            .map_err(|cause| unread_base(&cause.to_string()))
     };
     if hosted {
         let branch = match &pull {
             Some(pull) => pull.base_ref_name.clone(),
             None => reference()?
                 .strip_prefix("refs/remotes/origin/")
-                .ok_or_else(|| unread("origin target missing"))?
+                .ok_or_else(|| unread_base("origin target missing"))?
                 .to_owned(),
         };
         let live = crate::validate::live_target(settings, common, branch)?;
-        fetch_object(settings, common, &live.tip).map_err(|cause| unread(&cause))?;
+        fetch_object(settings, common, &live.tip).map_err(|cause| final_target_unread(&cause))?;
         return Ok(WorkerBase {
             tip: live.tip.clone(),
             live: Some(live),
@@ -3775,7 +3800,7 @@ fn worker_base(
             &format!("{}^{{commit}}", reference()?),
         ],
     )
-    .map_err(|cause| unread(&cause))?;
+    .map_err(|cause| unread_base(&cause))?;
     Ok(WorkerBase {
         tip,
         live: None,
@@ -3790,7 +3815,7 @@ enum PublicationPolicy {
 }
 
 fn publication_policy(
-    settings: &Settings,
+    gate: Gate,
     worktree: &Path,
     judgement: &crate::validate::Judgement,
     base: &WorkerBase,
@@ -3798,18 +3823,9 @@ fn publication_policy(
     ordinary_gate: bool,
     env: &Env,
 ) -> Result<PublicationPolicy> {
-    use crate::validate::Gate;
     let head = &judgement.commit;
-    let gate = judgement.gate(settings, worktree, &base.tip)?;
     if gate == Gate::Conflict {
-        return Err(refuse(
-            "selector-worker-unproved",
-            &[
-                ("issue", item),
-                ("cause", "declaration-conflict"),
-                ("head", head),
-            ],
-        ));
+        return Err(declaration_conflict(item, head));
     }
     if gate == Gate::Held
         && let Some(target) = &base.live
@@ -3828,6 +3844,17 @@ fn publication_policy(
         return Ok(PublicationPolicy::Ordinary);
     }
     Ok(PublicationPolicy::Open)
+}
+
+fn declaration_conflict(item: &str, head: &str) -> Error {
+    refuse(
+        "selector-worker-unproved",
+        &[
+            ("issue", item),
+            ("cause", "declaration-conflict"),
+            ("head", head),
+        ],
+    )
 }
 
 fn publication_tree(worktree: &Path, head: &str) -> Result<String> {
@@ -3950,6 +3977,9 @@ fn worker_candidate(
             Ok(None)
         }
     };
+    if manual_conflict && !judgement.declares_gate() {
+        return open_gate();
+    }
     let unproved = |fields: &[(&str, &str)]| {
         refuse(
             "selector-worker-unproved",
@@ -3966,24 +3996,37 @@ fn worker_candidate(
             ("publisher-root", &common.display().to_string()),
         ])
     };
-    if publisher_is_candidate && judgement.declares_gate() {
-        return Err(publisher_refusal());
-    }
-    let target = worker_base(settings, judgement, (worktree, &common), number, None)?;
+    let target = worker_base(
+        settings,
+        judgement,
+        (worktree, &common),
+        number,
+        None,
+        |cause| unread(format!("publication-base: {cause}")),
+        publisher_is_candidate && !manual_conflict,
+    )?;
     let tip = target.tip.clone();
     let stages = record
         .map(|doc| validate::stages(path, doc))
         .transpose()?
         .unwrap_or_default();
-    let policy = publication_policy(
-        settings,
-        &common,
-        judgement,
-        &target,
-        (item, record, &stages),
-        !manual_conflict,
-        env,
-    )?;
+    let gate = judgement.gate(settings, worktree, &tip)?;
+    if publisher_is_candidate && !manual_conflict && gate != Gate::Open {
+        return Err(publisher_refusal());
+    }
+    let policy = if gate == Gate::Conflict {
+        PublicationPolicy::Ordinary
+    } else {
+        publication_policy(
+            gate,
+            &common,
+            judgement,
+            &target,
+            (item, record, &stages),
+            !manual_conflict,
+            env,
+        )?
+    };
     let conflict_publication = || {
         target.live.as_ref().map(|live| WorkerPublication {
             args: args.to_vec(),
@@ -3991,7 +4034,10 @@ fn worker_candidate(
             target: Some(live.branch.clone()),
         })
     };
-    if matches!(policy, PublicationPolicy::Open) {
+    // The pinned conflict proof already judged the candidate outside the queue gate.
+    if matches!(policy, PublicationPolicy::Open)
+        || (manual_conflict && !matches!(policy, PublicationPolicy::Queue(_)))
+    {
         return if manual_conflict && !queue_only {
             Ok(conflict_publication())
         } else {
@@ -4059,6 +4105,9 @@ fn worker_candidate(
             ("base", &tip),
         ]));
     }
+    if gate == Gate::Conflict {
+        return Err(declaration_conflict(item, candidate));
+    }
     require_ordinary_proof(
         item,
         &judgement.declaration,
@@ -4067,9 +4116,6 @@ fn worker_candidate(
         send_proof_need(item, worktree, Some(doc))?,
         (candidate, &publication_tree(worktree, candidate)?, &base),
     )?;
-    if manual_conflict {
-        return Ok(conflict_publication());
-    }
     Ok(publication(
         "--publish-candidate",
         base,
@@ -4355,8 +4401,8 @@ pub fn run(
     if r.publishes() {
         not_read_only(state::item_of(path).unwrap_or_default(), &git_dir)?;
     }
-    if r.publishes() || matches!(r, RecordPush::Retry { .. }) {
-        return record::locked(&lock, Locking::FLOCK, || {
+    let reply = if r.publishes() || matches!(r, RecordPush::Retry { .. }) {
+        record::locked(&lock, Locking::FLOCK, || {
             let mut reply = run(env, None)?;
             // A pinned queue transport can observe another advance before
             // it records a send. Refresh its policy and proof once under
@@ -4378,9 +4424,31 @@ pub fn run(
                 return Ok(retried);
             }
             Ok(reply)
-        });
+        })
+    } else {
+        run(env, None)
+    }?;
+    if let Some(push) = reply
+        .push
+        .as_ref()
+        .filter(|push| push.status == PushStatus::Failed)
+    {
+        let mut stderr = std::io::stderr().lock();
+        let diagnostic = push
+            .stderr
+            .lines()
+            .find(|line| line.starts_with("orch-runtime: "));
+        if let Some(line) = diagnostic {
+            let _ = writeln!(stderr, "{line}");
+        } else {
+            let _ = writeln!(
+                stderr,
+                "orch-runtime: push-transport-refused cause=worktree-exit exit={}",
+                reply.exit
+            );
+        }
     }
-    run(env, None)
+    Ok(reply)
 }
 
 #[allow(
@@ -4512,10 +4580,12 @@ fn run_resolved(
             (&worktree, &worktree_roots.common),
             pr_number.map(NonZeroU64::get),
             pr_number.map(|_| pull),
+            final_target_unread,
+            false,
         )?;
         reply.validation = Some(
             match publication_policy(
-                settings,
+                judgement.gate(settings, &worktree_roots.common, &base.tip)?,
                 &worktree_roots.common,
                 &judgement,
                 &base,
@@ -4571,14 +4641,45 @@ fn run_resolved(
         if !preserve {
             check_shared(settings, &worktree, &item, send, env)?;
         }
-        let numbered_unarmed = pull
+        let numbered_allows_unproved = pull
             .as_ref()
-            .map(|pull| check_branch_pull(settings, &worktree, send, pull))
+            .map(|pull| {
+                check_branch_pull(settings, &worktree, send, pull, || {
+                    let judgement =
+                        crate::validate::publication_judgement(settings, &worktree, &send.head)?;
+                    if !judgement.declares_gate() {
+                        return Ok(false);
+                    }
+                    let base = worker_base(
+                        settings,
+                        &judgement,
+                        (&worktree, &worktree_roots.common),
+                        Some(pull.number.get()),
+                        None,
+                        final_target_unread,
+                        false,
+                    )?;
+                    Ok(matches!(
+                        publication_policy(
+                            judgement.gate(settings, &worktree_roots.common, &base.tip)?,
+                            &worktree_roots.common,
+                            &judgement,
+                            &base,
+                            (&item, None, &[]),
+                            false,
+                            env,
+                        )?,
+                        PublicationPolicy::Queue(_)
+                    ))
+                })
+            })
             .transpose()?;
         let number = pull.as_ref().map(|pull| pull.number.get());
         if matches!(send.transport, PublicationTransport::Branch)
             && let Some(attempt) = attempt.filter(|a| a.get("round").is_none())
-            && (number.is_some() || publication_forge(settings, &worktree_roots.common)?)
+            && (number.is_some()
+                || ((attempt["final_target"].is_string() || branch_recovery(attempt))
+                    && publication_forge(settings, &worktree_roots.common)?))
         {
             let target = attempt["final_target"].as_str();
             let pull = if number.is_none() || target.is_some() {
@@ -4612,8 +4713,8 @@ fn run_resolved(
                 .transpose()?;
             // A confirmed unarmed PR relies on the proof judged before transport.
             if let Some(pr) = number.or(pr)
-                && !match numbered_unarmed {
-                    Some(unarmed) => unarmed,
+                && !match numbered_allows_unproved {
+                    Some(allows) => allows,
                     None => crate::validate::publication_pull_unarmed(
                         settings,
                         &worktree_roots.common,
@@ -4648,9 +4749,11 @@ fn run_resolved(
                     (&worktree, &worktree_roots.common),
                     number,
                     Some(pull),
+                    final_target_unread,
+                    false,
                 )?;
                 let PublicationPolicy::Queue(context) = publication_policy(
-                    settings,
+                    judgement.gate(settings, &worktree_roots.common, &base.tip)?,
                     &worktree_roots.common,
                     &judgement,
                     &base,
@@ -5318,8 +5421,7 @@ fn run_resolved(
         None,
         locking,
     )?;
-    let recovery =
-        preserve || intermediate || matches!(r, RecordPush::Checkpoint { round: None, .. });
+    let recovery = branch_recovery(&attempt);
     let cwd = if recovery || pr_number.is_some() || target.is_some() {
         common
     } else {
@@ -5330,9 +5432,7 @@ fn run_resolved(
     let shared_check = (|| {
         let required = pr_number.is_some()
             || target.is_some()
-            || (checkpoint.is_none()
-                && matches!(r, RecordPush::Branch { .. } | RecordPush::Checkpoint { .. })
-                && publication_forge(settings, common)?);
+            || (recovery && publication_forge(settings, common)?);
         if preserve && !required {
             return Ok(false);
         }
