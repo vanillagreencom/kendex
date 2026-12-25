@@ -1607,14 +1607,22 @@ pub(crate) fn publication_pull_unarmed(
     worktree: &Path,
     number: u64,
 ) -> std::result::Result<bool, String> {
-    use crate::verify::wire::Nullable;
     let mut log = String::new();
     let gh = ladder_gh(settings, worktree, &mut log).ok_or(log)?;
     let origin =
         crate::repo::forge_origin(&crate::repo::resolver(&settings.roots.project), worktree)
             .map_err(|error| error.to_string())?;
     let (_, repo) = origin.split_once('/').ok_or("invalid repository")?;
-    let pull = crate::verify::park_pull(&gh, repo, number)?;
+    pull_unarmed(&gh, repo, number)
+}
+
+pub(crate) fn pull_unarmed(
+    gh: &Gh<'_>,
+    repo: &str,
+    number: u64,
+) -> std::result::Result<bool, String> {
+    use crate::verify::wire::Nullable;
+    let pull = crate::verify::park_pull(gh, repo, number)?;
     Ok(matches!(pull.auto_merge_request, Nullable::Null)
         && matches!(pull.merge_queue_entry, Nullable::Null)
         && !pull.is_in_merge_queue)

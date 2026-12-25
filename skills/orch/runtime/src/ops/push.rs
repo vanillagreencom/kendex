@@ -1365,7 +1365,7 @@ fn check_branch_pull(
     worktree: &Path,
     send: &SharedSend,
     pull: &BranchPull,
-) -> Result<()> {
+) -> Result<bool> {
     let number = pull.number.to_string();
     let refused = |cause: &str| refuse("push-pr-binding", &[("pr", &number), ("cause", cause)]);
     if pull.worktree != worktree {
@@ -1431,7 +1431,8 @@ fn check_branch_pull(
             return Err(refused("push-destination-mismatch"));
         }
     }
-    Ok(())
+    crate::validate::pull_unarmed(&gh, repo, pull.number.get())
+        .map_err(|cause| final_pull_unread(&cause))
 }
 
 fn active_attempt(doc: &Document) -> Option<&Value> {
@@ -3921,7 +3922,7 @@ fn queue_only_ineligible(item: &str) -> Error {
 /// A gated publication sends the exact head authorized by a local proof or
 /// a live queue deferral. A local proof requires the current base in the
 /// candidate. A queue deferral requires the same branch delta and a clean
-/// merge onto the policy's fetched tip, checked again by transport.
+/// merge onto the policy's fetched tip.
 ///
 /// The proof is read from the item's controller-owned record, never from a
 /// run directory the worker can write, by this publisher's executable, in
@@ -4075,24 +4076,6 @@ fn worker_candidate(
         None,
         target.live.map(|live| live.branch),
     ))
-}
-
-fn send_ordinary_proof(
-    item: &str,
-    worktree: &Path,
-    record: Option<&Document>,
-    judgement: &crate::validate::Judgement,
-    target: &WorkerBase,
-    stages: &[state::Stage],
-) -> Result<()> {
-    require_ordinary_head(
-        item,
-        judgement,
-        worktree,
-        target,
-        stages,
-        send_proof_need(item, worktree, record)?,
-    )
 }
 
 fn send_proof_need(item: &str, worktree: &Path, record: Option<&Document>) -> Result<proof::Need> {
@@ -4588,21 +4571,18 @@ fn run_resolved(
         if !preserve {
             check_shared(settings, &worktree, &item, send, env)?;
         }
-        if let Some(pull) = &pull {
-            check_branch_pull(settings, &worktree, send, pull)?;
-        }
+        let numbered_unarmed = pull
+            .as_ref()
+            .map(|pull| check_branch_pull(settings, &worktree, send, pull))
+            .transpose()?;
         let number = pull.as_ref().map(|pull| pull.number.get());
-        let target = attempt.and_then(|a| a["final_target"].as_str());
-        let intermediate = attempt.is_some_and(|a| a["intermediate"] == true);
-        let recovery = matches!(send.transport, PublicationTransport::Branch)
-            && attempt.is_some_and(|a| {
-                preserve || intermediate || (a["mode"] == "checkpoint" && a.get("round").is_none())
-            });
-        if target.is_some() || (recovery && publication_forge(settings, &worktree_roots.common)?) {
-            let judgement =
-                crate::validate::publication_judgement(settings, &worktree, &send.head)?;
-            if target.is_some() || settings.private_env || judgement.declares_gate() {
-                let pull = crate::validate::publication_pull(
+        if matches!(send.transport, PublicationTransport::Branch)
+            && let Some(attempt) = attempt.filter(|a| a.get("round").is_none())
+            && (number.is_some() || publication_forge(settings, &worktree_roots.common)?)
+        {
+            let target = attempt["final_target"].as_str();
+            let pull = if number.is_none() || target.is_some() {
+                crate::validate::publication_pull(
                     settings,
                     if number.is_some() {
                         &settings.roots.common
@@ -4611,21 +4591,52 @@ fn run_resolved(
                     },
                     number,
                 )
-                .map_err(|cause| final_pull_unread(&cause))?;
-                let armed_pr = if recovery && let Some(pull) = &pull {
-                    let number = pull
-                        .number
-                        .ok_or_else(|| final_pull_unread("pull-request-number-missing"))?;
-                    (!crate::validate::publication_pull_unarmed(
+                .map_err(|cause| final_pull_unread(&cause))?
+            } else {
+                None
+            };
+            if let (Some(target), Some(pull)) = (target, &pull)
+                && pull.base_ref_name != target
+            {
+                return Err(refuse(
+                    "final-publication-target-moved",
+                    &[("target", target)],
+                ));
+            }
+            let pr = pull
+                .as_ref()
+                .map(|pull| {
+                    pull.number
+                        .ok_or_else(|| final_pull_unread("pull-request-number-missing"))
+                })
+                .transpose()?;
+            // A confirmed unarmed PR relies on the proof judged before transport.
+            if let Some(pr) = number.or(pr)
+                && !match numbered_unarmed {
+                    Some(unarmed) => unarmed,
+                    None => crate::validate::publication_pull_unarmed(
                         settings,
                         &worktree_roots.common,
-                        number,
+                        pr,
                     )
-                    .map_err(|cause| final_pull_unread(&cause))?)
-                    .then_some(number)
-                } else {
-                    None
+                    .map_err(|cause| final_pull_unread(&cause))?,
+                }
+            {
+                let refused = || {
+                    refuse(
+                        "selector-worker-unproved",
+                        &[
+                            ("cause", "pr-armed-or-queued"),
+                            ("pr", &pr.to_string()),
+                            ("head", &send.head),
+                        ],
+                    )
                 };
+                if attempt["intermediate"] == true || attempt.get("queue_validation").is_none() {
+                    return Err(refused());
+                }
+                let judgement =
+                    crate::validate::publication_judgement(settings, &worktree, &send.head)?;
                 let stages = record
                     .as_ref()
                     .map(|doc| validate::stages(path, doc))
@@ -4638,76 +4649,20 @@ fn run_resolved(
                     number,
                     Some(pull),
                 )?;
-                if let Some(target) = target
-                    && base.live.as_ref().map(|live| live.branch.as_str()) != Some(target)
-                {
-                    return Err(refuse(
-                        "final-publication-target-moved",
-                        &[("target", target)],
-                    ));
-                }
-                let ordinary_gate = target.is_some()
-                    && (attempt.is_some_and(|attempt| attempt.get("queue_validation").is_some())
-                        || conflict_marker(&worktree, &item)?.is_none());
-                let policy = publication_policy(
+                let PublicationPolicy::Queue(context) = publication_policy(
                     settings,
                     &worktree_roots.common,
                     &judgement,
                     &base,
                     (&item, record.as_ref(), &stages),
-                    ordinary_gate,
+                    false,
                     env,
-                )?;
-                let ordinary = || {
-                    send_ordinary_proof(
-                        &item,
-                        &worktree,
-                        record.as_ref(),
-                        &judgement,
-                        &base,
-                        &stages,
-                    )
+                )?
+                else {
+                    return Err(refused());
                 };
-                let result = match policy {
-                    PublicationPolicy::Queue(context) if armed_pr.is_some() => {
-                        require_final_proof(&item, &judgement, &base, &stages, &context).map(|_| ())
-                    }
-                    PublicationPolicy::Queue(context) if target.is_some() => {
-                        if !intermediate {
-                            require_final_proof(&item, &judgement, &base, &stages, &context)
-                                .map(|_| ())
-                        } else if intermediate_queue_run(
-                            &judgement,
-                            &base,
-                            &worktree_roots.common,
-                            &stages,
-                            &context,
-                        )?
-                        .is_none()
-                        {
-                            ordinary()
-                        } else {
-                            Ok(())
-                        }
-                    }
-                    PublicationPolicy::Ordinary => ordinary(),
-                    PublicationPolicy::Queue(_) | PublicationPolicy::Open => Ok(()),
-                };
-                if let Err(error) = result {
-                    if let Some(pr) = armed_pr
-                        && error.key() == "selector-worker-unproved"
-                    {
-                        return Err(refuse(
-                            "selector-worker-unproved",
-                            &[
-                                ("cause", "pr-armed-or-queued"),
-                                ("pr", &pr.to_string()),
-                                ("head", &send.head),
-                            ],
-                        ));
-                    }
-                    return Err(error);
-                }
+                require_final_proof(&item, &judgement, &base, &stages, &context)
+                    .map_err(|_| refused())?;
             }
         }
         reply.head = Some(send.head.clone());
@@ -5055,28 +5010,6 @@ fn run_resolved(
         }
         _ => None,
     };
-    let worker = match r {
-        RecordPush::Branch {
-            args,
-            preserve: false,
-            ..
-        } => worker_candidate(
-            path,
-            settings,
-            &judgement,
-            &item,
-            &worktree,
-            record.as_ref(),
-            (args, queue_only),
-            (
-                pr_number.map(NonZeroU64::get),
-                intermediate,
-                marker.is_some(),
-            ),
-            env,
-        )?,
-        _ => None,
-    };
     let conflict = match r {
         RecordPush::Branch { args, .. } if let Some(marker) = &marker => {
             if queue_only {
@@ -5129,6 +5062,28 @@ fn run_resolved(
         RecordPush::Checkpoint { round: None, .. } if marker.is_some() => {
             return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
         }
+        _ => None,
+    };
+    let worker = match r {
+        RecordPush::Branch {
+            args,
+            preserve: false,
+            ..
+        } => worker_candidate(
+            path,
+            settings,
+            &judgement,
+            &item,
+            &worktree,
+            record.as_ref(),
+            (args, queue_only),
+            (
+                pr_number.map(NonZeroU64::get),
+                intermediate,
+                marker.is_some(),
+            ),
+            env,
+        )?,
         _ => None,
     };
     if pinned.is_some() && worker.is_none() {
@@ -5375,7 +5330,9 @@ fn run_resolved(
     let shared_check = (|| {
         let required = pr_number.is_some()
             || target.is_some()
-            || (recovery && publication_forge(settings, common)?);
+            || (checkpoint.is_none()
+                && matches!(r, RecordPush::Branch { .. } | RecordPush::Checkpoint { .. })
+                && publication_forge(settings, common)?);
         if preserve && !required {
             return Ok(false);
         }

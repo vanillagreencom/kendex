@@ -587,6 +587,11 @@ case "$*" in
   'api user --include --jq .login')
     [ "$FIXTURE_PRIVATE_CREDENTIAL" = false ] || [ "${GH_TOKEN:-}" = fixture-publisher-token ] || exit 4
     printf 'HTTP/2 200 OK\n\nfixture\n'; exit 0 ;;
+  'api graphql '*)
+    [ "$GH_HOST" = "$FIXTURE_HOST" ] || exit 4
+    [ "$FIXTURE_PRIVATE_CREDENTIAL" = false ] || [ "${GH_TOKEN:-}" = fixture-publisher-token ] || exit 4
+    exec jq -c '{data:{repository:{pullRequest:{state:"OPEN",headRefOid:.head.sha,headRefName:.head.ref,
+      autoMergeRequest:null,mergeStateStatus:"CLEAN",isInMergeQueue:false,mergeQueueEntry:null}}}}' "$root/pull.json" ;;
 esac
 [ "$*" = "api --hostname $FIXTURE_HOST repos/o/r/pulls/42" ] && [ "$GH_HOST" = "$FIXTURE_HOST" ] || exit 4
 [ "$FIXTURE_PRIVATE_CREDENTIAL" = false ] || [ "${GH_TOKEN:-}" = fixture-publisher-token ] || exit 4
@@ -1120,6 +1125,10 @@ restored.rs"
             repo.record(json!({}));
             let original = commit(&repo.wt, "conflict.rs", "worker\n", "worker change");
             result(&repo.push("branch"));
+            let hosted = !selector.is_empty();
+            if hosted {
+                queue_origin(&repo);
+            }
             let base = repo.advance("conflict.rs");
             result(
                 &repo.op(json!({"op":"record-push", "mode":"check-live-round",
@@ -1144,26 +1153,10 @@ restored.rs"
             fs::write(repo.wt.join("tmp/restack-conflict-KEN-1"), "conflict\n").unwrap();
 
             let replies = repo.root.join("gh.json");
-            let rules = json!({
-                "repo view": {"text": "o/r\n"},
-                "pr view --json": {"body": {"state": "OPEN", "baseRefName": "main"}},
-                "repos/o/r/rules/branches/main?per_page=100&page=1": {"body": [
-                    {"type": "merge_queue"},
-                    {"type": "required_status_checks",
-                     "parameters": {"required_status_checks": [{"context": "CI"}]}},
-                ]},
-                "repos/o/r/branches/main": {"body": {
-                    "commit": {"sha": base, "commit": {"committer": null}},
-                    "protected": false,
-                    "protection": {"required_status_checks": {"contexts": [], "checks": []}},
-                }},
-            });
+            let rules = queue_rules(&original, &base);
             fs::write(&replies, rules.to_string()).unwrap();
             let gh_log = repo.root.join("gh.log");
-            let path = tool_path(&[
-                &support::fixtures().join("validate-gh"),
-                &repo.root.join("bin"),
-            ]);
+            let path = queue_tool_path(&repo);
             let env = [
                 ("PATH", path.as_str()),
                 ("GH_FAKE_REPLIES", replies.to_str().unwrap()),
@@ -1237,6 +1230,7 @@ restored.rs"
                 repo.op_env(
                     &repo.item,
                     &json!({"op":"record-push", "mode":"branch", "worktree":repo.wt,
+                        "intermediate":hosted,
                         "args":["--publish-candidate",head,base]}),
                     &env,
                 )
@@ -1280,6 +1274,13 @@ restored.rs"
             fs::write(&replies, rules.to_string()).unwrap();
 
             let sent = result(&publish(&base));
+            if hosted {
+                assert!(
+                    fs::read_to_string(&gh_log)
+                        .unwrap()
+                        .contains("isInMergeQueue")
+                );
+            }
             assert!(run.status.success(), "{output}\n{}", stderr(&run));
             assert!(!repo.wt.join("tmp/local-check-ran").exists());
             assert!(
@@ -1758,6 +1759,18 @@ exec '{worktree}' "$@"
         assert!(native_git.status.success());
         let native_git = agent_runtime::host::stdout_text(&native_git);
         let bin = repo.root.join("bin");
+        repo.link_agents();
+        let replies = repo.root.join("gh.json");
+        let gh_log = repo.root.join("gh.log");
+        fs::write(
+            &replies,
+            json!({"pr view --json": {
+                "exit": 1, "stderr": "no pull requests found for branch \"ken-1\"",
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let path = queue_tool_path(&repo);
         write_executable(
             &bin.join("git"),
             format!(
@@ -1797,6 +1810,9 @@ esac
                 "KEN-1",
                 &json!({"op":"record-push","mode":"branch","worktree":repo.wt}),
                 &[
+                    ("PATH", path.as_str()),
+                    ("GH_FAKE_REPLIES", replies.to_str().unwrap()),
+                    ("GH_FAKE_LOG", gh_log.to_str().unwrap()),
                     ("LANE_MAIL_CLI", fixture.to_str().unwrap()),
                     ("KENDEX_GITHUB_GIT_HTTPS_FALLBACK", "never"),
                 ],
@@ -3047,6 +3063,10 @@ fi
             let arm = result(&fixture.arm_check());
             assert_eq!(arm["validation"]["status"], "passed");
             assert_eq!(arm["head"], fixture.head);
+            let mut rules = queue_rules_at(&fixture.head, &tip, target);
+            rules["graphql number=1 cursor="]["body"]["data"]["repository"]["pullRequest"]["autoMergeRequest"] =
+                json!({"enabledAt": "2026-12-25T17:00:00Z"});
+            fs::write(&fixture.replies, rules.to_string()).unwrap();
             let sent = result(&fixture.send(false));
             assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
             assert_eq!(sent["validation"]["required_ci"], "pending");
@@ -3186,9 +3206,18 @@ fi
         fs::write(&fixture.replies, rules.to_string()).unwrap();
         let held = refusal(&fixture.arm_check());
         assert!(held.contains("cause=unproved"), "{held}");
-        git(
+        let recovery = commit(
             &fixture.repo.wt,
-            &["commit", "--allow-empty", "-qm", "recovery candidate"],
+            "recovery.rs",
+            "pub fn recover() {}\n",
+            "recovery candidate",
+        );
+        assert_ne!(
+            git(
+                &fixture.repo.wt,
+                &["rev-parse", &format!("{recovery}^{{tree}}")]
+            ),
+            fixture.tree
         );
         for recovery in [
             json!({"op":"record-push", "mode":"branch", "preserve":true, "worktree":fixture.repo.wt}),
