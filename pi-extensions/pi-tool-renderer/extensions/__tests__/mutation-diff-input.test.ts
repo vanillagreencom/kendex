@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import * as agent from "@earendil-works/pi-coding-agent";
 
+import { stripAnsi } from "../tool-renderer/ansi.js";
 import { attachDiffDetails, MAX_DIFF_INPUT_BYTES, readDiffSnapshot, textSnapshot } from "../tool-renderer/diff.js";
 import { createEditRenderers, createWriteRenderers } from "../tool-renderer/tools.js";
 import { useWorld } from "./helpers/world.js";
@@ -85,7 +86,7 @@ for (const [name, before, content] of [
 		expect(result.details).toMatchObject({ kendexDiffSkipped: "over 700 KB", kendexDiffWasNewFile: false });
 		expect(result.details.kendexDiff).toBeUndefined();
 		const row = rendered(tool.renderResult(result, { expanded: false, isPartial: false }, theme, { args, cwd, isError: false }));
-		expect(row).toContain("Write big.txt");
+		expect(stripAnsi(row)).toContain("Write big.txt");
 		expect(row).toContain("diff skipped: over 700 KB");
 	});
 }
@@ -109,7 +110,7 @@ for (const [name, size, expected] of [
 		expect(pending).not.toContain("preview");
 		expect(pending).not.toContain("diff skipped");
 		await redraw;
-		expect(rendered(tool.renderCall(args, theme, context))).toContain(expected);
+		expect(stripAnsi(rendered(tool.renderCall(args, theme, context)))).toContain(expected);
 
 		tool.renderCall(args, theme, { ...context, isPartial: false });
 		expect(context.state.kendexWriteSnapshot).toBeUndefined();
