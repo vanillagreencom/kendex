@@ -1,5 +1,5 @@
 //! The catalog validation entry and its text protocol.
-use super::{StartRequest, files, run};
+use super::{StartPurpose, StartRequest, files, run};
 use crate::error::{Error, Result};
 use crate::settings::{self, Settings};
 use crate::state::ValidateMode;
@@ -24,6 +24,8 @@ A run has no time limit: its executor ends it as stalled only after the start's 
 
 An admitted --run-id uses the runtime's declaration and base to resolve the mode. An ad-hoc start defaults to full. An ad-hoc start, one with no --run-id and no --reproduce, refuses queue-only-unadmitted route=--run-id before it records a run, whatever --validate-mode it names, where required merge-group CI covers the change, the CI target matches the classified landing and publication targets, and the classifier confirms queue-only policy there: the merge queue's run is the proof, and the round's admitted --run-id start defers to it (a clean restack starts --run-id ID --validate-mode ci --base origin/BASE, with no --restack). A docs-only snapshot keeps its route. Every start but --reproduce and a docs-only snapshot asks whether required CI takes the change, at an open pull request's base or, before one opens, the resolved base branch; ORCH_PR_ORDER is no input. Range and ci requests require --base; full ignores a carried base with a notice. --reproduce forces fresh local work without CI admission or selector preview. --restack is a ci request for a clean restack. Add --restack-conflict to validate a restack after conflict resolution. See the Conflict resolution section in merge-pr-restack.md for local validation and handback.
 
+Use --final-head HEAD with --run-id ID, --validate-mode ci and --base COMPARISON to run the declared selector locally for an exact clean commit and its whole-branch comparison. Use --final-target and --final-pr from the publication refusal when present. Final execution requires a covered, non-docs-only comparison on a live queue-only target with the declared CI check required for merge_group. Other changes use the ordinary admitted route. An ordinary queue deferral leaves proof to required CI and cannot satisfy the final-head check.
+
 --resolve-mode with --base can execute the configured validate.selection_cmd for a preview and build repository tools before any validation run is recorded. With no selector configured, there is no selector command to run. Without --base, --resolve-mode reports the declared mode (range or full) without resolving a base or running the selector. The orch-runtime wrapper can build a missing matching runtime before it handles either form.
 
 When preparing a prescribed cold-cache acceptance run, skip a separate mode probe with --base in the acceptance target. If the declaration alone suffices, read it directly or use an already-built matching runtime to run --resolve-mode without --base. Set up the approved caches and start measurement and accounting before any invocation that can build in the acceptance target. Include runtime bootstrap and tool builds in the single validation launch's measurement or handle them as the approved protocol specifies.
@@ -45,6 +47,15 @@ pub struct Args {
     pub run_dir: Option<PathBuf>,
     #[arg(long)]
     pub run_id: Option<String>,
+    /// Execute the whole-branch selector for this admitted publication head.
+    #[arg(long, requires_all = ["run_id", "base", "validate_mode"], conflicts_with_all = ["reproduce", "restack", "host"])]
+    pub final_head: Option<String>,
+    /// The publication target branch reported by the proof refusal.
+    #[arg(long, requires = "final_head")]
+    pub final_target: Option<String>,
+    /// The numbered pull request named by the proof refusal.
+    #[arg(long, requires = "final_head", value_parser=clap::value_parser!(u64).range(1..))]
+    pub final_pr: Option<u64>,
     #[arg(long)]
     pub wait: bool,
     #[arg(long)]
@@ -201,6 +212,18 @@ fn arguments(args: &Args) -> Result<()> {
     };
     if let Some(option) = unused {
         return Err(files::unread_value("option-unused", "cause", option));
+    }
+    if let Some(head) = &args.final_head {
+        if args.validate_mode.as_deref() != Some("ci") {
+            return Err(files::unread_value(
+                "required",
+                "cause",
+                "--validate-mode ci",
+            ));
+        }
+        if !super::full_object_id(head) {
+            return Err(files::unread_value("invalid-final-head", "head", head));
+        }
     }
     if args.release_host && !args.stop {
         return Err(files::unread_value(
@@ -489,7 +512,16 @@ fn entry(
         let started = super::start_on(
             &settings,
             &req,
-            Some(&worktree),
+            (
+                Some(&worktree),
+                args.final_head
+                    .as_deref()
+                    .map_or(StartPurpose::Round, |head| StartPurpose::FinalPublication {
+                        head,
+                        target: args.final_target.as_deref(),
+                        pr: args.final_pr,
+                    }),
+            ),
             host.as_deref(),
             env,
             locking,

@@ -25,8 +25,7 @@ use crate::ops::{
 };
 use crate::settings::Settings;
 use crate::state::{self, CloseKind, CloseMail, FleetState, Lane, LaneStatus};
-use crate::verify::Answer;
-use crate::verify::wire::{Nullable, ParkPull, ParkPullAnswer};
+use crate::verify::wire::{Nullable, ParkPull};
 use crate::watch::hosted::{
     self, Answer as HostAnswer, Asked, Capabilities, CloseOutProof, HostOwnership, HostStopped,
     PaneKind, ParkKind, ParkWorktree, SandboxProof, Status, StopKind, WorktreeHead,
@@ -3314,28 +3313,7 @@ impl Close<'_> {
                 &[("pr", &pr), ("repo", repo), ("cause", cause)],
             )
         };
-        let (owner, name) = repo.split_once('/').ok_or_else(|| failed("repo-shape"))?;
-        let query = "query=query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { state headRefOid headRefName autoMergeRequest { enabledAt } mergeStateStatus isInMergeQueue mergeQueueEntry { position } } } }";
-        let owner = format!("owner={owner}");
-        let name = format!("name={name}");
-        let number = format!("number={pr}");
-        let args = [
-            "api", "graphql", "-f", query, "-F", &owner, "-F", &name, "-F", &number,
-        ];
-        let stdout = match gh.run("park-pull", &args, None) {
-            Ok(Answer::Printed { stdout, .. }) => stdout,
-            Ok(Answer::Failed(failed_call)) => return Err(failed(&failed_call.detail())),
-            Err(unrun) => return Err(failed(&unrun.detail())),
-        };
-        let answer: ParkPullAnswer =
-            serde_json::from_slice(&stdout).map_err(|_| failed("payload-unparsed"))?;
-        match answer.data.repository {
-            Nullable::Present(repository) => match repository.pull_request {
-                Nullable::Present(pull) => Ok(pull),
-                Nullable::Absent | Nullable::Null => Err(failed("pr-absent")),
-            },
-            Nullable::Absent | Nullable::Null => Err(failed("repo-absent")),
-        }
+        crate::verify::park_pull(gh, repo, number).map_err(|cause| failed(&cause))
     }
 
     /// The branch the item's own workflow state recorded, for a queue park

@@ -87,7 +87,7 @@ Bind the candidate before reading its validation:
 SUBMIT_CANDIDATE_HEAD="$(git -C "[WORKTREE_PATH]" rev-parse HEAD)" || exit 1
 ```
 
-**Confirmed queue publication.** When [Refresh validation after a push](#refresh-validation-after-a-push) supplies a matched queue deferral for `SUBMIT_CANDIDATE_HEAD`, set `SUBMIT_VALIDATE_MODE=ci` and bind `[RUN_DIR]` to `result.validation.run_dir`. Go directly to the `SUBMIT_HEAD` binding. Apply § 5 and the merge gates to the confirmed head.
+**Confirmed queue publication.** When [Refresh validation after a push](#refresh-validation-after-a-push) supplies the admitted run for `SUBMIT_CANDIDATE_HEAD`, set `SUBMIT_VALIDATE_MODE=ci` and bind `[RUN_DIR]` to `result.validation.run_dir`. Go directly to the `SUBMIT_HEAD` binding. Apply § 5 and the merge gates to the confirmed head.
 
 **Accepted dev round.** Read an accepted dev round's receipt through the runtime's acceptance check. Add `--expect-items-from-round` for a fix round:
 
@@ -100,7 +100,7 @@ Check only the receipt at the returned `path` with `orch-runtime dev-return --te
 - A valid `ci` receipt for the current commit accepts the completed local edits, with required CI pending after publication.
   - Start no `DEV_VALIDATE_CMD` for it.
   - After publication, § 5 and § 5.1 read the pull request's required CI.
-  - Where the change is queue-only, that run proves no head. The merge-group run the receipt's record names by `ci-event=merge_group` proves it ([merge-pr.md § 5](merge-pr.md#5-execute-the-merge)).
+  - For a queue-only change, take [publication.md § Final head proof](../references/publication.md#final-head-proof) at publication and merge. The merge-group run the receipt names by `ci-event=merge_group` supplies the hosted gate.
 - A failing dev validation artifact blocks submission. Report it and start no validation run.
 - Never re-run a dev `no-verdict` result for the current commit.
   - With `validate_mode` `ci`, it goes on with required CI pending after publication, as a `ci` receipt does.
@@ -183,7 +183,7 @@ SUBMIT_HEAD="$SUBMIT_CANDIDATE_HEAD"
 
 After a confirmed push by this workflow or a workflow it invoked, compare the worktree's HEAD with `SUBMIT_HEAD`. If it changed, run § 1.1 through the accepted head and mode binding, then resume the calling step.
 
-Supply the queue deferral to § 1.1 only from the matched confirmation for this item and worktree. Require all of the following.
+Supply the admitted queue validation run to § 1.1 only from the matched confirmation for this item and worktree. [Final head proof](../references/publication.md#final-head-proof) determines whether the send requires a local pass or can rely on a deferral. The hosted result can be pending in either case. Require all of the following.
 
 - `result.attempt.commit` matches the current HEAD. `result.attempt.ref` and `result.attempt.repositories` match the intended branch ref and effective push destinations.
 - `result.validation.required_ci` is `pending`, `result.validation.head` matches the confirmed commit and `result.validation.run_dir` names the admitted run.
@@ -302,7 +302,7 @@ Record whether `autoMergeRequest` is set. Keep an existing pull request's number
 - After § 6.1 confirms every merge gate, an armed standalone submit enters [merge-pr.md](merge-pr.md) from its entry point.
 - An armed managed submit returns that recorded decision with its final result, and the caller's merge stage owns the lifecycle.
 
-1. **Push.** For a quick change accepted in [micro.md § 2](micro.md#2-edit-and-commit), apply [publication.md § Before pushing a revised head](../references/publication.md#before-pushing-a-revised-head) with `[STATE_KEY]` set to `[ISSUE_ID]` and `[STOP_DIR]` set to `[WORKTREE_PATH]/tmp`. From the scratch checkout, bind `[COMMIT]` to the full SHA from `git rev-parse --verify HEAD` and push it to the directive's branch:
+1. **Push.** For a quick change accepted in [micro.md § 2](micro.md#2-edit-and-commit), apply [publication.md § Before pushing a revised head](../references/publication.md#before-pushing-a-revised-head) with `[STATE_KEY]` set to `[ISSUE_ID]` and `[STOP_DIR]` set to `[WORKTREE_PATH]/tmp`. From the scratch checkout, bind `[COMMIT]` to the full SHA from `git rev-parse --verify HEAD`. Take the quick-change check of [publication.md § Final head proof](../references/publication.md#final-head-proof) for `[COMMIT]`, then push it to the directive's branch:
 
    ```bash
    .agents/skills/github/scripts/git-https-auth push --no-follow-tags --recurse-submodules=no origin "[COMMIT]:refs/heads/[BRANCH]"
@@ -319,7 +319,7 @@ Record whether `autoMergeRequest` is set. Keep an existing pull request's number
 
    Before the following push request, apply [publication.md § Before pushing a revised head](../references/publication.md#before-pushing-a-revised-head), including after a triage fix. Bind `[STATE_KEY]` to `[ISSUE_ID]` and `[STOP_DIR]` to `[WORKTREE_PATH]/tmp`.
 
-   Write `[WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]", "args": ["--set-upstream"]}`, then run it from `[PUBLISHER_ROOT]` with the publisher's runtime:
+   Write `[WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]", "args": ["--set-upstream"]}`. While `pr_order` is `open-first` or `push-first`, add `"intermediate": true` for the first review push. Run the request from `[PUBLISHER_ROOT]` with the publisher's runtime:
 
    ```bash
    (cd -- "[PUBLISHER_ROOT]" &&
@@ -331,7 +331,7 @@ Record whether `autoMergeRequest` is set. Keep an existing pull request's number
    - A merge-queue base takes the rule of `worktree push --help` § Merge-queue base.
    - Route the exit and match the confirmed publication as [merge-pr-restack.md](merge-pr-restack.md) step 3 does. The reply's `push` carries the worktree skill's own exit and output. Retain the matched reply for the validation refresh. Advance PR order, refresh proof and use the published head only after `result.attempt` confirms the commit, branch ref and destination this submit needs.
 
-   A `worktree-push-base-conflict` or `worktree-push-candidate-base-conflict` refusal in that output, or a `selector-worker-unproved` refusal with `cause=base-behind`, pushed and rebased nothing; the guarded restack is its one rebase. Run [merge-pr-restack.md](merge-pr-restack.md) steps 1-3, then continue here. Where the pull request read before the push answered `no_pr`, start at step 2: no pull request exists for step 1 to read or unarm. A red validation run there hands back instead.
+   A `worktree-push-base-conflict` or `worktree-push-candidate-base-conflict` refusal in that output, or a `selector-worker-unproved` refusal with `cause=base-behind`, pushed and rebased nothing; the guarded restack is its one rebase. Run [merge-pr-restack.md](merge-pr-restack.md) steps 1-3, carrying `intermediate: true` only if this submit request named it. Then continue here. Where the pull request read before the push answered `no_pr`, start at step 2: no pull request exists for step 1 to read or unarm. A red validation run there hands back instead.
 
    After the push or restack succeeds, apply [Refresh validation after a push](#refresh-validation-after-a-push) when this invocation ran § 1.1. A caller taking steps 1-4 alone carries its own validation.
 
@@ -428,7 +428,7 @@ Record whether `autoMergeRequest` is set. Keep an existing pull request's number
       git -C "[WORKTREE_PATH]" rev-parse HEAD
       ```
 
-   4. Before arming a head whose `SUBMIT_VALIDATE_MODE` is `ci`, run [Live CI coverage](#live-ci-coverage) with `SUBMIT_CI_BASE` empty. It must prove that the PR is open at the head § 1.1 accepted and its current base still requires the declared CI. A mismatch in the prepared head calls for § 1.1 on that head. A failed coverage read takes the refused-arm route below, including confirmation that an earlier arm was removed. Arm only after coverage passes:
+   4. Before arming a head whose `SUBMIT_VALIDATE_MODE` is `ci`, run [Live CI coverage](#live-ci-coverage) with `SUBMIT_CI_BASE` empty. It must prove that the PR is open at the head § 1.1 accepted and its current base still requires the declared CI. A mismatch in the prepared head calls for § 1.1 on that head. A failed coverage read takes the refused-arm route below, including confirmation that an earlier arm was removed. After any required coverage check, take [publication.md § Final head proof](../references/publication.md#final-head-proof) for `[HEAD_SHA]`, with `[STATE_KEY]` set to `[ISSUE_ID]`. A moved head returns to § 1.1. An unresolved proof unarms through [Unarm at a stop](merge-pr-restack.md#unarm-at-a-stop) and stops this submit with the refusal. On success, arm that head:
 
       ```bash
       env -u GH_REPO -u GITHUB_REPOSITORY .agents/skills/github/scripts/github.sh -C "[WORKTREE_PATH]" pr-merge [PR_NUMBER] --auto --expected-head [HEAD_SHA]
@@ -455,7 +455,7 @@ Once the pull request exists, this run is a continuing action. Before you enter 
 
 A fix round requests validation against its stamped round base. When a fix restores a source file to its landing-base contents and leaves a documentation-only landing diff, the documentation selector receives only the documentation paths. A local fix result can publish the exact tree when its comparison is on the ancestry from the current landing base to the candidate and earlier admitted results prove the comparison tree back to the landing base. A fix that defers to required merge-group CI previews the whole branch comparison. The queue-only route in [merge-pr-restack.md](merge-pr-restack.md) step 3 governs reuse of a deferral across comparisons.
 
-Run this round after a branch publication refuses `selector-worker-unproved` with `cause=unproved`. Bind the refusal's `head=` as `[PUBLISH_HEAD]` and its `base=` as `[PUBLISH_BASE]`, and keep the refused request.
+Run this round after a branch publication or arm check refuses `selector-worker-unproved` with `cause=unproved` or `cause=missing-final-proof` under [publication.md § Final head proof](../references/publication.md#final-head-proof). Bind the refusal's `head=` as `[PUBLISH_HEAD]` and its `base=` as `[PUBLISH_BASE]`, and keep the refused request. For a final proof, bind its `target=` as `[PUBLISH_TARGET]`. For a merge caller, use its `[STATE_KEY]` as `[ISSUE_ID]`. Require the worktree to be clean at `[PUBLISH_HEAD]` before starting a final proof.
 
 The round delegates a dev round, so only a tier that delegates enters it; micro takes [micro.md § Escape](micro.md#escape) instead. Its worker's admission reads the worktree the item's record names.
 
@@ -473,9 +473,11 @@ The round delegates a dev round, so only a tier that delegates enters it; micro 
    .agents/skills/orch/scripts/orch-runtime validate entry --worktree [WORKTREE_PATH] --validate-mode ci --base [PUBLISH_BASE] --run-id [RUN_ID]
    ```
 
-3. The entry runs the selector on the exact tree, reuses an earlier admitted pass of the same selector inputs on it, or leaves the selected suites to required merge-group CI where the queue policy says so. It never asks for the same suite twice.
-4. Close the round through [Round Closure](../references/skill-rules.md#round-closure) and act on its step 6 check's `verdict` through [dev-start.md § 3](dev-start.md#3-accept-the-round). The round begins after a restack's landing, so the landing stands until its push confirms.
-5. Send the refused request again, from the same publisher checkout and with the same runtime as the refused send, while the worktree's HEAD is still `[PUBLISH_HEAD]`. A failed run, a moved HEAD or a second `cause=unproved` refusal holds publication and hands back the run's failure or the refusal.
+   - On `cause=missing-final-proof`, add `--final-head [PUBLISH_HEAD] --final-target [PUBLISH_TARGET]` to the start. If the refusal reports `pr=`, pass its number as `--final-pr [PR_NUMBER]`.
+
+3. A final proof requires a pass under [publication.md § Final head proof](../references/publication.md#final-head-proof). The ordinary round runs the selector, reuses a pass on the same inputs, or defers to required CI under [dev's validation entry contract](../../dev/references/validation.md#validation-entry).
+4. Close the round through [Round Closure](../references/skill-rules.md#round-closure) and act on its step 6 check's `verdict` through [dev-start.md § 3](dev-start.md#3-accept-the-round). If the final start refused `final-publication-target-moved` or `final-publication-comparison-moved`, close the refused round and go to step 5 for fresh bindings. Hand back other failed runs. The round begins after a restack's landing, so the landing stands until its push confirms.
+5. Send the refused request again from the same publisher checkout and runtime while the worktree's HEAD is still `[PUBLISH_HEAD]`. If the repeated request reports `missing-final-proof` for a new target or comparison at the same head, take this round once on the new inputs. A moved HEAD or an unresolved refusal holds the send or arm and hands back its cause.
 
 ---
 

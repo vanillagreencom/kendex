@@ -408,11 +408,15 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - An emergency merge exists only in a consumer whose ruleset lists the consumer's own overseer GitHub App as a bypass actor. Only that app makes it.
    - A merge group that cannot pass because a CI input read from the default branch broke takes the recovery route in the review-gate skill's `SKILL.md` § 4. Operations.
 
-   **The direct attempt.** Follow [merge-attempt.md § Direct attempt](../references/merge-attempt.md#direct-attempt) for the CI wait on the approved head, its pending bound, the exact-head attempt and its exit routing. Its exit `75` takes [merge-contracts.md § Queue wait](../references/merge-contracts.md#queue-wait).
+   **Final proof publisher.** Set `[PUBLISHER_ROOT]` to `[MAIN_REPO_ROOT]` for both merge attempts below. On a quick-change entry from micro, use its scratch `[WORKTREE_PATH]` as `[PUBLISHER_ROOT]`. A micro caller whose check calls for a worker takes [micro.md § Escape](micro.md#escape) before opening a round.
+
+   **Worktree for final validation.** If the final head check calls for the validation-only publication round and § 4 found no issue worktree, unarm first as [Final head proof](../references/publication.md#final-head-proof) specifies. For a tracked PR with `[ISSUE]` set, run `env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/worktree/scripts/worktree create [ISSUE] --pr [PR_NUMBER]` from `[MAIN_REPO_ROOT]` and bind the resulting checkout as `[WORKTREE_PATH]`. Take the check again with this path. If no exact clean checkout is available, record `validation-proof-missing` by [Stop routes](../references/merge-contracts.md#stop-routes).
+
+   **The direct attempt.** Follow [merge-attempt.md § Direct attempt](../references/merge-attempt.md#direct-attempt) for the CI wait on the approved head, its pending bound, the exact-head attempt and its exit routing. After the wait, immediately before its `pr-merge` call, take [publication.md § Final head proof](../references/publication.md#final-head-proof) for `[PREPARED_HEAD]`. An unresolved proof records `validation-proof-missing` by [Stop routes](../references/merge-contracts.md#stop-routes). A moved head returns to § 3. An attempt's exit `75` takes [merge-contracts.md § Queue wait](../references/merge-contracts.md#queue-wait).
 
    **Record the merge decision.** After each attempt here or in the arm of [submit-pr.md](submit-pr.md) § 2 step 5, apply [merge-attempt.md § Record the merge decision](../references/merge-attempt.md#record-the-merge-decision) before you route its exit.
 
-   **The `--auto` arm** takes only that same head:
+   **The `--auto` arm.** Take the same [Final head proof](../references/publication.md#final-head-proof) check and refusal routes as the direct attempt, immediately before arming `[PREPARED_HEAD]`:
 
    ```bash
    env -u GH_REPO -u GITHUB_REPOSITORY [MAIN_REPO_ROOT]/.agents/skills/github/scripts/github.sh -C [MAIN_REPO_ROOT] pr-merge [PR_NUMBER] --auto --queue --expected-head [PREPARED_HEAD]

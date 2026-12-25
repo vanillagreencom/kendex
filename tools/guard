@@ -306,6 +306,8 @@ finding_text() { # KEY VALUE [CAUSE] — the English for one key, and the whole 
         *) echo "no lane selection was made — tools/ci-job-set's exit status, or paths-unreadable where DEV_VALIDATE_PATHS names no readable file — so every lane ran." ;;
       esac
       ;;
+    merge-group-coverage)
+      echo 'the final scoped run could not establish which checks merge-group CI covers.' ;;
     range-base)
       echo "that --range base names no commit in this repository." ;;
     *)
@@ -472,6 +474,7 @@ case "${1:-}" in
       '--selection: report selection=all|subset without running checks or suites.' \
       '  With DEV_VALIDATE_SCOPED=true it runs the checks and selected suites,' \
       '  then reports selection=subset and scoped=true.' \
+      '  A final-publication merge-group context subtracts the rows CI selects.' \
       '  Emits expected-secs=N only with measured coverage of every selected suite,' \
       '  including a selector-owned 25% margin, rounded up.' \
       'Each lane and suite a run starts opens with validate-step: name=N command=C' \
@@ -573,9 +576,10 @@ note_covers() { # ITEM PATH
 # from the environment before any lane starts, so a suite a lane runs, and any
 # guard that suite runs in turn, never selects its lanes from this diff.
 validate_class="${DEV_VALIDATE_CLASS:-}"
-validate_docs_only="${DEV_VALIDATE_DOCS_ONLY:-false}"
+validate_docs_only="${DEV_VALIDATE_DOCS_ONLY:-}"
 validate_paths="${DEV_VALIDATE_PATHS:-}"
-unset DEV_VALIDATE_CLASS DEV_VALIDATE_DOCS_ONLY DEV_VALIDATE_PATHS
+merge_group_context="${DEV_VALIDATE_MERGE_GROUP_CONTEXT:-}"
+unset DEV_VALIDATE_CLASS DEV_VALIDATE_DOCS_ONLY DEV_VALIDATE_PATHS DEV_VALIDATE_MERGE_GROUP_CONTEXT
 lanes=all
 if [ "$MODE" = full ] && [ -n "$validate_class" ]; then
   if ! selected_paths=$(cat -- "$validate_paths" 2>/dev/null); then
@@ -591,7 +595,7 @@ if [ "$MODE" = full ] && [ -n "$validate_class" ]; then
     # Read the pull-request projection with the local classifier inputs.
     # Event parity compares projections over the same inputs. The hosted
     # merge group can also supply a trusted mixed render proof.
-    selection=$(CHANGE_CLASS="$validate_class" DOCS_ONLY="$validate_docs_only" EVENT=pull_request \
+    selection=$(CHANGE_CLASS="$validate_class" DOCS_ONLY="${validate_docs_only:-false}" EVENT=pull_request \
       CHANGED_PATHS="$selected_paths" GITHUB_OUTPUT="$selection_rows" "$TOOLS_DIR/ci-job-set" 2>&1) ||
       selection_status=$?
     printf '%s\n' "$selection"
@@ -649,6 +653,62 @@ elif [ "$MODE" != default ]; then
     { untracked_touched=""; say touched-set working-tree; }
   touched=$(printf '%s\n%s\n' "$branch_touched" "$tree_touched" | sort -u) ||
     { touched=""; say touched-set merge; }
+fi
+
+final_coverage=false
+covered_scans=false covered_roster=false covered_lint=false covered_tests=false covered_partition_cargo=false
+clippy_same_platform=false
+covered_runtimes=$'\n' covered_suites=$'\n' covered_pi=$'\n'
+if [ "$MODE" = range ] && [ "$scoped_only" -eq 1 ] && [ -n "$merge_group_context" ]; then
+  purpose=$(jq -ers 'select(length == 1) | .[0] | if has("purpose") then .purpose else "ordinary" end' -- "$merge_group_context") ||
+    refuse merge-group-coverage context-unread
+  case "$purpose" in
+    ordinary) ;;
+    final-publication)
+      [ "${DEV_VALIDATE_CI_EVENT:-}" = merge_group ] && [ "${DEV_VALIDATE_CI_ADMISSION:-}" = admitted ] ||
+        refuse merge-group-coverage context-without-admission
+      case "$validate_docs_only" in true | false) ;; *) refuse merge-group-coverage docs-verdict-unread ;; esac
+      [ "$fail" -eq 0 ] && [ -z "$tree_status" ] || refuse merge-group-coverage checkout-not-clean
+      checkout_tree=$(git rev-parse --verify 'HEAD^{tree}') || refuse merge-group-coverage tree-unread
+      context_rows=$(jq -er --arg base "$range_base" --arg tree "$checkout_tree" --arg class "$validate_class" '
+        select(.version == 1 and .base == $base and .tree == $tree and .change_class == $class)
+        | .paths | select(type == "array" and all(.[]; type == "string" and length > 0 and (test("[[:cntrl:]]") | not)))
+        | sort | join("\n")' -- "$merge_group_context") || refuse merge-group-coverage context-mismatch
+      touched_sorted=$(LC_ALL=C sort <<<"${touched#$'\n'}") || refuse merge-group-coverage paths-unread
+      [ "$context_rows" = "$touched_sorted" ] || refuse merge-group-coverage paths-mismatch
+      # The optional render proof changes catalog and a partial core --lib
+      # test scope. Neither is equivalent to a scoped whole-crate test row.
+      coverage=$(CHANGE_CLASS="$validate_class" DOCS_ONLY="$validate_docs_only" CHANGE_BASE="$range_base" \
+        CHANGED_PATHS="$context_rows" EVENT=merge_group SKILL_MARKDOWN_RENDER_PROOF='' \
+        "$TOOLS_DIR/ci-job-set" --guard-coverage) || refuse merge-group-coverage selection-refused
+      coverage_rows=$(jq -ers '
+        def boolean: type == "boolean";
+        def paths: type == "array" and all(.[]; type == "string" and length > 0 and (test("[[:cntrl:]]") | not));
+        select(length == 1) | .[0]
+        | select((.guard_scans | boolean) and (.test_roster | boolean) and (.workspace_lint | boolean)
+            and (.clippy_same_platform | boolean) and (.workspace_tests | boolean) and (.partition_cargo | boolean)
+            and (.runtime_packages | paths) and (.suites | paths) and (.pi | paths))
+        | "guard_scans\t\(.guard_scans)", "test_roster\t\(.test_roster)", "workspace_lint\t\(.workspace_lint)",
+          "clippy_same_platform\t\(.clippy_same_platform)", "workspace_tests\t\(.workspace_tests)", "partition_cargo\t\(.partition_cargo)",
+          (.runtime_packages[] | "runtime\t" + .), (.suites[] | "suite\t" + .), (.pi[] | "pi\t" + .)' <<<"$coverage") ||
+        refuse merge-group-coverage selection-unread
+      while IFS=$'\t' read -r kind value; do
+        case "$kind" in
+          guard_scans) covered_scans=$value ;;
+          test_roster) covered_roster=$value ;;
+          workspace_lint) covered_lint=$value ;;
+          clippy_same_platform) clippy_same_platform=$value ;;
+          workspace_tests) covered_tests=$value ;;
+          partition_cargo) covered_partition_cargo=$value ;;
+          runtime) covered_runtimes+="$value"$'\n' ;;
+          suite) covered_suites+="$value"$'\n' ;;
+          pi) covered_pi+="$value"$'\n' ;;
+        esac
+      done <<<"$coverage_rows"
+      final_coverage=true
+      ;;
+    *) refuse merge-group-coverage purpose-invalid ;;
+  esac
 fi
 release_docs_verdict() ( # committed endpoints only
   local work verdict paths
@@ -1167,7 +1227,7 @@ fi
 # beside the cargo compile; exit 1 is an orphan, exit 2 a scan that could
 # not run, and neither is a pass. One line on purpose: the must-fail control
 # in tools/tests/guard.test.sh removes this lane by deleting it.
-"$TOOLS_DIR/test-roster" || say test-roster "$?"
+[ "$covered_roster" = true ] || "$TOOLS_DIR/test-roster" || say test-roster "$?"
 
 # What the diff-scoped rules below diff against: the range's base, HEAD, or
 # on an unborn branch the index against nothing, so the first commit is
@@ -1235,12 +1295,12 @@ fi
 # Bash 3.2 portability over the skill tree. The roster and the pattern set
 # are the lint's own; exit 1 is a construct, exit 2 a scan that could not
 # run, and neither is a pass.
-"$TOOLS_DIR/bash32-lint" || say bash32-lint "$?"
+[ "$covered_scans" = true ] || "$TOOLS_DIR/bash32-lint" || say bash32-lint "$?"
 
 # Skill and hook-test entry points carry the executable bit in the index,
 # which is what the commit records. The rule is tools/exec-bits'; exit 1 is a
 # file at 100644, exit 2 a scan that could not run, and neither is a pass.
-"$TOOLS_DIR/exec-bits" || say exec-bits "$?"
+[ "$covered_scans" = true ] || "$TOOLS_DIR/exec-bits" || say exec-bits "$?"
 
 # What the scan above reads as text, this one parses with the shell that has
 # to accept it. --full and not the commit chain: the pass needs a real Bash
@@ -1628,7 +1688,7 @@ fi
 # direct coverage. Keep these out of the compiler set and the full run, whose
 # workspace test command already covers every reader.
 runtime_tests=""
-if [ "$MODE" = range ] && [ "$workspace_every" -eq 0 ]; then
+if [ "$MODE" = range ] && [ "$workspace_every" -eq 0 ] && [ "$covered_tests" = false ]; then
   runtime_tests=$(CHANGED="$touched" awk -F '\t' '
     $1 == "manifest" && $2 != "." {
       n = split(ENVIRON["CHANGED"], changed, "\n")
@@ -1639,6 +1699,26 @@ if [ "$MODE" = range ] && [ "$workspace_every" -eq 0 ]; then
     say rust-reads crates
     exit "$fail"
   }
+fi
+
+runtime_format_covered() { # MANIFEST
+  local package=${1#skills/}
+  [[ $covered_runtimes == *$'\n'"${package%%/*}"$'\n'* ]]
+}
+
+if [ "$standalone_rust" -eq 1 ] && [ "$clippy_same_platform" = true ]; then
+  uncovered_manifests=()
+  standalone_rust=0
+  for selection in ${rust_manifests[@]+"${rust_manifests[@]}"}; do
+    case "$selection" in
+      standalone:skills/*/runtime/Cargo.toml)
+        runtime_format_covered "${selection#standalone:}" && continue
+        standalone_rust=1
+        ;;
+    esac
+    uncovered_manifests+=("$selection")
+  done
+  rust_manifests=( ${uncovered_manifests[@]+"${uncovered_manifests[@]}"} )
 fi
 
 cargo_target="${CARGO_TARGET_DIR:-target}"
@@ -1751,7 +1831,7 @@ if [ "$cargo_available" -eq 1 ] && [ "$workspace_rust" -eq 1 ]; then
 
   # Clippy reports compiler errors for the same targets as cargo check, which
   # would build the check metadata again under a different fingerprint.
-  if rust_tool_available clippy cargo; then
+  if { [ "$covered_lint" = false ] || [ "$clippy_same_platform" = false ]; } && rust_tool_available clippy cargo; then
     if [ "$rust_all" -eq 1 ]; then
       step clippy "cargo clippy --workspace"
       # Default native targets retain production and build-script length checks;
@@ -1767,7 +1847,7 @@ if [ "$cargo_available" -eq 1 ] && [ "$workspace_rust" -eq 1 ]; then
       done
     fi
   fi
-  if rust_tool_available fmt cargo; then
+  if [ "$covered_lint" = false ] && rust_tool_available fmt cargo; then
     fmt_out=$(cargo fmt --check 2>&1) || note cargo-fmt workspace
     [ -z "$fmt_out" ] || printf '%s\n' "$fmt_out"
   fi
@@ -1782,15 +1862,19 @@ check_skill_runtimes() (
   runtime_snapshot=""
   if [ "$MODE" = default ]; then prepare_runtime_snapshot || exit "$fail"; fi
   runtime_clippy=0
-  runtime_fmt=0
+  runtime_fmt=""
   rust_tool_available clippy runtime_cargo . && runtime_clippy=1
-  rust_tool_available fmt runtime_cargo . && runtime_fmt=1
   for selection in ${rust_manifests[@]+"${rust_manifests[@]}"}; do
     case "$selection" in standalone:*) manifest=${selection#*:} ;; *) continue ;; esac
     runtime_dir="${manifest%/*}"
     if [ "$runtime_clippy" -eq 1 ]; then
       step clippy "cargo clippy --manifest-path $manifest"
       runtime_cargo "$runtime_dir" clippy --all-targets --locked --manifest-path "$manifest" -- -D warnings || say clippy "$manifest"
+    fi
+    runtime_format_covered "$manifest" && continue
+    if [ -z "$runtime_fmt" ]; then
+      runtime_fmt=0
+      rust_tool_available fmt runtime_cargo . && runtime_fmt=1
     fi
     if [ "$runtime_fmt" -eq 1 ]; then
       fmt_out=$(runtime_cargo "$runtime_dir" fmt --check --manifest-path "$manifest" 2>&1) || say cargo-fmt "$manifest"
@@ -3367,13 +3451,13 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
           unrun missing-tool jq
           continue
         fi
-        if jq -e '.scripts["test:ci"]' "$d/package.json" >/dev/null; then
-          suite_script=test:ci
-        elif jq -e '.scripts.test' "$d/package.json" >/dev/null; then
-          suite_script=test
-        else
+        if ! suite_script=$(jq -ers 'select(length == 1) | (.[0].scripts // {})
+          | if .["test:ci"] then "test:ci" elif .test then "test" else "" end' "$d/package.json"); then
+          [ "$final_coverage" = false ] || refuse merge-group-coverage "pi-manifest-unread path=$d/package.json"
           continue
         fi
+        [ -n "$suite_script" ] || continue
+        [[ $covered_pi != *$'\n'"$d/$suite_script"$'\n'* ]] || continue
         run=$d
         ;;
       *)
@@ -3394,7 +3478,8 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
             if [ "$run" = all ] && [[ $rel != ../* ]]; then continue; fi
             if [ "$scoped_only" -eq 1 ]; then
               # mapped_suites' header states this set and why.
-              if skill_markdown "$f" || [ "$f:$inventory_markdown_only" = .kendex-generated.json:1 ]; then
+              if [ "$final_coverage" = false ] &&
+                { skill_markdown "$f" || [ "$f:$inventory_markdown_only" = .kendex-generated.json:1 ]; }; then
                 if [ -z "$tree_ci" ]; then
                   tree_ci=0
                   merge_group_runs "$d" || tree_ci=$?
@@ -3467,6 +3552,20 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
             note suites "$selected_count/$total_count reason=mapped tree=$d"
             [ -n "$run" ] || continue
           fi
+        fi
+        if [ "$final_coverage" = true ]; then
+          uncovered=""
+          while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            if [[ $covered_suites == *$'\n'"$t"$'\n'* ]]; then
+              # The tools shard runs the shell half only. The macOS CLI
+              # rest leg owns the other half, under its own matrix gate.
+              [ "$t:$covered_partition_cargo" = tools/tests/orch-shard-partition.test.sh:false ] || continue
+            fi
+            uncovered+="$t"$'\n'
+          done <<<"$run"
+          run=$uncovered
+          [ -n "$run" ] || continue
         fi
         preview_suites+="$run"$'\n'
         if [ "$selection_only" -eq 1 ] && [ "$scoped_only" -eq 0 ] && [ -z "$release_version" ]; then continue; fi
@@ -3557,8 +3656,8 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
     direct_run=""
     while IFS= read -r t; do
       [ -f "$t" ] || continue
-      case "$t" in
-        *.test.mjs) direct_run+="$t"$'\n' ;;
+      case "$final_coverage:$t" in
+        *:*.test.mjs | true:tools/tests/orch-shard-partition.test.sh) direct_run+="$t"$'\n' ;;
         *) shell_run+="$t"$'\n' ;;
       esac
     done <<<"$run"
@@ -3568,8 +3667,16 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
       # One assignment, so the signal report sees a complete remainder.
       suite_runs[suite_index]=$shell_run$direct_run
       echo "=== $t"
-      step "$t" "run-all.sh --local --suite $t" "$(suite_expected_secs "$t")"
-      bash "$TOOLS_DIR/../skills/orch/tests/run-all.sh" --local --suite "$t" </dev/null || say suite "$t"
+      if [ "$final_coverage:$t" = true:tools/tests/orch-shard-partition.test.sh ] &&
+        { [ "$covered_partition_cargo" = true ] || [[ $covered_suites == *$'\n'"$t"$'\n'* ]]; }; then
+        partition_arg=--shell-only
+        [ "$covered_partition_cargo" = true ] || partition_arg=--cargo-only
+        step "$t" "bash $t $partition_arg"
+        bash "$t" "$partition_arg" </dev/null || say suite "$t"
+      else
+        step "$t" "run-all.sh --local --suite $t" "$(suite_expected_secs "$t")"
+        bash "$TOOLS_DIR/../skills/orch/tests/run-all.sh" --local --suite "$t" </dev/null || say suite "$t"
+      fi
     done
     suite_runs[suite_index]=$shell_run
     [ -n "$shell_run" ] || continue

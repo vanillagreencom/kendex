@@ -471,10 +471,11 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    ```
 
    Before either push route below, apply [publication.md § Before pushing a revised head](../references/publication.md#before-pushing-a-revised-head). Bind `[STATE_KEY]` to `[ISSUE_ID]` and `[STOP_DIR]` to `[WORKTREE_PATH]/tmp`.
+   Keep a positive arm or queue observation for this PR across triage passes. Use this step's `autoMergeRequest`, any observation [Unarm at a stop](merge-pr-restack.md#unarm-at-a-stop) returns, and any `pr-armed-or-queued` refusal from the publisher.
 
 2. With workflow state `pr_order` reading `open-first-returned` or `push-first-returned`, publish through the branch-publication owner.
    - Bind the main checkout's root as `[MAIN_REPO_ROOT]`, what `.agents/skills/orch/scripts/git-context common-root "[WORKTREE_PATH]"` prints. Run this step's request, step 3's and any retry from `[MAIN_REPO_ROOT]`, with its runtime.
-   - Write `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]", "pr_number": [PR_NUMBER]}` and run it. Apply the exit and recovery routes in [merge-pr-restack.md](merge-pr-restack.md) step 3. Match the confirmed commit, branch ref and destination before replying about the fix.
+   - Write `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "intermediate": true, "worktree": "[WORKTREE_PATH]", "pr_number": [PR_NUMBER]}` and run it. Apply the exit and recovery routes in [merge-pr-restack.md](merge-pr-restack.md) step 3. Match the confirmed commit, branch ref and destination before replying about the fix.
    - [submit-pr.md](submit-pr.md) § 2 step 1 pushes next, so GitHub receives one combined head:
 
    ```bash
@@ -486,7 +487,7 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    - Before § 6.3's `Fixed in` reply or § 8's `fix` entry uses one, resolve it through workflow state's `rebase_map`. Follow the chain until no key matches.
    - A chain that ends in `dropped` puts no SHA in the reply, and puts `dropped:[COMMIT_SHA]` in the entry.
 
-3. With any other `pr_order`, bind the fix commit as `[FIX_HEAD]` and the pull request's head branch as `[PR_BRANCH]`. Confirm the checkout is on `[PR_BRANCH]` at `[FIX_HEAD]`. Write `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","pr_number":[PR_NUMBER],"args":["--no-rebase"]}` to the triage request file from step 2. Run that step's command and any retry with `BOT_REMOTE_NAME=origin`, a caller with no admitted bound included, so the publication owner's gate holds every fix push. Use the same exact-identity checks with origin and `refs/heads/[PR_BRANCH]`.
+3. With any other `pr_order`, bind the fix commit as `[FIX_HEAD]` and the pull request's head branch as `[PR_BRANCH]`. Confirm the checkout is on `[PR_BRANCH]` at `[FIX_HEAD]`. Write `{"op":"record-push","mode":"branch","intermediate":true,"worktree":"[WORKTREE_PATH]","pr_number":[PR_NUMBER],"args":["--no-rebase"]}` to the triage request file from step 2. Run that step's command and any retry with `BOT_REMOTE_NAME=origin`, a caller with no admitted bound included, so the publication owner's gate holds every fix push. Use the same exit and recovery routes and the same exact-identity checks with origin and `refs/heads/[PR_BRANCH]`.
 
    After the push, read the named pull request again:
 
@@ -497,8 +498,8 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    Continue when Git confirms the push, the PR number, URL and head branch match step 1 and its live `headRefOid` equals `[FIX_HEAD]`. Hand back a failed or mismatching read before any `Fixed in` reply.
 
 4. After § 6.3 finds no new thread and §§ 7-8 finish:
-   - an armed standalone triage enters [merge-pr.md](merge-pr.md) at its entry point;
-   - an armed managed triage returns the recorded `autoMergeRequest` with its § 8 result, so the caller's merge stage owns the lifecycle.
+   - a standalone triage that observed an arm or queue entry before a fix push enters [merge-pr.md](merge-pr.md) at its entry point, including after a confirmed unarm or dequeue.
+   - a managed triage carries the pre-push arm or queue observation to § 8.
 
 **The description matches the head.** At the end of a round, the pull request body describes the commits on the head, and names every issue § 6.2 filed this round. Nothing else regenerates it after the first round.
 
@@ -685,5 +686,5 @@ An issue id is not finding text, and stays inline:
 .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-comment-ledger","entry":"issue","id":"[CREATED_ISSUE_ID]","origin":"triage"}'
 ```
 
-- **Managed**: return to the parent workflow's next section, with the recorded `autoMergeRequest` where § 6.1 pushed.
+- **Managed**: return to the parent workflow's next section. Where § 6.1 pushed, include the pre-push `autoMergeRequest`, any armed-or-queued observation and any confirmed unarm or dequeue.
 - **Standalone**: return `.post_pr_stop` when present. Otherwise the triage session is complete.
