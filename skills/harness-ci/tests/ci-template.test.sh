@@ -750,8 +750,8 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 case "$url" in
-  */releases/latest) jq -n --arg tag "$RELEASE_TAG" '{tag_name:$tag}' ;;
-  */commits/"$RELEASE_TAG") printf '{"sha":"0123456789abcdef0123456789abcdef01234567"}\n' ;;
+  */releases/latest) jq -n --arg tag "$RELEASE_TAG" '{tag_name:$tag}' >"${output:-/dev/stdout}" ;;
+  */commits/"$RELEASE_TAG") printf '{"sha":"0123456789abcdef0123456789abcdef01234567"}\n' >"${output:-/dev/stdout}" ;;
   */0123456789abcdef0123456789abcdef01234567/install.sh)
     [ -n "$output" ] || exit 2
     printf 'printf "%%s\\n" "$*" >"$INSTALL_RECORD"\n' >"$output" ;;
