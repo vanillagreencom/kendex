@@ -1599,7 +1599,21 @@ pub(crate) fn publication_pull(
 ) -> std::result::Result<Option<PublicationPull>, String> {
     let mut log = String::new();
     let gh = ladder_gh(settings, worktree, &mut log).ok_or(log)?;
-    pr_view(&checkout_gh(&gh), number)
+    let gh = if number.is_some() {
+        gh.adding_env(vec![
+            ("GH_REPO".into(), publication_origin(settings)?.into()),
+            ("GITHUB_REPOSITORY".into(), "".into()),
+        ])
+    } else {
+        checkout_gh(&gh)
+    };
+    pr_view(&gh, number)
+}
+
+fn publication_origin(settings: &Settings) -> std::result::Result<String, String> {
+    let common = &settings.roots.common;
+    crate::repo::forge_origin(&crate::repo::resolver(common), common)
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) fn publication_pull_unarmed(
@@ -1731,6 +1745,12 @@ fn ladder_gh(settings: &Settings, worktree: &Path, log: &mut String) -> Option<G
     )
 }
 
+enum CiRepository {
+    Checkout,
+    MatchingOrigin,
+    NumberedOrigin,
+}
+
 /// The base's required contexts, merge queue rule and observed tip from
 /// `verify::required_contexts`; `None` where the read gave no answer, its
 /// cause in the log.
@@ -1739,27 +1759,39 @@ fn required_contexts_under(
     worktree: &Path,
     gh: &Gh<'_>,
     base: &str,
-    bind_origin: bool,
+    repository: CiRepository,
     log: &mut String,
 ) -> Option<(Vec<String>, bool, String)> {
-    let resolver = crate::repo::resolver(&settings.roots.project);
-    let repo = match crate::repo::of(&resolver, worktree) {
-        Ok(repo) => repo,
-        Err(unread) => {
-            log.push_str(&format!("repo-unresolved {unread}\n"));
+    let repo = if matches!(repository, CiRepository::NumberedOrigin) {
+        let origin = publication_origin(settings)
+            .map_err(|unread| {
+                log.push_str(&format!("repo-unresolved {unread}\n"));
+            })
+            .ok()?;
+        let Some(repo) = origin.strip_prefix("github.com/") else {
+            log.push_str("publication-origin-not-github-com\n");
+            return None;
+        };
+        repo.to_owned()
+    } else {
+        let resolver = crate::repo::resolver(&settings.roots.project);
+        let repo = crate::repo::of(&resolver, worktree)
+            .map_err(|unread| {
+                log.push_str(&format!("repo-unresolved {unread}\n"));
+            })
+            .ok()?;
+        if matches!(repository, CiRepository::MatchingOrigin)
+            && !crate::repo::forge_origin(&resolver, worktree).is_ok_and(|origin| {
+                origin
+                    .strip_prefix("github.com/")
+                    .is_some_and(|slug| slug.eq_ignore_ascii_case(&repo))
+            })
+        {
+            log.push_str("publication-origin-mismatch\n");
             return None;
         }
+        repo
     };
-    if bind_origin
-        && !crate::repo::forge_origin(&resolver, worktree).is_ok_and(|origin| {
-            origin
-                .strip_prefix("github.com/")
-                .is_some_and(|slug| slug.eq_ignore_ascii_case(&repo))
-        })
-    {
-        log.push_str("publication-origin-mismatch\n");
-        return None;
-    }
     match crate::verify::required_contexts(gh, &repo, base) {
         Ok(read) => Some(read),
         Err(unread) => {
@@ -1924,7 +1956,8 @@ fn ci_admission(
             return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved));
         }
     };
-    let Some(target) = read_ci_target(settings, worktree, &gh, base, false, log) else {
+    let Some(target) = read_ci_target(settings, worktree, &gh, base, CiRepository::Checkout, log)
+    else {
         return Ok(CiAdmission::Fallback(CiFallback::RulesUnread));
     };
     let base = target.branch.as_str();
@@ -2009,11 +2042,20 @@ pub(crate) fn live_target(
     settings: &Settings,
     checkout: &Path,
     branch: String,
+    numbered: bool,
 ) -> Result<LiveTarget> {
     let mut log = String::new();
     let gh = ladder_gh(settings, checkout, &mut log)
         .ok_or_else(|| files::unreadable("final-publication-target", log.trim()))?;
-    read_ci_target(settings, checkout, &gh, branch, true, &mut log)
+    let (gh, repository) = if numbered {
+        (
+            gh.adding_env(vec![("GH_HOST".into(), "github.com".into())]),
+            CiRepository::NumberedOrigin,
+        )
+    } else {
+        (gh, CiRepository::MatchingOrigin)
+    };
+    read_ci_target(settings, checkout, &gh, branch, repository, &mut log)
         .ok_or_else(|| files::unreadable("final-publication-target", log.trim()))
 }
 
@@ -2022,11 +2064,11 @@ fn read_ci_target(
     checkout: &Path,
     gh: &Gh<'_>,
     branch: String,
-    bind_origin: bool,
+    repository: CiRepository,
     log: &mut String,
 ) -> Option<LiveTarget> {
     let (contexts, queue, tip) =
-        required_contexts_under(settings, checkout, gh, &branch, bind_origin, log)?;
+        required_contexts_under(settings, checkout, gh, &branch, repository, log)?;
     Some(LiveTarget {
         branch,
         tip,
@@ -2406,7 +2448,7 @@ fn settle(
                 &branch,
             ));
         }
-        let target = live_target(settings, &roots.common, branch)?;
+        let target = live_target(settings, &roots.common, branch, pr.is_some())?;
         crate::ops::push::fetch_object(settings, &roots.common, &target.tip)
             .map_err(|cause| files::unreadable("final-publication-target", cause))?;
         if settings.validate.selection_cmd.is_none() {

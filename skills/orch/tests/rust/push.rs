@@ -2890,6 +2890,106 @@ fi
             )
         }
 
+        fn numbered_transport(&self) -> String {
+            let forge = "https://github.com/o/r.git";
+            let origin = self.repo.root.join("origin.git");
+            git(
+                &self.repo.main,
+                &[
+                    "push",
+                    "-q",
+                    "origin",
+                    &format!("{}:refs/heads/ken-1", self.base),
+                ],
+            );
+            git(
+                &self.repo.main,
+                &[
+                    "config",
+                    "--unset",
+                    &format!("url.{}.insteadOf", origin.display()),
+                ],
+            );
+            let tools = self.repo.root.join("numbered-tools");
+            fs::create_dir_all(&tools).unwrap();
+            let native_git = program("sh")
+                .args(["-c", "command -v git"])
+                .output()
+                .unwrap();
+            assert!(native_git.status.success());
+            let native_git = agent_runtime::host::stdout_text(&native_git);
+            // Leave the advertised URL visible to the destination check.
+            write_executable(
+                &tools.join("git"),
+                format!(
+                    r#"#!/bin/sh
+for arg; do
+  case "$arg" in
+    fetch|ls-remote|push) exec '{native_git}' -c 'url.{origin}.insteadOf={forge}' "$@" ;;
+    get-url) break ;;
+  esac
+done
+exec '{native_git}' "$@"
+"#,
+                    origin = origin.display()
+                ),
+            );
+            // GH_REPO overrides the saved default for a numbered PR lookup.
+            // https://cli.github.com/manual/gh_help_environment
+            // https://cli.github.com/manual/gh_repo_set-default
+            write_executable(
+                &tools.join("gh"),
+                format!(
+                    r#"#!/bin/sh
+case "$*" in
+  'api user --include --jq .login'*) printf 'HTTP/2 200 OK\n\nfixture\n'; exit 0 ;;
+  'api --hostname github.com repos/o/r/pulls/1') set -- api repos/o/r/pulls/1 ;;
+  'pr view 1 '*)
+    if test "${{GH_REPO:-}}" != github.com/o/r && test "$(git config --get remote.secondary.gh-resolved)" = base; then
+      exec jq -c '."secondary pull"' "$GH_FAKE_REPLIES"
+    fi ;;
+  'repo view '*)
+    if test "$(git config --get remote.secondary.gh-resolved)" = base; then
+      printf 'o/secondary\n'; exit 0
+    fi ;;
+esac
+exec '{queue_gh}' "$@"
+"#,
+                    queue_gh = self.repo.root.join("queue-tools/gh").display()
+                ),
+            );
+            tool_path(&[
+                &tools,
+                &self.repo.root.join("queue-tools"),
+                &self.repo.root.join("bin"),
+            ])
+        }
+
+        fn numbered_rules(&self) -> Value {
+            let mut rules = queue_rules(&self.base, &self.base);
+            rules["repos/o/r/pulls/1"]["body"] = json!({
+                "number": 1, "state": "open", "title": "Fix", "body": null,
+                "merged_at": null, "merge_commit_sha": null, "author_association": "OWNER",
+                "head": {"sha": self.base, "ref": "ken-1", "repo": {
+                    "full_name": "o/r", "owner": {"login": "o", "type": "User"}
+                }},
+                "base": {"ref": "main", "sha": self.base}, "user": null,
+            });
+            rules
+        }
+
+        fn send_numbered(&self, path: &str, extra: &[(&str, &str)]) -> Output {
+            let mut env = self.env();
+            env[0].1 = path;
+            env.extend_from_slice(extra);
+            self.repo.op_env(
+                &self.repo.item,
+                &json!({"op":"record-push", "mode":"branch", "worktree":self.repo.wt,
+                        "pr_number":1, "intermediate":true}),
+                &env,
+            )
+        }
+
         fn arm_check(&self) -> Output {
             self.arm_head(&self.head)
         }
@@ -3238,6 +3338,88 @@ fi
             );
         }
         assert_eq!(fixture.repo.remote("ken-1"), fixture.head);
+    }
+
+    #[test]
+    fn a_numbered_intermediate_send_reads_origin_with_a_different_gh_default() {
+        let fixture = FinalQueue::new(&["crates/app/tests/test_only.rs".to_owned()]);
+        let (run, stage) = fixture.round(false);
+        assert!(run.status.success(), "{}", stderr(&run));
+        assert_eq!(stage["job"]["runner"], "none");
+        let path = fixture.numbered_transport();
+        git(
+            &fixture.repo.main,
+            &[
+                "remote",
+                "add",
+                "secondary",
+                "https://github.com/o/secondary.git",
+            ],
+        );
+        git(
+            &fixture.repo.main,
+            &["config", "remote.secondary.gh-resolved", "base"],
+        );
+        let mut rules = fixture.numbered_rules();
+        rules["secondary pull"] = queue_pull(&fixture.base, &fixture.base, "release");
+        fs::write(&fixture.replies, rules.to_string()).unwrap();
+
+        let sent = result(&fixture.send_numbered(&path, &[]));
+        assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
+        assert_eq!(sent["validation"]["required_ci"], "pending", "{sent}");
+        assert_eq!(
+            git(
+                &fixture.repo.root.join("origin.git"),
+                &["rev-parse", "refs/heads/ken-1"]
+            ),
+            fixture.head
+        );
+    }
+
+    #[test]
+    fn an_armed_numbered_intermediate_send_refuses_after_live_queue_coverage_ends() {
+        let fixture = FinalQueue::new(&["crates/app/tests/test_only.rs".to_owned()]);
+        let (run, stage) = fixture.round(false);
+        assert!(run.status.success(), "{}", stderr(&run));
+        assert_eq!(stage["job"]["runner"], "none");
+        let path = fixture.numbered_transport();
+        let mut rules = fixture.numbered_rules();
+        rules["graphql number=1 cursor="]["body"]["data"]["repository"]["pullRequest"]["autoMergeRequest"] =
+            json!({"enabledAt": "2026-12-25T17:00:00Z"});
+        fs::write(&fixture.replies, rules.to_string()).unwrap();
+        rules[MAIN_RULES]["body"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|rule| rule["type"] != "merge_queue");
+        let without_queue = fixture.repo.root.join("without-queue.json");
+        fs::write(&without_queue, rules.to_string()).unwrap();
+        let transport = fixture.repo.root.join("bin/drop-queue-on-send");
+        write_executable(
+            &transport,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = push ] && [ "$2" != --help ]; then
+  cp '{}' "$GH_FAKE_REPLIES" || exit 1
+fi
+exec '{}' "$@"
+"#,
+                without_queue.display(),
+                worktree_cli().display()
+            ),
+        );
+
+        let held =
+            result(&fixture.send_numbered(&path, &[("WORKTREE_CLI", transport.to_str().unwrap())]));
+        assert_eq!(held["attempt"]["outcome"], "not-landed", "{held}");
+        let diagnostic = held["push"]["stderr"].as_str().unwrap();
+        assert!(diagnostic.contains("pr-armed-or-queued"), "{diagnostic}");
+        assert_eq!(
+            git(
+                &fixture.repo.root.join("origin.git"),
+                &["rev-parse", "refs/heads/ken-1"]
+            ),
+            fixture.base
+        );
     }
 
     #[test]

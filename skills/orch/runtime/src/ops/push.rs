@@ -1366,7 +1366,6 @@ fn check_branch_pull(
     worktree: &Path,
     send: &SharedSend,
     pull: &BranchPull,
-    queue_proof_applies: impl FnOnce() -> Result<bool>,
 ) -> Result<bool> {
     let number = pull.number.to_string();
     let refused = |cause: &str| refuse("push-pr-binding", &[("pr", &number), ("cause", cause)]);
@@ -1433,7 +1432,7 @@ fn check_branch_pull(
             return Err(refused("push-destination-mismatch"));
         }
     }
-    if !queue_proof_applies()? {
+    if !crate::validate::publication_judgement(settings, worktree, &send.head)?.declares_gate() {
         return Ok(true);
     }
     crate::validate::pull_unarmed(&gh, repo, pull.number.get())
@@ -3783,7 +3782,7 @@ fn worker_base(
                 .ok_or_else(|| unread_base("origin target missing"))?
                 .to_owned(),
         };
-        let live = crate::validate::live_target(settings, common, branch)?;
+        let live = crate::validate::live_target(settings, common, branch, number.is_some())?;
         fetch_object(settings, common, &live.tip).map_err(|cause| final_target_unread(&cause))?;
         return Ok(WorkerBase {
             tip: live.tip.clone(),
@@ -4643,36 +4642,7 @@ fn run_resolved(
         }
         let numbered_allows_unproved = pull
             .as_ref()
-            .map(|pull| {
-                check_branch_pull(settings, &worktree, send, pull, || {
-                    let judgement =
-                        crate::validate::publication_judgement(settings, &worktree, &send.head)?;
-                    if !judgement.declares_gate() {
-                        return Ok(false);
-                    }
-                    let base = worker_base(
-                        settings,
-                        &judgement,
-                        (&worktree, &worktree_roots.common),
-                        Some(pull.number.get()),
-                        None,
-                        final_target_unread,
-                        false,
-                    )?;
-                    Ok(matches!(
-                        publication_policy(
-                            judgement.gate(settings, &worktree_roots.common, &base.tip)?,
-                            &worktree_roots.common,
-                            &judgement,
-                            &base,
-                            (&item, None, &[]),
-                            false,
-                            env,
-                        )?,
-                        PublicationPolicy::Queue(_)
-                    ))
-                })
-            })
+            .map(|pull| check_branch_pull(settings, &worktree, send, pull))
             .transpose()?;
         let number = pull.as_ref().map(|pull| pull.number.get());
         if matches!(send.transport, PublicationTransport::Branch)
