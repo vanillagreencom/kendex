@@ -156,17 +156,33 @@ test("a rewrite before the edit result handler cannot supply the edit's unchange
 test("a message with multiple native mutations keeps hunks without fingerprints", async () => {
 	const calls: Mutation[] = [["edit", edit], ["write", write]];
 	for (const [, input] of calls) writeFileSync(join(world().cwd, input.path), text(oldLines));
-	const { session, result, close } = await nativeSession([calls], true);
+	let liveSession: agent.AgentSession;
+	const rows = new Map<string, ReturnType<typeof toolRow>>();
+	const preExpanded: agent.ExtensionFactory = (api) => {
+		api.on("tool_execution_end", (event) => {
+			const call = calls.find(([kind]) => kind === event.toolName);
+			if (!call) return;
+			const row = toolRow(liveSession, call, event.toolCallId, 100);
+			row.component.setExpanded(true);
+			row.component.updateResult({ ...event.result, isError: event.isError });
+			rows.set(event.toolCallId, row);
+		});
+	};
+	const { session, result, close } = await nativeSession([calls], true, { beforeRendererResult: preExpanded });
+	liveSession = session;
 	try {
 		await session.prompt("Change both files in one tool batch.");
 		for (const call of calls) {
 			const native = result(call[0]);
 			expect(native.details).not.toHaveProperty("kendexFileHash");
-			const row = toolRow(session, call, native.toolCallId, 100);
-			row.component.updateResult(native);
+			const row = rows.get(native.toolCallId);
+			if (!row) throw new Error(`Missing native result row for ${call[0]}`);
+			const live = row.frame();
+			expect(live).toContain("- line_01");
+			expect(live).toContain("+ NEW_LAST");
+			row.component.setExpanded(false);
 			row.component.setExpanded(true);
-			expect(row.frame()).toContain("- line_01");
-			expect(row.frame()).toContain("+ NEW_LAST");
+			expect(row.frame()).toBe(live);
 		}
 	} finally {
 		await close();

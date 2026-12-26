@@ -335,9 +335,9 @@ function mutationRowDiff(kind: "edit" | "write", hash: unknown, structured: Stru
 		pending.invalidate = context.invalidate;
 		return compact;
 	}
-	if (!window.rows.includes(context.toolCallId)) return hunks(`newest ${WHOLE_FILE_MAX_ROWS} rows only`);
 	const path = mutationPath(targetPath, cwd);
 	if (!path || typeof hash !== "string") return hunks("could not verify this result");
+	if (!window.rows.includes(context.toolCallId)) return hunks(`newest ${WHOLE_FILE_MAX_ROWS} rows only`);
 	const check = checkedFile(window, context, path, hash);
 	switch (check.kind) {
 		case "pending": return compact;
