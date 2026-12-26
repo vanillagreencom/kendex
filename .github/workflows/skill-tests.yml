@@ -1479,36 +1479,33 @@ jobs:
           done
           [ "$#" -gt 0 ] || exit 0
           bash skills/orch/tests/run-all.sh --battery skills/commit-guards/tests "$@"
-      # ---- shard: linear — the linear suites, and the two mid-sized
-      # packages that balance the shard against the guard shards ----------
+      # ---- shard: linear — the linear suites, and the mid-sized preflight
+      # package that balances the shard against the guard shards ----------
       # The linear CLI's contract is Bash 4 or newer (skills/linear/scripts
       # is tools/bash32-lint's NO_SCAN entry), so under Bash 3 its suites
       # cannot pass. The native eligibility owner excludes the reviewed
       # Bash 4 suites while retaining the runtime contract and unknown work.
-      - name: linear, bot-instructions and preflight suites
+      - name: linear and preflight suites
         if: matrix.shard == 'linear'
         run: |
           set -u
           linear=()
-          bot=()
           preflight=()
-          kept="$(tools/ci-job-set --owned-suites linear "base:skills/linear/tests/*.sh" "base:skills/bot-instructions/tests/*.sh" "base:skills/preflight/tests/*.sh")" || exit $?
+          kept="$(tools/ci-job-set --owned-suites linear "base:skills/linear/tests/*.sh" "base:skills/preflight/tests/*.sh")" || exit $?
           for t in $kept; do
             base="${t##*/}"
             case "$t" in
               skills/linear/*) linear+=("=${base%.sh}") ;;
-              skills/bot-instructions/*) bot+=("=${base%.sh}") ;;
               skills/preflight/*) preflight+=("=${base%.sh}") ;;
             esac
           done
-          [ "$((${#linear[@]} + ${#bot[@]} + ${#preflight[@]}))" -gt 0 ] || exit 0
+          [ "$((${#linear[@]} + ${#preflight[@]}))" -gt 0 ] || exit 0
           fail=0
           # The control-runner fixtures use a short cap and a real signal window.
           # These parent deadlines distinguish bounded reads and matching from hangs.
           bash skills/orch/tests/run-all.sh \
             --battery skills/linear/tests --alone mutation-isolation.test --alone interrupt.test \
-            --battery skills/bot-instructions/tests --alone fsutil.test --alone globs.test \
-            --battery skills/preflight/tests ${linear[@]+"${linear[@]}"} ${bot[@]+"${bot[@]}"} ${preflight[@]+"${preflight[@]}"} || fail=1
+            --battery skills/preflight/tests ${linear[@]+"${linear[@]}"} ${preflight[@]+"${preflight[@]}"} || fail=1
           exit "$fail"
       # ---- shard: linear-controls: the linear control battery, which the
       # step above skips. It needs Bash 4, so the macOS leg excludes it.
@@ -1753,7 +1750,7 @@ jobs:
             case "$x" in
               github | slack | mailbox | orch) needle="--battery skills/$x/tests" ;;
               jarvis) [ -n "${RUN_ALL_NATIVE_CONTRACTS:-}" ] || needle="skills/$x/tests/*.sh" ;;
-              commit-guards | linear | bot-instructions | preflight | worktree)
+              commit-guards | linear | preflight | worktree)
                 needle="skills/$x/tests/*.sh" ;;
               *) needle="" ;;
             esac
@@ -1777,6 +1774,7 @@ jobs:
             case "$x" in
               github) set -- --alone bounded-signal.test --alone pr-merge.test --alone pr-view.test --alone native-contracts.test ;;
               change-scope) set -- --alone wiring-errors.test ;;
+              github-repository-settings) set -- --alone fsutil.test --alone globs.test ;;
               reviewer) set -- --alone mutation-stability.test ;;
               second-opinion)
                 set -- --alone cli-failure-gate.test --alone detached-run.test \
