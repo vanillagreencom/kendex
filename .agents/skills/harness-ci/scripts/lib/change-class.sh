@@ -250,6 +250,9 @@ unclaimed_path=""
 
 case "$lane_state" in
   absent | malformed)
+    if [ "$lanes_cause" = render ]; then
+      lanes=true lanes_cause=lane-declaration-unreadable
+    fi
     printf '::warning title=lane declaration %s::%s %s; no lane verdict is published\n' \
       "$lane_state" "$declaration" "${declaration_note:-}" ;;
 esac

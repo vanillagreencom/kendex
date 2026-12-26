@@ -169,6 +169,34 @@ mixed-unreadable-changed-path|$base_default|:release-notes.md|$no_verifier_path|
 ROWS
 require_rows mixed-render-docs "$rows"
 
+# The same proved render can skip lanes only after the trusted list is read.
+mkdir -p "$SANDBOX/proved-verifier" "$SANDBOX/absent-lanes" "$SANDBOX/malformed-lanes/.github"
+printf '# no lanes\n' >"$SANDBOX/malformed-lanes/.github/ci-lanes.conf"
+cat >"$SANDBOX/proved-verifier/kendex" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  --version) printf 'kendex 0.0.0-stub\n' ;;
+  'verify --help') printf '%s\n' '  --bot-instructions-from <DIR>' ;;
+  *) printf '%s\n' '{"version":1,"clean":true,"checked":1,"failed":0,"base_owned":[{"path":".agents/skills/orch","owns":"tree"}],"rows":[{"kind":"skill","name":"orch","state":"ok","positions":[{"path":".agents/skills/orch","owns":"tree"}]}]}' ;;
+esac
+STUB
+chmod +x "$SANDBOX/proved-verifier/kendex"
+write_row render-lane-list "$base_default" "$rendered_skill" 3
+for declaration in absent-lanes malformed-lanes default; do
+  PATH="$SANDBOX/proved-verifier:$PATH" run_action merge_group "$base_default" "$SANDBOX/$declaration" true
+  assert_eq "render-lane-list: $declaration still proves a render" change_class=render \
+    "$(sed -n '/^change_class=/p' "$SANDBOX/action-output")"
+  expected=$'lanes=true\nlanes_cause=lane-declaration-unreadable'
+  lane_verdicts=""
+  if [ "$declaration" = default ]; then
+    expected=$'lanes=false\nlanes_cause=render'
+    lane_verdicts=lane_check=false,lane_other=false,lane_mac=false
+  fi
+  assert_eq "render-lane-list: $declaration verdict" "$expected" \
+    "$(sed -n '/^lanes=/p; /^lanes_cause=/p' "$SANDBOX/action-output")"
+  assert_eq "render-lane-list: $declaration per-lane verdicts" "$lane_verdicts" "$(verdicts)"
+done
+
 rows=0
 while IFS='|' read -r name event base_name paths lines declaration default expected cause queue lane_verdicts; do
   rows=$((rows + 1))
