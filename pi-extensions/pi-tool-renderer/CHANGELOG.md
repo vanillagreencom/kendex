@@ -2,9 +2,10 @@
 
 ## Consumer-impacting changes
 
-### Unreleased
+### 2.1.0
 
-- New `diffExpandedContext` setting. Set it to `file` to see the whole edited or written file after Ctrl+O, with the changes marked, for the newest 32 edit and write rows. Each expansion checks the file against the hash recorded for that result. A changed file falls back to hunks with a note. The default, `hunks`, is unchanged.
+- Set `diffExpandedContext` to `file` to see the whole edited or written file with its changes marked after Ctrl+O. The newest 32 edit and write rows show the whole file when its contents still match the result. Other rows show hunks with a note. Thanks to @giladbarnea.
+- Write previews and results now show removed lines when a `~/` path replaces an existing file. Thanks to @giladbarnea.
 
 ### 2.0.17
 

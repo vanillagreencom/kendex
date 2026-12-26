@@ -1,6 +1,6 @@
 {
   "name": "@vanillagreen/pi-tool-renderer",
-  "version": "2.0.17",
+  "version": "2.1.0",
   "description": "Compact Claude/opencode-style renderers for Pi tools with rich diffs, apply_patch, generic/MCP rendering, and optional global chrome.",
   "license": "MIT",
   "keywords": [
@@ -236,7 +236,7 @@
         {
           "key": "diffExpandedContext",
           "label": "Expanded diff context",
-          "description": "What expanded edit/write diffs show around the changes: hunks with a few context lines, or the whole file. The whole file applies to the newest 32 edit/write rows, and only if it fits within Expanded diff preview lines. On expansion, a row shows the whole file only if the current bytes match the hash recorded for the result. Changed files and results without a hash stay in hunks.",
+          "description": "Show changes with nearby context or show the whole file after Ctrl+O. Whole files are available for the newest 32 edit and write rows when the file still matches the result and fits within Expanded diff preview lines.",
           "type": "enum",
           "enumValues": [
             "hunks",

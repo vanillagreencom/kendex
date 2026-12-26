@@ -7,10 +7,10 @@ import {
 	configuredDiffRowLimit,
 	diffSummary,
 	editOperationsFromArgs,
+	expectedEditHash,
 	fileHash,
 	MAX_DIFF_INPUT_BYTES,
 	mutationPath,
-	patchText,
 	readDiffBytes,
 	readDiffSnapshot,
 	renderBashDiffOutput,
@@ -64,37 +64,67 @@ export function contextCwd(context: any, fallback: string): string {
 	return context?.cwd ?? fallback;
 }
 
-/** Pi awaits tool_call before execution. Keep only the old bytes needed to
- *  draw in-flight writes, within the existing display count and file limits. */
-export function registerWriteDiffEvents(pi: ExtensionAPI): void {
+/** Pi awaits tool_call before execution. Keep old bytes only while the call
+ *  runs, and keep each expanded file inside this session's display window. */
+export function registerMutationDiffEvents(pi: ExtensionAPI): WholeFileWindow {
 	const pending = new Map<string, { path: string; snapshot?: DiffSnapshot }>();
+	const window: WholeFileWindow = { rows: [], expanded: new Map() };
 	pi.on("tool_call", async (event, ctx) => {
-		if (event.toolName !== "write" || !ctx.hasUI || pending.size >= STACK_MAX_ITEMS) return;
+		if (!ctx.hasUI || pending.size >= STACK_MAX_ITEMS) return;
+		const { toolName } = event;
 		const input = event.input as Record<string, unknown>;
 		const path = input.path ?? input.file_path;
-		if (typeof path !== "string" || typeof input.content !== "string") return;
+		if (typeof path !== "string") return;
+		if (toolName === "write") {
+			if (typeof input.content !== "string") return;
+		} else if (toolName !== "edit" || event.parentToolCallId || diffExpandedContext(ctx.cwd) !== "file" || !mutationPath(path, ctx.cwd)) return;
 		const record: { path: string; snapshot?: DiffSnapshot } = { path };
 		pending.set(event.toolCallId, record);
 		const snapshot = await readDiffSnapshot(path, ctx.cwd);
 		// A lifecycle reset during the read must not restore an old call's state.
 		if (pending.get(event.toolCallId) === record) record.snapshot = snapshot;
 	});
-	pi.on("tool_result", (event) => {
+	pi.on("tool_result", (event, ctx) => {
 		const record = pending.get(event.toolCallId);
 		pending.delete(event.toolCallId);
-		if (event.toolName !== "write" || event.isError || !record?.snapshot) return;
+		const { toolName, input } = event;
+		if (!ctx.hasUI || !MUTATION_TOOLS.has(toolName) || event.isError) return;
+		if (!event.parentToolCallId) updateWholeFileWindow(window, [...window.rows, event.toolCallId].slice(-WHOLE_FILE_MAX_ROWS));
 		if (event.details !== undefined && (event.details === null || typeof event.details !== "object" || Array.isArray(event.details))) return;
-		const path = event.input.path ?? event.input.file_path;
+		const path = input.path ?? input.file_path;
 		// A later handler can change arguments. Never diff a different target's old bytes.
-		if (path !== record.path || typeof event.input.content !== "string") return;
-		const result = attachDiffDetails({ details: event.details }, record.snapshot, textSnapshot(event.input.content), record.path);
+		if (!record?.snapshot || path !== record.path) return;
+		const whole = !event.parentToolCallId && diffExpandedContext(ctx.cwd) === "file" && mutationPath(path, ctx.cwd);
+		if (toolName === "edit") {
+			if (!whole || record.snapshot.kind !== "text") return;
+			const details = event.details as { patch?: unknown } | undefined;
+			const hash = expectedEditHash(record.snapshot.text, details?.patch);
+			if (hash) return { details: { ...details, kendexFileHash: hash } };
+			return;
+		}
+		if (typeof input.content !== "string") return;
+		const after = textSnapshot(input.content);
+		const result = attachDiffDetails({ details: event.details }, record.snapshot, after, record.path);
+		if (whole && after.kind === "text" && result.details?.kendexDiff) {
+			return { details: { ...result.details, kendexFileHash: fileHash(after.text) } };
+		}
 		return { details: result.details };
 	});
 	pi.on("tool_execution_end", (event) => { pending.delete(event.toolCallId); });
 	const clear = () => pending.clear();
 	pi.on("agent_end", clear);
-	pi.on("session_start", clear);
-	pi.on("session_shutdown", clear);
+	const load = (_event: unknown, ctx: ExtensionContext) => {
+		clear();
+		updateWholeFileWindow(window, []);
+		if (ctx.hasUI) window.rows = branchMutationRows(ctx);
+	};
+	pi.on("session_start", load);
+	pi.on("session_tree", load);
+	pi.on("session_shutdown", () => {
+		clear();
+		updateWholeFileWindow(window, []);
+	});
+	return window;
 }
 
 interface BashLiveTailState {
@@ -189,83 +219,34 @@ function writeCallSnapshot(context: any, targetPath: string, cwd: string): DiffS
 const WHOLE_FILE_MAX_ROWS = 32;
 const MUTATION_TOOLS = new Set(["edit", "write"]);
 type FileCheck = { kind: "pending" } | { kind: "exact"; text: string } | { kind: "changed" } | { kind: "skipped"; reason: string };
-type WholeFileRowState = { kendexWholeFile?: { path: string; hash: string; check: FileCheck; invalidate: () => void } };
-let wholeFileRows: string[] = [];
-const expandedWholeFileRows = new Map<string, WeakRef<WholeFileRowState>>();
+type ExpandedFile = { path: string; hash: string; check: FileCheck; invalidate: () => void };
+type WholeFileWindow = { rows: string[]; expanded: Map<string, ExpandedFile> };
 
-function updateWholeFileWindow(rows: string[]): void {
-	wholeFileRows = rows;
-	for (const [id, reference] of expandedWholeFileRows) {
+function updateWholeFileWindow(window: WholeFileWindow, rows: string[]): void {
+	window.rows = rows;
+	for (const [id, entry] of window.expanded) {
 		if (rows.includes(id)) continue;
-		expandedWholeFileRows.delete(id);
-		const state = reference.deref();
-		if (!state?.kendexWholeFile) continue;
-		const { invalidate } = state.kendexWholeFile;
-		delete state.kendexWholeFile;
-		invalidate();
+		window.expanded.delete(id);
+		// Pi's renderer context invalidates the component and replaces its final
+		// result component, so historical rows drop their rendered whole files too.
+		entry.invalidate();
 	}
 }
 
 function branchMutationRows(ctx: ExtensionContext): string[] {
-	return ctx.sessionManager.getBranch()
-		.flatMap((entry) => entry.type === "message" && entry.message.role === "toolResult" && MUTATION_TOOLS.has(entry.message.toolName) && !entry.message.isError ? [entry.message.toolCallId] : [])
-		.slice(-WHOLE_FILE_MAX_ROWS);
+	const branch = ctx.sessionManager.getBranch();
+	const rows: string[] = [];
+	for (let index = branch.length - 1; index >= 0 && rows.length < WHOLE_FILE_MAX_ROWS; index--) {
+		const entry = branch[index];
+		if (entry?.type !== "message" || entry.message.role !== "toolResult" || entry.message.isError || !MUTATION_TOOLS.has(entry.message.toolName)) continue;
+		rows.push(entry.message.toolCallId);
+	}
+	return rows.reverse();
 }
 
-/** Records a hash of each successful edit and write for the whole-file view. A
- *  write hashes its own payload. An edit hashes the file it left behind, unless
- *  another edit or write to the same path ran at the same time. */
-export function registerWholeFileEvents(pi: ExtensionAPI): void {
-	const running = new Map<string, { path?: string; overlapped: boolean }>();
-	const load = (_event: unknown, ctx: ExtensionContext) => {
-		if (!ctx.hasUI) return;
-		updateWholeFileWindow(branchMutationRows(ctx));
-		running.clear();
-	};
-	pi.on("session_start", load);
-	pi.on("session_tree", load);
-	pi.on("session_shutdown", (_event, ctx) => {
-		if (!ctx.hasUI) return;
-		updateWholeFileWindow([]);
-		running.clear();
-	});
-	pi.on("agent_end", () => running.clear());
-	pi.on("tool_execution_start", (event, ctx) => {
-		if (!ctx.hasUI || !MUTATION_TOOLS.has(event.toolName) || running.size >= STACK_MAX_ITEMS) return;
-		const call = { path: mutationPath(event.args?.path, ctx.cwd), overlapped: false };
-		for (const sibling of running.values()) {
-			if (call.path && sibling.path === call.path) call.overlapped = sibling.overlapped = true;
-		}
-		running.set(event.toolCallId, call);
-	});
-	pi.on("tool_execution_end", (event) => { running.delete(event.toolCallId); });
-	pi.on("tool_result", async (event, ctx) => {
-		if (!ctx.hasUI || !MUTATION_TOOLS.has(event.toolName) || event.isError || event.parentToolCallId) return;
-		updateWholeFileWindow([...wholeFileRows, event.toolCallId].slice(-WHOLE_FILE_MAX_ROWS));
-		if (diffExpandedContext(ctx.cwd) !== "file") return;
-		if (event.details !== undefined && (event.details === null || typeof event.details !== "object" || Array.isArray(event.details))) return;
-		const input = event.input as Record<string, unknown>;
-		const path = mutationPath(input.path, ctx.cwd);
-		if (!path) return;
-		let bytes: Buffer;
-		if (event.toolName === "write") {
-			const content = input.content;
-			if (typeof content !== "string" || Buffer.byteLength(content, "utf8") > MAX_DIFF_INPUT_BYTES) return;
-			bytes = Buffer.from(content, "utf8");
-		} else {
-			const call = running.get(event.toolCallId);
-			if (call?.path !== path) return;
-			const snapshot = await readDiffBytes(path);
-			// Checked after the read: another call may have started during it.
-			if (snapshot.kind !== "bytes" || call.overlapped) return;
-			bytes = snapshot.bytes;
-		}
-		return { details: { ...(event.details as object | undefined), kendexFileHash: fileHash(bytes) } };
-	});
-}
-
-function checkedFile(state: WholeFileRowState, context: MutationContext, path: string, hash: string): FileCheck {
-	const current = state.kendexWholeFile;
+function checkedFile(window: WholeFileWindow, context: MutationContext, path: string, hash: string): FileCheck {
+	const id = context.toolCallId;
+	const current = window.expanded.get(id);
 	if (current?.path === path && current.hash === hash) return current.check;
 	const invalidate = () => {
 		try {
@@ -274,11 +255,10 @@ function checkedFile(state: WholeFileRowState, context: MutationContext, path: s
 			// Pi may have dropped the component during a session transition.
 		}
 	};
-	const next: NonNullable<WholeFileRowState["kendexWholeFile"]> = { path, hash, check: { kind: "pending" }, invalidate };
-	state.kendexWholeFile = next;
-	expandedWholeFileRows.set(context.toolCallId, new WeakRef(state));
+	const next: ExpandedFile = { path, hash, check: { kind: "pending" }, invalidate };
+	window.expanded.set(id, next);
 	void readDiffBytes(path).then((snapshot) => {
-		if (state.kendexWholeFile !== next) return;
+		if (window.expanded.get(id) !== next) return;
 		next.check = snapshot.kind === "skipped"
 			? snapshot
 			: snapshot.kind === "bytes" && fileHash(snapshot.bytes) === hash ? { kind: "exact", text: snapshot.bytes.toString("utf8") } : { kind: "changed" };
@@ -287,25 +267,28 @@ function checkedFile(state: WholeFileRowState, context: MutationContext, path: s
 	return next.check;
 }
 
-type MutationContext = { state: WholeFileRowState; toolCallId: string; invalidate?: () => void };
-type MutationTheme = Parameters<NonNullable<ToolRenderers["renderResult"]>>[2];
+type MutationRenderer = NonNullable<ToolRenderers["renderResult"]>;
+type MutationContext = Pick<Parameters<MutationRenderer>[3], "toolCallId" | "invalidate">;
+type MutationTheme = Parameters<MutationRenderer>[2];
 
-function mutationRowDiff(kind: "edit" | "write", hash: unknown, structured: StructuredDiff, expanded: boolean, theme: MutationTheme, context: MutationContext | undefined, targetPath: string, cwd: string): { diff: StructuredDiff; note: string } {
+function mutationRowDiff(kind: "edit" | "write", hash: unknown, structured: StructuredDiff, expanded: boolean, theme: MutationTheme, context: MutationContext | undefined, targetPath: string, cwd: string, window?: WholeFileWindow): { diff: StructuredDiff; note: string } {
 	const compact = { diff: structured, note: "" };
-	const state = context?.state;
-	const enabled = expanded && diffExpandedContext(cwd) === "file";
-	if (!enabled && state?.kendexWholeFile) delete state.kendexWholeFile;
-	if (!enabled) return compact;
+	if (!window || !context) return compact;
+	if (!expanded || diffExpandedContext(cwd) !== "file") {
+		window.expanded.delete(context.toolCallId);
+		return compact;
+	}
 	const hunks = (reason: string) => ({ diff: structured, note: theme.fg("dim", ` · whole file: ${reason}`) });
-	if (!context || !wholeFileRows.includes(context.toolCallId)) return hunks(`newest ${WHOLE_FILE_MAX_ROWS} rows only`);
+	if (!window.rows.includes(context.toolCallId)) return hunks(`newest ${WHOLE_FILE_MAX_ROWS} rows only`);
 	const path = mutationPath(targetPath, cwd);
-	if (!path || !state || typeof hash !== "string") return hunks("not recorded");
-	const check = checkedFile(state, context, path, hash);
+	if (!path || typeof hash !== "string") return hunks("could not verify this result");
+	const check = checkedFile(window, context, path, hash);
 	switch (check.kind) {
 		case "pending": return compact;
 		case "skipped": return hunks(check.reason);
 		case "exact": {
-			const diff = wholeFileDiff(structured, kind === "edit" ? patchText(check.text) : check.text);
+			const text = kind === "edit" ? check.text.replace(/^\uFEFF/, "") : check.text;
+			const diff = wholeFileDiff(structured, text);
 			if (!diff) return hunks("does not match this diff");
 			const limit = configuredDiffRowLimit(true, cwd);
 			// Cut at the limit, the whole file could leave out the change itself.
@@ -419,7 +402,7 @@ export function createBashRenderers(cwd: string): ToolRenderers {
 	};
 }
 
-export function createEditRenderers(cwd: string): ToolRenderers {
+export function createEditRenderers(cwd: string, window?: WholeFileWindow): ToolRenderers {
 	return {
 		renderShell: "self",
 		renderCall(args: any, theme: any, context: any) {
@@ -448,7 +431,7 @@ export function createEditRenderers(cwd: string): ToolRenderers {
 			const summary = structured ? diffSummary(structured, theme, context?.cwd ?? cwd) : theme.fg("success", "applied") + (typeof skipped === "string" ? diffSkippedNote(skipped, theme) : "");
 			let text = `${stackPrefix(theme)}${call}${theme.fg("dim", " · ")}${summary}`;
 			if (structured) {
-				const { diff, note } = mutationRowDiff("edit", result?.details?.kendexFileHash, structured, expanded, theme, context, String(targetPath), context?.cwd ?? cwd);
+				const { diff, note } = mutationRowDiff("edit", result?.details?.kendexFileHash, structured, expanded, theme, context, String(targetPath), context?.cwd ?? cwd, window);
 				text += `${note}\n${renderStructuredDiff(diff, theme, expanded, context?.cwd ?? cwd, undefined, targetPath, 0, structured)}`;
 			}
 			return makeTruncatedLines(text);
@@ -456,7 +439,7 @@ export function createEditRenderers(cwd: string): ToolRenderers {
 	};
 }
 
-export function createWriteRenderers(cwd: string): ToolRenderers {
+export function createWriteRenderers(cwd: string, window?: WholeFileWindow): ToolRenderers {
 	return {
 		renderShell: "self",
 		renderCall(args: any, theme: any, context: any) {
@@ -495,7 +478,7 @@ export function createWriteRenderers(cwd: string): ToolRenderers {
 			const summary = structured ? diffSummary(structured, theme, context?.cwd ?? cwd) : theme.fg("success", "written") + (typeof skipped === "string" ? diffSkippedNote(skipped, theme) : "");
 			let text = `${stackPrefix(theme)}${call}${theme.fg("dim", " · ")}${summary}`;
 			if (structured) {
-				const { diff, note } = mutationRowDiff("write", result?.details?.kendexFileHash, structured, expanded, theme, context, String(targetPath), context?.cwd ?? cwd);
+				const { diff, note } = mutationRowDiff("write", result?.details?.kendexFileHash, structured, expanded, theme, context, String(targetPath), context?.cwd ?? cwd, window);
 				text += `${note}\n${renderStructuredDiff(diff, theme, expanded, context?.cwd ?? cwd, undefined, targetPath, 0, structured)}`;
 			}
 			return makeTruncatedLines(text);
