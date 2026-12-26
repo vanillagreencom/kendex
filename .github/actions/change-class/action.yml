@@ -147,6 +147,9 @@ outputs:
       Why lanes answered as it did: render, trivial, docs-only or queue-only
       where lanes is false; full-run on schedule and workflow_dispatch;
       render-claim where a declared lane claims a path a render changes;
+      lane-declaration-unreadable where a proved render has no usable declaration
+      in the supplied lanes-from checkout and the event rules keep lanes=true
+      with empty lane_verdicts;
       declared-text where changed declared product text keeps its checks;
       queue-only-reader-absent where a render lacks the queue-only default's
       reader; queue-only-lanes-from-unset where queue-only-default is true

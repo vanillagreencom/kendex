@@ -77,6 +77,9 @@
 #                      workflow_dispatch; declared-text where declared
 #                      product text keeps its checks; render-claim where a declared lane
 #                      claims a path a render changes;
+#                      lane-declaration-unreadable for a proved render when
+#                      the supplied LANES_FROM has no usable declaration
+#                      and the event rules keep lanes eligible;
 #                      queue-only-reader-absent where a render lacks the
 #                      stand-down's reader; queue-only-lanes-from-unset
 #                      where the stand-down was asked for with no
