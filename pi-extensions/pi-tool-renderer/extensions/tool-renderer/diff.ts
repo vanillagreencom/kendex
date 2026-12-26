@@ -325,9 +325,9 @@ function styleAnsiVisibleRanges(
 	return out;
 }
 
-function splitContentLines(text: string): string[] {
+function splitContentLines(text: string, limit?: number): string[] {
 	if (!text) return [];
-	const lines = text.replace(/\r\n/g, "\n").split("\n");
+	const lines = text.replace(/\r\n/g, "\n").split("\n", limit);
 	if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
 	return lines;
 }
@@ -479,8 +479,7 @@ export function buildStructuredDiff(oldText: string, newText: string): Structure
 }
 
 /** Fill the gaps from one side of the diff and verify that side's hunk lines. */
-export function wholeFileDiff(diff: StructuredDiff, text: string, side: "old" | "new" = "new"): StructuredDiff | null {
-	const source = splitContentLines(text);
+function completeDiff(diff: StructuredDiff, source: string[], side: "old" | "new"): StructuredDiff | null {
 	const lines: StructuredDiffLine[] = [];
 	let position = 1;
 	let otherPosition = 1;
@@ -506,6 +505,24 @@ export function wholeFileDiff(diff: StructuredDiff, text: string, side: "old" | 
 	return { ...diff, lines };
 }
 
+/** Check the line budget before assembling rows. Two extra split entries let
+ *  us distinguish overflow even when the last split entry is empty. */
+export function wholeFileDiff(diff: StructuredDiff, text: string, limit: number | null): StructuredDiff | "over-limit" | null {
+	const budget = limit === null ? undefined : limit - diff.removals;
+	if (budget !== undefined && budget < 0) return "over-limit";
+	const source = splitContentLines(text, budget === undefined ? undefined : Math.min(text.length + 1, budget + 2));
+	if (budget !== undefined && source.length > budget) return "over-limit";
+	const whole = completeDiff(diff, source, "new");
+	if (!whole) return null;
+	// Final file text is untrusted. Keep tabs for the renderer's indentation
+	// handling and remove controls before terminal styling is added.
+	for (const [index, line] of whole.lines.entries()) {
+		const content = stripAnsi(line.content).replace(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f]/g, " ");
+		if (content !== line.content) whole.lines[index] = { ...line, content };
+	}
+	return whole;
+}
+
 /** Pi's EditToolDetails.patch supplies the replacements. Fill its unchanged
  *  lines from tool_call's snapshot, since a later writer may have already
  *  replaced them when tool_result runs. The display parser loses escape and
@@ -518,7 +535,7 @@ export function expectedEditHash(before: string, patch: unknown): string | undef
 	const diff = parseUnifiedDiffOutput(patch)?.[0]?.diff;
 	if (!diff) return undefined;
 	const bom = before.startsWith("\uFEFF") ? "\uFEFF" : "";
-	const whole = wholeFileDiff(diff, before.slice(bom.length), "old");
+	const whole = completeDiff(diff, splitContentLines(before.slice(bom.length)), "old");
 	if (!whole) return undefined;
 	const after = bom + whole.lines.filter((line) => line.type !== "del").map((line) => line.content + ending).join("");
 	return Buffer.byteLength(after, "utf8") <= MAX_DIFF_INPUT_BYTES ? fileHash(after) : undefined;
@@ -616,10 +633,14 @@ function renderUnifiedLine(
 	return parts.map((part, index) => padVisible(`${index === 0 ? gutter : " ".repeat(visibleLength(gutter))}${part}`, width));
 }
 
-function renderUnifiedDiff(diff: StructuredDiff, rows: StructuredDiffLine[], width: number, theme: any, path?: string, cwd?: string, expanded = false): string[] {
+function diffNumberWidth(lines: StructuredDiffLine[]): number {
+	let maxNum = 1;
+	for (const line of lines) maxNum = Math.max(maxNum, line.oldNum ?? 0, line.newNum ?? 0);
+	return Math.max(2, String(maxNum).length);
+}
+
+function renderUnifiedDiff(rows: StructuredDiffLine[], width: number, numWidth: number, theme: any, path?: string, cwd?: string, expanded = false): string[] {
 	const tableWidth = Math.max(40, width);
-	const maxNum = Math.max(1, ...diff.lines.map((line) => Math.max(line.oldNum ?? 0, line.newNum ?? 0)));
-	const numWidth = Math.max(2, String(maxNum).length);
 	const frame = diffFrame(cwd);
 	const border = diffBorderStyler(theme, frame);
 	const leftBorder = border(frame.v);
@@ -639,7 +660,7 @@ function renderUnifiedDiff(diff: StructuredDiff, rows: StructuredDiffLine[], wid
 	while (index < rows.length) {
 		const line = rows[index]!;
 		if (line.type === "ctx" || line.type === "sep") {
-			pushLine(line, renderUnifiedLine(line, contentWidth, numWidth, theme, path ?? diff.path, cwd, [], expanded));
+			pushLine(line, renderUnifiedLine(line, contentWidth, numWidth, theme, path, cwd, [], expanded));
 			index++;
 			continue;
 		}
@@ -651,8 +672,8 @@ function renderUnifiedDiff(diff: StructuredDiff, rows: StructuredDiffLine[], wid
 		for (let i = 0; i < count; i++) {
 			const del = dels[i];
 			const add = adds[i];
-			if (del) pushLine(del, renderUnifiedLine(del, contentWidth, numWidth, theme, path ?? diff.path, cwd, lineWordRanges(del, add ?? null, cwd), expanded));
-			if (add) pushLine(add, renderUnifiedLine(add, contentWidth, numWidth, theme, path ?? diff.path, cwd, lineWordRanges(add, del ?? null, cwd), expanded));
+			if (del) pushLine(del, renderUnifiedLine(del, contentWidth, numWidth, theme, path, cwd, lineWordRanges(del, add ?? null, cwd), expanded));
+			if (add) pushLine(add, renderUnifiedLine(add, contentWidth, numWidth, theme, path, cwd, lineWordRanges(add, del ?? null, cwd), expanded));
 		}
 	}
 	out.push(`${border(frame.bl)}${ruleSegment}${border(frame.br)}`);
@@ -702,10 +723,7 @@ function renderDiffHalf(
 	return parts.map((part) => padVisible(part, width));
 }
 
-function shouldUseSplitDiff(diff: StructuredDiff, rows: StructuredDiffLine[], width: number): boolean {
-	if (width < DIFF_SPLIT_MIN_WIDTH) return false;
-	const maxNum = Math.max(1, ...diff.lines.map((line) => Math.max(line.oldNum ?? 0, line.newNum ?? 0)));
-	const numWidth = Math.max(2, String(maxNum).length);
+function shouldUseSplitDiff(rows: StructuredDiffLine[], width: number, numWidth: number): boolean {
 	const innerWidth = Math.max(2, width - 3); // left border + center divider + right border
 	const half = Math.max(24, Math.floor(innerWidth / 2));
 	const codeWidth = half - 2 - numWidth - 3; // inner cell padding + number/sign prefix
@@ -743,10 +761,8 @@ function diffCellBackground(line: StructuredDiffLine | null, cell: string, cellW
 	return bgToken ? applyFullLineBg(theme, bgToken, padVisible(cell, cellWidth), diffBackgroundEnabled(cwd)) : cell;
 }
 
-function renderSplitDiff(diff: StructuredDiff, rows: StructuredDiffLine[], width: number, theme: any, path?: string, cwd?: string, expanded = false): string[] {
+function renderSplitDiff(rows: StructuredDiffLine[], width: number, numWidth: number, theme: any, path?: string, cwd?: string, expanded = false): string[] {
 	const tableWidth = Math.max(DIFF_SPLIT_MIN_WIDTH, width);
-	const maxNum = Math.max(1, ...diff.lines.map((line) => Math.max(line.oldNum ?? 0, line.newNum ?? 0)));
-	const numWidth = Math.max(2, String(maxNum).length);
 	const frame = diffFrame(cwd);
 	const border = diffBorderStyler(theme, frame);
 	const leftBorder = border(frame.v);
@@ -762,8 +778,8 @@ function renderSplitDiff(diff: StructuredDiff, rows: StructuredDiffLine[], width
 	for (const pair of pairDiffRows(rows)) {
 		const leftRanges = pair.left && pair.right ? lineWordRanges(pair.left, pair.right, cwd) : [];
 		const rightRanges = pair.left && pair.right ? lineWordRanges(pair.right, pair.left, cwd) : [];
-		const left = renderDiffCell(pair.left, "old", leftCellWidth, numWidth, theme, path ?? diff.path, cwd, leftRanges, expanded);
-		const right = renderDiffCell(pair.right, "new", rightCellWidth, numWidth, theme, path ?? diff.path, cwd, rightRanges, expanded);
+		const left = renderDiffCell(pair.left, "old", leftCellWidth, numWidth, theme, path, cwd, leftRanges, expanded);
+		const right = renderDiffCell(pair.right, "new", rightCellWidth, numWidth, theme, path, cwd, rightRanges, expanded);
 		for (let index = 0; index < Math.max(left.length, right.length); index++) {
 			const leftCell = left[index] ?? diffCellBackground(pair.left, " ".repeat(leftCellWidth), leftCellWidth, theme, cwd);
 			const rightCell = right[index] ?? diffCellBackground(pair.right, " ".repeat(rightCellWidth), rightCellWidth, theme, cwd);
@@ -803,16 +819,23 @@ function collapsedDiffHint(remainingLines: number, hiddenHunks: number, expanded
 /** Draws `diff`. `layout` chooses between the split and unified view, so a whole
  *  file keeps the view of its hunks. */
 export function renderStructuredDiff(diff: StructuredDiff, theme: any, expanded: boolean, cwd?: string, rowLimit?: number | null, path?: string, widthOffset = 0, layout = diff): string {
-	if (diff.additions === 0 && diff.removals === 0) return theme.fg("muted", "no changes");
+	if (!hasLineChanges(diff)) return theme.fg("muted", "no changes");
 	const width = Math.max(40, terminalWidth(cwd) - Math.max(0, widthOffset));
 	const configuredLimit = rowLimit === undefined ? configuredDiffRowLimit(expanded, cwd) : rowLimit;
 	const maxRows = configuredLimit === null ? diff.lines.length : Math.max(1, configuredLimit);
 	const rows = diff.lines.slice(0, maxRows);
-	const useSplit = settingBoolean("splitDiffs", true, cwd) && shouldUseSplitDiff(layout, layout === diff ? rows : layout.lines.slice(0, maxRows), width);
-	const rendered = useSplit ? renderSplitDiff(diff, rows, width, theme, path ?? diff.path, cwd, expanded) : renderUnifiedDiff(diff, rows, width, theme, path ?? diff.path, cwd, expanded);
+	const numWidth = diffNumberWidth(diff.lines);
+	const useSplit = width >= DIFF_SPLIT_MIN_WIDTH && settingBoolean("splitDiffs", true, cwd)
+		&& shouldUseSplitDiff(layout === diff ? rows : layout.lines.slice(0, maxRows), width, layout === diff ? numWidth : diffNumberWidth(layout.lines));
+	const render = useSplit ? renderSplitDiff : renderUnifiedDiff;
+	const rendered = render(rows, width, numWidth, theme, path ?? diff.path, cwd, expanded);
 	const remaining = diff.lines.length - rows.length;
 	if (remaining > 0) rendered.push(theme.fg("dim", collapsedDiffHint(remaining, hiddenHunksAfter(diff.lines, rows), expanded, rows.length, diff.lines.length, width, cwd)));
 	return rendered.join("\n");
+}
+
+export function hasLineChanges(diff: StructuredDiff): boolean {
+	return diff.additions !== 0 || diff.removals !== 0;
 }
 
 interface UnifiedDiffFile {
@@ -1045,7 +1068,7 @@ export function fileHash(bytes: Buffer | string): string {
 	return createHash("sha256").update(bytes).digest("hex");
 }
 
-type DiffBytes = Exclude<DiffSnapshot, { kind: "text" }> | { kind: "bytes"; bytes: Buffer };
+type DiffBytes = Exclude<DiffSnapshot, { kind: "text" }> | { kind: "bytes"; bytes: Buffer } | { kind: "unreadable"; reason: string };
 
 /** Check and read the same open file, with a byte bound even if it grows. */
 export async function readDiffBytes(target: string): Promise<DiffBytes> {
@@ -1072,7 +1095,7 @@ export async function readDiffBytes(target: string): Promise<DiffBytes> {
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException)?.code;
 		if (code === "ENOENT" || code === "ENOTDIR") return { kind: "absent" };
-		return { kind: "skipped", reason: `unreadable (${code ?? String(error)})` };
+		return { kind: "unreadable", reason: `unreadable (${code ?? String(error)})` };
 	}
 }
 
@@ -1089,6 +1112,7 @@ export function mutationPath(path: unknown, cwd: string): string | undefined {
 export async function readDiffSnapshot(pathValue: unknown, cwd: string): Promise<DiffSnapshot> {
 	if (typeof pathValue !== "string" || !pathValue.trim()) return { kind: "skipped", reason: "no path" };
 	const snapshot = await readDiffBytes(mutationPath(pathValue, cwd) ?? resolve(cwd, expandHome(pathValue)));
+	if (snapshot.kind === "unreadable") return { kind: "skipped", reason: snapshot.reason };
 	return snapshot.kind === "bytes" ? textSnapshot(snapshot.bytes.toString("utf8")) : snapshot;
 }
 
@@ -1107,8 +1131,7 @@ export function attachDiffDetails(result: any, before: DiffSnapshot, after: Diff
 	return withDetails(result, { kendexDiff: { ...buildStructuredDiff(oldText, newText), path }, kendexDiffWasNewFile: wasNewFile });
 }
 
-/** Builds the edit diff from the unified patch Pi's edit tool returns in its
- *  details, so an edit reads no file of its own. */
+/** Builds the edit hunks directly from Pi's result patch without a file read. */
 export function attachPatchDetails(result: any, path?: string): any {
 	const patch = result?.details?.patch;
 	if (typeof patch !== "string") return result;

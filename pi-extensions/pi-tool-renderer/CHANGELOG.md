@@ -4,7 +4,7 @@
 
 ### 2.1.0
 
-- Set `diffExpandedContext` to `file` to see the whole edited or written file with its changes marked after Ctrl+O. The newest 32 edit and write rows show the whole file when its contents still match the result. Other rows show hunks with a note. Thanks to @giladbarnea.
+- Enable `renderMutationTools` and set `diffExpandedContext` to `file` to see the whole edited or written file with changes marked after Ctrl+O. The newest 32 edit and write rows can show the whole file when the result was recorded in `file` mode and the file still matches. A diff that cannot expand keeps its hunks and shows a note. Thanks to @giladbarnea.
 - Write previews and results now show removed lines when a `~/` path replaces an existing file. Thanks to @giladbarnea.
 
 ### 2.0.17
