@@ -79,7 +79,7 @@ export function installLiveSettingsRefresh(pi: ExtensionAPI): void {
 	const unsubscribe = pi.events.on(SETTINGS_CHANGED_EVENT, (data: unknown) => {
 		clearPackageConfigCache();
 		const change = data as ExtensionSettingChange | undefined;
-		if (change?.extensionId !== CONFIG_ID || change.key !== "showReadImages") return;
+		if (change?.extensionId !== CONFIG_ID || (change.key !== "showReadImages" && change.key !== "diffExpandedContext")) return;
 		refreshToolExecutionComponents();
 	});
 	pi.on("session_start", clearTrackedToolExecutionComponents);

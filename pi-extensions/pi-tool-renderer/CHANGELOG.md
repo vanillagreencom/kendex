@@ -2,6 +2,11 @@
 
 ## Consumer-impacting changes
 
+### 2.1.0
+
+- Enable `renderMutationTools` and set `diffExpandedContext` to `file` to see the whole edited or written file with changes marked after Ctrl+O. Whole-file mode applies when that edit or write was the only tool call in its assistant message. The newest 32 edit and write rows can show the whole file when recorded in `file` mode and the file still matches. A diff that cannot expand keeps its hunks and shows a note. Thanks to @giladbarnea.
+- Write previews and results now show removed lines when a `~/` path replaces an existing file. Thanks to @giladbarnea.
+
 ### 2.0.17
 
 - Expanded edit and write results and call previews, `apply_patch` rows, and Bash diffs wrap long lines so you can read them in full. Thanks to @giladbarnea.

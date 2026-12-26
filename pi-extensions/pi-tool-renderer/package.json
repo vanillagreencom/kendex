@@ -1,6 +1,6 @@
 {
   "name": "@vanillagreen/pi-tool-renderer",
-  "version": "2.0.17",
+  "version": "2.1.0",
   "description": "Compact Claude/opencode-style renderers for Pi tools with rich diffs, apply_patch, generic/MCP rendering, and optional global chrome.",
   "license": "MIT",
   "keywords": [
@@ -230,6 +230,19 @@
           "description": "Maximum source lines shown in an expanded edit or write diff. Long lines can wrap across several rows. Set to 0 for no line limit.",
           "type": "number",
           "default": 4000,
+          "category": "Mutation",
+          "apply": "live"
+        },
+        {
+          "key": "diffExpandedContext",
+          "label": "Expanded diff context",
+          "description": "Enable Render edits/writes compactly first. Choose hunks or the whole file after Ctrl+O. Whole-file mode applies to an edit or write that was the only tool call in its assistant message. The newest 32 edit and write rows can show the whole file when recorded in file mode and the file still matches. The expanded diff limit counts removed lines too.",
+          "type": "enum",
+          "enumValues": [
+            "hunks",
+            "file"
+          ],
+          "default": "hunks",
           "category": "Mutation",
           "apply": "live"
         },

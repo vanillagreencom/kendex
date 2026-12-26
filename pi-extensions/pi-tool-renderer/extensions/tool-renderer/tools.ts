@@ -1,11 +1,18 @@
-import type { ExtensionAPI, ToolRenderers } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, MessageEndEvent, ToolRenderers } from "@earendil-works/pi-coding-agent";
 
 import {
 	attachDiffDetails,
 	attachPatchDetails,
 	buildStructuredDiff,
+	configuredDiffRowLimit,
 	diffSummary,
 	editOperationsFromArgs,
+	expectedEditHash,
+	fileHash,
+	hasLineChanges,
+	MAX_DIFF_INPUT_BYTES,
+	mutationPath,
+	readDiffBytes,
 	readDiffSnapshot,
 	renderBashDiffOutput,
 	renderMutationCallPreview,
@@ -13,6 +20,7 @@ import {
 	shouldRenderBashDiffsForCommand,
 	suppressReadOnlyBashDiffOutput,
 	textSnapshot,
+	wholeFileDiff,
 	type DiffSnapshot,
 	type StructuredDiff,
 } from "./diff.js";
@@ -21,6 +29,7 @@ import {
 	bashLiveOutputDelayMs,
 	bashLiveTailLines,
 	bashOutputMode,
+	diffExpandedContext,
 	readOutputMode,
 	searchOutputMode,
 	settingNumber,
@@ -56,37 +65,105 @@ export function contextCwd(context: any, fallback: string): string {
 	return context?.cwd ?? fallback;
 }
 
-/** Pi awaits tool_call before execution. Keep only the old bytes needed to
- *  draw in-flight writes, within the existing display count and file limits. */
-export function registerWriteDiffEvents(pi: ExtensionAPI): void {
-	const pending = new Map<string, { path: string; snapshot?: DiffSnapshot }>();
+type PendingMutation =
+	| { kind: "running"; path: string; wholeFile: boolean; snapshot?: DiffSnapshot }
+	| { kind: "awaitingTranscript"; invalidate?: () => void };
+
+/** Pi awaits tool_call before execution. Keep old bytes only while the call
+ *  runs, and keep each expanded file inside this session's display window. */
+export function registerMutationDiffEvents(pi: ExtensionAPI): WholeFileWindow {
+	const pending = new Map<string, PendingMutation>();
+	const window: WholeFileWindow = { rows: [], expanded: new Map(), pending };
+	let singleMutationId: string | undefined;
+	const withFingerprint = (id: string, details: object | undefined, hash: string) => {
+		pending.set(id, { kind: "awaitingTranscript" });
+		return { details: { ...details, kendexFileHash: hash } };
+	};
 	pi.on("tool_call", async (event, ctx) => {
-		if (event.toolName !== "write" || !ctx.hasUI || pending.size >= STACK_MAX_ITEMS) return;
+		const { toolName } = event;
+		if (!ctx.hasUI || !MUTATION_TOOLS.has(toolName) || pending.size >= STACK_MAX_ITEMS) return;
 		const input = event.input as Record<string, unknown>;
 		const path = input.path ?? input.file_path;
-		if (typeof path !== "string" || typeof input.content !== "string") return;
-		const record: { path: string; snapshot?: DiffSnapshot } = { path };
+		if (typeof path !== "string" || (toolName === "write" && typeof input.content !== "string")) return;
+		const wholeFile = event.toolCallId === singleMutationId && !event.parentToolCallId
+			&& diffExpandedContext(ctx.cwd) === "file" && mutationPath(path, ctx.cwd) !== undefined;
+		if (toolName === "edit" && !wholeFile) return;
+		const record: Extract<PendingMutation, { kind: "running" }> = { kind: "running", path, wholeFile };
 		pending.set(event.toolCallId, record);
 		const snapshot = await readDiffSnapshot(path, ctx.cwd);
 		// A lifecycle reset during the read must not restore an old call's state.
 		if (pending.get(event.toolCallId) === record) record.snapshot = snapshot;
 	});
-	pi.on("tool_result", (event) => {
+	pi.on("tool_result", (event, ctx) => {
 		const record = pending.get(event.toolCallId);
 		pending.delete(event.toolCallId);
-		if (event.toolName !== "write" || event.isError || !record?.snapshot) return;
+		const { toolName, input } = event;
+		if (!ctx.hasUI || !MUTATION_TOOLS.has(toolName) || event.isError) return;
 		if (event.details !== undefined && (event.details === null || typeof event.details !== "object" || Array.isArray(event.details))) return;
-		const path = event.input.path ?? event.input.file_path;
+		const path = input.path ?? input.file_path;
 		// A later handler can change arguments. Never diff a different target's old bytes.
-		if (path !== record.path || typeof event.input.content !== "string") return;
-		const result = attachDiffDetails({ details: event.details }, record.snapshot, textSnapshot(event.input.content), record.path);
+		if (record?.kind !== "running" || !record.snapshot || path !== record.path) return;
+		const whole = record.wholeFile && diffExpandedContext(ctx.cwd) === "file";
+		if (toolName === "edit") {
+			if (!whole || record.snapshot.kind !== "text") return;
+			const details = event.details as { patch?: unknown } | undefined;
+			const hash = expectedEditHash(record.snapshot.text, details?.patch);
+			if (hash) return withFingerprint(event.toolCallId, details, hash);
+			return;
+		}
+		if (typeof input.content !== "string") return;
+		const after = textSnapshot(input.content);
+		const result = attachDiffDetails({ details: event.details }, record.snapshot, after, record.path);
+		const diff = result.details?.kendexDiff as StructuredDiff | undefined;
+		if (whole && after.kind === "text" && diff && hasLineChanges(diff)) {
+			return withFingerprint(event.toolCallId, result.details, fileHash(after.text));
+		}
 		return { details: result.details };
 	});
-	pi.on("tool_execution_end", (event) => { pending.delete(event.toolCallId); });
-	const clear = () => pending.clear();
+	pi.on("tool_execution_end", (event) => {
+		if (pending.get(event.toolCallId)?.kind === "running") pending.delete(event.toolCallId);
+	});
+	pi.on("message_end", ({ message }, ctx) => {
+		if (!ctx.hasUI) return;
+		// Pi delivers the final assistant message before preflighting any call.
+		if (message.role === "assistant") {
+			singleMutationId = undefined;
+			for (const block of message.content) {
+				if (block.type !== "toolCall") continue;
+				if (singleMutationId !== undefined || !MUTATION_TOOLS.has(block.name)) {
+					singleMutationId = undefined;
+					return;
+				}
+				singleMutationId = block.id;
+			}
+			return;
+		}
+		// Native result messages arrive in transcript order even after parallel execution.
+		if (message.role !== "toolResult") return;
+		const id = mutationResultId(message);
+		if (id !== undefined) updateWholeFileWindow(window, [...window.rows, id].slice(-WHOLE_FILE_MAX_ROWS));
+		const record = pending.get(message.toolCallId);
+		if (record?.kind !== "awaitingTranscript") return;
+		pending.delete(message.toolCallId);
+		invalidateMutationRow(record.invalidate);
+	});
+	const clear = () => {
+		singleMutationId = undefined;
+		pending.clear();
+	};
 	pi.on("agent_end", clear);
-	pi.on("session_start", clear);
-	pi.on("session_shutdown", clear);
+	const load = (_event: unknown, ctx: ExtensionContext) => {
+		clear();
+		updateWholeFileWindow(window, []);
+		if (ctx.hasUI) window.rows = branchMutationRows(ctx);
+	};
+	pi.on("session_start", load);
+	pi.on("session_tree", load);
+	pi.on("session_shutdown", () => {
+		clear();
+		updateWholeFileWindow(window, []);
+	});
+	return window;
 }
 
 interface BashLiveTailState {
@@ -176,6 +253,106 @@ function writeCallSnapshot(context: any, targetPath: string, cwd: string): DiffS
 		}
 	});
 	return undefined;
+}
+
+const WHOLE_FILE_MAX_ROWS = 32;
+const MUTATION_TOOLS = new Set(["edit", "write"]);
+type FileCheck = { kind: "pending" } | { kind: "exact"; text: string } | { kind: "changed" } | { kind: "unreadable" } | { kind: "skipped"; reason: string };
+type ExpandedFile = { path: string; hash: string; check: FileCheck; invalidate: () => void };
+type WholeFileWindow = { rows: string[]; expanded: Map<string, ExpandedFile>; pending: Map<string, PendingMutation> };
+
+function invalidateMutationRow(invalidate?: () => void): void {
+	try {
+		invalidate?.();
+	} catch {
+		// Pi may have dropped the component during a session transition.
+	}
+}
+
+function updateWholeFileWindow(window: WholeFileWindow, rows: string[]): void {
+	window.rows = rows;
+	for (const [id, entry] of window.expanded) {
+		if (rows.includes(id)) continue;
+		window.expanded.delete(id);
+		// Pi's renderer context invalidates the component and replaces its final
+		// result component, so historical rows drop their rendered whole files too.
+		invalidateMutationRow(entry.invalidate);
+	}
+}
+
+function mutationResultId(message: MessageEndEvent["message"]): string | undefined {
+	if (message.role === "toolResult" && !message.isError && MUTATION_TOOLS.has(message.toolName)) return message.toolCallId;
+	return undefined;
+}
+
+function branchMutationRows(ctx: ExtensionContext): string[] {
+	const branch = ctx.sessionManager.getBranch();
+	const rows: string[] = [];
+	for (let index = branch.length - 1; index >= 0 && rows.length < WHOLE_FILE_MAX_ROWS; index--) {
+		const entry = branch[index];
+		if (entry?.type !== "message") continue;
+		const id = mutationResultId(entry.message);
+		if (id !== undefined) rows.push(id);
+	}
+	return rows.reverse();
+}
+
+function checkedFile(window: WholeFileWindow, context: MutationContext, path: string, hash: string): FileCheck {
+	const id = context.toolCallId;
+	const current = window.expanded.get(id);
+	if (current?.path === path && current.hash === hash) {
+		current.invalidate = context.invalidate;
+		return current.check;
+	}
+	const next: ExpandedFile = { path, hash, check: { kind: "pending" }, invalidate: context.invalidate };
+	window.expanded.set(id, next);
+	void readDiffBytes(path).then((snapshot) => {
+		if (window.expanded.get(id) !== next) return;
+		next.check = snapshot.kind === "skipped" || snapshot.kind === "unreadable"
+			? snapshot
+			: snapshot.kind === "bytes" && fileHash(snapshot.bytes) === hash ? { kind: "exact", text: snapshot.bytes.toString("utf8") } : { kind: "changed" };
+		invalidateMutationRow(next.invalidate);
+	});
+	return next.check;
+}
+
+type MutationRenderer = NonNullable<ToolRenderers["renderResult"]>;
+type MutationContext = Pick<Parameters<MutationRenderer>[3], "toolCallId" | "invalidate">;
+type MutationTheme = Parameters<MutationRenderer>[2];
+
+function mutationRowDiff(kind: "edit" | "write", hash: unknown, structured: StructuredDiff, expanded: boolean, theme: MutationTheme, context: MutationContext | undefined, targetPath: string, cwd: string, window?: WholeFileWindow): { diff: StructuredDiff; note: string } {
+	const compact = { diff: structured, note: "" };
+	if (!window || !context) return compact;
+	if (!expanded || !hasLineChanges(structured) || diffExpandedContext(cwd) !== "file") {
+		window.expanded.delete(context.toolCallId);
+		const record = window.pending.get(context.toolCallId);
+		if (record?.kind === "awaitingTranscript") record.invalidate = undefined;
+		return compact;
+	}
+	const hunks = (reason: string) => ({ diff: structured, note: theme.fg("dim", ` · whole file: ${reason}`) });
+	const pending = window.pending.get(context.toolCallId);
+	if (pending?.kind === "awaitingTranscript") {
+		pending.invalidate = context.invalidate;
+		return compact;
+	}
+	const path = mutationPath(targetPath, cwd);
+	if (!path || typeof hash !== "string") return hunks("could not verify this result");
+	if (!window.rows.includes(context.toolCallId)) return hunks(`newest ${WHOLE_FILE_MAX_ROWS} rows only`);
+	const check = checkedFile(window, context, path, hash);
+	switch (check.kind) {
+		case "pending": return compact;
+		case "skipped": return hunks(check.reason);
+		case "unreadable": return hunks("could not read the file");
+		case "exact": {
+			const text = kind === "edit" ? check.text.replace(/^\uFEFF/, "") : check.text;
+			const limit = configuredDiffRowLimit(true, cwd);
+			const diff = wholeFileDiff(structured, text, limit);
+			if (diff === "over-limit") return hunks(`over ${limit} diff lines`);
+			if (!diff) return hunks("does not match this diff");
+			return { diff, note: theme.fg("dim", " · whole file") };
+		}
+		case "changed": return hunks(`changed since this ${kind}`);
+	}
 }
 
 export function createReadRenderers(cwd: string): ToolRenderers {
@@ -281,7 +458,7 @@ export function createBashRenderers(cwd: string): ToolRenderers {
 	};
 }
 
-export function createEditRenderers(cwd: string): ToolRenderers {
+export function createEditRenderers(cwd: string, window?: WholeFileWindow): ToolRenderers {
 	return {
 		renderShell: "self",
 		renderCall(args: any, theme: any, context: any) {
@@ -309,13 +486,16 @@ export function createEditRenderers(cwd: string): ToolRenderers {
 			const skipped = result?.details?.kendexDiffSkipped;
 			const summary = structured ? diffSummary(structured, theme, context?.cwd ?? cwd) : theme.fg("success", "applied") + (typeof skipped === "string" ? diffSkippedNote(skipped, theme) : "");
 			let text = `${stackPrefix(theme)}${call}${theme.fg("dim", " · ")}${summary}`;
-			if (structured) text += `\n${renderStructuredDiff(structured, theme, expanded, context?.cwd ?? cwd, undefined, targetPath)}`;
+			if (structured) {
+				const { diff, note } = mutationRowDiff("edit", result?.details?.kendexFileHash, structured, expanded, theme, context, String(targetPath), context?.cwd ?? cwd, window);
+				text += `${note}\n${renderStructuredDiff(diff, theme, expanded, context?.cwd ?? cwd, undefined, targetPath, 0, structured)}`;
+			}
 			return makeTruncatedLines(text);
 		},
 	};
 }
 
-export function createWriteRenderers(cwd: string): ToolRenderers {
+export function createWriteRenderers(cwd: string, window?: WholeFileWindow): ToolRenderers {
 	return {
 		renderShell: "self",
 		renderCall(args: any, theme: any, context: any) {
@@ -353,7 +533,10 @@ export function createWriteRenderers(cwd: string): ToolRenderers {
 			const skipped = result?.details?.kendexDiffSkipped;
 			const summary = structured ? diffSummary(structured, theme, context?.cwd ?? cwd) : theme.fg("success", "written") + (typeof skipped === "string" ? diffSkippedNote(skipped, theme) : "");
 			let text = `${stackPrefix(theme)}${call}${theme.fg("dim", " · ")}${summary}`;
-			if (structured) text += `\n${renderStructuredDiff(structured, theme, expanded, context?.cwd ?? cwd, undefined, targetPath)}`;
+			if (structured) {
+				const { diff, note } = mutationRowDiff("write", result?.details?.kendexFileHash, structured, expanded, theme, context, String(targetPath), context?.cwd ?? cwd, window);
+				text += `${note}\n${renderStructuredDiff(diff, theme, expanded, context?.cwd ?? cwd, undefined, targetPath, 0, structured)}`;
+			}
 			return makeTruncatedLines(text);
 		},
 	};
