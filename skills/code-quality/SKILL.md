@@ -194,7 +194,7 @@ A must-fail control ([§ Tests](#tests)) proves that an instrument detects the d
 - Place tests beside code only where the runtime neither loads nor snapshots them; otherwise use a separate test tree.
 - When modules merge or an interface moves, tests at the new interface replace the old tests of the parts in the same change.
 - Where checks are selected by what changed, select them through the one existing suite entry point, from direct and indirect inputs: source, dependencies, fixtures, generated inputs, configuration and build settings.
-- Add no parallel selector, cache, runner, workflow or hand-kept dependency table.
+- Keep `.github/ci-lanes.conf` as the source of lane claims. Add no parallel selector, cache, runner, workflow or dependency table.
 - A change to a shared input, such as the entry point, the assertion library, a shared fixture or a test harness, selects the checks whose direct or indirect inputs reach the changed part, as that entry point traces them.
 - Missing or unreadable selection evidence, a test whose inputs cannot be identified and a shared-input change whose reach the entry point cannot trace each run every check in the requested area.
 - A full or release run runs every test.

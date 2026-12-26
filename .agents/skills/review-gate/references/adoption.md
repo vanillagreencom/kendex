@@ -150,7 +150,7 @@ What the run lands:
 - The proof does not run a rendered script or any other code. The run therefore lands only a commit whose every changed path is Markdown, a kendex manifest, a JSON settings file, a kendex lock file (`.kendex-lock.json`) or a generated-file inventory (`.kendex-generated.json`), as change-scope's quick path names the manifest and the settings file.
   - The lock file and the inventory are kendex bookkeeping that no consumer check runs. Every render rewrites the lock file.
   - A harness registry, such as `.claude/settings.json` or `.mcp.json`, runs hooks and servers, so it counts as code.
-  - A render that changes code keeps the rolling pull request: the consumer approves it, and the lanes a claim or derived reach selects and the guard jobs that are not declared lanes run before it merges.
+  - A render that changes code keeps the rolling pull request: the consumer approves it, and the lanes whose claims match changed paths and the guard jobs that are not declared lanes run before it merges.
 - The run lands only where every selected project has source coverage: each enabled source is the kendex catalog, `vanillagreencom/kendex`, with no `path` and no `rev`, and no manifest holds a revision override.
 - An update in a project with a third-party catalog, a local path, a declared revision or unknown source evidence keeps the rolling pull request, where the consumer reviews it.
 - A commit that removes or renames a path against the base the run judged lands only where each such path lies at or below a path the commit's root `.kendex-lock.json` still lists in `emitted.paths`.
