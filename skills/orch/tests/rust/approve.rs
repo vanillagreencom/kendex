@@ -809,6 +809,47 @@ fn copilot_work_that_ends_inside_the_hold_approves_nothing_and_the_retry_checks_
 }
 
 #[test]
+fn a_repeat_after_copilot_finishes_posts_only_for_a_comment_review() {
+    if child("a_repeat_after_copilot_finishes_posts_only_for_a_comment_review").is_some() {
+        return;
+    }
+    let root = root();
+    let mut r = request(&root);
+    r.hold_copilot = true;
+    for state in ["APPROVED", "COMMENTED"] {
+        answer(&root, json!({"work": "in_progress"}));
+        let (finished, sleeps) = run_stepped(&root, &r, &|_| {
+            answer(&root, json!({"copilot": state}));
+        });
+        assert_eq!(finished.unwrap().status, Status::Finished);
+        assert_eq!(sleeps, 1);
+        assert_eq!(posts(&root), 0);
+
+        let repeated = run(&root, &r).unwrap();
+        assert_eq!(repeated.status, Status::Confirmed);
+        let doc: Value =
+            serde_json::from_slice(&fs::read(root.join("item.json")).unwrap()).unwrap();
+        let attempt = &doc["head_approvals"]["o/r#42"][HEAD]["attempt"];
+        if state == "APPROVED" {
+            assert_eq!(posts(&root), 0, "{repeated:?}");
+            assert!(attempt.is_null(), "{attempt}");
+            assert_eq!(repeated.reason, "copilot-approved");
+            let review = repeated.review.unwrap();
+            assert_eq!(review["id"], 5539256602_u64);
+            assert_eq!(review["state"], "APPROVED");
+            assert_eq!(review["commit_id"], HEAD);
+            assert_eq!(
+                review["user"]["login"],
+                "copilot-pull-request-reviewer[bot]"
+            );
+        } else {
+            assert_eq!(posts(&root), 1);
+            assert_eq!(attempt["state"], "confirmed");
+        }
+    }
+}
+
+#[test]
 fn an_expired_hold_approves_only_the_original_full_head() {
     if child_with(
         "an_expired_hold_approves_only_the_original_full_head",
@@ -901,6 +942,12 @@ fn unread_copilot_work_and_reply_heads_refuse_before_the_claim() {
             );
         }
     }
+    answer(
+        &root,
+        json!({"copilot": "APPROVED", "copilot_read": "fail"}),
+    );
+    let unread = run(&root, &r).unwrap_err();
+    assert_eq!(unread.key(), "copilot-read-failed");
     r.hold_copilot = false;
     answer(&root, json!({"reply_head":MOVED}));
     assert_eq!(run(&root, &r).unwrap_err().key(), "review-replies");
@@ -1088,9 +1135,15 @@ fn unread_review_evidence_never_claims_an_attempt() {
         return;
     }
     let root = root();
-    let r = request(&root);
-    for mode in ["bad", "unavailable", "malformed", "body-findings"] {
-        answer(&root, json!({"reply":mode}));
+    let mut r = request(&root);
+    for (mode, copilot) in [
+        ("bad", None),
+        ("unavailable", None),
+        ("malformed", None),
+        ("body-findings", Some("APPROVED")),
+    ] {
+        r.hold_copilot = copilot.is_some();
+        answer(&root, json!({"reply":mode, "copilot":copilot}));
         let refused = run(&root, &r).unwrap_err();
         assert_eq!(refused.key(), "review-replies");
         // The checker's words and the remedy ride the refusal: its stdout
@@ -1115,6 +1168,7 @@ fn unread_review_evidence_never_claims_an_attempt() {
             serde_json::from_slice(&fs::read(root.join("item.json")).unwrap()).unwrap();
         assert!(doc["head_approvals"]["o/r#42"][HEAD]["attempt"].is_null());
     }
+    r.hold_copilot = false;
     // No github skill in the project's install: the checker never starts,
     // and the refusal names it unavailable.
     answer(&root, json!({}));

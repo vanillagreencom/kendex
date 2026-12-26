@@ -6372,6 +6372,113 @@ fn a_recovered_retry_uses_the_remaining_post_when_work_ends() {
 
 const REQUESTS_OFF: &[(&str, &str)] = &[("PR_COPILOT_REQUESTS", "off")];
 
+#[test]
+fn requests_off_recognizes_a_copilot_approval_with_or_without_a_request() {
+    let observed = [false, true].map(|requested| {
+        let mut gh = Github::review_world();
+        let lane = LaneWorld::new(&gh, true);
+        if requested {
+            let first = lane.review(&gh, &lane.root, &[]);
+            assert_eq!(first["request"]["outcome"], "requested", "{first}");
+            gh.remove_copilot_request();
+        }
+        gh.answer(
+            &format!("pr view {PR}"),
+            review_view("APPROVED", &[(COPILOT, "APPROVED")], false),
+        )
+        .answer(
+            &reviews_path(),
+            json!([copilot_review(
+                11,
+                "APPROVED",
+                "Reviewed.",
+                "2026-01-29T15:12:00Z"
+            )]),
+        );
+        let result = lane.review(&gh, &lane.root, REQUESTS_OFF);
+        assert_eq!(
+            result["verdict"], "approved",
+            "requested={requested}: {result}"
+        );
+        assert_eq!(gh.requests(), usize::from(requested));
+        let repeated = lane.review(&gh, &lane.root, REQUESTS_OFF);
+        (
+            result["request"].clone(),
+            gh.head_record()["request"].clone(),
+            repeated["request"]["recorded_now"].clone(),
+            lane.calls(),
+        )
+    });
+    let request = json!({"outcome": "existing", "reason": "existing-review"});
+    let report = with(request.clone(), "recorded_now", json!(true));
+    assert_eq!(
+        observed,
+        [
+            (report.clone(), request.clone(), json!(false), 0),
+            (report, request, json!(false), 0),
+        ]
+    );
+}
+
+#[test]
+fn requests_off_notifies_once_when_copilot_does_not_supply_a_standing_approval() {
+    for (state, decision, in_flight) in [
+        (None, "", false),
+        (None, "", true),
+        (Some("COMMENTED"), "", false),
+        (Some("APPROVED"), "REVIEW_REQUIRED", false),
+        (Some("DISMISSED"), "APPROVED", false),
+    ] {
+        let mut gh = Github::review_world();
+        let lane = LaneWorld::new(&gh, true);
+        let mut reviews = Vec::new();
+        if let Some(state) = state {
+            let review = copilot_review(12, "APPROVED", "Reviewed.", "2026-01-29T15:12:00Z");
+            let latest = if state == "DISMISSED" {
+                "APPROVED"
+            } else {
+                state
+            };
+            gh.answer(
+                &format!("pr view {PR}"),
+                review_view(decision, &[(COPILOT, latest)], false),
+            );
+            if state == "DISMISSED" {
+                gh.answer(&reviews_path(), json!([review]));
+                let approved = lane.review(&gh, &lane.root, REQUESTS_OFF);
+                assert_eq!(
+                    approved["request"]["reason"], "existing-review",
+                    "{approved}"
+                );
+                assert_eq!(lane.calls(), 0);
+            }
+            reviews.push(with(review, "state", json!(state)));
+        }
+        gh.answer(&reviews_path(), json!(reviews));
+        if in_flight {
+            gh.answer(
+                &check_runs(HEAD, 1),
+                check_runs_page(1, vec![copilot_check(31, "in_progress")]),
+            );
+        }
+        let line = fallback_line("off");
+        for sent_now in [true, false] {
+            let result = lane.review(&gh, &lane.root, REQUESTS_OFF);
+            assert_eq!(result["request"]["outcome"], "fallback", "{result}");
+            assert_eq!(result["request"]["cause"], "off", "{result}");
+            assert_eq!(
+                result["notices"],
+                json!([{"notice": line, "owner": "sent", "sent_now": sent_now}]),
+                "{result}"
+            );
+            assert_eq!(gh.head_record()["request"]["cause"], "off");
+            assert_eq!(lane.calls(), 1);
+            assert_eq!(lane.box_notices(&lane.root)[0]["text"], lane.text(&line));
+            assert_eq!(gh.requests(), 0);
+        }
+    }
+}
+
 /// A caller that routes the verdict alone reads nothing else of the reply,
 /// and the head can merge with no Copilot review, so the call that records
 /// a fallback beside an approval sends its notice itself. The approved

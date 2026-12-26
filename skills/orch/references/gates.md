@@ -120,7 +120,7 @@ Under the `off` gate mode:
 Route the `request` before the verdict word:
 
 - `requested`: the call sent the request. Go on to the verdict.
-- `existing`: Copilot's work or review already stands on the head, so no request was needed. Go on to the verdict.
+- `existing`: Copilot's work or review already stands on the head, so no request was needed. With `PR_COPILOT_REQUESTS` set to `off`, the call records `existing` with reason `existing-review` if Copilot's latest review of the head is an approval, the gate reads the head approved and Copilot has no work in flight. If GitHub dismisses that approval, the next call records `fallback` with cause `off` and sends its notice. Go on to the verdict.
 - `fallback`: no request went out on that decision, and `cause` says why. The fallback stands on every later call for that head, subject to the `draft` and `quick` rules below.
   - `off`: the call recorded the fallback while `PR_COPILOT_REQUESTS` was `off`.
   - `draft`: the head is a draft the call was not asked to mark ready. Keep the draft. This fallback lapses once the gate's ready mark lands, or once the view and `pulls/N` both read the head ready. That call answers the head's request as on a head with no request recorded, and starts the head's hold and review period.
