@@ -1,6 +1,6 @@
 # Install lane gates
 
-Use this workflow when wiring a [CI template](../references/wiring.md#the-ci-template) or setting up an existing classifier job. Confirm the reader's [supported wiring](../references/wiring.md#per-lane-verdicts) before editing the workflow.
+Use this workflow when wiring a [CI template](../references/wiring.md#the-ci-template) or setting up an existing classifier job. Read the [lane declaration and verdict rules](../references/wiring.md#per-lane-verdicts) before editing the workflow. In the default branch's `.github/ci-lanes.conf`, claim every input each lane reads, including the scripts it calls and the fixtures it uses.
 
 ## Map outputs and gates
 
@@ -29,7 +29,7 @@ echo "queue_deferred=$deferred" >>"$GITHUB_OUTPUT"
 
 For a repository-wide scan, map the narrowing flag, the classifier's `change_class` and the forwarding step's `queue_deferred` as job outputs. Use the status and verdict terms in this gate to retain the scan's Markdown merge-group and non-render exceptions.
 
-Keep the scan's direct and indirect prerequisites available when the workflow publishes `lanes=false`. Except for the classifier, give each prerequisite a status-only `if: ${{ !cancelled() }}` or `if: ${{ always() }}`. The scan can run on a Markdown merge group whose ordinary lane gate is closed. When deriving lane verdicts, the reader refuses scan wiring that depends on jobs with another gate.
+Keep the scan's direct and indirect prerequisites available when the workflow publishes `lanes=false`. Except for the classifier, give each prerequisite a status-only `if: ${{ !cancelled() }}` or `if: ${{ always() }}` so the scan can run on a Markdown merge group whose ordinary lane gate is closed.
 
 ```yaml
 if: >-
@@ -41,7 +41,7 @@ if: >-
 
 ## Add a Bash runner
 
-Use this example when a job calls a checked-in Bash runner with `--lane NAME`. The reference's [command evidence](../references/wiring.md#per-lane-verdicts) defines the supported dispatch and fixture reads.
+Use this example when a job calls a checked-in Bash runner with `--lane NAME`. Claim the runner, the commands it dispatches and the fixture paths for that lane in `.github/ci-lanes.conf`.
 
 ```bash
 #!/usr/bin/env bash

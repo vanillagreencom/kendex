@@ -55,20 +55,11 @@ Set repository options in the default branch's `kendex.settings.toml` under `[en
 - `HARNESS_CI_QUEUE_PATHS` is read only with `HARNESS_CI_PER_PUSH_REASON`. Set it empty when the shipped list covers all those inputs. Leaving it unset requires the queue for every change.
 - `HARNESS_CI_QUEUE_SELECTOR` is read only with `HARNESS_CI_PER_PUSH_REASON`. Before you set it: [references/wiring.md § The CI template](references/wiring.md#the-ci-template).
 
-harness-ci selects a workflow lane when a changed file reaches a command that lane runs. The reader uses the committed workflow, Cargo's package graph, Vitest's module graph, literal shell sources, and installed package ownership. See [Per-lane verdicts](references/wiring.md#per-lane-verdicts) for pnpm command evidence and reasoned claims.
+### Lane claims
 
-### Lane file cut-over
+The default branch's `.github/ci-lanes.conf` declares which files each lane reads. Claim every input a lane needs. An unclaimed path outside the docs set keeps ordinary lanes eligible. A proved generated-file update selects only the lanes that claim a changed path. Comments, including `# reason: …`, are ignored.
 
-harness-ci supports hand-written lane claims and derived workflow lane selection. If a valid `.github/ci-lanes.conf` contains any claim without an inline `# reason: …`, the picker uses hand-written claims. If every claim has a reason, or the file is empty or absent, the picker can derive lane reach from the workflow. Reasoned claims add coverage for inputs the derived reader cannot see.
-
-A hand-written list can skip a needed check if its lane's claims omit a changed input.
-
-If you choose derived workflow lane selection, follow these steps.
-
-1. Record the old and new line and path-claim counts for `.github/ci-lanes.conf`. Both counts must fall.
-2. Keep only claims for inputs derivation cannot see. Add `# reason: …` to each retained line and name the missing read.
-3. Change an input the lane's command reads and no line claims. Verify the lane runs. Change a proved unrelated file and verify the lane skips. Provision graph tools in the classifier job before cutting over a graph-backed lane.
-- A `:queue` mark removed while an open pull request predates it can need one step before that pull request merges: [§ The endpoint expressions](references/wiring.md#the-endpoint-expressions).
+See [Per-lane verdicts](references/wiring.md#per-lane-verdicts) for the declaration format, waivers, and `:queue` and `:nightly` marks. A `:queue` mark removed while an open pull request predates it can need one step before that pull request merges. See [The endpoint expressions](references/wiring.md#the-endpoint-expressions).
 
 Arguments, defaults and setting precedence: `harness-only --help`, `change-class --help`, `aggregate-needs --help` and, for the class and its settings, change-scope's `change-scope --help`. Maintainer rules and tests: [DEVELOPMENT.md](https://github.com/vanillagreencom/kendex/blob/main/skills/harness-ci/DEVELOPMENT.md).
 

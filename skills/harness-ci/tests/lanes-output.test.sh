@@ -9,9 +9,6 @@
 # Inputs: harness-ci scripts, the change-scope classifier and the change-class action.
 # Proved render claims are covered by render-claims.test.sh.
 set -euo pipefail
-if [ -n "${LANE_REACH_PYTHON_BIN:-}" ]; then
-  export PATH="$LANE_REACH_PYTHON_BIN:$PATH"
-fi
 # shellcheck source=../../change-scope/tests/lib/sandbox.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../../change-scope/tests/lib/sandbox.sh"
 PLANT_ENTRY=change-class
@@ -172,64 +169,33 @@ mixed-unreadable-changed-path|$base_default|:release-notes.md|$no_verifier_path|
 ROWS
 require_rows mixed-render-docs "$rows"
 
-# A newly selected derived job needs its gated nightly prerequisite. Its
-# render has known package ownership and none of the jobs reads either path.
-git -C "$repo" checkout -qb derived-base "$base_default"
-mkdir -p "$repo/.github/workflows" "$repo/tools" "$SANDBOX/derived/.github"
-cat >"$repo/.github/ci-lanes.conf" <<'LANES'
-slow:nightly slow/* # reason: external build inputs
-unrelated:nightly unrelated/* # reason: external platform fixtures
-LANES
-cp "$repo/.github/ci-lanes.conf" "$SANDBOX/derived/.github/ci-lanes.conf"
-printf '%s\n' 'true' >"$repo/tools/check.sh"
-printf '%s\n' '{"entries":{"skill:orch:codex":{"sourceRepo":"example/catalog","emitted":{"paths":[".agents/skills/orch"]}}}}' \
-  >"$repo/.kendex-lock.json"
-cat >"$repo/.github/workflows/ci.yml" <<'YAML'
-name: CI
-on: merge_group
-jobs:
-  changes:
-    runs-on: ubuntu-latest
-    outputs:
-      lanes: ${{ steps.classify.outputs.lanes }}
-      lane_test: ${{ steps.lanes.outputs.lane_test }}
-      lane_slow: ${{ steps.lanes.outputs.lane_slow }}
-      lane_unrelated: ${{ steps.lanes.outputs.lane_unrelated }}
-    steps:
-      - id: classify
-        uses: vanillagreencom/kendex/.github/actions/change-class@main
-      - id: lanes
-        env:
-          LANE_VERDICTS: ${{ steps.classify.outputs.lane_verdicts }}
-        run: printf '%s\n' "$LANE_VERDICTS" >>"$GITHUB_OUTPUT"
-YAML
-while IFS='|' read -r lane needs; do
-  cat >>"$repo/.github/workflows/ci.yml" <<YAML
-  $lane:
-    needs: $needs
-    if: \${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.lanes != 'false' && needs.changes.outputs.lane_$lane != 'false')) }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - run: bash ./tools/check.sh
-YAML
-done <<'ROWS'
-test|[changes, slow]
-slow|changes
-unrelated|changes
-ROWS
-git -C "$repo" add -A
-git -C "$repo" commit -qm derived-base
-base_derived="$(git -C "$repo" rev-parse HEAD)"
-write_row derived-refusal "$base_derived" "docs/guide.md $rendered_skill" 3
-PATH="$no_verifier_path" GITHUB_REPOSITORY=example/derived GITHUB_JOB=changes \
-  GITHUB_WORKFLOW_REF=example/derived/.github/workflows/ci.yml@refs/heads/main \
-  run_action merge_group "$base_derived" "$SANDBOX/derived" true
-assert_eq 'derived refusal: a required nightly lane runs and an unrelated one skips' \
-  lane_slow=true,lane_unrelated=false,lane_test=true "$(verdicts)"
-assert_eq 'derived refusal: the existing prerequisite closure selects the required lane' \
-  'lane: name=slow verdict=true cause=derived-reach evidence=prerequisite' \
-  "$(sed -n '/^lane: name=slow /p' "$SANDBOX/action-stderr")"
+# The same proved render can skip lanes only after the trusted list is read.
+mkdir -p "$SANDBOX/proved-verifier" "$SANDBOX/absent-lanes" "$SANDBOX/malformed-lanes/.github"
+printf '# no lanes\n' >"$SANDBOX/malformed-lanes/.github/ci-lanes.conf"
+cat >"$SANDBOX/proved-verifier/kendex" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  --version) printf 'kendex 0.0.0-stub\n' ;;
+  'verify --help') printf '%s\n' '  --bot-instructions-from <DIR>' ;;
+  *) printf '%s\n' '{"version":1,"clean":true,"checked":1,"failed":0,"base_owned":[{"path":".agents/skills/orch","owns":"tree"}],"rows":[{"kind":"skill","name":"orch","state":"ok","positions":[{"path":".agents/skills/orch","owns":"tree"}]}]}' ;;
+esac
+STUB
+chmod +x "$SANDBOX/proved-verifier/kendex"
+write_row render-lane-list "$base_default" "$rendered_skill" 3
+for declaration in absent-lanes malformed-lanes default; do
+  PATH="$SANDBOX/proved-verifier:$PATH" run_action merge_group "$base_default" "$SANDBOX/$declaration" true
+  assert_eq "render-lane-list: $declaration still proves a render" change_class=render \
+    "$(sed -n '/^change_class=/p' "$SANDBOX/action-output")"
+  expected=$'lanes=true\nlanes_cause=lane-declaration-unreadable'
+  lane_verdicts=""
+  if [ "$declaration" = default ]; then
+    expected=$'lanes=false\nlanes_cause=render'
+    lane_verdicts=lane_check=false,lane_other=false,lane_mac=false
+  fi
+  assert_eq "render-lane-list: $declaration verdict" "$expected" \
+    "$(sed -n '/^lanes=/p; /^lanes_cause=/p' "$SANDBOX/action-output")"
+  assert_eq "render-lane-list: $declaration per-lane verdicts" "$lane_verdicts" "$(verdicts)"
+done
 
 rows=0
 while IFS='|' read -r name event base_name paths lines declaration default expected cause queue lane_verdicts; do

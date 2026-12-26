@@ -15,12 +15,12 @@
 #
 # --output appends lanes=true|false and lanes_cause beside the class and queue
 # verdicts. It also appends a lane_verdicts multiline value with the
-# lane_<name>=true|false results supported by the base workflow or declaration.
+# lane_<name>=true|false results for the lanes in the trusted declaration.
 # stderr carries each `lane: name=<name> verdict=true|false cause=<cause>`
 # record, as the composite action's class log does. The lane rules are
 # ../references/wiring.md § Per-lane verdicts.
-# --lanes-from names a separate trusted checkout for legacy claims and any
-# provisioned Vitest installation. --queue-only-default true asks
+# --lanes-from names the separate default-branch checkout that supplies
+# .github/ci-lanes.conf. --queue-only-default true asks
 # for the queue-only default's stand-down, as the harness-ci template's
 # `queue-only-default: true` input does; false, the default, matches a
 # workflow that passes none.
