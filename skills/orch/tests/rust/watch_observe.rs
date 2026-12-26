@@ -11471,6 +11471,15 @@ fn plant_verb_wall(
     world.plant_host(&answers);
 }
 
+fn plant_codex_renewal(dir: &Path, last_refresh: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("auth.json"),
+        json!({"tokens": {"access_token": "planted"}, "last_refresh": last_refresh}).to_string(),
+    )
+    .unwrap();
+}
+
 #[test]
 fn a_hosted_codex_auth_wall_uses_its_own_account_only_after_renewal() {
     const ROW: &str = "a_hosted_codex_auth_wall_uses_its_own_account_only_after_renewal";
@@ -11497,12 +11506,12 @@ fn a_hosted_codex_auth_wall_uses_its_own_account_only_after_renewal() {
         return;
     }
     let launched = clock::epoch_secs("2026-12-26T21:25:52Z").unwrap();
-    let renewed = clock::epoch_secs("2026-12-26T21:56:44Z").unwrap();
+    let renewed = "2026-12-26T21:56:44.95Z";
     let replacement = clock::epoch_secs("2026-12-26T22:02:18Z").unwrap();
     let now = replacement + 60;
     // Keep the provider's account measurement independent of the controller's
     // credential file. A usage reading of room alone cannot recover this wall.
-    for (case, resume, mtime, used, other_room, mode, expected) in [
+    for (case, resume, last_refresh, used, other_room, mode, expected) in [
         (
             "renewed",
             None,
@@ -11521,8 +11530,24 @@ fn a_hosted_codex_auth_wall_uses_its_own_account_only_after_renewal() {
             "auto",
             Some("own"),
         ),
-        ("older", None, Some(launched - 1), 10, false, "auto", None),
-        ("same second", None, Some(launched), 10, false, "auto", None),
+        (
+            "newer file with older refresh",
+            None,
+            Some("2026-12-26T21:25:51Z"),
+            10,
+            false,
+            "auto",
+            None,
+        ),
+        (
+            "same second",
+            None,
+            Some("2026-12-26T21:25:52Z"),
+            10,
+            false,
+            "auto",
+            None,
+        ),
         ("missing", None, None, 10, false, "auto", None),
         ("full", None, Some(renewed), 100, false, "auto", None),
         ("unmeasured", None, Some(renewed), 10, false, "auto", None),
@@ -11552,11 +11577,13 @@ fn a_hosted_codex_auth_wall_uses_its_own_account_only_after_renewal() {
         let remote_root = dir.path().join("remote");
         let own = dir.path().join(".codex");
         let other = dir.path().join(".other-codex");
-        if let Some(mtime) = mtime {
-            plant_codex_credential(&own);
+        if let Some(last_refresh) = last_refresh {
+            plant_codex_renewal(&own, last_refresh);
+        }
+        if case == "newer file with older refresh" {
             std::fs::File::open(own.join("auth.json"))
                 .unwrap()
-                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(mtime))
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(replacement))
                 .unwrap();
         }
         let mut record = verb_lane(dir.path(), &server, "codex", &remote_root);
@@ -11709,10 +11736,7 @@ fn a_renewed_inherited_codex_account_with_no_recorded_effort_keeps_its_worker() 
         now,
     );
     let home = dir.join("home/.codex");
-    std::fs::File::open(home.join("auth.json"))
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(now - 1))
-        .unwrap();
+    plant_codex_renewal(&home, &clock::iso_utc(now - 1));
     let (pane, identity) = redrawing(&server, &dir, "gh-4", "codex", "■ unauthorized\n\n› \n");
     await_drawn(&server, &pane, "unauthorized");
     let mut lane = relaunchable(lane_record(

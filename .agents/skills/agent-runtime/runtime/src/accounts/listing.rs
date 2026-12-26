@@ -15,7 +15,7 @@
 //! figure the record holds while that figure is younger than five hours.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::clock;
 use crate::harness::Harness;
@@ -1324,17 +1324,12 @@ fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> UsageRead {
 /// Whether the credential file is newer than the record: a renewed login
 /// makes the figure another login's.
 fn credential_newer(harness: Harness, dir: &str, record: &Path) -> bool {
-    credential_modified(harness, dir).is_some_and(|credential| {
-        std::fs::metadata(record)
-            .and_then(|m| m.modified())
-            .is_ok_and(|record| credential > record)
-    })
-}
-
-fn credential_modified(harness: Harness, dir: &str) -> Option<SystemTime> {
-    let metadata = std::fs::metadata(usage::credential_path(harness, dir)).ok()?;
-    metadata.is_file().then_some(())?;
-    metadata.modified().ok()
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let credential = modified(Path::new(&usage::credential_path(harness, dir)));
+    match (credential, modified(record)) {
+        (Some(credential), Some(record)) => credential > record,
+        (_, _) => false,
+    }
 }
 
 /// The epoch second of a controller-side sign-in renewal that can replace
@@ -1345,12 +1340,20 @@ pub fn sign_in_renewed_at(harness: Harness, dir: &str) -> Option<u64> {
     if harness != Harness::Codex {
         return None;
     }
-    Some(
-        credential_modified(harness, dir)?
-            .duration_since(UNIX_EPOCH)
-            .ok()?
-            .as_secs(),
-    )
+    // Codex App Server `account/read` gives current auth state without renewal history: https://learn.chatgpt.com/docs/app-server#authentication
+    // Codex stamps the active login's `last_refresh` on sign-in and refresh: https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/login/src/auth/manager.rs#L1838-L1914
+    #[derive(serde::Deserialize)]
+    struct Refresh {
+        last_refresh: String,
+    }
+
+    let auth = std::fs::read(usage::credential_path(harness, dir)).ok()?;
+    if !auth.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    let refresh: Refresh = serde_json::from_slice(&auth).ok()?;
+    let stamp = refresh.last_refresh.parse::<jiff::Timestamp>().ok()?;
+    u64::try_from(stamp.as_second()).ok()
 }
 
 fn declared_bearer(file: &Path) -> Result<String, &'static str> {

@@ -5366,14 +5366,13 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = fleet_file(dir.path());
             let account = dir.path().to_str().unwrap();
-            let auth = dir.path().join("auth.json");
-            fs::write(&auth, r#"{"tokens":{"access_token":"planted"}}"#).unwrap();
             let session = env().now_secs - 60;
-            let mtime = if renewed { session + 1 } else { session - 1 };
-            fs::File::open(&auth)
-                .unwrap()
-                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime))
-                .unwrap();
+            let refresh = if renewed { session + 1 } else { session - 1 };
+            fs::write(
+                dir.path().join("auth.json"),
+                json!({"last_refresh": clock::iso_utc(refresh)}).to_string(),
+            )
+            .unwrap();
             let mut predecessor = record("KEN-W", "running", None);
             predecessor["harness"] = json!("codex");
             predecessor["account"] = json!(account);
