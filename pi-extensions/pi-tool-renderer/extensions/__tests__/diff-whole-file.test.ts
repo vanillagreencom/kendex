@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
 import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
@@ -22,9 +22,10 @@ const edit = { path: "edit.txt", edits: [{ oldText: oldLines[0]!, newText: newLi
 const write = { path: "write.txt", content: text(newLines) };
 
 type Mutation = ["edit", typeof edit] | ["write", typeof write];
+type NativeCall = Mutation | ["bash", { command: string }];
 type ToolResult = Extract<agent.AgentSession["messages"][number], { role: "toolResult" }>;
 
-async function nativeSession(turns: Mutation[][], file: boolean, options: { beforeRendererResult?: agent.ExtensionFactory; expandedLines?: number } = {}) {
+async function nativeSession(turns: NativeCall[][], file: boolean, options: { beforeRendererResult?: agent.ExtensionFactory; expandedLines?: number } = {}) {
 	const { cwd, agent: agentDir } = world();
 	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
 		kendex: { extensionManager: { config: {
@@ -50,10 +51,10 @@ async function nativeSession(turns: Mutation[][], file: boolean, options: { befo
 	});
 	await resourceLoader.reload();
 	const { session } = await agent.createAgentSession({ cwd, agentDir, resourceLoader, sessionManager: agent.SessionManager.inMemory(cwd),
-		settingsManager: agent.SettingsManager.inMemory({ compaction: { enabled: false } }), tools: ["edit", "write"] });
+		settingsManager: agent.SettingsManager.inMemory({ compaction: { enabled: false } }), tools: ["edit", "write", "bash"] });
 	await session.bindExtensions({ uiContext: { ...session.extensionRunner.createContext().ui } });
 	await session.setModel(session.modelRuntime.getModel("mutation-faux", "scripted")!);
-	const result = (kind: Mutation[0]) => {
+	const result = (kind: NativeCall[0]) => {
 		const found = session.messages.findLast((message): message is ToolResult => message.role === "toolResult" && message.toolName === kind);
 		if (!found || found.isError) throw new Error(`No successful native ${kind} result ${JSON.stringify(found?.content)}`);
 		return found;
@@ -82,7 +83,7 @@ function toolRow(session: agent.AgentSession, [kind, args]: Mutation, id: string
 	};
 }
 
-for (const [columns, limit] of [[100, undefined], [180, undefined], [100, 24]] as const) {
+for (const [columns, limit] of [[100, undefined], [180, undefined], [100, 40]] as const) {
 	test(`40-line native edit and write at ${columns} columns with ${limit ?? "default"} diff line limit`, async () => {
 		process.env.COLUMNS = String(columns);
 		const calls: Mutation[] = [["edit", edit], ["write", write]];
@@ -166,16 +167,17 @@ for (const sibling of ["edit", "write"] as const) {
 			await session.prompt("Run both changes in one tool batch.");
 			const native = result(sibling);
 			expect(native.details).not.toHaveProperty("kendexFileHash");
+			const row = toolRow(session, second, native.toolCallId, 100);
+			row.component.updateResult(native);
+			row.component.setExpanded(true);
 			if (sibling === "write") {
-				expect(native.details).not.toHaveProperty("kendexDiff");
+				expect(row.frame()).toContain("- line_40");
+				expect(row.frame()).toContain("+ NEW_LAST");
 				return;
 			}
 			const edited = readFileSync(path, "utf8");
 			expect(edited).toBe(text(newLines));
 			writeFileSync(path, edited.replace(newLines[0]!, oldLines[0]!));
-			const row = toolRow(session, second, native.toolCallId, 100);
-			row.component.updateResult(native);
-			row.component.setExpanded(true);
 			expect(row.frame()).toContain("+ NEW_LAST");
 			expect(row.frame()).not.toContain("line_20");
 		} finally {
@@ -184,11 +186,95 @@ for (const sibling of ["edit", "write"] as const) {
 	});
 }
 
+test("distinct native writes retain whole-file diffs when one creates parent directories", async () => {
+	const existing: Mutation = ["write", write];
+	const creating: Mutation = ["write", { ...write, path: "new-folder/subfolder/new.txt" }];
+	writeFileSync(join(world().cwd, write.path), text(oldLines));
+	const { session, close } = await nativeSession([[existing, creating]], true);
+	try {
+		await session.prompt("Replace the existing file and create another file.");
+		const results = session.messages.filter((message): message is ToolResult => message.role === "toolResult");
+		expect(results).toHaveLength(2);
+		for (const [index, call] of [existing, creating].entries()) {
+			const native = results[index]!;
+			expect(native.isError).toBe(false);
+			expect(native.details).toHaveProperty("kendexFileHash");
+			const row = toolRow(session, call, native.toolCallId, 100);
+			row.component.updateResult(native);
+			const frame = await row.afterRedraw(() => row.component.setExpanded(true));
+			expect(frame).toContain("line_20");
+			expect(frame).toContain("+ NEW_LAST");
+			if (index === 0) expect(frame).toContain("- line_01");
+		}
+	} finally {
+		await close();
+	}
+});
+
+test("native writes using two spellings of one new target retain hunks and omit fingerprints", async () => {
+	const { cwd } = world();
+	mkdirSync(join(cwd, "real"));
+	symlinkSync("real", join(cwd, "alias"), "dir");
+	const calls: Mutation[] = ["real", "alias"].map((prefix) => ["write", { ...write, path: `${prefix}/new/file.txt` }]);
+	const { session, close } = await nativeSession([calls], true);
+	try {
+		await session.prompt("Write the same new file by both paths.");
+		const results = session.messages.filter((message): message is ToolResult => message.role === "toolResult");
+		expect(results).toHaveLength(calls.length);
+		for (const native of results) {
+			expect(native.isError).toBe(false);
+			expect(native.details).toHaveProperty("kendexDiff");
+			expect(native.details).not.toHaveProperty("kendexFileHash");
+		}
+	} finally {
+		await close();
+	}
+});
+
+test("a Bash sibling and subsequent revert cannot supply an edit's whole file", async () => {
+	const { cwd } = world();
+	const path = join(cwd, edit.path);
+	writeFileSync(path, text(oldLines));
+	const call: Mutation = ["edit", { path: edit.path, edits: [edit.edits[1]!] }];
+	const bash: NativeCall = ["bash", { command: `printf '%s\\n' ${["BASH_FIRST", ...oldLines.slice(1)].join(" ")} > ${edit.path}` }];
+	const bashFinished = Promise.withResolvers<void>();
+	const orderedExecution: agent.ExtensionFactory = (api) => {
+		const nativeEdit = agent.createEditToolDefinition(cwd);
+		api.registerTool({ ...nativeEdit, async execute(id, input, signal, update, ctx) {
+			// Pi has preflighted the batch. Let Bash finish before the real Edit
+			// implementation reads the old file, without relying on process speed.
+			await bashFinished.promise;
+			return nativeEdit.execute(id, input, signal, update, ctx);
+		} });
+		api.on("tool_execution_end", (event) => {
+			if (event.toolName === "bash") bashFinished.resolve();
+		});
+	};
+	const { session, result, close } = await nativeSession([[bash, call]], true, { beforeRendererResult: orderedExecution });
+	try {
+		await session.prompt("Rewrite the first line with Bash and edit the last line.");
+		result("bash");
+		const native = result("edit");
+		const updated = readFileSync(path, "utf8");
+		expect(updated).toBe(text(["BASH_FIRST", ...newLines.slice(1)]));
+		writeFileSync(path, updated.replace("BASH_FIRST", oldLines[0]!));
+		expect(native.details).not.toHaveProperty("kendexFileHash");
+		const row = toolRow(session, call, native.toolCallId, 100);
+		row.component.updateResult(native);
+		row.component.setExpanded(true);
+		expect(row.frame()).toContain("+ NEW_LAST");
+		expect(row.frame()).not.toContain("line_20");
+	} finally {
+		await close();
+	}
+});
+
 test("whole-file eligibility follows transcript order after out-of-order tool completion", async () => {
 	const incoming: Mutation[] = Array.from({ length: 33 }, (_, index) => ["write", { path: `order-${index}.txt`, content: text(newLines) }]);
 	for (const [, input] of incoming) writeFileSync(join(world().cwd, input.path), text(oldLines));
 	const releaseFirst = Promise.withResolvers<void>();
-	let siblings = 0;
+	const releaseRest = Promise.withResolvers<void>();
+	const completed: string[] = [];
 	let live!: agent.AgentSession;
 	let firstId: string | undefined;
 	let secondId: string | undefined;
@@ -196,22 +282,28 @@ test("whole-file eligibility follows transcript order after out-of-order tool co
 	let secondDrawing: Promise<string> | undefined;
 	const delayFirst: agent.ExtensionFactory = (api) => {
 		api.on("tool_result", async (event) => {
-			if (event.input.path === incoming[1]![1].path) secondId = event.toolCallId;
-			if (event.input.path !== incoming[0]![1].path) return;
-			firstId = event.toolCallId;
-			await releaseFirst.promise;
+			if (event.input.path === incoming[1]![1].path) {
+				secondId = event.toolCallId;
+			} else if (event.input.path === incoming[0]![1].path) {
+				firstId = event.toolCallId;
+				await releaseFirst.promise;
+			} else {
+				await releaseRest.promise;
+			}
 		});
 		api.on("tool_execution_end", (event) => {
-			if (event.toolCallId === firstId) return;
-			if (++siblings === incoming.length - 1) releaseFirst.resolve();
+			completed.push(event.toolCallId);
+			if (completed.length === incoming.length - 1) releaseFirst.resolve();
 			if (event.toolCallId !== secondId) return;
+			releaseRest.resolve();
 			const row = toolRow(live, incoming[1]!, event.toolCallId, 100);
 			row.component.updateResult({ ...event.result, isError: event.isError });
 			secondRow = row;
 			// Publishing the transcript can redraw the pending hunks before disk
 			// verification redraws the whole file.
-			secondDrawing = row.afterRedraw(() => row.component.setExpanded(true)).then((frame) =>
-				frame.includes("line_20") ? frame : row.afterRedraw(() => {}));
+			const firstRedraw = row.afterRedraw(() => row.component.setExpanded(true));
+			const awaiting = row.frame();
+			secondDrawing = firstRedraw.then((frame) => frame === awaiting ? row.afterRedraw(() => {}) : frame);
 		});
 	};
 	const { session, close } = await nativeSession([incoming], true, { beforeRendererResult: delayFirst });
@@ -220,13 +312,24 @@ test("whole-file eligibility follows transcript order after out-of-order tool co
 		await session.prompt("Write all 33 files.");
 		const results = session.messages.filter((message): message is ToolResult => message.role === "toolResult");
 		expect(results).toHaveLength(incoming.length);
+		expect(completed[0]).toBe(results[1]!.toolCallId);
+		expect(completed.at(-1)).toBe(firstId);
+		expect(firstId).toBe(results[0]!.toolCallId);
 		expect(await secondDrawing).toContain("line_20");
 		expect(secondRow?.frame()).toContain("line_20");
-		const oldest = toolRow(session, incoming[0]!, results[0]!.toolCallId, 100);
-		oldest.component.updateResult(results[0]!);
-		oldest.component.setExpanded(true);
-		expect(oldest.frame()).toContain("+ NEW_FIRST");
-		expect(oldest.frame()).not.toContain("line_20");
+		const assertOldestHunks = () => {
+			const oldest = toolRow(session, incoming[0]!, results[0]!.toolCallId, 100);
+			oldest.component.updateResult(results[0]!);
+			oldest.component.setExpanded(true);
+			expect(oldest.frame()).toContain("+ NEW_FIRST");
+			expect(oldest.frame()).not.toContain("line_20");
+		};
+		assertOldestHunks();
+		await session.extensionRunner.emit({ type: "session_start", reason: "reload" });
+		const restored = toolRow(session, incoming[1]!, results[1]!.toolCallId, 100);
+		restored.component.updateResult(results[1]!);
+		expect(await restored.afterRedraw(() => restored.component.setExpanded(true))).toContain("line_20");
+		assertOldestHunks();
 	} finally {
 		await close();
 	}

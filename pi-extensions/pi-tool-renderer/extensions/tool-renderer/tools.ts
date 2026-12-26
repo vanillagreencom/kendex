@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, MessageEndEvent, ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { realpath, stat } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { lstat, realpath, stat } from "node:fs/promises";
+import { dirname, join, relative } from "node:path";
 
 import {
 	attachDiffDetails,
@@ -67,7 +67,7 @@ export function contextCwd(context: any, fallback: string): string {
 	return context?.cwd ?? fallback;
 }
 
-type MutationTarget = { path: string; key?: string };
+type MutationTarget = { path: string; key: string };
 type PendingMutation =
 	| { kind: "running"; path: string; snapshot?: DiffSnapshot; whole?: { target?: MutationTarget; shared: boolean } }
 	| { kind: "awaitingTranscript"; invalidate?: () => void };
@@ -79,14 +79,27 @@ async function mutationTarget(path: string, cwd: string, kind: string): Promise<
 		const { dev, ino } = await stat(target, { bigint: true });
 		return { path: target, key: `file:${dev}:${ino}` };
 	} catch (error) {
-		// Edit may try other spellings of an absent path. For write, a missing
-		// file can be compared by name once its parent directory is resolved.
+		// Edit can try other spellings of an absent target. Only write can use
+		// the absent path as evidence of where it will create a file.
 		if (kind !== "write" || (error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
-		const directory = await realpath(dirname(target)).catch(() => undefined);
-		if (!directory) return { path: target };
-		const spelling = join(directory, basename(target));
-		return { path: target, key: process.platform === "win32" ? spelling.toLowerCase() : spelling };
 	}
+	let ancestor = target;
+	for (;;) {
+		try {
+			await lstat(ancestor);
+			break;
+		} catch (error) {
+			const parent = dirname(ancestor);
+			if (parent === ancestor || (error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+			ancestor = parent;
+		}
+	}
+	// A dangling symlink is an entry, so stop there if realpath cannot resolve it.
+	if (ancestor === target) return undefined;
+	const directory = await realpath(ancestor).catch(() => undefined);
+	if (!directory) return undefined;
+	const spelling = join(directory, relative(ancestor, target));
+	return { path: target, key: process.platform === "win32" ? spelling.toLowerCase() : spelling };
 }
 
 /** Pi awaits tool_call before execution. Keep old bytes only while the call
@@ -94,6 +107,7 @@ async function mutationTarget(path: string, cwd: string, kind: string): Promise<
 export function registerMutationDiffEvents(pi: ExtensionAPI): WholeFileWindow {
 	const pending = new Map<string, PendingMutation>();
 	const window: WholeFileWindow = { rows: [], expanded: new Map(), pending };
+	let knownFileBatch = false;
 	const withFingerprint = (id: string, details: object | undefined, hash: string) => {
 		pending.set(id, { kind: "awaitingTranscript" });
 		return { details: { ...details, kendexFileHash: hash } };
@@ -101,7 +115,7 @@ export function registerMutationDiffEvents(pi: ExtensionAPI): WholeFileWindow {
 	pi.on("tool_call", async (event, ctx) => {
 		const { toolName } = event;
 		if (!ctx.hasUI || !MUTATION_TOOLS.has(toolName)) return;
-		const fileMode = diffExpandedContext(ctx.cwd) === "file";
+		const fileMode = knownFileBatch && diffExpandedContext(ctx.cwd) === "file";
 		if (toolName === "edit" && !fileMode) return;
 		const input = event.input as Record<string, unknown>;
 		const path = input.path ?? input.file_path;
@@ -121,7 +135,7 @@ export function registerMutationDiffEvents(pi: ExtensionAPI): WholeFileWindow {
 			for (const other of pending.values()) {
 				if (other === record || other.kind !== "running") continue;
 				const sibling = other.whole?.target;
-				if (target?.key && sibling?.key && target.path !== sibling.path && target.key !== sibling.key) continue;
+				if (target && sibling && target.path !== sibling.path && target.key !== sibling.key) continue;
 				record.whole.shared = true;
 				if (other.whole) other.whole.shared = true;
 			}
@@ -140,8 +154,7 @@ export function registerMutationDiffEvents(pi: ExtensionAPI): WholeFileWindow {
 		const path = input.path ?? input.file_path;
 		// A later handler can change arguments. Never diff a different target's old bytes.
 		if (record?.kind !== "running" || !record.snapshot || path !== record.path) return;
-		const fileMode = record.whole && diffExpandedContext(ctx.cwd) === "file";
-		const whole = fileMode && record.whole?.target && !record.whole.shared && !event.parentToolCallId;
+		const whole = record.whole?.target && !record.whole.shared && !event.parentToolCallId && diffExpandedContext(ctx.cwd) === "file";
 		if (toolName === "edit") {
 			if (!whole || record.snapshot.kind !== "text") return;
 			const details = event.details as { patch?: unknown } | undefined;
@@ -151,8 +164,7 @@ export function registerMutationDiffEvents(pi: ExtensionAPI): WholeFileWindow {
 		}
 		if (typeof input.content !== "string") return;
 		const after = textSnapshot(input.content);
-		const before: DiffSnapshot = fileMode && record.whole?.shared ? { kind: "skipped", reason: "overlapping file changes" } : record.snapshot;
-		const result = attachDiffDetails({ details: event.details }, before, after, record.path);
+		const result = attachDiffDetails({ details: event.details }, record.snapshot, after, record.path);
 		const diff = result.details?.kendexDiff as StructuredDiff | undefined;
 		if (whole && after.kind === "text" && diff && hasLineChanges(diff)) {
 			return withFingerprint(event.toolCallId, result.details, fileHash(after.text));
@@ -162,25 +174,26 @@ export function registerMutationDiffEvents(pi: ExtensionAPI): WholeFileWindow {
 	pi.on("tool_execution_end", (event) => {
 		if (pending.get(event.toolCallId)?.kind === "running") pending.delete(event.toolCallId);
 	});
-	pi.on("turn_end", (event, ctx) => {
+	pi.on("message_end", ({ message }, ctx) => {
 		if (!ctx.hasUI) return;
-		// Pi finalizes toolResult messages in transcript order, even when the
-		// earlier tool_result handlers completed in a different order.
-		const rows = window.rows.slice();
-		for (const result of event.toolResults) {
-			const id = mutationResultId(result);
-			if (id === undefined) continue;
-			rows.push(id);
-			if (rows.length > WHOLE_FILE_MAX_ROWS) rows.shift();
+		// Pi delivers the final assistant message before preflighting any call.
+		if (message.role === "assistant") {
+			knownFileBatch = message.content.every((block) => block.type !== "toolCall" || WHOLE_FILE_BATCH_TOOLS.has(block.name));
+			return;
 		}
-		updateWholeFileWindow(window, rows);
-		for (const [id, record] of pending) {
-			if (record.kind !== "awaitingTranscript") continue;
-			pending.delete(id);
-			invalidateMutationRow(record.invalidate);
-		}
+		// Native result messages arrive in transcript order even after parallel execution.
+		if (message.role !== "toolResult") return;
+		const id = mutationResultId(message);
+		if (id !== undefined) updateWholeFileWindow(window, [...window.rows, id].slice(-WHOLE_FILE_MAX_ROWS));
+		const record = pending.get(message.toolCallId);
+		if (record?.kind !== "awaitingTranscript") return;
+		pending.delete(message.toolCallId);
+		invalidateMutationRow(record.invalidate);
 	});
-	const clear = () => pending.clear();
+	const clear = () => {
+		knownFileBatch = false;
+		pending.clear();
+	};
 	pi.on("agent_end", clear);
 	const load = (_event: unknown, ctx: ExtensionContext) => {
 		clear();
@@ -287,6 +300,7 @@ function writeCallSnapshot(context: any, targetPath: string, cwd: string): DiffS
 
 const WHOLE_FILE_MAX_ROWS = 32;
 const MUTATION_TOOLS = new Set(["edit", "write"]);
+const WHOLE_FILE_BATCH_TOOLS = new Set([...MUTATION_TOOLS, "read", "grep", "find", "ls"]);
 type FileCheck = { kind: "pending" } | { kind: "exact"; text: string } | { kind: "changed" } | { kind: "unreadable" } | { kind: "skipped"; reason: string };
 type ExpandedFile = { path: string; hash: string; check: FileCheck; invalidate: () => void };
 type WholeFileWindow = { rows: string[]; expanded: Map<string, ExpandedFile>; pending: Map<string, PendingMutation> };
