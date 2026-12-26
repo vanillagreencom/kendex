@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### Unreleased
+
+- New `diffExpandedContext` setting. Set it to `file` to see the whole edited or written file after Ctrl+O, with the changes marked, for the newest 32 edit and write rows. Each expansion checks the file against the hash recorded for that result. A changed file falls back to hunks with a note. The default, `hunks`, is unchanged.
+
 ### 2.0.17
 
 - Expanded edit and write results and call previews, `apply_patch` rows, and Bash diffs wrap long lines so you can read them in full. Thanks to @giladbarnea.

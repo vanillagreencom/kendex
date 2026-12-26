@@ -1,6 +1,8 @@
 import { getLanguageFromPath, highlightCode } from "@earendil-works/pi-coding-agent";
+import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 
 import {
 	ANSI_BG_RESET,
@@ -475,6 +477,42 @@ export function buildStructuredDiff(oldText: string, newText: string): Structure
 	return { additions, chars: oldText.length + newText.length, hunks: numbered.hunks, lines: numbered.lines, removals };
 }
 
+/** The diff with every unchanged line of the new file in place of its gaps,
+ *  taken from `newText`. Null when `newText` is not the file the diff produced:
+ *  a context or added line is not at its line number, or the file is too short. */
+export function wholeFileDiff(diff: StructuredDiff, newText: string): StructuredDiff | null {
+	const newLines = splitContentLines(newText);
+	const lines: StructuredDiffLine[] = [];
+	let oldNum = 1;
+	let newNum = 1;
+	const fill = (untilNew: number): boolean => {
+		if (untilNew > newLines.length + 1) return false;
+		for (; newNum < untilNew; oldNum++, newNum++) lines.push({ content: newLines[newNum - 1]!, newNum, oldNum, type: "ctx" });
+		return true;
+	};
+	for (const line of diff.lines) {
+		if (line.type === "sep") continue;
+		if (line.type === "del") {
+			if (!fill(newNum + line.oldNum! - oldNum)) return null;
+			lines.push(line);
+			oldNum = line.oldNum! + 1;
+			continue;
+		}
+		if (!fill(line.newNum!) || newLines[line.newNum! - 1] !== line.content) return null;
+		lines.push(line);
+		if (line.type === "ctx") oldNum = line.oldNum! + 1;
+		newNum = line.newNum! + 1;
+	}
+	fill(newLines.length + 1);
+	return { ...diff, lines };
+}
+
+/** A file's text as Pi's edit patch and `parseUnifiedDiffOutput` spell it: no
+ *  byte order mark, LF line endings, no terminal color codes. */
+export function patchText(text: string): string {
+	return stripAnsi(text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n"));
+}
+
 function diffStatBar(additions: number, removals: number, theme: any, cwd?: string): string {
 	const total = additions + removals;
 	if (total <= 0) return "";
@@ -725,7 +763,7 @@ function renderSplitDiff(diff: StructuredDiff, rows: StructuredDiffLine[], width
 	return out;
 }
 
-function configuredDiffRowLimit(expanded: boolean, cwd?: string): number | null {
+export function configuredDiffRowLimit(expanded: boolean, cwd?: string): number | null {
 	const fallbackLimit = expanded ? 4000 : 24;
 	const configuredLimit = Math.floor(settingNumber(expanded ? "diffExpandedLines" : "diffPreviewLines", fallbackLimit, cwd));
 	return expanded && configuredLimit <= 0 ? null : Math.max(4, configuredLimit);
@@ -751,13 +789,15 @@ function collapsedDiffHint(remainingLines: number, hiddenHunks: number, expanded
 	return g.ellipsis;
 }
 
-export function renderStructuredDiff(diff: StructuredDiff, theme: any, expanded: boolean, cwd?: string, rowLimit?: number | null, path?: string, widthOffset = 0): string {
+/** Draws `diff`. `layout` chooses between the split and unified view, so a whole
+ *  file keeps the view of its hunks. */
+export function renderStructuredDiff(diff: StructuredDiff, theme: any, expanded: boolean, cwd?: string, rowLimit?: number | null, path?: string, widthOffset = 0, layout = diff): string {
 	if (diff.additions === 0 && diff.removals === 0) return theme.fg("muted", "no changes");
 	const width = Math.max(40, terminalWidth(cwd) - Math.max(0, widthOffset));
 	const configuredLimit = rowLimit === undefined ? configuredDiffRowLimit(expanded, cwd) : rowLimit;
 	const maxRows = configuredLimit === null ? diff.lines.length : Math.max(1, configuredLimit);
 	const rows = diff.lines.slice(0, maxRows);
-	const useSplit = settingBoolean("splitDiffs", true, cwd) && shouldUseSplitDiff(diff, rows, width);
+	const useSplit = settingBoolean("splitDiffs", true, cwd) && shouldUseSplitDiff(layout, layout.lines.slice(0, maxRows), width);
 	const rendered = useSplit ? renderSplitDiff(diff, rows, width, theme, path ?? diff.path, cwd, expanded) : renderUnifiedDiff(diff, rows, width, theme, path ?? diff.path, cwd, expanded);
 	const remaining = diff.lines.length - rows.length;
 	if (remaining > 0) rendered.push(theme.fg("dim", collapsedDiffHint(remaining, hiddenHunksAfter(diff.lines, rows), expanded, rows.length, diff.lines.length, width, cwd)));
@@ -990,21 +1030,43 @@ export function textSnapshot(text: string): DiffSnapshot {
 	return Buffer.byteLength(text, "utf8") <= MAX_DIFF_INPUT_BYTES ? { kind: "text", text } : { kind: "skipped", reason: DIFF_OVERSIZE_REASON };
 }
 
+export function fileHash(bytes: Buffer): string {
+	return createHash("sha256").update(bytes).digest("hex");
+}
+
+type DiffBytes = Exclude<DiffSnapshot, { kind: "text" }> | { kind: "bytes"; bytes: Buffer };
+
 /** Reads a file for a diff after its size passes the cap, so a large file is
  *  never read; never rejects. */
-export async function readDiffSnapshot(pathValue: unknown, cwd: string): Promise<DiffSnapshot> {
-	if (typeof pathValue !== "string" || !pathValue.trim()) return { kind: "skipped", reason: "no path" };
-	const target = resolve(cwd, pathValue);
+export async function readDiffBytes(target: string): Promise<DiffBytes> {
 	try {
 		const stats = await stat(target);
 		if (!stats.isFile()) return { kind: "skipped", reason: "not a regular file" };
 		if (stats.size > MAX_DIFF_INPUT_BYTES) return { kind: "skipped", reason: DIFF_OVERSIZE_REASON };
-		return textSnapshot(await readFile(target, "utf8"));
+		return { kind: "bytes", bytes: await readFile(target) };
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException)?.code;
 		if (code === "ENOENT" || code === "ENOTDIR") return { kind: "absent" };
 		return { kind: "skipped", reason: `unreadable (${code ?? String(error)})` };
 	}
+}
+
+// Pi's native edit/write use resolveToCwd, which Pi doesn't export. Match its home
+// prefix; decline spellings that Pi versions or hosts read differently, such as a
+// leading @, which Pi 1.11 keeps and earlier versions drop.
+export function mutationPath(path: unknown, cwd: string): string | undefined {
+	if (typeof path !== "string") return undefined;
+	if (!path.trim() || path.startsWith("@") || /^file:\/\//.test(path) || /[\u0000\u00a0\u2000-\u200a\u202f\u205f\u3000]/.test(path)) return undefined;
+	if (process.platform === "win32" && path.startsWith("/")) return undefined;
+	if (path === "~") return homedir();
+	if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) return join(homedir(), path.slice(2));
+	return resolve(cwd, path);
+}
+
+export async function readDiffSnapshot(pathValue: unknown, cwd: string): Promise<DiffSnapshot> {
+	if (typeof pathValue !== "string" || !pathValue.trim()) return { kind: "skipped", reason: "no path" };
+	const snapshot = await readDiffBytes(mutationPath(pathValue, cwd) ?? resolve(cwd, pathValue));
+	return snapshot.kind === "bytes" ? textSnapshot(snapshot.bytes.toString("utf8")) : snapshot;
 }
 
 function withDetails(result: any, extra: Record<string, unknown>): any {

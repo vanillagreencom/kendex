@@ -234,6 +234,19 @@
           "apply": "live"
         },
         {
+          "key": "diffExpandedContext",
+          "label": "Expanded diff context",
+          "description": "What expanded edit/write diffs show around the changes: hunks with a few context lines, or the whole file. The whole file applies to the newest 32 edit/write rows, and only if it fits within Expanded diff preview lines. On expansion, a row shows the whole file only if the current bytes match the hash recorded for the result. Changed files and results without a hash stay in hunks.",
+          "type": "enum",
+          "enumValues": [
+            "hunks",
+            "file"
+          ],
+          "default": "hunks",
+          "category": "Mutation",
+          "apply": "live"
+        },
+        {
           "key": "commandPreviewChars",
           "label": "Command preview characters",
           "description": "Maximum command characters in collapsed bash rows.",
