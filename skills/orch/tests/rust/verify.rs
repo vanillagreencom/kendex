@@ -8328,7 +8328,10 @@ printf '%s\n' "$allocated"
         let mut pull = rest_pull(false, "feat", "lane-app[bot]", "Bot");
         pull["head"]["sha"] = json!(head);
         pull["merge_commit_sha"] = json!(OTHER_SHA);
-        gh.answer(&check_runs(&head, 1), check_runs_page(0, vec![]))
+        let mut view = review_view("", &[], false);
+        view["headRefOid"] = json!(head);
+        gh.answer(&format!("pr view {PR}"), view)
+            .answer(&check_runs(&head, 1), check_runs_page(0, vec![]))
             .answer(&pull_path(), pull)
             .answer(
                 &format!("repos/{REPO}/git/commits/{OTHER_SHA}"),
