@@ -236,7 +236,7 @@
         {
           "key": "diffExpandedContext",
           "label": "Expanded diff context",
-          "description": "Enable Render edits/writes compactly first. Choose hunks or the whole file after Ctrl+O. The newest 32 edit and write rows can show the whole file when recorded in file mode and the file still matches. The expanded diff limit counts removed lines too.",
+          "description": "Enable Render edits/writes compactly first. Choose hunks or the whole file after Ctrl+O. Whole-file mode applies to an edit or write that was the only tool call in its assistant message. The newest 32 edit and write rows can show the whole file when recorded in file mode and the file still matches. The expanded diff limit counts removed lines too.",
           "type": "enum",
           "enumValues": [
             "hunks",

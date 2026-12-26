@@ -1,6 +1,4 @@
 import type { ExtensionAPI, ExtensionContext, MessageEndEvent, ToolRenderers } from "@earendil-works/pi-coding-agent";
-import { lstat, realpath, stat } from "node:fs/promises";
-import { dirname, join, relative } from "node:path";
 
 import {
 	attachDiffDetails,
@@ -67,80 +65,31 @@ export function contextCwd(context: any, fallback: string): string {
 	return context?.cwd ?? fallback;
 }
 
-type MutationTarget = { path: string; key: string };
 type PendingMutation =
-	| { kind: "running"; path: string; snapshot?: DiffSnapshot; whole?: { target?: MutationTarget; shared: boolean } }
+	| { kind: "running"; path: string; wholeFile: boolean; snapshot?: DiffSnapshot }
 	| { kind: "awaitingTranscript"; invalidate?: () => void };
-
-async function mutationTarget(path: string, cwd: string, kind: string): Promise<MutationTarget | undefined> {
-	const target = mutationPath(path, cwd);
-	if (!target) return undefined;
-	try {
-		const { dev, ino } = await stat(target, { bigint: true });
-		return { path: target, key: `file:${dev}:${ino}` };
-	} catch (error) {
-		// Edit can try other spellings of an absent target. Only write can use
-		// the absent path as evidence of where it will create a file.
-		if (kind !== "write" || (error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
-	}
-	let ancestor = target;
-	for (;;) {
-		try {
-			await lstat(ancestor);
-			break;
-		} catch (error) {
-			const parent = dirname(ancestor);
-			if (parent === ancestor || (error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
-			ancestor = parent;
-		}
-	}
-	// A dangling symlink is an entry, so stop there if realpath cannot resolve it.
-	if (ancestor === target) return undefined;
-	const directory = await realpath(ancestor).catch(() => undefined);
-	if (!directory) return undefined;
-	const spelling = join(directory, relative(ancestor, target));
-	return { path: target, key: process.platform === "win32" ? spelling.toLowerCase() : spelling };
-}
 
 /** Pi awaits tool_call before execution. Keep old bytes only while the call
  *  runs, and keep each expanded file inside this session's display window. */
 export function registerMutationDiffEvents(pi: ExtensionAPI): WholeFileWindow {
 	const pending = new Map<string, PendingMutation>();
 	const window: WholeFileWindow = { rows: [], expanded: new Map(), pending };
-	let knownFileBatch = false;
+	let singleMutationId: string | undefined;
 	const withFingerprint = (id: string, details: object | undefined, hash: string) => {
 		pending.set(id, { kind: "awaitingTranscript" });
 		return { details: { ...details, kendexFileHash: hash } };
 	};
 	pi.on("tool_call", async (event, ctx) => {
 		const { toolName } = event;
-		if (!ctx.hasUI || !MUTATION_TOOLS.has(toolName)) return;
-		const fileMode = knownFileBatch && diffExpandedContext(ctx.cwd) === "file";
-		if (toolName === "edit" && !fileMode) return;
+		if (!ctx.hasUI || !MUTATION_TOOLS.has(toolName) || pending.size >= STACK_MAX_ITEMS) return;
 		const input = event.input as Record<string, unknown>;
 		const path = input.path ?? input.file_path;
 		if (typeof path !== "string" || (toolName === "write" && typeof input.content !== "string")) return;
-		if (pending.size >= STACK_MAX_ITEMS) {
-			for (const other of pending.values()) if (other.kind === "running" && other.whole) other.whole.shared = true;
-			return;
-		}
-		const record: Extract<PendingMutation, { kind: "running" }> = { kind: "running", path, whole: fileMode ? { shared: false } : undefined };
+		const wholeFile = event.toolCallId === singleMutationId && !event.parentToolCallId
+			&& diffExpandedContext(ctx.cwd) === "file" && mutationPath(path, ctx.cwd) !== undefined;
+		if (toolName === "edit" && !wholeFile) return;
+		const record: Extract<PendingMutation, { kind: "running" }> = { kind: "running", path, wholeFile };
 		pending.set(event.toolCallId, record);
-		if (record.whole) {
-			const target = await mutationTarget(path, ctx.cwd, toolName);
-			if (pending.get(event.toolCallId) !== record) return;
-			record.whole.target = target;
-			// Pi preflights parallel calls before any native edit enters its file queue.
-			// A sibling reaching the same file can make either saved pre-image stale.
-			for (const other of pending.values()) {
-				if (other === record || other.kind !== "running") continue;
-				const sibling = other.whole?.target;
-				if (target && sibling && target.path !== sibling.path && target.key !== sibling.key) continue;
-				record.whole.shared = true;
-				if (other.whole) other.whole.shared = true;
-			}
-		}
-		if (toolName === "edit" && (!record.whole?.target || event.parentToolCallId)) return;
 		const snapshot = await readDiffSnapshot(path, ctx.cwd);
 		// A lifecycle reset during the read must not restore an old call's state.
 		if (pending.get(event.toolCallId) === record) record.snapshot = snapshot;
@@ -154,7 +103,7 @@ export function registerMutationDiffEvents(pi: ExtensionAPI): WholeFileWindow {
 		const path = input.path ?? input.file_path;
 		// A later handler can change arguments. Never diff a different target's old bytes.
 		if (record?.kind !== "running" || !record.snapshot || path !== record.path) return;
-		const whole = record.whole?.target && !record.whole.shared && !event.parentToolCallId && diffExpandedContext(ctx.cwd) === "file";
+		const whole = record.wholeFile && diffExpandedContext(ctx.cwd) === "file";
 		if (toolName === "edit") {
 			if (!whole || record.snapshot.kind !== "text") return;
 			const details = event.details as { patch?: unknown } | undefined;
@@ -178,7 +127,15 @@ export function registerMutationDiffEvents(pi: ExtensionAPI): WholeFileWindow {
 		if (!ctx.hasUI) return;
 		// Pi delivers the final assistant message before preflighting any call.
 		if (message.role === "assistant") {
-			knownFileBatch = message.content.every((block) => block.type !== "toolCall" || WHOLE_FILE_BATCH_TOOLS.has(block.name));
+			singleMutationId = undefined;
+			for (const block of message.content) {
+				if (block.type !== "toolCall") continue;
+				if (singleMutationId !== undefined || !MUTATION_TOOLS.has(block.name)) {
+					singleMutationId = undefined;
+					return;
+				}
+				singleMutationId = block.id;
+			}
 			return;
 		}
 		// Native result messages arrive in transcript order even after parallel execution.
@@ -191,7 +148,7 @@ export function registerMutationDiffEvents(pi: ExtensionAPI): WholeFileWindow {
 		invalidateMutationRow(record.invalidate);
 	});
 	const clear = () => {
-		knownFileBatch = false;
+		singleMutationId = undefined;
 		pending.clear();
 	};
 	pi.on("agent_end", clear);
@@ -300,7 +257,6 @@ function writeCallSnapshot(context: any, targetPath: string, cwd: string): DiffS
 
 const WHOLE_FILE_MAX_ROWS = 32;
 const MUTATION_TOOLS = new Set(["edit", "write"]);
-const WHOLE_FILE_BATCH_TOOLS = new Set([...MUTATION_TOOLS, "read", "grep", "find", "ls"]);
 type FileCheck = { kind: "pending" } | { kind: "exact"; text: string } | { kind: "changed" } | { kind: "unreadable" } | { kind: "skipped"; reason: string };
 type ExpandedFile = { path: string; hash: string; check: FileCheck; invalidate: () => void };
 type WholeFileWindow = { rows: string[]; expanded: Map<string, ExpandedFile>; pending: Map<string, PendingMutation> };
