@@ -15,7 +15,7 @@
 //! figure the record holds while that figure is younger than five hours.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::clock;
 use crate::harness::Harness;
@@ -1324,12 +1324,33 @@ fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> UsageRead {
 /// Whether the credential file is newer than the record: a renewed login
 /// makes the figure another login's.
 fn credential_newer(harness: Harness, dir: &str, record: &Path) -> bool {
-    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    let credential = modified(Path::new(&usage::credential_path(harness, dir)));
-    match (credential, modified(record)) {
-        (Some(credential), Some(record)) => credential > record,
-        (_, _) => false,
+    credential_modified(harness, dir).is_some_and(|credential| {
+        std::fs::metadata(record)
+            .and_then(|m| m.modified())
+            .is_ok_and(|record| credential > record)
+    })
+}
+
+fn credential_modified(harness: Harness, dir: &str) -> Option<SystemTime> {
+    let metadata = std::fs::metadata(usage::credential_path(harness, dir)).ok()?;
+    metadata.is_file().then_some(())?;
+    metadata.modified().ok()
+}
+
+/// The epoch second of a controller-side sign-in renewal that can replace
+/// a worker's expired copy. Codex ships its own `auth.json` to the worker.
+/// Hosted Claude uses a separate setup token, Pi's store covers several
+/// providers, and Copilot's config includes unrelated settings.
+pub fn sign_in_renewed_at(harness: Harness, dir: &str) -> Option<u64> {
+    if harness != Harness::Codex {
+        return None;
     }
+    Some(
+        credential_modified(harness, dir)?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_secs(),
+    )
 }
 
 fn declared_bearer(file: &Path) -> Result<String, &'static str> {
@@ -2437,6 +2458,16 @@ mod tests {
     use crate::accounts::{FleetFacts, Naming, PickAnswer, PickRequest, pick};
     use crate::controller::views::{Caller, Seat};
     use crate::settings::Judged;
+
+    #[test]
+    fn a_file_outside_the_copied_sign_in_proves_no_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().to_str().unwrap();
+        for harness in [Harness::Claude, Harness::Copilot, Harness::Pi] {
+            std::fs::write(usage::credential_path(harness, dir), "{}").unwrap();
+            assert_eq!(sign_in_renewed_at(harness, dir), None, "{harness:?}");
+        }
+    }
 
     #[test]
     fn claude_renews_before_expiry_even_with_cached_usage_and_keeps_backoff() {

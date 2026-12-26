@@ -11471,6 +11471,216 @@ fn plant_verb_wall(
     world.plant_host(&answers);
 }
 
+#[test]
+fn a_hosted_codex_auth_wall_uses_its_own_account_only_after_renewal() {
+    const ROW: &str = "a_hosted_codex_auth_wall_uses_its_own_account_only_after_renewal";
+    if std::env::var_os("ORCH_TEST_ISOLATED_ROW").is_none() {
+        agent_runtime();
+        let bin = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            account_fixtures().join("kendex-launch/kendex"),
+            bin.path().join("kendex"),
+        )
+        .unwrap();
+        let out = program(std::env::current_exe().unwrap())
+            .args(["--exact", ROW, "--nocapture"])
+            .env("ORCH_TEST_ISOLATED_ROW", ROW)
+            .env("PATH", tool_path(&[bin.path()]))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{stdout}{}",
+            stderr(&out)
+        );
+        return;
+    }
+    let launched = clock::epoch_secs("2026-12-26T21:25:52Z").unwrap();
+    let renewed = clock::epoch_secs("2026-12-26T21:56:44Z").unwrap();
+    let replacement = clock::epoch_secs("2026-12-26T22:02:18Z").unwrap();
+    let now = replacement + 60;
+    // Keep the provider's account measurement independent of the controller's
+    // credential file. A usage reading of room alone cannot recover this wall.
+    for (case, resume, mtime, used, other_room, mode, expected) in [
+        (
+            "renewed",
+            None,
+            Some(renewed),
+            10,
+            false,
+            "auto",
+            Some("own"),
+        ),
+        (
+            "nondefault host",
+            None,
+            Some(renewed),
+            10,
+            false,
+            "auto",
+            Some("own"),
+        ),
+        ("older", None, Some(launched - 1), 10, false, "auto", None),
+        ("same second", None, Some(launched), 10, false, "auto", None),
+        ("missing", None, None, 10, false, "auto", None),
+        ("full", None, Some(renewed), 100, false, "auto", None),
+        ("unmeasured", None, Some(renewed), 10, false, "auto", None),
+        (
+            "second ended sign-in",
+            Some(replacement),
+            Some(renewed),
+            10,
+            false,
+            "auto",
+            None,
+        ),
+        (
+            "another account has room",
+            None,
+            Some(renewed),
+            10,
+            true,
+            "auto",
+            Some("other"),
+        ),
+        ("ask", None, Some(renewed), 10, false, "ask", Some("own")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let fleet = Fleet::new(&server);
+        let remote_root = dir.path().join("remote");
+        let own = dir.path().join(".codex");
+        let other = dir.path().join(".other-codex");
+        if let Some(mtime) = mtime {
+            plant_codex_credential(&own);
+            std::fs::File::open(own.join("auth.json"))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(mtime))
+                .unwrap();
+        }
+        let mut record = verb_lane(dir.path(), &server, "codex", &remote_root);
+        record["account"] = json!(own);
+        record["model"] = json!("gpt-6.2-sol");
+        record["effort"] = json!("medium");
+        record["launched_at"] = json!(clock::iso_utc(launched));
+        if let Some(since) = resume {
+            record["session_since"] = json!(clock::iso_utc(since));
+        }
+        fleet.set_lanes(vec![record]);
+        if let Some(since) = resume {
+            let mut close = lane_intent("close-resources", "KEN-4", "confirmed", None);
+            close["close"] =
+                json!({"ground": "no-landing", "reason": "auth-wall", "source": "wall-route"});
+            let mut launch = lane_intent("launch-session", "KEN-4", "confirmed", None);
+            launch["created_at"] = json!(clock::iso_utc(since));
+            let mut record = fleet.runner.fleet();
+            record["intents"] = json!([close, launch]);
+            fleet.runner.write_fleet(&record);
+        }
+        let world = HostedWorld::new(dir.path(), &server, &fleet);
+        let host = provider(dir.path());
+        let capabilities = VERB_LINE.replace("accounts=none", "accounts=verb");
+        let row = |account: &Path, used| {
+            provider_line(
+                &json!({
+                    "harness": "codex", "weekly_pct": used, "session_5h_pct": used,
+                    "resets": {"session": clock::iso_utc(now + 1_800), "weekly": clock::iso_utc(now + 86_400)},
+                }),
+                account.to_str().unwrap(),
+            )
+        };
+        let mut accounts = if case == "unmeasured" {
+            format!("account={}\tharness=codex\n", own.display())
+        } else {
+            row(&own, used)
+        };
+        if other_room {
+            accounts.push_str(&row(&other, 20));
+        }
+        world.plant_host(&[
+            ("capabilities", ok(&capabilities)),
+            ("accounts", ok(&accounts)),
+            ("status --item KEN-4 --harness codex", ok("running\n")),
+            ("capture --item KEN-4", ok("■ unauthorized\n\n› \n")),
+            (
+                "stop --item KEN-4 --harness codex",
+                ok("stopped item=KEN-4 processes=1\n"),
+            ),
+        ]);
+        let fleet_host = if case == "nondefault host" {
+            "local"
+        } else {
+            &host
+        };
+        lane_driver!(
+            server,
+            fleet,
+            readers,
+            driver,
+            &[("ORCH_LANE_HOST", fleet_host), ("ORCH_WALL_RELAUNCH", mode),]
+        );
+        if case == "nondefault host" {
+            driver.preference = Some(format!("codex@{host}:gpt-6.2-sol:medium"));
+        }
+        driver.scripts = world.scripts.clone();
+        driver.now = now;
+        let settings = driver.settings.clone();
+        let fleet_path = driver.fleet_path.clone();
+        let walk = |item: &str, request: &WalkRequest| {
+            ops::accounts::walk(
+                &settings,
+                &fleet_path,
+                &ops::Host::kernel(),
+                Some(item),
+                request,
+                now,
+            )
+            .map_err(|e| e.to_string())
+        };
+        let produced = driver.pass_with_walk(&fleet.read(), &walk);
+        let notes = lines(&produced);
+        let expected = expected.map(|word| if word == "own" { &own } else { &other });
+        if let Some(account) = expected.filter(|_| mode == "ask") {
+            assert!(
+                notes.contains(&format!("pick lane={}", account.display())),
+                "{case}: {notes:?}"
+            );
+        } else if expected.is_none() {
+            assert!(
+                notes.contains(&"recovery-stopped cause=no-other-account".to_owned()),
+                "{case}: {notes:?}"
+            );
+        }
+        let relaunches = driver.relaunches.borrow();
+        assert_eq!(
+            relaunches.len(),
+            usize::from(mode == "auto" && expected.is_some()),
+            "{case}: {notes:?}"
+        );
+        if let Some(relaunch) = relaunches.first() {
+            assert_eq!(Path::new(&relaunch.to), expected.unwrap(), "{case}");
+            let request: Value =
+                serde_json::from_slice(&std::fs::read(relaunch.args.last().unwrap()).unwrap())
+                    .unwrap();
+            assert_eq!(request["account"], json!(expected.unwrap()), "{case}");
+            assert_eq!(request["host"], host, "{case}");
+            assert_eq!(request["model"], "gpt-6.2-sol", "{case}");
+            assert_eq!(request["effort"], "medium", "{case}");
+            let exclusion = other_room.then(|| json!(own));
+            assert_eq!(request.get("exclude_account"), exclusion.as_ref(), "{case}");
+        }
+        let count = relaunches.len();
+        drop(relaunches);
+        driver.pass_with_walk(&fleet.read(), &walk);
+        assert_eq!(
+            driver.relaunches.borrow().len(),
+            count,
+            "{case}: starts at most once"
+        );
+    }
+}
+
 /// A [`verb_lane`] relaunched off its Claude wall resumes its session on the
 /// new account, and the provider's capture redraws that session's history,
 /// which ends at the banner that walled it. The banner was first seen before
