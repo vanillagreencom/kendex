@@ -18,6 +18,19 @@ pub struct WalledWindow {
     /// The window's reset, when a start can next be judged on it; `None`
     /// where the reading states none.
     pub resets_at: Option<String>,
+    pub max_pct: Option<u64>,
+    /// The percentage used in the ordinary window comparison, if it decided.
+    pub judged_pct: Option<f64>,
+}
+
+impl WalledWindow {
+    fn comparison(&self) -> String {
+        match (self.judged_pct, self.max_pct) {
+            (Some(judged), Some(max)) => format!(", judged at {judged}% against a {max}% bound"),
+            (Some(judged), None) => format!(", judged at {judged}%"),
+            (None, _) => String::new(),
+        }
+    }
 }
 
 /// The end a retired account's refusal names: the
@@ -166,7 +179,7 @@ pub enum Error {
     /// accounts judge found no room for one more lane on it, the lane this
     /// relaunch replaces left out. The figures are the record's as the
     /// released launcher read them, in its line's words.
-    #[error("the lane for {item} would run on {account}, walled at {} on its {} window", window.pct, window.bucket)]
+    #[error("the lane for {item} would run on {account}, walled at {}% on its {} window{}", window.pct, window.bucket, window.comparison())]
     AccountWalled {
         item: String,
         account: String,
@@ -760,6 +773,16 @@ impl Error {
                             .resets_at
                             .clone()
                             .unwrap_or_else(|| "none".to_owned()),
+                    ),
+                    pair(
+                        "max-pct",
+                        window
+                            .max_pct
+                            .map_or_else(|| "none".to_owned(), |max| max.to_string()),
+                    ),
+                    pair(
+                        "judged-pct",
+                        window.judged_pct.map_or_else(|| "none".to_owned(), number),
                     ),
                 ]
             }

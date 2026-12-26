@@ -1915,12 +1915,18 @@ pub fn wall_verdict(wall: Option<f64>, max: f64) -> &'static str {
 /// floor lifting a window wall, else the wall against `max`. The roster
 /// and named judge use the same measured monthly balance and bound.
 /// A launch also checks the projected short windows and reading age.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Reads {
     PlanEnded,
     Grant(&'static str),
     Credits,
-    Wall(&'static str),
+    Wall(WallRead),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WallRead {
+    verdict: &'static str,
+    judged_pct: Option<f64>,
 }
 
 impl Reads {
@@ -1938,22 +1944,31 @@ impl Reads {
         } else if let Some(grant) = grant {
             Reads::Grant(grant.verdict)
         } else if row.rejected {
-            Reads::Wall("walled")
+            Reads::Wall(WallRead {
+                verdict: "walled",
+                judged_pct: None,
+            })
         } else if verdict == "walled" && credit_room(row, codex_floor) {
             Reads::Credits
         } else if let Some(monthly) = monthly
             && verdict != "walled"
         {
-            Reads::Wall(monthly)
+            Reads::Wall(WallRead {
+                verdict: monthly,
+                judged_pct: None,
+            })
         } else {
-            Reads::Wall(verdict)
+            Reads::Wall(WallRead {
+                verdict,
+                judged_pct: wall,
+            })
         }
     }
 
     pub(crate) fn verdict(self) -> &'static str {
         match self {
             Reads::PlanEnded => "walled",
-            Reads::Grant(verdict) | Reads::Wall(verdict) => verdict,
+            Reads::Grant(verdict) | Reads::Wall(WallRead { verdict, .. }) => verdict,
             Reads::Credits => "room",
         }
     }
@@ -2788,7 +2803,7 @@ fn judge(
     // age is judged on its figures, as above.
     let vouches = matches!(verdict, "room" | PACED);
     let stale = match reads {
-        Reads::Wall(read) if vouches && read == verdict => stale,
+        Reads::Wall(read) if vouches && read.verdict == verdict => stale,
         Reads::Credits | Reads::Grant(_) if vouches && refused_mark => row.usage_age_s.map(|age| {
             let bucket = binding.as_ref().map(|b| b.bucket.clone());
             (
@@ -2832,6 +2847,15 @@ fn judge(
     let mut row = row.clone();
     row.state_end(today);
     if let Some(raw) = row.raw.as_object_mut() {
+        let judged_pct = match reads {
+            Reads::Wall(read) => read.judged_pct,
+            Reads::PlanEnded | Reads::Grant(_) | Reads::Credits => None,
+        };
+        raw.insert("max_pct".to_owned(), Value::from(max_pct));
+        raw.insert(
+            "judged_pct".to_owned(),
+            judged_pct.map_or(Value::Null, figure),
+        );
         raw.insert("spending_sessions".to_owned(), Value::from(spending));
         if let Some(paced) = monthly.and_then(|monthly| monthly.paced) {
             raw.insert("paced_headroom_pct".to_owned(), figure(paced));
@@ -3381,6 +3405,34 @@ mod tests {
 
     fn row(json: Value) -> AccountRow {
         AccountRow::parse(&json, &settings()).expect("a row")
+    }
+
+    #[test]
+    fn an_independent_wall_carries_no_judged_window_percentage() {
+        let cases = [
+            json!({"unified_status": "rejected"}),
+            json!({"monthly_pct": 100}),
+        ];
+        let req = PickRequest {
+            projected: true,
+            max_pct: Some(90),
+            ..PickRequest::new(Harness::Claude)
+        };
+        for case in cases {
+            let mut raw = json!({
+                "config_dir": "/h/.claude", "harness": "claude",
+                "measured_through": "host", "status": "ok", "verdict": "walled", "pool": "plan",
+                "weekly_pct": 20, "headroom_pct": 80, "binding_bucket": "weekly",
+            });
+            raw.as_object_mut()
+                .unwrap()
+                .extend(case.as_object().unwrap().clone());
+            let judged = judge_one(&row(raw), &req, &FleetFacts::default(), &settings(), 0);
+            assert_eq!(judged.verdict, "walled", "{case}");
+            let record = judged.record();
+            assert_eq!(record["max_pct"], 90, "{case}");
+            assert_eq!(record.get("judged_pct"), Some(&Value::Null), "{case}");
+        }
     }
 
     #[test]

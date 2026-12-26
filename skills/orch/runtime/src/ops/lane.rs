@@ -1422,6 +1422,8 @@ pub(crate) fn named_account_room(
                         .or_else(|| record.get("binding_resets_at"))
                         .and_then(Value::as_str)
                         .map(str::to_owned),
+                    max_pct: record.get("max_pct").and_then(Value::as_u64),
+                    judged_pct: record.get("judged_pct").and_then(Value::as_f64),
                 }),
             })
         }
@@ -4549,6 +4551,86 @@ mod tests {
             "the fixture's lane records a touched field"
         );
         text
+    }
+
+    #[test]
+    fn a_named_launch_reports_the_bound_and_judged_usage() {
+        use agent_runtime::accounts::{cache, usage};
+        use agent_runtime::settings::{ACCOUNT_BURN_PCT_KEY, ACCOUNT_MAX_PCT_KEY, Roots};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let account = root.join("claude");
+        fs::create_dir(&account).unwrap();
+        let dir = account.to_str().unwrap();
+        fs::write(
+            usage::credential_path(Harness::Claude, dir),
+            r#"{"claudeAiOauth":{"accessToken":"fixture-access"}}"#,
+        )
+        .unwrap();
+        let resets_at = clock::iso_utc(NOW_SECS + 604_800);
+        let usage_dir = root.join("usage");
+        fs::create_dir(&usage_dir).unwrap();
+        cache::write_figure(
+            &cache::record_path(&usage_dir, "claude", dir),
+            "claude",
+            dir,
+            json!({"seven_day": {"utilization": 94, "resets_at": resets_at}}),
+            NOW_SECS,
+        );
+        let settings = crate::settings::load(
+            &Roots {
+                project: root.clone(),
+                common: root.clone(),
+            },
+            &[
+                ("HOME".into(), root.as_os_str().to_owned()),
+                (
+                    "AGENT_RUNTIME_ACCOUNT_STATE_DIR".into(),
+                    root.as_os_str().to_owned(),
+                ),
+                (
+                    "AGENT_RUNTIME_CLAUDE_USAGE_URL".into(),
+                    "invalid://fixture".into(),
+                ),
+                (ACCOUNT_MAX_PCT_KEY.into(), "95".into()),
+                // One hour of the launch's charge spends 84 × 5 / 168 = 2.5 points.
+                (ACCOUNT_BURN_PCT_KEY.into(), "84".into()),
+            ],
+            &crate::settings::Flags {
+                state_dir: None,
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let path = fleet_file(&root);
+        let host = Host {
+            accounts: Some(&settings),
+            ..host()
+        };
+        let Request::LaunchLane(mut request) = launch_full("KEN-4468") else {
+            panic!("launch fixture");
+        };
+        request.account = Some(dir.to_owned());
+        request.judge_account = true;
+        let refusal =
+            apply_on(&path, &Request::LaunchLane(request), &env(), LOCK, &host).unwrap_err();
+
+        assert_eq!(refusal.key(), "account-walled");
+        let fields: BTreeMap<_, _> = refusal.fields().into_iter().collect();
+        assert_eq!(fields["pct"], "94");
+        assert_eq!(fields["bucket"], "weekly");
+        assert_eq!(fields["projected-headroom"], "3.5");
+        assert_eq!(fields["resets-at"], resets_at);
+        assert_eq!(fields["max-pct"], "95");
+        assert_eq!(fields["judged-pct"], "96.5");
+        let message = refusal.to_string();
+        assert!(
+            message.contains(
+                "walled at 94% on its weekly window, judged at 96.5% against a 95% bound"
+            ),
+            "{message}"
+        );
     }
 
     #[test]
