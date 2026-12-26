@@ -3534,6 +3534,7 @@ fn renewed_destination(
     mut request: WalkRequest,
     pass: &Pass,
 ) -> Option<Destination> {
+    let effort = lane.effort.as_deref().filter(|effort| !effort.is_empty())?;
     if !sign_in_renewed(lane, harness, account) {
         return None;
     }
@@ -3545,7 +3546,6 @@ fn renewed_destination(
         // A caller step inherits the fleet's host. A lane on another host
         // needs one explicit entry to judge its account there.
         let host = hosted::host_of(lane);
-        let effort = lane.effort.as_deref()?;
         let preference = format!("{}@{host}:{model}:{effort}", harness.name());
         let parsed = lane_walk::Preference::parse(&preference, request.scope).ok()?;
         if !matches!(parsed.entries.as_slice(), [entry]
@@ -3561,7 +3561,7 @@ fn renewed_destination(
     (account_wall::canon(&picked.account) == account_wall::canon(account)).then(|| Destination {
         harness,
         model: Some(model.to_owned()),
-        effort: lane.effort.clone(),
+        effort: Some(effort.to_owned()),
         account: account.to_owned(),
     })
 }

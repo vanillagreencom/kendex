@@ -11681,6 +11681,90 @@ fn a_hosted_codex_auth_wall_uses_its_own_account_only_after_renewal() {
     }
 }
 
+#[test]
+fn a_renewed_inherited_codex_account_with_no_recorded_effort_keeps_its_worker() {
+    if !isolated_row("a_renewed_inherited_codex_account_with_no_recorded_effort_keeps_its_worker") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let server = Server::start(&dir, "fleet");
+    let fleet = Fleet::new(&server);
+    let now = 1_800_000_000;
+    let clock = FakeClock::new();
+    clock.pass(Duration::from_secs(now - clock.wall_secs()));
+    let time = agent_runtime::accounts::ReadTime {
+        snapshot: now,
+        clock: &clock,
+    };
+    let planted = plant_accounts(
+        &dir,
+        &fleet.runner.state_dir().join("tmp/oversee-watch"),
+        None,
+        &[json!({
+            "harness": "codex", "config_dir": "/home/me/.codex",
+            "status": "ok", "weekly_pct": 10, "session_5h_pct": 10,
+            "resets": {"session": clock::iso_utc(now + 3600), "weekly": clock::iso_utc(now + 86_400)},
+        })],
+        now,
+    );
+    let home = dir.join("home/.codex");
+    std::fs::File::open(home.join("auth.json"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(now - 1))
+        .unwrap();
+    let (pane, identity) = redrawing(&server, &dir, "gh-4", "codex", "■ unauthorized\n\n› \n");
+    await_drawn(&server, &pane, "unauthorized");
+    let mut lane = relaunchable(lane_record(
+        "KEN-4",
+        "gh-4",
+        "codex",
+        &server,
+        &pane,
+        Some(&identity),
+        &dir,
+    ));
+    // A confirmed local launch on an inherited sign-in records its home
+    // and leaves its unselected account and effort null.
+    lane["account"] = Value::Null;
+    lane["effort"] = Value::Null;
+    lane["home"] = json!(home);
+    lane["home_implicit"] = json!(true);
+    lane["model"] = json!("gpt-6.2-sol");
+    lane["session_since"] = json!(clock::iso_utc(now - 3600));
+    fleet.set_lanes(vec![lane]);
+    let env: Vec<_> = planted
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    lane_driver!(server, fleet, readers, driver, &env);
+    let started = |_: &Identity| Reading::Live(now - 3600);
+    driver.readers.start_epoch = &started;
+    let settings = driver.settings.clone();
+    let fleet_path = driver.fleet_path.clone();
+    let produced = driver.pass_with_walk(&fleet.read(), &|item, request| {
+        ops::accounts::walk(
+            &settings,
+            &fleet_path,
+            &ops::Host::kernel(),
+            Some(item),
+            request,
+            time,
+        )
+        .map_err(|e| e.to_string())
+    });
+    assert!(
+        driver.relaunches.borrow().is_empty(),
+        "{:?}",
+        lines(&produced)
+    );
+    assert!(
+        lines(&produced).contains(&"recovery-stopped cause=no-other-account".to_owned()),
+        "{:?}",
+        lines(&produced)
+    );
+}
+
 /// A [`verb_lane`] relaunched off its Claude wall resumes its session on the
 /// new account, and the provider's capture redraws that session's history,
 /// which ends at the banner that walled it. The banner was first seen before
