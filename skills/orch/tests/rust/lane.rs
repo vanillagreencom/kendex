@@ -4897,11 +4897,12 @@ fn a_stopped_disk_is_preserved_before_release(status: &str) {
 #[test]
 fn a_hosted_relaunch_can_lift_its_read_only_hold_and_publish_existing_work() {
     let item = "KEN-1";
-    for (was_read_only, requested, stays_read_only) in [
+    for (was_read_only, requested, refuses_push) in [
         (true, Some(false), false),
         (true, None, true),
         (true, Some(true), true),
-        (false, Some(true), false),
+        (false, Some(true), true),
+        (false, None, false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
@@ -5206,10 +5207,19 @@ esac
         assert_eq!(again["lane"]["mail_root"], json!(worktree), "{again}");
         assert_eq!(git(&worktree, &["branch", "--show-current"]), branch);
         assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
+        if !was_read_only {
+            let fleet = runner.fleet();
+            let lane = &fleet["lanes"][0];
+            assert!(
+                lane["read_only"].is_null() || lane["read_only"] == false,
+                "{lane}"
+            );
+            assert_eq!(lane["touched"], json!([path]), "{lane}");
+        }
 
         let published = record_push();
         let answer = reply(&published);
-        if stays_read_only {
+        if refuses_push {
             assert_eq!(answer["refusal"]["key"], "push-read-only", "{answer}");
             assert!(git(&host.source(), &["for-each-ref", &branch_ref]).is_empty());
         } else {
@@ -5229,8 +5239,6 @@ esac
                     again["lane"]["tier_inputs"],
                     json!({"estimate": 3, "delta": 5, "paths": 4})
                 );
-            } else {
-                assert_eq!(again["lane"]["touched"], json!([path]), "{again}");
             }
         }
         let closed = effect_report(&runner.op_fleet(&retire(item, "restart-recovery", false)));
