@@ -793,6 +793,18 @@ fn fleet(path: &Path, matches: impl FnMut(&Intent) -> bool) -> Result<FleetState
     snapshot.into_fleet_matching(path, matches)
 }
 
+/// After a refused host read, check whether this host still holds the lane.
+pub(super) fn current_hosted_lane(
+    path: &Path,
+    item: &str,
+    on_host: impl Fn(&Lane) -> bool,
+) -> Result<Option<Lane>> {
+    Ok(fleet(path, |_| false)?
+        .lanes
+        .into_iter()
+        .find(|record| record.item == item && record.status.in_flight() && on_host(record)))
+}
+
 /// The overseer box's byte size: `None` for no box yet; a box that is
 /// there and cannot be read is refused, never read
 /// as absent.
@@ -1029,17 +1041,11 @@ impl MailDuty {
                     if matches!(unread, Unread::Gone { .. }) {
                         return None;
                     }
-                    match fleet(&self.config.fleet, |_| false) {
-                        Ok(current)
-                            if current.lanes.iter().any(|record| {
-                                record.item == lane.item
-                                    && record.status.in_flight()
-                                    && record.mail_host() == Some(host.as_str())
-                            }) =>
-                        {
-                            turn.refuse(&lane.item, unread);
-                        }
-                        Ok(_) => {}
+                    match current_hosted_lane(&self.config.fleet, &lane.item, |record| {
+                        record.mail_host() == Some(host.as_str())
+                    }) {
+                        Ok(Some(_)) => turn.refuse(&lane.item, unread),
+                        Ok(None) => {}
                         Err(cause) => turn.refuse(
                             &lane.item,
                             format!("{unread} fleet-read-failed cause={cause}"),
