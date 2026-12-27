@@ -217,7 +217,7 @@ retry_rows() {
       fi
     done <<'RETRY_CASES'
 503|1|2
-503|-1|3
+503|-1|4
 401|-1|1
 404|-1|1
 RETRY_CASES
