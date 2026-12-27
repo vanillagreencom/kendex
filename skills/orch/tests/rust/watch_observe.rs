@@ -9168,9 +9168,6 @@ fn a_merged_hosted_lane_read_working_is_closed_once_its_work_left_its_host() {
 /// close verb and leaves the other in flight.
 #[test]
 fn a_hosted_handoff_read_is_skipped_after_a_same_pass_close() {
-    use orch_runtime::schedule::Duty;
-    use orch_runtime::watch;
-
     let results = [true, false].map(|close| {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
@@ -9230,41 +9227,9 @@ exec '{ssh}' "$@"
                 value: format!("o/r#7@{merged}"),
             });
         }
-        let mut produced = driver.pass(&fleet.read());
+        let produced = driver.pass(&fleet.read());
         let failure = produced.failed.clone();
-
-        let paths = watch::Paths::of(&fleet.path()).unwrap();
-        let clock = FakeClock::new();
-        let pid = std::process::id();
-        let identity = Identity { pid, start: start_of(pid) };
-        let mut runner = watch::Runner::new(
-            paths.clone(),
-            &clock,
-            &settings_in(fleet.runner.state_dir()),
-            watch::Flags {
-                interval: Duration::from_secs(240),
-                max_loops: 25,
-                since: None,
-                repos: Vec::new(),
-                fresh: true,
-            },
-            identity.clone(),
-            watch::Recorded {
-                pane: "none".into(),
-                script: "orch-runtime".into(),
-                cwd: dir.path().display().to_string(),
-            },
-        )
-        .unwrap();
-        runner.register(
-            Duty::NativeObservation,
-            Box::new(move |_| Ok(std::mem::take(&mut produced))),
-        );
-        run_driven(runner, &clock, &paths, &identity, || {
-            clock.await_sleepers(1);
-            clock.pass(secs(240));
-        }).unwrap();
-        let log = std::fs::read_to_string(&paths.log).unwrap();
+        let log = native_observation_log(&fleet, dir.path(), produced);
         assert_eq!(
             log.contains("EVENT lane-closed issue-1"),
             close,
@@ -9288,6 +9253,215 @@ exec '{ssh}' "$@"
     });
     assert!(results[1].1 && results[1].2, "{results:?}");
     assert_eq!(results[0], (None, false, false));
+}
+
+#[test]
+fn a_finished_hosted_close_judges_a_failed_read_by_the_current_lane() {
+    if !isolated_row("a_finished_hosted_close_judges_a_failed_read_by_the_current_lane") {
+        return;
+    }
+
+    const ITEM: &str = "issue-1";
+    const UNKNOWN: &str = "lane-host-daytona: item-unknown item=issue-1";
+    const BAD_GATEWAY: &str = "lane-host-daytona: HTTP 502";
+    const FAILED_READ: &str = "lane-host-ssh: record read unavailable";
+    let cases = [
+        // Case, status, pending root, provider stderr, close during read, reported cause.
+        ("relaunch", "preparing", true, "", false, None),
+        ("already closed", "running", false, UNKNOWN, true, None),
+        (
+            "lost sandbox",
+            "running",
+            false,
+            UNKNOWN,
+            false,
+            Some(UNKNOWN),
+        ),
+        (
+            "gateway failure",
+            "running",
+            false,
+            BAD_GATEWAY,
+            false,
+            Some(BAD_GATEWAY),
+        ),
+        (
+            "other read failure",
+            "running",
+            false,
+            FAILED_READ,
+            false,
+            Some(FAILED_READ),
+        ),
+        (
+            "still pending after prepare",
+            "running",
+            true,
+            "",
+            false,
+            Some("root-pending"),
+        ),
+    ];
+    let mut mismatches = Vec::new();
+    for (case, status, pending, stderr, ends, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let fleet = Fleet::new(&server);
+        let (world, host) = HostedWorld::ssh(dir.path(), &server, &fleet, &[ITEM]);
+        let _group = host.lead(ITEM, "codex");
+        let pane = server.open_window(
+            "gh-1",
+            dir.path(),
+            "printf '%s\\n' '› complete' '› Type a prompt'; exec bash --norc --noprofile",
+        );
+        await_drawn(&server, &pane, "Type a prompt");
+        let root = host.lane_root(ITEM);
+        let mut lane = hosted_lane(dir.path(), ITEM, "gh-1", root.to_str().unwrap());
+        lane["harness"] = json!("codex");
+        lane["repo"] = json!("o/r");
+        lane["tracker"] = json!("github");
+        lane["launch"] = json!({"pane": pane, "server": server.pid});
+        lane["session_since"] = json!(MERGED_CLOSE_SESSION);
+        lane["launch_attempt"] = json!(close_out_attempt(ITEM));
+        fleet.set_lanes(vec![lane.clone()]);
+        let state_dir = host.clone_of(ITEM).join("tmp");
+        let record = support::item_record(&state_dir, ITEM);
+        std::fs::write(&record, "{}").unwrap();
+        world.plant_gh(json!({
+            "graphql number=7 cursor=": pull_seven_timeline(),
+            "repos/o/r/issues/1": github_close_issue(1, true),
+        }));
+        lane_driver!(server, fleet, readers, driver);
+        driver.scripts = world.scripts.clone();
+        driver.gh = world.gh();
+        driver.now = clock::epoch_secs(MERGED_CLOSE_AT).unwrap();
+        driver.baseline.apply(Change::Set {
+            kind: "merged".into(),
+            identity: ITEM.into(),
+            value: dated_close_merge("o/r#7"),
+        });
+        driver.pass(&fleet.read());
+        let owed = driver.pass(&fleet.read());
+        assert!(lines(&owed).contains(&format!(
+            "close-out-owed item={ITEM} path={}",
+            record.display()
+        )));
+        let closing = driver
+            .baseline
+            .get(hosted::CLOSE_PENDING_ROW, "gh-1")
+            .unwrap()
+            .to_owned();
+        assert!(closing.starts_with("lane-idle|owed|"), "{closing}");
+
+        let mut current = lane.clone();
+        current["status"] = json!(status);
+        if pending {
+            current["checkout"] = json!(dir.path());
+            current["mail_root"] = current["checkout"].clone();
+        }
+        fleet.set_lanes(vec![current]);
+        if !stderr.is_empty() {
+            let provider = world.scripts.join("provider");
+            let ssh = world.scripts.join("ssh-provider");
+            let closed = fleet.path().with_extension("closed");
+            if ends {
+                let mut fleet = fleet.runner.fleet();
+                fleet["lanes"][0]["status"] = json!("done");
+                std::fs::write(&closed, fleet.to_string()).unwrap();
+            }
+            std::fs::rename(&provider, &ssh).unwrap();
+            write_executable(
+                &provider,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = cat ] && [ \"$4\" = '{record}' ]; then\n  if [ -f '{closed}' ]; then mv '{closed}' '{fleet}'; fi\n  echo '{stderr}' >&2\n  exit 1\nfi\nexec '{ssh}' \"$@\"\n",
+                    record = record.display(),
+                    closed = closed.display(),
+                    fleet = fleet.path().display(),
+                    ssh = ssh.display(),
+                ),
+            );
+        }
+
+        let produced = driver.pass(&fleet.read());
+        assert_eq!(
+            driver.baseline.get(hosted::CLOSE_PENDING_ROW, "gh-1"),
+            Some(closing.as_str()),
+            "{case}"
+        );
+        assert_eq!(closes(&fleet, ITEM), 0, "{case}");
+        assert_eq!(
+            fleet.read().lanes[0].status == state::LaneStatus::Done,
+            ends,
+            "{case}"
+        );
+        let failed = produced.failed.clone();
+        let reported = native_observation_log(&fleet, dir.path(), produced)
+            .contains("EVENT watch-step-failed step=native-observation");
+        let cause_matches = match expected {
+            Some(expected) => failed.as_deref().is_some_and(|cause| {
+                cause.starts_with("worktree-read-failed item=issue-1 cause=")
+                    && cause.ends_with(expected)
+            }),
+            None => failed.is_none(),
+        };
+        if !cause_matches || reported != expected.is_some() {
+            mismatches.push((case, expected, failed, reported));
+        }
+
+        if status == "preparing" {
+            lane["mail_root_confirmed"] = json!(true);
+            fleet.set_lanes(vec![lane]);
+            remove_close_out_state(&fleet, &state_dir, ITEM, "o/r#7");
+            let finished = driver.pass(&fleet.read());
+            assert_eq!(finished.failed, None);
+            assert_eq!(lines(&finished), ["EVENT lane-closed issue-1", "kept=none"]);
+            assert_eq!(driver.baseline.get(hosted::CLOSE_PENDING_ROW, "gh-1"), None);
+            assert_eq!(fleet.read().lanes[0].status, state::LaneStatus::Done);
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+fn native_observation_log(fleet: &Fleet, cwd: &Path, mut produced: Produced) -> String {
+    use orch_runtime::schedule::Duty;
+    use orch_runtime::watch;
+
+    let paths = watch::Paths::of(&fleet.path()).unwrap();
+    let clock = FakeClock::new();
+    let pid = std::process::id();
+    let identity = Identity {
+        pid,
+        start: start_of(pid),
+    };
+    let mut runner = watch::Runner::new(
+        paths.clone(),
+        &clock,
+        &settings_in(fleet.runner.state_dir()),
+        watch::Flags {
+            interval: Duration::from_secs(240),
+            max_loops: 25,
+            since: None,
+            repos: Vec::new(),
+            fresh: true,
+        },
+        identity.clone(),
+        watch::Recorded {
+            pane: "none".into(),
+            script: "orch-runtime".into(),
+            cwd: cwd.display().to_string(),
+        },
+    )
+    .unwrap();
+    runner.register(
+        Duty::NativeObservation,
+        Box::new(move |_| Ok(std::mem::take(&mut produced))),
+    );
+    run_driven(runner, &clock, &paths, &identity, || {
+        clock.await_sleepers(1);
+        clock.pass(secs(240));
+    })
+    .unwrap();
+    std::fs::read_to_string(&paths.log).unwrap()
 }
 
 /// The mail duty can start its read before the watch settles a close. A

@@ -4438,7 +4438,8 @@ pub(super) fn named_work_left(
 /// exit route uses [`work_left`] for an exited lane with no launch identity.
 /// A completed hosted read that leaves close-out owed at idle or exit is
 /// reported once per notification and retried while the notification stands.
-/// An unreadable state or receipt reports `worktree-read-failed`.
+/// An unreadable state or receipt reports `worktree-read-failed` if the host
+/// still holds the lane and its replacement is not preparing without a root.
 /// A lane its provider's status
 /// verb read exited on two passes (`lane-exited`) whose item has no merge
 /// is closed with its
@@ -4550,10 +4551,25 @@ pub(super) fn close_finished(
                     verifying = Some(delivery);
                 }
             }
-            Answer::Unreadable { cause } => {
+            Answer::Unreadable { mut cause } => {
+                defer(out, told);
+                let host = host_of(lane);
+                if host != "local" {
+                    match super::mail::current_hosted_lane(pass.fleet_path, &lane.item, |record| {
+                        host_of(record) == host
+                    }) {
+                        Ok(None) => return None,
+                        Ok(Some(record))
+                            if record.status == LaneStatus::Preparing && root_pending(&record) =>
+                        {
+                            return None;
+                        }
+                        Ok(Some(_)) => {}
+                        Err(error) => cause = format!("{cause} fleet-read-failed cause={error}"),
+                    }
+                }
                 let cause = format!("worktree-read-failed item={} cause={cause}", lane.item);
                 fail(out, cause.clone());
-                defer(out, told);
                 return Some(cause);
             }
         }
