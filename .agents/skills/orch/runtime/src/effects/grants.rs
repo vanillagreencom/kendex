@@ -1582,7 +1582,6 @@ pub(super) struct LaneLaunch<'a> {
     pub account: Option<&'a Path>,
     pub homes: &'a LaunchHome,
     pub lane: &'a Lane,
-    pub kvm: bool,
     /// The id the lane's session records under: the floor's for a fresh
     /// launch, the route's for a resume. A confined Copilot lane shares
     /// only that session's folder of its own seat's store with the host.
@@ -1614,7 +1613,6 @@ pub(super) fn of(
         account,
         homes,
         lane,
-        kvm,
         session_id,
         confinement,
         pi_session_dir,
@@ -1623,11 +1621,16 @@ pub(super) fn of(
     }: &LaneLaunch,
 ) -> Result<Granted> {
     let item = crate::marker::item_name(&lane.item)?;
-    // The display and the read-only checkout are the record's: a relaunch
-    // or a recovery keeps what the first launch was granted.
+    // The display, KVM and read-only checkout are the record's: a relaunch
+    // or a recovery keeps the lane's grants.
     let desktop = lane
         .extra
         .get("desktop")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let kvm = lane
+        .extra
+        .get("kvm")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let checkout = crate::marker::checkout(mail_root)?;

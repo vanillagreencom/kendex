@@ -19853,33 +19853,64 @@ impl Confined {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn a_confined_lane_needs_an_explicit_kvm_grant_on_each_launch() {
-    let world = Confined::new();
+fn a_confined_lane_keeps_its_kvm_grant_for_its_lifetime() {
+    let mut world = Confined::new();
     world.probe_env(
         "PROBE_RUN",
         "test -e /dev/kvm && echo kvm=visible || echo kvm=hidden",
     );
-    let mut request = launch_request("KEN-6391", world.runner.state_dir());
-    request["kvm"] = json!(true);
-    let report = world.launch(&request);
-    assert_eq!(report["intent"]["observation"]["kvm"], true);
-    let probe = world.probe("KEN-6391", 1);
-    let expected = if Path::new("/dev/kvm").try_exists().unwrap() {
-        "kvm=visible"
-    } else {
-        "kvm=hidden"
-    };
-    assert!(probe.contains(expected), "{probe}");
-
-    let mut fleet = world.runner.fleet();
-    let mut stopped = lane("KEN-6392", "stopped", &world.runner, Value::Null);
-    stopped["kvm"] = json!(true);
-    fleet["lanes"].as_array_mut().unwrap().push(stopped);
-    world.runner.write_fleet(&fleet);
-    let report = world.launch(&launch_request("KEN-6392", world.runner.state_dir()));
-    assert_eq!(report["intent"]["observation"]["kvm"], false);
-    let probe = world.probe("KEN-6392", 1);
-    assert!(probe.contains("kvm=hidden"), "{probe}");
+    let host_has_kvm = Path::new("/dev/kvm").try_exists().unwrap();
+    // (item, previous status and grant, requested grant, expected grant)
+    let rows = [
+        ("KEN-6391", None, true, true),
+        ("KEN-6392", Some(("stopped", true)), false, true),
+        ("KEN-6393", Some(("stopped", false)), false, false),
+        ("KEN-6394", None, false, false),
+        ("KEN-6395", Some(("done", true)), false, false),
+    ];
+    world
+        .runner
+        .env
+        .push(("ORCH_OVERSEER_LANES".to_owned(), rows.len().to_string()));
+    for (item, previous, requested, granted) in rows {
+        if let Some((status, old_grant)) = previous {
+            let mut fleet = world.runner.fleet();
+            let mut previous = lane(item, status, &world.runner, Value::Null);
+            if old_grant {
+                previous["kvm"] = json!(true);
+            }
+            fleet["lanes"].as_array_mut().unwrap().push(previous);
+            world.runner.write_fleet(&fleet);
+        }
+        let mut request = launch_request(item, world.runner.state_dir());
+        if requested {
+            request["kvm"] = json!(true);
+        }
+        let report = world.launch(&request);
+        assert_eq!(report["intent"]["observation"]["kvm"], granted, "{item}");
+        let fleet = world.runner.fleet();
+        let recorded = fleet["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|lane| lane["item"] == item)
+            .unwrap();
+        assert_eq!(
+            recorded.get("kvm"),
+            granted.then_some(&Value::Bool(true)),
+            "{item}"
+        );
+        let expected = if granted && host_has_kvm {
+            "kvm=visible"
+        } else {
+            "kvm=hidden"
+        };
+        let probe = world.probe(item, 1);
+        assert!(
+            probe.lines().any(|line| line == expected),
+            "{item}: {probe}"
+        );
+    }
 }
 
 /// The display is the record's: a lane launched with `desktop` reaches the

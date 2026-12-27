@@ -866,7 +866,6 @@ fn prepare_launch(
             account: r.account.as_deref().map(Path::new),
             homes: &homes,
             lane,
-            kvm: r.kvm,
             session_id: floor.session_id(),
             confinement,
             pi_session_dir: pi_session_dir.as_deref(),
