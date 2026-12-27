@@ -14683,6 +14683,40 @@ fn a_hosted_launch_states_its_refresh_and_read_only_records_before_any_window() 
             }
         }
     }
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let world = HostedLaunch::ssh(&server, dir.path());
+    world.launched_and_retired();
+    let touched = json!(["src/builder.rs"]);
+    let mut fleet = world.runner.fleet();
+    fleet["lanes"][0]["touched"] = touched.clone();
+    world.runner.write_fleet(&fleet);
+    let record = world.clone().join(".git/worktrees/lane/lane-read-only");
+    let mut reader = world.request();
+    reader["read_only"] = json!(true);
+    let writing = world.request();
+    for (request, marker, close) in [
+        (
+            reader,
+            format!("{}\n", world.host()),
+            json!({
+                "op": "close-owned-resources",
+                "item": "KEN-2134",
+                "no_landing": {"reason": "wrong-approach", "source": "overseer", "interrupt": true},
+            }),
+        ),
+        (writing, String::new(), terminal_close("KEN-2134")),
+    ] {
+        let report = effect_report(&world.runner.op_fleet(&request));
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), marker);
+        let fleet = world.runner.fleet();
+        assert_ne!(fleet["lanes"][0]["read_only"], true, "{fleet}");
+        assert_eq!(fleet["lanes"][0]["touched"], touched, "{fleet}");
+        let report = effect_report(&world.runner.op_fleet(&close));
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    }
 }
 
 /// The capability line of a provider that owns the harness's session on

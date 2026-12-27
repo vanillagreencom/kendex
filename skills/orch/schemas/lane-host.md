@@ -316,7 +316,7 @@ It then writes two records in the worktree's git directory through `put`, each h
 | Record | Holds the path for |
 |---|---|
 | `lane-refresh` | A refresh lane. |
-| `lane-read-only` | A `read_only` lane, whose `record-push` then refuses ([lane-directive.md § A read-only launch](../references/lane-directive.md#a-read-only-launch)). |
+| `lane-read-only` | The worktree path when the request names `read_only: true` or the fleet record is read-only, empty otherwise. A standing writing fleet record keeps its touched paths and writing access for the next launch. `record-push` and the turn-end check read the worktree record ([lane-directive.md § A read-only launch](../references/lane-directive.md#a-read-only-launch)). |
 
 A put of either that fails or never answers refuses the launch before the harness starts.
 

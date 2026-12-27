@@ -1899,7 +1899,7 @@ fn hosted_launch(
         &r.item,
         &created.path,
         r.refresh,
-        lane.read_only,
+        lane.read_only || r.read_only == Some(true),
     ) {
         return failed(operation, &cause);
     }
