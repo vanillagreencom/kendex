@@ -35,7 +35,7 @@ fi
 repo=vanillagreencom/kendex
 # Bound server-supplied Retry-After delays and the last attempt separately.
 # https://curl.se/docs/manpage.html#--retry-max-time
-curl_args=(-fsSL --retry 2 --retry-delay 1 --retry-max-time 15 --max-time 10)
+curl_args=(-fsSL --retry 3 --retry-max-time 15 --max-time 10)
 # Only the supplied read-only workflow token authorizes API reads. GH_TOKEN
 # may hold an app credential and must not reach any download or installer.
 github_api() { # repository-relative API path, output file
