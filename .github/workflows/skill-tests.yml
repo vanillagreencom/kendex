@@ -112,6 +112,10 @@ permissions:
 
 env:
   APT_ACQUIRE_OPTIONS: -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
+  # Git aborts a transfer after 30 seconds below 1,000 bytes per second.
+  # actions/checkout makes up to three fetch attempts, waiting 10–20 seconds between attempts.
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 30
 
 # No run cancels another. A pull request, merge group or nightly run keys its
 # group to its own run, so no later run cancels it or replaces it pending. A
