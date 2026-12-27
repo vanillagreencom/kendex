@@ -1058,7 +1058,7 @@ pub struct Owned(pub Child);
 
 impl Owned {
     pub fn sleep() -> Owned {
-        Owned(Command::new("sleep").arg("30").spawn().expect("sleep"))
+        Owned(Command::new("sleep").arg("600").spawn().expect("sleep"))
     }
     pub fn pid(&self) -> u32 {
         self.0.id()
@@ -1082,7 +1082,7 @@ impl Drop for Owned {
 pub fn validation_run(worktree: &Path) -> (Owned, PathBuf) {
     let command = Owned(
         Command::new("sleep")
-            .arg("30")
+            .arg("600")
             .process_group(0)
             .spawn()
             .expect("sleep"),

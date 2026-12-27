@@ -2992,7 +2992,7 @@ fn a_tree_past_the_bound_its_executor_holds_ends_failing_with_the_limit_and_the_
             format!("runner={runner}\nline={line}\n"),
         )
         .unwrap();
-        let mut sibling = Sibling(program("sleep").arg("60").spawn().unwrap());
+        let mut sibling = Sibling(program("sleep").arg("600").spawn().unwrap());
         let clock = Arc::new(support::FakeClock::new());
         let c = clock.clone();
         let d = dir.clone();
@@ -9345,7 +9345,7 @@ fn a_worktree_stop_keeps_an_admitted_unreadable_job_and_its_open_stage_owed() {
 #[test]
 fn a_worktree_stop_keeps_a_live_attached_launch_with_an_open_stage_owed() {
     let w = World::new();
-    let child = Owned(program("sleep").arg("60").spawn().unwrap());
+    let child = Owned(program("sleep").arg("600").spawn().unwrap());
     let agent_runtime::reading::Reading::Live(owner) =
         agent_runtime::process::identity(child.0.id())
     else {

@@ -4937,7 +4937,7 @@ mod dev_artifacts {
         let mut leftover = Owned(
             program("sleep")
                 .current_dir(&w.wt)
-                .arg("30")
+                .arg("600")
                 .spawn()
                 .unwrap(),
         );
@@ -7686,7 +7686,7 @@ struct Owned(Child);
 
 impl Owned {
     fn sleep() -> Owned {
-        Owned(Command::new("sleep").arg("30").spawn().expect("sleep"))
+        Owned(Command::new("sleep").arg("600").spawn().expect("sleep"))
     }
     fn pid(&self) -> u32 {
         self.0.id()

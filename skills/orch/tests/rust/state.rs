@@ -3650,7 +3650,7 @@ impl Held {
     fn sleep() -> Held {
         Held(
             std::process::Command::new("sleep")
-                .arg("60")
+                .arg("600")
                 .spawn()
                 .unwrap(),
         )

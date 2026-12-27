@@ -862,7 +862,7 @@ fn the_predecessor_stopper_runs_outside_the_group_it_stops() {
     let path = item_record(&runner, "current", &bound);
     let file = work.join("lane-host-pid");
     let request = work.join("stop.json");
-    let mut bystander = program("sleep").arg("60").spawn().unwrap();
+    let mut bystander = program("sleep").arg("600").spawn().unwrap();
     let member = work.join("member.pid");
     let answer = work.join("reply.json");
     let go = work.join("go");
