@@ -1332,6 +1332,30 @@ fn credential_newer(harness: Harness, dir: &str, record: &Path) -> bool {
     }
 }
 
+/// The epoch second of a controller-side sign-in renewal that can replace
+/// a worker's expired copy. Codex ships its own `auth.json` to the worker.
+/// Hosted Claude uses a separate setup token, Pi's store covers several
+/// providers, and Copilot's config includes unrelated settings.
+pub fn sign_in_renewed_at(harness: Harness, dir: &str) -> Option<u64> {
+    if harness != Harness::Codex {
+        return None;
+    }
+    // Codex App Server `account/read` gives current auth state without renewal history: https://learn.chatgpt.com/docs/app-server#authentication
+    // Codex stamps the active login's `last_refresh` on sign-in and refresh: https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/login/src/auth/manager.rs#L1838-L1914
+    #[derive(serde::Deserialize)]
+    struct Refresh {
+        last_refresh: String,
+    }
+
+    let auth = std::fs::read(usage::credential_path(harness, dir)).ok()?;
+    if !auth.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
+    let refresh: Refresh = serde_json::from_slice(&auth).ok()?;
+    let stamp = refresh.last_refresh.parse::<jiff::Timestamp>().ok()?;
+    u64::try_from(stamp.as_second()).ok()
+}
+
 fn declared_bearer(file: &Path) -> Result<String, &'static str> {
     // curl reads the bearer inside a quoted config value.
     String::from_utf8(usage::declared_token(file)?)
@@ -2437,6 +2461,16 @@ mod tests {
     use crate::accounts::{FleetFacts, Naming, PickAnswer, PickRequest, pick};
     use crate::controller::views::{Caller, Seat};
     use crate::settings::Judged;
+
+    #[test]
+    fn a_file_outside_the_copied_sign_in_proves_no_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().to_str().unwrap();
+        for harness in [Harness::Claude, Harness::Copilot, Harness::Pi] {
+            std::fs::write(usage::credential_path(harness, dir), "{}").unwrap();
+            assert_eq!(sign_in_renewed_at(harness, dir), None, "{harness:?}");
+        }
+    }
 
     #[test]
     fn claude_renews_before_expiry_even_with_cached_usage_and_keeps_backoff() {

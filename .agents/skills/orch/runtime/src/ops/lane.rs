@@ -1814,18 +1814,16 @@ pub(super) fn launch_lane(
         Some((lane, _)) => record::field::<WallTransfer>(path, &lane.extra, WALL_TRANSFER)?,
         None => None,
     };
-    let wall_closed = match (record, &transfer) {
+    let wall_replacement = match (record, &transfer) {
         (Some(lane), Some(WallTransfer::Closing(close))) if lane.status == LaneStatus::Stopped => {
-            confirmed_wall_close(path, lane, &intents, close)?
+            matches_wall_replacement(path, lane, &intents, close, r, harness)?
         }
         _ => false,
     };
     // A wall can inherit a standing ordinary hold. Keep its reason and
     // expiry, so a failed recovery can release only a hold it created.
     let held_for_wall = transfer.is_some();
-    let replaces_wall_slot = wall_closed
-        && reservation.flatten().is_some()
-        && record.is_some_and(|lane| matches_wall_replacement(lane, r));
+    let replaces_wall_slot = wall_replacement && reservation.flatten().is_some();
     let replacing = own
         .as_ref()
         .filter(|_| !held_for_wall || replaces_wall_slot)
@@ -2550,7 +2548,14 @@ pub(super) fn wall_handoff_holds(lane: &Lane, intents: &[Intent], now: u64) -> b
     })
 }
 
-fn confirmed_wall_close(path: &Path, lane: &Lane, intents: &[Intent], id: &str) -> Result<bool> {
+fn matches_wall_replacement(
+    path: &Path,
+    lane: &Lane,
+    intents: &[Intent],
+    id: &str,
+    request: &LaunchLane,
+    harness: Harness,
+) -> Result<bool> {
     let Some(close) = wall_close_intent(lane, intents, id) else {
         return Ok(false);
     };
@@ -2558,26 +2563,41 @@ fn confirmed_wall_close(path: &Path, lane: &Lane, intents: &[Intent], id: &str) 
         return Ok(false);
     }
     let members = LaneMembers::of(path, close)?;
-    Ok(members.lane_since == lane.session_since
-        && members.observed_status.is_none()
-        && matches!(members.close, Some(CloseGround::NoLanding { reason, source, park: None, .. })
-            if wall_close(&reason, &source)))
-}
-
-fn matches_wall_replacement(lane: &Lane, request: &LaunchLane) -> bool {
-    let (Some(spent), Some(_)) = (&request.exclude_account, &request.account) else {
-        return false;
+    let Some(CloseGround::NoLanding {
+        reason,
+        source,
+        park: None,
+        ..
+    }) = members.close
+    else {
+        return Ok(false);
     };
-    lane.status == LaneStatus::Stopped
-        && (lane.kind.as_deref() == Some(CLOUD_KIND)) == (request.kind() == CLOUD_KIND)
-        && [lane.account.as_deref(), lane.home.as_deref()]
-            .into_iter()
-            .flatten()
-            .find(|account| !account.is_empty())
-            .is_some_and(|account| {
-                agent_runtime::accounts::wall::canon(account)
-                    == agent_runtime::accounts::wall::canon(spent)
-            })
+    if members.lane_since != lane.session_since
+        || members.observed_status.is_some()
+        || !wall_close(&reason, &source)
+        || (lane.kind.as_deref() == Some(CLOUD_KIND)) != (request.kind() == CLOUD_KIND)
+    {
+        return Ok(false);
+    }
+    let (Some(own), Some(account)) = (
+        crate::watch::lanes::spent_account(lane),
+        request.account.as_deref(),
+    ) else {
+        return Ok(false);
+    };
+    let canon = agent_runtime::accounts::wall::canon;
+    Ok(match request.exclude_account.as_deref() {
+        Some(spent) => canon(own) == canon(spent),
+        // A same-account recovery omits the exclusion. Prove it can take
+        // this close's reservation even when the fleet is at capacity.
+        None => {
+            RecoveryReason::read(&reason) == Some(RecoveryReason::AuthWall)
+                && lane.harness.as_deref() == Some(harness.name())
+                && crate::watch::hosted::host_of(lane) == request.host().unwrap_or("local")
+                && canon(own) == canon(account)
+                && crate::watch::lanes::sign_in_renewed(lane, harness, own)
+        }
+    })
 }
 
 /// Write the charge before the close effect can end execution, including
@@ -5334,6 +5354,76 @@ mod tests {
             matches!(apply(&launch_on("/new", Some("/old".to_owned()))).unwrap().report,
             Report::LaunchLane(replacement) if replacement.lane.status == LaneStatus::Preparing)
         );
+    }
+
+    #[test]
+    fn a_renewed_sign_in_replaces_its_closed_wall_slot_at_capacity() {
+        for (reason, renewed, can_reuse) in [
+            ("auth-wall", true, true),
+            ("auth-wall", false, false),
+            ("usage-limit", true, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fleet_file(dir.path());
+            let account = dir.path().to_str().unwrap();
+            let session = env().now_secs - 60;
+            let refresh = if renewed { session + 1 } else { session - 1 };
+            fs::write(
+                dir.path().join("auth.json"),
+                json!({"last_refresh": clock::iso_utc(refresh)}).to_string(),
+            )
+            .unwrap();
+            let mut predecessor = record("KEN-W", "running", None);
+            predecessor["harness"] = json!("codex");
+            predecessor["account"] = json!(account);
+            predecessor["session_since"] = json!(clock::iso_utc(session));
+            fleet_with(&path, &[predecessor]);
+            let host = kernel(1);
+            let close: Request = serde_json::from_value(json!({
+                "op": "close-owned-resources",
+                "item": "KEN-W",
+                "no_landing": {"reason": reason, "source": "wall-route"},
+            }))
+            .unwrap();
+            let close_id = intent_id(&apply_on(&path, &close, &env(), LOCK, &host).unwrap());
+            run(&path, &outcome(&close_id, Outcome::Confirmed)).unwrap();
+            assert_eq!(lane(&path, "KEN-W").status, LaneStatus::Stopped);
+            assert_eq!(
+                apply_on(&path, &launch("KEN-F"), &env(), LOCK, &host)
+                    .unwrap_err()
+                    .key(),
+                "cap-reached"
+            );
+            let launch_on = |exclude_account| {
+                Request::LaunchLane(Box::new(LaunchLane {
+                    harness: "codex".to_owned(),
+                    account: Some(account.to_owned()),
+                    model: Some("gpt-6.2-sol".to_owned()),
+                    effort: Some("medium".to_owned()),
+                    exclude_account,
+                    ..launch_fields("KEN-W")
+                }))
+            };
+            assert_eq!(
+                apply_on(
+                    &path,
+                    &launch_on(Some(account.to_owned())),
+                    &env(),
+                    LOCK,
+                    &host
+                )
+                .unwrap_err()
+                .key(),
+                "account-spent"
+            );
+            let result = apply_on(&path, &launch_on(None), &env(), LOCK, &host);
+            if can_reuse {
+                assert!(matches!(result.unwrap().report, Report::LaunchLane(open)
+                    if open.lane.status == LaneStatus::Preparing && open.lane.reservation.is_none()));
+            } else {
+                assert_eq!(result.unwrap_err().key(), "cap-reached", "{reason}");
+            }
+        }
     }
 
     #[test]

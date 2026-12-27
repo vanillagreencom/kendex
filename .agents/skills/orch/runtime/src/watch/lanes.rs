@@ -24,7 +24,8 @@
 //! the clock passes it; the account wall record and the lane record's own wall
 //! are written through `ops::wall`; the wall relaunch is the walled lane's
 //! close and its `launch-lane` on the entry the lane walk chose, the spent
-//! account left out, for a usage and an auth wall alike. A provider stop and
+//! account left out. An auth wall can reuse its own account where the walk
+//! finds none, the sign-in was renewed and the account reads room. A provider stop and
 //! an exited harness take the same relaunch ([`continue_lane`],
 //! `restart_exited`). The runtime's own entry applies
 //! both, started detached through the one runner under
@@ -95,6 +96,7 @@ use crate::ops::wall::{self, RecordWallPauses, WallObservation, WallReading};
 use crate::ops::{CLOUD_KIND, admit_launch_key};
 use crate::settings::{self, Settings, WallRelaunch, WatchSettings};
 use crate::state::{self, CloseGround, FleetState, Lane, LaneMembers, LaneStatus};
+use agent_runtime::accounts::listing;
 use agent_runtime::accounts::walk::{self as lane_walk, Chosen, WalkAnswer, WalkRequest, Walked};
 use agent_runtime::accounts::wall::{self as account_wall, AccountWallWrite, WallChannel};
 use agent_runtime::controller::successor::{self as choice, Leaving};
@@ -729,6 +731,13 @@ fn attempt_start(lane: &Lane) -> Option<u64> {
         .as_deref()
         .or(lane.launched_at.as_deref())
         .and_then(clock::epoch_secs)
+}
+
+/// A renewal must outdate the current attempt, including the last relaunch.
+pub(crate) fn sign_in_renewed(lane: &Lane, harness: Harness, account: &str) -> bool {
+    attempt_start(lane).is_some_and(|start| {
+        listing::sign_in_renewed_at(harness, account).is_some_and(|renewed| renewed > start)
+    })
 }
 
 fn identity_word(identity: Option<&Identity>) -> String {
@@ -3365,9 +3374,9 @@ fn halt_reason(obs: &Observed, pass: &Pass) -> Option<Halt> {
 }
 
 /// A usage or auth wall walks the lane preference, then the lane's own
-/// harness, for an account with room, the spent account left out, so an
-/// ended sign-in never relaunches on the account it ended on, and prints
-/// the walk's answer under the event; `stop::action` judges the walled
+/// harness, for an account with room, the spent account left out. After
+/// a decided empty walk an auth wall can use a renewed sign-in with room.
+/// The pick prints under the event; `stop::action` judges the walled
 /// account's stop on that answer and on whether the wall's reset is named
 /// (`reset`). Under `ORCH_WALL_RELAUNCH=auto` a move takes the lane to the
 /// walk's destination through the record's own relaunch, started detached
@@ -3409,16 +3418,11 @@ fn route(
         },
         WallKind::Usage => AuthRecovery::Ready,
     };
-    match (pass.route.relaunch, recovery) {
-        (_, AuthRecovery::Opening) => return Routed::Opening,
-        (WallRelaunch::Auto, AuthRecovery::AwaitingTurn) => {
-            return refused(notes, "auth-recovery-unconfirmed");
-        }
-        (
-            WallRelaunch::Ask | WallRelaunch::Auto,
-            AuthRecovery::Ready | AuthRecovery::AwaitingTurn,
-        ) => {}
+    if matches!(recovery, AuthRecovery::Opening) {
+        return Routed::Opening;
     }
+    let awaiting_turn =
+        pass.route.relaunch == WallRelaunch::Auto && matches!(recovery, AuthRecovery::AwaitingTurn);
     let fleet = match &pass.route.host {
         Ok(fleet) => fleet.as_deref(),
         Err(cause) => {
@@ -3437,21 +3441,25 @@ fn route(
         notes.push("pick unjudged walk-empty".to_owned());
         return Routed::Left;
     };
-    let to = match walked(&obs.lane.item, &request, pass) {
-        Found::Destination(to) => {
-            notes.push(to.note(harness, model));
-            Some(to)
+    let (to, exclude) = match walked(&obs.lane.item, &request, pass) {
+        Found::Destination(_) | Found::Unjudged(_) if awaiting_turn => {
+            return refused(notes, "auth-recovery-unconfirmed");
         }
-        Found::None => {
-            notes.push("pick none".to_owned());
-            None
-        }
+        Found::Destination(to) => (Some(to), Some(spent)),
+        Found::None if kind == WallKind::Auth => (
+            renewed_destination(obs.lane, harness, model, spent, request, pass),
+            None,
+        ),
+        Found::None => (None, None),
         Found::Unjudged(cause) => {
             notes.push(format!("pick unjudged {cause}"));
             return Routed::Left;
         }
     };
-    // The walled account itself has no room: the wall is that reading.
+    notes.push(
+        to.as_ref()
+            .map_or_else(|| "pick none".to_owned(), |to| to.note(harness, model)),
+    );
     let ground = stop::Ground {
         own_room: false,
         room: to.is_some(),
@@ -3484,7 +3492,7 @@ fn route(
     if pass.route.relaunch == WallRelaunch::Ask {
         return Routed::Left;
     }
-    if account_wall::canon(&to.account) == account_wall::canon(spent) {
+    if exclude.is_some_and(|spent| account_wall::canon(&to.account) == account_wall::canon(spent)) {
         return refused(notes, "spent-account");
     }
     let ground = match kind {
@@ -3497,7 +3505,7 @@ fn route(
         &to,
         Leaves::Account,
         ground,
-        Some(spent),
+        exclude,
         pass,
     ) {
         Ok(recovery) => match start_recovery(
@@ -3518,9 +3526,49 @@ fn route(
     }
 }
 
+fn renewed_destination(
+    lane: &Lane,
+    harness: Harness,
+    model: &str,
+    account: &str,
+    mut request: WalkRequest,
+    pass: &Pass,
+) -> Option<Destination> {
+    let effort = lane.effort.as_deref().filter(|effort| !effort.is_empty())?;
+    if !sign_in_renewed(lane, harness, account) {
+        return None;
+    }
+    request.lane = Some(account.to_owned());
+    request.exclude.clear();
+    request.preference = Some(if request.caller.is_some() {
+        String::new()
+    } else {
+        // A caller step inherits the fleet's host. A lane on another host
+        // needs one explicit entry to judge its account there.
+        let host = hosted::host_of(lane);
+        let preference = format!("{}@{host}:{model}:{effort}", harness.name());
+        let parsed = lane_walk::Preference::parse(&preference, request.scope).ok()?;
+        if !matches!(parsed.entries.as_slice(), [entry]
+            if entry.host.as_deref() == Some(host) && entry.model == model && entry.effort == effort)
+        {
+            return None;
+        }
+        preference
+    });
+    let Found::Destination(picked) = walked(&lane.item, &request, pass) else {
+        return None;
+    };
+    (account_wall::canon(&picked.account) == account_wall::canon(account)).then(|| Destination {
+        harness,
+        model: Some(model.to_owned()),
+        effort: Some(effort.to_owned()),
+        account: account.to_owned(),
+    })
+}
+
 /// The account a lane spends: its record's, else the home its last launch
 /// ran under on inherited credentials.
-fn spent_account(lane: &Lane) -> Option<&str> {
+pub(crate) fn spent_account(lane: &Lane) -> Option<&str> {
     [&lane.account, &lane.home]
         .into_iter()
         .find_map(|a| a.as_deref().filter(|a| !a.is_empty()))
