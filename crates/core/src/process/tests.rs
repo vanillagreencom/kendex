@@ -816,6 +816,8 @@ fn a_script_still_open_for_writing_is_retried_until_the_bound() {
 /// whatever the scheduler did in between — and inside the poll a retry
 /// that consulted the clock only on refusal would sleep through before
 /// starting the script.
+/// Call the start loop directly because `run()` gives the process group
+/// guard the same deadline, which can expire before the first attempt.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_start_refused_inside_the_bound_is_not_made_after_it() {
@@ -824,9 +826,7 @@ fn a_start_refused_inside_the_bound_is_not_made_after_it() {
     let (script, writer) = held_script(&tmp, &format!(": > {}", marker.display()));
     let bound = POLL / 2;
     let (refused, refusals) = std::sync::mpsc::channel();
-    let hardened = Hardened::program(script.to_str().unwrap(), &[])
-        .timeout(bound)
-        .refused_to(refused);
+    let mut hardened = Hardened::program(script.to_str().unwrap(), &[]).refused_to(refused);
     let holder = std::thread::spawn(move || {
         refusals
             .recv_timeout(WATCHDOG)
@@ -835,10 +835,20 @@ fn a_start_refused_inside_the_bound_is_not_made_after_it() {
         drop(writer);
     });
 
-    let result = hardened.run();
-    holder.join().unwrap();
-    let Err(CoreError::CommandNotStarted { .. }) = result else {
-        panic!("a start after the bound: {result:?}");
+    let deadline = Instant::now() + bound;
+    let result = hardened.spawn_until(deadline);
+    let held = holder.join();
+    let error = match result {
+        Err(error) => error,
+        Ok(mut child) => {
+            let status = child.wait().unwrap();
+            panic!("a start after the bound: {status}");
+        }
     };
+    held.unwrap();
+    assert!(
+        matches!(error, CoreError::CommandNotStarted { .. }),
+        "expected a start refusal: {error}"
+    );
     assert!(!marker.exists(), "the script ran after the bound");
 }
