@@ -1963,6 +1963,7 @@ cat > /dev/null
             runtime_dir: None,
             sockets: Vec::new(),
             desktop: false,
+            kvm: false,
             gh_token: Some(token),
             copilot_token: None,
             unconfined: None,

@@ -1343,6 +1343,9 @@ pub struct Grants {
     /// bound back and the display names kept.
     #[serde(default)]
     pub desktop: bool,
+    /// Permit hardware acceleration for a VM when the host provides KVM.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kvm: bool,
     /// A file whose text the line hands the harness as `GH_TOKEN`: `gh`
     /// reads its login over the session bus, which the wrapper hides. The
     /// text is read as the line runs, so no record holds it.
@@ -1942,6 +1945,9 @@ fn linux_words_with_masks(
     masks: impl IntoIterator<Item = CredentialMask>,
 ) -> Vec<Word> {
     let mut words: Vec<Word> = BASE.iter().map(|w| plain(w)).collect();
+    if grants.kvm {
+        pair(&mut words, "--dev-bind-try", Path::new("/dev/kvm"));
+    }
     if let Some(dir) = &grants.runtime_dir {
         words.push(plain("--tmpfs"));
         words.push(plain(&dir.display().to_string()));
@@ -2313,10 +2319,34 @@ mod tests {
             runtime_dir: None,
             sockets: Vec::new(),
             desktop: false,
+            kvm: false,
             gh_token: None,
             copilot_token: None,
             unconfined: None,
             file: PathBuf::from("/x/grants.json"),
+        }
+    }
+
+    #[test]
+    fn only_a_kvm_grant_binds_the_optional_device_inside_the_private_dev() {
+        let device = plain("/dev/kvm");
+        let bind = [plain("--dev-bind-try"), device.clone(), device.clone()];
+        for requested in [None, Some(false), Some(true)] {
+            let mut input = serde_json::json!({"file": "/x/grants.json"});
+            if let Some(value) = requested {
+                input["kvm"] = value.into();
+            }
+            let grants = serde_json::from_value(input).unwrap();
+            let words = linux_words_with_masks(&grants, []);
+            if requested == Some(true) {
+                let dev = words
+                    .windows(2)
+                    .position(|pair| pair == [plain("--dev"), plain("/dev")])
+                    .unwrap();
+                assert!(words[dev + 2..].windows(3).any(|args| args == bind));
+            } else {
+                assert!(!words.contains(&device));
+            }
         }
     }
 

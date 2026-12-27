@@ -57,6 +57,8 @@ A refresh lane is an item whose brief authorizes a project-scope `kendex refresh
 
 Every lane launch clears the display variables from the lane's process. Where the brief needs the owner's live display, name `desktop: true` in the request, which keeps them. A relaunch keeps `desktop` ([lane-directive.md § Recovery relaunch](../references/lane-directive.md#recovery-relaunch)).
 
+Request `kvm: true` only for a task that runs a VM, with the grant kept on restart and access to the host kernel's KVM interface at `/dev/kvm` limited to that worker's local confined Linux launches when the host has the device.
+
 When an item must change harnesses, its new brief includes this sentence: `Continue [ITEM] from the prior [HARNESS] transcript at [TRANSCRIPT_PATH]; read it first, then resume the orch workflow.`
 
 ### Codex Desktop threads

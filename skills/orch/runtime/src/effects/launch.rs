@@ -3731,6 +3731,7 @@ mod tests {
             judge_account: false,
             refresh: false,
             desktop: false,
+            kvm: false,
             read_only: None,
             brief_file: None,
             repo_dir: None,

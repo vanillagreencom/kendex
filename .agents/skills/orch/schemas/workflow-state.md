@@ -422,6 +422,7 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 | `obligation` | `{repo, item, parent_repo, parent_item}`, the item's original lineage. |
 | `tier`, `tier_inputs` | The tier the first launch's brief states, and `{estimate, delta, paths}`. |
 | `refresh`, `desktop`, `read_only` | `refresh` is `true` on a refresh lane. `desktop` is `true` where the overseer granted the owner's live display. `read_only` is `true` on a lane that changes no repository file. |
+| `kvm` | An absent field means no grant, and `true` records a grant requested only for a task that runs a VM, kept on restart and giving only that worker access to the host kernel's KVM interface at `/dev/kvm` on local confined Linux launches when the host has the device. |
 | `parked`, `park_owed`, `sandbox` | `parked`, `{head, repo, at, pr?, until_pr?, until_repo?}`, is a hosted lane's park after its sandbox stop. |
 | `pending_pr`, `pauses`, `capacity_wait`, `walled` | `pending_pr`, `{pr, repo, head, until_pr?, until_repo?}`; the paused spans; `capacity_wait`, `{at}`; `walled`, `{at}`. |
 | `wake` | `{pid, start}` of a detached print-mode turn beside the lane's pane. |

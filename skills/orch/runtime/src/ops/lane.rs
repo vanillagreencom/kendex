@@ -117,6 +117,9 @@ pub struct LaunchLane {
     /// name it included.
     #[serde(default)]
     pub desktop: bool,
+    /// A VM task may use the host's KVM device for the life of the lane.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kvm: bool,
     /// The lane ships no repository change, so its admission holds no path
     /// and reads no launch blocker of its item. On this machine its
     /// confinement binds the checkout read-only bar its `tmp` scratch; on
@@ -2218,6 +2221,12 @@ pub(super) fn launch_lane(
     };
     let mut intent = new_intent(EffectOp::LaunchSession, &r.item, env)?;
     let lane = lane_doc_mut(path, doc, index)?;
+    if r.kvm {
+        record::set(lane, "kvm", true);
+    } else if relaunch.is_none() {
+        // The grant belongs to the worker, even when a new one takes its record's slot.
+        record::delete(lane, "kvm");
+    }
     record::set(lane, state::LAUNCH_ATTEMPT, intent.id.as_str());
     let launch_checkout = (kind == "local").then(|| state::LaunchCheckout {
         root: crate::archive::resolve(Path::new(&r.mail_root)),
@@ -6855,7 +6864,8 @@ mod tests {
     /// that runs its own posture; a move onto Pi that fails leaves the
     /// codex record its word for the codex recovery after it, as a codex
     /// relaunch naming no word does. A move onto Claude that names Claude's
-    /// own word and fails leaves the codex record its codex word too.
+    /// own word and fails leaves the codex record its codex word too. KVM
+    /// stays with the worker across these recoveries.
     #[test]
     fn a_recovery_from_the_relaunched_record_launches_under_a_word_its_harness_carries() {
         use crate::watch::lanes::{Composed, Composition, compose_relaunch};
@@ -6914,6 +6924,7 @@ mod tests {
             rec["class"] = json!("standard");
             rec["class_reason"] = json!("general implementation work");
             rec["permission"] = json!(CODEX_BYPASS);
+            rec["kvm"] = json!(true);
             rec["mail_root"] = json!(mail_root);
             fleet_with(&path, &[rec]);
             // The wall walk's move across harnesses names the new harness's
@@ -6954,15 +6965,23 @@ mod tests {
             retired.insert("status".into(), json!("stopped"));
             retired.insert("launch".into(), Value::Null);
             fleet_with(&path, &[Value::Object(retired)]);
-            let recovery: Request =
+            let recovery: Value =
                 serde_json::from_str(&fs::read_to_string(&launch).unwrap()).unwrap();
+            assert!(recovery.get("kvm").is_none());
+            let recovery: Request = serde_json::from_value(recovery).unwrap();
             let Report::LaunchLane(l) = run(&path, &recovery).unwrap().report else {
                 panic!("{harness} {ended:?}")
             };
             assert_eq!(l.lane.status, LaneStatus::Preparing, "{harness} {ended:?}");
+            let record = lane_doc(&path, "KEN-8201");
             assert_eq!(
-                lane_doc(&path, "KEN-8201").get("permission"),
+                record.get("permission"),
                 Some(&permission),
+                "{harness} {ended:?}"
+            );
+            assert_eq!(
+                record.get("kvm"),
+                Some(&Value::Bool(true)),
                 "{harness} {ended:?}"
             );
         }

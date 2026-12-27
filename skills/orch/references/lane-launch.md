@@ -141,6 +141,7 @@ For a local tmux or provider-hosted launch, follow [Caller steps](../workflows/o
   - `permission` for a permission word other than the `AGENT_RUNTIME_LAUNCH_PERMISSION` posture's, spelled as the harness takes it;
   - `refresh: true` for a refresh lane;
   - `desktop: true` where the brief needs the owner's live display;
+  - `kvm: true` is only for a task that runs a VM and stays with the worker on restart, allowing only that worker to access the host kernel's KVM interface at `/dev/kvm` on a local confined Linux launch when the host has the device.
   - `read_only: true` where the brief changes no repository file ([lane-directive.md § A read-only launch](lane-directive.md#a-read-only-launch));
   - `in_scope` for the paths the brief names in scope;
   - `judge_account: true` for an account named by hand rather than picked;

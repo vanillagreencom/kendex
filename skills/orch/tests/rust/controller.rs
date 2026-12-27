@@ -8039,6 +8039,7 @@ exec '{orch}' --no-private-env launch-job --name confined-row --run '{wt}/job' -
         runtime_dir: None,
         sockets: Vec::new(),
         desktop: false,
+        kvm: false,
         gh_token: None,
         copilot_token: None,
         unconfined: None,

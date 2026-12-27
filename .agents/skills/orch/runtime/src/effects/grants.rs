@@ -1621,11 +1621,16 @@ pub(super) fn of(
     }: &LaneLaunch,
 ) -> Result<Granted> {
     let item = crate::marker::item_name(&lane.item)?;
-    // The display and the read-only checkout are the record's: a relaunch
-    // or a recovery keeps what the first launch was granted.
+    // The display, KVM and read-only checkout are the record's: a relaunch
+    // or a recovery keeps the lane's grants.
     let desktop = lane
         .extra
         .get("desktop")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let kvm = lane
+        .extra
+        .get("kvm")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let checkout = crate::marker::checkout(mail_root)?;
@@ -2200,6 +2205,7 @@ pub(super) fn of(
         runtime_dir,
         sockets: Vec::new(),
         desktop,
+        kvm,
         gh_token,
         copilot_token,
         unconfined: linked.then_some(Cause::LinkedSeat),
@@ -2869,6 +2875,7 @@ impl Granted {
             "confinement": self.answer,
             "seats": self.grants.seats,
             "desktop": self.grants.desktop,
+            "kvm": self.grants.kvm,
         });
         if self.grants.gh_token.is_some() {
             record["gh_token"] = json!("handed");
@@ -4514,6 +4521,7 @@ exec bash {} auth-check 2>&1
                     runtime_dir: Some(runtime_dir.clone()),
                     sockets: Vec::new(),
                     desktop: false,
+                    kvm: false,
                     gh_token: None,
                     copilot_token: None,
                     unconfined: None,
