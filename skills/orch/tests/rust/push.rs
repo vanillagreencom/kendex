@@ -1697,9 +1697,17 @@ exec '{worktree}' "$@"
 
     #[test]
     fn a_hosted_publish_fetches_the_bound_peer_and_holds_its_conflict() {
+        check_hosted_publication(true);
+    }
+
+    #[test]
+    fn a_hosted_publish_from_a_second_worktree_refuses_without_an_ask() {
+        check_hosted_publication(false);
+    }
+
+    fn check_hosted_publication(from_recorded_worktree: bool) {
         let repo = Repo::new("KEN-1", "");
         repo.link_agents();
-        repo.record(json!({}));
         let shared = "shared.rs";
         commit(&repo.main, shared, "fn first() { old(); }\n", "shared base");
         git(&repo.main, &["push", "-q", "origin", "main"]);
@@ -1746,6 +1754,22 @@ exec '{worktree}' "$@"
         let marker = repo.main.join(".git/lane-launch/ken-1.json");
         fs::create_dir_all(marker.parent().unwrap()).unwrap();
         fs::write(marker, json!({"runtime": support::binary()}).to_string()).unwrap();
+        let marker = repo.main.join(".git/lane-mail/ken-1");
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(marker, format!("{}\n", repo.wt.display())).unwrap();
+        let requested = if from_recorded_worktree {
+            repo.wt.clone()
+        } else {
+            let second = repo.root.join("second");
+            git(&repo.wt, &["switch", "--detach"]);
+            git(
+                &repo.main,
+                &["worktree", "add", "-q", second.to_str().unwrap(), "ken-1"],
+            );
+            std::os::unix::fs::symlink(repo.main.join(".agents"), second.join(".agents")).unwrap();
+            second
+        };
+        repo.record(json!({"worktree": requested}));
         let url = "https://github.com/o/r.git";
         let ssh = "ssh://git@SSH.GitHub.com:443/o/r.git";
         git(&repo.main, &["remote", "set-url", "origin", url]);
@@ -1808,7 +1832,7 @@ esac
         let deliver = || {
             repo.op_env(
                 "KEN-1",
-                &json!({"op":"record-push","mode":"branch","worktree":repo.wt}),
+                &json!({"op":"record-push","mode":"branch","worktree":requested}),
                 &[
                     ("PATH", path.as_str()),
                     ("GH_FAKE_REPLIES", replies.to_str().unwrap()),
@@ -1819,8 +1843,26 @@ esac
             )
         };
         let refused = deliver();
+        assert!(
+            from_recorded_worktree || !bin.join("ask.json").exists(),
+            "the fixture mailbox received the ask"
+        );
         let answer = result(&refused);
         assert_eq!(exit(&refused), Some(1), "{answer}");
+        if !from_recorded_worktree {
+            let diagnostic = answer["push"]["stderr"].as_str().unwrap();
+            assert!(
+                diagnostic.lines().any(|line| {
+                    line.starts_with("push-shared-evidence-unread:")
+                        && line.contains("cause=\"publisher-worktree-mismatch\"")
+                        && line.contains(&format!("recorded=\"{}\"", repo.wt.display()))
+                        && line.contains(&format!("worktree=\"{}\"", requested.display()))
+                }),
+                "{answer}"
+            );
+            assert!(git(&origin, &["for-each-ref", "refs/heads/ken-1"]).is_empty());
+            return;
+        }
         assert!(
             answer["push"]["stderr"]
                 .as_str()
