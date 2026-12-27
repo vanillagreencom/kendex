@@ -18,6 +18,13 @@ head =cfg.get('head', '0123456789abcdef0123456789abcdef01234567')
 review = {'id': 91, 'state': 'APPROVED', 'user': {'login': 'review-app[bot]'}, 'commit_id': head}
 copilot = 'copilot-pull-request-reviewer'
 started = '2026-01-29T15:10:00Z'
+copilot_state = cfg.get('copilot', 'COMMENTED' if cfg.get('work') == 'settled' else None)
+body_findings = cfg.get('reply') in ('body-findings', 'lane-disposition')
+copilot_review = {'id': 5539256602, 'state': copilot_state or 'COMMENTED', 'commit_id': head,
+                  'user': {'login': copilot + '[bot]', 'type': 'Bot', 'id': 3003},
+                  'author_association': 'NONE', 'submitted_at': '2026-01-29T15:12:00Z',
+                  'body': '<!-- ccr-overview-v2 -->\n\n### Changes recommended\n\n**0 open findings**'
+                  if body_findings else 'Reviewed.'}
 def out(value):
     print(json.dumps(value))
     sys.exit(0)
@@ -32,7 +39,8 @@ view = ['pr', 'view', '42', '--repo', 'o/r', '--json',
         'headRefOid,baseRefName,state,isDraft,reviewDecision,latestReviews,author']
 if a == view:
     out({'headRefOid': cfg.get('view_head', head), 'baseRefName': 'main', 'state': 'OPEN',
-         'isDraft': False, 'reviewDecision': None, 'latestReviews': [],
+         'isDraft': False, 'reviewDecision': 'APPROVED' if copilot_state == 'APPROVED' else None,
+         'latestReviews': [{'author': {'login': copilot}, 'state': copilot_state}] if copilot_state else [],
          'author': {'login': 'app/lane-app'}})
 if a == ['api', 'repos/o/r/commits/' + cfg.get('view_head', head) + '/check-runs?filter=all&per_page=100&page=1']:
     work = cfg.get('work')
@@ -61,11 +69,9 @@ if a == ['api', 'repos/o/r/commits/' + cfg.get('view_head', head) + '/check-runs
 if a == ['api', 'repos/o/r/issues/42/timeline?per_page=100&page=1']:
     out(cfg.get('timeline', []))
 if a == ['api', 'repos/o/r/pulls/42/reviews?per_page=100&page=1']:
-    rows = []
-    if cfg.get('work') == 'settled':
-        rows = [{'id': 61, 'user': {'login': copilot + '[bot]', 'type': 'Bot'}, 'body': 'Reviewed.',
-                 'state': 'COMMENTED', 'commit_id': head, 'submitted_at': '2026-01-29T15:12:00Z'}]
-    out(rows)
+    if cfg.get('copilot_read') == 'fail':
+        refused()
+    out([copilot_review] if copilot_state else [])
 # The approval's own calls.
 if a == ['auth', 'status']:
     sys.exit(0 if cfg.get('keyring') else 1)
@@ -134,11 +140,7 @@ if a == ['api', 'repos/o/r/pulls/42/reviews?per_page=100', '--paginate']:
         sys.exit(1)
     if cfg.get('reply') == 'malformed':
         out({})
-    if cfg.get('reply') in ('body-findings', 'lane-disposition'):
-        out([{'id': 5539256602, 'state':'COMMENTED', 'commit_id': head,
-              'user': {'login':'copilot-pull-request-reviewer[bot]', 'type':'Bot', 'id':3003},
-              'author_association':'NONE', 'body':'<!-- ccr-overview-v2 -->\n\n### Changes recommended\n\n**0 open findings**'}])
-    out([])
+    out([copilot_review] if copilot_state or body_findings else [])
 # The approval's comment: its POST and its paged read-back, in the forms the
 # runtime sends. A comment that landed outlives the answer map, in
 # `comments.json`, and every comments read lists it after any planted one.

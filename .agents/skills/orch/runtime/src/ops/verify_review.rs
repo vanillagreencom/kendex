@@ -35,7 +35,7 @@ use crate::marker;
 use crate::policy::policy;
 use crate::settings::{self, ReviewSettings, Settings};
 use crate::state;
-use crate::verify::review::{self, Acted, CopilotReviews, GateMode, View, Work};
+use crate::verify::review::{self, Acted, CopilotReview, CopilotReviews, GateMode, View, Work};
 use crate::verify::wire::{Nullable, Optional, Pull, PullRequestState};
 use crate::verify::{self, Gh, Status, Unreadable};
 
@@ -638,6 +638,16 @@ struct Gate<'a> {
 /// the request's and the error retry's, passes the head's eligibility.
 struct Eligible(());
 
+pub(super) fn copilot_approval<'a>(
+    view: &View,
+    reviews: &'a CopilotReviews,
+) -> Option<&'a CopilotReview> {
+    reviews
+        .latest
+        .as_ref()
+        .filter(|latest| latest.state == "APPROVED" && review::judge(view, Some(reviews)).approved)
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the verify-review operation's reads of the pull request and its acts through gh, and its writes under the record's write check"
@@ -892,14 +902,14 @@ impl Gate<'_> {
             {
                 // A delivered notice from before the range was included
                 // needs a replacement even when the current proof still holds.
-                return self.replace_with_fallback(request, QUICK);
+                return self.replace_request(request, QUICK);
             }
             if !self.review.copilot_requests
                 && !head.fell_back()
-                && self.ineligible()? == Some("off")
+                && self.ineligible()? == Some(OFF)
                 && let Some(request) = &head.request
             {
-                return self.replace_with_fallback(request, "off");
+                return self.replace_request(request, OFF);
             }
             self.reply.request = head.request.as_ref().map(|q| q.report(false));
             return self.confirm_request(head.clone());
@@ -909,7 +919,7 @@ impl Gate<'_> {
         // retry, claimed in the same write, so no second POST follows.
         let mut retry = None;
         let request = if let Some(cause) = ineligible {
-            self.fallback_record(cause)
+            self.ineligible_record(cause)?
         } else {
             let reviews = self.reviews()?.clone();
             let work = self.work()?.is_some();
@@ -978,18 +988,32 @@ impl Gate<'_> {
         RequestRecord::new(FALLBACK, reason, Some(cause), None)
     }
 
-    /// A fallback replaces the request this call reconciled.
-    /// The same write owes its notice, including after vanished work.
-    fn replace_with_fallback(&mut self, request: &RequestRecord, cause: &str) -> Step<HeadRecord> {
-        let owed = self.notice_for(cause, None);
-        let fallback = self.fallback_record(cause);
+    fn ineligible_record(&mut self, cause: &str) -> Step<RequestRecord> {
+        if cause == OFF {
+            let reviews = self.reviews()?.clone();
+            if copilot_approval(&self.view, &reviews).is_some() && self.work()?.is_none() {
+                return Ok(RequestRecord::existing("existing-review"));
+            }
+        }
+        Ok(self.fallback_record(cause))
+    }
+
+    /// Replace the request this call reconciled and owe any notice in the same write.
+    fn replace_request(&mut self, request: &RequestRecord, cause: &str) -> Step<HeadRecord> {
+        let replacement = self.ineligible_record(cause)?;
+        let owed = replacement
+            .cause
+            .as_deref()
+            .and_then(|cause| self.notice_for(cause, None));
         let path = self.path;
         let (head, now) = self.update_head(|standing| {
             let mut head = standing.ok_or_else(|| shape(path, "heads"))?;
-            if head.request.as_ref() != Some(request) {
+            if head.request.as_ref() != Some(request)
+                || (replacement.outcome == EXISTING && request == &replacement)
+            {
                 return Ok((head.clone(), (head, false)));
             }
-            head.request = Some(fallback.clone());
+            head.request = Some(replacement.clone());
             head.owe(owed.as_ref());
             Ok((head.clone(), (head, true)))
         })?;
@@ -1026,7 +1050,7 @@ impl Gate<'_> {
                 .as_ref()
                 .is_some_and(|latest| latest.no_files)
         {
-            return self.replace_with_fallback(&request, "no-files");
+            return self.replace_request(&request, "no-files");
         }
         let recovered_error = head.recovered_retry().map(|retry| retry.review_id);
         let new_review = reviews
@@ -1037,7 +1061,7 @@ impl Gate<'_> {
             return Ok(head);
         }
         let eligible = match self.eligible()? {
-            Err(QUICK) => return self.replace_with_fallback(&request, QUICK),
+            Err(QUICK) => return self.replace_request(&request, QUICK),
             _ if request.resent => None,
             Ok(eligible) => Some(eligible),
             Err(_) => return Ok(head),

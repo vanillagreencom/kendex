@@ -59,7 +59,8 @@ A `review-replies` refusal approves nothing and writes no `use1` row.
 | `refused` | Nothing approved; `reason` names why. | Once the cause is gone, such as an app permission granted or a failing service back, send the same request again. |
 | `unknown` | The POST's answer was lost and the reviews could not be read whole. | Repeat the same request. |
 
-- `confirmed`: where the review names another login than `ORCH_OVERSEER_REVIEW_LOGIN`, `result.detail` reads `login-differs configured=[LOGIN] review=[REVIEW_LOGIN]`. On `login-differs`, correct the setting: every read-back matches it.
+- `confirmed` with `reason` `copilot-approved` means Copilot's approval already satisfies the gate for that head. Record `approved-on-rerequest` in the Use 1 row. Skip the app-approval notice to Jarvis.
+- For a confirmed app approval, where the review names another login than `ORCH_OVERSEER_REVIEW_LOGIN`, `result.detail` reads `login-differs configured=[LOGIN] review=[REVIEW_LOGIN]`. On `login-differs`, correct the setting so it matches each read-back.
 - `refused` with `reason` `approval-dismissed` means GitHub dismissed the approval this request confirmed earlier, and nothing posts again. A repeat of `approval-dismissed` answers the same.
 - `unknown`: the repeat reads the reviews back first, and posts again only after a complete read finds no approval.
 

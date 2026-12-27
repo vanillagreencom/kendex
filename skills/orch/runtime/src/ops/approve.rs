@@ -14,12 +14,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::copilot_wait::{self, CopilotWait};
-use super::loaded;
+use super::{loaded, verify_review::copilot_approval};
 use crate::error::{Error, Result};
 use crate::settings::Settings;
 use crate::verify::review::{self, Blobs, Flight, QuickUnread};
 use crate::verify::wire::{IssueComment, Nullable};
-use crate::verify::{Answer, Gh, Unreadable, Unrun};
+use crate::verify::{Answer, Cause, Gh, Unreadable, Unrun};
 use agent_runtime::clock::Clock;
 
 const APPROVALS: &str = "head_approvals";
@@ -101,6 +101,17 @@ fn login_changed(recorded: &str, configured: &str) -> Error {
     refuse(
         "approval-login-changed",
         &[("recorded", recorded), ("configured", configured)],
+    )
+}
+
+fn copilot_read_failed(cause: Cause) -> Error {
+    let unread = Unreadable::from(cause);
+    refuse(
+        "copilot-read-failed",
+        &[
+            ("reason", &unread.reason),
+            ("detail", unread.detail.as_deref().unwrap_or_default()),
+        ],
     )
 }
 
@@ -422,19 +433,9 @@ fn hold(
         )
     })?;
     let gh = app(settings, token);
-    match review::copilot_flight(&gh, &r.repo, r.pr, head) {
-        Ok(Flight::Work(_)) => {}
-        Ok(Flight::Settled { .. } | Flight::None) => return Ok(None),
-        Err(cause) => {
-            let unread = Unreadable::from(cause);
-            return Err(refuse(
-                "copilot-read-failed",
-                &[
-                    ("reason", &unread.reason),
-                    ("detail", unread.detail.as_deref().unwrap_or_default()),
-                ],
-            ));
-        }
+    match review::copilot_flight(&gh, &r.repo, r.pr, head).map_err(copilot_read_failed)? {
+        Flight::Work(_) => {}
+        Flight::Settled { .. } | Flight::None => return Ok(None),
     }
     let request = CopilotWait {
         repo: r.repo.clone(),
@@ -473,6 +474,27 @@ fn hold(
         return Err(refuse("head-moved", &[("given", head), ("live", &live)]));
     }
     Ok(None)
+}
+
+fn confirm_copilot(gh: &Gh, r: &ApproveHead, head: &str) -> Result<Option<ApprovedHead>> {
+    let view = review::view(gh, &r.repo, r.pr).map_err(copilot_read_failed)?;
+    if view.head != head {
+        return Err(refuse(
+            "head-moved",
+            &[("given", head), ("live", &view.head)],
+        ));
+    }
+    let reviews = review::copilot_reviews(gh, &r.repo, r.pr, head).map_err(copilot_read_failed)?;
+    Ok(copilot_approval(&view, &reviews).map(|review| {
+        let value = json!({
+            "id": review.id,
+            "state": review.state,
+            "commit_id": head,
+            "submitted_at": review.submitted_at,
+            "user": {"login": format!("{}[bot]", review::COPILOT_REVIEWER)},
+        });
+        reply(Status::Confirmed, head, "copilot-approved", Some(value))
+    }))
 }
 
 fn reply(status: Status, head: &str, reason: &str, review: Option<Value>) -> ApprovedHead {
@@ -657,6 +679,11 @@ pub fn run(
     }
     replies(settings, r, &head, &token)?;
     recheck_quick(settings, r, &head, &token)?;
+    if r.hold_copilot
+        && let Some(confirmed) = confirm_copilot(&app(settings, &token), r, &head)?
+    {
+        return Ok(confirmed);
+    }
     if let Some(text) = &comment
         && let Some(unposted) =
             post_comment(path, r, &head, login, &token, settings, locking, text)?
