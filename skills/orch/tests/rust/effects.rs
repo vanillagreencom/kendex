@@ -19851,6 +19851,37 @@ impl Confined {
     }
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_lane_needs_an_explicit_kvm_grant_on_each_launch() {
+    let world = Confined::new();
+    world.probe_env(
+        "PROBE_RUN",
+        "test -e /dev/kvm && echo kvm=visible || echo kvm=hidden",
+    );
+    let mut request = launch_request("KEN-6391", world.runner.state_dir());
+    request["kvm"] = json!(true);
+    let report = world.launch(&request);
+    assert_eq!(report["intent"]["observation"]["kvm"], true);
+    let probe = world.probe("KEN-6391", 1);
+    let expected = if Path::new("/dev/kvm").try_exists().unwrap() {
+        "kvm=visible"
+    } else {
+        "kvm=hidden"
+    };
+    assert!(probe.contains(expected), "{probe}");
+
+    let mut fleet = world.runner.fleet();
+    let mut stopped = lane("KEN-6392", "stopped", &world.runner, Value::Null);
+    stopped["kvm"] = json!(true);
+    fleet["lanes"].as_array_mut().unwrap().push(stopped);
+    world.runner.write_fleet(&fleet);
+    let report = world.launch(&launch_request("KEN-6392", world.runner.state_dir()));
+    assert_eq!(report["intent"]["observation"]["kvm"], false);
+    let probe = world.probe("KEN-6392", 1);
+    assert!(probe.contains("kvm=hidden"), "{probe}");
+}
+
 /// The display is the record's: a lane launched with `desktop` reaches the
 /// window's display socket, a stopped lane whose record holds it is
 /// relaunched by a request naming none and still does, and a lane launched

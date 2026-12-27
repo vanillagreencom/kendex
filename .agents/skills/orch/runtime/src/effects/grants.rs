@@ -1582,6 +1582,7 @@ pub(super) struct LaneLaunch<'a> {
     pub account: Option<&'a Path>,
     pub homes: &'a LaunchHome,
     pub lane: &'a Lane,
+    pub kvm: bool,
     /// The id the lane's session records under: the floor's for a fresh
     /// launch, the route's for a resume. A confined Copilot lane shares
     /// only that session's folder of its own seat's store with the host.
@@ -1613,6 +1614,7 @@ pub(super) fn of(
         account,
         homes,
         lane,
+        kvm,
         session_id,
         confinement,
         pi_session_dir,
@@ -2200,6 +2202,7 @@ pub(super) fn of(
         runtime_dir,
         sockets: Vec::new(),
         desktop,
+        kvm,
         gh_token,
         copilot_token,
         unconfined: linked.then_some(Cause::LinkedSeat),
@@ -2869,6 +2872,7 @@ impl Granted {
             "confinement": self.answer,
             "seats": self.grants.seats,
             "desktop": self.grants.desktop,
+            "kvm": self.grants.kvm,
         });
         if self.grants.gh_token.is_some() {
             record["gh_token"] = json!("handed");
@@ -4514,6 +4518,7 @@ exec bash {} auth-check 2>&1
                     runtime_dir: Some(runtime_dir.clone()),
                     sockets: Vec::new(),
                     desktop: false,
+                    kvm: false,
                     gh_token: None,
                     copilot_token: None,
                     unconfined: None,

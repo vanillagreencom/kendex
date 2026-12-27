@@ -117,6 +117,9 @@ pub struct LaunchLane {
     /// name it included.
     #[serde(default)]
     pub desktop: bool,
+    /// A VM proof may use the host's KVM device for this launch only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kvm: bool,
     /// The lane ships no repository change, so its admission holds no path
     /// and reads no launch blocker of its item. On this machine its
     /// confinement binds the checkout read-only bar its `tmp` scratch; on

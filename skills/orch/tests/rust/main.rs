@@ -466,6 +466,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sync:
             runtime_dir: None,
             sockets: Vec::new(),
             desktop: false,
+            kvm: false,
             gh_token: None,
             copilot_token: None,
             unconfined: None,
