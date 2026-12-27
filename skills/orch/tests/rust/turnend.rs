@@ -2305,15 +2305,12 @@ fn an_idle_turn_end_is_held_once_then_told_to_the_overseer() {
     );
 }
 
-#[test]
-fn a_bound_codex_stop_holds_its_validation_until_the_run_ends() {
-    let world = World::launched();
-    world.bind(Some("lane"));
-    let run = world.lane.join("tmp/dev-validate-standing");
+fn plant_live_validation(worktree: &Path) -> PathBuf {
+    let run = worktree.join("tmp/dev-validate-standing");
     fs::create_dir(&run).unwrap();
     fs::write(
         run.join("start"),
-        format!("worktree={}\nstart=1\n", world.lane.display()),
+        format!("worktree={}\nstart=1\n", worktree.display()),
     )
     .unwrap();
     let pid = std::process::id();
@@ -2326,6 +2323,14 @@ fn a_bound_codex_stop_holds_its_validation_until_the_run_ends() {
     )
     .unwrap();
     fs::write(run.join("job.err"), "").unwrap();
+    run
+}
+
+#[test]
+fn a_bound_codex_stop_holds_its_validation_until_the_run_ends() {
+    let world = World::launched();
+    world.bind(Some("lane"));
+    let run = plant_live_validation(&world.lane);
     world.report("reported", "notice");
     for continued in [false, true, true] {
         let payload = of_session("lane", json!({"stop_hook_active": continued}));
@@ -2342,6 +2347,102 @@ fn a_bound_codex_stop_holds_its_validation_until_the_run_ends() {
         &of_session("lane", json!({"stop_hook_active": true})),
     );
     assert_eq!(out.code, 0, "{}", out.stderr);
+}
+
+#[test]
+fn a_bound_codex_stop_leaves_open_work_with_its_writer() {
+    for (case, read_only) in [
+        ("absent", false),
+        ("empty", false),
+        ("unreadable", false),
+        ("holds bytes", true),
+    ] {
+        let mut world = World::new();
+        let clone = world.lane.clone();
+        let worktree = world.root.join("reader");
+        git(
+            &clone,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "reader",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        world.mark(ITEM, &worktree);
+        world.lane = worktree;
+        world.mailbox(ITEM);
+        world.bind(Some("lane"));
+        let record = clone.join(".git/worktrees/reader/lane-read-only");
+        match case {
+            "absent" => {}
+            "empty" => fs::write(&record, "").unwrap(),
+            // A directory cannot be read as a record, even by a privileged runner.
+            "unreadable" => fs::create_dir(&record).unwrap(),
+            _ => fs::write(&record, format!("{}\n", world.lane.display())).unwrap(),
+        }
+        let reader = lane_mail();
+        let state = world.lane.join("tmp");
+        let stop = |continued| {
+            world.turn_in(
+                &clone,
+                &world.hooks("codex"),
+                &[],
+                &of_session("lane", json!({"stop_hook_active": continued})),
+                &[
+                    ("LANE_MAIL_ITEM", ITEM),
+                    ("LANE_MAIL_CLI", reader.to_str().unwrap()),
+                    ("ORCH_STATE_DIR", state.to_str().unwrap()),
+                ],
+            )
+        };
+        let (head, _) = plant_restack(&world.lane, ITEM, "reader");
+        world.report("restack", "notice");
+        let restack = stop(false);
+        let run = plant_live_validation(&world.lane);
+        world.report("validation", "notice");
+        let validation = stop(false);
+        let workflow = |out: &Out| {
+            out.stderr
+                .lines()
+                .find_map(|line| line.strip_prefix("lane-mail-check: workflow-open="))
+                .map(str::to_owned)
+        };
+        let expected = if read_only {
+            [(0, None), (0, None)]
+        } else {
+            [
+                (
+                    2,
+                    Some(format!("landing-step=restack-before-push head={head}")),
+                ),
+                (2, Some(format!("run-dir={}", run.display()))),
+            ]
+        };
+        assert_eq!(
+            [
+                (restack.code, workflow(&restack)),
+                (validation.code, workflow(&validation))
+            ],
+            expected,
+            "{case}"
+        );
+        if read_only {
+            let idle = stop(false);
+            assert_eq!(idle.code, 2, "{}", idle.stderr);
+            assert!(keyed(&idle).contains(&format!("idle={ITEM}")));
+            let continued = stop(true);
+            assert_eq!(continued.code, 0, "{}", continued.stderr);
+            let mail = fs::read_to_string(world.lane_box().join("to-overseer.jsonl")).unwrap();
+            assert!(mail.contains(&format!("lane-idle={ITEM}")), "{mail}");
+            assert!(
+                !mail.contains("run-dir=") && !mail.contains("landing-step="),
+                "{mail}"
+            );
+        }
+    }
 }
 
 #[test]

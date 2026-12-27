@@ -141,10 +141,12 @@ A staying item's blocker read that cannot finish refuses `launch-blocked-unread`
 
 ### A read-only launch
 
-A request naming `read_only: true` launches a lane that ships no repository change. Name it for a lane whose brief changes no repository file, such as a plan or a tracker-comment lane.
+Name `read_only: true` for a lane whose brief changes no repository file, such as a plan or a tracker-comment lane.
 
-- On this machine, its confinement binds its checkout and its common git folder read-only, the checkout's `tmp` alone writable.
-- On an ssh host, the launch puts a read-only record (`lane-read-only`) holding the worktree path in the worktree's git directory, and `record-push` refuses `push-read-only` from that worktree in every mode that pushes.
+- On this machine, a read-only lane's confinement binds its checkout and its common git folder read-only, with write access to the checkout's `tmp`.
+- On an ssh host, a request with `read_only: true` or a read-only fleet record puts the worktree path in `lane-read-only` in the worktree's git directory. `record-push` then refuses `push-read-only` in every mode that pushes.
+  - On a standing writing lane, the fleet record stays writing and keeps its touched paths.
+  - The turn-end check reads the record. A regular record holding bytes lets a bound Codex reader stop while the item's restack or validation remains open for its writer.
   - A writing launch on that host puts the record empty, which holds nothing.
   - A put that fails or never answers refuses the launch before the harness starts.
   - The hold is advisory: it stops neither a direct `git push` nor the `record-push` of a consumer whose committed orch render reads no record.
@@ -369,7 +371,8 @@ Before a writing relaunch of a read-only lane, run `git diff --no-relative --ign
 - A relaunch without `refresh` drops the record's `refresh`.
 - The confirmed launch writes `harness`, `account`, `model` and `effort` from the request, each null where the request names none: carry each one the replacement keeps.
 - Left out, `tracker`, `repo`, `over_cap` and `obligation` keep the record's value. If `permission` is left out, a confirmed launch keeps the record's word when the destination harness can carry it and clears it otherwise. A failed launch keeps the word.
-- A recorded `desktop` stands whatever the request names. A writing record stays writing. A read-only record stays read-only when the request omits `read_only` or names `true`.
+- A recorded `desktop` stands whatever the request names. A writing fleet record stays writing. A read-only fleet record stays read-only when the request omits `read_only` or names `true`.
+- On an ssh host, `read_only: true` sets the worktree's `lane-read-only` hold for this session even over a standing writing record. The next launch over that writing record empties the hold when it omits `read_only` or names `false`. The turn-end check reads the worktree record.
 - Request `kvm: true` only for a task that runs a VM, with the grant kept on restart and access to the host kernel's KVM interface at `/dev/kvm` limited to that worker's local confined Linux launches when the host has the device.
 - A read-only record relaunched with `read_only: false` keeps its worktree and branch. Keep the record's host, checkout and repository. A changed endpoint refuses `writing-relaunch-checkout-changed`. The runtime reads its paths and checks launch blockers, current holders and the brief's tier as for a first writing launch. If a blocker would require joining another lane, the relaunch waits for the blocker to clear so it can keep its own worktree.
 - A relaunch naming no `permission` runs the `AGENT_RUNTIME_LAUNCH_PERMISSION` posture. A confirmed launch clears the record's word if the destination harness cannot carry it. A failed launch keeps the word.

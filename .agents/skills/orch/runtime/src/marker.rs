@@ -3,7 +3,7 @@
 //! holding the lane's root), the lane's own mailbox directory under its
 //! root (`tmp/lane-mail/<item>`), the refresh record in the worktree's git
 //! directory (`lane-refresh`), the read-only record beside it
-//! (`lane-read-only`), which `record-push` alone reads, and the
+//! (`lane-read-only`), which `record-push` and the turn-end hook read, and the
 //! launch-fields record beside the marker (`lane-launch/<item in lower
 //! case>.json`). This module owns their spellings and the containment over
 //! them, so a hosted launch composing a path for the provider and a local
@@ -59,6 +59,24 @@ pub fn refresh_path(git_dir: &Path) -> PathBuf {
 
 pub fn read_only_path(git_dir: &Path) -> PathBuf {
     git_dir.join("lane-read-only")
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum ReadOnlyRecord {
+    Clear,
+    Held,
+    NonFile,
+}
+
+pub(crate) fn read_only_record(path: &Path) -> Result<ReadOnlyRecord> {
+    use ReadOnlyRecord::{Clear, Held, NonFile};
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => Ok(NonFile),
+        Ok(meta) if meta.len() > 0 => Ok(Held),
+        Ok(_) => Ok(Clear),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Clear),
+        Err(e) => Err(agent_runtime::Error::io("read-only-record-read", path, e).into()),
+    }
 }
 
 pub fn mailbox_path(root: &Path, item: &str) -> PathBuf {

@@ -924,14 +924,7 @@ fn resolve(worktree: &Path) -> Result<(PathBuf, PathBuf)> {
 /// record proves no writing lane.
 fn not_read_only(item: &str, git_dir: &Path) -> Result<()> {
     let record = crate::marker::read_only_path(git_dir);
-    let held = match fs::symlink_metadata(&record) {
-        Ok(meta) => !meta.is_file() || meta.len() > 0,
-        Err(e) if e.kind() == ErrorKind::NotFound => false,
-        Err(e) => {
-            return Err(agent_runtime::Error::io("read-only-record-read", &record, e).into());
-        }
-    };
-    if held {
+    if crate::marker::read_only_record(&record)? != crate::marker::ReadOnlyRecord::Clear {
         return Err(refuse(
             "push-read-only",
             &[("issue", item), ("record", &record.display().to_string())],

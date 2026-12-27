@@ -2,10 +2,10 @@
 //! and travel as context after a tool call, at a session start and at a
 //! prompt; a halt among them refuses every tool call but the one read that
 //! acknowledges it; a harness question tool is refused, since a dialog on a
-//! pane reaches no overseer. A bound Codex lead's open validation or landing
-//! holds its stop. Otherwise an unreported turn end is held once. The mailbox package owns the cursor and
-//! every read of the boxes ([`crate::mailbox`]); this module decides what
-//! the turn end answers.
+//! pane reaches no overseer. A bound writing Codex lead's open validation or
+//! landing holds its stop. Otherwise an unreported turn end is held once.
+//! The mailbox package owns the cursor and every read of the boxes
+//! ([`crate::mailbox`]); this module decides what the turn end answers.
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -24,6 +24,7 @@ use super::payload::{Caller, Payload};
 use super::role::Binding;
 use super::{Answer, Arm, Flow, Turn, Vars};
 use crate::mailbox::{Envelope, Mailbox, Noticed, Refusal, standing_halt};
+use crate::marker::{self, ReadOnlyRecord};
 use crate::state::{self, ItemState};
 use crate::validate::files;
 use crate::watch::claim;
@@ -407,7 +408,7 @@ pub(super) fn question_tool_check(
     Err(turn.refuse(said, ""))
 }
 
-/// The idle judge: a bound Codex lead with validation or a landing open
+/// The idle judge: a bound writing Codex lead with validation or a landing open
 /// continues until that work closes or a halt stands. Otherwise, a lane
 /// lead's turn end that reported nothing since the
 /// last judged one is held once. A report is an ask or a notice the lane
@@ -458,7 +459,14 @@ pub(super) fn idle_check(
         .filter(|e| matches!(e.kind(), "ask" | "notice"))
         .count();
     let halted = standing_halt(&events);
-    let open = if turn.harness == Harness::Codex && !halted {
+    let open = if turn.harness == Harness::Codex
+        && !halted
+        && !marker::checkout(&lane.root)
+            .and_then(|checkout| {
+                marker::read_only_record(&marker::read_only_path(&checkout.git_dir))
+            })
+            .is_ok_and(|record| record == ReadOnlyRecord::Held)
+    {
         let work = open_work(turn, vars, lane, item)
             .map_err(|cause| turn.refuse(Said::WorkflowUnreadable, &cause))?;
         if let Some(work @ (OpenWork::Validation(_) | OpenWork::Restacked(_))) = work {
