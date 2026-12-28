@@ -31,7 +31,7 @@ source = "kendex"
 
 The extension enables tools for the configured providers and available credentials. The agent sends a search or fetch request. The chosen provider returns results, which the extension saves with the session. The tool returns a preview and a content identifier. The agent can use that identifier to read the saved text.
 
-Use `./@docs/report.pdf` to name a file with a leading `@` on any supported Pi version. Pi 1.11 and later also accept `@docs/report.pdf` directly in fetch and research paths.
+The fetch and research tools preserve a leading `@` on Pi 1.11 and later. Use `./@docs/report.pdf` to name the literal file on any supported Pi version.
 
 ## Memory and disk use
 

@@ -55,9 +55,9 @@ const researchModeDefaults: Record<ResearchMode, ResearchModeDefaults> = {
 // pi-ai types it as a pi-schema Schema since 1.5, which TypeBox's Static reads as unknown.
 export const webResearchSchema = Type.Object({
 	query: Type.Optional(Type.String({ description: "Research question to investigate with Exa Deep Search." })),
-	queryFile: Type.Optional(Type.String({ description: "File containing the question. Use the same path spelling as Pi's read tool." })),
-	contextFiles: Type.Optional(Type.Array(Type.String({ description: "Context files to append to the system prompt. Use the same path spelling as Pi's read tool." }))),
-	contextGlob: Type.Optional(Type.String({ description: "Context file pattern with one wildcard in the filename, such as notes/context-*.md. Use the same path spelling as Pi's read tool." })),
+	queryFile: Type.Optional(Type.String({ description: "Path to the file containing the question, relative to the workspace or absolute. A leading @ follows Pi's file tool convention." })),
+	contextFiles: Type.Optional(Type.Array(Type.String({ description: "Paths to context files appended to the system prompt, relative to the workspace or absolute. A leading @ follows Pi's file tool convention." }))),
+	contextGlob: Type.Optional(Type.String({ description: "Workspace-relative or absolute context file pattern with one wildcard in the filename, such as notes/context-*.md. A leading @ follows Pi's file tool convention." })),
 	researchMode: Type.Optional(Type.Unsafe<ResearchMode>({ type: "string", enum: researchModes })),
 	type: Type.Optional(Type.Unsafe<(typeof deepTypes)[number]>({ type: "string", enum: deepTypes })),
 	systemPrompt: Type.Optional(Type.String()),
@@ -75,7 +75,7 @@ export const webResearchSchema = Type.Object({
 	startPublishedDate: Type.Optional(Type.String()),
 	endPublishedDate: Type.Optional(Type.String()),
 	outputSchema: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-	outputPath: Type.Optional(Type.String({ description: "Findings report path. Use the same path spelling as Pi's write tool." })),
+	outputPath: Type.Optional(Type.String({ description: "Findings report path, relative to the workspace or absolute. A leading @ follows Pi's file tool convention." })),
 	reportTitle: Type.Optional(Type.String()),
 	reportFormat: Type.Optional(Type.Unsafe<(typeof reportFormats)[number]>({ type: "string", enum: reportFormats })),
 	rawOutputPath: Type.Optional(Type.String({ description: "Optional explicit path for raw Exa JSON metadata. Defaults to findings.raw.json next to outputPath for findings and markdown reports; json reports write none." })),

@@ -92,7 +92,7 @@ export const viewImageToolSchema = {
 	type: "object",
 	additionalProperties: false,
 	properties: {
-		path: { type: "string", description: "Local image path, relative to the workspace or absolute. Use the same path spelling as Pi's read tool." },
+		path: { type: "string", description: "Local image path, relative to the workspace or absolute. A leading @ follows Pi's file tool convention." },
 		detail: { type: "string", enum: ["auto", "low", "high", "original"], description: "Image detail hint. Defaults to auto." },
 	},
 	required: ["path"],

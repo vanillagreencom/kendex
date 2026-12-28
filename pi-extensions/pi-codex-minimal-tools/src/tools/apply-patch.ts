@@ -9,7 +9,7 @@ export const applyPatchToolSchema = {
 	type: "object",
 	additionalProperties: false,
 	properties: {
-		input: { type: "string", description: "Codex apply_patch text beginning with *** Begin Patch and ending with *** End Patch. Use the same path spelling as Pi's edit and write tools." },
+		input: { type: "string", description: "Codex apply_patch text beginning with *** Begin Patch and ending with *** End Patch. Paths can be workspace-relative or absolute. A leading @ follows Pi's file tool convention." },
 	},
 	required: ["input"],
 };

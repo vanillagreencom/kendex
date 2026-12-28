@@ -33,7 +33,7 @@ source = "kendex"
 
 The extension checks the selected model and enables supported tools. An image request goes to the configured provider and saves the result in the output directory. An image-view request reads a local file into the model context. A patch request updates workspace files and reports the changes.
 
-Use `./@assets/photo.png` to name a file with a leading `@` on any supported Pi version. Pi 1.11 and later also accept `@assets/photo.png` directly in image and patch paths.
+The image and patch tools preserve a leading `@` on Pi 1.11 and later. Use `./@assets/photo.png` to name the literal file on any supported Pi version.
 
 ## Request limits
 
