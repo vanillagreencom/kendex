@@ -63,10 +63,10 @@ assert_eq() {
 # GH_FAIL=1 makes the query fail the way a network or auth error does.
 # GH_STDERR_NOISE=1 prints gh's routine chatter on stderr beside a good answer.
 # GH_NOISE=1 puts that chatter on STDOUT, where it contaminates the answer.
-# FAIL_REGISTRATION_HEAD=1 makes the registration metadata read fail after Git
-# has already enumerated the worktree. lib/gh-credential.sh answers for the
-# credential first.
-REAL_HEAD="$(command -v head)" || exit 2
+# FAIL_REGISTRATION_READ=1 makes the private gitdir read fail after Git has
+# enumerated the worktree, even though cat emitted a plausible path.
+# lib/gh-credential.sh answers for the credential first.
+REAL_CAT="$(command -v cat)" || exit 2
 mkdir -p "$TMP_ROOT/bin"
 {
   printf '#!/usr/bin/env bash\nset -uo pipefail\nsource %q\n' "$TEST_DIR/lib/gh-credential.sh"
@@ -121,17 +121,18 @@ exit 0
 STUB
 } >"$TMP_ROOT/bin/gh"
 chmod +x "$TMP_ROOT/bin/gh"
-cat >"$TMP_ROOT/bin/head" <<STUB
+cat >"$TMP_ROOT/bin/cat" <<STUB
 #!/usr/bin/env bash
 set -euo pipefail
 target=""
 for arg in "\$@"; do target="\$arg"; done
-if [[ "\${FAIL_REGISTRATION_HEAD:-0}" == 1 && "\$target" == */worktrees/*/gitdir ]]; then
+if [[ "\${FAIL_REGISTRATION_READ:-0}" == 1 && "\$target" == */worktrees/*/gitdir ]]; then
+  "$REAL_CAT" "\$@"
   exit 1
 fi
-exec "$REAL_HEAD" "\$@"
+exec "$REAL_CAT" "\$@"
 STUB
-chmod +x "$TMP_ROOT/bin/head"
+chmod +x "$TMP_ROOT/bin/cat"
 export PATH="$TMP_ROOT/bin:$PATH"
 
 # A git that fails `worktree list` and passes everything else through.
@@ -304,7 +305,7 @@ other main $(git -C "$MAIN" rev-parse refs/heads/other) 43")
     stale-no-keyring) ROW_ENV=("GH_TOKEN=ghp_stale" "GH_KEYRING=none" "GH_MERGED_PRS=topic main $TIP 42") ;;
     noise-out) ROW_ENV=("GH_NOISE=1") ;;
     noise-err) ROW_ENV=("GH_STDERR_NOISE=1" "GH_MERGED_PRS=topic main $TIP 42") ;;
-    registration-fail) ROW_ENV=("FAIL_REGISTRATION_HEAD=1" "GH_MERGED_PRS=topic main $TIP 42") ;;
+    registration-fail) ROW_ENV=("FAIL_REGISTRATION_READ=1" "GH_MERGED_PRS=topic main $TIP 42") ;;
     no-gh) ROW_PATH="$TMP_ROOT/nogh" ;;
     failing-git) ROW_PATH="$TMP_ROOT/failgit:$PATH" ;;
     *)

@@ -112,6 +112,8 @@ make_repo() {
   git -C "$root/main" config user.email test@example.com
   git -C "$root/main" config user.name Test
   git -C "$root/main" config commit.gpgsign false
+  git -C "$root/main" config gc.auto 0
+  git -C "$root/main" config maintenance.auto false
   printf 'base\n' >"$root/main/base.txt"
   git -C "$root/main" add base.txt
   git -C "$root/main" commit -q -m base
@@ -120,6 +122,90 @@ make_repo() {
   git -C "$root/main" remote add origin "$root/origin.git"
   git -C "$root/main" push -q -u origin main
 }
+
+# One repository per row, with a session identity recorded under another host
+# name. The sweep fixture adds a second registration to check the journal read
+# is shared across leases. An unlisted or unread boot keeps the original bytes.
+RENAMED_BOOT_ROWS='release --ended|listed|0|released|1
+release --stale|listed|0|released|1
+sweep|listed|0|released|1
+remove|listed|0|removed|1
+release --ended|unlisted|7|unknown|1
+release --ended|absent|7|unknown|0
+release --ended|failed|7|unknown|1
+release --ended|nonlocal|7|unknown|0
+release --ended|current|7|unknown|0
+release --ended|live|7|live|1'
+
+renamed_boot_claim() { # HARNESS MAIN TREE MODE
+  local harness="$1" repo="$2" tree="$3" mode="$4"
+  session_harness_run "$harness" "$repo" env -u KENDEX_SESSION_OWNER -u HT_SESSION_OWNER USER=bob \
+    "$GUARD_SCRIPT" claim "$tree" --session
+  [[ "$mode" == current ]] || session_lease_rewrite "$tree" reboot "$SESSION_HARNESS_PID"
+  session_lease_rewrite "$tree" rehost "$SESSION_HARNESS_PID"
+}
+
+renamed_boot_rows() {
+  local verb mode want_rc want_state want_reads root repo tree dir holder bin lock before
+  local secondary second_lock outcome reads rc n=0 current
+  local -a args
+  # The worktree guard reads boot IDs only on systems that expose /proc.
+  [[ -r /proc/sys/kernel/random/boot_id ]] || return 0
+  current="$(cat /proc/sys/kernel/random/boot_id)"
+  while IFS='|' read -r verb mode want_rc want_state want_reads; do
+    n=$((n + 1))
+    root="$TMP_ROOT/renamed-boot-$n"
+    make_repo "$root"
+    repo="$root/main" tree="$root/trees/topic" holder="$root/holder" bin="$root/boot-tools"
+    git -C "$repo" worktree add -q -b topic "$tree" main
+    session_harness_start "$holder" claude
+    if [[ "$mode" == live ]]; then
+      session_harness_start "$root/live" codex
+      session_harness_run "$root/live" "$repo" env -u KENDEX_SESSION_OWNER -u HT_SESSION_OWNER USER=bob \
+        "$GUARD_SCRIPT" claim "$tree" --session
+    fi
+    SESSION_HARNESS_PID="$(cat "$holder/pid")"
+    renamed_boot_claim "$holder" "$repo" "$tree" "$mode"
+    [[ "$verb" == 'release --ended' ]] || session_lease_rewrite "$tree" expire
+    dir="$(git -C "$tree" rev-parse --absolute-git-dir)"
+    lock="$dir/locked"
+    before="$root/lease-before"
+    cp "$lock" "$before"
+    session_boot_tools "$bin" "$repo/.git" "$mode" "$current"
+    local tool_path="$bin:$PATH"
+    [[ "$mode" != absent ]] || tool_path="$bin"
+    case "$verb" in
+      remove) args=("$WORKTREE_SCRIPT" remove "$tree") ;;
+      sweep)
+        secondary="$root/trees/second"
+        git -C "$repo" worktree add -q -b second "$secondary" main
+        renamed_boot_claim "$holder" "$repo" "$secondary" "$mode"
+        session_lease_rewrite "$secondary" expire
+        second_lock="$(git -C "$secondary" rev-parse --absolute-git-dir)/locked"
+        args=("$GUARD_SCRIPT" sweep --repo "$repo")
+        ;;
+      *) args=("$GUARD_SCRIPT" release "$tree" "${verb#* }" --repo "$repo") ;;
+    esac
+    rc=0
+    (cd "$repo" && env -u KENDEX_SESSION_OWNER -u HT_SESSION_OWNER USER=bob PATH="$tool_path" \
+      "${args[@]}" >"$root/out" 2>"$root/err") || rc=$?
+    reads="$(grep -cx read "$bin/calls" || true)"
+    outcome=unread
+    if [[ "$verb" == remove && ! -e "$tree" && ! -e "$dir" ]]; then
+      outcome=removed
+    elif [[ -d "$tree" && -d "$dir" && ! -e "$lock" ]] &&
+      [[ "$verb" != sweep || ! -e "$second_lock" ]]; then
+      outcome=released
+    elif [[ -d "$tree" ]] && cmp -s "$before" "$lock"; then
+      outcome="$(sed -n 's/^worktree-guard-lease-session-held: .* state=//p' "$root/err")"
+    fi
+    assert_eq "rc=$rc state=$outcome reads=$reads" "rc=$want_rc state=$want_state reads=$want_reads" \
+      "renamed boot: $verb $mode"
+    session_harness_stop "$holder"
+    session_harness_stop "$root/live"
+  done <<<"$RENAMED_BOOT_ROWS"
+}
+renamed_boot_rows
 
 # --- the lifecycle verbs against a lease: one table -----------------------------
 # A row builds its own checkout from a step word list (a worktree the script
@@ -1122,7 +1208,7 @@ reuse_rows main "$WORKTREE_PACKAGE_DIR/scripts"
 # row of one host's set that a control turns red goes in that host's column.
 # The fails compare as a set.
 LIVENESS_CONTROLS='launchers are not skipped^worktree-session-guard^readonly SESSION_LAUNCHERS='"' sh bash dash zsh ksh fish env timeout nice nohup setsid stdbuf '"'^readonly SESSION_LAUNCHERS='"'  '"'^shared^claude: a session-bound claim records the harness process it runs under;claude then codex: a second session on the lease keeps the first one'"'"'s record;claude then codex: one live session holds an expired lease whose other session is dead;claude then codex: the close-out from the holding session itself releases its lease
-takeover on age alone^worktree-session-guard^	[[ "$(lease_session_state "$1")" == dead ]]^	:^reclaim^claude holds, codex claims: an expired lease whose session lives stays held;claude holds, codex claims: an expired lease recorded on another host stays held;claude holds, codex claims: an expired lease that records no session stays held^claude holds, codex claims: an expired lease recorded in another PID namespace stays held;claude holds, codex claims: an expired lease whose session'"'"'s wall-clock start moved stays held^claude holds, codex claims: an expired lease whose session ps fails to read stays held
+takeover on age alone^worktree-session-guard^	[[ "$state" == dead ]]^	:^reclaim^claude holds, codex claims: an expired lease whose session lives stays held;claude holds, codex claims: an expired lease recorded on another host stays held;claude holds, codex claims: an expired lease that records no session stays held^claude holds, codex claims: an expired lease recorded in another PID namespace stays held;claude holds, codex claims: an expired lease whose session'"'"'s wall-clock start moved stays held^claude holds, codex claims: an expired lease whose session ps fails to read stays held
 release on age alone^worktree-session-guard^		none | dead) return 0 ;;^		*) return 0 ;;^release^claude: release --stale keeps an expired lease whose session lives;claude: sweep keeps an expired lease whose session lives;claude: remove'"'"'s close-out from another process keeps a live session'"'"'s lease
 a session claim reads nothing silently^worktree-session-guard^[[ -n "$caller" ]] || worktree_message guard-session-unidentified^[[ -n "$caller" ]] || : guard-session-unidentified^unidentified^a session-bound claim that cannot read its session process says so and records none
 a failed reading counts as dead^worktree-session-guard^			*) unknown=true ;;^			*) ;;^readfail^codex: a failed process read keeps the lease;codex: a failed identity reading keeps the lease

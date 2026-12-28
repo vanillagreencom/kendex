@@ -1448,42 +1448,398 @@ emit_rebase_map() {
 # on this line.
 readonly RESTACK_HOP_MARK='rebase-hop:'
 
-registered_worktree_git_dir() {
-  local target="$1" canonical="" parent="" candidates="" entry="" recorded=""
-  candidates="${target%/}"
-  # A path that still exists answers for itself, which is what a symlink TO the
-  # worktree needs: its own canonical form is the path git recorded, and no
-  # spelling built from its parent and basename is.
-  if canonical="$(canonical_existing_dir "$target" 2>/dev/null)"; then
-    candidates="$candidates"$'\n'"$canonical"
-  fi
-  # A worktree that is gone cannot be canonicalised at all, but its parent can,
-  # so a symlinked base dir still matches the path git recorded.
-  if parent="$(canonical_existing_dir "$(dirname "$target")" 2>/dev/null)"; then
-    candidates="$candidates"$'\n'"$parent/$(basename "$target")"
-  fi
-  for entry in "$PROJECT_COMMON_GIT_DIR"/worktrees/*/; do
-    [[ -f "$entry/gitdir" ]] || continue
-    if ! recorded="$(head -n 1 "$entry/gitdir" 2>/dev/null)"; then
-      continue
-    fi
-    recorded="${recorded%/.git}"
-    recorded="${recorded%/}"
-    [[ -n "$recorded" ]] || continue
-    if grep -qxF -- "$recorded" <<<"$candidates"; then
-      printf '%s\n' "${entry%/}"
+read_registered_worktree_gitfile() { # REGISTRATION
+  local entry="$1" recorded
+  [[ -f "$entry/gitdir" && ! -L "$entry/gitdir" ]] || return 1
+  recorded="$(cat -- "$entry/gitdir")" || return 1
+  [[ "$recorded" == */.git ]] || return 1
+  [[ "$recorded" == /* ]] || recorded="$entry/$recorded"
+  printf '%s\n' "$recorded"
+}
+
+registered_worktree_git_dir() (
+  local canonical entry gitfile recorded
+  nested_physical_path "${1%/}" canonical || return 1
+  shopt -s dotglob nullglob
+  for entry in "$PROJECT_COMMON_GIT_DIR"/worktrees/*; do
+    [[ -d "$entry" && ! -L "$entry" ]] || continue
+    gitfile="$(read_registered_worktree_gitfile "$entry" 2>/dev/null)" || continue
+    nested_physical_path "${gitfile%/.git}" recorded || continue
+    if [[ "$recorded" == "$canonical" ]]; then
+      printf '%s\n' "$entry"
       return 0
     fi
   done
   return 1
-}
+)
 
-# A registration's rebase map outlives its directory, and dropping the
-# registration deletes it: while it is not empty it is the only record of a
-# rewrite record-push has yet to reconcile, so no route may drop the
-# registration. Succeeds when the map in GIT-DIR is not empty.
+# Creation keeps a removed worktree's registration when its map still holds
+# a rewrite that record-push has yet to reconcile.
 registration_holds_rebase_map() { # GIT-DIR
   [[ -s "$1/kendex-rebase-map" ]]
+}
+
+# Removing the registration destroys its map. Preserve the full read, including
+# blank lines that the grammar may reject.
+read_remove_map() { # FILE OUTPUT
+  local file="$1" _map_contents=""
+  if [[ -e "$file" || -L "$file" ]]; then
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    _map_contents="$(cat -- "$file" && printf .)" || return 1
+    # Bash drops NULs in command substitution. Accept only the bytes read.
+    cmp -s -- "$file" <(printf '%s' "${_map_contents%.}") || return 1
+  else
+    [[ -r "${file%/*}" && -x "${file%/*}" ]] || return 1
+  fi
+  printf -v "$2" '%s' "${_map_contents%.}"
+}
+
+# Like orch's push consume, only a later hop supersedes an earlier
+# destination. Keep each original's projection for nested scratch trees
+# still pointing to a pre-rebase commit.
+prove_remove_map() { # TEXT OUTPUT
+  local proof oid key _remove_projections=""
+  proof="$(LC_ALL=C awk -v marker="$RESTACK_HOP_MARK" '
+    function finish_hop(  old) {
+      for (old in destinations) if (old in hop) delete destinations[old]
+      for (old in projection) if (projection[old] in hop) projection[old] = hop[projection[old]]
+      for (old in hop) {
+        destinations[hop[old]] = 1
+        if (!(old in projection)) projection[old] = hop[old]
+      }
+      for (old in hop) delete hop[old]
+    }
+    function oid(word) {
+      return (length(word) == 40 || length(word) == 64) && word ~ /^[0-9a-f]+$/
+    }
+    { sub(/\r$/, "") }
+    $0 == marker {
+      if (opened && !entries) { bad = 1; exit }
+      if (entries) finish_hop()
+      opened = 1
+      entries = 0
+      next
+    }
+    opened && $0 == ("rebase-map: " $2 " " $3) && oid($2) && oid($3) {
+      hop[$2] = $3
+      entries++
+      next
+    }
+    { bad = 1; exit }
+    END {
+      if (bad || !entries) exit 1
+      finish_hop()
+      for (destination in destinations) print "final", destination
+      for (original in projection) print original, projection[original]
+    }' < <(printf '%s' "$1"))" || return 1
+  while read -r key oid; do
+    if [[ "$key" == final ]]; then
+      git_stored_history -C "$PROJECT_ROOT" merge-base --is-ancestor "$oid" "$REMOVE_BASE_OID" || return 1
+    else
+      _remove_projections+="$key $oid"$'\n'
+    fi
+  done <<<"$proof"
+  printf -v "$2" '%s' "$_remove_projections"
+}
+
+map_branch_receipt_matches() { # RECEIPT TEXT REF
+  local receipt oid
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  receipt="$(cat -- "$1")" || return 1
+  oid="$(printf '%s' "$2" | git -C "$PROJECT_ROOT" hash-object --stdin)" || return 1
+  [[ "$receipt" == "$oid $3" ]]
+}
+
+remove_map_branch_matches() { # MAP TEXT REF
+  local map="$1" text="$2" ref="$3" log
+  [[ "$ref" == refs/heads/* ]] || return 1
+  if [[ -e "$map.branch" || -L "$map.branch" ]]; then
+    map_branch_receipt_matches "$map.branch" "$text" "$ref"
+    return
+  fi
+  # Legacy maps need a matching rewrite transition in each hop. A branch
+  # merely created or reset at a destination gives no origin for that hop.
+  log="$(git_stored_history -C "$PROJECT_ROOT" reflog show --format='%H %gs' "$ref")" || return 1
+  LC_ALL=C awk -v marker="$RESTACK_HOP_MARK" -v ref="$ref" '
+    $0 == "--map--" { map = 1; next }
+    !map {
+      if (index(last, "rebase (finish): " ref " onto ") == 1) rewrote[$1, tip] = 1
+      if (index(earlier, "commit: ") == 1 && last == "reset: moving to " tip) rewrote[$1, earlier_tip] = 1
+      earlier = last; earlier_tip = tip
+      tip = $1; last = substr($0, length($1) + 2)
+      next
+    }
+    { sub(/\r$/, "") }
+    $0 == marker {
+      if (hop && !bound) bad = 1
+      hop = 1; bound = 0; next
+    }
+    $1 == "rebase-map:" && (($2, $3) in rewrote) { bound = 1 }
+    END { if (bad || !hop || !bound) exit 1 }
+  ' <<<"$log"$'\n--map--\n'"${text%$'\n'}"
+}
+
+fetch_remove_base() { # [defer-fetch-error]
+  if [[ "$REMOVE_BASE_CHECKED" == false ]]; then
+    REMOVE_BASE_CHECKED=true
+    resolve_default_branch optional || return 1
+    local ref="refs/remotes/origin/$DEFAULT_BRANCH" fetch_stderr fetch_rc=0
+    # Keep stdout on its original stream. The sentinel preserves trailing
+    # newlines in Git's stderr while the subshell returns Git's status.
+    {
+      fetch_stderr="$(
+        git_with_github_https_auth -C "$PROJECT_ROOT" fetch --quiet --no-tags --no-auto-maintenance origin \
+          "+refs/heads/$DEFAULT_BRANCH:$ref" 2>&1 >&3 || fetch_rc=$?
+        printf .
+        exit "$fetch_rc"
+      )" || fetch_rc=$?
+    } 3>&1
+    fetch_stderr="${fetch_stderr%.}"
+    if [[ "$fetch_rc" != 0 && "${1:-}" == defer-fetch-error ]]; then
+      REMOVE_FETCH_ERROR="$fetch_stderr"
+    else
+      printf '%s' "$fetch_stderr" >&2
+    fi
+    [[ "$fetch_rc" == 0 ]] || return 1
+    REMOVE_BASE_OID="$(git -C "$PROJECT_ROOT" rev-parse --verify "$ref^{commit}")" || return 1
+  fi
+  [[ -n "$REMOVE_BASE_OID" ]]
+}
+
+# Fix the parent branch's fate before any nested tree relies on surviving
+# refs. Once this removal requests a fetch, older proofs cannot delete it.
+plan_remove_branch() {
+  local target pr_rc=0
+  [[ "$REMOVE_BRANCH_PLANNED" != true ]] || return 0
+  REMOVE_BRANCH_PLANNED=true
+  [[ -n "$REMOVE_BRANCH_OID" ]] || return 0
+  REMOVE_MERGE_TARGET="origin/$DEFAULT_BRANCH"
+  if [[ "$REMOVE_BASE_CHECKED" == true ]]; then
+    if [[ -z "$REMOVE_BASE_OID" ]]; then
+      REMOVE_MERGE_DETAIL="Could not fetch and read $REMOVE_MERGE_TARGET."
+      return 0
+    fi
+    target="$REMOVE_BASE_OID"
+  else
+    if ! git -C "$PROJECT_ROOT" rev-parse --verify "$REMOVE_MERGE_TARGET" >/dev/null 2>&1; then
+      REMOVE_MERGE_TARGET="$DEFAULT_BRANCH"
+    fi
+    target="$REMOVE_MERGE_TARGET"
+  fi
+  if git_stored_history -C "$PROJECT_ROOT" merge-base --is-ancestor "$REMOVE_BRANCH_OID" "$target" 2>/dev/null; then
+    REMOVE_MERGE_PROOF="merged into $REMOVE_MERGE_TARGET"
+  elif [[ "$REMOVE_BASE_CHECKED" == true ]]; then
+    REMOVE_MERGE_DETAIL="Could not prove that the fetched $REMOVE_MERGE_TARGET holds this tip."
+    return 0
+  else
+    merged_pr_for_branch "$BRANCH" "$REMOVE_BRANCH_OID" || pr_rc=$?
+    case "$pr_rc" in
+      0) REMOVE_MERGE_PROOF="squash-merged in pull request #$GITHUB_ANSWER" ;;
+      1) REMOVE_MERGE_DETAIL="Not merged into $REMOVE_MERGE_TARGET, and $GITHUB_ANSWER"; return 0 ;;
+      *) REMOVE_MERGE_DETAIL="Merged-pull-request lookup could not answer: ${GITHUB_ANSWER:-no detail}"; return 0 ;;
+    esac
+  fi
+  REMOVE_DELETED_REF="refs/heads/$BRANCH"
+}
+
+refuse_remove_map() {
+  worktree_message remove-rebase-map "$REMOVE_MAP_FILE" "Error: $WT_PATH holds a rebase map whose landing could not be verified." >&2
+  echo "Nothing was released, removed or pruned." >&2
+  echo "Let orch's record-push consume it, or reconcile every recorded SHA against the worktree reflog, then remove it:" >&2
+  echo "  rm -f \"$REMOVE_MAP_FILE\"" >&2
+  printf '%s' "$REMOVE_FETCH_ERROR" >&2
+}
+
+# A sparse path may be missing with its whole parent directory. Walk from
+# the checkout so an inaccessible ancestor cannot read as an absent path.
+remove_index_path_absent() { # WORKTREE PATH
+  local parent="$1" remaining="$2" child
+  while :; do
+    [[ -d "$parent" && -r "$parent" && -x "$parent" ]] || return 1
+    child="$parent/${remaining%%/*}"
+    if [[ ! -e "$child" && ! -L "$child" ]]; then return 0; fi
+    [[ "$remaining" == */* ]] || return 1
+    parent="$child"
+    remaining="${remaining#*/}"
+  done
+}
+
+remove_worktree_cause() { # WORKTREE
+  local wt="$1" status modules entry path complete=false
+  REMOVE_CHECKOUT_CAUSE=unreadable
+  modules="$(git -C "$wt" rev-parse --path-format=absolute --git-path modules)" || return 1
+  # Match native worktree remove and orch's holds_submodule: the private
+  # module store or a populated gitlink makes unforced removal refuse.
+  REMOVE_CHECKOUT_CAUSE=submodule
+  [[ ! -d "$modules" ]] || return 1
+  while IFS= read -r -d '' entry; do
+    REMOVE_CHECKOUT_CAUSE=unreadable
+    case "$entry" in
+      'index-status 0') complete=true; continue ;;
+      ?\ *$'\t'?*) ;;
+      *) return 1 ;;
+    esac
+    path="${entry#*$'\t'}"
+    if [[ "$entry" == ?\ 160000\ * ]]; then
+      [[ ! -d "$wt/$path" || -x "$wt/$path" ]] || return 1
+      REMOVE_CHECKOUT_CAUSE=submodule
+      [[ ! -e "$wt/$path/.git" && ! -L "$wt/$path/.git" ]] || return 1
+    fi
+    # Status can omit any non-H entry, including skip-worktree and
+    # assume-unchanged. Only the managed link or proved absence is safe.
+    [[ "$entry" != H\ * ]] || continue
+    is_managed_symlink_path "$wt" "$path" && continue
+    REMOVE_CHECKOUT_CAUSE=dirty
+    [[ ! -e "$wt/$path" && ! -L "$wt/$path" ]] || return 1
+    REMOVE_CHECKOUT_CAUSE=unreadable
+    remove_index_path_absent "$wt" "$path" || return 1
+  done < <(rc=0; git -C "$wt" ls-files --stage -v -z || rc=$?; printf 'index-status %s\0' "$rc")
+  REMOVE_CHECKOUT_CAUSE=unreadable
+  [[ "$complete" == true ]] || return 1
+  status="$(GIT_OPTIONAL_LOCKS=0 git_stored_history -C "$wt" status --porcelain --untracked-files=all --ignore-submodules=none)" || return 1
+  REMOVE_CHECKOUT_CAUSE=dirty
+  [[ -z "$status" ]]
+}
+
+nested_remove_cause() { # PATH HEAD BRANCH LOCKED
+  local wt="$1" head="$2" ref="$3" locked="$4" contents git_dir current_ref refs other old new projected="" rc=0
+  NESTED_RELEASE=false
+  NESTED_CAUSE=unreadable
+  [[ -d "$wt" && -n "$head" ]] || return 1
+  git_dir="$(git -C "$wt" rev-parse --absolute-git-dir)" || return 1
+  [[ "${git_dir%/*}" == "$PROJECT_COMMON_GIT_DIR/worktrees" ]] || return 1
+  if ! remove_worktree_cause "$wt"; then
+    NESTED_CAUSE="$REMOVE_CHECKOUT_CAUSE"
+    return 1
+  fi
+  NESTED_CAUSE=rebase-map
+  read_remove_map "$git_dir/kendex-rebase-map" contents || return 1
+  if [[ -n "$contents" ]]; then
+    [[ -n "$ref" && -n "$REMOVE_BASE_OID" ]] &&
+      current_ref="$(git -C "$wt" symbolic-ref --quiet HEAD)" && [[ "$current_ref" == "$ref" ]] &&
+      git_stored_history -C "$PROJECT_ROOT" merge-base --is-ancestor "$head" "$REMOVE_BASE_OID" &&
+      prove_remove_map "$contents" projected &&
+      remove_map_branch_matches "$git_dir/kendex-rebase-map" "$contents" "$ref" || return 1
+  fi
+  if [[ "$locked" == true ]]; then
+    NESTED_CAUSE=locked
+    [[ -x "$SESSION_GUARD" ]] || return 1
+    "$SESSION_GUARD" release "$wt" --ended --dry-run --repo "$PROJECT_ROOT" >/dev/null 2>&1 || rc=$?
+    case "$rc" in
+      0) NESTED_RELEASE=true ;;
+      7 | 75) NESTED_CAUSE=lease; return 1 ;;
+      *) return 1 ;;
+    esac
+  fi
+  if [[ -n "$REMOVE_BASE_OID" ]] && git_stored_history -C "$PROJECT_ROOT" merge-base --is-ancestor "$head" "$REMOVE_BASE_OID"; then
+    return 0
+  fi
+  while read -r old new; do
+    if [[ -n "$old" && "$head" == "$old" ]] && git_stored_history -C "$PROJECT_ROOT" merge-base --is-ancestor "$new" "$REMOVE_BASE_OID"; then
+      return 0
+    fi
+  done <<<"$REMOVE_MAP_PROJECTIONS"
+  NESTED_CAUSE=unreadable
+  refs="$(git_stored_history -C "$PROJECT_ROOT" for-each-ref --contains "$head" --format='%(refname) %(symref)' refs/heads refs/remotes)" || return 1
+  while IFS= read -r other; do
+    # A symbolic ref such as origin/HEAD is no independent surviving ref.
+    [[ "$other" == *' ' ]] || continue
+    other="${other% }"
+    [[ "$other" != "$ref" && "$other" != "$REMOVE_DELETED_REF" &&
+       "$other" != "refs/remotes/origin/$DEFAULT_BRANCH" ]] && return 0
+  done <<<"$refs"
+  NESTED_CAUSE=unlanded
+  return 1
+}
+
+# Resolve a missing registration's existing ancestors too. A symlink in
+# the registered spelling can still put the missing path under the target.
+nested_physical_path() { # PATH OUTPUT
+  local path="$1" suffix="" _nested_physical=""
+  [[ "$path" == /* ]] || path="$PWD/$path"
+  while ! canonical_existing_dir "$path" _nested_physical 2>/dev/null; do
+    [[ "$path" == /* && "$path" != / && ! -e "$path" && ! -L "$path" ]] || return 1
+    suffix="/${path##*/}$suffix"
+    path="${path%/*}"
+    path="${path:-/}"
+  done
+  printf -v "$2" '%s' "${_nested_physical%/}$suffix"
+}
+
+# Git can omit a registration with an unreadable gitdir and still exit
+# successfully. Audit the inventory against the private registrations.
+audit_remove_registrations() ( # PHYSICAL PATHS...
+  local dir="$PROJECT_COMMON_GIT_DIR/worktrees" entry gitfile registered listed count
+  [[ -e "$dir" || -L "$dir" ]] || return 0
+  [[ -d "$dir" && ! -L "$dir" && -r "$dir" && -x "$dir" ]] || return 1
+  shopt -s dotglob nullglob
+  for entry in "$dir"/*; do
+    [[ -d "$entry" && ! -L "$entry" ]] &&
+      gitfile="$(read_registered_worktree_gitfile "$entry")" &&
+      nested_physical_path "${gitfile%/.git}" registered || {
+        worktree_message remove-registration-unread "path=$entry" >&2
+        return 1
+      }
+    count=0
+    for listed in "$@"; do
+      [[ "$listed" != "$registered" ]] || count=$((count + 1))
+    done
+    if [[ "$count" != 1 ]]; then
+      worktree_message remove-registration-unread "path=$entry" >&2
+      return 1
+    fi
+  done
+)
+
+# The final status record preserves Git's exit code across the process
+# substitution, even if it prints a partial inventory before failing.
+plan_nested_removal() {
+  local root="$1" field path="" physical="" head="" ref="" locked=false
+  local depth previous i held=false complete=false
+  local -a listed=()
+  while IFS= read -r -d '' field; do
+    case "$field" in
+      'worktree '*) path="${field#worktree }" head="" ref="" locked=false ;;
+      'HEAD '*) head="${field#HEAD }" ;;
+      'branch '*) ref="${field#branch }" ;;
+      locked | 'locked '*) locked=true ;;
+      'list-status 0') complete=true ;;
+      '')
+        [[ -n "$path" ]] || continue
+        if ! nested_physical_path "$path" physical; then
+          worktree_message remove-nested-held "path=$path cause=unreadable" "Could not resolve a registered worktree: $path." >&2
+          held=true
+          continue
+        fi
+        listed+=("$physical")
+        [[ "$physical" == "$root"/* ]] || continue
+        fetch_remove_base || true
+        plan_remove_branch
+        if ! nested_remove_cause "$physical" "$head" "$ref" "$locked"; then
+          worktree_message remove-nested-held "path=$physical cause=$NESTED_CAUSE" "Nested worktree held: $physical ($NESTED_CAUSE)." >&2
+          held=true
+          continue
+        fi
+        depth="${physical//[^\/]/}"
+        i="$REMOVE_NESTED_COUNT"
+        while [[ "$i" -gt 0 ]]; do
+          previous="${REMOVE_NESTED_PATHS[i - 1]//[^\/]/}"
+          [[ "${#depth}" -gt "${#previous}" ]] || break
+          REMOVE_NESTED_PATHS[i]="${REMOVE_NESTED_PATHS[i - 1]}"
+          REMOVE_NESTED_RELEASES[i]="${REMOVE_NESTED_RELEASES[i - 1]}"
+          i=$((i - 1))
+        done
+        REMOVE_NESTED_PATHS[i]="$physical"
+        REMOVE_NESTED_RELEASES[i]="$NESTED_RELEASE"
+        REMOVE_NESTED_COUNT=$((REMOVE_NESTED_COUNT + 1))
+        ;;
+    esac
+  done < <(rc=0; git -C "$PROJECT_ROOT" worktree list --porcelain -z || rc=$?; printf 'list-status %s\0' "$rc")
+  if [[ "$complete" != true ]] || ! audit_remove_registrations ${listed[@]+"${listed[@]}"}; then
+    worktree_message remove-enumeration-failed "$root" "Could not read Git's full worktree list." >&2
+    return 1
+  fi
+  [[ "$held" == false ]]
 }
 
 # Git can remove registration before directory deletion fails. Missing identity
@@ -1638,9 +1994,29 @@ restack_map_refusal() {
 # orch's `record-push` reconciles from this file.
 REBASE_HOP_FILE=""
 append_rebase_hop() {
-  local wt="$1" map_lines="$2"
+  local wt="$1" map_lines="$2" branch="$3" ref prior receipt oid staged
   REBASE_HOP_FILE=""
   REBASE_HOP_FILE="$(restack_rebase_map_file "$wt")" || return 1
+  ref="$(git -C "$wt" symbolic-ref --quiet HEAD)" || return 1
+  [[ -n "$branch" && "$ref" == "refs/heads/$branch" ]] || return 1
+  receipt="$REBASE_HOP_FILE.branch"
+  prior="$(awk -v pending="$RESTACK_UNMAPPED_MARK " 'index($0, pending) != 1 { print } END { printf "." }' \
+    "$REBASE_HOP_FILE")" || return 1
+  prior="${prior%.}"
+  # Record the branch and post-clear bytes before appending. A stale receipt
+  # after orch consumes the map is overwritten when the next one starts.
+  # Appending to a legacy map cannot assign its older hops a branch.
+  if [[ -z "$prior" || -e "$receipt" || -L "$receipt" ]]; then
+    [[ ! -L "$receipt" && ( ! -e "$receipt" || -f "$receipt" ) ]] || return 1
+    [[ -z "$prior" ]] || map_branch_receipt_matches "$receipt" "$prior" "$ref" || return 1
+    oid="$(printf '%s%s\n%s\n' "$prior" "$RESTACK_HOP_MARK" "$map_lines" |
+      git -C "$wt" hash-object --stdin)" || return 1
+    staged="$(mktemp "$receipt.XXXXXX")" || return 1
+    if ! printf '%s %s\n' "$oid" "$ref" >"$staged" || ! mv -f -- "$staged" "$receipt"; then
+      rm -f -- "$staged"
+      return 1
+    fi
+  fi
   printf '%s\n%s\n' "$RESTACK_HOP_MARK" "$map_lines" >>"$REBASE_HOP_FILE"
 }
 
@@ -1699,10 +2075,11 @@ carried_drop_hop() {
 # cannot be recorded authorizes no push: the reconciliation input would be
 # gone while the recorded SHAs went stale.
 emit_restack_rebase_map() {
-  local wt="$1" base_oid="" original_head="" pre_list="" post_list="" map_lines=""
+  local wt="$1" base_oid="" original_head="" pre_list="" post_list="" map_lines="" branch=""
 
   if ! base_oid="$(restack_state_get "$wt" baseOid)" || \
      ! original_head="$(restack_state_get "$wt" originalHead)" || \
+     ! branch="$(restack_state_get "$wt" branch)" || \
      [[ -z "$base_oid" || -z "$original_head" ]] || \
      ! pre_list="$(git -C "$wt" log --reverse --format='%H %s' "$base_oid..$original_head")" || \
      ! post_list="$(git -C "$wt" log --reverse --format='%H %s' "$base_oid..HEAD")" || \
@@ -1715,7 +2092,7 @@ emit_restack_rebase_map() {
   # The rewrite provably changed nothing, so nothing needs describing.
   [[ -n "$map_lines" ]] || { warn_uncleared_pending_rewrite "$wt"; return 0; }
   printf '%s\n' "$map_lines" >&2
-  if ! append_rebase_hop "$wt" "$map_lines"; then
+  if ! append_rebase_hop "$wt" "$map_lines" "$branch"; then
     restack_map_refusal "$wt" restack-map-unrecorded "${REBASE_HOP_FILE:-$wt}" \
       "Error: Could not record the rebase map for $wt; the lines above are the map's only copy and no rewritten push was authorized."
     return 1
@@ -4536,15 +4913,21 @@ lane_mail_move_back() {
 # removed; 3 removed, with a mailbox kept beside the main checkout's (the
 # lane-mail-kept notice names it).
 GIT_REMOVE_OUTPUT=""
-git_remove_worktree() { # WT
+git_remove_worktree() { # WT [without-force]
   local i rc=0
+  local runner=git
+  local -a force=(--force)
+  if [[ "${2:-}" == without-force ]]; then
+    runner=git_stored_history
+    force=()
+  fi
   GIT_REMOVE_OUTPUT=""
   if ! lane_mail_move_out "$1"; then
     lane_mail_move_back || true
     worktree_message lane-mail-move-failed "$1" "Error: a lane mailbox in $1 could not be moved to $PROJECT_ROOT/tmp/lane-mail; nothing was removed." >&2
     return 2
   fi
-  if ! GIT_REMOVE_OUTPUT="$(git -C "$PROJECT_ROOT" worktree remove --force "$1" 2>&1)"; then
+  if ! GIT_REMOVE_OUTPUT="$("$runner" -C "$PROJECT_ROOT" worktree remove ${force[@]+"${force[@]}"} "$1" 2>&1)"; then
     lane_mail_move_back || true
     return 1
   fi
@@ -5616,18 +5999,26 @@ case "${1:-}" in
       worktree_message cwd-relocated "$PROJECT_ROOT" "Relocated cwd to $PROJECT_ROOT" >&2
     fi
     REMOVE_MAP_FILE=""
+    REMOVE_MAP_TEXT=""
+    REMOVE_MAP_PROJECTIONS=""
+    REMOVE_BASE_OID=""
+    REMOVE_BASE_CHECKED=false
+    REMOVE_FETCH_ERROR=""
+    REMOVE_BRANCH_OID=""
+    REMOVE_BRANCH_PLANNED=false
+    REMOVE_DELETED_REF=""
     REMOVE_GIT_DIR=""
     REMOVE_MAIL_KEPT=false
+    REMOVE_NESTED_PATHS=()
+    REMOVE_NESTED_RELEASES=()
+    REMOVE_NESTED_COUNT=0
     if REMOVE_GIT_DIR="$(registered_worktree_git_dir "$WT_PATH")"; then
       REMOVE_MAP_FILE="$REMOVE_GIT_DIR/kendex-rebase-map"
     elif [[ ! -d "$WT_PATH" ]] && [[ -e "$WT_PATH" || -L "$WT_PATH" ]]; then
       refuse_unidentified_worktree "$WT_PATH" "$REMOVE_RECORD_PATH" || exit 1
     fi
-    if [[ -n "$REMOVE_GIT_DIR" ]] && registration_holds_rebase_map "$REMOVE_GIT_DIR"; then
-      worktree_message remove-rebase-map "$REMOVE_MAP_FILE" "Error: $WT_PATH still holds an unreconciled rebase map, the only record of a rewrite this removal would delete while keeping the branch; refusing to remove it." >&2
-      echo "Nothing was released, removed or pruned." >&2
-      echo "Let orch's record-push consume it, or reconcile every recorded SHA against the worktree reflog, then remove it:" >&2
-      echo "  rm -f \"$REMOVE_MAP_FILE\"" >&2
+    if [[ -n "$REMOVE_MAP_FILE" ]] && ! read_remove_map "$REMOVE_MAP_FILE" REMOVE_MAP_TEXT; then
+      refuse_remove_map
       exit 1
     fi
     BRANCH=""
@@ -5637,10 +6028,34 @@ case "${1:-}" in
         REMOVE_ISSUE="$(cat -- "$REMOVE_GIT_DIR/$WORKTREE_ISSUE_RECORD")" || exit 1
         REMOVE_ISSUE_OWNER="$(issue_session_owner "$REMOVE_ISSUE")"
       fi
-      REMOVE_HEAD="$(cat -- "$REMOVE_GIT_DIR/HEAD")" || exit 1
+      if ! REMOVE_HEAD="$(cat -- "$REMOVE_GIT_DIR/HEAD")"; then
+        [[ -z "$REMOVE_MAP_TEXT" ]] || refuse_remove_map
+        exit 1
+      fi
       case "$REMOVE_HEAD" in
         "ref: refs/heads/"*) BRANCH="${REMOVE_HEAD#ref: refs/heads/}" ;;
       esac
+      if [[ -n "$BRANCH" && "$REMOVE_KEEP_BRANCH" != true ]]; then
+        REMOVE_BRANCH_OID="$(git -C "$PROJECT_ROOT" rev-parse --verify "refs/heads/$BRANCH^{commit}")" || {
+          [[ -z "$REMOVE_MAP_TEXT" ]] || refuse_remove_map
+          exit 1
+        }
+      fi
+    fi
+    if [[ -n "$REMOVE_MAP_TEXT" ]]; then
+      if [[ -z "$WT_REAL" || -z "$REMOVE_BRANCH_OID" ]] ||
+         ! REMOVE_CURRENT_REF="$(git -C "$WT_REAL" symbolic-ref --quiet HEAD)" ||
+         [[ "$REMOVE_CURRENT_REF" != "refs/heads/$BRANCH" ]] ||
+         ! fetch_remove_base defer-fetch-error || [[ "$BRANCH" == "$DEFAULT_BRANCH" ]] ||
+         ! git_stored_history -C "$PROJECT_ROOT" merge-base --is-ancestor "$REMOVE_BRANCH_OID" "$REMOVE_BASE_OID" ||
+         ! remove_worktree_cause "$WT_REAL" ||
+         ! prove_remove_map "$REMOVE_MAP_TEXT" REMOVE_MAP_PROJECTIONS ||
+         ! remove_map_branch_matches "$REMOVE_MAP_FILE" "$REMOVE_MAP_TEXT" "$REMOVE_CURRENT_REF"; then
+        refuse_remove_map
+        exit 1
+      fi
+      worktree_message remove-map-landed "$REMOVE_MAP_FILE" >&2
+      printf '%s\n' "${REMOVE_MAP_TEXT%$'\n'}" >&2
     fi
     # The branch's deletion proof reads the default branch; resolve it before
     # anything is released or removed. A detached worktree needs none.
@@ -5665,6 +6080,10 @@ case "${1:-}" in
       # would delete a directory this cannot inspect, so it stops here too.
       [[ -n "$REMOVE_GIT_DIR" ]] || refuse_unidentified_worktree "$WT_PATH" "$REMOVE_RECORD_PATH" || exit 1
     fi
+    if [[ -n "$WT_REAL" ]]; then
+      plan_nested_removal "$WT_REAL" || exit 1
+    fi
+    plan_remove_branch
     if [[ -n "$REMOVE_GIT_DIR" ]]; then
       # A session that claimed this worktree must be able to tear it down, and
       # its lease IS a native git lock — so the release has to come before the
@@ -5684,8 +6103,26 @@ case "${1:-}" in
     if [[ -n "$REMOVE_RECOVER_MAIL" ]]; then
       lane_mail_recover "$REMOVE_RECOVER_MAIL" || exit 1
     fi
+    for ((REMOVE_INDEX = 0; REMOVE_INDEX < REMOVE_NESTED_COUNT; REMOVE_INDEX++)); do
+      REMOVE_NESTED="${REMOVE_NESTED_PATHS[REMOVE_INDEX]}"
+      if [[ "${REMOVE_NESTED_RELEASES[REMOVE_INDEX]}" == true ]] && ! release_ended_session_lease "$REMOVE_NESTED"; then
+        worktree_message remove-nested-held "path=$REMOVE_NESTED cause=lease" >&2
+        [[ -z "$SESSION_GUARD_RELEASE_ERR" ]] || printf '%s\n' "$SESSION_GUARD_RELEASE_ERR" >&2
+        exit 1
+      fi
+      REMOVE_RC=0
+      git_remove_worktree "$REMOVE_NESTED" without-force || REMOVE_RC=$?
+      case "$REMOVE_RC" in
+        0) ;;
+        3) REMOVE_MAIL_KEPT=true ;;
+        *)
+          worktree_message remove-failed "$REMOVE_NESTED" "Git could not remove the nested worktree: $REMOVE_NESTED" >&2
+          [[ -z "$GIT_REMOVE_OUTPUT" ]] || printf '%s\n' "$GIT_REMOVE_OUTPUT" >&2
+          exit 1
+          ;;
+      esac
+    done
     if [[ -d "$WT_PATH" ]]; then
-      BRANCH=$(git -C "$WT_PATH" branch --show-current 2>/dev/null)
       # Let git remove the INTACT tree — it deletes the worktree contents itself,
       # so there is nothing to pre-strip. Stripping the configured symlinks first
       # would leave a live session's worktree without `.agents`, `.claude`, or `.env.local`
@@ -5698,7 +6135,11 @@ case "${1:-}" in
       # leave it partially removed; that is git's own window, not one this
       # script widens. `cleanup` uses the same ordering, for the same reason.
       REMOVE_RC=0
-      git_remove_worktree "$WT_PATH" || REMOVE_RC=$?
+      if [[ -n "$REMOVE_MAP_TEXT" ]]; then
+        git_remove_worktree "$WT_PATH" without-force || REMOVE_RC=$?
+      else
+        git_remove_worktree "$WT_PATH" || REMOVE_RC=$?
+      fi
       [[ "$REMOVE_RC" != 2 ]] || exit 1
       [[ "$REMOVE_RC" != 3 ]] || REMOVE_MAIL_KEPT=true
       if [[ "$REMOVE_RC" == 1 ]]; then
@@ -5741,52 +6182,35 @@ case "${1:-}" in
         exit 1
       fi
       # Safety net: remove directory if git left it behind
-      [[ -d "$WT_PATH" ]] && rm -rf "$WT_PATH"
+      if [[ -d "$WT_PATH" && -z "$REMOVE_MAP_TEXT" ]]; then
+        rm -rf "$WT_PATH"
+      fi
+    fi
+    if [[ -n "$REMOVE_MAP_TEXT" && ( -e "$WT_PATH" || -d "$REMOVE_GIT_DIR" ) ]]; then
+      worktree_message remove-failed "$WT_PATH" "Git left the worktree or the registration holding the rebase map." >&2
+      exit 1
     fi
     if [[ -n "$REMOVE_GIT_DIR" && -d "$REMOVE_GIT_DIR" ]]; then
       rm -rf -- "$REMOVE_GIT_DIR" || exit 1
     fi
-    # Only delete the local branch if merged, proven exactly the way `cleanup`
-    # proves it: ancestry into the default branch, or a merged pull request
-    # carrying this tip when a squash erased that ancestry. `git branch -d` is
-    # NOT that proof and is not consulted — it deletes a branch merged into its
-    # configured UPSTREAM, and `push` sets one, so every pushed branch would
-    # satisfy it however far it is from the default branch.
-    # If the worktree was removed but neither proof holds, report exactly what
-    # remains instead of letting set -e exit silently after partial cleanup.
     BRANCH_DELETE_FAILED=false
-    if [[ "$REMOVE_KEEP_BRANCH" != true && -n "$BRANCH" ]] &&
-       git -C "$PROJECT_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH"; then
-      REMOVE_MERGE_TARGET="origin/$DEFAULT_BRANCH"
-      if ! git -C "$PROJECT_ROOT" rev-parse --verify "$REMOVE_MERGE_TARGET" >/dev/null 2>&1; then
-        REMOVE_MERGE_TARGET="$DEFAULT_BRANCH"
-      fi
-      REMOVE_MERGE_DETAIL=""
-      REMOVE_MERGE_PROOF=""
-      REMOVE_MERGE_RC=0
-      if git -C "$PROJECT_ROOT" merge-base --is-ancestor "$BRANCH" "$REMOVE_MERGE_TARGET" 2>/dev/null; then
-        REMOVE_MERGE_PROOF="merged into $REMOVE_MERGE_TARGET"
-      else
-        merged_pr_for_branch "$BRANCH" || REMOVE_MERGE_RC=$?
-        REMOVE_MERGE_DETAIL="$GITHUB_ANSWER"
-        REMOVE_MERGE_PROOF="squash-merged in pull request #$REMOVE_MERGE_DETAIL"
-      fi
+    if [[ -n "$REMOVE_BRANCH_OID" ]]; then
       DELETE_OUTPUT=""
-      if [[ "$REMOVE_MERGE_RC" == "0" ]] && DELETE_OUTPUT="$(git -C "$PROJECT_ROOT" branch -D "$BRANCH" 2>&1)"; then
+      if [[ -n "$REMOVE_DELETED_REF" ]] &&
+         [[ "$(git -C "$PROJECT_ROOT" rev-parse --verify "refs/heads/$BRANCH")" == "$REMOVE_BRANCH_OID" ]] &&
+         DELETE_OUTPUT="$(git -C "$PROJECT_ROOT" branch -D "$BRANCH" 2>&1)"; then
         worktree_message branch-deleted "$BRANCH" "Deleted branch '$BRANCH' — $REMOVE_MERGE_PROOF." >&2
       else
         BRANCH_DELETE_FAILED=true
         worktree_message branch-delete-failed "$BRANCH" "Error: Removed worktree but could not delete local branch '$BRANCH'." >&2
         echo "  Remaining branch: $BRANCH" >&2
         echo "  Worktree path removed/pruned: $WT_PATH" >&2
-        case "$REMOVE_MERGE_RC" in
-          0)
-            echo "  $REMOVE_MERGE_PROOF, but the delete itself failed." >&2
-            [[ -n "$DELETE_OUTPUT" ]] && printf '%s\n' "$DELETE_OUTPUT" | sed 's/^/  git: /' >&2
-            ;;
-          1) echo "  Not merged into $REMOVE_MERGE_TARGET, and $REMOVE_MERGE_DETAIL" >&2 ;;
-          *) echo "  Merged-pull-request lookup could not answer: ${REMOVE_MERGE_DETAIL:-no detail}" >&2 ;;
-        esac
+        if [[ -n "$REMOVE_DELETED_REF" ]]; then
+          echo "  $REMOVE_MERGE_PROOF, but the delete itself failed." >&2
+          [[ -z "$DELETE_OUTPUT" ]] || printf '%s\n' "$DELETE_OUTPUT" | sed 's/^/  git: /' >&2
+        else
+          echo "  $REMOVE_MERGE_DETAIL" >&2
+        fi
         echo "  After verifying it is safe, delete manually with: git -C \"$PROJECT_ROOT\" branch -D \"$BRANCH\"" >&2
       fi
     fi
@@ -6494,7 +6918,7 @@ case "${1:-}" in
             printf '%s\n' "$PUSH_MAP_LINES"
             # Printing is not recording: the hop on disk is what reaches
             # record-push, and the pending record stands until it lands.
-            if ! append_rebase_hop "$WT_PATH" "$PUSH_MAP_LINES"; then
+            if ! append_rebase_hop "$WT_PATH" "$PUSH_MAP_LINES" "$CURRENT_BRANCH"; then
               worktree_message push-map-unrecorded "${REBASE_HOP_FILE:-$WT_PATH}" "Error: The rebase onto origin/$DEFAULT_BRANCH is done but its map could not be recorded, so SHAs recorded before it cannot be reconciled; refusing to push. The map's only copy is on stdout above." >&2
               exit 1
             fi
@@ -6564,7 +6988,7 @@ case "${1:-}" in
             [[ "$FOLD_OLD" == "$FOLD_NEW" ]] || FOLD_MAP+="rebase-map: $FOLD_OLD $FOLD_NEW"$'\n'
           done <<<"$FOLD_COMMITS"
           printf '%s' "$FOLD_MAP"
-          [[ -z "$FOLD_MAP" ]] || append_rebase_hop "$WT_PATH" "${FOLD_MAP%$'\n'}" || exit 1
+          [[ -z "$FOLD_MAP" ]] || append_rebase_hop "$WT_PATH" "${FOLD_MAP%$'\n'}" "$CURRENT_BRANCH" || exit 1
           clear_pending_rewrite "$WT_PATH" || exit 1
           FOLD_AFTER_TREE="$(git -C "$WT_PATH" rev-parse 'HEAD^{tree}')" || exit 1
           if [[ "$FOLD_AFTER_TREE" != "$FOLD_TREE" ]]; then

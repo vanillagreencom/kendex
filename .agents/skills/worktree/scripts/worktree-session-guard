@@ -66,8 +66,10 @@ that cannot read its session process prints guard-session-unidentified on
 stderr, records none and keeps its exit code. A recorded process on this host
 is dead when it was recorded under another boot id. Otherwise it is live while
 that PID still runs with that start; dead when the PID is absent, a zombie or
-started at another time, in the same PID namespace and boot; unknown on
-another host, in another PID namespace or when a read fails. A lease that
+started at another time, in the same PID namespace and boot; unknown in
+another PID namespace or when a read fails. Under another host name, only
+a different boot listed in this host's local journal proves the process
+ended, and only on ext2/ext3, XFS, Btrfs, ZFS or F2FS. A lease that
 records processes is held while any of them is live or unknown. A lease that
 records none, such as an older lease or a plain --owner claim, is released by
 release --stale, release --ended and sweep on heartbeat age alone.
@@ -110,7 +112,10 @@ Options (a flag a command does not take is a usage failure):
                      host; that writer exits after claim/refresh and does not
                      prove harness inactivity. Cannot combine with --stale or
                      --force.
-  --dry-run          sweep. Report results without releasing leases.
+  --dry-run          sweep, or release with --ended. Report what the guard
+                     would release without changing any leases.
+                     Only release --ended --dry-run skips the guard mutex.
+                     Worktree removal uses that probe to inspect nested leases.
   --repo DIR         release, status, list, sweep. Repository checkout.
 
 Mutations (claim, refresh, release, sweep) serialize on a lock in the
@@ -289,41 +294,51 @@ identity_part() { # RECORDED LOCAL
 	fi
 }
 
+# A guest VM can write a lease on the host's local disk. A different boot
+# must also appear in this host's journal before it can end a foreign identity.
+foreign_boot_ended() { # BOOT
+	local boot="${1//-/}" current="${HOST_BOOT//-/}" fs
+	[[ "${#boot}" == 32 && "$boot" =~ ^[0-9a-f]+$ && "${#current}" == 32 && "$boot" != "$current" ]] || return 1
+	fs="$(stat -f -c %T -- "$COMMON_DIR" 2>/dev/null)" || return 1
+	case "$fs" in
+		ext2/ext3 | xfs | btrfs | zfs | f2fs) journal_knows_boot "$boot" ;;
+		*) return 1 ;;
+	esac
+}
+
 # live, dead or unknown for one recorded identity. Any identity from this host
 # recorded under another boot id is dead: no process outlives a boot, and a
 # sandbox stopped and started again boots anew. Otherwise live needs the PID
 # still running with the recorded start, within the same namespace and boot
 # wherever both sides know them, and dead needs a namespace and boot each the
 # same or absent on both sides and the PID absent, a zombie or started at
-# another time. Anything else is unknown: another host, another PID namespace
-# (a process there cannot be read from here), or a read that failed.
-identity_state() { # IDENTITY
+# another time. An identity from another hostname requires local boot proof.
+# A different PID namespace cannot be read from here.
+identity_state() { # IDENTITY OUTPUT
 	local pid start pidns boot host ns_part boot_part status
 	IFS=/ read -r pid start pidns boot host <<<"$1"
-	if [[ ! "$pid" =~ ^[1-9][0-9]*$ || -z "$start" || "$host" != "$HOST_LABEL" ]]; then
-		printf 'unknown\n'
+	printf -v "$2" '%s' unknown
+	[[ "$pid" =~ ^[1-9][0-9]*$ && -n "$start" && -n "$host" ]] || return 0
+	if [[ "$host" != "$HOST_LABEL" ]]; then
+		if foreign_boot_ended "$boot"; then printf -v "$2" '%s' dead; fi
 		return 0
 	fi
 	ns_part="$(identity_part "$pidns" "$HOST_PIDNS")" || ns_part=differ
 	boot_part="$(identity_part "$boot" "$HOST_BOOT")" || boot_part=differ
 	if [[ "$boot_part" == differ ]]; then
-		printf 'dead\n'
+		printf -v "$2" '%s' dead
 		return 0
 	fi
 	if [[ "$ns_part" == differ ]] || ! status="$(process_identity_status "$pid" "$start")"; then
-		printf 'unknown\n'
 		return 0
 	fi
 	case "$status" in
-		live) printf 'live\n' ;;
+		live) printf -v "$2" '%s' live ;;
 		ended)
 			if [[ "$ns_part" != one-sided && "$boot_part" != one-sided ]]; then
-				printf 'dead\n'
-			else
-				printf 'unknown\n'
+				printf -v "$2" '%s' dead
 			fi
 			;;
-		*) printf 'unknown\n' ;;
 	esac
 }
 
@@ -336,26 +351,27 @@ lease_sessions() { # LEASE
 # EXCLUDE. Live if any reads live, dead only if at least one was read and all
 # read dead, none if none was read, unknown otherwise: a failed or unexpected
 # reading counts as unknown, never as dead.
-lease_session_state() { # LEASE [EXCLUDE]
+# Keep the classifier in this shell so its journal cache outlives each identity.
+lease_session_state() { # LEASE OUTPUT [EXCLUDE]
 	local -a identities=()
-	local identity state read_any=false unknown=false
+	local identity identity_result read_any=false unknown=false
 	IFS=, read -r -a identities <<<"$(lease_sessions "$1")"
 	for identity in ${identities[@]+"${identities[@]}"}; do
-		[[ -n "$identity" && "$identity" != "${2:-}" ]] || continue
+		[[ -n "$identity" && "$identity" != "${3:-}" ]] || continue
 		read_any=true
-		state="$(identity_state "$identity")" || state=unknown
-		case "$state" in
-			live) printf 'live\n'; return 0 ;;
+		identity_state "$identity" identity_result || identity_result=unknown
+		case "$identity_result" in
+			live) printf -v "$2" '%s' live; return 0 ;;
 			dead) ;;
 			*) unknown=true ;;
 		esac
 	done
 	if [[ "$read_any" != true ]]; then
-		printf 'none\n'
+		printf -v "$2" '%s' none
 	elif [[ "$unknown" == true ]]; then
-		printf 'unknown\n'
+		printf -v "$2" '%s' unknown
 	else
-		printf 'dead\n'
+		printf -v "$2" '%s' dead
 	fi
 }
 
@@ -363,22 +379,22 @@ lease_session_state() { # LEASE [EXCLUDE]
 # recorded one that does not read dead. A live or unknown identity is never
 # dropped, so two sessions on one lease keep each other. A caller with no
 # identity leaves the list as it stands.
-merged_sessions() { # LEASE IDENTITY
+merged_sessions() { # LEASE IDENTITY OUTPUT
 	local -a identities=()
 	local existing identity state out="$2"
 	existing="$(lease_sessions "$1")"
 	if [[ -z "$2" ]]; then
-		printf '%s\n' "$existing"
+		printf -v "$3" '%s' "$existing"
 		return 0
 	fi
 	IFS=, read -r -a identities <<<"$existing"
 	for identity in ${identities[@]+"${identities[@]}"}; do
 		[[ -n "$identity" && "$identity" != "$2" ]] || continue
-		state="$(identity_state "$identity")" || state=unknown
+		identity_state "$identity" state || state=unknown
 		[[ "$state" != dead ]] || continue
 		out="$out,$identity"
 	done
-	printf '%s\n' "$out"
+	printf -v "$3" '%s' "$out"
 }
 
 # Control characters are escaped, never deleted: lock_reason carries arbitrary
@@ -592,7 +608,7 @@ status_output() {
 	fi
 	if [[ "$managed" == true ]]; then
 		sessions="$(lease_sessions "$LEASE_TEXT")"
-		session_state="$(lease_session_state "$LEASE_TEXT")"
+		lease_session_state "$LEASE_TEXT" session_state
 	fi
 	printf '{"path":"%s","directory_present":%s,"locked":%s,"managed":%s,"owner":"%s","pid":"%s","host":"%s","claimed_at":"%s","heartbeat_at":"%s","heartbeat_age_seconds":%s,"sessions":"%s","session_state":"%s","lock_reason":"%s"}\n' \
 		"$(json_escape "$REQUESTED_PATH")" "$DIRECTORY_PRESENT" "$locked" "$managed" \
@@ -618,10 +634,11 @@ lease_established() { # LEASE CALLER
 # A foreign lease admission may take over: past the TTL, and every session
 # process it records verified dead. A lease that records none stays held.
 lease_reclaimable() { # LEASE
-	local age
+	local age state
 	age="$(lease_age "$1" 2>/dev/null)" || return 1
 	[[ "$age" -ge "$ttl_seconds" ]] || return 1
-	[[ "$(lease_session_state "$1")" == dead ]]
+	lease_session_state "$1" state
+	[[ "$state" == dead ]]
 }
 
 # Whether a lease's session state permits an automatic release: none (no
@@ -640,7 +657,7 @@ release_current() {
 	lease_is_managed "$LEASE_TEXT" || { worktree_message guard-lock-unmanaged "$REQUESTED_PATH" >&2; return "$EXIT_UNMANAGED"; }
 	recorded="$(lease_field "$LEASE_TEXT" owner 2>/dev/null || true)"
 	if [[ ( "$stale" == true || "$ended" == true ) && "$force" != true ]]; then
-		state="$(lease_session_state "$LEASE_TEXT")" || state=unknown
+		lease_session_state "$LEASE_TEXT" state
 		# A recorded session read dead is the evidence --ended acts on; the
 		# heartbeat is the only evidence a lease recording none carries.
 		if [[ "$ended" != true || "$state" == none ]]; then
@@ -660,7 +677,8 @@ release_current() {
 		# the caller's own process does not keep it; every other one does.
 		local caller=''
 		caller="$(caller_session_identity)" || caller=''
-		release_session_held "$(lease_session_state "$LEASE_TEXT" "$caller")" || return "$EXIT_SESSION_HELD"
+		lease_session_state "$LEASE_TEXT" state "$caller"
+		release_session_held "$state" || return "$EXIT_SESSION_HELD"
 	elif [[ "$inactive" == true ]]; then
 		# A lease that records no session process names only the short-lived
 		# guard writer. This protects the writer window, not a working harness.
@@ -680,7 +698,7 @@ release_current() {
 			return "$EXIT_OWNED"
 		fi
 	fi
-	rm -f -- "$LOCK_FILE"
+	[[ "$dry_run" == true ]] || rm -f -- "$LOCK_FILE"
 }
 
 command="${1:-}"
@@ -692,9 +710,7 @@ case "$command" in
 	*) fail guard-command-unknown "$command" "Unknown session-guard command." ;;
 esac
 
-# A flag a command does not implement is a usage failure, never a silent
-# no-op: `release --dry-run` deleted the very lease the flag promised to
-# preserve. Checked in the parse loop, so the refusal precedes every read.
+# Reject unsupported options before reading or changing a lease.
 require_flag_applies() {
 	local flag="$1" applicable="$2"
 	case " $applicable " in
@@ -727,7 +743,7 @@ while [[ $# -gt 0 ]]; do
 		--ended) require_flag_applies --ended 'release'; ended=true; shift ;;
 		--force) require_flag_applies --force 'release'; force=true; shift ;;
 		--inactive) require_flag_applies --inactive 'release'; inactive=true; shift ;;
-		--dry-run) require_flag_applies --dry-run 'sweep'; dry_run=true; shift ;;
+		--dry-run) require_flag_applies --dry-run 'release sweep'; dry_run=true; shift ;;
 		--adopt) require_flag_applies --adopt 'claim'; adopt=true; shift ;;
 		--session) require_flag_applies --session 'claim'; session=true; shift ;;
 		--repo) require_flag_applies --repo 'release status list sweep'; [[ $# -ge 2 ]] || fail guard-option-value --repo "This option requires a directory."; repo="$2"; repo_set=true; shift 2 ;;
@@ -744,6 +760,10 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 [[ "$path_set" == true || "$command" == list || "$command" == sweep ]] || fail guard-path-required "$command" "This command requires a worktree path."
+if [[ "$command" == release && "$dry_run" == true &&
+      ( "$ended" != true || "$stale" == true || "$force" == true || "$inactive" == true ) ]]; then
+	fail guard-option-command --dry-run=release "Use --dry-run with --ended."
+fi
 if [[ "$inactive" == true && ( "$owner_set" != true || "$stale" == true || "$force" == true ) ]]; then
 	fail guard-option-combination --inactive "This option requires --owner and cannot combine with --stale or --force."
 fi
@@ -806,7 +826,7 @@ case "$command" in
 				claimed="$(lease_field "$LEASE_TEXT" claimed_epoch 2>/dev/null || true)"
 				[[ "$claimed" =~ ^[0-9]+$ ]] || claimed="$now"
 				if [[ "$session" == true || "$adopt" == true ]]; then
-					sessions="$(merged_sessions "$LEASE_TEXT" "$caller")"
+					merged_sessions "$LEASE_TEXT" "$caller" sessions
 				else
 					sessions="$(lease_sessions "$LEASE_TEXT")"
 				fi
@@ -843,12 +863,17 @@ case "$command" in
 	release)
 		resolve_registration "$path" "$repo" || fail guard-worktree-invalid "$path" "Path is not a linked worktree of $repo."
 		[[ -n "$OWNER" || "$stale" == true || "$ended" == true || "$force" == true ]] || fail guard-owner-required release "Release requires an owner, --stale, --ended, or --force."
-		acquire_guard_mutex "$COMMON_DIR" || exit 1
+		[[ "$dry_run" == true ]] || acquire_guard_mutex "$COMMON_DIR" || exit 1
 		release_current "$stale" "$force" "$ttl_seconds"
-		worktree_message guard-released "$REQUESTED_PATH"
+		if [[ "$dry_run" == true ]]; then
+			worktree_message guard-would-release "$REQUESTED_PATH"
+		else
+			worktree_message guard-released "$REQUESTED_PATH"
+		fi
 		;;
 	list | sweep)
 		common="$(resolve_common_dir "$repo")" || { worktree_message guard-enumeration-failed "$repo" "Cannot enumerate this repository." >&2; exit "$EXIT_ENUMERATION"; }
+		COMMON_DIR="$common"
 		[[ "$command" == list ]] || acquire_guard_mutex "$common" || exit 1
 		unevaluated=false
 		for registration in "$common"/worktrees/*; do
@@ -883,7 +908,8 @@ case "$command" in
 				continue
 			fi
 			[[ "$age" -ge "$ttl_seconds" ]] || continue
-			release_session_held "$(lease_session_state "$LEASE_TEXT")" || continue
+			lease_session_state "$LEASE_TEXT" session_state
+			release_session_held "$session_state" || continue
 			if [[ "$dry_run" == true ]]; then
 				worktree_message guard-would-release "$REQUESTED_PATH" "Heartbeat age: $age seconds."
 			else
