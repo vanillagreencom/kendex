@@ -45762,6 +45762,34 @@ function allowlistDenyOutput(toolName) {
     }
   };
 }
+function calendarAllowlistMatcher(toolNamespace, calendarIds) {
+  const fieldsByTool = /* @__PURE__ */ new Map([
+    [`${toolNamespace}list_events`, ["calendarId", "startTime", "endTime", "timeZone", "pageSize", "pageToken", "orderBy", "fullText", "eventType", "eventTypeFilter"]],
+    [`${toolNamespace}get_event`, ["calendarId", "eventId"]]
+  ]);
+  const check2 = async (input2) => {
+    try {
+      if (input2.hook_event_name !== "PreToolUse") return { continue: true };
+      const name = input2.tool_name;
+      if (typeof name === "string" && (name === "ToolSearch" || name.startsWith(MCP_TOOL_PREFIX))) return { continue: true };
+      const fields = fieldsByTool.get(name);
+      const params = input2.tool_input;
+      if (fields && params !== null && typeof params === "object" && !Array.isArray(params) && Reflect.ownKeys(params).every((field) => typeof field === "string" && fields.includes(field))) {
+        const calendarId = Object.getOwnPropertyDescriptor(params, "calendarId")?.value;
+        if (typeof calendarId === "string" && calendarIds.includes(calendarId)) return { continue: true };
+      }
+    } catch {
+    }
+    return {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "deny",
+        permissionDecisionReason: "Call again with a calendarId from the calendars named in the request, using list_events or get_event."
+      }
+    };
+  };
+  return { hooks: [check2], onFailure: "block" };
+}
 function denyAllToolsHook() {
   return async (input2) => {
     try {
@@ -47453,8 +47481,19 @@ var SESSION_CONNECTOR_SCOPES = /* @__PURE__ */ Symbol.for("kendex.pi.claude-brid
 var MAX_SCOPED_SESSIONS = 1024;
 var host = globalThis;
 var sessionScopes = host[SESSION_CONNECTOR_SCOPES] ??= /* @__PURE__ */ new Map();
-function setSessionConnectorScope(sessionId, scope) {
+function setSessionConnectorScope(sessionId, scope, calendarIds) {
   if (typeof sessionId !== "string") throw new TypeError("A connector scope needs a Pi session ID.");
+  let selection;
+  if (calendarIds !== void 0) {
+    if (scope !== "required-google-calendar" || !Array.isArray(calendarIds)) {
+      throw new TypeError("Calendar IDs must be an array used with the required Google Calendar scope.");
+    }
+    const ids = [...calendarIds];
+    if (ids.some((id2) => typeof id2 !== "string" || id2.length === 0)) {
+      throw new TypeError("Calendar IDs must be non-empty strings.");
+    }
+    selection = { scope, calendarIds: ids };
+  }
   switch (scope) {
     case "account-default":
       sessionScopes.delete(sessionId);
@@ -47464,7 +47503,7 @@ function setSessionConnectorScope(sessionId, scope) {
       if (sessionScopes.size >= MAX_SCOPED_SESSIONS && !sessionScopes.has(sessionId)) {
         throw new Error("Cannot scope another Pi session: release an existing connector scope first.");
       }
-      sessionScopes.set(sessionId, scope);
+      sessionScopes.set(sessionId, selection ?? scope);
       return;
     default: {
       const unexpected = scope;
@@ -47473,7 +47512,8 @@ function setSessionConnectorScope(sessionId, scope) {
   }
 }
 function sessionConnectorScope(sessionId) {
-  return (sessionId === void 0 ? void 0 : sessionScopes.get(sessionId)) ?? "account-default";
+  const entry = sessionId === void 0 ? void 0 : sessionScopes.get(sessionId);
+  return typeof entry === "object" ? entry : { scope: entry ?? "account-default" };
 }
 var requiredConnectorMessages = {
   disabled: "Account connectors are off. Enable them and retry.",
@@ -47514,7 +47554,7 @@ function requiredConnectorRefusal(enabled) {
   return void 0;
 }
 function prepareConnectorInventory(scope, connectorsEnabled, source, refresh) {
-  const eligible = () => scope() === "required-google-calendar" && requiredConnectorRefusal(connectorsEnabled()) === void 0;
+  const eligible = () => scope().scope === "required-google-calendar" && requiredConnectorRefusal(connectorsEnabled()) === void 0;
   if (!eligible()) return void 0;
   const renewal = new AbortController();
   const { signal } = renewal;
@@ -47544,7 +47584,7 @@ function prepareConnectorInventory(scope, connectorsEnabled, source, refresh) {
   });
   return { result, release: () => renewal.abort() };
 }
-function resolveConnectorQueryScope(scope, enabled, source, inventory) {
+function resolveConnectorQueryScope({ scope, calendarIds }, enabled, source, inventory) {
   switch (scope) {
     case "account-default":
       return accountDefaultScopeForSource(enabled, source);
@@ -47563,7 +47603,7 @@ function resolveConnectorQueryScope(scope, enabled, source, inventory) {
         enableCloudMcp: true,
         nativeCloudDiscovery: false,
         connectorServers: { [name]: declaration },
-        requiredServer: { name, toolNamespace: connectorServerNamespace(calendar), credentialDir: inventory.credentialDir }
+        requiredServer: { name, toolNamespace: connectorServerNamespace(calendar), credentialDir: inventory.credentialDir, calendarIds }
       };
     }
     default: {
@@ -53018,7 +53058,7 @@ function buildClaudeQueryOptions(input2) {
     spawnClaudeCodeProcess: spawnClaudeCodeWithDiagnostics,
     ...makeCliDebugOptions("provider")
   };
-  const withConnectorScope = ({ enableCloudMcp, nativeCloudDiscovery, connectorServers }) => {
+  const withConnectorScope = ({ enableCloudMcp, nativeCloudDiscovery, connectorServers, requiredServer }) => {
     const { strictMcpConfigEnabled, settings } = nativeCloudMcpOptions(nativeCloudDiscovery, appendSystemPrompt, providerSettings);
     return {
       enableCloudMcp,
@@ -53027,6 +53067,9 @@ function buildClaudeQueryOptions(input2) {
         ...commonOptions,
         env: { ...childEnv, ENABLE_CLAUDEAI_MCP_SERVERS: nativeCloudDiscovery ? "1" : "0" },
         ...connectorQueryOptions(enableCloudMcp, connectorWriteMode),
+        ...requiredServer?.calendarIds === void 0 ? {} : {
+          hooks: { PreToolUse: [calendarAllowlistMatcher(requiredServer.toolNamespace, requiredServer.calendarIds)] }
+        },
         ...settings ? { settings } : {},
         ...strictMcpConfigEnabled ? { strictMcpConfig: true } : {},
         ...mcpServers || Object.keys(connectorServers).length > 0 ? { mcpServers: { ...mcpServers ?? {}, ...connectorServers } } : {}
@@ -53516,7 +53559,7 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
     });
     return stream;
   }
-  const scopeForChild = () => piOneShot ? "none" : sessionConnectorScope(laneId);
+  const scopeForChild = () => piOneShot ? { scope: "none" } : sessionConnectorScope(laneId);
   const failBeforeQuery = (failure2, reason = "error") => {
     const output2 = failedTurnOutput(model, reason, typeof failure2 === "string" ? failure2 : failure2.message);
     if (typeof failure2 !== "string") Object.assign(output2, failure2.streamDetails);
@@ -53535,7 +53578,7 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
     }
     const message = "Claude account not connected \u2014 connect an account (or run `claude login`) and retry.";
     debug(`provider: pre-spawn credential check failed; failing fast: ${message}`);
-    return failBeforeQuery(scopeForChild() === "required-google-calendar" ? new RequiredConnectorUnavailable("authentication") : message);
+    return failBeforeQuery(scopeForChild().scope === "required-google-calendar" ? new RequiredConnectorUnavailable("authentication") : message);
   }
   const router = resolveClaudeAccountRouter();
   const rotationOptions = options;
@@ -53631,7 +53674,7 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
       prepareConnectors,
       resolveReplayConnectors: (inventory2, allowedAtStart) => {
         const enabledNow = connectorsEnabledFor(loadConfig(cwd));
-        if (!allowedAtStart && enabledNow && scopeForChild() === "required-google-calendar") {
+        if (!allowedAtStart && enabledNow && scopeForChild().scope === "required-google-calendar") {
           const refusal = new RequiredConnectorUnavailable("disabled");
           refusal.message = "Account connectors were off when this turn started. Submit a fresh turn.";
           throw refusal;
@@ -53641,7 +53684,7 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
     }));
   };
   const signal = options?.signal;
-  if (signal?.aborted && scopeForChild() === "required-google-calendar") return failBeforeQuery("Operation aborted", "aborted");
+  if (signal?.aborted && scopeForChild().scope === "required-google-calendar") return failBeforeQuery("Operation aborted", "aborted");
   const bridgeConfig = loadConfig(cwd);
   const pending = prepareConnectors(bridgeConfig);
   if (!pending) return launch(bridgeConfig);

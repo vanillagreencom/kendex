@@ -17,16 +17,32 @@ import { piUserDir } from "./package-config.js";
 
 export type SessionConnectorScope = "account-default" | "none" | "required-google-calendar";
 type ScopedConnectors = Exclude<SessionConnectorScope, "account-default">;
+type CalendarScope = { scope: "required-google-calendar"; calendarIds?: readonly string[] };
+type ConnectorSelection = { scope: "account-default" | "none"; calendarIds?: never } | CalendarScope;
 
 const SESSION_CONNECTOR_SCOPES = Symbol.for("kendex.pi.claude-bridge.connector-scopes.v1");
 // Bound registrations from embedding hosts that never emit Pi shutdown.
 // Reject a new registration rather than evict a live session to account default.
 const MAX_SCOPED_SESSIONS = 1024;
 const host = globalThis as Record<symbol, unknown>;
-const sessionScopes = (host[SESSION_CONNECTOR_SCOPES] ??= new Map<string, ScopedConnectors>()) as Map<string, ScopedConnectors>;
+// Keep the v1 strings for unrestricted selections. A v1 reader encounters the
+// restricted object as an unknown scope and refuses to launch the child.
+type StoredScope = ScopedConnectors | CalendarScope;
+const sessionScopes = (host[SESSION_CONNECTOR_SCOPES] ??= new Map<string, StoredScope>()) as Map<string, StoredScope>;
 
-export function setSessionConnectorScope(sessionId: string, scope: SessionConnectorScope): void {
+export function setSessionConnectorScope(sessionId: string, scope: SessionConnectorScope, calendarIds?: readonly string[]): void {
 	if (typeof sessionId !== "string") throw new TypeError("A connector scope needs a Pi session ID.");
+	let selection: CalendarScope | undefined;
+	if (calendarIds !== undefined) {
+		if (scope !== "required-google-calendar" || !Array.isArray(calendarIds)) {
+			throw new TypeError("Calendar IDs must be an array used with the required Google Calendar scope.");
+		}
+		const ids = [...calendarIds];
+		if (ids.some((id) => typeof id !== "string" || id.length === 0)) {
+			throw new TypeError("Calendar IDs must be non-empty strings.");
+		}
+		selection = { scope, calendarIds: ids };
+	}
 	switch (scope) {
 		case "account-default":
 			sessionScopes.delete(sessionId);
@@ -36,7 +52,7 @@ export function setSessionConnectorScope(sessionId: string, scope: SessionConnec
 			if (sessionScopes.size >= MAX_SCOPED_SESSIONS && !sessionScopes.has(sessionId)) {
 				throw new Error("Cannot scope another Pi session: release an existing connector scope first.");
 			}
-			sessionScopes.set(sessionId, scope);
+			sessionScopes.set(sessionId, selection ?? scope);
 			return;
 		default: {
 			const unexpected: never = scope;
@@ -45,8 +61,9 @@ export function setSessionConnectorScope(sessionId: string, scope: SessionConnec
 	}
 }
 
-export function sessionConnectorScope(sessionId: string | undefined): SessionConnectorScope {
-	return (sessionId === undefined ? undefined : sessionScopes.get(sessionId)) ?? "account-default";
+export function sessionConnectorScope(sessionId: string | undefined): ConnectorSelection {
+	const entry = sessionId === undefined ? undefined : sessionScopes.get(sessionId);
+	return typeof entry === "object" ? entry : { scope: entry ?? "account-default" };
 }
 
 const requiredConnectorMessages = {
@@ -83,7 +100,7 @@ export type ConnectorQueryScope = {
 	enableCloudMcp: boolean;
 	nativeCloudDiscovery: boolean;
 	connectorServers: ConnectorServers;
-	requiredServer?: { name: string; toolNamespace: string; credentialDir: string };
+	requiredServer?: { name: string; toolNamespace: string; credentialDir: string; calendarIds?: readonly string[] };
 };
 
 export function accountDefaultConnectorQueryScope(enabled: boolean, childEnv: NodeJS.ProcessEnv): ConnectorQueryScope {
@@ -107,12 +124,12 @@ function requiredConnectorRefusal(enabled: boolean): "disabled" | "declarations"
 // This check only avoids an unnecessary network request. It does not authorize
 // a child; the caller must resolve its scope synchronously after any wait.
 export function prepareConnectorInventory(
-	scope: () => SessionConnectorScope,
+	scope: () => ConnectorSelection,
 	connectorsEnabled: () => boolean,
 	source: ConnectorInventorySource,
 	refresh: (credentialDir: string, signal: AbortSignal) => Promise<CredentialRefreshOutcome>,
 ): PreparedConnectorInventory | undefined {
-	const eligible = () => scope() === "required-google-calendar" && requiredConnectorRefusal(connectorsEnabled()) === undefined;
+	const eligible = () => scope().scope === "required-google-calendar" && requiredConnectorRefusal(connectorsEnabled()) === undefined;
 	if (!eligible()) return undefined;
 	const renewal = new AbortController();
 	const { signal } = renewal;
@@ -148,7 +165,7 @@ export function prepareConnectorInventory(
 }
 
 export function resolveConnectorQueryScope(
-	scope: SessionConnectorScope,
+	{ scope, calendarIds }: ConnectorSelection,
 	enabled: boolean,
 	source: ConnectorInventorySource,
 	inventory?: ConnectorInventoryRead,
@@ -169,7 +186,7 @@ export function resolveConnectorQueryScope(
 			if (!declaration) throw new RequiredConnectorUnavailable("calendar");
 			return {
 				enableCloudMcp: true, nativeCloudDiscovery: false, connectorServers: { [name]: declaration },
-				requiredServer: { name, toolNamespace: connectorServerNamespace(calendar), credentialDir: inventory.credentialDir },
+				requiredServer: { name, toolNamespace: connectorServerNamespace(calendar), credentialDir: inventory.credentialDir, calendarIds },
 			};
 		}
 		default: {

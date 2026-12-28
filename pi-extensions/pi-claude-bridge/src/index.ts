@@ -1001,7 +1001,7 @@ function streamClaudeAgentSdkInLane(
 	}
 
 	// --- Fresh query ---
-	const scopeForChild = () => piOneShot ? "none" : sessionConnectorScope(laneId);
+	const scopeForChild = () => piOneShot ? { scope: "none" } as const : sessionConnectorScope(laneId);
 	const failBeforeQuery = (failure: string | RequiredConnectorUnavailable, reason: "error" | "aborted" = "error"): AssistantMessageEventStream => {
 		const output = failedTurnOutput(model, reason, typeof failure === "string" ? failure : failure.message);
 		if (typeof failure !== "string") Object.assign(output, failure.streamDetails);
@@ -1027,7 +1027,7 @@ function streamClaudeAgentSdkInLane(
 		try { refreshAvailability?.(); } catch { /* best effort */ }
 		const message = "Claude account not connected — connect an account (or run `claude login`) and retry.";
 		debug(`provider: pre-spawn credential check failed; failing fast: ${message}`);
-		return failBeforeQuery(scopeForChild() === "required-google-calendar"
+		return failBeforeQuery(scopeForChild().scope === "required-google-calendar"
 			? new RequiredConnectorUnavailable("authentication")
 			: message);
 	}
@@ -1110,7 +1110,7 @@ function streamClaudeAgentSdkInLane(
 			account, router, rotationState, bridgeConfig, accountScope, childEnv, claudeDir, connectorScope, prepareConnectors,
 			resolveReplayConnectors: (inventory, allowedAtStart) => {
 				const enabledNow = connectorsEnabledFor(loadConfig(cwd));
-				if (!allowedAtStart && enabledNow && scopeForChild() === "required-google-calendar") {
+				if (!allowedAtStart && enabledNow && scopeForChild().scope === "required-google-calendar") {
 					const refusal = new RequiredConnectorUnavailable("disabled");
 					refusal.message = "Account connectors were off when this turn started. Submit a fresh turn.";
 					throw refusal;
@@ -1120,7 +1120,7 @@ function streamClaudeAgentSdkInLane(
 		}));
 	};
 	const signal = options?.signal;
-	if (signal?.aborted && scopeForChild() === "required-google-calendar") return failBeforeQuery("Operation aborted", "aborted");
+	if (signal?.aborted && scopeForChild().scope === "required-google-calendar") return failBeforeQuery("Operation aborted", "aborted");
 	const bridgeConfig = loadConfig(cwd);
 	const pending = prepareConnectors(bridgeConfig);
 	if (!pending) return launch(bridgeConfig);
