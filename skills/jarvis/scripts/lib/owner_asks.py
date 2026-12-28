@@ -2406,7 +2406,8 @@ class OwnerAsks:
                     raise ValueError("cursor")
                 offset = decoded[3]
             except (ValueError, TypeError, UnicodeError, IndexError, KeyError):
-                raise Unavailable("The page cursor is stale or invalid; refresh from the first page.")
+                raise Unavailable("The page cursor is stale or invalid; refresh from the first page.",
+                                  fields={"reason": "stale-cursor"})
 
         selected = snapshot["rows"]
         if cursor is not None:

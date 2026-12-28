@@ -52,8 +52,6 @@ A change outside the owner's console can appear on the next complete read.
 
 Active and snoozed rows sort by original asked-at time, then identity. A cursor binds the home, view, public revision and next position. The revision covers every row and every [answered](#answered) row, so a walk reads on through any refresh that finds the same revision. A refresh that finds a different revision invalidates the earlier cursors in every view. An accepted Reply, Done or Later invalidates cursors in every view.
 
-- Refresh from the first pages after a stale-cursor result.
-
 Next replaces the visible page; final pages alone have `complete=true` and a null next cursor. All views share the same metadata when their source and action evidence match.
 
 ## Change record
@@ -142,6 +140,8 @@ Later changes only main-owned visibility until the main clock reaches `until`. T
 
 A complete read owns page membership. When it omits a resolved row, the main drops that row's checking, answer or snooze state. Failed or incomplete reads preserve action state and report the cause.
 
-When the owner-ask operation handles a list, render or action failure, it prints one JSON object with `v:1`, `kind:"unavailable"` and a string `cause`, then exits with status 1. A transport timeout or missing receipt proves neither acceptance nor refusal.
+When the owner-ask operation handles a list, render or action failure, it prints one JSON object with `v:1`, `kind:"unavailable"` and a string `cause`, then exits with status 1. When `list` refuses a stale or malformed cursor, it includes `reason: "stale-cursor"`. Start again from the first page for that value. When `reason` is absent, report the `cause`.
+
+A transport timeout or missing receipt proves neither acceptance nor refusal.
 
 - Retain the request identity until an identical retry returns its receipt.

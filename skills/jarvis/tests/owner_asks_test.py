@@ -374,8 +374,10 @@ class OwnerAsksContract(unittest.TestCase):
         self.assertNotEqual(other_view["revision"], refreshed["revision"])
         self.assertEqual(self.source.collections, 3)
         for stale in [page["nextCursor"] for page in pages[:-1]]:
-            with self.assertRaises(owner_asks.Unavailable):
-                self.page(cursor=stale)
+            with self.subTest(invalidated_by="revision", cursor=stale):
+                with self.assertRaises(owner_asks.Unavailable) as refusal:
+                    self.page(cursor=stale)
+                self.assertEqual(refusal.exception.fields.get("reason"), "stale-cursor")
         self.assertEqual(self.source.collections, 3)
 
         updated = self.page()
@@ -383,8 +385,10 @@ class OwnerAsksContract(unittest.TestCase):
         snooze = self.later(updated["rows"][0], "hide-row", until=owner_asks.iso(self.now + 3600))
         self.assertEqual(snooze["kind"], "accepted")
         self.assertEqual((self.source.collections, self.source.rereads), (3, 2))
-        with self.assertRaises(owner_asks.Unavailable):
-            self.page(cursor=updated["nextCursor"])
+        with self.subTest(invalidated_by="Later"):
+            with self.assertRaises(owner_asks.Unavailable) as refusal:
+                self.page(cursor=updated["nextCursor"])
+            self.assertEqual(refusal.exception.fields.get("reason"), "stale-cursor")
         self.assertEqual(self.source.collections, 3)
 
         self.now += owner_asks.COLLECTION_SECONDS
@@ -394,8 +398,9 @@ class OwnerAsksContract(unittest.TestCase):
         oversized["id"] = "oversized-ask"
         oversized["text"] = "x" * (16 * 1024)
         oversized.pop("projection")
-        with self.assertRaises(owner_asks.Unavailable):
+        with self.assertRaises(owner_asks.Unavailable) as refusal:
             self.page()
+        self.assertNotIn("reason", refusal.exception.fields)
 
     def test_bound_task_page_and_answer_history_bound_the_rendered_body(self):
         self.source.data = projection(str(self.home))
@@ -1314,6 +1319,12 @@ class PublicOwnerAsks(MailWorld):
         self.assertIn("read_timing", timing)
         result, unavailable = self.run_cli("render")
         self.assertEqual((result.returncode, unavailable), (1, error), result.stderr)
+
+    def test_public_list_refuses_a_malformed_cursor(self):
+        result, response = self.run_cli("list", None, None, "--cursor", "!")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(response, {"v": 1, "kind": "unavailable", "reason": "stale-cursor",
+                                    "cause": "The page cursor is stale or invalid; refresh from the first page."})
 
     def test_mailbox_compaction_keeps_open_owner_questions_across_roots(self):
         origin, _ = self.remote_origin("compacted")
