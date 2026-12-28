@@ -49,6 +49,26 @@ if [ "${1:-all}" = runtime-inputs ]; then
 fi
 
 if [ "${1:-all}" != timing ]; then
+suite_reach "$GUARD" $'.kendex-lock.json\nskills/orch/tests/job/one-job.sh'
+[ "$RC" -eq 0 ] && [[ "$REACH_ERR" == *"guard-note: excluded-path=.kendex-lock.json"* ]] \
+  && [[ "$REACH_ERR" == *"guard-note: placed-path=skills/orch/tests/job/one-job.sh"* ]] \
+  && [[ "$REACH_ERR" == *"guard-note: reach-complete=2 "* ]] \
+  && [[ "$REACH_ERR" != *"no explanation is defined for this key"* ]] \
+  && ok 'suite reach explains the excluded path, placed path and completion counts' \
+  || bad 'suite reach explains the excluded path, placed path and completion counts' "rc=$RC stdout=$OUT stderr=$REACH_ERR"
+
+# Read literal note calls and only the outer case arms, not the value arms.
+note_names="$(sed -nE '/^[[:space:]]*#/d; s/(^|.*([&;|)]|then|else))[[:space:]]*note[[:space:]]+([[:alnum:]-]+)[[:space:]].*/\3/p' "$GUARD" | LC_ALL=C sort -u)"
+explained_names="$(sed -nE '/^finding_text\(\)/,/^}/s/^    ([[:alnum:]-]+)\)$/\1/p' "$GUARD" | LC_ALL=C sort -u)"
+missing_names="$(LC_ALL=C comm -23 <(printf '%s\n' "$note_names") <(printf '%s\n' "$explained_names"))"
+if [ -z "$note_names" ] || [ -z "$explained_names" ]; then
+  bad 'read note names and finding_text arms from tools/guard'
+elif [ -n "$missing_names" ]; then
+  bad 'every guard note has a finding_text arm' "$missing_names"
+else
+  ok 'every guard note has a finding_text arm'
+fi
+
 for input in skills/agent-runtime/runtime/src/launch.rs skills/orch/tests/job/one-job.sh; do
   suite_reach "$GUARD" "$input"
   [ "$RC" -eq 0 ] && grep -Fxq skills/orch/tests/one_job.sh <<<"$OUT" \

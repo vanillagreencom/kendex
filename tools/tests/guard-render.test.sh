@@ -395,8 +395,9 @@ while IFS='|' read -r edit expr owes; do
       || bad "$edit with the render unchanged reds, naming it" "rc=$RC out=$OUT"
   else
     [ "$RC" -eq 0 ] && [[ "$OUT" == *"guard-note: render-frontmatter-only=skills/demo/SKILL.md "* ]] \
-      && ok "$edit with the render unchanged passes with the note" \
-      || bad "$edit with the render unchanged passes with the note" "rc=$RC out=$OUT"
+      && [[ "$OUT" != *"no explanation is defined for this key"* ]] \
+      && ok "$edit with the render unchanged passes with an explained note" \
+      || bad "$edit with the render unchanged passes with an explained note" "rc=$RC out=$OUT"
   fi
   git -C "$R" reset -q --hard HEAD
 done <<'ROWS'
