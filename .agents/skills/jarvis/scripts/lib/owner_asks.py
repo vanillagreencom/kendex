@@ -62,8 +62,8 @@ READ_TIMING_PREFIX = "owner-asks: read-timing="
 RENDER_VIEWS = ("active", "snoozed")
 PAGE_READING = ("revision", "observedAt", "activeCount", "snoozedCount")
 OWNER_TASK_ISSUE_LABEL = "Owner Task issue"
-# The page may carry unreadPlaces, one to nine distinct display names of at most 64 printable characters.
-# If absent, use unread.
+# An active or snoozed list page may carry unreadPlaces beside unread, with one to nine distinct names
+# of at most 64 printable characters. If absent, use unread.
 PAGE_ROW_FIELDS = {
     "id": "Stable opaque identity",
     "revision": "Revision of the containing page",
@@ -2320,10 +2320,17 @@ class OwnerAsks:
             if "answer" in delta:
                 row["answer"] = delta["answer"]
             kept = state["answered"].get(key)
-            answer = kept["row"]["answer"] if kept is not None else None
+            answer = delta.get("answer") if delta.get("checking") else None
+            slack = False
+            if kept is not None:
+                answer = kept["row"]["answer"]
+                slack = answer["channel"] == "slack"
             reserved, closed = answer_requirements.get(key, (False, None))
-            answered = (answer and (not reserved or answer["channel"] == "slack")
-                        and (closed is None or (closed.get("at") and instant(answer["at"]) > instant(closed["at"]))))
+            answered = answer is not None and (not reserved or slack)
+            if answered and closed is not None:
+                # The relay's channel:ts carries send time. The envelope's at records ingestion.
+                answered_at = float(kept["delivery"].split(":", 1)[1]) if slack else instant(answer["at"])
+                answered = closed.get("at") and answered_at > instant(closed["at"])
             row["waitsOn"] = "asker" if answered else "owner"
             route = routes[key]
             own = route["destination"] == "local" and route["root"] in own_roots
@@ -2525,7 +2532,7 @@ class OwnerAsks:
                     page = compact
                 else:
                     del page["unread"]
-        if listing and snapshot.get("failedDestinations"):
+        if listing and view != "answered" and "unread" in page and snapshot.get("failedDestinations"):
             places = unread_places(snapshot["failedDestinations"], self.sources.settings.get("JARVIS_CONTROL_HOST"))
             candidate = dict(page, unreadPlaces=places)
             if places and fits(candidate):
