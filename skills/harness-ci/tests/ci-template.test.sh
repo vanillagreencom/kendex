@@ -740,11 +740,12 @@ cp "$CHANGE_SCOPE_PACKAGE/scripts/lib/change-scope.sh" "$install_root/classifier
 cat >"$install_root/bin/curl" <<'CURL'
 #!/usr/bin/env bash
 set -euo pipefail
-url=""; output=""
+url=""; output=""; write_out=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) output="$2"; shift 2 ;;
     -H) shift 2 ;;
+    -w) [ "$2" = '%{http_code}' ] || exit 2; write_out="$2"; shift 2 ;;
     https://*) url="$1"; shift ;;
     *) shift ;;
   esac
@@ -757,6 +758,7 @@ case "$url" in
     printf 'printf "%%s\\n" "$*" >"$INSTALL_RECORD"\n' >"$output" ;;
   *) exit 2 ;;
 esac
+[ -z "$write_out" ] || printf '200'
 CURL
 chmod +x "$install_root/bin/curl"
 for release_tag in v7.8.9 v7.8.10; do

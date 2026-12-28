@@ -35,7 +35,24 @@ fi
 repo=vanillagreencom/kendex
 # Bound server-supplied Retry-After delays and the last attempt separately.
 # https://curl.se/docs/manpage.html#--retry-max-time
-curl_args=(-fsSL --retry 3 --retry-max-time 15 --max-time 10)
+# Leave HTTP errors out of curl's transfer errors so 401 and 404 do not retry.
+curl_args=(-sSL --retry 3 --retry-all-errors --retry-max-time 15 --max-time 10)
+fetch() { # curl invocation with a file output so retries can discard partial bodies
+  local status rc=0 stderr="$TMP/curl.stderr"
+  status="$("$@" -w '%{http_code}' 2>"$stderr")" || rc=$?
+  if [ -s "$stderr" ]; then
+    # The catalog check reads curl's DNS and connection prefixes as the final outcome.
+    case "$rc" in
+      6|7) cat "$stderr" >&2 ;;
+      *) sed 's/^curl: ([67]) /Earlier attempt: &/' "$stderr" >&2 ;;
+    esac
+  fi
+  [ "$rc" -eq 0 ] || return 1
+  if [ "$status" != 200 ]; then
+    printf 'kendex-install: http-status=%s\n' "$status" >&2
+    return 1
+  fi
+}
 # Only the supplied read-only workflow token authorizes API reads. GH_TOKEN
 # may hold an app credential and must not reach any download or installer.
 github_api() { # repository-relative API path, output file
@@ -43,8 +60,7 @@ github_api() { # repository-relative API path, output file
   if [ -n "${GITHUB_TOKEN:-}" ]; then
     args+=(-H "Authorization: Bearer $GITHUB_TOKEN")
   fi
-  # curl can discard a partial body before retrying only with a file output.
-  env -u GH_TOKEN -u GITHUB_TOKEN curl "${args[@]}" "https://api.github.com/repos/$repo/$1" -o "$2"
+  fetch env -u GH_TOKEN -u GITHUB_TOKEN curl "${args[@]}" "https://api.github.com/repos/$repo/$1" -o "$2"
 }
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" ||
   fail checkout-read 'Could not find the trusted installer checkout.'
@@ -89,7 +105,7 @@ if [ -e "$caller" ]; then
 fi
 # Save the complete download before execution. A failed transfer must never
 # execute a partial installer or fall back to another version.
-env -u GH_TOKEN -u GITHUB_TOKEN curl "${curl_args[@]}" "https://raw.githubusercontent.com/$repo/$sha/install.sh" -o "$TMP/install.sh" ||
+fetch env -u GH_TOKEN -u GITHUB_TOKEN curl "${curl_args[@]}" "https://raw.githubusercontent.com/$repo/$sha/install.sh" -o "$TMP/install.sh" ||
   fail installer-read 'Could not fetch the installer at the released commit.'
 # install.sh picks a bin directory from PATH. Put the user directory first
 # so CI never needs sudo and both callers know which binary they received.
