@@ -289,7 +289,7 @@ fn lane_mounts(
     answer: Answer,
     (runtime_dir, user_backing): (Option<&Path>, &Path),
     settings: &Settings,
-    (item, tracker): (&str, Option<&str>),
+    (item, tracker, setup_only): (&str, Option<&str>, bool),
     (checkout, writable): (&Path, &[PathBuf]),
     secret_reader: Option<&Path>,
     mut mounts: Vec<SeatMount>,
@@ -299,7 +299,7 @@ fn lane_mounts(
             lane_settings(
                 settings,
                 dir,
-                works_linear(tracker, item),
+                !setup_only && works_linear(tracker, item),
                 checkout,
                 secret_reader,
             )?
@@ -1884,6 +1884,7 @@ pub(super) struct LaneLaunch<'a> {
     pub pi_session_dir: Option<&'a Path>,
     pub pi_program: Option<&'a Path>,
     pub model: Option<&'a str>,
+    pub setup_only: bool,
 }
 
 /// Confined launches give the lane its checkout, item records, caches and
@@ -1901,7 +1902,7 @@ pub(super) struct LaneLaunch<'a> {
 pub(super) fn of(
     operation: &Operation,
     settings: &Settings,
-    mail_root: &Path,
+    checkout: &crate::marker::Checkout,
     &LaneLaunch {
         harness,
         account,
@@ -1912,6 +1913,7 @@ pub(super) fn of(
         pi_session_dir,
         pi_program,
         model,
+        setup_only,
     }: &LaneLaunch,
 ) -> Result<Granted> {
     let item = crate::marker::item_name(&lane.item)?;
@@ -1927,8 +1929,8 @@ pub(super) fn of(
         .get("kvm")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let checkout = crate::marker::checkout(mail_root)?;
-    let root = resolved(&checkout.root).unwrap_or_else(|| checkout.root.clone());
+    let mail_root = &checkout.root;
+    let root = checkout.root.clone();
     let host = Host::this();
     // A Copilot lane confines only with its own seat, whose login the line
     // reads, and its session's id, whose folder alone its view shares.
@@ -2441,7 +2443,7 @@ pub(super) fn of(
         answer,
         (runtime_dir.as_deref(), &user_backing),
         settings,
-        (item, lane.tracker.as_deref()),
+        (item, lane.tracker.as_deref(), setup_only),
         (&checkout.root, &writable),
         crate::ready::on_path(SECRET_READER).as_deref(),
         views.mounts,
@@ -4279,7 +4281,7 @@ mod tests {
                     &runtime_dir.join("user"),
                 ),
                 &settings,
-                (row.item, row.tracker),
+                (row.item, row.tracker, false),
                 (&lane, &[]),
                 row.reader.then_some(reader.as_path()),
                 Vec::new(),
@@ -4403,7 +4405,7 @@ mod tests {
                     Answer::Confined,
                     (Some(&runtime_dir), &runtime_dir.join("user")),
                     &settings,
-                    (item, None),
+                    (item, None, false),
                     (&lane, &[]),
                     None,
                     Vec::new(),
@@ -4603,7 +4605,7 @@ mod tests {
                 Answer::Confined,
                 (Some(&runtime), &backing),
                 &settings,
-                ("issue-7", None),
+                ("issue-7", None, false),
                 (&checkout, &grants),
                 None,
                 seat.mounts,
@@ -4658,7 +4660,7 @@ mod tests {
                         Answer::Confined,
                         (Some(&runtime), &backing),
                         &settings,
-                        ("issue-7", None),
+                        ("issue-7", None, false),
                         (&checkout, &grants),
                         None,
                         original_mounts.clone(),
@@ -5034,7 +5036,7 @@ exec bash {} auth-check 2>&1
                 Answer::Confined,
                 (Some(&runtime_dir), &backing),
                 &settings,
-                (item, None),
+                (item, None, false),
                 (&lane, &writable),
                 None,
                 seat_mounts.mounts,

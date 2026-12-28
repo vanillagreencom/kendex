@@ -71,10 +71,11 @@
 //! common directory or by the `owner/name` both origins name, or of one
 //! the fleet's `ORCH_CONNECTED_REPOS` lists; any other refuses
 //! `overseer-foreign`, and a binding that cannot be read `overseer-unjudged`.
-//! A fleet file in no checkout names no repository and binds every launch
-//! as its own. A relaunch is bound the same way, on its request's checkout
-//! and its effective tracker and repository (the request's, else the
-//! record's). Its touched set and Ancestor gate stand from its first
+//! For a local launch the executor's checkout names the fleet repository
+//! even when the fleet file is elsewhere. A retained local checkout must
+//! belong to the phase's independent Git registration. The relaunch keeps
+//! its recorded tracker and repository where the request names none. Its
+//! touched set and Ancestor gate stand from its first
 //! admission. Its recorded append-only scope can grow with the request
 //! when its touched set meets current holders ([`relaunch_held`]).
 //! A `github` item of another repository than the checkout's,
@@ -99,6 +100,7 @@ use serde_json::Value;
 use super::occupancy::{self, ChargeReason, Host};
 use super::{lane_at, lane_doc_mut, lanes};
 use crate::error::{Error, Result};
+use crate::marker::{self, Checkout};
 use crate::settings::{Delivery, Settings};
 use crate::state::{
     self, Carried, CheckoutProjection, Lane, LaneMembers, LanePaths, LaneStatus, NarrowedPaths,
@@ -632,6 +634,8 @@ pub(super) struct Admission<'r> {
     /// The paths the request adds to the touched set.
     pub paths: &'r [String],
     pub launch: Launch<'r>,
+    /// A local launch and, if it retains an active phase, that phase's row.
+    pub local: Option<LocalLaunch<'r>>,
     /// The lane changes no repository file, as its launch enforces: it
     /// touches no path and is not held on its item's launch blockers.
     pub read_only: bool,
@@ -639,6 +643,12 @@ pub(super) struct Admission<'r> {
     pub heartbeat: Option<&'r HeartbeatReads>,
     pub alert_verdicts: &'r [Value],
     pub triage_decisions: Option<&'r Value>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LocalLaunch<'r> {
+    First,
+    Retained(&'r Lane),
 }
 
 /// What the judged set is to the fleet, which decides what a live holder
@@ -1887,6 +1897,76 @@ fn item_foreign(repo: &str) -> Error {
     ))
 }
 
+/// The independent authority for a retained local checkout is set before
+/// reading the checkout's .git entry. With no saved anchor, only the
+/// executor's repository can supply one.
+pub(crate) fn local_checkout(
+    settings: &Settings,
+    worktree: &Path,
+    lane: Option<&Lane>,
+    retained: bool,
+) -> Result<Checkout> {
+    let controller = settings.roots.common.join(".git");
+    let saved = lane
+        .map(|lane| record::field::<PathBuf>(worktree, &lane.extra, super::lane::CHECKOUT_COMMON))
+        .transpose()?
+        .flatten();
+    let expected = saved
+        .as_deref()
+        .or(retained.then_some(controller.as_path()));
+    let checkout = marker::registered(worktree, expected)?;
+    if retained && checkout.common == checkout.git_dir && checkout.common != controller {
+        return Err(binding_refused(
+            "checkout-registration",
+            &[
+                ("cause", "retained-direct"),
+                ("path", &worktree.display().to_string()),
+            ],
+            None,
+        ));
+    }
+    if checkout.common != controller
+        && checkout.common != checkout.git_dir
+        && !super::lane::checkout_common_trusted(settings, &checkout.root, &checkout.common)
+    {
+        return Err(binding_refused(
+            "checkout-registration",
+            &[
+                ("cause", "writable-common"),
+                ("path", &worktree.display().to_string()),
+            ],
+            None,
+        ));
+    }
+    if lane.is_some()
+        && expected.is_none()
+        && checkout.common != controller
+        && checkout.common != checkout.git_dir
+    {
+        return Err(binding_refused(
+            "checkout-registration",
+            &[
+                ("cause", "anchor-missing"),
+                ("path", &worktree.display().to_string()),
+            ],
+            None,
+        ));
+    }
+    let main = checkout.common.parent().expect("a registration names .git");
+    let base = marker::checkout(main)?;
+    if base.root != main || base.common != checkout.common || base.git_dir != checkout.common {
+        return Err(binding_refused(
+            "checkout-registration",
+            &[
+                ("cause", "base-mismatch"),
+                ("path", &worktree.display().to_string()),
+            ],
+            None,
+        ));
+    }
+    Ok(checkout)
+}
+
 /// The launch bound to the fleet's repository and its item to the
 /// checkout's (the module's binding paragraph). `settings` are the
 /// fleet's, which name its connected repositories and its team; a host
@@ -1903,7 +1983,36 @@ fn bind(
     reads: &AdmissionReads,
     settings: Option<&Settings>,
 ) -> Result<Option<PathBuf>> {
-    let fleet_dir = path.parent().unwrap_or(Path::new("/"));
+    let fleet_dir = match (a.local, settings) {
+        (Some(_), Some(settings)) => settings.roots.common.as_path(),
+        _ => path.parent().unwrap_or(Path::new("/")),
+    };
+    // State-only admission also accepts roots with no checkout yet. An
+    // actual local launch checks its registered identity again at the effect.
+    let local = match (a.local, settings) {
+        (Some(local), Some(settings))
+            if !std::fs::symlink_metadata(checkout.join(".git"))
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            let retained = match local {
+                LocalLaunch::First => None,
+                LocalLaunch::Retained(lane) => Some(lane),
+            };
+            Some(local_checkout(
+                settings,
+                checkout,
+                retained,
+                retained.is_some(),
+            )?)
+        }
+        _ => None,
+    };
+    let launch_dir = local.as_ref().map_or(checkout, |registered| {
+        registered
+            .common
+            .parent()
+            .expect("a registration names .git")
+    });
     let read_checkout = |dir: &Path| {
         observe(
             a.heartbeat.map(|pass| &pass.checkouts),
@@ -1922,7 +2031,7 @@ fn bind(
     let binding = match fleet.as_ref() {
         None => Binding::Own,
         Some(fleet) => {
-            let launch = read_checkout(checkout).map_err(|detail| {
+            let launch = read_checkout(launch_dir).map_err(|detail| {
                 unjudged(
                     "checkout-root",
                     checkout,
@@ -1979,9 +2088,9 @@ fn bind(
         (Some("github"), Some(repo)) => {
             let own = observe(
                 a.heartbeat.map(|pass| &pass.repos),
-                || checkout.to_owned(),
+                || launch_dir.to_owned(),
                 || {
-                    crate::repo::of(&reads.clis.resolver, checkout)
+                    crate::repo::of(&reads.clis.resolver, launch_dir)
                         .map_err(|error| error.to_string())
                 },
             )
@@ -2159,6 +2268,7 @@ fn judge_relaunch_holds(
         in_scope,
         paths: paths.include,
         launch: Launch::Relaunch(paths),
+        local: None,
         read_only: record.read_only,
         heartbeat,
         alert_verdicts: &[],
@@ -4831,6 +4941,7 @@ pub(super) fn admit_paths(
             in_scope: &in_scope,
             paths: &r.paths,
             launch,
+            local: None,
             read_only: position.is_some_and(|i| lanes[i].read_only),
             heartbeat: None,
             alert_verdicts: &[],
@@ -5910,6 +6021,7 @@ mod tests {
             in_scope: &[],
             paths,
             launch: Launch::Added,
+            local: None,
             read_only: false,
             heartbeat: None,
             alert_verdicts: &[],

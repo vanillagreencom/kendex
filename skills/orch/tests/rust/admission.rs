@@ -4429,7 +4429,7 @@ fn a_launch_from_a_checkout_the_fleet_neither_owns_nor_connects_is_refused() {
     let before = fleet.fleet();
     let (key, _) = refusal(&fleet.op(&launch_from("KEN-1", &other)));
     assert_eq!(
-        key, "overseer-foreign",
+        key, "checkout-registration",
         "a relaunch into another repository, bound before its holders"
     );
     assert_eq!(fleet.fleet(), before, "a refused relaunch writes nothing");
@@ -4442,13 +4442,11 @@ fn a_launch_from_a_checkout_the_fleet_neither_owns_nor_connects_is_refused() {
 /// git folder admission read from its checkout (`checkout_common`), the
 /// folder the close trusts the lane's worktree to belong to: a first launch
 /// from a linked worktree of a connected repository records that
-/// repository's `.git`; a relaunch over the same `mail_root` after the
-/// worktree's `.git` was rewritten keeps the folder first recorded, since a
-/// session of the lane could have written it; a relaunch from another
-/// checkout records that checkout's; a checkout whose common folder lies
+/// repository's `.git`; the phase keeps that anchor and refuses another
+/// registration. A checkout whose common folder lies
 /// where a lane can plant one, under its own root, under another `.git` or
 /// a bare repository's `<name>.git`, in an `ORCH_LANE_WRITABLE` folder, in
-/// any item's state folder or in a configured account's seat, records none.
+/// any item's state folder or in a configured account's seat is refused.
 #[test]
 fn a_launch_records_its_checkouts_common_git_folder_once_and_never_one_under_its_root() {
     let fleet = Fleet::new();
@@ -4459,15 +4457,26 @@ fn a_launch_records_its_checkouts_common_git_folder_once_and_never_one_under_its
         &["remote", "add", "origin", "git@github.com:o/fleet.git"],
     );
     let connected = [("ORCH_CONNECTED_REPOS", "o/other o/third")];
-    let launch_from = |item: &str, root: &Path| {
+    let request_for = |item: &str, root: &Path| {
         let mut request = launch(item, root);
         request.as_object_mut().unwrap().remove("tracker");
-        let out = fleet.op_with(&request, &connected);
+        request
+    };
+    let launch_from = |item: &str, root: &Path| {
+        let out = fleet.op_with(&request_for(item, root), &connected);
         assert_eq!(reply(&out)["ok"], true, "{item}: {}", stderr(&out));
+    };
+    let refuse_from = |item: &str, root: &Path, settings: &[(&str, &str)]| {
+        let before = fleet.fleet();
+        let (key, _) = refusal(&fleet.op_with(&request_for(item, root), settings));
+        assert_eq!(key, "checkout-registration", "{item}");
+        assert_eq!(fleet.fleet(), before, "{item}: refusal changed admission");
     };
     // A repository with one commit and its linked worktree `<name>-wt`.
     let worktree_of = |name: &str| {
         let repo = fleet.checkout(name, Some(&format!("git@github.com:o/{name}.git")));
+        git(&repo, &["config", "gc.auto", "0"]);
+        git(&repo, &["config", "maintenance.auto", "false"]);
         git(
             &repo,
             &[
@@ -4538,19 +4547,9 @@ fn a_launch_records_its_checkouts_common_git_folder_once_and_never_one_under_its
         "a completed row at the same checkout records its new admission's anchor"
     );
     redirect(&other, &wt, &fleet.dir.path().join("copy/.git"));
-    launch_from("KEN-1", &wt);
-    assert_eq!(
-        fleet.lane("KEN-1")["checkout_common"],
-        common(&other),
-        "a relaunch over the same mail_root"
-    );
-    let (third, third_wt) = worktree_of("third");
-    launch_from("KEN-1", &third_wt);
-    assert_eq!(
-        fleet.lane("KEN-1")["checkout_common"],
-        common(&third),
-        "a relaunch from another checkout"
-    );
+    refuse_from("KEN-1", &wt, &connected);
+    let (_, third_wt) = worktree_of("third");
+    refuse_from("KEN-1", &third_wt, &connected);
     let (_, planted) = worktree_of("planted");
     let source = fleet.dir.path().join("planted");
     git(
@@ -4558,12 +4557,7 @@ fn a_launch_records_its_checkouts_common_git_folder_once_and_never_one_under_its
         &["remote", "set-url", "origin", "git@github.com:o/other.git"],
     );
     redirect(&source, &planted, &planted.join("tmp/x/.git"));
-    launch_from("KEN-2", &planted);
-    assert_eq!(
-        fleet.lane("KEN-2")["checkout_common"],
-        Value::Null,
-        "a common folder under the lane's root"
-    );
+    refuse_from("KEN-2", &planted, &connected);
     let (_, nested) = worktree_of("nested");
     let source = fleet.dir.path().join("nested");
     git(
@@ -4571,29 +4565,17 @@ fn a_launch_records_its_checkouts_common_git_folder_once_and_never_one_under_its
         &["remote", "set-url", "origin", "git@github.com:o/other.git"],
     );
     redirect(&source, &nested, &other.join(".git/x/.git"));
-    launch_from("KEN-3", &nested);
-    assert_eq!(
-        fleet.lane("KEN-3")["checkout_common"],
-        Value::Null,
-        "a common folder under another .git"
-    );
+    refuse_from("KEN-3", &nested, &connected);
     let (granted, granted_wt) = worktree_of("granted");
     git(
         &granted,
         &["remote", "set-url", "origin", "git@github.com:o/other.git"],
     );
-    let mut request = launch("KEN-4", &granted_wt);
-    request.as_object_mut().unwrap().remove("tracker");
     let writable = granted.display().to_string();
-    let out = fleet.op_with(
-        &request,
+    refuse_from(
+        "KEN-4",
+        &granted_wt,
         &[connected[0], ("ORCH_LANE_WRITABLE", writable.as_str())],
-    );
-    assert_eq!(reply(&out)["ok"], true, "KEN-4: {}", stderr(&out));
-    assert_eq!(
-        fleet.lane("KEN-4")["checkout_common"],
-        Value::Null,
-        "a common folder in an ORCH_LANE_WRITABLE folder"
     );
     // A worktree of a repository of the connected slug whose `.git` leads
     // through a copy of its git folder at `at`.
@@ -4607,33 +4589,16 @@ fn a_launch_records_its_checkouts_common_git_folder_once_and_never_one_under_its
         wt
     };
     let at = fleet.state_dir().join("items/KEN-1/x/.git");
-    launch_from("KEN-5", &planted_at("items", &at));
-    assert_eq!(
-        fleet.lane("KEN-5")["checkout_common"],
-        Value::Null,
-        "a common folder in another item's state folder"
-    );
+    refuse_from("KEN-5", &planted_at("items", &at), &connected);
     let at = fleet.dir.path().join("srv/repo.git/x/.git");
-    launch_from("KEN-6", &planted_at("bare", &at));
-    assert_eq!(
-        fleet.lane("KEN-6")["checkout_common"],
-        Value::Null,
-        "a common folder under a bare repository's"
-    );
+    refuse_from("KEN-6", &planted_at("bare", &at), &connected);
     let seat = fleet.dir.path().join("seat");
     let wt = planted_at("seated", &seat.join("x/.git"));
-    let mut request = launch("KEN-7", &wt);
-    request.as_object_mut().unwrap().remove("tracker");
     let seat = seat.display().to_string();
-    let out = fleet.op_with(
-        &request,
+    refuse_from(
+        "KEN-7",
+        &wt,
         &[connected[0], ("AGENT_RUNTIME_ACCOUNT_DIRS", seat.as_str())],
-    );
-    assert_eq!(reply(&out)["ok"], true, "KEN-7: {}", stderr(&out));
-    assert_eq!(
-        fleet.lane("KEN-7")["checkout_common"],
-        Value::Null,
-        "a common folder in a configured account's seat"
     );
 }
 

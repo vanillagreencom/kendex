@@ -941,7 +941,7 @@ impl LaunchCommand {
 
     /// Setup and the wrapper trial share the confinement grants. They
     /// must never read or inherit the Copilot seat's token.
-    pub(crate) fn setup_shell_line(&self, program: String, args: Vec<String>) -> String {
+    pub fn setup_shell_line(&self, program: String, args: Vec<String>) -> String {
         Self {
             program,
             args,

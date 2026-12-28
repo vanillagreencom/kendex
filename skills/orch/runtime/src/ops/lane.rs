@@ -35,7 +35,7 @@ use super::{
     string_or_null,
 };
 use crate::error::{Error, Result, RetiredEnd, WalledWindow};
-use crate::settings::{CLOUD_LANE_CAP_KEY, LANE_CAP_KEY};
+use crate::settings::{CLOUD_LANE_CAP_KEY, LANE_CAP_KEY, Settings};
 use crate::state::{
     self, CloseGround, CloseKind, DoneSandbox, FleetState, Lane, LaneMembers, LaneStatus,
     ModelClass, Reservation, Selection, TerminalVerdict,
@@ -944,24 +944,12 @@ pub(crate) const CHECKOUT_COMMON: &str = "checkout_common";
 /// nor one judged against no settings or an unread grant: the close then
 /// trusts the overseer's own folder alone.
 fn record_checkout_common(lane: &mut Document, common: Option<&Path>, r: &LaunchLane, host: &Host) {
+    let root = Path::new(&r.mail_root);
     let trusted = common.filter(|common| {
-        let Some(beside) = host
-            .accounts
-            .and_then(|settings| crate::effects::writable_beside_checkout(settings).ok())
-        else {
-            return false;
-        };
-        let root = fs::canonicalize(&r.mail_root).unwrap_or_else(|_| PathBuf::from(&r.mail_root));
-        // `.git` and a bare repository's `<name>.git` alike.
-        let nested = common.parent().is_some_and(|parent| {
-            parent
-                .iter()
-                .any(|c| c.to_str().is_some_and(|c| c.ends_with(".git")))
-        });
-        !nested
-            && !std::iter::once(root)
-                .chain(beside)
-                .any(|w| common.starts_with(w))
+        host.accounts.is_some_and(|settings| {
+            checkout_common_trusted(settings, root, common)
+                && (r.host().is_some() || crate::marker::registered(root, Some(common)).is_ok())
+        })
     });
     match trusted.and_then(Path::to_str) {
         Some(common) => record::set(lane, CHECKOUT_COMMON, common),
@@ -969,6 +957,22 @@ fn record_checkout_common(lane: &mut Document, common: Option<&Path>, r: &Launch
             record::delete(lane, CHECKOUT_COMMON);
         }
     }
+}
+
+pub(super) fn checkout_common_trusted(settings: &Settings, root: &Path, common: &Path) -> bool {
+    let Ok(beside) = crate::effects::writable_beside_checkout(settings) else {
+        return false;
+    };
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let nested = common.parent().is_some_and(|parent| {
+        parent
+            .iter()
+            .any(|part| part.to_str().is_some_and(|name| name.ends_with(".git")))
+    });
+    !nested
+        && !std::iter::once(root)
+            .chain(beside)
+            .any(|w| common.starts_with(w))
 }
 
 /// The record a first launch appends, in the lane record's key order with
@@ -1706,6 +1710,7 @@ pub(crate) fn queued_launch_check(
         in_scope: &[],
         paths: &[],
         launch: admission::Launch::First(checkout),
+        local: None,
         read_only,
         heartbeat: Some(reads),
         alert_verdicts: &fleet.alert_verdicts,
@@ -1908,6 +1913,11 @@ pub(super) fn launch_lane(
         in_scope: &r.in_scope,
         paths: &[],
         launch: admission::Launch::First(Path::new(&r.mail_root)),
+        local: (kind == "local").then(|| {
+            relaunch.map_or(admission::LocalLaunch::First, |index| {
+                admission::LocalLaunch::Retained(&lanes[index])
+            })
+        }),
         read_only,
         heartbeat: None,
         alert_verdicts: &[],
@@ -2097,11 +2107,8 @@ pub(super) fn launch_lane(
                     scope.record(lane, &lanes[index])?;
                 }
             }
-            // A new phase takes its admission's checkout. A retained lane
-            // at the same root keeps the anchor from before it ran.
-            if relaunch.is_none()
-                || previous.get("mail_root").and_then(Value::as_str) != Some(r.mail_root.as_str())
-            {
+            // Only admission of a new phase can replace its Git anchor.
+            if relaunch.is_none() {
                 record_checkout_common(lane, checkout_common.as_deref(), r, host);
             }
             record::set(lane, "mail_root", r.mail_root.as_str());
@@ -2167,7 +2174,7 @@ pub(super) fn launch_lane(
             record::delete(lane, "wall_slot");
             close_capacity_wait(path, lane, &at)?;
             unpark(path, lane, index, &at)?;
-            let before = (writing_relaunch.is_some() && r.hosted()).then(|| lane.clone());
+            let before = writing_relaunch.is_some().then(|| lane.clone());
             if read_only {
                 record::set(lane, "read_only", true);
             } else {
@@ -2233,11 +2240,19 @@ pub(super) fn launch_lane(
         common: lane
             .get(CHECKOUT_COMMON)
             .and_then(Value::as_str)
-            .map(PathBuf::from),
+            .map(PathBuf::from)
+            .or(checkout_common),
     });
     LaneMembers {
         lane_since: Some(at),
-        selection: Some(r.selection(position.is_some(), class)),
+        selection: Some(r.selection(
+            if kind == "local" {
+                relaunch.is_some()
+            } else {
+                position.is_some()
+            },
+            class,
+        )),
         launch_checkout,
         exclude_account: r
             .exclude_account
@@ -2435,7 +2450,7 @@ fn server_in_receipt(opened: &TmuxOpened) -> Option<agent_runtime::host::Server>
 /// back to the record ([`kept_root`]).
 const KEPT_ROOT: &str = "kept_mail_root";
 
-/// An admitted hosted writing relaunch needs its retained sandbox.
+/// A writing relaunch's previous admission, restored where preparation fails.
 pub(crate) const WRITING_RELAUNCH: &str = "writing_relaunch_admission";
 pub(crate) const WRITING_RELAUNCH_SANDBOX_ABSENT: &str = "writing-relaunch-sandbox-absent";
 pub(crate) const HOST_START_REFUSED: &str = "refused";
@@ -3922,10 +3937,9 @@ pub(super) fn record_launch_outcome(
                 start,
                 Some(HOST_START_REFUSED | crate::watch::hosted::ITEM_UNKNOWN)
             );
-            // The hosted launch records a phase before asking for start or
-            // create. Before that point, or after a definitive start
-            // refusal, the next attempt must judge writing admission and
-            // find the retained sandbox again.
+            // Repeat writing admission if preparation failed before opening
+            // a local pane or requesting the retained sandbox, or the
+            // provider definitively refused start.
             if (intent.phase.is_none() || start_failed)
                 && let Some(previous) =
                     record::field::<PreviousAdmission>(path, &intent.extra, WRITING_RELAUNCH)?

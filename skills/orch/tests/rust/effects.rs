@@ -6316,6 +6316,25 @@ fn add_fixture_worktree(repo: &Path, wt: &Path) {
     link_private_file(repo, wt);
 }
 
+fn use_native_relative_registration(repo: &Path, wt: &Path) {
+    let repaired = program("git")
+        .args([
+            "worktree",
+            "repair",
+            "--relative-paths",
+            wt.to_str().unwrap(),
+        ])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    // Older Git keeps the valid absolute registration.
+    if repaired.status.code() != Some(129) {
+        assert!(repaired.status.success(), "{}", stderr(&repaired));
+        let gitfile = std::fs::read_to_string(wt.join(".git")).unwrap();
+        assert!(gitfile.starts_with("gitdir: ../"), "{gitfile}");
+    }
+}
+
 /// A repository under `dir` with one linked worktree on branch `lane` as
 /// the shipped cloud launcher makes a `claude-cloud` lane's
 /// (it runs `worktree create <id> --no-checkout`), set up as
@@ -6524,11 +6543,11 @@ fn assert_released(report: &Value, wt: &Path) {
 /// commits that base holds, and keeps one whose commits it lacks.
 #[test]
 fn a_direct_landing_close_consumes_only_a_base_contained_rebase_map() {
-    for (unlanded, archived, configured) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
+    for (unlanded, archived, configured, relative) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, true),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
@@ -6560,6 +6579,9 @@ fn a_direct_landing_close_consumes_only_a_base_contained_rebase_map() {
         git(&repo, &["remote", "set-url", "origin", github_origin]);
         git(&repo, &["config", "gc.auto", "0"]);
         git(&repo, &["config", "maintenance.auto", "false"]);
+        if relative {
+            use_native_relative_registration(&repo, &wt);
+        }
         git(&repo, &["push", "-q", "origin", "main"]);
         git(&repo, &["checkout", "-qb", "develop"]);
         let bin = dir.path().join("bin");
@@ -9653,9 +9675,7 @@ fn cloud_relaunch(item: &str, runner: &Runner, wt: &Path) -> Value {
     lanes.push(stopped);
     fleet["lanes"] = Value::Array(lanes);
     runner.write_fleet(&fleet);
-    let mut request = launch_request(item, wt);
-    request["account"] = json!(runner.state_dir().display().to_string());
-    request
+    launch_request(item, wt)
 }
 
 /// Whether `wt` is a checkout: no tracked file missing from disk and no
@@ -9851,7 +9871,8 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_or_unrebased_reuse() {
             );
         }
         link_private_file(&repo, &wt);
-        let calls = root.join(format!("{case}.calls"));
+        std::fs::create_dir_all(wt.join("tmp")).unwrap();
+        let calls = wt.join("tmp/reuse.calls");
         let cli = root.join(format!("{case}.worktree"));
         // The option probe, `create ITEM --keep-published`, which a package
         // that knows the option refuses for want of --keep-on-conflict and
@@ -21719,6 +21740,111 @@ fn a_lane_is_refused_the_main_checkout_s_per_worktree_git_configuration() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn a_registered_retained_local_launch_accepts_legacy_relative_git_paths() {
+    let world = Confined::new();
+    let repo = world.runner.state_dir();
+    git(repo, &["config", "gc.auto", "0"]);
+    git(repo, &["config", "maintenance.auto", "false"]);
+    let wt = world.linked_worktree("registered");
+    use_native_relative_registration(repo, &wt);
+    let mut fleet = world.runner.fleet();
+    let mut stopped = lane("KEN-2195", "stopped", &world.runner, Value::Null);
+    stopped["mail_root"] = json!(wt);
+    fleet["lanes"] = json!([stopped]);
+    world.runner.write_fleet(&fleet);
+
+    let report = world.launch(&launch_request("KEN-2195", &wt));
+    assert_eq!(report["intent"]["selection"]["relaunch"], true);
+    assert_eq!(
+        std::fs::read_to_string(repo.join(".git/lane-mail/ken-2195"))
+            .unwrap()
+            .trim_end(),
+        wt.to_str().unwrap(),
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn an_uncorroborated_retained_local_launch_leaves_no_marker_or_preparation() {
+    let world = Confined::new();
+    let repo = world.runner.state_dir();
+    git(repo, &["config", "gc.auto", "0"]);
+    git(repo, &["config", "maintenance.auto", "false"]);
+    let registered = world.linked_worktree("registered");
+    let common = repo.join(".git");
+    let separate = world.dir.path().join("separate");
+    git_checkout(&separate);
+    let forwarded = world.dir.path().join("forwarded");
+    std::fs::create_dir(&forwarded).unwrap();
+    std::fs::copy(registered.join(".git"), forwarded.join(".git")).unwrap();
+    let other = world.dir.path().join("other");
+    git_checkout(&other);
+    for (item, wt, saved, expected, sentinel) in [
+        ("KEN-2191", &separate, None, "common-mismatch", false),
+        ("KEN-2192", &forwarded, None, "registration-mismatch", true),
+        (
+            "KEN-2193",
+            &registered,
+            Some(other.join(".git")),
+            "common-mismatch",
+            true,
+        ),
+    ] {
+        let mut request = launch_request(item, wt);
+        request["refresh"] = json!(true);
+        if !wt.join(".env.local").exists() {
+            link_private_file(repo, wt);
+        }
+        let admin = PathBuf::from(git(wt, &["rev-parse", "--absolute-git-dir"]));
+        let marker = common.join("lane-mail").join(item.to_ascii_lowercase());
+        let other_marker = admin.join("lane-mail").join(item.to_ascii_lowercase());
+        let refresh = admin.join("lane-refresh");
+        if sentinel {
+            std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            std::fs::write(&marker, b"previous marker\n").unwrap();
+            std::fs::write(&refresh, b"previous refresh\n").unwrap();
+        }
+        let mut fleet = world.runner.fleet();
+        let mut stopped = lane(item, "stopped", &world.runner, Value::Null);
+        stopped["mail_root"] = json!(wt);
+        if let Some(saved) = saved {
+            stopped["checkout_common"] = json!(saved);
+        }
+        fleet["lanes"] = json!([stopped]);
+        world.runner.write_fleet(&fleet);
+        let panes = world.server.panes();
+        let mail = wt.join("tmp/lane-mail").join(item);
+        let before = [&marker, &other_marker, &refresh].map(|path| std::fs::read(path).ok());
+
+        let out = world.runner.op_fleet(&request);
+        assert_eq!(
+            [&marker, &other_marker, &refresh].map(|path| std::fs::read(path).ok()),
+            before,
+            "{item}: registration refusal must precede launch markers",
+        );
+        assert_eq!(
+            refused_by(&out),
+            "checkout-registration",
+            "{item}: {}",
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains(&format!("cause={expected}")),
+            "{item}: {}",
+            stderr(&out)
+        );
+        assert!(!mail.exists(), "{item}: mailbox or grants written");
+        assert_eq!(world.server.panes(), panes, "{item}");
+        assert_eq!(
+            world.runner.fleet(),
+            fleet,
+            "{item}: intent or lane changed"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
     let world = Confined::new();
     let connected = world.runner.state_dir();
@@ -21755,14 +21881,13 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
         env: world.runner.env.clone(),
         ..Runner::new(&world.server, "stub-confirm")
     };
-    let settings = [("ORCH_CONNECTED_REPOS", "o/connected")];
+    let state = runner.state_dir().to_str().unwrap();
+    let settings = [
+        ("ORCH_CONNECTED_REPOS", "o/connected"),
+        ("ORCH_STATE_DIR", state),
+    ];
     let init = runner.run_in(&executor, &["state", "init", "--fleet"], &settings);
     assert!(init.status.success(), "{}", stderr(&init));
-    let mut fleet = runner.fleet();
-    let mut stopped = lane("KEN-2196", "stopped", &runner, Value::Null);
-    stopped["mail_root"] = json!(wt);
-    fleet["lanes"] = json!([stopped]);
-    runner.write_fleet(&fleet);
 
     // The lane's private file links to the executor's, the overseer the
     // relaunch runs under.
@@ -21772,8 +21897,31 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
     request["repo"] = json!("o/connected");
     let report = effect_report(&runner.op_fleet_in(&executor, &request, &settings));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    let common = connected.join(".git").canonicalize().unwrap();
+    assert_eq!(
+        report["lane"]["checkout_common"],
+        json!(common),
+        "first launch must record the connected registration"
+    );
+    let pane = report["lane"]["launch"]["pane"].as_str().unwrap();
+    let closed = tmux(&world.server.socket, &["kill-pane", "-t", pane]);
+    assert!(closed.status.success(), "{}", stderr(&closed));
+    let mut fleet = runner.fleet();
+    fleet["lanes"][0]["status"] = json!("stopped");
+    runner.write_fleet(&fleet);
+
+    let report = effect_report(&runner.op_fleet_in(&executor, &request, &settings));
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
     assert_eq!(report["intent"]["selection"]["relaunch"], true);
-    assert!(report["lane"]["checkout_common"].is_null());
+    assert_eq!(report["lane"]["checkout_common"], json!(common));
+    request["item"] = json!("KEN-2190");
+    let foreign = runner.op_fleet_in(&executor, &request, &[("ORCH_STATE_DIR", state)]);
+    assert_eq!(
+        refused_by(&foreign),
+        "overseer-foreign",
+        "{}",
+        stderr(&foreign)
+    );
 }
 
 /// A Pi lane starts past Pi's "Trust project folder?", which Pi asks before
