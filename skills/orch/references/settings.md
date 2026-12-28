@@ -22,6 +22,7 @@ The orch runtime and the shell loader read each key from the first source that s
 - Persistent services resolve user settings from their installed service environment.
 - Unconfined local lanes and controller windows resolve user settings from their terminal's environment.
 - A confined local lane keeps a read-only copy of the user settings the opener selected at launch, with Linear credentials removed. File changes apply to the next launch. A hosted lane reads user settings on the destination host.
+- A confined launch follows symlinks for `user-settings` and `env.toml`. It refuses links or targets owned by another user or inside a folder a worker can write. It also refuses a linked settings folder that contains a writable grant, a missing target, and a target of the wrong type.
 
 A publication proof check reads each validation key (`DEV_VALIDATE_*`) from the first source that sets it. It reads the caller's environment, the publisher's private env file, the publisher's untracked `.kendex/settings.toml`, the candidate commit's tracked settings files and the publisher's user settings in that order. With `--no-private-env` it reads validation keys only from the caller's environment. Delivery and the programs the publisher runs come from the publisher's settings.
 

@@ -1440,8 +1440,8 @@ fn local_launch(
     if let Some(path) = &view {
         operation.record_seat_view(path.clone())?;
     }
-    let user_bind = match prep.granted.write() {
-        Ok(bind) => bind,
+    let user_binds = match prep.granted.write() {
+        Ok(binds) => binds,
         Err(e) => {
             return Ok(rollback_local_views(
                 operation.settle(Word::Failed, refusal_observation(&e)),
@@ -1494,7 +1494,7 @@ fn local_launch(
     if let Some(cause) = &prep.command.copilot_model_list_unavailable {
         outcome.annotate(COPILOT_MODEL_LIST_UNAVAILABLE, json!(cause));
     }
-    if let Value::Object(granted) = prep.granted.record(user_bind) {
+    if let Value::Object(granted) = prep.granted.record(&user_binds) {
         for (key, value) in granted {
             outcome.annotate(&key, value);
         }
