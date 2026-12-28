@@ -454,7 +454,7 @@ Handle the line under [lane-reach.md § Ended lanes](lane-reach.md#ended-lanes) 
 
 ### `lane-settings-lapse`
 
-`EVENT lane-settings-lapse {"path":"[FILE]","status":"[STATUS]","lanes":["[ITEM]", ...]}` prints once per affected file each pass. The watch checks running lanes with bind targets recorded at launch. `replaced` means the device or inode changed. `unread` means the watch could not read the metadata of a regular file at that path.
+`EVENT lane-settings-lapse {"path":"[PATH]","status":"[STATUS]","lanes":["[ITEM]", ...]}` prints once per affected path each pass. The watch checks running lanes against the paths recorded at launch: the host files and folders the launch covered and, for a linked `user-settings` folder, the link's own path. Replacing a linked folder therefore gives one event for the folder and one for its link. `replaced` means the device or inode at the path changed. `unread` means the watch could not read the metadata of a regular file or folder at that path.
 
 Restart each named lane at its next safe point.
 

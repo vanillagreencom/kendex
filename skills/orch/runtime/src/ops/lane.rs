@@ -3728,7 +3728,10 @@ impl LaneOutcome {
 
 pub(crate) const PRIVATE_SETTINGS_BINDS: &str = "private_settings_binds";
 pub(crate) const PI_SESSION_DIR: &str = "pi_session_dir";
-/// The canonical bind destination and its [device, inode] at launch.
+/// A path and its [device, inode] at launch. The recorded list holds the
+/// host paths the launch covers and, for a linked `user-settings` folder,
+/// the link's own path with the folder's identity. It omits the seat paths
+/// the launch also covers, which may exist only inside the lane.
 pub(crate) type SettingsBind = (PathBuf, [u64; 2]);
 
 /// The launch arms of `record-outcome` on the lane at `index`, judged
