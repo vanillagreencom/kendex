@@ -450,9 +450,10 @@ scratch_trial_git() { # GIT-ARG...
   case "$status" in 0|1) return "$status" ;; esac
   # Let a partial clone fetch missing blobs over the stored history. Its
   # configured drivers can change the result, so only the scratch retry counts.
+  # The -1 merge rename limit selects merge-ort's default over either local limit.
   GIT_GRAFT_FILE=/dev/null git_with_bounded_github_https_auth --no-replace-objects \
-    -c advice.graftFileDeprecated=false -c merge.renames=true -C "$PROJECT_ROOT" \
-    "$@" >/dev/null 2>"$errors" || true
+    -c advice.graftFileDeprecated=false -c merge.renames=true -c merge.renameLimit=-1 \
+    -C "$PROJECT_ROOT" "$@" >/dev/null 2>"$errors" || true
   isolated_git --git-dir="$RELEASE_SCRATCH" "$@" 2>>"$errors"
 }
 

@@ -391,8 +391,9 @@ assert_eq "$(release_run)" \
   "rc=0 out=worktree-branch-kept: ken-r <tip> unmerged err= heads=ken-r,main" \
   "a checkout's graft does not make the base hold a branch the stored history keeps apart"
 
-release_blobless() { # landed|driver|unavailable|deadline
+release_blobless() { # landed|driver|unavailable|deadline|merge.renameLimit|diff.renameLimit
   local row="$1" root="$TMP_ROOT/release-blobless-$1" seed="" url="" blob="" status=0 want="" result=""
+  local blob_path=file.txt path=""
   seed="$root/seed"
   RELEASE_MAIN="$root/main"
   RELEASE_ORIGIN="$root/origin.git"
@@ -408,11 +409,19 @@ release_blobless() { # landed|driver|unavailable|deadline
   git -C "$seed" remote add origin "$RELEASE_ORIGIN"
   printf 'top\nline 2\nline 3\nline 4\nbottom\n' >"$seed/file.txt"
   git -C "$seed" add file.txt
+  if [[ "$row" == *.renameLimit ]]; then
+    # Two edited renames with different basenames need the inexact search.
+    printf 'second start\nalpha context\nbeta context\ngamma context\nsecond end\n' >"$seed/second.txt"
+    git -C "$seed" add second.txt
+  fi
   git -C "$seed" commit -qm base
   git -C "$seed" push -q origin main
   git clone -q --filter=blob:none -c gc.auto=0 -c maintenance.auto=false "$url" "$RELEASE_MAIN"
   git -C "$seed" switch -qc ken-r
   sed '1s/top/item/' "$RELEASE_MAIN/file.txt" >"$seed/file.txt"
+  if [[ "$row" == *.renameLimit ]]; then
+    sed '1s/second start/second item/' "$RELEASE_MAIN/second.txt" >"$seed/second.txt"
+  fi
   git -C "$seed" commit -qam 'item edits the top'
   RELEASE_TIP="$(git -C "$seed" rev-parse HEAD)"
   git -C "$seed" switch -q main
@@ -427,13 +436,21 @@ release_blobless() { # landed|driver|unavailable|deadline
     printf 'item\nline 2\nline 3\nline 4\nnew base\n' >"$seed/file.txt"
     case "$row" in
       landed) want="worktree-branch-deleted: ken-r heads=main" ;;
+      *.renameLimit)
+        printf 'second item\nalpha context\nbeta context\ngamma context\nsecond main end\n' >"$seed/second.txt"
+        for path in file.txt second.txt; do
+          git -C "$seed" mv "$path" "moved-$path"
+        done
+        git -C "$RELEASE_MAIN" config "$row" 1
+        blob_path=moved-file.txt
+        want="worktree-branch-deleted: ken-r heads=main" ;;
       unavailable) want="worktree-branch-kept: ken-r <tip> unread merge-tree heads=ken-r,main" ;;
       deadline) want="worktree-branch-kept: ken-r <tip> unread deadline heads=ken-r,main" ;;
     esac
   fi
   git -C "$seed" commit -qam 'main edits the file'
   git -C "$seed" push -q origin main ken-r
-  blob="$(git -C "$seed" rev-parse HEAD:file.txt)"
+  blob="$(git -C "$seed" rev-parse "HEAD:$blob_path")"
   # The release fetches the already-known tips by URL. Fetch the graph from
   # the promisor remote first so that read does not also bring in the blobs.
   git -C "$RELEASE_MAIN" fetch -q origin
@@ -491,10 +508,14 @@ EOF
     assert_eq "$(if [[ -e "$root/delete-started" ]]; then printf sent; fi)" "" \
       "blobless release: no delete starts after the judgement used up the budget"
   fi
+  if [[ "$row" == *.renameLimit ]]; then
+    assert_eq "$(git --no-lazy-fetch -C "$RELEASE_MAIN" cat-file -t "$blob" 2>/dev/null || true)" blob \
+      "$row: the judgement fetched the blob for inexact rename detection"
+  fi
 }
 
 if git --no-lazy-fetch --version >/dev/null 2>&1; then
-  for blobless_row in landed driver unavailable deadline; do
+  for blobless_row in landed driver unavailable deadline merge.renameLimit diff.renameLimit; do
     release_blobless "$blobless_row"
   done
 else
