@@ -107,6 +107,7 @@ class CanonicalFixture:
     OUTCOMES entry, True, False or an exception, answers one delivery."""
     def __init__(self, home, count=1):
         self.data = projection(home, count)
+        self.settings = {}
         self.collections = self.rereads = 0
         self.deliveries, self.outcomes = [], []
 
@@ -557,6 +558,27 @@ class OwnerAsksContract(unittest.TestCase):
         unlinked = next(row for row in final["rows"] if row["what"] == "Question 39")
         self.assertNotIn("links", unlinked)
 
+    def test_partial_page_names_unread_places_on_each_page(self):
+        self.source.data = data = projection(str(self.home), 40)
+        self.source.settings = {"JARVIS_CONTROL_HOST": "operator@control-host", "JARVIS_REMOTE_HOSTS": "user@px13"}
+        destinations = ["local", "ssh:operator@control-host", "ssh:user@px13"]
+        data["failedDestinations"] = destinations
+        data["readFailures"] = [{"destination": destination, "key": ["mailbox/lane-mail", "refusal", "lock-failed"]}
+                                for destination in destinations]
+        expected_warnings = [f"{destination} · mailbox/lane-mail · refusal lock-failed" for destination in destinations]
+        with redirect_stderr(io.StringIO()):
+            page = self.page()
+            self.assertIsNotNone(page["nextCursor"])
+            while True:
+                self.assertEqual(page.get("unreadPlaces"), ["Jarvis main", "the control computer", "px13"])
+                self.assertEqual(page["unread"], expected_warnings)
+                if page["complete"]:
+                    break
+                page = self.page(cursor=page["nextCursor"], owner=self.new_owner())
+
+        del data["failedDestinations"], data["readFailures"]
+        self.assertNotIn("unreadPlaces", self.page())
+
     def test_first_page_retries_a_partial_collection_inside_the_window(self):
         data = self.source.data
         recovered = copy.deepcopy(data["mailboxes"][0])
@@ -753,6 +775,45 @@ class OwnerAsksContract(unittest.TestCase):
                 self.source.data["mailboxes"][0]["asks"] = []
                 self.assertEqual(self.page()["rows"], [])
                 self.assertEqual(self.owner.read()["deltas"], {})
+
+    def test_active_and_snoozed_rows_show_whose_turn_it_is(self):
+        cases = [
+            ("no answer", None, None, False, "owner"),
+            ("console reply", "console", None, False, "asker"),
+            ("Slack answer on an open task", "slack", None, False, "asker"),
+            ("bare close after answer", "slack", ("closed-without-answer", -10), False, "owner"),
+            ("answer after bare close", "slack", ("closed-without-answer", -30), False, "asker"),
+            ("answer under review", "slack", ("awaiting-answer-review", -10), False, "asker"),
+            ("reserved console approval", "console", None, True, "owner"),
+            ("reserved Slack approval", "slack", None, True, "asker"),
+        ]
+        for name, channel, clarification, reserved, expected in cases:
+            with self.subTest(case=name):
+                self.owner.session.path.unlink(missing_ok=True)
+                self.source.data = mailbox_projection(str(self.home))
+                mailbox, = self.source.data["mailboxes"]
+                ask, = mailbox["asks"]
+                if reserved:
+                    ask.update(reserved=True, options=["yes", "no"])
+                else:
+                    ask.update(ask_type="task", do="Ship the build", evidence="The release URL")
+                if clarification:
+                    cause, seconds = clarification
+                    ask["clarification"] = {"cause": cause, "at": owner_asks.iso(self.now + seconds)}
+                if channel == "slack":
+                    # The Slack relay writes an owner answer using its channel:ts delivery identity.
+                    mailbox["answered"] = [{"ask": ask, "answer": {"text": "Yes", "at": owner_asks.iso(self.now - 20),
+                                                                     "delivery_id": "C0ABC123:1793494780.000100"}}]
+                if channel == "console":
+                    row, = self.page()["rows"]
+                    self.assertEqual(self.act("reply", row, "reply", text="Yes")["kind"], "accepted")
+
+                row, = self.page()["rows"]
+                self.assertEqual(row.get("waitsOn"), expected)
+                until = owner_asks.iso(self.now + 60)
+                self.assertEqual(self.later(row, "later", until=until)["kind"], "accepted")
+                snoozed, = self.page("snoozed")["rows"]
+                self.assertEqual(snoozed.get("waitsOn"), expected)
 
     def test_answered_view_keeps_one_answer_per_ask_newest_first_within_its_bound(self):
         self.source.data = data = mailbox_projection(str(self.home))
@@ -1411,6 +1472,7 @@ class PublicOwnerAsks(MailWorld):
                         self.assertEqual(page["unread"], ["1 more unread sources"])
                     else:
                         self.assertNotIn("unread", page)
+                    self.assertNotIn("unreadPlaces", page)
                     result, document = self.run_cli("render")
                     self.assertEqual((result.returncode, document.get("activeCount")), (0, 1), result.stderr)
                     self.assertTrue(document["unread"])
@@ -1457,7 +1519,7 @@ class PublicOwnerAsks(MailWorld):
         self.mail(self.home, "ask", "Complete the task.", "--to", "owner", "--ask-type", "task",
                   "--do", action, "--evidence", evidence)
         result, page = self.run_cli()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertLessEqual(len(result.stdout.encode()), 16 * 1024)
         row, = page["rows"]
         self.assertEqual((row["askType"], row["what"], row["link"]), ("task", expected, None))
