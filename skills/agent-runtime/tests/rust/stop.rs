@@ -272,3 +272,27 @@ fn a_turn_opened_after_a_recorded_failure_leaves_no_stop() {
         );
     }
 }
+
+#[test]
+fn a_codex_turn_can_end_without_leaving_a_controller_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("rollout.jsonl");
+    let started = r#"{"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"#;
+    for event in ["task_complete", "turn_aborted"] {
+        let ended = serde_json::json!({"timestamp": "2026-01-01T00:00:01Z", "type": "event_msg", "payload": {"type": event, "turn_id": "t1"}});
+        std::fs::write(&file, format!("{started}\n{ended}\n")).unwrap();
+        assert_eq!(
+            session::last_turn_end(Harness::Codex, &file),
+            Reading::Live(Some(session::TurnEnd {
+                at: Some(1_767_225_601),
+                failure: None
+            })),
+            "{event}",
+        );
+        assert_eq!(
+            session::last_failure(Harness::Codex, &file),
+            Reading::Live(None),
+            "{event}"
+        );
+    }
+}

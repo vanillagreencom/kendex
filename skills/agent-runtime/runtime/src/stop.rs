@@ -38,9 +38,9 @@ pub enum Kind {
     Exited,
 }
 
-/// Each harness's words for a failed turn and the kind each names. A
-/// Claude or Pi word absent here names no stop: the turn ended for a reason
-/// the overseer reads from its idle line.
+/// Each harness's words for a failed turn and the kind each names.
+/// Leave Codex's `cyber_policy` out of the lane's provider recovery table
+/// so the idle line reports the refusal for the overseer to act on.
 ///
 /// - Claude Code's StopFailure `error`: `server_error` for a 529, a broken
 ///   stream and a dropped connection alike, and `billing_error` for "Credit

@@ -1049,19 +1049,31 @@ pub struct Failure {
     pub at: Option<u64>,
 }
 
-/// How the last turn in a Codex rollout or a Copilot `events.jsonl` ended:
-/// `Live(Some)` on a failure, `Live(None)` for a turn that ended otherwise,
-/// is still running or never began. `file` names a Copilot session by any
-/// file in its directory, as [`user_texts_after`] takes it. This watch
-/// reader supports Codex and Copilot only. Succession also reads scoped
-/// Claude Code and Pi failure evidence through [`brief_progress`].
+/// The last turn's terminal row, with its epoch second if recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnEnd {
+    pub at: Option<u64>,
+    pub failure: Option<Failure>,
+}
+
+/// The failure of the latest turn, if it ended on one. The controller
+/// treats other endings and an open turn alike.
+pub fn last_failure(harness: Harness, file: &Path) -> Reading<Option<Failure>> {
+    last_turn_end(harness, file).map(|end| end.and_then(|end| end.failure))
+}
+
+/// How the last turn in a Codex rollout or a Copilot `events.jsonl` ended.
+/// `Live(None)` means no terminal row for the latest turn. `file` names a
+/// Copilot session by any file in its directory, as [`user_texts_after`] takes
+/// it. Succession reads scoped failure evidence through [`brief_progress`].
 ///
-/// - Codex: an `event_msg` `task_complete` whose `error` carries
-///   `codex_error_info` and `message`; a `task_started` opens the next turn.
+/// - Codex: an `event_msg` `task_complete` or `turn_aborted` closes the turn.
+///   The optional `task_complete` error carries `codex_error_info` and
+///   `message`. A `task_started` opens the next turn.
 /// - Copilot CLI: a `session.error` with `errorType`, `statusCode` and
 ///   `message`, written after the failed turn's `assistant.turn_end`; a
 ///   `user.message` opens the next turn.
-pub fn last_failure(harness: Harness, file: &Path) -> Reading<Option<Failure>> {
+pub fn last_turn_end(harness: Harness, file: &Path) -> Reading<Option<TurnEnd>> {
     let (rows_file, marks): (PathBuf, &[&str]) = match harness {
         Harness::Codex => (
             file.to_path_buf(),
@@ -1108,8 +1120,17 @@ pub fn last_failure(harness: Harness, file: &Path) -> Reading<Option<Failure>> {
             continue;
         }
         match turn_lifecycle(harness, &row) {
-            Some(TurnLifecycle::Completed(failure)) => last = failure,
-            Some(TurnLifecycle::Started | TurnLifecycle::Aborted) => last = None,
+            Some(TurnLifecycle::Completed(failure)) => {
+                let at = failure.as_ref().map_or_else(|| row_epoch(&row), |f| f.at);
+                last = Some(TurnEnd { at, failure });
+            }
+            Some(TurnLifecycle::Aborted) => {
+                last = Some(TurnEnd {
+                    at: row_epoch(&row),
+                    failure: None,
+                });
+            }
+            Some(TurnLifecycle::Started) => last = None,
             Some(TurnLifecycle::Retrying) | None => {}
         }
     }
@@ -1136,11 +1157,15 @@ enum TurnLifecycle {
     Retrying,
 }
 
+fn row_epoch(row: &Value) -> Option<u64> {
+    row.get("timestamp")
+        .and_then(Value::as_str)
+        .and_then(|stamp| stamp.parse::<jiff::Timestamp>().ok())
+        .and_then(|stamp| u64::try_from(stamp.as_second()).ok())
+}
+
 fn turn_lifecycle(harness: Harness, row: &Value) -> Option<TurnLifecycle> {
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
-    let at = text(row.get("timestamp"))
-        .and_then(|stamp| stamp.parse::<jiff::Timestamp>().ok())
-        .and_then(|stamp| u64::try_from(stamp.as_second()).ok());
     match harness {
         Harness::Codex => {
             if row.get("type")?.as_str()? != "event_msg" {
@@ -1160,7 +1185,7 @@ fn turn_lifecycle(harness: Harness, row: &Value) -> Option<TurnLifecycle> {
                             error: codex_error_word(e.get("codex_error_info")),
                             status: None,
                             message: text(e.get("message")).unwrap_or_default(),
-                            at,
+                            at: row_epoch(row),
                         }),
                 )),
                 _ => None,
@@ -1177,7 +1202,7 @@ fn turn_lifecycle(harness: Harness, row: &Value) -> Option<TurnLifecycle> {
                         .and_then(Value::as_u64)
                         .and_then(|code| u16::try_from(code).ok()),
                     message: text(data.get("message")).unwrap_or_default(),
-                    at,
+                    at: row_epoch(row),
                 })))
             }
             _ => None,
@@ -1201,7 +1226,7 @@ fn turn_lifecycle(harness: Harness, row: &Value) -> Option<TurnLifecycle> {
                         error: Some(error.to_owned()),
                         message,
                         status: None,
-                        at,
+                        at: row_epoch(row),
                     })))
                 }
                 "error" => Some(TurnLifecycle::Retrying),
@@ -1215,7 +1240,7 @@ fn turn_lifecycle(harness: Harness, row: &Value) -> Option<TurnLifecycle> {
                 error: text(row.get("error")),
                 message: content_text(row.pointer("/message/content"), "text"),
                 status: None,
-                at,
+                at: row_epoch(row),
             }))
         }),
     }

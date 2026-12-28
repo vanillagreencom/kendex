@@ -1098,7 +1098,7 @@ fn read_lane<'a>(
         account_room,
     };
     let mut pane_idle = false;
-    let state = match local_liveness {
+    let mut state = match local_liveness {
         Some(Reading::Gone) => LaneState::Exited,
         Some(Reading::Unreadable { cause }) => LaneState::Unreadable {
             cause: cause.to_owned(),
@@ -1119,10 +1119,22 @@ fn read_lane<'a>(
     }
     // A held Stop writes PreToolUse or keeps the existing UserPromptSubmit.
     // A live composer can admit a landing wake while the row reads working.
-    let restack_idle = pane_idle
+    let mut restack_idle = pane_idle
         && state == LaneState::Working
         && harness == Some(Harness::Codex)
         && matches!(current_rows, Some(Reading::Live(row)) if matches!(row.event.as_deref(), Some("PreToolUse" | "UserPromptSubmit")));
+    if restack_idle
+        && hosted::host_of(lane) == "local"
+        && let Some(Reading::Live(row)) = current_rows
+        && let Some(at) = row.at
+        && let Some(end) = codex_turn_end(lane, at)
+    {
+        state = LaneState::Idle {
+            capacity: false,
+            cause: end.failure.and_then(|failure| failure.error),
+        };
+        restack_idle = false;
+    }
     Observed {
         lane,
         continuation_lane: None,
@@ -1135,6 +1147,21 @@ fn read_lane<'a>(
         restack_idle,
         state,
     }
+}
+
+fn codex_turn_end(lane: &Lane, hook_at: u64) -> Option<session::TurnEnd> {
+    let id = lane.session_id.as_deref().filter(|id| !id.is_empty())?;
+    let cwd = Path::new(lane.mail_root.as_deref()?);
+    let home = lane_session_home(lane, Harness::Codex)?;
+    let Reading::Live(file) = agent_runtime::effects::fixed_id_file(Harness::Codex, &home, cwd, id)
+    else {
+        return None;
+    };
+    let Reading::Live(Some(end)) = session::last_turn_end(Harness::Codex, &file) else {
+        return None;
+    };
+    // The next prompt hook can land before Codex records the next turn.
+    end.at.filter(|at| *at >= hook_at).map(|_| end)
 }
 
 fn lane_rows_file(root: &str, item: &str) -> PathBuf {
@@ -3874,13 +3901,7 @@ fn moved_start_brief(lane: &Lane, harness: Harness) -> Result<String, String> {
             .ok_or_else(|| "pi-session-dir-invalid".to_owned())?;
         Operation::pi_resume_file(dir, cwd, id).map(|record| record.path)
     } else {
-        let home = lane
-            .home
-            .as_deref()
-            .or(lane.account.as_deref())
-            .map(PathBuf::from)
-            .or_else(|| agent_runtime::effects::default_home(from))
-            .ok_or_else(|| "home-unrecorded".to_owned())?;
+        let home = lane_session_home(lane, from).ok_or_else(|| "home-unrecorded".to_owned())?;
         agent_runtime::effects::fixed_id_file(from, &home, cwd, id)
     };
     let transcript = match file {
@@ -3898,6 +3919,14 @@ fn moved_start_brief(lane: &Lane, harness: Harness) -> Result<String, String> {
         from.name(),
         transcript.display()
     ))
+}
+
+fn lane_session_home(lane: &Lane, harness: Harness) -> Option<PathBuf> {
+    lane.home
+        .as_deref()
+        .or(lane.account.as_deref())
+        .map(PathBuf::from)
+        .or_else(|| agent_runtime::effects::default_home(harness))
 }
 
 /// The detached wrapper applies the optional close before the replacement.
