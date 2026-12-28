@@ -155,7 +155,7 @@ function registerTools(pi: ExtensionAPI): void {
 		renderShell: "self",
 		name: "view_image",
 		label: "View Image",
-		description: "Inspect a local image file by returning image content to the model. Relative paths resolve against ctx.cwd; a leading @ is accepted.",
+		description: "Inspect a local image file by returning image content to the model. Relative paths start in the workspace.",
 		promptSnippet: "Inspect local image files by path.",
 		promptGuidelines: ["Use view_image when you need to inspect a local image file; pass the path in the path argument."],
 		parameters: viewImageToolSchema,

@@ -31,6 +31,8 @@ source = "kendex"
 
 The extension enables tools for the configured providers and available credentials. The agent sends a search or fetch request. The chosen provider returns results, which the extension saves with the session. The tool returns a preview and a content identifier. The agent can use that identifier to read the saved text.
 
+The fetch and research tools preserve a leading `@` on Pi 1.11 and later. Use `./@docs/report.pdf` to name the literal file on any supported Pi version.
+
 ## Memory and disk use
 
 - Fetched text is written to `~/.pi/agent/kendex/sessions/<session>/pi-web-tools/content/`, one file per content id. The session record and the tool details carry the id, title, URL, length and the id of the session that stored the text, not the text. A forked session reads its parent's ids from the parent's directory.

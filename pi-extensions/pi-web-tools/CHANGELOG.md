@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 4.3.3
+
+- On Pi 1.11 and later, local fetch and research paths use the file named by a path that starts with `@`. Older Pi versions still treat the first `@` as a file completion prefix.
+
 ### 4.3.2
 
 - Exa tools accept the `EXA_API_KEY` line in `KENDEX_KEY_FILE` with an `export` prefix, single or double quotes around the key, or trailing whitespace.

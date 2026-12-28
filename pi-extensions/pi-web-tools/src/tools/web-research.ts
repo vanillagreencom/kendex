@@ -2,6 +2,7 @@ import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { withFileMutationQueue, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
+import { piFilePath } from "../pi-file-path.js";
 import { ExaClient, type ExaDeepType, type NormalizedExaResponse } from "../providers/exa.js";
 import type { WebToolsSettings } from "../settings.js";
 import { accent, emptyComponent, errorSummary, firstText, muted, providerLabel, successSummary, textComponent, tree, webCallText } from "../utils/render.js";
@@ -54,9 +55,9 @@ const researchModeDefaults: Record<ResearchMode, ResearchModeDefaults> = {
 // pi-ai types it as a pi-schema Schema since 1.5, which TypeBox's Static reads as unknown.
 export const webResearchSchema = Type.Object({
 	query: Type.Optional(Type.String({ description: "Research question to investigate with Exa Deep Search." })),
-	queryFile: Type.Optional(Type.String({ description: "Path to a file containing the research question. Relative paths resolve against ctx.cwd; leading @ is stripped." })),
-	contextFiles: Type.Optional(Type.Array(Type.String({ description: "Context files to append to the system prompt. Relative paths resolve against ctx.cwd; leading @ is stripped." }))),
-	contextGlob: Type.Optional(Type.String({ description: "Simple bounded glob for context files, e.g. tmp/plans/research/ISSUE/context-*.md." })),
+	queryFile: Type.Optional(Type.String({ description: "Path to the file containing the question, relative to the workspace or absolute. A leading @ follows Pi's file tool convention." })),
+	contextFiles: Type.Optional(Type.Array(Type.String({ description: "Paths to context files appended to the system prompt, relative to the workspace or absolute. A leading @ follows Pi's file tool convention." }))),
+	contextGlob: Type.Optional(Type.String({ description: "Workspace-relative or absolute context file pattern with one wildcard in the filename, such as notes/context-*.md. A leading @ follows Pi's file tool convention." })),
 	researchMode: Type.Optional(Type.Unsafe<ResearchMode>({ type: "string", enum: researchModes })),
 	type: Type.Optional(Type.Unsafe<(typeof deepTypes)[number]>({ type: "string", enum: deepTypes })),
 	systemPrompt: Type.Optional(Type.String()),
@@ -74,7 +75,7 @@ export const webResearchSchema = Type.Object({
 	startPublishedDate: Type.Optional(Type.String()),
 	endPublishedDate: Type.Optional(Type.String()),
 	outputSchema: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-	outputPath: Type.Optional(Type.String({ description: "Optional path for the findings report. Relative paths resolve against ctx.cwd; leading @ is stripped." })),
+	outputPath: Type.Optional(Type.String({ description: "Findings report path, relative to the workspace or absolute. A leading @ follows Pi's file tool convention." })),
 	reportTitle: Type.Optional(Type.String()),
 	reportFormat: Type.Optional(Type.Unsafe<(typeof reportFormats)[number]>({ type: "string", enum: reportFormats })),
 	rawOutputPath: Type.Optional(Type.String({ description: "Optional explicit path for raw Exa JSON metadata. Defaults to findings.raw.json next to outputPath for findings and markdown reports; json reports write none." })),
@@ -82,27 +83,26 @@ export const webResearchSchema = Type.Object({
 
 export type WebResearchInput = Static<typeof webResearchSchema>;
 
-function cleanPath(path: string): string {
-	return path.startsWith("@") ? path.slice(1) : path;
+function resolvePath(cwd: string, path: string): string {
+	return isAbsolute(path) ? path : resolve(cwd, path);
 }
 
 export function resolveOutputPath(cwd: string, rawPath: string): string {
-	const cleaned = cleanPath(rawPath.trim());
-	return isAbsolute(cleaned) ? cleaned : resolve(cwd, cleaned);
+	return resolvePath(cwd, piFilePath(rawPath.trim()));
 }
 
 export const MAX_CONTEXT_FILES = 25;
 
 export async function expandSimpleGlob(cwd: string, rawGlob: string, limit = MAX_CONTEXT_FILES): Promise<string[]> {
-	const cleaned = cleanPath(rawGlob.trim());
-	if (!cleaned.includes("*")) return [resolveOutputPath(cwd, cleaned)];
+	const cleaned = piFilePath(rawGlob.trim());
+	if (!cleaned.includes("*")) return [resolvePath(cwd, cleaned)];
 	const normalized = cleaned.replace(/\\/g, "/");
 	const slash = normalized.lastIndexOf("/");
 	const dirPart = slash >= 0 ? normalized.slice(0, slash) : ".";
 	const basePattern = slash >= 0 ? normalized.slice(slash + 1) : normalized;
 	if (basePattern.split("*").length > 2) throw new Error(`contextGlob supports one '*' wildcard in the file name: ${rawGlob}`);
 	const [prefix, suffix] = basePattern.split("*") as [string, string];
-	const dir = resolveOutputPath(cwd, dirPart);
+	const dir = resolvePath(cwd, dirPart);
 	const entries = await readdir(dir, { withFileTypes: true });
 	const matches = entries
 		.filter((entry) => entry.isFile() && entry.name.startsWith(prefix) && entry.name.endsWith(suffix))

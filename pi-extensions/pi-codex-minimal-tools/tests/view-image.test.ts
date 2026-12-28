@@ -6,7 +6,7 @@ import { validateImagePath } from "../src/tools/view-image.js";
 import { world } from "./helpers/world.js";
 
 for (const row of [
-	{ name: "at prefix", kind: "image", path: "@image.png", workspaceOnly: false, detail: "high" },
+	{ name: "explicit literal path", kind: "image", path: "./@image.png", workspaceOnly: false, detail: "high" },
 	{ name: "directory", kind: "directory", path: "dir", workspaceOnly: false, code: "IMAGE_DIRECTORY" },
 	{ name: "non-image", kind: "text", path: "notes.txt", workspaceOnly: false, code: "IMAGE_TYPE" },
 	{ name: "relative escape", kind: "outside", path: "../secret.png", workspaceOnly: true, code: "IMAGE_PATH_OUTSIDE" },
@@ -20,7 +20,7 @@ for (const row of [
 		const outside = join(root, "secret.png");
 		if (row.kind === "directory") mkdirSync(join(cwd, "dir"));
 		else if (row.kind === "text") writeFileSync(join(cwd, "notes.txt"), "hello");
-		else if (row.kind === "image") writeFileSync(join(cwd, "image.png"), bytes);
+		else if (row.kind === "image") writeFileSync(join(cwd, "@image.png"), bytes);
 		else {
 			writeFileSync(outside, bytes);
 			if (row.kind === "symlink") symlinkSync(outside, join(cwd, "linked.png"));
@@ -31,9 +31,9 @@ for (const row of [
 		else {
 			const result = await validate();
 			assert.equal(result.mimeType, "image/png");
-			assert.equal(result.absolutePath, row.kind === "outside" ? outside : join(cwd, "image.png"));
+			assert.equal(result.absolutePath, row.kind === "outside" ? outside : join(cwd, "@image.png"));
 			if (row.kind === "image") {
-				assert.equal(result.displayPath, "image.png");
+				assert.equal(result.displayPath, "./@image.png");
 				assert.equal(result.detail, "high");
 			}
 		}
