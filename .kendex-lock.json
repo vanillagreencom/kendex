@@ -4220,12 +4220,12 @@
     "hook:reviewer-stop-check:claude": {
       "installation": "dd257f5eac807cc5",
       "sourceRepo": ".",
-      "sourceHash": "e17b5f226582405ccb9738bd1708a0265d827ea5e66fd5155b73d28cb6d5ac3a",
+      "sourceHash": "228908b58c6ca58dc4f243153a16988211790a8d297ca893bd1001cc9ad2ae2a",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "3c13d795ecf4d495e19fc4f26212b8ced7d8e50536ffb5d0b00a34568adbfda2",
+      "renderedHash": "81590f5975bbdb6f0f248f86607312ac7cc4ef5e729045349ef558b18f7cb015",
       "enabled": true,
       "emitted": {
         "kind": "hook",
@@ -4244,12 +4244,12 @@
     "hook:reviewer-stop-check:codex": {
       "installation": "a2e5fc8366f5e2fc",
       "sourceRepo": ".",
-      "sourceHash": "e17b5f226582405ccb9738bd1708a0265d827ea5e66fd5155b73d28cb6d5ac3a",
+      "sourceHash": "228908b58c6ca58dc4f243153a16988211790a8d297ca893bd1001cc9ad2ae2a",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "3c13d795ecf4d495e19fc4f26212b8ced7d8e50536ffb5d0b00a34568adbfda2",
+      "renderedHash": "81590f5975bbdb6f0f248f86607312ac7cc4ef5e729045349ef558b18f7cb015",
       "enabled": true,
       "emitted": {
         "kind": "hook",
@@ -4268,12 +4268,12 @@
     "hook:reviewer-stop-check:copilot": {
       "installation": "4bd848b8cd5f8053",
       "sourceRepo": ".",
-      "sourceHash": "e17b5f226582405ccb9738bd1708a0265d827ea5e66fd5155b73d28cb6d5ac3a",
+      "sourceHash": "228908b58c6ca58dc4f243153a16988211790a8d297ca893bd1001cc9ad2ae2a",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "3c13d795ecf4d495e19fc4f26212b8ced7d8e50536ffb5d0b00a34568adbfda2",
+      "renderedHash": "81590f5975bbdb6f0f248f86607312ac7cc4ef5e729045349ef558b18f7cb015",
       "enabled": true,
       "emitted": {
         "kind": "hook",
@@ -7507,7 +7507,7 @@
   "sources": {
     "kendex": {
       "repo": "vanillagreencom/kendex",
-      "commit": "45e1c1de3f0b82ad60fb432ede284e02667b6b11"
+      "commit": "d977995aebaf9628b55c6d8075063a1d038d6d99"
     }
   },
   "claudeProjectDefault": "released"
