@@ -1087,7 +1087,7 @@ Git-hook auto-repair:
   post-rewrite hooks into the MAIN checkout's hooks directory
   ('git rev-parse --git-path hooks'), which covers every worktree and every
   harness. The hook logic lives in an owned helper file,
-  hooks/kendex-worktree-autorepair, rewritten on every install; the three
+  hooks/kendex-worktree-autorepair, replaced when stale or non-executable; the three
   stock hooks get one marked delegating line — an existing shell hook is
   appended to, never overwritten; a non-shell or non-executable (disabled)
   hook is left alone with a warning; the append is idempotent.

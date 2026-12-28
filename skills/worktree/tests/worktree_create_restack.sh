@@ -538,6 +538,7 @@ step() {
     gh-fail) GH_STUB_FAIL=1; export GH_STUB_FAIL ;;
     publish) git -C "$WT" push -q origin "HEAD:refs/heads/$ISSUE" ;;
     config-lock) : >"$MAIN/.git/config.lock" ;;
+    noperm-hooks) chmod u-w "$MAIN/.git/hooks" ;;
     restack) tool create "$ISSUE" --restack ;;
     reuse) tool create "$ISSUE" --reuse ;;
     continue) tool restack continue "$ISSUE" ;;
@@ -974,6 +975,7 @@ skip drops the represented commit and replays the refresh-only commit|merged res
 abort restores the pre-restack branch and clears the record|conflict publish restack|restack abort topic|0|aborted|-|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=pre map=-
 a clean restack authorizes its rewritten head|clean|create topic --restack|0|wt|map:1|engine=none branch=topic head=rebased ahead=1 dirty=- tree=feature.txt:feature,file.txt:orig,main-advanced.txt:advanced,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:head remote=pre map=1
 a clean restack authorizes its rewritten head with the common config locked|clean config-lock|create topic --restack|0|wt|map:1|engine=none branch=topic head=rebased ahead=1 dirty=- tree=feature.txt:feature,file.txt:orig,main-advanced.txt:advanced,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:head remote=pre map=1
+a clean restack reports its map without warning when current hooks are read-only|clean noperm-hooks|create topic --restack|0|wt|map:1|engine=none branch=topic head=rebased ahead=1 dirty=- tree=feature.txt:feature,file.txt:orig,main-advanced.txt:advanced,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:head remote=pre map=1
 a clean restack over a two-commit branch maps every rewritten commit|clean commit-later|create topic --restack|0|wt|map:2x|engine=none branch=topic head=rebased ahead=2 dirty=- tree=feature.txt:feature,file.txt:orig,later.txt:later,main-advanced.txt:advanced,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:head remote=pre map=2x
 a second clean restack rewrites the authorized head and keeps the lease|clean restack advance-main|create topic --restack|0|wt|map:1e|engine=none branch=topic head=rebased ahead=1 dirty=- tree=feature.txt:feature,file.txt:orig,main-advanced-twice.txt:advanced twice,main-advanced.txt:advanced,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:head remote=pre map=1p+1e
 continue on a record whose rebase was aborted by hand is refused|conflict restack raw-abort|restack continue topic|1|-|refusal:no-paused-state|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=remote:origin,branch:topic,expected:-,orig:pre,base:base,pending:true,token:unbound remote=- map=unmapped-head
@@ -1039,6 +1041,10 @@ n=0
 while IFS='|' read -r label fixture command rc out err want_state; do
   [[ -n "$label$fixture$command$rc$out$err$want_state" ]] || continue
   n=$((n + 1))
+  if [[ "$fixture" == *' noperm-hooks' && "$EUID" -eq 0 ]]; then
+    printf '  skip  %s (root bypasses permission bits)\n' "$label"
+    continue
+  fi
   # shellcheck disable=SC2086
   build "row-$n" $fixture
   # The state column's trailing map= carries a hop-shape list, expanded here
@@ -1047,6 +1053,10 @@ while IFS='|' read -r label fixture command rc out err want_state; do
   assert_eq "$(run "$command")" "rc=$rc out=$(out_text "$out") err=$(err_text "$err") $want_state" "$label"
   if [[ "$fixture" == *' config-lock' ]]; then
     assert_eq "$(grep -F -- '.git/config:' "$ROOT/err" || true)" "" "$label emits no common config error"
+  fi
+  if [[ "$fixture" == *' noperm-hooks' ]]; then
+    chmod u+w "$MAIN/.git/hooks"
+    assert_eq "$(grep -F -- "$MAIN/.git/hooks/" "$ROOT/err" || true)" "" "the restack emits no raw hook or helper error"
   fi
   if [[ "${command%% *}" == recover-park ]]; then
     backup_ref="refs/heads/recovery/topic-park-${PRE:0:12}"
