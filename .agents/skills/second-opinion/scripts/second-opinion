@@ -414,9 +414,10 @@ Exit codes:
      non-zero (quota/auth/network), timed out, returned an empty response on
      a zero exit, or ended without a review on a zero exit (a Claude result
      envelope with no result text or flagged is_error). No external verdict;
-     whatever partial output existed is kept as <output>.failed.json and the
-     CLI's own error text is echoed on stderr; a Claude result envelope's
-     fields are that text when it has them
+     the wrapper tries to keep partial output in <output>.failed.json and
+     echoes the CLI's error on stderr. A Claude result envelope supplies the
+     cause when present. A Codex stream's final turn.failed message comes
+     before any captured stderr text.
   6  review/audit: the external CLI was KILLED — it died to a signal, named in
      the report and the <output>.failed.json record. Something outside the run
      (a reaper, an operator) took the reviewer away; it did not refuse: retry,
@@ -3317,17 +3318,27 @@ result_envelope_reason() {
 # Codex echoes the prompt on stderr ahead of its own error, so the stderr cause
 # is every ERROR: line above the last 20 lines, then those 20.
 select_cli_failure_cause() {
-  local partial="$1"
+  local partial="$1" stderr_cause
   CLI_FAILURE_CAUSE=""; CLI_FAILURE_CAUSE_SOURCE=""
   if [[ -n "$RESULT_ENVELOPE_CAUSE" ]]; then
     CLI_FAILURE_CAUSE="$RESULT_ENVELOPE_CAUSE"
     CLI_FAILURE_CAUSE_SOURCE="claude result"
-  elif [[ -s "$STDERR_TMP" ]]; then
-    CLI_FAILURE_CAUSE=$(awk '{ line[NR] = $0 } END {
+    return
+  fi
+  if [[ -n "$partial" && $(harness_model "$TARGET_CLI") == codex ]]; then
+    # Codex's --json stream also reports retryable faults as error events.
+    CLI_FAILURE_CAUSE=$(jq -Rnr '
+      [inputs | fromjson? | select(.type? == "turn.failed")] | last | .error.message | strings
+    ' <<<"$partial") || CLI_FAILURE_CAUSE=""
+    [[ -z "$CLI_FAILURE_CAUSE" ]] || CLI_FAILURE_CAUSE_SOURCE="${TARGET_CLI} stdout"
+  fi
+  if [[ -s "$STDERR_TMP" ]]; then
+    stderr_cause=$(awk '{ line[NR] = $0 } END {
       for (i = 1; i <= NR - 20; i++) if (line[i] ~ /^ERROR:/) print line[i]
       for (i = (NR > 20 ? NR - 19 : 1); i <= NR; i++) print line[i] }' "$STDERR_TMP")
-    CLI_FAILURE_CAUSE_SOURCE="${TARGET_CLI} stderr"
-  elif [[ -n "$partial" ]]; then
+    CLI_FAILURE_CAUSE+="${CLI_FAILURE_CAUSE:+$'\n'}$stderr_cause"
+    CLI_FAILURE_CAUSE_SOURCE+="${CLI_FAILURE_CAUSE_SOURCE:+ + }${TARGET_CLI} stderr"
+  elif [[ -z "$CLI_FAILURE_CAUSE" && -n "$partial" ]]; then
     CLI_FAILURE_CAUSE=$(printf '%s\n' "$partial" | tail -20)
     CLI_FAILURE_CAUSE_SOURCE="${TARGET_CLI} stdout"
   fi
@@ -3355,21 +3366,22 @@ preserve_cli_failure_and_fail() {
   local reason="$1"          # human-readable cause (e.g. "exited with code 2")
   local partial="${2:-}"     # captured stdout, may be empty
   local exit_code="${3:-$EXIT_CLI_FAILED}"  # EXIT_CLI_KILLED for a signal death
-  local sidecar cause cause_source verb="failed"
+  local sidecar="" record verb="failed"
   [[ "$exit_code" -ne "$EXIT_CLI_KILLED" ]] || verb="was killed"
   select_cli_failure_cause "$partial"
-  cause="$CLI_FAILURE_CAUSE"; cause_source="$CLI_FAILURE_CAUSE_SOURCE"
-
-  if [[ -n "$OUTPUT_PATH" ]]; then
-    mkdir -p -- "$(path_dir "$OUTPUT_PATH")"
-    sidecar="${OUTPUT_PATH}.failed.json"
-  else
-    artifact_file failed; sidecar="$ARTIFACT_PATH"
+  # A single event can exceed the argv limit, including when it is the cause.
+  if record=$(jq -n --arg target "$TARGET_CLI" --arg reason "$reason" --arg verb "$verb" \
+        --rawfile cause <(printf '%s' "$CLI_FAILURE_CAUSE") --arg cause_source "$CLI_FAILURE_CAUSE_SOURCE" \
+        --rawfile stdout <(printf '%s' "$partial") --argjson attempts "$ATTEMPTS_JSON" \
+    '{error: "external CLI \($verb) before producing a review", target: $target, reason: $reason, cause: $cause, cause_source: $cause_source, partial_stdout: $stdout, attempts: $attempts}'); then
+    if [[ -n "$OUTPUT_PATH" ]]; then
+      mkdir -p -- "$(path_dir "$OUTPUT_PATH")"
+      sidecar="${OUTPUT_PATH}.failed.json"
+    else
+      artifact_file failed; sidecar="$ARTIFACT_PATH"
+    fi
+    sidecar=$(store_record "$sidecar" "$record")
   fi
-  sidecar=$(store_record "$sidecar" "$(jq -n --arg target "$TARGET_CLI" --arg reason "$reason" \
-        --arg verb "$verb" --arg cause "$cause" --arg cause_source "$cause_source" --arg stdout "$partial" \
-        --argjson attempts "$ATTEMPTS_JSON" \
-    '{error: "external CLI \($verb) before producing a review", target: $target, reason: $reason, cause: $cause, cause_source: $cause_source, partial_stdout: $stdout, attempts: $attempts}')")
 
   jq -n --arg target "$TARGET_CLI" --arg reason "$reason" --arg sidecar "$sidecar" \
     '{error: "\($target) \($reason) — refusing to write a review artifact", response: $sidecar}' >&2

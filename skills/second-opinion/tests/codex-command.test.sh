@@ -185,6 +185,73 @@ chmod +x "$ROW/bin/codex"
 result=$(run review)
 got=$(jq -r --arg rc "${result%% *}" '"\($rc) attempts=\([.attempts[].cause] | join(",")) error=\(.cause | split("\n") | map(select(startswith("ERROR:"))) | tojson)"' "$ROW/out/out.json.failed.json")
 assert_eq "$got" "$LIMIT_WANT" "a codex usage-limit refusal at exit 1 records quota and keeps its ERROR line"
+
+for row in large-event final-turn-error record-build-failure; do
+  build "$row" current:none models:codex
+  W_ENV+=("TMPDIR=$ROW")
+  cat >"$ROW/bin/codex" <<'SH'
+#!/usr/bin/env bash
+root=${0%/bin/codex}
+cat >/dev/null
+cat "$root/events"
+cat "$root/log" >&2
+exit 1
+SH
+  chmod +x "$ROW/bin/codex"
+  : >"$ROW/events"
+  : >"$ROW/log"
+  terminal='The provider refused the review.'
+  connection='ERROR: connection closed, retrying'
+  case "$row" in
+    large-event)
+      # Write at least one whole event larger than Linux allows in a single argument.
+      printf '{"type":"error","message":"%0131073d"}\n' 0 >"$ROW/events"
+      ;;
+    final-turn-error)
+      printf '%s\n' '{"type":"thread.started","thread_id":"review"}' \
+        '{"type":"turn.failed","error":{"message":"Earlier turn failed."}}' \
+        '{"type":"turn.failed","error":{"message":"The provider refused the review."}}' \
+        '{"type":"error","message":"Retrying connection."}' >"$ROW/events"
+      printf '%s\n' "$connection" >"$ROW/log"
+      ;;
+    record-build-failure)
+      printf '%s\n' "$connection" >"$ROW/log"
+      W_ENV+=("SO_TEST_REAL_JQ=$(type -P jq)")
+      cat >"$ROW/bin/jq" <<'SH'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  case "$arg" in *'partial_stdout:'*) exit 7 ;; esac
+done
+exec "$SO_TEST_REAL_JQ" "$@"
+SH
+      chmod +x "$ROW/bin/jq"
+      ;;
+  esac
+  result=$(run review)
+  assert_eq "${result%% *}" rc=5 "$row exit"
+  record="$ROW/out/out.json.failed.json"
+  case "$row" in
+    large-event)
+      got=$(jq -r --rawfile events "$ROW/events" '
+        ($events | rtrimstr("\n")) as $event
+        | ($event | length) > 131072 and .partial_stdout == $event and .cause == $event
+      ' "$record") || got=invalid-record
+      assert_eq "$got" true "$row preserves the entire event as both output and fallback cause"
+      ;;
+    final-turn-error)
+      assert_eq "$(jq -r '.cause' "$record")" "$terminal"$'\n'"$connection" "$row gives the last turn failure first"
+      assert_eq "$(jq -r '.cause_source' "$record")" 'codex stdout + codex stderr' "$row names both sources"
+      assert_eq "$(grep -Fxc -- "$terminal" "$ROW/stderr")" 1 "$row shows the terminal error"
+      ;;
+    record-build-failure)
+      got=$(sed -n '/^{ *$/,/^}$/p' "$ROW/stderr" | jq -r 'has("response") and .response == ""')
+      assert_eq "$got" true "$row reports an empty response path"
+      assert_eq "$(test -e "$record" && printf present || printf absent)" absent "$row leaves no record"
+      assert_eq "$(grep -Fxc -- "$connection" "$ROW/stderr")" 1 "$row still shows the cause"
+      ;;
+  esac
+done
+
 while IFS='|' read -r row model cli_model room_model want_cli want_room; do
   build "$row" current:none models:my-model bin:codex
   printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" >"%s/room-argv"\n' "$ROW" >"$ROW/bin/check-room"
