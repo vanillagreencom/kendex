@@ -591,6 +591,12 @@ impl UserSettings {
                 .map_err(|e| failed(&file, e))?;
         }
         let mut binds = vec![(resolved, directory_id)];
+        if view.linked_directory.is_some() {
+            // The lane also reads through the folder link, which can later
+            // point past the cover. The file link stays off the list: one
+            // replaced target would then give two events.
+            binds.push((directory.to_path_buf(), directory_id));
+        }
         // The watch reads host paths. A seat alias shares the identity of
         // its original, and its destination may exist only inside the lane.
         if let Some(target) = &view.target
@@ -5376,6 +5382,21 @@ exec bash {} auth-check 2>&1
                             false,
                         );
                     } else {
+                        if user_dir.is_symlink() {
+                            let point = |target: &Path| {
+                                std::fs::remove_file(user_dir).unwrap();
+                                std::os::unix::fs::symlink(target, user_dir).unwrap();
+                            };
+                            check_lapse(
+                                item,
+                                &settings,
+                                settings_binds(&views, &user_binds),
+                                user_dir,
+                                &|| point(&external),
+                                false,
+                            );
+                            point(&linked_dir);
+                        }
                         rotate();
                     }
                     if !absent {
