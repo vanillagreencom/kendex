@@ -5427,9 +5427,7 @@ exec bash {} auth-check 2>&1
                     reads,
                     "{shown}"
                 );
-                if !linked_file || waits {
-                    assert_eq!(destinations, expected, "{row} from {cwd:?}");
-                }
+                assert_eq!(destinations, expected, "{row} from {cwd:?}");
                 let answer = stdout
                     .lines()
                     .filter_map(|line| serde_json::from_str::<Value>(line).ok())
