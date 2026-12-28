@@ -3,9 +3,9 @@
 # name: reviewer-stop-check
 # event: SubagentStop
 # matcher:
-# description: Blocks a reviewer subagent's stop once when it leaves no readable review artifact or leaves files behind in the worktree it reviewed. The worktree is the one the artifact path in the subagent's transcript names (`<worktree>/tmp/review-<agent>-*.json`, the newest mention), the transcript being the payload's `agent_transcript_path` where the payload carries that key (Claude Code and Codex, whose `transcript_path` is the parent session's), a null one refused, and its `transcript_path` where it does not. The review contract is the artifact, not its mention: a transcript naming no artifact path, or naming one that does not exist or does not parse as JSON, blocks. Directory aliases use physical paths, and a deleted path keeps its name under its nearest surviving physical directory. A tracked dirty path blocks only when the subagent's own transcript records a successful mutation of that path or a descendant of a tracked submodule: a Claude Code Write, Edit, MultiEdit or NotebookEdit with a matching tool result that is not an error, or a completed Codex FileChange event. A file or index change time cannot identify the agent that made a tracked edit. Shell commands provide no per-path actor evidence. Copilot supplies no subagent transcript, so its tracked dirty paths do not block. Untracked paths retain the start-time check: their ctime, or their nearest existing directory's ctime if deleted, is not before the first launch record's timestamp (Codex session_meta or Claude Code's prompt); a quoted untracked path or unreadable time counts, and every untracked path counts where the start is unknown. The required review artifact is retained, including on refusal. An agent_type not starting with `reviewer-` passes, as does `stop_hook_active` true; a block is recorded per agent_id under `<git common dir>/kendex/lane-data/reviewer-stop/` so a later stop of the same subagent passes. On Copilot it runs at subagentStop, whose payload on Copilot CLI 1.0.91 names the custom agent as `agentType` and the subagent's own session as `agentId`, carries no `stop_hook_active`, which the per-agent record stands in for: there a refusal once the agent id is read is recorded under that marker wherever the hook finds and can write a git common dir, so the same subagent's next stop passes as Claude Code's continued stop does at the flag. It names the lead's transcript, so the artifact path is read from the subagent's reply, the payload's `response`, and the block is `decision: block` on stdout at exit 0, built without jq so a missing jq still holds the subagent, the answer Copilot takes, where exit 2 lets the subagent finish. Not run on pi: Pi 1.0.0's extension `types.ts` has no subagent event. Not run on gemini: it has no SubagentStop event. Not run on antigravity: it has no SubagentStop event.
+# description: Blocks a reviewer subagent's stop once when it leaves no readable review artifact or leaves files behind in the worktree it reviewed. The worktree is the one the artifact path in the subagent's transcript names (`<worktree>/tmp/review-<agent>-*.json`, the newest mention), the transcript being the payload's `agent_transcript_path` where the payload carries that key (Claude Code and Codex, whose `transcript_path` is the parent session's), a null one refused, and its `transcript_path` where it does not. The review contract is the artifact, not its mention: a transcript naming no artifact path, or naming one that does not exist or does not parse as JSON, blocks. Directory aliases use physical paths, and a deleted path keeps its name under its nearest surviving physical directory. A tracked dirty path blocks only when the subagent's own transcript records a successful mutation of that path or a descendant of a tracked submodule: a Claude Code Write, Edit, MultiEdit or NotebookEdit with a matching tool result that is not an error, or a completed Codex FileChange event. A file or index change time cannot identify the agent that made a tracked edit. Shell commands provide no per-path actor evidence. Copilot supplies no subagent transcript, so its tracked dirty paths do not block. Untracked paths retain the start-time check: their ctime, or their nearest existing directory's ctime if deleted, is not before the first launch record's timestamp (Codex session_meta or Claude Code's prompt); a quoted untracked path or unreadable time counts, and every untracked path counts where the start is unknown. The required review artifact is retained, including on refusal. An agent_type not starting with `reviewer-` passes, as does `stop_hook_active` true; a block is recorded per agent_id under `<git common dir>/kendex/lane-data/reviewer-stop/` or, if the marker cannot be created there, under the checkout's `tmp/reviewer-stop/`, so a later stop of the same subagent passes. On Copilot it runs at subagentStop, whose payload on Copilot CLI 1.0.91 names the custom agent as `agentType` and the subagent's own session as `agentId`, carries no `stop_hook_active`, which the per-agent record stands in for: there a refusal once the agent id is read is recorded under that marker in the git common dir or the checkout's fallback, so the same subagent's next stop passes as Claude Code's continued stop does at the flag. It names the lead's transcript, so the artifact path is read from the subagent's reply, the payload's `response`, and the block is `decision: block` on stdout at exit 0, built without jq so a missing jq still holds the subagent, the answer Copilot takes, where exit 2 lets the subagent finish. Not run on pi: Pi 1.0.0's extension `types.ts` has no subagent event. Not run on gemini: it has no SubagentStop event. Not run on antigravity: it has no SubagentStop event.
 # summary: Stops a reviewer agent from finishing while the worktree it reviewed still holds files it left behind.
-# safety: Reads the payload, the transcript or on Copilot the subagent's reply, the review artifact, git status, successful mutation records and untracked paths' change times; the only write is the per-agent marker under the reviewed repository's git common dir. A refusal keeps the required report, asks the reviewer to remove only disposable probes and report its tracked edits, and keeps other agents' edits. jq is required to read the payload; a payload, transcript or git that cannot be read is refused, never passed, and so is an `agent_id` that is not a string of ASCII letters, digits, `_` and `-`, the alphabet the harness names subagents in; it is judged in jq where the payload holds it, so a NUL, a `/`, a newline, `.` or `..` never reaches the marker path, whatever encoding the read passes through. Every refusal opens with `reviewer-stop-check: <key>=<value>`; what a command this hook runs writes is captured at the site and replayed under that line, so nothing precedes the key.
+# safety: Reads the payload, the transcript or on Copilot the subagent's reply, the review artifact, git status, successful mutation records and untracked paths' change times; the only write is the per-agent marker under `<git common dir>/kendex/lane-data/reviewer-stop/` or, if the marker cannot be created there, under the checkout's `tmp/reviewer-stop/`. A refusal keeps the required report, asks the reviewer to remove only disposable probes and report its tracked edits, and keeps other agents' edits. jq is required to read the payload; a payload, transcript or git that cannot be read is refused, never passed, and so is an `agent_id` that is not a string of ASCII letters, digits, `_` and `-`, the alphabet the harness names subagents in; it is judged in jq where the payload holds it, so a NUL, a `/`, a newline, `.` or `..` never reaches the marker path, whatever encoding the read passes through. Every refusal opens with `reviewer-stop-check: <key>=<value>`; what a command this hook runs writes is captured at the site and replayed under that line, so nothing precedes the key.
 # timeout: 30
 # harnesses: [claude, codex, copilot, opencode, cursor]
 # ---
@@ -146,30 +146,36 @@ git_failed() { # SUBCOMMAND OUTPUT — an unreadable answer is never a clean one
 # that routing off before it can refuse.
 MARKER_REPO=.
 record_and_block() { # KEY VALUE [DETAIL]
+  local common_dir checkout marker_dir marker error common_error place
   MARK_EVERY_REFUSAL=0
-  COMMON_DIR=$(git -C "$MARKER_REPO" rev-parse --git-common-dir 2>&1) ||
-    git_failed 'rev-parse --git-common-dir' "$COMMON_DIR"
-  case "$COMMON_DIR" in
+  common_dir=$(git -C "$MARKER_REPO" rev-parse --git-common-dir 2>&1) ||
+    git_failed 'rev-parse --git-common-dir' "$common_dir"
+  case "$common_dir" in
     /*) ;;
-    *) COMMON_DIR="$MARKER_REPO/$COMMON_DIR" ;;
+    *) common_dir="$MARKER_REPO/$common_dir" ;;
   esac
-  MARKER_DIR="$COMMON_DIR/kendex/lane-data/reviewer-stop"
-  MARKER="$MARKER_DIR/$AGENT_ID"
-  if [ -e "$MARKER" ]; then
-    exit 0
-  fi
-  if ! MARKER_ERR=$(mkdir -p -- "$MARKER_DIR" 2>&1); then
-    refuse marker "$MARKER" "$MARKER_ERR"
-  fi
-  # The marker carries no data. A directory can be claimed exclusively
-  # without opening the name another stop has already put there.
-  if ! MARKER_ERR=$(mkdir -- "$MARKER" 2>&1); then
-    if [ -d "$MARKER" ] && [ ! -L "$MARKER" ]; then
+  # Prefer the shared marker so one review can stop from two worktrees.
+  marker_dir="$common_dir/kendex/lane-data/reviewer-stop"
+  for place in common checkout; do
+    if [ "$place" = checkout ]; then
+      checkout=$(git -C "$MARKER_REPO" rev-parse --show-toplevel 2>&1) ||
+        refuse marker "$marker" "$common_error"$'\n'"$checkout"
+      marker_dir="$checkout/tmp/reviewer-stop"
+    fi
+    marker="$marker_dir/$AGENT_ID"
+    # Claim the empty marker directory exclusively. Another stop may have
+    # created it already or won the race to mkdir.
+    if error=$(mkdir -p -- "$marker_dir" 2>&1) && error=$(mkdir -- "$marker" 2>&1); then
+      refuse "$@"
+    fi
+    if [ -d "$marker" ] && [ ! -L "$marker" ]; then
       exit 0
     fi
-    refuse marker "$MARKER" "$MARKER_ERR"
-  fi
-  refuse "$@"
+    if [ "$place" = checkout ]; then
+      refuse marker "$marker" "$common_error"$'\n'"$error"
+    fi
+    common_error=$error
+  done
 }
 
 # Every external command this hook runs. jq reads the payload, the artifact

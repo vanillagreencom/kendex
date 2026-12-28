@@ -17,6 +17,7 @@
 #
 # HOOK_UNDER_TEST overrides the script the fixture installs.
 set -euo pipefail
+umask 022
 
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
@@ -161,8 +162,26 @@ ROWS
   assert_eq "marker=$marker" "marker=yes" "the block records the subagent's agentId under the reviewed repository"
 }
 
+copilot_fallback_row() {
+  local repo reply
+  WORLD=$(mktemp -d "$TMP_ROOT/fallback.XXXXXX") || { echo 'reviewer-stop-check-copilot: world=mktemp-failed' >&2; exit 1; }
+  LEAD_TRANSCRIPT="$WORLD/session-state/lead-1/events.jsonl"
+  repo="$(new_repo fallback)"
+  reply="$(reply_for "$repo")"
+  printf 'probe\n' >"$repo/probe.sh"
+  chmod a-w "$repo/.git"
+  run_copilot "$repo" reviewer-test sub-fallback "$reply"
+  assert_eq "$(verdict)" "rc=0 decision=block first=reviewer-stop-check: worktree=$repo" \
+    'a dirty worktree with a read-only common dir receives a Copilot block'
+  assert_eq "$(jq '.reason | contains("?? probe.sh")' "$OUT_FILE")" true 'the Copilot block names the untracked file'
+  run_copilot "$repo" reviewer-test sub-fallback "$reply"
+  assert_eq "$(verdict)" 'rc=0 decision=- first=-' 'the next Copilot stop with the same agent id passes'
+  chmod u+w "$repo/.git"
+}
+
 echo "=== reviewer-stop-check on Copilot's subagentStop ==="
 copilot_rows
+copilot_fallback_row
 
 # --- controls ----------------------------------------------------------------
 # The install's answer shape, undone by a line planted in a copy of the hook,

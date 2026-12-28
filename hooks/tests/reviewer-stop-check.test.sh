@@ -26,6 +26,7 @@
 # (a no-op hook, an always-block hook) can be run against these same
 # assertions.
 set -euo pipefail
+umask 022
 export MSYS=winsymlinks:nativestrict
 
 # A suite running from inside a git hook inherits GIT_DIR, GIT_COMMON_DIR,
@@ -160,6 +161,48 @@ assert_not_contains() {
 # shellcheck source=lib/first-line.sh
 . "$TEST_DIR/lib/first-line.sh"
 
+fallback_rows() {
+  local main linked checkout t payload RUN_DIR="$RUN_DIR"
+  main="$(new_repo fallback)"
+  linked="$TMP_ROOT/fallback-linked"
+  fgit -C "$main" worktree add -q "$linked" -b fallback-linked
+  chmod a-w "$main/.git"
+
+  for checkout in "$main" "$linked"; do
+    t="$(transcript_for "$checkout")"
+    printf 'probe\n' >"$checkout/probe.sh"
+    payload="{\"agent_type\":\"reviewer-test\",\"agent_id\":\"probe\",\"transcript_path\":\"$t\"}"
+    run_payload "$payload"
+    assert_eq "rc=$rc first=$(first_line)" "rc=2 first=reviewer-stop-check: worktree=$checkout" \
+      "${checkout##*/} reports the dirty worktree with a read-only common dir"
+    assert_contains "$err" '?? probe.sh' "${checkout##*/} names the untracked file"
+    run_payload "$payload"
+    assert_eq "rc=$rc first=$(first_line)" 'rc=0 first=-' \
+      "${checkout##*/} passes the next stop with the same agent id"
+  done
+
+  RUN_DIR="$main"
+  t="$TMP_ROOT/transcript.fallback-noart.jsonl"
+  printf '%s\n' '{"text":"Verdict: pass"}' >"$t"
+  payload="{\"agent_type\":\"reviewer-test\",\"agent_id\":\"noart\",\"transcript_path\":\"$t\"}"
+  run_payload "$payload"
+  assert_eq "rc=$rc first=$(first_line)" 'rc=2 first=reviewer-stop-check: artifact=missing' \
+    'a missing artifact blocks with a read-only common dir'
+  run_payload "$payload"
+  assert_eq "rc=$rc first=$(first_line)" 'rc=0 first=-' 'the next stop with no artifact passes'
+
+  mkdir -p "$main/tmp/reviewer-stop"
+  ln -s -- "$main/tmp" "$main/tmp/reviewer-stop/alias"
+  [ -L "$main/tmp/reviewer-stop/alias" ] || { echo 'fallback marker: symlink=not-created' >&2; exit 2; }
+  run_payload "{\"agent_type\":\"reviewer-test\",\"agent_id\":\"alias\",\"transcript_path\":\"$t\"}"
+  assert_eq "rc=$rc first=$(first_line)" "rc=2 first=reviewer-stop-check: marker=$main/tmp/reviewer-stop/alias" \
+    'a fallback marker symlink does not count as a prior refusal'
+  chmod u+w "$main/.git"
+}
+
+echo 'reviewer-stop-check: a read-only common dir uses the checkout marker'
+fallback_rows
+
 echo "reviewer-stop-check: a clean reviewed worktree passes"
 REPO="$(new_repo clean)"
 T="$(transcript_for "$REPO")"
@@ -188,6 +231,8 @@ assert_eq "$(first_line)" "reviewer-stop-check: worktree=$REPO" "the value is th
 assert_eq "$marker" yes "the block records the agent under the reviewed repository's git common dir"
 run_hook "$T" reviewer-test a1
 assert_eq "$rc" 0 "a second stop of the same subagent passes"
+[ -e "$REPO/tmp/reviewer-stop" ] && marker=yes || marker=no
+assert_eq "$marker" no "a writable common dir creates no fallback marker directory"
 run_hook "$T" reviewer-test a2
 assert_eq "$rc" 2 "another subagent over the same dirty tree blocks"
 run_hook "$T" reviewer-test a3 true
@@ -281,18 +326,18 @@ assert_eq "rc=$rc first=$(first_line)" "rc=2 first=reviewer-stop-check: git=rev-
   "outside any repository the block cannot be recorded and the probe is the value"
 
 echo "reviewer-stop-check: the marker cannot be recorded"
-# A git directory the hook may read and not write: mkdir and the redirection
-# both fail there, and each writes its own diagnostic, so this is the row that
-# holds the keyed line first on that path.
+# Both marker parents refuse writes. The mkdir diagnostics follow the keyed
+# line so the caller can see both write failures.
 REPO="$(new_repo unwritable)"
 T="$(transcript_for "$REPO")"
 : >"$REPO/probe.sh"
-chmod -w "$REPO/.git"
+chmod a-w "$REPO/.git" "$REPO/tmp"
 run_hook "$T" reviewer-test m1
-chmod +w "$REPO/.git"
+chmod u+w "$REPO/.git" "$REPO/tmp"
 assert_eq "rc=$rc first=$(first_line) cause=$(cause_below)" \
-  "rc=2 first=reviewer-stop-check: marker=$REPO/.git/kendex/lane-data/reviewer-stop/m1 cause=present" \
+  "rc=2 first=reviewer-stop-check: marker=$REPO/tmp/reviewer-stop/m1 cause=present" \
   "a marker it cannot record refuses, the value is the path, and mkdir's words are under it"
+assert_contains "$err" 'mkdir:' "the refusal includes the write failure"
 
 echo "reviewer-stop-check: a payload or transcript it cannot read refuses"
 REPO="$(new_repo bad)"
