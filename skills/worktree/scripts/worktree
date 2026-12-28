@@ -1579,13 +1579,28 @@ remove_map_branch_matches() { # MAP TEXT REF
   ' <<<"$log"$'\n--map--\n'"${text%$'\n'}"
 }
 
-fetch_remove_base() {
+fetch_remove_base() { # [defer-fetch-error]
   if [[ "$REMOVE_BASE_CHECKED" == false ]]; then
     REMOVE_BASE_CHECKED=true
     resolve_default_branch optional || return 1
-    local ref="refs/remotes/origin/$DEFAULT_BRANCH"
-    git_with_github_https_auth -C "$PROJECT_ROOT" fetch --quiet --no-tags --no-auto-maintenance origin \
-      "+refs/heads/$DEFAULT_BRANCH:$ref" || return 1
+    local ref="refs/remotes/origin/$DEFAULT_BRANCH" fetch_stderr fetch_rc=0
+    # Keep stdout on its original stream. The sentinel preserves trailing
+    # newlines in Git's stderr while the subshell returns Git's status.
+    {
+      fetch_stderr="$(
+        git_with_github_https_auth -C "$PROJECT_ROOT" fetch --quiet --no-tags --no-auto-maintenance origin \
+          "+refs/heads/$DEFAULT_BRANCH:$ref" 2>&1 >&3 || fetch_rc=$?
+        printf .
+        exit "$fetch_rc"
+      )" || fetch_rc=$?
+    } 3>&1
+    fetch_stderr="${fetch_stderr%.}"
+    if [[ "$fetch_rc" != 0 && "${1:-}" == defer-fetch-error ]]; then
+      REMOVE_FETCH_ERROR="$fetch_stderr"
+    else
+      printf '%s' "$fetch_stderr" >&2
+    fi
+    [[ "$fetch_rc" == 0 ]] || return 1
     REMOVE_BASE_OID="$(git -C "$PROJECT_ROOT" rev-parse --verify "$ref^{commit}")" || return 1
   fi
   [[ -n "$REMOVE_BASE_OID" ]]
@@ -1632,6 +1647,7 @@ refuse_remove_map() {
   echo "Nothing was released, removed or pruned." >&2
   echo "Let orch's record-push consume it, or reconcile every recorded SHA against the worktree reflog, then remove it:" >&2
   echo "  rm -f \"$REMOVE_MAP_FILE\"" >&2
+  printf '%s' "$REMOVE_FETCH_ERROR" >&2
 }
 
 # A sparse path may be missing with its whole parent directory. Walk from
@@ -5987,6 +6003,7 @@ case "${1:-}" in
     REMOVE_MAP_PROJECTIONS=""
     REMOVE_BASE_OID=""
     REMOVE_BASE_CHECKED=false
+    REMOVE_FETCH_ERROR=""
     REMOVE_BRANCH_OID=""
     REMOVE_BRANCH_PLANNED=false
     REMOVE_DELETED_REF=""
@@ -6029,7 +6046,7 @@ case "${1:-}" in
       if [[ -z "$WT_REAL" || -z "$REMOVE_BRANCH_OID" ]] ||
          ! REMOVE_CURRENT_REF="$(git -C "$WT_REAL" symbolic-ref --quiet HEAD)" ||
          [[ "$REMOVE_CURRENT_REF" != "refs/heads/$BRANCH" ]] ||
-         ! fetch_remove_base || [[ "$BRANCH" == "$DEFAULT_BRANCH" ]] ||
+         ! fetch_remove_base defer-fetch-error || [[ "$BRANCH" == "$DEFAULT_BRANCH" ]] ||
          ! git_stored_history -C "$PROJECT_ROOT" merge-base --is-ancestor "$REMOVE_BRANCH_OID" "$REMOVE_BASE_OID" ||
          ! remove_worktree_cause "$WT_REAL" ||
          ! prove_remove_map "$REMOVE_MAP_TEXT" REMOVE_MAP_PROJECTIONS ||
