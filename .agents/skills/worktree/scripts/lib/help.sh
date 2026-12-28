@@ -531,13 +531,17 @@ Failure semantics:
   all final destinations of the map. An unmapped or dropped rewrite, a failed
   fetch, or a missing checkout leaves the map and the worktree registration
   in place. A proved map is printed on stderr and goes with Git's removal
-  of its registration.
+  of its registration. Keep the item branch checked out. A map written
+  without a branch record needs its matching rewrite in the branch reflog.
   Before releasing a lease or removing a checkout, remove checks every
   linked worktree of this repository nested below the target. Each must be
   clean, with any lock or lease resolved and any map proved. Its commit must
   be held by the fetched default branch, another surviving ref, or the
   target's proved rebase map. A held nested tree keeps the whole group and
-  is named with its cause. Nested registrations are removed deepest first.
+  is named with its cause. An unread Git registration, edited tracked file
+  hidden from Git status, or populated submodule also prevents removal of a
+  checkout that requires clean removal. Nested registrations are removed
+  deepest first.
   A target that resolves to no registration at all is refused for the
   same reason, rather than removed on the chance that nothing is registered
   under it; a path with nothing at it is the exception, since there is nothing

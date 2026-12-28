@@ -112,7 +112,9 @@ Options (a flag a command does not take is a usage failure):
                      host; that writer exits after claim/refresh and does not
                      prove harness inactivity. Cannot combine with --stale or
                      --force.
-  --dry-run          sweep. Report results without releasing leases.
+  --dry-run          sweep, or release with --ended. Report what the guard
+                     would release without changing a lease or taking its
+                     mutex. Worktree removal uses this to inspect nested leases.
   --repo DIR         release, status, list, sweep. Repository checkout.
 
 Mutations (claim, refresh, release, sweep) serialize on a lock in the
@@ -695,7 +697,7 @@ release_current() {
 			return "$EXIT_OWNED"
 		fi
 	fi
-	rm -f -- "$LOCK_FILE"
+	[[ "$dry_run" == true ]] || rm -f -- "$LOCK_FILE"
 }
 
 command="${1:-}"
@@ -707,9 +709,7 @@ case "$command" in
 	*) fail guard-command-unknown "$command" "Unknown session-guard command." ;;
 esac
 
-# A flag a command does not implement is a usage failure, never a silent
-# no-op: `release --dry-run` deleted the very lease the flag promised to
-# preserve. Checked in the parse loop, so the refusal precedes every read.
+# Reject unsupported options before reading or changing a lease.
 require_flag_applies() {
 	local flag="$1" applicable="$2"
 	case " $applicable " in
@@ -742,7 +742,7 @@ while [[ $# -gt 0 ]]; do
 		--ended) require_flag_applies --ended 'release'; ended=true; shift ;;
 		--force) require_flag_applies --force 'release'; force=true; shift ;;
 		--inactive) require_flag_applies --inactive 'release'; inactive=true; shift ;;
-		--dry-run) require_flag_applies --dry-run 'sweep'; dry_run=true; shift ;;
+		--dry-run) require_flag_applies --dry-run 'release sweep'; dry_run=true; shift ;;
 		--adopt) require_flag_applies --adopt 'claim'; adopt=true; shift ;;
 		--session) require_flag_applies --session 'claim'; session=true; shift ;;
 		--repo) require_flag_applies --repo 'release status list sweep'; [[ $# -ge 2 ]] || fail guard-option-value --repo "This option requires a directory."; repo="$2"; repo_set=true; shift 2 ;;
@@ -759,6 +759,10 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 [[ "$path_set" == true || "$command" == list || "$command" == sweep ]] || fail guard-path-required "$command" "This command requires a worktree path."
+if [[ "$command" == release && "$dry_run" == true &&
+      ( "$ended" != true || "$stale" == true || "$force" == true || "$inactive" == true ) ]]; then
+	fail guard-option-command --dry-run=release "Use --dry-run with --ended."
+fi
 if [[ "$inactive" == true && ( "$owner_set" != true || "$stale" == true || "$force" == true ) ]]; then
 	fail guard-option-combination --inactive "This option requires --owner and cannot combine with --stale or --force."
 fi
@@ -858,9 +862,13 @@ case "$command" in
 	release)
 		resolve_registration "$path" "$repo" || fail guard-worktree-invalid "$path" "Path is not a linked worktree of $repo."
 		[[ -n "$OWNER" || "$stale" == true || "$ended" == true || "$force" == true ]] || fail guard-owner-required release "Release requires an owner, --stale, --ended, or --force."
-		acquire_guard_mutex "$COMMON_DIR" || exit 1
+		[[ "$dry_run" == true ]] || acquire_guard_mutex "$COMMON_DIR" || exit 1
 		release_current "$stale" "$force" "$ttl_seconds"
-		worktree_message guard-released "$REQUESTED_PATH"
+		if [[ "$dry_run" == true ]]; then
+			worktree_message guard-would-release "$REQUESTED_PATH"
+		else
+			worktree_message guard-released "$REQUESTED_PATH"
+		fi
 		;;
 	list | sweep)
 		common="$(resolve_common_dir "$repo")" || { worktree_message guard-enumeration-failed "$repo" "Cannot enumerate this repository." >&2; exit "$EXIT_ENUMERATION"; }

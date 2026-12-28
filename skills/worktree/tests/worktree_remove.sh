@@ -79,9 +79,14 @@ ROW_ENV=()
 
 step() {
   case "$1" in
-    tree)
+    tree | custom-tree)
       make_repo "$MAIN"
-      git -C "$MAIN" worktree add -q -b topic "$WT" main
+      if [[ "$1" == custom-tree ]]; then
+        MAP_BRANCH=custom-topic
+        git -C "$MAIN" config core.logAllRefUpdates false
+      fi
+      git -C "$MAIN" worktree add -q -b "$MAP_BRANCH" "$WT" main
+      if [[ "$1" == custom-tree ]]; then step item-record; fi
       ;;
     commit)
       printf 'branch-only\n' >>"$WT/file.txt"
@@ -102,6 +107,11 @@ step() {
       (cd "$WT" && "$WORKTREE_SCRIPT" push --prepare-base && "$WORKTREE_SCRIPT" push --to-base "$MAP_BASE") >"$ROOT/push" 2>&1
       MAP_FILE="$(git -C "$WT" rev-parse --absolute-git-dir)/kendex-rebase-map"
       [[ -s "$MAP_FILE" && "$(git -C "$WT" rev-parse HEAD)" != "$MAP_ORIGINAL" ]]
+      ;;
+    submodule-fixture)
+      make_repo "$ROOT/module"
+      git -c protocol.file.allow=always -C "$MAIN" submodule add -q "$ROOT/module" module
+      git -C "$MAIN" commit -q -m 'record submodule'
       ;;
     links)
       printf 'agents\n' >"$MAIN/AGENTS.md"
@@ -334,6 +344,7 @@ build() {
   ROW_PATH="$TMP_ROOT/bin:$PATH"
   ROW_ENV=(-u KENDEX_SESSION_OWNER -u HT_SESSION_OWNER USER=returning-session)
   MAP_FILE=""
+  MAP_BRANCH=topic
   SIBLING_GIT_DIR=""
   LOCK_FILE=""
   MAIL_ITEM=""
@@ -563,7 +574,7 @@ map_removal_state() { # compare|released
   local git_dir="${MAP_FILE%/*}"
   if [[ "$1" == released ]]; then
     [[ ! -e "$WT" && ! -e "$git_dir" ]] &&
-      ! git -C "$MAIN" show-ref --verify --quiet refs/heads/topic &&
+      ! git -C "$MAIN" show-ref --verify --quiet "refs/heads/$MAP_BRANCH" &&
       ! git -C "$MAIN" worktree list --porcelain | grep -xF "worktree $WT" >/dev/null
   else
     git -C "$MAIN" worktree list --porcelain -z >"$ROOT/after-list" &&
@@ -589,7 +600,7 @@ removal_reader_stub() { # MODE
 case "$REMOVE_FIXTURE: $* " in
   unread-status:*" status --porcelain --untracked-files=all "*) exit 2 ;;
   unread-nested:*" status --porcelain --untracked-files=all "*)
-    [[ "$2" != "$NESTED_FIXTURE" ]] || exit 2
+    [[ " $* " != *" -C $NESTED_FIXTURE status "* ]] || exit 2
     ;;
   partial-list:*" worktree list --porcelain -z "*)
     "$REAL_GIT_BIN" "$@"
@@ -609,13 +620,18 @@ STUB
 
 MAP_REMOVE_ROWS='landed|0|landed
 custom-branch|0|landed
+legacy-branch|0|landed
 map-final|1|rebase-map
+replaced-history|1|rebase-map
 unmapped|1|rebase-map
 dropped|1|rebase-map
 unlanded-head|1|rebase-map
 detached|1|rebase-map
 switched-branch|1|rebase-map
+legacy-switched|1|rebase-map
 dirty|1|rebase-map
+hidden-edit|1|rebase-map
+submodule|1|rebase-map
 untracked|1|rebase-map
 unread-status|1|rebase-map
 failed-fetch|1|rebase-map
@@ -625,10 +641,31 @@ unread-map|1|rebase-map
 native-lock|1|native-lock
 git-refuses|1|git-refuses'
 
+add_unlanded_hop() {
+  git -C "$MAIN" merge -q --ff-only origin/main
+  step commit
+  git -C "$MAIN" commit -q --allow-empty -m 'advance base again'
+  git -C "$MAIN" push -q origin main
+  (cd "$WT" && "$WORKTREE_SCRIPT" push --prepare-base) >>"$ROOT/push" 2>&1
+}
+
+put_hidden_edit() { # CHECKOUT
+  printf 'WORKTREE_SYMLINKS="file.txt"\n' >"$MAIN/.env.local"
+  (cd "$MAIN" && "$WORKTREE_SCRIPT" fix-links "$1") >/dev/null
+  [[ -L "$1/file.txt" ]]
+  unlink "$1/file.txt"
+  printf 'unsaved hidden edit\n' >"$1/file.txt"
+  [[ -z "$(git -C "$1" status --porcelain --untracked-files=all)" ]]
+}
+
 check_landed_map_rows() {
-  local mode want_rc want args rc state held_map
+  local mode want_rc want args rc state held_map landed
   while IFS='|' read -r mode want_rc want; do
-    build "landed-map-$mode" tree commit landed-map
+    case "$mode" in
+      custom-branch) build "landed-map-$mode" custom-tree commit landed-map ;;
+      submodule) build "landed-map-$mode" tree submodule-fixture commit landed-map ;;
+      *) build "landed-map-$mode" tree commit landed-map ;;
+    esac
     ROW_ENV+=("WORKTREE_BASE_DIR=$ROOT/trees")
     args=TOPIC
     if [[ "$want" == rebase-map && "$mode" != gone ]]; then
@@ -638,14 +675,33 @@ check_landed_map_rows() {
       step own-lease
     fi
     case "$mode" in
-      map-final) printf 'rebase-hop:\nrebase-map: %s %s\n' "$MAP_BASE" "$MAP_ORIGINAL" >>"$MAP_FILE" ;;
-      custom-branch) printf 'other-item\n' >"${MAP_FILE%/*}/kendex-issue" ;;
+      custom-branch) [[ ! -e "$MAIN/.git/logs/refs/heads/custom-topic" ]] ;;
+      legacy-branch) [[ ! -e "$MAP_FILE.branch" ]] || mv "$MAP_FILE.branch" "$ROOT/branch-receipt" ;;
+      map-final)
+        landed="$(git -C "$WT" rev-parse HEAD)"
+        add_unlanded_hop
+        git -C "$WT" reset -q --hard "$landed"
+        ;;
+      replaced-history)
+        add_unlanded_hop
+        git -C "$MAIN" commit -q --allow-empty -m 'publish without the rewritten tip'
+        git -C "$MAIN" push -q origin main
+        git -C "$MAIN" replace --graft main "$(git -C "$WT" rev-parse HEAD)"
+        git -C "$MAIN" merge-base --is-ancestor topic origin/main
+        ! git --no-replace-objects -C "$MAIN" merge-base --is-ancestor topic origin/main
+        ;;
       unmapped) printf 'rebase-unmapped: %s\n' "$MAP_ORIGINAL" >>"$MAP_FILE" ;;
       dropped) printf 'rebase-hop:\nrebase-map: %s dropped\n' "$MAP_ORIGINAL" >>"$MAP_FILE" ;;
       unlanded-head) step commit ;;
       detached) git -C "$WT" checkout -q --detach ;;
-      switched-branch) git -C "$WT" checkout -qb other-landed "$MAP_BASE" ;;
+      switched-branch | legacy-switched)
+        if [[ "$mode" == legacy-switched && -e "$MAP_FILE.branch" ]]; then mv "$MAP_FILE.branch" "$ROOT/branch-receipt"; fi
+        git -C "$MAIN" branch other-landed "$MAP_BASE"
+        git -C "$WT" switch -q -C other-landed "$(git -C "$WT" rev-parse HEAD)"
+        ;;
       dirty) printf 'unsaved\n' >>"$WT/file.txt" ;;
+      hidden-edit) put_hidden_edit "$WT" ;;
+      submodule) git -c protocol.file.allow=always -C "$WT" submodule update -q --init ;;
       untracked) printf 'unsaved\n' >"$WT/untracked.txt" ;;
       unread-status) removal_reader_stub "$mode" ;;
       failed-fetch) git -C "$MAIN" remote set-url origin "$ROOT/missing-origin.git" ;;
@@ -692,15 +748,22 @@ NESTED_REMOVE_ROWS='landed|removed
 plain|removed
 surviving-ref|removed
 ended-lease|removed
+ended-lease-owner|removed
+ended-lease-no-jq|removed
+ended-lease-other-held|outer:dirty
 dirty|outer:dirty
+hidden-edit|outer:dirty
 untracked|outer:dirty
 unique|inner:unlanded
 unproved-map|inner:rebase-map
+switched-map|inner:rebase-map
+submodule|outer:submodule
 native-lock|inner:locked
 lease|inner:lease
 unread-nested|outer:unreadable
 two-held|inner:locked,outer:dirty
-partial-list|enumeration'
+partial-list|enumeration
+omitted-registration|enumeration'
 
 observe_nested_holds() {
   local line prefix='worktree-remove-nested-held: path='
@@ -716,11 +779,16 @@ observe_nested_holds() {
 check_nested_remove_rows() {
   local mode want expected rc state dir1 dir2 records nested_tip
   while IFS='|' read -r mode want; do
-    build "nested-$mode" tree commit landed-map
+    if [[ "$mode" == submodule ]]; then
+      build "nested-$mode" tree submodule-fixture commit landed-map
+    else
+      build "nested-$mode" tree commit landed-map
+    fi
     ROW_ENV+=("WORKTREE_BASE_DIR=$ROOT/trees")
     NESTED_OUTER="$WT/tmp/older work"
     NESTED_INNER="$NESTED_OUTER/tmp/inner"
     nested_tip="$MAP_ORIGINAL"
+    [[ "$mode" != submodule ]] || nested_tip="$MAP_BASE"
     if [[ "$mode" == plain ]]; then
       mv "$MAP_FILE" "$ROOT/map-copy"
       nested_tip="$MAP_BASE"
@@ -740,14 +808,39 @@ check_nested_remove_rows() {
         [[ "$mode" != surviving-ref ]] || git -C "$MAIN" branch saved-nested nested
         ;;
       dirty | two-held) printf 'unsaved\n' >>"$NESTED_OUTER/file.txt" ;;
+      hidden-edit) put_hidden_edit "$NESTED_OUTER" ;;
       untracked) printf 'unsaved\n' >"$NESTED_OUTER/untracked.txt" ;;
       unproved-map) printf 'rebase-unmapped: %s\n' "$MAP_BASE" >"$dir2/kendex-rebase-map" ;;
+      switched-map)
+        printf 'nested item work\n' >"$NESTED_INNER/nested.txt"
+        git -C "$NESTED_INNER" add nested.txt
+        git -C "$NESTED_INNER" commit -q -m 'nested item change'
+        git -C "$MAIN" merge -q --ff-only origin/main
+        git -C "$MAIN" commit -q --allow-empty -m 'advance base for nested item'
+        git -C "$MAIN" push -q origin main
+        (cd "$NESTED_INNER" && "$WORKTREE_SCRIPT" push --prepare-base &&
+          "$WORKTREE_SCRIPT" push --to-base "$(git -C "$MAIN" rev-parse HEAD)") >>"$ROOT/push" 2>&1
+        git -C "$NESTED_INNER" switch -q -c other-landed
+        ;;
+      submodule) git -c protocol.file.allow=always -C "$NESTED_OUTER" submodule update -q --init ;;
       native-lock) git -C "$MAIN" worktree lock "$NESTED_INNER" ;;
-      lease | ended-lease)
+      lease | ended-lease*)
         "$WORKTREE_PACKAGE_DIR/scripts/worktree-session-guard" claim "$NESTED_INNER" --owner nested-owner >/dev/null
-        [[ "$mode" != ended-lease ]] || session_lease_rewrite "$NESTED_INNER" expire
+        [[ "$mode" == lease ]] || session_lease_rewrite "$NESTED_INNER" expire
         ;;
       unread-nested | partial-list) removal_reader_stub "$mode" ;;
+      omitted-registration)
+        git -C "$MAIN" worktree lock "$NESTED_INNER"
+        printf 'unsaved work in omitted tree\n' >>"$NESTED_INNER/file.txt"
+        mv "$dir2/gitdir" "$ROOT/omitted-gitdir"
+        records="$(git -C "$MAIN" worktree list --porcelain)"
+        ! grep -xF "worktree $NESTED_INNER" <<<"$records" >/dev/null
+        ;;
+    esac
+    case "$mode" in
+      ended-lease-owner) ROW_ENV+=(KENDEX_SESSION_OWNER=another-session HT_SESSION_OWNER=another-owner) ;;
+      ended-lease-no-jq) step no-jq ;;
+      ended-lease-other-held) printf 'unsaved\n' >>"$NESTED_OUTER/file.txt" ;;
     esac
     if [[ "$mode" == two-held ]]; then git -C "$MAIN" worktree lock "$NESTED_INNER"; fi
     snapshot_removal

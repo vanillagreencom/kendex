@@ -14,6 +14,10 @@ Claiming is the caller's job:
 - The orchestrating workflow claims once the worktree is the session's.
 - `remove` releases at teardown.
 
+Before removing any nested worktree, `remove` probes locked nested worktrees
+with `release --ended --dry-run`. The probe uses the same lease-age and
+session checks as release and leaves the lease in place.
+
 The session hook, and the workflow's claim after it:
 
 - The catalog's `worktree-session-claim` hook claims at session start under the env ladder below, so a session opened by hand holds a lease too.
