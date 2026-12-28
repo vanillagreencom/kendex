@@ -3,8 +3,7 @@
 # Inputs: skills/github-repository-settings/SKILL.md, skills/github-repository-settings/scripts/,
 # skills/github-repository-settings/schemas/, tools/ci-job-set,
 # skills/review-gate/SKILL.md, skills/review-gate/scripts/validate-standard.sh,
-# skills/bot-instructions/SKILL.md, skills/bot-instructions/scripts/,
-# skills/bot-instructions/schemas/, tools/tests/fixtures/review-predecessor/.
+# tools/tests/fixtures/review-predecessor/.
 set -euo pipefail
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 export MSYS=winsymlinks:nativestrict
@@ -1060,69 +1059,6 @@ macroscope = false
     assert ordinary.returncode == 0 and review_files() == canonical, ordinary
 
 
-def renderer_parity():
-    # The merged renderer duplicates the standalone package's, so the standalone
-    # suites and its merge-queue check prove the shared files only while the
-    # two stay equal. The standalone package's retirement (KEN-2362 proposal
-    # c28ea5bc) removes the duplicate and this row.
-    merged, legacy = skills / "github-repository-settings", skills / "bot-instructions"
-    deltas = {
-        "scripts/bot-instructions": "isolates the successor interpreter from project import paths",
-        "scripts/lib/cli.py": "the wrapper's output-mode flag and clean successor diagnostic routing",
-        "scripts/lib/errors.py": "the unset-mode refusal and plain successor compatibility records",
-        "scripts/lib/run.py": "raises OutputModeRequired for a configured repository with no mode",
-        "scripts/lib/repo_toml.py": "its trust note names the merged package's checker route",
-        "scripts/lib/spec.py": "shares installed doctrine selection with standalone dispatch and retirement",
-        "scripts/lib/tree.py": "reads staged nested-project paths",
-        "scripts/lib/validators_repo.py": "checks whether retirement would leave a dangling doctrine pointer",
-    }
-    def renderer_files(package):
-        names = {"scripts/bot-instructions"}
-        names.update(str(path.relative_to(package)) for path in (package / "scripts/lib").glob("*.py")
-                     if path.is_file())
-        return names
-
-    def section(path, heading):
-        lines = path.read_text().splitlines(keepends=True)
-        starts = [i for i, line in enumerate(lines) if line.rstrip("\n") == heading]
-        assert len(starts) == 1, (path, heading, starts)
-        body = []
-        for line in lines[starts[0] + 1:]:
-            if line.startswith(("# ", "## ")):
-                break
-            body.append(line)
-        assert any(line.strip() for line in body), (path, heading)
-        return "".join(body)
-
-    def table(path, first):
-        lines = path.read_text().splitlines(keepends=True)
-        starts = [i for i, line in enumerate(lines) if line.startswith("|")
-                  and line.strip().strip("|").split("|")[0].strip() == first]
-        assert len(starts) == 1, (path, first, starts)
-        rows = []
-        for line in lines[starts[0]:]:
-            if not line.strip():
-                break
-            rows.append(line)
-        assert len(rows) > 2, (path, first)
-        return "".join(rows)
-
-    names, legacy_names = renderer_files(merged), renderer_files(legacy)
-    assert names == legacy_names, names ^ legacy_names
-    shared = legacy_names - set(deltas)
-    assert set(deltas) <= legacy_names, set(deltas) - legacy_names
-    assert {"scripts/lib/render.py", "scripts/lib/config.py"} <= shared
-    unequal = sorted(name for name in shared
-                     if (merged / name).read_bytes() != (legacy / name).read_bytes())
-    assert not unequal, unequal
-    for name, heading in (("SKILL.md", "## Doctrine"), ("SKILL.md", "## Default surfaces"),
-                          ("schemas/renders.md", "## Doctrine routing")):
-        assert section(merged / name, heading) == section(legacy / name, heading), (name, heading)
-    for first in ("Input string", "Verb"):
-        schema = "schemas/repo-toml.md"
-        assert table(merged / schema, first) == table(legacy / schema, first), (schema, first)
-
-
 contracts = {"arming-states": arming_states,
              "automatic-render": automatic_render, "region-bounds": region_bounds,
              "core-cleanup": core_cleanup, "write-boundary": write_boundary, "retirement": retirement, "preview": preview, "symlink": symlink, "selection": selection,
@@ -1132,9 +1068,6 @@ contracts = {"arming-states": arming_states,
              "preserve-predecessor": preserve_predecessor,
              "staged": staged, "settings": settings, "unconfigured": unconfigured, "standalone": standalone}
 completed = 0
-renderer_parity()
-completed += 1
-print("pass: renderer-parity")
 for name, contract in contracts.items():
     contract(fixture(name))
     completed += 1

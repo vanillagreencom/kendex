@@ -318,7 +318,7 @@ fn package_script_tool_lookup_is_selected_before_changing_directory() {
     std::fs::copy(&checker, &project_checker).unwrap();
     let checker_link = base.join("checker-link");
     std::os::unix::fs::symlink(&project_checker, &checker_link).unwrap();
-    let sibling_checker = repo.join("skills/bot-instructions/scripts/checker");
+    let sibling_checker = repo.join("skills/review-checker/scripts/checker");
     std::fs::create_dir_all(sibling_checker.parent().unwrap()).unwrap();
     std::fs::copy(&checker, &sibling_checker).unwrap();
     let sibling_checker_link = base.join("sibling-checker-link");

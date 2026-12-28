@@ -7,13 +7,10 @@ format this package writes. The structure is in hand before it is serialised —
 `render.Build.data` — so the same question costs a dictionary lookup.
 
 Each names the silent failure it exists to catch in `schemas/validators.md`.
-Every rejection clause here has one red control in the standalone
-bot-instructions package's tests
-(https://github.com/vanillagreencom/kendex/tree/main/skills/bot-instructions/tests),
+Every rejection clause here has one red control in this package's tests
+(https://github.com/vanillagreencom/kendex/tree/main/skills/github-repository-settings/tests),
 asserting on the validator's own identity rather than on the run's exit code.
-Those suites load that package's copy of this module. github-repository-settings
-carries a byte-identical copy, which its suite's `renderer-parity` row holds
-equal until the standalone package retires (KEN-2362 proposal c28ea5bc).
+Those suites load this module.
 """
 
 from .constants import (
