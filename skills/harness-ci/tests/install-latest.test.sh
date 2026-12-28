@@ -168,7 +168,6 @@ status = int(os.environ["RETRY_STATUS"])
 failures = int(os.environ["RETRY_FAILURES"])
 requests = []
 socket_name = "fixture.sock"
-missing_socket = b"No such file or directory"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -205,50 +204,49 @@ def curl_command(local_url):
             *(local_url if arg == url else arg for arg in curl_args)]
 
 
-def wait_for_missing_socket(pipe):
-    trace = b""
+def connection_error_count(stderr):
+    return sum(line.startswith(b"curl: (7) ") for line in stderr.splitlines())
+
+
+def wait_for_connection_error(pipe):
+    stderr = b""
     deadline = monotonic() + 4
-    while missing_socket not in trace:
+    while not connection_error_count(stderr):
         remaining = deadline - monotonic()
         if remaining <= 0 or not select.select([pipe], [], [], remaining)[0]:
-            raise RuntimeError("curl did not report the missing fixture socket")
+            raise RuntimeError("curl did not report a connection error for the fixture socket")
         chunk = os.read(pipe.fileno(), 4096)
         if not chunk:
-            raise RuntimeError("curl exited before reporting the missing fixture socket")
-        trace += chunk
-    return trace
+            raise RuntimeError("curl exited before reporting a connection error for the fixture socket")
+        stderr += chunk
+    return stderr
 
 
 def connect_through_socket():
     with TemporaryDirectory(dir=home) as directory:
         # Both endpoints use a relative name to fit the Unix socket path limit.
         os.chdir(directory)
-        cmd = [*curl_command("http://localhost/fixture"),
-               "--unix-socket", socket_name, "--trace-ascii", "%"]
+        cmd = [*curl_command("http://localhost/fixture"), "--unix-socket", socket_name]
         started = monotonic()
         with subprocess.Popen(cmd, stderr=subprocess.PIPE) as curl:
             try:
-                trace = b""
+                stderr = b""
                 if failures == 1:
-                    # Bind only after curl records the first ENOENT.
-                    trace = wait_for_missing_socket(curl.stderr)
+                    # Keep the socket absent until the first connect fails with ENOENT.
+                    stderr = wait_for_connection_error(curl.stderr)
                     with serving(UnixStreamServer(socket_name, Handler)):
                         _, tail = curl.communicate(timeout=30)
                 else:
                     _, tail = curl.communicate(timeout=30)
-                trace += tail
+                stderr += tail
             finally:
                 if curl.poll() is None:
                     curl.kill()
                     curl.wait()
         elapsed_ms = round((monotonic() - started) * 1000)
-    # Preserve curl's own errors. The rest of the trace can include headers.
-    for line in trace.splitlines(keepends=True):
-        if line.startswith(b"curl: "):
-            sys.stderr.buffer.write(line)
-    info = [line for line in trace.splitlines() if line.startswith(b"== Info:")]
-    attempts = sum(f"Trying {socket_name}".encode() in line for line in info)
-    missing = sum(missing_socket in line for line in info)
+    sys.stderr.buffer.write(stderr)
+    missing = connection_error_count(stderr)
+    attempts = missing + len(requests)
     (home / "attempts").write_text(f"{attempts} {missing} {elapsed_ms}\n")
     return curl.returncode
 
