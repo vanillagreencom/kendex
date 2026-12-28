@@ -931,12 +931,12 @@ pub(crate) fn brief_progress(
                 return false;
             }
             match event {
-                Some(TurnLifecycle::Completed(Some(failure))) => {
+                Some(TurnLifecycle::Ended(TerminalTurn::Completed(Some(failure)))) => {
                     progress = BriefProgress::Failed(failure);
                     return true;
                 }
-                Some(TurnLifecycle::Completed(None) | TurnLifecycle::Aborted) => {
-                    let reason = if matches!(event, Some(TurnLifecycle::Aborted)) {
+                Some(TurnLifecycle::Ended(end)) => {
+                    let reason = if matches!(end, TerminalTurn::Aborted(_)) {
                         "turn-aborted"
                     } else {
                         "turn-ended-without-answer"
@@ -1053,13 +1053,30 @@ pub struct Failure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnEnd {
     pub at: Option<u64>,
-    pub failure: Option<Failure>,
+    /// The one-based line in the bound record, including non-turn rows.
+    pub position: usize,
+    outcome: TerminalTurn,
+}
+
+impl TurnEnd {
+    /// The record's error word, including one carried by an interruption.
+    pub fn into_error(self) -> Option<String> {
+        let failure = match self.outcome {
+            TerminalTurn::Completed(failure) | TerminalTurn::Aborted(failure) => failure,
+        };
+        failure.and_then(|failure| failure.error)
+    }
 }
 
 /// The failure of the latest turn, if it ended on one. The controller
 /// treats other endings and an open turn alike.
 pub fn last_failure(harness: Harness, file: &Path) -> Reading<Option<Failure>> {
-    last_turn_end(harness, file).map(|end| end.and_then(|end| end.failure))
+    last_turn_end(harness, file).map(|end| {
+        end.and_then(|end| match end.outcome {
+            TerminalTurn::Completed(failure) => failure,
+            TerminalTurn::Aborted(_) => None,
+        })
+    })
 }
 
 /// How the last turn in a Codex rollout or a Copilot `events.jsonl` ended.
@@ -1068,7 +1085,7 @@ pub fn last_failure(harness: Harness, file: &Path) -> Reading<Option<Failure>> {
 /// it. Succession reads scoped failure evidence through [`brief_progress`].
 ///
 /// - Codex: an `event_msg` `task_complete` or `turn_aborted` closes the turn.
-///   The optional `task_complete` error carries `codex_error_info` and
+///   Either row's optional error carries `codex_error_info` and
 ///   `message`. A `task_started` opens the next turn.
 /// - Copilot CLI: a `session.error` with `errorType`, `statusCode` and
 ///   `message`, written after the failed turn's `assistant.turn_end`; a
@@ -1099,7 +1116,7 @@ pub fn last_turn_end(harness: Harness, file: &Path) -> Reading<Option<TurnEnd>> 
         }
     };
     let mut last = None;
-    for line in BufReader::new(f).lines() {
+    for (index, line) in BufReader::new(f).lines().enumerate() {
         let Ok(line) = line else {
             return Reading::Unreadable {
                 cause: "record-unreadable",
@@ -1120,14 +1137,15 @@ pub fn last_turn_end(harness: Harness, file: &Path) -> Reading<Option<TurnEnd>> 
             continue;
         }
         match turn_lifecycle(harness, &row) {
-            Some(TurnLifecycle::Completed(failure)) => {
+            Some(TurnLifecycle::Ended(outcome)) => {
+                let failure = match &outcome {
+                    TerminalTurn::Completed(failure) | TerminalTurn::Aborted(failure) => failure,
+                };
                 let at = failure.as_ref().map_or_else(|| row_epoch(&row), |f| f.at);
-                last = Some(TurnEnd { at, failure });
-            }
-            Some(TurnLifecycle::Aborted) => {
                 last = Some(TurnEnd {
-                    at: row_epoch(&row),
-                    failure: None,
+                    at,
+                    position: index + 1,
+                    outcome,
                 });
             }
             Some(TurnLifecycle::Started) => last = None,
@@ -1152,9 +1170,14 @@ fn codex_error_word(info: Option<&Value>) -> Option<String> {
 
 enum TurnLifecycle {
     Started,
-    Completed(Option<Failure>),
-    Aborted,
+    Ended(TerminalTurn),
     Retrying,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TerminalTurn {
+    Completed(Option<Failure>),
+    Aborted(Option<Failure>),
 }
 
 fn row_epoch(row: &Value) -> Option<u64> {
@@ -1172,22 +1195,23 @@ fn turn_lifecycle(harness: Harness, row: &Value) -> Option<TurnLifecycle> {
                 return None;
             }
             let payload = row.get("payload")?;
+            let failure = || {
+                payload
+                    .get("error")
+                    .filter(|error| !error.is_null())
+                    .map(|error| Failure {
+                        error: codex_error_word(error.get("codex_error_info")),
+                        status: None,
+                        message: text(error.get("message")).unwrap_or_default(),
+                        at: row_epoch(row),
+                    })
+            };
             match payload.get("type")?.as_str()? {
                 "task_started" => Some(TurnLifecycle::Started),
                 // Codex 0.172.0 flushes this terminal event after regular
                 // items (core/src/tasks/mod.rs and rollout/src/policy.rs).
-                "turn_aborted" => Some(TurnLifecycle::Aborted),
-                "task_complete" => Some(TurnLifecycle::Completed(
-                    payload
-                        .get("error")
-                        .filter(|e| !e.is_null())
-                        .map(|e| Failure {
-                            error: codex_error_word(e.get("codex_error_info")),
-                            status: None,
-                            message: text(e.get("message")).unwrap_or_default(),
-                            at: row_epoch(row),
-                        }),
-                )),
+                "turn_aborted" => Some(TurnLifecycle::Ended(TerminalTurn::Aborted(failure()))),
+                "task_complete" => Some(TurnLifecycle::Ended(TerminalTurn::Completed(failure()))),
                 _ => None,
             }
         }
@@ -1195,15 +1219,17 @@ fn turn_lifecycle(harness: Harness, row: &Value) -> Option<TurnLifecycle> {
             "user.message" => Some(TurnLifecycle::Started),
             "session.error" => {
                 let data = row.get("data")?;
-                Some(TurnLifecycle::Completed(Some(Failure {
-                    error: text(data.get("errorType")),
-                    status: data
-                        .get("statusCode")
-                        .and_then(Value::as_u64)
-                        .and_then(|code| u16::try_from(code).ok()),
-                    message: text(data.get("message")).unwrap_or_default(),
-                    at: row_epoch(row),
-                })))
+                Some(TurnLifecycle::Ended(TerminalTurn::Completed(Some(
+                    Failure {
+                        error: text(data.get("errorType")),
+                        status: data
+                            .get("statusCode")
+                            .and_then(Value::as_u64)
+                            .and_then(|code| u16::try_from(code).ok()),
+                        message: text(data.get("message")).unwrap_or_default(),
+                        at: row_epoch(row),
+                    },
+                ))))
             }
             _ => None,
         },
@@ -1216,19 +1242,19 @@ fn turn_lifecycle(harness: Harness, row: &Value) -> Option<TurnLifecycle> {
             let error = row.pointer("/message/stopReason")?.as_str()?;
             let message = text(row.pointer("/message/errorMessage")).unwrap_or_default();
             match error {
-                "aborted" => Some(TurnLifecycle::Aborted),
+                "aborted" => Some(TurnLifecycle::Ended(TerminalTurn::Aborted(None))),
                 // Pi 1.7.0's agent-session.ts can retry a provider error
                 // after writing it to the transcript.
                 // The released auth fixture is terminal; a provider error
                 // can still be followed by the model's answer.
-                "error" if crate::stop::pi_wall(&message).is_some() => {
-                    Some(TurnLifecycle::Completed(Some(Failure {
+                "error" if crate::stop::pi_wall(&message).is_some() => Some(TurnLifecycle::Ended(
+                    TerminalTurn::Completed(Some(Failure {
                         error: Some(error.to_owned()),
                         message,
                         status: None,
                         at: row_epoch(row),
-                    })))
-                }
+                    })),
+                )),
                 "error" => Some(TurnLifecycle::Retrying),
                 _ => None,
             }
@@ -1236,12 +1262,12 @@ fn turn_lifecycle(harness: Harness, row: &Value) -> Option<TurnLifecycle> {
         Harness::Claude => (row.get("type").and_then(Value::as_str) == Some("assistant")
             && row.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true))
         .then(|| {
-            TurnLifecycle::Completed(Some(Failure {
+            TurnLifecycle::Ended(TerminalTurn::Completed(Some(Failure {
                 error: text(row.get("error")),
                 message: content_text(row.pointer("/message/content"), "text"),
                 status: None,
                 at: row_epoch(row),
-            }))
+            })))
         }),
     }
 }

@@ -678,6 +678,8 @@ struct Observed<'a> {
     identity: Option<Identity>,
     screen: Option<String>,
     row: Option<rows::Row>,
+    /// The bound Codex session and terminal row position.
+    codex_end: Option<(&'a str, usize)>,
     provider_running: bool,
     restack_idle: bool,
     state: LaneState,
@@ -936,6 +938,7 @@ fn read_lane<'a>(
         identity: identity.clone(),
         screen: None,
         row: None,
+        codex_end: None,
         provider_running: false,
         restack_idle: false,
         state,
@@ -1025,6 +1028,7 @@ fn read_lane<'a>(
             identity: identity.clone(),
             screen: screen.ok(),
             row: live_row(row_reading),
+            codex_end: None,
             provider_running: harness_up,
             restack_idle: false,
             state,
@@ -1059,6 +1063,7 @@ fn read_lane<'a>(
                 identity,
                 screen: (readers.capture)(&kept).ok(),
                 row: live_row(row_reading),
+                codex_end: None,
                 provider_running: false,
                 restack_idle: false,
                 state: LaneState::Exited,
@@ -1123,18 +1128,22 @@ fn read_lane<'a>(
         && state == LaneState::Working
         && harness == Some(Harness::Codex)
         && matches!(current_rows, Some(Reading::Live(row)) if matches!(row.event.as_deref(), Some("PreToolUse" | "UserPromptSubmit")));
-    if restack_idle
+    let codex_end = if restack_idle
         && hosted::host_of(lane) == "local"
         && let Some(Reading::Live(row)) = current_rows
         && let Some(at) = row.at
-        && let Some(end) = codex_turn_end(lane, at)
+        && let Some((id, end)) = codex_turn_end(lane, at)
     {
+        let position = end.position;
         state = LaneState::Idle {
             capacity: false,
-            cause: end.failure.and_then(|failure| failure.error),
+            cause: end.into_error(),
         };
         restack_idle = false;
-    }
+        Some((id, position))
+    } else {
+        None
+    };
     Observed {
         lane,
         continuation_lane: None,
@@ -1143,13 +1152,14 @@ fn read_lane<'a>(
         identity,
         screen: screen.and_then(Result::ok),
         row: live_row(row_reading),
+        codex_end,
         provider_running: harness_up,
         restack_idle,
         state,
     }
 }
 
-fn codex_turn_end(lane: &Lane, hook_at: u64) -> Option<session::TurnEnd> {
+fn codex_turn_end(lane: &Lane, hook_at: u64) -> Option<(&str, session::TurnEnd)> {
     let id = lane.session_id.as_deref().filter(|id| !id.is_empty())?;
     let cwd = Path::new(lane.mail_root.as_deref()?);
     let home = lane_session_home(lane, Harness::Codex)?;
@@ -1161,7 +1171,7 @@ fn codex_turn_end(lane: &Lane, hook_at: u64) -> Option<session::TurnEnd> {
         return None;
     };
     // The next prompt hook can land before Codex records the next turn.
-    end.at.filter(|at| *at >= hook_at).map(|_| end)
+    end.at.filter(|at| *at >= hook_at).map(|_| (id, end))
 }
 
 fn lane_rows_file(root: &str, item: &str) -> PathBuf {
@@ -2230,15 +2240,12 @@ fn observe_one(
         | LaneState::Walled { .. }
         | LaneState::Unjudged { .. } => {}
     }
-    // Idle: the capacity refusal once per turn, else the finished turn once
-    // per pane, row position, confirmed wake and slice, on the first pass for
-    // a local Codex lane below a prior turn and on two passes otherwise;
-    // the line carries the
-    // stop's cause where the verdict kept one, so a turn its output limit
-    // cut is told apart from a finished one, whose line carries none, else
-    // a Copilot lane's policy note, keyed as the asking line keys it. A
-    // turn a continuation resumes takes no line while its session is
-    // reached ([`continue_lane`]).
+    // Idle: a record-backed Codex end is keyed by its session and terminal
+    // row. A pane-based end is keyed by pane, row position, wake and slice.
+    // Report capacity once per turn. Confirm other endings on two passes,
+    // or one for a local Codex lane below a prior turn. The line carries
+    // the cause or a Copilot policy note when available. A turn a continuation
+    // resumes takes no line while its session is reached ([`continue_lane`]).
     match &state {
         LaneState::Idle { capacity: true, .. } => {
             let key = hash_of(&slice).to_string();
@@ -2261,34 +2268,38 @@ fn observe_one(
                 }
             };
             let prior = get("lane-idle").unwrap_or_default();
-            let confirmed_wake = wakes.get(&obs.lane.item).and_then(|mark| {
-                matches!(
-                    mark.outcome,
-                    Some(crate::ops::wake::WakeOutcome::Delivered { .. })
-                )
-                .then(|| format!("Some({})", mark.at))
-            });
-            // The latest mark can replace a delivery with a limit. Keep
-            // the wake stamp already seen for this pane in that case.
-            let wake_at = confirmed_wake
-                .as_deref()
-                .or_else(|| {
-                    prior
-                        .strip_prefix(&pane_key)?
-                        .strip_prefix('|')?
-                        .split('|')
-                        .nth(1)
-                })
-                .unwrap_or("None");
-            let position = obs.row.as_ref().map(|row| row.position);
             let note = cause
                 .as_ref()
                 .map(|word| format!("cause={word}"))
                 .or_else(|| copilot_note(obs.lane, pass));
-            let key = keyed(
-                format!("{pane_key}|{position:?}|{wake_at}|{}", hash_of(&slice)),
-                note.as_deref(),
-            );
+            let key = if let Some((id, position)) = obs.codex_end {
+                format!("codex-rollout|{id}|{position}")
+            } else {
+                let confirmed_wake = wakes.get(&obs.lane.item).and_then(|mark| {
+                    matches!(
+                        mark.outcome,
+                        Some(crate::ops::wake::WakeOutcome::Delivered { .. })
+                    )
+                    .then(|| format!("Some({})", mark.at))
+                });
+                // The latest mark can replace a delivery with a limit. Keep
+                // the wake stamp already seen for this pane in that case.
+                let wake_at = confirmed_wake
+                    .as_deref()
+                    .or_else(|| {
+                        prior
+                            .strip_prefix(&pane_key)?
+                            .strip_prefix('|')?
+                            .split('|')
+                            .nth(1)
+                    })
+                    .unwrap_or("None");
+                let position = obs.row.as_ref().map(|row| row.position);
+                keyed(
+                    format!("{pane_key}|{position:?}|{wake_at}|{}", hash_of(&slice)),
+                    note.as_deref(),
+                )
+            };
             let idle_report = format!("{key}|reported");
             let merge_key = format!("{key}|merge");
             let merge_report = format!("{merge_key}|reported");
@@ -6097,6 +6108,7 @@ mod tests {
                 message: Some(message.to_owned()),
                 ..rows::Row::default()
             }),
+            codex_end: None,
             provider_running: false,
             restack_idle: false,
             state: LaneState::Working,
@@ -6874,6 +6886,7 @@ mod tests {
                     message: walled.then(|| "429 Usage limit reached for this model".to_owned()),
                     ..rows::Row::default()
                 }),
+                codex_end: None,
                 provider_running: false,
                 restack_idle: false,
                 state: state.clone(),

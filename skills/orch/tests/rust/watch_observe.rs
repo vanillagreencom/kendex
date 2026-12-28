@@ -17893,12 +17893,13 @@ fn local_codex_ended_turns_report_without_a_stop_hook() {
     let mut transcript = String::new();
     let mut reported = Vec::new();
     let turns = [
-        ("UserPromptSubmit", "task_complete", true),
-        ("UserPromptSubmit", "task_complete", true),
-        ("PreToolUse", "task_complete", false),
-        ("UserPromptSubmit", "turn_aborted", false),
+        ("UserPromptSubmit", "task_complete", Some("cyber_policy")),
+        ("UserPromptSubmit", "task_complete", Some("cyber_policy")),
+        ("PreToolUse", "task_complete", None),
+        ("UserPromptSubmit", "turn_aborted", Some("too_many_denials")),
+        ("UserPromptSubmit", "turn_aborted", None),
     ];
-    for (index, (event, terminal, policy)) in turns.into_iter().enumerate() {
+    for (index, (event, terminal, error)) in turns.into_iter().enumerate() {
         let at = TURN_AT + index as i64;
         write_hook(event, at);
         let stamp = jiff::Timestamp::from_second(at).unwrap().to_string();
@@ -17908,8 +17909,8 @@ fn local_codex_ended_turns_report_without_a_stop_hook() {
         let mut end = json!({"timestamp": stamp, "type": "event_msg", "payload": {
             "type": terminal, "turn_id": index.to_string(),
         }});
-        if policy {
-            end["payload"]["error"] = json!({"codex_error_info": "cyber_policy"});
+        if let Some(error) = error {
+            end["payload"]["error"] = json!({"codex_error_info": error});
         }
         transcript.push_str(&format!("{start}\n{end}\n"));
         std::fs::write(&rollout, &transcript).unwrap();
@@ -17924,7 +17925,7 @@ fn local_codex_ended_turns_report_without_a_stop_hook() {
                 "turn {index}"
             );
             let seen = event_lines(&pass);
-            if policy && !seen.is_empty() {
+            if error == Some("cyber_policy") && !seen.is_empty() {
                 assert_eq!(
                     lines(&pass).get(1).map(String::as_str),
                     notice.lines().next()
@@ -17933,6 +17934,29 @@ fn local_codex_ended_turns_report_without_a_stop_hook() {
             events.extend(seen);
         }
         reported.push(events);
+        if index == 0 {
+            let redrawn = notice.replace(
+                "cybersecurity requests. If you’re doing\n  authorized",
+                "cybersecurity requests.\n  If you’re doing authorized",
+            );
+            redraw(
+                &server,
+                &pane,
+                &dir,
+                "reflowed.txt",
+                &redrawn,
+                "If you’re doing authorized",
+            );
+            for _ in 0..3 {
+                let pass = driver.pass(&fleet.read());
+                assert!(pass.failed.is_none(), "{:?}", pass.failed);
+                assert!(
+                    event_lines(&pass).is_empty(),
+                    "redraw of the same refusal: {:?}",
+                    lines(&pass)
+                );
+            }
+        }
     }
     assert_eq!(
         reported,
@@ -17940,6 +17964,7 @@ fn local_codex_ended_turns_report_without_a_stop_hook() {
             vec!["EVENT idle-after-return gh-1 cause=cyber_policy"],
             vec!["EVENT idle-after-return gh-1 cause=cyber_policy"],
             vec!["EVENT idle-after-return gh-1"],
+            vec!["EVENT idle-after-return gh-1 cause=too_many_denials"],
             vec!["EVENT idle-after-return gh-1"],
         ]
     );
@@ -17947,25 +17972,25 @@ fn local_codex_ended_turns_report_without_a_stop_hook() {
     assert!(driver.relaunches.borrow().is_empty());
 
     let working = "Working (7s • esc to interrupt)\n› Ask Codex to do anything\n";
-    let new_start = r#"{"timestamp":"2026-01-01T00:00:04Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t5"}}"#;
+    let new_start = r#"{"timestamp":"2026-01-01T00:00:05Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t5"}}"#;
     let started = format!("{transcript}{new_start}\n");
     let completed = Some(transcript.as_bytes());
     // Only the old end is too early. Every other row would have a recent
     // end if it could read and use the complete transcript.
     driver.baseline = Baseline::default();
     for (case, hook_offset, session, bytes, busy) in [
-        ("turn still running", 3, id, Some(started.as_bytes()), false),
-        ("end older than hook", 4, id, completed, false),
-        ("record absent", 3, id, None, false),
-        ("record unreadable", 3, id, Some(&[0xff]), false),
+        ("turn still running", 4, id, Some(started.as_bytes()), false),
+        ("end older than hook", 5, id, completed, false),
+        ("record absent", 4, id, None, false),
+        ("record unreadable", 4, id, Some(&[0xff]), false),
         (
             "record belongs to another session",
-            3,
+            4,
             "another-session",
             completed,
             false,
         ),
-        ("screen still working", 3, id, completed, true),
+        ("screen still working", 4, id, completed, true),
     ] {
         lane["session_id"] = json!(session);
         fleet.set_lanes(vec![lane.clone()]);

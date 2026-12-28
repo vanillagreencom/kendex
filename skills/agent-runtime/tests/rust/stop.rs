@@ -278,17 +278,21 @@ fn a_codex_turn_can_end_without_leaving_a_controller_failure() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("rollout.jsonl");
     let started = r#"{"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"#;
-    for event in ["task_complete", "turn_aborted"] {
-        let ended = serde_json::json!({"timestamp": "2026-01-01T00:00:01Z", "type": "event_msg", "payload": {"type": event, "turn_id": "t1"}});
+    for (event, error) in [
+        ("task_complete", None),
+        ("turn_aborted", None),
+        ("turn_aborted", Some("too_many_denials")),
+    ] {
+        let mut ended = serde_json::json!({"timestamp": "2026-01-01T00:00:01Z", "type": "event_msg", "payload": {"type": event, "turn_id": "t1"}});
+        if let Some(error) = error {
+            ended["payload"]["error"] = serde_json::json!({"codex_error_info": error});
+        }
         std::fs::write(&file, format!("{started}\n{ended}\n")).unwrap();
-        assert_eq!(
-            session::last_turn_end(Harness::Codex, &file),
-            Reading::Live(Some(session::TurnEnd {
-                at: Some(1_767_225_601),
-                failure: None
-            })),
-            "{event}",
-        );
+        let Reading::Live(Some(end)) = session::last_turn_end(Harness::Codex, &file) else {
+            panic!("{event}: turn end missing");
+        };
+        assert_eq!(end.at, Some(1_767_225_601), "{event}");
+        assert_eq!(end.into_error().as_deref(), error, "{event}");
         assert_eq!(
             session::last_failure(Harness::Codex, &file),
             Reading::Live(None),
