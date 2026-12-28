@@ -767,6 +767,17 @@ clear_restack_push_authorization() {
   done
 }
 
+ensure_worktree_config() {
+  local enabled=""
+
+  # A linked worktree can use per-worktree config even when the common config is read-only.
+  if enabled="$(git -C "$PROJECT_ROOT" config --local --type=bool --get extensions.worktreeConfig)" &&
+     [[ "$enabled" == true ]]; then
+    return 0
+  fi
+  git -C "$PROJECT_ROOT" config --local extensions.worktreeConfig true
+}
+
 record_pending_restack_authorization() {
   local wt="$1" remote="$2" branch="$3" expected_oid="$4"
   local original_head="$5" base_oid="$6"
@@ -775,7 +786,7 @@ record_pending_restack_authorization() {
   # Per-worktree config makes the authorization durable across a paused rebase
   # while tying it to this exact checkout. Partial writes fail closed because
   # authorization is valid only when every field and authorizedHead agree.
-  git -C "$PROJECT_ROOT" config extensions.worktreeConfig true
+  ensure_worktree_config || return 1
   if restack_push_authorization_matches "$wt" "$remote" "$branch" "$expected_oid" "$original_head"; then
     previous_authorized="$(restack_state_get "$wt" authorizedHead)" || return 1
     previous_mapped="$(restack_state_get "$wt" mappedHead)" || return 1
@@ -3217,8 +3228,7 @@ install_worktree_autorepair_hooks() {
 configure_worktree_git() {
   local wt="$1"
 
-  # Required before writing per-worktree git config. Safe to repeat.
-  git -C "$PROJECT_ROOT" config extensions.worktreeConfig true || return 1
+  ensure_worktree_config || return 1
 
   # Add bot remote for agent pushes (if configured).
   if [[ -n "${BOT_REMOTE_NAME:-}" && -n "${BOT_REMOTE_URL:-}" ]]; then
