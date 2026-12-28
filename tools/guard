@@ -193,6 +193,8 @@ finding_text() { # KEY VALUE [CAUSE] — the English for one key, and the whole 
       echo "a managed skill render is missing the instructions block configured for its source; the render paths follow." ;;
     missing-render)
       echo "a render source changed without its tracked render — land the render in the same change; the pairs follow." ;;
+    render-frontmatter-only)
+      echo 'only the front matter of the named skill file changed. The merge group checks the render bytes with own_renders.' ;;
     nested-skill-tests)
       local skill="${2#skills/}"
       skill="${skill%%/*}"
@@ -255,6 +257,12 @@ finding_text() { # KEY VALUE [CAUSE] — the English for one key, and the whole 
       echo "run-all.sh --checkout-kendex could not read which of that package's suites a Linux CI leg gives a kendex. Listing and splitting the suites require that complete list; the cause is above." ;;
     mapped-suites)
       echo "mapped_suites returned status 3, a role reach_join does not know, or a status its header defines no meaning for: tools/guard is broken, and its tree's whole suite set ran." ;;
+    placed-path)
+      echo 'the named path belongs to a tree or has a concrete suite or runtime reader.' ;;
+    excluded-path)
+      echo 'suite selection skips the named install record because suites create their own.' ;;
+    reach-complete)
+      echo 'the first count is distinct input paths. The second count is selection rows written.' ;;
     rust-module-scan)
       echo "the library's Rust modules could not be read, so the selection keeps its library target." ;;
     suites)
