@@ -693,7 +693,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - A lane leaves its worktree: the overseer's close stops the session, then releases the worktree (step 4). § 6's worktree line reads `standing — left to the overseer's close`.
    - A run outside a lane removes the worktree once the project verification passed and the close-out is done.
      - First judge the worktree again by [merge-contracts.md § Disposal predicate](../references/merge-contracts.md#disposal-predicate), whole: step 5's replies and this step's build can each dirty the tree or move the branch.
-     - `worktree remove` refuses nothing itself. Uncommitted content, untracked content and a worktree moved to another branch all leave with the folder. The predicate is the only guard.
+     - Keep the disposal predicate even though `worktree remove` checks locks and leases, verifies a retained rebase map against the freshly fetched default branch, and refuses if any nested linked worktree cannot be safely removed.
      - Where every part holds, remove the worktree from `[MAIN_REPO_ROOT]`:
 
        ```bash

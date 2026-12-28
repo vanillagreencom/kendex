@@ -11,6 +11,8 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/messages.sh
 source "$TEST_DIR/lib/messages.sh"
+# shellcheck source=lib/session-harness.sh
+source "$TEST_DIR/lib/session-harness.sh"
 WORKTREE_PACKAGE_DIR="$(cd "$TEST_DIR/.." && pwd)"
 WORKTREE_SCRIPT="${WORKTREE_SCRIPT:-$WORKTREE_PACKAGE_DIR/scripts/worktree}"
 TMP_ROOT="$(mktemp -d)" || { echo "worktree_remove: scratch=mktemp-failed" >&2; exit 1; }
@@ -85,6 +87,21 @@ step() {
       printf 'branch-only\n' >>"$WT/file.txt"
       git -C "$WT" add file.txt
       git -C "$WT" commit -q -m 'branch only'
+      ;;
+    landed-map)
+      printf '/tmp/\n' >>"$MAIN/.git/info/exclude"
+      git init -q --bare --initial-branch=main "$ROOT/origin.git"
+      git -C "$ROOT/origin.git" config gc.auto 0
+      git -C "$ROOT/origin.git" config maintenance.auto false
+      git -C "$MAIN" remote add origin "$ROOT/origin.git"
+      git -C "$MAIN" push -q origin main
+      MAP_ORIGINAL="$(git -C "$WT" rev-parse HEAD)"
+      git -C "$MAIN" commit -q --allow-empty -m 'advance base'
+      git -C "$MAIN" push -q origin main
+      MAP_BASE="$(git -C "$MAIN" rev-parse HEAD)"
+      (cd "$WT" && "$WORKTREE_SCRIPT" push --prepare-base && "$WORKTREE_SCRIPT" push --to-base "$MAP_BASE") >"$ROOT/push" 2>&1
+      MAP_FILE="$(git -C "$WT" rev-parse --absolute-git-dir)/kendex-rebase-map"
+      [[ -s "$MAP_FILE" && "$(git -C "$WT" rev-parse HEAD)" != "$MAP_ORIGINAL" ]]
       ;;
     links)
       printf 'agents\n' >"$MAIN/AGENTS.md"
@@ -539,9 +556,235 @@ check_remove_rows() {
   done <<<"$rows"
 }
 
+# These fixtures come through the two direct-landing commands. Each refused
+# row reads back the checkout, local refs, registrations and their private
+# records, including locks and map bytes, before it reports a pass.
+map_removal_state() { # compare|released
+  local git_dir="${MAP_FILE%/*}"
+  if [[ "$1" == released ]]; then
+    [[ ! -e "$WT" && ! -e "$git_dir" ]] &&
+      ! git -C "$MAIN" show-ref --verify --quiet refs/heads/topic &&
+      ! git -C "$MAIN" worktree list --porcelain | grep -xF "worktree $WT" >/dev/null
+  else
+    git -C "$MAIN" worktree list --porcelain -z >"$ROOT/after-list" &&
+      git -C "$MAIN" for-each-ref --format='%(refname) %(objectname)' refs/heads >"$ROOT/after-refs" &&
+      cmp -s "$ROOT/before-list" "$ROOT/after-list" &&
+      cmp -s "$ROOT/before-refs" "$ROOT/after-refs" &&
+      diff -qr "$ROOT/before-registrations" "$MAIN/.git/worktrees" &&
+      if [[ -d "$ROOT/before-tree" ]]; then diff -qr "$ROOT/before-tree" "$WT"; else [[ ! -e "$WT" ]]; fi
+  fi
+}
+
+snapshot_removal() {
+  [[ ! -d "$WT" ]] || cp -R "$WT" "$ROOT/before-tree"
+  cp -R "$MAIN/.git/worktrees" "$ROOT/before-registrations"
+  git -C "$MAIN" worktree list --porcelain -z >"$ROOT/before-list"
+  git -C "$MAIN" for-each-ref --format='%(refname) %(objectname)' refs/heads >"$ROOT/before-refs"
+}
+
+removal_reader_stub() { # MODE
+  mkdir -p "$ROOT/bin"
+  cat >"$ROOT/bin/git" <<'STUB'
+#!/bin/bash
+case "$REMOVE_FIXTURE: $* " in
+  unread-status:*" status --porcelain --untracked-files=all "*) exit 2 ;;
+  unread-nested:*" status --porcelain --untracked-files=all "*)
+    [[ "$2" != "$NESTED_FIXTURE" ]] || exit 2
+    ;;
+  partial-list:*" worktree list --porcelain -z "*)
+    "$REAL_GIT_BIN" "$@"
+    exit 2
+    ;;
+  track-order:*" worktree remove "*)
+    printf '%s\n' "${!#}" >>"$REMOVE_FIXTURE_LOG"
+    ;;
+  git-refuses:*" worktree remove "*) exit 1 ;;
+esac
+exec "$REAL_GIT_BIN" "$@"
+STUB
+  chmod +x "$ROOT/bin/git"
+  ROW_PATH="$ROOT/bin:$ROW_PATH"
+  ROW_ENV+=("REMOVE_FIXTURE=$1" "NESTED_FIXTURE=${NESTED_OUTER:-}" "REMOVE_FIXTURE_LOG=$ROOT/order")
+}
+
+MAP_REMOVE_ROWS='landed|0|landed
+custom-branch|0|landed
+map-final|1|rebase-map
+unmapped|1|rebase-map
+dropped|1|rebase-map
+unlanded-head|1|rebase-map
+detached|1|rebase-map
+switched-branch|1|rebase-map
+dirty|1|rebase-map
+untracked|1|rebase-map
+unread-status|1|rebase-map
+failed-fetch|1|rebase-map
+keep-branch|1|rebase-map
+gone|1|rebase-map
+unread-map|1|rebase-map
+native-lock|1|native-lock
+git-refuses|1|git-refuses'
+
+check_landed_map_rows() {
+  local mode want_rc want args rc state held_map
+  while IFS='|' read -r mode want_rc want; do
+    build "landed-map-$mode" tree commit landed-map
+    ROW_ENV+=("WORKTREE_BASE_DIR=$ROOT/trees")
+    args=TOPIC
+    if [[ "$want" == rebase-map && "$mode" != gone ]]; then
+      step own-lease
+      step absent-process
+    elif [[ "$mode" == gone ]]; then
+      step own-lease
+    fi
+    case "$mode" in
+      map-final) printf 'rebase-hop:\nrebase-map: %s %s\n' "$MAP_BASE" "$MAP_ORIGINAL" >>"$MAP_FILE" ;;
+      custom-branch) printf 'other-item\n' >"${MAP_FILE%/*}/kendex-issue" ;;
+      unmapped) printf 'rebase-unmapped: %s\n' "$MAP_ORIGINAL" >>"$MAP_FILE" ;;
+      dropped) printf 'rebase-hop:\nrebase-map: %s dropped\n' "$MAP_ORIGINAL" >>"$MAP_FILE" ;;
+      unlanded-head) step commit ;;
+      detached) git -C "$WT" checkout -q --detach ;;
+      switched-branch) git -C "$WT" checkout -qb other-landed "$MAP_BASE" ;;
+      dirty) printf 'unsaved\n' >>"$WT/file.txt" ;;
+      untracked) printf 'unsaved\n' >"$WT/untracked.txt" ;;
+      unread-status) removal_reader_stub "$mode" ;;
+      failed-fetch) git -C "$MAIN" remote set-url origin "$ROOT/missing-origin.git" ;;
+      keep-branch) args='TOPIC --keep-branch' ;;
+      gone) step vanished ;;
+      unread-map)
+        # A map pathname of the wrong kind must stay in place, even if its
+        # parent registration and the commit evidence are otherwise valid.
+        mv "$MAP_FILE" "$ROOT/map-copy"
+        mkdir "$MAP_FILE"
+        ;;
+      native-lock) step lock ;;
+      git-refuses) removal_reader_stub "$mode" ;;
+    esac
+    snapshot_removal
+    held_map="${MAP_FILE%/kendex-rebase-map}"
+    held_map="$ROOT/before-registrations/${held_map##*/}/kendex-rebase-map"
+    rc="$(run_remove "$args")"
+    state=unexpected
+    case "$want" in
+      landed)
+        if map_removal_state released &&
+           grep -xF "worktree-remove-map-landed: $MAP_FILE" "$ROOT/err" >/dev/null &&
+           sed -n '/^rebase-\(hop\|map\):/p' "$ROOT/err" | cmp -s "$held_map" -; then state=landed; fi
+        ;;
+      rebase-map)
+        if map_removal_state compare && grep -xF "worktree-remove-rebase-map: $MAP_FILE" "$ROOT/err" >/dev/null; then
+          state=rebase-map
+        fi
+        ;;
+      native-lock)
+        if map_removal_state compare && grep -xF "worktree-worktree-locked: $WT" "$ROOT/err" >/dev/null; then state=native-lock; fi
+        ;;
+      git-refuses)
+        if map_removal_state compare && grep -xF "worktree-remove-failed: $WT" "$ROOT/err" >/dev/null; then state=git-refuses; fi
+        ;;
+    esac
+    assert_eq "${rc%% *} $state" "rc=$want_rc $want" "retained map: $mode"
+    if [[ "$state" == unexpected ]]; then printf '        %s\n' "$rc"; fi
+  done <<<"$MAP_REMOVE_ROWS"
+}
+
+NESTED_REMOVE_ROWS='landed|removed
+plain|removed
+surviving-ref|removed
+ended-lease|removed
+dirty|outer:dirty
+untracked|outer:dirty
+unique|inner:unlanded
+unproved-map|inner:rebase-map
+native-lock|inner:locked
+lease|inner:lease
+unread-nested|outer:unreadable
+two-held|inner:locked,outer:dirty
+partial-list|enumeration'
+
+observe_nested_holds() {
+  local line prefix='worktree-remove-nested-held: path='
+  while IFS= read -r line; do
+    case "$line" in
+      "$prefix$NESTED_INNER cause="*) printf 'inner:%s\n' "${line##* cause=}" ;;
+      "$prefix$NESTED_OUTER cause="*) printf 'outer:%s\n' "${line##* cause=}" ;;
+      "$prefix"*) printf 'unexpected:%s\n' "$line" ;;
+    esac
+  done <"$ROOT/err" | LC_ALL=C sort | paste -sd , -
+}
+
+check_nested_remove_rows() {
+  local mode want expected rc state dir1 dir2 records nested_tip
+  while IFS='|' read -r mode want; do
+    build "nested-$mode" tree commit landed-map
+    ROW_ENV+=("WORKTREE_BASE_DIR=$ROOT/trees")
+    NESTED_OUTER="$WT/tmp/older work"
+    NESTED_INNER="$NESTED_OUTER/tmp/inner"
+    nested_tip="$MAP_ORIGINAL"
+    if [[ "$mode" == plain ]]; then
+      mv "$MAP_FILE" "$ROOT/map-copy"
+      nested_tip="$MAP_BASE"
+    fi
+    git -C "$MAIN" worktree add -q --detach "$NESTED_OUTER" "$nested_tip"
+    git -C "$MAIN" worktree add -q -b nested "$NESTED_INNER" "$MAP_BASE"
+    dir1="$(git -C "$NESTED_OUTER" rev-parse --absolute-git-dir)"
+    dir2="$(git -C "$NESTED_INNER" rev-parse --absolute-git-dir)"
+    if [[ "$want" != removed ]]; then
+      step own-lease
+      step absent-process
+    fi
+    case "$mode" in
+      landed) removal_reader_stub track-order ;;
+      surviving-ref | unique)
+        git -C "$NESTED_INNER" commit -q --allow-empty -m 'scratch-only commit'
+        [[ "$mode" != surviving-ref ]] || git -C "$MAIN" branch saved-nested nested
+        ;;
+      dirty | two-held) printf 'unsaved\n' >>"$NESTED_OUTER/file.txt" ;;
+      untracked) printf 'unsaved\n' >"$NESTED_OUTER/untracked.txt" ;;
+      unproved-map) printf 'rebase-unmapped: %s\n' "$MAP_BASE" >"$dir2/kendex-rebase-map" ;;
+      native-lock) git -C "$MAIN" worktree lock "$NESTED_INNER" ;;
+      lease | ended-lease)
+        "$WORKTREE_PACKAGE_DIR/scripts/worktree-session-guard" claim "$NESTED_INNER" --owner nested-owner >/dev/null
+        [[ "$mode" != ended-lease ]] || session_lease_rewrite "$NESTED_INNER" expire
+        ;;
+      unread-nested | partial-list) removal_reader_stub "$mode" ;;
+    esac
+    if [[ "$mode" == two-held ]]; then git -C "$MAIN" worktree lock "$NESTED_INNER"; fi
+    snapshot_removal
+    rc="$(run_remove TOPIC)"
+    state=unexpected
+    if [[ "$want" == removed ]]; then
+      expected=0
+      if map_removal_state released && [[ ! -e "$dir1" && ! -e "$dir2" ]] &&
+         ! git -C "$MAIN" worktree list --porcelain | grep -xF -e "worktree $NESTED_OUTER" -e "worktree $NESTED_INNER" >/dev/null &&
+         { [[ "$mode" != landed ]] || [[ "$(cat "$ROOT/order")" == "$NESTED_INNER"$'\n'"$NESTED_OUTER"$'\n'"$WT" ]]; }; then
+        state=removed
+      fi
+    else
+      expected=1
+      if map_removal_state compare; then
+        if grep -xF "worktree-remove-enumeration-failed: $WT" "$ROOT/err" >/dev/null; then
+          state=enumeration
+        else
+          records="$(observe_nested_holds)"
+          state="${records:-unexpected}"
+        fi
+      fi
+    fi
+    assert_eq "${rc%% *} $state" "rc=$expected $want" "nested worktree: $mode"
+    if [[ "$state" != "$want" ]]; then
+      printf '        %s\n' "$rc"
+      git -C "$MAIN" worktree list --porcelain
+      [[ ! -f "$NESTED_OUTER/file.txt" ]] || cat "$NESTED_OUTER/file.txt"
+    fi
+  done <<<"$NESTED_REMOVE_ROWS"
+}
+
 echo "=== worktree remove ==="
 check_remove_rows "$REMOVE_ROWS
 $ADOPTED_OWNER_ROWS" remove
+check_landed_map_rows
+check_nested_remove_rows
 
 # Recovery records are observed through message_records, which keeps keyed
 # command data and discards human prose. Losing the known branch must fail.

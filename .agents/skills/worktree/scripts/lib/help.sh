@@ -526,12 +526,18 @@ Failure semantics:
   message is reported. A failure partway through can leave the worktree
   partially removed: treat a removal failure as "inspect what remains"
   (fix-links restores configured symlinks); the branch is never deleted on
-  that path. A worktree still holding an unreconciled rebase map is refused
-  before anything is released, removed or pruned: that map lives in the
-  worktree's own git dir and would die with it, while the branch it describes
-  is kept whenever it is not provably merged (push --help). The check reads the
-  registration rather than the worktree, so it covers a worktree whose
-  directory is already gone. Only the target registration is removed.
+  that path. A retained rebase map requires a clean checkout on its item branch,
+  without --keep-branch. The fetched default branch must contain HEAD and
+  all final destinations of the map. An unmapped or dropped rewrite, a failed
+  fetch, or a missing checkout leaves the map and the worktree registration
+  in place. A proved map is printed on stderr and goes with Git's removal
+  of its registration.
+  Before releasing a lease or removing a checkout, remove checks every
+  linked worktree of this repository nested below the target. Each must be
+  clean, with any lock or lease resolved and any map proved. Its commit must
+  be held by the fetched default branch, another surviving ref, or the
+  target's proved rebase map. A held nested tree keeps the whole group and
+  is named with its cause. Nested registrations are removed deepest first.
   A target that resolves to no registration at all is refused for the
   same reason, rather than removed on the chance that nothing is registered
   under it; a path with nothing at it is the exception, since there is nothing
@@ -551,8 +557,9 @@ Failure semantics:
 Session leases:
   Sessions on the same item share one lease; either may release it at close-out.
   remove releases it only when no harness session process the lease records,
-  other than the remover's own, is live, on a remote host or in an unknown
-  process state. That refusal is worktree-lease-session-held: let that session
+  other than the remover's own, is live or in an unknown process state.
+  A different hostname requires local boot proof (worktree-session-guard
+  --help). That refusal is worktree-lease-session-held: let that session
   end, or confirm it has ended, before 'worktree-session-guard release
   --force'. A lease that records none releases only when its recorded
   guard writer PID is absent on this host; that writer exits after

@@ -6672,7 +6672,7 @@ esac
         assert_eq!(answer["result"]["word"], "closed", "{answer}");
         let lane = &runner.fleet()["lanes"][0];
         let branch = git(&repo, &["branch", "--list", "lane"]);
-        if unlanded || archived {
+        if unlanded {
             assert_eq!(
                 answer["result"]["observation"]["worktree"], "kept",
                 "{answer}"
@@ -6693,6 +6693,7 @@ esac
             );
             assert!(!wt.exists());
             assert_eq!(branch, "");
+            assert!(!map.exists());
         }
         if archived {
             assert!(!record.exists());
