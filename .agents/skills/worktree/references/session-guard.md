@@ -50,3 +50,5 @@ A claim with `--session` or `--adopt` records in the lease the harness session p
 A write adds the caller's process and drops only processes that read dead, so sessions sharing one lease keep each other's records.
 
 The guard reads each recorded process as live, dead or unknown, as `worktree-session-guard --help` defines. A lease holds while any recorded process is live or unknown, without another prompt, start or timer. The caller's own process does not hold the lease, so a lane can remove its own worktree.
+
+A session recorded under a different hostname can end after this computer reboots and changes its name. The guard requires two facts. This computer's local journal must list the recorded boot, which must differ from the current boot. The repository's common Git directory must be on ext2/ext3, XFS, Btrfs, ZFS or F2FS. If either fact is unavailable or another recorded session still runs, the lease holds.

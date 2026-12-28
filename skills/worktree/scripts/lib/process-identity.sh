@@ -85,6 +85,23 @@ process_identity_status() { # PID START
   fi
 }
 
+BOOT_JOURNAL_READ=false
+BOOT_JOURNAL_IDS=''
+
+# systemd's local --list-boots table prints the boot UUID without hyphens.
+# Cache an unsuccessful read too, so a sweep makes at most one journal read.
+journal_knows_boot() { # BOOT
+  local normalized="${1//-/}" journal
+  [[ "${#normalized}" == 32 && "$normalized" =~ ^[0-9a-f]+$ ]] || return 1
+  if [[ "$BOOT_JOURNAL_READ" == false ]]; then
+    BOOT_JOURNAL_READ=true
+    journal="$(LC_ALL=C journalctl --list-boots --no-pager 2>/dev/null)" || return 1
+    journal="$(LC_ALL=C awk '$1 ~ /^-?[0-9]+$/ && length($2) == 32 && $2 ~ /^[0-9a-f]+$/ {print $2}' <<<"$journal")" || return 1
+    BOOT_JOURNAL_IDS="$journal"
+  fi
+  [[ $'\n'"$BOOT_JOURNAL_IDS"$'\n' == *$'\n'"$normalized"$'\n'* ]]
+}
+
 # The host's processes as `PID PPID NAME` rows, the name with any directory
 # stripped: macOS `ps` prints an executable's path where Linux prints its
 # bare name. Status 1 is a table that could not be read.

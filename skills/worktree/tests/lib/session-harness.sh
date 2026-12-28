@@ -141,6 +141,36 @@ session_lease_rewrite() { # WT expire | restart|rehost|reboot|renamespace PID | 
   printf '%s\n' "$lease" >"$file"
 }
 
+# Journal and file system reads for renamed-host lease fixtures. Stub stat
+# only for the disposable repository's common directory. A missing journal
+# PATH contains the commands the guard uses, with no journalctl at all.
+session_boot_tools() { # BIN COMMON MODE CURRENT
+  local bin="$1" common="$2" mode="$3" current="${4//-/}" tool fs=ext2/ext3
+  mkdir -p -- "$bin"
+  if [[ "$mode" == absent ]]; then
+    for tool in bash git cat hostname readlink dirname basename head date awk sed flock mkdir rm; do
+      ln -s -- "$(command -v "$tool")" "$bin/$tool"
+    done
+  else
+    if [[ "$mode" == nonlocal ]]; then fs=nfs; fi
+    cat >"$bin/journalctl" <<EOF
+#!/bin/bash
+[[ "\$*" == '--list-boots --no-pager' ]] || exit 2
+printf 'read\n' >>"$bin/calls"
+[[ "$mode" != failed ]] || exit 1
+printf '%s\n' 'IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY'
+if [[ "$mode" != unlisted ]]; then
+  printf '%s\n' ' -1 00000000000040008000000000000000 Sun 2026-01-04 00:00:00 UTC Sun 2026-01-04 01:00:00 UTC'
+fi
+printf '%s\n' '  0 $current Mon 2026-01-05 00:00:00 UTC Mon 2026-01-05 01:00:00 UTC'
+EOF
+    chmod +x "$bin/journalctl"
+  fi
+  printf '#!/bin/bash\n[[ "$*" == %q ]] || exit 2\nprintf "%%s\\n" %q\n' "-f -c %T -- $common" "$fs" >"$bin/stat"
+  chmod +x "$bin/stat"
+  : >"$bin/calls"
+}
+
 # A directory whose ps reports PID absent to every read of that PID and
 # passes every other read to the real ps: the absent branch as synthetic ps
 # output, for a host whose process reads go through ps.
