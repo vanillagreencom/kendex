@@ -678,6 +678,8 @@ struct Observed<'a> {
     identity: Option<Identity>,
     screen: Option<String>,
     row: Option<rows::Row>,
+    /// The bound Codex session and terminal row position.
+    codex_end: Option<(&'a str, usize)>,
     provider_running: bool,
     restack_idle: bool,
     state: LaneState,
@@ -936,6 +938,7 @@ fn read_lane<'a>(
         identity: identity.clone(),
         screen: None,
         row: None,
+        codex_end: None,
         provider_running: false,
         restack_idle: false,
         state,
@@ -1025,6 +1028,7 @@ fn read_lane<'a>(
             identity: identity.clone(),
             screen: screen.ok(),
             row: live_row(row_reading),
+            codex_end: None,
             provider_running: harness_up,
             restack_idle: false,
             state,
@@ -1059,6 +1063,7 @@ fn read_lane<'a>(
                 identity,
                 screen: (readers.capture)(&kept).ok(),
                 row: live_row(row_reading),
+                codex_end: None,
                 provider_running: false,
                 restack_idle: false,
                 state: LaneState::Exited,
@@ -1098,7 +1103,7 @@ fn read_lane<'a>(
         account_room,
     };
     let mut pane_idle = false;
-    let state = match local_liveness {
+    let mut state = match local_liveness {
         Some(Reading::Gone) => LaneState::Exited,
         Some(Reading::Unreadable { cause }) => LaneState::Unreadable {
             cause: cause.to_owned(),
@@ -1123,6 +1128,21 @@ fn read_lane<'a>(
         && state == LaneState::Working
         && harness == Some(Harness::Codex)
         && matches!(current_rows, Some(Reading::Live(row)) if matches!(row.event.as_deref(), Some("PreToolUse" | "UserPromptSubmit")));
+    let codex_end = if restack_idle
+        && hosted::host_of(lane) == "local"
+        && let Some(Reading::Live(row)) = current_rows
+        && let Some(at) = row.at
+        && let Some((id, end)) = codex_turn_end(lane, at)
+    {
+        let position = end.position;
+        state = LaneState::Idle {
+            capacity: false,
+            cause: end.into_error(),
+        };
+        Some((id, position))
+    } else {
+        None
+    };
     Observed {
         lane,
         continuation_lane: None,
@@ -1131,10 +1151,26 @@ fn read_lane<'a>(
         identity,
         screen: screen.and_then(Result::ok),
         row: live_row(row_reading),
+        codex_end,
         provider_running: harness_up,
-        restack_idle,
+        restack_idle: restack_idle && codex_end.is_none(),
         state,
     }
+}
+
+fn codex_turn_end(lane: &Lane, hook_at: u64) -> Option<(&str, session::TurnEnd)> {
+    let id = lane.session_id.as_deref().filter(|id| !id.is_empty())?;
+    let cwd = Path::new(lane.mail_root.as_deref()?);
+    let home = lane_session_home(lane, Harness::Codex)?;
+    let Reading::Live(file) = agent_runtime::effects::fixed_id_file(Harness::Codex, &home, cwd, id)
+    else {
+        return None;
+    };
+    let Reading::Live(Some(end)) = session::last_turn_end(Harness::Codex, &file) else {
+        return None;
+    };
+    // The next prompt hook can land before Codex records the next turn.
+    end.at.filter(|at| *at >= hook_at).map(|_| (id, end))
 }
 
 fn lane_rows_file(root: &str, item: &str) -> PathBuf {
@@ -2258,10 +2294,14 @@ fn observe_one(
                 .as_ref()
                 .map(|word| format!("cause={word}"))
                 .or_else(|| copilot_note(obs.lane, pass));
-            let key = keyed(
-                format!("{pane_key}|{position:?}|{wake_at}|{}", hash_of(&slice)),
-                note.as_deref(),
-            );
+            // A redraw can change the payload while the recorded end stands.
+            let key = match obs.codex_end {
+                Some((id, position)) => format!("codex-rollout|{id}|{position}"),
+                None => keyed(
+                    format!("{pane_key}|{position:?}|{wake_at}|{}", hash_of(&slice)),
+                    note.as_deref(),
+                ),
+            };
             let idle_report = format!("{key}|reported");
             let merge_key = format!("{key}|merge");
             let merge_report = format!("{merge_key}|reported");
@@ -3874,13 +3914,7 @@ fn moved_start_brief(lane: &Lane, harness: Harness) -> Result<String, String> {
             .ok_or_else(|| "pi-session-dir-invalid".to_owned())?;
         Operation::pi_resume_file(dir, cwd, id).map(|record| record.path)
     } else {
-        let home = lane
-            .home
-            .as_deref()
-            .or(lane.account.as_deref())
-            .map(PathBuf::from)
-            .or_else(|| agent_runtime::effects::default_home(from))
-            .ok_or_else(|| "home-unrecorded".to_owned())?;
+        let home = lane_session_home(lane, from).ok_or_else(|| "home-unrecorded".to_owned())?;
         agent_runtime::effects::fixed_id_file(from, &home, cwd, id)
     };
     let transcript = match file {
@@ -3898,6 +3932,14 @@ fn moved_start_brief(lane: &Lane, harness: Harness) -> Result<String, String> {
         from.name(),
         transcript.display()
     ))
+}
+
+fn lane_session_home(lane: &Lane, harness: Harness) -> Option<PathBuf> {
+    lane.home
+        .as_deref()
+        .or(lane.account.as_deref())
+        .map(PathBuf::from)
+        .or_else(|| agent_runtime::effects::default_home(harness))
 }
 
 /// The detached wrapper applies the optional close before the replacement.
@@ -6068,6 +6110,7 @@ mod tests {
                 message: Some(message.to_owned()),
                 ..rows::Row::default()
             }),
+            codex_end: None,
             provider_running: false,
             restack_idle: false,
             state: LaneState::Working,
@@ -6845,6 +6888,7 @@ mod tests {
                     message: walled.then(|| "429 Usage limit reached for this model".to_owned()),
                     ..rows::Row::default()
                 }),
+                codex_end: None,
                 provider_running: false,
                 restack_idle: false,
                 state: state.clone(),

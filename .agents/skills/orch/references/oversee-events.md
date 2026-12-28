@@ -493,11 +493,13 @@ A handoff does not confirm that its session stopped: a relaunch refuses `lane-li
 
 - Pane dialogs and walls take priority over a local lane's session rows except on Pi.
 - Codex and Copilot's current provider failure below the last prompt and above the idle composer can end a Working row.
+- With an idle composer on a local Codex lane, its own session record can end a Working row if it records a turn end at or after the last prompt or tool row. The line names the error the record gives.
 - Hosted Pi lanes use their own Stop rows; other hosted lanes keep their provider's screen reading.
 
 Read the closing lines under the `idle-after-return` line.
 
 - `cause=length`: the model's output limit cut the turn, and the lane has not finished. Send it a one-line continuation directive.
+- `cause=cyber_policy`: Codex stopped the turn on a safety refusal. Send one continuation directive. If the same step ends in a second refusal, stop sending directives and relaunch the lane on another provider's model under the [fleet's launch rules](../workflows/oversee.md#3-launch).
 - `cause=api-error` on Codex or Copilot, `cause=server_error` or `cause=refusal` (a safety refusal) on a local Claude session, and `cause=error` on Pi are failed provider turns, as agent-runtime's stop reading names them. The watch resumes a worker session it reaches, and moves it to another provider after 30 minutes ([lane-directive.md § Watch recovery](lane-directive.md#watch-recovery)). For a worker, this event reports a continuation the wake could not deliver, an unreachable session, a reading worker with a posted result, or a provider move the watch could not start, named by `provider-move-refused lane=[LANE] reason=[REASON]` under it. `reason=walk-unjudged [CAUSE]` is a walk the watch could not judge: repair the setting or the reading the cause names. For a reading worker, use the result and close steps above. For another worker, send a one-line continuation directive if the workflow calls for another turn.
 - `stop-cause=allow-all-blocked-by-policy`: follow [copilot-runtime.md § Allow-all blocked by policy](copilot-runtime.md#allow-all-blocked-by-policy) instead of sending a directive. That section names the `session-record=` reasons.
 - A lane whose merge landed and whose work has left its host: the watch closes it at this line.

@@ -17834,6 +17834,185 @@ fn a_copilot_lanes_prompt_carries_the_policy_cause_its_session_record_reports() 
 }
 
 #[test]
+fn local_codex_ended_turns_report_without_a_stop_hook() {
+    if !isolated_row("local_codex_ended_turns_report_without_a_stop_hook") {
+        return;
+    }
+    const TURN_AT: i64 = 1_767_225_600;
+    let notice = "ⓘ This content can’t be shown
+  We take extra care with some cybersecurity requests. If you’re doing
+  authorized security work, apply for Daybreak to get broader access.
+
+──────────────────────────────────────────────────────────────────────
+›
+
+  Context 99% left · GPT-6.2-Sol high
+";
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let server = Server::start(&dir, "fleet");
+    let fleet = Fleet::new(&server);
+    let (pane, identity) = redrawing(&server, &dir, "gh-1", "codex", notice);
+    await_drawn(&server, &pane, "Context 99% left");
+    let mut lane = relaunchable(lane_record(
+        "KEN-1",
+        "gh-1",
+        "codex",
+        &server,
+        &pane,
+        Some(&identity),
+        &dir,
+    ));
+    let home = dir.join("codex-home");
+    let id = "0f6e2c1a-7d1b-4a0e-9f3c-2b5d8e1f4a6c";
+    let rollout = home.join(format!(
+        "sessions/2026/01/01/rollout-2026-01-01T00-00-00-{id}.jsonl"
+    ));
+    std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+    lane["account"] = json!(dir.join("empty-account"));
+    lane["home"] = json!(home);
+    lane["model"] = json!("gpt-6.2-sol");
+    lane["session_id"] = json!(id);
+    fleet.set_lanes(vec![lane.clone()]);
+    let rows = dir.join("tmp/lane-mail/KEN-1/session-rows.jsonl");
+    std::fs::create_dir_all(rows.parent().unwrap()).unwrap();
+    let mut hooks = String::new();
+    let mut write_hook = |kind: &str, at: i64| {
+        let hook = json!({"harness": "codex", "event": kind, "at": at});
+        hooks.push_str(&format!("{hook}\n"));
+        std::fs::write(&rows, &hooks).unwrap();
+    };
+    lane_driver!(
+        server,
+        fleet,
+        readers,
+        driver,
+        &[("ORCH_WALL_RELAUNCH", "auto")]
+    );
+    driver.provider_move = Ok(Some(chosen(Harness::Claude, "opus", "high", "alternate")));
+    let mut transcript = String::new();
+    let mut reported = Vec::new();
+    let turns = [
+        ("UserPromptSubmit", "task_complete", Some("cyber_policy")),
+        ("UserPromptSubmit", "task_complete", Some("cyber_policy")),
+        ("PreToolUse", "task_complete", None),
+        ("UserPromptSubmit", "turn_aborted", Some("too_many_denials")),
+        ("UserPromptSubmit", "turn_aborted", None),
+    ];
+    for (index, (event, terminal, error)) in turns.into_iter().enumerate() {
+        let at = TURN_AT + index as i64;
+        write_hook(event, at);
+        let stamp = jiff::Timestamp::from_second(at).unwrap().to_string();
+        let start = json!({"timestamp": stamp, "type": "event_msg", "payload": {
+            "type": "task_started", "turn_id": index.to_string(),
+        }});
+        let mut end = json!({"timestamp": stamp, "type": "event_msg", "payload": {
+            "type": terminal, "turn_id": index.to_string(),
+        }});
+        if let Some(error) = error {
+            end["payload"]["error"] = json!({"codex_error_info": error});
+        }
+        transcript.push_str(&format!("{start}\n{end}\n"));
+        std::fs::write(&rollout, &transcript).unwrap();
+        let mut events = Vec::new();
+        for _ in 0..3 {
+            let pass = driver.pass(&fleet.read());
+            assert!(pass.failed.is_none(), "{:?}", pass.failed);
+            assert_eq!(driver.baseline.get("resume", "gh-1"), None, "turn {index}");
+            assert_eq!(
+                driver.baseline.get("provider-stop", "gh-1"),
+                None,
+                "turn {index}"
+            );
+            let seen = event_lines(&pass);
+            if error == Some("cyber_policy") && !seen.is_empty() {
+                assert_eq!(
+                    lines(&pass).get(1).map(String::as_str),
+                    notice.lines().next()
+                );
+            }
+            events.extend(seen);
+        }
+        reported.push(events);
+        if index == 0 {
+            let redrawn = notice.replace(
+                "cybersecurity requests. If you’re doing\n  authorized",
+                "cybersecurity requests.\n  If you’re doing authorized",
+            );
+            redraw(
+                &server,
+                &pane,
+                &dir,
+                "reflowed.txt",
+                &redrawn,
+                "If you’re doing authorized",
+            );
+            for _ in 0..3 {
+                let pass = driver.pass(&fleet.read());
+                assert!(pass.failed.is_none(), "{:?}", pass.failed);
+                assert!(
+                    event_lines(&pass).is_empty(),
+                    "redraw of the same refusal: {:?}",
+                    lines(&pass)
+                );
+            }
+        }
+    }
+    assert_eq!(
+        reported,
+        [
+            vec!["EVENT idle-after-return gh-1 cause=cyber_policy"],
+            vec!["EVENT idle-after-return gh-1 cause=cyber_policy"],
+            vec!["EVENT idle-after-return gh-1"],
+            vec!["EVENT idle-after-return gh-1 cause=too_many_denials"],
+            vec!["EVENT idle-after-return gh-1"],
+        ]
+    );
+    assert!(driver.provider_walks.borrow().is_empty());
+    assert!(driver.relaunches.borrow().is_empty());
+
+    let working = "Working (7s • esc to interrupt)\n› Ask Codex to do anything\n";
+    let new_start = r#"{"timestamp":"2026-01-01T00:00:05Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t5"}}"#;
+    let started = format!("{transcript}{new_start}\n");
+    let completed = Some(transcript.as_bytes());
+    // Only the old end is too early. Every other row would have a recent
+    // end if it could read and use the complete transcript.
+    driver.baseline = Baseline::default();
+    for (case, hook_offset, session, bytes, busy) in [
+        ("turn still running", 4, id, Some(started.as_bytes()), false),
+        ("end older than hook", 5, id, completed, false),
+        ("record absent", 4, id, None, false),
+        ("record unreadable", 4, id, Some(&[0xff]), false),
+        (
+            "record belongs to another session",
+            4,
+            "another-session",
+            completed,
+            false,
+        ),
+        ("screen still working", 4, id, completed, true),
+    ] {
+        lane["session_id"] = json!(session);
+        fleet.set_lanes(vec![lane.clone()]);
+        write_hook("UserPromptSubmit", TURN_AT + hook_offset);
+        if let Some(bytes) = bytes {
+            std::fs::write(&rollout, bytes).unwrap();
+        } else {
+            std::fs::remove_file(&rollout).unwrap();
+        }
+        if busy {
+            redraw(&server, &pane, &dir, "busy.txt", working, "Working (7s");
+        }
+        for _ in 0..3 {
+            let pass = driver.pass(&fleet.read());
+            assert!(pass.failed.is_none(), "{case}: {:?}", pass.failed);
+            assert!(event_lines(&pass).is_empty(), "{case}: {:?}", lines(&pass));
+            assert_eq!(driver.baseline.get("lane-idle", "gh-1"), None, "{case}");
+        }
+    }
+}
+
+#[test]
 fn local_lane_rows_hold_the_turn_open_and_a_claude_failure_ends_it() {
     if !isolated_row("local_lane_rows_hold_the_turn_open_and_a_claude_failure_ends_it") {
         return;
