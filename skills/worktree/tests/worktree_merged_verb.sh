@@ -391,6 +391,116 @@ assert_eq "$(release_run)" \
   "rc=0 out=worktree-branch-kept: ken-r <tip> unmerged err= heads=ken-r,main" \
   "a checkout's graft does not make the base hold a branch the stored history keeps apart"
 
+release_blobless() { # landed|driver|unavailable|deadline
+  local row="$1" root="$TMP_ROOT/release-blobless-$1" seed="" url="" blob="" status=0 want="" result=""
+  seed="$root/seed"
+  RELEASE_MAIN="$root/main"
+  RELEASE_ORIGIN="$root/origin.git"
+  url="file://$RELEASE_ORIGIN"
+  git init -q -b main "$seed"
+  git init -q --bare -b main "$RELEASE_ORIGIN"
+  fixture_quiet "$seed"
+  fixture_quiet "$RELEASE_ORIGIN"
+  git --git-dir="$RELEASE_ORIGIN" config uploadpack.allowFilter true
+  git -C "$seed" config user.email test@example.com
+  git -C "$seed" config user.name Test
+  git -C "$seed" config commit.gpgsign false
+  git -C "$seed" remote add origin "$RELEASE_ORIGIN"
+  printf 'top\nline 2\nline 3\nline 4\nbottom\n' >"$seed/file.txt"
+  git -C "$seed" add file.txt
+  git -C "$seed" commit -qm base
+  git -C "$seed" push -q origin main
+  git clone -q --filter=blob:none -c gc.auto=0 -c maintenance.auto=false "$url" "$RELEASE_MAIN"
+  git -C "$seed" switch -qc ken-r
+  sed '1s/top/item/' "$RELEASE_MAIN/file.txt" >"$seed/file.txt"
+  git -C "$seed" commit -qam 'item edits the top'
+  RELEASE_TIP="$(git -C "$seed" rev-parse HEAD)"
+  git -C "$seed" switch -q main
+  if [[ "$row" == driver ]]; then
+    sed '1s/top/main/' "$RELEASE_MAIN/file.txt" >"$seed/file.txt"
+    printf 'file.txt merge=keep\n' >"$RELEASE_MAIN/.git/info/attributes"
+    git -C "$RELEASE_MAIN" config merge.keep.driver true
+    want="worktree-branch-kept: ken-r <tip> unmerged heads=ken-r,main"
+  else
+    git -C "$seed" merge -q --squash ken-r >/dev/null
+    git -C "$seed" commit -qm 'item edits the top (squashed)'
+    printf 'item\nline 2\nline 3\nline 4\nnew base\n' >"$seed/file.txt"
+    case "$row" in
+      landed) want="worktree-branch-deleted: ken-r heads=main" ;;
+      unavailable) want="worktree-branch-kept: ken-r <tip> unread merge-tree heads=ken-r,main" ;;
+      deadline) want="worktree-branch-kept: ken-r <tip> unread deadline heads=ken-r,main" ;;
+    esac
+  fi
+  git -C "$seed" commit -qam 'main edits the file'
+  git -C "$seed" push -q origin main ken-r
+  blob="$(git -C "$seed" rev-parse HEAD:file.txt)"
+  # The release fetches the already-known tips by URL. Fetch the graph from
+  # the promisor remote first so that read does not also bring in the blobs.
+  git -C "$RELEASE_MAIN" fetch -q origin
+  git --no-lazy-fetch -C "$RELEASE_MAIN" cat-file -e "$blob" || status=$?
+  assert_eq "$status" 1 "$row: git --no-lazy-fetch cat-file -e $blob confirms the new base blob is absent"
+
+  local -a run_env=(GIT_ALLOW_PROTOCOL=file ORCH_LANE_GH_MODE= ORCH_GH_READ_TOKEN_FILE=)
+  if [[ "$row" == unavailable || "$row" == deadline ]]; then
+    local real_git
+    real_git="$(command -v git)"
+    mkdir "$root/bin"
+    cat >"$root/bin/git" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  case "\$arg" in
+    merge-tree)
+      if [[ "$row" == unavailable ]]; then
+        exec "$real_git" -c "url.file://$root/unavailable.git.insteadOf=$url" "\$@"
+      fi
+      "$real_git" "\$@" || exit "\$?"
+      touch "$root/trial-finished"
+      exit 0 ;;
+    push) touch "$root/delete-started" ;;
+  esac
+done
+exec "$real_git" "\$@"
+EOF
+    chmod +x "$root/bin/git"
+    run_env+=(PATH="$root/bin:$PATH")
+  fi
+  if [[ "$row" == deadline ]]; then
+    # Let the real merge-tree and fetch finish. Then advance the caller's
+    # clock before it can act on a successful judgement.
+    cat >"$root/clock" <<'EOF'
+if [[ ${0##*/} == worktree ]]; then
+  trap '
+    if declare -F release_item_branches >/dev/null; then declare -ft release_item_branches; fi
+    if [[ -f "$TRIAL_FINISHED" ]]; then SECONDS=60; trap - DEBUG; fi
+  ' DEBUG
+fi
+EOF
+    run_env+=(BASH_ENV="$root/clock" TRIAL_FINISHED="$root/trial-finished")
+  fi
+  result="$(release_run "${run_env[@]}")"
+  assert_eq "${result%% err=*} ${result##* }" "rc=0 out=$want" "blobless release: $row"
+  if [[ "$row" == unavailable ]]; then
+    assert_eq "$(sed -n '/^  git: fatal: .*unavailable\.git/{s/.*/yes/;p;q;}' "$TMP_ROOT/err")" \
+      yes "blobless release: Git's fetch error appears on stderr"
+  else
+    assert_eq "$(cat "$TMP_ROOT/err")" "" "$row: no failed trial diagnostic"
+  fi
+  if [[ "$row" == deadline ]]; then
+    assert_eq "$(git --no-lazy-fetch -C "$RELEASE_MAIN" cat-file -t "$blob" 2>/dev/null || true)" blob \
+      "blobless release: the judgement fetched the missing blob"
+    assert_eq "$(if [[ -e "$root/delete-started" ]]; then printf sent; fi)" "" \
+      "blobless release: no delete starts after the judgement used up the budget"
+  fi
+}
+
+if git --no-lazy-fetch --version >/dev/null 2>&1; then
+  for blobless_row in landed driver unavailable deadline; do
+    release_blobless "$blobless_row"
+  done
+else
+  printf '  skip  %s\n' "blobless release requires Git's --no-lazy-fetch to prove blob absence"
+fi
+
 # origin's fetch URL names a repository whose main holds the item's tip; its
 # push URL, which the deletes reach, names one whose main lacks it.
 release_world split

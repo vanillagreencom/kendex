@@ -268,6 +268,23 @@ esac
 exec "$REAL_GIT" "\$@"
 EOF
       ;;
+    queue-blobless)
+      # Git starts a promisor fetch itself, so the rewrite must reach its
+      # parent Git command through -c instead of a shim for the child fetch.
+      cat >"$ROOT/bin/git" <<EOF
+#!/usr/bin/env bash
+target="$ROOT/origin.git"
+if [[ "$3" == unavailable ]]; then
+  for arg in "\$@"; do
+    if [[ "\$arg" == merge-tree ]]; then
+      target="$ROOT/unavailable.git"
+      break
+    fi
+  done
+fi
+exec "$REAL_GIT" -c "url.file://\$target.insteadOf=$2" "\$@"
+EOF
+      ;;
     tracking-fails)
       cat >"$ROOT/bin/git" <<EOF
 #!/usr/bin/env bash
@@ -1611,6 +1628,67 @@ different-host|https://example.ghe.com/owner/repo.git|refuse
 different-protocol|git://github.com/owner/repo.git|refuse
 different-port|https://github.com:8443/owner/repo.git|refuse
 ROWS
+
+queue_blobless() { # available|unavailable
+  local remote_state="$1" queue_head="" queue_base="" queue_blob="" queue_blob_status=0 queue_status=0
+  ROOT="$TMP_ROOT/queue-blobless-$remote_state"
+  MAIN="$ROOT/main"
+  WT="$ROOT/trees/$ISSUE"
+  SEED="$ROOT/other"
+  make_repo "$SEED"
+  printf 'top\nline 2\nline 3\nline 4\nbottom\n' >"$SEED/file.txt"
+  git -C "$SEED" commit -qam 'base with separate edit sites'
+  git init -q --bare -b main "$ROOT/origin.git"
+  git --git-dir="$ROOT/origin.git" config uploadpack.allowFilter true
+  git --git-dir="$ROOT/origin.git" config gc.auto 0
+  git --git-dir="$ROOT/origin.git" config maintenance.auto false
+  git -C "$SEED" remote add origin "$ROOT/origin.git"
+  git -C "$SEED" push -q origin main
+  git clone -q --filter=blob:none -c gc.auto=0 -c maintenance.auto=false "file://$ROOT/origin.git" "$MAIN"
+  git -C "$MAIN" config remote.origin.promisor true
+  git -C "$MAIN" config remote.origin.partialclonefilter blob:none
+  git -C "$MAIN" config user.email test@example.com
+  git -C "$MAIN" config user.name Test
+  git -C "$MAIN" config commit.gpgsign false
+  git -C "$MAIN" worktree add -q -b "$ISSUE" "$WT" main
+  commit_wt file.txt $'topic\nline 2\nline 3\nline 4\nbottom'
+  queue_head="$(git -C "$WT" rev-parse HEAD)"
+  printf 'top\nline 2\nline 3\nline 4\nnew base\n' >"$SEED/file.txt"
+  git -C "$SEED" commit -qam 'base edits the other end'
+  git -C "$SEED" push -q origin main
+  queue_base="$(git -C "$SEED" rev-parse HEAD)"
+  queue_blob="$(git -C "$SEED" rev-parse HEAD:file.txt)"
+  git --no-lazy-fetch -C "$MAIN" cat-file -e "$queue_blob" || queue_blob_status=$?
+  assert_eq "$queue_blob_status" 1 "$remote_state: git --no-lazy-fetch cat-file -e $queue_blob confirms the new base blob is absent"
+  git -C "$MAIN" remote set-url origin "$queue_origin"
+  step queue
+  git_shim queue-blobless "$queue_origin" "$remote_state"
+  (cd "$MAIN" && PATH="$ROW_PATH:$PATH" GIT_ALLOW_PROTOCOL=file \
+    KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never ORCH_LANE_GH_MODE= ORCH_GH_READ_TOKEN_FILE= \
+    "$WORKTREE_SCRIPT" push "$WT" --publish-queue-candidate "$queue_head" "$queue_base" \
+    --record-attempt "$ROOT/attempt.json" >"$ROOT/out" 2>"$ROOT/err") || queue_status=$?
+  if [[ "$remote_state" == unavailable ]]; then
+    assert_eq "$queue_status" 1 "blobless push: missing remote content refuses publication"
+    assert_eq "$(message_records <"$ROOT/err")" \
+      "worktree-push-queue-candidate-base-unverified: trial-failed" "blobless push: the failed trial is the refusal cause"
+    assert_eq "$(remote_oid origin)" "" "blobless push: the refusal sends nothing"
+    assert_eq "$(awk '/^worktree-push-queue-candidate-base-unverified:/ { refused=1 }
+      refused && /^  git: fatal:/ && /unavailable\.git/ { print "yes"; exit }' "$ROOT/err")" \
+      yes "blobless push: Git's fetch error appears below the refusal"
+  else
+    if [[ "$queue_status" != 0 ]]; then cat "$ROOT/err"; fi
+    assert_eq "$queue_status" 0 "blobless push: publishes after fetching the missing blob"
+    assert_eq "$(remote_oid origin)" "$queue_head" "blobless push: exact declared head published"
+  fi
+}
+
+if git --no-lazy-fetch --version >/dev/null 2>&1; then
+  echo "=== queue candidate publication from a blobless clone ==="
+  queue_blobless available
+  queue_blobless unavailable
+else
+  printf '  skip  %s\n' "blobless push requires Git's --no-lazy-fetch to prove blob absence"
+fi
 
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

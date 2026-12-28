@@ -804,8 +804,9 @@ Orch reads policy and proof again for the new tip. A conflict refuses with
 worktree-push-base-conflict and names the guarded restack. A behind candidate
 whose base requires an up-to-date branch or has no queue refuses with
 worktree-push-candidate-base-conflict and requires the guarded restack.
-An unreadable policy or merge trial refuses with
-worktree-push-queue-candidate-base-unverified.
+If the scratch merge cannot run, Git can fetch missing blobs through the
+checkout before one retry. An unreadable policy or a failed retry refuses with
+worktree-push-queue-candidate-base-unverified. Git's error follows a failed trial.
 
 Base delivery: --prepare-base fetches origin/<default>, rebases onto it even
 with a merge queue, and folds all item commits into one normal commit with
@@ -1167,28 +1168,30 @@ Each branch named for the item is judged at the tip the listing gave:
               default branch's own tree, as a squash merge or a superseding
               change leaves it
   unmerged    kept: every other branch
-The judgement reads the stored objects alone, in a scratch repository that
-borrows the checkout's objects. It reads no configuration, no attribute
+The judgement runs in a scratch repository that borrows the checkout's objects.
+If the trial cannot run, Git can fetch missing blobs through the checkout
+before one retry. The scratch repository reads no merge configuration, no attribute
 file (the global core.attributesFile included) and no .gitattributes a
 commit holds, so no merge driver, built-in ones such as union included, and
 no graft or replacement takes part. The delete runs through the github
 skill's push route, under the push-purpose credential.
 
-A branch is judged, and so deleted, only within 60 seconds of the run's
-start. Past that budget each branch not yet judged is kept as
-`unread deadline`, so a caller that bounds the run above the budget plus one
-bounded Git call receives the record of every delete.
+A judgement or delete can start only within 60 seconds of the run's start.
+Once the budget expires, branches still to be judged or deleted are kept as
+`unread deadline`. A judgement can include one bounded Git call to fetch blobs.
+A delete started within budget has one bounded Git call to finish and report.
 
 Output, one stdout record per branch named for the item:
   worktree-branch-deleted: <branch>
   worktree-branch-kept: <branch> <tip> <cause> [<detail>]
 <cause> is unmerged, recovery, symbolic, unread or delete-failed.
 For unread, <detail> names the failed read (is-ancestor, merge-tree or
-base-tree) or is deadline when the 60-second budget ran out.
+base-tree) or is deadline when the 60-second budget ran out. A failed merge
+trial prints Git's error on stderr.
 For delete-failed, <detail> gives Git's exit status and first output line.
 
 Exit 0 once the release has reported each deletion or keep, including
-branches left unjudged and kept as unread deadline.
+branches kept as unread deadline.
 Exit 2 where a read judged no branch, with worktree-branch-release-unread:
 <cause> on stderr: no branch was deleted. Exit 1 on a usage error.
 EOF
