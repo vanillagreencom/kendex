@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 2.2.2
+
+- On Pi 1.11 and later, image viewing and patches use the file named by a path that starts with `@`. Older Pi versions still treat the first `@` as a file completion prefix.
+
 ### 2.2.1
 
 - Cached Codex WebSocket requests send only new input when the output token limit changes, instead of replaying the whole conversation.

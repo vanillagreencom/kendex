@@ -9,7 +9,7 @@ export const applyPatchToolSchema = {
 	type: "object",
 	additionalProperties: false,
 	properties: {
-		input: { type: "string", description: "Codex apply_patch text beginning with *** Begin Patch and ending with *** End Patch." },
+		input: { type: "string", description: "Codex apply_patch text beginning with *** Begin Patch and ending with *** End Patch. Use the same path spelling as Pi's edit and write tools." },
 	},
 	required: ["input"],
 };
@@ -30,7 +30,7 @@ async function withMutationQueue(path: string, fn: () => Promise<void>): Promise
 		const queue = (mod as { withFileMutationQueue?: (path: string, fn: () => Promise<void>) => Promise<void> }).withFileMutationQueue;
 		if (typeof queue === "function") return queue(path, fn);
 	} catch {
-		// Unit tests can run outside Pi without peer dependencies installed.
+		// A host without the queue uses the direct operation.
 	}
 	return fn();
 }

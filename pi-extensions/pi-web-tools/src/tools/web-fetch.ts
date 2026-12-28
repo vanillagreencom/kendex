@@ -10,6 +10,7 @@ import { extractYouTubeUrl, isTranscriptPrompt, parseYouTubeUrl } from "../extra
 import { extractPdfTextBest } from "../extract/pdf.js";
 import { looksLikeScannedPdf, rasterizePdfPages, type PdfPageImage } from "../extract/pdf-pages.js";
 import { ExaClient } from "../providers/exa.js";
+import { piFilePath } from "../pi-file-path.js";
 import type { WebToolsSettings } from "../settings.js";
 import { storeWebContent, toStoredRef, type StoredWebContent } from "../storage.js";
 import { truncateText } from "../utils/format.js";
@@ -18,8 +19,8 @@ import { accent, emptyComponent, errorSummary, firstText, muted, providerLabel, 
 export const webFetchSchema = Type.Object({
 	url: Type.Optional(Type.String()),
 	urls: Type.Optional(Type.Array(Type.String())),
-	filePath: Type.Optional(Type.String({ description: "Local file path to extract. Currently supports PDFs. Relative paths resolve against ctx.cwd; leading @ is stripped." })),
-	filePaths: Type.Optional(Type.Array(Type.String({ description: "Local file paths to extract. Currently supports PDFs." }))),
+	filePath: Type.Optional(Type.String({ description: "Local PDF path relative to the workspace or absolute. Use the same path spelling as Pi's read tool." })),
+	filePaths: Type.Optional(Type.Array(Type.String({ description: "Local PDF paths using the same spelling as Pi's read tool." }))),
 	textMaxCharacters: Type.Optional(Type.Number({ description: "Preview character cap for direct/GitHub/PDF fetches and provider extraction cap for Exa fallback/override. Direct fetches still store the full extracted text in session storage before preview truncation; a page or file past 8 MB is cut there, a PDF past 32 MB is refused, and a URL past the call's byte budget is cut or fails. Multi-URL calls otherwise cap the aggregate `content[0].text` (16 KB for 2–5 URLs, 25 KB for 6+ URLs with a manifest); passing this flag opts back into larger per-URL previews." })),
 	provider: Type.Optional(Type.Union([Type.Literal("auto"), Type.Literal("http"), Type.Literal("exa")])),
 	prompt: Type.Optional(Type.String({ description: "Optional prompt for video/YouTube extraction. Transcript requests use native YouTube captions; other video prompts use Gemini Web/API. Ignored for non-video URLs." })),
@@ -95,13 +96,9 @@ function urls(params: WebFetchInput): string[] {
 	return items.map((url) => url.trim()).filter(Boolean);
 }
 
-function cleanPath(path: string): string {
-	return path.startsWith("@") ? path.slice(1) : path;
-}
-
 function isLocalFileInput(input: string): boolean {
 	if (input.startsWith("file://")) return true;
-	const cleaned = cleanPath(input);
+	const cleaned = piFilePath(input);
 	if (isAbsolute(cleaned)) return true;
 	if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) return false;
 	return isProbablyPdf(cleaned);
@@ -109,8 +106,8 @@ function isLocalFileInput(input: string): boolean {
 
 function resolveLocalFilePath(cwd: string, input: string): string {
 	if (input.startsWith("file://")) return fileURLToPath(input);
-	const cleaned = cleanPath(input);
-	return isAbsolute(cleaned) ? cleaned : resolve(cwd, cleaned);
+	const path = piFilePath(input);
+	return isAbsolute(path) ? path : resolve(cwd, path);
 }
 
 function fetchProviderForLabel(requested: unknown, actual?: unknown): string {

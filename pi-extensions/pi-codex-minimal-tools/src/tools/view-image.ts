@@ -1,5 +1,6 @@
 import { stat, readFile, realpath } from "node:fs/promises";
 import { extname, isAbsolute, relative, resolve } from "node:path";
+import { piFilePath } from "../pi-file-path.js";
 
 export type ImageDetail = "auto" | "low" | "high" | "original";
 
@@ -42,7 +43,7 @@ function assertWithinCwd(absolutePath: string, cwd: string, displayPath: string)
 export function normalizeImagePath(pathValue: string, cwd: string, options?: ViewImageOptions): { absolutePath: string; displayPath: string } {
 	let cleaned = pathValue.trim();
 	if ((cleaned.startsWith('"') && cleaned.endsWith('"')) || (cleaned.startsWith("'") && cleaned.endsWith("'"))) cleaned = cleaned.slice(1, -1);
-	if (cleaned.startsWith("@")) cleaned = cleaned.slice(1);
+	cleaned = piFilePath(cleaned);
 	const absolutePath = resolve(cwd, cleaned);
 	if (options?.workspaceOnly) assertWithinCwd(absolutePath, cwd, cleaned);
 	return { absolutePath, displayPath: cleaned };
@@ -91,7 +92,7 @@ export const viewImageToolSchema = {
 	type: "object",
 	additionalProperties: false,
 	properties: {
-		path: { type: "string", description: "Path to the local image file. Relative paths resolve against ctx.cwd; a leading @ is accepted and stripped." },
+		path: { type: "string", description: "Local image path, relative to the workspace or absolute. Use the same path spelling as Pi's read tool." },
 		detail: { type: "string", enum: ["auto", "low", "high", "original"], description: "Image detail hint. Defaults to auto." },
 	},
 	required: ["path"],

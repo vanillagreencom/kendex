@@ -33,6 +33,8 @@ source = "kendex"
 
 The extension checks the selected model and enables supported tools. An image request goes to the configured provider and saves the result in the output directory. An image-view request reads a local file into the model context. A patch request updates workspace files and reports the changes.
 
+Use `./@assets/photo.png` to name a file with a leading `@` on any supported Pi version. Pi 1.11 and later also accept `@assets/photo.png` directly in image and patch paths.
+
 ## Request limits
 
 - Codex SSE requests remain cancellable after response headers arrive. A body that stops sending data ends at Pi's HTTP idle timeout. The same timeout applies to a silent WebSocket. A WebSocket that cannot open ends at Pi's WebSocket connect timeout.

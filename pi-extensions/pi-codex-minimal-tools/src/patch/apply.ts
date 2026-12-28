@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { piFilePath } from "../pi-file-path.js";
 import { actionSummary, parseApplyPatch, type ParsedPatch, type PatchAction, type PatchHunk } from "./parser.js";
 
 export interface ApplyPatchOptions {
@@ -24,8 +25,7 @@ export interface ApplyPatchResult {
 function cleanPatchPath(pathValue: string): string {
 	let cleaned = pathValue.trim();
 	if ((cleaned.startsWith('"') && cleaned.endsWith('"')) || (cleaned.startsWith("'") && cleaned.endsWith("'"))) cleaned = cleaned.slice(1, -1);
-	if (cleaned.startsWith("@")) cleaned = cleaned.slice(1);
-	return cleaned;
+	return piFilePath(cleaned);
 }
 
 export function resolvePatchPath(pathValue: string, options: ApplyPatchOptions): string {

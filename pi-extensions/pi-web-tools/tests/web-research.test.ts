@@ -69,7 +69,7 @@ for (const row of [
 }
 
 for (const { name, path, expected } of [
-	{ name: "relative report", path: "@docs/findings.md", expected: "docs/findings.md" },
+	{ name: "relative report", path: "./@docs/findings.md", expected: "@docs/findings.md" },
 	{ name: "raw sidecar", path: "docs/findings.md", expected: "docs/findings.raw.json" },
 ]) {
 	test(`research output path: ${name}`, (t) => {
@@ -83,8 +83,8 @@ test("research input loads query and ordered context files", async (t) => {
 	writeFileSync(join(cwd, "context-b.md"), "B context");
 	writeFileSync(join(cwd, "context-a.md"), "A context");
 	writeFileSync(join(cwd, "other.md"), "skip");
-	const paths = (await expandSimpleGlob(cwd, "@context-*.md")).map((path) => path.slice(cwd.length + 1));
-	const prepared = await prepareResearchInput(cwd, { queryFile: "@prompt.txt", contextGlob: "context-*.md", systemPrompt: "Base" });
+	const paths = (await expandSimpleGlob(cwd, "context-*.md")).map((path) => path.slice(cwd.length + 1));
+	const prepared = await prepareResearchInput(cwd, { queryFile: "prompt.txt", contextGlob: "context-*.md", systemPrompt: "Base" });
 	const prompt = prepared.systemPrompt ?? "";
 	assert.deepEqual({ paths, query: prepared.query, contents: [prompt.includes("Base"), prompt.includes("A context"), prompt.includes("B context")], sorted: prompt.indexOf("context-a.md") < prompt.indexOf("context-b.md") }, { paths: ["context-a.md", "context-b.md"], query: "Question from file", contents: [true, true, true], sorted: true });
 });
