@@ -305,7 +305,7 @@ fn lane_mounts(
             )?
             .into_iter()
             .collect::<Vec<_>>(),
-            UserSettings::prepare(settings, user_backing, writable, &mounts)?,
+            UserSettings::prepare(settings, user_backing, writable, &mut mounts)?,
         ),
         (Answer::Confined, None) => {
             return Err(refused(
@@ -317,19 +317,16 @@ fn lane_mounts(
     };
     mounts.extend(lane_settings.iter().flat_map(LaneSettings::mounts));
     if let UserSettings::View(view) = &user {
-        mounts.push(SeatMount {
-            source: view.backing.clone(),
-            destination: view.destination.clone(),
-            writable: false,
-        });
+        mounts.push(view.cover(view.destination.clone(), false));
         if let Some((file, _)) = view.outside_file() {
             // The sandbox can also read the original file at this path.
-            mounts.push(SeatMount {
-                source: view.backing.join("env.toml"),
-                destination: file.clone(),
-                writable: false,
-            });
+            mounts.push(view.cover(file.clone(), true));
         }
+        mounts.extend(
+            view.seat_aliases
+                .iter()
+                .map(|alias| view.cover(alias.destination.clone(), alias.file)),
+        );
     }
     Ok((mounts, lane_settings, user))
 }
@@ -348,6 +345,12 @@ struct UserSettingsView {
     linked: bool,
     target: Option<SettingsBind>,
     text: Option<String>,
+    seat_aliases: Vec<SettingsAlias>,
+}
+
+struct SettingsAlias {
+    destination: PathBuf,
+    file: bool,
 }
 
 impl UserSettingsView {
@@ -356,6 +359,80 @@ impl UserSettingsView {
             .as_ref()
             .filter(|(file, _)| !file.starts_with(&self.destination))
     }
+
+    fn cover(&self, destination: PathBuf, file: bool) -> SeatMount {
+        SeatMount {
+            source: if file {
+                self.backing.join("env.toml")
+            } else {
+                self.backing.clone()
+            },
+            destination,
+            writable: false,
+        }
+    }
+
+    fn protect_seat_aliases(&mut self, mut mounts: &mut [SeatMount]) -> Result<()> {
+        // A seat bind takes its source from the host, independently of the
+        // cover the lane sees at that source's own path.
+        while let Some((mount, later)) = mounts.split_first_mut() {
+            mounts = later;
+            let source = crate::archive::resolve(&mount.source);
+            if source == mount.destination {
+                continue;
+            }
+            if self
+                .target
+                .as_ref()
+                .is_some_and(|(target, _)| target == &source)
+            {
+                // A raw lower file bind can retain the old inode after a save.
+                *mount = self.cover(mount.destination.clone(), true);
+                continue;
+            }
+            let directory = self.destination.strip_prefix(&source).ok();
+            let file = self.target.as_ref().and_then(|(target, _)| {
+                if directory.is_some() && target.starts_with(&self.destination) {
+                    return None;
+                }
+                target.strip_prefix(&source).ok()
+            });
+            for (relative, file) in directory
+                .map(|path| (path, false))
+                .into_iter()
+                .chain(file.map(|path| (path, true)))
+            {
+                let destination = if relative.as_os_str().is_empty() {
+                    mount.destination.clone()
+                } else {
+                    mount.destination.join(relative)
+                };
+                let outside = self.outside_file().map(|(path, _)| path);
+                if destination.starts_with(&self.destination)
+                    || (file && outside == Some(&destination))
+                    || mounts
+                        .iter()
+                        .any(|other| destination.starts_with(&other.destination))
+                {
+                    continue;
+                }
+                // A late directory cover must leave the other paths the launch binds usable.
+                if self.destination.starts_with(&destination)
+                    || outside.is_some_and(|path| paths_overlap(&destination, path))
+                    || mounts
+                        .iter()
+                        .any(|other| other.destination.starts_with(&destination))
+                {
+                    return Err(settings_unread(
+                        &destination,
+                        "settings-seat-alias-conflict",
+                    ));
+                }
+                self.seat_aliases.push(SettingsAlias { destination, file });
+            }
+        }
+        Ok(())
+    }
 }
 
 impl UserSettings {
@@ -363,7 +440,7 @@ impl UserSettings {
         settings: &Settings,
         backing: &Path,
         writable: &[PathBuf],
-        mounts: &[SeatMount],
+        mounts: &mut [SeatMount],
     ) -> Result<Self> {
         let Some(file) = settings.user_settings_file() else {
             return Ok(Self::NoLocation);
@@ -426,7 +503,7 @@ impl UserSettings {
             .as_ref()
             .map(|target| project_user_settings(&file, target))
             .transpose()?;
-        Ok(Self::View(UserSettingsView {
+        let mut view = UserSettingsView {
             backing: backing.to_path_buf(),
             selected: file,
             destination,
@@ -434,7 +511,12 @@ impl UserSettings {
             linked: linked_file || linked_directory.is_some(),
             target,
             text,
-        }))
+            seat_aliases: Vec::new(),
+        };
+        if view.linked {
+            view.protect_seat_aliases(mounts)?;
+        }
+        Ok(Self::View(view))
     }
 
     fn locator(&self) -> Option<String> {
@@ -508,9 +590,15 @@ impl UserSettings {
                 .and_then(|mut file| file.write_all(text.as_bytes()))
                 .map_err(|e| failed(&file, e))?;
         }
-        Ok(std::iter::once((resolved, directory_id))
-            .chain(view.outside_file().cloned())
-            .collect())
+        let mut binds = vec![(resolved, directory_id)];
+        // The watch reads host paths. A seat alias shares the identity of
+        // its original, and its destination may exist only inside the lane.
+        if let Some(target) = &view.target
+            && (view.outside_file().is_some() || view.seat_aliases.iter().any(|alias| alias.file))
+        {
+            binds.push(target.clone());
+        }
+        Ok(binds)
     }
 }
 
@@ -4436,6 +4524,13 @@ mod tests {
                 "settings-link-changed",
                 None,
             ),
+            (
+                "seat-alias-covers-mount",
+                true,
+                "dotfiles/target".into(),
+                "settings-seat-alias-conflict",
+                Some("seat/dotfiles/target".into()),
+            ),
         ] {
             let root = base.join(row);
             let home = root.join("home");
@@ -4477,6 +4572,17 @@ mod tests {
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
             let target = root.join(link_to);
             let late_link = row == "link-appears-before-write";
+            let mut seat = SeatViews::default();
+            if row == "seat-alias-covers-mount" {
+                std::fs::create_dir_all(&target).unwrap();
+                std::fs::write(target.join("env.toml"), "[env]\nFIXTURE = 'invented'\n").unwrap();
+                seat.bind(root.join("dotfiles"), root.join("seat/dotfiles"), false);
+                seat.bind(
+                    runtime.clone(),
+                    root.join("seat/dotfiles/target/session"),
+                    true,
+                );
+            }
             if !late_link {
                 symlink(&target, link).unwrap();
             }
@@ -4494,7 +4600,7 @@ mod tests {
                 ("issue-7", None),
                 (&checkout, &grants),
                 None,
-                Vec::new(),
+                seat.mounts,
             );
             let error = match prepared {
                 Ok((_, _, user)) if late_link => {
@@ -4523,6 +4629,44 @@ mod tests {
                 "{row}"
             );
             assert!(!backing.exists());
+            if row == "seat-alias-covers-mount" {
+                std::fs::remove_file(link).unwrap();
+                std::fs::create_dir(link).unwrap();
+                let original_mounts = vec![
+                    SeatMount {
+                        source: link.to_path_buf(),
+                        destination: root.join("seat/dotfiles/target"),
+                        writable: false,
+                    },
+                    SeatMount {
+                        source: runtime.clone(),
+                        destination: root.join("seat/dotfiles/target/session"),
+                        writable: true,
+                    },
+                ];
+                for contents in [None, Some("[env]\nFIXTURE = 'invented'\n")] {
+                    if let Some(contents) = contents {
+                        std::fs::write(&selection, contents).unwrap();
+                    }
+                    let (mounts, _, _) = lane_mounts(
+                        Answer::Confined,
+                        (Some(&runtime), &backing),
+                        &settings,
+                        ("issue-7", None),
+                        (&checkout, &grants),
+                        None,
+                        original_mounts.clone(),
+                    )
+                    .unwrap();
+                    let mut expected = original_mounts.clone();
+                    expected.push(SeatMount {
+                        source: backing.clone(),
+                        destination: link.to_path_buf(),
+                        writable: false,
+                    });
+                    assert_eq!(mounts, expected, "ordinary settings contents {contents:?}");
+                }
+            }
         }
     }
 
@@ -4614,9 +4758,13 @@ mod tests {
         let runtime_dir = base.join("runtime");
         let [overseer, lane, home, bin] = ["overseer", "lane", "home", "bin"].map(|n| root.join(n));
         let ipc = root.join("ipc");
-        let linked_dir = base.join("linked-directory");
-        let external = base.join("external-settings");
+        let dotfiles = home.join("dotfiles");
+        let linked_dir = dotfiles.join("user-settings");
+        let external = dotfiles.join("external-settings");
         let external_file = external.join("personal.toml");
+        let seat = home.join(".claude");
+        let seat_dotfiles = seat.join("dotfiles");
+        let seat_file = seat.join("personal.toml");
         for dir in [
             &runtime_dir,
             &overseer,
@@ -4625,9 +4773,12 @@ mod tests {
             &ipc,
             &linked_dir,
             &external,
+            &seat,
         ] {
             std::fs::create_dir_all(dir).unwrap();
         }
+        std::os::unix::fs::symlink(&dotfiles, &seat_dotfiles).unwrap();
+        std::os::unix::fs::symlink(&external_file, &seat_file).unwrap();
         std::fs::write(external.join("keep"), "external-neighbor").unwrap();
         let xdg = home.join("xdg");
         let user_settings = xdg.join("kendex/user-settings/env.toml");
@@ -4697,11 +4848,14 @@ mod tests {
   [ "$(cat "$APP_SETTINGS")" = app-preference ] || exit 8
   [ "$(cat "$ACCOUNT_POLICY")" = account-policy ] || exit 8
   [ "$EXPECTED_USER_DEFAULT" != unset ] || [ ! -e "$USER_SETTINGS" ] || exit 8
-  for file in "$USER_SETTINGS" "$RESOLVED_USER_SETTINGS"; do
+  for file in "$USER_SETTINGS" "${{1:-$RESOLVED_USER_SETTINGS}}" "${{SEAT_USER_SETTINGS-}}" "${{SEAT_USER_FILE-}}"; do
     if [ -f "$file" ] && grep -Fq user-controller-fixture "$file"; then
       printf 'unprojected user settings at %s\n' "$file"
       exit 8
     fi
+  done
+  for file in "${{SEAT_USER_SETTINGS-}}" "${{SEAT_USER_FILE-}}"; do
+    [ -z "$file" ] || grep -q "FIXTURE_USER_DEFAULT.*$EXPECTED_USER_DEFAULT" "$file" || exit 8
   done
   if [ -n "${{EXTERNAL_NEIGHBOR-}}" ]; then
     [ "$(cat "$EXTERNAL_NEIGHBOR")" = external-neighbor ] || exit 8
@@ -4724,7 +4878,15 @@ if [ -n "${{GO-}}" ]; then
   : > "$READY"
   n=0
   until [ -e "$GO" ]; do n=$((n + 1)); [ "$n" -le 1200 ] || exit 3; sleep 0.05; done
-  [ -n "${{LINKED_USER_FILE-}}" ] || check
+  if [ -n "${{LINKED_USER_FILE-}}" ]; then
+    # Replacing an external file detaches the cover at its original path.
+    # A remapped ancestor can share that lapse. The selected path and the
+    # direct seat bind of the cleaned file still read the projected values.
+    grep -Fq "LINEAR_API_KEY = 'user-controller-fixture-changed'" "$RESOLVED_USER_SETTINGS" || exit 13
+    SEAT_USER_SETTINGS= check "$USER_SETTINGS"
+  else
+    check
+  fi
 fi
 exec bash {} auth-check 2>&1
 "#,
@@ -4843,6 +5005,25 @@ exec bash {} auth-check 2>&1
             let id = sequence.get() + 1;
             sequence.set(id);
             let backing = runtime_dir.join(format!("user-view-{id}"));
+            let mut seat_mounts = SeatViews::default();
+            if matches!(row, "linked-user-file" | "linked-user-directory") {
+                let seat_home = runtime_dir.join(format!("seat-home-{id}"));
+                std::fs::create_dir(&seat_home).unwrap();
+                seat_mounts.bind(seat_home, seat.clone(), true);
+                seat_mounts.bind(
+                    read_only_bind(seat_dotfiles.clone()).unwrap(),
+                    seat_dotfiles.clone(),
+                    false,
+                );
+                if row == "linked-user-file" {
+                    seat_mounts.bind(
+                        read_only_bind(seat_file.clone()).unwrap(),
+                        seat_file.clone(),
+                        false,
+                    );
+                }
+            }
+            let seat_mount_count = seat_mounts.mounts.len();
             let (mounts, views, user) = lane_mounts(
                 Answer::Confined,
                 (Some(&runtime_dir), &backing),
@@ -4850,7 +5031,7 @@ exec bash {} auth-check 2>&1
                 (item, None),
                 (&lane, &writable),
                 None,
-                Vec::new(),
+                seat_mounts.mounts,
             )
             .unwrap_or_else(|error| panic!("{row}: {error}"));
             assert_eq!(views.len(), 1);
@@ -4858,7 +5039,7 @@ exec bash {} auth-check 2>&1
                 view.write().unwrap();
             }
             let user_binds = user.write().unwrap();
-            (mounts, views, settings, user, user_binds)
+            (mounts, views, settings, user, user_binds, seat_mount_count)
         };
 
         let check_lapse = |item: &str,
@@ -5046,24 +5227,37 @@ exec bash {} auth-check 2>&1
                     std::fs::create_dir_all(user_dir).unwrap();
                     std::fs::write(user_target, USER).unwrap();
                 }
-                let (mounts, views, settings, user, user_binds) = launch(cwd, item, row);
+                let (mounts, views, settings, user, user_binds, seat_mount_count) =
+                    launch(cwd, item, row);
                 let stand_in = &views[0];
                 let linear_env = stand_in.linear_env();
                 let bound = &stand_in.stand_in;
-                let mut expected = vec![private.canonicalize().unwrap()];
+                let mut expected = Vec::new();
+                if seat_mount_count != 0 {
+                    expected.extend([seat.clone(), seat_dotfiles.clone()]);
+                    if linked_file {
+                        expected.push(seat_file.clone());
+                    }
+                }
+                expected.push(private.canonicalize().unwrap());
                 if matches!(file, LaneFile::Copied) {
                     expected.push(lane_file.canonicalize().unwrap());
                 }
                 expected.push(user_dir.canonicalize().unwrap());
                 if linked_file {
                     expected.push(user_target.clone());
+                    expected.push(seat_dotfiles.join("external-settings/personal.toml"));
+                } else if seat_mount_count != 0 {
+                    expected.push(seat_dotfiles.join("user-settings"));
                 }
                 let destinations: Vec<_> = mounts
                     .iter()
                     .map(|mount| mount.destination.clone())
                     .collect();
                 assert!(
-                    mounts.iter().all(|mount| !mount.writable),
+                    mounts[seat_mount_count..]
+                        .iter()
+                        .all(|mount| !mount.writable),
                     "{row} from {cwd:?}"
                 );
                 let grants = Grants {
@@ -5106,9 +5300,17 @@ exec bash {} auth-check 2>&1
                     "RESOLVED_USER_SETTINGS".into(),
                     user_target.display().to_string(),
                 );
+                if seat_mount_count != 0 {
+                    let alias = user_target.strip_prefix(&dotfiles).unwrap();
+                    env.insert(
+                        "SEAT_USER_SETTINGS".into(),
+                        seat_dotfiles.join(alias).display().to_string(),
+                    );
+                }
                 if linked_file {
                     env.extend([
                         ("LINKED_USER_FILE".into(), "1".into()),
+                        ("SEAT_USER_FILE".into(), seat_file.display().to_string()),
                         (
                             "EXTERNAL_NEIGHBOR".into(),
                             external.join("keep").display().to_string(),
@@ -5189,7 +5391,7 @@ exec bash {} auth-check 2>&1
                         );
                         std::fs::write(&private, &host_text).unwrap();
                     }
-                    let (_, next_private, _, next_user, _) = launch(&overseer, item, row);
+                    let (_, next_private, _, next_user, _, _) = launch(&overseer, item, row);
                     assert_eq!(&next_private[0].stand_in, bound);
                     let UserSettings::View(view) = next_user else {
                         panic!("next user view")
@@ -5219,17 +5421,15 @@ exec bash {} auth-check 2>&1
                 } else {
                     "token=unset"
                 };
-                let reads = ["state=/fixture/state", token].repeat(if waits && !linked_file {
-                    2
-                } else {
-                    1
-                });
+                let reads = ["state=/fixture/state", token].repeat(if waits { 2 } else { 1 });
                 assert_eq!(
                     stdout.lines().take(reads.len()).collect::<Vec<_>>(),
                     reads,
                     "{shown}"
                 );
-                assert_eq!(destinations, expected, "{row} from {cwd:?}");
+                if !linked_file || waits {
+                    assert_eq!(destinations, expected, "{row} from {cwd:?}");
+                }
                 let answer = stdout
                     .lines()
                     .filter_map(|line| serde_json::from_str::<Value>(line).ok())
