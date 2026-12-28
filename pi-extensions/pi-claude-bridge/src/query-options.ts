@@ -161,7 +161,7 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Bu
 	};
 	// Compose from an unscoped base. A replay must not keep stale declarations,
 	// discovery flags or hooks from the first child.
-	const withConnectorScope = ({ enableCloudMcp, nativeCloudDiscovery, connectorServers }: ConnectorQueryScope): ScopedQueryOptions => {
+	const withConnectorScope = ({ enableCloudMcp, nativeCloudDiscovery, connectorServers, requiredServer }: ConnectorQueryScope): ScopedQueryOptions => {
 		const { strictMcpConfigEnabled, settings } = nativeCloudMcpOptions(nativeCloudDiscovery, appendSystemPrompt, providerSettings);
 		return {
 			enableCloudMcp,
@@ -169,7 +169,7 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Bu
 			queryOptions: {
 				...commonOptions,
 				env: { ...childEnv, ENABLE_CLAUDEAI_MCP_SERVERS: nativeCloudDiscovery ? "1" : "0" },
-				...connectorQueryOptions(enableCloudMcp, connectorWriteMode),
+				...connectorQueryOptions(enableCloudMcp, connectorWriteMode, requiredServer),
 				...(settings ? { settings } : {}),
 				...(strictMcpConfigEnabled ? { strictMcpConfig: true } : {}),
 				...(mcpServers || Object.keys(connectorServers).length > 0

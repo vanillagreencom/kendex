@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.6.0
+
+- Apps that embed the bridge can limit required Google Calendar sessions to a list of calendar IDs. The bridge blocks other Calendar reads and writes before they run.
+
 ### 5.5.0
 
 - Apps that embed the bridge can read `accountModelCheck` to tell whether the Claude account check succeeded, failed or was skipped. The bridge keeps the current catalog when the check fails or is skipped.

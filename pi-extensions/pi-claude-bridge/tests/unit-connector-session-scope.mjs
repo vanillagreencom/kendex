@@ -1289,3 +1289,219 @@ test("Pi session shutdown clears the departing session's connector scope", async
 	assert.equal((await turn(id))?.type, "done");
 	assert.equal(queries.at(-1).env.ENABLE_CLAUDEAI_MCP_SERVERS, "1");
 });
+
+const firstCalendarId = "fixture-calendar-one";
+const secondCalendarId = "fixture-calendar-two";
+const calendarTool = (name) => `mcp__claude_ai_Google_Calendar__${name}`;
+const calendarInput = { calendarId: firstCalendarId };
+
+async function preToolUse(options, name, input) {
+	const outputs = await Promise.all(options.hooks.PreToolUse.flatMap(({ hooks }) => hooks.map((hook) =>
+		hook({ hook_event_name: "PreToolUse", tool_name: name, tool_input: input, tool_use_id: "fixture" },
+			"fixture", { signal: new AbortController().signal }))));
+	return outputs.find(({ hookSpecificOutput }) => hookSpecificOutput?.permissionDecision === "deny")?.hookSpecificOutput;
+}
+
+async function assertCalendarDenied(options, name, input) {
+	const outcome = await preToolUse(options, name, input);
+	assert.equal(outcome?.permissionDecision, "deny", name);
+	// The CLI delivers this text to the model as the tool error and retry instruction.
+	assert.match(outcome.permissionDecisionReason, /calendarId.*calendars.*request/i);
+	for (const id of [firstCalendarId, secondCalendarId, "primary"]) {
+		assert.equal(outcome.permissionDecisionReason.includes(id), false);
+	}
+}
+
+const calendarReadRows = [
+	["list_events fields and an outside ID", listCalendarEvents, { calendarId: secondCalendarId }, {
+		...calendarInput, startTime: "2026-01-01T00:00:00Z", endTime: "2026-01-02T00:00:00Z",
+		timeZone: "UTC", pageSize: 1, pageToken: "fixture-page", orderBy: "startTime",
+		fullText: "fixture text", eventType: "default", eventTypeFilter: ["default"],
+	}],
+	["get_event fields and an outside ID", calendarTool("get_event"), { calendarId: secondCalendarId, eventId: "fixture-event" },
+		{ ...calendarInput, eventId: "fixture-event" }],
+	["missing calendarId", listCalendarEvents, {}],
+	["inherited calendarId", listCalendarEvents, Object.create(calendarInput)],
+	["array calendarId", listCalendarEvents, { calendarId: [firstCalendarId] }],
+	["number calendarId", listCalendarEvents, { calendarId: 0 }],
+	["boolean calendarId", listCalendarEvents, { calendarId: false }],
+	["null calendarId", listCalendarEvents, { calendarId: null }],
+	["object calendarId", listCalendarEvents, { calendarId: { id: firstCalendarId } }],
+	["unlisted primary", listCalendarEvents, { calendarId: "primary" }],
+	["listed primary and an outside ID", listCalendarEvents, { calendarId: secondCalendarId }, { calendarId: "primary" }, ["primary"]],
+	["get_event field on list_events", listCalendarEvents, { ...calendarInput, eventId: "fixture-event" }],
+	["list_events field on get_event", calendarTool("get_event"), { ...calendarInput, eventId: "fixture-event", pageSize: 1 }],
+	["non-object input", listCalendarEvents, firstCalendarId],
+	["null input", listCalendarEvents, null],
+	["array input with an allowed ID", listCalendarEvents, Object.assign([], calendarInput)],
+	["exception reading input fields", listCalendarEvents, new Proxy(calendarInput, {
+		ownKeys() { throw new Error("unreadable input fields"); },
+	})],
+	["empty list", listCalendarEvents, calendarInput, undefined, []],
+];
+
+for (const [label, name, denied, permitted, ids = [firstCalendarId]] of calendarReadRows) {
+	test(`calendar ID list checks ${label}`, async (t) => {
+		const { queries, turn } = fixture(t, [calendar]);
+		setSessionConnectorScope(label, "required-google-calendar", ids);
+		assert.equal((await turn(label))?.type, "done");
+		if (permitted !== undefined) assert.equal(await preToolUse(queries[0], name, permitted), undefined);
+		await assertCalendarDenied(queries[0], name, denied);
+	});
+}
+
+const calendarToolRows = [
+	[calendarTool("list_calendars")],
+	[calendarTool("search_events")],
+	[calendarTool("suggest_time")],
+	[calendarTool("list_future_read")],
+	[calendarTool("list_events_extra")],
+	[calendarTool("create_event")],
+	[calendarTool("update_event")],
+	[calendarTool("delete_event")],
+	[calendarTool("respond_to_event")],
+	["ListMcpResources", "ToolSearch"],
+	["ListMcpResourcesTool"],
+	["ReadMcpResource"],
+	["ReadMcpResourceTool"],
+	["mcp__claude_ai_Other__list_events", "mcp__custom-tools__echo"],
+];
+
+for (const [name, permitted] of calendarToolRows) {
+	test(`calendar ID list denies ${name} even with writes enabled`, async (t) => {
+		const { queries, turn, setEnv } = fixture(t, [calendar]);
+		setEnv({ CLAUDE_BRIDGE_CONNECTOR_WRITE: "allow" });
+		setSessionConnectorScope(name, "required-google-calendar", [firstCalendarId]);
+		assert.equal((await turn(name))?.type, "done");
+		if (permitted !== undefined) assert.equal(await preToolUse(queries[0], permitted, {}), undefined);
+		await assertCalendarDenied(queries[0], name, calendarInput);
+	});
+}
+
+for (const [label, scope, ids] of [
+	["string in place of an array", "required-google-calendar", firstCalendarId],
+	["null in place of an array", "required-google-calendar", null],
+	["empty string in the array", "required-google-calendar", [""]],
+	["number in the array", "required-google-calendar", [0]],
+	["sparse array", "required-google-calendar", Array(1)],
+	["list with account-default", "account-default", []],
+	["list with none", "none", []],
+]) {
+	test(`calendar ID list rejects ${label} without changing the earlier scope or list`, async (t) => {
+		const { queries, turn } = fixture(t, [gmail, calendar]);
+		setSessionConnectorScope(label, "required-google-calendar", [firstCalendarId]);
+		await turn(label);
+		assert.throws(() => setSessionConnectorScope(label, scope, ids), TypeError);
+		assert.equal((await turn(label))?.type, "done");
+		const options = queries.at(-1);
+		assert.deepEqual(Object.keys(options.mcpServers), ["custom-tools", calendarServer]);
+		assert.equal(await preToolUse(options, listCalendarEvents, calendarInput), undefined);
+		await assertCalendarDenied(options, listCalendarEvents, { calendarId: secondCalendarId });
+	});
+}
+
+async function assertCalendarSelection(options, allowed, denied) {
+	assert.equal(await preToolUse(options, listCalendarEvents, { calendarId: allowed }), undefined);
+	await assertCalendarDenied(options, listCalendarEvents, { calendarId: denied });
+}
+
+for (const rebuild of [false, true]) {
+	test(`calendar ID list updates for ${rebuild ? "a history rebuild" : "the next turn"}`, async (t) => {
+		const { root, queries, turn } = fixture(t, [gmail, calendar]);
+		const id = "updated-calendar-list";
+		const ids = [firstCalendarId];
+		setSessionConnectorScope(id, "required-google-calendar", ids);
+		ids[0] = secondCalendarId;
+		assert.equal((await turn(id))?.type, "done");
+		setSessionConnectorScope(id, "required-google-calendar", [secondCalendarId]);
+		const replacement = rebuild ? [
+			user("replacement history"),
+			{ role: "assistant", content: [{ type: "text", text: "prior reply" }], timestamp: Date.now() },
+			user("next prompt"),
+		] : undefined;
+		if (rebuild) runInRequestLane(id, () => onPiHistoryReplaced("session_compact"));
+		assert.equal((await turn(id, replacement))?.type, "done");
+		if (rebuild) {
+			const imported = openSession({ sessionId: queries.at(-1).resume, projectPath: root, claudeDir: root });
+			assert.match(readFileSync(imported.jsonlPath, "utf8"), /replacement history/);
+		}
+		await assertCalendarSelection(queries.at(-1), secondCalendarId, firstCalendarId);
+		await assertCalendarSelection(queries[0], firstCalendarId, secondCalendarId);
+	});
+}
+
+test("calendar ID list updates while a child waits for connector inventory", { timeout: 5000 }, async (t) => {
+	const gate = gatedInventory(t);
+	const { queries, start } = fixture(t, [calendar], gate.live);
+	const id = "calendar-list-inventory-wait";
+	setSessionConnectorScope(id, "required-google-calendar", [firstCalendarId]);
+	const result = terminal(start(id));
+	await gate.entered;
+	assert.equal(queries.length, 0);
+	setSessionConnectorScope(id, "required-google-calendar", [secondCalendarId]);
+	gate.release();
+	assert.equal((await result)?.type, "done");
+	await assertCalendarSelection(queries[0], secondCalendarId, firstCalendarId);
+});
+
+test("calendar ID list updates for a deferred steer and stays fixed for its running child", { timeout: 5000 }, async (t) => {
+	const { queries, start } = fixture(t, [calendar]);
+	const id = "calendar-list-deferred-steer";
+	const sessionId = randomUUID();
+	const toolCall = { type: "toolCall", id: "queued-call", name: "echo", arguments: { value: "input" } };
+	const held = heldSdkQuery([
+		{ type: "system", subtype: "init", session_id: sessionId, mcp_servers: [{ name: calendarServer, status: "connected" }] },
+		{ type: "assistant", message: { content: [{ type: "tool_use", id: toolCall.id, name: "mcp__custom-tools__echo", input: toolCall.arguments }] } },
+	]);
+	t.after(() => held.release());
+	__testSetSdkQueryFactory(({ options }) => {
+		queries.push(options);
+		return queries.length === 1 ? held.query : answerWithConnectorStatus("replayed steer", sessionId, "connected");
+	});
+	setSessionConnectorScope(id, "required-google-calendar", [firstCalendarId]);
+	const first = user("start query");
+	const opening = terminal(start(id, [first]));
+	await held.record.entered;
+	assert.equal((await opening)?.reason, "toolUse");
+	const replay = terminal(start(id, [
+		first,
+		{ role: "assistant", content: [toolCall], timestamp: Date.now() },
+		{ role: "toolResult", toolCallId: toolCall.id, toolName: toolCall.name, content: [{ type: "text", text: "output" }], isError: false, timestamp: Date.now() },
+		user("queued steer"),
+	]));
+	setSessionConnectorScope(id, "required-google-calendar", [secondCalendarId]);
+	held.release([{ type: "result", subtype: "success", result: "initial done" }]);
+	assert.equal((await replay)?.type, "done");
+	assert.equal(queries.length, 2);
+	assert.equal(queries[1].resume, sessionId);
+	await assertCalendarSelection(queries[1], secondCalendarId, firstCalendarId);
+	await assertCalendarSelection(queries[0], firstCalendarId, secondCalendarId);
+});
+
+for (const action of ["omit the list", "account-default", "session shutdown"]) {
+	test(`calendar ID list clears when hosts ${action === "omit the list" ? action : `use ${action}`}`, async (t) => {
+		const { root, queries, turn } = fixture(t, [gmail, calendar]);
+		const id = "clear-calendar-list";
+		setSessionConnectorScope(id, "required-google-calendar", [firstCalendarId]);
+		assert.equal((await turn(id))?.type, "done");
+		await assertCalendarSelection(queries[0], firstCalendarId, secondCalendarId);
+		if (action === "session shutdown") {
+			const handlers = new Map();
+			claudeBridge({
+				on: (event, handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
+				events: { on: () => () => {}, emit() {} },
+				registerProvider() {}, registerCommand() {},
+			});
+			t.after(() => setExtensionApi(undefined));
+			const context = { sessionManager: { getSessionId: () => id, getEntries: () => [], getCwd: () => root }, ui: { notify() {} }, cwd: root };
+			for (const handler of handlers.get("session_start")) await handler({ reason: "new" }, context);
+			for (const handler of handlers.get("session_shutdown")) await handler({ reason: "quit" }, context);
+		} else {
+			setSessionConnectorScope(id, action === "account-default" ? action : "required-google-calendar");
+		}
+		assert.equal((await turn(id))?.type, "done");
+		const options = queries.at(-1);
+		assert.equal(options.env.ENABLE_CLAUDEAI_MCP_SERVERS, action === "omit the list" ? "0" : "1");
+		assert.equal(await preToolUse(options, listCalendarEvents, { calendarId: secondCalendarId }), undefined);
+	});
+}

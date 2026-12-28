@@ -597,6 +597,37 @@ function allowlistDenyOutput(toolName: string) {
 	};
 }
 
+function calendarAllowlistHook(toolNamespace: string, calendarIds: readonly string[]): HookCallback {
+	// Field names recorded in Claude Code's tool definitions (KEN-6710).
+	const fieldsByTool = new Map<string, readonly string[]>([
+		[`${toolNamespace}list_events`, ["calendarId", "startTime", "endTime", "timeZone", "pageSize", "pageToken", "orderBy", "fullText", "eventType", "eventTypeFilter"]],
+		[`${toolNamespace}get_event`, ["calendarId", "eventId"]],
+	]);
+	return async (input) => {
+		try {
+			if (input.hook_event_name !== "PreToolUse") return { continue: true };
+			const name = input.tool_name;
+			if (typeof name === "string" && (name === "ToolSearch" || name.startsWith(MCP_TOOL_PREFIX))) return { continue: true };
+			const fields = fieldsByTool.get(name);
+			const params = input.tool_input;
+			if (fields && params !== null && typeof params === "object" && !Array.isArray(params)
+				&& Reflect.ownKeys(params).every((field) => typeof field === "string" && fields.includes(field))) {
+				const calendarId: unknown = Object.getOwnPropertyDescriptor(params, "calendarId")?.value;
+				if (typeof calendarId === "string" && calendarIds.includes(calendarId)) return { continue: true };
+			}
+		} catch {
+			// A thrown hook lets the CLI proceed, so use the same denial for an unreadable input.
+		}
+		return {
+			hookSpecificOutput: {
+				hookEventName: "PreToolUse",
+				permissionDecision: "deny",
+				permissionDecisionReason: "Call again with a calendarId from the calendars named in the request, using list_events or get_event.",
+			},
+		};
+	};
+}
+
 // PreToolUse hook that denies EVERY tool call. For children that must never
 // execute anything — the account probe runs `/usage` with bypassPermissions,
 // and a slash command needs no tools at all. Same fail-closed try/catch-deny
@@ -622,14 +653,19 @@ function denyAllOutput(toolName: string) {
 	};
 }
 
-// Connector query-option fragment: tool isolation (allow/deny lists) plus the
-// runtime PreToolUse hooks — the fail-closed builtin allowlist always, and the
-// write-deny hook additionally while writes are denied. Spread into the SDK
-// query options for each SDK child.
+// Connector query-option fragment: tool isolation plus the runtime PreToolUse
+// policy for each child. A calendar list narrows the whole tool policy.
 // Exported so the wiring is unit-testable end to end.
-export function connectorQueryOptions(connectorsEnabled: boolean, writeMode: ConnectorWriteMode = "deny"): Partial<Pick<NonNullable<Parameters<typeof query>[0]["options"]>, "tools" | "allowedTools" | "disallowedTools" | "hooks">> {
+export function connectorQueryOptions(
+	connectorsEnabled: boolean,
+	writeMode: ConnectorWriteMode = "deny",
+	calendar?: { toolNamespace: string; calendarIds?: readonly string[] },
+): Partial<Pick<NonNullable<Parameters<typeof query>[0]["options"]>, "tools" | "allowedTools" | "disallowedTools" | "hooks">> {
 	const isolation = toolIsolationForQuery(connectorsEnabled, writeMode);
 	if (!connectorsEnabled) return isolation;
+	if (calendar?.calendarIds !== undefined) {
+		return { ...isolation, hooks: { PreToolUse: [{ hooks: [calendarAllowlistHook(calendar.toolNamespace, calendar.calendarIds)] }] } };
+	}
 	// The allowlist applies in BOTH write modes — the one-shot write executor is
 	// still a connectors session ingesting third-party content. Deny rules from
 	// either hook win over any allow.
