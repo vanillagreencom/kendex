@@ -107,6 +107,7 @@ class CanonicalFixture:
     OUTCOMES entry, True, False or an exception, answers one delivery."""
     def __init__(self, home, count=1):
         self.data = projection(home, count)
+        self.settings = {}
         self.collections = self.rereads = 0
         self.deliveries, self.outcomes = [], []
 
@@ -557,6 +558,53 @@ class OwnerAsksContract(unittest.TestCase):
         unlinked = next(row for row in final["rows"] if row["what"] == "Question 39")
         self.assertNotIn("links", unlinked)
 
+    def test_partial_page_names_unread_places_on_each_page(self):
+        self.source.data = data = projection(str(self.home), 40)
+        self.source.settings = {"JARVIS_CONTROL_HOST": "operator@control-host", "JARVIS_REMOTE_HOSTS": "user@px13"}
+        mailbox, = data["mailboxes"]
+        mailbox["answered"] = [{"ask": ask, "answer": {"text": "Yes", "at": owner_asks.iso(self.now),
+                                                          "delivery_id": "linear:" + ask["id"]}}
+                               for ask in mailbox["asks"]]
+        destinations = ["local", "ssh:operator@control-host", "ssh:user@px13"]
+        data["failedDestinations"] = destinations
+        data["readFailures"] = [{"destination": destination, "key": ["mailbox/lane-mail", "refusal", "lock-failed"]}
+                                for destination in destinations]
+        expected_warnings = [f"{destination} · mailbox/lane-mail · refusal lock-failed" for destination in destinations]
+        with redirect_stderr(io.StringIO()):
+            for view in ("active", "answered"):
+                page = self.page(view)
+                self.assertIsNotNone(page["nextCursor"])
+                while True:
+                    with self.subTest(view=view, complete=page["complete"]):
+                        if view == "active":
+                            self.assertEqual(page.get("unreadPlaces"), ["Jarvis main", "the control computer", "px13"])
+                        else:
+                            self.assertNotIn("unreadPlaces", page)
+                        self.assertEqual(page["unread"], expected_warnings)
+                    if page["complete"]:
+                        break
+                    page = self.page(view, cursor=page["nextCursor"], owner=self.new_owner())
+
+        del data["failedDestinations"], data["readFailures"]
+        self.assertNotIn("unreadPlaces", self.page())
+
+    def test_unread_places_require_a_warning_that_fits(self):
+        data = self.source.data
+        ask, = data["mailboxes"][0]["asks"]
+        ask.pop("projection")
+        ask.update(ask_type="task", do="x" * 15526, evidence="Evidence")
+        self.source.settings["JARVIS_REMOTE_HOSTS"] = "r1"
+        data["failedDestinations"] = ["ssh:r1"]
+        data["readFailures"] = [{"destination": "ssh:r1", "key": ["mailbox/lane-mail", "refusal", "lock-failed"],
+                                 "roots": ["/known"], "unchecked_roots": ["/unchecked"]}]
+
+        with redirect_stderr(io.StringIO()):
+            page = self.page()
+        row, = page["rows"]
+        self.assertEqual(row["what"], ask["do"] + "\n\nRequired evidence: Evidence")
+        self.assertNotIn("unread", page)
+        self.assertNotIn("unreadPlaces", page)
+
     def test_first_page_retries_a_partial_collection_inside_the_window(self):
         data = self.source.data
         recovered = copy.deepcopy(data["mailboxes"][0])
@@ -753,6 +801,151 @@ class OwnerAsksContract(unittest.TestCase):
                 self.source.data["mailboxes"][0]["asks"] = []
                 self.assertEqual(self.page()["rows"], [])
                 self.assertEqual(self.owner.read()["deltas"], {})
+
+    def test_active_and_snoozed_rows_show_whose_turn_it_is(self):
+        cases = [
+            ("no answer", None, None, False, "owner"),
+            ("console reply", "console", None, False, "asker"),
+            ("Slack answer on an open task", "slack", None, False, "asker"),
+            ("bare close after answer", "slack", ("closed-without-answer", -10), False, "owner"),
+            ("answer after bare close", "slack", ("closed-without-answer", -30), False, "asker"),
+            ("answer under review", "slack", ("awaiting-answer-review", -10), False, "asker"),
+            ("reserved console approval", "console", None, True, "owner"),
+            ("reserved Slack approval", "slack", None, True, "asker"),
+        ]
+        for name, channel, clarification, reserved, expected in cases:
+            with self.subTest(case=name):
+                self.owner.session.path.unlink(missing_ok=True)
+                self.source.data = mailbox_projection(str(self.home))
+                mailbox, = self.source.data["mailboxes"]
+                ask, = mailbox["asks"]
+                if reserved:
+                    ask.update(reserved=True, options=["yes", "no"])
+                else:
+                    ask.update(ask_type="task", do="Ship the build", evidence="The release URL")
+                if clarification:
+                    cause, seconds = clarification
+                    ask["clarification"] = {"cause": cause, "at": owner_asks.iso(self.now + seconds)}
+                if channel == "slack":
+                    # The Slack relay writes an owner answer using its channel:ts delivery identity.
+                    mailbox["answered"] = [{"ask": ask, "answer": {"text": "Yes", "at": owner_asks.iso(self.now - 20),
+                                                                     "delivery_id": "C0ABC123:1793494780.000100"}}]
+                if channel == "console":
+                    row, = self.page()["rows"]
+                    self.assertEqual(self.act("reply", row, "reply", text="Yes")["kind"], "accepted")
+
+                row, = self.page()["rows"]
+                self.assertEqual(row.get("waitsOn"), expected)
+                until = owner_asks.iso(self.now + 60)
+                self.assertEqual(self.later(row, "later", until=until)["kind"], "accepted")
+                snoozed, = self.page("snoozed")["rows"]
+                self.assertEqual(snoozed.get("waitsOn"), expected)
+
+    def test_bare_close_uses_send_times_for_kept_and_checking_replies(self):
+        arrival = self.now
+        cases = [
+            ("Slack reply before close", -20, False, False, "owner"),
+            ("Slack reply after close", -5, False, False, "asker"),
+            ("checking reply after close with older Slack reply", -20, True, False, "asker"),
+            ("reserved checking reply with older Slack reply", -20, True, True, "owner"),
+        ]
+        for name, slack_offset, console_reply, reserved, expected in cases:
+            with self.subTest(case=name):
+                self.owner.session.path.unlink(missing_ok=True)
+                self.source.data = mailbox_projection(str(self.home))
+                mailbox, = self.source.data["mailboxes"]
+                ask, = mailbox["asks"]
+                ask["clarification"] = {"cause": "closed-without-answer", "at": owner_asks.iso(arrival - 10)}
+                if reserved:
+                    ask.update(reserved=True, options=["yes", "no"])
+                if console_reply:
+                    self.now = arrival - 5
+                    row, = self.page()["rows"]
+                    self.assertEqual(self.act("reply", row, "reply", text="Shipped")["state"], "checking")
+                self.now = arrival
+                answer = {"text": "Yes", "at": owner_asks.iso(arrival),
+                          "delivery_id": f"C0ABC123:{arrival + slack_offset}.000100"}
+                mailbox["answered"] = [{"ask": ask, "answer": answer}]
+
+                row, = self.page()["rows"]
+                if console_reply:
+                    self.assertEqual(row["state"], "checking")
+                    self.assertEqual(row["answer"], {"text": "Shipped", "at": owner_asks.iso(arrival - 5)})
+                else:
+                    self.assertEqual(row["statusText"], "Please say what you decided or did.")
+                self.assertEqual(row["waitsOn"], expected)
+                answered, = self.page("answered")["rows"]
+                self.assertEqual(answered["answer"], {"text": "Yes", "at": owner_asks.iso(arrival), "channel": "slack"})
+
+    def test_waiting_after_answer_history_expires_uses_only_qualifying_console_evidence(self):
+        answered_at = self.now
+        cases = [
+            ("checking console reply", "console", False, None, "asker"),
+            ("console reply after clarification", "console", False, -1, "asker"),
+            ("console reply before clarification", "console", False, 1, "owner"),
+            ("reserved console reply", "console", True, None, "owner"),
+            ("Slack reply without a console record", "slack", False, None, "owner"),
+        ]
+        for name, channel, reserved, closed_offset, expected in cases:
+            with self.subTest(case=name):
+                self.owner.session.path.unlink(missing_ok=True)
+                self.now = answered_at
+                self.source.data = mailbox_projection(str(self.home))
+                mailbox, = self.source.data["mailboxes"]
+                ask, = mailbox["asks"]
+                if reserved:
+                    ask.update(reserved=True, options=["yes", "no"])
+                if channel == "console":
+                    row, = self.page()["rows"]
+                    self.assertEqual(self.act("reply", row, "reply", text="Yes")["state"], "checking")
+                else:
+                    answer = {"text": "Yes", "at": owner_asks.iso(self.now), "delivery_id": f"C0ABC123:{self.now}.000100"}
+                    mailbox["answered"] = [{"ask": ask, "answer": answer}]
+                self.assertEqual(len(self.page("answered")["rows"]), 1)
+                if closed_offset is not None:
+                    ask["clarification"] = {"cause": "closed-without-answer", "at": owner_asks.iso(self.now + closed_offset)}
+
+                self.now += owner_asks.ANSWERED_SECONDS + 1
+                self.assertEqual(self.page("answered")["rows"], [])
+                row, = self.page()["rows"]
+                self.assertEqual(row["waitsOn"], expected)
+
+    def test_replayed_console_delivery_keeps_its_original_reply_time(self):
+        self.source.data = mailbox_projection(str(self.home))
+        mailbox, = self.source.data["mailboxes"]
+        ask, = mailbox["asks"]
+        sent_at = self.now
+        row, = self.page()["rows"]
+        self.assertEqual(self.act("reply", row, "reply", text="Shipped")["state"], "checking")
+        delivery = owner_asks.CONSOLE_DELIVERY + self.source.deliveries[-1]["key"]
+        ask["clarification"] = {"cause": "closed-without-answer", "at": owner_asks.iso(sent_at)}
+        replay = {"text": "Shipped", "at": owner_asks.iso(sent_at + 5), "delivery_id": delivery}
+        self.now += 5
+        mailbox["answered"] = [{"ask": ask, "answer": replay}]
+        row, = self.page()["rows"]
+        self.assertEqual(row["waitsOn"], "owner")
+        displayed, = self.page("answered")["rows"]
+        self.assertEqual(displayed["answer"]["at"], owner_asks.iso(sent_at))
+
+        self.now += owner_asks.COLLECTION_SECONDS
+        slack = {"text": "Earlier reply", "at": owner_asks.iso(self.now),
+                 "delivery_id": f"C0ABC123:{sent_at - 10}.000100"}
+        mailbox["answered"] = [{"ask": ask, "answer": slack, "replies": [slack, replay]}]
+        row, = self.page()["rows"]
+        self.assertEqual(row["waitsOn"], "owner")
+        displayed, = self.page("answered")["rows"]
+        self.assertEqual(displayed["answer"], {"text": "Earlier reply", "at": slack["at"], "channel": "slack"})
+
+        ask.update(reserved=True, options=["yes", "no"])
+        self.now += owner_asks.COLLECTION_SECONDS
+        slack = {"text": "Approval after clarification", "at": owner_asks.iso(self.now),
+                 "delivery_id": f"C0ABC123:{sent_at + 2}.000100"}
+        mailbox["answered"] = [{"ask": ask, "answer": slack, "replies": [slack, replay]}]
+        for read in ("first", "repeat"):
+            with self.subTest(read=read):
+                row, = self.page()["rows"]
+                self.assertEqual(row["waitsOn"], "asker")
+            self.now += owner_asks.COLLECTION_SECONDS
 
     def test_answered_view_keeps_one_answer_per_ask_newest_first_within_its_bound(self):
         self.source.data = data = mailbox_projection(str(self.home))
@@ -1411,6 +1604,7 @@ class PublicOwnerAsks(MailWorld):
                         self.assertEqual(page["unread"], ["1 more unread sources"])
                     else:
                         self.assertNotIn("unread", page)
+                    self.assertNotIn("unreadPlaces", page)
                     result, document = self.run_cli("render")
                     self.assertEqual((result.returncode, document.get("activeCount")), (0, 1), result.stderr)
                     self.assertTrue(document["unread"])
@@ -1457,7 +1651,7 @@ class PublicOwnerAsks(MailWorld):
         self.mail(self.home, "ask", "Complete the task.", "--to", "owner", "--ask-type", "task",
                   "--do", action, "--evidence", evidence)
         result, page = self.run_cli()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertLessEqual(len(result.stdout.encode()), 16 * 1024)
         row, = page["rows"]
         self.assertEqual((row["askType"], row["what"], row["link"]), ("task", expected, None))
@@ -2420,6 +2614,105 @@ os.execvp(argv[0], argv)
         pending, = map(json.loads, frame["pending"].splitlines())
         self.assertEqual(pending["id"], ask)
 
+    def test_newest_mailbox_reply_controls_across_whole_and_incremental_reads(self):
+        now = int(time.time())
+        # Each reply names its channel, send offset, and mailbox arrival offset.
+        cases = [
+            ("slack-slack-before-before", False, -30, ("slack", -50, -20), ("slack", -40, -10), "owner", "owner"),
+            ("slack-slack-before-after", False, -30, ("slack", -50, -40), ("slack", -20, -10), "owner", "asker"),
+            ("slack-slack-after-before", False, -30, ("slack", -20, -15), ("slack", -40, -10), "asker", "asker"),
+            ("slack-slack-after-after", False, -30, ("slack", -15, -10), ("slack", -25, -5), "asker", "asker"),
+            ("slack-console-before-before", False, -30, ("slack", -50, -45), ("console", -40, -40), "owner", "owner"),
+            ("slack-console-before-after", False, -30, ("slack", -50, -40), ("console", -20, -20), "owner", "asker"),
+            ("slack-console-after-after", False, -30, ("slack", -25, -20), ("console", -10, -10), "asker", "asker"),
+            ("console-slack-before-before", False, -30, ("console", -50, -50), ("slack", -40, -10), "owner", "owner"),
+            ("console-slack-before-after", False, -30, ("console", -50, -50), ("slack", -20, -10), "owner", "asker"),
+            ("console-slack-after-before", False, -30, ("console", -20, -20), ("slack", -40, -10), "asker", "asker"),
+            ("console-slack-after-after", False, -30, ("console", -10, -10), ("slack", -20, -5), "asker", "asker"),
+            ("console-console-before-before", False, -30, ("console", -50, -50), ("console", -40, -40), "owner", "owner"),
+            ("console-console-before-after", False, -30, ("console", -50, -50), ("console", -20, -20), "owner", "asker"),
+            ("console-console-after-after", False, -30, ("console", -20, -20), ("console", -10, -10), "asker", "asker"),
+            ("reserved-slack-later", True, -30, ("slack", -20, -15), ("slack", -40, -10), "asker", "asker"),
+            ("reserved-console-later", True, -30, ("console", -10, -10), ("slack", -20, -5), "owner", "owner"),
+            ("reserved-slack-after-console", True, -30, ("console", -20, -20), ("slack", -10, -5), "owner", "asker"),
+            ("reserved-tied-replies", True, -30, ("console", -20, -20), ("slack", -20, -5), "owner", "owner"),
+            ("reply-at-close", False, -30, ("console", -50, -50), ("slack", -30, -10), "owner", "owner"),
+            ("unread-close-time", False, None, ("console", -20, -20), ("slack", -10, -5), "owner", "owner"),
+        ]
+        root = str(self.home)
+        box = self.home / "tmp/lane-mail/overseer"
+        box.mkdir(parents=True, exist_ok=True)
+        outward, first, late = [], [], []
+        for sequence, (key, reserved, closed, early, delayed, _, _) in enumerate(cases, start=1):
+            clarification = {"cause": "closed-without-answer", "delivery_id": "linear:" + key, "restored": True}
+            if closed is not None:
+                clarification["at"] = owner_asks.iso(now + closed)
+            outward.extend([
+                {"id": key, "kind": "ask", "from": "overseer", "to": "owner", "text": key,
+                 "at": owner_asks.iso(now - 90), "reserved": reserved},
+                {"id": key + "-close", "kind": "owner-clarification", "re": key, "text": "",
+                 "at": owner_asks.iso(now - 30), "clarification": clarification},
+            ])
+            for responses, timing, label in ((first, early, "first"), (late, delayed, "last")):
+                channel, sent, arrived = timing
+                reply_id = key + "-" + label
+                delivery = (f"C0ABC{sequence:03d}:{now + sent}.000000" if channel == "slack"
+                            else owner_asks.CONSOLE_DELIVERY + reply_id)
+                responses.append({"id": reply_id, "kind": "answer", "sender": "owner", "from": "owner", "re": key,
+                                  "text": reply_id, "at": owner_asks.iso(now + arrived), "delivery_id": delivery})
+
+        (box / "to-overseer.jsonl").write_text("".join(json.dumps(row) + "\n" for row in outward))
+        inward = box / "to-lane.jsonl"
+        inward.write_text("".join(json.dumps(row) + "\n" for row in first))
+        fixture = CanonicalFixture(root)
+        session = Session(root, env=self.env)
+        session.path = session.path.with_name("incremental-owner-asks.json")
+        owner = owner_asks.OwnerAsks(session, fixture, lambda: now)
+        target = owner_asks.watch.Destination("local", None, None)
+        reader = owner_asks.Sources(session, {})
+
+        def read(scope, history, *, resume=False, initial=False):
+            frame = self.saved_mailbox_frames(history)[root]
+            self.assertNotIn("failure", frame)
+            with self.subTest(read=scope):
+                self.assertEqual(bool(frame["eventRead"]["inwardAfter"]), resume)
+            frame["outward"] = reader.events(frame["outward"])
+            cursor = reader.resume_events(frame, history.get(root, {}))
+            fixture.data = {"mailboxes": [reader.shaped(target, frame, True, read_threads=False)]}
+            with session.locked():
+                state = owner.read()
+                active = owner.page(state, "active", None)["rows"]
+                answered = owner.page(state, "answered", None)["rows"]
+            with self.subTest(read=scope):
+                self.assertEqual({row["what"]: row["waitsOn"] for row in active},
+                                 {key: before if initial else after for key, _, _, _, _, before, after in cases})
+            return {root: cursor}, {row["what"]: row["answer"] for row in answered}
+
+        history, _ = read("initial", {}, initial=True)
+        with inward.open("a") as stream:
+            stream.writelines(json.dumps(row) + "\n" for row in late)
+        now += owner_asks.COLLECTION_SECONDS
+        _, incremental = read("incremental", history, resume=True)
+        session.path = session.path.with_name("whole-owner-asks.json")
+        cursor, whole = read("whole", {})
+        expected = {row["re"]: {"text": row["text"], "at": row["at"], "channel": case[4][0]}
+                    for row, case in zip(late, cases)}
+        self.assertEqual(incremental, expected)
+        self.assertEqual(whole, expected)
+        # A previous release saved only the displayed reply and the completed cursor.
+        cursor[root]["answers"] = {"header": cursor[root]["answers"]["header"]}
+        with session.locked():
+            state = owner.read()
+            for record in state["answered"].values():
+                record.pop("replyStamps", None)
+            session.write(state)
+        now += owner_asks.COLLECTION_SECONDS
+        cursor, migrated = read("upgrade", cursor)
+        self.assertEqual(migrated, expected)
+        now += owner_asks.COLLECTION_SECONDS
+        _, retained = read("resume after upgrade", cursor, resume=True)
+        self.assertEqual(retained, expected)
+
     def test_saved_mailbox_read_refuses_a_pair_created_between_opens(self):
         box = self.home / "tmp/lane-mail/overseer"
         box.mkdir(parents=True, exist_ok=True)
@@ -2469,7 +2762,7 @@ fi
         self.command([LANE_MAIL, "compact", "--item", "overseer"], self.home).check_returncode()
         current = self.mail(self.home, "ask", "New ask", "--to", "owner", "--options", "a,b", "--reserved")
         history = {root: {"outward": {"header": f"count=2 first={expired}"},
-                          "answers": {"header": "count=0 first="}}}
+                          "answers": {"header": "count=0 first=", "replyTiming": True}}}
         resumed = self.saved_mailbox_frames(history)[root]
         header, row = resumed["outward"].splitlines()
         self.assertEqual((header, json.loads(row)["id"], resumed["eventRead"]["outwardAfter"]),
@@ -2490,7 +2783,7 @@ fi
             with (box / (name + ".jsonl")).open("a") as stream:
                 stream.write(fragment)
         history = {root: {"outward": {"header": f"count=2 first={ask}"},
-                          "answers": {"header": "count=1 first="}}}
+                          "answers": {"header": "count=1 first=", "replyTiming": True}}}
         lane_floor = box / "to-lane.cursor"
         lane_floor.write_text("invalid\n")
         resumed = self.saved_mailbox_frames(history)[root]

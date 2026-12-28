@@ -62,6 +62,8 @@ READ_TIMING_PREFIX = "owner-asks: read-timing="
 RENDER_VIEWS = ("active", "snoozed")
 PAGE_READING = ("revision", "observedAt", "activeCount", "snoozedCount")
 OWNER_TASK_ISSUE_LABEL = "Owner Task issue"
+# An active or snoozed list page may carry unreadPlaces beside unread, with one to nine distinct names
+# of at most 64 printable characters. If absent, use unread.
 PAGE_ROW_FIELDS = {
     "id": "Stable opaque identity",
     "revision": "Revision of the containing page",
@@ -80,6 +82,7 @@ PAGE_ROW_FIELDS = {
     "title": "Request preview title for an ask with a confirmed issue",
     "summary": "Reading text for a confirmed issue, or optional deadline for an unbound request",
     "statusText": "Clarification, approval instructions or an unconfirmed link",
+    "waitsOn": "owner or asker in the active and snoozed views; read an absent value as owner",
     "answer": ("The owner's last accepted Reply or Done: text and at, when the main accepted it. Text is shortened "
                "past ANSWER_CHARS, and further, or the field left out, where the row cannot fit a page whole. "
                "In the answered view, his last answer from any channel, with channel"),
@@ -131,6 +134,7 @@ DIAGNOSTIC_LOCK = threading.Lock()
 # successful reads while actions require the complete pass.
 MAILBOX_READS = ("lock_refusal=" + shlex.quote(LOCK_REFUSAL) + "\n"
                  + "lock_expiry=" + shlex.quote(LOCK_EXPIRY) + "\n"
+                 + "slack_delivery=" + shlex.quote(r"\A" + SLACK_DELIVERY.pattern + r"\z") + "\n"
                  + "timing_prefix=" + shlex.quote(READ_TIMING_PREFIX) + "\n") + r"""set -euo pipefail
 mail=$1
 lock_deadline=$2
@@ -353,6 +357,7 @@ for common in ${seen[@]+"${seen[@]}"}; do
     fi
     jq -cn --arg root "$common" --rawfile pending "$pending" --rawfile outward "$outward" --rawfile inward "$inward" \
       --rawfile paired "$paired" --argjson read_answers "${read_answers:-false}" \
+      --arg slack_delivery "$slack_delivery" \
       --argjson include_closes "${include_closes:-false}" --argjson save_events "${save_events:-false}" \
       'def envelopes($text): $text | split("\n")[] | select(startswith("{")) | fromjson;
        def owner_row:
@@ -372,9 +377,8 @@ for common in ${seen[@]+"${seen[@]}"}; do
                               | select(.mail_class == "close")) as $close
                             ({}; .[$close.re] = ($close | {id, replaced_by, by, answer_id})))
          else . end
-       # The last owner answer to each owner ask, beside the whole ask: for an
-       # open ask the pending row the list rows read. A copy: answer repeats
-       # one the home copy of the ask already holds.
+       # Keep the last envelope for display and the newest reply from each
+       # clock for ordering evidence. A copy: answer repeats its home copy.
        | if $answers != "" then
            (reduce ([envelopes($outward)] + [envelopes($pending)] | .[]
                     | select(.kind == "ask" and .to == "owner" and (.id | type) == "string")) as $ask
@@ -382,8 +386,16 @@ for common in ${seen[@]+"${seen[@]}"}; do
            | .answered = [reduce (envelopes($answers)
                  | select(.kind == "answer" and .sender == "owner" and (.re | type) == "string"
                           and $asks[.re] != null and ((.delivery_id // "") | startswith("copy:") | not))) as $answer
-                 ({}; .[$answer.re] = ($answer | {text, at, delivery_id}))
-               | to_entries[] | {ask: $asks[.key], answer: .value}]
+                 ({}; ($answer.delivery_id // "" | if test($slack_delivery) then split(":")[1] | tonumber else null end) as $sent
+                  | .[$answer.re] |= (
+                      .answer = ($answer | {text, at, delivery_id})
+                      | if $sent == null then .other = ($answer | {at, delivery_id})
+                        elif .slack == null or $sent >= .slack.sent then
+                          .slack = ($answer | {at, delivery_id, sent: $sent})
+                        else . end))
+               | to_entries[]
+               | {ask: $asks[.key], answer: .value.answer,
+                  replies: ([.value.slack, .value.other] | map(select(. != null) | {at, delivery_id}))}]
          else . end
        | if $save_events then
            .eventRead = {outwardAfter: $mail.outwardAfter, inwardAfter: $mail.inwardAfter, inwardHeader: $mail.inwardHeader,
@@ -783,6 +795,24 @@ def unread_warnings(failures, limit=UNREAD_WARNINGS):
     return warnings
 
 
+def unread_places(destinations, control):
+    names = {}
+    for destination in destinations:
+        host = destination.removeprefix("ssh:")
+        if destination == "local":
+            name = "Jarvis main"
+        elif host == control:
+            name = "the control computer"
+        else:
+            alias = host.rsplit("@", 1)[-1]
+            name = "".join(char for char in alias if char.isprintable())[:64]
+        if name:
+            names[name] = None
+        if len(names) == 9:
+            break
+    return list(names)
+
+
 def diagnostic(error, operation, **context):
     record = diagnostic_record(error, operation, **context)
     if record is not None:
@@ -979,7 +1009,7 @@ class Sources:
         cases = []
         for root, boxes in history.items():
             for box, field in (("to-overseer", "outward"), ("to-lane", "inward"), ("answers", "answers")):
-                if field in boxes:
+                if field in boxes and (field != "answers" or boxes[field].get("replyTiming") is True):
                     count, first = watch.mailbox_header(boxes[field]["header"])
                     cases.append(f'{shlex.quote(box + ":" + root)}) saved_count={count} saved_first={shlex.quote(first)} ;;')
         asks = [f"{shlex.quote(root)}) printf '%s\\n' {shlex.join(ids)} ;;" for root, ids in (wanted or {}).items()]
@@ -1005,10 +1035,9 @@ class Sources:
                 read["closes"] = {**previous["inward"]["closes"], **read["closes"]}
             history["inward"] = {"header": evidence["inwardHeader"], "closes": read["closes"]}
         elif "answered" in read:
-            # The answers read keeps its own cursor on the inward box.
             if watch.mailbox_header(evidence["inwardHeader"]) is None:
                 raise ValueError("mailbox-inward-header")
-            history["answers"] = {"header": evidence["inwardHeader"]}
+            history["answers"] = {"header": evidence["inwardHeader"], "replyTiming": True}
         return history
 
     def mailboxes(self, target, roots, *, include_closes=False, selected_root=None, allow_missing=None,
@@ -2081,9 +2110,9 @@ def home_copy_refs(source):
 
 
 def source_rows(source, names=None):
-    """The rows by identity, and the conversation each one's answer goes to.
+    """Rows, answer routes and exceptional answer requirements, all by identity.
     NAMES, from asker_names, names each ask outside the home's own mailbox."""
-    rows, routes = {}, {}
+    rows, routes, answer_requirements = {}, {}, {}
     def add(identity, kind, what, author, at, link, thread, route):
         instant(at)
         if (not printable(author["id"]) or not printable(author["name"])
@@ -2095,6 +2124,7 @@ def source_rows(source, names=None):
         rows[key] = {"id": key, "kind": kind, "what": what, "askedBy": author, "askedAt": at,
                      "link": link, "threadRef": digest(thread)}
         routes[key] = route
+        return key
 
     presented_threads = presentation_links(source["mailboxes"])
     # An open copy in the home's own mailbox replaces the original its
@@ -2132,9 +2162,9 @@ def source_rows(source, names=None):
                 name = names.get(ask["source_ref"], asker(mailbox))
             else:
                 name = asker(mailbox)
-            add(identity, "fleet-approval" if ask.get("draft") else "jarvis-ask",
-                what, {"id": ask["from"], "name": name}, ask["at"], link, identity, route)
-            row = rows[digest(identity)]
+            key = add(identity, "fleet-approval" if ask.get("draft") else "jarvis-ask",
+                      what, {"id": ask["from"], "name": name}, ask["at"], link, identity, route)
+            row = rows[key]
             # lane-mail folds the confirmed owner-projection receipt onto the
             # originating ask. Reserved approval keeps its Slack link even
             # when that receipt names an issue (including a completed issue).
@@ -2147,7 +2177,10 @@ def source_rows(source, names=None):
                 row["title"], row["summary"] = reading["title"], what
             elif "summary" in reading:
                 row["summary"] = reading["summary"]
-            cause = (ask.get("clarification") or {}).get("cause")
+            clarification = ask.get("clarification") or {}
+            cause = clarification.get("cause")
+            if reserved or cause == "closed-without-answer":
+                answer_requirements[key] = (reserved, clarification if cause == "closed-without-answer" else None)
             if cause == "closed-without-answer":
                 row["statusText"] = "Please say what you decided or did."
             elif cause == "awaiting-answer-review":
@@ -2165,7 +2198,7 @@ def source_rows(source, names=None):
                     row["statusText"] = "The Owner Task issue is unconfirmed. " + str(projection["cause"])
                 elif presentation and not thread and not issue_url:
                     row["statusText"] = "The Slack thread is unconfirmed."
-    return rows, routes
+    return rows, routes, answer_requirements
 
 
 def answer_channel(delivery):
@@ -2180,6 +2213,27 @@ def answer_channel(delivery):
     return "other"
 
 
+def reply_stamp(at, delivery):
+    # The relay's channel:ts carries send time. The envelope's at records ingestion.
+    sent_at = float(delivery.split(":", 1)[1]) if answer_channel(delivery) == "slack" else instant(at)
+    return {"at": sent_at, "delivery": delivery}
+
+
+def displayed_reply(record):
+    return reply_stamp(record["row"]["answer"]["at"], record["delivery"])
+
+
+def reply_stamps(record):
+    # Older kept entries have only the displayed envelope.
+    return record.get("replyStamps") or [displayed_reply(record)]
+
+
+def answer_qualifies(reply, reserved, closed):
+    if reply is None or (reserved and answer_channel(reply["delivery"]) != "slack"):
+        return False
+    return closed is None or (bool(closed.get("at")) and reply["at"] > instant(closed["at"]))
+
+
 def answered_question(row):
     """What an answered row keeps of the row its question was asked in."""
     question = {key: row[key] for key in ANSWERED_FIELDS if key in row}
@@ -2190,23 +2244,25 @@ def answered_question(row):
 
 
 def found_answers(source, pinned):
-    """(row key, delivery identity, answered row) for each owner answer a
-    read with answers found. Each ask is shaped by source_rows, so an
-    answered row keeps the list's membership, identity, link and asker name."""
+    """The display row and reply timing evidence for each owner ask read with answers."""
     asked = {"mailboxes": [dict(mailbox, asks=[pair["ask"] for pair in mailbox.get("answered", ())])
                            for mailbox in source["mailboxes"]]}
-    answers = {(mailbox["destination"], mailbox["root"], pair["ask"]["id"]): pair["answer"]
+    answers = {(mailbox["destination"], mailbox["root"], pair["ask"]["id"]): pair
                for mailbox in source["mailboxes"] for pair in mailbox.get("answered", ())}
     # A home copy names its original's asker, which this read or an earlier one holds.
     names = {**pinned, **asker_names(source, pinned), **asker_names(asked, pinned)}
-    rows, routes = source_rows(asked, names)
+    rows, routes, _ = source_rows(asked, names)
     found = []
     for key, row in rows.items():
         route = routes[key]
-        answer = answers[route["destination"], route["root"], route["ask"]]
+        pair = answers[route["destination"], route["root"], route["ask"]]
+        answer = pair["answer"]
         instant(answer["at"])
-        found.append((key, answer["delivery_id"], dict(answered_question(row), answer={
-            "text": fit(answer["text"], ANSWER_CHARS), "at": answer["at"], "channel": answer_channel(answer["delivery_id"])})))
+        delivery = answer["delivery_id"]
+        displayed = dict(answered_question(row), answer={"text": fit(answer["text"], ANSWER_CHARS),
+                         "at": answer["at"], "channel": answer_channel(delivery)})
+        replies = [reply_stamp(reply["at"], reply["delivery_id"]) for reply in pair.get("replies", ())]
+        found.append((key, {"delivery": delivery, "row": displayed}, replies))
     return found
 
 
@@ -2214,20 +2270,37 @@ def keep_answers(state, found, now):
     """Merge FOUND, from found_answers, into the kept answers and bound them
     by ANSWERED_ROWS and ANSWERED_SECONDS: True where the record changed.
 
-    One answer stands per ask. An answer already kept under the same delivery
-    identity stands, so a console answer a later read finds again keeps the
-    channel it was sent from. A later answer to the same ask replaces it,
-    keyless answers included: an answer sent with no delivery identity names
-    none to match."""
+    The displayed row keeps its ingestion order. Its routing evidence can
+    outlive a display replacement inside the same bounded entry."""
     kept = state.get("answered", {})
     before = encoded(kept)
     for record in kept.values():
         restore_saved_links(record["row"])
-    for key, delivery, row in found:
+    for key, incoming, replies in found:
         held = kept.get(key)
-        if held is None or (not (held["delivery"] and held["delivery"] == delivery)
-                            and instant(held["row"]["answer"]["at"]) <= instant(row["answer"]["at"])):
-            kept[key] = {"delivery": delivery, "row": row}
+        display = incoming
+        if held is not None and ((held["delivery"] and held["delivery"] == incoming["delivery"])
+                                 or instant(held["row"]["answer"]["at"]) > instant(incoming["row"]["answer"]["at"])):
+            display = held
+        displayed = displayed_reply(display)
+        candidates = [displayed, displayed_reply(incoming), *replies]
+        if held is not None:
+            prior = reply_stamps(held)
+            # A replay of the direct console delivery has the mailbox's clock.
+            known = {reply["delivery"]: reply for reply in (displayed_reply(held), *prior) if reply["delivery"]}
+            candidates[1:1] = prior
+            candidates = [known.get(reply["delivery"], reply) for reply in candidates]
+        newest = {}
+        for reply in candidates:
+            slack = answer_channel(reply["delivery"]) == "slack"
+            if slack not in newest or reply["at"] > newest[slack]["at"]:
+                newest[slack] = reply
+        stamps = list(newest.values())
+        if stamps != [displayed]:
+            display["replyStamps"] = stamps
+        else:
+            display.pop("replyStamps", None)
+        kept[key] = display
     recent = sorted((item for item in kept.items() if now - instant(item[1]["row"]["answer"]["at"]) <= ANSWERED_SECONDS),
                     key=lambda item: instant(item[1]["row"]["answer"]["at"]), reverse=True)
     state["answered"] = dict(recent[:ANSWERED_ROWS])
@@ -2269,7 +2342,7 @@ class OwnerAsks:
     def current(self, state, source):
         pinned = state.get("askers", {})
         names = asker_names(source, pinned)
-        rows, routes = source_rows(source, names)
+        rows, routes, answer_requirements = source_rows(source, names)
         now = self.clock()
         # Kept answers age out of their bound without a new answer.
         changed = keep_answers(state, (), now)
@@ -2294,6 +2367,14 @@ class OwnerAsks:
             shown, until = self.shown(delta, now)
             if "answer" in delta:
                 row["answer"] = delta["answer"]
+            checking = delta.get("answer") if delta.get("checking") else None
+            kept = state["answered"].get(key)
+            reserved, closed = answer_requirements.get(key, (False, None))
+            newest = max(reply_stamps(kept), key=lambda reply: (
+                reply["at"], answer_channel(reply["delivery"]) != "slack")) if kept else None
+            answered = answer_qualifies(newest, reserved, closed) or (
+                checking is not None and answer_qualifies(reply_stamp(checking["at"], None), reserved, closed))
+            row["waitsOn"] = "asker" if answered else "owner"
             route = routes[key]
             own = route["destination"] == "local" and route["root"] in own_roots
             allowed = not source.get("homeUnread") or own
@@ -2303,7 +2384,9 @@ class OwnerAsks:
         # The revision digests what the rows and kept answers show, not the
         # raw read: a source change no row shows, such as a comment that asks
         # nothing, leaves every walk in progress reading on.
-        revision = digest([state["homeId"], state["sequence"], rows, state["answered"]])
+        displayed = {key: {"delivery": record["delivery"], "row": record["row"]}
+                     for key, record in state["answered"].items()}
+        revision = digest([state["homeId"], state["sequence"], rows, displayed])
         for row in rows.values():
             row["revision"] = revision
         return rows, routes, revision, now
@@ -2379,13 +2462,14 @@ class OwnerAsks:
         self.session.write(state)
         return {"source": source, "at": at}
 
-    def page(self, state, view, cursor, *, collection=None, report_failures=True):
+    def page(self, state, view, cursor, *, collection=None, report_failures=True, listing=True):
         snapshots = state.setdefault("pageSnapshots", {})
         offset = 0
         if cursor is None:
             if collection is None:
                 collection = self.collection(state)
-            rows, _, revision, _ = self.current(state, collection["source"])
+            source = collection["source"]
+            rows, _, revision, _ = self.current(state, source)
             ordered = sorted(rows.values(), key=lambda row: (instant(row["askedAt"]), row["id"]))
             views = {"active": [row for row in ordered if row["state"] != "snoozed"],
                      "snoozed": [row for row in ordered if row["state"] == "snoozed"],
@@ -2395,7 +2479,8 @@ class OwnerAsks:
             snapshot = {"sequence": state["sequence"], "revision": revision, "observedAt": iso(collection["at"]),
                         "activeCount": len(views["active"]), "snoozedCount": len(views["snoozed"]),
                         "rows": views[view],
-                        "readFailures": collection["source"].get("readFailures", [])}
+                        "readFailures": source.get("readFailures", []),
+                        "failedDestinations": source.get("failedDestinations", [])}
         else:
             try:
                 decoded = json.loads(base64.urlsafe_b64decode(cursor.encode()).decode())
@@ -2415,12 +2500,17 @@ class OwnerAsks:
                 restore_saved_links(row)
         failures = snapshot.get("readFailures", [])
 
+        def without_waits(page):
+            return dict(page, rows=[{key: value for key, value in row.items() if key != "waitsOn"} for row in page["rows"]])
+
         def result(end):
             next_cursor = (base64.urlsafe_b64encode(encoded([state["homeId"], snapshot["revision"], view, end]).encode()).decode()
                            if end < len(selected) else None)
-            return {"v": 1, "homeId": state["homeId"], "revision": snapshot["revision"], "observedAt": snapshot["observedAt"],
+            page = {"v": 1, "homeId": state["homeId"], "revision": snapshot["revision"], "observedAt": snapshot["observedAt"],
                     "activeCount": snapshot["activeCount"], "snoozedCount": snapshot["snoozedCount"], "rows": selected[offset:end],
                     "nextCursor": next_cursor, "complete": next_cursor is None}
+            # Slack shares the page walk and keeps its existing row budget.
+            return page if listing else without_waits(page)
 
         def fits(page):
             return len(encoded(page).encode()) + 1 <= PAGE_BYTES
@@ -2451,9 +2541,9 @@ class OwnerAsks:
         if end == offset < len(selected):
             # Give the full request and its links priority over the answer
             # preview and the redundant default decision type.
-            page = result(offset + 1)
+            page = without_waits(result(offset + 1))
             row = page["rows"][0]
-            if "answer" in row:
+            if not fits(page) and "answer" in row:
                 kept = fit_text(page, row["answer"]["text"],
                                 lambda row, text: dict(row, answer=dict(row["answer"], text=text)))
                 page = kept or dict(page, rows=[{key: value for key, value in row.items() if key != "answer"}])
@@ -2477,12 +2567,21 @@ class OwnerAsks:
                 page["unread"] = unread_warnings(failures, limit)
                 if fits(page):
                     break
+                without_waiting = without_waits(page)
+                if fits(without_waiting):
+                    page = without_waiting
+                    break
             else:
-                compact = compact_decision(page)
+                compact = compact_decision(without_waits(page))
                 if fits(compact):
                     page = compact
                 else:
                     del page["unread"]
+        if listing and view != "answered" and "unread" in page and snapshot.get("failedDestinations"):
+            places = unread_places(snapshot["failedDestinations"], self.sources.settings.get("JARVIS_CONTROL_HOST"))
+            candidate = dict(page, unreadPlaces=places)
+            if places and fits(candidate):
+                page = candidate
         if cursor is None:
             # A snapshot of the same revision holds the same rows, so one
             # this refresh would not save still serves a walk in progress.
@@ -2501,7 +2600,7 @@ class OwnerAsks:
     def render(self, state):
         """Walk the active and snoozed views at one reading and bound only whole rows."""
         collection = self.collection(state)
-        pages = {view: self.page(state, view, None, collection=collection, report_failures=view == "active")
+        pages = {view: self.page(state, view, None, collection=collection, report_failures=view == "active", listing=False)
                  for view in RENDER_VIEWS}
         reading = {key: pages["active"][key] for key in PAGE_READING}
         observed = instant(reading["observedAt"])
@@ -2518,7 +2617,7 @@ class OwnerAsks:
                 yield from ((view, row) for row in page["rows"])
                 if page["complete"]:
                     break
-                page = self.page(state, view, page["nextCursor"], report_failures=False)
+                page = self.page(state, view, page["nextCursor"], report_failures=False, listing=False)
 
         # Share the command's byte budget between the two views. All pages
         # still have to agree, even after no further rows fit.
@@ -2658,8 +2757,8 @@ class OwnerAsks:
             if question is not None:
                 # The main runs with this set only for a satellite's call.
                 channel = "another-computer" if os.environ.get("JARVIS_OWNER_ASK_MAIN") else "console"
-                keep_answers(state, [(key, CONSOLE_DELIVERY + entry["key"],
-                                      dict(question, answer=dict(answer, channel=channel)))], self.clock())
+                record = {"delivery": CONSOLE_DELIVERY + entry["key"], "row": dict(question, answer=dict(answer, channel=channel))}
+                keep_answers(state, [(key, record, ())], self.clock())
             entry["receipt"] = self.receipt(request, "accepted", "checking")
         self.session.write(state)
         return entry["receipt"]
