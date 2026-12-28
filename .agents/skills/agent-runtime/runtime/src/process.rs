@@ -440,7 +440,8 @@ pub fn oom_kills(proc_root: &Path, cgroup_root: &Path, pid: u32) -> Reading<Opti
 /// the group's path, whichever is smaller, since any cap on the path ends
 /// the tree when its group fills. The host's figure is `MemAvailable` of
 /// `<proc_root>/meminfo`, the kernel's estimate of what can be allocated
-/// without swapping (`proc_meminfo(5)`). Unreadable, never a size, where
+/// without swapping (`proc_meminfo(5)`). The capped groups' headroom
+/// excludes reclaimable file cache. Unreadable, never a size, where
 /// either reading is: a host with no `meminfo`, any host but Linux, is
 /// `host-room-unread`.
 pub fn room(
@@ -461,10 +462,11 @@ pub fn room(
         Reading::Gone => return Err(unreadable("pid-gone")),
         Reading::Unreadable { cause } => return Err(unreadable(cause)),
     };
-    Ok(caps
-        .iter()
-        .map(|(_, cap)| cap.max.saturating_sub(cap.current))
-        .fold(available, u64::min))
+    caps.iter().try_fold(available, |room, (dir, cap)| {
+        cap.headroom(dir)
+            .map(|headroom| room.min(headroom))
+            .map_err(unreadable)
+    })
 }
 
 /// `MemAvailable` in bytes from a `meminfo` text, which states it in kB.
@@ -538,6 +540,21 @@ struct Charge {
 }
 
 impl Charge {
+    fn headroom(&self, dir: &Path) -> std::result::Result<u64, &'static str> {
+        let stat =
+            fs::read_to_string(dir.join("memory.stat")).map_err(|_| "memory-stat-unreadable")?;
+        let figure = |prefix| {
+            stat.lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .ok_or("memory-stat-unparsed")
+        };
+        // The file LRU lists exclude tmpfs and shared memory, which `file` includes.
+        let reclaimable = figure("inactive_file ")?.saturating_add(figure("active_file ")?);
+        let used = self.current.saturating_sub(reclaimable);
+        Ok(self.max.saturating_sub(used))
+    }
+
     // cgroup v2's flat-keyed memory.stat names anonymous bytes under `anon`.
     // https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-interface-files
     fn memory(&self, dir: &Path) -> std::result::Result<Memory, &'static str> {
@@ -2104,40 +2121,103 @@ mod tests {
 
     /// The room is the host's available memory or the least headroom under
     /// a cap on the group's path, whichever is smaller: a farther cap with
-    /// less room than the nearest one bounds it, and a group past its cap
-    /// leaves none. A reading that cannot be made names its cause and is
-    /// never a size.
+    /// less room than the nearest one bounds it, and a group whose
+    /// unreclaimable charge exceeds its cap leaves none. A reading that
+    /// cannot be made names its cause and is never a size.
     #[test]
     fn the_room_is_the_smaller_of_the_hosts_available_memory_and_the_least_headroom_under_a_cap() {
         const GIB: u64 = 1 << 30;
-        /// Each group of the path, `a` then `a/b`, with its cap and charge,
-        /// or none for a group with no cap.
-        type Groups = [Option<(u64, u64)>; 2];
+        /// Each group of the path, `a` then `a/b`, with its cap, charge and
+        /// optional memory.stat, or none for a group with no cap.
+        type Groups = [Option<(u64, u64, Option<&'static str>)>; 2];
         let caps = |a, ab| -> Groups { [a, ab] };
+        let charged = |max, current| Some((max, current, Some("inactive_file 0\nactive_file 0\n")));
         let cases = [
             ("uncapped", Some("8388608"), caps(None, None), Ok(8 * GIB)),
             (
+                "both capped groups can reclaim most of their charge",
+                Some("8388608"),
+                caps(
+                    Some((
+                        10 * GIB,
+                        9 * GIB,
+                        Some("active_file 2147483648\ninactive_file 4294967296\n"),
+                    )),
+                    Some((
+                        8 * GIB,
+                        7 * GIB,
+                        Some("inactive_file 4294967296\nactive_file 3221225472\n"),
+                    )),
+                ),
+                Ok(7 * GIB),
+            ),
+            (
+                "anonymous and shared memory give no room back",
+                Some("8388608"),
+                caps(
+                    None,
+                    Some((
+                        4 * GIB,
+                        3 * GIB,
+                        Some(
+                            "anon 1073741824\nfile 2147483648\nshmem 2147483648\ninactive_file 0\nactive_file 0\n",
+                        ),
+                    )),
+                ),
+                Ok(GIB),
+            ),
+            (
+                "reclaimable cache read above the charge gives at most the cap",
+                Some("8388608"),
+                caps(
+                    None,
+                    Some((GIB, GIB, Some("inactive_file 2147483648\nactive_file 0\n"))),
+                ),
+                Ok(GIB),
+            ),
+            (
+                "missing memory.stat",
+                Some("8388608"),
+                caps(Some((GIB, GIB, None)), charged(GIB, GIB)),
+                Err("memory-stat-unreadable"),
+            ),
+            (
+                "missing file LRU figure",
+                Some("8388608"),
+                caps(None, Some((GIB, GIB, Some("active_file 0\n")))),
+                Err("memory-stat-unparsed"),
+            ),
+            (
+                "malformed file LRU figure",
+                Some("8388608"),
+                caps(
+                    None,
+                    Some((GIB, GIB, Some("inactive_file 0\nactive_file broken\n"))),
+                ),
+                Err("memory-stat-unparsed"),
+            ),
+            (
                 "the farther cap has less room",
                 Some("8388608"),
-                caps(Some((10 * GIB, 9 * GIB)), Some((4 * GIB, GIB))),
+                caps(charged(10 * GIB, 9 * GIB), charged(4 * GIB, GIB)),
                 Ok(GIB),
             ),
             (
                 "the nearest cap has less room",
                 Some("8388608"),
-                caps(Some((10 * GIB, GIB)), Some((4 * GIB, 2 * GIB))),
+                caps(charged(10 * GIB, GIB), charged(4 * GIB, 2 * GIB)),
                 Ok(2 * GIB),
             ),
             (
                 "the host has less room than any cap",
                 Some("524288"),
-                caps(Some((10 * GIB, GIB)), None),
+                caps(charged(10 * GIB, GIB), None),
                 Ok(GIB / 2),
             ),
             (
                 "a group past its cap",
                 Some("8388608"),
-                caps(None, Some((GIB, 2 * GIB))),
+                caps(None, charged(GIB, 2 * GIB)),
                 Ok(0),
             ),
             (
@@ -2174,11 +2254,15 @@ mod tests {
             for (group, cap) in ["a", "a/b"].into_iter().zip(groups) {
                 let dir = cgroup_root.join(group);
                 fs::create_dir_all(&dir).unwrap();
-                let (max, current) = cap.map_or(("max".to_owned(), 5), |(max, current)| {
-                    (max.to_string(), current)
-                });
+                let (max, current, stat) = cap
+                    .map_or(("max".to_owned(), 5, None), |(max, current, stat)| {
+                        (max.to_string(), current, stat)
+                    });
                 fs::write(dir.join("memory.max"), format!("{max}\n")).unwrap();
                 fs::write(dir.join("memory.current"), format!("{current}\n")).unwrap();
+                if let Some(stat) = stat {
+                    fs::write(dir.join("memory.stat"), stat).unwrap();
+                }
             }
             let read = room(&proc_root, &cgroup_root, 7).map_err(|unread| unread.cause);
             assert_eq!(read, want, "{case}");
