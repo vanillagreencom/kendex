@@ -113,8 +113,9 @@ Options (a flag a command does not take is a usage failure):
                      prove harness inactivity. Cannot combine with --stale or
                      --force.
   --dry-run          sweep, or release with --ended. Report what the guard
-                     would release without changing a lease or taking its
-                     mutex. Worktree removal uses this to inspect nested leases.
+                     would release without changing any leases.
+                     Only release --ended --dry-run skips the guard mutex.
+                     Worktree removal uses that probe to inspect nested leases.
   --repo DIR         release, status, list, sweep. Repository checkout.
 
 Mutations (claim, refresh, release, sweep) serialize on a lock in the
