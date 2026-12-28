@@ -2205,6 +2205,21 @@ def answer_channel(delivery):
     return "other"
 
 
+def answer_qualifies(answer, delivery, reserved, closed):
+    if answer is None:
+        return False
+    slack = answer.get("channel") == "slack"
+    if reserved and not slack:
+        return False
+    if closed is None:
+        return True
+    if not closed.get("at"):
+        return False
+    # The relay's channel:ts carries send time. The envelope's at records ingestion.
+    sent_at = float(delivery.split(":", 1)[1]) if slack else instant(answer["at"])
+    return sent_at > instant(closed["at"])
+
+
 def answered_question(row):
     """What an answered row keeps of the row its question was asked in."""
     question = {key: row[key] for key in ANSWERED_FIELDS if key in row}
@@ -2319,18 +2334,12 @@ class OwnerAsks:
             shown, until = self.shown(delta, now)
             if "answer" in delta:
                 row["answer"] = delta["answer"]
+            checking = delta.get("answer") if delta.get("checking") else None
             kept = state["answered"].get(key)
-            answer = delta.get("answer") if delta.get("checking") else None
-            slack = False
-            if kept is not None:
-                answer = kept["row"]["answer"]
-                slack = answer["channel"] == "slack"
             reserved, closed = answer_requirements.get(key, (False, None))
-            answered = answer is not None and (not reserved or slack)
-            if answered and closed is not None:
-                # The relay's channel:ts carries send time. The envelope's at records ingestion.
-                answered_at = float(kept["delivery"].split(":", 1)[1]) if slack else instant(answer["at"])
-                answered = closed.get("at") and answered_at > instant(closed["at"])
+            answered = answer_qualifies(checking, None, reserved, closed) or (
+                kept is not None and answer_qualifies(kept["row"]["answer"], kept["delivery"], reserved, closed)
+            )
             row["waitsOn"] = "asker" if answered else "owner"
             route = routes[key]
             own = route["destination"] == "local" and route["root"] in own_roots

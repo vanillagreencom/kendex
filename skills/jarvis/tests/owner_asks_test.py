@@ -841,23 +841,41 @@ class OwnerAsksContract(unittest.TestCase):
                 snoozed, = self.page("snoozed")["rows"]
                 self.assertEqual(snoozed.get("waitsOn"), expected)
 
-    def test_delayed_slack_reply_uses_message_time_against_a_bare_close(self):
-        for sent_offset, expected in ((-20, "owner"), (-5, "asker")):
-            with self.subTest(sent_offset=sent_offset):
+    def test_bare_close_uses_send_times_for_kept_and_checking_replies(self):
+        arrival = self.now
+        cases = [
+            ("Slack reply before close", -20, False, False, "owner"),
+            ("Slack reply after close", -5, False, False, "asker"),
+            ("checking reply after close with older Slack reply", -20, True, False, "asker"),
+            ("reserved checking reply with older Slack reply", -20, True, True, "owner"),
+        ]
+        for name, slack_offset, console_reply, reserved, expected in cases:
+            with self.subTest(case=name):
                 self.owner.session.path.unlink(missing_ok=True)
                 self.source.data = mailbox_projection(str(self.home))
                 mailbox, = self.source.data["mailboxes"]
                 ask, = mailbox["asks"]
-                ask["clarification"] = {"cause": "closed-without-answer", "at": owner_asks.iso(self.now - 10)}
-                arrival = owner_asks.iso(self.now)
-                answer = {"text": "Yes", "at": arrival, "delivery_id": f"C0ABC123:{self.now + sent_offset}.000100"}
+                ask["clarification"] = {"cause": "closed-without-answer", "at": owner_asks.iso(arrival - 10)}
+                if reserved:
+                    ask.update(reserved=True, options=["yes", "no"])
+                if console_reply:
+                    self.now = arrival - 5
+                    row, = self.page()["rows"]
+                    self.assertEqual(self.act("reply", row, "reply", text="Shipped")["state"], "checking")
+                self.now = arrival
+                answer = {"text": "Yes", "at": owner_asks.iso(arrival),
+                          "delivery_id": f"C0ABC123:{arrival + slack_offset}.000100"}
                 mailbox["answered"] = [{"ask": ask, "answer": answer}]
 
                 row, = self.page()["rows"]
-                self.assertEqual(row["statusText"], "Please say what you decided or did.")
+                if console_reply:
+                    self.assertEqual(row["state"], "checking")
+                    self.assertEqual(row["answer"], {"text": "Shipped", "at": owner_asks.iso(arrival - 5)})
+                else:
+                    self.assertEqual(row["statusText"], "Please say what you decided or did.")
                 self.assertEqual(row["waitsOn"], expected)
                 answered, = self.page("answered")["rows"]
-                self.assertEqual(answered["answer"], {"text": "Yes", "at": arrival, "channel": "slack"})
+                self.assertEqual(answered["answer"], {"text": "Yes", "at": owner_asks.iso(arrival), "channel": "slack"})
 
     def test_waiting_after_answer_history_expires_uses_only_qualifying_console_evidence(self):
         answered_at = self.now
