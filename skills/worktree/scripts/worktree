@@ -409,10 +409,9 @@ prune_pushed_item_branch() { # WT BRANCH DELIVERED_OID
 # ($XDG_CONFIG_HOME/git/attributes) no GIT_CONFIG_GLOBAL setting removes.
 # Once release_scratch has set RELEASE_EMPTY_TREE, the empty tree is the
 # attribute source, so no .gitattributes a commit holds is read either. In
-# the release's scratch repository, which holds no configuration, attribute,
-# ref, graft or replacement, no merge driver, built-in ones such as union
-# included, can resolve a trial merge's conflict and no graft or replacement
-# adds a parent.
+# the scratch repository, which holds no merge configuration, attribute,
+# ref, graft, replacement or remote, only Git's default merge can judge the
+# history. The checkout may fetch objects for this repository to read.
 isolated_git() ( # GIT-ARG...
   unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
     GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_ATTR_SOURCE
@@ -421,10 +420,10 @@ isolated_git() ( # GIT-ARG...
   git_stored_history -c core.attributesFile=/dev/null "$@"
 )
 
-# The release's scratch repository, RELEASE_SCRATCH: bare, made from no
-# template, its objects the main checkout's through an alternate.
-# RELEASE_EMPTY_TREE is its empty tree, isolated_git's attribute source. The
-# release's EXIT trap removes it.
+# RELEASE_SCRATCH is bare and borrows the main checkout's objects, including
+# any the checkout fetches during the trial. Without a remote it cannot
+# fetch on its own, even on Git versions without GIT_NO_LAZY_FETCH.
+# RELEASE_EMPTY_TREE is isolated_git's attribute source.
 release_scratch() {
   local format=""
   [[ "$PROJECT_COMMON_GIT_DIR" != *$'\n'* ]] || return 1
@@ -441,17 +440,42 @@ release_scratch_remove() {
   [[ -z "${RELEASE_SCRATCH:-}" ]] || rm -rf -- "${RELEASE_SCRATCH:?}"
 }
 
+scratch_trial_git() { # GIT-ARG...
+  local status=0 errors="$RELEASE_SCRATCH/merge-tree.err"
+  if [[ "$1" != merge-tree ]]; then
+    isolated_git --git-dir="$RELEASE_SCRATCH" "$@"
+    return
+  fi
+  isolated_git --git-dir="$RELEASE_SCRATCH" "$@" 2>"$errors" || status=$?
+  case "$status" in 0|1) return "$status" ;; esac
+  # Let a partial clone fetch missing blobs over the stored history. Its
+  # configured drivers can change the result, so only the scratch retry counts.
+  # The -1 merge rename limit selects merge-ort's default over either local limit.
+  GIT_GRAFT_FILE=/dev/null git_with_bounded_github_https_auth --no-replace-objects \
+    -c advice.graftFileDeprecated=false -c merge.renames=true -c merge.renameLimit=-1 \
+    -C "$PROJECT_ROOT" "$@" >/dev/null 2>"$errors" || true
+  isolated_git --git-dir="$RELEASE_SCRATCH" "$@" 2>>"$errors"
+}
+
+print_merge_trial_error() {
+  [[ -n "${RELEASE_SCRATCH:-}" && -s "$RELEASE_SCRATCH/merge-tree.err" ]] || return 0
+  sed 's/^/  git: /' "$RELEASE_SCRATCH/merge-tree.err" >&2
+}
+
 queue_candidate_base_reading() ( # BRANCH BASE HEAD
   local RELEASE_SCRATCH="" RELEASE_EMPTY_TREE=""
-  if ! release_scratch; then
-    release_scratch_remove
-    return 1
-  fi
   trap release_scratch_remove EXIT
-  # The managed exception relies on the common checkout's live rules and
-  # committed history. Lane settings cannot supply a driver for this trial.
-  base_reading "$PROJECT_ROOT" "$1" "$2" --fresh "$3" isolated_git --git-dir="$RELEASE_SCRATCH"
-  printf '%s\n' "$BASE_READING"
+  BASE_READING=trial-failed
+  if release_scratch; then
+    base_reading "$PROJECT_ROOT" "$1" "$2" --fresh "$3" scratch_trial_git
+  fi
+  case "$BASE_READING" in
+    contained|merges-cleanly|conflicts|behind) printf '%s\n' "$BASE_READING" ;;
+    *)
+      worktree_message push-queue-candidate-base-unverified "$BASE_READING" "Could not confirm the candidate merges cleanly with origin/$1 under its queue policy. Review the base before publication." >&2
+      if [[ "$BASE_READING" == trial-failed ]]; then print_merge_trial_error; fi
+      return 1 ;;
+  esac
 )
 
 # Sets BASE_HOLDS to whether the commit BASE holds the work of the commit TIP,
@@ -467,7 +491,7 @@ base_holds_tip() { # BASE TIP
     1) ;;
     *) BASE_HOLDS="unread is-ancestor status=$rc"; return 0 ;;
   esac
-  merge_trial "$base" "$tip" isolated_git --git-dir="$RELEASE_SCRATCH"
+  merge_trial "$base" "$tip" scratch_trial_git
   case "$MERGE_TRIAL" in
     clean) ;;
     conflicts) BASE_HOLDS=unmerged; return 0 ;;
@@ -494,13 +518,12 @@ listing_tip() { # ROWS REF
   return 1
 }
 
-# Seconds from the script's start within which the release may judge a
-# branch, and so start its delete. Past it, each branch not yet judged is
-# kept as `unread deadline`. A delete started before the budget ends within
-# one bounded Git call (git_with_bounded_github_https_auth: a 1Password read,
-# a token check and the operation, 10 s each), so a caller whose bound is
-# above the budget plus that call never ends the run after a delete and
-# loses its record. orch's close bounds the verb at RELEASE_TIMEOUT
+# Seconds from startup in which the release can start a judgement or a
+# delete. A judgement may use one bounded Git call to fetch missing blobs
+# (a 1Password read, a token check and the Git operation, 10 s each).
+# A judgement that finds a held branch after the budget keeps it as
+# `unread deadline`. A delete started within budget has the same bounded
+# Git call to finish and print its record. orch's close uses RELEASE_TIMEOUT
 # (skills/orch/runtime/src/effects/lane_operation/worktree.rs).
 RELEASE_BUDGET=60
 
@@ -583,8 +606,12 @@ release_item_branches() { # ITEM
       continue
     fi
     base_holds_tip "$base_tip" "$tip"
+    if [[ "$BASE_HOLDS" == held ]] && ((SECONDS >= RELEASE_BUDGET)); then
+      BASE_HOLDS="unread deadline"
+    fi
     if [[ "$BASE_HOLDS" != held ]]; then
       worktree_message branch-kept "$name $tip $BASE_HOLDS"
+      if [[ "$BASE_HOLDS" == "unread merge-tree" ]]; then print_merge_trial_error; fi
       continue
     fi
     status=0
@@ -6842,14 +6869,8 @@ case "${1:-}" in
             worktree_message push-queue-candidate-base-moved "origin/$DEFAULT_BRANCH" "The fetched base $PUSH_BASE_REF differs from $PUSH_CANDIDATE_BASE. Read queue policy and proof again before publication." >&2
             exit 1
           fi
-          BASE_READING="$(queue_candidate_base_reading "$DEFAULT_BRANCH" "$PUSH_BASE_REF" "$PUSH_CANDIDATE_HEAD")" || BASE_READING=trial-failed
-          case "$BASE_READING" in
-            contained|merges-cleanly|conflicts) ;;
-            behind) CANDIDATE_BASE_REFUSED=true ;;
-            *)
-              worktree_message push-queue-candidate-base-unverified "$BASE_READING" "Could not confirm the candidate merges cleanly with origin/$DEFAULT_BRANCH under its queue policy. Review the base before publication." >&2
-              exit 1 ;;
-          esac
+          BASE_READING="$(queue_candidate_base_reading "$DEFAULT_BRANCH" "$PUSH_BASE_REF" "$PUSH_CANDIDATE_HEAD")" || exit 1
+          if [[ "$BASE_READING" == behind ]]; then CANDIDATE_BASE_REFUSED=true; fi
         else
           base_reading "$WT_PATH" "$DEFAULT_BRANCH" "$PUSH_BASE_REF"
         fi
