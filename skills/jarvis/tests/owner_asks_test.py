@@ -910,6 +910,43 @@ class OwnerAsksContract(unittest.TestCase):
                 row, = self.page()["rows"]
                 self.assertEqual(row["waitsOn"], expected)
 
+    def test_replayed_console_delivery_keeps_its_original_reply_time(self):
+        self.source.data = mailbox_projection(str(self.home))
+        mailbox, = self.source.data["mailboxes"]
+        ask, = mailbox["asks"]
+        sent_at = self.now
+        row, = self.page()["rows"]
+        self.assertEqual(self.act("reply", row, "reply", text="Shipped")["state"], "checking")
+        delivery = owner_asks.CONSOLE_DELIVERY + self.source.deliveries[-1]["key"]
+        ask["clarification"] = {"cause": "closed-without-answer", "at": owner_asks.iso(sent_at)}
+        replay = {"text": "Shipped", "at": owner_asks.iso(sent_at + 5), "delivery_id": delivery}
+        self.now += 5
+        mailbox["answered"] = [{"ask": ask, "answer": replay}]
+        row, = self.page()["rows"]
+        self.assertEqual(row["waitsOn"], "owner")
+        displayed, = self.page("answered")["rows"]
+        self.assertEqual(displayed["answer"]["at"], owner_asks.iso(sent_at))
+
+        self.now += owner_asks.COLLECTION_SECONDS
+        slack = {"text": "Earlier reply", "at": owner_asks.iso(self.now),
+                 "delivery_id": f"C0ABC123:{sent_at - 10}.000100"}
+        mailbox["answered"] = [{"ask": ask, "answer": slack, "replies": [slack, replay]}]
+        row, = self.page()["rows"]
+        self.assertEqual(row["waitsOn"], "owner")
+        displayed, = self.page("answered")["rows"]
+        self.assertEqual(displayed["answer"], {"text": "Earlier reply", "at": slack["at"], "channel": "slack"})
+
+        ask.update(reserved=True, options=["yes", "no"])
+        self.now += owner_asks.COLLECTION_SECONDS
+        slack = {"text": "Approval after clarification", "at": owner_asks.iso(self.now),
+                 "delivery_id": f"C0ABC123:{sent_at + 2}.000100"}
+        mailbox["answered"] = [{"ask": ask, "answer": slack, "replies": [slack, replay]}]
+        for read in ("first", "repeat"):
+            with self.subTest(read=read):
+                row, = self.page()["rows"]
+                self.assertEqual(row["waitsOn"], "asker")
+            self.now += owner_asks.COLLECTION_SECONDS
+
     def test_answered_view_keeps_one_answer_per_ask_newest_first_within_its_bound(self):
         self.source.data = data = mailbox_projection(str(self.home))
         mailbox, = data["mailboxes"]
@@ -2577,6 +2614,105 @@ os.execvp(argv[0], argv)
         pending, = map(json.loads, frame["pending"].splitlines())
         self.assertEqual(pending["id"], ask)
 
+    def test_newest_mailbox_reply_controls_across_whole_and_incremental_reads(self):
+        now = int(time.time())
+        # Each reply names its channel, send offset, and mailbox arrival offset.
+        cases = [
+            ("slack-slack-before-before", False, -30, ("slack", -50, -20), ("slack", -40, -10), "owner", "owner"),
+            ("slack-slack-before-after", False, -30, ("slack", -50, -40), ("slack", -20, -10), "owner", "asker"),
+            ("slack-slack-after-before", False, -30, ("slack", -20, -15), ("slack", -40, -10), "asker", "asker"),
+            ("slack-slack-after-after", False, -30, ("slack", -15, -10), ("slack", -25, -5), "asker", "asker"),
+            ("slack-console-before-before", False, -30, ("slack", -50, -45), ("console", -40, -40), "owner", "owner"),
+            ("slack-console-before-after", False, -30, ("slack", -50, -40), ("console", -20, -20), "owner", "asker"),
+            ("slack-console-after-after", False, -30, ("slack", -25, -20), ("console", -10, -10), "asker", "asker"),
+            ("console-slack-before-before", False, -30, ("console", -50, -50), ("slack", -40, -10), "owner", "owner"),
+            ("console-slack-before-after", False, -30, ("console", -50, -50), ("slack", -20, -10), "owner", "asker"),
+            ("console-slack-after-before", False, -30, ("console", -20, -20), ("slack", -40, -10), "asker", "asker"),
+            ("console-slack-after-after", False, -30, ("console", -10, -10), ("slack", -20, -5), "asker", "asker"),
+            ("console-console-before-before", False, -30, ("console", -50, -50), ("console", -40, -40), "owner", "owner"),
+            ("console-console-before-after", False, -30, ("console", -50, -50), ("console", -20, -20), "owner", "asker"),
+            ("console-console-after-after", False, -30, ("console", -20, -20), ("console", -10, -10), "asker", "asker"),
+            ("reserved-slack-later", True, -30, ("slack", -20, -15), ("slack", -40, -10), "asker", "asker"),
+            ("reserved-console-later", True, -30, ("console", -10, -10), ("slack", -20, -5), "owner", "owner"),
+            ("reserved-slack-after-console", True, -30, ("console", -20, -20), ("slack", -10, -5), "owner", "asker"),
+            ("reserved-tied-replies", True, -30, ("console", -20, -20), ("slack", -20, -5), "owner", "owner"),
+            ("reply-at-close", False, -30, ("console", -50, -50), ("slack", -30, -10), "owner", "owner"),
+            ("unread-close-time", False, None, ("console", -20, -20), ("slack", -10, -5), "owner", "owner"),
+        ]
+        root = str(self.home)
+        box = self.home / "tmp/lane-mail/overseer"
+        box.mkdir(parents=True, exist_ok=True)
+        outward, first, late = [], [], []
+        for sequence, (key, reserved, closed, early, delayed, _, _) in enumerate(cases, start=1):
+            clarification = {"cause": "closed-without-answer", "delivery_id": "linear:" + key, "restored": True}
+            if closed is not None:
+                clarification["at"] = owner_asks.iso(now + closed)
+            outward.extend([
+                {"id": key, "kind": "ask", "from": "overseer", "to": "owner", "text": key,
+                 "at": owner_asks.iso(now - 90), "reserved": reserved},
+                {"id": key + "-close", "kind": "owner-clarification", "re": key, "text": "",
+                 "at": owner_asks.iso(now - 30), "clarification": clarification},
+            ])
+            for responses, timing, label in ((first, early, "first"), (late, delayed, "last")):
+                channel, sent, arrived = timing
+                reply_id = key + "-" + label
+                delivery = (f"C0ABC{sequence:03d}:{now + sent}.000000" if channel == "slack"
+                            else owner_asks.CONSOLE_DELIVERY + reply_id)
+                responses.append({"id": reply_id, "kind": "answer", "sender": "owner", "from": "owner", "re": key,
+                                  "text": reply_id, "at": owner_asks.iso(now + arrived), "delivery_id": delivery})
+
+        (box / "to-overseer.jsonl").write_text("".join(json.dumps(row) + "\n" for row in outward))
+        inward = box / "to-lane.jsonl"
+        inward.write_text("".join(json.dumps(row) + "\n" for row in first))
+        fixture = CanonicalFixture(root)
+        session = Session(root, env=self.env)
+        session.path = session.path.with_name("incremental-owner-asks.json")
+        owner = owner_asks.OwnerAsks(session, fixture, lambda: now)
+        target = owner_asks.watch.Destination("local", None, None)
+        reader = owner_asks.Sources(session, {})
+
+        def read(scope, history, *, resume=False, initial=False):
+            frame = self.saved_mailbox_frames(history)[root]
+            self.assertNotIn("failure", frame)
+            with self.subTest(read=scope):
+                self.assertEqual(bool(frame["eventRead"]["inwardAfter"]), resume)
+            frame["outward"] = reader.events(frame["outward"])
+            cursor = reader.resume_events(frame, history.get(root, {}))
+            fixture.data = {"mailboxes": [reader.shaped(target, frame, True, read_threads=False)]}
+            with session.locked():
+                state = owner.read()
+                active = owner.page(state, "active", None)["rows"]
+                answered = owner.page(state, "answered", None)["rows"]
+            with self.subTest(read=scope):
+                self.assertEqual({row["what"]: row["waitsOn"] for row in active},
+                                 {key: before if initial else after for key, _, _, _, _, before, after in cases})
+            return {root: cursor}, {row["what"]: row["answer"] for row in answered}
+
+        history, _ = read("initial", {}, initial=True)
+        with inward.open("a") as stream:
+            stream.writelines(json.dumps(row) + "\n" for row in late)
+        now += owner_asks.COLLECTION_SECONDS
+        _, incremental = read("incremental", history, resume=True)
+        session.path = session.path.with_name("whole-owner-asks.json")
+        cursor, whole = read("whole", {})
+        expected = {row["re"]: {"text": row["text"], "at": row["at"], "channel": case[4][0]}
+                    for row, case in zip(late, cases)}
+        self.assertEqual(incremental, expected)
+        self.assertEqual(whole, expected)
+        # A previous release saved only the displayed reply and the completed cursor.
+        cursor[root]["answers"] = {"header": cursor[root]["answers"]["header"]}
+        with session.locked():
+            state = owner.read()
+            for record in state["answered"].values():
+                record.pop("replyStamps", None)
+            session.write(state)
+        now += owner_asks.COLLECTION_SECONDS
+        cursor, migrated = read("upgrade", cursor)
+        self.assertEqual(migrated, expected)
+        now += owner_asks.COLLECTION_SECONDS
+        _, retained = read("resume after upgrade", cursor, resume=True)
+        self.assertEqual(retained, expected)
+
     def test_saved_mailbox_read_refuses_a_pair_created_between_opens(self):
         box = self.home / "tmp/lane-mail/overseer"
         box.mkdir(parents=True, exist_ok=True)
@@ -2626,7 +2762,7 @@ fi
         self.command([LANE_MAIL, "compact", "--item", "overseer"], self.home).check_returncode()
         current = self.mail(self.home, "ask", "New ask", "--to", "owner", "--options", "a,b", "--reserved")
         history = {root: {"outward": {"header": f"count=2 first={expired}"},
-                          "answers": {"header": "count=0 first="}}}
+                          "answers": {"header": "count=0 first=", "replyTiming": True}}}
         resumed = self.saved_mailbox_frames(history)[root]
         header, row = resumed["outward"].splitlines()
         self.assertEqual((header, json.loads(row)["id"], resumed["eventRead"]["outwardAfter"]),
@@ -2647,7 +2783,7 @@ fi
             with (box / (name + ".jsonl")).open("a") as stream:
                 stream.write(fragment)
         history = {root: {"outward": {"header": f"count=2 first={ask}"},
-                          "answers": {"header": "count=1 first="}}}
+                          "answers": {"header": "count=1 first=", "replyTiming": True}}}
         lane_floor = box / "to-lane.cursor"
         lane_floor.write_text("invalid\n")
         resumed = self.saved_mailbox_frames(history)[root]
