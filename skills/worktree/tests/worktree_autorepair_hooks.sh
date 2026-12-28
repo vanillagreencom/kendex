@@ -141,6 +141,14 @@ step() {
       ;;
     create) tool create topic ;;
     fix) tool fix-links "$WT" ;;
+    shell-hooks) rm -f "$HOOKS/post-rewrite" ;;
+    stale-helper) printf '# old helper\n' >>"$HOOKS/$MARKER" ;;
+    uncomposed-hook)
+      printf '#!/bin/sh\necho consumer-post-merge-ran' >"$HOOKS/post-merge"
+      # A directory mode alone does not prevent appending to an existing file.
+      chmod u-w "$HOOKS/post-merge"
+      ;;
+    noperm-hooks) chmod u-w "$HOOKS" ;;
     # A hook that is a symlink: live, to a file the install does not own, or
     # dangling.
     link-hook) rm -f "$HOOKS/post-checkout"; printf '#!/bin/sh\nexternal-managed\n' >"$ROOT/external-hook"; ln -s "$ROOT/external-hook" "$HOOKS/post-checkout" ;;
@@ -275,6 +283,8 @@ err_text() {
     -) printf '' ;;
     python-skipped) printf 'worktree-hook-not-shell: <main>/.git/hooks/post-rewrite' ;;
     symlink-skipped) printf 'worktree-hook-symlink: <main>/.git/hooks/post-checkout' ;;
+    helper-write-failed) printf 'worktree-hook-helper-write-failed: <main>/.git/hooks/%s' "$MARKER" ;;
+    hook-write-failed) printf 'worktree-hook-write-failed: <main>/.git/hooks/post-merge' ;;
     repaired:*) printf 'worktree-links-repaired: path=<wt> links= %s' "${1#repaired:}" ;;
     refuse-data:*) printf 'worktree-link-data-preserved: path=<wt>/%s count=1' "${1#refuse-data:}" ;;
     refuse-empty|refuse-newline) printf 'worktree-link-data-preserved: path=<wt>/runtime count=1' ;;
@@ -291,6 +301,8 @@ INSTALLED="post-checkout=exec/m1 post-merge=exec/m1/consumer post-rewrite=exec/m
 ROWS="
 create lays the per-child and parent links and installs the hooks, composing with the shell hook and skipping the python one|two-entries|create topic|0|wt|python-skipped|$HEALTHY $INSTALLED
 a repeated install does not duplicate the marker line|two-entries create|fix-links @wt|0|restored|python-skipped|$HEALTHY $INSTALLED
+an out-of-date helper in read-only hooks warns once and fix-links succeeds|two-entries shell-hooks create stale-helper noperm-hooks|fix-links @wt|0|restored|helper-write-failed|$HEALTHY ${INSTALLED/post-rewrite=exec\/m0\/python/post-rewrite=exec\/m1} stderr-lines=2
+an existing shell hook that refuses the append warns once and fix-links succeeds|two-entries shell-hooks create uncomposed-hook noperm-hooks|fix-links @wt|0|restored|hook-write-failed|$HEALTHY post-checkout=exec/m1 post-merge=exec/m0/consumer post-rewrite=exec/m1 $MARKER=exec/m0 main=harness:dir,runtime:dir stderr-lines=2
 a live symlinked hook is left alone and named|two-entries create link-hook|fix-links @wt|0|restored|symlink-skipped+python-skipped|$HEALTHY post-checkout=link(<root>/external-hook) post-merge=exec/m1/consumer post-rewrite=exec/m0/python $MARKER=exec/m0 main=harness:dir,runtime:dir external=external-managed/m0
 a dangling symlinked hook is not materialized|two-entries create dangling-hook|fix-links @wt|0|restored|symlink-skipped+python-skipped|$HEALTHY post-checkout=link(<root>/does-not-exist) post-merge=exec/m1/consumer post-rewrite=exec/m0/python $MARKER=exec/m0 main=harness:dir,runtime:dir
 the composed line keeps a consumer hook's nonzero exit and still repairs|two-entries create materialize:runtime|@hook:false|1|-|repaired:runtime|$HEALTHY $INSTALLED
@@ -319,10 +331,9 @@ while IFS= read -r row; do
     [[ -n "$field" ]] || { printf 'a row with an empty field asserts nothing: %s\n' "$row" >&2; exit 1; }
   done
   n=$((n + 1))
-  # Root sees through permission bits, so the failed-scan row cannot be built
-  # there (CI runners and dev shells are non-root).
+  # Root sees through permission bits.
   if [[ "$fixture" == *noperm* && "$EUID" -eq 0 ]]; then
-    printf '  skip  %s (root reads through permission bits)\n' "$label"
+    printf '  skip  %s (root bypasses permission bits)\n' "$label"
     continue
   fi
   # shellcheck disable=SC2086
@@ -330,7 +341,12 @@ while IFS= read -r row; do
   got="$(run "$command")"
   # The unreadable directory is opened after the command so the data it hid
   # renders: the refusal must have left it in place.
-  [[ "$fixture" == *noperm* ]] && { chmod 755 "$WT/-dash/noperm"; got="$got survived=$(head -n 1 "$WT/-dash/noperm/data.txt" 2>/dev/null || printf '?')"; }
+  [[ "$fixture" == *noperm:* ]] && { chmod 755 "$WT/-dash/noperm"; got="$got survived=$(head -n 1 "$WT/-dash/noperm/data.txt" 2>/dev/null || printf '?')"; }
+  if [[ "$fixture" == *noperm-hooks ]]; then
+    chmod u+w "$HOOKS" "$HOOKS/post-merge"
+    # One record and its explanation. Count raw lines as alias_text filters them.
+    got="$got stderr-lines=$(awk 'END { print NR }' "$ROOT/err")"
+  fi
   # A rendering aid for writing rows: prints what each row produces instead of
   # asserting it. A run that asserted no row is refused after the loop.
   if [[ "${WORKTREE_TABLE_PROBE:-}" == 1 ]]; then

@@ -3096,7 +3096,7 @@ current_checkout_path_for_issue() {
 # hooks that follow the destructive operations (post-checkout, post-merge,
 # post-rewrite) are created, or appended-to when they already exist, with one
 # marked delegating line; the actual logic lives in a helper file this script
-# owns outright and rewrites on every install.
+# owns outright and replaces when stale or non-executable.
 
 readonly WORKTREE_AUTOREPAIR_HELPER="kendex-worktree-autorepair"
 readonly WORKTREE_AUTOREPAIR_HOOKS="post-checkout post-merge post-rewrite"
@@ -3107,22 +3107,8 @@ readonly WORKTREE_AUTOREPAIR_HOOKS="post-checkout post-merge post-rewrite"
 # among the clobbered files). stdin is redirected away because post-rewrite
 # feeds the rewritten-commit list on stdin and the repair must not consume it
 # from any hook content composed after ours. It never fails the git operation.
-write_worktree_autorepair_helper() {
-  local helper="$1" tmp=""
-  # The name is kendex-namespaced, but the non-destructive contract holds
-  # even against a collision: never write through a symlink, never replace a
-  # non-regular file, and never overwrite content missing our marker. Our
-  # own helper is rewritten on every install, via atomic rename.
-  if [[ -L "$helper" ]] || [[ -e "$helper" && ! -f "$helper" ]]; then
-    worktree_message autorepair-helper-nonfile "$helper" "Warning: $helper exists and is not a regular file; refusing to replace it." >&2
-    return 1
-  fi
-  if [[ -f "$helper" ]] && ! grep -q "kendex worktree auto-repair" "$helper" 2>/dev/null; then
-    worktree_message autorepair-helper-foreign "$helper" "Warning: $helper exists but was not written by the worktree skill; refusing to overwrite it." >&2
-    return 1
-  fi
-  tmp="$helper.tmp.$$"
-  cat >"$tmp" <<'HELPER' || { rm -f "$tmp"; return 1; }
+worktree_autorepair_helper_text() {
+  cat <<'HELPER'
 #!/bin/sh
 # kendex worktree auto-repair. Managed by the worktree skill and
 # rewritten on every install — do not edit. Re-asserts configured
@@ -3147,10 +3133,31 @@ for script in "$main_phys/.agents/skills/worktree/scripts/worktree" \
 done
 exit 0
 HELPER
-  chmod +x "$tmp" 2>/dev/null && mv -f "$tmp" "$helper" || {
-    rm -f "$tmp"
+}
+
+write_worktree_autorepair_helper() {
+  local helper="$1" tmp="" helper_text=""
+  # The name is kendex-namespaced, but the non-destructive contract holds
+  # even against a collision: never write through a symlink, never replace a
+  # non-regular file, and never overwrite content missing our marker.
+  if [[ -L "$helper" ]] || [[ -e "$helper" && ! -f "$helper" ]]; then
+    worktree_message autorepair-helper-nonfile "$helper" "Warning: $helper exists and is not a regular file; refusing to replace it." >&2
     return 1
-  }
+  fi
+  if [[ -f "$helper" ]] && ! grep -q "kendex worktree auto-repair" "$helper" 2>/dev/null; then
+    worktree_message autorepair-helper-foreign "$helper" "Warning: $helper exists but was not written by the worktree skill; refusing to overwrite it." >&2
+    return 1
+  fi
+  helper_text="$(worktree_autorepair_helper_text)" || return 1
+  if [[ -x "$helper" ]] && cmp -s -- "$helper" <(printf '%s\n' "$helper_text") 2>/dev/null; then
+    return 0
+  fi
+  tmp="$helper.tmp.$$"
+  if ! printf '%s\n' "$helper_text" 2>/dev/null >"$tmp" ||
+     ! chmod +x "$tmp" 2>/dev/null || ! mv -f "$tmp" "$helper" 2>/dev/null; then
+    rm -f "$tmp" 2>/dev/null
+    return 1
+  fi
 }
 
 # Install (or refresh) the shared auto-repair hooks in the common hooks dir.
@@ -3158,7 +3165,7 @@ HELPER
 # where the hooks cannot be written must still get a fully provisioned
 # worktree — it just keeps only the use-time materialization warning.
 install_worktree_autorepair_hooks() {
-  local hooks_dir="" hook="" hook_path="" custom_hooks=""
+  local wt="$1" hooks_dir="" helper="" hook="" hook_path="" custom_hooks="" separator=""
   # The delegating line must be exit-status transparent when appended to an
   # existing hook: post-checkout's exit status becomes git's, so a consumer
   # hook whose final command deliberately returns nonzero must keep doing so.
@@ -3178,8 +3185,10 @@ install_worktree_autorepair_hooks() {
     worktree_message hooks-directory-failed "$hooks_dir" "Warning: could not create $hooks_dir; the worktree auto-repair git hooks were NOT installed." >&2
     return 0
   fi
-  if ! write_worktree_autorepair_helper "$hooks_dir/$WORKTREE_AUTOREPAIR_HELPER"; then
-    worktree_message hook-helper-write-failed "$hooks_dir/$WORKTREE_AUTOREPAIR_HELPER" "Warning: could not write $hooks_dir/$WORKTREE_AUTOREPAIR_HELPER; the worktree auto-repair git hooks were NOT installed." >&2
+  helper="$hooks_dir/$WORKTREE_AUTOREPAIR_HELPER"
+  if ! write_worktree_autorepair_helper "$helper"; then
+    canonical_existing_dir "$wt" wt 2>/dev/null || true
+    worktree_message hook-helper-write-failed "$helper" "Warning: could not write $helper. The command will continue. From the main checkout, run: .agents/skills/worktree/scripts/worktree fix-links $(printf '%q' "$wt")" >&2
     return 0
   fi
 
@@ -3193,34 +3202,31 @@ install_worktree_autorepair_hooks() {
       echo "  Have it run: $0 repair-links" >&2
       continue
     fi
-    if [[ ! -e "$hook_path" ]]; then
-      printf '#!/bin/sh\n%s\n' "$call_line" >"$hook_path" 2>/dev/null || {
-        worktree_message hook-write-failed "$hook_path" "Warning: could not write $hook_path; auto-repair will not run on $hook." >&2
-        continue
-      }
-      chmod +x "$hook_path" 2>/dev/null || true
-      continue
-    fi
     # Compose with existing hook content, never overwrite it. The marker makes
     # the append idempotent across create/fix-links runs.
-    if grep -qF "$WORKTREE_AUTOREPAIR_HELPER" "$hook_path" 2>/dev/null; then
+    if [[ ! -e "$hook_path" ]]; then
+      if printf '#!/bin/sh\n%s\n' "$call_line" 2>/dev/null >"$hook_path"; then
+        chmod +x "$hook_path" 2>/dev/null || true
+        continue
+      fi
+    elif grep -qF "$WORKTREE_AUTOREPAIR_HELPER" "$hook_path" 2>/dev/null; then
       continue
-    fi
-    if [[ ! -x "$hook_path" ]]; then
+    elif [[ ! -x "$hook_path" ]]; then
       worktree_message hook-disabled "$hook_path" "Warning: $hook_path exists but is not executable (a disabled hook); not appending the auto-repair line to it." >&2
       continue
-    fi
-    if ! head -n 1 "$hook_path" | grep -qE '^#!.*(sh|bash|dash|ksh|zsh)([[:space:]]|$)'; then
+    elif ! head -n 1 "$hook_path" | grep -qE '^#!.*(sh|bash|dash|ksh|zsh)([[:space:]]|$)'; then
       worktree_message hook-not-shell "$hook_path" "Warning: $hook_path is not a shell script; not appending the auto-repair line." >&2
       echo "  Have it run: $0 repair-links" >&2
       continue
+    else
+      # Keep the delegating line on its own line with a single append.
+      separator=""
+      if [[ -s "$hook_path" && -n "$(tail -c 1 "$hook_path" 2>/dev/null)" ]]; then
+        separator=$'\n'
+      fi
+      printf '%s%s\n' "$separator" "$call_line" 2>/dev/null >>"$hook_path" && continue
     fi
-    # Guarantee our line starts on its own line even when the existing hook
-    # has no trailing newline.
-    if [[ -s "$hook_path" && -n "$(tail -c 1 "$hook_path" 2>/dev/null)" ]]; then
-      printf '\n' >>"$hook_path"
-    fi
-    printf '%s\n' "$call_line" >>"$hook_path"
+    worktree_message hook-write-failed "$hook_path" "Warning: could not write $hook_path; auto-repair will not run on $hook." >&2
   done
   return 0
 }
@@ -3321,7 +3327,7 @@ setup_app_worktree() {
   fi
   # Best-effort by contract: a repo where the hooks cannot be written
   # still gets a fully provisioned worktree.
-  if [[ "$checkout" == true ]]; then install_worktree_autorepair_hooks; fi
+  if [[ "$checkout" == true ]]; then install_worktree_autorepair_hooks "$wt"; fi
   if [[ "$checkout" == true && "$command_requested" == true ]]; then
     # A hosted tree's branch can differ from its issue. Retained setup
     # failures need this identity before a reuse attempt can find them.
@@ -7145,7 +7151,7 @@ case "${1:-}" in
     setup_worktree_links "$WT_PATH" || LINKS_SETUP_OK=false
     # Re-assert the shared auto-repair hooks too: a fix-links run is the
     # natural refresh point after upgrading the skill or the config.
-    install_worktree_autorepair_hooks
+    install_worktree_autorepair_hooks "$WT_PATH"
     # Never claim success for a path this run did not restore: the
     # sync errors that name fix-links as their remediation are re-triggered by
     # exactly these paths, so a success message here loops the operator.
