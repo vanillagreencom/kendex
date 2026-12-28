@@ -1,12 +1,13 @@
 {
-  "lastVersion": "1.10.0",
-  "lastDate": "2026-12-11",
-  "lastTarget": "1.10.0",
-  "lastRun": "2026-12-14T06:13:51Z",
-  "lastRunHead": "80ea8f25e9e2f06058207cf1843a0a83e555d931",
+  "lastVersion": "1.12.0",
+  "lastDate": "2026-12-25",
+  "lastTarget": "1.12.0",
+  "lastRun": "2026-12-28T06:07:27Z",
+  "lastRunHead": "eb8799233f55a0fe50fd72068fa773b9f8029ee9",
   "sourcesCovered": [
     "agent",
     "ai",
+    "apps/roam/examples/hello",
     "chord",
     "codemode",
     "coding-agent",
