@@ -1591,6 +1591,42 @@ fetch_remove_base() {
   [[ -n "$REMOVE_BASE_OID" ]]
 }
 
+# Fix the parent branch's fate before any nested tree relies on surviving
+# refs. Once this removal requests a fetch, older proofs cannot delete it.
+plan_remove_branch() {
+  local target pr_rc=0
+  [[ "$REMOVE_BRANCH_PLANNED" != true ]] || return 0
+  REMOVE_BRANCH_PLANNED=true
+  [[ -n "$REMOVE_BRANCH_OID" ]] || return 0
+  REMOVE_MERGE_TARGET="origin/$DEFAULT_BRANCH"
+  if [[ "$REMOVE_BASE_CHECKED" == true ]]; then
+    if [[ -z "$REMOVE_BASE_OID" ]]; then
+      REMOVE_MERGE_DETAIL="Could not fetch and read $REMOVE_MERGE_TARGET."
+      return 0
+    fi
+    target="$REMOVE_BASE_OID"
+  else
+    if ! git -C "$PROJECT_ROOT" rev-parse --verify "$REMOVE_MERGE_TARGET" >/dev/null 2>&1; then
+      REMOVE_MERGE_TARGET="$DEFAULT_BRANCH"
+    fi
+    target="$REMOVE_MERGE_TARGET"
+  fi
+  if git_stored_history -C "$PROJECT_ROOT" merge-base --is-ancestor "$REMOVE_BRANCH_OID" "$target" 2>/dev/null; then
+    REMOVE_MERGE_PROOF="merged into $REMOVE_MERGE_TARGET"
+  elif [[ "$REMOVE_BASE_CHECKED" == true ]]; then
+    REMOVE_MERGE_DETAIL="Could not prove that the fetched $REMOVE_MERGE_TARGET holds this tip."
+    return 0
+  else
+    merged_pr_for_branch "$BRANCH" "$REMOVE_BRANCH_OID" || pr_rc=$?
+    case "$pr_rc" in
+      0) REMOVE_MERGE_PROOF="squash-merged in pull request #$GITHUB_ANSWER" ;;
+      1) REMOVE_MERGE_DETAIL="Not merged into $REMOVE_MERGE_TARGET, and $GITHUB_ANSWER"; return 0 ;;
+      *) REMOVE_MERGE_DETAIL="Merged-pull-request lookup could not answer: ${GITHUB_ANSWER:-no detail}"; return 0 ;;
+    esac
+  fi
+  REMOVE_DELETED_REF="refs/heads/$BRANCH"
+}
+
 refuse_remove_map() {
   worktree_message remove-rebase-map "$REMOVE_MAP_FILE" "Error: $WT_PATH holds a rebase map whose landing could not be verified." >&2
   echo "Nothing was released, removed or pruned." >&2
@@ -1598,8 +1634,22 @@ refuse_remove_map() {
   echo "  rm -f \"$REMOVE_MAP_FILE\"" >&2
 }
 
+# A sparse path may be missing with its whole parent directory. Walk from
+# the checkout so an inaccessible ancestor cannot read as an absent path.
+remove_index_path_absent() { # WORKTREE PATH
+  local parent="$1" remaining="$2" child
+  while :; do
+    [[ -d "$parent" && -r "$parent" && -x "$parent" ]] || return 1
+    child="$parent/${remaining%%/*}"
+    if [[ ! -e "$child" && ! -L "$child" ]]; then return 0; fi
+    [[ "$remaining" == */* ]] || return 1
+    parent="$child"
+    remaining="${remaining#*/}"
+  done
+}
+
 remove_worktree_cause() { # WORKTREE
-  local wt="$1" status modules entry path mismatch complete=false
+  local wt="$1" status modules entry path complete=false
   REMOVE_CHECKOUT_CAUSE=unreadable
   modules="$(git -C "$wt" rev-parse --path-format=absolute --git-path modules)" || return 1
   # Match native worktree remove and orch's holds_submodule: the private
@@ -1607,25 +1657,26 @@ remove_worktree_cause() { # WORKTREE
   REMOVE_CHECKOUT_CAUSE=submodule
   [[ ! -d "$modules" ]] || return 1
   while IFS= read -r -d '' entry; do
+    REMOVE_CHECKOUT_CAUSE=unreadable
     case "$entry" in
-      'index-status 0') complete=true ;;
-      ?\ 160000\ *)
-        path="${entry#*$'\t'}/.git"
-        REMOVE_CHECKOUT_CAUSE=unreadable
-        [[ ! -d "${wt}/${path%/.git}" || -x "${wt}/${path%/.git}" ]] || return 1
-        REMOVE_CHECKOUT_CAUSE=submodule
-        [[ ! -e "$wt/$path" && ! -L "$wt/$path" ]] || return 1
-        ;;
-      [a-z]\ *)
-        path="${entry#*$'\t'}"
-        if [[ -L "$wt/$path" ]] && is_managed_symlink_path "$wt" "$path"; then continue; fi
-        REMOVE_CHECKOUT_CAUSE=unreadable
-        mismatch="$(GIT_NO_REPLACE_OBJECTS=1 GIT_OPTIONAL_LOCKS=0 GIT_LITERAL_PATHSPECS=1 \
-          worktree_tracked_entry_mismatch "$wt" "$path" "$path" "$wt/$path")" || return 1
-        REMOVE_CHECKOUT_CAUSE=dirty
-        [[ -z "$mismatch" ]] || return 1
-        ;;
+      'index-status 0') complete=true; continue ;;
+      ?\ *$'\t'?*) ;;
+      *) return 1 ;;
     esac
+    path="${entry#*$'\t'}"
+    if [[ "$entry" == ?\ 160000\ * ]]; then
+      [[ ! -d "$wt/$path" || -x "$wt/$path" ]] || return 1
+      REMOVE_CHECKOUT_CAUSE=submodule
+      [[ ! -e "$wt/$path/.git" && ! -L "$wt/$path/.git" ]] || return 1
+    fi
+    # Status can omit any non-H entry, including skip-worktree and
+    # assume-unchanged. Only the managed link or proved absence is safe.
+    [[ "$entry" != H\ * ]] || continue
+    is_managed_symlink_path "$wt" "$path" && continue
+    REMOVE_CHECKOUT_CAUSE=dirty
+    [[ ! -e "$wt/$path" && ! -L "$wt/$path" ]] || return 1
+    REMOVE_CHECKOUT_CAUSE=unreadable
+    remove_index_path_absent "$wt" "$path" || return 1
   done < <(rc=0; git -C "$wt" ls-files --stage -v -z || rc=$?; printf 'index-status %s\0' "$rc")
   REMOVE_CHECKOUT_CAUSE=unreadable
   [[ "$complete" == true ]] || return 1
@@ -1747,6 +1798,7 @@ plan_nested_removal() {
         listed+=("$physical")
         [[ "$physical" == "$root"/* ]] || continue
         fetch_remove_base || true
+        plan_remove_branch
         if ! nested_remove_cause "$physical" "$head" "$ref" "$locked"; then
           worktree_message remove-nested-held "path=$physical cause=$NESTED_CAUSE" "Nested worktree held: $physical ($NESTED_CAUSE)." >&2
           held=true
@@ -5936,6 +5988,8 @@ case "${1:-}" in
     REMOVE_BASE_OID=""
     REMOVE_BASE_CHECKED=false
     REMOVE_BRANCH_OID=""
+    REMOVE_BRANCH_PLANNED=false
+    REMOVE_DELETED_REF=""
     REMOVE_GIT_DIR=""
     REMOVE_MAIL_KEPT=false
     REMOVE_NESTED_PATHS=()
@@ -6009,29 +6063,10 @@ case "${1:-}" in
       # would delete a directory this cannot inspect, so it stops here too.
       [[ -n "$REMOVE_GIT_DIR" ]] || refuse_unidentified_worktree "$WT_PATH" "$REMOVE_RECORD_PATH" || exit 1
     fi
-    # Use the same proof as cleanup for the branch. A branch the worktree
-    # removal will delete cannot protect a nested checkout's commit.
-    REMOVE_DELETED_REF=""
-    if [[ -n "$REMOVE_BRANCH_OID" ]]; then
-      REMOVE_MERGE_TARGET="origin/$DEFAULT_BRANCH"
-      if ! git -C "$PROJECT_ROOT" rev-parse --verify "$REMOVE_MERGE_TARGET" >/dev/null 2>&1; then
-        REMOVE_MERGE_TARGET="$DEFAULT_BRANCH"
-      fi
-      REMOVE_MERGE_RC=0
-      REMOVE_MERGE_DETAIL=""
-      if [[ -n "$REMOVE_MAP_TEXT" ]] ||
-         git_stored_history -C "$PROJECT_ROOT" merge-base --is-ancestor "$REMOVE_BRANCH_OID" "$REMOVE_MERGE_TARGET" 2>/dev/null; then
-        REMOVE_MERGE_PROOF="merged into $REMOVE_MERGE_TARGET"
-      else
-        merged_pr_for_branch "$BRANCH" "$REMOVE_BRANCH_OID" || REMOVE_MERGE_RC=$?
-        REMOVE_MERGE_DETAIL="$GITHUB_ANSWER"
-        REMOVE_MERGE_PROOF="squash-merged in pull request #$REMOVE_MERGE_DETAIL"
-      fi
-      [[ "$REMOVE_MERGE_RC" != 0 ]] || REMOVE_DELETED_REF="refs/heads/$BRANCH"
-    fi
     if [[ -n "$WT_REAL" ]]; then
       plan_nested_removal "$WT_REAL" || exit 1
     fi
+    plan_remove_branch
     if [[ -n "$REMOVE_GIT_DIR" ]]; then
       # A session that claimed this worktree must be able to tear it down, and
       # its lease IS a native git lock — so the release has to come before the
@@ -6144,7 +6179,7 @@ case "${1:-}" in
     BRANCH_DELETE_FAILED=false
     if [[ -n "$REMOVE_BRANCH_OID" ]]; then
       DELETE_OUTPUT=""
-      if [[ "$REMOVE_MERGE_RC" == 0 ]] &&
+      if [[ -n "$REMOVE_DELETED_REF" ]] &&
          [[ "$(git -C "$PROJECT_ROOT" rev-parse --verify "refs/heads/$BRANCH")" == "$REMOVE_BRANCH_OID" ]] &&
          DELETE_OUTPUT="$(git -C "$PROJECT_ROOT" branch -D "$BRANCH" 2>&1)"; then
         worktree_message branch-deleted "$BRANCH" "Deleted branch '$BRANCH' — $REMOVE_MERGE_PROOF." >&2
@@ -6153,14 +6188,12 @@ case "${1:-}" in
         worktree_message branch-delete-failed "$BRANCH" "Error: Removed worktree but could not delete local branch '$BRANCH'." >&2
         echo "  Remaining branch: $BRANCH" >&2
         echo "  Worktree path removed/pruned: $WT_PATH" >&2
-        case "$REMOVE_MERGE_RC" in
-          0)
-            echo "  $REMOVE_MERGE_PROOF, but the delete itself failed." >&2
-            [[ -n "$DELETE_OUTPUT" ]] && printf '%s\n' "$DELETE_OUTPUT" | sed 's/^/  git: /' >&2
-            ;;
-          1) echo "  Not merged into $REMOVE_MERGE_TARGET, and $REMOVE_MERGE_DETAIL" >&2 ;;
-          *) echo "  Merged-pull-request lookup could not answer: ${REMOVE_MERGE_DETAIL:-no detail}" >&2 ;;
-        esac
+        if [[ -n "$REMOVE_DELETED_REF" ]]; then
+          echo "  $REMOVE_MERGE_PROOF, but the delete itself failed." >&2
+          [[ -z "$DELETE_OUTPUT" ]] || printf '%s\n' "$DELETE_OUTPUT" | sed 's/^/  git: /' >&2
+        else
+          echo "  $REMOVE_MERGE_DETAIL" >&2
+        fi
         echo "  After verifying it is safe, delete manually with: git -C \"$PROJECT_ROOT\" branch -D \"$BRANCH\"" >&2
       fi
     fi

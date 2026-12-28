@@ -538,25 +538,24 @@ Failure semantics:
   clean, with any lock or lease resolved and any map proved. Its commit must
   be held by the fetched default branch, another surviving ref, or the
   target's proved rebase map. A held nested tree keeps the whole group and
-  is named with its cause. An unread Git registration, edited tracked file
-  hidden from Git status, or populated submodule also prevents removal of a
-  checkout that requires clean removal. Nested registrations are removed
-  deepest first.
+  is named with its cause. An unread Git registration or populated submodule
+  also prevents removal. For a mapped or nested checkout, a tracked path
+  marked assume-unchanged, skip-worktree, or otherwise hidden from Git status
+  must still be setup's own link or be verifiably absent. A different entry
+  at that path keeps the checkout, even when its contents match the index.
+  Nested registrations are removed deepest first.
   A target that resolves to no registration at all is refused for the
   same reason, rather than removed on the chance that nothing is registered
   under it; a path with nothing at it is the exception, since there is nothing
   there to protect. remove checks for a native
   'git worktree lock' up front and
   exits non-zero with a diagnostic naming the lock reason and the
-  'git worktree unlock' command. The branch goes only on the proof cleanup
-  uses: ancestry into the default branch, or, when a squash erased that, a
-  pull request gh reports merged into the default branch of THIS repository
-  whose head commit IS this branch's tip. 'git branch -d' is not that proof and is not consulted —
-  it deletes a branch merged into its configured UPSTREAM, which 'push' sets,
-  so it passes for any pushed branch however far it is from the default
-  branch. Every other answer keeps the branch, and the exit is non-zero with a
-  diagnostic naming the remaining branch, the answer the proof gave, and the
-  manual 'git branch -D' recovery command.
+  'git worktree unlock' command. If removal fetches the default branch, it
+  deletes the local branch only when the fetched commit contains its tip.
+  A failed fetch keeps the branch. Without a fetch, the local default-branch
+  reading can prove ancestry, and a merged pull request in this repository
+  can prove a squash landing of that exact tip. Every other answer keeps
+  the branch and exits non-zero with the reason and manual recovery command.
 
 Session leases:
   Sessions on the same item share one lease; either may release it at close-out.

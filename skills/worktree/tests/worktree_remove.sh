@@ -113,6 +113,12 @@ step() {
       git -c protocol.file.allow=always -C "$MAIN" submodule add -q "$ROOT/module" module
       git -C "$MAIN" commit -q -m 'record submodule'
       ;;
+    sparse-fixture)
+      mkdir -p "$MAIN/sparse/deep"
+      printf 'sparse file\n' >"$MAIN/sparse/deep/file.txt"
+      git -C "$MAIN" add sparse/deep/file.txt
+      git -C "$MAIN" commit -q -m 'track a file below the sparse boundary'
+      ;;
     links)
       printf 'agents\n' >"$MAIN/AGENTS.md"
       mkdir -p "$MAIN/.agents" "$MAIN/.claude/agents"
@@ -631,6 +637,10 @@ switched-branch|1|rebase-map
 legacy-switched|1|rebase-map
 dirty|1|rebase-map
 hidden-edit|1|rebase-map
+hidden-unedited|1|rebase-map
+skip-worktree-edit|1|rebase-map
+managed-link|0|landed
+sparse-absence|0|landed
 submodule|1|rebase-map
 untracked|1|rebase-map
 unread-status|1|rebase-map
@@ -649,13 +659,25 @@ add_unlanded_hop() {
   (cd "$WT" && "$WORKTREE_SCRIPT" push --prepare-base) >>"$ROOT/push" 2>&1
 }
 
-put_hidden_edit() { # CHECKOUT
-  printf 'WORKTREE_SYMLINKS="file.txt"\n' >"$MAIN/.env.local"
-  (cd "$MAIN" && "$WORKTREE_SCRIPT" fix-links "$1") >/dev/null
-  [[ -L "$1/file.txt" ]]
-  unlink "$1/file.txt"
-  printf 'unsaved hidden edit\n' >"$1/file.txt"
-  [[ -z "$(git -C "$1" status --porcelain --untracked-files=all)" ]]
+put_hidden_file() { # CHECKOUT edited|unedited|link|skip
+  local tree="$1" mode="$2" tag=h
+  if [[ "$mode" == skip ]]; then
+    git -C "$tree" update-index --skip-worktree -- file.txt
+    tag=S
+  else
+    printf 'WORKTREE_SYMLINKS="file.txt"\n' >"$MAIN/.env.local"
+    (cd "$MAIN" && "$WORKTREE_SCRIPT" fix-links "$tree") >/dev/null
+    [[ -L "$tree/file.txt" ]]
+    if [[ "$mode" != link ]]; then
+      unlink "$tree/file.txt"
+    fi
+  fi
+  case "$mode" in
+    edited | skip) printf 'unsaved hidden edit\n' >"$tree/file.txt" ;;
+    unedited) git -C "$tree" show :file.txt >"$tree/file.txt" ;;
+  esac
+  [[ "$(git -C "$tree" ls-files -v -- file.txt)" == "$tag file.txt" ]]
+  [[ -z "$(git -C "$tree" status --porcelain --untracked-files=all)" ]]
 }
 
 check_landed_map_rows() {
@@ -664,6 +686,7 @@ check_landed_map_rows() {
     case "$mode" in
       custom-branch) build "landed-map-$mode" custom-tree commit landed-map ;;
       submodule) build "landed-map-$mode" tree submodule-fixture commit landed-map ;;
+      sparse-absence) build "landed-map-$mode" tree sparse-fixture commit landed-map ;;
       *) build "landed-map-$mode" tree commit landed-map ;;
     esac
     ROW_ENV+=("WORKTREE_BASE_DIR=$ROOT/trees")
@@ -700,7 +723,15 @@ check_landed_map_rows() {
         git -C "$WT" switch -q -C other-landed "$(git -C "$WT" rev-parse HEAD)"
         ;;
       dirty) printf 'unsaved\n' >>"$WT/file.txt" ;;
-      hidden-edit) put_hidden_edit "$WT" ;;
+      hidden-edit) put_hidden_file "$WT" edited ;;
+      hidden-unedited) put_hidden_file "$WT" unedited ;;
+      skip-worktree-edit) put_hidden_file "$WT" skip ;;
+      managed-link) put_hidden_file "$WT" link ;;
+      sparse-absence)
+        git -C "$WT" sparse-checkout set --no-cone /file.txt
+        [[ "$(git -C "$WT" ls-files -v -- sparse/deep/file.txt)" == 'S sparse/deep/file.txt' ]]
+        [[ ! -e "$WT/sparse" && ! -L "$WT/sparse" ]]
+        ;;
       submodule) git -c protocol.file.allow=always -C "$WT" submodule update -q --init ;;
       untracked) printf 'unsaved\n' >"$WT/untracked.txt" ;;
       unread-status) removal_reader_stub "$mode" ;;
@@ -753,6 +784,8 @@ ended-lease-no-jq|removed
 ended-lease-other-held|outer:dirty
 dirty|outer:dirty
 hidden-edit|outer:dirty
+hidden-unedited|outer:dirty
+skip-worktree-edit|outer:dirty
 untracked|outer:dirty
 unique|inner:unlanded
 unproved-map|inner:rebase-map
@@ -808,7 +841,9 @@ check_nested_remove_rows() {
         [[ "$mode" != surviving-ref ]] || git -C "$MAIN" branch saved-nested nested
         ;;
       dirty | two-held) printf 'unsaved\n' >>"$NESTED_OUTER/file.txt" ;;
-      hidden-edit) put_hidden_edit "$NESTED_OUTER" ;;
+      hidden-edit) put_hidden_file "$NESTED_OUTER" edited ;;
+      hidden-unedited) put_hidden_file "$NESTED_OUTER" unedited ;;
+      skip-worktree-edit) put_hidden_file "$NESTED_OUTER" skip ;;
       untracked) printf 'unsaved\n' >"$NESTED_OUTER/untracked.txt" ;;
       unproved-map) printf 'rebase-unmapped: %s\n' "$MAP_BASE" >"$dir2/kendex-rebase-map" ;;
       switched-map)
@@ -873,11 +908,48 @@ check_nested_remove_rows() {
   done <<<"$NESTED_REMOVE_ROWS"
 }
 
+# One nested worktree at the earlier base is safe to remove. The local
+# tracking ref already holds the parent tip before either remote change.
+check_nested_branch_proof_rows() {
+  local mode nested nested_dir parent_dir tip rc refs state
+  for mode in "$@"; do
+    build "nested-branch-$mode" tree commit landed-map
+    ROW_ENV+=("WORKTREE_BASE_DIR=$ROOT/trees")
+    parent_dir="${MAP_FILE%/*}"
+    mv "$MAP_FILE" "$ROOT/landed-map"
+    nested="$WT/tmp/scratch"
+    git -C "$MAIN" worktree add -q --detach "$nested" "$MAP_BASE"
+    nested_dir="$(git -C "$nested" rev-parse --absolute-git-dir)"
+    tip="$(git -C "$WT" rev-parse HEAD)"
+    git -C "$MAIN" merge-base --is-ancestor "$tip" refs/remotes/origin/main
+    case "$mode" in
+      rewritten-base)
+        git -C "$ROOT/origin.git" update-ref refs/heads/main "$MAP_BASE" "$tip"
+        ;;
+      failed-fetch)
+        git -C "$MAIN" remote set-url origin "$ROOT/missing-origin.git"
+        ;;
+    esac
+    rc="$(run_remove TOPIC)"
+    refs="$(git -C "$MAIN" worktree list --porcelain)"
+    state=unexpected
+    if [[ ! -e "$WT" && ! -e "$parent_dir" && ! -e "$nested_dir" ]] &&
+       ! grep -xF -e "worktree $WT" -e "worktree $nested" <<<"$refs" >/dev/null &&
+       [[ "$(git -C "$MAIN" rev-parse --verify --quiet refs/heads/topic)" == "$tip" ]] &&
+       grep -xF 'worktree-branch-delete-failed: topic' "$ROOT/err" >/dev/null; then
+      state=branch-kept
+    fi
+    assert_eq "${rc%% *} $state" 'rc=1 branch-kept' "nested parent branch proof: $mode"
+    if [[ "$state" != branch-kept ]]; then printf '        %s\n' "$rc"; fi
+  done
+}
+
 echo "=== worktree remove ==="
 check_remove_rows "$REMOVE_ROWS
 $ADOPTED_OWNER_ROWS" remove
 check_landed_map_rows
 check_nested_remove_rows
+check_nested_branch_proof_rows rewritten-base failed-fetch
 
 # Recovery records are observed through message_records, which keeps keyed
 # command data and discards human prose. Losing the known branch must fail.
