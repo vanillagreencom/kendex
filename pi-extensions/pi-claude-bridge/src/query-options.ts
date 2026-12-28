@@ -8,7 +8,7 @@ import { subscriberProfileEnv, type ClaudeAccountRoute } from "./account-router.
 import { extractAgentsAppend } from "./agents-md.js";
 import { spawnClaudeCodeWithDiagnostics } from "./claude-executable.js";
 import { normalizeEffortLevel, type Config } from "./config.js";
-import { connectorQueryOptions, connectorWriteModeFor, connectorsEnabledFor, settingSourcesForQuery } from "./connectors.js";
+import { calendarAllowlistMatcher, connectorQueryOptions, connectorWriteModeFor, connectorsEnabledFor, settingSourcesForQuery } from "./connectors.js";
 import { accountDefaultConnectorQueryScope, type ConnectorQueryScope } from "./connector-runtime.js";
 import { PROVIDER_ID } from "./convert.js";
 import { makeCliDebugOptions } from "./debug.js";
@@ -169,7 +169,10 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Bu
 			queryOptions: {
 				...commonOptions,
 				env: { ...childEnv, ENABLE_CLAUDEAI_MCP_SERVERS: nativeCloudDiscovery ? "1" : "0" },
-				...connectorQueryOptions(enableCloudMcp, connectorWriteMode, requiredServer),
+				...connectorQueryOptions(enableCloudMcp, connectorWriteMode),
+				...(requiredServer?.calendarIds === undefined ? {} : {
+					hooks: { PreToolUse: [calendarAllowlistMatcher(requiredServer.toolNamespace, requiredServer.calendarIds)] },
+				}),
 				...(settings ? { settings } : {}),
 				...(strictMcpConfigEnabled ? { strictMcpConfig: true } : {}),
 				...(mcpServers || Object.keys(connectorServers).length > 0

@@ -1295,6 +1295,14 @@ const secondCalendarId = "fixture-calendar-two";
 const calendarTool = (name) => `mcp__claude_ai_Google_Calendar__${name}`;
 const calendarInput = { calendarId: firstCalendarId };
 
+test("calendar ID list blocks the tool call if hook dispatch fails", async (t) => {
+	const { queries, turn } = fixture(t, [calendar]);
+	const id = "calendar-list-hook-dispatch";
+	setSessionConnectorScope(id, "required-google-calendar", [firstCalendarId]);
+	assert.equal((await turn(id))?.type, "done");
+	assert.equal(queries[0].hooks.PreToolUse[0].onFailure, "block");
+});
+
 async function preToolUse(options, name, input) {
 	const outputs = await Promise.all(options.hooks.PreToolUse.flatMap(({ hooks }) => hooks.map((hook) =>
 		hook({ hook_event_name: "PreToolUse", tool_name: name, tool_input: input, tool_use_id: "fixture" },

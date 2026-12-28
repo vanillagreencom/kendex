@@ -45762,12 +45762,12 @@ function allowlistDenyOutput(toolName) {
     }
   };
 }
-function calendarAllowlistHook(toolNamespace, calendarIds) {
+function calendarAllowlistMatcher(toolNamespace, calendarIds) {
   const fieldsByTool = /* @__PURE__ */ new Map([
     [`${toolNamespace}list_events`, ["calendarId", "startTime", "endTime", "timeZone", "pageSize", "pageToken", "orderBy", "fullText", "eventType", "eventTypeFilter"]],
     [`${toolNamespace}get_event`, ["calendarId", "eventId"]]
   ]);
-  return async (input2) => {
+  const check2 = async (input2) => {
     try {
       if (input2.hook_event_name !== "PreToolUse") return { continue: true };
       const name = input2.tool_name;
@@ -45788,6 +45788,7 @@ function calendarAllowlistHook(toolNamespace, calendarIds) {
       }
     };
   };
+  return { hooks: [check2], onFailure: "block" };
 }
 function denyAllToolsHook() {
   return async (input2) => {
@@ -45808,12 +45809,9 @@ function denyAllOutput(toolName) {
     }
   };
 }
-function connectorQueryOptions(connectorsEnabled, writeMode = "deny", calendar) {
+function connectorQueryOptions(connectorsEnabled, writeMode = "deny") {
   const isolation = toolIsolationForQuery(connectorsEnabled, writeMode);
   if (!connectorsEnabled) return isolation;
-  if (calendar?.calendarIds !== void 0) {
-    return { ...isolation, hooks: { PreToolUse: [{ hooks: [calendarAllowlistHook(calendar.toolNamespace, calendar.calendarIds)] }] } };
-  }
   const hooks = writeMode === "allow" ? [connectorBuiltinAllowlistHook()] : [connectorBuiltinAllowlistHook(), connectorWriteDenyHook()];
   return { ...isolation, hooks: { PreToolUse: [{ hooks }] } };
 }
@@ -53068,7 +53066,10 @@ function buildClaudeQueryOptions(input2) {
       queryOptions: {
         ...commonOptions,
         env: { ...childEnv, ENABLE_CLAUDEAI_MCP_SERVERS: nativeCloudDiscovery ? "1" : "0" },
-        ...connectorQueryOptions(enableCloudMcp, connectorWriteMode, requiredServer),
+        ...connectorQueryOptions(enableCloudMcp, connectorWriteMode),
+        ...requiredServer?.calendarIds === void 0 ? {} : {
+          hooks: { PreToolUse: [calendarAllowlistMatcher(requiredServer.toolNamespace, requiredServer.calendarIds)] }
+        },
         ...settings ? { settings } : {},
         ...strictMcpConfigEnabled ? { strictMcpConfig: true } : {},
         ...mcpServers || Object.keys(connectorServers).length > 0 ? { mcpServers: { ...mcpServers ?? {}, ...connectorServers } } : {}

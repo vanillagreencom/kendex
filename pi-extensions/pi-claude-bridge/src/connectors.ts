@@ -1,4 +1,4 @@
-import { type HookCallback, type query, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
+import { type HookCallback, type HookCallbackMatcher, type query, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import { normalizeConnectorWriteMode, type Config, type ConnectorWriteMode } from "./config.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { connectorProxyUrl, connectorServerName, type ConnectorEntry, type ConnectorInventory } from "./connector-inventory.js";
@@ -597,13 +597,13 @@ function allowlistDenyOutput(toolName: string) {
 	};
 }
 
-function calendarAllowlistHook(toolNamespace: string, calendarIds: readonly string[]): HookCallback {
+export function calendarAllowlistMatcher(toolNamespace: string, calendarIds: readonly string[]): HookCallbackMatcher {
 	// Field names recorded in Claude Code's tool definitions (KEN-6710).
 	const fieldsByTool = new Map<string, readonly string[]>([
 		[`${toolNamespace}list_events`, ["calendarId", "startTime", "endTime", "timeZone", "pageSize", "pageToken", "orderBy", "fullText", "eventType", "eventTypeFilter"]],
 		[`${toolNamespace}get_event`, ["calendarId", "eventId"]],
 	]);
-	return async (input) => {
+	const check: HookCallback = async (input) => {
 		try {
 			if (input.hook_event_name !== "PreToolUse") return { continue: true };
 			const name = input.tool_name;
@@ -616,7 +616,7 @@ function calendarAllowlistHook(toolNamespace: string, calendarIds: readonly stri
 				if (typeof calendarId === "string" && calendarIds.includes(calendarId)) return { continue: true };
 			}
 		} catch {
-			// A thrown hook lets the CLI proceed, so use the same denial for an unreadable input.
+			// Give the model the same retry instruction for an unreadable input.
 		}
 		return {
 			hookSpecificOutput: {
@@ -626,6 +626,7 @@ function calendarAllowlistHook(toolNamespace: string, calendarIds: readonly stri
 			},
 		};
 	};
+	return { hooks: [check], onFailure: "block" };
 }
 
 // PreToolUse hook that denies EVERY tool call. For children that must never
@@ -653,19 +654,12 @@ function denyAllOutput(toolName: string) {
 	};
 }
 
-// Connector query-option fragment: tool isolation plus the runtime PreToolUse
-// policy for each child. A calendar list narrows the whole tool policy.
+// Connector query-option fragment: tool isolation plus the default runtime
+// PreToolUse policy for each child.
 // Exported so the wiring is unit-testable end to end.
-export function connectorQueryOptions(
-	connectorsEnabled: boolean,
-	writeMode: ConnectorWriteMode = "deny",
-	calendar?: { toolNamespace: string; calendarIds?: readonly string[] },
-): Partial<Pick<NonNullable<Parameters<typeof query>[0]["options"]>, "tools" | "allowedTools" | "disallowedTools" | "hooks">> {
+export function connectorQueryOptions(connectorsEnabled: boolean, writeMode: ConnectorWriteMode = "deny"): Partial<Pick<NonNullable<Parameters<typeof query>[0]["options"]>, "tools" | "allowedTools" | "disallowedTools" | "hooks">> {
 	const isolation = toolIsolationForQuery(connectorsEnabled, writeMode);
 	if (!connectorsEnabled) return isolation;
-	if (calendar?.calendarIds !== undefined) {
-		return { ...isolation, hooks: { PreToolUse: [{ hooks: [calendarAllowlistHook(calendar.toolNamespace, calendar.calendarIds)] }] } };
-	}
 	// The allowlist applies in BOTH write modes — the one-shot write executor is
 	// still a connectors session ingesting third-party content. Deny rules from
 	// either hook win over any allow.
