@@ -38,8 +38,16 @@ repo=vanillagreencom/kendex
 # Leave HTTP errors out of curl's transfer errors so 401 and 404 do not retry.
 curl_args=(-sSL --retry 3 --retry-all-errors --retry-max-time 15 --max-time 10)
 fetch() { # curl invocation with a file output so retries can discard partial bodies
-  local status
-  status="$("$@" -w '%{http_code}')" || return 1
+  local status rc=0 stderr="$TMP/curl.stderr"
+  status="$("$@" -w '%{http_code}' 2>"$stderr")" || rc=$?
+  if [ -s "$stderr" ]; then
+    # The catalog check reads curl's DNS and connection prefixes as the final outcome.
+    case "$rc" in
+      6|7) cat "$stderr" >&2 ;;
+      *) sed 's/^curl: ([67]) /Earlier attempt: &/' "$stderr" >&2 ;;
+    esac
+  fi
+  [ "$rc" -eq 0 ] || return 1
   if [ "$status" != 200 ]; then
     printf 'kendex-install: http-status=%s\n' "$status" >&2
     return 1

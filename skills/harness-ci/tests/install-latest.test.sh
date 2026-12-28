@@ -46,7 +46,8 @@ run_install_latest() { # SCRIPT RELEASE COMMIT FAIL_AT INSTALL_RC [GITHUB_ASSIGN
   STDOUT="$(env -i PATH="$TMP/bin:$PATH" HOME="$TMP" TMPDIR="$TMP" \
     CALLS="$TMP/calls" TRANSPORT_LOG="$TMP/transport" INSTALL_LOG="$TMP/install-log" INSTALL_ENV="$TMP/install-env" \
     GITHUB_PATH="$TMP/github-path" RELEASE="$release" COMMIT="$commit" TAGS="$tags" FAIL_AT="$fail_at" INSTALL_RC="$install_rc" \
-    REAL_CURL="${real_curl:-}" RETRY_SITE="${retry_site:-}" RETRY_STATUS="${retry_status:-}" RETRY_FAILURES="${retry_failures:-}" \
+    REAL_CURL="${real_curl:-}" RETRY_SITE="${retry_site:-}" RETRY_TRANSPORT="${retry_transport:-}" \
+    RETRY_STATUS="${retry_status:-}" RETRY_FAILURES="${retry_failures:-}" \
     ${token_env[@]+"${token_env[@]}"} bash "$checkout/.agents/skills/$entry/scripts/install-latest.sh" \
     ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"} 2>"$TMP/stderr")" || RC=$?
   STDERR="$(<"$TMP/stderr")"
@@ -162,7 +163,8 @@ from time import monotonic
 
 url, body, *curl_args = sys.argv[1:]
 home = Path.home()
-status = os.environ["RETRY_STATUS"]
+transport = os.environ["RETRY_TRANSPORT"]
+status = int(os.environ["RETRY_STATUS"])
 failures = int(os.environ["RETRY_FAILURES"])
 requests = []
 socket_name = "fixture.sock"
@@ -173,8 +175,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         requests.append(self.path)
         code = 200
-        if status != "connection" and (failures < 0 or len(requests) <= failures):
-            code = int(status)
+        if transport == "socket" or failures < 0 or len(requests) <= failures:
+            code = status
         # A permanent HTTP error can carry a body the installer could execute.
         payload = b"server error\n" if code == 503 else body.encode()
         self.send_response(code)
@@ -251,7 +253,7 @@ def connect_through_socket():
     return curl.returncode
 
 
-if status == "connection":
+if transport == "socket":
     sys.exit(connect_through_socket())
 
 server = HTTPServer(("127.0.0.1", 0), Handler)
@@ -264,11 +266,11 @@ PY
 
 retry_rows() { # SCRIPT [CASE]
   local script="$1" filter="${2:-}" row key detail
-  local real_curl retry_site retry_status retry_failures attempts expected missing expected_missing elapsed_ms
+  local real_curl retry_site retry_transport retry_status retry_failures attempts expected missing expected_missing elapsed_ms
   local sha=0123456789abcdef0123456789abcdef01234567
   real_curl="$(command -v curl)" || { bad 'retry fixture needs curl'; return; }
   for retry_site in release commit installer; do
-    while IFS='|' read -r row retry_status retry_failures expected expected_missing; do
+    while IFS='|' read -r row retry_transport retry_status retry_failures expected expected_missing; do
       [ -z "$filter" ] || [ "$filter" = "$row" ] || continue
       rm -f "$TMP/attempts"
       run_install_latest "$script" '{"tag_name":"v7.8.9"}' "{\"sha\":\"$sha\"}" '' 0 \
@@ -278,7 +280,7 @@ retry_rows() { # SCRIPT [CASE]
         continue
       fi
       detail="exit=$RC attempts=$attempts missing=$missing"
-      if [ "$retry_failures" = 1 ]; then
+      if [ "$retry_failures" = 1 ] && { [ "$retry_transport" = http ] || [ "$retry_status" = 200 ]; }; then
         key="kendex-install: version=v7.8.9 commit=$sha"
         if [ "$RC" = 0 ] && [ "$attempts" = "$expected" ] && [ "$missing" = "$expected_missing" ] &&
             grep -qxF -- "$key" <<<"$STDOUT" &&
@@ -291,10 +293,11 @@ retry_rows() { # SCRIPT [CASE]
         key="kendex-install: cause=$retry_site-read"
         if [ "$RC" = 1 ] && [ "$attempts" = "$expected" ] && [ "$missing" = "$expected_missing" ] &&
             grep -qxF -- "$key" <<<"$STDERR" &&
-            { if [ "$retry_status" = connection ]; then
+            { if [ "$retry_status" = 000 ]; then
                 grep -q '^curl: (7) ' <<<"$STDERR"
               else
-                grep -qxF -- "kendex-install: http-status=$retry_status" <<<"$STDERR"
+                grep -qxF -- "kendex-install: http-status=$retry_status" <<<"$STDERR" &&
+                  ! grep -qE '^curl: \([67]\) ' <<<"$STDERR"
               fi; } &&
             [ ! -e "$TMP/install-log" ] && [ ! -s "$TMP/github-path" ]; then
           ok "$retry_site $row refuses after $expected attempt(s)"
@@ -310,12 +313,13 @@ retry_rows() { # SCRIPT [CASE]
         fi
       fi
     done <<'RETRY_CASES'
-connection-recovery|connection|1|2|1
-connection-lasting|connection|-1|4|4
-http-503-recovery|503|1|2|0
-http-503-lasting|503|-1|4|0
-http-401|401|-1|1|0
-http-404|404|-1|1|0
+connection-recovery|socket|200|1|2|1
+connection-then-401|socket|401|1|2|1
+connection-lasting|socket|000|-1|4|4
+http-503-recovery|http|503|1|2|0
+http-503-lasting|http|503|-1|4|0
+http-401|http|401|-1|1|0
+http-404|http|404|-1|1|0
 RETRY_CASES
   done
 }
