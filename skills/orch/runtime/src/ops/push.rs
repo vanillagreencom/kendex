@@ -1986,9 +1986,7 @@ pub(crate) fn conflict_source_passed(
 }
 
 /// Whether `head`'s conflict validation passed and stands as a narrowing
-/// source: no local run at its tree that started no earlier than that pass
-/// failed or is unfinished. A CI-only pending record is no contrary
-/// evidence.
+/// source after judging subsequent local runs at its tree.
 fn source_passed(
     worktree: &Path,
     runs: &[RunFile],
@@ -2003,13 +2001,12 @@ fn source_passed(
 }
 
 fn no_contrary_conflict_run(runs: &[RunFile], tree: &str, start: u64) -> Result<bool> {
-    for run in runs.iter().filter(|run| run.get("tree") == tree) {
-        let stage = run.stage()?;
-        if proof::unpassed_at(tree, &stage, &[]) && proof::starts_at_or_after(stage.start, start) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    let stages = runs
+        .iter()
+        .filter(|run| run.get("tree") == tree)
+        .map(RunFile::stage)
+        .collect::<Result<Vec<_>>>()?;
+    Ok(!proof::contrary_conflict_run(&stages, tree, start))
 }
 
 fn deferred_conflict_proved(
