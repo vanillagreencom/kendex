@@ -1401,17 +1401,17 @@ mod tests {
     fn intent_sequences_on_one_target_complete() {
         struct Row {
             name: &'static str,
-            steps: fn(&Path),
+            steps: fn(&Path, &dyn Fn() -> String),
             intents: usize,
             check: fn(&Path),
         }
         let rows = [
             Row {
                 name: "launch, failed, relaunch, confirmed",
-                steps: |p| {
-                    let first = intend(p, &launch("KEN-4468"));
+                steps: |p, launch| {
+                    let first = launch();
                     run(p, &outcome(&first, Outcome::Failed)).unwrap();
-                    let second = intend(p, &launch("KEN-4468"));
+                    let second = launch();
                     assert_ne!(first, second);
                     run(p, &outcome(&second, Outcome::Confirmed)).unwrap();
                 },
@@ -1424,13 +1424,13 @@ mod tests {
             },
             Row {
                 name: "launch, confirmed, close, confirmed, relaunch, confirmed",
-                steps: |p| {
-                    let first = intend(p, &launch("KEN-4468"));
+                steps: |p, launch| {
+                    let first = launch();
                     run(p, &outcome(&first, Outcome::Confirmed)).unwrap();
                     let closing = intend(p, &close("KEN-4468"));
                     run(p, &outcome(&closing, Outcome::Confirmed)).unwrap();
                     assert_eq!(lane(p, "KEN-4468").status, LaneStatus::Done);
-                    let third = intend(p, &launch("KEN-4468"));
+                    let third = launch();
                     assert_ne!(first, third);
                     run(p, &outcome(&third, Outcome::Confirmed)).unwrap();
                 },
@@ -1442,7 +1442,7 @@ mod tests {
             },
             Row {
                 name: "transfer, failed, retry, confirmed",
-                steps: |p| {
+                steps: |p, _| {
                     let first = intend(p, &transfer(expected()));
                     run(p, &outcome(&first, Outcome::Failed)).unwrap();
                     assert_eq!(fleet(p).overseer.unwrap().generation, Some(3));
@@ -1462,7 +1462,13 @@ mod tests {
         for row in &rows {
             let dir = tempfile::tempdir().unwrap();
             let path = fleet_file(dir.path());
-            (row.steps)(&path);
+            let settings = std::sync::OnceLock::new();
+            let launch_one = || {
+                let settings =
+                    settings.get_or_init(|| admission::registered_fixture_settings(dir.path()));
+                intent_id(&run_registered_launch(&path, launch("KEN-4468"), settings).unwrap())
+            };
+            (row.steps)(&path, &launch_one);
             let intents = fleet(&path).intents;
             assert_eq!(intents.len(), row.intents, "{}", row.name);
             assert!(
@@ -1484,21 +1490,32 @@ mod tests {
     fn an_intent_is_never_persisted_without_the_owners_identity() {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
+        let settings = admission::registered_fixture_settings(dir.path());
+        let launch_host = Host {
+            accounts: Some(&settings),
+            ..host()
+        };
+        let default_host = host();
         // A lane the close can target: launched and failed, so it stands
         // `stopped` with no open intent.
-        let launched = intend(&path, &launch("KEN-4468"));
+        let launched =
+            intent_id(&run_registered_launch(&path, launch("KEN-4468"), &settings).unwrap());
         run(&path, &outcome(&launched, Outcome::Failed)).unwrap();
         let unowned = Env {
             owner: None,
             ..env()
         };
         let before = fs::read_to_string(&path).unwrap();
-        for (request, op) in [
-            (launch("KEN-4468"), "launch-session"),
-            (close("KEN-4468"), "close-resources"),
-            (transfer(expected()), "request-transfer"),
+        for (request, op, request_host) in [
+            (
+                Request::LaunchLane(Box::new(launch_in(&settings, "KEN-4468"))),
+                "launch-session",
+                &launch_host,
+            ),
+            (close("KEN-4468"), "close-resources", &default_host),
+            (transfer(expected()), "request-transfer", &default_host),
         ] {
-            let err = apply_on(&path, &request, &unowned, LOCK, &host()).unwrap_err();
+            let err = apply_on(&path, &request, &unowned, LOCK, request_host).unwrap_err();
             assert!(
                 matches!(&err, Error::Runtime(agent_runtime::Error::OwnerUnreadable { op: refused }) if *refused == op),
                 "{op}: {err}"
@@ -1513,7 +1530,8 @@ mod tests {
         }
         // The same requests with an owner persist, so the refusal is the
         // owner's absence and nothing else about the record.
-        let owned = intend(&path, &launch("KEN-4468"));
+        let owned =
+            intent_id(&run_registered_launch(&path, launch("KEN-4468"), &settings).unwrap());
         assert_eq!(
             fleet(&path)
                 .intents
@@ -1533,11 +1551,16 @@ mod tests {
     fn a_replayed_stamp_refuses_intent_duplicate_and_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
-        let first =
-            intent_id(&apply_on(&path, &launch("KEN-4468"), &env(), LOCK, &host()).unwrap());
+        let settings = admission::registered_fixture_settings(dir.path());
+        let request = Request::LaunchLane(Box::new(launch_in(&settings, "KEN-4468")));
+        let host = Host {
+            accounts: Some(&settings),
+            ..host()
+        };
+        let first = intent_id(&apply_on(&path, &request, &env(), LOCK, &host).unwrap());
         apply(&path, &outcome(&first, Outcome::Failed), &env(), LOCK).unwrap();
         let before = fs::read_to_string(&path).unwrap();
-        let err = apply_on(&path, &launch("KEN-4468"), &env(), LOCK, &host()).unwrap_err();
+        let err = apply_on(&path, &request, &env(), LOCK, &host).unwrap_err();
         assert!(
             matches!(&err, Error::Runtime(agent_runtime::Error::IntentDuplicate { id }) if *id == first),
             "{err}"
@@ -1560,8 +1583,7 @@ mod tests {
             },
         ] {
             fs::write(&path, &before).unwrap();
-            let second =
-                intent_id(&apply_on(&path, &launch("KEN-4468"), &minted, LOCK, &host()).unwrap());
+            let second = intent_id(&apply_on(&path, &request, &minted, LOCK, &host).unwrap());
             assert_ne!(second, first);
             assert_eq!(fleet(&path).intents.len(), 2);
         }
@@ -1660,9 +1682,10 @@ mod tests {
             Row {
                 name: "a failed launch frees the target for the next launch, which confirms",
                 steps: |p| {
-                    let id = intent_id(&run(p, &launch("KEN-4468"))?);
+                    let settings = admission::registered_fixture_settings(p.parent().unwrap());
+                    let id = intent_id(&run_registered_launch(p, launch("KEN-4468"), &settings)?);
                     run(p, &outcome(&id, Outcome::Failed))?;
-                    let id = intent_id(&run(p, &launch("KEN-4468"))?);
+                    let id = intent_id(&run_registered_launch(p, launch("KEN-4468"), &settings)?);
                     assert_eq!(lane(p, "KEN-4468").status, LaneStatus::Preparing);
                     run(p, &outcome(&id, Outcome::Confirmed))?;
                     Ok(())

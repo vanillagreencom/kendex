@@ -165,6 +165,14 @@ impl Fleet {
         repo
     }
 
+    fn registered_checkout(&self, name: &str, origin: Option<&str>) -> PathBuf {
+        let checkout = self.dir.path().join(name);
+        let controller = self.state_dir();
+        registered_worktree(&controller, &checkout, origin);
+        link_private_file(&controller, &checkout);
+        checkout
+    }
+
     /// The launch `request` applied under the settings `env` names.
     fn op_with(&self, request: &Value, env: &[(&str, &str)]) -> Output {
         let path = self.request_file("request", request);
@@ -663,18 +671,6 @@ esac
     assert_eq!(effect["effect"], "reconciled", "{replay}");
     assert_eq!(effect["intent"]["id"], intent["id"], "{replay}");
     assert_eq!(std::fs::read_to_string(&reads).unwrap(), "environment\n");
-}
-
-/// Run git in `repo` as a test child: the fixed identity and no operator
-/// configuration are the constructor's.
-fn git(repo: &Path, args: &[&str]) {
-    let out = program("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
 }
 
 /// A pull request of repository `o/r` as the gh fixture answers it: the
@@ -2440,7 +2436,7 @@ fn an_admitted_folder_entry_without_its_slash_holds_the_files_under_it() {
     fleet.init_fleet();
     // Outside the binary's working directory, so only a read in the lane's
     // own checkout finds the folder.
-    let root = fleet.checkout("repo", None);
+    let root = fleet.registered_checkout("repo", None);
     std::fs::create_dir_all(root.join("src/sub")).unwrap();
     std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
     std::fs::write(root.join("src/sub/a.rs"), "\n").unwrap();
@@ -3775,7 +3771,7 @@ fn a_read_only_lane_meets_no_holder_and_one_this_machine_cannot_confine_is_refus
     hosted["kind"] = json!("ssh");
     fleet.write_lanes(vec![hosted]);
     fleet.item("KEN-P", "`src/r.sh`, `.github/workflows/ci.yml`", 0, &[]);
-    let checkout = fleet.checkout("p", None);
+    let checkout = fleet.registered_checkout("p", None);
     let before = fleet.fleet();
     let read_only = |fields: Value| {
         let mut request = launch("KEN-P", &checkout);
@@ -4717,7 +4713,7 @@ fn a_new_phase_replaces_a_populated_anchor_at_the_same_worktree_path() {
 fn an_item_of_another_repository_or_team_than_its_checkouts_is_refused() {
     let fleet = Fleet::new();
     fleet.init_fleet();
-    let checkout = fleet.checkout("repo", Some("https://github.com/o/r.git"));
+    let checkout = fleet.registered_checkout("repo", Some("https://github.com/o/r.git"));
     let github = json!({
         "op": "launch-lane",
         "item": "issue-7",
@@ -4791,10 +4787,14 @@ fn an_item_of_another_repository_or_team_than_its_checkouts_is_refused() {
     assert_eq!(fleet.fleet(), before, "a refused relaunch writes nothing");
     // A connected checkout's item is judged on no team of the fleet's: its
     // team is that checkout's setting.
-    git(&fleet.state_dir(), &["init", "-q", "-b", "main", "."]);
     git(
         &fleet.state_dir(),
-        &["remote", "add", "origin", "https://github.com/o/fleet.git"],
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/o/fleet.git",
+        ],
     );
     let connected = fleet.checkout("other", Some("https://github.com/o/other.git"));
     fleet.item("CC-3", "`src/c.sh`", 0, &[]);

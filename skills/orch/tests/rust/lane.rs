@@ -118,6 +118,16 @@ impl Fleet {
         assert!(out.status.success(), "init: {}", stderr(&out));
     }
 
+    fn registered_checkout(&self) -> PathBuf {
+        let checkout = self.state_dir().join("lane");
+        registered_worktree(
+            self.state_dir(),
+            &checkout,
+            Some("https://github.com/o/r.git"),
+        );
+        checkout
+    }
+
     fn fleet(&self) -> Value {
         serde_json::from_str(&std::fs::read_to_string(self.fleet_path()).unwrap()).unwrap()
     }
@@ -283,6 +293,7 @@ fn refusal_fields(answer: &Value) -> HashMap<String, String> {
 #[test]
 fn a_relaunch_is_judged_with_its_own_lanes_charge_left_out() {
     let mut fleet = Fleet::new(4);
+    let checkout = fleet.registered_checkout();
     fleet.init_fleet();
     fleet
         .env
@@ -292,12 +303,12 @@ fn a_relaunch_is_judged_with_its_own_lanes_charge_left_out() {
     let mut other = Owned::sleep();
     let until = clock::iso_utc(now + 3600);
     fleet.write_lanes(vec![
-        lane_on("KEN-1", "stopped", None, Some(&until), fleet.state_dir()),
-        lane_on("KEN-2", "running", Some(&other), None, fleet.state_dir()),
+        lane_on("KEN-1", "stopped", None, Some(&until), &checkout),
+        lane_on("KEN-2", "running", Some(&other), None, &checkout),
     ]);
     let before = fleet.lane("KEN-1");
 
-    let out = fleet.op(&launch_on("KEN-1", fleet.state_dir()));
+    let out = fleet.op(&launch_on("KEN-1", &checkout));
     let answer = reply(&out);
     assert_eq!(
         answer["refusal"]["key"],
@@ -336,7 +347,7 @@ fn a_relaunch_is_judged_with_its_own_lanes_charge_left_out() {
     assert!(live(other.pid()), "a refused relaunch signals nothing");
 
     end(&mut other);
-    let out = fleet.op(&launch_on("KEN-1", fleet.state_dir()));
+    let out = fleet.op(&launch_on("KEN-1", &checkout));
     let answer = reply(&out);
     assert_eq!(answer["ok"], true, "{}", stderr(&out));
     assert_eq!(
@@ -364,13 +375,14 @@ fn a_relaunch_is_judged_with_its_own_lanes_charge_left_out() {
 #[test]
 fn an_excluded_account_refuses_a_relaunch_from_the_record_and_admits_a_launch_naming_it() {
     let mut fleet = Fleet::new(4);
+    let checkout = fleet.registered_checkout();
     fleet.init_fleet();
     fleet.env.push((
         "AGENT_RUNTIME_ACCOUNT_EXCLUDE".to_owned(),
         "aclaude".to_owned(),
     ));
     fleet.plant_listing(&[listing_row(10, epoch_now())]);
-    let mut stopped = lane_on("KEN-1", "stopped", None, None, fleet.state_dir());
+    let mut stopped = lane_on("KEN-1", "stopped", None, None, &checkout);
     stopped["model"] = json!("opus");
     fleet.write_lanes(vec![stopped]);
     let mut record = fleet.fleet();
@@ -395,7 +407,7 @@ fn an_excluded_account_refuses_a_relaunch_from_the_record_and_admits_a_launch_na
         "a refused relaunch moves nothing"
     );
 
-    let out = fleet.op(&launch_on("KEN-1", fleet.state_dir()));
+    let out = fleet.op(&launch_on("KEN-1", &checkout));
     let answer = reply(&out);
     assert_eq!(answer["ok"], true, "{}", stderr(&out));
     assert_eq!(fleet.lane("KEN-1")["account"], ACCOUNT);
@@ -479,21 +491,16 @@ fn a_done_records_next_phase_is_judged_for_room_as_a_first_launch() {
     let cases = [("done", None), ("stopped", Some("account-unmeasured"))];
     for (status, refusal) in cases {
         let mut fleet = Fleet::new(4);
+        let checkout = fleet.registered_checkout();
         fleet.init_fleet();
         let now = epoch_now();
         let mut refused = listing_row(10, now);
         refused["status"] = json!("rate_limited");
         refused["usage_age_s"] = json!(600);
         fleet.plant_listing(&[refused]);
-        fleet.write_lanes(vec![lane_on(
-            "KEN-1",
-            status,
-            None,
-            None,
-            fleet.state_dir(),
-        )]);
+        fleet.write_lanes(vec![lane_on("KEN-1", status, None, None, &checkout)]);
 
-        let out = fleet.op(&launch_on("KEN-1", fleet.state_dir()));
+        let out = fleet.op(&launch_on("KEN-1", &checkout));
         let answer = reply(&out);
         match refusal {
             None => assert_eq!(answer["ok"], true, "{status}: {}", stderr(&out)),
@@ -764,17 +771,18 @@ fn terminal_close(item: &str) -> Value {
 #[test]
 fn the_cap_charges_a_live_harness_and_releases_an_ended_one() {
     let fleet = Fleet::new(1);
+    let checkout = fleet.registered_checkout();
     fleet.init_fleet();
     let mut harness = Owned::sleep();
     fleet.write_lanes(vec![record(
         "KEN-2101",
         "running",
         Some(&harness),
-        fleet.state_dir(),
+        &checkout,
     )]);
     let before = fleet.lane("KEN-2101");
 
-    let out = fleet.op(&launch("KEN-2102", fleet.state_dir()));
+    let out = fleet.op(&launch("KEN-2102", &checkout));
     assert!(!out.status.success());
     let answer = reply(&out);
     assert_eq!(answer["ok"], false);
@@ -803,7 +811,7 @@ fn the_cap_charges_a_live_harness_and_releases_an_ended_one() {
     assert!(live(harness.pid()), "a refused launch signals nothing");
 
     end(&mut harness);
-    let out = fleet.op(&launch("KEN-2102", fleet.state_dir()));
+    let out = fleet.op(&launch("KEN-2102", &checkout));
     let answer = reply(&out);
     assert_eq!(answer["ok"], true, "{}", stderr(&out));
     let admission = &answer["result"]["persisted"]["report"]["admission"];
@@ -841,7 +849,7 @@ fn the_cap_charges_a_live_harness_and_releases_an_ended_one() {
         serde_json::to_string_pretty(&doc).unwrap(),
     )
     .unwrap();
-    let out = fleet.op(&launch("KEN-2103", fleet.state_dir()));
+    let out = fleet.op(&launch("KEN-2103", &checkout));
     let answer = reply(&out);
     assert_eq!(answer["refusal"]["key"], "cap-reached");
     assert_eq!(answer["refusal"]["fields"][0], json!(["occupancy", "1"]));
@@ -850,20 +858,21 @@ fn the_cap_charges_a_live_harness_and_releases_an_ended_one() {
     // relaunch is refused rather than doubling it; once it ends, the
     // relaunch replaces its own lane.
     let fleet = Fleet::new(1);
+    let checkout = fleet.registered_checkout();
     fleet.init_fleet();
     let mut stopped = Owned::sleep();
     fleet.write_lanes(vec![record(
         "KEN-2104",
         "stopped",
         Some(&stopped),
-        fleet.state_dir(),
+        &checkout,
     )]);
-    let answer = reply(&fleet.op(&launch("KEN-2105", fleet.state_dir())));
+    let answer = reply(&fleet.op(&launch("KEN-2105", &checkout)));
     assert_eq!(answer["refusal"]["key"], "cap-reached", "{answer}");
-    let answer = reply(&fleet.op(&launch("KEN-2104", fleet.state_dir())));
+    let answer = reply(&fleet.op(&launch("KEN-2104", &checkout)));
     assert_eq!(answer["refusal"]["key"], "harness-live", "{answer}");
     end(&mut stopped);
-    let answer = reply(&fleet.op(&launch("KEN-2104", fleet.state_dir())));
+    let answer = reply(&fleet.op(&launch("KEN-2104", &checkout)));
     assert_eq!(answer["ok"], true, "{answer}");
     assert_eq!(
         answer["result"]["persisted"]["report"]["admission"]["occupancy"],
@@ -1054,21 +1063,22 @@ fn an_ordinary_resume_can_exchange_its_hold_after_wall_recovery_ends() {
 #[test]
 fn a_relaunch_held_for_the_cap_is_a_wait_from_its_first_refusal_to_its_admission() {
     let fleet = Fleet::new(1);
+    let checkout = fleet.registered_checkout();
     fleet.init_fleet();
     let mut harness = Owned::sleep();
     let park =
         json!({"from": "2026-01-29T15:10:00Z", "to": "2026-01-29T15:20:00Z", "cause": "parked"});
-    let mut held = record("KEN-2102", "stopped", None, fleet.state_dir());
+    let mut held = record("KEN-2102", "stopped", None, &checkout);
     held["pauses"] = json!([park]);
     fleet.write_lanes(vec![
-        record("KEN-2101", "running", Some(&harness), fleet.state_dir()),
+        record("KEN-2101", "running", Some(&harness), &checkout),
         held,
-        record("KEN-2104", "stopped", None, fleet.state_dir()),
+        record("KEN-2104", "stopped", None, &checkout),
     ]);
     let before = fleet.lane("KEN-2102");
 
     let from = epoch_now();
-    let first = fleet.op(&launch("KEN-2102", fleet.state_dir()));
+    let first = fleet.op(&launch("KEN-2102", &checkout));
     let to = epoch_now();
     assert_eq!(reply(&first)["refusal"]["key"], "cap-reached");
     let mut stamped = fleet.lane("KEN-2102");
@@ -1089,13 +1099,13 @@ fn a_relaunch_held_for_the_cap_is_a_wait_from_its_first_refusal_to_its_admission
         serde_json::to_string_pretty(&doc).unwrap(),
     )
     .unwrap();
-    let second = fleet.op(&launch("KEN-2102", fleet.state_dir()));
+    let second = fleet.op(&launch("KEN-2102", &checkout));
     assert_eq!(
         fleet.lane("KEN-2102")["capacity_wait"],
         json!({"at": "2026-01-29T15:30:00Z"}),
         "a later refusal leaves the first stamp"
     );
-    let fresh = fleet.op(&launch("KEN-2103", fleet.state_dir()));
+    let fresh = fleet.op(&launch("KEN-2103", &checkout));
     assert!(
         stderr(&fresh).starts_with(
             "orch-runtime: cap-reached occupancy=1 cap=1 lanes=1 setting=ORCH_OVERSEER_LANES"
@@ -1112,7 +1122,7 @@ fn a_relaunch_held_for_the_cap_is_a_wait_from_its_first_refusal_to_its_admission
     }
 
     end(&mut harness);
-    let out = fleet.op(&launch("KEN-2102", fleet.state_dir()));
+    let out = fleet.op(&launch("KEN-2102", &checkout));
     assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
     let relaunched = fleet.lane("KEN-2102");
     assert_eq!(relaunched.get("capacity_wait"), None, "{relaunched}");
@@ -1124,7 +1134,7 @@ fn a_relaunch_held_for_the_cap_is_a_wait_from_its_first_refusal_to_its_admission
         ])
     );
 
-    let out = fleet.op(&launch("KEN-2104", fleet.state_dir()));
+    let out = fleet.op(&launch("KEN-2104", &checkout));
     assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
     let never = fleet.lane("KEN-2104");
     assert_eq!(
@@ -2452,6 +2462,7 @@ fn await_at_lock(lock: &Path, child: &mut std::process::Child) {
 #[test]
 fn two_contenders_at_cap_minus_one_admit_exactly_one_under_the_launch_lock() {
     let fleet = Fleet::new(1);
+    let checkout = fleet.registered_checkout();
     fleet.init_fleet();
     let real_tmux = which_tmux();
     let holddir = fixtures().join("tmux-hold");
@@ -2466,13 +2477,13 @@ fn two_contenders_at_cap_minus_one_admit_exactly_one_under_the_launch_lock() {
     let mut contenders = vec![
         spawn_op(
             &fleet,
-            &launch("KEN-2101", fleet.state_dir()),
+            &launch("KEN-2101", &checkout),
             &shim_env,
             Some(&holddir),
         ),
         spawn_op(
             &fleet,
-            &launch("KEN-2102", fleet.state_dir()),
+            &launch("KEN-2102", &checkout),
             &shim_env,
             Some(&holddir),
         ),

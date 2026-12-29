@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use super::admission::{AdmissionReads, Clis, ItemRead, ScopeRange};
 use super::{Applied, CloseOwnedResources, Host, LaunchLane, Report, Request, apply_on};
 use crate::error::Result;
+use crate::settings::Settings;
 use crate::state::{FleetState, ItemState, Lane, Record, fixtures};
 use agent_runtime::controller::transition::{OverseerExpected, RequestTransfer};
 use agent_runtime::journal::Effect;
@@ -245,6 +246,34 @@ pub(super) fn launch_fields(item: &str) -> LaunchLane {
 /// A launch request that names only what every launch must.
 pub(super) fn launch(item: &str) -> Request {
     Request::LaunchLane(Box::new(launch_fields(item)))
+}
+
+pub(super) fn launch_in(settings: &Settings, item: &str) -> LaunchLane {
+    LaunchLane {
+        mail_root: settings.roots.project.display().to_string(),
+        ..launch_fields(item)
+    }
+}
+
+/// Apply a launch through the fixture's controller, with a fresh stamp.
+pub(super) fn run_registered_launch(
+    path: &Path,
+    mut request: Request,
+    settings: &Settings,
+) -> Result<Applied> {
+    let Request::LaunchLane(ref mut launch) = request else {
+        panic!("expected a launch request");
+    };
+    launch.mail_root = settings.roots.project.display().to_string();
+    let stamp = Env {
+        nonce: NONCES.fetch_add(1, Ordering::Relaxed),
+        ..env()
+    };
+    let host = Host {
+        accounts: Some(settings),
+        ..host()
+    };
+    apply_on(path, &request, &stamp, LOCK, &host)
 }
 
 pub(super) fn launch_full(item: &str) -> Request {

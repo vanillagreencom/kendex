@@ -4808,6 +4808,7 @@ mod tests {
     fn launch_lane_refuses_only_a_preparing_or_running_lane() {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
+        let settings = admission::registered_fixture_settings(dir.path());
         let rows = [
             (LaneStatus::Preparing, Some("lane-live")),
             (LaneStatus::Running, Some("lane-live")),
@@ -4823,7 +4824,7 @@ mod tests {
                 "repo": "owner/repo", "pr": 7, "stamps": {"merged": "2026-01-29T15:20:00Z"},
             });
             fs::write(&path, before.to_string()).unwrap();
-            let result = run(&path, &launch("KEN-4437"));
+            let result = run_registered_launch(&path, launch("KEN-4437"), &settings);
             match refusal {
                 Some(key) => {
                     let err = result.unwrap_err();
@@ -4861,6 +4862,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
+        let settings = admission::registered_fixture_settings(dir.path());
         let first = "2026-01-29T15:00:00Z";
         let close = "2026-01-29T15:05:00Z";
         let landing = "2026-01-29T15:07:00Z";
@@ -4909,7 +4911,7 @@ mod tests {
                 assert_eq!(wait["until_repo"], "owner/repo");
             };
             check(&fleet(&path));
-            run(&path, &launch("KEN-4437")).unwrap();
+            run_registered_launch(&path, launch("KEN-4437"), &settings).unwrap();
             let after = fleet(&path);
             check(&after);
             assert_eq!(
@@ -5126,34 +5128,6 @@ mod tests {
             admission: Some(no_reads()),
             accounts: None,
         }
-    }
-
-    fn launch_in(settings: &Settings, item: &str) -> LaunchLane {
-        LaunchLane {
-            mail_root: settings.roots.project.display().to_string(),
-            ..launch_fields(item)
-        }
-    }
-
-    /// Apply a launch through the fixture's controller, with a fresh stamp.
-    fn run_registered_launch(
-        path: &Path,
-        mut request: Request,
-        settings: &Settings,
-    ) -> Result<super::super::Applied> {
-        let Request::LaunchLane(ref mut launch) = request else {
-            panic!("expected a launch request");
-        };
-        launch.mail_root = settings.roots.project.display().to_string();
-        let stamp = Env {
-            nonce: super::super::testing::NONCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            ..env()
-        };
-        let host = Host {
-            accounts: Some(settings),
-            ..host()
-        };
-        apply_on(path, &request, &stamp, LOCK, &host)
     }
 
     /// The fleet fixture with its lanes replaced by `lanes`, each a lane
@@ -5959,6 +5933,7 @@ mod tests {
     fn a_confirmed_launch_records_its_home_and_whether_it_named_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
+        let settings = admission::registered_fixture_settings(dir.path());
         let stopped =
             fleet_fixture().replacen("\"status\": \"done\"", "\"status\": \"stopped\"", 1);
         for (implicit, prior) in [(true, false), (false, true)] {
@@ -5972,7 +5947,8 @@ mod tests {
                 stopped.clone()
             };
             fs::write(&path, &text).unwrap();
-            let id = intend(&path, &launch("KEN-4437"));
+            let id =
+                intent_id(&run_registered_launch(&path, launch("KEN-4437"), &settings).unwrap());
             let Request::RecordOutcome(mut confirmed) = outcome(&id, Outcome::Confirmed) else {
                 unreachable!("outcome builds a record-outcome request")
             };

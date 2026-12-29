@@ -417,6 +417,40 @@ pub fn git_checkout(dir: &Path) {
     assert!(out.status.success(), "git init: {}", stderr(&out));
 }
 
+/// Run git in `repo` with the fixture's identity and isolated environment.
+pub fn git(repo: &Path, args: &[&str]) {
+    let out = program("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+}
+
+pub fn registered_worktree(controller: &Path, checkout: &Path, origin: Option<&str>) {
+    git(controller, &["init", "-q", "-b", "main", "--template="]);
+    git(controller, &["config", "gc.auto", "0"]);
+    git(controller, &["config", "maintenance.auto", "false"]);
+    if let Some(url) = origin {
+        git(controller, &["remote", "add", "origin", url]);
+    }
+    git(controller, &["commit", "-q", "--allow-empty", "-m", "seed"]);
+    git(
+        controller,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "lane",
+            checkout.to_str().unwrap(),
+        ],
+    );
+    github_skill_under(controller);
+    github_skill_under(checkout);
+}
+
 /// The files a guarded restack leaves between the rewrite and publication,
 /// with the original head bound by the item's admission.
 pub fn plant_restack(worktree: &Path, item: &str, branch: &str) -> (String, PathBuf) {
