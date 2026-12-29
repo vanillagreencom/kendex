@@ -455,11 +455,18 @@ base_settings() {
 # so the checkout is held to REV afterwards: a status naming anything is a
 # tree that is not the commit, and is refused like a checkout that failed.
 private_checkout() { # DIR REV ERR
-  local private_tree="$1" objects left setting key value remote_base config_status=0
+  local private_tree="$1" objects own_objects left setting key value remote_base config_status=0
   objects="$(git -C "$repo" rev-parse --path-format=absolute --git-path objects 2>"$3")" &&
     git init -q "$private_tree" 2>>"$3" &&
     mkdir -p "$private_tree/.git/objects/info" &&
     printf '%s\n' "$objects" >"$private_tree/.git/objects/info/alternates" || return 1
+  # Orch writes snapshots to a redirected store. The verifier drops the Git
+  # redirects, so the repository's own store must still be reachable here.
+  if [ -n "${GIT_OBJECT_DIRECTORY:-}" ]; then
+    own_objects="$(unset GIT_OBJECT_DIRECTORY &&
+      git -C "$repo" rev-parse --path-format=absolute --git-path objects 2>>"$3")" &&
+      printf '%s\n' "$own_objects" >>"$private_tree/.git/objects/info/alternates" || return 1
+  fi
   # A blob:none clone supplies missing blobs through its promisor remote.
   # Alternates alone cannot fetch them into this independent object store.
   git -C "$repo" config --null --get-regexp \

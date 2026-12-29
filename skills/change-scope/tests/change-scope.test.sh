@@ -208,6 +208,47 @@ write_lines() { # REPO PATH COUNT|binary
   done
 }
 
+# Orch validation writes its snapshot to a redirected store. The verifier
+# drops both Git redirects, so the proof checkout must borrow both stores.
+(
+  render_path=.agents/skills/orch/app.ts
+  redirect_source="$(new_repo redirect-source)"
+  commit_paths "$redirect_source" baseline "$render_path"
+  redirect_clone="$SANDBOX/redirect-clone"
+  git clone -q --no-local -c gc.auto=0 -c maintenance.auto=false "$redirect_source" "$redirect_clone"
+  git -C "$redirect_clone" remote remove origin
+  REDIRECT_BASE="$(git -C "$redirect_clone" rev-parse HEAD)"
+  REDIRECT_BLOB="$(git -C "$redirect_clone" rev-parse "HEAD:$render_path")"
+  export REDIRECT_BASE REDIRECT_BLOB
+  own_objects="$(git -C "$redirect_clone" rev-parse --path-format=absolute --git-path objects)"
+  mkdir -p "$SANDBOX/snapshot-objects" "$SANDBOX/redirect-verifier"
+  export GIT_OBJECT_DIRECTORY="$SANDBOX/snapshot-objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$own_objects"
+  write_lines "$redirect_clone" "$render_path" 2
+  git -C "$redirect_clone" add -- "$render_path"
+  snapshot_tree="$(git -C "$redirect_clone" write-tree)"
+  snapshot="$(git -C "$redirect_clone" -c user.name='change-scope tests' \
+    -c user.email=change-scope@example.invalid commit-tree "$snapshot_tree" -p "$REDIRECT_BASE" -m snapshot)"
+  export REDIRECT_VERIFIER="$stub_bin/kendex" REDIRECT_READS="$SANDBOX/redirect-reads"
+  cat >"$SANDBOX/redirect-verifier/kendex" <<'STUB'
+#!/usr/bin/env bash
+unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+if [[ " $* " == *" --base $REDIRECT_BASE --at-record "* ]]; then
+  base_type="$(git cat-file -t "$REDIRECT_BASE" 2>/dev/null)" || base_type=unreadable
+  blob_type="$(git cat-file -t "$REDIRECT_BLOB" 2>/dev/null)" || blob_type=unreadable
+  printf 'base=%s blob=%s\n' "$base_type" "$blob_type" >"$REDIRECT_READS" || exit 1
+  [ "$base_type $blob_type" = 'commit blob' ] || exit 1
+fi
+exec "$REDIRECT_VERIFIER" "$@"
+STUB
+  chmod +x "$SANDBOX/redirect-verifier/kendex"
+  out="$(PATH="$SANDBOX/redirect-verifier:$PATH" "$CHANGE_SCOPE" --repo "$redirect_clone" \
+    --event pull_request --base "$REDIRECT_BASE" --head "$snapshot" 2>"$SANDBOX/redirect-err")"
+  reads="$(cat "$REDIRECT_READS")"
+  assert_eq 'a verifier without object redirects reads the base and proves a render' \
+    'base=commit blob=blob change_class=render' "$reads $out"
+  [ "$FAIL" -eq 0 ] || { cat "$SANDBOX/redirect-err" >&2; exit 1; }
+)
+
 # Hosted lanes use blob:none clones. The source store retains missing blobs;
 # the proof checkout must fetch into its own object store instead.
 reset_case
