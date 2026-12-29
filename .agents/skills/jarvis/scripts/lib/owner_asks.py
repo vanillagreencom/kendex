@@ -62,6 +62,7 @@ READ_TIMING_PREFIX = "owner-asks: read-timing="
 RENDER_VIEWS = ("active", "snoozed")
 PAGE_READING = ("revision", "observedAt", "activeCount", "snoozedCount")
 OWNER_TASK_ISSUE_LABEL = "Owner Task issue"
+ANSWER_REVIEW_STATUS = "The asker is reviewing your answer."
 # An active or snoozed list page may carry unreadPlaces beside unread, with one to nine distinct names
 # of at most 64 printable characters. If absent, use unread.
 PAGE_ROW_FIELDS = {
@@ -81,7 +82,7 @@ PAGE_ROW_FIELDS = {
     "askType": "decision or task; omitted decisions default to decision",
     "title": "Request preview title for an ask with a confirmed issue",
     "summary": "Reading text for a confirmed issue, or optional deadline for an unbound request",
-    "statusText": "Clarification, approval instructions or an unconfirmed link",
+    "statusText": "Clarification, approval instructions, answer review or an unconfirmed link",
     "waitsOn": "owner or asker in the active and snoozed views; read an absent value as owner",
     "answer": ("The owner's last accepted Reply or Done: text and at, when the main accepted it. Text is shortened "
                "past ANSWER_CHARS, and further, or the field left out, where the row cannot fit a page whole. "
@@ -2184,7 +2185,7 @@ def source_rows(source, names=None):
             if cause == "closed-without-answer":
                 row["statusText"] = "Please say what you decided or did."
             elif cause == "awaiting-answer-review":
-                row["statusText"] = "The asker is reviewing your answer."
+                row["statusText"] = ANSWER_REVIEW_STATUS
             if reserved:
                 if not thread:
                     status = "The Slack approval thread is unconfirmed. Wait for the asker to read back the exact action."
@@ -2375,6 +2376,8 @@ class OwnerAsks:
             answered = answer_qualifies(newest, reserved, closed) or (
                 checking is not None and answer_qualifies(reply_stamp(checking["at"], None), reserved, closed))
             row["waitsOn"] = "asker" if answered else "owner"
+            if reserved and answered:
+                row["statusText"] = ANSWER_REVIEW_STATUS
             route = routes[key]
             own = route["destination"] == "local" and route["root"] in own_roots
             allowed = not source.get("homeUnread") or own

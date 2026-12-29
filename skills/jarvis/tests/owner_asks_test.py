@@ -1921,6 +1921,72 @@ class PublicOwnerAsks(MailWorld):
         self.assertEqual({row["re"]: row["text"] for row in self.box(self.home, "to-lane") if row["kind"] == "answer"},
                          {ask: answer for ask, _, _, _, answer in expected.values()})
 
+    def test_public_reserved_choice_status_follows_the_reply(self):
+        options_status = "Reply in the Slack thread with one of the offered options."
+        cases = [
+            ("Before any answer", None, False, "owner", options_status),
+            ("Free-word Slack reply", "slack", False, "asker", "The asker is reviewing your answer."),
+            ("Bare close after Slack reply", "slack", True, "owner", "Please say what you decided or did. " + options_status),
+            ("Console reply alone", "console", False, "owner", options_status),
+        ]
+        channel, presenter = "C123", "slack:C123"
+        started = int(time.time())
+        relay = self.home / "tmp/slack"
+        relay.mkdir(parents=True)
+        (relay / "binding.json").write_text(json.dumps({
+            "channel": channel, "channel_name": "owner", "bound_at": f"{started}.000000",
+            "owners": ["owner@example.test"], "owner_ids": {"owner@example.test": "U001"},
+        }))
+        reply = "test it in a couple of hours"
+        links, posts = {}, []
+        for index, (question, source, closed, _, _) in enumerate(cases, start=1):
+            ask = self.mail(self.home, "ask", question, "--to", "owner", "--options", "A,B", "--reserved")
+            self.direct_presentation(self.home, ask)
+            stamp = f"{started}.{index:06d}"
+            url = f"https://workspace.slack.com/archives/{channel}/p{stamp.replace('.', '')}"
+            self.command([LANE_MAIL, "present", "--item", "overseer", "--id", ask, "--presenter", presenter,
+                          "--thread-url", url, "--thread-ts", stamp], self.home).check_returncode()
+            links[question] = {"label": "Slack thread", "url": url}
+            original, = [row for row in self.box(self.home, "to-overseer") if row["id"] == ask]
+            posts.append({"t": "out", "id": ask, "kind": "ask", "state": "open", "at": original["at"],
+                          "thread": stamp, "presenter": presenter, "channel": channel, "permalink": url})
+            if source == "slack":
+                sent = int(time.time())
+                delivery = f"{channel}:{sent}.{index:06d}"
+                answer_id = self.mail(self.home, "send", reply, "--re", ask, "--sender", "owner",
+                                      "--delivery-id", delivery, "--presenter", presenter)
+                answer, = [row for row in self.box(self.home, "to-lane") if row["id"] == answer_id]
+                self.assertEqual((answer["sender"], answer["delivery_id"], answer["closes"], answer["text"]),
+                                 ("owner", delivery, False, reply))
+                if closed:
+                    # lane-mail imports a bare Linear close as this clarification receipt.
+                    closed_at = owner_asks.iso(sent + 1).replace("+00:00", "Z")
+                    record = {"id": ask + "-close", "kind": "owner-clarification", "re": ask, "at": closed_at, "text": "",
+                              "clarification": {"cause": "closed-without-answer", "at": closed_at, "restored": True,
+                                                "delivery_id": "linear:bare-close"}}
+                    with (self.home / "tmp/lane-mail/overseer/to-overseer.jsonl").open("a") as stream:
+                        stream.write(json.dumps(record) + "\n")
+        (relay / "journal.jsonl").write_text("".join(json.dumps(post) + "\n" for post in posts))
+
+        result, page = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        console, = [question for question, source, *_ in cases if source == "console"]
+        row = next(row for row in page["rows"] if row["what"] == console)
+        result, receipt = self.act_cli("reply", row, "console-reserved-choice", text=reply)
+        self.assertEqual((result.returncode, receipt["kind"]), (0, "accepted"), result.stderr + result.stdout)
+        result, page = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        listed = {row["what"]: row for row in page["rows"]}
+        result, render = self.run_cli("render")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        rendered = {row["question"]: row for row in render["rows"]}
+        for question, _, _, waits_on, status in cases:
+            with self.subTest(case=question):
+                row, reading = listed[question], rendered[question]
+                self.assertEqual((row["link"], reading["link"], reading["id"]), (links[question], links[question], row["id"]))
+                self.assertEqual({"waitsOn": row["waitsOn"], "list": row["statusText"], "render": reading["status"]},
+                                 {"waitsOn": waits_on, "list": status, "render": status})
+
     def test_render_matches_actual_linear_projection_and_deadline_semantics(self):
         draft = self.root / "approval.json"
         draft.write_text(json.dumps({"medium": "email", "recipient": "owner@example.test", "text": "Approved wording."}))
