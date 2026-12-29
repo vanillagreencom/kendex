@@ -122,6 +122,13 @@ enum Verb {
     },
     /// Apply one operation request to a state file, run the live effect its
     /// intent names, and print the committed transition.
+    ///
+    /// A local `launch-lane` can report `checkout-registration`,
+    /// `grant-git-commondir` or `grant-git-mount-alias`. A claim that still
+    /// needs host setup reports `worktree-claim-needs-host-setup` in the
+    /// failed outcome. A local `recover-lane-model` can refuse
+    /// `checkout-registration` or `model-recovery-unprepared` with
+    /// `cause=checkout-unrecorded` or `cause=checkout-unavailable`.
     Op {
         #[command(flatten)]
         target: Target,
@@ -918,8 +925,9 @@ enum LaneOp {
     /// closes nothing: `server-socket-unrecorded`, `lane-missing`,
     /// `lane-hosted`, `lane-live` where the lane's session still runs,
     /// `handoff-unreadable` where a handoff place cannot be read,
-    /// `harness-unreadable`, `harness-unrecorded`, `relaunch-unprepared
-    /// cause=CAUSE`, the launch's account refusals (`account-walled`,
+    /// `harness-unreadable`, `harness-unrecorded`, `checkout-unrecorded`,
+    /// `checkout-registration`, `relaunch-unprepared cause=CAUSE`,
+    /// the launch's account refusals (`account-walled`,
     /// `account-reserved`, `account-retired`, `account-unmeasured`,
     /// `account-excluded`, `account-unjudged`), its admission refusals and, where its close is
     /// still to send, its tmux server and session refusals (the lane
