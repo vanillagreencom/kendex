@@ -468,15 +468,14 @@ make_repo "$MUTEX_ROOT"
 MAIN="$MUTEX_ROOT/main"; ROOT="$MUTEX_ROOT"; add_merged_tree issue-m
 MUTEX_WT="$MUTEX_ROOT/trees/issue-m"
 mkdir -p -- "$MUTEX_ROOT/main/.git/kendex/lane-data"
-for mutex_dir in "$MUTEX_ROOT/main/.git" "$MUTEX_ROOT/main/.git/kendex/lane-data"; do
-  exec 8>"$mutex_dir/kendex-worktree-session-guard.lock"
-  flock -x 8
-  mutex_code=0
-  timeout 3 "$GUARD_SCRIPT" claim "$MUTEX_WT" --owner OWNER-B >/dev/null 2>&1 || mutex_code=$?
-  assert_eq "rc=$mutex_code state=$(guard_status_code "$MUTEX_WT" "$MUTEX_ROOT/main")" \
-    "rc=124 state=3" "the claim writes no lease while a holder owns $mutex_dir's mutex"
-  exec 8>&-
-done
+mutex_dir="$MUTEX_ROOT/main/.git/kendex/lane-data"
+exec 8>"$mutex_dir/kendex-worktree-session-guard.lock"
+flock -x 8
+mutex_code=0
+timeout 3 "$GUARD_SCRIPT" claim "$MUTEX_WT" --owner OWNER-B >/dev/null 2>&1 || mutex_code=$?
+assert_eq "rc=$mutex_code state=$(guard_status_code "$MUTEX_WT" "$MUTEX_ROOT/main")" \
+  "rc=124 state=3" "the claim writes no lease while a holder owns the lane-data mutex"
+exec 8>&-
 "$GUARD_SCRIPT" claim "$MUTEX_WT" --owner OWNER-A >/dev/null
 set +e
 "$GUARD_SCRIPT" claim "$MUTEX_WT" --owner OWNER-B >/dev/null 2>&1
@@ -505,7 +504,7 @@ chmod +x "$BOUND_BIN/flock"
 BOUND_WT="$MUTEX_ROOT/trees/bounded"
 git -C "$MUTEX_ROOT/main" worktree add -q -b bounded "$BOUND_WT" main
 bounded_wait_row() { # GUARD
-  local lock="$MUTEX_ROOT/main/.git/kendex/lane-data/kendex-worktree-session-guard.lock" bound_rc=0 bound_err legacy_rc=0
+  local lock="$MUTEX_ROOT/main/.git/kendex/lane-data/kendex-worktree-session-guard.lock" bound_rc=0 bound_err
   exec 8>"$lock"
   flock -x 8
   bound_err=$(PATH="$BOUND_BIN:$PATH" timeout 5 "$1" claim "$BOUND_WT" --owner OWNER-B 2>&1 >/dev/null) || bound_rc=$?
@@ -513,10 +512,10 @@ bounded_wait_row() { # GUARD
   assert_eq "rc=$bound_rc record=${bound_err%%$'\n'*} state=$(guard_status_code "$BOUND_WT" "$MUTEX_ROOT/main")" \
     "rc=1 record=worktree-guard-lock-timeout: $lock state=3" \
     "a claim the mutex holds past the guard's bound refuses by name and writes no lease"
-  flock -x -n "$MUTEX_ROOT/main/.git/kendex-worktree-session-guard.lock" true || legacy_rc=$?
-  assert_eq "$legacy_rc" 0 "a claim which loses the second mutex releases the first"
 }
 bounded_wait_row "$GUARD_SCRIPT"
+assert_eq "$([[ -e "$MUTEX_ROOT/main/.git/kendex-worktree-session-guard.lock" ]] && echo present || echo absent)" absent \
+  "the guard creates no mutex file in the common root"
 
 # Must-fail control: a guard copy that waits on flock with no bound is cut off
 # by the row's own timeout instead.
@@ -532,6 +531,17 @@ assert_eq "$(grep -cF -- "$BOUND_ANCHOR" "$BOUND_CONTROL/worktree-session-guard"
 bound_control_log="$(PASS=0 FAIL=0; bounded_wait_row "$BOUND_CONTROL/worktree-session-guard")"
 assert_eq "$(grep -c '^  FAIL  ' <<<"$bound_control_log")" "1" \
   "control: the planted guard fails the bounded-wait row"
+
+LEGACY_GUARD_WT="$MUTEX_ROOT/trees/legacy-guard"
+git -C "$MUTEX_ROOT/main" worktree add -q -b legacy-guard "$LEGACY_GUARD_WT" main
+legacy_lock="$MUTEX_ROOT/main/.git/kendex-worktree-session-guard.lock"
+exec 8>>"$legacy_lock"
+flock -x 8
+legacy_code=0
+timeout 3 "$GUARD_SCRIPT" claim "$LEGACY_GUARD_WT" --owner OWNER-B >/dev/null 2>&1 || legacy_code=$?
+exec 8>&-
+assert_eq "rc=$legacy_code state=$(guard_status_code "$LEGACY_GUARD_WT" "$MUTEX_ROOT/main" --owner OWNER-B) legacy=$([[ -e "$legacy_lock" ]] && echo kept || echo removed)" \
+  "rc=0 state=0 legacy=kept" "a claim ignores an occupied old guard lock and keeps its file"
 
 echo "=== claim --owner --adopt takes over the session's env-owned lease ==="
 
@@ -987,7 +997,7 @@ read_failure_rows() { # HARNESS
 # at the exclusive-file mutex another guard holds: maintenance, with the lease
 # and that mutex left as they stand.
 established_rows() { # HARNESS
-  local harness="$1" hdir common legacy_mutex current_mutex held other label
+  local harness="$1" hdir common legacy_mutex current_mutex held other expected label
   live_tree
   hdir="$LIVE_ROOT/harness-$live_n"
   session_harness_start "$hdir" "$harness"
@@ -999,18 +1009,19 @@ established_rows() { # HARNESS
   LIVE_PATH="$NOFLOCK_BIN"
   for held in "$legacy_mutex" "$current_mutex"; do
     other="$legacy_mutex"
-    label=lane-data
+    expected="rc=6 first=worktree-guard-mutex-busy: $held"
+    label="keeps the occupied lane-data mutex and lease"
     if [[ "$held" == "$legacy_mutex" ]]; then
       other="$current_mutex"
-      label=legacy
+      expected="rc=0 first="
+      label="ignores the occupied old mutex and keeps its file and lease"
     fi
     : >"$held"
     in_harness "$hdir" bob claim "$LIVE_WT" --session
-    # A failed second acquisition must leave the competitor's file alone
-    # and remove only its own first acquisition.
+    # The caller may release only the mutex file it created.
     assert_eq "rc=$LIVE_RC first=$(message_records <"$hdir/err" | sed -n 1p) owner=$(live_owner) locks=$([[ -e "$held" && ! -e "$other" ]] && echo held || echo changed)" \
-      "rc=6 first=worktree-guard-mutex-busy: $held owner=bob locks=held" \
-      "$harness: an established claim without flock keeps the occupied $label mutex and lease"
+      "$expected owner=bob locks=held" \
+      "$harness: an established claim without flock $label"
     rm -f -- "$held"
   done
   session_harness_stop "$hdir"
@@ -1212,7 +1223,7 @@ takeover on age alone^worktree-session-guard^	[[ "$state" == dead ]]^	:^reclaim^
 release on age alone^worktree-session-guard^		none | dead) return 0 ;;^		*) return 0 ;;^release^claude: release --stale keeps an expired lease whose session lives;claude: sweep keeps an expired lease whose session lives;claude: remove'"'"'s close-out from another process keeps a live session'"'"'s lease
 a session claim reads nothing silently^worktree-session-guard^[[ -n "$caller" ]] || worktree_message guard-session-unidentified^[[ -n "$caller" ]] || : guard-session-unidentified^unidentified^a session-bound claim that cannot read its session process says so and records none
 a failed reading counts as dead^worktree-session-guard^			*) unknown=true ;;^			*) ;;^readfail^codex: a failed process read keeps the lease;codex: a failed identity reading keeps the lease
-an established claim waits for the mutex^worktree-session-guard^acquire_guard_mutex "$COMMON_DIR" 0 ||^acquire_guard_mutex "$COMMON_DIR" 1 ||^established^claude: an established claim without flock keeps the occupied legacy mutex and lease;claude: an established claim without flock keeps the occupied lane-data mutex and lease
+an established claim waits for the mutex^worktree-session-guard^acquire_guard_mutex "$COMMON_DIR" 0 ||^acquire_guard_mutex "$COMMON_DIR" 1 ||^established^claude: an established claim without flock keeps the occupied lane-data mutex and lease
 a ps diagnostic reads as no process^lib/process-identity.sh^ && -z "$err" ]]^ ]]^psread^ps read: ps that fails within itself gives no answer
 an ended release waits out the TTL^worktree-session-guard^if [[ "$ended" != true || "$state" == none ]]; then^if true; then^reuse^create --reuse refuses a foreign lease whose session lives and keeps the lock;create --reuse releases a foreign lease whose session is dead and reuses the tree;create over a removed tree releases its dead session'"'"'s lease and prunes the registration;create over a removed tree names the guard'"'"'s reason for keeping a live session'"'"'s lease;create over a removed tree leaves another item'"'"'s removed tree registered
 a reuse never releases an ended lease^worktree^release_ended_session_lease "$wt" || release_rc=$?^release_rc=75^reuse^create --reuse refuses a foreign lease whose session lives and keeps the lock;create --reuse releases a foreign lease whose session is dead and reuses the tree;create --reuse names a guard that cannot take its mutex, not another session, and keeps the lock

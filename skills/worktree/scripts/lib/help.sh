@@ -346,8 +346,8 @@ implementer.
     from origin/<default>, and a 'worktree-branch-in-base:' line on stderr
     names it and its old tip. An ancestry that cannot be read keeps it a
     claim, and any other --from keeps every existing branch a claim.
-  - A repository-local claim lock holds the final repeated discovery through
-    'git worktree add'.
+  - A claim lock in the common Git directory's kendex/lane-data folder
+    holds the final repeated discovery through 'git worktree add'.
   - Run issue creates as separate commands and check each result.
   - A fresh worktree is unclaimed: create never claims a session-guard lease.
   - A registered tree whose directory is gone is no claim once it holds no
