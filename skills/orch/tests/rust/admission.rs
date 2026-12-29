@@ -197,6 +197,13 @@ impl Fleet {
         assert!(out.status.success(), "init: {}", stderr(&out));
     }
 
+    /// A retained local launch requires the fleet's own registered checkout.
+    fn init_fleet_checkout(&self) -> PathBuf {
+        let root = self.state_dir();
+        git(&root, &["init", "-q", "-b", "main", "."]);
+        root
+    }
+
     /// An item state for `item` naming `branch`, the branch a holder's own
     /// pull request is named by.
     fn init_item(&self, item: &str, branch: &str) {
@@ -965,6 +972,7 @@ fn a_relaunch_meets_a_live_holder_of_its_recorded_path_and_is_never_joined() {
     for (row, record_repo, repo, touched) in rows {
         let fleet = Fleet::new();
         fleet.init_fleet();
+        let root = fleet.init_fleet_checkout();
         fleet.init_item("KEN-H", "ken-h");
         if touched.is_none() {
             fleet.item("KEN-R", "`docs/x.md`, `src/a.sh`", 0, &[]);
@@ -986,7 +994,7 @@ fn a_relaunch_meets_a_live_holder_of_its_recorded_path_and_is_never_joined() {
             stderr(&out)
         );
         let before = fleet.fleet();
-        let mut request = launch("KEN-R", fleet.state_dir().as_path());
+        let mut request = launch("KEN-R", &root);
         if let Some(repo) = repo {
             request["repo"] = json!(repo);
         }
@@ -1039,6 +1047,7 @@ fn a_stopped_or_parked_lane_can_release_a_held_path_before_relaunch() {
     for status in ["stopped", "parked"] {
         let fleet = Fleet::new();
         fleet.init_fleet();
+        let root = fleet.init_fleet_checkout();
         fleet.item("KEN-R", "`src/keep.sh`", 0, &[]);
         let harness = Owned::sleep();
         let mut old_harness = Owned::sleep();
@@ -1066,7 +1075,7 @@ fn a_stopped_or_parked_lane_can_release_a_held_path_before_relaunch() {
         );
 
         end(&mut old_harness);
-        let relaunch = launch("KEN-R", fleet.state_dir().as_path());
+        let relaunch = launch("KEN-R", &root);
         assert_eq!(
             refusal(&fleet.op(&relaunch)).0,
             "launch-overlap",
@@ -1093,6 +1102,7 @@ fn a_stopped_or_parked_lane_can_release_a_held_path_before_relaunch() {
 fn a_stopped_lane_can_record_its_new_location_before_relaunch_checks_holders() {
     let fleet = Fleet::new();
     fleet.init_fleet();
+    let root = fleet.init_fleet_checkout();
     fleet.item("KEN-R", "`src/keep.sh`, `src/new.sh`", 0, &[]);
     let harness = Owned::sleep();
     let mut old_harness = Owned::sleep();
@@ -1115,7 +1125,7 @@ fn a_stopped_lane_can_record_its_new_location_before_relaunch_checks_holders() {
     end(&mut old_harness);
     let addition = reply(&fleet.admit(&add));
     let updated = fleet.fleet();
-    let relaunch = fleet.op(&launch("KEN-R", fleet.state_dir().as_path()));
+    let relaunch = fleet.op(&launch("KEN-R", &root));
     let answer = reply(&relaunch);
     assert_eq!(
         answer["refusal"]["key"], "launch-overlap",
@@ -1143,6 +1153,7 @@ fn a_stopped_lane_can_record_its_new_location_before_relaunch_checks_holders() {
 fn pre_relaunch_additions_keep_a_stopped_owners_open_pr_hold() {
     let mut fleet = Fleet::new();
     fleet.init_fleet();
+    let root = fleet.init_fleet_checkout();
     let file = "src/retargeted.sh";
     fleet.gh_api(&gh_map(&[fake_pull(7, "ken-a", &[file])]));
     // A publication narrowed KEN-A, then its PR was retargeted onto a
@@ -1198,7 +1209,7 @@ fn pre_relaunch_additions_keep_a_stopped_owners_open_pr_hold() {
     running["status"] = json!("running");
     running["launch"] = json!({"pane": "%7", "server": 41020, "pid": owner_process.pid(), "start": owner_process.start()});
     fleet.write_lanes(vec![running, relaunching]);
-    let mut request = launch("KEN-R", fleet.state_dir().as_path());
+    let mut request = launch("KEN-R", &root);
     request["repo"] = json!("o/r");
     let out = fleet.op_with(&request, &[("ORCH_DELIVERY", "push-base")]);
     assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
@@ -1326,6 +1337,7 @@ fn a_stopped_record_with_an_unconfirmed_pane_or_live_wake_cannot_stage_paths() {
 fn a_relaunch_over_no_recorded_set_and_no_location_is_refused() {
     let fleet = Fleet::new();
     fleet.init_fleet();
+    let root = fleet.init_fleet_checkout();
     fleet.plant("KEN-R", json!({}));
     let harness = Owned::sleep();
     fleet.write_lanes(vec![
@@ -1334,7 +1346,7 @@ fn a_relaunch_over_no_recorded_set_and_no_location_is_refused() {
     ]);
     let before = fleet.fleet();
 
-    let out = fleet.op(&launch("KEN-R", fleet.state_dir().as_path()));
+    let out = fleet.op(&launch("KEN-R", &root));
     let (key, fields) = refusal(&out);
     assert_eq!(key, "touched-unreadable", "{}", stderr(&out));
     assert_eq!(fields, pairs(&[("item", "KEN-R"), ("read", "location")]));
@@ -1348,6 +1360,7 @@ fn a_relaunch_over_no_recorded_set_and_no_location_is_refused() {
 fn a_yielding_holder_whose_set_cannot_be_read_blocks_no_launch() {
     let fleet = Fleet::new();
     fleet.init_fleet();
+    let root = fleet.init_fleet_checkout();
     fleet.item("KEN-F", "`src/a.sh`", 0, &[]);
     fleet.plant("KEN-R", json!({}));
     // KEN-S's item is planted nowhere, so its read fails.
@@ -1356,7 +1369,7 @@ fn a_yielding_holder_whose_set_cannot_be_read_blocks_no_launch() {
         holder("KEN-R", "stopped", None, Some(&["src/a.sh"])),
     ]);
     for item in ["KEN-R", "KEN-F"] {
-        let out = fleet.op(&launch(item, fleet.state_dir().as_path()));
+        let out = fleet.op(&launch(item, &root));
         assert_eq!(reply(&out)["ok"], true, "{item}: {}", stderr(&out));
         // No fleet server exists here, so the launch fails before any window.
         assert_eq!(fleet.lane(item)["status"], "stopped", "{item}");
@@ -1438,7 +1451,7 @@ fn a_launch_under_a_container_ancestor_holding_a_blocker_is_refused_before_any_r
         "admitted, no server"
     );
     fleet.item_under("CC-7", "CC-2", &[]);
-    let mut relaunch = launch("CC-7", fleet.state_dir().as_path());
+    let mut relaunch = launch("CC-7", &fleet.init_fleet_checkout());
     relaunch["tracker"] = json!("linear");
     let admitted = reply(&fleet.op(&relaunch));
     assert_eq!(admitted["ok"], true, "{admitted}");
@@ -1453,7 +1466,8 @@ fn a_launch_under_a_container_ancestor_holding_a_blocker_is_refused_before_any_r
 fn an_owner_ask_issue_cannot_start_or_relaunch_a_lane() {
     let fleet = Fleet::new();
     fleet.init_fleet();
-    let launch_issue = |item| fleet.op(&launch(item, &fleet.state_dir()));
+    let root = fleet.init_fleet_checkout();
+    let launch_issue = |item| fleet.op(&launch(item, &root));
     fleet.plant("CC-2", json!({}));
     let launched = reply(&launch_issue("CC-2"));
     assert_eq!(launched["ok"], true, "{launched}");
@@ -4118,7 +4132,14 @@ fn a_candidate_tied_to_a_running_lane_joins_it_unless_it_is_in_review_or_read_on
         let row = format!("{scope:?} owns_pull={owns_pull} read_only={read_only:?}");
         let mut fleet = Fleet::new();
         fleet.init_fleet();
-        let root = fleet.checkout("h", None);
+        let origin = (read_only == ReadOnly::HolderRelaunched).then_some("https://github.com/o/r");
+        let root = if let Some(origin) = origin {
+            let root = fleet.init_fleet_checkout();
+            git(&root, &["remote", "add", "origin", origin]);
+            root
+        } else {
+            fleet.checkout("h", None)
+        };
         let harness = Owned::sleep();
         let paths: &[&str] = if read_only == ReadOnly::Holder {
             &[]
@@ -4170,7 +4191,7 @@ fn a_candidate_tied_to_a_running_lane_joins_it_unless_it_is_in_review_or_read_on
             vec![]
         };
         fleet.gh_api(&gh_map(&pulls));
-        let mut request = launch("CC-1", &fleet.checkout("c", None));
+        let mut request = launch("CC-1", &fleet.checkout("c", origin));
         request["repo"] = json!("o/r");
         if read_only == ReadOnly::Candidate {
             request["read_only"] = json!(true);
@@ -4225,7 +4246,7 @@ fn a_holder_that_opened_unbounded_stays_so_through_every_join_and_its_relaunch()
     for (row, opened) in rows {
         let mut fleet = Fleet::new();
         fleet.init_fleet();
-        let root = fleet.checkout("h", None);
+        let root = fleet.init_fleet_checkout();
         fleet.item("KEN-H", "`docs/h.md`", 0, &[]);
         let mut harness = Owned::sleep();
         let mut held = holder("KEN-H", "running", Some(&harness), opened);
@@ -4434,7 +4455,16 @@ fn a_launch_from_a_checkout_the_fleet_neither_owns_nor_connects_is_refused() {
     );
     assert_eq!(fleet.fleet(), before, "a refused relaunch writes nothing");
     let (key, _) = refusal(&fleet.op(&launch_from("KEN-1", &inside)));
-    assert_eq!(key, "launch-overlap", "its own checkout, bound");
+    assert_eq!(
+        key, "checkout-registration",
+        "a subfolder names no registration"
+    );
+    assert_eq!(fleet.fleet(), before);
+    let (key, _) = refusal(&fleet.op(&launch_from("KEN-1", &fleet.state_dir())));
+    assert_eq!(
+        key, "launch-overlap",
+        "the controller's registered checkout, bound"
+    );
     assert_eq!(fleet.fleet(), before);
 }
 

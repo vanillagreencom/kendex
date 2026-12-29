@@ -2034,23 +2034,20 @@ fn bind(
         (Some(_), Some(settings)) => settings.roots.common.as_path(),
         _ => path.parent().unwrap_or(Path::new("/")),
     };
-    // State-only admission also accepts roots with no checkout yet. An
-    // actual local launch checks its registered identity again at the effect.
+    // State-only admission accepts first launches with no checkout yet.
+    // A retained launch must identify its checkout before recording intent.
     let local = match (a.local, settings) {
-        (Some(local), Some(settings))
+        (Some(LocalLaunch::Retained(lane)), Some(settings)) => {
+            Some(local_checkout(settings, checkout, Some(lane), true)?)
+        }
+        (Some(LocalLaunch::Retained(_)), None) => {
+            return Err(unjudged("setting", fleet_dir, None));
+        }
+        (Some(LocalLaunch::First), Some(settings))
             if !std::fs::symlink_metadata(checkout.join(".git"))
                 .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
         {
-            let retained = match local {
-                LocalLaunch::First => None,
-                LocalLaunch::Retained(lane) => Some(lane),
-            };
-            Some(local_checkout(
-                settings,
-                checkout,
-                retained,
-                retained.is_some(),
-            )?)
+            Some(local_checkout(settings, checkout, None, false)?)
         }
         _ => None,
     };
@@ -5970,11 +5967,44 @@ fn read_branch_change(clis: &Clis, lane: &Lane) -> std::result::Result<BranchCha
     })
 }
 
+/// A controller and its own checkout for state-transition fixtures that
+/// apply a retained local launch without starting a harness.
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "initializes a temporary Git fixture"
+)]
+pub(super) fn registered_fixture_settings(root: &Path) -> Settings {
+    let init = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["init", "-q", "--template="])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let root = root.canonicalize().unwrap();
+    crate::settings::load(
+        &agent_runtime::settings::Roots {
+            project: root.clone(),
+            common: root.clone(),
+        },
+        &[],
+        &crate::settings::Flags {
+            state_dir: Some(root),
+            private_env: false,
+        },
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
 #[allow(
     clippy::disallowed_methods,
     reason = "the rows write the brief and fleet fixtures they judge"
 )]
-#[cfg(test)]
 mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -7777,6 +7807,7 @@ esac
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = fleet_file(dir.path());
+            let settings = registered_fixture_settings(dir.path());
             let brief = dir.path().join("brief");
             let append_brief = dir.path().join("append-brief");
             std::fs::write(&brief, "Edit `docs/log.md`.\n").unwrap();
@@ -7791,6 +7822,7 @@ esac
             };
             let host = Host {
                 still_runs: &still_runs,
+                accounts: Some(&settings),
                 ..host()
             };
             let nonce = Cell::new(BASE_NONCE);
@@ -7815,6 +7847,7 @@ esac
                         brief.clone()
                     }),
                     in_scope,
+                    mail_root: settings.roots.project.display().to_string(),
                     ..launch_fields(item)
                 }))
             };
@@ -7904,10 +7937,11 @@ esac
 
     #[test]
     fn an_explicit_relaunch_scope_is_owned_by_the_carrier_too() {
-        use super::super::{LaunchLane, Request};
+        use super::super::{LaunchLane, Request, apply_on};
 
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
+        let settings = registered_fixture_settings(dir.path());
         let file = "docs/log.md";
         let mut carrier = delegating_holder("stopped", vec![file]);
         carrier.tracker = None;
@@ -7928,9 +7962,14 @@ esac
 
         let request = Request::LaunchLane(Box::new(LaunchLane {
             in_scope: vec![file.into()],
+            mail_root: settings.roots.project.display().to_string(),
             ..launch_fields("KEN-H")
         }));
-        run(&path, &request).unwrap();
+        let host = Host {
+            accounts: Some(&settings),
+            ..host()
+        };
+        apply_on(&path, &request, &env(), LOCK, &host).unwrap();
         let resumed = lane(&path, "KEN-H");
         assert_eq!(resumed.shared_paths().in_scope, [file]);
         assert_eq!(resumed.carried[0].in_scope, [file]);

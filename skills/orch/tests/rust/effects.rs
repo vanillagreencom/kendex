@@ -22381,10 +22381,18 @@ fn launch_native_checkout(
 
     use std::os::unix::fs::MetadataExt;
     let pane = report["lane"]["launch"]["pane"].as_str().unwrap();
+    let pid = report["lane"]["launch"]["pid"].as_u64().unwrap() as u32;
     let closed = tmux(&world.server.socket, &["kill-pane", "-t", pane]);
     assert!(closed.status.success(), "{}", stderr(&closed));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while live(pid) {
+        assert!(Instant::now() < deadline, "the first harness did not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let mut fleet = runner.fleet();
     fleet["lanes"][0]["status"] = json!("stopped");
+    fleet["lanes"][0]["account"] = Value::Null;
+    fleet["controller"] = json!({"server_socket": world.server.socket});
     runner.write_fleet(&fleet);
     let marker = orch_runtime::marker::marker_path(&common, item);
     let original = std::fs::File::open(&marker).unwrap();
@@ -22405,6 +22413,23 @@ fn launch_native_checkout(
     if connected.is_some() {
         assert!(reason.contains("ORCH_LANE_WRITABLE"), "{reason}");
     }
+    let manual = runner.run_in(
+        controller,
+        &["lane", "relaunch", "--fleet", item],
+        &settings,
+    );
+    for suffix in ["md", "json", "close.json"] {
+        let path = runner
+            .state_dir()
+            .join(format!("restart-relaunch-{item}.{suffix}"));
+        assert!(!path.exists(), "manual recovery wrote {}", path.display());
+    }
+    assert_eq!(
+        refused_by(&manual),
+        "checkout-registration",
+        "{}",
+        stderr(&manual)
+    );
     assert_eq!(
         std::fs::metadata(marker).unwrap().ino(),
         original.metadata().unwrap().ino()
@@ -22521,6 +22546,59 @@ fn native_checkout_first_launch_protects_a_connected_writable_store_without_anch
     );
     plant_fleet_token(&world.dir.path().join("rt"), "o/connected");
     launch_native_checkout(&world, &executor, &wt, Some(&connected.join(".git")));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_retained_deinitialized_submodule_is_refused_before_recording_intent() {
+    let world = Confined::new();
+    let parent = world.runner.state_dir();
+    git(
+        parent,
+        &["config", "remote.origin.url", "https://github.com/o/r.git"],
+    );
+    let source = submodule_source(world.dir.path(), "deinit-source");
+    add_submodule(parent, &source, "sub", None);
+    let checkout = parent.join("sub");
+    git(
+        &checkout,
+        &["config", "remote.origin.url", "https://github.com/o/r.git"],
+    );
+    link_private_file(parent, &checkout);
+    let item = "KEN-5686";
+    let request = launch_request(item, &checkout);
+    let report = world.launch(&request);
+    assert!(report["lane"]["checkout_common"].is_null());
+    world.probe_in(&checkout, item, 1);
+    let pane = report["lane"]["launch"]["pane"].as_str().unwrap();
+    let closed = tmux(&world.server.socket, &["kill-pane", "-t", pane]);
+    assert!(closed.status.success(), "{}", stderr(&closed));
+    git(
+        parent,
+        &["submodule", "deinit", "-q", "--force", "--", "sub"],
+    );
+    assert!(checkout.is_dir() && !checkout.join(".git").exists());
+    let mut before = world.runner.fleet();
+    before["lanes"][0]["status"] = json!("stopped");
+    world.runner.write_fleet(&before);
+    let panes = world.server.panes();
+
+    let refusal = world.runner.op_fleet(&request);
+    let after = world.runner.fleet();
+    assert_eq!(
+        after["intents"].as_array().unwrap().len(),
+        before["intents"].as_array().unwrap().len(),
+        "deinitialized submodule relaunch persisted an extra intent"
+    );
+    assert_eq!(after, before);
+    assert_eq!(
+        refused_by(&refusal),
+        "checkout-registration",
+        "{}",
+        stderr(&refusal)
+    );
+    assert_eq!(world.server.panes(), panes);
+    assert!(!checkout.join("tmp/lane-mail").exists());
 }
 
 /// A Pi lane starts past Pi's "Trust project folder?", which Pi asks before

@@ -5128,6 +5128,34 @@ mod tests {
         }
     }
 
+    fn launch_in(settings: &Settings, item: &str) -> LaunchLane {
+        LaunchLane {
+            mail_root: settings.roots.project.display().to_string(),
+            ..launch_fields(item)
+        }
+    }
+
+    /// Apply a launch through the fixture's controller, with a fresh stamp.
+    fn run_registered_launch(
+        path: &Path,
+        mut request: Request,
+        settings: &Settings,
+    ) -> Result<super::super::Applied> {
+        let Request::LaunchLane(ref mut launch) = request else {
+            panic!("expected a launch request");
+        };
+        launch.mail_root = settings.roots.project.display().to_string();
+        let stamp = Env {
+            nonce: super::super::testing::NONCES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ..env()
+        };
+        let host = Host {
+            accounts: Some(settings),
+            ..host()
+        };
+        apply_on(path, &request, &stamp, LOCK, &host)
+    }
+
     /// The fleet fixture with its lanes replaced by `lanes`, each a lane
     /// record document, and no intent standing.
     fn fleet_with(path: &Path, lanes: &[Value]) {
@@ -5327,16 +5355,20 @@ mod tests {
     fn a_wall_close_keeps_its_preparing_slot_across_launch_supersession() {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
+        let settings = admission::registered_fixture_settings(dir.path());
         fleet_with(&path, &[]);
         let launch_on = |account: &str, exclude_account: Option<String>| {
             Request::LaunchLane(Box::new(LaunchLane {
                 account: Some(account.to_owned()),
                 exclude_account,
                 effort: Some("high".to_owned()),
-                ..launch_fields("KEN-W")
+                ..launch_in(&settings, "KEN-W")
             }))
         };
-        let host = kernel(1);
+        let host = Host {
+            accounts: Some(&settings),
+            ..kernel(1)
+        };
         let nonce = std::cell::Cell::new(10);
         let apply = |request: &Request| {
             let env = Env {
@@ -5402,6 +5434,7 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = fleet_file(dir.path());
+            let settings = admission::registered_fixture_settings(dir.path());
             let account = dir.path().to_str().unwrap();
             let session = env().now_secs - 60;
             let refresh = if renewed { session + 1 } else { session - 1 };
@@ -5415,7 +5448,10 @@ mod tests {
             predecessor["account"] = json!(account);
             predecessor["session_since"] = json!(clock::iso_utc(session));
             fleet_with(&path, &[predecessor]);
-            let host = kernel(1);
+            let host = Host {
+                accounts: Some(&settings),
+                ..kernel(1)
+            };
             let close: Request = serde_json::from_value(json!({
                 "op": "close-owned-resources",
                 "item": "KEN-W",
@@ -5438,7 +5474,7 @@ mod tests {
                     model: Some("gpt-6.2-sol".to_owned()),
                     effort: Some("medium".to_owned()),
                     exclude_account,
-                    ..launch_fields("KEN-W")
+                    ..launch_in(&settings, "KEN-W")
                 }))
             };
             assert_eq!(
@@ -5470,6 +5506,7 @@ mod tests {
         for inherited in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let path = fleet_file(dir.path());
+            let settings = admission::registered_fixture_settings(dir.path());
             let identity = Identity {
                 pid: 6000,
                 start: "ticks:6000".into(),
@@ -5485,6 +5522,7 @@ mod tests {
             fleet_with(&path, &[predecessor]);
             let live = std::cell::Cell::new(true);
             let host = Host {
+                accounts: Some(&settings),
                 still_runs: &|id| {
                     if live.get() {
                         Reading::Live(id.clone())
@@ -5553,7 +5591,7 @@ mod tests {
                 account: Some("/new".to_owned()),
                 exclude_account: Some("/old".to_owned()),
                 effort: Some("high".to_owned()),
-                ..launch_fields("KEN-W")
+                ..launch_in(&settings, "KEN-W")
             }));
             assert!(matches!(
                 apply(&replacement, after_expiry).unwrap().report,
@@ -5664,12 +5702,17 @@ mod tests {
         assert!(!r.released_now, "the repeat is a no-op");
         // A relaunch takes the slot itself and drops the hold it replaces.
         apply_on(&path, &reserve, &at(until_secs - 600), LOCK, &kernel(1)).unwrap();
+        let settings = admission::registered_fixture_settings(dir.path());
+        let host = Host {
+            accounts: Some(&settings),
+            ..kernel(1)
+        };
         apply_on(
             &path,
-            &launch("KEN-R"),
+            &Request::LaunchLane(Box::new(launch_in(&settings, "KEN-R"))),
             &at(until_secs - 600),
             LOCK,
-            &kernel(1),
+            &host,
         )
         .unwrap();
         let after = lane_doc(&path, "KEN-R");
@@ -5723,7 +5766,13 @@ mod tests {
             "refusals write nothing"
         );
         wake.end();
-        let Report::LaunchLane(l) = apply_on(&path, &launch("KEN-W"), &env(), LOCK, &kernel(1))
+        let settings = admission::registered_fixture_settings(dir.path());
+        let host = Host {
+            accounts: Some(&settings),
+            ..kernel(1)
+        };
+        let request = Request::LaunchLane(Box::new(launch_in(&settings, "KEN-W")));
+        let Report::LaunchLane(l) = apply_on(&path, &request, &env(), LOCK, &host)
             .unwrap()
             .report
         else {
@@ -5745,6 +5794,7 @@ mod tests {
     fn a_wall_relaunch_refuses_the_spent_account() {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
+        let settings = admission::registered_fixture_settings(dir.path());
         let accounts = dir.path().join("accounts");
         fs::create_dir_all(accounts.join("a1")).unwrap();
         fs::create_dir_all(accounts.join("a2")).unwrap();
@@ -5764,10 +5814,14 @@ mod tests {
             fleet_fixture().replacen("\"status\": \"done\"", "\"status\": \"stopped\"", 1),
         )
         .unwrap();
-        let err = run(&path, &relaunch(&accounts.join("link"))).unwrap_err();
+        let err =
+            run_registered_launch(&path, relaunch(&accounts.join("link")), &settings).unwrap_err();
         assert_eq!(err.key(), "account-spent");
         assert!(fleet(&path).intents.is_empty());
-        let Report::LaunchLane(l) = run(&path, &relaunch(&accounts.join("a2"))).unwrap().report
+        let Report::LaunchLane(l) =
+            run_registered_launch(&path, relaunch(&accounts.join("a2")), &settings)
+                .unwrap()
+                .report
         else {
             panic!()
         };
@@ -5796,6 +5850,7 @@ mod tests {
     fn a_relaunch_keeps_unwritten_fields_and_its_confirmation_writes_the_whole_selection() {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
+        let settings = admission::registered_fixture_settings(dir.path());
         let text = fleet_fixture()
             .replacen("\"status\": \"done\"", "\"status\": \"stopped\"", 1)
             .replacen("\"kind\": \"local\"", "\"kind\": \"claude-cloud\"", 1)
@@ -5814,7 +5869,7 @@ mod tests {
         fs::write(&path, &text).unwrap();
         let before = lane_doc(&path, "KEN-4437");
         assert!(before.contains_key("prepare") && before.contains_key("desktop"));
-        let id = intend(&path, &launch("KEN-4437"));
+        let id = intent_id(&run_registered_launch(&path, launch("KEN-4437"), &settings).unwrap());
         let after = lane_doc(&path, "KEN-4437");
         let view = lane(&path, "KEN-4437");
         assert_eq!(view.status, LaneStatus::Preparing);
@@ -5834,7 +5889,7 @@ mod tests {
             Some("codex"),
             "the record's until the launch confirms"
         );
-        assert_eq!(view.mail_root.as_deref(), Some("/w/KEN-4437"));
+        assert_eq!(view.mail_root.as_deref(), settings.roots.project.to_str());
         assert_eq!(view.running_at, None);
         assert_eq!(view.launch, None);
         assert_eq!(view.extra["tier"], Value::from("small"));
@@ -5867,7 +5922,8 @@ mod tests {
         assert_eq!(keys(&doc), expected, "nulled keys keep their place");
         // A request that supplies a field writes it, at `running` too.
         fs::write(&path, &text).unwrap();
-        let id = intend(&path, &launch_full("KEN-4437"));
+        let id =
+            intent_id(&run_registered_launch(&path, launch_full("KEN-4437"), &settings).unwrap());
         let view = lane(&path, "KEN-4437");
         assert_eq!(view.account.as_deref(), Some("/home/u/.codex-lanes/c2"));
         assert_eq!(view.model.as_deref(), Some("gpt-5.5-codex"));
@@ -5886,7 +5942,8 @@ mod tests {
         // A relaunch that fails leaves the record's harness, account and
         // model as they were: no session of the requested ones ran.
         fs::write(&path, &text).unwrap();
-        let id = intend(&path, &launch_full("KEN-4437"));
+        let id =
+            intent_id(&run_registered_launch(&path, launch_full("KEN-4437"), &settings).unwrap());
         run(&path, &outcome(&id, Outcome::Failed)).unwrap();
         let view = lane(&path, "KEN-4437");
         assert_eq!(view.status, LaneStatus::Stopped);
@@ -5939,6 +5996,7 @@ mod tests {
     fn a_relaunch_of_a_parked_lane_unparks_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
+        let settings = admission::registered_fixture_settings(dir.path());
         let text = fleet_fixture()
             .replacen("\"status\": \"done\"", "\"status\": \"parked\"", 1)
             .replacen(
@@ -5947,7 +6005,7 @@ mod tests {
                 1,
             );
         fs::write(&path, &text).unwrap();
-        run(&path, &launch("KEN-4437")).unwrap();
+        run_registered_launch(&path, launch("KEN-4437"), &settings).unwrap();
         let after = lane_doc(&path, "KEN-4437");
         assert!(!after.contains_key("parked"));
         assert_eq!(
@@ -5964,7 +6022,7 @@ mod tests {
             1,
         );
         fs::write(&path, &asked).unwrap();
-        run(&path, &launch("KEN-4437")).unwrap();
+        run_registered_launch(&path, launch("KEN-4437"), &settings).unwrap();
         let after = lane_doc(&path, "KEN-4437");
         assert!(!after.contains_key("parked"));
         assert!(!after.contains_key("pending_pr"), "{after:?}");
@@ -6793,6 +6851,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let path = fleet_file(&root);
+        let settings = admission::registered_fixture_settings(&root);
         let item = "KEN-8201";
         let mut record = record(item, "running", None);
         record["tracker"] = json!("linear");
@@ -6867,7 +6926,7 @@ mod tests {
         let stopped = fleet.to_string();
         fs::write(&path, &stopped).unwrap();
         fs::write(brief_path, brief.replace("owner-answer", "other-answer")).unwrap();
-        let refused = run(&path, &request).unwrap_err();
+        let refused = run_registered_launch(&path, request, &settings).unwrap_err();
         assert!(
             matches!(
                 &refused,
@@ -6879,7 +6938,11 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), stopped);
 
         fs::write(brief_path, brief).unwrap();
-        let Report::LaunchLane(launched) = run(&path, &request).unwrap().report else {
+        let request: Request = serde_json::from_str(&launch).unwrap();
+        let Report::LaunchLane(launched) = run_registered_launch(&path, request, &settings)
+            .unwrap()
+            .report
+        else {
             panic!("expected the locked launch to accept the composed brief");
         };
         assert_eq!(launched.lane.status, LaneStatus::Preparing);
@@ -6941,9 +7004,8 @@ mod tests {
         for (harness, model, effort, word, ended, recovered_on, permission) in rows {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
-            let checkout = root.join("w");
-            fs::create_dir(&checkout).unwrap();
-            let mail_root = checkout.display().to_string();
+            let settings = admission::registered_fixture_settings(&root);
+            let mail_root = root.display().to_string();
             let path = fleet_file(&root);
             let mut rec = record("KEN-8201", "stopped", None);
             rec["harness"] = json!("codex");
@@ -6966,7 +7028,7 @@ mod tests {
                 mail_root: mail_root.clone(),
                 ..launch_fields("KEN-8201")
             }));
-            let id = intend(&path, &moved);
+            let id = intent_id(&run_registered_launch(&path, moved, &settings).unwrap());
             run(&path, &outcome(&id, ended)).unwrap();
             let running = lane(&path, "KEN-8201");
             assert_eq!(
@@ -6997,7 +7059,10 @@ mod tests {
                 serde_json::from_str(&fs::read_to_string(&launch).unwrap()).unwrap();
             assert!(recovery.get("kvm").is_none());
             let recovery: Request = serde_json::from_value(recovery).unwrap();
-            let Report::LaunchLane(l) = run(&path, &recovery).unwrap().report else {
+            let Report::LaunchLane(l) = run_registered_launch(&path, recovery, &settings)
+                .unwrap()
+                .report
+            else {
                 panic!("{harness} {ended:?}")
             };
             assert_eq!(l.lane.status, LaneStatus::Preparing, "{harness} {ended:?}");

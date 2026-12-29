@@ -392,7 +392,7 @@ fn a_moved_launch_or_session_starts_no_recovery() {
 #[test]
 fn an_unpreparable_record_is_refused_before_anything_stops() {
     type Plant = fn(&mut Value, &Path, &Path);
-    let rows: [(&str, Plant, Settings, &str, &str, bool); 10] = [
+    let rows: [(&str, Plant, Settings, &str, &str, bool); 11] = [
         (
             "no model",
             |lane, _, _| {
@@ -443,7 +443,7 @@ fn an_unpreparable_record_is_refused_before_anything_stops() {
             &[],
             "model-recovery-unprepared",
             "checkout-unrecorded",
-            true,
+            false,
         ),
         (
             "checkout gone",
@@ -451,7 +451,25 @@ fn an_unpreparable_record_is_refused_before_anything_stops() {
             &[],
             "model-recovery-unprepared",
             "checkout-unavailable",
-            true,
+            false,
+        ),
+        (
+            "unanchored separate Git directory",
+            |lane, root, _| {
+                let store = root.join("separate-git");
+                let work = root.join("separate-work");
+                let out = program("git")
+                    .args(["init", "-q", "--separate-git-dir"])
+                    .args([&store, &work])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{}", stderr(&out));
+                lane["mail_root"] = json!(work);
+            },
+            &[],
+            "checkout-registration",
+            "admin-not-registered",
+            false,
         ),
         // The job's record path is a directory, so the launcher cannot
         // write it and starts nothing.

@@ -868,7 +868,8 @@ pub fn relaunch_exit_path(marker: &Path) -> PathBuf {
     PathBuf::from(format!("{}.exit", marker.display()))
 }
 
-/// The relaunch runs in its checkout and publishes its status, account
+/// The relaunch runs in its controller's checkout for a local lane and
+/// publishes its status, account
 /// move and runtime replies together, so a later pass can settle it
 /// without interpreting an earlier attempt's output in the shared log.
 /// The mailbox halt check already requires jq before starting recovery.
@@ -3369,6 +3370,24 @@ pub fn relaunch_outcomes(
     release: &dyn Fn(crate::ops::ReleaseLane) -> Result<(), String>,
     halted: &dyn Fn(&crate::state::Lane) -> Result<bool, crate::mailbox::Refusal>,
 ) -> Produced {
+    relaunch_outcomes_from_controller(dir, fleet, prepare, now, baseline, release, halted, None)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    clippy::too_many_arguments,
+    reason = "the watch consumes its receipt in place and passes the same controller folder to a continued local recovery"
+)]
+fn relaunch_outcomes_from_controller(
+    dir: &Path,
+    fleet: &FleetState,
+    prepare: Duration,
+    now: u64,
+    baseline: &Baseline,
+    release: &dyn Fn(crate::ops::ReleaseLane) -> Result<(), String>,
+    halted: &dyn Fn(&crate::state::Lane) -> Result<bool, crate::mailbox::Refusal>,
+    controller: Option<&Path>,
+) -> Produced {
     let mut out = Produced::default();
     let markers = match relaunch_markers(dir) {
         Ok(markers) => markers,
@@ -3449,7 +3468,8 @@ pub fn relaunch_outcomes(
                         continue;
                     }
                 }
-                let (Some(destination), Some(continuation)) = (destination, continuation) else {
+                let (Some(destination), Some(mut continuation)) = (destination, continuation)
+                else {
                     unreachable!("continuation requires a versioned close receipt");
                 };
                 if dir.file_name().and_then(|name| name.to_str())
@@ -3462,6 +3482,11 @@ pub fn relaunch_outcomes(
                         "relaunch-fleet-mismatch".to_owned(),
                     );
                     continue;
+                }
+                if let Some(controller) =
+                    controller.filter(|_| super::hosted::host_of(lane) == "local")
+                {
+                    continuation.cwd = controller.to_path_buf();
                 }
                 match continue_relaunch(&fields, &marker, &destination, continuation, now) {
                     Ok(started) => {
@@ -4240,7 +4265,7 @@ fn body<'a>(ctx: Observation) -> ReadBody<'a> {
         // verdict.
         absorb(
             &mut produced,
-            relaunch_outcomes(
+            relaunch_outcomes_from_controller(
                 &fleet_watch_state_dir(&ctx.settings.claim_store, &ctx.path),
                 &fleet,
                 watch.prepare,
@@ -4257,6 +4282,7 @@ fn body<'a>(ctx: Observation) -> ReadBody<'a> {
                     Err(error) => Err(error.to_string()),
                 },
                 &halted,
+                Some(&ctx.settings.roots.project),
             ),
         );
         let watched = ctx.slot.read().is_some_and(|j| match j.verdict {
@@ -4329,6 +4355,7 @@ fn body<'a>(ctx: Observation) -> ReadBody<'a> {
                     .as_ref()
                     .map(|(server, pane)| (server, pane.as_str())),
                 reads,
+                &ctx.settings,
             );
             absorb(&mut produced, lanes);
         }
