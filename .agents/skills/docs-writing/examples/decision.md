@@ -24,6 +24,18 @@ The file `docs/decisions/<ID>-one-dismiss-pattern.md`, with its INDEX row append
 
 ---
 
+## After partial supersession
+
+The later decision takes over backdrop clicks for dialogs with unsaved edits. The earlier record updates these two fields.
+
+```markdown
+**Status**: Active (dialog backdrop clicks with unsaved edits → D013)
+
+**Decision**: Every sheet, dialog and toast closes through `dismiss()` in `ui/lib/dismiss.ts` for Escape, the close control and any permitted backdrop click. [D013](D013-dialog-backdrop-with-unsaved-edits.md) owns whether a backdrop click may close a dialog with unsaved edits.
+```
+
+The INDEX status is `Active (dialog backdrop clicks with unsaved edits → D013)`.
+
 ## Not this
 
 ```markdown

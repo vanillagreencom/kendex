@@ -51,6 +51,18 @@ Keep the boundaries in the architecture doc:
 
 Inspect `shell/plugins/manifest.schema.json` before cutting the sandbox sentence. The declaration owns the allowed value; user setup belongs in the plugin README. Inspect the unload implementation before cutting the wait and socket order. A local reason the code cannot show goes in a comment there. Delete the function sequence after those checks. Moving the whole paragraph to a reference would keep the implementation account.
 
+### When a check changes
+
+**Before**
+
+> Never let one plugin import another. On 2026-09-24, `scripts/check-plugin-boundary.py` refused static and dynamic imports between plugins in LUM-419.
+
+**After**
+
+> Never let one plugin import another. `scripts/check-plugin-boundary.py` still refuses static imports between plugins. Dynamic imports between plugins have no automated check.
+
+Keep the earlier check result, its date and its task ID on the work item.
+
 ### Operating sequence
 
 > To test a local plugin, run `plugins validate`, start the shell with `--plugin-dir`, then run `plugins reload` after each edit. The manager scans manifests, resolves hosts and starts each service.
