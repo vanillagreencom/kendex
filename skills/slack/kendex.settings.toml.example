@@ -55,10 +55,10 @@ SLACK_THREAD_DAYS = "7"
 # "~/.fleet/jarvis-session-live". While it is younger than SLACK_JARVIS_SESSION_MAX_AGE the
 # relay holds its mailbox posts and `slack listen --status` shows
 # held-by=jarvis; owner messages in the channel still reach the overseer.
-# Replies to messages the owner typed in the channel still post in their threads,
-# a notice that names a /report directive as a new message, and a notice that
-# names a forwarded directive under its root.
-# README.md says what posts on resume. Empty means no hold.
+# Replies to owner messages still post in their threads. A notice answering
+# /report posts as a new message. Forwarded notices follow the exceptions in
+# README.md § Steering contract. For resume, see
+# schemas/journal.md § The Jarvis session hold. Empty means no hold.
 SLACK_JARVIS_SESSION_FILE = ""
 
 # Seconds after its last touch that SLACK_JARVIS_SESSION_FILE still holds the relay.

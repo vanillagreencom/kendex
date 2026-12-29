@@ -336,8 +336,9 @@ for poll in retry restart; do
                                               (.text | contains("The dentist booked Tuesday."))])' <<<"$POST")" \
     '0|[[null,true,true]]' "the late answer posts once with its quoted request on $poll"
 done
-assert_eq "$(jq -r --arg id "$LATE_ID" 'select(.t == "out" and .id == $id and .state == "resolved") | .thread' "$(sk_journal "$ROOT")")" \
-  "$(jq -r '.[0].ts' <<<"$POST")" 'the late notice id owns the Slack post'
+assert_eq "$(jq -r --arg id "$LATE_ID" 'select(.t == "out" and .id == $id and .state == "resolved") |
+  [.thread, (.parent.excerpt | contains("Book the dentist"))] | @json' "$(sk_journal "$ROOT")")" \
+  "[$(jq -c '.[0].ts' <<<"$POST"),true]" 'the late notice id owns the Slack post and its quoted request context'
 
 FORWARD_ASK="$(sk_lm "$ROOT" ask --item overseer --to owner --ref "$FWD_QUIET" --options yes,no --recommend no --effect none --file "$(sk_text forwarded-ask 'Choose a test plan?')")"
 sk_poll "$ROOT"
@@ -375,5 +376,76 @@ sk_lm "$ROOT" notice --item overseer --to owner --ref "$FWD_QUIET" --progress --
 sk_poll "$ROOT"
 assert_eq "$RC|$(sk_state "[.messages.${CH}[] | select(.text == \"Use the existing thread.\") | .thread_ts] | @json")" \
   "0|[\"$LEGACY_TS\"]" 'a recent notice posts in the forward thread already in the journal'
+
+# --- an attachment following a quiet forwarded notice ---
+ROOT="$(sk_new_root forward-progress-file)"
+sk_bind "$ROOT"
+CH="$(sk_channel "$ROOT")"
+sk_poll "$ROOT"
+TOUCH="$ROOT/tmp/jarvis-session-live"
+touch "$TOUCH"
+HOLD="SLACK_JARVIS_SESSION_FILE=$TOUCH"
+KEY_P="$(forward_key 10)"
+FWD_PARENT="$(forward_directive forward-progress-file "$KEY_P" "Prepare a file for this request.
+
+$(forward_line "$KEY_P" physical null "$(date -u +%Y-%m-%dT%H:%M:%SZ)")")"
+PROGRESS="$(sk_lm "$ROOT" notice --item overseer --to owner --ref "$FWD_PARENT" --progress --file "$(sk_text forward-file-progress 'Preparing the file.')")"
+sk_poll "$ROOT" "$HOLD"
+assert_eq "$RC|$(sk_state "[(.messages.${CH} // [])[] | select(.user == \"UBOT\")] | length")" \
+  '0|0' 'the forwarded progress stays quiet before the file is ready'
+REPORT="$ROOT/tmp/progress-reports/follow-up.md"
+mkdir -p "$(dirname "$REPORT")"
+printf 'Follow-up report bytes.\n' >"$REPORT"
+FINAL="$(sk_lm "$ROOT" notice --item overseer --to owner --ref "$(field "$PROGRESS" id)" --attach "$REPORT" --file "$(sk_text forward-file-final 'The file is ready.')")"
+for poll in first restart; do
+  sk_poll "$ROOT" "$HOLD"
+  assert_eq "$RC|$(sk_state "[(.messages.${CH} // [])[] | select(.user == \"UBOT\") |
+    [.thread_ts, (.text | contains(\"> Prepare a file for this request.\")), (.text | contains(\"The file is ready.\")), [.files[]?.title]]] | @json")" \
+    '0|[[null,true,true,["follow-up.md"]]]' "the quiet predecessor's final notice posts one request, answer and file on $poll"
+done
+assert_eq "$(jq -cs --arg id "$(field "$FINAL" id)" 'map(select(.t == "out" and .id == $id and .state == "file")) | length' "$(sk_journal "$ROOT")")" \
+  '1' 'only the final notice owns the file delivery'
+
+KEY_NESTED="$(forward_key 11)"
+FWD_NESTED="$(forward_directive forward-progress-late "$KEY_NESTED" "Find the older record.
+
+$(forward_line "$KEY_NESTED")")"
+NESTED_PROGRESS="$(sk_lm "$ROOT" notice --item overseer --to owner --ref "$FWD_NESTED" --progress --file "$(sk_text forward-late-progress-parent 'Checking the older record.')")"
+sk_lm "$ROOT" notice --item overseer --to owner --ref "$(field "$NESTED_PROGRESS" id)" --file "$(sk_text forward-late-final-child 'The older record is ready.')" >/dev/null
+for poll in first restart; do
+  sk_poll "$ROOT" "$HOLD"
+  assert_eq "$RC|$(sk_state "[(.messages.${CH} // [])[] | select(.user == \"UBOT\" and .files == null) |
+    [.thread_ts, (.text | contains(\"> Find the older record.\")), (.text | contains(\"The older record is ready.\"))]] | @json")" \
+    '0|[[null,true,true]]' "the late final notice alone posts with its forwarded request on $poll"
+done
+
+# --- the quote yields room to a long answer ---
+LONG_REQUEST="$(python3 -c 'print("Read the long answer. " + "Extra request context. " * 45)')"
+while IFS='|' read -r size continued; do
+  ROOT="$(sk_new_root "forward-long-$size")"
+  sk_bind "$ROOT"
+  CH="$(sk_channel "$ROOT")"
+  sk_poll "$ROOT"
+  KEY_LONG="$(forward_key "$size")"
+  FWD_LONG="$(forward_directive "forward-long-$size" "$KEY_LONG" "$LONG_REQUEST
+
+$(forward_line "$KEY_LONG")")"
+  LONG_ANSWER="$(python3 -c 'import sys; size = int(sys.argv[1]); print("The answer begins. " + ("answer " * (size // 7 + 1))[:size] + " The answer ends.")' "$size")"
+  sk_lm "$ROOT" notice --item overseer --to owner --ref "$FWD_LONG" --file "$(sk_text "forward-long-answer-$size" "$LONG_ANSWER")" >/dev/null
+  for poll in first restart; do
+    sk_poll "$ROOT"
+    POSTS="$(sk_state "[(.messages.${CH} // [])[] | select(.user == \"UBOT\")]")"
+    assert_eq "$RC|$(jq -c --arg answer "$LONG_ANSWER" --argjson continued "$continued" '
+      .[0].ts as $root |
+      [(map(select(.thread_ts == null)) | length),
+       all(.[] | select(.thread_ts != null); .thread_ts == $root),
+       (map(.text | sub("^Part [0-9]+/[0-9]+\\n\\n"; "")) | join("") | contains($answer)),
+       (length > 1), ($continued or (.[0].text | contains("> Read the long answer.")))]' <<<"$POSTS")" \
+      "0|[1,true,true,$continued,true]" "the answer with a $size-character payload has one channel root on $poll"
+  done
+done <<'ROWS'
+11700|false
+12200|true
+ROWS
 
 sk_summary

@@ -78,11 +78,9 @@ While SLACK_JARVIS_SESSION_FILE is younger than SLACK_JARVIS_SESSION_MAX_AGE a J
 answers the overseer, and the relay holds mailbox posts except replies to
 messages the owner typed in the channel, which still post in their threads,
 a notice whose --ref names a /report directive, which posts as a new
-message, and a notice whose --ref names a directive a satellite forwarded,
-which posts under a root that quotes the request. The orch watch's report
-notice carries no --ref, so it is an ordinary owner notice under the hold,
-and the watch sends none during
-ORCH_REPORT_QUIET_HOURS.
+message, and forwarded notices allowed by the Slack steering contract.
+The orch watch's report notice takes the ordinary hold route. The watch
+sends none during ORCH_REPORT_QUIET_HOURS.
 Reading the channel goes on. A reload that renames the file keeps the
 replaced one: the hold stands while either is fresh, and the replaced file
 is dropped once the new one is fresh or the replaced one stale. An emptied
@@ -91,9 +89,10 @@ absent the relay resumes. The Jarvis session's watch writes, as one bare integer
 in tmp/lane-mail/overseer/to-overseer.seen, the mailbox line count its passes
 read once the session has drained the batch that carried them. A resume
 skips notices and asks, including closed asks, on lines at or below that count, with no post and
-no mention, and journals their ids; later ones post, and so does a reply to
-a Slack-origin or forwarded directive at any line. A missing or unreadable
-seen file skips nothing. The count is clamped to the lines listed. Held answers
+no mention, and journals their ids. Later ones and replies eligible during
+the hold still post. Quiet forwarded notices stay out of the resume's
+skipped ids. A missing or unreadable seen file skips nothing. The count is
+clamped to the lines listed. Held answers
 still post; closure records update thread state independently of post age.
 `slack post --mention` checks the root's OS hold lock, including a renamed
 file's hold. Its current presence file also holds a post between polls.
@@ -243,12 +242,11 @@ JARVIS_ANSWER_KEY = "jarvis-answer-"
 FORWARD_NOTICE_DELAY_SECONDS = 10 * 60
 # A forwarded owner directive: a satellite Jarvis's `jarvis-session forward`
 # sends the request under this delivery key, its text ending in one
-# provenance line of these fields in this order. The relay reads this shape,
-# the key, the request time, the words string, and the framing line with its
-# decoded request-text, to show them; it validates no citation and applies
-# no word rule, which are the satellite's `forward` and the main session's to
-# judge. A forward sent with no confirmation turn reads method `none`, its
-# confirmation fields `null`.
+# provenance line of these fields in this order. The request time decides
+# when the answer needs Slack. The framing supplies the quoted request.
+# Confirmation fields identify the provenance format. The satellite's
+# `forward` and the main session judge the citation and the words.
+# A forward sent without confirmation uses method `none` and null fields.
 FORWARD_KEY = re.compile(r"forward-[0-9a-f]{64}")
 FORWARD_LINE = re.compile(
     r"forwarded-request: satellite=(?P<satellite>\S+) request-ref=(?P<request_ref>\S+)"
@@ -611,8 +609,11 @@ def forwarded(envelope: Dict) -> Optional[Dict[str, str]]:
     return dict(satellite=line["satellite"], request=request, asked_at=asked_at)
 
 
-def forward_answer(citation: Dict[str, str], text: str) -> str:
-    quoted = "\n".join(f"> {line}" if line else ">" for line in citation["request"].splitlines())
+def forward_answer(citation: Dict[str, str], text: str, quote_limit: Optional[int] = None) -> str:
+    request = citation["request"]
+    if quote_limit is not None:
+        request = request[:max(0, quote_limit - 1)].rstrip() + "…"
+    quoted = "\n".join(f"> {line}" if line else ">" for line in request.splitlines())
     return (f"Forwarded from {citation['satellite']}, {local_time(citation['asked_at'])}"
             f"\n\n{quoted}\n\n{text}")
 
@@ -1486,6 +1487,13 @@ class RootRelay:
                        and (row["line"] is None or row["line"] > seen)
                        and at_epoch(str(row["at"])) >= horizon and not self.started_before(row)
                        for row in events.headers("ref", env_id))
+
+        def quiet_forward(row, citation, at):
+            return (notice_uses_thread(row) and state.post_thread(str(row["ref"])) is None
+                    and not row.get("attach")
+                    and (row.get("progress") is True
+                         or at - at_epoch(citation["asked_at"]) <= FORWARD_NOTICE_DELAY_SECONDS))
+
         for envelope in events.headers():
             env_id = str(envelope["id"])
             presentation = envelope.get("presentation") or {}
@@ -1577,15 +1585,19 @@ class RootRelay:
             citation = forwarded(reference) if owner and kind == "notice" else None
             previous_notice = events.get(ref, owner_notice) if owner and kind == "notice" and ref else None
             notice_parent = previous_notice is not None or envelope.get("re_owner_notice") is True
+            if (previous_notice is not None and notice_uses_thread(envelope)
+                    and ref not in state.carried and ref not in state.progress):
+                # A quiet predecessor cannot supply the thread its follow-up would wait for.
+                predecessor = forwarded(events.get(previous_notice.get("ref")) or {})
+                if predecessor is not None and quiet_forward(previous_notice, predecessor,
+                                                             at_epoch(str(previous_notice["at"]))):
+                    citation = predecessor
             reply = owner and kind == "notice" and bool(
                 citation is not None or reference.get("thread_ts") or delivery_id.startswith(COMMAND_KEY)
                 or re.fullmatch(r"[CDG][A-Z0-9]+:[0-9]+\.[0-9]+", delivery_id))
             # The satellite reads its answer from the mailbox. Keep ordinary
             # forwarded notices out of Slack and the resume's read skips.
-            if (citation is not None and notice_uses_thread(envelope)
-                    and state.post_thread(str(ref)) is None and not envelope.get("attach")
-                    and (envelope.get("progress") is True
-                         or at - at_epoch(citation["asked_at"]) <= FORWARD_NOTICE_DELAY_SECONDS)):
+            if citation is not None and quiet_forward(envelope, citation, at):
                 route = "skip"
             elif (owner and kind in ("notice", "ask") and not reply
                     and envelope["line"] is not None and envelope["line"] <= seen and not parent_needed):
@@ -1717,7 +1729,8 @@ class RootRelay:
     def _send(self, envelope: Dict, kind: str, text: Union[str, List[Union[str, Verbatim]]], thread_ts: Optional[str],
               attach: str = "", admission: Optional[Callable[[], bool]] = None,
               notice_followup: bool = False, presentation: bool = False,
-              ask_post: Optional[Tuple[Dict, str]] = None, conversation_link: str = "") -> Optional[str]:
+              ask_post: Optional[Tuple[Dict, str]] = None, conversation_link: str = "",
+              forward_citation: Optional[Dict[str, str]] = None) -> Optional[str]:
         """The one outbound rule: the text and any attached file pass the
         secret-value check, a refusal there journaled refused and printed;
         then an in-flight line is synced before the file is uploaded with
@@ -1732,6 +1745,13 @@ class RootRelay:
         try:
             written, text, body_arg = self.outbound_body(envelope, kind, text, attach, ask_post, conversation_link)
             data = checked_file(attach, f"id={env_id} file={attach}") if attach else None
+            if forward_citation is not None and not attach and len(text) > MARKDOWN_LIMIT:
+                # The full body has passed the secret check. Give the quote's
+                # space to the answer before the ordinary continuation path runs.
+                excess = len(text) - MARKDOWN_LIMIT
+                quote_limit = len(forward_citation["request"]) - excess
+                shortened = forward_answer(forward_citation, envelope.get("text", ""), quote_limit)
+                written, text, body_arg = self.outbound_body(envelope, kind, shortened)
             parts = [text] if attach else continuations(text)
             digest = hashlib.sha256(json.dumps([thread_ts, parts], ensure_ascii=False).encode()).hexdigest()
             progress = self.state.progress.get(env_id)
@@ -2155,12 +2175,13 @@ class RootRelay:
         """Resolve the reference's thread only when the notice uses it."""
         thread_ts = None
         followup = False
+        citation = None
         text = envelope.get("text", "")
         if notice_uses_thread(envelope):
             ref = envelope["ref"]
             thread_ts = self.state.post_thread(str(ref))
             if thread_ts is None and record and "citation" in record:
-                text = forward_answer(record["citation"], text)
+                citation = record["citation"]
             followup = record is not None and "notice_parent" in record
             if followup and thread_ts is None:
                 parent = record["notice_parent"]
@@ -2172,15 +2193,17 @@ class RootRelay:
         attach = str(envelope.get("attach") or "")
         replacement = envelope.get("owner_followup") == "replacement"
         kind = "replacement-notice" if replacement else "notice"
-        landed = self._send(envelope, kind, text, thread_ts, attach,
-                            notice_followup=followup or bool(envelope.get("owner_followup")), presentation=replacement)
+        body = forward_answer(citation, text) if citation is not None else text
+        landed = self._send(envelope, kind, body, thread_ts, attach,
+                            notice_followup=followup or bool(envelope.get("owner_followup")), presentation=replacement,
+                            forward_citation=citation)
         if landed is None:
             return
         if attach:
             self._out(envelope, "notice", "file", file=landed)
         else:
             fields = {} if thread_ts else {"parent": self.parent_of(
-                {"ts": landed, "text": text}, "bot", str(envelope["id"]))}
+                {"ts": landed, "text": body}, "bot", str(envelope["id"]))}
             self._out(envelope, "notice", "resolved", thread=thread_ts or landed, **fields)
 
     def post_answer(self, envelope: Dict, ask: Dict) -> None:
