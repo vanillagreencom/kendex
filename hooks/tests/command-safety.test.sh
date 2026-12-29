@@ -2801,6 +2801,14 @@ printf '[env]\nCOMMAND_SAFETY_DENY_PATTERN = "BLOCK_THIS"\n' >"$repo/kendex.sett
 check 2 "printf '%s' 'BLOCK_THIS'" 'matching quoted text is refused'
 check 0 'git status' 'a command outside the policy passes'
 assert_first - 'a command it allows says nothing at all'
+mkdir -p "$repo/.git/worktrees"
+AGENT_RUNTIME_CONFINED=1 check 0 'git worktree add --detach tmp/control HEAD' 'registration: a writable worktrees directory allows add'
+if [ "$(id -u)" -ne 0 ]; then
+  chmod u-w "$repo/.git/worktrees"
+  AGENT_RUNTIME_CONFINED=1 check 2 'git worktree add --detach tmp/control HEAD' 'registration: a read-only worktrees directory refuses add'
+  assert_first 'command-safety: refused=worktree-registration-read-only' 'registration: the refusal names the boundary'
+  chmod u+w "$repo/.git/worktrees"
+fi
 
 # Every state of the policy the hook can find, each its own value under the
 # settings key, so a reader tells a broken pattern from an absent one.

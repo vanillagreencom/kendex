@@ -370,9 +370,9 @@ impl Readers<'static> {
 }
 
 /// The relaunch the wall route starts: the walled lane's close and its
-/// `launch-lane` with its destination credentials, run detached in the launch's
-/// checkout with its session, its output at `log`, its exit status landing
-/// beside `marker`.
+/// `launch-lane` with its destination credentials, run detached with its
+/// session. Local jobs run from the controller's checkout. Output goes to
+/// `log` and the exit status lands beside `marker`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Relaunch {
     pub item: String,
@@ -1592,14 +1592,40 @@ fn settings_lapses(lanes: &[Lane]) -> Vec<Event> {
 /// host whose capability line could not be read is the pass's failure once,
 /// and its lanes are left unjudged this pass.
 pub fn observe(pass: &Pass) -> Produced {
-    observe_with_runner(pass, None, &hosted::PassReads::default())
+    observe_pass(pass, None, &hosted::PassReads::default(), None)
 }
 
+/// The shipped watch supplies the controller settings. Fixture passes can
+/// use the injected readers and job launcher through [`observe`].
 pub(super) fn observe_with_runner(
     pass: &Pass,
     runner: Option<(&TmuxEndpoint, &str)>,
     reads: &hosted::PassReads,
+    controller: &Settings,
 ) -> Produced {
+    observe_pass(pass, runner, reads, Some(controller))
+}
+
+struct RecoveryPass<'pass, 'reads> {
+    pass: &'pass Pass<'reads>,
+    controller: Option<&'pass Settings>,
+}
+
+impl<'reads> std::ops::Deref for RecoveryPass<'_, 'reads> {
+    type Target = Pass<'reads>;
+
+    fn deref(&self) -> &Self::Target {
+        self.pass
+    }
+}
+
+fn observe_pass(
+    pass: &Pass,
+    runner: Option<(&TmuxEndpoint, &str)>,
+    reads: &hosted::PassReads,
+    controller: Option<&Settings>,
+) -> Produced {
+    let recovery = RecoveryPass { pass, controller };
     let mut out = Produced::default();
     out.events.extend(settings_lapses(&pass.fleet.lanes));
     let cap = pass.settings.tail_lines as usize;
@@ -1721,7 +1747,7 @@ pub(super) fn observe_with_runner(
             hosted_exits.push(obs);
             continue;
         }
-        let reading = observe_one(&obs, pass, &hosts, cap, &mut out);
+        let reading = observe_one(&obs, &recovery, &hosts, cap, &mut out);
         walls.push(WallObservation {
             item: obs.lane.item.clone(),
             window: obs.lane.window.clone().unwrap_or_default(),
@@ -1775,7 +1801,7 @@ pub(super) fn observe_with_runner(
         walls.push(WallObservation {
             item: obs.lane.item.clone(),
             window: obs.lane.window.clone().unwrap_or_default(),
-            reading: observe_one(&obs, pass, &hosts, cap, &mut out),
+            reading: observe_one(&obs, &recovery, &hosts, cap, &mut out),
         });
     }
     wall_pauses(&walls, pass, &mut out);
@@ -2047,7 +2073,7 @@ fn handoffs(pass: &Pass, hosts: &Hosts, unread: &mut BTreeMap<String, String>, o
 /// wall transition is told of it.
 fn observe_one(
     obs: &Observed,
-    pass: &Pass,
+    pass: &RecoveryPass,
     hosts: &Hosts,
     cap: usize,
     out: &mut Produced,
@@ -2539,7 +2565,7 @@ fn continue_lane(
     cause: &str,
     key: &str,
     wakes: &crate::ops::wake::WakeRecord,
-    pass: &Pass,
+    pass: &RecoveryPass,
     out: &mut Produced,
 ) {
     let lane = &obs.name;
@@ -2677,7 +2703,7 @@ fn continue_lane(
 /// `second-death` once and relaunches nothing. A hosted lane's exit is its
 /// provider's close's ([`hosted::close_finished`]). A refusal is said
 /// under the `lane-exited` or `window-gone` line.
-fn restart_exited(obs: &Observed, pass: &Pass, out: &mut Produced) {
+fn restart_exited(obs: &Observed, pass: &RecoveryPass, out: &mut Produced) {
     if pass.route.relaunch != WallRelaunch::Auto
         || hosted::host_of(obs.lane) != "local"
         || !matches!(
@@ -2753,11 +2779,15 @@ fn restart_exited(obs: &Observed, pass: &Pass, out: &mut Produced) {
             return refused(out, &format!("action-unexpected action={action:?}"));
         }
     }
-    let Some(cwd) = obs
-        .lane
-        .mail_root
-        .as_deref()
-        .and_then(|root| std::fs::canonicalize(root).ok())
+    let Some(cwd) = pass
+        .controller
+        .map(|settings| settings.roots.project.clone())
+        .or_else(|| {
+            obs.lane
+                .mail_root
+                .as_deref()
+                .and_then(|root| std::fs::canonicalize(root).ok())
+        })
     else {
         return refused(out, "checkout-unavailable");
     };
@@ -2793,7 +2823,7 @@ fn move_provider(
     obs: &Observed,
     harness: Harness,
     to: &Destination,
-    pass: &Pass,
+    pass: &RecoveryPass,
     note: &str,
 ) -> Result<(), String> {
     let spent = obs.lane.account.clone().unwrap_or_else(|| "-".to_owned());
@@ -2939,7 +2969,7 @@ fn wall(
     banner: &str,
     source: WallSource,
     slice: &str,
-    pass: &Pass,
+    pass: &RecoveryPass,
     cap: usize,
     out: &mut Produced,
 ) -> (LaneState, WallReading) {
@@ -3428,7 +3458,7 @@ fn route(
     obs: &Observed,
     kind: WallKind,
     reset: bool,
-    pass: &Pass,
+    pass: &RecoveryPass,
     notes: &mut Vec<String>,
 ) -> Routed {
     let lane = &obs.name;
@@ -3839,9 +3869,14 @@ fn relaunch_request(
     leaves: Leaves,
     ground: RecoveryReason,
     exclude: Option<&str>,
-    pass: &Pass,
+    pass: &RecoveryPass,
 ) -> Result<Recovery, String> {
     pass.effect_fleet().require_recovery_fleet(lane)?;
+    let local_controller = pass.controller.filter(|_| hosted::host_of(lane) == "local");
+    if let Some(settings) = local_controller {
+        crate::effects::relaunch::check_local_registration(settings, lane)
+            .map_err(|error| error.to_string())?;
+    }
     let mut moved = lane.clone();
     moved.model.clone_from(&to.model);
     moved.effort.clone_from(&to.effort);
@@ -3877,7 +3912,7 @@ fn relaunch_request(
         pass.fleet_path,
     )?;
     Ok(Recovery {
-        cwd,
+        cwd: local_controller.map_or(cwd, |settings| settings.roots.project.clone()),
         session: pass.session.map(str::to_owned).unwrap_or_default(),
         args: relaunch_args(pass, Some(&close), &launch),
     })
@@ -4009,7 +4044,7 @@ fn start_recovery(
     Ok(())
 }
 
-/// The relaunch's parts before the marker: the checkout, the session and
+/// The relaunch's parts before the marker: the job's directory, the session and
 /// the runtime's own argv.
 pub(crate) struct Recovery {
     pub(crate) cwd: PathBuf,
@@ -4088,16 +4123,7 @@ pub(crate) fn compose_relaunch(
     {
         return Err("class-unrecorded".to_owned());
     }
-    let cwd = lane
-        .extra
-        .get("checkout")
-        .and_then(Value::as_str)
-        .or(lane.mail_root.as_deref())
-        .unwrap_or("")
-        .trim();
-    if cwd.is_empty() {
-        return Err("checkout-unrecorded".to_owned());
-    }
+    let cwd = relaunch_checkout(lane).ok_or_else(|| "checkout-unrecorded".to_owned())?;
     let host = lane.host.as_deref().unwrap_or("local");
     if !(host == "local" || host == CLOUD_KIND || host.starts_with('/')) {
         return Err("provider-relative".to_owned());
@@ -4169,6 +4195,17 @@ pub(crate) fn compose_relaunch(
         close,
         launch: file,
     })
+}
+
+/// The recorded worker checkout put in the relaunch request.
+pub(crate) fn relaunch_checkout(lane: &Lane) -> Option<&Path> {
+    lane.extra
+        .get("checkout")
+        .and_then(Value::as_str)
+        .or(lane.mail_root.as_deref())
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(Path::new)
 }
 
 /// `start-stalled`: a lane `running_at` for `start_stall` seconds with no
@@ -4827,7 +4864,7 @@ fn lane_facts(pass: &Pass, item: &str, held: &[Value; 3]) -> Facts {
             Ok(_) => return Facts::Judged,
             Err(e) => return unsettled(&e),
         }
-        return recover(pass, item, id, &identity, &entry);
+        return recover(pass, item, id, &identity);
     }
     Facts::Judged
 }
@@ -4905,13 +4942,13 @@ fn rewrite_fleet(
 const RECOVERY_BOUND: Duration = Duration::from_secs(120);
 
 /// The fleet's `recover-lane-model` for the switch the pass recorded,
-/// through the runtime's entry from the lane's checkout, so its settings,
-/// its relaunch and its job are the ones the lane's own checkout names.
+/// through the runtime's entry in the controller's checkout. The fleet's
+/// lane record still names the worker checkout for the replacement.
 #[allow(
     clippy::disallowed_methods,
     reason = "the lane pass's one start of a model recovery, the runtime's entry through the one runner"
 )]
-fn recover(pass: &Pass, item: &str, session: &str, identity: &Value, entry: &Value) -> Facts {
+fn recover(pass: &Pass, item: &str, session: &str, identity: &Value) -> Facts {
     let request = json!({
         "op": "recover-lane-model",
         "item": item,
@@ -4920,11 +4957,6 @@ fn recover(pass: &Pass, item: &str, session: &str, identity: &Value, entry: &Val
     })
     .to_string();
     let dir = pass.state_dir.display().to_string();
-    let cwd = entry
-        .get("mail_root")
-        .and_then(Value::as_str)
-        .filter(|root| !root.is_empty())
-        .map(Path::new);
     let ran = agent_runtime::host::run_tagged_in(
         "lanes",
         hosted::ORCH_RUNTIME,
@@ -4938,7 +4970,10 @@ fn recover(pass: &Pass, item: &str, session: &str, identity: &Value, entry: &Val
             "--request-json",
             &request,
         ],
-        agent_runtime::host::Place { cwd, env: &[] },
+        agent_runtime::host::Place {
+            cwd: Some(pass.hosted.project),
+            env: &[],
+        },
         RECOVERY_BOUND,
     );
     let unsettled = |cause: String| {
@@ -6097,6 +6132,116 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the recovery fixture owns two native Git checkouts"
+    )]
+    fn local_wall_recovery_checks_the_registration_before_composing_requests() {
+        let route = WallRoute {
+            relaunch: WallRelaunch::Auto,
+            walk: &|_, _| unreachable!(),
+            preference: None,
+            host: Ok(None),
+            halted: &|_| Ok(false),
+            exited: &|_| unreachable!(),
+            start: &|_| unreachable!(),
+        };
+        route_passes(&route, Baseline::default(), &[1_800_000_000], |pass| {
+            let root = pass.state_dir;
+            let git = |args: &[&str]| {
+                let command = std::process::Command::new("git")
+                    .current_dir(root)
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_COMMON_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env_remove("GIT_INDEX_FILE")
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    command.status.success(),
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&command.stderr)
+                );
+            };
+            git(&["init", "-q"]);
+            git(&["config", "gc.auto", "0"]);
+            git(&["config", "maintenance.auto", "false"]);
+            git(&[
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "initial",
+                "--allow-empty",
+            ]);
+            git(&["worktree", "add", "-qb", "worker", "worker"]);
+            git(&["init", "-q", "--separate-git-dir", "store", "separate"]);
+            let controller = settings::load(
+                &agent_runtime::settings::Roots {
+                    project: root.to_path_buf(),
+                    common: root.to_path_buf(),
+                },
+                &[],
+                &settings::Flags {
+                    state_dir: Some(root.to_path_buf()),
+                    private_env: false,
+                },
+            )
+            .unwrap();
+            let path = agent_runtime::record::fleet_path(root);
+            let pass = Pass {
+                fleet_path: &path,
+                ..*pass
+            };
+            let pass = RecoveryPass {
+                pass: &pass,
+                controller: Some(&controller),
+            };
+            let to = Destination {
+                harness: Harness::Claude,
+                model: Some("opus".to_owned()),
+                effort: None,
+                account: "/b".to_owned(),
+            };
+            let mut lane = walled_lane();
+            lane.class = Some(state::ModelClass::Standard);
+            lane.class_reason = Some("fixture".to_owned());
+            let recover = |lane: &Lane| {
+                relaunch_request(
+                    lane,
+                    Harness::Claude,
+                    &to,
+                    Leaves::Account,
+                    RecoveryReason::UsageLimit,
+                    None,
+                    &pass,
+                )
+            };
+
+            lane.mail_root = Some(root.join("separate").display().to_string());
+            let Err(cause) = recover(&lane) else {
+                panic!("unanchored wall recovery composed a request")
+            };
+            assert!(cause.contains("checkout-registration"), "{cause}");
+            for suffix in ["md", "json", "close.json"] {
+                assert!(!root.join(format!("wall-relaunch-KEN-1.{suffix}")).exists());
+            }
+
+            let worker = root.join("worker");
+            lane.mail_root = Some(worker.display().to_string());
+            let recovery = recover(&lane).unwrap();
+            assert_eq!(recovery.cwd, root);
+            let request: Value =
+                serde_json::from_str(&std::fs::read_to_string(&recovery.args[3]).unwrap()).unwrap();
+            assert_eq!(request["mail_root"], json!(worker));
+            Produced::default()
+        });
+    }
+
     fn observed<'a>(lane: &'a Lane, message: &str) -> Observed<'a> {
         Observed {
             lane,
@@ -6182,7 +6327,16 @@ mod tests {
             };
             route_passes(&wall_route, Baseline::default(), &[1_800_000_000], |pass| {
                 let mut notes = Vec::new();
-                let routed = route(&obs, WallKind::Usage, false, pass, &mut notes);
+                let routed = route(
+                    &obs,
+                    WallKind::Usage,
+                    false,
+                    &RecoveryPass {
+                        pass,
+                        controller: None,
+                    },
+                    &mut notes,
+                );
                 assert!(matches!(routed, Routed::Left), "{case}");
                 assert_eq!(notes, want, "{case}");
                 Produced::default()
@@ -6412,7 +6566,10 @@ mod tests {
                     "",
                     WallSource::Rows,
                     message,
-                    pass,
+                    &RecoveryPass {
+                        pass,
+                        controller: None,
+                    },
                     20,
                     &mut out,
                 );
@@ -6913,7 +7070,16 @@ mod tests {
                 server: None,
             };
             let mut out = Produced::default();
-            observe_one(&obs, &pass, &hosts, 20, &mut out);
+            observe_one(
+                &obs,
+                &RecoveryPass {
+                    pass: &pass,
+                    controller: None,
+                },
+                &hosts,
+                20,
+                &mut out,
+            );
             assert_eq!(out.failed, None, "pass {n}");
             told += out
                 .events

@@ -85,6 +85,10 @@ Assignment effects outside the push check's scope include:
 
 - Exports inside a compound command that runs as a pipeline stage.
 
+## Worktree registration
+
+In a confined lane the hook refuses a standalone literal `git worktree add` where it can resolve the repository and its `worktrees` directory is read-only. The refusal names the worktree skill's scratch clone route. Unresolved command forms leave the decision to the filesystem.
+
 ## Git history policy
 
 Set `COMMAND_SAFETY_HISTORY_POLICY = "no-lazy-fetch"` under `[env]` in `kendex.settings.toml` to select the native Git fence. An absent value or `off` preserves ordinary history reads. Selection uses the same settings loader as the project pattern. The hook does not detect partial clones or change clone, promisor, fetch or update configuration. The selected policy applies within the Git-project settings boundary, including full clones.

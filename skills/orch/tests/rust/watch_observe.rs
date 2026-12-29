@@ -21,7 +21,7 @@ use agent_runtime::controller::TransferCause;
 use agent_runtime::record::{self, Locking};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_runtime::accounts::Roster;
 use agent_runtime::accounts::walk::{Chosen, WalkAnswer, WalkRequest, Walked};
@@ -6406,15 +6406,34 @@ const NATIVE: &str = "native-1";
 /// holds its item record, with the runtime's entry its recovery's job runs
 /// held until `release` exists (bounded at 30 seconds), so the job runs
 /// nothing of a real close or launch.
-fn switched_root(dir: &Path, release: &Path) -> PathBuf {
+fn switched_root(dir: &Path, release: &Path, controller: Option<&Path>) -> PathBuf {
     let root = dir.join("root-KEN-1");
-    std::fs::create_dir_all(&root).unwrap();
-    let init = program("git")
-        .args(["init", "-q"])
-        .arg(&root)
-        .output()
-        .unwrap();
-    assert!(init.status.success(), "git init: {}", stderr(&init));
+    if let Some(controller) = controller {
+        let seed = program("git")
+            .current_dir(controller)
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-qm",
+                "initial",
+                "--allow-empty",
+            ])
+            .output()
+            .unwrap();
+        assert!(seed.status.success(), "git commit: {}", stderr(&seed));
+        let add = program("git")
+            .current_dir(controller)
+            .args(["worktree", "add", "-qb", "worker"])
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert!(add.status.success(), "git worktree add: {}", stderr(&add));
+    } else {
+        git_checkout(&root);
+    }
     // The row removes the root, so no background writer may race it.
     for (key, value) in [("gc.auto", "0"), ("maintenance.auto", "false")] {
         let out = program("git")
@@ -6425,12 +6444,15 @@ fn switched_root(dir: &Path, release: &Path) -> PathBuf {
             .unwrap();
         assert!(out.status.success(), "{}", stderr(&out));
     }
-    let scripts = root.join(".agents/skills/orch/scripts");
+    let scripts = controller
+        .unwrap_or(&root)
+        .join(".agents/skills/orch/scripts");
     std::fs::create_dir_all(&scripts).unwrap();
     write_executable(
         &scripts.join("orch-runtime"),
         format!(
-            "#!/bin/sh\ni=0\nwhile [ ! -e '{}' ] && [ \"$i\" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" > '{}'\ni=0\nwhile [ ! -e '{}' ] && [ \"$i\" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done\n",
+            release.with_extension("cwd").display(),
             release.display()
         ),
     );
@@ -6523,14 +6545,15 @@ fn a_switch_kept_on_a_lanes_item_record_is_recovered_once_by_the_lane_pass() {
         let server = Server::start(dir.path(), "fleet");
         let fleet = Fleet::new(&server);
         let release = dir.path().join("entry-release");
-        let root = switched_root(dir.path(), &release);
+        let controller = fleet.runner.state_dir();
+        let root = switched_root(dir.path(), &release, Some(controller));
         let lane = switched_lane(&server, &root);
         fleet.set_lanes(vec![lane.clone()]);
         let mut record = fleet.runner.fleet();
         record["fleet_log"] = log;
         fleet.runner.write_fleet(&record);
         std::fs::write(
-            support::item_record(&root.join("tmp"), SWITCHED),
+            support::item_record(&controller.join("tmp"), SWITCHED),
             kept_switch(&lane, NATIVE, "opus").to_string(),
         )
         .unwrap();
@@ -6561,6 +6584,21 @@ fn a_switch_kept_on_a_lanes_item_record_is_recovered_once_by_the_lane_pass() {
         assert_eq!(switched_rows(&after), 1, "{case}: {after}");
         assert_eq!(first.failed.as_deref(), said, "{case}");
         assert_eq!(job.exists(), said.is_none(), "{case}: the job");
+        if said.is_none() {
+            let cwd = release.with_extension("cwd");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cwd.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the recovery job did not enter its controller"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(
+                std::fs::read_to_string(cwd).unwrap().trim_end(),
+                controller.to_str().unwrap()
+            );
+        }
         let second = driver.pass(&state);
         std::fs::write(&release, "").unwrap();
         assert_eq!(second.failed, None, "{case}: said again");
@@ -6584,7 +6622,7 @@ fn an_item_records_fact_of_a_wrong_session_form_or_an_unheld_model_changes_nothi
         let server = Server::start(dir.path(), "fleet");
         let fleet = Fleet::new(&server);
         let release = dir.path().join("entry-release");
-        let root = switched_root(dir.path(), &release);
+        let root = switched_root(dir.path(), &release, None);
         let lane = switched_lane(&server, &root);
         fleet.set_lanes(vec![lane.clone()]);
         let record = match fact {
@@ -6637,7 +6675,7 @@ fn a_cleared_start_and_a_first_turn_end_kept_on_an_item_record_are_applied_by_th
         let server = Server::start(dir.path(), "fleet");
         let fleet = Fleet::new(&server);
         let release = dir.path().join("entry-release");
-        let root = switched_root(dir.path(), &release);
+        let root = switched_root(dir.path(), &release, None);
         let mut lane = switched_lane(&server, &root);
         lane["model_check"] = json!({
             "outcome": "switched", "session_id": NATIVE, "recovery_started": true,
@@ -12863,7 +12901,7 @@ fn an_exited_lane_is_relaunched_from_its_record() {
         &server,
         &pane,
         Some(&gone_harness()),
-        &dir,
+        fleet.runner.state_dir(),
     ));
     record.as_object_mut().unwrap().remove("account");
     record["session_id"] = json!("0f6e2c1a-7d1b-4a0e-9f3c-2b5d8e1f4a6c");
@@ -12996,7 +13034,7 @@ fn an_exited_lane_held_by_a_halt_is_restarted_once_the_halt_lifts() {
             &server,
             &pane,
             Some(&identity),
-            &dir,
+            fleet.runner.state_dir(),
         ));
         record.as_object_mut().unwrap().remove("account");
         record["session_id"] = json!("0f6e2c1a-7d1b-4a0e-9f3c-2b5d8e1f4a6c");

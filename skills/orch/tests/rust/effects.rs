@@ -6316,6 +6316,25 @@ fn add_fixture_worktree(repo: &Path, wt: &Path) {
     link_private_file(repo, wt);
 }
 
+fn use_native_relative_registration(repo: &Path, wt: &Path) {
+    let repaired = program("git")
+        .args([
+            "worktree",
+            "repair",
+            "--relative-paths",
+            wt.to_str().unwrap(),
+        ])
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    // Older Git keeps the valid absolute registration.
+    if repaired.status.code() != Some(129) {
+        assert!(repaired.status.success(), "{}", stderr(&repaired));
+        let gitfile = std::fs::read_to_string(wt.join(".git")).unwrap();
+        assert!(gitfile.starts_with("gitdir: ../"), "{gitfile}");
+    }
+}
+
 /// A repository under `dir` with one linked worktree on branch `lane` as
 /// the shipped cloud launcher makes a `claude-cloud` lane's
 /// (it runs `worktree create <id> --no-checkout`), set up as
@@ -6524,11 +6543,11 @@ fn assert_released(report: &Value, wt: &Path) {
 /// commits that base holds, and keeps one whose commits it lacks.
 #[test]
 fn a_direct_landing_close_consumes_only_a_base_contained_rebase_map() {
-    for (unlanded, archived, configured) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
+    for (unlanded, archived, configured, relative) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, false, true, true),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
@@ -6560,6 +6579,9 @@ fn a_direct_landing_close_consumes_only_a_base_contained_rebase_map() {
         git(&repo, &["remote", "set-url", "origin", github_origin]);
         git(&repo, &["config", "gc.auto", "0"]);
         git(&repo, &["config", "maintenance.auto", "false"]);
+        if relative {
+            use_native_relative_registration(&repo, &wt);
+        }
         git(&repo, &["push", "-q", "origin", "main"]);
         git(&repo, &["checkout", "-qb", "develop"]);
         let bin = dir.path().join("bin");
@@ -7690,7 +7712,7 @@ fn close_cleans_a_view_in_a_connected_main_checkout() {
         let bound_common = if separate_git {
             json!(common)
         } else {
-            Value::Null
+            json!(checkout.join(".git"))
         };
         assert_eq!(
             opened["intent"]["launch_checkout"],
@@ -7839,11 +7861,7 @@ fn close_retained_view_from_previous_worktree(prior_view: PriorView, legacy: boo
             .iter()
             .find(|attempt| attempt["id"] == launch_id)
             .expect("the newly admitted launch is recorded in the fleet");
-        let common = if second == repo {
-            Value::Null
-        } else {
-            json!(repo.join(".git"))
-        };
+        let common = json!(repo.join(".git"));
         assert_eq!(
             persisted["launch_checkout"],
             json!({"root": second, "common": common})
@@ -8433,19 +8451,17 @@ fn restat(wt: &Path) {
 /// the operator, so they take their git folders from the overseer's own
 /// checkout and run no program a lane named: a `.git` leading outside that
 /// checkout's `worktrees/` and a worktree configuration holding any key but
-/// the worktree package's own keep the worktree, each with its word, and a
-/// rewritten `commondir` or a planted hook is not read, and the worktree
-/// package's removal runs from that checkout. Each row's lane write names a
+/// the worktree package's own keep the worktree, as does a rewritten admin
+/// `commondir`. A planted hook stays unread while the worktree package
+/// removes the checkout. Each row's lane write names a
 /// program that writes a marker under the row's temporary root; no marker
 /// may stand after the close.
 #[test]
 fn a_close_runs_no_program_a_lane_planted_in_its_git_folders() {
     type Plant = fn(&Path, &Path, &Path);
-    /// The worktree's end: kept with the close's own word, kept with the
-    /// package's keyed refusal, or released.
+    /// The worktree's end: kept with the close's own word or released.
     enum End {
         Kept(&'static str),
-        Refused(&'static str),
         Released,
     }
     // (name, the lane's write, the worktree's end)
@@ -8472,10 +8488,7 @@ fn a_close_runs_no_program_a_lane_planted_in_its_git_folders() {
                 std::fs::write(repo.join(".git/worktrees/wt/commondir"), commondir).unwrap();
                 restat(wt);
             },
-            // The close's pinned reads find the tree clean and merged; the
-            // package, run from the overseer's checkout, finds no worktree
-            // registered there through the rewritten admin folder.
-            End::Refused("worktree-path-unregistered: "),
+            End::Kept("git-dir-foreign"),
         ),
         (
             "a worktree configuration under extensions.worktreeConfig",
@@ -8531,10 +8544,6 @@ fn a_close_runs_no_program_a_lane_planted_in_its_git_folders() {
         let kept = report["lane"]["kept"].as_str();
         match end {
             End::Kept(word) => assert_eq!(kept, Some(word), "{name}: {report}"),
-            End::Refused(line) => assert!(
-                kept.is_some_and(|k| k.starts_with("refused:status=1 ") && k.contains(line)),
-                "{name}: {report}"
-            ),
             End::Released => assert_eq!(kept, None, "{name}: {report}"),
         }
         assert_eq!(
@@ -9653,9 +9662,7 @@ fn cloud_relaunch(item: &str, runner: &Runner, wt: &Path) -> Value {
     lanes.push(stopped);
     fleet["lanes"] = Value::Array(lanes);
     runner.write_fleet(&fleet);
-    let mut request = launch_request(item, wt);
-    request["account"] = json!(runner.state_dir().display().to_string());
-    request
+    launch_request(item, wt)
 }
 
 /// Whether `wt` is a checkout: no tracked file missing from disk and no
@@ -9741,6 +9748,119 @@ fn a_cloud_lanes_local_relaunch_opens_its_window_in_the_reused_checkout() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn confined_reuse_can_run_the_controllers_installed_worktree_under_private_tmp() {
+    confined_reuse_with_installed_worktree(false, "refused\n", "setup-skills=hidden");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn confined_reuse_keeps_the_installed_worktrees_existing_writable_parent_grant() {
+    confined_reuse_with_installed_worktree(true, "writable\n", "setup-skills=visible");
+}
+
+#[cfg(target_os = "linux")]
+fn confined_reuse_with_installed_worktree(
+    grant_install_parent: bool,
+    setup_access: &str,
+    harness_access: &str,
+) {
+    let world = Confined::new();
+    let repo = fleet_repository(&world.runner);
+    let install_root = tempfile::tempdir_in("/tmp").unwrap();
+    let skills = install_root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(".agents/skills");
+    std::fs::create_dir_all(&skills).unwrap();
+    let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.agents/skills");
+    for package in ["worktree", "github", "commit-guards"] {
+        let copied = program("cp")
+            .arg("-a")
+            .arg(catalog.join(package))
+            .arg(&skills)
+            .output()
+            .unwrap();
+        assert!(copied.status.success(), "{}", stderr(&copied));
+    }
+    let worktree = skills.join("worktree/scripts/worktree");
+    let write_probe = skills.join("setup-write-probe");
+    // The actual package sources its installed help library before it
+    // parses the setup command. Record whether that process can write.
+    let help = worktree.parent().unwrap().join("lib/help.sh");
+    let text = std::fs::read_to_string(&help).unwrap();
+    std::fs::write(
+        help,
+        format!(
+            "{text}\nif ( : > {} ) 2>/dev/null; then echo writable; else echo refused; fi > tmp/setup-skills-access\n",
+            agent_runtime::launch::shell_quote(write_probe.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    let private = repo.join(".env.local");
+    let text = std::fs::read_to_string(&private).unwrap();
+    std::fs::write(private, format!("{text}\nWORKTREE_SYMLINKS=.env.local\n")).unwrap();
+    write_executable(
+        &world.runner.tools.as_ref().unwrap().join("gh"),
+        confined_gh(&format!(
+            "{GH_REPO_VIEW}if [ \"$1 $2\" = 'pr list' ]; then exit 0; fi\n"
+        )),
+    );
+    world.probe_env(
+        "PROBE_RUN",
+        &format!(
+            "if test -e {}; then echo setup-skills=visible; else echo setup-skills=hidden; fi",
+            agent_runtime::launch::shell_quote(worktree.to_str().unwrap())
+        ),
+    );
+    let item = "KEN-2135";
+    let wt = world.dir.path().join("lane");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--no-checkout",
+            wt.to_str().unwrap(),
+            "-b",
+            "ken-2135",
+        ],
+    );
+    git(&wt, &["read-tree", "HEAD"]);
+    git(
+        &wt,
+        &[
+            "config",
+            "--worktree",
+            "kendex-worktree.checkoutMode",
+            "claim",
+        ],
+    );
+    link_private_file(&repo, &wt);
+    let request = cloud_relaunch(item, &world.runner, &wt);
+    let mut settings = vec![("WORKTREE_CLI", worktree.to_str().unwrap())];
+    if grant_install_parent {
+        settings.push(("ORCH_LANE_WRITABLE", install_root.path().to_str().unwrap()));
+    }
+    let report = effect_report(&world.runner.op_fleet_env(&request, &settings));
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert_eq!(
+        report["intent"]["observation"]["confinement"]["state"],
+        "confined"
+    );
+    assert!(checked_out(&wt) && wt.join("src.txt").is_file(), "{report}");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("tmp/setup-skills-access")).unwrap(),
+        setup_access
+    );
+    assert_eq!(write_probe.exists(), grant_install_parent);
+    let probe = world.probe_in(&wt, item, 1);
+    assert!(probe.lines().any(|line| line == harness_access), "{probe}");
+}
+
 /// The guarded reuse's answers, through a planted package that records
 /// each call. A claim, and a checkout the package marked when it
 /// materialized one, are asked `create ITEM --reuse --keep-on-conflict
@@ -9759,12 +9879,11 @@ fn a_cloud_lanes_local_relaunch_opens_its_window_in_the_reused_checkout() {
 /// A checkout no package marked asks the package nothing.
 #[test]
 fn a_cloud_lanes_local_relaunch_ends_on_a_refused_or_unrebased_reuse() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), "fleet");
+    let (_dir, root) = outside_tmp();
+    let server = Server::start(&root, "fleet");
     let runner = Runner::new(&server, "stub-confirm");
     runner.init_fleet();
     let repo = fleet_repository(&runner);
-    let root = std::fs::canonicalize(dir.path()).unwrap();
     // (case, item, the tree's checkout mark, the package's answer, outcome,
     // cause, whether the tree ends checked out)
     let cases = [
@@ -9851,7 +9970,8 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_or_unrebased_reuse() {
             );
         }
         link_private_file(&repo, &wt);
-        let calls = root.join(format!("{case}.calls"));
+        std::fs::create_dir_all(wt.join("tmp")).unwrap();
+        let calls = wt.join("tmp/reuse.calls");
         let cli = root.join(format!("{case}.worktree"));
         // The option probe, `create ITEM --keep-published`, which a package
         // that knows the option refuses for want of --keep-on-conflict and
@@ -21719,6 +21839,472 @@ fn a_lane_is_refused_the_main_checkout_s_per_worktree_git_configuration() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn a_confined_linked_lane_can_write_only_its_registration_and_cannot_redirect_main() {
+    let mut world = Confined::new();
+    let repo = world.runner.state_dir().to_path_buf();
+    git(&repo, &["config", "maintenance.auto", "false"]);
+    git(&repo, &["config", "gc.auto", "0"]);
+    git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+    git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    std::fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+    git(&repo, &["add", "tracked.txt"]);
+    commit(&repo, "base");
+    let wt = world.linked_worktree("ken-5686");
+    let nested = wt.join("tmp/retained-secondary");
+    std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "retained-secondary",
+            nested.to_str().unwrap(),
+        ],
+    );
+    let admin = |path: &Path| PathBuf::from(git(path, &["rev-parse", "--absolute-git-dir"]));
+    let sibling_config = admin(&nested).join("config.worktree");
+    let sentinel = b"[user]\n\tname = Sibling\n";
+    std::fs::write(&sibling_config, sentinel).unwrap();
+    let main_pointer = repo.join(".git/commondir");
+    assert!(!main_pointer.exists());
+    let nested_tip = git(&nested, &["rev-parse", "HEAD"]);
+    let reads = || {
+        [
+            git(&repo, &["status", "--porcelain", "--untracked-files=no"]),
+            git(&repo, &["worktree", "list", "--porcelain"]),
+            git(&repo, &["config", "--get", "user.email"]),
+            git(&wt, &["status", "--porcelain", "--untracked-files=no"]),
+            git(&wt, &["worktree", "list", "--porcelain"]),
+            git(&wt, &["config", "--get", "user.email"]),
+        ]
+    };
+    let before = reads();
+    // Prove protection even when an ordinary grant covers the main checkout.
+    world
+        .runner
+        .env
+        .push(("ORCH_LANE_WRITABLE".into(), repo.display().to_string()));
+    let script = world.dir.path().join("verify-registration.sh");
+    write_executable(
+        &script,
+        format!(
+            r#"#!/bin/bash
+set -euo pipefail
+export GIT_OPTIONAL_LOCKS=0
+test "$AGENT_RUNTIME_CONFINED" = 1
+if (: >> {sibling}) 2>/dev/null; then echo sibling=writable; else echo sibling=refused; fi
+if (printf '.\n' > {pointer}) 2>/dev/null; then echo commondir=writable; else echo commondir=refused; fi
+git -C {main} status --porcelain --untracked-files=no >tmp/main.status
+git -C {main} worktree list --porcelain >tmp/main.worktrees
+git -C {main} config --get user.email >tmp/main.email
+git status --porcelain --untracked-files=no >tmp/linked.status
+git worktree list --porcelain >tmp/linked.worktrees
+git config --get user.email >tmp/linked.email
+git config --worktree user.name 'Own registration'
+printf 'own=%s\n' "$(git config --worktree --get user.name)"
+printf 'nested=%s\n' "$(cat {nested}/tracked.txt)"
+if git -C {nested} -c user.name=fixture commit --allow-empty -qm nested 2>/dev/null; then
+    echo nested-commit=committed
+else
+    echo nested-commit=refused
+fi
+git -C {nested} clone -q --shared --no-checkout . "$PWD/tmp/imported"
+git -C tmp/imported checkout -q --detach {tip}
+printf 'imported=%s\n' "$(cat tmp/imported/tracked.txt)"
+test -z "$(git -C tmp/imported status --porcelain)"
+export WORKTREE_BASE_DIR="$PWD/tmp/claude-trees"
+rc=0
+printf '%s' '{{"name":"claude-control"}}' | {worktree} claude-setup >tmp/worktree-create.out 2>tmp/worktree-create.err || rc=$?
+printf 'claude-hook=%s\n' "$rc"
+cat tmp/worktree-create.err
+test ! -s tmp/worktree-create.out
+test ! -e "$WORKTREE_BASE_DIR/claude-control"
+if git show-ref --verify --quiet refs/heads/claude-control; then echo claude-branch=present; else echo claude-branch=absent; fi
+"#,
+            sibling = agent_runtime::launch::shell_quote(sibling_config.to_str().unwrap()),
+            pointer = agent_runtime::launch::shell_quote(main_pointer.to_str().unwrap()),
+            nested = agent_runtime::launch::shell_quote(nested.to_str().unwrap()),
+            main = agent_runtime::launch::shell_quote(repo.to_str().unwrap()),
+            tip = nested_tip,
+            worktree = agent_runtime::launch::shell_quote(&worktree_cli()),
+        ),
+    );
+    world.probe_env(
+        "PROBE_RUN",
+        &agent_runtime::launch::shell_quote(script.to_str().unwrap()),
+    );
+    let launch = world.launch(&launch_request("KEN-5686", &wt));
+    assert_eq!(
+        launch["intent"]["observation"]["confinement"]["state"],
+        "confined"
+    );
+    let probe = world.probe_in(&wt, "KEN-5686", 1);
+    let protected = probe
+        .lines()
+        .filter(|line| line.starts_with("sibling=") || line.starts_with("commondir="))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        protected,
+        ["sibling=refused", "commondir=refused"],
+        "{probe}"
+    );
+    for line in [
+        "own=Own registration",
+        "nested=base",
+        "nested-commit=refused",
+        "imported=base",
+        "claude-hook=1",
+        "claude-branch=absent",
+    ] {
+        assert!(probe.lines().any(|seen| seen == line), "{line}: {probe}");
+    }
+    assert!(
+        probe.contains("worktree-claude-registration-read-only:"),
+        "{probe}"
+    );
+    assert!(probe.contains("git clone --shared . tmp/NAME"), "{probe}");
+    assert_eq!(std::fs::read(&sibling_config).unwrap(), sentinel);
+    assert_eq!(std::fs::read(&main_pointer).unwrap(), b".\n");
+    assert_eq!(git(&nested, &["rev-parse", "HEAD"]), nested_tip);
+    assert_eq!(
+        before,
+        [
+            "main.status",
+            "main.worktrees",
+            "main.email",
+            "linked.status",
+            "linked.worktrees",
+            "linked.email"
+        ]
+        .map(|file| std::fs::read_to_string(wt.join("tmp").join(file))
+            .unwrap()
+            .trim_end()
+            .to_owned()),
+    );
+    assert_eq!(before, reads());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_lane_restacks_pushes_imports_a_blobless_clone_and_closes() {
+    let mut world = Confined::new();
+    let repo = world.runner.state_dir().to_path_buf();
+    let root = world.dir.path();
+    let origin = root.join("origin.git");
+    let trees = root.join("trees");
+    let gh = world.runner.tools.as_ref().unwrap();
+    let mut gh_answers = GH_REPO_VIEW.to_owned();
+    gh_answers.push_str("\nif [ \"$1 $2\" = 'pr list' ]; then exit 0; fi\n");
+    write_executable(&gh.join("gh"), confined_gh(&gh_answers));
+    for (key, value) in [
+        ("maintenance.auto", "false"),
+        ("gc.auto", "0"),
+        ("user.email", "fixture@example.invalid"),
+        ("user.name", "Fixture"),
+    ] {
+        git(&repo, &["config", key, value]);
+    }
+    git(
+        root,
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "--initial-branch=main",
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    git(&origin, &["config", "gc.auto", "0"]);
+    git(&origin, &["config", "maintenance.auto", "false"]);
+    std::fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+    git(&repo, &["add", "tracked.txt"]);
+    commit(&repo, "base");
+    git(&repo, &["branch", "-M", "main"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&repo, &["push", "-qu", "origin", "main"]);
+    git(&repo, &["remote", "set-head", "origin", "main"]);
+    let env = repo.join(".env.local");
+    let settings = std::fs::read_to_string(&env).unwrap();
+    std::fs::write(
+        &env,
+        format!("{settings}\nWORKTREE_SYMLINKS='.env.local'\nWORKTREE_DEFAULT_BRANCH='main'\n"),
+    )
+    .unwrap();
+    let exclude = repo.join(".git/info/exclude");
+    let previous = std::fs::read_to_string(&exclude).unwrap();
+    std::fs::write(&exclude, format!("{previous}\n/tmp/\n")).unwrap();
+
+    let fixture_item = "KEN-5687";
+    let cli = worktree_cli();
+    let created = program(&cli)
+        .args(["create", fixture_item])
+        .env("WORKTREE_BASE_DIR", &trees)
+        .env("PATH", tool_path(&[gh]))
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{}", stderr(&created));
+    let wt = PathBuf::from(String::from_utf8(created.stdout).unwrap().trim());
+    let branch = git(&wt, &["branch", "--show-current"]);
+    git(&wt, &["push", "-qu", "origin", "HEAD"]);
+    git(&repo, &["switch", "-qc", "base-advance"]);
+    std::fs::write(repo.join("tracked.txt"), "upstream\n").unwrap();
+    git(&repo, &["add", "tracked.txt"]);
+    commit(&repo, "upstream");
+    let advance = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["push", "-q", "origin", "base-advance"]);
+    git(&repo, &["switch", "-q", "main"]);
+    git(&repo, &["pack-refs", "--all"]);
+    let excludes_before = std::fs::read(&exclude).unwrap();
+    world.runner.env.extend([
+        ("WORKTREE_CLI".into(), cli.clone()),
+        ("WORKTREE_BASE_DIR".into(), trees.display().to_string()),
+        ("ORCH_LANE_WRITABLE".into(), origin.display().to_string()),
+    ]);
+    world.probe_env("WORKTREE_BASE_DIR", trees.to_str().unwrap());
+    world.probe_env("ORCH_RUNTIME_BINARY", binary().to_str().unwrap());
+    world.probe_env("ORCH_STATE_DIR", repo.to_str().unwrap());
+    world.probe_env("PROBE_OUT", wt.join("tmp").to_str().unwrap());
+    let script = root.join("git-workflow.sh");
+    write_executable(
+        &script,
+        format!(
+            r#"#!/bin/bash
+set -euo pipefail
+trap 'printf "failed-line=%s\n" "$LINENO" >&2' ERR
+test "$AGENT_RUNTIME_CONFINED" = 1
+export GIT_EDITOR=true
+printf 'lane\n' >tracked.txt
+git add tracked.txt
+git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm lane 2>tmp/commit.err
+test ! -s tmp/commit.err
+pre=$(git rev-parse HEAD)
+printf 'native-commit=%s\n' "$pre"
+git --git-dir={origin} update-ref refs/heads/main {advance}
+git fetch --no-auto-maintenance origin '+refs/heads/main:refs/remotes/origin/main'
+test "$(git rev-parse FETCH_HEAD)" = {advance}
+test -e "$(git rev-parse --git-path FETCH_HEAD)"
+rc=0
+{cli} create {item} --restack 2>tmp/restack.err || rc=$?
+if [ "$rc" != 1 ]; then cat tmp/restack.err >&2; exit 1; fi
+test "$(git config --worktree --get kendex-restack.pending)" = true
+test -s "$(git rev-parse --git-path rebase-merge/kendex-restack-token)"
+printf 'resolved\n' >tracked.txt
+git add tracked.txt
+{cli} restack continue {item}
+test "$(git branch --show-current)" = {branch}
+test ! -e "$(git rev-parse --git-path AUTO_MERGE)"
+test ! -e "$(git rev-parse --git-path CHERRY_PICK_HEAD)"
+rewritten=$(git rev-parse HEAD)
+test "$rewritten" != "$pre"
+map=$(git rev-parse --git-path kendex-rebase-map)
+test -s "$map"
+test "$(git reflog -1 --format=%H {branch})" = "$rewritten"
+test "$(git config --worktree --get kendex-restack.authorizedHead)" = "$rewritten"
+printf 'restack-head=%s\n' "$rewritten"
+{cli} create {item} --reuse --keep-on-conflict --keep-published
+{cli} push {item}
+test "$(git --git-dir={origin} rev-parse refs/heads/{branch})" = "$rewritten"
+git clone -q --filter=blob:none --no-checkout file://{origin} tmp/promisor
+git -C tmp/promisor checkout -q main
+blob=$(git rev-parse "$rewritten:tracked.txt")
+! git -C tmp/promisor --no-lazy-fetch cat-file -e "$blob"
+git -C tmp/promisor ls-tree -r --format='%(objecttype) %(objectname)' "$rewritten" |
+    awk '$1 == "blob" {{ print $2 }}' |
+    git -C tmp/promisor cat-file --batch-check |
+    awk '$2 != "blob" {{ print; failed=1 }} END {{ exit failed }}'
+git -C tmp/promisor --no-lazy-fetch cat-file -e "$blob"
+git clone -q --shared --no-checkout tmp/promisor tmp/scratch-control
+git -C tmp/scratch-control checkout -q --detach "$rewritten"
+test "$(cat tmp/scratch-control/tracked.txt)" = resolved
+test -z "$(git -C tmp/scratch-control status --porcelain)"
+printf 'scratch commit\n' >tmp/scratch-control/import.txt
+git -C tmp/scratch-control add import.txt
+git -C tmp/scratch-control -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm import
+import=$(git -C tmp/scratch-control rev-parse HEAD)
+git fetch ./tmp/scratch-control "$import"
+git merge --ff-only FETCH_HEAD
+test "$(cat import.txt)" = 'scratch commit'
+{cli} push {item}
+test "$(git --git-dir={origin} rev-parse refs/heads/{branch})" = "$import"
+test -z "$(git status --porcelain)"
+printf 'published=%s\n' "$import"
+"#,
+            origin = agent_runtime::launch::shell_quote(origin.to_str().unwrap()),
+            advance = advance,
+            cli = agent_runtime::launch::shell_quote(&cli),
+            item = fixture_item,
+            branch = branch,
+        ),
+    );
+    world.probe_env(
+        "PROBE_RUN",
+        &agent_runtime::launch::shell_quote(script.to_str().unwrap()),
+    );
+    world.launch(&launch_request(fixture_item, &wt));
+    let probe = world.probe_in(&wt.join("tmp"), fixture_item, 1);
+    let tip = probe
+        .lines()
+        .find_map(|line| line.strip_prefix("published="))
+        .unwrap_or_else(|| panic!("{probe}"));
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(std::fs::read(&exclude).unwrap(), excludes_before);
+    git(&origin, &["update-ref", "refs/heads/main", tip]);
+    git(&repo, &["fetch", "-q", "origin"]);
+    let tracker_reply = root.join("linear.json");
+    std::fs::write(
+        &tracker_reply,
+        json!({"issues bulk-get": {"body": {"issues": {"nodes": [
+            {"identifier": fixture_item, "state": {"type": "completed"}}
+        ]}}}})
+        .to_string(),
+    )
+    .unwrap();
+    world.runner.env.extend([
+        (
+            "OVERSEE_WATCH_TRACKER".into(),
+            fixtures()
+                .join("linear-fixture/linear.sh")
+                .display()
+                .to_string(),
+        ),
+        (
+            "LINEAR_FAKE_REPLIES".into(),
+            tracker_reply.display().to_string(),
+        ),
+        (
+            "LINEAR_FAKE_LOG".into(),
+            root.join("linear.log").display().to_string(),
+        ),
+    ]);
+    let response = world.runner.op_fleet(&json!({
+        "op": "close-lane",
+        "item": fixture_item,
+        "delivery": {"commit": {"commit": tip}},
+    }));
+    let close = reply(&response);
+    assert_eq!(
+        close["result"]["observation"]["worktree"],
+        "released",
+        "{close} {}",
+        stderr(&response)
+    );
+    assert!(!wt.exists(), "{close}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_registered_retained_local_launch_accepts_legacy_relative_git_paths() {
+    let world = Confined::new();
+    let repo = world.runner.state_dir();
+    git(repo, &["config", "gc.auto", "0"]);
+    git(repo, &["config", "maintenance.auto", "false"]);
+    let wt = world.linked_worktree("registered");
+    use_native_relative_registration(repo, &wt);
+    let mut fleet = world.runner.fleet();
+    let mut stopped = lane("KEN-2195", "stopped", &world.runner, Value::Null);
+    stopped["mail_root"] = json!(wt);
+    fleet["lanes"] = json!([stopped]);
+    world.runner.write_fleet(&fleet);
+
+    let report = world.launch(&launch_request("KEN-2195", &wt));
+    assert_eq!(report["intent"]["selection"]["relaunch"], true);
+    assert_eq!(
+        std::fs::read_to_string(repo.join(".git/lane-mail/ken-2195"))
+            .unwrap()
+            .trim_end(),
+        wt.to_str().unwrap(),
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn an_uncorroborated_retained_local_launch_leaves_no_marker_or_preparation() {
+    let world = Confined::new();
+    let repo = world.runner.state_dir();
+    git(repo, &["config", "gc.auto", "0"]);
+    git(repo, &["config", "maintenance.auto", "false"]);
+    let registered = world.linked_worktree("registered");
+    let common = repo.join(".git");
+    let separate = world.dir.path().join("separate");
+    git_checkout(&separate);
+    let forwarded = world.dir.path().join("forwarded");
+    std::fs::create_dir(&forwarded).unwrap();
+    std::fs::copy(registered.join(".git"), forwarded.join(".git")).unwrap();
+    let other = world.dir.path().join("other");
+    git_checkout(&other);
+    for (item, wt, saved, expected, sentinel) in [
+        ("KEN-2191", &separate, None, "common-mismatch", false),
+        ("KEN-2192", &forwarded, None, "registration-mismatch", true),
+        (
+            "KEN-2193",
+            &registered,
+            Some(other.join(".git")),
+            "common-mismatch",
+            true,
+        ),
+    ] {
+        let mut request = launch_request(item, wt);
+        request["refresh"] = json!(true);
+        if !wt.join(".env.local").exists() {
+            link_private_file(repo, wt);
+        }
+        let admin = PathBuf::from(git(wt, &["rev-parse", "--absolute-git-dir"]));
+        let marker = common.join("lane-mail").join(item.to_ascii_lowercase());
+        let other_marker = admin.join("lane-mail").join(item.to_ascii_lowercase());
+        let refresh = admin.join("lane-refresh");
+        if sentinel {
+            std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            std::fs::write(&marker, b"previous marker\n").unwrap();
+            std::fs::write(&refresh, b"previous refresh\n").unwrap();
+        }
+        let mut fleet = world.runner.fleet();
+        let mut stopped = lane(item, "stopped", &world.runner, Value::Null);
+        stopped["mail_root"] = json!(wt);
+        if let Some(saved) = saved {
+            stopped["checkout_common"] = json!(saved);
+        }
+        fleet["lanes"] = json!([stopped]);
+        world.runner.write_fleet(&fleet);
+        let panes = world.server.panes();
+        let mail = wt.join("tmp/lane-mail").join(item);
+        let before = [&marker, &other_marker, &refresh].map(|path| std::fs::read(path).ok());
+
+        let out = world.runner.op_fleet(&request);
+        assert_eq!(
+            [&marker, &other_marker, &refresh].map(|path| std::fs::read(path).ok()),
+            before,
+            "{item}: registration refusal must precede launch markers",
+        );
+        assert_eq!(
+            refused_by(&out),
+            "checkout-registration",
+            "{item}: {}",
+            stderr(&out)
+        );
+        assert!(
+            stderr(&out).contains(&format!("cause={expected}")),
+            "{item}: {}",
+            stderr(&out)
+        );
+        assert!(!mail.exists(), "{item}: mailbox or grants written");
+        assert_eq!(world.server.panes(), panes, "{item}");
+        assert_eq!(
+            world.runner.fleet(),
+            fleet,
+            "{item}: intent or lane changed"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
     let world = Confined::new();
     let connected = world.runner.state_dir();
@@ -21755,14 +22341,13 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
         env: world.runner.env.clone(),
         ..Runner::new(&world.server, "stub-confirm")
     };
-    let settings = [("ORCH_CONNECTED_REPOS", "o/connected")];
+    let state = runner.state_dir().to_str().unwrap();
+    let settings = [
+        ("ORCH_CONNECTED_REPOS", "o/connected"),
+        ("ORCH_STATE_DIR", state),
+    ];
     let init = runner.run_in(&executor, &["state", "init", "--fleet"], &settings);
     assert!(init.status.success(), "{}", stderr(&init));
-    let mut fleet = runner.fleet();
-    let mut stopped = lane("KEN-2196", "stopped", &runner, Value::Null);
-    stopped["mail_root"] = json!(wt);
-    fleet["lanes"] = json!([stopped]);
-    runner.write_fleet(&fleet);
 
     // The lane's private file links to the executor's, the overseer the
     // relaunch runs under.
@@ -21772,8 +22357,347 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
     request["repo"] = json!("o/connected");
     let report = effect_report(&runner.op_fleet_in(&executor, &request, &settings));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    let common = connected.join(".git").canonicalize().unwrap();
+    assert_eq!(
+        report["lane"]["checkout_common"],
+        json!(common),
+        "first launch must record the connected registration"
+    );
+    let pane = report["lane"]["launch"]["pane"].as_str().unwrap();
+    let closed = tmux(&world.server.socket, &["kill-pane", "-t", pane]);
+    assert!(closed.status.success(), "{}", stderr(&closed));
+    let mut fleet = runner.fleet();
+    fleet["lanes"][0]["status"] = json!("stopped");
+    runner.write_fleet(&fleet);
+
+    let report = effect_report(&runner.op_fleet_in(&executor, &request, &settings));
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
     assert_eq!(report["intent"]["selection"]["relaunch"], true);
+    assert_eq!(report["lane"]["checkout_common"], json!(common));
+    request["item"] = json!("KEN-2190");
+    let foreign = runner.op_fleet_in(&executor, &request, &[("ORCH_STATE_DIR", state)]);
+    assert_eq!(
+        refused_by(&foreign),
+        "overseer-foreign",
+        "{}",
+        stderr(&foreign)
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn launch_native_checkout(
+    world: &Confined,
+    controller: &Path,
+    checkout: &Path,
+    connected: Option<&Path>,
+) {
+    let runner = Runner {
+        dir: outside_tmp().0,
+        stub: world.runner.stub.clone(),
+        verify: world.runner.verify,
+        tools: world.runner.tools.clone(),
+        env: world.runner.env.clone(),
+        ..Runner::new(&world.server, "stub-confirm")
+    };
+    let mut settings = vec![("ORCH_STATE_DIR", runner.state_dir().to_str().unwrap())];
+    if let Some(common) = connected {
+        settings.push(("ORCH_CONNECTED_REPOS", "o/connected"));
+        settings.push(("ORCH_LANE_WRITABLE", common.to_str().unwrap()));
+    } else {
+        git(
+            controller,
+            &["config", "remote.origin.url", "https://github.com/o/r.git"],
+        );
+    }
+    github_skill_under(controller);
+    let init = runner.run_in(controller, &["state", "init", "--fleet"], &settings);
+    assert!(init.status.success(), "{}", stderr(&init));
+    if controller != checkout {
+        link_private_file(controller, checkout);
+    }
+
+    let common = PathBuf::from(git(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
+    let admin = PathBuf::from(git(checkout, &["rev-parse", "--absolute-git-dir"]));
+    let pointer = common.join("commondir");
+    let linked = common != admin;
+    let old_head = git(checkout, &["rev-parse", "HEAD"]);
+    let script = world.dir.path().join("check-native-git.sh");
+    let mut probe = String::from(
+        "#!/bin/bash\nset -euo pipefail\ntest \"$AGENT_RUNTIME_CONFINED\" = 1\ngit worktree list --porcelain\n",
+    );
+    let sibling_config = linked.then(|| {
+        let sibling = world.dir.path().join("native-sibling");
+        git(checkout, &["worktree", "add", "-q", "-b", "native-sibling", sibling.to_str().unwrap()]);
+        let config = PathBuf::from(git(&sibling, &["rev-parse", "--absolute-git-dir"])).join("config.worktree");
+        std::fs::write(&config, "[user]\n\tname = Sibling\n").unwrap();
+        probe.push_str(&format!(
+            "if (: >> {}) 2>/dev/null; then echo sibling=writable; else echo sibling=refused; fi\nif (: >> {}) 2>/dev/null; then echo commondir=writable; else echo commondir=refused; fi\n: > {}\necho own=writable\n",
+            agent_runtime::launch::shell_quote(config.to_str().unwrap()),
+            agent_runtime::launch::shell_quote(pointer.to_str().unwrap()),
+            agent_runtime::launch::shell_quote(admin.join("native-check").to_str().unwrap()),
+        ));
+        config
+    });
+    probe.push_str("git -c user.name=fixture -c user.email=fixture@example.invalid commit --allow-empty -qm native\nprintf 'committed=%s\\n' \"$(git rev-parse --verify HEAD)\"\n");
+    write_executable(&script, probe);
+    world.probe_env(
+        "PROBE_RUN",
+        &agent_runtime::launch::shell_quote(script.to_str().unwrap()),
+    );
+
+    let item = "KEN-5686";
+    let mut request = launch_request(item, checkout);
+    if connected.is_some() {
+        request["repo"] = json!("o/connected");
+    }
+    let report = effect_report(&runner.op_fleet_in(controller, &request, &settings));
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert!(report["lane"]["checkout_common"].is_null(), "{report}");
+    let probe = world.probe_in(checkout, item, 1);
+    let head = git(checkout, &["rev-parse", "HEAD"]);
+    assert_ne!(head, old_head, "{probe}");
+    assert!(
+        probe
+            .lines()
+            .any(|line| line == format!("committed={head}")),
+        "{probe}"
+    );
+    if let Some(config) = sibling_config {
+        for expected in ["sibling=refused", "commondir=refused", "own=writable"] {
+            assert!(probe.lines().any(|line| line == expected), "{probe}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(config).unwrap(),
+            "[user]\n\tname = Sibling\n"
+        );
+        assert_eq!(std::fs::read_to_string(&pointer).unwrap(), ".\n");
+    } else {
+        assert!(!pointer.exists());
+    }
+
+    use std::os::unix::fs::MetadataExt;
+    let pane = report["lane"]["launch"]["pane"].as_str().unwrap();
+    let pid = report["lane"]["launch"]["pid"].as_u64().unwrap() as u32;
+    let closed = tmux(&world.server.socket, &["kill-pane", "-t", pane]);
+    assert!(closed.status.success(), "{}", stderr(&closed));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while live(pid) {
+        assert!(Instant::now() < deadline, "the first harness did not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut fleet = runner.fleet();
+    fleet["lanes"][0]["status"] = json!("stopped");
+    fleet["lanes"][0]["account"] = Value::Null;
+    fleet["controller"] = json!({"server_socket": world.server.socket});
+    runner.write_fleet(&fleet);
+    let marker = orch_runtime::marker::marker_path(&common, item);
+    let original = std::fs::File::open(&marker).unwrap();
+    let panes = world.server.panes();
+    request["refresh"] = json!(true);
+    let refused = runner.op_fleet_in(controller, &request, &settings);
+    assert_eq!(
+        refused_by(&refused),
+        "checkout-registration",
+        "{}",
+        stderr(&refused)
+    );
+    let reason = stderr(&refused);
+    assert!(
+        reason.contains("launch the item as a fresh lane"),
+        "{reason}"
+    );
+    if connected.is_some() {
+        assert!(reason.contains("ORCH_LANE_WRITABLE"), "{reason}");
+    }
+    let manual = runner.run_in(
+        controller,
+        &["lane", "relaunch", "--fleet", item],
+        &settings,
+    );
+    for suffix in ["md", "json", "close.json"] {
+        let path = runner
+            .state_dir()
+            .join(format!("restart-relaunch-{item}.{suffix}"));
+        assert!(!path.exists(), "manual recovery wrote {}", path.display());
+    }
+    assert_eq!(
+        refused_by(&manual),
+        "checkout-registration",
+        "{}",
+        stderr(&manual)
+    );
+    assert_eq!(
+        std::fs::metadata(marker).unwrap().ino(),
+        original.metadata().unwrap().ino()
+    );
+    assert!(!orch_runtime::marker::refresh_path(&admin).exists());
+    assert_eq!(world.server.panes(), panes);
+    assert_eq!(runner.fleet(), fleet);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn native_checkout_first_launch_protects_a_bare_linked_store() {
+    let world = Confined::new();
+    let root = world.dir.path();
+    let seed = submodule_source(root, "native-seed");
+    let bare = root.join("native.git");
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            seed.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(&bare, &["config", "gc.auto", "0"]);
+    git(&bare, &["config", "maintenance.auto", "false"]);
+    let wt = root.join("native-linked");
+    git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "native",
+            wt.to_str().unwrap(),
+        ],
+    );
+    launch_native_checkout(&world, &wt, &wt, None);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn native_checkout_first_launch_accepts_a_separate_git_directory() {
+    let world = Confined::new();
+    let root = world.dir.path();
+    let store = root.join("native-store");
+    let wt = root.join("native-separate");
+    git(
+        root,
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            store.to_str().unwrap(),
+            wt.to_str().unwrap(),
+        ],
+    );
+    git(&wt, &["config", "gc.auto", "0"]);
+    git(&wt, &["config", "maintenance.auto", "false"]);
+    std::fs::write(wt.join("tracked.txt"), "native\n").unwrap();
+    git(&wt, &["add", "tracked.txt"]);
+    commit(&wt, "native");
+    launch_native_checkout(&world, &wt, &wt, None);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn native_checkout_first_launch_accepts_a_submodule_without_anchoring_it() {
+    let world = Confined::new();
+    let root = world.dir.path();
+    let seed = submodule_source(root, "native-sub-source");
+    let parent = root.join("native-superproject");
+    git_checkout(&parent);
+    git(&parent, &["config", "gc.auto", "0"]);
+    git(&parent, &["config", "maintenance.auto", "false"]);
+    add_submodule(&parent, &seed, "sub", None);
+    let wt = parent.join("sub");
+    git(&wt, &["config", "gc.auto", "0"]);
+    git(&wt, &["config", "maintenance.auto", "false"]);
+    launch_native_checkout(&world, &wt, &wt, None);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn native_checkout_first_launch_protects_a_connected_writable_store_without_anchoring_it() {
+    let world = Confined::new();
+    let connected = world.runner.state_dir();
+    git(connected, &["config", "gc.auto", "0"]);
+    git(connected, &["config", "maintenance.auto", "false"]);
+    git(
+        connected,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/o/connected.git",
+        ],
+    );
+    let wt = world.linked_worktree("native-connected");
+    std::fs::remove_file(wt.join(".env.local")).unwrap();
+    let executor = world.dir.path().join("native-executor");
+    git_checkout(&executor);
+    git(
+        &executor,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/o/executor.git",
+        ],
+    );
+    plant_fleet_token(&world.dir.path().join("rt"), "o/connected");
+    launch_native_checkout(&world, &executor, &wt, Some(&connected.join(".git")));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_retained_deinitialized_submodule_is_refused_before_recording_intent() {
+    let world = Confined::new();
+    let parent = world.runner.state_dir();
+    git(
+        parent,
+        &["config", "remote.origin.url", "https://github.com/o/r.git"],
+    );
+    let source = submodule_source(world.dir.path(), "deinit-source");
+    add_submodule(parent, &source, "sub", None);
+    let checkout = parent.join("sub");
+    git(
+        &checkout,
+        &["config", "remote.origin.url", "https://github.com/o/r.git"],
+    );
+    link_private_file(parent, &checkout);
+    let item = "KEN-5686";
+    let request = launch_request(item, &checkout);
+    let report = world.launch(&request);
     assert!(report["lane"]["checkout_common"].is_null());
+    world.probe_in(&checkout, item, 1);
+    let pane = report["lane"]["launch"]["pane"].as_str().unwrap();
+    let closed = tmux(&world.server.socket, &["kill-pane", "-t", pane]);
+    assert!(closed.status.success(), "{}", stderr(&closed));
+    git(
+        parent,
+        &["submodule", "deinit", "-q", "--force", "--", "sub"],
+    );
+    assert!(checkout.is_dir() && !checkout.join(".git").exists());
+    let mut before = world.runner.fleet();
+    before["lanes"][0]["status"] = json!("stopped");
+    world.runner.write_fleet(&before);
+    let panes = world.server.panes();
+
+    let refusal = world.runner.op_fleet(&request);
+    let after = world.runner.fleet();
+    assert_eq!(
+        after["intents"].as_array().unwrap().len(),
+        before["intents"].as_array().unwrap().len(),
+        "deinitialized submodule relaunch persisted an extra intent"
+    );
+    assert_eq!(after, before);
+    assert_eq!(
+        refused_by(&refusal),
+        "checkout-registration",
+        "{}",
+        stderr(&refusal)
+    );
+    assert_eq!(world.server.panes(), panes);
+    assert!(!checkout.join("tmp/lane-mail").exists());
 }
 
 /// A Pi lane starts past Pi's "Trust project folder?", which Pi asks before
@@ -22585,10 +23509,12 @@ fn a_read_only_lane_writes_its_checkout_s_tmp_and_nothing_else_of_its_checkout()
         let wt = world.linked_worktree(&item.to_ascii_lowercase());
         let out = wt.join("tmp");
         world.probe_env("PROBE_OUT", &out.display().to_string());
+        let admin = git(&wt, &["rev-parse", "--absolute-git-dir"]);
         world.file_env(&format!(
-            "{} {} {}",
+            "{} {} {} {}",
             wt.join("tracked.txt").display(),
             common.join(format!("planted-{item}")).display(),
+            Path::new(&admin).join("admin-probe").display(),
             out.join("scratch.txt").display()
         ));
         let mut request = launch_request(item, &wt);
@@ -22598,6 +23524,7 @@ fn a_read_only_lane_writes_its_checkout_s_tmp_and_nothing_else_of_its_checkout()
         for line in [
             format!("file=tracked.txt {checkout}"),
             format!("file=planted-{item} {checkout}"),
+            format!("file=admin-probe {checkout}"),
             "file=scratch.txt written".to_owned(),
         ] {
             assert!(probe.contains(&line), "{item}: {line}: {probe}");

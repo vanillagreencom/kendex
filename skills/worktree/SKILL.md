@@ -23,6 +23,30 @@ tags: [git]
 
 Every command's contract is its `--help`: flags, exit codes, failure semantics and recovery. The top-level `worktree --help` gives the command index, the path and issue-ID rules, the configuration variables and setup-path hardening.
 
+## Second checkouts in a confined lane
+
+Use a Git clone in the lane's `tmp/` when a control or helper branch needs a second checkout. Use the full commit ID of the revision you need.
+
+```bash
+git clone --shared --no-checkout . tmp/NAME
+git -C tmp/NAME checkout --detach "$OID"
+git -C tmp/NAME status --short
+```
+
+If the source is blobless, first ask its configured promisor remote for the exact revision's tracked blobs. Run this from the source checkout in Bash.
+
+```bash
+set -o pipefail
+git ls-tree -r --format='%(objecttype) %(objectname)' "$OID" |
+  awk '$1 == "blob" { print $2 }' |
+  git cat-file --batch-check |
+  awk '$2 != "blob" { print; failed=1 } END { exit failed }'
+```
+
+Continue only when the blob check succeeds and the scratch checkout has the expected files and a clean status. To bring back a commit, run `git fetch ./tmp/NAME "$COMMIT"` and `git merge --ff-only FETCH_HEAD` from the lane. Configure the verified upstream as a remote in the scratch clone before pushing from it. An older secondary linked checkout remains readable. Import its commits into the lane or clone from it into scratch before continuing work there.
+
+Ask the overseer to create a second managed lane. The configured Claude `WorktreeCreate` hook directs a confined lane to the scratch clone route when the shared registration folder is read-only.
+
 ## Commands
 
 | Command | Description |

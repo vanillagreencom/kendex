@@ -34,7 +34,7 @@ set -euo pipefail
 # git_walk selects the history judgment, the push or both.
 history_git_argv() { # START [launched]
   local cursor=$1 launched=${2:-} value fenced="" reason="" state=relative words=() tildes=() dirs=() assigned_name tilde_push=""
-  local push_at="" push_reason="" push_state setting="" unread="" unread_push="" launch_names launch_config=""
+  local push_at="" push_reason="" push_state setting="" unread="" unread_push="" launch_names launch_config="" worktree_add="" unknown_registration=""
   [ -n "${transfer_ignored:-}" ] || [ "${git_walk:-both}" = history ] || push_git_heads=$((push_git_heads + 1))
   # An assignment before the git word applies to it, and so does one before
   # the exec, eval or shell that runs it. Git reads these variables as
@@ -71,8 +71,9 @@ history_git_argv() { # START [launched]
       --git-dir=* | --work-tree=*) push_reason=repository ;;
       # Git runs its subcommands from the exec path.
       --exec-path=*) setting=${setting:-1} ;;
-      -C?* | --namespace=* | --attr-source=*) ;;
-      -p | --paginate | -P | --no-pager | --bare | --no-replace-objects | --no-optional-locks | --no-advice | --literal-pathspecs | --no-literal-pathspecs | --glob-pathspecs | --noglob-pathspecs | --icase-pathspecs) ;;
+      -C?* | --bare) unknown_registration=1 ;;
+      --namespace=* | --attr-source=*) ;;
+      -p | --paginate | -P | --no-pager | --no-replace-objects | --no-optional-locks | --no-advice | --literal-pathspecs | --no-literal-pathspecs | --glob-pathspecs | --noglob-pathspecs | --icase-pathspecs) ;;
       --version | -v | --help | -h | --exec-path | --html-path | --man-path | --info-path | --list-cmds=*) break ;;
       -*) [ -n "$launched" ] || { reason=unresolved-git-argv; state=unknown; }; break ;;
       *)
@@ -80,6 +81,12 @@ history_git_argv() { # START [launched]
           log | show | whatchanged | rev-list | diff | diff-tree | diff-index | diff-files | range-diff | format-patch | cherry)
             [ -n "$fenced" ] || reason=missing-no-lazy-fetch ;;
           push) push_at=$((cursor + 1)) ;;
+          worktree)
+            if [ "${arg_kinds[$((cursor + 1))]:-}:${args[$((cursor + 1))]:-}" = literal:add ] &&
+               [ "${AGENT_RUNTIME_CONFINED:-}" = 1 ] && [ "${#starts[@]}" -eq 1 ] &&
+               [ -z "${stage_unplain[$stage]:-}$launched$setting$push_reason$launch_names$unknown_registration" ]; then
+              worktree_add=1
+            fi ;;
           remote | config) push_config_mark $((cursor + 1)) "$value" ;;
         esac
         [ "$setting" != alias ] || { push_at=$((cursor + 1)); push_config_mark "$push_at" alias; }
@@ -123,7 +130,7 @@ history_git_argv() { # START [launched]
       esac
     done
   fi
-  [ -n "$reason$push_at" ] || return 0
+  [ -n "$reason$push_at$worktree_add" ] || return 0
   # The shell expands an unquoted leading ~ or ~/, and a glob or brace word,
   # before Git sees it; any other tilde or expanding form leaves the chain
   # unknown. The ~ expands against HOME as it stands when the shell reaches
@@ -142,6 +149,9 @@ history_git_argv() { # START [launched]
     [ "$state" != relative ] || [[ $value != /* ]] || state=absolute
     dirs[cursor]=$value
   done
+  if [ -n "$worktree_add" ] && [ "$state" != unknown ] && [ -z "$tilde_push" ]; then
+    readonly_registration ${dirs[@]+"${dirs[@]}"}
+  fi
   push_state=$state
   [ -z "$tilde_push" ] || push_state=unknown
   [ "$push_reason" != repository ] || [ -z "$unread" ] || push_state=unknown
@@ -149,6 +159,19 @@ history_git_argv() { # START [launched]
   [ -z "$unread" ] || state=unknown
   [ -n "$reason" ] || return 0
   history_record "$reason" "$state" ${dirs[@]+"${dirs[@]}"}
+}
+
+readonly_registration() { # [GIT -C DIRECTORY ...]
+  local directory common effective_dirs=() effective_dirs_unresolved chain=()
+  effective_reader_directories
+  [ -z "$effective_dirs_unresolved" ] && [ "${#effective_dirs[@]}" -eq 1 ] || return 0
+  chain=(-C "${effective_dirs[0]}")
+  for directory; do chain[${#chain[@]}]=-C; chain[${#chain[@]}]=$directory; done
+  common=$(git "${chain[@]}" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 0
+  case "$common" in /*) ;; *) return 0 ;; esac
+  if [ -d "$common/worktrees" ] && [ ! -w "$common/worktrees" ]; then
+    refuse refused worktree-registration-read-only
+  fi
 }
 
 # A remote or Git setting the command changes moves where a push in the same
@@ -2797,6 +2820,8 @@ refuse() { # KEY VALUE [CAUSE]
         echo "a failed directory change can reach a relative recursive delete, git init or .git write in this literal command list"
         echo "make the target depend on a successful directory change with &&, stop on failure, or use a verified literal absolute target"
         echo "earlier failed directory changes remain possible even after a later cd; nested, dynamic and unsupported forms have no targeting proof" ;;
+      refused=worktree-registration-read-only)
+        echo 'This lane cannot register another worktree. Run git clone --shared . tmp/NAME. The worktree skill shows how to select the revision and bring back your commits.' ;;
       refused=history-policy)
         printf 'command-safety: reason=%s\n' "$history_reason"
         echo "COMMAND_SAFETY_HISTORY_POLICY requires the literal global --no-lazy-fetch option before each reached Git history or diff subcommand"

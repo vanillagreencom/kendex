@@ -165,6 +165,14 @@ impl Fleet {
         repo
     }
 
+    fn registered_checkout(&self, name: &str, origin: Option<&str>) -> PathBuf {
+        let checkout = self.dir.path().join(name);
+        let controller = self.state_dir();
+        registered_worktree(&controller, &checkout, origin);
+        link_private_file(&controller, &checkout);
+        checkout
+    }
+
     /// The launch `request` applied under the settings `env` names.
     fn op_with(&self, request: &Value, env: &[(&str, &str)]) -> Output {
         let path = self.request_file("request", request);
@@ -195,6 +203,13 @@ impl Fleet {
     fn init_fleet(&self) {
         let out = self.run(&["state", "init", "--fleet"]);
         assert!(out.status.success(), "init: {}", stderr(&out));
+    }
+
+    /// A retained local launch requires the fleet's own registered checkout.
+    fn init_fleet_checkout(&self) -> PathBuf {
+        let root = self.state_dir();
+        git(&root, &["init", "-q", "-b", "main", "."]);
+        root
     }
 
     /// An item state for `item` naming `branch`, the branch a holder's own
@@ -658,18 +673,6 @@ esac
     assert_eq!(std::fs::read_to_string(&reads).unwrap(), "environment\n");
 }
 
-/// Run git in `repo` as a test child: the fixed identity and no operator
-/// configuration are the constructor's.
-fn git(repo: &Path, args: &[&str]) {
-    let out = program("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
-}
-
 /// A pull request of repository `o/r` as the gh fixture answers it: the
 /// open list names it, its object is read by number, and an open
 /// same-repository one's files page is read.
@@ -965,6 +968,7 @@ fn a_relaunch_meets_a_live_holder_of_its_recorded_path_and_is_never_joined() {
     for (row, record_repo, repo, touched) in rows {
         let fleet = Fleet::new();
         fleet.init_fleet();
+        let root = fleet.init_fleet_checkout();
         fleet.init_item("KEN-H", "ken-h");
         if touched.is_none() {
             fleet.item("KEN-R", "`docs/x.md`, `src/a.sh`", 0, &[]);
@@ -986,7 +990,7 @@ fn a_relaunch_meets_a_live_holder_of_its_recorded_path_and_is_never_joined() {
             stderr(&out)
         );
         let before = fleet.fleet();
-        let mut request = launch("KEN-R", fleet.state_dir().as_path());
+        let mut request = launch("KEN-R", &root);
         if let Some(repo) = repo {
             request["repo"] = json!(repo);
         }
@@ -1039,6 +1043,7 @@ fn a_stopped_or_parked_lane_can_release_a_held_path_before_relaunch() {
     for status in ["stopped", "parked"] {
         let fleet = Fleet::new();
         fleet.init_fleet();
+        let root = fleet.init_fleet_checkout();
         fleet.item("KEN-R", "`src/keep.sh`", 0, &[]);
         let harness = Owned::sleep();
         let mut old_harness = Owned::sleep();
@@ -1066,7 +1071,7 @@ fn a_stopped_or_parked_lane_can_release_a_held_path_before_relaunch() {
         );
 
         end(&mut old_harness);
-        let relaunch = launch("KEN-R", fleet.state_dir().as_path());
+        let relaunch = launch("KEN-R", &root);
         assert_eq!(
             refusal(&fleet.op(&relaunch)).0,
             "launch-overlap",
@@ -1093,6 +1098,7 @@ fn a_stopped_or_parked_lane_can_release_a_held_path_before_relaunch() {
 fn a_stopped_lane_can_record_its_new_location_before_relaunch_checks_holders() {
     let fleet = Fleet::new();
     fleet.init_fleet();
+    let root = fleet.init_fleet_checkout();
     fleet.item("KEN-R", "`src/keep.sh`, `src/new.sh`", 0, &[]);
     let harness = Owned::sleep();
     let mut old_harness = Owned::sleep();
@@ -1115,7 +1121,7 @@ fn a_stopped_lane_can_record_its_new_location_before_relaunch_checks_holders() {
     end(&mut old_harness);
     let addition = reply(&fleet.admit(&add));
     let updated = fleet.fleet();
-    let relaunch = fleet.op(&launch("KEN-R", fleet.state_dir().as_path()));
+    let relaunch = fleet.op(&launch("KEN-R", &root));
     let answer = reply(&relaunch);
     assert_eq!(
         answer["refusal"]["key"], "launch-overlap",
@@ -1143,6 +1149,7 @@ fn a_stopped_lane_can_record_its_new_location_before_relaunch_checks_holders() {
 fn pre_relaunch_additions_keep_a_stopped_owners_open_pr_hold() {
     let mut fleet = Fleet::new();
     fleet.init_fleet();
+    let root = fleet.init_fleet_checkout();
     let file = "src/retargeted.sh";
     fleet.gh_api(&gh_map(&[fake_pull(7, "ken-a", &[file])]));
     // A publication narrowed KEN-A, then its PR was retargeted onto a
@@ -1198,7 +1205,7 @@ fn pre_relaunch_additions_keep_a_stopped_owners_open_pr_hold() {
     running["status"] = json!("running");
     running["launch"] = json!({"pane": "%7", "server": 41020, "pid": owner_process.pid(), "start": owner_process.start()});
     fleet.write_lanes(vec![running, relaunching]);
-    let mut request = launch("KEN-R", fleet.state_dir().as_path());
+    let mut request = launch("KEN-R", &root);
     request["repo"] = json!("o/r");
     let out = fleet.op_with(&request, &[("ORCH_DELIVERY", "push-base")]);
     assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
@@ -1326,6 +1333,7 @@ fn a_stopped_record_with_an_unconfirmed_pane_or_live_wake_cannot_stage_paths() {
 fn a_relaunch_over_no_recorded_set_and_no_location_is_refused() {
     let fleet = Fleet::new();
     fleet.init_fleet();
+    let root = fleet.init_fleet_checkout();
     fleet.plant("KEN-R", json!({}));
     let harness = Owned::sleep();
     fleet.write_lanes(vec![
@@ -1334,7 +1342,7 @@ fn a_relaunch_over_no_recorded_set_and_no_location_is_refused() {
     ]);
     let before = fleet.fleet();
 
-    let out = fleet.op(&launch("KEN-R", fleet.state_dir().as_path()));
+    let out = fleet.op(&launch("KEN-R", &root));
     let (key, fields) = refusal(&out);
     assert_eq!(key, "touched-unreadable", "{}", stderr(&out));
     assert_eq!(fields, pairs(&[("item", "KEN-R"), ("read", "location")]));
@@ -1348,6 +1356,7 @@ fn a_relaunch_over_no_recorded_set_and_no_location_is_refused() {
 fn a_yielding_holder_whose_set_cannot_be_read_blocks_no_launch() {
     let fleet = Fleet::new();
     fleet.init_fleet();
+    let root = fleet.init_fleet_checkout();
     fleet.item("KEN-F", "`src/a.sh`", 0, &[]);
     fleet.plant("KEN-R", json!({}));
     // KEN-S's item is planted nowhere, so its read fails.
@@ -1356,7 +1365,7 @@ fn a_yielding_holder_whose_set_cannot_be_read_blocks_no_launch() {
         holder("KEN-R", "stopped", None, Some(&["src/a.sh"])),
     ]);
     for item in ["KEN-R", "KEN-F"] {
-        let out = fleet.op(&launch(item, fleet.state_dir().as_path()));
+        let out = fleet.op(&launch(item, &root));
         assert_eq!(reply(&out)["ok"], true, "{item}: {}", stderr(&out));
         // No fleet server exists here, so the launch fails before any window.
         assert_eq!(fleet.lane(item)["status"], "stopped", "{item}");
@@ -1438,7 +1447,7 @@ fn a_launch_under_a_container_ancestor_holding_a_blocker_is_refused_before_any_r
         "admitted, no server"
     );
     fleet.item_under("CC-7", "CC-2", &[]);
-    let mut relaunch = launch("CC-7", fleet.state_dir().as_path());
+    let mut relaunch = launch("CC-7", &fleet.init_fleet_checkout());
     relaunch["tracker"] = json!("linear");
     let admitted = reply(&fleet.op(&relaunch));
     assert_eq!(admitted["ok"], true, "{admitted}");
@@ -1453,7 +1462,8 @@ fn a_launch_under_a_container_ancestor_holding_a_blocker_is_refused_before_any_r
 fn an_owner_ask_issue_cannot_start_or_relaunch_a_lane() {
     let fleet = Fleet::new();
     fleet.init_fleet();
-    let launch_issue = |item| fleet.op(&launch(item, &fleet.state_dir()));
+    let root = fleet.init_fleet_checkout();
+    let launch_issue = |item| fleet.op(&launch(item, &root));
     fleet.plant("CC-2", json!({}));
     let launched = reply(&launch_issue("CC-2"));
     assert_eq!(launched["ok"], true, "{launched}");
@@ -2426,7 +2436,7 @@ fn an_admitted_folder_entry_without_its_slash_holds_the_files_under_it() {
     fleet.init_fleet();
     // Outside the binary's working directory, so only a read in the lane's
     // own checkout finds the folder.
-    let root = fleet.checkout("repo", None);
+    let root = fleet.registered_checkout("repo", None);
     std::fs::create_dir_all(root.join("src/sub")).unwrap();
     std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
     std::fs::write(root.join("src/sub/a.rs"), "\n").unwrap();
@@ -3761,7 +3771,7 @@ fn a_read_only_lane_meets_no_holder_and_one_this_machine_cannot_confine_is_refus
     hosted["kind"] = json!("ssh");
     fleet.write_lanes(vec![hosted]);
     fleet.item("KEN-P", "`src/r.sh`, `.github/workflows/ci.yml`", 0, &[]);
-    let checkout = fleet.checkout("p", None);
+    let checkout = fleet.registered_checkout("p", None);
     let before = fleet.fleet();
     let read_only = |fields: Value| {
         let mut request = launch("KEN-P", &checkout);
@@ -4118,7 +4128,14 @@ fn a_candidate_tied_to_a_running_lane_joins_it_unless_it_is_in_review_or_read_on
         let row = format!("{scope:?} owns_pull={owns_pull} read_only={read_only:?}");
         let mut fleet = Fleet::new();
         fleet.init_fleet();
-        let root = fleet.checkout("h", None);
+        let origin = (read_only == ReadOnly::HolderRelaunched).then_some("https://github.com/o/r");
+        let root = if let Some(origin) = origin {
+            let root = fleet.init_fleet_checkout();
+            git(&root, &["remote", "add", "origin", origin]);
+            root
+        } else {
+            fleet.checkout("h", None)
+        };
         let harness = Owned::sleep();
         let paths: &[&str] = if read_only == ReadOnly::Holder {
             &[]
@@ -4170,7 +4187,7 @@ fn a_candidate_tied_to_a_running_lane_joins_it_unless_it_is_in_review_or_read_on
             vec![]
         };
         fleet.gh_api(&gh_map(&pulls));
-        let mut request = launch("CC-1", &fleet.checkout("c", None));
+        let mut request = launch("CC-1", &fleet.checkout("c", origin));
         request["repo"] = json!("o/r");
         if read_only == ReadOnly::Candidate {
             request["read_only"] = json!(true);
@@ -4225,7 +4242,7 @@ fn a_holder_that_opened_unbounded_stays_so_through_every_join_and_its_relaunch()
     for (row, opened) in rows {
         let mut fleet = Fleet::new();
         fleet.init_fleet();
-        let root = fleet.checkout("h", None);
+        let root = fleet.init_fleet_checkout();
         fleet.item("KEN-H", "`docs/h.md`", 0, &[]);
         let mut harness = Owned::sleep();
         let mut held = holder("KEN-H", "running", Some(&harness), opened);
@@ -4429,12 +4446,21 @@ fn a_launch_from_a_checkout_the_fleet_neither_owns_nor_connects_is_refused() {
     let before = fleet.fleet();
     let (key, _) = refusal(&fleet.op(&launch_from("KEN-1", &other)));
     assert_eq!(
-        key, "overseer-foreign",
+        key, "checkout-registration",
         "a relaunch into another repository, bound before its holders"
     );
     assert_eq!(fleet.fleet(), before, "a refused relaunch writes nothing");
     let (key, _) = refusal(&fleet.op(&launch_from("KEN-1", &inside)));
-    assert_eq!(key, "launch-overlap", "its own checkout, bound");
+    assert_eq!(
+        key, "checkout-registration",
+        "a subfolder names no registration"
+    );
+    assert_eq!(fleet.fleet(), before);
+    let (key, _) = refusal(&fleet.op(&launch_from("KEN-1", &fleet.state_dir())));
+    assert_eq!(
+        key, "launch-overlap",
+        "the controller's registered checkout, bound"
+    );
     assert_eq!(fleet.fleet(), before);
 }
 
@@ -4442,13 +4468,12 @@ fn a_launch_from_a_checkout_the_fleet_neither_owns_nor_connects_is_refused() {
 /// git folder admission read from its checkout (`checkout_common`), the
 /// folder the close trusts the lane's worktree to belong to: a first launch
 /// from a linked worktree of a connected repository records that
-/// repository's `.git`; a relaunch over the same `mail_root` after the
-/// worktree's `.git` was rewritten keeps the folder first recorded, since a
-/// session of the lane could have written it; a relaunch from another
-/// checkout records that checkout's; a checkout whose common folder lies
+/// repository's `.git`; the phase keeps that anchor and refuses another
+/// registration. A checkout whose common folder lies
 /// where a lane can plant one, under its own root, under another `.git` or
-/// a bare repository's `<name>.git`, in an `ORCH_LANE_WRITABLE` folder, in
-/// any item's state folder or in a configured account's seat, records none.
+/// a bare repository's `<name>.git`, in any item's state folder or in a
+/// configured account's seat is refused. An explicit writable grant can
+/// admit a first launch without anchoring a relaunch.
 #[test]
 fn a_launch_records_its_checkouts_common_git_folder_once_and_never_one_under_its_root() {
     let fleet = Fleet::new();
@@ -4459,15 +4484,26 @@ fn a_launch_records_its_checkouts_common_git_folder_once_and_never_one_under_its
         &["remote", "add", "origin", "git@github.com:o/fleet.git"],
     );
     let connected = [("ORCH_CONNECTED_REPOS", "o/other o/third")];
-    let launch_from = |item: &str, root: &Path| {
+    let request_for = |item: &str, root: &Path| {
         let mut request = launch(item, root);
         request.as_object_mut().unwrap().remove("tracker");
-        let out = fleet.op_with(&request, &connected);
+        request
+    };
+    let launch_from = |item: &str, root: &Path| {
+        let out = fleet.op_with(&request_for(item, root), &connected);
         assert_eq!(reply(&out)["ok"], true, "{item}: {}", stderr(&out));
+    };
+    let refuse_from = |item: &str, root: &Path, settings: &[(&str, &str)]| {
+        let before = fleet.fleet();
+        let (key, _) = refusal(&fleet.op_with(&request_for(item, root), settings));
+        assert_eq!(key, "checkout-registration", "{item}");
+        assert_eq!(fleet.fleet(), before, "{item}: refusal changed admission");
     };
     // A repository with one commit and its linked worktree `<name>-wt`.
     let worktree_of = |name: &str| {
         let repo = fleet.checkout(name, Some(&format!("git@github.com:o/{name}.git")));
+        git(&repo, &["config", "gc.auto", "0"]);
+        git(&repo, &["config", "maintenance.auto", "false"]);
         git(
             &repo,
             &[
@@ -4538,19 +4574,9 @@ fn a_launch_records_its_checkouts_common_git_folder_once_and_never_one_under_its
         "a completed row at the same checkout records its new admission's anchor"
     );
     redirect(&other, &wt, &fleet.dir.path().join("copy/.git"));
-    launch_from("KEN-1", &wt);
-    assert_eq!(
-        fleet.lane("KEN-1")["checkout_common"],
-        common(&other),
-        "a relaunch over the same mail_root"
-    );
-    let (third, third_wt) = worktree_of("third");
-    launch_from("KEN-1", &third_wt);
-    assert_eq!(
-        fleet.lane("KEN-1")["checkout_common"],
-        common(&third),
-        "a relaunch from another checkout"
-    );
+    refuse_from("KEN-1", &wt, &connected);
+    let (_, third_wt) = worktree_of("third");
+    refuse_from("KEN-1", &third_wt, &connected);
     let (_, planted) = worktree_of("planted");
     let source = fleet.dir.path().join("planted");
     git(
@@ -4558,12 +4584,7 @@ fn a_launch_records_its_checkouts_common_git_folder_once_and_never_one_under_its
         &["remote", "set-url", "origin", "git@github.com:o/other.git"],
     );
     redirect(&source, &planted, &planted.join("tmp/x/.git"));
-    launch_from("KEN-2", &planted);
-    assert_eq!(
-        fleet.lane("KEN-2")["checkout_common"],
-        Value::Null,
-        "a common folder under the lane's root"
-    );
+    refuse_from("KEN-2", &planted, &connected);
     let (_, nested) = worktree_of("nested");
     let source = fleet.dir.path().join("nested");
     git(
@@ -4571,30 +4592,18 @@ fn a_launch_records_its_checkouts_common_git_folder_once_and_never_one_under_its
         &["remote", "set-url", "origin", "git@github.com:o/other.git"],
     );
     redirect(&source, &nested, &other.join(".git/x/.git"));
-    launch_from("KEN-3", &nested);
-    assert_eq!(
-        fleet.lane("KEN-3")["checkout_common"],
-        Value::Null,
-        "a common folder under another .git"
-    );
+    refuse_from("KEN-3", &nested, &connected);
     let (granted, granted_wt) = worktree_of("granted");
     git(
         &granted,
         &["remote", "set-url", "origin", "git@github.com:o/other.git"],
     );
-    let mut request = launch("KEN-4", &granted_wt);
-    request.as_object_mut().unwrap().remove("tracker");
     let writable = granted.display().to_string();
-    let out = fleet.op_with(
-        &request,
-        &[connected[0], ("ORCH_LANE_WRITABLE", writable.as_str())],
-    );
-    assert_eq!(reply(&out)["ok"], true, "KEN-4: {}", stderr(&out));
-    assert_eq!(
-        fleet.lane("KEN-4")["checkout_common"],
-        Value::Null,
-        "a common folder in an ORCH_LANE_WRITABLE folder"
-    );
+    let granted_settings = [connected[0], ("ORCH_LANE_WRITABLE", writable.as_str())];
+    let out = fleet.op_with(&request_for("KEN-4", &granted_wt), &granted_settings);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    assert!(fleet.lane("KEN-4")["checkout_common"].is_null());
+    refuse_from("KEN-4", &granted_wt, &granted_settings);
     // A worktree of a repository of the connected slug whose `.git` leads
     // through a copy of its git folder at `at`.
     let planted_at = |name: &str, at: &Path| {
@@ -4607,33 +4616,16 @@ fn a_launch_records_its_checkouts_common_git_folder_once_and_never_one_under_its
         wt
     };
     let at = fleet.state_dir().join("items/KEN-1/x/.git");
-    launch_from("KEN-5", &planted_at("items", &at));
-    assert_eq!(
-        fleet.lane("KEN-5")["checkout_common"],
-        Value::Null,
-        "a common folder in another item's state folder"
-    );
+    refuse_from("KEN-5", &planted_at("items", &at), &connected);
     let at = fleet.dir.path().join("srv/repo.git/x/.git");
-    launch_from("KEN-6", &planted_at("bare", &at));
-    assert_eq!(
-        fleet.lane("KEN-6")["checkout_common"],
-        Value::Null,
-        "a common folder under a bare repository's"
-    );
+    refuse_from("KEN-6", &planted_at("bare", &at), &connected);
     let seat = fleet.dir.path().join("seat");
     let wt = planted_at("seated", &seat.join("x/.git"));
-    let mut request = launch("KEN-7", &wt);
-    request.as_object_mut().unwrap().remove("tracker");
     let seat = seat.display().to_string();
-    let out = fleet.op_with(
-        &request,
+    refuse_from(
+        "KEN-7",
+        &wt,
         &[connected[0], ("AGENT_RUNTIME_ACCOUNT_DIRS", seat.as_str())],
-    );
-    assert_eq!(reply(&out)["ok"], true, "KEN-7: {}", stderr(&out));
-    assert_eq!(
-        fleet.lane("KEN-7")["checkout_common"],
-        Value::Null,
-        "a common folder in a configured account's seat"
     );
 }
 
@@ -4721,7 +4713,7 @@ fn a_new_phase_replaces_a_populated_anchor_at_the_same_worktree_path() {
 fn an_item_of_another_repository_or_team_than_its_checkouts_is_refused() {
     let fleet = Fleet::new();
     fleet.init_fleet();
-    let checkout = fleet.checkout("repo", Some("https://github.com/o/r.git"));
+    let checkout = fleet.registered_checkout("repo", Some("https://github.com/o/r.git"));
     let github = json!({
         "op": "launch-lane",
         "item": "issue-7",
@@ -4795,10 +4787,14 @@ fn an_item_of_another_repository_or_team_than_its_checkouts_is_refused() {
     assert_eq!(fleet.fleet(), before, "a refused relaunch writes nothing");
     // A connected checkout's item is judged on no team of the fleet's: its
     // team is that checkout's setting.
-    git(&fleet.state_dir(), &["init", "-q", "-b", "main", "."]);
     git(
         &fleet.state_dir(),
-        &["remote", "add", "origin", "https://github.com/o/fleet.git"],
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/o/fleet.git",
+        ],
     );
     let connected = fleet.checkout("other", Some("https://github.com/o/other.git"));
     fleet.item("CC-3", "`src/c.sh`", 0, &[]);

@@ -25,6 +25,7 @@ TEMP_BRANCH=""
 VERIFY_ROOT=""
 BRANCH_OWNED=false
 WORKTREE_ADD_ATTEMPTED=false
+VERIFY_CLONE=false
 START_TIME=""
 STEP=0
 TOTAL_STEPS=4
@@ -75,15 +76,58 @@ update_result() {
 # repository's own URL as gh reported it. Only a fetch that delivers OID
 # counts, so a fork or another host serving the same ref name never does.
 fetch_verified() { # URL REF OID
-    local url="$1" ref="$2" oid="$3" source sources
-    sources=$(git remote) || sources=""
-    for source in $sources "$url"; do
-        if GIT_TERMINAL_PROMPT=0 "$GIT_AUTH" fetch --quiet "$source" "$ref" 2>/dev/null \
-            && [ "$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}')" = "$oid" ]; then
-            return 0
+    local url="$1" ref="$2" oid="$3" candidate source sources git_prefix=()
+    if [ "$VERIFY_CLONE" = true ]; then
+        # The source repository owns the remotes, URL rewrites and working
+        # directory for relative URLs. The clone owns FETCH_HEAD and all writes.
+        sources=$(git -C "$PROJECT_ROOT" remote) || sources=""
+        git_prefix=(-C "$PROJECT_ROOT" "--git-dir=$VERIFY_DIR/.git" "--work-tree=$VERIFY_DIR")
+    else
+        sources=$(git remote) || sources=""
+    fi
+    for candidate in $sources "$url"; do
+        source=$candidate
+        if [ "$VERIFY_CLONE" = true ]; then
+            source=$(git -C "$PROJECT_ROOT" ls-remote --get-url -- "$candidate") || continue
+        fi
+        if GIT_TERMINAL_PROMPT=0 "$GIT_AUTH" ${git_prefix[@]+"${git_prefix[@]}"} fetch --quiet "$source" "$ref" 2>/dev/null &&
+           [ "$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}')" = "$oid" ]; then
+            if [ "$VERIFY_CLONE" = false ] || verified_tree_local "$oid"; then
+                return 0
+            fi
+            # A shared alternate can contain the fetched commit while still
+            # promising its blobs. Re-fetch from the same verified source
+            # without negotiating from those incomplete objects.
+            if GIT_TERMINAL_PROMPT=0 "$GIT_AUTH" "${git_prefix[@]}" fetch --quiet --refetch "$source" "$ref" 2>/dev/null &&
+               [ "$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}')" = "$oid" ] &&
+               verified_tree_local "$oid"; then
+                return 0
+            fi
         fi
     done
     return 1
+}
+
+verified_tree_local() { # OID
+    git ls-tree -r --format='%(objecttype) %(objectname)' "$1" |
+        awk '$1 == "blob" { print $2 }' |
+        GIT_NO_LAZY_FETCH=1 git cat-file --batch-check |
+        awk '$2 != "blob" { failed=1 } END { exit failed }'
+}
+
+verify_clone() {
+    local key value status
+    git clone --quiet --shared --no-checkout -- "$PROJECT_ROOT" "$VERIFY_DIR" || return 1
+    # The linked verification checkout inherited the repository's identity.
+    for key in user.name user.email user.signingkey commit.gpgsign gpg.format; do
+        status=0
+        value=$(git -C "$PROJECT_ROOT" config --get "$key") || status=$?
+        case "$status" in
+            0) git -C "$VERIFY_DIR" config --local "$key" "$value" || return 1 ;;
+            1) ;;
+            *) return 1 ;;
+        esac
+    done
 }
 
 # Git's own spelling of VERIFY_DIR, printed when Git can name it. Git records
@@ -413,14 +457,18 @@ verify_prs() {
         output_results
         exit 1
     fi
-    if ! fetch_verified "$repo_url" "refs/heads/$base_ref" "$base_oid"; then
+    local scratch_base="${TMPDIR:-/tmp}"
+    if [ "${AGENT_RUNTIME_CONFINED:-}" = 1 ]; then
+        VERIFY_CLONE=true
+        scratch_base="$PROJECT_ROOT/tmp"
+    elif ! fetch_verified "$repo_url" "refs/heads/$base_ref" "$base_oid"; then
         add_issue "high" "baseline_fetch_failed" "Could not fetch $base_ref at $base_oid from $host/$owner/$name"
         output_results
         exit 1
     fi
 
     local candidate
-    if ! candidate=$(mktemp -d "${TMPDIR:-/tmp}/gh-verify-XXXXXXXX"); then
+    if ! candidate=$(mktemp -d "$scratch_base/gh-verify-XXXXXXXX"); then
         add_issue "high" "worktree_failed" "Failed to acquire verification scratch"
         output_results
         exit 1
@@ -442,22 +490,40 @@ verify_prs() {
     fi
     VERIFY_DIR="$VERIFY_ROOT/worktree"
     TEMP_BRANCH="verify/cross-check-${VERIFY_ROOT##*/}"
-    # Non-forcing creation proves ref ownership separately from a partial add.
-    if ! git branch "$TEMP_BRANCH" "$base_oid" --quiet 2>/dev/null; then
-        add_issue "high" "worktree_failed" "Failed to acquire verification branch"
-        output_results
-        exit 1
+    if [ "$VERIFY_CLONE" = true ]; then
+        if ! verify_clone || ! cd -- "$VERIFY_DIR"; then
+            add_issue "high" "worktree_failed" "Failed to create verification clone"
+            output_results
+            exit 1
+        fi
+        if ! fetch_verified "$repo_url" "refs/heads/$base_ref" "$base_oid"; then
+            add_issue "high" "baseline_fetch_failed" "Could not fetch $base_ref at $base_oid from $host/$owner/$name"
+            output_results
+            exit 1
+        fi
+        if ! git checkout --quiet -b "$TEMP_BRANCH" "$base_oid"; then
+            add_issue "high" "worktree_failed" "Failed to check out the verified base"
+            output_results
+            exit 1
+        fi
+        progress_ok "Verification clone ready"
+    else
+        # Non-forcing creation proves ref ownership separately from a partial add.
+        if ! git branch "$TEMP_BRANCH" "$base_oid" --quiet 2>/dev/null; then
+            add_issue "high" "worktree_failed" "Failed to acquire verification branch"
+            output_results
+            exit 1
+        fi
+        BRANCH_OWNED=true
+        WORKTREE_ADD_ATTEMPTED=true
+        if ! git worktree add "$VERIFY_DIR" "$TEMP_BRANCH" --quiet 2>/dev/null; then
+            add_issue "high" "worktree_failed" "Failed to create verification worktree"
+            output_results
+            exit 1
+        fi
+        cd "$VERIFY_DIR"
+        progress_ok "Worktree created"
     fi
-    BRANCH_OWNED=true
-    WORKTREE_ADD_ATTEMPTED=true
-    if ! git worktree add "$VERIFY_DIR" "$TEMP_BRANCH" --quiet 2>/dev/null; then
-        add_issue "high" "worktree_failed" "Failed to create verification worktree"
-        output_results
-        exit 1
-    fi
-
-    cd "$VERIFY_DIR"
-    progress_ok "Worktree created"
 
 # Merge PRs sequentially
     progress "Merging PRs sequentially..."

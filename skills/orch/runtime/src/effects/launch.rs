@@ -525,27 +525,32 @@ fn route_of(
 /// `Err` is the cause the launch fails with before any window: the mark
 /// unread, the item another session's, the package's refusal or no
 /// answer, or a reuse that handed back another tree than `dir`.
-fn reuse_claim(cli: &Path, dir: &Path, item: &str) -> std::result::Result<bool, String> {
-    let mode = git_line(
-        dir,
-        "checkout-mode",
-        &[
-            "config",
-            "--get",
-            "--default",
-            "",
-            "kendex-worktree.checkoutMode",
-        ],
-    )
-    .map_err(|cause| format!("worktree-mode-unread {cause}"))?;
-    if mode != "claim" && mode != "checkout" {
-        return Ok(false);
-    }
+fn reuse_claim(
+    command: &LaunchCommand,
+    cli: &Path,
+    item: &str,
+) -> std::result::Result<bool, String> {
+    let run = |operation, args: &[&str]| {
+        let line = command.setup_shell_line(
+            cli.display().to_string(),
+            args.iter().map(|arg| (*arg).to_owned()).collect(),
+        );
+        package(
+            Path::new("/bin/sh"),
+            &command.cwd,
+            operation,
+            &["-c", &line],
+            WORKTREE_BOUND,
+        )
+    };
     let mut args = vec!["create", item, "--reuse", "--keep-on-conflict"];
-    if keeps_published(cli, dir, item)? {
+    if keeps_published(run(
+        "keep-published-probe",
+        &["create", item, "--keep-published"],
+    ))? {
         args.push("--keep-published");
     }
-    let reused = package(cli, dir, "reuse", &args, WORKTREE_BOUND);
+    let reused = run("reuse", &args);
     let (path, unrebased) = match reused {
         Ok(path) => (path, false),
         Err(Package::Unrebased(path)) => (path, true),
@@ -553,7 +558,7 @@ fn reuse_claim(cli: &Path, dir: &Path, item: &str) -> std::result::Result<bool, 
         Err(Package::Failed(cause)) => return Err(format!("worktree-failed {cause}")),
         Err(Package::Unknown(cause)) => return Err(format!("worktree-reuse-unknown {cause}")),
     };
-    if !same_directory(Path::new(&path), dir) {
+    if !same_directory(Path::new(&path), &command.cwd) {
         return Err(format!("worktree-reuse-elsewhere path={path}"));
     }
     Ok(unrebased)
@@ -566,16 +571,12 @@ fn reuse_claim(cli: &Path, dir: &Path, item: &str) -> std::result::Result<bool, 
 /// `keep-mode-required` where it knows the option, with
 /// `create-option-unknown` where it does not. `Err` is any other answer,
 /// the cause the launch fails with.
-fn keeps_published(cli: &Path, dir: &Path, item: &str) -> std::result::Result<bool, String> {
+fn keeps_published(
+    answer: std::result::Result<String, Package>,
+) -> std::result::Result<bool, String> {
     const KNOWN: &str = "exit=1 worktree-keep-mode-required: --keep-published";
     const UNKNOWN: &str = "exit=1 worktree-create-option-unknown: --keep-published";
-    match package(
-        cli,
-        dir,
-        "keep-published-probe",
-        &["create", item, "--keep-published"],
-        WORKTREE_BOUND,
-    ) {
+    match answer {
         Err(Package::Failed(cause)) if cause == KNOWN => Ok(true),
         Err(Package::Failed(cause)) if cause == UNKNOWN => Ok(false),
         Err(Package::Failed(cause)) => Err(format!("worktree-probe-failed {cause}")),
@@ -586,6 +587,33 @@ fn keeps_published(cli: &Path, dir: &Path, item: &str) -> std::result::Result<bo
         }
         Err(Package::Unknown(cause)) => Err(format!("worktree-probe-unknown {cause}")),
     }
+}
+
+/// Read only the worktree package's mark. A checkout can supply a config
+/// file, but the host need not discover the repo or follow any includes.
+fn checkout_mode(checkout: &marker::Checkout) -> std::result::Result<String, String> {
+    let config = checkout.git_dir.join("config.worktree");
+    match std::fs::symlink_metadata(&config) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err("worktree-mode-unread not-file".into()),
+        Err(e) => return Err(format!("worktree-mode-unread {}", e.kind())),
+    }
+    git_line(
+        Path::new("/"),
+        "checkout-mode",
+        &[
+            "config",
+            "--file",
+            &config.display().to_string(),
+            "--no-includes",
+            "--get",
+            "--default",
+            "",
+            "kendex-worktree.checkoutMode",
+        ],
+    )
+    .map_err(|cause| format!("worktree-mode-unread {cause}"))
 }
 
 /// The item's standing handoff route, where its state file holds a
@@ -669,14 +697,16 @@ fn prepare_launch(
     settings: &Settings,
     r: &LaunchLane,
     lane: &Lane,
-    fleet: Fleet,
+    local: &LocalLaunch,
     route: &Route,
-    copilot: Option<&CopilotLaunch>,
+    (copilot, setup_only): (Option<&CopilotLaunch>, bool),
 ) -> std::result::Result<LaunchPrep, Unready> {
     let harness = Harness::parse(&r.harness)
         .ok_or_else(|| refused("harness-unknown", &[("harness", &r.harness)]))?;
-    let cwd = PathBuf::from(&r.mail_root);
-    check_directory("cwd-missing", &cwd)?;
+    let LocalLaunch {
+        checkout, fleet, ..
+    } = local;
+    let cwd = &checkout.root;
     if harness == Harness::Claude
         && agent_runtime::confine::answer(agent_runtime::confine::Host::this(), harness)
             == agent_runtime::confine::Answer::Confined
@@ -687,13 +717,13 @@ fn prepare_launch(
         } = route
     {
         let expected =
-            session::claude_owned_project(&home.home, &cwd).join(format!("{session_id}.jsonl"));
+            session::claude_owned_project(&home.home, cwd).join(format!("{session_id}.jsonl"));
         // Older lane records may omit their checkout. Only those skipped
         // the route's ownership read and still need a fixed-id lookup here.
         let read = match file {
             Some(path) => Reading::Live(path.clone()),
             None => operation
-                .resume_file(harness, &home.home, &cwd, session_id)
+                .resume_file(harness, &home.home, cwd, session_id)
                 .map(|record| record.path),
         };
         match read {
@@ -717,21 +747,22 @@ fn prepare_launch(
             }
         }
     }
-    if reuse_claim(&settings.worktree_cli, &cwd, &r.item).map_err(Unready::Gate)? {
-        let head = git_line(&cwd, "head", &["rev-parse", "--verify", "HEAD"]);
-        return Err(tree_unrebased(&r.item, head).into());
-    }
-    let opening = opening_brief(r, lane, harness)?;
-    // The file the line reads is the closed brief, held beside the intent.
-    let brief = operation
-        .hold_brief(&lane_brief(
-            &opening,
-            lane,
-            harness,
-            &r.item,
-            settings.lane_output.get()?,
-        ))
-        .map_err(Error::from)?;
+    let brief = if setup_only {
+        None
+    } else {
+        let opening = opening_brief(r, lane, harness)?;
+        Some(
+            operation
+                .hold_brief(&lane_brief(
+                    &opening,
+                    lane,
+                    harness,
+                    &r.item,
+                    settings.lane_output.get()?,
+                ))
+                .map_err(Error::from)?,
+        )
+    };
     let recorded = match route {
         Route::Resume { home, .. } => home.clone(),
         Route::Fresh { .. } | Route::Refuse { .. } => None,
@@ -760,7 +791,7 @@ fn prepare_launch(
         r.account.as_deref(),
         r.model.as_deref(),
         kept.as_ref(),
-        &cwd,
+        cwd,
         LaunchPurpose::Lane {
             copilot_confined: harness == Harness::Copilot
                 && confinement == confine::Answer::Confined,
@@ -787,7 +818,7 @@ fn prepare_launch(
                 record::field::<PathBuf>(Path::new(&r.mail_root), &lane.extra, PI_SESSION_DIR)?
                     .ok_or_else(|| refused("pi-session-dir-missing", &[]))?
             }
-            Route::Fresh { .. } | Route::Refuse { .. } => operation.pi_session_dir(home, &cwd)?,
+            Route::Fresh { .. } | Route::Refuse { .. } => operation.pi_session_dir(home, cwd)?,
         })
     } else {
         None
@@ -796,7 +827,7 @@ fn prepare_launch(
         (Route::Resume { session_id, .. }, _, _) => SessionFloor::Fixed(session_id.clone()),
         (Route::Fresh { .. }, Some(_), _) => operation.pi_session_floor()?,
         (Route::Fresh { .. }, None, Some(home)) => {
-            operation.session_floor(harness, home, &cwd, copilot)?
+            operation.session_floor(harness, home, cwd, copilot)?
         }
         (Route::Fresh { .. }, None, None) => SessionFloor::Baseline(Vec::new()),
         (Route::Refuse { .. }, _, _) => {
@@ -817,8 +848,8 @@ fn prepare_launch(
             model: r.model.as_deref(),
             effort: r.effort.as_deref(),
             agent: Some(&r.item),
-            cwd: &cwd,
-            brief: Some(&brief),
+            cwd,
+            brief: brief.as_deref(),
             permission: None,
             question_tool: QuestionTool::Off,
             compaction: lane_compaction(harness),
@@ -833,7 +864,7 @@ fn prepare_launch(
     }
     lane_words(
         &mut intent,
-        &cwd,
+        cwd,
         operation.intent_id(),
         settings.merge_autonomy.as_deref(),
     );
@@ -857,10 +888,10 @@ fn prepare_launch(
                 .map_err(|e| agent_runtime::Error::io("resolve harness binary", &binary, e))?,
         );
     }
-    let granted = super::grants::of(
+    let mut granted = super::grants::of(
         operation,
         settings,
-        &cwd,
+        checkout,
         &super::grants::LaneLaunch {
             harness,
             account: r.account.as_deref().map(Path::new),
@@ -871,8 +902,33 @@ fn prepare_launch(
             pi_session_dir: pi_session_dir.as_deref(),
             pi_program: intent.program.as_deref(),
             model: intent.model.as_deref(),
+            setup_only,
         },
     )?;
+    let (cli, grants) = (&settings.worktree_cli, &mut granted.grants);
+    // The private /tmp hides the controller's installed package and its siblings.
+    // An overlapping grant keeps its existing effect in the wrapper.
+    if setup_only
+        && granted.answer == confine::Answer::Confined
+        && grants.unconfined.is_none()
+        && cli.starts_with("/tmp")
+        && cli.ends_with("skills/worktree/scripts/worktree")
+        && let Some(skills) = cli.ancestors().nth(3)
+        && skills == crate::archive::resolve(skills)
+    {
+        let overlaps = |path: &Path| path.starts_with(skills) || skills.starts_with(path);
+        let mounts = &grants.seat_mounts;
+        let targets = mounts.iter().flat_map(|m| [&m.source, &m.destination]);
+        let databases = grants.shared_sqlite.iter().flat_map(|s| &s.databases);
+        let direct = [&grants.writable, &grants.read_only].into_iter().flatten();
+        let held = direct.chain(databases).chain(&grants.runtime_dir);
+        if !held
+            .chain(targets)
+            .any(|path| overlaps(path) || overlaps(&crate::archive::resolve(path)))
+        {
+            grants.read_only.push(skills.into());
+        }
+    }
     if let Some(dir) = &pi_session_dir {
         configure_pi_worker(&mut intent, dir, fresh_session_id, granted.pi_extension())?;
     }
@@ -909,8 +965,8 @@ fn prepare_launch(
         home: homes.sessions,
         home_implicit: homes.cleared,
         pi_session_dir,
-        server: fleet.server,
-        session: fleet.session,
+        server: fleet.server.clone(),
+        session: fleet.session.clone(),
         command,
         floor,
         trust: homes.trust,
@@ -944,6 +1000,12 @@ pub(super) struct Fleet {
     pub server: Server,
     pub session: String,
     pub served: Option<PathBuf>,
+}
+
+struct LocalLaunch {
+    fleet: Fleet,
+    checkout: marker::Checkout,
+    retained: bool,
 }
 
 /// A lane runs with the harness's own compaction off where it has a word
@@ -1092,19 +1154,36 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
     let operation = super::lane_operation::open(run, intent)?;
     let snapshot = super::lane_snapshot_for_intent(run.engine.path, &intent.id)?;
     let lane = &snapshot.lane;
+    let relaunch = LaneMembers::of(run.engine.path, intent)?
+        .selection
+        .is_some_and(|s| s.relaunch);
     // A local window's fleet server is resolved before the route, which
     // reads a record with no home under the home that server hands its
     // panes; one that cannot be resolved fails before anything opens.
     let surface = match surface_of(r.host.as_deref()) {
-        Surface::Local(()) => match local_fleet(run, &operation, r, &snapshot) {
-            Ok(fleet) => Surface::Local(fleet),
-            Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&e))),
-        },
+        Surface::Local(()) => {
+            let worktree = Path::new(&r.mail_root);
+            let local = check_directory("cwd-missing", worktree)
+                .map_err(Error::from)
+                .and_then(|()| recorded_checkout(run, intent, lane, worktree));
+            let checkout = match local {
+                Ok(checkout) => checkout,
+                Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&e))),
+            };
+            match local_fleet(run, &operation, r, &snapshot) {
+                Ok(fleet) => Surface::Local(LocalLaunch {
+                    fleet,
+                    checkout,
+                    retained: relaunch,
+                }),
+                Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&e))),
+            }
+        }
         Surface::Cloud => Surface::Cloud,
         Surface::Hosted(provider) => Surface::Hosted(provider),
     };
     let served = match &surface {
-        Surface::Local(fleet) => fleet.served.as_deref(),
+        Surface::Local(local) => local.fleet.served.as_deref(),
         Surface::Cloud | Surface::Hosted(_) => None,
     };
     let mut route = relaunch_route(run, &operation, lane, r, served)?;
@@ -1121,11 +1200,8 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
     }
     // Whether the launch re-enters a standing record, as the transition
     // judged it: the provider then reuses the worktree it holds.
-    let relaunch = LaneMembers::of(run.engine.path, intent)?
-        .selection
-        .is_some_and(|s| s.relaunch);
     let mut outcome = match surface {
-        Surface::Local(fleet) => local_launch(run, operation, r, lane, fleet, &route, intent)?,
+        Surface::Local(local) => local_launch(run, operation, r, lane, &local, &route, intent)?,
         Surface::Hosted(provider) => {
             let mut sandbox = HostSandbox {
                 writing_relaunch: intent
@@ -1173,6 +1249,29 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
         outcome.annotate("route_cause", json!(cause));
     }
     Ok(outcome)
+}
+
+fn recorded_checkout(
+    run: &Run,
+    intent: &Intent,
+    lane: &Lane,
+    worktree: &Path,
+) -> Result<marker::Checkout> {
+    let members = LaneMembers::of(run.engine.path, intent)?;
+    let retained = members
+        .selection
+        .is_some_and(|selection| selection.relaunch);
+    let checkout =
+        crate::ops::admission::local_checkout(run.settings, worktree, Some(lane), retained)?;
+    if members.launch_checkout.is_some_and(|saved| {
+        saved.root != checkout.root || saved.common.is_some_and(|common| common != checkout.common)
+    }) {
+        return Err(refused(
+            "checkout-registration",
+            &[("cause", "intent-mismatch")],
+        ));
+    }
+    Ok(checkout)
 }
 
 /// The window on the fleet server and the wait for the harness in it: the
@@ -1387,11 +1486,18 @@ fn local_launch(
     mut operation: Operation,
     r: &LaunchLane,
     lane: &Lane,
-    fleet: Fleet,
+    local: &LocalLaunch,
     route: &Route,
     intent: &Intent,
 ) -> Result<EffectOutcome> {
-    let cwd = PathBuf::from(&r.mail_root);
+    let LocalLaunch {
+        checkout, retained, ..
+    } = local;
+    let cwd = &checkout.root;
+    let mode = match checkout_mode(checkout) {
+        Ok(mode) => mode,
+        Err(cause) => return Ok(operation.settle(Word::Failed, json!({"cause": cause}))),
+    };
     let admitted = record::field(run.engine.path, &intent.extra, COPILOT_LAUNCH)?;
     let copilot = match (Harness::parse(&r.harness), admitted) {
         (Some(Harness::Copilot), None) => match crate::ready::copilot_launch(run.settings) {
@@ -1402,29 +1508,112 @@ fn local_launch(
         },
         (_, admitted) => admitted,
     };
-    let prep = match prepare_launch(
-        &operation,
-        run.settings,
-        r,
-        lane,
-        fleet,
-        route,
-        copilot.as_ref(),
-    ) {
-        Ok(prep) => prep,
-        // A harness, session, directory, program or brief the effect cannot
-        // resolve: `failed` before anything opens, never a bare refusal.
-        Err(Unready::Refused(e)) => {
-            return Ok(operation.settle(Word::Failed, refusal_observation(&Error::from(e))));
+    let prepare = |operation: &Operation, setup_only| {
+        prepare_launch(
+            operation,
+            run.settings,
+            r,
+            lane,
+            local,
+            route,
+            (copilot.as_ref(), setup_only),
+        )
+        .map_err(|error| match error {
+            Unready::Refused(e) => refusal_observation(&Error::from(e)),
+            Unready::Gate(cause) => json!({"cause": cause}),
+        })
+    };
+    let mut view = None;
+    if !lane.read_only && (mode == "claim" || mode == "checkout") {
+        let setup = match prepare(&operation, true) {
+            Ok(prep) => prep,
+            Err(failure) => return Ok(operation.settle(Word::Failed, failure)),
+        };
+        if !retained
+            || matches!(
+                setup.command.confinement,
+                Some(confine::Confinement::Confined { .. })
+            )
+        {
+            view = setup.granted.view_path();
+            if let Some(path) = &view {
+                operation.record_seat_view(path.clone())?;
+            }
+            let failure = marker::prepare_mailbox(cwd, &r.item)
+                .and_then(|()| setup.granted.write().map(drop))
+                .map_err(|e| refusal_observation(&e))
+                .and_then(|()| {
+                    match reuse_claim(&setup.command, &run.settings.worktree_cli, &r.item) {
+                        Ok(false) => Ok(()),
+                        Ok(true) => {
+                            let head = git_line(cwd, "head", &["rev-parse", "--verify", "HEAD"]);
+                            Err(refusal_observation(&tree_unrebased(&r.item, head).into()))
+                        }
+                        Err(cause) => Err(json!({"cause": cause})),
+                    }
+                });
+            if let Err(failure) = failure {
+                return Ok(rollback_local_views(
+                    operation.settle(Word::Failed, failure),
+                    Some(cwd),
+                    &r.item,
+                    view.as_deref(),
+                ));
+            }
+            let binding = recorded_checkout(run, intent, lane, cwd).and_then(|bound| {
+                if bound == *checkout {
+                    Ok(())
+                } else {
+                    Err(refused(
+                        "checkout-registration",
+                        &[("cause", "setup-changed-registration")],
+                    ))
+                }
+            });
+            if let Err(e) = binding {
+                return Ok(rollback_local_views(
+                    operation.settle(Word::Failed, refusal_observation(&e)),
+                    Some(cwd),
+                    &r.item,
+                    view.as_deref(),
+                ));
+            }
+            if let Some(prepared) = view.take()
+                && let Err(e) = super::grants::remove_views(cwd, &r.item, &prepared)
+            {
+                return Ok(operation.settle(Word::Failed, refusal_observation(&e)));
+            }
+        } else if mode == "claim" {
+            return Ok(operation.settle(
+                Word::Failed,
+                json!({"cause": "worktree-claim-needs-host-setup", "item": r.item}),
+            ));
         }
-        Err(Unready::Gate(cause)) => {
-            return Ok(operation.settle(Word::Failed, json!({"cause": cause})));
+    } else if mode == "claim" {
+        return Ok(operation.settle(
+            Word::Failed,
+            json!({"cause": "worktree-claim-needs-host-setup", "item": r.item}),
+        ));
+    }
+    // Re-read the launch grants after guarded reuse installs the checkout's
+    // links. The setup command had a separate, credential-free Linear view.
+    let prep = match prepare(&operation, false) {
+        Ok(prep) => prep,
+        Err(failure) => {
+            return Ok(rollback_local_views(
+                operation.settle(Word::Failed, failure),
+                Some(cwd),
+                &r.item,
+                view.as_deref(),
+            ));
         }
     };
-    // The marker, the mailbox and the refresh record stand before any
-    // window opens: the hook judges the lane by them from its first turn,
-    // and a crash between here and the window leaves a marker the next
-    // launch rewrites, never a lane with no mail.
+    let confined = matches!(
+        prep.command.confinement,
+        Some(confine::Confinement::Confined { .. })
+    );
+    // The hook reads the marker from its first turn. Its destination is
+    // the same checkout binding the grants used before preparation.
     let resumed = match route {
         Route::Resume { session_id, .. } => Some(marker::Resumed {
             harness: &r.harness,
@@ -1432,7 +1621,7 @@ fn local_launch(
         }),
         Route::Fresh { .. } | Route::Refuse { .. } => None,
     };
-    let context = match marker::write(&cwd, &r.item, r.refresh, resumed) {
+    let context = match marker::write_checked(checkout, &r.item, r.refresh, resumed) {
         Ok(context) => context,
         Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&e))),
     };
@@ -1445,18 +1634,21 @@ fn local_launch(
         Err(e) => {
             return Ok(rollback_local_views(
                 operation.settle(Word::Failed, refusal_observation(&e)),
-                Some(&cwd),
+                Some(cwd),
                 &r.item,
                 view.as_deref(),
             ));
         }
     };
     // The tree's setups run once what the grants bind stands: a confined
-    // lane's under its own words, before the window as every launch's.
-    if let Err(e) = build_runtimes(run.settings.inherited().setups, &prep.command) {
+    // checkout's code runs under its own grants. An unconfined relaunch
+    // leaves checkout-selected code to the session or the trusted owner.
+    if (confined || !retained)
+        && let Err(e) = build_runtimes(run.settings.inherited().setups, &prep.command)
+    {
         return Ok(rollback_local_views(
             operation.settle(Word::Failed, refusal_observation(&Error::from(e))),
-            Some(&cwd),
+            Some(cwd),
             &r.item,
             view.as_deref(),
         ));
@@ -1474,7 +1666,7 @@ fn local_launch(
         Sessions::Store {
             home: prep.home.as_deref(),
             home_implicit: prep.home_implicit,
-            cwd: &cwd,
+            cwd,
             pi_session_dir: prep.pi_session_dir.as_deref(),
         },
         |pane| match context {
@@ -1501,7 +1693,7 @@ fn local_launch(
     }
     Ok(rollback_local_views(
         outcome,
-        Some(&cwd),
+        Some(cwd),
         &r.item,
         view.as_deref(),
     ))
@@ -3094,13 +3286,12 @@ fn launch_outcome(
 /// The marker as it stands for a local lane whose launch ended before its
 /// window: read back three-valued, so the outcome says whether the hook
 /// will find the lane.
-fn marker_reading(lane: &Lane) -> Option<Value> {
-    let root = lane.mail_root.as_deref()?;
-    Some(json!(match marker::read(Path::new(root), &lane.item) {
+fn marker_reading(checkout: &marker::Checkout, item: &str) -> Value {
+    json!(match marker::read_in(&checkout.common, item) {
         Reading::Live(_) => "present",
         Reading::Gone => "absent",
         Reading::Unreadable { .. } => "unreadable",
-    }))
+    })
 }
 
 /// The launch cells of the reconcile matrix: no phase means nothing opened,
@@ -3116,17 +3307,33 @@ fn marker_reading(lane: &Lane) -> Option<Value> {
 /// reconcile reads of the harness.
 pub(super) fn reconcile_launch(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
     let (lane, _) = lane_for_intent(run.engine.path, &intent.id)?;
+    let checkout = if matches!(surface_of(lane.host.as_deref()), Surface::Local(()))
+        && let Some(root) = lane.mail_root.as_deref()
+    {
+        match recorded_checkout(run, intent, &lane, Path::new(root)) {
+            Ok(checkout) => Some(checkout),
+            Err(e) if intent.phase.is_none() => {
+                let operation = super::lane_operation::open(run, intent)?;
+                return Ok(operation.settle(Word::Failed, refusal_observation(&e)));
+            }
+            // The pane's recorded identity still owns its recovery. Its
+            // changed checkout cannot supply a marker or a rollback path.
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     let created = matches!(surface_of(lane.host.as_deref()), Surface::Hosted(_))
         && intent.phase.as_ref().is_some_and(state::hosted_handoff);
-    let mut outcome = reconcile_window(run, intent)?;
+    let mut outcome = reconcile_window(run, intent, checkout.as_ref())?;
     if created {
         outcome.annotate(SANDBOX, json!(STANDING));
     }
     keep_launcher_readings(&mut outcome, intent.observation.as_ref());
-    if matches!(surface_of(lane.host.as_deref()), Surface::Local(())) {
+    if let Some(checkout) = &checkout {
         outcome = rollback_local_views(
             outcome,
-            lane.mail_root.as_deref().map(Path::new),
+            Some(&checkout.root),
             &lane.item,
             intent.seat_view.as_deref(),
         );
@@ -3147,7 +3354,11 @@ pub(super) fn keep_launcher_readings(outcome: &mut EffectOutcome, prior: Option<
     }
 }
 
-fn reconcile_window(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
+fn reconcile_window(
+    run: &Run,
+    intent: &Intent,
+    checkout: Option<&marker::Checkout>,
+) -> Result<EffectOutcome> {
     let (lane, item) = lane_for_intent(run.engine.path, &intent.id)?;
     let mut operation = super::lane_operation::open(run, intent)?;
     // Every standing handle is read by its own key first.
@@ -3166,7 +3377,6 @@ fn reconcile_window(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
     // outcome; a pending reading binds no pane and leaves the lane as found
     // for the next reconcile. The marker written before the window is read
     // back on the outcome of a launch that ended there.
-    let local = matches!(surface_of(lane.host.as_deref()), Surface::Local(()));
     let (opened, registered) = match phase {
         // A cloud create asked and never answered, its asking process ended
         // included, may have made a session nothing here can name: the
@@ -3210,16 +3420,16 @@ fn reconcile_window(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
             Recovered::Pending { note, cause } => {
                 let mut outcome =
                     operation.hold(opening_observation("launch", note, cause.as_deref()));
-                if local && let Some(marker) = marker_reading(&lane) {
-                    outcome.annotate("marker", marker);
+                if let Some(checkout) = checkout {
+                    outcome.annotate("marker", marker_reading(checkout, &lane.item));
                 }
                 return Ok(outcome);
             }
             Recovered::Failed { note, cause } => {
                 let mut outcome =
                     operation.settle(Word::Failed, opening_observation("launch", note, cause));
-                if local && let Some(marker) = marker_reading(&lane) {
-                    outcome.annotate("marker", marker);
+                if let Some(checkout) = checkout {
+                    outcome.annotate("marker", marker_reading(checkout, &lane.item));
                 }
                 return Ok(outcome);
             }

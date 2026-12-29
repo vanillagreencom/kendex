@@ -251,6 +251,11 @@ if [[ "${1:-}" == -C ]]; then dir="$2"; shift 2; fi
 if [[ "${1:-}" == merge ]]; then
   printf '%s\n' "$2" >>"$FIXTURE/merge-calls"
 fi
+if [[ "$MODE" == confined && "${1:-}" == checkout && "${2:-}" == --quiet && "${3:-}" == -b ]]; then
+  "$REAL_GIT" "${args[@]}"
+  "$REAL_GIT" rev-parse HEAD >"$FIXTURE/checked-out-base"
+  exit 0
+fi
 # Git's answer for the checkout: the spelling world prints the alias spelling,
 # as Git for Windows prints C:/... for an MSYS /tmp/... path.
 if [[ "$MODE" == spelling || "$MODE" == identity-failure ]] \
@@ -299,6 +304,10 @@ printf 'ran\n' >"$FIXTURE/verifier-ran"
 "$REAL_GIT" symbolic-ref HEAD >"$FIXTURE/attached"
 "$REAL_GIT" rev-parse HEAD >"$FIXTURE/verified-head"
 [[ "$(cat left)" == one && "$(cat right)" == two && ! -e fork-only ]]
+if [[ "$MODE" == confined ]]; then
+  [[ -d .git && "$PWD" == "$FIXTURE/repo/tmp"/gh-verify-*/worktree ]]
+  [[ -z "$("$REAL_GIT" status --porcelain)" ]]
+fi
 VERIFY
   # gh answers for the selected repository, the bare origin: a PR URL on
   # PR_HOST, the head its refs/pull/N/head holds (the head-mismatch world
@@ -365,11 +374,16 @@ verify_world() {
     # gh, Git and scratch acquisition.
     export KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never
     unset ORCH_GH_READ_TOKEN_FILE WORKTREE_DEFAULT_BRANCH
+    unset AGENT_RUNTIME_CONFINED
     export GH_VERIFY_CMD='"$BASH" "$FIXTURE/verify.sh"'
     case "$MODE" in
       selected-base | private-base | unproved-base | base-query-failure | fetch-wrong-base | wrong-target | unread-target)
         unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN
         export PR_BASE=release GH_VERIFY_CMD="$GH_VERIFY_CMD && test -f release-only"
+        "$BASH" "$TEST_DIR/../scripts/github.sh" pr-cross-check --verify --json 1 "$second"
+        ;;
+      confined)
+        export AGENT_RUNTIME_CONFINED=1
         "$BASH" "$TEST_DIR/../scripts/github.sh" pr-cross-check --verify --json 1 "$second"
         ;;
       *) "$BASH" "$LIB" verify_prs 1 "$second" ;;
@@ -494,6 +508,41 @@ unread-target|0|[1]|pr_base_unreadable|first
 ROWS
 fi
 
+if [[ "$CASE" == all || "$CASE" == confined-clone ]]; then
+  for layout in full blobless; do
+    make_world "confined-$layout" success
+    if [[ "$layout" == blobless ]]; then
+      "$REAL_GIT" -C "$FIXTURE/repo" worktree remove --force "$FIXTURE/unrelated"
+      mv "$FIXTURE/repo" "$FIXTURE/seed"
+      "$REAL_GIT" -C "$FIXTURE/origin" config uploadpack.allowFilter true
+      "$REAL_GIT" clone --quiet --filter=blob:none --no-checkout "file://$FIXTURE/origin" "$FIXTURE/repo"
+      git_configure "$FIXTURE/repo"
+      base_blob="$("$REAL_GIT" -C "$FIXTURE/repo" rev-parse "$BASE_TIP:left")"
+      if "$REAL_GIT" -C "$FIXTURE/repo" --no-lazy-fetch cat-file -e "$base_blob"; then
+        echo 'FIXTURE: a base blob is already present' >&2
+        exit 2
+      fi
+    fi
+    mkdir -p "$FIXTURE/repo/tmp"
+    printf 'unrelated\n' >"$FIXTURE/repo/tmp/sentinel"
+    printf 'existing fetch\n' >"$FIXTURE/repo/.git/FETCH_HEAD"
+    before_refs="$("$REAL_GIT" -C "$FIXTURE/repo" show-ref)"
+    before_trees="$("$REAL_GIT" -C "$FIXTURE/repo" worktree list --porcelain)"
+    verify_world confined
+    assert_eq "$VERIFY_STATUS" 0 "$layout confined verification exits zero"
+    assert_json '.merge.success and .can_batch_merge and .builds.custom.success and [.prs[].number] == [1,2]' "$layout clone verifies both heads together"
+    assert_eq "$("$REAL_GIT" -C "$FIXTURE/repo" show-ref)" "$before_refs" "$layout source refs stay unchanged"
+    assert_eq "$("$REAL_GIT" -C "$FIXTURE/repo" worktree list --porcelain)" "$before_trees" "$layout source registrations stay unchanged"
+    assert_eq "$(cat "$FIXTURE/repo/.git/FETCH_HEAD")" 'existing fetch' "$layout source fetch result stays unchanged"
+    assert_eq "$(find "$FIXTURE/repo/tmp" -mindepth 1 -print)" "$FIXTURE/repo/tmp/sentinel" "$layout verification removes only its clone"
+    if [[ "$layout" == blobless ]]; then
+      status=0
+      "$REAL_GIT" -C "$FIXTURE/repo" --no-lazy-fetch cat-file -e "$base_blob" || status=$?
+      assert_eq "$status" 1 'the base blob was fetched into the clone, away from the source'
+    fi
+  done
+fi
+
 if [[ "$CASE" == all ]]; then
   make_world accumulated-success success
   verify_world normal
@@ -502,7 +551,9 @@ if [[ "$CASE" == all ]]; then
   assert_eq "$(cat "$FIXTURE/attached")" "refs/heads/$(cat "$FIXTURE/branch")" 'verifier sees the acquired attached branch'
   assert_released
   assert_preserved
+fi
 
+if [[ "$CASE" == all || "$CASE" == fork-origin ]]; then
   # origin is a fork holding its own default branch and PR refs, and the PRs
   # live on a GitHub Enterprise host; the heads and baseline gh names are
   # fetched from the PR's own repository URL on that host.
@@ -519,12 +570,27 @@ if [[ "$CASE" == all ]]; then
   "$REAL_GIT" -C "$FIXTURE/repo" config "url.$FIXTURE/origin.insteadOf" https://ghe.example/fixture/base.git
   PR_HOST=ghe.example
   "$REAL_GIT" -C "$FIXTURE/repo" fetch --quiet origin
-  verify_world normal
+  GIT_ALLOW_PROTOCOL=file verify_world normal
   assert_eq "$VERIFY_STATUS" 0 'fork origin exits zero'
   assert_json '.merge.success and .can_batch_merge and .builds.custom.success and [.prs[].number] == [1,2]' 'heads and baseline come from the selected repository, not origin'
   assert_released
   assert_preserved
 
+  mkdir -p "$FIXTURE/repo/tmp"
+  before_fetch="$(<"$FIXTURE/repo/.git/FETCH_HEAD")"
+  GIT_ALLOW_PROTOCOL=file verify_world confined
+  assert_eq "$VERIFY_STATUS" 0 'confined fork origin exits zero'
+  assert_json '.merge.success and .can_batch_merge and .builds.custom.success and [.prs[].number] == [1,2]' 'confined fork verifies both heads through the source URL rewrite'
+  checked_out_base=absent
+  if [[ -f "$FIXTURE/checked-out-base" ]]; then
+    checked_out_base="$(<"$FIXTURE/checked-out-base")"
+  fi
+  assert_eq "$checked_out_base" "$BASE_TIP" 'confined fork checks out the exact baseline OID'
+  assert_eq "$(<"$FIXTURE/merge-calls")" "$FIRST_TIP"$'\n'"$SECOND_TIP" 'confined fork merges the exact PR head OIDs'
+  assert_eq "$(<"$FIXTURE/repo/.git/FETCH_HEAD")" "$before_fetch" 'confined fork leaves the source fetch result intact'
+fi
+
+if [[ "$CASE" == all ]]; then
   # Git names the checkout with a spelling the shell did not produce.
   make_world spelling success
   verify_world spelling
@@ -599,7 +665,7 @@ if [[ "$CASE" == all ]]; then
 fi
 
 case "$CASE" in
-  all|run-stack|individually-clean-joint-conflict|selected-base) ;;
+  all|run-stack|individually-clean-joint-conflict|selected-base|confined-clone|fork-origin) ;;
   *) echo "verify-lib.test: case=unknown value=[$CASE]" >&2; exit 2 ;;
 esac
 

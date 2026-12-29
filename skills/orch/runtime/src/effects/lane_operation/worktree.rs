@@ -701,9 +701,7 @@ struct Pinned<'a> {
 /// git's own discovery from `root` would read a configuration the lane
 /// chose and run the programs it names (`core.fsmonitor`, a lazy fetch's
 /// `core.sshCommand`), as the operator. `common` must be a main checkout's
-/// `.git`, and the `.git` file must name, through the launch record's
-/// parser ([`marker::git_dirs_of`]), a real folder directly under
-/// `<common>/worktrees/` as the path reads unresolved, else
+/// `.git`, and the checkout must have a corroborated registration, else
 /// `git-dir-foreign`. A `config.worktree` in that
 /// folder, which git reads where the common configuration turns on
 /// `extensions.worktreeConfig`, may hold only [`inert_worktree_key`]s,
@@ -714,41 +712,21 @@ fn pin<'a>(
     common: &Path,
 ) -> std::result::Result<std::result::Result<Pinned<'a>, KeptReason>, String> {
     let foreign = Ok(Err(KeptReason::GitDirForeign));
-    let (Some(name), Some(main)) = (common.file_name(), common.parent()) else {
+    let Ok(checkout) = marker::registered(Path::new(root), Some(common)) else {
         return foreign;
     };
-    if name != ".git" {
-        return foreign;
-    }
-    let gitfile = std::fs::read(Path::new(root).join(".git"))
-        .map_err(|e| format!("git-entry:{}", e.kind()))?;
-    let Some((named, _)) = std::str::from_utf8(&gitfile)
-        .ok()
-        .and_then(marker::git_dirs_of)
-    else {
-        return foreign;
-    };
-    let Some(common) = canonical(common)? else {
-        return foreign;
-    };
-    // Never resolved: a lane may write the common folder, so `worktrees` may
-    // be its link into a folder of the lane's choosing, which the canonical
-    // admin folder's parent then never equals.
-    let worktrees = common.join("worktrees");
-    let Some(admin) = canonical(&named)? else {
-        return foreign;
-    };
-    let real_folder = std::fs::metadata(&admin)
-        .map_err(|e| format!("admin-dir:{}", e.kind()))?
-        .is_dir();
-    if !real_folder || admin.parent() != Some(worktrees.as_path()) {
+    if checkout.git_dir == checkout.common {
         return foreign;
     }
     let pinned = Pinned {
         root,
-        admin,
-        common,
-        main: main.to_path_buf(),
+        admin: checkout.git_dir,
+        main: checkout
+            .common
+            .parent()
+            .expect("a registration names .git")
+            .to_path_buf(),
+        common: checkout.common,
     };
     let config = pinned.admin.join("config.worktree");
     match std::fs::symlink_metadata(&config) {
@@ -960,11 +938,6 @@ pub(super) fn reconcile_landed_map(
     };
     let map = pinned.admin.join(push::MAP);
     if !std::fs::symlink_metadata(&map).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
-        return Ok(());
-    }
-    if !std::fs::read(pinned.admin.join("gitdir")).is_ok_and(|link| {
-        link.strip_suffix(b"\n").unwrap_or(&link) == root.join(".git").as_os_str().as_bytes()
-    }) {
         return Ok(());
     }
     let Ok(base_ref) = crate::repo::publication_base(&settings.roots.project, &pinned.main) else {

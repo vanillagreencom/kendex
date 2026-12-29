@@ -18,7 +18,7 @@ use crate::ops::lane::{RecoveryReason, tmux_launch_route};
 use crate::settings::Settings;
 use crate::state::Lane;
 use crate::watch::lanes::{
-    Composed, Composition, HandoffReading, compose_relaunch, handoff_standing,
+    Composed, Composition, HandoffReading, compose_relaunch, handoff_standing, relaunch_checkout,
 };
 
 type Brief = fn(&Lane, Harness) -> std::result::Result<String, String>;
@@ -122,6 +122,7 @@ pub(crate) fn composed_with_reads<'a>(
         .as_deref()
         .and_then(Harness::parse)
         .ok_or_else(|| refused("harness-unrecorded", &[("item", item)]))?;
+    check_local_registration(settings, &lane)?;
     let account = lane.account.clone().filter(|a| !a.is_empty());
     if let Some(account) = &account {
         ops::lane::named_account_room(
@@ -174,6 +175,21 @@ pub(crate) fn composed_with_reads<'a>(
         launch,
         account,
     })
+}
+
+/// A local recovery must prove the checkout it will put into its launch
+/// request while the original controller's settings are still in force.
+pub(crate) fn check_local_registration(settings: &Settings, lane: &Lane) -> Result<()> {
+    if lane
+        .host
+        .as_deref()
+        .is_none_or(|h| h.is_empty() || h == "local")
+    {
+        let checkout = relaunch_checkout(lane)
+            .ok_or_else(|| refused("checkout-unrecorded", &[("item", &lane.item)]))?;
+        ops::admission::local_checkout(settings, checkout, Some(lane), true)?;
+    }
+    Ok(())
 }
 
 /// Resolve the tmux server and session before sending the close. The close

@@ -4099,31 +4099,20 @@ add_claim_worktree() {
 }
 
 acquire_issue_claim_lock() {
-  local issue="$1" normalized_issue="" claim_key="" legacy_lock="" lock_path=""
+  local issue="$1" normalized_issue="" claim_key="" lock_path=""
   if ! command -v flock >/dev/null 2>&1; then
     worktree_message flock-required "claim" "Error: flock is required to serialize worktree claims." >&2
     return 1
   fi
   normalized_issue="$(issue_branch_name "$issue")"
   claim_key="$(printf '%s' "$normalized_issue" | git -C "$PROJECT_ROOT" hash-object --stdin)" || return 1
-  legacy_lock="$PROJECT_COMMON_GIT_DIR/kendex-worktree-claim-$claim_key.lock"
-  lock_path="$PROJECT_COMMON_GIT_DIR/kendex/lane-data/${legacy_lock##*/}"
-  # Hold the common-root lock first so an older checkout shares this claim.
-  if ! { exec 8>>"$legacy_lock"; } 2>/dev/null; then
-    worktree_message claim-lock-open "$legacy_lock" "Error: could not open the worktree claim lock." >&2
-    return 1
-  fi
-  if ! flock -x 8; then
-    exec 8>&-
-    return 1
-  fi
-  if ! mkdir -p -- "${lock_path%/*}" 8>&- 2>/dev/null || ! { exec 9>>"$lock_path"; } 2>/dev/null; then
-    exec 8>&-
+  lock_path="$PROJECT_COMMON_GIT_DIR/kendex/lane-data/kendex-worktree-claim-$claim_key.lock"
+  if ! mkdir -p -- "${lock_path%/*}" 2>/dev/null || ! { exec 9>>"$lock_path"; } 2>/dev/null; then
     worktree_message claim-lock-open "$lock_path" "Error: could not open the worktree claim lock." >&2
     return 1
   fi
-  if ! flock -x 9 8>&-; then
-    exec 9>&- 8>&-
+  if ! flock -x 9; then
+    exec 9>&-
     return 1
   fi
   ISSUE_CLAIM_LOCK_HELD=true
@@ -4132,8 +4121,7 @@ acquire_issue_claim_lock() {
 release_issue_claim_lock() {
   if [[ "${ISSUE_CLAIM_LOCK_HELD:-false}" == true ]]; then
     flock -u 9 2>/dev/null || true
-    flock -u 8 2>/dev/null || true
-    exec 9>&- 8>&-
+    exec 9>&-
     ISSUE_CLAIM_LOCK_HELD=false
   fi
 }
@@ -7317,6 +7305,10 @@ case "${1:-}" in
       claude_worktree_issue "$CLAUDE_WORKTREE_NAME" CLAUDE_WORKTREE_ISSUE || exit 1
       WT_PATH="$(worktree_path_for_issue "$CLAUDE_WORKTREE_ISSUE")" || exit 1
       if [[ ! -e "$WT_PATH" && ! -L "$WT_PATH" ]]; then
+        if [[ "${AGENT_RUNTIME_CONFINED:-}" == 1 && -d "$PROJECT_COMMON_GIT_DIR/worktrees" && ! -w "$PROJECT_COMMON_GIT_DIR/worktrees" ]]; then
+          worktree_message claude-registration-read-only "path=$PROJECT_COMMON_GIT_DIR/worktrees" 'This lane cannot register a new Claude worktree. Run git clone --shared . tmp/NAME for a second checkout. The worktree skill shows how to select the revision and bring back your commits.' >&2
+          exit 1
+        fi
         # create prints the tree it made as its only stdout line.
         CLAUDE_CREATED="$("$0" create "$CLAUDE_WORKTREE_ISSUE")" || exit $?
         WT_PATH="${CLAUDE_CREATED##*$'\n'}"

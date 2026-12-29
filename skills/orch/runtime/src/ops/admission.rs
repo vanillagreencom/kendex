@@ -71,10 +71,11 @@
 //! common directory or by the `owner/name` both origins name, or of one
 //! the fleet's `ORCH_CONNECTED_REPOS` lists; any other refuses
 //! `overseer-foreign`, and a binding that cannot be read `overseer-unjudged`.
-//! A fleet file in no checkout names no repository and binds every launch
-//! as its own. A relaunch is bound the same way, on its request's checkout
-//! and its effective tracker and repository (the request's, else the
-//! record's). Its touched set and Ancestor gate stand from its first
+//! For a local launch the executor's checkout names the fleet repository
+//! even when the fleet file is elsewhere. A retained local checkout must
+//! belong to the phase's independent Git registration. The relaunch keeps
+//! its recorded tracker and repository where the request names none. Its
+//! touched set and Ancestor gate stand from its first
 //! admission. Its recorded append-only scope can grow with the request
 //! when its touched set meets current holders ([`relaunch_held`]).
 //! A `github` item of another repository than the checkout's,
@@ -99,6 +100,7 @@ use serde_json::Value;
 use super::occupancy::{self, ChargeReason, Host};
 use super::{lane_at, lane_doc_mut, lanes};
 use crate::error::{Error, Result};
+use crate::marker::{self, Checkout};
 use crate::settings::{Delivery, Settings};
 use crate::state::{
     self, Carried, CheckoutProjection, Lane, LaneMembers, LanePaths, LaneStatus, NarrowedPaths,
@@ -632,6 +634,8 @@ pub(super) struct Admission<'r> {
     /// The paths the request adds to the touched set.
     pub paths: &'r [String],
     pub launch: Launch<'r>,
+    /// A local launch and, if it retains an active phase, that phase's row.
+    pub local: Option<LocalLaunch<'r>>,
     /// The lane changes no repository file, as its launch enforces: it
     /// touches no path and is not held on its item's launch blockers.
     pub read_only: bool,
@@ -639,6 +643,12 @@ pub(super) struct Admission<'r> {
     pub heartbeat: Option<&'r HeartbeatReads>,
     pub alert_verdicts: &'r [Value],
     pub triage_decisions: Option<&'r Value>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LocalLaunch<'r> {
+    First,
+    Retained(&'r Lane),
 }
 
 /// What the judged set is to the fleet, which decides what a live holder
@@ -1887,6 +1897,123 @@ fn item_foreign(repo: &str) -> Error {
     ))
 }
 
+/// A first launch can use Git's native checkout layout without making it an
+/// authority for a future relaunch. A retained checkout must corroborate the
+/// saved anchor or the controller's own registration before any effects.
+pub(crate) fn local_checkout(
+    settings: &Settings,
+    worktree: &Path,
+    lane: Option<&Lane>,
+    retained: bool,
+) -> Result<Checkout> {
+    let controller = settings.roots.common.join(".git");
+    if !retained {
+        let checkout = marker::checkout(worktree)?;
+        if checkout.root != crate::archive::resolve(worktree) {
+            return Err(binding_refused(
+                "checkout-registration",
+                &[
+                    ("cause", "checkout-root"),
+                    ("path", &worktree.display().to_string()),
+                ],
+                None,
+            ));
+        }
+        if checkout.common != checkout.git_dir {
+            marker::verify_linked_registration(&checkout)?;
+            if checkout.common != controller
+                && !super::lane::checkout_common_independent(
+                    settings,
+                    &checkout.root,
+                    &checkout.common,
+                    false,
+                )
+            {
+                return Err(binding_refused(
+                    "checkout-registration",
+                    &[
+                        ("cause", "writable-common"),
+                        ("path", &worktree.display().to_string()),
+                    ],
+                    None,
+                ));
+            }
+        }
+        return Ok(checkout);
+    }
+    let saved = lane
+        .map(|lane| record::field::<PathBuf>(worktree, &lane.extra, super::lane::CHECKOUT_COMMON))
+        .transpose()?
+        .flatten();
+    let expected = saved.as_deref().unwrap_or(&controller);
+    let checkout = marker::registered(worktree, Some(expected)).map_err(|mut error| {
+        if saved.is_none()
+            && let Error::Runtime(agent_runtime::Error::Refused { fields, .. }) = &mut error
+        {
+            let configured_grant = marker::registered(worktree, None).is_ok_and(|candidate| {
+                super::lane::checkout_common_independent(
+                    settings,
+                    &candidate.root,
+                    &candidate.common,
+                    false,
+                ) && !super::lane::checkout_common_trusted(settings, &candidate.root, &candidate.common)
+            });
+            let recovery = if configured_grant {
+                "Have the overseer clear the stopped lane record and launch the item as a fresh lane. To allow later relaunches, remove the grant covering this Git directory from ORCH_LANE_WRITABLE."
+            } else {
+                "Have the overseer clear the stopped lane record and launch the item as a fresh lane."
+            };
+            let anchor = if configured_grant { "writable-common" } else { "missing" };
+            fields.push(("anchor".to_owned(), anchor.to_owned()));
+            fields.push(("recovery".to_owned(), recovery.to_owned()));
+        }
+        error
+    })?;
+    if checkout.common == checkout.git_dir && checkout.common != controller {
+        return Err(binding_refused(
+            "checkout-registration",
+            &[
+                ("cause", "retained-direct"),
+                ("path", &worktree.display().to_string()),
+            ],
+            None,
+        ));
+    }
+    if checkout.common != controller
+        && checkout.common != checkout.git_dir
+        && !super::lane::checkout_common_trusted(settings, &checkout.root, &checkout.common)
+    {
+        return Err(binding_refused(
+            "checkout-registration",
+            &[
+                ("cause", "writable-common"),
+                ("path", &worktree.display().to_string()),
+            ],
+            None,
+        ));
+    }
+    standard_main(&checkout)?;
+    Ok(checkout)
+}
+
+/// A standard registration also names a main checkout the controller can
+/// open. The close and map readers require this same layout.
+pub(super) fn standard_main(checkout: &Checkout) -> Result<&Path> {
+    let main = checkout.common.parent().expect("a registration names .git");
+    let base = marker::checkout(main)?;
+    if base.root != main || base.common != checkout.common || base.git_dir != checkout.common {
+        return Err(binding_refused(
+            "checkout-registration",
+            &[
+                ("cause", "base-mismatch"),
+                ("path", &checkout.root.display().to_string()),
+            ],
+            None,
+        ));
+    }
+    Ok(main)
+}
+
 /// The launch bound to the fleet's repository and its item to the
 /// checkout's (the module's binding paragraph). `settings` are the
 /// fleet's, which name its connected repositories and its team; a host
@@ -1903,7 +2030,38 @@ fn bind(
     reads: &AdmissionReads,
     settings: Option<&Settings>,
 ) -> Result<Option<PathBuf>> {
-    let fleet_dir = path.parent().unwrap_or(Path::new("/"));
+    let fleet_dir = match (a.local, settings) {
+        (Some(_), Some(settings)) => settings.roots.common.as_path(),
+        _ => path.parent().unwrap_or(Path::new("/")),
+    };
+    // State-only admission accepts first launches with no checkout yet.
+    // A retained launch must identify its checkout before recording intent.
+    let local = match (a.local, settings) {
+        (Some(LocalLaunch::Retained(lane)), Some(settings)) => {
+            Some(local_checkout(settings, checkout, Some(lane), true)?)
+        }
+        (Some(LocalLaunch::Retained(_)), None) => {
+            return Err(unjudged("setting", fleet_dir, None));
+        }
+        (Some(LocalLaunch::First), Some(settings))
+            if !std::fs::symlink_metadata(checkout.join(".git"))
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Some(local_checkout(settings, checkout, None, false)?)
+        }
+        _ => None,
+    };
+    let launch_dir = local.as_ref().map_or(checkout, |located| {
+        if matches!(a.local, Some(LocalLaunch::Retained(_))) {
+            located.common.parent().expect("a registration names .git")
+        } else if marker::registered(checkout, Some(&located.common))
+            .is_ok_and(|git| git == *located)
+        {
+            standard_main(located).unwrap_or(checkout)
+        } else {
+            checkout
+        }
+    });
     let read_checkout = |dir: &Path| {
         observe(
             a.heartbeat.map(|pass| &pass.checkouts),
@@ -1922,7 +2080,7 @@ fn bind(
     let binding = match fleet.as_ref() {
         None => Binding::Own,
         Some(fleet) => {
-            let launch = read_checkout(checkout).map_err(|detail| {
+            let launch = read_checkout(launch_dir).map_err(|detail| {
                 unjudged(
                     "checkout-root",
                     checkout,
@@ -1979,9 +2137,9 @@ fn bind(
         (Some("github"), Some(repo)) => {
             let own = observe(
                 a.heartbeat.map(|pass| &pass.repos),
-                || checkout.to_owned(),
+                || launch_dir.to_owned(),
                 || {
-                    crate::repo::of(&reads.clis.resolver, checkout)
+                    crate::repo::of(&reads.clis.resolver, launch_dir)
                         .map_err(|error| error.to_string())
                 },
             )
@@ -2159,6 +2317,7 @@ fn judge_relaunch_holds(
         in_scope,
         paths: paths.include,
         launch: Launch::Relaunch(paths),
+        local: None,
         read_only: record.read_only,
         heartbeat,
         alert_verdicts: &[],
@@ -4831,6 +4990,7 @@ pub(super) fn admit_paths(
             in_scope: &in_scope,
             paths: &r.paths,
             launch,
+            local: None,
             read_only: position.is_some_and(|i| lanes[i].read_only),
             heartbeat: None,
             alert_verdicts: &[],
@@ -5807,11 +5967,48 @@ fn read_branch_change(clis: &Clis, lane: &Lane) -> std::result::Result<BranchCha
     })
 }
 
+/// A controller and its own checkout for state-transition fixtures that
+/// apply a retained local launch without starting a harness.
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "initializes a temporary Git fixture"
+)]
+pub(super) fn registered_fixture_settings(root: &Path) -> Settings {
+    let init = std::process::Command::new("git")
+        .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args(["init", "-q", "--template="])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let root = root.canonicalize().unwrap();
+    crate::settings::load(
+        &agent_runtime::settings::Roots {
+            project: root.clone(),
+            common: root.clone(),
+        },
+        &[],
+        &crate::settings::Flags {
+            state_dir: Some(root),
+            private_env: false,
+        },
+    )
+    .unwrap()
+}
+
+#[cfg(test)]
 #[allow(
     clippy::disallowed_methods,
     reason = "the rows write the brief and fleet fixtures they judge"
 )]
-#[cfg(test)]
 mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -5910,6 +6107,7 @@ mod tests {
             in_scope: &[],
             paths,
             launch: Launch::Added,
+            local: None,
             read_only: false,
             heartbeat: None,
             alert_verdicts: &[],
@@ -7613,6 +7811,7 @@ esac
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = fleet_file(dir.path());
+            let settings = registered_fixture_settings(dir.path());
             let brief = dir.path().join("brief");
             let append_brief = dir.path().join("append-brief");
             std::fs::write(&brief, "Edit `docs/log.md`.\n").unwrap();
@@ -7627,6 +7826,7 @@ esac
             };
             let host = Host {
                 still_runs: &still_runs,
+                accounts: Some(&settings),
                 ..host()
             };
             let nonce = Cell::new(BASE_NONCE);
@@ -7651,6 +7851,7 @@ esac
                         brief.clone()
                     }),
                     in_scope,
+                    mail_root: settings.roots.project.display().to_string(),
                     ..launch_fields(item)
                 }))
             };
@@ -7740,10 +7941,11 @@ esac
 
     #[test]
     fn an_explicit_relaunch_scope_is_owned_by_the_carrier_too() {
-        use super::super::{LaunchLane, Request};
+        use super::super::{LaunchLane, Request, apply_on};
 
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
+        let settings = registered_fixture_settings(dir.path());
         let file = "docs/log.md";
         let mut carrier = delegating_holder("stopped", vec![file]);
         carrier.tracker = None;
@@ -7764,9 +7966,14 @@ esac
 
         let request = Request::LaunchLane(Box::new(LaunchLane {
             in_scope: vec![file.into()],
+            mail_root: settings.roots.project.display().to_string(),
             ..launch_fields("KEN-H")
         }));
-        run(&path, &request).unwrap();
+        let host = Host {
+            accounts: Some(&settings),
+            ..host()
+        };
+        apply_on(&path, &request, &env(), LOCK, &host).unwrap();
         let resumed = lane(&path, "KEN-H");
         assert_eq!(resumed.shared_paths().in_scope, [file]);
         assert_eq!(resumed.carried[0].in_scope, [file]);

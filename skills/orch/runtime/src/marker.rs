@@ -10,7 +10,7 @@
 //! launch writing one land the record where its reader reads it.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use agent_runtime::host::{self, Place};
@@ -104,10 +104,160 @@ pub fn git_dirs_of(gitfile: &str) -> Option<(PathBuf, PathBuf)> {
 
 /// The directories git names for a checkout: its root, its own git
 /// directory and the common one.
+#[derive(PartialEq, Eq)]
 pub struct Checkout {
     pub root: PathBuf,
     pub git_dir: PathBuf,
     pub common: PathBuf,
+}
+
+/// The local Git files backend's registration. Only the controller's base
+/// checkout or an independently admitted common directory can anchor it.
+pub(crate) fn registered(worktree: &Path, common: Option<&Path>) -> Result<Checkout> {
+    local_registration(worktree, common).map_err(|cause| {
+        refused(
+            "checkout-registration",
+            &[("path", &worktree.display().to_string()), ("cause", &cause)],
+        )
+    })
+}
+
+fn local_registration(
+    worktree: &Path,
+    expected: Option<&Path>,
+) -> std::result::Result<Checkout, String> {
+    let root = worktree
+        .canonicalize()
+        .map_err(|e| format!("root:{}", e.kind()))?;
+    let entry = root.join(".git");
+    let meta = std::fs::symlink_metadata(&entry).map_err(|e| format!("git-entry:{}", e.kind()))?;
+    if meta.is_dir() {
+        if expected.is_some_and(|common| common != entry) {
+            return Err("common-mismatch".into());
+        }
+        return Ok(Checkout {
+            root,
+            git_dir: entry.clone(),
+            common: entry,
+        });
+    }
+    let git_dir = registration_path(&entry, "gitdir: ")?;
+    let common = git_dir
+        .parent()
+        .filter(|parent| parent.file_name().is_some_and(|name| name == "worktrees"))
+        .and_then(Path::parent)
+        .filter(|common| common.file_name().is_some_and(|name| name == ".git"))
+        .ok_or("admin-not-registered")?;
+    if expected.is_some_and(|expected| common != expected) {
+        return Err("common-mismatch".into());
+    }
+    check_linked_registration(&entry, &git_dir, common)?;
+    Ok(Checkout {
+        root,
+        common: common.to_owned(),
+        git_dir,
+    })
+}
+
+/// The reciprocal registration a launch can protect, including a bare
+/// store with no main checkout. Close and map keep their narrower reader.
+pub(crate) fn verify_linked_registration(checkout: &Checkout) -> Result<()> {
+    let entry = checkout.root.join(".git");
+    let check = || {
+        if checkout.git_dir.parent() != Some(checkout.common.join("worktrees").as_path())
+            || registration_path(&entry, "gitdir: ")? != checkout.git_dir
+        {
+            return Err("admin-not-registered".into());
+        }
+        check_linked_registration(&entry, &checkout.git_dir, &checkout.common)
+    };
+    check().map_err(|cause| {
+        refused(
+            "checkout-registration",
+            &[
+                ("path", &checkout.root.display().to_string()),
+                ("cause", &cause),
+            ],
+        )
+    })
+}
+
+fn check_linked_registration(
+    entry: &Path,
+    git_dir: &Path,
+    common: &Path,
+) -> std::result::Result<(), String> {
+    if !std::fs::symlink_metadata(git_dir)
+        .map_err(|e| format!("admin-entry:{}", e.kind()))?
+        .is_dir()
+        || !std::fs::symlink_metadata(git_dir.join("HEAD")).is_ok_and(|meta| meta.is_file())
+        || registration_path(&git_dir.join("gitdir"), "")? != entry
+        || registration_path(&git_dir.join("commondir"), "")? != common
+    {
+        return Err("registration-mismatch".into());
+    }
+    // Git can leave prunable entries behind. A second live backlink to this
+    // checkout still makes its registration ambiguous.
+    let registrations = std::fs::read_dir(common.join("worktrees"))
+        .map_err(|e| format!("worktrees:{}", e.kind()))?;
+    for registration in registrations {
+        let registration = registration.map_err(|e| format!("worktrees:{}", e.kind()))?;
+        let sibling = registration.path();
+        if sibling != git_dir
+            && registration
+                .file_type()
+                .map_err(|e| format!("worktrees:{}", e.kind()))?
+                .is_dir()
+            && registration_path(&sibling.join("gitdir"), "").is_ok_and(|link| link == entry)
+        {
+            return Err("registration-ambiguous".into());
+        }
+    }
+    Ok(())
+}
+
+/// Git resolves each relative entry from the directory containing that file.
+/// Check components before folding `..` so a symlink cannot change its meaning.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read the plain Git registration links without invoking checkout policy"
+)]
+fn registration_path(file: &Path, prefix: &str) -> std::result::Result<PathBuf, String> {
+    let context = file.file_name().unwrap_or_default().to_string_lossy();
+    let fail = |cause: &str| format!("{context}:{cause}");
+    if !std::fs::symlink_metadata(file)
+        .map_err(|e| fail(&e.kind().to_string()))?
+        .is_file()
+    {
+        return Err(fail("not-file"));
+    }
+    let text = std::fs::read_to_string(file).map_err(|e| fail(&e.kind().to_string()))?;
+    let target = text
+        .strip_prefix(prefix)
+        .map(|path| path.trim_end_matches(['\n', '\r']))
+        .filter(|path| !path.is_empty() && !path.contains(['\n', '\r', '\0']))
+        .ok_or_else(|| fail("invalid-path"))?;
+    let absolute = file.with_file_name(target);
+    let mut path = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::ParentDir => {
+                path.pop();
+            }
+            Component::Normal(name) => {
+                path.push(name);
+                if std::fs::symlink_metadata(&path)
+                    .map_err(|e| fail(&e.kind().to_string()))?
+                    .file_type()
+                    .is_symlink()
+                {
+                    return Err(fail("symlink"));
+                }
+            }
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => path.push(component),
+        }
+    }
+    Ok(path)
 }
 
 /// Where the record of a launch into `worktree` belongs, read from git;
@@ -184,11 +334,13 @@ type GitStart = (
     Vec<(&'static str, std::ffi::OsString)>,
 );
 
-/// `git` by name in a build, so a lane's checkout is read under the
-/// operator's own environment and configuration.
 #[cfg(not(test))]
 fn git_start() -> GitStart {
-    (Path::new("git"), Vec::new(), Vec::new())
+    (
+        Path::new("/bin/sh"),
+        vec!["-c", CLEARED_GIT, "git"],
+        Vec::new(),
+    )
 }
 
 /// Under the crate's own rows, `git` through [`CLEARED_GIT`] with a scratch
@@ -212,7 +364,6 @@ fn git_start() -> GitStart {
 /// is unset: a git hook's environment carries `GIT_DIR`, `GIT_INDEX_FILE`
 /// and `GIT_WORK_TREE`, and git honours `GIT_DIR` and `GIT_WORK_TREE` over
 /// the checkout `-C` names.
-#[cfg(test)]
 const CLEARED_GIT: &str = "unset $(git rev-parse --local-env-vars); exec git \"$@\"";
 
 /// What a component of the record may be before anything is written: a
@@ -256,6 +407,17 @@ pub fn mailbox_contained(root: &Path, item: &str) -> Result<()> {
     Ok(())
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the mailbox's writer creates the contained directory for the setup grants"
+)]
+pub(crate) fn prepare_mailbox(root: &Path, item: &str) -> Result<()> {
+    mailbox_contained(root, item)?;
+    let path = mailbox_path(root, item);
+    std::fs::create_dir_all(&path)
+        .map_err(|e| agent_runtime::Error::io("prepare-lane-mailbox", &path, e).into())
+}
+
 /// The resumed session whose context reading the mailbox keeps: the
 /// harness word and the session id as the mailbox records them.
 #[derive(Debug)]
@@ -291,12 +453,21 @@ impl KeptContext<'_> {
 /// reading kept only across the session `resumed` names. Every component
 /// is judged before anything is made, so a refusal leaves the tree as it
 /// was; `tmp` itself may be a link, since a worktree setup links it.
+pub fn write<'a>(
+    worktree: &Path,
+    item: &str,
+    refresh: bool,
+    resumed: Option<Resumed<'a>>,
+) -> Result<Option<KeptContext<'a>>> {
+    write_checked(&checkout(worktree)?, item, refresh, resumed)
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the launch record's writer: the marker, the mailbox directory and the refresh record, written before the window the hook will judge opens"
 )]
-pub fn write<'a>(
-    worktree: &Path,
+pub(crate) fn write_checked<'a>(
+    checkout: &Checkout,
     item: &str,
     refresh: bool,
     resumed: Option<Resumed<'a>>,
@@ -306,15 +477,15 @@ pub fn write<'a>(
         root,
         git_dir,
         common,
-    } = checkout(worktree)?;
-    let marker = marker_path(&common, item);
-    let launch = launch_path(&common, item);
-    let refresh_record = refresh_path(&git_dir);
-    let mailbox = mailbox_path(&root, item);
+    } = checkout;
+    let marker = marker_path(common, item);
+    let launch = launch_path(common, item);
+    let refresh_record = refresh_path(git_dir);
+    let mailbox = mailbox_path(root, item);
     for dir in [common.join(MARKER_DIR), common.join("lane-launch")] {
         contained(&dir, Kind::Dir)?;
     }
-    mailbox_contained(&root, item)?;
+    mailbox_contained(root, item)?;
     for file in [&marker, &refresh_record, &launch] {
         contained(file, Kind::File)?;
     }

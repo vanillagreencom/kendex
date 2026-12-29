@@ -31,7 +31,7 @@ use crate::ops::lane_model::{
 use crate::ops::{self, Report, Request};
 use crate::settings::Settings;
 use crate::state::Lane;
-use crate::watch::lanes::{Composed, Composition, compose_relaunch};
+use crate::watch::lanes::{Composed, Composition, compose_relaunch, relaunch_checkout};
 use agent_runtime::process::Stop;
 
 /// The files a recovery keeps beside the fleet state, as a relaunch names
@@ -40,13 +40,13 @@ const STEM: &str = "model-recovery";
 
 /// The recovery's job, run by `bash -c`: the close, then the `starting`
 /// mark, then the launch, then its `replaced` or `failed` mark, each through
-/// the runtime's entry from the lane's checkout, its output appended to the
+/// the runtime's entry from the controller's checkout, its output appended to the
 /// log. The close and the launch exit
 /// by their effects' outcomes: only a confirmed close goes on to the
 /// launch, and a launch whose outcome is still open (75) leaves the row
 /// `starting` for its intent's reconcile, an attempt the limit counts once
 /// its replacement switches again.
-const JOB_LINE: &str = r#"log=$1 cwd=$2 runtime=$3 state=$4; shift 4; exec >>"$log" 2>&1; cd -- "$cwd" || exit 1; "$runtime" --state-dir "$state" op --fleet --effect-exit --request "$1"; rc=$?; if [ "$rc" -ne 0 ]; then printf 'model-recovery=stop-failed exit=%s\n' "$rc"; exit "$rc"; fi; "$runtime" --state-dir "$state" op --fleet --request-json "$2" || exit; "$runtime" --state-dir "$state" op --fleet --effect-exit --request "$3"; rc=$?; [ "$rc" -ne 75 ] || exit 75; mark=$5; [ "$rc" -ne 0 ] || mark=$4; "$runtime" --state-dir "$state" op --fleet --request-json "$mark" || exit; exit "$rc""#;
+const JOB_LINE: &str = r#"log=$1 controller=$2 runtime=$3 state=$4; shift 4; exec >>"$log" 2>&1; cd -- "$controller" || exit 1; "$runtime" --state-dir "$state" op --fleet --effect-exit --request "$1"; rc=$?; if [ "$rc" -ne 0 ]; then printf 'model-recovery=stop-failed exit=%s\n' "$rc"; exit "$rc"; fi; "$runtime" --state-dir "$state" op --fleet --request-json "$2" || exit; "$runtime" --state-dir "$state" op --fleet --effect-exit --request "$3"; rc=$?; [ "$rc" -ne 75 ] || exit 75; mark=$5; [ "$rc" -ne 0 ] || mark=$4; "$runtime" --state-dir "$state" op --fleet --request-json "$mark" || exit; exit "$rc""#;
 
 /// A recovery or a predecessor stop whose job started: the launcher's
 /// answer and the job's log.
@@ -89,17 +89,37 @@ fn recover(
     locking: Locking,
 ) -> Result<Started> {
     let item = request.item.as_str();
+    let unprepared = |cause: &str| {
+        refused(
+            "model-recovery-unprepared",
+            &[("item", item), ("cause", cause)],
+        )
+    };
     // A hosted lane's harness, and its turn end, run on its host, where the
     // predecessor stop is the item's own; this machine's fleet record never
     // names the caller's pane for one.
-    if let Some(host) = lane_of(path, item)?
-        .and_then(|lane| lane.host)
-        .filter(|host| !host.is_empty() && host != "local")
-    {
-        return Err(refused(
-            "model-recovery-hosted",
-            &[("item", item), ("host", &host)],
-        ));
+    if let Some(lane) = lane_of(path, item)? {
+        if let Some(host) = lane
+            .host
+            .as_deref()
+            .filter(|host| !host.is_empty() && *host != "local")
+        {
+            return Err(refused(
+                "model-recovery-hosted",
+                &[("item", item), ("host", host)],
+            ));
+        }
+        super::relaunch::check_local_registration(settings, &lane).map_err(|error| match error
+            .key()
+        {
+            "checkout-unrecorded" => unprepared("checkout-unrecorded"),
+            "checkout-registration"
+                if relaunch_checkout(&lane).is_some_and(|path| path.canonicalize().is_err()) =>
+            {
+                unprepared("checkout-unavailable")
+            }
+            _ => error,
+        })?;
     }
     let claim = Request::RecoverLaneModel(Box::new(RecoverLaneModel {
         mark: None,
@@ -126,12 +146,6 @@ fn recover(
             ],
         ));
     }
-    let unprepared = |cause: &str| {
-        refused(
-            "model-recovery-unprepared",
-            &[("item", item), ("cause", cause)],
-        )
-    };
     let lane = lane_of(path, item)?.ok_or_else(|| unprepared("lane-missing"))?;
     let harness = lane
         .harness
@@ -141,7 +155,7 @@ fn recover(
     if lane.model.as_deref().is_none_or(str::is_empty) {
         return Err(unprepared("model-unrecorded"));
     }
-    let Composed { cwd, close, launch } = compose_relaunch(
+    let Composed { close, launch, .. } = compose_relaunch(
         &lane,
         harness,
         &Composition {
@@ -170,7 +184,7 @@ fn recover(
     let runtime = crate::watch::overseer::scripts_dir(&settings.roots.project).join("orch-runtime");
     let words = [
         log.display().to_string(),
-        cwd.display().to_string(),
+        settings.roots.project.display().to_string(),
         runtime.display().to_string(),
         settings.state_dir.display().to_string(),
         close.display().to_string(),
