@@ -1649,11 +1649,11 @@ class Watch:
         self.save()
 
     def batch(self, now):
+        if self.log.exists():
+            with self.log.open("rb") as source:
+                fcntl.flock(source, fcntl.LOCK_SH)
+                self.ingest(source)
         if self.state["pending"] is None:
-            if self.log.exists():
-                with self.log.open("rb") as source:
-                    fcntl.flock(source, fcntl.LOCK_SH)
-                    self.ingest(source)
             end = self.state["offset"]
             def block(span, header=False):
                 with self.log.open("rb") as source:
@@ -2584,9 +2584,8 @@ class Watch:
                 except (TypeError, ValueError):
                     # An unproved delivery time leaves the regular answer check due.
                     continue
-                if 0 <= age < FORWARD_EVERY_SECS:
-                    interval = 5
-                    break
+                if age >= 0:
+                    interval = min(interval, max(5, age / 20))
             return output, interval, (status.get("reachable"), status.get("cause"), status.get("checked_at"))
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             return failure("forward-drain", error)

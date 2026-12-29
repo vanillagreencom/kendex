@@ -141,6 +141,8 @@ A satellite is a home whose `JARVIS_MAIN_HOST` is set.
 - Read the service with `systemctl --user --property=ActiveState,SubState,Result show -- jarvis-watch.service` and its log with `journalctl --user -u jarvis-watch.service`.
 - Its loop reads only its own home's mailbox, as a registered home.
 - It runs no host pass, renews no presence and polls no `report-due`.
+- A successful forward delivery makes the next answer check due within 5 seconds, even while an event batch waits to be sent.
+- For each request that is delivered or read and still awaits an answer, the interval is one twentieth of the time since delivery, with a minimum of 5 seconds and a maximum of 60 seconds. The loop uses the shortest interval from usable delivery times or checks every 60 seconds if there are none. This keeps recent answers timely and limits checks for old requests.
 - For forwarding, follow [Agent reach: Status](agent-reach.md#status).
 
 ## Presence
