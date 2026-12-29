@@ -7317,6 +7317,10 @@ case "${1:-}" in
       claude_worktree_issue "$CLAUDE_WORKTREE_NAME" CLAUDE_WORKTREE_ISSUE || exit 1
       WT_PATH="$(worktree_path_for_issue "$CLAUDE_WORKTREE_ISSUE")" || exit 1
       if [[ ! -e "$WT_PATH" && ! -L "$WT_PATH" ]]; then
+        if [[ "${AGENT_RUNTIME_CONFINED:-}" == 1 && -d "$PROJECT_COMMON_GIT_DIR/worktrees" && ! -w "$PROJECT_COMMON_GIT_DIR/worktrees" ]]; then
+          worktree_message claude-registration-read-only "path=$PROJECT_COMMON_GIT_DIR/worktrees" 'This lane cannot register a new Claude worktree. Run git clone --shared . tmp/NAME for a second checkout. The worktree skill shows how to select the revision and bring back your commits.' >&2
+          exit 1
+        fi
         # create prints the tree it made as its only stdout line.
         CLAUDE_CREATED="$("$0" create "$CLAUDE_WORKTREE_ISSUE")" || exit $?
         WT_PATH="${CLAUDE_CREATED##*$'\n'}"

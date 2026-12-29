@@ -299,6 +299,10 @@ printf 'ran\n' >"$FIXTURE/verifier-ran"
 "$REAL_GIT" symbolic-ref HEAD >"$FIXTURE/attached"
 "$REAL_GIT" rev-parse HEAD >"$FIXTURE/verified-head"
 [[ "$(cat left)" == one && "$(cat right)" == two && ! -e fork-only ]]
+if [[ "$MODE" == confined ]]; then
+  [[ -d .git && "$PWD" == "$FIXTURE/repo/tmp"/gh-verify-*/worktree ]]
+  [[ -z "$("$REAL_GIT" status --porcelain)" ]]
+fi
 VERIFY
   # gh answers for the selected repository, the bare origin: a PR URL on
   # PR_HOST, the head its refs/pull/N/head holds (the head-mismatch world
@@ -365,11 +369,16 @@ verify_world() {
     # gh, Git and scratch acquisition.
     export KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never
     unset ORCH_GH_READ_TOKEN_FILE WORKTREE_DEFAULT_BRANCH
+    unset AGENT_RUNTIME_CONFINED
     export GH_VERIFY_CMD='"$BASH" "$FIXTURE/verify.sh"'
     case "$MODE" in
       selected-base | private-base | unproved-base | base-query-failure | fetch-wrong-base | wrong-target | unread-target)
         unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN
         export PR_BASE=release GH_VERIFY_CMD="$GH_VERIFY_CMD && test -f release-only"
+        "$BASH" "$TEST_DIR/../scripts/github.sh" pr-cross-check --verify --json 1 "$second"
+        ;;
+      confined)
+        export AGENT_RUNTIME_CONFINED=1
         "$BASH" "$TEST_DIR/../scripts/github.sh" pr-cross-check --verify --json 1 "$second"
         ;;
       *) "$BASH" "$LIB" verify_prs 1 "$second" ;;
@@ -494,6 +503,41 @@ unread-target|0|[1]|pr_base_unreadable|first
 ROWS
 fi
 
+if [[ "$CASE" == all || "$CASE" == confined-clone ]]; then
+  for layout in full blobless; do
+    make_world "confined-$layout" success
+    if [[ "$layout" == blobless ]]; then
+      "$REAL_GIT" -C "$FIXTURE/repo" worktree remove --force "$FIXTURE/unrelated"
+      mv "$FIXTURE/repo" "$FIXTURE/seed"
+      "$REAL_GIT" -C "$FIXTURE/origin" config uploadpack.allowFilter true
+      "$REAL_GIT" clone --quiet --filter=blob:none --no-checkout "file://$FIXTURE/origin" "$FIXTURE/repo"
+      git_configure "$FIXTURE/repo"
+      base_blob="$("$REAL_GIT" -C "$FIXTURE/repo" rev-parse "$BASE_TIP:left")"
+      if "$REAL_GIT" -C "$FIXTURE/repo" --no-lazy-fetch cat-file -e "$base_blob"; then
+        echo 'FIXTURE: a base blob is already present' >&2
+        exit 2
+      fi
+    fi
+    mkdir -p "$FIXTURE/repo/tmp"
+    printf 'unrelated\n' >"$FIXTURE/repo/tmp/sentinel"
+    printf 'existing fetch\n' >"$FIXTURE/repo/.git/FETCH_HEAD"
+    before_refs="$("$REAL_GIT" -C "$FIXTURE/repo" show-ref)"
+    before_trees="$("$REAL_GIT" -C "$FIXTURE/repo" worktree list --porcelain)"
+    verify_world confined
+    assert_eq "$VERIFY_STATUS" 0 "$layout confined verification exits zero"
+    assert_json '.merge.success and .can_batch_merge and .builds.custom.success and [.prs[].number] == [1,2]' "$layout clone verifies both heads together"
+    assert_eq "$("$REAL_GIT" -C "$FIXTURE/repo" show-ref)" "$before_refs" "$layout source refs stay unchanged"
+    assert_eq "$("$REAL_GIT" -C "$FIXTURE/repo" worktree list --porcelain)" "$before_trees" "$layout source registrations stay unchanged"
+    assert_eq "$(cat "$FIXTURE/repo/.git/FETCH_HEAD")" 'existing fetch' "$layout source fetch result stays unchanged"
+    assert_eq "$(find "$FIXTURE/repo/tmp" -mindepth 1 -print)" "$FIXTURE/repo/tmp/sentinel" "$layout verification removes only its clone"
+    if [[ "$layout" == blobless ]]; then
+      status=0
+      "$REAL_GIT" -C "$FIXTURE/repo" --no-lazy-fetch cat-file -e "$base_blob" || status=$?
+      assert_eq "$status" 1 'the base blob was fetched into the clone, away from the source'
+    fi
+  done
+fi
+
 if [[ "$CASE" == all ]]; then
   make_world accumulated-success success
   verify_world normal
@@ -599,7 +643,7 @@ if [[ "$CASE" == all ]]; then
 fi
 
 case "$CASE" in
-  all|run-stack|individually-clean-joint-conflict|selected-base) ;;
+  all|run-stack|individually-clean-joint-conflict|selected-base|confined-clone) ;;
   *) echo "verify-lib.test: case=unknown value=[$CASE]" >&2; exit 2 ;;
 esac
 

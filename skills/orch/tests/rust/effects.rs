@@ -21740,6 +21740,367 @@ fn a_lane_is_refused_the_main_checkout_s_per_worktree_git_configuration() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn a_confined_linked_lane_can_write_only_its_registration_and_cannot_redirect_main() {
+    let mut world = Confined::new();
+    let repo = world.runner.state_dir().to_path_buf();
+    git(&repo, &["config", "maintenance.auto", "false"]);
+    git(&repo, &["config", "gc.auto", "0"]);
+    git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+    git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+    std::fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+    git(&repo, &["add", "tracked.txt"]);
+    commit(&repo, "base");
+    let wt = world.linked_worktree("ken-5686");
+    let nested = wt.join("tmp/retained-secondary");
+    std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "retained-secondary",
+            nested.to_str().unwrap(),
+        ],
+    );
+    let admin = |path: &Path| PathBuf::from(git(path, &["rev-parse", "--absolute-git-dir"]));
+    let sibling_config = admin(&nested).join("config.worktree");
+    let sentinel = b"[user]\n\tname = Sibling\n";
+    std::fs::write(&sibling_config, sentinel).unwrap();
+    let main_pointer = repo.join(".git/commondir");
+    assert!(!main_pointer.exists());
+    let nested_tip = git(&nested, &["rev-parse", "HEAD"]);
+    let reads = || {
+        [
+            git(&repo, &["status", "--porcelain", "--untracked-files=no"]),
+            git(&repo, &["worktree", "list", "--porcelain"]),
+            git(&repo, &["config", "--get", "user.email"]),
+            git(&wt, &["status", "--porcelain", "--untracked-files=no"]),
+            git(&wt, &["worktree", "list", "--porcelain"]),
+            git(&wt, &["config", "--get", "user.email"]),
+        ]
+    };
+    let before = reads();
+    // Prove protection even when an ordinary grant covers the main checkout.
+    world
+        .runner
+        .env
+        .push(("ORCH_LANE_WRITABLE".into(), repo.display().to_string()));
+    let script = world.dir.path().join("verify-registration.sh");
+    write_executable(
+        &script,
+        format!(
+            r#"#!/bin/bash
+set -euo pipefail
+export GIT_OPTIONAL_LOCKS=0
+test "$AGENT_RUNTIME_CONFINED" = 1
+if (: >> {sibling}) 2>/dev/null; then echo sibling=writable; else echo sibling=refused; fi
+if (printf '.\n' > {pointer}) 2>/dev/null; then echo commondir=writable; else echo commondir=refused; fi
+git -C {main} status --porcelain --untracked-files=no >tmp/main.status
+git -C {main} worktree list --porcelain >tmp/main.worktrees
+git -C {main} config --get user.email >tmp/main.email
+git status --porcelain --untracked-files=no >tmp/linked.status
+git worktree list --porcelain >tmp/linked.worktrees
+git config --get user.email >tmp/linked.email
+git config --worktree user.name 'Own registration'
+printf 'own=%s\n' "$(git config --worktree --get user.name)"
+printf 'nested=%s\n' "$(cat {nested}/tracked.txt)"
+if git -C {nested} -c user.name=fixture commit --allow-empty -qm nested 2>/dev/null; then
+    echo nested-commit=committed
+else
+    echo nested-commit=refused
+fi
+git -C {nested} clone -q --shared --no-checkout . "$PWD/tmp/imported"
+git -C tmp/imported checkout -q --detach {tip}
+printf 'imported=%s\n' "$(cat tmp/imported/tracked.txt)"
+test -z "$(git -C tmp/imported status --porcelain)"
+export WORKTREE_BASE_DIR="$PWD/tmp/claude-trees"
+rc=0
+printf '%s' '{{"name":"claude-control"}}' | {worktree} claude-setup >tmp/worktree-create.out 2>tmp/worktree-create.err || rc=$?
+printf 'claude-hook=%s\n' "$rc"
+cat tmp/worktree-create.err
+test ! -s tmp/worktree-create.out
+test ! -e "$WORKTREE_BASE_DIR/claude-control"
+if git show-ref --verify --quiet refs/heads/claude-control; then echo claude-branch=present; else echo claude-branch=absent; fi
+"#,
+            sibling = agent_runtime::launch::shell_quote(sibling_config.to_str().unwrap()),
+            pointer = agent_runtime::launch::shell_quote(main_pointer.to_str().unwrap()),
+            nested = agent_runtime::launch::shell_quote(nested.to_str().unwrap()),
+            main = agent_runtime::launch::shell_quote(repo.to_str().unwrap()),
+            tip = nested_tip,
+            worktree = agent_runtime::launch::shell_quote(&worktree_cli()),
+        ),
+    );
+    world.probe_env(
+        "PROBE_RUN",
+        &agent_runtime::launch::shell_quote(script.to_str().unwrap()),
+    );
+    let launch = world.launch(&launch_request("KEN-5686", &wt));
+    assert_eq!(
+        launch["intent"]["observation"]["confinement"]["state"],
+        "confined"
+    );
+    let probe = world.probe_in(&wt, "KEN-5686", 1);
+    let protected = probe
+        .lines()
+        .filter(|line| line.starts_with("sibling=") || line.starts_with("commondir="))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        protected,
+        ["sibling=refused", "commondir=refused"],
+        "{probe}"
+    );
+    for line in [
+        "own=Own registration",
+        "nested=base",
+        "nested-commit=refused",
+        "imported=base",
+        "claude-hook=1",
+        "claude-branch=absent",
+    ] {
+        assert!(probe.lines().any(|seen| seen == line), "{line}: {probe}");
+    }
+    assert!(
+        probe.contains("worktree-claude-registration-read-only:"),
+        "{probe}"
+    );
+    assert!(probe.contains("git clone --shared . tmp/NAME"), "{probe}");
+    assert_eq!(std::fs::read(&sibling_config).unwrap(), sentinel);
+    assert_eq!(std::fs::read(&main_pointer).unwrap(), b".\n");
+    assert_eq!(git(&nested, &["rev-parse", "HEAD"]), nested_tip);
+    assert_eq!(
+        before,
+        [
+            "main.status",
+            "main.worktrees",
+            "main.email",
+            "linked.status",
+            "linked.worktrees",
+            "linked.email"
+        ]
+        .map(|file| std::fs::read_to_string(wt.join("tmp").join(file))
+            .unwrap()
+            .trim_end()
+            .to_owned()),
+    );
+    assert_eq!(before, reads());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_lane_restacks_pushes_imports_a_blobless_clone_and_closes() {
+    let mut world = Confined::new();
+    let repo = world.runner.state_dir().to_path_buf();
+    let root = world.dir.path();
+    let origin = root.join("origin.git");
+    let trees = root.join("trees");
+    let gh = world.runner.tools.as_ref().unwrap();
+    let mut gh_answers = GH_REPO_VIEW.to_owned();
+    gh_answers.push_str("\nif [ \"$1 $2\" = 'pr list' ]; then exit 0; fi\n");
+    write_executable(&gh.join("gh"), confined_gh(&gh_answers));
+    for (key, value) in [
+        ("maintenance.auto", "false"),
+        ("gc.auto", "0"),
+        ("user.email", "fixture@example.invalid"),
+        ("user.name", "Fixture"),
+    ] {
+        git(&repo, &["config", key, value]);
+    }
+    git(
+        root,
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "--initial-branch=main",
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    git(&origin, &["config", "gc.auto", "0"]);
+    git(&origin, &["config", "maintenance.auto", "false"]);
+    std::fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+    git(&repo, &["add", "tracked.txt"]);
+    commit(&repo, "base");
+    git(&repo, &["branch", "-M", "main"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&repo, &["push", "-qu", "origin", "main"]);
+    git(&repo, &["remote", "set-head", "origin", "main"]);
+    let env = repo.join(".env.local");
+    let settings = std::fs::read_to_string(&env).unwrap();
+    std::fs::write(
+        &env,
+        format!("{settings}\nWORKTREE_SYMLINKS='.env.local'\nWORKTREE_DEFAULT_BRANCH='main'\n"),
+    )
+    .unwrap();
+    let exclude = repo.join(".git/info/exclude");
+    let previous = std::fs::read_to_string(&exclude).unwrap();
+    std::fs::write(&exclude, format!("{previous}\n/tmp/\n")).unwrap();
+
+    let fixture_item = "KEN-5687";
+    let cli = worktree_cli();
+    let created = program(&cli)
+        .args(["create", fixture_item])
+        .env("WORKTREE_BASE_DIR", &trees)
+        .env("PATH", tool_path(&[gh]))
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{}", stderr(&created));
+    let wt = PathBuf::from(String::from_utf8(created.stdout).unwrap().trim());
+    let branch = git(&wt, &["branch", "--show-current"]);
+    git(&wt, &["push", "-qu", "origin", "HEAD"]);
+    git(&repo, &["switch", "-qc", "base-advance"]);
+    std::fs::write(repo.join("tracked.txt"), "upstream\n").unwrap();
+    git(&repo, &["add", "tracked.txt"]);
+    commit(&repo, "upstream");
+    let advance = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["push", "-q", "origin", "base-advance"]);
+    git(&repo, &["switch", "-q", "main"]);
+    git(&repo, &["pack-refs", "--all"]);
+    let excludes_before = std::fs::read(&exclude).unwrap();
+    world.runner.env.extend([
+        ("WORKTREE_CLI".into(), cli.clone()),
+        ("WORKTREE_BASE_DIR".into(), trees.display().to_string()),
+        ("ORCH_LANE_WRITABLE".into(), origin.display().to_string()),
+    ]);
+    world.probe_env("WORKTREE_BASE_DIR", trees.to_str().unwrap());
+    world.probe_env("ORCH_RUNTIME_BINARY", binary().to_str().unwrap());
+    world.probe_env("ORCH_STATE_DIR", repo.to_str().unwrap());
+    world.probe_env("PROBE_OUT", wt.join("tmp").to_str().unwrap());
+    let script = root.join("git-workflow.sh");
+    write_executable(
+        &script,
+        format!(
+            r#"#!/bin/bash
+set -euo pipefail
+trap 'printf "failed-line=%s\n" "$LINENO" >&2' ERR
+test "$AGENT_RUNTIME_CONFINED" = 1
+export GIT_EDITOR=true
+printf 'lane\n' >tracked.txt
+git add tracked.txt
+git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm lane 2>tmp/commit.err
+test ! -s tmp/commit.err
+pre=$(git rev-parse HEAD)
+printf 'native-commit=%s\n' "$pre"
+git --git-dir={origin} update-ref refs/heads/main {advance}
+git fetch --no-auto-maintenance origin '+refs/heads/main:refs/remotes/origin/main'
+test "$(git rev-parse FETCH_HEAD)" = {advance}
+test -e "$(git rev-parse --git-path FETCH_HEAD)"
+rc=0
+{cli} create {item} --restack 2>tmp/restack.err || rc=$?
+if [ "$rc" != 1 ]; then cat tmp/restack.err >&2; exit 1; fi
+test "$(git config --worktree --get kendex-restack.pending)" = true
+test -s "$(git rev-parse --git-path rebase-merge/kendex-restack-token)"
+printf 'resolved\n' >tracked.txt
+git add tracked.txt
+{cli} restack continue {item}
+test "$(git branch --show-current)" = {branch}
+test ! -e "$(git rev-parse --git-path AUTO_MERGE)"
+test ! -e "$(git rev-parse --git-path CHERRY_PICK_HEAD)"
+rewritten=$(git rev-parse HEAD)
+test "$rewritten" != "$pre"
+map=$(git rev-parse --git-path kendex-rebase-map)
+test -s "$map"
+test "$(git reflog -1 --format=%H {branch})" = "$rewritten"
+test "$(git config --worktree --get kendex-restack.authorizedHead)" = "$rewritten"
+printf 'restack-head=%s\n' "$rewritten"
+{cli} create {item} --reuse --keep-on-conflict --keep-published
+{cli} push {item}
+test "$(git --git-dir={origin} rev-parse refs/heads/{branch})" = "$rewritten"
+git clone -q --filter=blob:none --no-checkout file://{origin} tmp/promisor
+git -C tmp/promisor checkout -q main
+blob=$(git rev-parse "$rewritten:tracked.txt")
+! git -C tmp/promisor --no-lazy-fetch cat-file -e "$blob"
+git -C tmp/promisor ls-tree -r --format='%(objecttype) %(objectname)' "$rewritten" |
+    awk '$1 == "blob" {{ print $2 }}' |
+    git -C tmp/promisor cat-file --batch-check |
+    awk '$2 != "blob" {{ print; failed=1 }} END {{ exit failed }}'
+git -C tmp/promisor --no-lazy-fetch cat-file -e "$blob"
+git clone -q --shared --no-checkout tmp/promisor tmp/scratch-control
+git -C tmp/scratch-control checkout -q --detach "$rewritten"
+test "$(cat tmp/scratch-control/tracked.txt)" = resolved
+test -z "$(git -C tmp/scratch-control status --porcelain)"
+printf 'scratch commit\n' >tmp/scratch-control/import.txt
+git -C tmp/scratch-control add import.txt
+git -C tmp/scratch-control -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm import
+import=$(git -C tmp/scratch-control rev-parse HEAD)
+git fetch ./tmp/scratch-control "$import"
+git merge --ff-only FETCH_HEAD
+test "$(cat import.txt)" = 'scratch commit'
+{cli} push {item}
+test "$(git --git-dir={origin} rev-parse refs/heads/{branch})" = "$import"
+test -z "$(git status --porcelain)"
+printf 'published=%s\n' "$import"
+"#,
+            origin = agent_runtime::launch::shell_quote(origin.to_str().unwrap()),
+            advance = advance,
+            cli = agent_runtime::launch::shell_quote(&cli),
+            item = fixture_item,
+            branch = branch,
+        ),
+    );
+    world.probe_env(
+        "PROBE_RUN",
+        &agent_runtime::launch::shell_quote(script.to_str().unwrap()),
+    );
+    world.launch(&launch_request(fixture_item, &wt));
+    let probe = world.probe_in(&wt.join("tmp"), fixture_item, 1);
+    let tip = probe
+        .lines()
+        .find_map(|line| line.strip_prefix("published="))
+        .unwrap_or_else(|| panic!("{probe}"));
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(std::fs::read(&exclude).unwrap(), excludes_before);
+    git(&origin, &["update-ref", "refs/heads/main", tip]);
+    git(&repo, &["fetch", "-q", "origin"]);
+    let tracker_reply = root.join("linear.json");
+    std::fs::write(
+        &tracker_reply,
+        json!({"issues bulk-get": {"body": {"issues": {"nodes": [
+            {"identifier": fixture_item, "state": {"type": "completed"}}
+        ]}}}})
+        .to_string(),
+    )
+    .unwrap();
+    world.runner.env.extend([
+        (
+            "OVERSEE_WATCH_TRACKER".into(),
+            fixtures()
+                .join("linear-fixture/linear.sh")
+                .display()
+                .to_string(),
+        ),
+        (
+            "LINEAR_FAKE_REPLIES".into(),
+            tracker_reply.display().to_string(),
+        ),
+        (
+            "LINEAR_FAKE_LOG".into(),
+            root.join("linear.log").display().to_string(),
+        ),
+    ]);
+    let response = world.runner.op_fleet(&json!({
+        "op": "close-lane",
+        "item": fixture_item,
+        "delivery": {"commit": {"commit": tip}},
+    }));
+    let close = reply(&response);
+    assert_eq!(
+        close["result"]["observation"]["worktree"],
+        "released",
+        "{close} {}",
+        stderr(&response)
+    );
+    assert!(!wt.exists(), "{close}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn a_registered_retained_local_launch_accepts_legacy_relative_git_paths() {
     let world = Confined::new();
     let repo = world.runner.state_dir();
@@ -22733,10 +23094,12 @@ fn a_read_only_lane_writes_its_checkout_s_tmp_and_nothing_else_of_its_checkout()
         let wt = world.linked_worktree(&item.to_ascii_lowercase());
         let out = wt.join("tmp");
         world.probe_env("PROBE_OUT", &out.display().to_string());
+        let admin = git(&wt, &["rev-parse", "--absolute-git-dir"]);
         world.file_env(&format!(
-            "{} {} {}",
+            "{} {} {} {}",
             wt.join("tracked.txt").display(),
             common.join(format!("planted-{item}")).display(),
+            Path::new(&admin).join("admin-probe").display(),
             out.join("scratch.txt").display()
         ));
         let mut request = launch_request(item, &wt);
@@ -22746,6 +23109,7 @@ fn a_read_only_lane_writes_its_checkout_s_tmp_and_nothing_else_of_its_checkout()
         for line in [
             format!("file=tracked.txt {checkout}"),
             format!("file=planted-{item} {checkout}"),
+            format!("file=admin-probe {checkout}"),
             "file=scratch.txt written".to_owned(),
         ] {
             assert!(probe.contains(&line), "{item}: {line}: {probe}");

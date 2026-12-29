@@ -179,6 +179,7 @@ pub(super) struct Granted {
     /// there lets the lane write settings, hooks or git configuration that
     /// run in the operator's next session.
     missing: Vec<(PathBuf, &'static str)>,
+    git_commondir: Option<PathBuf>,
     usage: Option<PathBuf>,
     /// The item's own folder of the state directory, made before the window
     /// so its bind stands.
@@ -2439,7 +2440,7 @@ pub(super) fn of(
     let mut view_id = DefaultHasher::new();
     operation.intent_id().hash(&mut view_id);
     let user_backing = view_root.join(format!("user-settings-{:016x}", view_id.finish()));
-    let (seat_mounts, lane_settings, user_settings) = lane_mounts(
+    let (mut seat_mounts, lane_settings, user_settings) = lane_mounts(
         answer,
         (runtime_dir.as_deref(), &user_backing),
         settings,
@@ -2491,6 +2492,22 @@ pub(super) fn of(
             .collect::<Result<Vec<_>>>()?,
         Answer::Unconfined { .. } => read_only,
     };
+    let git_commondir = if answer == Answer::Confined && checkout.common != checkout.git_dir {
+        let commondir = checkout.common.join("commondir");
+        if !same_common_file(&commondir)? {
+            missing.push((commondir.clone(), ".\n"));
+        }
+        protect_linked_git(
+            checkout,
+            &commondir,
+            lane.read_only,
+            &read_only,
+            &mut seat_mounts,
+        )?;
+        Some(commondir)
+    } else {
+        None
+    };
     kept.extend(views.shared_dirs);
     let grants = Grants {
         writable,
@@ -2511,6 +2528,7 @@ pub(super) fn of(
         grants,
         answer,
         missing,
+        git_commondir,
         usage: Some(usage),
         item_dir,
         view_dirs: views.directories,
@@ -2529,6 +2547,79 @@ pub(super) fn of(
         lane_settings,
         user_settings,
     })
+}
+
+/// The main repository's `commondir` may name itself. A linked checkout's
+/// private `commondir` is independent and stays writable by that lane.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "only a plain commondir that leaves the main checkout in its own Git directory can be mounted"
+)]
+fn same_common_file(path: &Path) -> Result<bool> {
+    let invalid = |cause: &str| {
+        refused(
+            "grant-git-commondir",
+            &[("path", &path.display().to_string()), ("cause", cause)],
+        )
+    };
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(invalid(&e.to_string())),
+        Ok(meta) if meta.is_file() => match std::fs::read(path) {
+            Ok(bytes) if bytes == b".\n" || bytes == b"." => Ok(true),
+            Ok(_) => Err(invalid("unexpected-content")),
+            Err(e) => Err(invalid(&e.to_string())),
+        },
+        Ok(_) => Err(invalid("not-file")),
+    }
+}
+
+/// Apply the registration boundary after seat and settings mounts. A
+/// writable remap would otherwise expose the protected data at a second
+/// location. Retain read-only mounts that cover part of our own admin.
+fn protect_linked_git(
+    checkout: &crate::marker::Checkout,
+    commondir: &Path,
+    read_only: bool,
+    masks: &[PathBuf],
+    mounts: &mut Vec<SeatMount>,
+) -> Result<()> {
+    let worktrees = checkout.common.join("worktrees");
+    let overlay = |path: &Path, writable| SeatMount {
+        source: path.to_path_buf(),
+        destination: path.to_path_buf(),
+        writable,
+    };
+    let overlaps = |path: &Path| paths_overlap(path, &worktrees) || paths_overlap(path, commondir);
+    if let Some(mount) = mounts.iter().find(|mount| {
+        mount.writable
+            && mount.source != mount.destination
+            && overlaps(&crate::archive::resolve(&mount.source))
+    }) {
+        return Err(refused(
+            "grant-git-mount-alias",
+            &[("path", &mount.source.display().to_string())],
+        ));
+    }
+    let admin = &checkout.git_dir;
+    let preserved: Vec<_> = mounts
+        .iter()
+        .filter(|mount| !mount.writable && mount.destination.starts_with(admin))
+        .cloned()
+        .collect();
+    mounts.push(overlay(&worktrees, false));
+    if !read_only {
+        mounts.push(overlay(admin, true));
+        mounts.extend(
+            masks
+                .iter()
+                .filter(|path| path.starts_with(admin))
+                .map(|path| overlay(path, false)),
+        );
+        mounts.extend(preserved);
+    }
+    mounts.push(overlay(commondir, false));
+    Ok(())
 }
 
 /// The folders [`of`] grants some lane writable beside its checkout: every
@@ -3252,6 +3343,14 @@ impl Granted {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(failed(file, e)),
             }
+        }
+        if let Some(path) = &self.git_commondir
+            && !same_common_file(path)?
+        {
+            return Err(failed(
+                path,
+                std::io::Error::from(std::io::ErrorKind::NotFound),
+            ));
         }
         if let Some(own) = &self.own_cache {
             own_runtime_cache(own, self.shared_cache.as_deref())?;
