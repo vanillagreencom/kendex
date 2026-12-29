@@ -117,12 +117,12 @@ pub(crate) fn composed_with_reads<'a>(
         return Err(refused("lane-hosted", &[("item", item), ("host", at)]));
     }
     ops::lane::ended(&lane, host)?;
-    check_local_registration(settings, &lane)?;
     let harness = lane
         .harness
         .as_deref()
         .and_then(Harness::parse)
         .ok_or_else(|| refused("harness-unrecorded", &[("item", item)]))?;
+    check_local_registration(settings, &lane)?;
     let account = lane.account.clone().filter(|a| !a.is_empty());
     if let Some(account) = &account {
         ops::lane::named_account_room(
