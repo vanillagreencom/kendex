@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::settings::ValidateSettings;
 use crate::state::{Exception, Proof, Stage, StageKind, StageOutcome, ValidateMode};
-use crate::validate::ci_declined;
 use crate::validate::files::is_ci_only;
+use crate::validate::{ci_declined, selector_inputs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -423,10 +423,14 @@ pub(super) fn contrary_conflict_run(stages: &[Stage], tree: &str, start: u64) ->
                                 && proof.tree == inputs.tree
                                 && proof.mode == inputs.mode
                                 && proof.scoped == inputs.scoped
-                                && proof.cmd == inputs.cmd
-                                && proof.base == inputs.base
-                                && proof.class_base == inputs.class_base
+                                && proof.ci_event == inputs.ci_event
                                 && proof.paths_hash == inputs.paths_hash
+                                && selector_inputs(
+                                    proof,
+                                    (&inputs.base, inputs.class_base.as_deref()),
+                                    (&inputs.class, inputs.docs_only),
+                                    (&inputs.cmd, &inputs.finding_prefix),
+                                )
                         })
                 })
             })
@@ -1712,6 +1716,8 @@ mod tests {
     use super::*;
     use crate::state::Proof;
 
+    type Inputs = &'static [(&'static str, &'static str)];
+
     fn proof(mode: ValidateMode, tree: &str, base: &str) -> Proof {
         Proof {
             tree: tree.into(),
@@ -1783,6 +1789,14 @@ mod tests {
         );
         const STOPPED: Ending = (Some("guard-exit=143"), Some(Stopped));
         const OPEN: Ending = (None, None);
+        const CI: Inputs = &[
+            ("validate-mode", "ci"),
+            ("scoped", "true"),
+            ("ci-event", "merge_group"),
+        ];
+        const RANGE: Inputs = &[("validate-mode", "range")];
+        const DOCS_RANGE: Inputs = &[("validate-mode", "range"), ("docs-only", "true")];
+        const SAME: Inputs = &[];
 
         let mut declaration = range_declared();
         declaration.ci_declared = true;
@@ -1793,29 +1807,67 @@ mod tests {
         inputs.cmd = "check".into();
         let conflict = stage(10, Some(Pass), inputs);
 
-        for (name, ending, retry_start, change, contrary) in [
-            ("failed", FAILED, 30, None, false),
-            ("memory cap", CAPPED, 30, None, false),
-            ("stopped", STOPPED, 30, None, false),
-            ("unfinished", OPEN, 30, None, false),
-            ("same second", FAILED, 20, None, true),
-            ("failure after pass", FAILED, 15, None, true),
-            ("command", FAILED, 30, Some(("cmd", "other")), true),
-            ("base", FAILED, 30, Some(("validate-base", "b")), true),
-            ("class base", FAILED, 30, Some(("class-base", "b")), true),
-            ("paths", FAILED, 30, Some(("paths", "other.rs\n")), true),
-            ("tree", FAILED, 30, Some(("tree", "other")), true),
-            ("mode", FAILED, 30, Some(("validate-mode", "range")), true),
-            ("scope", FAILED, 30, Some(("scoped", "false")), true),
-            ("reuse", FAILED, 30, Some(("pass-run", "older")), true),
+        for (name, ending, retry_start, inputs, change, contrary) in [
+            ("failed", FAILED, 30, CI, SAME, false),
+            ("memory cap", CAPPED, 30, CI, SAME, false),
+            ("stopped", STOPPED, 30, CI, SAME, false),
+            ("unfinished", OPEN, 30, CI, SAME, false),
+            ("same second", FAILED, 20, CI, SAME, true),
+            ("failure after pass", FAILED, 15, CI, SAME, true),
+            ("command", FAILED, 30, CI, &[("cmd", "other")], true),
+            ("base", FAILED, 30, CI, &[("validate-base", "b")], true),
+            ("class base", FAILED, 30, CI, &[("class-base", "b")], true),
+            ("paths", FAILED, 30, CI, &[("paths", "other.rs\n")], true),
+            ("tree", FAILED, 30, CI, &[("tree", "other")], true),
+            (
+                "mode",
+                FAILED,
+                30,
+                DOCS_RANGE,
+                &[("validate-mode", "docs")],
+                true,
+            ),
+            ("scope", FAILED, 30, RANGE, &[("scoped", "true")], true),
+            ("reuse", FAILED, 30, CI, &[("pass-run", "older")], true),
+            (
+                "CI event",
+                FAILED,
+                30,
+                CI,
+                &[("ci-event", "pull_request")],
+                true,
+            ),
+            ("class", FAILED, 30, CI, &[("class", "standard")], true),
+            (
+                "docs-only",
+                FAILED,
+                30,
+                RANGE,
+                &[("docs-only", "true")],
+                true,
+            ),
+            (
+                "finding prefix",
+                FAILED,
+                30,
+                CI,
+                &[("finding-prefix", "error: ")],
+                true,
+            ),
         ] {
-            let read = |start, ending: Ending, change| {
-                let disk = conflict_run_file(start, ending.0, ending.1, change);
+            let read = |start, ending: Ending, change: Inputs| {
+                let disk = conflict_run_file(start, ending.0, ending.1, inputs, change);
                 assert_eq!(disk.outcome, ending.1, "{name}");
-                let recorded = stage(start, ending.1, disk.proof.clone().unwrap());
+                let mut proof = disk.proof.clone().unwrap();
+                // The admitted stage gets this field directly from the start's proof.
+                proof.ci_event = change
+                    .iter()
+                    .chain(inputs)
+                    .find_map(|&(key, value)| (key == "ci-event").then(|| value.to_owned()));
+                let recorded = stage(start, ending.1, proof);
                 (disk, recorded)
             };
-            let (unpassed_disk, unpassed_recorded) = read(20, ending, None);
+            let (unpassed_disk, unpassed_recorded) = read(20, ending, SAME);
             let (retry_disk, retry_recorded) =
                 read(retry_start, (Some("guard-exit=0"), Some(Pass)), change);
             let on_disk =
@@ -1841,27 +1893,27 @@ mod tests {
         start: u64,
         sentinel: Option<&str>,
         outcome: Option<StageOutcome>,
-        change: Option<(&str, &str)>,
+        inputs: Inputs,
+        change: Inputs,
     ) -> Stage {
         use crate::validate::files::RunFile;
         use std::{collections::BTreeMap, fs};
 
         let dir = tempfile::tempdir().unwrap();
-        let mut inputs = BTreeMap::from([
+        let mut fields = BTreeMap::from([
             ("tree", "tree"),
             ("head", "head-tree"),
-            ("validate-mode", "ci"),
             ("validate-base", "base"),
             ("class-base", "base"),
-            ("scoped", "true"),
+            ("class", "small"),
             ("cmd", "check"),
             ("paths", "changed.rs\n"),
         ]);
-        inputs.extend(change);
-        fs::write(dir.path().join("cmd"), inputs.remove("cmd").unwrap()).unwrap();
-        fs::write(dir.path().join("paths"), inputs.remove("paths").unwrap()).unwrap();
+        fields.extend(inputs.iter().chain(change).copied());
+        fs::write(dir.path().join("cmd"), fields.remove("cmd").unwrap()).unwrap();
+        fs::write(dir.path().join("paths"), fields.remove("paths").unwrap()).unwrap();
         let mut record = format!("start={start}\n");
-        for (key, value) in inputs {
+        for (key, value) in fields {
             record.push_str(&format!("{key}={value}\n"));
         }
         fs::write(dir.path().join("start"), record).unwrap();

@@ -283,8 +283,7 @@ impl RunFile {
             class_base: (!self.get("class-base").is_empty()).then(|| self.get("class-base").into()),
             ci_fallback: (!self.get("ci-fallback").is_empty())
                 .then(|| self.get("ci-fallback").into()),
-            ci_event: (queue_deferred.is_some() && !self.get("ci-event").is_empty())
-                .then(|| self.get("ci-event").to_owned()),
+            ci_event: (!self.get("ci-event").is_empty()).then(|| self.get("ci-event").to_owned()),
             queue_deferred,
             class_fallback: None,
             reused: (!self.get("pass-run").is_empty()).then(|| Reused::PassRun {
