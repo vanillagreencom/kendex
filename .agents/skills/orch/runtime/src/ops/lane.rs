@@ -948,7 +948,9 @@ fn record_checkout_common(lane: &mut Document, common: Option<&Path>, r: &Launch
     let trusted = common.filter(|common| {
         host.accounts.is_some_and(|settings| {
             checkout_common_trusted(settings, root, common)
-                && (r.host().is_some() || crate::marker::registered(root, Some(common)).is_ok())
+                && (r.host().is_some()
+                    || crate::marker::registered(root, Some(common))
+                        .is_ok_and(|checkout| admission::standard_main(&checkout).is_ok()))
         })
     });
     match trusted.and_then(Path::to_str) {
@@ -960,7 +962,16 @@ fn record_checkout_common(lane: &mut Document, common: Option<&Path>, r: &Launch
 }
 
 pub(super) fn checkout_common_trusted(settings: &Settings, root: &Path, common: &Path) -> bool {
-    let Ok(beside) = crate::effects::writable_beside_checkout(settings) else {
+    checkout_common_independent(settings, root, common, true)
+}
+
+pub(super) fn checkout_common_independent(
+    settings: &Settings,
+    root: &Path,
+    common: &Path,
+    include_configured: bool,
+) -> bool {
+    let Ok(beside) = crate::effects::writable_beside_checkout(settings, include_configured) else {
         return false;
     };
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());

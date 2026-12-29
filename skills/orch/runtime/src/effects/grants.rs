@@ -454,7 +454,7 @@ impl UserSettings {
             |name| physical_config.join(name),
         );
         let follow = |path: &Path| {
-            let mut grants = writable_beside_checkout(settings)?;
+            let mut grants = writable_beside_checkout(settings, true)?;
             grants.extend(
                 writable
                     .iter()
@@ -2493,6 +2493,7 @@ pub(super) fn of(
         Answer::Unconfined { .. } => read_only,
     };
     let git_commondir = if answer == Answer::Confined && checkout.common != checkout.git_dir {
+        crate::marker::verify_linked_registration(checkout)?;
         let commondir = checkout.common.join("commondir");
         if !same_common_file(&commondir)? {
             missing.push((commondir.clone(), ".\n"));
@@ -2549,8 +2550,8 @@ pub(super) fn of(
     })
 }
 
-/// The main repository's `commondir` may name itself. A linked checkout's
-/// private `commondir` is independent and stays writable by that lane.
+/// The common store's `commondir` may name itself, including in a bare
+/// repository. A linked checkout's private `commondir` stays writable.
 #[allow(
     clippy::disallowed_methods,
     reason = "only a plain commondir that leaves the main checkout in its own Git directory can be mounted"
@@ -2624,10 +2625,13 @@ fn protect_linked_git(
 
 /// The folders [`of`] grants some lane writable beside its checkout: every
 /// item's folder of the state directory, the usage records, every
-/// configured account's seat and `ORCH_LANE_WRITABLE`'s folders, each
-/// resolved where it stands. A lane's registration reads them
-/// to refuse a common git folder an earlier lane could have planted.
-pub(crate) fn writable_beside_checkout(settings: &Settings) -> Result<Vec<PathBuf>> {
+/// configured account's seat and, when requested, `ORCH_LANE_WRITABLE`'s
+/// folders, each resolved where it stands. The grant can allow a first
+/// launch into a repository without making it a trusted retained anchor.
+pub(crate) fn writable_beside_checkout(
+    settings: &Settings,
+    include_configured: bool,
+) -> Result<Vec<PathBuf>> {
     let state = resolved(&settings.state_dir).unwrap_or_else(|| settings.state_dir.clone());
     let usage = settings.account_state.get()?.join("usage");
     let mut folders = vec![
@@ -2645,7 +2649,10 @@ pub(crate) fn writable_beside_checkout(settings: &Settings) -> Result<Vec<PathBu
             .into_iter()
             .filter_map(|(_, dir)| resolved(Path::new(&dir))),
     );
-    folders.extend(configured_writable(settings)?);
+    let configured = configured_writable(settings)?;
+    if include_configured {
+        folders.extend(configured);
+    }
     Ok(folders)
 }
 
@@ -2660,7 +2667,7 @@ fn configured_writable(settings: &Settings) -> Result<Vec<PathBuf>> {
 
 /// Configured Codex seats and the links that keep them from confinement.
 pub(crate) fn linked_seats(settings: &Settings) -> Result<Vec<CodexSeatStatus>> {
-    let preserve = writable_beside_checkout(settings)?;
+    let preserve = writable_beside_checkout(settings, true)?;
     let configured_writable = configured_writable(settings)?;
     let home = settings
         .home

@@ -151,7 +151,43 @@ fn local_registration(
     if expected.is_some_and(|expected| common != expected) {
         return Err("common-mismatch".into());
     }
-    if !std::fs::symlink_metadata(&git_dir)
+    check_linked_registration(&entry, &git_dir, common)?;
+    Ok(Checkout {
+        root,
+        common: common.to_owned(),
+        git_dir,
+    })
+}
+
+/// The reciprocal registration a launch can protect, including a bare
+/// store with no main checkout. Close and map keep their narrower reader.
+pub(crate) fn verify_linked_registration(checkout: &Checkout) -> Result<()> {
+    let entry = checkout.root.join(".git");
+    let check = || {
+        if checkout.git_dir.parent() != Some(checkout.common.join("worktrees").as_path())
+            || registration_path(&entry, "gitdir: ")? != checkout.git_dir
+        {
+            return Err("admin-not-registered".into());
+        }
+        check_linked_registration(&entry, &checkout.git_dir, &checkout.common)
+    };
+    check().map_err(|cause| {
+        refused(
+            "checkout-registration",
+            &[
+                ("path", &checkout.root.display().to_string()),
+                ("cause", &cause),
+            ],
+        )
+    })
+}
+
+fn check_linked_registration(
+    entry: &Path,
+    git_dir: &Path,
+    common: &Path,
+) -> std::result::Result<(), String> {
+    if !std::fs::symlink_metadata(git_dir)
         .map_err(|e| format!("admin-entry:{}", e.kind()))?
         .is_dir()
         || !std::fs::symlink_metadata(git_dir.join("HEAD")).is_ok_and(|meta| meta.is_file())
@@ -177,11 +213,7 @@ fn local_registration(
             return Err("registration-ambiguous".into());
         }
     }
-    Ok(Checkout {
-        root,
-        common: common.to_owned(),
-        git_dir,
-    })
+    Ok(())
 }
 
 /// Git resolves each relative entry from the directory containing that file.

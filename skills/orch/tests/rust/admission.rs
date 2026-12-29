@@ -4445,8 +4445,9 @@ fn a_launch_from_a_checkout_the_fleet_neither_owns_nor_connects_is_refused() {
 /// repository's `.git`; the phase keeps that anchor and refuses another
 /// registration. A checkout whose common folder lies
 /// where a lane can plant one, under its own root, under another `.git` or
-/// a bare repository's `<name>.git`, in an `ORCH_LANE_WRITABLE` folder, in
-/// any item's state folder or in a configured account's seat is refused.
+/// a bare repository's `<name>.git`, in any item's state folder or in a
+/// configured account's seat is refused. An explicit writable grant can
+/// admit a first launch without anchoring a relaunch.
 #[test]
 fn a_launch_records_its_checkouts_common_git_folder_once_and_never_one_under_its_root() {
     let fleet = Fleet::new();
@@ -4572,11 +4573,11 @@ fn a_launch_records_its_checkouts_common_git_folder_once_and_never_one_under_its
         &["remote", "set-url", "origin", "git@github.com:o/other.git"],
     );
     let writable = granted.display().to_string();
-    refuse_from(
-        "KEN-4",
-        &granted_wt,
-        &[connected[0], ("ORCH_LANE_WRITABLE", writable.as_str())],
-    );
+    let granted_settings = [connected[0], ("ORCH_LANE_WRITABLE", writable.as_str())];
+    let out = fleet.op_with(&request_for("KEN-4", &granted_wt), &granted_settings);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    assert!(fleet.lane("KEN-4")["checkout_common"].is_null());
+    refuse_from("KEN-4", &granted_wt, &granted_settings);
     // A worktree of a repository of the connected slug whose `.git` leads
     // through a copy of its git folder at `at`.
     let planted_at = |name: &str, at: &Path| {

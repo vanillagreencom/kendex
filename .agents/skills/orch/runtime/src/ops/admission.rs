@@ -1897,9 +1897,9 @@ fn item_foreign(repo: &str) -> Error {
     ))
 }
 
-/// The independent authority for a retained local checkout is set before
-/// reading the checkout's .git entry. With no saved anchor, only the
-/// executor's repository can supply one.
+/// A first launch can use Git's native checkout layout without making it an
+/// authority for a future relaunch. A retained checkout must corroborate the
+/// saved anchor or the controller's own registration before any effects.
 pub(crate) fn local_checkout(
     settings: &Settings,
     worktree: &Path,
@@ -1907,15 +1907,69 @@ pub(crate) fn local_checkout(
     retained: bool,
 ) -> Result<Checkout> {
     let controller = settings.roots.common.join(".git");
+    if !retained {
+        let checkout = marker::checkout(worktree)?;
+        if checkout.root != crate::archive::resolve(worktree) {
+            return Err(binding_refused(
+                "checkout-registration",
+                &[
+                    ("cause", "checkout-root"),
+                    ("path", &worktree.display().to_string()),
+                ],
+                None,
+            ));
+        }
+        if checkout.common != checkout.git_dir {
+            marker::verify_linked_registration(&checkout)?;
+            if checkout.common != controller
+                && !super::lane::checkout_common_independent(
+                    settings,
+                    &checkout.root,
+                    &checkout.common,
+                    false,
+                )
+            {
+                return Err(binding_refused(
+                    "checkout-registration",
+                    &[
+                        ("cause", "writable-common"),
+                        ("path", &worktree.display().to_string()),
+                    ],
+                    None,
+                ));
+            }
+        }
+        return Ok(checkout);
+    }
     let saved = lane
         .map(|lane| record::field::<PathBuf>(worktree, &lane.extra, super::lane::CHECKOUT_COMMON))
         .transpose()?
         .flatten();
-    let expected = saved
-        .as_deref()
-        .or(retained.then_some(controller.as_path()));
-    let checkout = marker::registered(worktree, expected)?;
-    if retained && checkout.common == checkout.git_dir && checkout.common != controller {
+    let expected = saved.as_deref().unwrap_or(&controller);
+    let checkout = marker::registered(worktree, Some(expected)).map_err(|mut error| {
+        if saved.is_none()
+            && let Error::Runtime(agent_runtime::Error::Refused { fields, .. }) = &mut error
+        {
+            let configured_grant = marker::registered(worktree, None).is_ok_and(|candidate| {
+                super::lane::checkout_common_independent(
+                    settings,
+                    &candidate.root,
+                    &candidate.common,
+                    false,
+                ) && !super::lane::checkout_common_trusted(settings, &candidate.root, &candidate.common)
+            });
+            let recovery = if configured_grant {
+                "Have the overseer clear the stopped lane record and launch the item as a fresh lane. To allow later relaunches, remove the grant covering this Git directory from ORCH_LANE_WRITABLE."
+            } else {
+                "Have the overseer clear the stopped lane record and launch the item as a fresh lane."
+            };
+            let anchor = if configured_grant { "writable-common" } else { "missing" };
+            fields.push(("anchor".to_owned(), anchor.to_owned()));
+            fields.push(("recovery".to_owned(), recovery.to_owned()));
+        }
+        error
+    })?;
+    if checkout.common == checkout.git_dir && checkout.common != controller {
         return Err(binding_refused(
             "checkout-registration",
             &[
@@ -1938,20 +1992,13 @@ pub(crate) fn local_checkout(
             None,
         ));
     }
-    if lane.is_some()
-        && expected.is_none()
-        && checkout.common != controller
-        && checkout.common != checkout.git_dir
-    {
-        return Err(binding_refused(
-            "checkout-registration",
-            &[
-                ("cause", "anchor-missing"),
-                ("path", &worktree.display().to_string()),
-            ],
-            None,
-        ));
-    }
+    standard_main(&checkout)?;
+    Ok(checkout)
+}
+
+/// A standard registration also names a main checkout the controller can
+/// open. The close and map readers require this same layout.
+pub(super) fn standard_main(checkout: &Checkout) -> Result<&Path> {
     let main = checkout.common.parent().expect("a registration names .git");
     let base = marker::checkout(main)?;
     if base.root != main || base.common != checkout.common || base.git_dir != checkout.common {
@@ -1959,12 +2006,12 @@ pub(crate) fn local_checkout(
             "checkout-registration",
             &[
                 ("cause", "base-mismatch"),
-                ("path", &worktree.display().to_string()),
+                ("path", &checkout.root.display().to_string()),
             ],
             None,
         ));
     }
-    Ok(checkout)
+    Ok(main)
 }
 
 /// The launch bound to the fleet's repository and its item to the
@@ -2007,11 +2054,16 @@ fn bind(
         }
         _ => None,
     };
-    let launch_dir = local.as_ref().map_or(checkout, |registered| {
-        registered
-            .common
-            .parent()
-            .expect("a registration names .git")
+    let launch_dir = local.as_ref().map_or(checkout, |located| {
+        if matches!(a.local, Some(LocalLaunch::Retained(_))) {
+            located.common.parent().expect("a registration names .git")
+        } else if marker::registered(checkout, Some(&located.common))
+            .is_ok_and(|git| git == *located)
+        {
+            standard_main(located).unwrap_or(checkout)
+        } else {
+            checkout
+        }
     });
     let read_checkout = |dir: &Path| {
         observe(

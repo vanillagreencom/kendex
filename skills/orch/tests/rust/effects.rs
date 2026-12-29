@@ -22285,6 +22285,244 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
     );
 }
 
+#[cfg(target_os = "linux")]
+fn launch_native_checkout(
+    world: &Confined,
+    controller: &Path,
+    checkout: &Path,
+    connected: Option<&Path>,
+) {
+    let runner = Runner {
+        dir: outside_tmp().0,
+        stub: world.runner.stub.clone(),
+        verify: world.runner.verify,
+        tools: world.runner.tools.clone(),
+        env: world.runner.env.clone(),
+        ..Runner::new(&world.server, "stub-confirm")
+    };
+    let mut settings = vec![("ORCH_STATE_DIR", runner.state_dir().to_str().unwrap())];
+    if let Some(common) = connected {
+        settings.push(("ORCH_CONNECTED_REPOS", "o/connected"));
+        settings.push(("ORCH_LANE_WRITABLE", common.to_str().unwrap()));
+    } else {
+        git(
+            controller,
+            &["config", "remote.origin.url", "https://github.com/o/r.git"],
+        );
+    }
+    github_skill_under(controller);
+    let init = runner.run_in(controller, &["state", "init", "--fleet"], &settings);
+    assert!(init.status.success(), "{}", stderr(&init));
+    if controller != checkout {
+        link_private_file(controller, checkout);
+    }
+
+    let common = PathBuf::from(git(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
+    let admin = PathBuf::from(git(checkout, &["rev-parse", "--absolute-git-dir"]));
+    let pointer = common.join("commondir");
+    let linked = common != admin;
+    let old_head = git(checkout, &["rev-parse", "HEAD"]);
+    let script = world.dir.path().join("check-native-git.sh");
+    let mut probe = String::from(
+        "#!/bin/bash\nset -euo pipefail\ntest \"$AGENT_RUNTIME_CONFINED\" = 1\ngit worktree list --porcelain\n",
+    );
+    let sibling_config = linked.then(|| {
+        let sibling = world.dir.path().join("native-sibling");
+        git(checkout, &["worktree", "add", "-q", "-b", "native-sibling", sibling.to_str().unwrap()]);
+        let config = PathBuf::from(git(&sibling, &["rev-parse", "--absolute-git-dir"])).join("config.worktree");
+        std::fs::write(&config, "[user]\n\tname = Sibling\n").unwrap();
+        probe.push_str(&format!(
+            "if (: >> {}) 2>/dev/null; then echo sibling=writable; else echo sibling=refused; fi\nif (: >> {}) 2>/dev/null; then echo commondir=writable; else echo commondir=refused; fi\n: > {}\necho own=writable\n",
+            agent_runtime::launch::shell_quote(config.to_str().unwrap()),
+            agent_runtime::launch::shell_quote(pointer.to_str().unwrap()),
+            agent_runtime::launch::shell_quote(admin.join("native-check").to_str().unwrap()),
+        ));
+        config
+    });
+    probe.push_str("git -c user.name=fixture -c user.email=fixture@example.invalid commit --allow-empty -qm native\nprintf 'committed=%s\\n' \"$(git rev-parse --verify HEAD)\"\n");
+    write_executable(&script, probe);
+    world.probe_env(
+        "PROBE_RUN",
+        &agent_runtime::launch::shell_quote(script.to_str().unwrap()),
+    );
+
+    let item = "KEN-5686";
+    let mut request = launch_request(item, checkout);
+    if connected.is_some() {
+        request["repo"] = json!("o/connected");
+    }
+    let report = effect_report(&runner.op_fleet_in(controller, &request, &settings));
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert!(report["lane"]["checkout_common"].is_null(), "{report}");
+    let probe = world.probe_in(checkout, item, 1);
+    let head = git(checkout, &["rev-parse", "HEAD"]);
+    assert_ne!(head, old_head, "{probe}");
+    assert!(
+        probe
+            .lines()
+            .any(|line| line == format!("committed={head}")),
+        "{probe}"
+    );
+    if let Some(config) = sibling_config {
+        for expected in ["sibling=refused", "commondir=refused", "own=writable"] {
+            assert!(probe.lines().any(|line| line == expected), "{probe}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(config).unwrap(),
+            "[user]\n\tname = Sibling\n"
+        );
+        assert_eq!(std::fs::read_to_string(&pointer).unwrap(), ".\n");
+    } else {
+        assert!(!pointer.exists());
+    }
+
+    use std::os::unix::fs::MetadataExt;
+    let pane = report["lane"]["launch"]["pane"].as_str().unwrap();
+    let closed = tmux(&world.server.socket, &["kill-pane", "-t", pane]);
+    assert!(closed.status.success(), "{}", stderr(&closed));
+    let mut fleet = runner.fleet();
+    fleet["lanes"][0]["status"] = json!("stopped");
+    runner.write_fleet(&fleet);
+    let marker = orch_runtime::marker::marker_path(&common, item);
+    let original = std::fs::File::open(&marker).unwrap();
+    let panes = world.server.panes();
+    request["refresh"] = json!(true);
+    let refused = runner.op_fleet_in(controller, &request, &settings);
+    assert_eq!(
+        refused_by(&refused),
+        "checkout-registration",
+        "{}",
+        stderr(&refused)
+    );
+    let reason = stderr(&refused);
+    assert!(
+        reason.contains("launch the item as a fresh lane"),
+        "{reason}"
+    );
+    if connected.is_some() {
+        assert!(reason.contains("ORCH_LANE_WRITABLE"), "{reason}");
+    }
+    assert_eq!(
+        std::fs::metadata(marker).unwrap().ino(),
+        original.metadata().unwrap().ino()
+    );
+    assert!(!orch_runtime::marker::refresh_path(&admin).exists());
+    assert_eq!(world.server.panes(), panes);
+    assert_eq!(runner.fleet(), fleet);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn native_checkout_first_launch_protects_a_bare_linked_store() {
+    let world = Confined::new();
+    let root = world.dir.path();
+    let seed = submodule_source(root, "native-seed");
+    let bare = root.join("native.git");
+    git(
+        root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            seed.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(&bare, &["config", "gc.auto", "0"]);
+    git(&bare, &["config", "maintenance.auto", "false"]);
+    let wt = root.join("native-linked");
+    git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "native",
+            wt.to_str().unwrap(),
+        ],
+    );
+    launch_native_checkout(&world, &wt, &wt, None);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn native_checkout_first_launch_accepts_a_separate_git_directory() {
+    let world = Confined::new();
+    let root = world.dir.path();
+    let store = root.join("native-store");
+    let wt = root.join("native-separate");
+    git(
+        root,
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            store.to_str().unwrap(),
+            wt.to_str().unwrap(),
+        ],
+    );
+    git(&wt, &["config", "gc.auto", "0"]);
+    git(&wt, &["config", "maintenance.auto", "false"]);
+    std::fs::write(wt.join("tracked.txt"), "native\n").unwrap();
+    git(&wt, &["add", "tracked.txt"]);
+    commit(&wt, "native");
+    launch_native_checkout(&world, &wt, &wt, None);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn native_checkout_first_launch_accepts_a_submodule_without_anchoring_it() {
+    let world = Confined::new();
+    let root = world.dir.path();
+    let seed = submodule_source(root, "native-sub-source");
+    let parent = root.join("native-superproject");
+    git_checkout(&parent);
+    git(&parent, &["config", "gc.auto", "0"]);
+    git(&parent, &["config", "maintenance.auto", "false"]);
+    add_submodule(&parent, &seed, "sub", None);
+    let wt = parent.join("sub");
+    git(&wt, &["config", "gc.auto", "0"]);
+    git(&wt, &["config", "maintenance.auto", "false"]);
+    launch_native_checkout(&world, &wt, &wt, None);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn native_checkout_first_launch_protects_a_connected_writable_store_without_anchoring_it() {
+    let world = Confined::new();
+    let connected = world.runner.state_dir();
+    git(connected, &["config", "gc.auto", "0"]);
+    git(connected, &["config", "maintenance.auto", "false"]);
+    git(
+        connected,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/o/connected.git",
+        ],
+    );
+    let wt = world.linked_worktree("native-connected");
+    std::fs::remove_file(wt.join(".env.local")).unwrap();
+    let executor = world.dir.path().join("native-executor");
+    git_checkout(&executor);
+    git(
+        &executor,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/o/executor.git",
+        ],
+    );
+    plant_fleet_token(&world.dir.path().join("rt"), "o/connected");
+    launch_native_checkout(&world, &executor, &wt, Some(&connected.join(".git")));
+}
+
 /// A Pi lane starts past Pi's "Trust project folder?", which Pi asks before
 /// its composer unless its line carries `--approve` or its root's
 /// `trust.json` trusts the folder, with nobody at the pane to answer.
