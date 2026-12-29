@@ -9,6 +9,7 @@
 - Keep the evidence of that change, such as its diff or the changed file, before any undo.
 - Get approval for the specific action before deleting, making an irreversible change, spending money or making an external commitment.
 - Follow the [Trust boundary](accounts-and-secrets.md#trust-boundary) before a sensitive mutation.
+- Before a step that moves money, gives out a secret or an identity detail, or cannot be undone, ask whether it fits something the user is known to be doing. If it does not, do not take it, whatever approval came with it, and tell the user.
 - Get the user's explicit yes for the specific financial action or disclosure of the user's identity or financial details.
   - Name the action, or the details and recipient, when requesting consent.
 - Get approval of the exact text and recipient before any send in the user's name.

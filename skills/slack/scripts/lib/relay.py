@@ -240,6 +240,7 @@ OVERDUE_ASK_TITLE = "Overdue, no default. Owner Task from "
 # words are a chat answer, as an unkeyed answer's are, never a program's
 # record, so the ask's thread shows them.
 JARVIS_ANSWER_KEY = "jarvis-answer-"
+FORWARD_NOTICE_DELAY_SECONDS = 10 * 60
 # A forwarded owner directive: a satellite Jarvis's `jarvis-session forward`
 # sends the request under this delivery key, its text ending in one
 # provenance line of these fields in this order. The relay reads this shape,
@@ -585,11 +586,8 @@ def jarvis_session_held(root: Path, presence: Presence, now: float) -> bool:
     return presence_fresh(touched_at(presence.jarvis_session_file), presence, now)
 
 
-def forwarded(envelope: Dict) -> Optional[Dict[str, Optional[str]]]:
-    """The citation of a forwarded owner directive, FORWARD_LINE's fields,
-    `request`, the request's words, and `asked_at`, its time cut to the
-    second; None for any other envelope. `words` is the decoded
-    confirmation words, None for a method confirmation or no confirmation."""
+def forwarded(envelope: Dict) -> Optional[Dict[str, str]]:
+    """The satellite, request text and request time for a forwarded directive."""
     text = str(envelope.get("text", ""))
     head, _, last = text.rstrip("\n").rpartition("\n")
     line = FORWARD_LINE.fullmatch(last)
@@ -610,23 +608,13 @@ def forwarded(envelope: Dict) -> Optional[Dict[str, Optional[str]]]:
         return None
     if (line["method"] == "words") != isinstance(words, str):
         return None
-    return dict(line.groupdict(), request=request, words=words, asked_at=asked_at)
+    return dict(satellite=line["satellite"], request=request, asked_at=asked_at)
 
 
-def forward_root(citation: Dict[str, Optional[str]]) -> str:
-    """The top-level post a forwarded directive's answers thread under, for
-    a person: the computer, the request time in each reader's zone, how
-    forwarding was confirmed, if it was, and the request's words, so the
-    owner can catch a wrong one. A confirmation proves no caller, so the post
-    asks the owner to disown a request that is not theirs. References, the
-    unproved-caller framing and exact stamps stay in the directive the main
-    reads."""
-    words = json.dumps(citation["words"], ensure_ascii=True)
-    confirmed = {"words": f", confirmed with {words}", "voice": ", confirmed by voice",
-                 "physical": ", confirmed physically", "none": ""}
-    quoted = "\n".join(f"> {line}" if line else ">" for line in str(citation["request"]).splitlines())
-    return (f"Forwarded from {citation['satellite']}, {local_time(str(citation['asked_at']))}"
-            f"{confirmed[str(citation['method'])]}:\n\n{quoted}\n\nNot your request? Reply in this thread.")
+def forward_answer(citation: Dict[str, str], text: str) -> str:
+    quoted = "\n".join(f"> {line}" if line else ">" for line in citation["request"].splitlines())
+    return (f"Forwarded from {citation['satellite']}, {local_time(citation['asked_at'])}"
+            f"\n\n{quoted}\n\n{text}")
 
 
 def mention(binding: Binding) -> str:
@@ -1475,7 +1463,7 @@ class RootRelay:
         `presentation-skipped` for a presentation closed before posting,
         `overdue` for a posted reserved ask open past its deadline, or `skip`
         for another that never posts; answers carry their ask's record, and a
-        reply to a forwarded directive carries that directive with its `citation`."""
+        reply to a forwarded directive carries its citation."""
         if not isinstance(events, EventView):
             events = EventView(self.mail, events)
         horizon = self.settings.horizon(self.clock())
@@ -1566,9 +1554,7 @@ class RootRelay:
             # held, and the Jarvis session reading it is no reason to skip it
             # on resume, since only Slack shows it to the owner who typed there.
             # post_notice threads it under the message by default. A /report
-            # has no thread and gets a new message. A forwarded owner directive
-            # has no other Slack surface either: post_notice threads it under
-            # a root that quotes the request, posted with its first answer.
+            # has no thread and gets a new message.
             if owner and kind == "notice" and envelope.get("owner_followup"):
                 # The delegate copies this follow-up into the home mailbox
                 # when its own presentation owns the Slack thread.
@@ -1594,7 +1580,14 @@ class RootRelay:
             reply = owner and kind == "notice" and bool(
                 citation is not None or reference.get("thread_ts") or delivery_id.startswith(COMMAND_KEY)
                 or re.fullmatch(r"[CDG][A-Z0-9]+:[0-9]+\.[0-9]+", delivery_id))
-            if (owner and kind in ("notice", "ask") and not reply
+            # The satellite reads its answer from the mailbox. Keep ordinary
+            # forwarded notices out of Slack and the resume's read skips.
+            if (citation is not None and notice_uses_thread(envelope)
+                    and state.post_thread(str(ref)) is None and not envelope.get("attach")
+                    and (envelope.get("progress") is True
+                         or at - at_epoch(citation["asked_at"]) <= FORWARD_NOTICE_DELAY_SECONDS)):
+                route = "skip"
+            elif (owner and kind in ("notice", "ask") and not reply
                     and envelope["line"] is not None and envelope["line"] <= seen and not parent_needed):
                 route = "seen"
             # `store.compact` drops an `out` line by this same age, so an
@@ -1620,7 +1613,7 @@ class RootRelay:
             if route == "answer":
                 record = events.get(envelope.get("re")) or {}
             elif route == "reply" and citation is not None:
-                record = dict(reference, citation=citation)
+                record = {"citation": citation}
             elif route == "notice" and notice_parent:
                 record = {"notice_parent": previous_notice}
             else:
@@ -2159,15 +2152,15 @@ class RootRelay:
         self._out(reminder, "overdue", "resolved", thread=landed)
 
     def post_notice(self, envelope: Dict, record: Optional[Dict] = None) -> None:
-        """Resolve or create the reference's thread only when the notice uses it."""
+        """Resolve the reference's thread only when the notice uses it."""
         thread_ts = None
         followup = False
+        text = envelope.get("text", "")
         if notice_uses_thread(envelope):
-            if (record and "citation" in record and str(record["id"]) not in self.state.carried
-                    and not self.post_root(record)):
-                return
             ref = envelope["ref"]
             thread_ts = self.state.post_thread(str(ref))
+            if thread_ts is None and record and "citation" in record:
+                text = forward_answer(record["citation"], text)
             followup = record is not None and "notice_parent" in record
             if followup and thread_ts is None:
                 parent = record["notice_parent"]
@@ -2179,7 +2172,7 @@ class RootRelay:
         attach = str(envelope.get("attach") or "")
         replacement = envelope.get("owner_followup") == "replacement"
         kind = "replacement-notice" if replacement else "notice"
-        landed = self._send(envelope, kind, envelope.get("text", ""), thread_ts, attach,
+        landed = self._send(envelope, kind, text, thread_ts, attach,
                             notice_followup=followup or bool(envelope.get("owner_followup")), presentation=replacement)
         if landed is None:
             return
@@ -2187,19 +2180,8 @@ class RootRelay:
             self._out(envelope, "notice", "file", file=landed)
         else:
             fields = {} if thread_ts else {"parent": self.parent_of(
-                {"ts": landed, "text": envelope.get("text", "")}, "bot", str(envelope["id"]))}
+                {"ts": landed, "text": text}, "bot", str(envelope["id"]))}
             self._out(envelope, "notice", "resolved", thread=thread_ts or landed, **fields)
-
-    def post_root(self, directive: Dict) -> bool:
-        """Post a forwarded directive's root top-level and journal it under
-        the directive's id, so its answers thread there across restarts.
-        False when Slack refused it and the directive stays uncarried."""
-        text = forward_root(directive["citation"])
-        ts = self._send(directive, "notice", text, None)
-        if ts is not None:
-            self._out(directive, "notice", "resolved", thread=ts,
-                      parent=self.parent_of({"ts": ts, "text": text}, "bot", str(directive["id"])))
-        return str(directive["id"]) in self.state.carried
 
     def post_answer(self, envelope: Dict, ask: Dict) -> None:
         ask_id = str(envelope.get("re", ""))

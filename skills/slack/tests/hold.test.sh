@@ -220,13 +220,12 @@ forwarded-request: satellite=px13 request-ref=vgs-audit:aud-1 request-at=2026-11
 FORWARDED="$(jq -r --arg d "$FORWARD_KEY" 'select(.delivery_id == $d) | .id' "$(sk_box "$ROOT")/to-lane.jsonl")"
 sk_lm "$ROOT" notice --item overseer --to owner --ref "$FORWARDED" --file "$(sk_text forwarded-reply 'Forwarded reply while held.')" >/dev/null
 sk_poll "$ROOT" "$HOLD"
-FORWARD_ROOT="$(sk_state "[.messages.${CH}[] | select(.thread_ts == null and (.text | contains(\"Forwarded while held.\"))) | .ts] | @json")"
-assert_eq "$RC=$(jq -r 'length' <<<"$FORWARD_ROOT")=$(sk_state "[.messages.${CH}[] | select(.text == \"Forwarded reply while held.\") | .thread_ts] | @json")" \
-  "0=1=$FORWARD_ROOT" "a notice on a forwarded directive posts its root and its threaded reply while held"
+assert_eq "$RC=$(sk_state "[.messages.${CH}[] | select(.text | contains(\"Forwarded reply while held.\")) | [.thread_ts, (.text | contains(\"> Forwarded while held.\"))]] | @json")" \
+  '0=[[null,true]]' "a late answer to a forward posts the request and answer together during the hold"
 sk_poll "$ROOT" "$HOLD"
 assert_eq "$(count "$CH" 'Reply while held.')" "1" "a held poll after restart does not repeat the reply"
 assert_eq "$(count "$CH" 'Forwarded while held.')=$(count "$CH" 'Forwarded reply while held.')" "1=1" \
-  "a held poll after restart repeats neither the forwarded root nor its reply"
+  "a held poll after restart does not repeat the late answer"
 assert_eq "$(holds "$ROOT")" "hold " "the hold is journaled once"
 row "$ROOT"
 assert_has "$LINE" " held-by=jarvis" "the status row shows the hold"
@@ -251,6 +250,27 @@ notice "$ROOT" n2 'After the resume.'
 sk_poll "$ROOT" "$HOLD"
 assert_eq "$(count "$CH" 'After the resume.')=$(count "$CH" 'Held notice.')=$(count "$CH" 'Refused before the hold.')" "1=0=0" \
   "a notice after the resume posts; neither read notice replays after a restart"
+
+# --- a quiet forwarded notice stays out of the resume's skipped ids ---
+QUIET_ROOT="$(sk_new_root quiet-forward)"
+sk_bind "$QUIET_ROOT"
+sk_poll "$QUIET_ROOT" "$HOLD"
+fresh
+sk_poll "$QUIET_ROOT" "$HOLD"
+QUIET_KEY="forward-$(printf '%064x' 2)"
+QUIET_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+QUIET_REQUEST="$(sk_lm "$QUIET_ROOT" send --item overseer --directive --delivery-id "$QUIET_KEY" --file "$(sk_text quiet-forward "Forwarded today.
+
+forwarded-request: satellite=px13 request-ref=vgs-audit:aud-1 request-at=$QUIET_AT confirmation-ref=vgs-audit:aud-1 confirmed-at=$QUIET_AT key=$QUIET_KEY confirmation-method=physical confirmation-text=null")")"
+sk_lm "$QUIET_ROOT" notice --item overseer --to owner --ref "$(field "$QUIET_REQUEST" id)" --file "$(sk_text quiet-answer 'Answered today.')" >/dev/null
+QUIET_ID="$(last_id "$QUIET_ROOT")"
+sk_lm "$QUIET_ROOT" events --item overseer --box to-overseer --after 0 --mark-read >/dev/null
+stale
+sk_poll "$QUIET_ROOT" "$HOLD"
+assert_eq "$RC|$(holds "$QUIET_ROOT")|$(count "$(sk_channel "$QUIET_ROOT")" 'Answered today.')" '0|hold resume |0' \
+  'the hold resumes without posting the quiet answer'
+assert_eq "$(jq -r --arg id "$QUIET_ID" 'select(.t == "resume") | [.seen, (.skipped | index($id))] | @json' "$(sk_journal "$QUIET_ROOT")")" \
+  '[1,null]' 'the resume omits the quiet answer even though the session read it'
 
 # --- removal resumes against the same seen count ---------------------------------
 fresh
