@@ -1628,10 +1628,10 @@ fn transition_at(
 }
 
 /// Apply one controller request to the record at `path` under its lock. A
-/// launcher-side progress or outcome write, which writes only while its
-/// owner still holds the intent, and the job's claim are read again on a
-/// record another writer moved between the read and the store, so a claim
-/// that landed in the gap is answered with the claimant's state.
+/// transfer request, an owner-guarded progress or outcome write, and a
+/// job's claim run again on the fresh record if another writer changes it
+/// between the read and the store. The new attempt judges the controller
+/// and its intents as they stand.
 pub fn apply(path: &Path, request: &Request, env: &Env, locking: Locking) -> Result<Report> {
     apply_at(
         path,
@@ -1697,10 +1697,8 @@ fn apply_interleaved_at(
     let reread = match request {
         Request::RecordProgress(r) => r.while_owner.is_some(),
         Request::RecordOutcome(r) => r.while_owner.is_some(),
-        Request::ClaimIntent(_) => true,
-        Request::RequestTransfer(_) | Request::StartController(_) | Request::StopController(_) => {
-            false
-        }
+        Request::RequestTransfer(_) | Request::ClaimIntent(_) => true,
+        Request::StartController(_) | Request::StopController(_) => false,
     };
     if reread {
         return record::reread(commit, Error::key);
@@ -1721,6 +1719,148 @@ mod tests {
 
     use super::super::testing::*;
     use super::*;
+
+    #[test]
+    fn request_transfer_rereads_after_a_failed_transfers_notice_is_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let failed_id = intend(&path, &briefed(transfer(expected())));
+        let Request::RecordOutcome(mut failed) = outcome(&failed_id, Outcome::Failed) else {
+            unreachable!()
+        };
+        let owed = Notice {
+            key: "successor-not-ready".into(),
+            text: "The successor could not sign in.".into(),
+            to: None,
+            owner: crate::intent::NOTICE_OWED.into(),
+        };
+        failed.notice = Some(owed.clone());
+        run(&path, &Request::RecordOutcome(failed)).unwrap();
+
+        let sent = Notice {
+            owner: "sent".into(),
+            ..owed
+        };
+        // The detached job marks the closed transfer's notice after sending it.
+        let mark = RecordProgress {
+            seat_view: None,
+            intent_id: failed_id.clone(),
+            phase: None,
+            obligations: None,
+            while_owner: Some(owner()),
+            notice: Some(sent.clone()),
+        };
+        let Request::RequestTransfer(mut next) = briefed(transfer(expected())) else {
+            unreachable!()
+        };
+        next.successor.account = Some("/a/c3".into());
+        next.successor.home = Some("/a/c3".into());
+        let pending = next.successor.clone();
+        let Report::RequestTransfer(applied) = apply_interleaved_at(
+            &path,
+            &Request::RequestTransfer(next),
+            &env(),
+            LOCK,
+            |_| Ok(TransferReach::default()),
+            &|| {
+                journal::write_progress(&path, &mark, LOCK).unwrap();
+            },
+        )
+        .expect("the next transfer survives the notice write") else {
+            panic!("a transfer report");
+        };
+        let Effect::Persisted { intent } = applied.effect else {
+            panic!("a new transfer intent");
+        };
+        let stored = fleet(&path);
+        let [first, second] = &stored.intents[..] else {
+            panic!("the failed and the next transfer intents");
+        };
+        assert_eq!(first.id, failed_id);
+        assert_eq!(first.outcome, Outcome::Failed);
+        assert_eq!(first.notice, Some(sent));
+        assert_eq!(second, &intent);
+        assert_eq!(second.op, EffectOp::RequestTransfer);
+        assert!(second.open());
+        assert_eq!(stored.overseer.unwrap().pending, Some(pending));
+    }
+
+    #[test]
+    fn request_transfer_rereads_only_to_the_existing_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let log_len = fleet(&path).fleet_log.len();
+        let error = apply_interleaved_at(
+            &path,
+            &briefed(transfer(expected())),
+            &env(),
+            LOCK,
+            |_| Ok(TransferReach::default()),
+            &|| {
+                // An orch fleet-log append can land on each attempt.
+                journal::commit::<_, Error>(&path, LOCK, &|| {}, |doc| {
+                    record::array_mut(&path, doc, "fleet_log")?.push(json!({
+                        "at": env().iso(), "kind": "note", "text": "competing write"
+                    }));
+                    Ok(())
+                })
+                .unwrap();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.key(), "record-changed");
+        let stored = fleet(&path);
+        assert_eq!(
+            stored.fleet_log.len(),
+            log_len + 9,
+            "one store and eight rereads"
+        );
+        assert!(stored.intents.is_empty());
+        assert!(stored.overseer.unwrap().pending.is_none());
+    }
+
+    #[test]
+    fn request_transfer_rereads_and_refuses_after_a_new_controller_is_published() {
+        for competing in [briefed(transfer(expected())), briefed(start())] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = fleet_file(dir.path());
+            let Request::RequestTransfer(mut losing) = briefed(transfer(expected())) else {
+                unreachable!()
+            };
+            losing.successor.account = Some("/a/c3".into());
+            losing.successor.home = Some("/a/c3".into());
+            let first_result = std::cell::Cell::new(None);
+            let error = apply_interleaved_at(
+                &path,
+                &Request::RequestTransfer(losing),
+                &env(),
+                LOCK,
+                |_| Ok(TransferReach::default()),
+                &|| {
+                    // An open transfer on the same generation reconciles.
+                    // The first operation publishes before the second can store.
+                    let id = intend(&path, &competing);
+                    run(&path, &outcome(&id, Outcome::Confirmed)).unwrap();
+                    first_result.set(Some(object(&path)));
+                },
+            )
+            .unwrap_err();
+            let Error::OverseerChanged { fields, .. } = error else {
+                panic!("{} left {error:?}", competing.name());
+            };
+            assert!(fields.iter().any(|field| field == "generation"));
+            assert_eq!(object(&path), first_result.into_inner().unwrap());
+            let stored = fleet(&path);
+            let [winner] = &stored.intents[..] else {
+                panic!("only the confirmed intent remains");
+            };
+            assert_eq!(winner.op.word(), competing.name());
+            assert_eq!(winner.outcome, Outcome::Confirmed);
+            let controller = stored.overseer.unwrap();
+            assert_eq!(controller.generation, Some(4));
+            assert!(controller.pending.is_none());
+        }
+    }
 
     #[test]
     fn mixed_publication_compares_retained_reach_and_commits_the_new_binding_with_it() {
