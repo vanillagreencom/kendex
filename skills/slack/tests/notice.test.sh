@@ -263,7 +263,7 @@ assert_eq "$RC" "0" "a restart with suppressed replies succeeds"
 assert_eq "$(sk_state "[.messages.${CH}[] | select(.user == \"UBOT\" and (.text == \"voice reply.\" or .text == \"terminal reply.\"))] | length")" "0" "suppressed replies stay absent across relay starts"
 
 # The copied relay keeps the classifier but bypasses its posting decision.
-sk_mutant reply-medium relay.py 'if not ref or owner_ask or notice_parent else "skip"' 'if True or not ref or owner_ask or notice_parent else "skip"'
+sk_mutant reply-medium relay.py 'route = "notice" if not ref or owner_ask or notice_parent' 'route = "notice" if True or not ref or owner_ask or notice_parent'
 sk_lm "$ROOT" notice --item overseer --to owner --ref "$VOICE" --file "$(sk_text control 'Control reply.')" >/dev/null
 sk_poll "$ROOT"
 assert_eq "$RC" "0" "the mutant reaches notice posting"
@@ -297,11 +297,13 @@ FWD_QUIET="$(forward_directive forward-quiet "$KEY_Q" "Check the test plan.
 
 $(forward_line "$KEY_Q" physical null "$REQUEST_AT")")"
 QUIET_PROGRESS="$(sk_lm "$ROOT" notice --item overseer --to owner --ref "$FWD_QUIET" --progress --file "$(sk_text forward-working 'Checking the test plan.')")"
+QUIET_SECOND="$(sk_lm "$ROOT" notice --item overseer --to owner --ref "$(field "$QUIET_PROGRESS" id)" --progress --file "$(sk_text forward-checking 'Checking the last detail.')")"
+sk_lm "$ROOT" notice --item overseer --to owner --ref "$(field "$QUIET_SECOND" id)" --file "$(sk_text forward-chain-done 'The last detail is ready.')" >/dev/null
 QUIET_FINAL="$(sk_lm "$ROOT" notice --item overseer --to owner --ref "$FWD_QUIET" --file "$(sk_text forward-done 'The test plan is ready.')")"
 for poll in first restart; do
   sk_poll "$ROOT"
   assert_eq "$RC|$(sk_state "[(.messages.${CH} // [])[] | select(.user == \"UBOT\")] | length")" \
-    '0|0' "a recent forward and its notices post nothing on $poll"
+    '0|0' "recent direct and chained forward answers post nothing on $poll"
 done
 MAIL="$(sk_lm "$ROOT" events --item overseer)"
 assert_eq "$(jq -cs --arg request "$FWD_QUIET" --arg progress "$(field "$QUIET_PROGRESS" id)" --arg final "$(field "$QUIET_FINAL" id)" '
@@ -372,10 +374,11 @@ assert_eq "$(sk_state '.uploads[] | select(. == "Report from main.\n")')" 'Repor
 LEGACY_TS="$(sk_inject "$CH" UBOT 'Existing forward root.')"
 jq -cn --arg id "$FWD_QUIET" --arg channel "$CH" --arg thread "$LEGACY_TS" --arg at "$REQUEST_AT" \
   '{t:"out", kind:"notice", state:"resolved", $id, $channel, $thread, $at}' >>"$(sk_journal "$ROOT")"
-sk_lm "$ROOT" notice --item overseer --to owner --ref "$FWD_QUIET" --progress --file "$(sk_text forward-existing 'Use the existing thread.')" >/dev/null
+LEGACY_PROGRESS="$(sk_lm "$ROOT" notice --item overseer --to owner --ref "$FWD_QUIET" --progress --file "$(sk_text forward-existing 'Use the existing thread.')")"
+sk_lm "$ROOT" notice --item overseer --to owner --ref "$(field "$LEGACY_PROGRESS" id)" --progress --file "$(sk_text forward-existing-child 'Continue in the existing thread.')" >/dev/null
 sk_poll "$ROOT"
-assert_eq "$RC|$(sk_state "[.messages.${CH}[] | select(.text == \"Use the existing thread.\") | .thread_ts] | @json")" \
-  "0|[\"$LEGACY_TS\"]" 'a recent notice posts in the forward thread already in the journal'
+assert_eq "$RC|$(sk_state "[.messages.${CH}[] | select(.text == \"Use the existing thread.\" or .text == \"Continue in the existing thread.\") | .thread_ts] | @json")" \
+  "0|[\"$LEGACY_TS\",\"$LEGACY_TS\"]" 'direct and chained progress use the forward thread already in the journal'
 
 # --- an attachment following a quiet forwarded notice ---
 ROOT="$(sk_new_root forward-progress-file)"
@@ -390,6 +393,7 @@ FWD_PARENT="$(forward_directive forward-progress-file "$KEY_P" "Prepare a file f
 
 $(forward_line "$KEY_P" physical null "$(date -u +%Y-%m-%dT%H:%M:%SZ)")")"
 PROGRESS="$(sk_lm "$ROOT" notice --item overseer --to owner --ref "$FWD_PARENT" --progress --file "$(sk_text forward-file-progress 'Preparing the file.')")"
+PROGRESS="$(sk_lm "$ROOT" notice --item overseer --to owner --ref "$(field "$PROGRESS" id)" --progress --file "$(sk_text forward-file-checking 'Checking the file.')")"
 sk_poll "$ROOT" "$HOLD"
 assert_eq "$RC|$(sk_state "[(.messages.${CH} // [])[] | select(.user == \"UBOT\")] | length")" \
   '0|0' 'the forwarded progress stays quiet before the file is ready'
@@ -411,12 +415,43 @@ FWD_NESTED="$(forward_directive forward-progress-late "$KEY_NESTED" "Find the ol
 
 $(forward_line "$KEY_NESTED")")"
 NESTED_PROGRESS="$(sk_lm "$ROOT" notice --item overseer --to owner --ref "$FWD_NESTED" --progress --file "$(sk_text forward-late-progress-parent 'Checking the older record.')")"
+NESTED_PROGRESS="$(sk_lm "$ROOT" notice --item overseer --to owner --ref "$(field "$NESTED_PROGRESS" id)" --progress --file "$(sk_text forward-late-progress-child 'Checking the last record.')")"
 sk_lm "$ROOT" notice --item overseer --to owner --ref "$(field "$NESTED_PROGRESS" id)" --file "$(sk_text forward-late-final-child 'The older record is ready.')" >/dev/null
 for poll in first restart; do
   sk_poll "$ROOT" "$HOLD"
   assert_eq "$RC|$(sk_state "[(.messages.${CH} // [])[] | select(.user == \"UBOT\" and .files == null) |
     [.thread_ts, (.text | contains(\"> Find the older record.\")), (.text | contains(\"The older record is ready.\"))]] | @json")" \
     '0|[[null,true,true]]' "the late final notice alone posts with its forwarded request on $poll"
+done
+
+# --- the predecessor thread opens during the same replay ---
+for outcome in accepted refused; do
+  ROOT="$(sk_new_root "forward-top-level-progress-$outcome")"
+  sk_bind "$ROOT"
+  CH="$(sk_channel "$ROOT")"
+  sk_poll "$ROOT"
+  KEY_TOP="$(forward_key 12)"
+  FWD_TOP="$(forward_directive forward-top-level-progress "$KEY_TOP" "Find the schedule.
+
+$(forward_line "$KEY_TOP" physical null "$(date -u +%Y-%m-%dT%H:%M:%SZ)")")"
+  TOP_PROGRESS="$(sk_lm "$ROOT" notice --item overseer --to owner --ref "$FWD_TOP" --progress --top-level --file "$(sk_text forward-schedule-progress 'Looking for the schedule.')")"
+  sk_lm "$ROOT" notice --item overseer --to owner --ref "$(field "$TOP_PROGRESS" id)" --file "$(sk_text forward-schedule-final 'The schedule is ready.')" >/dev/null
+  if [ "$outcome" = refused ]; then
+    sk_ctl /_test/fault '{"method":"chat.postMessage","error":"not_in_channel","times":1}' >/dev/null
+  fi
+  sk_poll "$ROOT"
+  POSTS="$(sk_state "[(.messages.${CH} // [])[] | select(.user == \"UBOT\")]")"
+  if [ "$outcome" = accepted ]; then
+    EXPECTED="0|[[$(jq -c '.[0].ts' <<<"$POSTS"),false]]"
+  else
+    EXPECTED='1|[[null,true]]'
+  fi
+  assert_eq "$RC|$(jq -c '[.[] | select(.text | contains("The schedule is ready.")) |
+    [.thread_ts, (.text | contains("> Find the schedule."))]]' <<<"$POSTS")" \
+    "$EXPECTED" "the same-poll final uses the $outcome progress delivery"
+  sk_poll "$ROOT"
+  assert_eq "$RC|$(sk_state "[(.messages.${CH} // [])[] | select(.text | contains(\"The schedule is ready.\"))] | length")" \
+    '0|1' "a new relay leaves one final after a $outcome progress delivery"
 done
 
 # --- the quote yields room to a long answer ---

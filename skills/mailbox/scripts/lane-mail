@@ -353,8 +353,9 @@ Owner channel, the overseer's own mailbox from any of its checkouts:
               thread when available. --top-level requires --ref and posts
               at channel top level while keeping the reference. Under that
               file's mailbox lock, the notice copies the reference's
-              delivery_id, when present, as re_delivery_id. This field is
-              copied, never authored by a caller. --progress requires --ref
+              delivery_id as re_delivery_id. A referenced progress notice
+              without a delivery_id passes on its own re_delivery_id.
+              This field is copied, never authored by a caller. --progress requires --ref
               and marks a step report Jarvis may speak or hold. --attach
               names a file the relay carries beside the text: a regular
               file, not itself a symlink, whose directory resolves
@@ -638,7 +639,8 @@ choices), and the owner-channel fields each verb above writes: to, ref, progress
 (true only with --progress), top_level (true only with --top-level), open, purpose,
 attach, recommend, wait, deadline (UTC, at plus wait minutes), delivery_id,
 re_delivery_id (an ask's or notice's copy of its --ref envelope's
-delivery_id), thread_ts and parent (threaded owner directives only),
+delivery_id, or a notice's copy of a progress notice's re_delivery_id when
+that progress notice has no delivery_id), thread_ts and parent (threaded owner directives only),
 forwarded (a batch directive's forwarded rows, each its kind and options),
 closes (false on new owner answers; absent on pre-1.3 answers, which read as
 owner answers),
@@ -3193,8 +3195,8 @@ lm_ask_find() { # ID [OUTBOUND]
 }
 
 # The host worker delivers owner requests with send --delivery-id. Read each
-# possible reference under the lock its writers take, then copy the delivery
-# id before releasing it. Take only one file lock at a time; the ask's or
+# possible reference under the lock its writers take, then copy its reply
+# binding before releasing it. Take only one file lock at a time; the ask's or
 # notice's append takes its own lock after this read. The id matches a line of
 # CLASS in TO_LANE, the box's to-lane.jsonl, or an owner ask in TO_OVERSEER
 # where one is named.
@@ -3218,7 +3220,9 @@ lm_ref_find() { # ID CLASS TO_LANE [TO_OVERSEER]; empty CLASS accepts any line
       ref_json="$ASK_JSON"
     fi
     if [ -n "$ref_json" ]; then
-      RE_DELIVERY_ID="$(jq -r '.delivery_id // empty' <<<"$ref_json")" || refuse file-unreadable "$path"
+      RE_DELIVERY_ID="$(jq -r '
+        .delivery_id // (if .kind == "notice" and .to == "owner" and .from == "overseer" and .progress == true
+                        then .re_delivery_id else null end) // empty' <<<"$ref_json")" || refuse file-unreadable "$path"
       if [ "$path" != "$lane" ] && jq -e '.kind == "notice"' <<<"$ref_json" >/dev/null; then
         RE_OWNER_NOTICE=1
       fi

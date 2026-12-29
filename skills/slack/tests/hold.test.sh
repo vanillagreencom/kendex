@@ -262,15 +262,36 @@ QUIET_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 QUIET_REQUEST="$(sk_lm "$QUIET_ROOT" send --item overseer --directive --delivery-id "$QUIET_KEY" --file "$(sk_text quiet-forward "Forwarded today.
 
 forwarded-request: satellite=px13 request-ref=vgs-audit:aud-1 request-at=$QUIET_AT confirmation-ref=vgs-audit:aud-1 confirmed-at=$QUIET_AT key=$QUIET_KEY confirmation-method=physical confirmation-text=null")")"
+sk_lm "$QUIET_ROOT" notice --item overseer --to owner --ref "$(field "$QUIET_REQUEST" id)" --progress --file "$(sk_text quiet-progress 'Still working today.')" >/dev/null
+QUIET_PROGRESS="$(last_id "$QUIET_ROOT")"
+sk_lm "$QUIET_ROOT" notice --item overseer --to owner --ref "$QUIET_PROGRESS" --progress --file "$(sk_text quiet-progress-two 'Checking today.')" >/dev/null
+QUIET_SECOND="$(last_id "$QUIET_ROOT")"
+sk_lm "$QUIET_ROOT" notice --item overseer --to owner --ref "$QUIET_SECOND" --progress --file "$(sk_text quiet-progress-three 'Checking the last detail.')" >/dev/null
+QUIET_THIRD="$(last_id "$QUIET_ROOT")"
 sk_lm "$QUIET_ROOT" notice --item overseer --to owner --ref "$(field "$QUIET_REQUEST" id)" --file "$(sk_text quiet-answer 'Answered today.')" >/dev/null
 QUIET_ID="$(last_id "$QUIET_ROOT")"
+sk_lm "$QUIET_ROOT" notice --item overseer --to owner --ref "$QUIET_THIRD" --file "$(sk_text legacy-answer 'An older mailbox answer.')" >/dev/null
+LEGACY_ID="$(last_id "$QUIET_ROOT")"
 sk_lm "$QUIET_ROOT" events --item overseer --box to-overseer --after 0 --mark-read >/dev/null
+# An earlier resume carried the last progress notice without a Slack post.
+PRIOR_HOLD="$(jq -r 'select(.t == "hold") | .at' "$(sk_journal "$QUIET_ROOT")")"
+jq -cn --arg id "$QUIET_THIRD" --arg from "$PRIOR_HOLD" --arg at "$QUIET_AT" \
+  '{t:"resume", from_at:$from, $at, seen:3, skipped:[$id], asks:[]}' >>"$(sk_journal "$QUIET_ROOT")"
+# The older writer copied only the reference's own delivery id.
+sk_event_filter "$QUIET_ROOT" "if .id == \"$QUIET_SECOND\" or .id == \"$QUIET_THIRD\" or .id == \"$LEGACY_ID\" then del(.re_delivery_id) else . end"
+sk_poll "$QUIET_ROOT" "$HOLD"
+assert_eq "$RC|$(count "$(sk_channel "$QUIET_ROOT")" 'An older mailbox answer.')" '0|0' \
+  'an unkeyed follow-up waits during the ordinary hold'
 stale
 sk_poll "$QUIET_ROOT" "$HOLD"
-assert_eq "$RC|$(holds "$QUIET_ROOT")|$(count "$(sk_channel "$QUIET_ROOT")" 'Answered today.')" '0|hold resume |0' \
+assert_eq "$RC|$(holds "$QUIET_ROOT")|$(count "$(sk_channel "$QUIET_ROOT")" 'Answered today.')" '0|hold resume hold resume |0' \
   'the hold resumes without posting the quiet answer'
-assert_eq "$(jq -r --arg id "$QUIET_ID" 'select(.t == "resume") | [.seen, (.skipped | index($id))] | @json' "$(sk_journal "$QUIET_ROOT")")" \
-  '[1,null]' 'the resume omits the quiet answer even though the session read it'
+assert_eq "$(jq -r --arg quiet "$QUIET_ID" --arg old "$LEGACY_ID" 'select(.t == "resume") |
+    select(.seen == 5) |
+    [.seen, (.skipped | index($quiet)), (.skipped | index($old))] | @json' "$(sk_journal "$QUIET_ROOT")")" \
+  '[5,null,null]' 'the resume omits both forwards from its skipped ids even though the session read them'
+assert_eq "$(sk_state "[(.messages.$(sk_channel "$QUIET_ROOT") // [])[] | select(.user == \"UBOT\") | [.thread_ts, .text]] | @json")" \
+  '[[null,"An older mailbox answer."]]' 'the unkeyed final posts alone when the hold ends'
 
 # --- removal resumes against the same seen count ---------------------------------
 fresh
@@ -506,7 +527,7 @@ while read -r name control; do
   UNRELATED="$(last_id "$R")"
   sk_jarvis_read "$R" "$(wc -l < "$(sk_box "$R")/to-overseer.jsonl")"
   stale
-  [ "$control" = real ] || sk_mutant seen-before-reply relay.py ' and not reply\n' '\n'
+  [ "$control" = real ] || sk_mutant seen-before-reply relay.py ' and not reply' ''
   sk_poll "$R" "$HOLD"
   ROW="$RC=$(count "$CH_R" "Read reply in $name.")=$(sk_state "[.messages.${CH_R}[] | select(.text | contains(\"Read reply in $name.\")) | .thread_ts] | join(\",\")")=$(count "$CH_R" "Read unrelated in $name.")=$(jq -r 'select(.t == "resume") | .skipped | join(",")' "$(sk_journal "$R")")"
   if [ "$control" = real ]; then

@@ -91,7 +91,8 @@ read once the session has drained the batch that carried them. A resume
 skips notices and asks, including closed asks, on lines at or below that count, with no post and
 no mention, and journals their ids. Later ones and replies eligible during
 the hold still post. Quiet forwarded notices stay out of the resume's
-skipped ids. A missing or unreadable seen file skips nothing. The count is
+skipped ids. A legacy unkeyed final on a quiet forward still posts on resume.
+A missing or unreadable seen file skips nothing. The count is
 clamped to the lines listed. Held answers
 still post; closure records update thread state independently of post age.
 `slack post --mention` checks the root's OS hold lock, including a renamed
@@ -1470,6 +1471,9 @@ class RootRelay:
         horizon = self.settings.horizon(self.clock())
         state = self.state
         pending_files = set(state.pending_files.values())
+        forward_headers = None
+        quiet_forwards = set()
+        posting_progress = set()
 
         # Only resolve notes lose their outbound post after a Slack answer,
         # never independent send revisions.
@@ -1487,12 +1491,6 @@ class RootRelay:
                        and (row["line"] is None or row["line"] > seen)
                        and at_epoch(str(row["at"])) >= horizon and not self.started_before(row)
                        for row in events.headers("ref", env_id))
-
-        def quiet_forward(row, citation, at):
-            return (notice_uses_thread(row) and state.post_thread(str(row["ref"])) is None
-                    and not row.get("attach")
-                    and (row.get("progress") is True
-                         or at - at_epoch(citation["asked_at"]) <= FORWARD_NOTICE_DELAY_SECONDS))
 
         for envelope in events.headers():
             env_id = str(envelope["id"])
@@ -1548,14 +1546,50 @@ class RootRelay:
             parent_needed = (owner_notice(envelope) and env_id not in state.by_envelope
                              and env_id not in state.unknown and env_id not in state.refused
                              and env_id not in pending_files and unread_child(env_id))
-            if (env_id in self.skipped or env_id in state.carried) and not parent_needed:
+            carried = env_id in state.carried and not parent_needed
+            if carried and not (owner_notice(envelope) and envelope.get("progress") is True):
                 continue
             at = at_epoch(str(envelope["at"]))
             box = envelope.get("box")
             kind = envelope.get("kind")
             owner = box == "to-overseer" and envelope.get("to") == "owner"
             ref = envelope.get("ref")
-            reference = (events.get(ref) or {}) if owner and kind == "notice" and ref else {}
+            forward_key = str(envelope.get("re_delivery_id") or "")
+            forward_ref = ""
+            citation = None
+            quiet = False
+            if owner and kind == "notice":
+                if FORWARD_KEY.fullmatch(forward_key):
+                    if forward_headers is None:
+                        forward_headers = {row["delivery_id"]: row for row in events.headers("delivered")
+                                           if row.get("box") == "to-lane" and row.get("kind") == "directive"
+                                           and FORWARD_KEY.fullmatch(str(row.get("delivery_id", "")))}
+                    header = forward_headers.get(forward_key)
+                    if header is not None:
+                        forward_ref = str(header["id"])
+                        citation = forwarded(events.with_body(header))
+                progress = envelope.get("progress") is True
+                if citation is None:
+                    quiet_candidate = not forward_key and progress and ref in quiet_forwards
+                else:
+                    quiet_candidate = progress or at - at_epoch(citation["asked_at"]) <= FORWARD_NOTICE_DELAY_SECONDS
+                if notice_uses_thread(envelope) and not envelope.get("attach"):
+                    quiet = (quiet_candidate and ref not in posting_progress
+                             and state.post_thread(env_id) is None and state.post_thread(str(ref)) is None
+                             and state.post_thread(forward_ref) is None)
+                if quiet:
+                    quiet_forwards.add(env_id)
+            # Previously read progress still supplies provenance for a new
+            # follow-up, even though the journal has already carried it.
+            if carried or (env_id in self.skipped and not parent_needed):
+                continue
+            # The satellite reads a keyed answer in its conversation. Keep
+            # quiet forwards out of Slack and the resume's read skips.
+            if quiet:
+                yield envelope, "skip", {}
+                continue
+            ordinary_reference = citation is None or envelope.get("owner_followup")
+            reference = (events.get(ref) or {}) if owner and kind == "notice" and ref and ordinary_reference else {}
             # A notice whose ref is a directive the owner typed in Slack:
             # send_directive writes a message's thread pointer and channel:ts,
             # `report` a /report's COMMAND_KEY. It is a reply, posted while
@@ -1582,24 +1616,16 @@ class RootRelay:
                         yield events.with_body(envelope), "owner-followup", {}
                 continue
             delivery_id = str(reference.get("delivery_id", ""))
-            citation = forwarded(reference) if owner and kind == "notice" else None
-            previous_notice = events.get(ref, owner_notice) if owner and kind == "notice" and ref else None
+            previous_notice = events.get(ref, owner_notice) if owner and kind == "notice" and ref and citation is None else None
             notice_parent = previous_notice is not None or envelope.get("re_owner_notice") is True
-            if (previous_notice is not None and notice_uses_thread(envelope)
-                    and ref not in state.carried and ref not in state.progress):
-                # A quiet predecessor cannot supply the thread its follow-up would wait for.
-                predecessor = forwarded(events.get(previous_notice.get("ref")) or {})
-                if predecessor is not None and quiet_forward(previous_notice, predecessor,
-                                                             at_epoch(str(previous_notice["at"]))):
-                    citation = predecessor
             reply = owner and kind == "notice" and bool(
                 citation is not None or reference.get("thread_ts") or delivery_id.startswith(COMMAND_KEY)
                 or re.fullmatch(r"[CDG][A-Z0-9]+:[0-9]+\.[0-9]+", delivery_id))
-            # The satellite reads its answer from the mailbox. Keep ordinary
-            # forwarded notices out of Slack and the resume's read skips.
-            if citation is not None and quiet_forward(envelope, citation, at):
-                route = "skip"
-            elif (owner and kind in ("notice", "ask") and not reply
+            # An older unkeyed final has no route back to the satellite, even
+            # when the Jarvis session has already read it on this host.
+            unkeyed_final = (owner and kind == "notice" and not forward_key
+                             and envelope.get("progress") is not True and ref in quiet_forwards)
+            if (owner and kind in ("notice", "ask") and not reply and not unkeyed_final
                     and envelope["line"] is not None and envelope["line"] <= seen and not parent_needed):
                 route = "seen"
             # `store.compact` drops an `out` line by this same age, so an
@@ -1616,7 +1642,8 @@ class RootRelay:
             elif owner and kind == "notice":
                 # Owner asks originate here too, so their rulings still post.
                 owner_ask = reference.get("kind") == "ask" and reference.get("to") == "owner"
-                route = "notice" if not ref or owner_ask or notice_parent else "skip"
+                unkeyed_forward = not forward_key and FORWARD_KEY.fullmatch(delivery_id) and forwarded(reference) is not None
+                route = "notice" if not ref or owner_ask or notice_parent or unkeyed_forward else "skip"
             elif box == "to-lane" and kind == "answer":
                 route = "skip" if (envelope.get("answer_source") == "resolve"
                                    and envelope.get("re") in slack_answered) else "answer"
@@ -1625,8 +1652,12 @@ class RootRelay:
             if route == "answer":
                 record = events.get(envelope.get("re")) or {}
             elif route == "reply" and citation is not None:
-                record = {"citation": citation}
-            elif route == "notice" and notice_parent:
+                # Replay may open a progress thread before sending its final.
+                # The final stays eligible even if Slack refuses the progress.
+                if envelope.get("progress") is True:
+                    posting_progress.add(env_id)
+                record = {"citation": citation, "forward_ref": forward_ref}
+            elif route == "notice" and notice_parent and ref not in quiet_forwards:
                 record = {"notice_parent": previous_notice}
             else:
                 record = {}
@@ -2181,7 +2212,9 @@ class RootRelay:
             ref = envelope["ref"]
             thread_ts = self.state.post_thread(str(ref))
             if thread_ts is None and record and "citation" in record:
-                citation = record["citation"]
+                thread_ts = self.state.post_thread(record["forward_ref"])
+                if thread_ts is None:
+                    citation = record["citation"]
             followup = record is not None and "notice_parent" in record
             if followup and thread_ts is None:
                 parent = record["notice_parent"]

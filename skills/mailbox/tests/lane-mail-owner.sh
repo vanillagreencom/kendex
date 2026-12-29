@@ -623,6 +623,26 @@ lm ask --item overseer --to owner --options approve,deny --recommend deny --effe
 assert_eq "$RC=$(field "$BOX/to-overseer.jsonl" "$ASK_BINDING")" "0=$OWNER_NOTE|voice:request-1" \
   "an owner ask names the voice request and copies its delivery id"
 
+# --- a progress notice carries the original reply binding ---
+CHAIN_REF=("$OWNER_NOTE" "$(field "$BOX/to-overseer.jsonl" '.id')")
+# A parent number selects the request (0), the ask (1), or a preceding row.
+while IFS='|' read -r reply parent progress expected; do
+  ref="${CHAIN_REF[$parent]}"
+  args=(notice --item overseer --to owner --ref "$ref" --file "$(text n "Reply $reply.")")
+  [[ "$progress" == yes ]] && args+=(--progress)
+  lm "${args[@]}"
+  row="$(jq -rs 'last | [.id, .ref, .re_delivery_id // ""] | join("|")' "$BOX/to-overseer.jsonl")"
+  CHAIN_REF+=("${row%%|*}")
+  assert_eq "$RC=${row#*|}" "0=$ref|$expected" "$reply carries the correct request binding"
+done <<'ROWS'
+progress-1|0|yes|voice:request-1
+progress-2|2|yes|voice:request-1
+final-1|2|no|voice:request-1
+final-2|3|no|voice:request-1
+after-final|4|no|
+after-ask|1|no|
+ROWS
+
 # --- the attachment's confinement --------------------------------------------
 new_repo attach
 # The directory ORCH_PROGRESS_REPORT_DIR names by default, under the checkout.
