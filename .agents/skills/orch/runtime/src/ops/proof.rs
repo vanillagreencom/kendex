@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::settings::ValidateSettings;
 use crate::state::{Exception, Proof, Stage, StageKind, StageOutcome, ValidateMode};
-use crate::validate::ci_declined;
 use crate::validate::files::is_ci_only;
+use crate::validate::{ci_declined, selector_inputs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -144,9 +144,7 @@ impl Declaration {
                     && proof.base == base
                     && self.selected_comparison(proof) == Some(base)
             })
-            && !stages
-                .iter()
-                .any(|s| starts_at_or_after(s.start, stage.start) && unpassed_at(tree, s, &[]))
+            && !contrary_conflict_run(stages, tree, stage.start)
     }
 
     /// An unread selector can leave a complete local proof under the ordinary rules.
@@ -406,6 +404,37 @@ pub(super) fn unpassed_at(tree: &str, s: &Stage, excused_rounds: &[&Stage]) -> b
             .is_some_and(|p| p.tree == tree && !is_ci_only(p.mode, p.scoped) && p.reused.is_none())
         && (s.end.is_none() || s.outcome != Some(StageOutcome::Pass))
         && !excused(s, excused_rounds)
+}
+
+/// A later start must rerun the same inputs to settle contrary evidence.
+/// Starts in the same second do not establish which run came first.
+pub(super) fn contrary_conflict_run(stages: &[Stage], tree: &str, start: u64) -> bool {
+    stages.iter().any(|run| {
+        starts_at_or_after(run.start, start)
+            && unpassed_at(tree, run, &[])
+            && run.proof.as_ref().is_some_and(|inputs| {
+                !stages.iter().any(|retry| {
+                    retry.start > run.start
+                        && retry.kind == StageKind::Validate
+                        && retry.end.is_some()
+                        && retry.outcome == Some(StageOutcome::Pass)
+                        && retry.proof.as_ref().is_some_and(|proof| {
+                            proof.reused.is_none()
+                                && proof.tree == inputs.tree
+                                && proof.mode == inputs.mode
+                                && proof.scoped == inputs.scoped
+                                && proof.ci_event == inputs.ci_event
+                                && proof.paths_hash == inputs.paths_hash
+                                && selector_inputs(
+                                    proof,
+                                    (&inputs.base, inputs.class_base.as_deref()),
+                                    (&inputs.class, inputs.docs_only),
+                                    (&inputs.cmd, &inputs.finding_prefix),
+                                )
+                        })
+                })
+            })
+    })
 }
 
 /// A row at the tree that did not pass and started no earlier than the
@@ -1687,6 +1716,8 @@ mod tests {
     use super::*;
     use crate::state::Proof;
 
+    type Inputs = &'static [(&'static str, &'static str)];
+
     fn proof(mode: ValidateMode, tree: &str, base: &str) -> Proof {
         Proof {
             tree: tree.into(),
@@ -1744,6 +1775,159 @@ mod tests {
             ci_declared: false,
             finding_prefix: String::new(),
         }
+    }
+
+    #[test]
+    fn conflict_retries_must_pass_later_with_the_same_inputs() {
+        use StageOutcome::{Fail, Pass, Stopped};
+
+        type Ending = (Option<&'static str>, Option<StageOutcome>);
+        const FAILED: Ending = (Some("guard-exit=1"), Some(Fail));
+        const CAPPED: Ending = (
+            Some("guard-exit=0 cause=memory-cap limit=4096 peak=4096"),
+            Some(Fail),
+        );
+        const STOPPED: Ending = (Some("guard-exit=143"), Some(Stopped));
+        const OPEN: Ending = (None, None);
+        const CI: Inputs = &[
+            ("validate-mode", "ci"),
+            ("scoped", "true"),
+            ("ci-event", "merge_group"),
+        ];
+        const RANGE: Inputs = &[("validate-mode", "range")];
+        const DOCS_RANGE: Inputs = &[("validate-mode", "range"), ("docs-only", "true")];
+        const SAME: Inputs = &[];
+
+        let mut declaration = range_declared();
+        declaration.ci_declared = true;
+        declaration.selector_cmd = Some("check".into());
+        let mut inputs = proof(ValidateMode::Ci, "tree", "base");
+        inputs.scoped = true;
+        inputs.class_base = Some("base".into());
+        inputs.cmd = "check".into();
+        let conflict = stage(10, Some(Pass), inputs);
+
+        for (name, ending, retry_start, inputs, change, contrary) in [
+            ("failed", FAILED, 30, CI, SAME, false),
+            ("memory cap", CAPPED, 30, CI, SAME, false),
+            ("stopped", STOPPED, 30, CI, SAME, false),
+            ("unfinished", OPEN, 30, CI, SAME, false),
+            ("same second", FAILED, 20, CI, SAME, true),
+            ("failure after pass", FAILED, 15, CI, SAME, true),
+            ("command", FAILED, 30, CI, &[("cmd", "other")], true),
+            ("base", FAILED, 30, CI, &[("validate-base", "b")], true),
+            ("class base", FAILED, 30, CI, &[("class-base", "b")], true),
+            ("paths", FAILED, 30, CI, &[("paths", "other.rs\n")], true),
+            ("tree", FAILED, 30, CI, &[("tree", "other")], true),
+            (
+                "mode",
+                FAILED,
+                30,
+                DOCS_RANGE,
+                &[("validate-mode", "docs")],
+                true,
+            ),
+            ("scope", FAILED, 30, RANGE, &[("scoped", "true")], true),
+            ("reuse", FAILED, 30, CI, &[("pass-run", "older")], true),
+            (
+                "CI event",
+                FAILED,
+                30,
+                CI,
+                &[("ci-event", "pull_request")],
+                true,
+            ),
+            ("class", FAILED, 30, CI, &[("class", "standard")], true),
+            (
+                "docs-only",
+                FAILED,
+                30,
+                RANGE,
+                &[("docs-only", "true")],
+                true,
+            ),
+            (
+                "finding prefix",
+                FAILED,
+                30,
+                CI,
+                &[("finding-prefix", "error: ")],
+                true,
+            ),
+        ] {
+            let read = |start, ending: Ending, change: Inputs| {
+                let disk = conflict_run_file(start, ending.0, ending.1, inputs, change);
+                assert_eq!(disk.outcome, ending.1, "{name}");
+                let mut proof = disk.proof.clone().unwrap();
+                // The admitted stage gets this field directly from the start's proof.
+                proof.ci_event = change
+                    .iter()
+                    .chain(inputs)
+                    .find_map(|&(key, value)| (key == "ci-event").then(|| value.to_owned()));
+                let recorded = stage(start, ending.1, proof);
+                (disk, recorded)
+            };
+            let (unpassed_disk, unpassed_recorded) = read(20, ending, SAME);
+            let (retry_disk, retry_recorded) =
+                read(retry_start, (Some("guard-exit=0"), Some(Pass)), change);
+            let on_disk =
+                contrary_conflict_run(&[unpassed_disk, retry_disk], "tree", conflict.start);
+            let on_item = !declaration.exact_conflict_selection(
+                &conflict,
+                &[conflict.clone(), unpassed_recorded, retry_recorded],
+                ("head-tree", "tree", "base"),
+            );
+            assert_eq!(
+                (on_disk, on_item),
+                (contrary, contrary),
+                "{name}, on disk and on the item"
+            );
+        }
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "writes fixture validation run files"
+    )]
+    fn conflict_run_file(
+        start: u64,
+        sentinel: Option<&str>,
+        outcome: Option<StageOutcome>,
+        inputs: Inputs,
+        change: Inputs,
+    ) -> Stage {
+        use crate::validate::files::RunFile;
+        use std::{collections::BTreeMap, fs};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut fields = BTreeMap::from([
+            ("tree", "tree"),
+            ("head", "head-tree"),
+            ("validate-base", "base"),
+            ("class-base", "base"),
+            ("class", "small"),
+            ("cmd", "check"),
+            ("paths", "changed.rs\n"),
+        ]);
+        fields.extend(inputs.iter().chain(change).copied());
+        fs::write(dir.path().join("cmd"), fields.remove("cmd").unwrap()).unwrap();
+        fs::write(dir.path().join("paths"), fields.remove("paths").unwrap()).unwrap();
+        let mut record = format!("start={start}\n");
+        for (key, value) in fields {
+            record.push_str(&format!("{key}={value}\n"));
+        }
+        fs::write(dir.path().join("start"), record).unwrap();
+        if let Some(sentinel) = sentinel {
+            fs::write(
+                dir.path().join("exit"),
+                format!("{sentinel} at=1970-01-01T00:01:00Z\n"),
+            )
+            .unwrap();
+        }
+        if outcome == Some(StageOutcome::Stopped) {
+            fs::write(dir.path().join("stop"), "stop-requested\n").unwrap();
+        }
+        RunFile::read(dir.path()).unwrap().stage().unwrap()
     }
 
     fn ask(need: Need, tree: &str, base: Option<&str>) -> ReadProof {

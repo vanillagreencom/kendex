@@ -1112,7 +1112,7 @@ restored.rs"
 
     #[test]
     fn a_queue_deferred_conflict_restack_publishes_its_pinned_candidate() {
-        const LOCAL_CHECK: &str = "touch tmp/local-check-ran; exit 1";
+        const LOCAL_CHECK: &str = "touch tmp/local-check-ran; test -f tmp/local-check-can-pass";
         for (selector, paths) in [
             (LOCAL_CHECK, "conflict.rs\n"),
             ("", "conflict.rs\nfeature\n"),
@@ -1273,6 +1273,59 @@ restored.rs"
             assert_eq!(repo.remote("ken-1"), original);
             fs::write(&replies, rules.to_string()).unwrap();
 
+            assert!(run.status.success(), "{output}\n{}", stderr(&run));
+            let local_marker = repo.wt.join("tmp/local-check-ran");
+            assert!(!local_marker.exists());
+            let local_args = ["--validate-mode", "range", "--reproduce"];
+            let red = validate(&base, &env, &local_args);
+            assert_eq!(exit(&red), Some(1), "{}", stderr(&red));
+            let red_dir = run_directory(&red);
+            assert!(local_marker.is_file());
+            assert!(refusal(&publish(&base)).contains("restack-conflict-validation"));
+            assert_eq!(repo.remote("ken-1"), original);
+
+            let start_second = |dir: &Path| -> u64 {
+                fs::read_to_string(dir.join("start"))
+                    .unwrap()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("start="))
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            let can_pass = repo.wt.join("tmp/local-check-can-pass");
+            fs::write(&can_pass, "").unwrap();
+            // The ordering is recorded in whole seconds, even on a fast runner.
+            let later =
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(start_second(&red_dir) + 1);
+            if let Ok(wait) = later.duration_since(std::time::SystemTime::now()) {
+                std::thread::sleep(wait);
+            }
+            let green = validate(&base, &env, &local_args);
+            assert!(green.status.success(), "{}", stderr(&green));
+            let green_dir = run_directory(&green);
+            assert!(start_second(&green_dir) > start_second(&red_dir));
+            for (dir, verdict) in [(&red_dir, "verdict=FAILING"), (&green_dir, "verdict=pass")] {
+                let row = record(dir);
+                for word in [
+                    verdict.to_owned(),
+                    format!("head={head}"),
+                    format!("tree={tree}"),
+                    format!("class-base={base}"),
+                ] {
+                    assert!(row.split_whitespace().any(|field| field == word), "{row}");
+                }
+            }
+            for input in ["cmd", "paths"] {
+                assert_eq!(
+                    fs::read(red_dir.join(input)).unwrap(),
+                    fs::read(green_dir.join(input)).unwrap(),
+                    "{input}"
+                );
+            }
+            fs::remove_file(&can_pass).unwrap();
+            fs::remove_file(&local_marker).unwrap();
+
             let sent = result(&publish(&base));
             if hosted {
                 assert!(
@@ -1281,8 +1334,6 @@ restored.rs"
                         .contains("isInMergeQueue")
                 );
             }
-            assert!(run.status.success(), "{output}\n{}", stderr(&run));
-            assert!(!repo.wt.join("tmp/local-check-ran").exists());
             assert!(
                 record(&run_dir)
                     .split_whitespace()
@@ -1331,21 +1382,6 @@ restored.rs"
             assert!(refusal(&publish(&base)).contains("restack-conflict-validation"));
 
             fs::write(&replies, rules.to_string()).unwrap();
-            let red = validate(&base, &env, &["--validate-mode", "range", "--reproduce"]);
-            assert_eq!(exit(&red), Some(1), "{}", stderr(&red));
-            let red = record(&run_directory(&red));
-            for word in [
-                "verdict=FAILING".to_owned(),
-                format!("head={head}"),
-                format!("tree={tree}"),
-                format!("class-base={base}"),
-            ] {
-                assert!(red.split_whitespace().any(|field| field == word), "{red}");
-            }
-            assert!(repo.wt.join("tmp/local-check-ran").is_file());
-            assert!(refusal(&publish(&base)).contains("restack-conflict-validation"));
-            assert_eq!(repo.remote("ken-1"), head);
-
             if selector.is_empty() {
                 let settings = "kendex.settings.toml";
                 let without_selector = fs::read_to_string(repo.wt.join(settings)).unwrap();

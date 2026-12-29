@@ -2887,7 +2887,7 @@ fn admitted_scope(stage: &Stage, prior: &Proof, event: Option<&str>, paths_hash:
         && prior.paths_hash == paths_hash
 }
 
-fn selector_inputs(
+pub(crate) fn selector_inputs(
     prior: &Proof,
     (base, class_base): (&str, Option<&str>),
     (class, docs_only): (&str, bool),
