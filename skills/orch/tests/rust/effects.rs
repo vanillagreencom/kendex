@@ -9751,6 +9751,21 @@ fn a_cloud_lanes_local_relaunch_opens_its_window_in_the_reused_checkout() {
 #[cfg(target_os = "linux")]
 #[test]
 fn confined_reuse_can_run_the_controllers_installed_worktree_under_private_tmp() {
+    confined_reuse_with_installed_worktree(false, "refused\n", "setup-skills=hidden");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn confined_reuse_keeps_the_installed_worktrees_existing_writable_parent_grant() {
+    confined_reuse_with_installed_worktree(true, "writable\n", "setup-skills=visible");
+}
+
+#[cfg(target_os = "linux")]
+fn confined_reuse_with_installed_worktree(
+    grant_install_parent: bool,
+    setup_access: &str,
+    harness_access: &str,
+) {
     let world = Confined::new();
     let repo = fleet_repository(&world.runner);
     let install_root = tempfile::tempdir_in("/tmp").unwrap();
@@ -9826,11 +9841,11 @@ fn confined_reuse_can_run_the_controllers_installed_worktree_under_private_tmp()
     );
     link_private_file(&repo, &wt);
     let request = cloud_relaunch(item, &world.runner, &wt);
-    let report = effect_report(
-        &world
-            .runner
-            .op_fleet_env(&request, &[("WORKTREE_CLI", worktree.to_str().unwrap())]),
-    );
+    let mut settings = vec![("WORKTREE_CLI", worktree.to_str().unwrap())];
+    if grant_install_parent {
+        settings.push(("ORCH_LANE_WRITABLE", install_root.path().to_str().unwrap()));
+    }
+    let report = effect_report(&world.runner.op_fleet_env(&request, &settings));
     assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
     assert_eq!(
         report["intent"]["observation"]["confinement"]["state"],
@@ -9839,14 +9854,11 @@ fn confined_reuse_can_run_the_controllers_installed_worktree_under_private_tmp()
     assert!(checked_out(&wt) && wt.join("src.txt").is_file(), "{report}");
     assert_eq!(
         std::fs::read_to_string(wt.join("tmp/setup-skills-access")).unwrap(),
-        "refused\n"
+        setup_access
     );
-    assert!(!write_probe.exists());
+    assert_eq!(write_probe.exists(), grant_install_parent);
     let probe = world.probe_in(&wt, item, 1);
-    assert!(
-        probe.lines().any(|line| line == "setup-skills=hidden"),
-        "{probe}"
-    );
+    assert!(probe.lines().any(|line| line == harness_access), "{probe}");
 }
 
 /// The guarded reuse's answers, through a planted package that records

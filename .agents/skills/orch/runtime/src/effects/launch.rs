@@ -907,6 +907,7 @@ fn prepare_launch(
     )?;
     let (cli, grants) = (&settings.worktree_cli, &mut granted.grants);
     // The private /tmp hides the controller's installed package and its siblings.
+    // An overlapping grant keeps its existing effect in the wrapper.
     if setup_only
         && granted.answer == confine::Answer::Confined
         && grants.unconfined.is_none()
@@ -921,14 +922,12 @@ fn prepare_launch(
         let databases = grants.shared_sqlite.iter().flat_map(|s| &s.databases);
         let direct = [&grants.writable, &grants.read_only].into_iter().flatten();
         let held = direct.chain(databases).chain(&grants.runtime_dir);
-        if held
+        if !held
             .chain(targets)
             .any(|path| overlaps(path) || overlaps(&crate::archive::resolve(path)))
         {
-            let path = skills.display().to_string();
-            return Err(refused("grant-worktree-skills-overlap", &[("path", &path)]).into());
+            grants.read_only.push(skills.into());
         }
-        grants.read_only.push(skills.into());
     }
     if let Some(dir) = &pi_session_dir {
         configure_pi_worker(&mut intent, dir, fresh_session_id, granted.pi_extension())?;
