@@ -4857,6 +4857,27 @@ mod tests {
     }
 
     #[test]
+    fn a_retained_launch_without_controller_settings_refuses_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let settings = admission::registered_fixture_settings(dir.path());
+        let mut doc: Value = serde_json::from_str(&fleet_fixture()).unwrap();
+        doc["lanes"][0]["status"] = json!("stopped");
+        doc["lanes"][0]["mail_root"] = json!(settings.roots.project);
+        let before = serde_json::to_vec(&doc).unwrap();
+        fs::write(&path, &before).unwrap();
+
+        let request = Request::LaunchLane(Box::new(launch_in(&settings, "KEN-4437")));
+        let err = run(&path, &request).unwrap_err();
+        assert_eq!(err.key(), "overseer-unjudged");
+        assert!(
+            err.fields().contains(&("cause".into(), "setting".into())),
+            "{err}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
     fn a_legacy_dependency_park_keeps_its_phase_through_wake() {
         use super::super::cycle::{PhaseWindow, current_cycle, phase_window};
 
