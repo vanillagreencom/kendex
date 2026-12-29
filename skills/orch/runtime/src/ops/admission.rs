@@ -5977,6 +5977,10 @@ fn read_branch_change(clis: &Clis, lane: &Lane) -> std::result::Result<BranchCha
 pub(super) fn registered_fixture_settings(root: &Path) -> Settings {
     let init = std::process::Command::new("git")
         .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .args(["init", "-q", "--template="])
         .output()
         .unwrap();
