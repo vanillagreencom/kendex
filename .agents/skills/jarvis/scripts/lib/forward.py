@@ -61,8 +61,7 @@ HOST_CAUSES = ("mailbox-missing", "overseer-absent", "overseer-unreadable")
 FAILURES = ("mailbox-missing", "send-failed", "setting-invalid", "receipts-missed", "answer-unseen", "stop",
             "destination-changed", "destination-unrecorded")
 # The standard library has no portable file-change notice, so a wait reads
-# the outbox at this period: a local read, beside the drain's 5 s cadence
-# while an answer is due.
+# the local outbox at this period while the watch loop collects answers.
 WAIT_CHECK_SECONDS = 1
 # A wait ended by the caller's timeout; a signal ends one with 128 + its number.
 WAIT_TIMEOUT = 75

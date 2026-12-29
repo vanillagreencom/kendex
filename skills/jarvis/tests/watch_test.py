@@ -5010,7 +5010,9 @@ esac
             ("queued", [{"state": "queued", "queued_at": stamp(1)}], 60),
             ("recent delivered", [{"state": "delivered", "delivered_at": stamp(1)}], 5),
             ("recent read", [{"state": "read", "delivered_at": stamp(59)}], 5),
-            ("delivery one minute ago", [{"state": "delivered", "delivered_at": stamp(60)}], 60),
+            ("delivery one minute ago", [{"state": "delivered", "delivered_at": stamp(60)}], 5),
+            ("delivery three minutes ago", [{"state": "delivered", "delivered_at": stamp(180)}], 9),
+            ("read ten minutes after delivery", [{"state": "read", "delivered_at": stamp(600)}], 30),
             ("recent retry", [{"state": "read", "delivered_at": stamp(3600)},
                               {"state": "delivered", "queued_at": stamp(3600), "delivered_at": stamp(1)}], 5),
             ("absent delivery time", [{"state": "read"}], 60),
@@ -5057,6 +5059,65 @@ esac
             work.set_result(("", 60, (None, None, None)))
             watch._poll(Submitted(), Future(), 4)
             self.assertEqual(watch.next_forward, 7)
+
+
+    def test_forward_delivery_with_saved_pending_batch(self):
+        self.settings.update(JARVIS_MAIN_HOST="main.example:/srv/home", JARVIS_WAKE_SETTLE_SECS="0")
+        (self.home / "tmp/workflow-state-oversee.json").unlink()
+        start, delivery, answer_ready = 1800000000, 2, 18
+        delivered_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(start + delivery))
+        answer = "EVENT forward-answer request=vgs-audit:r key=forward-k answer=answer-id\n"
+
+        def checked(argv, *args, operation=None, **kwargs):
+            # Forwarder emits the answer block and the local status read reports its closed row.
+            if operation == "forward-drain":
+                return answer if second >= answer_ready else ""
+            self.assertEqual(operation, "forward-status")
+            state = "delivered" if second < answer_ready else "closed"
+            rows = [] if second < delivery else [{"state": state, "delivered_at": delivered_at}]
+            return json.dumps({"requests": rows, "reachable": True})
+
+        class Submitted:
+            def submit(self, work, *args, **kwargs):
+                result = Future()
+                if work == watch.forward:
+                    dispatches.append(second)
+                    result.set_result(work())
+                return result
+
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()), patch.object(self.module, "checked", checked):
+            for scenario, startup in (("external delivery", 0), ("restart after delivery", delivery)):
+                with self.subTest(scenario=scenario):
+                    self.settings["JARVIS_LOG_DIR"] = str(self.root / ("log-" + str(startup)))
+                    watch = self.watch()
+                    self.append(watch, "EVENT mail repo=peer file=to-lane\nwaiting for a session\n")
+                    watch.batch(start - 1)
+                    saved = json.loads(watch.path.read_text())["pending"]
+                    self.assertIsNotNone(saved)
+                    if startup == delivery:
+                        self.module.forward_ready(self.settings, "forward-k", start + delivery)
+                    watch = self.watch()
+                    dispatches, accepted = [], []
+                    passes, pending = Submitted(), Future()
+                    for second in range(startup, startup + 62):
+                        if startup < delivery and second == delivery:
+                            self.module.forward_ready(self.settings, "forward-k", start + delivery)
+                        # Completed workers are accepted on the following poll.
+                        if watch.forward_pending is not None and dispatches[-1] >= delivery:
+                            accepted.append(second)
+                        with patch.object(self.module.time, "time", return_value=start + second):
+                            pending = watch._poll(passes, pending, start + second)
+                        if second == startup + 59:
+                            self.assertEqual(watch.next_send, start + startup + 60)
+                    after_delivery = [second for second in dispatches if second >= delivery]
+                    self.assertTrue(after_delivery, dispatches)
+                    self.assertLessEqual(after_delivery[0] - delivery, 6, dispatches)
+                    self.assertGreaterEqual(len(after_delivery), 3, dispatches)
+                    self.assertEqual(after_delivery[1:], [second + 5 for second in accepted[:-1]])
+                    self.assertEqual(watch.log.read_text().count(answer), 1)
+                    self.assertEqual(json.loads(watch.path.read_text())["pending"], saved)
+                    self.assertEqual(watch.next_send, start + startup + 120)
 
 
     def test_delayed_completion_control(self):
