@@ -251,6 +251,11 @@ if [[ "${1:-}" == -C ]]; then dir="$2"; shift 2; fi
 if [[ "${1:-}" == merge ]]; then
   printf '%s\n' "$2" >>"$FIXTURE/merge-calls"
 fi
+if [[ "$MODE" == confined && "${1:-}" == checkout && "${2:-}" == --quiet && "${3:-}" == -b ]]; then
+  "$REAL_GIT" "${args[@]}"
+  "$REAL_GIT" rev-parse HEAD >"$FIXTURE/checked-out-base"
+  exit 0
+fi
 # Git's answer for the checkout: the spelling world prints the alias spelling,
 # as Git for Windows prints C:/... for an MSYS /tmp/... path.
 if [[ "$MODE" == spelling || "$MODE" == identity-failure ]] \
@@ -546,7 +551,9 @@ if [[ "$CASE" == all ]]; then
   assert_eq "$(cat "$FIXTURE/attached")" "refs/heads/$(cat "$FIXTURE/branch")" 'verifier sees the acquired attached branch'
   assert_released
   assert_preserved
+fi
 
+if [[ "$CASE" == all || "$CASE" == fork-origin ]]; then
   # origin is a fork holding its own default branch and PR refs, and the PRs
   # live on a GitHub Enterprise host; the heads and baseline gh names are
   # fetched from the PR's own repository URL on that host.
@@ -563,12 +570,27 @@ if [[ "$CASE" == all ]]; then
   "$REAL_GIT" -C "$FIXTURE/repo" config "url.$FIXTURE/origin.insteadOf" https://ghe.example/fixture/base.git
   PR_HOST=ghe.example
   "$REAL_GIT" -C "$FIXTURE/repo" fetch --quiet origin
-  verify_world normal
+  GIT_ALLOW_PROTOCOL=file verify_world normal
   assert_eq "$VERIFY_STATUS" 0 'fork origin exits zero'
   assert_json '.merge.success and .can_batch_merge and .builds.custom.success and [.prs[].number] == [1,2]' 'heads and baseline come from the selected repository, not origin'
   assert_released
   assert_preserved
 
+  mkdir -p "$FIXTURE/repo/tmp"
+  before_fetch="$(<"$FIXTURE/repo/.git/FETCH_HEAD")"
+  GIT_ALLOW_PROTOCOL=file verify_world confined
+  assert_eq "$VERIFY_STATUS" 0 'confined fork origin exits zero'
+  assert_json '.merge.success and .can_batch_merge and .builds.custom.success and [.prs[].number] == [1,2]' 'confined fork verifies both heads through the source URL rewrite'
+  checked_out_base=absent
+  if [[ -f "$FIXTURE/checked-out-base" ]]; then
+    checked_out_base="$(<"$FIXTURE/checked-out-base")"
+  fi
+  assert_eq "$checked_out_base" "$BASE_TIP" 'confined fork checks out the exact baseline OID'
+  assert_eq "$(<"$FIXTURE/merge-calls")" "$FIRST_TIP"$'\n'"$SECOND_TIP" 'confined fork merges the exact PR head OIDs'
+  assert_eq "$(<"$FIXTURE/repo/.git/FETCH_HEAD")" "$before_fetch" 'confined fork leaves the source fetch result intact'
+fi
+
+if [[ "$CASE" == all ]]; then
   # Git names the checkout with a spelling the shell did not produce.
   make_world spelling success
   verify_world spelling
@@ -643,7 +665,7 @@ if [[ "$CASE" == all ]]; then
 fi
 
 case "$CASE" in
-  all|run-stack|individually-clean-joint-conflict|selected-base|confined-clone) ;;
+  all|run-stack|individually-clean-joint-conflict|selected-base|confined-clone|fork-origin) ;;
   *) echo "verify-lib.test: case=unknown value=[$CASE]" >&2; exit 2 ;;
 esac
 

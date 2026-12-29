@@ -78,8 +78,8 @@ update_result() {
 fetch_verified() { # URL REF OID
     local url="$1" ref="$2" oid="$3" candidate source sources git_prefix=()
     if [ "$VERIFY_CLONE" = true ]; then
-        # The source repository owns the remotes and the working directory
-        # for relative remote URLs. The clone owns FETCH_HEAD and all writes.
+        # The source repository owns the remotes, URL rewrites and working
+        # directory for relative URLs. The clone owns FETCH_HEAD and all writes.
         sources=$(git -C "$PROJECT_ROOT" remote) || sources=""
         git_prefix=(-C "$PROJECT_ROOT" "--git-dir=$VERIFY_DIR/.git" "--work-tree=$VERIFY_DIR")
     else
@@ -87,8 +87,8 @@ fetch_verified() { # URL REF OID
     fi
     for candidate in $sources "$url"; do
         source=$candidate
-        if [ "$VERIFY_CLONE" = true ] && [ "$candidate" != "$url" ]; then
-            source=$(git -C "$PROJECT_ROOT" remote get-url "$candidate") || continue
+        if [ "$VERIFY_CLONE" = true ]; then
+            source=$(git -C "$PROJECT_ROOT" ls-remote --get-url -- "$candidate") || continue
         fi
         if GIT_TERMINAL_PROMPT=0 "$GIT_AUTH" ${git_prefix[@]+"${git_prefix[@]}"} fetch --quiet "$source" "$ref" 2>/dev/null &&
            [ "$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}')" = "$oid" ]; then
