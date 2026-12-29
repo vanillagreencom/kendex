@@ -888,7 +888,7 @@ fn prepare_launch(
                 .map_err(|e| agent_runtime::Error::io("resolve harness binary", &binary, e))?,
         );
     }
-    let granted = super::grants::of(
+    let mut granted = super::grants::of(
         operation,
         settings,
         checkout,
@@ -905,6 +905,31 @@ fn prepare_launch(
             setup_only,
         },
     )?;
+    let (cli, grants) = (&settings.worktree_cli, &mut granted.grants);
+    // The private /tmp hides the controller's installed package and its siblings.
+    if setup_only
+        && granted.answer == confine::Answer::Confined
+        && grants.unconfined.is_none()
+        && cli.starts_with("/tmp")
+        && cli.ends_with("skills/worktree/scripts/worktree")
+        && let Some(skills) = cli.ancestors().nth(3)
+        && skills == crate::archive::resolve(skills)
+    {
+        let overlaps = |path: &Path| path.starts_with(skills) || skills.starts_with(path);
+        let mounts = &grants.seat_mounts;
+        let targets = mounts.iter().flat_map(|m| [&m.source, &m.destination]);
+        let databases = grants.shared_sqlite.iter().flat_map(|s| &s.databases);
+        let direct = [&grants.writable, &grants.read_only].into_iter().flatten();
+        let held = direct.chain(databases).chain(&grants.runtime_dir);
+        if held
+            .chain(targets)
+            .any(|path| overlaps(path) || overlaps(&crate::archive::resolve(path)))
+        {
+            let path = skills.display().to_string();
+            return Err(refused("grant-worktree-skills-overlap", &[("path", &path)]).into());
+        }
+        grants.read_only.push(skills.into());
+    }
     if let Some(dir) = &pi_session_dir {
         configure_pi_worker(&mut intent, dir, fresh_session_id, granted.pi_extension())?;
     }

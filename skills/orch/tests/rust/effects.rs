@@ -7712,7 +7712,7 @@ fn close_cleans_a_view_in_a_connected_main_checkout() {
         let bound_common = if separate_git {
             json!(common)
         } else {
-            Value::Null
+            json!(checkout.join(".git"))
         };
         assert_eq!(
             opened["intent"]["launch_checkout"],
@@ -7861,11 +7861,7 @@ fn close_retained_view_from_previous_worktree(prior_view: PriorView, legacy: boo
             .iter()
             .find(|attempt| attempt["id"] == launch_id)
             .expect("the newly admitted launch is recorded in the fleet");
-        let common = if second == repo {
-            Value::Null
-        } else {
-            json!(repo.join(".git"))
-        };
+        let common = json!(repo.join(".git"));
         assert_eq!(
             persisted["launch_checkout"],
             json!({"root": second, "common": common})
@@ -8455,19 +8451,17 @@ fn restat(wt: &Path) {
 /// the operator, so they take their git folders from the overseer's own
 /// checkout and run no program a lane named: a `.git` leading outside that
 /// checkout's `worktrees/` and a worktree configuration holding any key but
-/// the worktree package's own keep the worktree, each with its word, and a
-/// rewritten `commondir` or a planted hook is not read, and the worktree
-/// package's removal runs from that checkout. Each row's lane write names a
+/// the worktree package's own keep the worktree, as does a rewritten admin
+/// `commondir`. A planted hook stays unread while the worktree package
+/// removes the checkout. Each row's lane write names a
 /// program that writes a marker under the row's temporary root; no marker
 /// may stand after the close.
 #[test]
 fn a_close_runs_no_program_a_lane_planted_in_its_git_folders() {
     type Plant = fn(&Path, &Path, &Path);
-    /// The worktree's end: kept with the close's own word, kept with the
-    /// package's keyed refusal, or released.
+    /// The worktree's end: kept with the close's own word or released.
     enum End {
         Kept(&'static str),
-        Refused(&'static str),
         Released,
     }
     // (name, the lane's write, the worktree's end)
@@ -8494,10 +8488,7 @@ fn a_close_runs_no_program_a_lane_planted_in_its_git_folders() {
                 std::fs::write(repo.join(".git/worktrees/wt/commondir"), commondir).unwrap();
                 restat(wt);
             },
-            // The close's pinned reads find the tree clean and merged; the
-            // package, run from the overseer's checkout, finds no worktree
-            // registered there through the rewritten admin folder.
-            End::Refused("worktree-path-unregistered: "),
+            End::Kept("git-dir-foreign"),
         ),
         (
             "a worktree configuration under extensions.worktreeConfig",
@@ -8553,10 +8544,6 @@ fn a_close_runs_no_program_a_lane_planted_in_its_git_folders() {
         let kept = report["lane"]["kept"].as_str();
         match end {
             End::Kept(word) => assert_eq!(kept, Some(word), "{name}: {report}"),
-            End::Refused(line) => assert!(
-                kept.is_some_and(|k| k.starts_with("refused:status=1 ") && k.contains(line)),
-                "{name}: {report}"
-            ),
             End::Released => assert_eq!(kept, None, "{name}: {report}"),
         }
         assert_eq!(
@@ -9761,6 +9748,107 @@ fn a_cloud_lanes_local_relaunch_opens_its_window_in_the_reused_checkout() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn confined_reuse_can_run_the_controllers_installed_worktree_under_private_tmp() {
+    let world = Confined::new();
+    let repo = fleet_repository(&world.runner);
+    let install_root = tempfile::tempdir_in("/tmp").unwrap();
+    let skills = install_root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(".agents/skills");
+    std::fs::create_dir_all(&skills).unwrap();
+    let catalog = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.agents/skills");
+    for package in ["worktree", "github", "commit-guards"] {
+        let copied = program("cp")
+            .arg("-a")
+            .arg(catalog.join(package))
+            .arg(&skills)
+            .output()
+            .unwrap();
+        assert!(copied.status.success(), "{}", stderr(&copied));
+    }
+    let worktree = skills.join("worktree/scripts/worktree");
+    let write_probe = skills.join("setup-write-probe");
+    // The actual package sources its installed help library before it
+    // parses the setup command. Record whether that process can write.
+    let help = worktree.parent().unwrap().join("lib/help.sh");
+    let text = std::fs::read_to_string(&help).unwrap();
+    std::fs::write(
+        help,
+        format!(
+            "{text}\nif ( : > {} ) 2>/dev/null; then echo writable; else echo refused; fi > tmp/setup-skills-access\n",
+            agent_runtime::launch::shell_quote(write_probe.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    let private = repo.join(".env.local");
+    let text = std::fs::read_to_string(&private).unwrap();
+    std::fs::write(private, format!("{text}\nWORKTREE_SYMLINKS=.env.local\n")).unwrap();
+    write_executable(
+        &world.runner.tools.as_ref().unwrap().join("gh"),
+        confined_gh(&format!(
+            "{GH_REPO_VIEW}if [ \"$1 $2\" = 'pr list' ]; then exit 0; fi\n"
+        )),
+    );
+    world.probe_env(
+        "PROBE_RUN",
+        &format!(
+            "if test -e {}; then echo setup-skills=visible; else echo setup-skills=hidden; fi",
+            agent_runtime::launch::shell_quote(worktree.to_str().unwrap())
+        ),
+    );
+    let item = "KEN-2135";
+    let wt = world.dir.path().join("lane");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--no-checkout",
+            wt.to_str().unwrap(),
+            "-b",
+            "ken-2135",
+        ],
+    );
+    git(&wt, &["read-tree", "HEAD"]);
+    git(
+        &wt,
+        &[
+            "config",
+            "--worktree",
+            "kendex-worktree.checkoutMode",
+            "claim",
+        ],
+    );
+    link_private_file(&repo, &wt);
+    let request = cloud_relaunch(item, &world.runner, &wt);
+    let report = effect_report(
+        &world
+            .runner
+            .op_fleet_env(&request, &[("WORKTREE_CLI", worktree.to_str().unwrap())]),
+    );
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert_eq!(
+        report["intent"]["observation"]["confinement"]["state"],
+        "confined"
+    );
+    assert!(checked_out(&wt) && wt.join("src.txt").is_file(), "{report}");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("tmp/setup-skills-access")).unwrap(),
+        "refused\n"
+    );
+    assert!(!write_probe.exists());
+    let probe = world.probe_in(&wt, item, 1);
+    assert!(
+        probe.lines().any(|line| line == "setup-skills=hidden"),
+        "{probe}"
+    );
+}
+
 /// The guarded reuse's answers, through a planted package that records
 /// each call. A claim, and a checkout the package marked when it
 /// materialized one, are asked `create ITEM --reuse --keep-on-conflict
@@ -9779,12 +9867,11 @@ fn a_cloud_lanes_local_relaunch_opens_its_window_in_the_reused_checkout() {
 /// A checkout no package marked asks the package nothing.
 #[test]
 fn a_cloud_lanes_local_relaunch_ends_on_a_refused_or_unrebased_reuse() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), "fleet");
+    let (_dir, root) = outside_tmp();
+    let server = Server::start(&root, "fleet");
     let runner = Runner::new(&server, "stub-confirm");
     runner.init_fleet();
     let repo = fleet_repository(&runner);
-    let root = std::fs::canonicalize(dir.path()).unwrap();
     // (case, item, the tree's checkout mark, the package's answer, outcome,
     // cause, whether the tree ends checked out)
     let cases = [
