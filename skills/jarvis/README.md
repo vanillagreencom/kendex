@@ -110,7 +110,7 @@ Jarvis Voice is the VGS voice session. To use it on a second computer, set up a 
 4. Move the secrets this computer needs under [Secret transfer](references/accounts-and-secrets.md#secret-transfer).
 5. On Linux with systemd, stop any [session-owned watch loop](workflows/session.md#control-host-events) for this home. In the clone, run `.agents/skills/jarvis/scripts/watch-loop install --home .` as the satellite user. The watch loop runs at boot and after logout. It uses the satellite user's SSH configuration to reach Jarvis main.
 
-The satellite handles voice, the local console, windows, apps, files, the screen and sign-ins on that computer. It forwards work that needs accounts, the fleet, the home repository or anything outside that computer to Jarvis main. Forwarded requests and answers appear in your Slack channel. Set `JARVIS_FORWARD_CONFIRM` to `on` to have it ask you first. The [settings example](kendex.settings.toml.example) says when to use it.
+The satellite handles voice, the local console, windows, apps, files, the screen and sign-ins on that computer. It forwards work that needs accounts, the fleet, the home repository or anything outside that computer to Jarvis main. The answer comes back in the original conversation. The [Slack steering contract](../slack/README.md#steering-contract) lists what also appears in the channel. Set `JARVIS_FORWARD_CONFIRM` to `on` to have it ask you first. The [settings example](kendex.settings.toml.example) says when to use it.
 
 - Do not commit or push the Jarvis home from a satellite.
 

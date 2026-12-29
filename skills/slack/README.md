@@ -117,11 +117,7 @@ When an ask fits Slack’s limit, the relay posts the full question with an @men
 
 The overseer records its ruling and closes the question. A reserved question waits for your decision; no option stands by default. [Owner asks](../orch/references/communication-modes.md#owner-asks) defines question closure and deadline handling.
 
-A request forwarded by a satellite's Jarvis appears as a new channel message naming the computer, with the request time in your time zone, how forwarding was confirmed, if the satellite asked, and the request's words. The overseer's notices follow in that thread.
-
-- The confirmation does not prove who asked: reply in that thread if the request is not yours.
-- The overseer judges the confirmation words in its mailbox, where the references stay.
-- If the root post is refused before sending or its response is lost, notices can appear top-level. The relay does not turn an ambiguous send into a repeated post.
+Jarvis brings the answer to a forwarded request back to the original conversation. Slack shows owner questions, final answers sent more than ten minutes after the request, and notices that carry a file. A late answer or file includes the quoted request when the request has no Slack thread yet. The relay shortens the quote to make room for a long answer. Any remaining parts post in that answer's thread. Notices for requests with an existing Slack thread post there. A sender can also use `--top-level` to post a notice directly in the channel.
 
 - Send text and file comments as standard Markdown; the package converts a file comment to Slack's mrkdwn. [Message standard](SKILL.md#message-standard) explains the difference.
 - Use `slack thread` for an explicit thread read.

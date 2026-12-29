@@ -105,7 +105,7 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 
 **`hold`**
 
-- The relay holds mailbox posts except replies to messages the owner typed in the channel, which still post in their threads, a notice that names a `/report` directive, and a notice that names a forwarded directive, with its root.
+- During a hold, replies to owner messages still post in their threads, notices answering `/report` still post, and forwarded notices that meet the [Slack delivery rules](../README.md#steering-contract) still post.
 - `at` is the file's mtime at the first held poll.
 - It is written on the transition alone. `compact` drops it once a `resume` follows.
 
@@ -113,7 +113,7 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 
 - `from_at` is its `hold` line's `at`; `at` is the resume poll's UTC second.
 - `seen` is the Jarvis session's mailbox line count from `to-overseer.seen`, clamped to the listed lines, or `"none"` for a missing, unreadable or invalid file.
-- `skipped` is required, even when empty. It lists all not-yet-carried owner notice and ask ids, other than replies to an owner message, a `/report` directive or a forwarded directive, that the routes classify as seen at or below that count from the complete snapshot, including closed asks, even if a dead token stops an earlier post.
+- `skipped` is required, even when empty. It lists all not-yet-carried owner notice and ask ids that the routes classify as seen at or below that count from the complete snapshot, including closed asks, even if a dead token stops an earlier post. Quiet forwarded notices stay out of this list.
 - Replay adds the `skipped` ids to the carried ids.
 - `asks` lists open ask ids whose posts landed, never one refused or lost.
 - It is written after the posts, even if a dead token stops them.
@@ -138,7 +138,7 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 - `presenter` identifies an ask or presentation notice whose first receipt binds its replies. A delegated presentation remains a notice in the journal and uses the notice id in the parent pointer.
 - A delegated replacement posted in the original thread carries `message_ts`, the replacement's own stamp. `thread` stays the root stamp.
 - A later `out` line with `permalink` records the link Slack returned for `message_ts` when present, or `thread` for a root. [Slack permalink format](https://docs.slack.dev/reference/methods/chat.getPermalink/)
-- A forwarded directive's root is a `notice` line under the directive's own `id`. Its `thread` is the root's stamp, which the directive's notices post under.
+- A forwarded answer is recorded under the notice's `id`. Older journals may hold a `notice` line under the forwarded directive's `id`. That line's `thread` is where later notices for the directive post.
 
 **`out`, `state` = `file`**
 
@@ -347,11 +347,11 @@ The hold stands while the file `SLACK_JARVIS_SESSION_FILE` names is younger than
 
 While held, ordinary mailbox posts wait and `--mention` posts without mentions, with a `mention-held` diagnostic. `slack listen --status` shows `held-by=jarvis`.
 
-Owner messages still reach the overseer. Replies to messages the owner typed in Slack still post in their threads. A notice answering `/report` posts as a new channel message; a notice answering a forwarded request posts under its root, creating that root when needed.
+Owner messages still reach the overseer. Replies to messages the owner typed in Slack still post in their threads. A notice answering `/report` posts as a new channel message. Forwarded notices follow the [Slack delivery rules](../README.md#steering-contract) during a hold.
 
 Presence setting changes take effect at the next poll without a restart. Emptying or removing the file setting ends the hold. A stale or missing presence file also ends it, except that a running relay retains a renamed file's hold until the replacement is fresh or the retained file is stale. A failed settings read keeps that checkout's hold and fails its post step; other checkouts continue. The retired presence keys stay readable until kendex 2.0.0 with a `setting-renamed` warning; an explicitly set new key takes precedence, including an empty value.
 
-The Jarvis watch marks the session's view read with `lane-mail events --item overseer --box to-overseer --mark-read --count N`. It saves the count its passes read only once the session drains the batch that carried them, never when a pass captures the mail. On resume, ordinary notices and questions the session marked read are skipped without a post or mention, including closed questions. Replies to Slack-origin messages, `/report` and forwarded requests still post. Later notices/questions and held answers continue to post. A missing, unreadable or invalid read marker skips nothing; hold times do not decide which messages were read.
+The Jarvis watch marks the session's view read with `lane-mail events --item overseer --box to-overseer --mark-read --count N`. It saves the count its passes read only once the session drains the batch that carried them, never when a pass captures the mail. On resume, ordinary notices and questions the session marked read are skipped without a post or mention, including closed questions. Replies eligible to post during the hold stay eligible. Later notices, questions and held answers continue to post. A missing, unreadable or invalid read marker skips nothing. The read marker decides which messages were read.
 
 The oldest supported mailbox producer is orch 3.0.0. Producers without usable position metadata still route, but cannot supply Jarvis-read suppression or position-based answer read marks.
 

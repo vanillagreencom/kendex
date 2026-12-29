@@ -175,7 +175,7 @@ The home's `JARVIS_FORWARD_CONFIRM` setting decides step 1. Off, the default, fo
 1. With the setting on, use [Named-session consent](#named-session-consent) or [Always allow](#always-allow) if the consumer holds a matching grant. Otherwise ask in the originating conversation, without a mailbox ask.
    - Quote the exact request.
    - Name Jarvis main.
-   - Say that the request and answer will appear in the owner's Slack channel.
+   - Say that the answer comes back in this conversation. Explain which updates also reach Slack under the [Slack steering contract](../../slack/README.md#steering-contract).
    - Ask for `forward` or `yes` last and alone, so the confirmation answers one question.
    - Otherwise keep the request local.
    - The consent authorizes forwarding, not the actions in the request; [On Jarvis main](#on-jarvis-main) owns action authorization.
@@ -185,7 +185,7 @@ The home's `JARVIS_FORWARD_CONFIRM` setting decides step 1. Off, the default, fo
    - A consumer that checks consent against the settings can pass `--expected-destination` with the `JARVIS_MAIN_HOST` value from `main-host --get` and `--expected-mode` with `forward_confirm` (`on` or `off`) from `status --main`. Use the values from the consent decision. Each flag is optional. If a supplied value differs from the settings used to enqueue, the call refuses with `setting-changed` and names the setting in `field`.
    - Remove the record only after exit 0 or 75.
 4. Exit 0 means delivered. Exit 75 means queued in the local outbox for the watch-loop to retry.
-   - Tell the owner which, that Jarvis main takes the request, and that the request and answer will appear in his Slack channel.
+   - Tell the owner whether the request reached Jarvis main or is still queued, and say that the answer comes back in this conversation.
    - Answer a console request with `notice --ref` on its envelope id, or on its confirmation's envelope id after a confirmation turn.
 5. Exit 2 means this call refused to queue or send the request.
    - Act on its cause by the table below.
@@ -221,9 +221,9 @@ To resume an open forward after a crash, reuse the same record. It keeps its del
 | `setting-changed` | Read the settings again and reevaluate consent before forwarding. |
 | `record-unreadable`, `record-invalid` | Fix the record, including any field it names. |
 | `confirmation-early`, `confirmation-unclear` | Ask again and cite the new answer. |
-| `answered-already` | Read the kept answer from `status --main` or its Slack thread. |
-| `answer-unseen` | Tell the owner to check the request's Slack thread. |
-| `destination-changed`, `destination-unrecorded` | Check for prior delivery in Slack or, if known, the original mailbox. Submit a fresh request only if it still needs forwarding. |
+| `answered-already` | Read the kept answer from `status --main`. |
+| `answer-unseen` | Check Jarvis main's mailbox for the answer. |
+| `destination-changed`, `destination-unrecorded` | Check the original mailbox for prior delivery when that mailbox is known. Submit a fresh request only if it still needs forwarding. |
 | `request-conflict` | Wait for the other open forward, or cite the request's own reference. |
 | `outbox-unreadable` | Report the cause. |
 
@@ -236,7 +236,7 @@ To resume an open forward after a crash, reuse the same record. It keeps its del
 One explicit confirmation can cover forwarding to its stated Jarvis main within one named live session.
 
 1. In the originating conversation, name the session, the destination and the forwarding scope.
-2. Say that requests and answers appear in the owner's Slack channel, and that answer text stays local.
+2. Say that answers come back in the conversation where each request starts. Explain which updates also reach Slack under the [Slack steering contract](../../slack/README.md#steering-contract).
 3. Keep the confirmation reference, time and modality on each admitted request.
 
 The confirmation can precede later requests in that session. It grants transmission only. Jarvis main stays the instruction owner, and the caller stays unproved. Session consent approves no destructive work, money or external commitment.
@@ -304,7 +304,7 @@ For a valid forward:
 
 Forwarding consent is not action approval. Destructive actions, money and external commitments keep their own approval rules.
 
-Answer a valid forward through [Instruct](#instruct)'s referenced reply. The answer reaches the owner from Jarvis on Jarvis main, not through the satellite's call.
+Answer a valid forward through [Instruct](#instruct)'s referenced reply. The satellite reads the answer from Jarvis main's mailbox and brings it back to the originating conversation.
 
 A legacy forward can lack the new framing.
 

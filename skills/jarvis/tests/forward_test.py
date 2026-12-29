@@ -311,7 +311,7 @@ class Forward(MailWorld):
         self.assertNotIn("to-overseer=0", result.stdout)
 
     def answer(self, forwarded, text, *options):
-        self.mail(self.main, "notice", text, "--to", "owner", "--ref", forwarded, *options)
+        return self.mail(self.main, "notice", text, "--to", "owner", "--ref", forwarded, *options)
 
     def delivered(self, record):
         result = self.forward(record)
@@ -781,17 +781,21 @@ class Forward(MailWorld):
             again = self.forward(record)
             self.assertEqual(again.stderr.split("\n")[0], "jarvis-session: forward=refused cause=answered-already")
             self.assertEqual(self.ssh_calls(), calls)
-        with self.subTest(row="progress, then the answer"):
+        with self.subTest(row="the answer follows two linked progress notices"):
             record = self.record()
             forwarded = self.delivered(record)["forwarded"]
             # The main reader takes the request, so its receipt reads it.
             self.assertEqual(self.command([LANE_MAIL, "inbox", "--item", "overseer"], self.main).returncode, 0)
-            self.answer(forwarded, "Working on it.", "--progress")
+            first = self.answer(forwarded, "Working on it.", "--progress")
+            second = self.answer(first, "Checking it.", "--progress")
             self.assertEqual(self.drain_failures().stdout, "")
             self.assertEqual([row["state"] for row in self.status()["requests"]], ["read"])
-            self.answer(forwarded, "Done.")
+            final = self.answer(second, "Done.")
             self.assertEqual(self.drain_failures().stdout, "")
-            self.assertEqual(self.status()["requests"], [])
+            status = self.status()
+            self.assertEqual(status["requests"], [])
+            self.assertEqual([(row["answer"], row["text"]) for row in status["answers"]
+                              if row["key"] == self.key(record)], [(final, "Done.")])
         with self.subTest(row="reused reference, later request"):
             record = self.record()
             forwarded = self.delivered(record)["forwarded"]

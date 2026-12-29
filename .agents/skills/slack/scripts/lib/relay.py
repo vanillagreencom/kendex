@@ -78,11 +78,9 @@ While SLACK_JARVIS_SESSION_FILE is younger than SLACK_JARVIS_SESSION_MAX_AGE a J
 answers the overseer, and the relay holds mailbox posts except replies to
 messages the owner typed in the channel, which still post in their threads,
 a notice whose --ref names a /report directive, which posts as a new
-message, and a notice whose --ref names a directive a satellite forwarded,
-which posts under a root that quotes the request. The orch watch's report
-notice carries no --ref, so it is an ordinary owner notice under the hold,
-and the watch sends none during
-ORCH_REPORT_QUIET_HOURS.
+message, and forwarded notices allowed by the Slack steering contract.
+The orch watch's report notice takes the ordinary hold route. The watch
+sends none during ORCH_REPORT_QUIET_HOURS.
 Reading the channel goes on. A reload that renames the file keeps the
 replaced one: the hold stands while either is fresh, and the replaced file
 is dropped once the new one is fresh or the replaced one stale. An emptied
@@ -91,9 +89,11 @@ absent the relay resumes. The Jarvis session's watch writes, as one bare integer
 in tmp/lane-mail/overseer/to-overseer.seen, the mailbox line count its passes
 read once the session has drained the batch that carried them. A resume
 skips notices and asks, including closed asks, on lines at or below that count, with no post and
-no mention, and journals their ids; later ones post, and so does a reply to
-a Slack-origin or forwarded directive at any line. A missing or unreadable
-seen file skips nothing. The count is clamped to the lines listed. Held answers
+no mention, and journals their ids. Later ones and replies eligible during
+the hold still post. Quiet forwarded notices stay out of the resume's
+skipped ids. A legacy unkeyed final on a quiet forward still posts on resume.
+A missing or unreadable seen file skips nothing. The count is
+clamped to the lines listed. Held answers
 still post; closure records update thread state independently of post age.
 `slack post --mention` checks the root's OS hold lock, including a renamed
 file's hold. Its current presence file also holds a post between polls.
@@ -240,14 +240,14 @@ OVERDUE_ASK_TITLE = "Overdue, no default. Owner Task from "
 # words are a chat answer, as an unkeyed answer's are, never a program's
 # record, so the ask's thread shows them.
 JARVIS_ANSWER_KEY = "jarvis-answer-"
+FORWARD_NOTICE_DELAY_SECONDS = 10 * 60
 # A forwarded owner directive: a satellite Jarvis's `jarvis-session forward`
 # sends the request under this delivery key, its text ending in one
-# provenance line of these fields in this order. The relay reads this shape,
-# the key, the request time, the words string, and the framing line with its
-# decoded request-text, to show them; it validates no citation and applies
-# no word rule, which are the satellite's `forward` and the main session's to
-# judge. A forward sent with no confirmation turn reads method `none`, its
-# confirmation fields `null`.
+# provenance line of these fields in this order. The request time decides
+# when the answer needs Slack. The framing supplies the quoted request.
+# Confirmation fields identify the provenance format. The satellite's
+# `forward` and the main session judge the citation and the words.
+# A forward sent without confirmation uses method `none` and null fields.
 FORWARD_KEY = re.compile(r"forward-[0-9a-f]{64}")
 FORWARD_LINE = re.compile(
     r"forwarded-request: satellite=(?P<satellite>\S+) request-ref=(?P<request_ref>\S+)"
@@ -585,11 +585,8 @@ def jarvis_session_held(root: Path, presence: Presence, now: float) -> bool:
     return presence_fresh(touched_at(presence.jarvis_session_file), presence, now)
 
 
-def forwarded(envelope: Dict) -> Optional[Dict[str, Optional[str]]]:
-    """The citation of a forwarded owner directive, FORWARD_LINE's fields,
-    `request`, the request's words, and `asked_at`, its time cut to the
-    second; None for any other envelope. `words` is the decoded
-    confirmation words, None for a method confirmation or no confirmation."""
+def forwarded(envelope: Dict) -> Optional[Dict[str, str]]:
+    """The satellite, request text and request time for a forwarded directive."""
     text = str(envelope.get("text", ""))
     head, _, last = text.rstrip("\n").rpartition("\n")
     line = FORWARD_LINE.fullmatch(last)
@@ -610,23 +607,16 @@ def forwarded(envelope: Dict) -> Optional[Dict[str, Optional[str]]]:
         return None
     if (line["method"] == "words") != isinstance(words, str):
         return None
-    return dict(line.groupdict(), request=request, words=words, asked_at=asked_at)
+    return dict(satellite=line["satellite"], request=request, asked_at=asked_at)
 
 
-def forward_root(citation: Dict[str, Optional[str]]) -> str:
-    """The top-level post a forwarded directive's answers thread under, for
-    a person: the computer, the request time in each reader's zone, how
-    forwarding was confirmed, if it was, and the request's words, so the
-    owner can catch a wrong one. A confirmation proves no caller, so the post
-    asks the owner to disown a request that is not theirs. References, the
-    unproved-caller framing and exact stamps stay in the directive the main
-    reads."""
-    words = json.dumps(citation["words"], ensure_ascii=True)
-    confirmed = {"words": f", confirmed with {words}", "voice": ", confirmed by voice",
-                 "physical": ", confirmed physically", "none": ""}
-    quoted = "\n".join(f"> {line}" if line else ">" for line in str(citation["request"]).splitlines())
-    return (f"Forwarded from {citation['satellite']}, {local_time(str(citation['asked_at']))}"
-            f"{confirmed[str(citation['method'])]}:\n\n{quoted}\n\nNot your request? Reply in this thread.")
+def forward_answer(citation: Dict[str, str], text: str, quote_limit: Optional[int] = None) -> str:
+    request = citation["request"]
+    if quote_limit is not None:
+        request = request[:max(0, quote_limit - 1)].rstrip() + "…"
+    quoted = "\n".join(f"> {line}" if line else ">" for line in request.splitlines())
+    return (f"Forwarded from {citation['satellite']}, {local_time(citation['asked_at'])}"
+            f"\n\n{quoted}\n\n{text}")
 
 
 def mention(binding: Binding) -> str:
@@ -1475,12 +1465,15 @@ class RootRelay:
         `presentation-skipped` for a presentation closed before posting,
         `overdue` for a posted reserved ask open past its deadline, or `skip`
         for another that never posts; answers carry their ask's record, and a
-        reply to a forwarded directive carries that directive with its `citation`."""
+        reply to a forwarded directive carries its citation."""
         if not isinstance(events, EventView):
             events = EventView(self.mail, events)
         horizon = self.settings.horizon(self.clock())
         state = self.state
         pending_files = set(state.pending_files.values())
+        forward_headers = None
+        quiet_forwards = set()
+        posting_progress = set()
 
         # Only resolve notes lose their outbound post after a Slack answer,
         # never independent send revisions.
@@ -1498,6 +1491,7 @@ class RootRelay:
                        and (row["line"] is None or row["line"] > seen)
                        and at_epoch(str(row["at"])) >= horizon and not self.started_before(row)
                        for row in events.headers("ref", env_id))
+
         for envelope in events.headers():
             env_id = str(envelope["id"])
             presentation = envelope.get("presentation") or {}
@@ -1552,23 +1546,57 @@ class RootRelay:
             parent_needed = (owner_notice(envelope) and env_id not in state.by_envelope
                              and env_id not in state.unknown and env_id not in state.refused
                              and env_id not in pending_files and unread_child(env_id))
-            if (env_id in self.skipped or env_id in state.carried) and not parent_needed:
+            carried = env_id in state.carried and not parent_needed
+            if carried and not (owner_notice(envelope) and envelope.get("progress") is True):
                 continue
             at = at_epoch(str(envelope["at"]))
             box = envelope.get("box")
             kind = envelope.get("kind")
             owner = box == "to-overseer" and envelope.get("to") == "owner"
             ref = envelope.get("ref")
-            reference = (events.get(ref) or {}) if owner and kind == "notice" and ref else {}
+            forward_key = str(envelope.get("re_delivery_id") or "")
+            forward_ref = ""
+            citation = None
+            quiet = False
+            if owner and kind == "notice":
+                if FORWARD_KEY.fullmatch(forward_key):
+                    if forward_headers is None:
+                        forward_headers = {row["delivery_id"]: row for row in events.headers("delivered")
+                                           if row.get("box") == "to-lane" and row.get("kind") == "directive"
+                                           and FORWARD_KEY.fullmatch(str(row.get("delivery_id", "")))}
+                    header = forward_headers.get(forward_key)
+                    if header is not None:
+                        forward_ref = str(header["id"])
+                        citation = forwarded(events.with_body(header))
+                progress = envelope.get("progress") is True
+                if citation is None:
+                    quiet_candidate = not forward_key and progress and ref in quiet_forwards
+                else:
+                    quiet_candidate = progress or at - at_epoch(citation["asked_at"]) <= FORWARD_NOTICE_DELAY_SECONDS
+                if notice_uses_thread(envelope) and not envelope.get("attach"):
+                    quiet = (quiet_candidate and ref not in posting_progress
+                             and state.post_thread(env_id) is None and state.post_thread(str(ref)) is None
+                             and state.post_thread(forward_ref) is None)
+                if quiet:
+                    quiet_forwards.add(env_id)
+            # Previously read progress still supplies provenance for a new
+            # follow-up, even though the journal has already carried it.
+            if carried or (env_id in self.skipped and not parent_needed):
+                continue
+            # The satellite reads a keyed answer in its conversation. Keep
+            # quiet forwards out of Slack and the resume's read skips.
+            if quiet:
+                yield envelope, "skip", {}
+                continue
+            ordinary_reference = citation is None or envelope.get("owner_followup")
+            reference = (events.get(ref) or {}) if owner and kind == "notice" and ref and ordinary_reference else {}
             # A notice whose ref is a directive the owner typed in Slack:
             # send_directive writes a message's thread pointer and channel:ts,
             # `report` a /report's COMMAND_KEY. It is a reply, posted while
             # held, and the Jarvis session reading it is no reason to skip it
             # on resume, since only Slack shows it to the owner who typed there.
             # post_notice threads it under the message by default. A /report
-            # has no thread and gets a new message. A forwarded owner directive
-            # has no other Slack surface either: post_notice threads it under
-            # a root that quotes the request, posted with its first answer.
+            # has no thread and gets a new message.
             if owner and kind == "notice" and envelope.get("owner_followup"):
                 # The delegate copies this follow-up into the home mailbox
                 # when its own presentation owns the Slack thread.
@@ -1588,13 +1616,16 @@ class RootRelay:
                         yield events.with_body(envelope), "owner-followup", {}
                 continue
             delivery_id = str(reference.get("delivery_id", ""))
-            citation = forwarded(reference) if owner and kind == "notice" else None
-            previous_notice = events.get(ref, owner_notice) if owner and kind == "notice" and ref else None
+            previous_notice = events.get(ref, owner_notice) if owner and kind == "notice" and ref and citation is None else None
             notice_parent = previous_notice is not None or envelope.get("re_owner_notice") is True
             reply = owner and kind == "notice" and bool(
                 citation is not None or reference.get("thread_ts") or delivery_id.startswith(COMMAND_KEY)
                 or re.fullmatch(r"[CDG][A-Z0-9]+:[0-9]+\.[0-9]+", delivery_id))
-            if (owner and kind in ("notice", "ask") and not reply
+            # An older unkeyed final has no route back to the satellite, even
+            # when the Jarvis session has already read it on this host.
+            unkeyed_final = (owner and kind == "notice" and not forward_key
+                             and envelope.get("progress") is not True and ref in quiet_forwards)
+            if (owner and kind in ("notice", "ask") and not reply and not unkeyed_final
                     and envelope["line"] is not None and envelope["line"] <= seen and not parent_needed):
                 route = "seen"
             # `store.compact` drops an `out` line by this same age, so an
@@ -1611,7 +1642,8 @@ class RootRelay:
             elif owner and kind == "notice":
                 # Owner asks originate here too, so their rulings still post.
                 owner_ask = reference.get("kind") == "ask" and reference.get("to") == "owner"
-                route = "notice" if not ref or owner_ask or notice_parent else "skip"
+                unkeyed_forward = not forward_key and FORWARD_KEY.fullmatch(delivery_id) and forwarded(reference) is not None
+                route = "notice" if not ref or owner_ask or notice_parent or unkeyed_forward else "skip"
             elif box == "to-lane" and kind == "answer":
                 route = "skip" if (envelope.get("answer_source") == "resolve"
                                    and envelope.get("re") in slack_answered) else "answer"
@@ -1620,8 +1652,12 @@ class RootRelay:
             if route == "answer":
                 record = events.get(envelope.get("re")) or {}
             elif route == "reply" and citation is not None:
-                record = dict(reference, citation=citation)
-            elif route == "notice" and notice_parent:
+                # Replay may open a progress thread before sending its final.
+                # The final stays eligible even if Slack refuses the progress.
+                if envelope.get("progress") is True:
+                    posting_progress.add(env_id)
+                record = {"citation": citation, "forward_ref": forward_ref}
+            elif route == "notice" and notice_parent and ref not in quiet_forwards:
                 record = {"notice_parent": previous_notice}
             else:
                 record = {}
@@ -1724,7 +1760,8 @@ class RootRelay:
     def _send(self, envelope: Dict, kind: str, text: Union[str, List[Union[str, Verbatim]]], thread_ts: Optional[str],
               attach: str = "", admission: Optional[Callable[[], bool]] = None,
               notice_followup: bool = False, presentation: bool = False,
-              ask_post: Optional[Tuple[Dict, str]] = None, conversation_link: str = "") -> Optional[str]:
+              ask_post: Optional[Tuple[Dict, str]] = None, conversation_link: str = "",
+              forward_citation: Optional[Dict[str, str]] = None) -> Optional[str]:
         """The one outbound rule: the text and any attached file pass the
         secret-value check, a refusal there journaled refused and printed;
         then an in-flight line is synced before the file is uploaded with
@@ -1739,6 +1776,13 @@ class RootRelay:
         try:
             written, text, body_arg = self.outbound_body(envelope, kind, text, attach, ask_post, conversation_link)
             data = checked_file(attach, f"id={env_id} file={attach}") if attach else None
+            if forward_citation is not None and not attach and len(text) > MARKDOWN_LIMIT:
+                # The full body has passed the secret check. Give the quote's
+                # space to the answer before the ordinary continuation path runs.
+                excess = len(text) - MARKDOWN_LIMIT
+                quote_limit = len(forward_citation["request"]) - excess
+                shortened = forward_answer(forward_citation, envelope.get("text", ""), quote_limit)
+                written, text, body_arg = self.outbound_body(envelope, kind, shortened)
             parts = [text] if attach else continuations(text)
             digest = hashlib.sha256(json.dumps([thread_ts, parts], ensure_ascii=False).encode()).hexdigest()
             progress = self.state.progress.get(env_id)
@@ -2159,15 +2203,18 @@ class RootRelay:
         self._out(reminder, "overdue", "resolved", thread=landed)
 
     def post_notice(self, envelope: Dict, record: Optional[Dict] = None) -> None:
-        """Resolve or create the reference's thread only when the notice uses it."""
+        """Resolve the reference's thread only when the notice uses it."""
         thread_ts = None
         followup = False
+        citation = None
+        text = envelope.get("text", "")
         if notice_uses_thread(envelope):
-            if (record and "citation" in record and str(record["id"]) not in self.state.carried
-                    and not self.post_root(record)):
-                return
             ref = envelope["ref"]
             thread_ts = self.state.post_thread(str(ref))
+            if thread_ts is None and record and "citation" in record:
+                thread_ts = self.state.post_thread(record["forward_ref"])
+                if thread_ts is None:
+                    citation = record["citation"]
             followup = record is not None and "notice_parent" in record
             if followup and thread_ts is None:
                 parent = record["notice_parent"]
@@ -2179,27 +2226,18 @@ class RootRelay:
         attach = str(envelope.get("attach") or "")
         replacement = envelope.get("owner_followup") == "replacement"
         kind = "replacement-notice" if replacement else "notice"
-        landed = self._send(envelope, kind, envelope.get("text", ""), thread_ts, attach,
-                            notice_followup=followup or bool(envelope.get("owner_followup")), presentation=replacement)
+        body = forward_answer(citation, text) if citation is not None else text
+        landed = self._send(envelope, kind, body, thread_ts, attach,
+                            notice_followup=followup or bool(envelope.get("owner_followup")), presentation=replacement,
+                            forward_citation=citation)
         if landed is None:
             return
         if attach:
             self._out(envelope, "notice", "file", file=landed)
         else:
             fields = {} if thread_ts else {"parent": self.parent_of(
-                {"ts": landed, "text": envelope.get("text", "")}, "bot", str(envelope["id"]))}
+                {"ts": landed, "text": body}, "bot", str(envelope["id"]))}
             self._out(envelope, "notice", "resolved", thread=thread_ts or landed, **fields)
-
-    def post_root(self, directive: Dict) -> bool:
-        """Post a forwarded directive's root top-level and journal it under
-        the directive's id, so its answers thread there across restarts.
-        False when Slack refused it and the directive stays uncarried."""
-        text = forward_root(directive["citation"])
-        ts = self._send(directive, "notice", text, None)
-        if ts is not None:
-            self._out(directive, "notice", "resolved", thread=ts,
-                      parent=self.parent_of({"ts": ts, "text": text}, "bot", str(directive["id"])))
-        return str(directive["id"]) in self.state.carried
 
     def post_answer(self, envelope: Dict, ask: Dict) -> None:
         ask_id = str(envelope.get("re", ""))
