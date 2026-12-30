@@ -552,7 +552,7 @@ pub(crate) fn copilot_launch(
 ) -> Result<CopilotLaunch> {
     let binaries = settings.engine.harness_binaries.get()?;
     let program = match (binaries.get(&Harness::Copilot), launch) {
-        (None, Some(launch)) if cfg!(target_os = "linux") => {
+        (None, Some(launch)) if cfg!(target_os = "linux") && on_path(WRAPPER).is_some() => {
             Some(crate::effects::copilot_program(settings, launch)?)
         }
         (program, _) => program.cloned(),

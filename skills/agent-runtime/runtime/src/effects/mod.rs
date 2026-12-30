@@ -722,11 +722,12 @@ impl<'a> Operation<'a> {
     /// The pre-admission probe cannot borrow a launch operation or its seats.
     pub fn confined_program_version(
         home: &Path,
+        runtime: Option<&Path>,
         path: &std::ffi::OsStr,
         readable: &[PathBuf],
         program: &Path,
     ) -> std::result::Result<String, String> {
-        let output = crate::confine::program_version(home, path, readable, program)
+        let output = crate::confine::program_version(home, runtime, path, readable, program)
             .map_err(|error| error.to_string())?;
         if !output.status.success() {
             return Err(crate::confine::command_detail(&output));

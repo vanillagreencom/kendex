@@ -103,7 +103,6 @@ const NO_DISPLAY: &str = ".agent-runtime-no-display";
 
 /// How long the probe's trial run may take before it reads as refused.
 const TRIAL: Duration = Duration::from_secs(30);
-const VERSION_BOUND: Duration = Duration::from_secs(5);
 
 /// The installed launcher and the worker's base view.
 pub struct WorkerView<'a> {
@@ -1951,16 +1950,22 @@ fn check_pi_sign_in_mounts(grants: &Grants, harness: Harness) -> Result<()> {
 /// Bubblewrap applies mounts in argument order. Read inputs go below the
 /// writable mounts, while protections belonging to a writable grant go above.
 pub fn linux_words(grants: &Grants, home: &Path) -> Result<Vec<Word>> {
-    local_words(home, &grants.readable, Some(grants))
+    local_words(
+        home,
+        grants.runtime_dir.as_deref(),
+        &grants.readable,
+        Some(grants),
+    )
 }
 
 const PROBE_HOME: &str = "/tmp/agent-runtime-home";
 
-/// Read only the worker's tool projection. The worker's other mounts are
-/// assembled later, so a version check cannot see its credentials.
+/// Read the worker's tool inputs and its explicit read grants. Its seats,
+/// token and writable mounts belong to the launch alone.
 #[cfg(target_os = "linux")]
 pub(crate) fn program_version(
     home: &Path,
+    runtime: Option<&Path>,
     path: &OsStr,
     readable: &[PathBuf],
     program: &Path,
@@ -1973,8 +1978,6 @@ pub(crate) fn program_version(
     // Draining both streams through tail bounds the launcher's memory even
     // when a broken candidate never stops writing before its deadline.
     const RUN: &str = r#"set -o pipefail
-exec 4< <(printf '%b' "$1") || exit
-shift
 { "$@" 2>&1 >&3 | command -p tail -c 4096 >&2; } 3>&1 | command -p tail -c 4096"#;
     let utf8 = |entry: &Path| {
         entry
@@ -1986,17 +1989,18 @@ shift
         "-c".to_owned(),
         RUN.to_owned(),
         "agent-runtime-version".to_owned(),
-        probe_socket_filter()?,
         utf8(&bwrap)?,
-        "--seccomp".to_owned(),
-        "4".to_owned(),
     ];
-    args.extend(local_words(home, readable, None)?.into_iter().map(|word| {
-        let Word::Plain(word) = word else {
-            unreachable!("a probe has no dynamic mount words");
-        };
-        word
-    }));
+    args.extend(
+        local_words(home, runtime, readable, None)?
+            .into_iter()
+            .map(|word| {
+                let Word::Plain(word) = word else {
+                    unreachable!("a probe has no dynamic mount words");
+                };
+                word
+            }),
+    );
     args.extend(["--".to_owned(), utf8(program)?, "--version".to_owned()]);
     let home = OsStr::new(PROBE_HOME);
     crate::host::run_tagged_alone(
@@ -2026,58 +2030,19 @@ shift
                 ("TMPDIR", OsStr::new("/tmp")),
             ],
         },
-        VERSION_BOUND,
+        TRIAL,
     )
 }
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn program_version(
     _home: &Path,
+    _runtime: Option<&Path>,
     _path: &OsStr,
     _readable: &[PathBuf],
     _program: &Path,
 ) -> Result<std::process::Output> {
     Err(unavailable("worker-linux-required", None))
-}
-
-/// A network namespace separates IP and abstract sockets. Pathname sockets
-/// inside read-only library mounts still accept connections without seccomp.
-#[cfg(target_os = "linux")]
-fn probe_socket_filter() -> Result<String> {
-    use std::fmt::Write as _;
-
-    let arch = match std::env::consts::ARCH {
-        "x86_64" => 0xc000_003e,
-        "aarch64" => 0xc000_00b7,
-        _ => return Err(unavailable("version-filter-architecture", None)),
-    };
-    let denied = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
-    let instructions = [
-        // struct seccomp_data: arch at byte 4, then load nr at byte 0.
-        (0x20u16, 0, 0, 4),
-        (0x15, 1, 0, arch),
-        (0x06, 0, 0, denied),
-        (0x20, 0, 0, 0),
-        // The x32 syscall flag shares the x86-64 architecture ID.
-        (0x54, 0, 0, !0x4000_0000),
-        (0x15, 3, 0, libc::SYS_socket as u32),
-        (0x15, 2, 0, libc::SYS_socketpair as u32),
-        (0x15, 1, 0, libc::SYS_io_uring_setup as u32),
-        (0x06, 0, 0, libc::SECCOMP_RET_ALLOW),
-        (0x06, 0, 0, denied),
-    ];
-    let mut filter = String::new();
-    for (code, yes, no, value) in instructions {
-        for byte in code
-            .to_ne_bytes()
-            .into_iter()
-            .chain([yes, no])
-            .chain(value.to_ne_bytes())
-        {
-            write!(filter, "\\0{byte:03o}").expect("writing to a string does not fail");
-        }
-    }
-    Ok(filter)
 }
 
 pub(crate) fn command_detail(output: &std::process::Output) -> String {
@@ -2100,6 +2065,22 @@ pub(crate) fn mise_which(
     home: &Path,
     name: &str,
 ) -> std::result::Result<PathBuf, String> {
+    let folders = [
+        "MISE_DATA_DIR",
+        "MISE_CONFIG_DIR",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+    ]
+    .map(|name| (name, std::env::var_os(name)));
+    let mut env = vec![
+        ("HOME", home.as_os_str()),
+        ("PATH", OsStr::new("/usr/bin:/bin")),
+    ];
+    env.extend(
+        folders
+            .iter()
+            .filter_map(|(name, value)| Some((*name, value.as_deref()?))),
+    );
     let output = crate::host::run_tagged_alone(
         "launch",
         "mise",
@@ -2108,12 +2089,9 @@ pub(crate) fn mise_which(
         &["which", name],
         crate::host::Place {
             cwd: Some(home),
-            env: &[
-                ("HOME", home.as_os_str()),
-                ("PATH", OsStr::new("/usr/bin:/bin")),
-            ],
+            env: &env,
         },
-        VERSION_BOUND,
+        TRIAL,
     )
     .map_err(|error| error.to_string())?;
     if !output.status.success() {
@@ -2134,8 +2112,12 @@ pub(crate) fn mise_which(
     Ok(path.to_path_buf())
 }
 
-fn local_words(home: &Path, readable: &[PathBuf], worker: Option<&Grants>) -> Result<Vec<Word>> {
-    let runtime = worker.and_then(|grants| grants.runtime_dir.as_deref());
+fn local_words(
+    home: &Path,
+    runtime: Option<&Path>,
+    readable: &[PathBuf],
+    worker: Option<&Grants>,
+) -> Result<Vec<Word>> {
     let mut view = LocalView::new(home, runtime)?;
     if worker.is_none() {
         view.words.extend(

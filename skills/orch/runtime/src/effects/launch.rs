@@ -944,10 +944,7 @@ fn prepare_launch(
     }
     intent.grants = Some(granted.grants.clone());
     // A local lane signs in on this machine, so its build decides its tier.
-    let mut command = operation.build_local(&mut intent)?;
-    if let Some(selected) = &granted.selected_program {
-        command.set_worker_path(selected.path.clone());
-    }
+    let command = operation.build_local(&mut intent)?;
     if !confined {
         check_program(&command)?;
     }

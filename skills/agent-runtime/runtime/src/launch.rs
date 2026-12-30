@@ -990,23 +990,6 @@ fn checksum_command() -> Result<String> {
 }
 
 impl LaunchCommand {
-    /// The probe and worker share the opener's PATH. Set it after Bubblewrap
-    /// enters the view so the pane's own setup and credential helpers cannot
-    /// pick up a different command.
-    pub fn set_worker_path(&mut self, path: String) {
-        if let Some(Confinement::Confined { wrapper }) = &mut self.confinement {
-            let last = wrapper.words.len() - 1;
-            wrapper.words.splice(
-                last..last,
-                [
-                    Word::Plain("--setenv".into()),
-                    Word::Plain("PATH".into()),
-                    Word::Plain(path),
-                ],
-            );
-        }
-    }
-
     /// The launch preparation runs as argv inside the host's first-start
     /// guard. Herdr supplies the local terminal id only after spawning it.
     /// Keep the same grant, secret-file and brief handling as the tmux line.

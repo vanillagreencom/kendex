@@ -2493,17 +2493,8 @@ pub(super) fn of(
     let mut lane_readable = Vec::new();
     let mut tool_reads_skipped = Vec::new();
     let mut tool_accounts = Vec::new();
-    let mut tool_inputs = Vec::new();
     if answer == Answer::Confined {
-        let mut controller_sign_ins = app_cache
-            .iter()
-            .flat_map(|cache| {
-                ["pi-sign-in", "linear-oauth"]
-                    .map(|name| crate::archive::resolve(&cache.join(name)))
-            })
-            .collect::<Vec<_>>();
-        controller_sign_ins
-            .extend(confine::pi_sign_in_path().map(|path| crate::archive::resolve(&path)));
+        let controller_sign_ins = controller_sign_ins(app_cache.as_deref());
         if let Some(cache) = &shared_cache
             && controller_sign_ins
                 .iter()
@@ -2569,7 +2560,6 @@ pub(super) fn of(
             home.as_deref(),
             &accounts,
         )?;
-        readable.extend(lane_readable.iter().cloned());
         accounts.extend(account_names);
         accounts.extend(
             home.iter().flat_map(|home| {
@@ -2729,12 +2719,26 @@ pub(super) fn of(
     if answer == Answer::Confined {
         let home = home.as_deref().ok_or_else(|| refused("grant-home", &[]))?;
         let path = std::env::var("PATH").map_err(|_| refused("harness-path-unread", &[]))?;
+        let source = match program {
+            Some(path)
+                if settings
+                    .engine
+                    .harness_binaries
+                    .get()?
+                    .contains_key(&harness) =>
+            {
+                ProgramSource::Configured(path)
+            }
+            Some(path) => ProgramSource::Selected(path),
+            None => ProgramSource::Path,
+        };
         tool_accounts.extend(views.private_targets.iter().cloned());
+        let mut tool_inputs = lane_readable.clone();
         tool_reads_skipped = tool_reads(
             home,
             runtime_dir.as_deref(),
             &tool_accounts,
-            program.is_none().then_some(harness),
+            (!matches!(source, ProgramSource::Configured(_))).then_some(harness),
             &path,
             &mut tool_inputs,
         );
@@ -2770,7 +2774,7 @@ pub(super) fn of(
                     accounts: &tool_accounts,
                     protected: &protected,
                 }
-                .select(harness, program, &mut tool_inputs)?,
+                .select(harness, source, &mut tool_inputs)?,
             );
         }
         readable.extend(tool_inputs);
@@ -3739,8 +3743,14 @@ fn system_program(path: &Path) -> bool {
 pub(super) struct SelectedProgram {
     pub program: PathBuf,
     pub version: String,
-    pub path: String,
     pub skipped: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy)]
+enum ProgramSource<'a> {
+    Path,
+    Selected(&'a Path),
+    Configured(&'a Path),
 }
 
 struct ProgramSearch<'a> {
@@ -3757,31 +3767,30 @@ impl ProgramSearch<'_> {
     fn select(
         &self,
         harness: Harness,
-        configured: Option<&Path>,
+        source: ProgramSource<'_>,
         readable: &mut Vec<PathBuf>,
     ) -> Result<SelectedProgram> {
-        let candidates = configured.map_or_else(
-            || {
-                std::env::split_paths(self.path)
-                    .map(|dir| dir.join(harness.binary()))
-                    .filter(|path| {
-                        !std::fs::symlink_metadata(path)
-                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-                    })
-                    .collect::<Vec<_>>()
-            },
-            |path| vec![path.to_path_buf()],
-        );
+        let candidates = match source {
+            ProgramSource::Path => std::env::split_paths(self.path)
+                .map(|dir| dir.join(harness.binary()))
+                .filter(|path| {
+                    !std::fs::symlink_metadata(path)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                })
+                .collect::<Vec<_>>(),
+            ProgramSource::Selected(path) | ProgramSource::Configured(path) => {
+                vec![path.to_path_buf()]
+            }
+        };
         let mut skipped = Vec::new();
         let mut details = Vec::new();
         for entry in candidates {
             let count = readable.len();
-            match self.version(harness, &entry, configured.is_some(), readable) {
+            match self.version(harness, &entry, source, readable) {
                 Ok((program, version)) => {
                     return Ok(SelectedProgram {
                         program,
                         version,
-                        path: self.path.to_owned(),
                         skipped,
                     });
                 }
@@ -3817,7 +3826,7 @@ impl ProgramSearch<'_> {
         &self,
         harness: Harness,
         entry: &Path,
-        configured: bool,
+        source: ProgramSource<'_>,
         readable: &mut Vec<PathBuf>,
     ) -> std::result::Result<(PathBuf, String), String> {
         if !entry.is_absolute() {
@@ -3834,16 +3843,18 @@ impl ProgramSearch<'_> {
         {
             return Err("program overlaps an account seat".to_owned());
         }
-        let program = if configured {
+        let program = if matches!(source, ProgramSource::Configured(_)) {
             super::launch::program_inputs(entry, readable).map_err(|error| error.to_string())?;
+            entry.to_path_buf()
+        } else if matches!(source, ProgramSource::Selected(_)) {
+            // A resolved mise payload may sit outside PATH. The ordinary
+            // tool scan already supplied the known package inputs.
+            readable.push(entry.to_path_buf());
             entry.to_path_buf()
         } else if real.file_name().is_some_and(|name| name == "mise") {
             let trusted = |path: &Path| self.protected.iter().all(|root| !path.starts_with(root));
             if !trusted(&real) || !trusted(&crate::archive::resolve(self.home)) {
                 return Err("mise executable overlaps a worker write path".to_owned());
-            }
-            if !real.metadata().is_ok_and(|file| file.nlink() == 1) {
-                return Err("mise executable has an unverified hard link".to_owned());
             }
             let program = Operation::resolve_mise_program(&real, self.home, harness)?
                 .canonicalize()
@@ -3862,8 +3873,13 @@ impl ProgramSearch<'_> {
         } else {
             entry.to_path_buf()
         };
-        let version =
-            Operation::confined_program_version(self.home, self.path.as_ref(), readable, &program)?;
+        let version = Operation::confined_program_version(
+            self.home,
+            self.runtime,
+            self.path.as_ref(),
+            readable,
+            &program,
+        )?;
         Ok((program, version))
     }
 }
@@ -3913,7 +3929,15 @@ pub(crate) fn copilot_program(
     let mut accounts = writable_beside_checkout(settings, false)?;
     accounts.extend(request.account.as_deref().map(PathBuf::from));
     accounts.extend([".claude", ".codex", ".copilot", ".pi"].map(|name| home.join(name)));
-    accounts.extend(confine::pi_sign_in_path());
+    let inherited = settings.inherited();
+    accounts.extend(
+        [inherited.copilot_home, inherited.pi_root]
+            .into_iter()
+            .flatten()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
+    );
+    accounts.extend(controller_sign_ins(kendex_cache(Some(home)).as_deref()));
     accounts = accounts
         .iter()
         .map(|path| crate::archive::resolve(path))
@@ -3934,7 +3958,7 @@ pub(crate) fn copilot_program(
     if let Ok(checkout) = crate::marker::registered(Path::new(&request.mail_root), None) {
         protected.push(checkout.common);
     }
-    let mut readable = Vec::new();
+    let mut readable = readable_paths(settings.lane_readable.as_deref(), Some(home), &accounts)?;
     tool_reads(
         home,
         runtime.as_deref(),
@@ -3951,7 +3975,7 @@ pub(crate) fn copilot_program(
         accounts: &accounts,
         protected: &protected,
     }
-    .select(Harness::Copilot, None, &mut readable)?
+    .select(Harness::Copilot, ProgramSource::Path, &mut readable)?
     .program;
     let real = crate::archive::resolve(&program);
     if protected.iter().any(|root| real.starts_with(root)) {
@@ -3964,6 +3988,15 @@ pub(crate) fn copilot_program(
         ));
     }
     Ok(program)
+}
+
+fn controller_sign_ins(app_cache: Option<&Path>) -> Vec<PathBuf> {
+    app_cache
+        .into_iter()
+        .flat_map(|cache| ["pi-sign-in", "linear-oauth"].map(|name| cache.join(name)))
+        .chain(confine::pi_sign_in_path())
+        .map(|path| crate::archive::resolve(&path))
+        .collect()
 }
 
 fn tool_path(home: &Path, runtime: Option<&Path>, accounts: &[PathBuf], name: &Path) -> bool {
@@ -4125,7 +4158,18 @@ fn tool_reads(
         }
     }
     let claude_versions = physical_home.join(".local/share/claude/versions");
-    let codex_npm = physical_home.join(".local/lib/node_modules/@openai/codex");
+    let npm = match path_harness {
+        Some(Harness::Codex) => Some(("codex", "@openai/codex", "bin/codex.js")),
+        Some(Harness::Copilot) => Some(("copilot", "@github/copilot", "npm-loader.js")),
+        Some(Harness::Claude | Harness::Pi) | None => None,
+    }
+    .map(|(binary, package, entry)| {
+        (
+            binary,
+            physical_home.join(".local/lib/node_modules").join(package),
+            entry,
+        )
+    });
     for (name, dir) in programs {
         let Some(real) = resolved(&name).filter(|real| permitted(&name) && permitted(real)) else {
             continue;
@@ -4140,17 +4184,17 @@ fn tool_reads(
             inputs.insert(name);
             continue;
         }
-        if path_harness == Some(Harness::Codex)
-            && name.ends_with("codex")
-            && real == codex_npm.join("bin/codex.js")
-            && permitted(&codex_npm)
-            && codex_npm
+        if let Some((binary, package, entry)) = &npm
+            && name.ends_with(binary)
+            && real == package.join(entry)
+            && permitted(package)
+            && package
                 .join("package.json")
                 .metadata()
                 .is_ok_and(|entry| entry.is_file())
             && tool_program(&real, true)
         {
-            inputs.insert(codex_npm.clone());
+            inputs.insert(package.clone());
             inputs.insert(name);
             continue;
         }
