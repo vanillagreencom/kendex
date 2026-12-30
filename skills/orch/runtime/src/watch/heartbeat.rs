@@ -1319,6 +1319,7 @@ fn produce(
                         };
                         let mut checks = Vec::new();
                         let mut startable = Vec::new();
+                        let mut replacement_rank = None;
                         let mut owed_checks = Vec::new();
                         let mut queued_workers = std::collections::BTreeSet::new();
                         let mut causes: BTreeMap<_, _> = held
@@ -1372,7 +1373,9 @@ fn produce(
                                 };
                                 if eligible && can_spend {
                                     cause = PriorityCause::None;
-                                    if !replaces {
+                                    if replaces {
+                                        replacement_rank = replacement_rank.max(Some(rank(item)));
+                                    } else {
                                         startable.push((rank(item), item));
                                         queued_workers.insert(item);
                                     }
@@ -1468,8 +1471,10 @@ fn produce(
                                     if hold == Some(&OpenHold::Unblocked) =>
                                 {
                                     causes.insert(item_key, PriorityCause::None);
-                                    if !replaces {
-                                        let rank = rank(&item.id);
+                                    let rank = rank(&item.id);
+                                    if replaces {
+                                        replacement_rank = replacement_rank.max(Some(rank));
+                                    } else {
                                         owed_checks.push((index, rank));
                                         startable.push((rank, item.id.as_str()));
                                     }
@@ -1502,9 +1507,13 @@ fn produce(
                         // Independent admissions do not reserve places together. This
                         // cutoff is provisional until the next launch or refusal.
                         let cutoff = free.checked_sub(1).and_then(|i| startable.get(i as usize));
+                        let lowest_ready = cutoff
+                            .or_else(|| startable.last())
+                            .map(|&(rank, _)| rank)
+                            .max(replacement_rank);
                         if regular
                             && ranking_current
-                            && let Some(&(last_rank, _)) = cutoff.or_else(|| startable.last())
+                            && let Some(last_rank) = lowest_ready
                         {
                             for (item, hold) in &held {
                                 if rank(&item.id) >= last_rank

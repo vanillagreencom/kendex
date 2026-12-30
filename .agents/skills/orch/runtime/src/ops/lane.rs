@@ -2060,14 +2060,24 @@ pub(super) fn launch_lane(
     if let Some(judged) = &mut judged {
         admission::tier_judged(&r.item, tier.tier, judged, Path::new(&r.mail_root), host)?;
     }
-    let scope = host
+    let team = host
         .accounts
-        .and_then(|settings| settings.linear_team.as_deref())
-        .map(|team| (team, &admission));
-    let fleet = scope.and_then(|_| FleetState::view_matching(path, doc, Intent::open).ok());
+        .and_then(|settings| settings.linear_team.as_deref());
+    let fleet = team.and_then(|_| FleetState::view_matching(path, doc, Intent::open).ok());
+    // The watch counts every ordinary charge before this admission credits a replacement.
+    let ordinary;
+    let comparison = if cloud || replacing.is_some() {
+        ordinary = fleet
+            .as_ref()
+            .and_then(|fleet| ordinary_occupancy(path, fleet, env, host).ok());
+        ordinary.as_ref()
+    } else {
+        Some(&admission)
+    };
+    let scope = team.zip(comparison);
     let priority = launch_priority(
         path,
-        fleet.as_ref(),
+        fleet.as_ref().filter(|_| scope.is_some()),
         (
             &r.item,
             r.repo
