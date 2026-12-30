@@ -28,6 +28,7 @@ This checkout's refresh record belongs to the lock-record Actions workflow, whic
 ### Validation routing
 
 - Fix rounds keep their delegated round base. Every kendex change is queue-only, per D027: CI holds the full validation record, and the merge waits on the merge-group run. kendex follows [§ Re-queue rule](references/merge-contracts.md#re-queue-rule) as written, per D041.
+- Point overseer worker briefs to [dev § Last local check](../dev/SKILL.md#last-local-check). Apply the rule before publishing a micro change. Follow its failed-job instruction before re-arming the same head after a red merge-group run.
 
 ### Owner messages
 
