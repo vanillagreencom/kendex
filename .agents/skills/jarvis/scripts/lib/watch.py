@@ -55,8 +55,7 @@ FORWARD_EVERY_SECS = 60
 LOCAL_MAIL_EVERY_SECS = 10
 HOST_MAIL_EVERY_SECS = 30  # Delivery budget: ../../references/control-host-events.md.
 # A read held while its inputs stay the same is made in full when the clock
-# enters another of these windows. The owner's quiet hours change on a local
-# hour, and zone offsets are multiples of 15 minutes, so each one opens a window.
+# enters another of these windows.
 FULL_READ_SECS = 300
 # macOS sun_path also holds the slash, the 40-byte expanded %C, OpenSSH's
 # 17-byte temporary socket suffix and the terminating NUL.
@@ -1023,10 +1022,6 @@ def mailbox_stamp(common):
 
 
 MailCheck = namedtuple("MailCheck", "common boxes stamp mark batches due")
-# Where a report-due answer comes from: the folder of built runtimes, the
-# settings files orch loads, the session record, the saved reports' folder and
-# the minute cadence in seconds.
-ReportSources = namedtuple("ReportSources", "builds settings record reports period")
 
 
 def mailbox_cursor(state, key, mailbox, own_lane):
@@ -1465,9 +1460,9 @@ class Watch:
         self.archive_files = ()
         self.report_pending = None
         self.next_report = 0
-        self.report_sources = None
-        # When the last report-due read started and the inputs sampled before it.
-        self.report_held = None
+        # The paths the last report-due answer names and the next time it can
+        # change; when that read started and the stamps taken before it.
+        self.report_inputs = self.report_next = self.report_held = None
         self.wall_window = None
         self.relay_pending = None
         self.next_relay = 0
@@ -2519,70 +2514,41 @@ class Watch:
                 checks.clear()
             return [(side, None, failure("host-pass" if destination.host else "local-pass", error).record, [])]
 
-    def find_report_sources(self):
-        """The ReportSources each owner names now, or None, which holds no read."""
-        packages = LIB.parents[2]
-        try:
-            builds, *files = checked(
-                [self.bash, "-c", '. "$1" && . "$2" && agent_runtime_cache && kendex_load_project_env "$3" private -- && '
-                 'kendex_user_settings_file user && printf "%s\\n" "$3/$private" "$user"', "report-sources",
-                 packages / "agent-runtime/scripts/lib/key.sh", packages / "mailbox/scripts/lib/kendex-env.sh",
-                 self.home], self.home).splitlines()
-            files += [self.home / "kendex.settings.toml", self.home / ".kendex/settings.toml"]
-            record = checked([self.bash, LIB / "jarvis-env.sh", "session-record", self.home]).rstrip("\n")
-            named = json.loads(checked([self.bash, orch_runtime(), "state", "progress-report-path"], self.home))
-            minutes = config(self.bash, self.home)["ORCH_REPORT_EVERY_MINUTES"]
-            return ReportSources(Path(builds, "bin"), tuple(Path(file) for file in files if file), Path(record),
-                                 Path(named["result"]["path"]).parent, int(minutes or 0) * 60)
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+    def report_stamps(self):
+        """The stamps of the last answer's inputs and of the programs behind it, or None where one is unnamed or unread."""
+        if self.report_inputs is None:
             return None
-
-    def report_inputs(self):
-        """The inputs of a report-due answer and the times it can change with none of them changed.
-
-        Orch counts the cadence from the session's start or from a report the
-        owner received. It alone judges which, so a period from each one is a
-        time to ask. The last time is the repeat accept_report owes."""
-        sources, check = self.report_sources, self.local_mail_checks.get(self.home)
-        if sources is None or check is None:
-            return None, ()
+        folders = (LIB.parents[2] / name for name in ("jarvis/scripts", "mailbox/scripts", "orch/scripts", "orch/runtime",
+                                                      "agent-runtime/scripts", "agent-runtime/runtime"))
         try:
-            packages = LIB.parents[2]
-            programs = (packages / name for name in ("jarvis/scripts", "mailbox/scripts", "orch/scripts", "orch/runtime",
-                                                     "agent-runtime/scripts", "agent-runtime/runtime"))
-            reports = sorted(sources.reports.iterdir())
-            files = (*(path for folder in (*programs, sources.builds) for path in sorted(folder.rglob("*"))),
-                     *sources.settings, sources.record, check.common / "tmp/lane-mail/overseer/to-overseer.jsonl",
-                     sources.reports, *reports)
-            stamps = tuple((path, file_stamp(path)) for path in files)
-            begins = [json.loads(sources.record.read_text())["report_started_at"],
-                      *(int(path.stat().st_mtime) for path in reports)]
-            times = [begin + sources.period for begin in begins]
-        except (OSError, ValueError, KeyError, TypeError):
-            return None, ()
-        repeat = int(self.settings.get("ORCH_REPORT_EVERY_MINUTES") or 0) * 60
-        return (sources, stamps), (*times, self.cursors.get("report", {}).get("posted", 0) + repeat)
+            programs = [path for folder in folders for path in sorted(folder.rglob("*"))]
+            return tuple((path, file_stamp(path)) for path in (*map(Path, self.report_inputs), *programs))
+        except OSError:
+            return None
 
     def ask_report(self, now):
         """Whether the report-due read starts at NOW: an input changed or is unread, a time came, or a window opened."""
-        inputs, times = self.report_inputs()
-        if self.report_held is not None and inputs is not None:
+        stamps = self.report_stamps()
+        # The second time is the repeat accept_report owes. Orch refuses minutes that are no number.
+        minutes = self.settings.get("ORCH_REPORT_EVERY_MINUTES") or ""
+        repeat = int(minutes) * 60 if minutes.isdecimal() else 0
+        times = (self.report_next or 0, self.cursors.get("report", {}).get("posted", 0) + repeat)
+        if self.report_held is not None and stamps is not None:
             at, held = self.report_held
-            if (inputs == held and at <= now and now // FULL_READ_SECS == at // FULL_READ_SECS
+            if (stamps == held and at <= now and now // FULL_READ_SECS == at // FULL_READ_SECS
                     and not any(at < due <= now for due in times)):
                 return False
-        self.report_held = now, inputs
+        self.report_held = now, stamps
         return True
 
     def report(self):
         try:
-            result = checked([self.bash, LIB.parent / "jarvis-session", "report-due", "--home", self.home],
-                             self.home, operation="report-due")
-            # After the read: a failed one, asked again on each pass, adds no program.
-            self.report_sources = self.find_report_sources()
-            if not result:
+            answer = json.loads(checked([self.bash, LIB.parent / "jarvis-session", "report-due", "--inputs", "--home", self.home],
+                                        self.home, operation="report-due"))
+            self.report_inputs, self.report_next = answer["inputs"], answer["next"]
+            if not answer["line"]:
                 return None
-            result = "EVENT " + result
+            result = "EVENT " + answer["line"] + "\n"
             report_key(result)
             return result
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

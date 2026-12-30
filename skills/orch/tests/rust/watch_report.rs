@@ -4593,6 +4593,181 @@ fn report_quiet_boundaries_wrap_and_session_cadence_uses_sent_files() {
     );
 }
 
+/// A session's due names each path it read, an absent one too, and the next
+/// time the clock alone can change its answer: until that time the answer
+/// stands. Asking creates nothing.
+#[test]
+fn report_due_names_its_inputs_and_the_next_time_its_answer_can_change() {
+    let world = World::new();
+    let start = epoch("2026-10-01T06:00:00Z");
+    world.write_fleet(&json!({"issue_id":"oversee","lanes":[]}));
+    let ctx = |minutes: &str, issues: &str, quiet: &str| {
+        let mut ctx = world.report_context();
+        set_report(&mut ctx, report::MINUTES_KEY, minutes);
+        set_report(&mut ctx, report::ISSUES_KEY, issues);
+        set_report(&mut ctx, report::QUIET_HOURS_KEY, quiet);
+        ctx
+    };
+    let ask = |ctx: &report::Context, start: u64, now: u64, fleet: bool| {
+        let session = report::Session {
+            start,
+            fleet: fleet.then(|| world.fleet_path()),
+        };
+        let mut basis = report::Basis::default();
+        report::cadence(ctx, now, Some(&session), &mut basis).unwrap();
+        if let Some(next) = basis.next.filter(|_| !fleet) {
+            assert_eq!(
+                report::due(ctx, next - 1, Some(&session)).unwrap(),
+                report::due(ctx, now, Some(&session)).unwrap(),
+                "the answer changed before {}",
+                clock::iso_utc(next)
+            );
+        }
+        basis
+    };
+    // 06:00Z is 23:00 in the owner's zone. That zone has no hour from two to
+    // three on 2027-03-14.
+    let skipped = "2027-03-14T08:00:00Z";
+    for (minutes, issues, quiet, start, now, fleet, next) in [
+        (
+            "30",
+            "0",
+            "",
+            "2026-10-01T06:00:00Z",
+            "2026-10-01T06:01:00Z",
+            false,
+            Some("2026-10-01T06:30:00Z"),
+        ),
+        (
+            "120",
+            "0",
+            "0-7",
+            "2026-10-01T06:00:00Z",
+            "2026-10-01T06:01:00Z",
+            false,
+            Some("2026-10-01T07:00:00Z"),
+        ),
+        (
+            "120",
+            "0",
+            "0-7",
+            "2026-10-01T06:00:00Z",
+            "2026-10-01T08:30:00Z",
+            false,
+            Some("2026-10-01T14:00:00Z"),
+        ),
+        (
+            "9999",
+            "0",
+            "2-3",
+            skipped,
+            skipped,
+            false,
+            Some("2027-03-15T09:00:00Z"),
+        ),
+        (
+            "30",
+            "0",
+            "",
+            "2026-10-01T06:00:00Z",
+            "2026-10-01T06:30:00Z",
+            false,
+            None,
+        ),
+        (
+            "0",
+            "0",
+            "0-7",
+            "2026-10-01T06:00:00Z",
+            "2026-10-01T06:01:00Z",
+            false,
+            None,
+        ),
+        (
+            "0",
+            "1",
+            "",
+            "2026-10-01T06:00:00Z",
+            "2026-10-01T06:01:00Z",
+            false,
+            None,
+        ),
+        (
+            "0",
+            "1",
+            "",
+            "2026-10-01T06:00:00Z",
+            "2026-10-01T06:01:00Z",
+            true,
+            Some("2026-10-08T06:00:01Z"),
+        ),
+    ] {
+        let basis = ask(
+            &ctx(minutes, issues, quiet),
+            epoch(start),
+            epoch(now),
+            fleet,
+        );
+        assert_eq!(
+            basis.next.map(clock::iso_utc).as_deref(),
+            next,
+            "{minutes} {issues} {quiet} {now}"
+        );
+    }
+    let hourly = ctx("60", "0", "");
+    let reports = hourly.settings.store.progress_report_dir.clone();
+    let files = [
+        world.path().join("kendex.settings.toml"),
+        world.path().join(".kendex/settings.toml"),
+        world
+            .path()
+            .join("home/.config/kendex/user-settings/env.toml"),
+    ];
+    let boxes = ["to-overseer", "to-lane"].map(|name| {
+        world
+            .path()
+            .join(format!("tmp/lane-mail/overseer/{name}.jsonl"))
+    });
+    let read = [&files[..], &boxes[..], std::slice::from_ref(&reports)].concat();
+    let named = ask(&hourly, start, start + 60, false).inputs;
+    for path in &read {
+        assert!(named.contains(path), "{} {named:?}", path.display());
+        assert!(!path.exists(), "{}", path.display());
+    }
+    let mut off = ctx("60", "0", "");
+    set_report(&mut off, report::ENABLED_KEY, "off");
+    let basis = ask(&off, start, start + 60, false);
+    assert_eq!((basis.inputs, basis.next), (files.to_vec(), None));
+    // A saved report is an input at once and moves the time once it is sent.
+    std::fs::create_dir_all(&reports).unwrap();
+    let saved = reports.join("10-01-06-20.md");
+    std::fs::write(&saved, "checkpoint").unwrap();
+    set_modified(&saved, start + 1200);
+    let basis = ask(&hourly, start, start + 1260, false);
+    assert!(basis.inputs.contains(&saved), "{:?}", basis.inputs);
+    assert_eq!(basis.next, Some(start + 3600));
+    let sent = program(world.real_report_mail())
+        .current_dir(world.path())
+        .args(["notice", "--item", "overseer", "--to", "owner", "--root"])
+        .arg(world.path())
+        .arg("--file")
+        .arg(&saved)
+        .arg("--attach")
+        .arg(&saved)
+        .output()
+        .unwrap();
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    assert!(boxes[0].exists());
+    assert_eq!(
+        ask(&hourly, start, start + 1260, false).next,
+        Some(start + 1200 + 3600)
+    );
+}
+
 /// A fleet that sets no cadence gets no timed report: three hours after
 /// its last landing, the input a set cadence of 120 minutes answers due
 /// above, nothing is due.
@@ -6363,6 +6538,8 @@ fn report_session_due_counts_only_the_fleet_it_names() {
         "lanes":[{"item":"KEN-1","status":"done","launched_at":clock::iso_utc(start)}],
         "fleet_log":[{"item":"KEN-1","at":clock::iso_utc(now - 60),"kind":"cycle","text":"cycle item=KEN-1 commit=abcdef1"}]}));
     let due = |state: Option<PathBuf>| {
+        // One landing makes an issue report due once the window passes a week.
+        let next = json!(state.as_ref().map(|_| start + 604801));
         let mut cmd = isolated();
         cmd.current_dir(world.path())
             .arg("--state-dir")
@@ -6384,6 +6561,12 @@ fn report_session_due_counts_only_the_fleet_it_names() {
             String::from_utf8_lossy(&out.stderr)
         );
         let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let program = Path::new(env!("CARGO_BIN_EXE_orch-runtime"));
+        for path in [program, program.parent().unwrap()] {
+            let inputs = reply["result"]["inputs"].as_array().unwrap();
+            assert!(inputs.contains(&json!(path)), "{reply}");
+        }
+        assert_eq!(reply["result"]["next"], next, "{reply}");
         reply["result"]["line"].clone()
     };
     assert_eq!(due(None), Value::Null);

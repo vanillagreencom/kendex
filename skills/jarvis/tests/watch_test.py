@@ -3121,6 +3121,8 @@ with open(sys.argv[1], "ab") as out:
             self.assertEqual([row["text"] for row in self.inbox()], [due.rstrip("\n")])
             if scenario == "deadline":
                 return
+            plain = self.command([BASH, self.scripts / "jarvis-session", "report-due", "--home", self.home])
+            self.assertEqual((plain.returncode, "EVENT " + plain.stdout), (0, due), plain.stderr)
             with patch.dict(os.environ, ORCH_REPORT="off"):
                 self.assertIsNone(watch.report())
             for minutes in ("0", ""):
@@ -3233,26 +3235,34 @@ with open(sys.argv[1], "ab") as out:
             self.assertIn("cause=binding-missing", reading[1])
 
     def test_quiet_reads_keep_the_messages_and_start_on_a_change_or_a_time(self):
-        # Slack's status command, orch's report-due answer and another
+        # Slack's status command, orch's report-due line and another
         # computer's mail pass answer from planted state, so each row says what
         # changed, what the watch tells and whether it asks for a report. The
-        # inputs of the report question are the real owners' answers.
+        # inputs of the report question are the real runtime's own.
         base = 1800000000
         side = "ssh:fixture"
         calls, clock, due = (self.root / name for name in ("reads", "clock", "due"))
-        broken, link, status = self.root / "broken", self.root / "link", self.home / "tmp/slack/status.json"
+        broken, older, link = (self.root / name for name in ("broken", "older", "link"))
+        status, report = self.home / "tmp/slack/status.json", self.home / "tmp/progress-reports/01-15-09-07.md"
         q = lambda path: shlex.quote(str(path))
         status.parent.mkdir(parents=True)
         self.slack_command.write_text('#!/bin/sh\necho relay >> ' + q(calls) +
                                       '\nprintf "slack: slack-relay=%s state=%s\\n" "$4" "$(cat ' + q(status) + ')"\n')
         self.executable("ssh", '#!/bin/sh\ncat > /dev/null\necho host >> ' + q(calls) + '\n[ -e ' + q(link) + ' ] || exit 255\n'
                         'echo "[{}, [], false, {}]"\n')
-        question = self.scripts / "jarvis-session"
-        question.write_text('#!/bin/sh\n[ "$1" = report-due ] || exit 97\n[ ! -e ' + q(broken) + ' ] || exit 1\n'
-                            '[ "$(cat ' + q(clock) + ')" -lt "$(cat ' + q(due) + ')" ] || '
-                            'echo "report-due reason=minutes since=$(cat ' + q(due) + ')"\n')
-        asked = question.read_text()
-        self.executable("date", '#!/bin/sh\ncat ' + q(clock) + '\n')
+        orch = REPO / "skills/orch"
+        self.packages.joinpath("orch").unlink()
+        self.packages.joinpath("orch/scripts").mkdir(parents=True)
+        for part in ("runtime", "scripts/lib"):
+            self.packages.joinpath("orch", part).symlink_to(orch / part, target_is_directory=True)
+        question = self.packages / "orch/scripts/orch-runtime"
+        real = q(orch / "scripts/orch-runtime")
+        asked = ('#!/bin/sh\n[ "$1 $2" = "report due" ] || exec ' + real + ' "$@"\n[ ! -e ' + q(broken) + ' ] || exit 1\n'
+                 'reply="$(' + real + ' "$@")" || exit\nfields=line,inputs,next\n[ ! -e ' + q(older) + ' ] || fields=line\n'
+                 'printf "%s\\n" "$reply" | jq -c --argjson now "$(cat ' + q(clock) + ')" --argjson due "$(cat ' + q(due) + ')" '
+                 '".result += (if \\$now >= \\$due then {line: (\\"report-due reason=minutes since=\\" + (\\$due | tostring)), next: null}'
+                 ' else {line: null, next: \\$due} end) | .result |= {$fields}"\n')
+        self.executable("date", '#!/bin/sh\n[ "$*" = +%s ] || exec ' + q(shutil.which("date")) + ' "$@"\ncat ' + q(clock) + '\n')
         self.registry.write_text(listing(self.home))
         settings = self.home / "kendex.settings.toml"
         settings.write_text('[env]\nORCH_REPORT_EVERY_MINUTES="60"\n')
@@ -3275,12 +3285,22 @@ with open(sys.argv[1], "ab") as out:
             self.watching.next_wall = float("inf")
             self.watching.next_presence = {"local": float("inf"), side: float("inf")}
 
-        def deliver():
-            named = self.command([REPO / "skills/orch/scripts/orch-runtime", "state", "progress-report-path"])
-            report = Path(json.loads(named.stdout)["result"]["path"])
+        def answering():
+            question.write_text(asked)
+            question.chmod(0o755)
+
+        def save():
+            report.parent.mkdir()
             report.write_text("checkpoint\n")
             os.utime(report, (base + 4040, base + 4040))
+
+        def send():
+            self.mail(self.home, "notice", "checkpoint", "--to", "owner", "--attach", report)
             due.write_text(str(base + 4040 + 3600))
+
+        def no_number():
+            settings.write_text(settings.read_text().replace('"60"', '"1h"'))
+            self.watching.settings["ORCH_REPORT_EVERY_MINUTES"] = "1h"
 
         relay = lambda state: lambda: status.write_text(state)
         due_at = lambda second: lambda: due.write_text(str(base + second))
@@ -3308,21 +3328,34 @@ with open(sys.argv[1], "ab") as out:
             ("full read", 600, nothing, [], True),
             ("program file missing", 630, question.unlink, [fails], True),
             ("still missing", 660, nothing, [], True),
-            ("program file back", 690, lambda: question.write_text(asked), [], True),
+            ("program file back", 690, answering, [], True),
             ("quiet after it", 720, nothing, [], False),
             ("program breaks, nothing changed or due", 4000, broken.touch, [fails], True),
             ("standing due a period on", 4030, broken.unlink, ["report-due"], True),
-            ("report delivered", 4060, deliver, [], True),
-            ("quiet after the report", 4090, nothing, [], False),
+            ("report saved", 4060, save, [], True),
+            ("its file first known", 4090, nothing, [], True),
+            ("saved, not sent", 4120, nothing, [], False),
+            ("receipt alone, in the same window", 4150, send, [], True),
+            ("quiet after the receipt", 4180, nothing, [], False),
             ("full read before the next", 7620, nothing, [], True),
             ("program broken when a report falls due", 7650, broken.touch, [fails], True),
+            ("older runtime names no inputs", 7680, do(broken.unlink, older.touch), ["report-due"], True),
+            ("asked on each pass", 7710, nothing, [], True),
+            ("newer runtime", 7740, older.unlink, [], True),
+            ("its inputs first known", 7770, nothing, [], True),
+            ("full read after it", 7800, nothing, [], True),
+            ("quiet with a newer runtime", 7830, nothing, [], False),
+            ("minutes that are no number", 7860, no_number, [fails], True),
+            ("still no number", 7890, nothing, [], True),
         )
         due_at(400)()
+        answering()
         with patch.dict(os.environ, self.env | {"JARVIS_BASH": BASH}, clear=True), \
                 contextlib.redirect_stdout(io.StringIO()):
             session = load(self.scripts / "lib/session.py").Session(self.home)
             session.path.parent.mkdir(parents=True)
-            session.write({"report_started_at": base + 400 - 3600})
+            session.write(dict(v=2, home=str(self.home), harness="claude", account=str(self.root), state="running",
+                               reason="existing", report_started_at=base + 400 - 3600))
             restart()
             told, started = [], []
             for name, second, change, _, _ in rows:
@@ -3341,6 +3374,43 @@ with open(sys.argv[1], "ab") as out:
         self.maxDiff = None
         self.assertEqual(told, [(name, events) for name, _, _, events, _ in rows])
         self.assertEqual(started, [(name, ["host", "relay"] + ["report"] * asks) for name, _, _, _, asks in rows])
+
+    def test_due_report_is_told_while_a_runtime_build_is_held(self):
+        # A package refresh moved the runtime's key and its build has not
+        # ended. An installed older build answers the question, and no command
+        # of the pass waits for the new one.
+        cache, asked, release = (self.root / name for name in ("cache", "asked", "release"))
+        (cache / "bin").mkdir(parents=True)
+        for built in Path(AGENT_RUNTIME_CACHE, "bin").iterdir():
+            (cache / "bin" / built.name).symlink_to(built)
+        for name in ("orch", "agent-runtime"):
+            self.packages.joinpath(name).unlink()
+            for part in ("scripts", "runtime"):
+                shutil.copytree(REPO / "skills" / name / part, self.packages / name / part, ignore=shutil.ignore_patterns("target"))
+        with self.packages.joinpath("orch/runtime/src/main.rs").open("a") as source:
+            source.write("// A later release.\n")
+        self.packages.joinpath("agent-runtime/scripts/setup").write_text('#!/bin/sh\ntouch ' + shlex.quote(str(asked)) + '\n')
+        self.packages.joinpath("orch/scripts/setup").write_text(
+            '#!/bin/sh\nwhile [ ! -e ' + shlex.quote(str(release)) + ' ]; do sleep 0.1; done\nexit 1\n')
+        for name in ("cargo", "gh"):
+            self.executable(name, "#!/bin/sh\nexit 1\n")
+        self.home.joinpath("kendex.settings.toml").write_text(
+            '[env]\nORCH_REPORT_EVERY_MINUTES="60"\nORCH_REPORT_QUIET_HOURS=""\n')
+        start = int(time.time()) - 5400
+        with patch.dict(os.environ, self.env | {"JARVIS_BASH": BASH, "AGENT_RUNTIME_CACHE": str(cache)}, clear=True), \
+                ThreadPoolExecutor(max_workers=1) as passes:
+            session = load(self.scripts / "lib/session.py").Session(self.home)
+            session.path.parent.mkdir(parents=True)
+            session.write(dict(v=2, home=str(self.home), harness="claude", account=str(self.root), state="running",
+                               reason="existing", report_started_at=start))
+            told = passes.submit(self.watch().report)
+            try:
+                self.assertEqual(told.result(timeout=30), "EVENT report-due reason=minutes since="
+                                 + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(start)) + "\n")
+            finally:
+                release.touch()
+        self.assertTrue(asked.exists(), "the runtime's key was already built")
+        self.assertFalse((self.home / "tmp/progress-reports").exists(), "the question created the report folder")
 
     def test_relay_wait_keeps_mail_acquisition_and_pending_delivery(self):
         import threading

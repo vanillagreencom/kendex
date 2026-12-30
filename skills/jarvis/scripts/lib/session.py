@@ -737,8 +737,10 @@ class Session:
         print(json.dumps(answer, separators=(",", ":")), flush=True)
         self.emitted = True
 
-    def report_due(self):
+    def report_due(self, inputs=False):
         # The controller owns the session start; orch owns cadence and receipts.
+        # INPUTS adds what the answer stands on, for a caller that holds it; a
+        # runtime that names no inputs leaves them null.
         record = self.read()
         if not record or not record.get("report_started_at"):
             raise Refusal("record-unreadable", cause="report-start-unrecorded")
@@ -748,12 +750,15 @@ class Session:
         code, line = result.returncode, None
         try:
             if not code:
-                line = json.loads(result.stdout.splitlines()[-1])["result"]["line"]
+                answer = json.loads(result.stdout.splitlines()[-1])["result"]
+                line, named = answer["line"], answer.get("inputs")
         except (IndexError, KeyError, TypeError, ValueError):
             code = 1
         if code:
             print("jarvis-session: operation=orch-runtime report due exit=" + str(result.returncode), file=sys.stderr)
             sys.stderr.write(result.stdout + result.stderr)
+        elif inputs:
+            print(json.dumps({"line": line, "inputs": named and [str(self.path), *named], "next": answer.get("next")}))
         elif line:
             print(line)
         return None, code
@@ -2029,6 +2034,8 @@ def main():
             command.add_argument("--main", action="store_true")
             # The watch loop's read: it adds `unread` and `controller` to that key set.
             command.add_argument("--mark-unread", action="store_true")
+        elif verb == "report-due":
+            command.add_argument("--inputs", action="store_true")
         elif verb == "forward-drain":
             # The watch-loop's own drain, whose reach status --main reports.
             command.add_argument("--collection", action="store_true")
@@ -2191,7 +2198,7 @@ def main():
         elif args.verb == "update-brief":
             answer, code = session.update_brief(args)
         elif args.verb == "report-due":
-            answer, code = session.report_due()
+            answer, code = session.report_due(args.inputs)
         elif args.verb == "resume":
             answer, code = session.resume()
         else:
