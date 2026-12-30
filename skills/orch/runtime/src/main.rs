@@ -251,6 +251,11 @@ enum Verb {
     },
     /// Judge, render or publish the owner progress report.
     Report {
+        /// `due` answers `line`, the due report's event or null. For a
+        /// caller that holds the answer, such as the Jarvis watch, it adds
+        /// `inputs`, each path it read, and `next`, the epoch second the
+        /// clock alone can next change it, or null where it names none.
+        ///
         /// `render` previews the report's Numbers and provider headroom.
         /// It counts issues opened, marked done and cancelled across every
         /// Linear team in the window and names the cause of each failed read.
@@ -1965,14 +1970,25 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             };
             match action.as_str() {
                 "due" => {
-                    let line = match watch::report::cadence(&ctx, now, session.as_ref())? {
+                    let mut basis = watch::report::Basis::default();
+                    let session = session.as_ref();
+                    let line = match watch::report::cadence(&ctx, now, session, &mut basis)? {
                         watch::report::Cadence::Answered(line) => line,
                         watch::report::Cadence::Count(owed) => {
                             selected(&ctx)?;
                             watch::report::landed(&ctx, now, owed)?
                         }
                     };
-                    serde_json::json!({ "line": line })
+                    // The folder of this program is an input too: a newer
+                    // build lands there. One path that is no JSON text
+                    // leaves every input unnamed.
+                    let inputs = std::env::current_exe().ok().and_then(|program| {
+                        let read = basis.inputs.iter().map(PathBuf::as_path);
+                        let all = program.ancestors().take(2).chain(read);
+                        all.map(|path| Some(path.to_str()?.to_owned()))
+                            .collect::<Option<Vec<_>>>()
+                    });
+                    serde_json::json!({"line": line, "inputs": inputs, "next": basis.next})
                 }
                 "render" => {
                     serde_json::json!({"body": watch::report::render(&ctx, now, || selected(&ctx))?})

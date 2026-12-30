@@ -54,6 +54,9 @@ UNANSWERED_EVERY_SECS = 300
 FORWARD_EVERY_SECS = 60
 LOCAL_MAIL_EVERY_SECS = 10
 HOST_MAIL_EVERY_SECS = 30  # Delivery budget: ../../references/control-host-events.md.
+# A read held while its inputs stay the same is made in full when the clock
+# enters another of these windows.
+FULL_READ_SECS = 300
 # macOS sun_path also holds the slash, the 40-byte expanded %C, OpenSSH's
 # 17-byte temporary socket suffix and the terminating NUL.
 SSH_CONTROL_DIR_MAX_BYTES = 104 - (1 + 40 + 17 + 1)
@@ -1457,6 +1460,10 @@ class Watch:
         self.archive_files = ()
         self.report_pending = None
         self.next_report = 0
+        # The paths the last report-due answer names and the next time it can
+        # change; when that read started and the stamps taken before it.
+        self.report_inputs = self.report_next = self.report_held = None
+        self.wall_window = None
         self.relay_pending = None
         self.next_relay = 0
         self.satellite = role(settings).kind != "main"
@@ -2507,13 +2514,41 @@ class Watch:
                 checks.clear()
             return [(side, None, failure("host-pass" if destination.host else "local-pass", error).record, [])]
 
+    def report_stamps(self):
+        """The stamps of the last answer's inputs and of the programs behind it, or None where one is unnamed or unread."""
+        if self.report_inputs is None:
+            return None
+        folders = (LIB.parents[2] / name for name in ("jarvis/scripts", "mailbox/scripts", "orch/scripts", "orch/runtime",
+                                                      "agent-runtime/scripts", "agent-runtime/runtime"))
+        try:
+            programs = [path for folder in folders for path in sorted(folder.rglob("*"))]
+            return tuple((path, file_stamp(path)) for path in (*map(Path, self.report_inputs), *programs))
+        except OSError:
+            return None
+
+    def ask_report(self, now):
+        """Whether the report-due read starts at NOW: an input changed or is unread, a time came, or a window opened."""
+        stamps = self.report_stamps()
+        # The second time is the repeat accept_report owes. Orch refuses minutes that are no number.
+        minutes = self.settings.get("ORCH_REPORT_EVERY_MINUTES") or ""
+        repeat = int(minutes) * 60 if minutes.isdecimal() else 0
+        times = (self.report_next or 0, self.cursors.get("report", {}).get("posted", 0) + repeat)
+        if self.report_held is not None and stamps is not None:
+            at, held = self.report_held
+            if (stamps == held and at <= now and now // FULL_READ_SECS == at // FULL_READ_SECS
+                    and not any(at < due <= now for due in times)):
+                return False
+        self.report_held = now, stamps
+        return True
+
     def report(self):
         try:
-            result = checked([self.bash, LIB.parent / "jarvis-session", "report-due", "--home", self.home],
-                             self.home, operation="report-due")
-            if not result:
+            answer = json.loads(checked([self.bash, LIB.parent / "jarvis-session", "report-due", "--inputs", "--home", self.home],
+                                        self.home, operation="report-due"))
+            self.report_inputs, self.report_next = answer["inputs"], answer["next"]
+            if not answer["line"]:
                 return None
-            result = "EVENT " + result
+            result = "EVENT " + answer["line"] + "\n"
             report_key(result)
             return result
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -2521,6 +2556,7 @@ class Watch:
 
     def accept_report(self, result):
         if isinstance(result, Failure):
+            self.report_held = None
             self.failed_pass("report", result.record)
         else:
             self.state.pop("report_failure", None)
@@ -2909,6 +2945,9 @@ class Watch:
                 self.exited_pending = ("restart", passes.submit(self.restart, dict(memory)))
         if not closing and self.wall_pending is None and now >= self.next_wall:
             self.next_wall = now + 30
+            if now // FULL_READ_SECS != self.wall_window:
+                self.wall_window = now // FULL_READ_SECS
+                self.wall_reading = self.stopped_wall = None
             self.wall_pending = ("read", passes.submit(self.wall))
         if self.satellite:
             # A satellite renews no fleet presence and owes no checkpoint;
@@ -2943,7 +2982,8 @@ class Watch:
                 self.report_pending = None
             if not closing and self.report_pending is None and now >= self.next_report:
                 self.next_report = now + 30
-                self.report_pending = passes.submit(self.report)
+                if self.ask_report(now):
+                    self.report_pending = passes.submit(self.report)
             sides = tuple(target.key for target in self.destinations)
             for side in sides:
                 if side == "local":

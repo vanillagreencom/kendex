@@ -1,7 +1,9 @@
 //! The report cadence and owner report share one snapshot window. Files
 //! advance cadence; only mailbox attachment receipts advance the owner window.
 
-use agent_runtime::{accounts::Roster, harness::Harness, record::Document};
+use agent_runtime::{
+    accounts::Roster, harness::Harness, record::Document, settings::SETTINGS_FILES,
+};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -165,6 +167,19 @@ impl Policy {
             hour >= start || hour < end
         })
     }
+
+    /// The next start or end of the quiet hours after `now`. Zone offsets are
+    /// multiples of 15 minutes, so each one falls on such a mark, and two
+    /// days of marks hold one even where a clock change skips an hour.
+    fn quiet_edge(&self, now: u64) -> Result<Option<u64>> {
+        let quiet = self.quiet_at(now)?;
+        for mark in (now / 900 + 1..=now / 900 + 192).map(|quarter| quarter * 900) {
+            if self.quiet_at(mark)? != quiet {
+                return Ok(Some(mark));
+            }
+        }
+        Ok(None)
+    }
 }
 
 pub struct Context {
@@ -237,6 +252,7 @@ fn lanes(doc: &Document) -> Result<Vec<Lane>> {
 }
 
 struct Window {
+    inputs: Vec<PathBuf>,
     latest: Option<u64>,
     owner: Option<u64>,
 }
@@ -247,6 +263,13 @@ struct Window {
 )]
 fn window(ctx: &Context, doc: &Document, session_start: Option<u64>) -> Result<Window> {
     let reach = crate::effects::fleet_reach(&ctx.settings)?;
+    let mailbox = crate::marker::mailbox_path(&reach.mail_root, "overseer");
+    let mut inputs = vec![
+        mailbox.join("to-overseer.jsonl"),
+        mailbox.join("to-lane.jsonl"),
+        reach.mail_program.clone(),
+        ctx.settings.store.progress_report_dir.clone(),
+    ];
     let events = Mailbox::new(reach.mail_program).events(&reach.mail_root)?;
     let attachments: BTreeSet<PathBuf> = events
         .iter()
@@ -272,6 +295,7 @@ fn window(ctx: &Context, doc: &Document, session_start: Option<u64>) -> Result<W
         if !super::retention::is_progress_report(&entry.file_name().to_string_lossy()) {
             continue;
         }
+        inputs.push(entry.path());
         let meta = entry
             .metadata()
             .map_err(|e| unjudged(&[("cause", &e.to_string())]))?;
@@ -319,6 +343,7 @@ fn window(ctx: &Context, doc: &Document, session_start: Option<u64>) -> Result<W
         }
     };
     Ok(Window {
+        inputs,
         latest: latest.or(start),
         owner: owner.or(start),
     })
@@ -452,8 +477,17 @@ pub struct Count {
     floor: u64,
 }
 
+/// What a due answer stands on, for a caller that holds it: each path read,
+/// an absent one included, and the next time the clock alone can change it,
+/// `None` where it names none. A landing on GitHub is neither.
+#[derive(Default)]
+pub struct Basis {
+    pub inputs: Vec<PathBuf>,
+    pub next: Option<u64>,
+}
+
 pub fn due(ctx: &Context, now: u64, session: Option<&Session>) -> Result<Option<String>> {
-    match cadence(ctx, now, session)? {
+    match cadence(ctx, now, session, &mut Basis::default())? {
         Cadence::Answered(line) => Ok(line),
         Cadence::Count(owed) => landed(ctx, now, owed),
     }
@@ -461,13 +495,26 @@ pub fn due(ctx: &Context, now: u64, session: Option<&Session>) -> Result<Option<
 
 /// Every due answer that reads no GitHub: off, no marker, the session's
 /// quiet hours, the morning catch-up, minutes, no issue trigger.
-pub fn cadence(ctx: &Context, now: u64, session: Option<&Session>) -> Result<Cadence> {
+pub fn cadence(
+    ctx: &Context,
+    now: u64,
+    session: Option<&Session>,
+    basis: &mut Basis,
+) -> Result<Cadence> {
     let answered = |line: Option<String>| Ok(Cadence::Answered(line));
+    let project = &ctx.settings.roots.project;
+    basis.inputs = SETTINGS_FILES.map(|name| project.join(name)).into();
+    basis.inputs.extend(ctx.settings.private_env_file.clone());
+    basis.inputs.extend(ctx.settings.user_settings_file());
     let policy = Policy::of(&ctx.settings)?;
     if !policy.enabled {
         return answered(None);
     }
     let session_start = session.map(|s| s.start);
+    basis.inputs.extend(match session {
+        Some(session) => session.fleet.clone(),
+        None => Some(ctx.fleet.clone()),
+    });
     let doc = match session {
         Some(Session { fleet: None, .. }) => Document::new(),
         Some(Session {
@@ -480,6 +527,7 @@ pub fn cadence(ctx: &Context, now: u64, session: Option<&Session>) -> Result<Cad
         None => load_fleet(&ctx.fleet)?,
     };
     let window = window(ctx, &doc, session_start)?;
+    basis.inputs.extend(window.inputs);
     let Some(marker) = (if session_start.is_some() {
         window.owner
     } else {
@@ -488,10 +536,24 @@ pub fn cadence(ctx: &Context, now: u64, session: Option<&Session>) -> Result<Cad
         return answered(None);
     };
     let quiet = policy.quiet_at(now)?;
+    let active = policy.minutes > 0 || policy.issues > 0;
+    let period = policy.minutes.saturating_mul(60);
+    basis.next = [
+        (period > 0).then(|| marker.saturating_add(period)),
+        // From here one landing makes an issue report due.
+        (policy.issues > 0 && !doc.is_empty()).then(|| marker.saturating_add(LOOKBACK + 1)),
+        active
+            .then(|| policy.quiet_edge(now))
+            .transpose()?
+            .flatten(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|at| *at > now)
+    .min();
     if session_start.is_some() && quiet {
         return answered(None);
     }
-    let active = policy.minutes > 0 || policy.issues > 0;
     if session_start.is_none()
         && !quiet
         && active
@@ -504,7 +566,7 @@ pub fn cadence(ctx: &Context, now: u64, session: Option<&Session>) -> Result<Cad
             clock::iso_utc(owner)
         )));
     }
-    if policy.minutes > 0 && now.saturating_sub(marker) >= policy.minutes.saturating_mul(60) {
+    if period > 0 && now.saturating_sub(marker) >= period {
         return answered(Some(format!(
             "report-due reason=minutes since={}",
             clock::iso_utc(marker)

@@ -44,12 +44,14 @@ The loop reads its own home's relay through the sibling Slack command `listen --
 - A failed or unreadable status emits `EVENT relay-unavailable`, which never shows recovery.
 - The mailbox signal can reach a running session while Slack is down.
 
-The loop polls `jarvis-session report-due`, which runs `orch-runtime report due` with the controller's session start as its floor, and appends each distinct `EVENT report-due` to the event log.
+The loop asks `jarvis-session report-due --inputs`, which runs `orch-runtime report due` with the controller's session start as its floor, and appends each distinct `EVENT report-due` to the event log.
 
+- The answer names the files it was read from and the next time the clock alone can change it. The loop asks within 30 seconds of a change to one of those files or to the package files behind the question, and of that time. It also asks once in each five-minute window.
+- An answer that names no files, as an older runtime's does, and a failed question are asked again every 30 seconds.
 - Minute cadence, quiet hours, time zone and paths come from orch's [report settings](../../orch/references/settings.md#reports).
 - The Jarvis reader supplies no fleet state, so `ORCH_REPORT_EVERY_ISSUES` has no effect.
 - A failed report send stays due until an owner notice receipt names the report attachment.
-- Neither the producer nor the handoff stores a due time.
+- No file stores a due time: the loop holds the answer's next time in memory.
 
 The loop adds `EVENT owner-unread` for an owner message that stays unread in the home inbox; the Slack relay pages the owner from it.
 
