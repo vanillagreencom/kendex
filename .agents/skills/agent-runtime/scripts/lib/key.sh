@@ -68,6 +68,124 @@ agent_runtime_cache() {
   printf '%s\n' "${AGENT_RUNTIME_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/kendex/agent-runtime}"
 }
 
+# Kendex confinement protects this cache from workers, and unconfined same-user processes are trusted.
+agent_runtime_cached_key() { # ABSOLUTE_RUNTIME_DIR (called in a command substitution)
+  local runtime="$1" base="${XDG_CACHE_HOME:-}" leaf memo
+  if [ -z "$base" ] && [ -d "${HOME:-}" ]; then base="$HOME/.cache"; fi
+  if [ -n "$base" ] && [[ $runtime == /* ]]; then
+    [[ $base == /* ]] || base="$PWD/$base"
+    leaf="${base%/}/kendex/source-keys"
+    if [ ! -L "$leaf" ] &&
+      { [ -d "$leaf" ] || (umask 077; mkdir -p -- "$leaf" 2>/dev/null); } &&
+      CDPATH= cd -P -- "$leaf" 2>/dev/null &&
+      [[ . -ef "$leaf" && ! -L $leaf && -O . && -w . ]]; then
+      memo=".$runtime/.key"
+      if [ -f "$memo" ] && [ -O "$memo" ] && [ ! -L "$memo" ] &&
+        agent_runtime_read_memo "$runtime" "$memo" 2>/dev/null 3<"$memo"; then
+        return
+      fi
+      if agent_runtime_remember_key "$runtime" "$memo" 2>/dev/null; then return; fi
+    fi
+  fi
+  agent_runtime_key "$runtime"
+}
+
+agent_runtime_key_stat() {
+  # Both formats print integer seconds and all nine nanosecond digits.
+  case "$OSTYPE" in
+    linux*) LC_ALL=C stat -L -c '%u %f %d:%i %s %.9Z %n' -- "$@" ;;
+    darwin*) LC_ALL=C stat -L -f '%u %Xp %d:%i %z %.9Fc %N' -- "$@" ;;
+    *) return 1 ;;
+  esac
+}
+
+agent_runtime_memo_private_dir() { # STAT_LINE
+  local owner mode
+  IFS=' ' read -r owner mode _ <<<"$1" || return 1
+  [[ $owner == "$EUID" && $mode == 4[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] ]] && (( (16#$mode & 022) == 0 ))
+}
+
+agent_runtime_read_memo() { # RUNTIME_DIR MEMO (open on descriptor 3)
+  local record record_size origin key copy names offset expected stats owner mode identity size
+  local held_owner held_mode held_identity LC_ALL=C IFS=$'\n' restore_glob=false
+  local held_path=/dev/fd/3 held_stat
+  local -a lines paths
+  record="$(</dev/fd/3)" || return 1
+  record_size=$((${#record} + 1))
+  [[ $- == *f* ]] || restore_glob=true
+  set -f
+  # shellcheck disable=SC2206 # split record lines without globbing
+  lines=($record)
+  origin="${lines[0]:-}" key="${lines[1]:-}" copy="${lines[2]:-}" names="${lines[3]:-}"
+  IFS=$'\t'
+  # shellcheck disable=SC2206 # split paths at tabs without globbing
+  paths=($names)
+  if "$restore_glob"; then set +f; fi
+  [[ $origin == "$1" && ${#key} == 64 && $key != *[!0-9a-f]* &&
+    $copy == "${key:0:32} ${key:32}" && $names == "/"* && ${record: -4} == $'\n'end ]] || return 1
+  # Byte offsets isolate the short trust rows from the larger source inventory.
+  offset=$((${#origin} + ${#key} + ${#copy} + ${#names} + 4))
+  expected="${record:offset:${#record}-offset-3}"
+  [[ $OSTYPE != darwin* ]] || held_path=
+  stats="$(agent_runtime_key_stat "${paths[@]}" "$2" ${held_path:+"$held_path"} .)" || return 1
+  [[ ${stats:0:${#expected}} == "$expected" ]] || return 1
+  stats="${stats:${#expected}}"
+  IFS=' ' read -r owner mode identity size _ <<<"${stats%%$'\n'*}" || return 1
+  stats="${stats#*$'\n'}"
+  if [ -z "$held_path" ]; then
+    # Darwin's /dev/fd path reports a different device from the open file.
+    held_stat="$(agent_runtime_key_stat <&3)" || return 1
+    stats="$held_stat"$'\n'"$stats"
+  fi
+  IFS=' ' read -r held_owner held_mode held_identity _ <<<"${stats%%$'\n'*}" || return 1
+  stats="${stats#*$'\n'}"
+  [[ $owner == "$EUID" && $held_owner == "$owner" && $held_identity == "$identity" && $size == "$record_size" &&
+    $mode == 8[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] && $held_mode == 8??? ]] && (( (16#$mode & 022) == 0 )) || return 1
+  [ ! -L "$2" ] && agent_runtime_memo_private_dir "$stats" || return 1
+  printf '%s\n' "$key"
+}
+
+agent_runtime_key_snapshot() { # CRATE SCRATCH
+  local dir="$1" scratch="$2" found rel snapshot repeated changed
+  local -a inputs=("$dir" "$dir/Cargo.toml" "$dir/Cargo.lock")
+  [[ $dir != *[$'\t\n']* ]] || return 1
+  found="$(cd -- "$dir" && find src -print)" || return 1
+  while IFS= read -r rel; do
+    [[ $rel == src* && $rel != *$'\t'* ]] || return 1
+    inputs+=("$dir/$rel")
+  done <<<"$found"
+  snapshot="$(agent_runtime_key_stat "${inputs[@]}")" || return 1
+  # Catch entries added between the first directory listing and its stat.
+  repeated="$(cd -- "$dir" && find src -print)" && [[ $found == "$repeated" ]] || return 1
+  # Fall back when stat or the filesystem cannot prove fractional ctime.
+  while IFS=' ' read -r _ _ _ _ changed _; do
+    [[ $changed =~ ^-?[0-9]+\.[0-9]{9}$ && $changed != *.000000000 ]] || return 1
+  done <<<"$snapshot"
+  printf '%s\t' "${inputs[@]}" >>"$scratch/paths" && printf '%s\n' "$snapshot" >>"$scratch/stats"
+}
+
+agent_runtime_remember_key() ( # RUNTIME_DIR MEMO
+  local runtime="$1" memo="$2" directory="${2%/*}" scratch key stats paths_line
+  local -a paths
+  [[ $runtime != *[$'\t\n']* && ! -L $memo ]] || return 1
+  stats="$(agent_runtime_key_stat .)" && agent_runtime_memo_private_dir "$stats" || return 1
+  umask 077
+  mkdir -p -- "$directory" || return 1
+  scratch="$(mktemp -d -- "$directory/.stage.XXXXXXXX")" || return 1
+  trap 'rm -f -- "${scratch:?}/paths" "$scratch/stats" "$scratch/key"; rmdir -- "$scratch"' EXIT
+  key="$(agent_runtime_key "$runtime" "$scratch")" || return 1
+  if paths_line="$(<"$scratch/paths")" && IFS=$'\t' read -r -a paths <<<"$paths_line" &&
+    stats="$(agent_runtime_key_stat "${paths[@]}")" && [[ $stats == "$(<"$scratch/stats")" ]]; then
+    # Splitting the repeated key catches a damaged key without a digest. The
+    # final line makes a truncated record a miss even at a line boundary.
+    if [ ! -L "$memo" ] && [ ! -d "$memo" ] &&
+      printf '%s\n' "$runtime" "$key" "${key:0:32} ${key:32}" "$paths_line" "$stats" end >"$scratch/key"; then
+      mv -f -- "$scratch/key" "$memo" || :
+    fi
+  fi
+  printf '%s\n' "$key"
+)
+
 # The staged file has the binary's basename and lives on the same filesystem.
 # Link into its parent so a directory at the key path cannot become the
 # destination directory. A competing placement keeps its inode.
@@ -393,14 +511,19 @@ agent_runtime_path_dependencies() { # RUNTIME_DIR
   ' "$1/Cargo.toml"
 }
 
-# agent_runtime_manifest RUNTIME_DIR PREFIX prints the manifest lines of
+# agent_runtime_manifest RUNTIME_DIR PREFIX [INVENTORY] prints the manifest lines of
 # RUNTIME_DIR and its path dependencies, each path under PREFIX.
-agent_runtime_manifest() { # RUNTIME_DIR PREFIX
-  local dir="$1" prefix="$2" rel paths digests row deps dep
+agent_runtime_manifest() { # RUNTIME_DIR PREFIX [INVENTORY]
+  local dir="$1" prefix="$2" inventory="${3:-}" rel paths digests row deps dep
   local -a inputs
   [ -f "$dir/Cargo.toml" ] && [ -f "$dir/Cargo.lock" ] && [ -d "$dir/src" ] ||
     refuse inputs-missing "runtime=$dir"
   [ -r "$dir/Cargo.toml" ] || refuse manifest-unreadable "path=$dir/Cargo.toml"
+  # Record each crate before the full manifest reads its inputs. Incomplete
+  # inventory leaves the caller to use a full key without a memo.
+  if [ -n "$inventory" ]; then
+    agent_runtime_key_snapshot "$dir" "$inventory" || return 1
+  fi
   # One stable order whatever the filesystem returns: byte order of the
   # relative paths. Source paths are the package's own and hold no newline
   # and no backslash, so each digest line is the hex, two spaces and the path.
@@ -427,16 +550,16 @@ EOF
   deps="$(agent_runtime_path_dependencies "$dir")" || refuse manifest-unreadable "path=$dir/Cargo.toml"
   while IFS= read -r dep; do
     [ -n "$dep" ] || continue
-    agent_runtime_manifest "$dir/$dep" "$prefix$dep/"
+    agent_runtime_manifest "$dir/$dep" "$prefix$dep/" "$inventory" || return "$?"
   done <<EOF
 $deps
 EOF
 }
 
-agent_runtime_key() { # RUNTIME_DIR
+agent_runtime_key() { # RUNTIME_DIR [INVENTORY]
   local manifest key
   agent_runtime_digest </dev/null >/dev/null 2>&1 || refuse digest-tool-missing "wanted=sha256sum|shasum"
-  manifest="$(agent_runtime_manifest "$1" "")" || exit 1
+  manifest="$(agent_runtime_manifest "$1" "" "${2:-}")" || exit 1
   key="$(printf '%s\n' "$manifest" | agent_runtime_digest)" || refuse digest-failed "runtime=$1"
   [ "${#key}" -eq 64 ] || refuse digest-failed "runtime=$1 got=$key"
   printf '%s\n' "$key"

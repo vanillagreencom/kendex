@@ -37,7 +37,7 @@ refuse() { # KEY FIELD=VALUE...
 
 runtime="$(cd -- "$here/../runtime" 2>/dev/null && pwd -P)" || refuse runtime-missing "runtime=$here/../runtime"
 cache="$(agent_runtime_cache)"
-key="$(agent_runtime_key "$runtime")"
+key="$(agent_runtime_cached_key "$runtime")"
 binary="$cache/bin/agent-runtime-$key"
 if [ ! -x "$binary" ] && [ "$#" -eq 4 ] && [ "$1" = controller ] && [ "$2" = status ] && [ "$3" = --record ]; then
   if reader="$(agent_runtime_prepare_read "$binary" "$here/setup" "$runtime" agent-runtime)"; then

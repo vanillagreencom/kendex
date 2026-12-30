@@ -66,7 +66,7 @@ fi
 
 runtime="$(cd -- "$here/../runtime" 2>/dev/null && pwd -P)" || refuse runtime-missing "runtime=$here/../runtime"
 cache="$(agent_runtime_cache)"
-key="$(agent_runtime_key "$runtime")"
+key="$(agent_runtime_cached_key "$runtime")"
 binary="$cache/bin/orch-runtime-$key"
 # The binary accepts this origin only at the PID this exec preserves.
 run_binary() {
