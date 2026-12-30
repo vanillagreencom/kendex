@@ -74,6 +74,10 @@ elif verb == "cat":
         sys.stdout.write(path.read_text())
     else:
         sys.exit(2)
+elif verb == "append":
+    path = pathlib.Path(args[2])
+    with path.open("a") as stream:
+        stream.write(sys.stdin.read())
 elif verb == "send":
     item = args[1]
     line = pathlib.Path(args[3]).read_text().strip()

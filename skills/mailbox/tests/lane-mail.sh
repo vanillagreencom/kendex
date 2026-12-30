@@ -2350,10 +2350,17 @@ while IFS='|' read -r name id at item verb pane origin copy count place; do
   render="$LANE/${place:-.agents/skills}/mailbox"
   program="$render/scripts/lane-mail"
   case "$copy" in
-    older)
+    older | mixed)
+      older="$program"
+      if [ "$copy" = mixed ]; then
+        older="$LANE/.github/skills/mailbox/scripts/lane-mail"
+        mkdir -p "${older%/*}"
+      else
+        program="$LANE_MAIL"
+      fi
       # Stand-in for the checkout's older executable, which sets no label.
-      printf '#!/usr/bin/env bash\nexit 0\n' >"$program"
-      program="$LANE_MAIL" ;;
+      printf '#!/usr/bin/env bash\nexit 0\n' >"$older"
+      chmod +x "$older" ;;
     linked)
       ln -s lane-mail "$render/scripts/linked-mail"
       ln -s "$render/scripts" "$LABEL_LOG/scripts"
@@ -2363,11 +2370,12 @@ while IFS='|' read -r name id at item verb pane origin copy count place; do
       rm -- "$program"
       ln -s "$LANE_MAIL" "$program"
       [ -L "$program" ] ;;
-    native)
+    native | outside)
       native="$LANE/.github/skills/mailbox"
       mkdir -p "$native"
       cp -R "$REPO_ROOT/.agents/skills/mailbox/." "$native"
-      program="$native/scripts/lane-mail" ;;
+      program="$native/scripts/lane-mail"
+      [ "$copy" != outside ] || program="$LANE_MAIL" ;;
     source)
       mkdir -p "$LANE/skills"
       cp -R "$REPO_ROOT/skills/mailbox" "$LANE/skills/mailbox"
@@ -2399,6 +2407,8 @@ no-origin|t7|$LABEL_SOCKET|KEN-1|notice||none
 other-origin|t7|$LABEL_SOCKET|KEN-1|notice||$TMP_ROOT/label-first-inbox
 outside-copy|t7|$LABEL_SOCKET|KEN-1|inbox|||older
 outside-copy|t7|$LABEL_SOCKET|KEN-1|notice|||older
+outside-current|t7|$LABEL_SOCKET|KEN-1|notice|||outside|1
+mixed-copies|t7|$LABEL_SOCKET|KEN-1|notice|||mixed
 own-render|t7|$LABEL_SOCKET|KEN-1|inbox|||rendered|0
 own-render|t7|$LABEL_SOCKET|KEN-1|notice|||rendered|1
 own-link|t7|$LABEL_SOCKET|KEN-1|inbox|||linked|0
@@ -2408,7 +2418,7 @@ own-source|t7|$LABEL_SOCKET|KEN-1|notice|||source|1
 outside-native|t7|$LABEL_SOCKET|KEN-1|peek|||older||.claude/skills
 own-native|t7|$LABEL_SOCKET|KEN-1|inbox|||native|0
 own-native|t7|$LABEL_SOCKET|KEN-1|notice|||native|1
-native-link-outside|t7|$LABEL_SOCKET|KEN-1|inbox|||escape||.claude/skills
+native-link-outside|t7|$LABEL_SOCKET|KEN-1|inbox|||escape|0|.claude/skills
 user-install|t7|$LABEL_SOCKET|KEN-1|inbox|||user|0|none
 user-install|t7|$LABEL_SOCKET|KEN-1|notice|||user|1|none
 ROWS

@@ -985,3 +985,110 @@ fn a_failed_publication_reply_keeps_its_quiet_mailbox_due() {
         assert_eq!(world.snapshot_calls(), initial_snapshots + pass);
     }
 }
+
+#[test]
+fn a_publication_omitted_from_every_report_passes_the_push_guard_at_the_full_read() {
+    if !isolated_row(
+        "changes::a_publication_omitted_from_every_report_passes_the_push_guard_at_the_full_read",
+    ) {
+        return;
+    }
+    use std::process::Stdio;
+
+    let mut world = Comparison::new(true, &[ITEM]);
+    let root = &world.world.root;
+    let checkout = root.join("worker");
+    let git_dir = root.join(".git");
+    let origin = "https://github.com/o/r.git";
+    super::registered_worktree(root, &checkout, Some(origin));
+    let head = super::program("git")
+        .current_dir(&checkout)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(head.status.success(), "{}", super::stderr(&head));
+    let head = String::from_utf8(head.stdout).unwrap();
+    let head = head.trim();
+    let fleet_path = &world.world.paths.state;
+    let mut fleet: Value = serde_json::from_slice(&fs::read(fleet_path).unwrap()).unwrap();
+    fleet["lanes"][0]["repo"] = json!("o/r");
+    fleet["lanes"][0]["mail_root"] = json!(checkout);
+    fs::write(fleet_path, fleet.to_string()).unwrap();
+    fs::create_dir_all(git_dir.join("lane-launch")).unwrap();
+    fs::write(git_dir.join("lane-launch/ken-1.json"), "{}").unwrap();
+    fs::create_dir_all(git_dir.join("lane-mail")).unwrap();
+    fs::write(
+        git_dir.join("lane-mail/ken-1"),
+        format!("{}\n", checkout.display()),
+    )
+    .unwrap();
+
+    world.world.settings.lane_mail_cli = super::lane_mail().to_path_buf();
+    world.mail = world.world.duty();
+    let ready = root.join("publication-asked");
+    let mail = world.world.script(
+        "publisher-mail",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = ask ]; then '{}' \"$@\" && touch '{}'\nelse exec '{}' \"$@\"\nfi\n",
+            super::lane_mail().display(), ready.display(), super::lane_mail().display(),
+        ),
+    );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    world.clock.pass(secs(now - world.clock.wall_secs() - 40));
+    let pass = |world: &mut Comparison| {
+        world.report("a:0", true, &[]);
+        world.write_report();
+        let baseline = world.world.baseline();
+        let produced = world.turn(&baseline);
+        assert!(produced.failed.is_none(), "{produced:?}");
+        world.commit(Duty::Mail, produced, baseline);
+        world.started = true;
+    };
+    for elapsed in [0, 20, 40] {
+        if elapsed != 0 {
+            world.clock.pass(secs(19));
+            world.report("a:0", true, &[]);
+            world.prefetch();
+        }
+        pass(&mut world);
+    }
+
+    let request = json!({
+        "op":"record-push", "mode":"check-shared", "worktree":checkout,
+        "send":{"head":head,"ref":"refs/heads/lane","repositories":[origin],
+                "destination":"origin","transport":{"kind":"branch"}},
+    });
+    let mut publisher = super::Owned(
+        super::isolated()
+            .current_dir(&checkout)
+            .env("LANE_MAIL_CLI", mail)
+            .env("ORCH_WATCH_MAIL_INTERVAL", "20")
+            .args(["op", "--item", ITEM, "--request-json", &request.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    super::await_hold(&mut publisher.0, &ready, "publication ask");
+    let snapshots = world.snapshot_calls();
+    for elapsed in (60..=300).step_by(20) {
+        world.clock.pass(secs(19));
+        world.report("a:0", true, &[]);
+        world.prefetch();
+        pass(&mut world);
+        assert_eq!(
+            world.snapshot_calls(),
+            snapshots + usize::from(elapsed == 300),
+            "at {elapsed}s"
+        );
+    }
+    let mut response = String::new();
+    std::io::Read::read_to_string(publisher.0.stdout.as_mut().unwrap(), &mut response).unwrap();
+    let result: Value =
+        serde_json::from_str(&response).unwrap_or_else(|e| panic!("{e}: {response}"));
+    assert!(publisher.0.wait().unwrap().success(), "{result}");
+    assert_eq!(result["result"]["head"], head, "{result}");
+}
