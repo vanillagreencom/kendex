@@ -20227,6 +20227,15 @@ fn a_read_only_vgs_worker_can_check_its_repository_and_named_tool_paths() {
         &path_bin.join("fixture-path-tool"),
         "#!/bin/sh\necho path-tool\n",
     );
+    let linked_tools = home.join("linked-tools");
+    let linked_tools_bin = home.join("linked-tools-bin");
+    std::fs::create_dir(&linked_tools_bin).unwrap();
+    std::os::unix::fs::symlink("linked-tools-middle", &linked_tools).unwrap();
+    std::os::unix::fs::symlink("linked-tools-bin", home.join("linked-tools-middle")).unwrap();
+    for name in ["fixture-linked-tool-one", "fixture-linked-tool-two"] {
+        std::os::unix::fs::symlink("../path-bin/fixture-path-tool", linked_tools_bin.join(name))
+            .unwrap();
+    }
     write_executable(
         &path_bin.join("fixture-hook"),
         "#!/bin/sh\njq -e '.hook_event_name == \"SessionStart\"' >/dev/null && echo hook-ran\n",
@@ -20258,6 +20267,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabili
     let path = tool_path(&[
         world.runner.tools.as_deref().unwrap(),
         &path_bin,
+        &linked_tools,
         &home,
         &account_parent,
         &account,
@@ -20378,6 +20388,8 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabili
             test ! -S "$XDG_RUNTIME_DIR/bus" && test ! -S "$XDG_RUNTIME_DIR/wayland-1"
         then echo vgs=passed; else echo vgs=failed; fi
         if test "$(fixture-path-tool)" = path-tool &&
+            test "$(fixture-linked-tool-one)" = path-tool &&
+            test "$(fixture-linked-tool-two)" = path-tool &&
             test "$(printf '%s\n' '{{"hook_event_name":"SessionStart"}}' | fixture-hook)" = hook-ran &&
             printf '%s\n' '{{"jsonrpc":"2.0","id":1,"method":"initialize"}}' | fixture-tool-server | jq -e '.result.serverInfo.name == "fixture"' >/dev/null &&
             test "$(fixture-external-tool)" = external-tool &&

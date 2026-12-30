@@ -2440,37 +2440,45 @@ impl LocalView {
     }
 
     fn links(&mut self, physical: &Path, name: &Path) -> Result<()> {
-        if physical != name {
-            // Recreate the first differing component. This preserves paths
-            // such as ~/.cargo/bin/cargo when ~/.cargo itself is a link.
-            for prefix in name.ancestors().collect::<Vec<_>>().into_iter().rev() {
-                if let Ok(target) = std::fs::read_link(prefix) {
-                    if self.links.insert(prefix.to_path_buf()) {
-                        self.words.extend([
-                            plain("--symlink"),
-                            path_word(&target)?,
-                            path_word(prefix)?,
-                        ]);
-                        let mut spelled = PathBuf::from("/");
-                        let expanded = prefix
-                            .parent()
-                            .unwrap()
-                            .join(target)
-                            .join(name.strip_prefix(prefix).unwrap());
-                        for part in expanded.components() {
-                            match part {
-                                std::path::Component::ParentDir => {
-                                    spelled.pop();
-                                }
-                                std::path::Component::Normal(name) => spelled.push(name),
-                                _ => {}
-                            }
-                        }
-                        self.links(physical, &spelled)?;
+        let mut spelled = std::borrow::Cow::Borrowed(name);
+        let mut followed = std::collections::BTreeSet::new();
+        // Normalizing a link target can revisit a spelling the host resolved.
+        while physical != spelled.as_ref() && followed.insert(spelled.to_path_buf()) {
+            // The same folder link can lead to a different executable alias
+            // for each name, even if the folder link was already emitted.
+            let Some((prefix, target)) = spelled
+                .ancestors()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .find_map(|prefix| {
+                    std::fs::read_link(prefix)
+                        .ok()
+                        .map(|target| (prefix, target))
+                })
+            else {
+                break;
+            };
+            if self.links.insert(prefix.to_path_buf()) {
+                self.words
+                    .extend([plain("--symlink"), path_word(&target)?, path_word(prefix)?]);
+            }
+            let expanded = prefix
+                .parent()
+                .unwrap()
+                .join(target)
+                .join(spelled.strip_prefix(prefix).unwrap());
+            let mut next = PathBuf::from("/");
+            for part in expanded.components() {
+                match part {
+                    std::path::Component::ParentDir => {
+                        next.pop();
                     }
-                    break;
+                    std::path::Component::Normal(name) => next.push(name),
+                    _ => {}
                 }
             }
+            spelled = std::borrow::Cow::Owned(next);
         }
         Ok(())
     }
