@@ -60,8 +60,10 @@ markdown="Markdown (shape + references)"
 # Each row runs the real tools/ci-job-set once, so the rows run beside each
 # other.
 row_spawn row "each check answered by its lane or shard, CI by the others" \
-  "within $orch_rest${nl}outside $ui${nl}outside $oversee${nl}within $bot${nl}within $macos${nl}within $mac_rest${nl}outside $mac_mail${nl}within CI${nl}exit=0" \
+  "within $orch_rest${nl}outside $ui${nl}outside $oversee${nl}within $bot${nl}outside $macos${nl}within $mac_rest${nl}outside $mac_mail${nl}within CI${nl}exit=0" \
   micro "$suite_change" "$orch_rest$nl$ui$nl$oversee$nl$bot$nl$macos$nl$mac_rest$nl$mac_mail$nl$unmapped${nl}CI"
+row_spawn row "a crate source change selects its macOS Cargo check" \
+  "within $macos${nl}exit=0" micro crates/core/src/lib.rs "$macos"
 row_spawn row "Cargo check names follow their crate in the selected Linux matrix" \
   "within Cargo kendex-core (Linux)${nl}outside Cargo kendex-app (Linux)${nl}exit=0" \
   small "skills/orch/SKILL.md$nl.agents/skills/orch/SKILL.md" "Cargo kendex-core (Linux)${nl}Cargo kendex-app (Linux)"
