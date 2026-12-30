@@ -68,15 +68,24 @@ agent_runtime_cache() {
   printf '%s\n' "${AGENT_RUNTIME_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/kendex/agent-runtime}"
 }
 
-agent_runtime_cached_key() { # RUNTIME_DIR CACHE
-  local runtime="$1" cache memo
-  if [ -d "$2/bin" ] && cache="$(cd -- "$2" && pwd -P)"; then
-    memo="${cache%/}/source-keys-v2$runtime/.key"
-    if [ -f "$memo" ] && [ -O "$memo" ] && [ ! -L "$memo" ] &&
-      agent_runtime_read_memo "$runtime" "$cache" "$memo" 2>/dev/null 3<"$memo"; then
-      return
+# Kendex confinement protects this cache from workers, and unconfined same-user processes are trusted.
+agent_runtime_cached_key() { # ABSOLUTE_RUNTIME_DIR (called in a command substitution)
+  local runtime="$1" base="${XDG_CACHE_HOME:-}" leaf memo
+  if [ -z "$base" ] && [ -d "${HOME:-}" ]; then base="$HOME/.cache"; fi
+  if [ -n "$base" ] && [[ $runtime == /* ]]; then
+    [[ $base == /* ]] || base="$PWD/$base"
+    leaf="${base%/}/kendex/source-keys"
+    if [ ! -L "$leaf" ] &&
+      { [ -d "$leaf" ] || (umask 077; mkdir -p -- "$leaf" 2>/dev/null); } &&
+      CDPATH= cd -P -- "$leaf" 2>/dev/null &&
+      [[ . -ef "$leaf" && ! -L $leaf && -O . && -w . ]]; then
+      memo=".$runtime/.key"
+      if [ -f "$memo" ] && [ -O "$memo" ] && [ ! -L "$memo" ] &&
+        agent_runtime_read_memo "$runtime" "$memo" 2>/dev/null 3<"$memo"; then
+        return
+      fi
+      if agent_runtime_remember_key "$runtime" "$memo" 2>/dev/null; then return; fi
     fi
-    if agent_runtime_remember_key "$runtime" "$cache" "$memo" 2>/dev/null; then return; fi
   fi
   agent_runtime_key "$runtime"
 }
@@ -90,35 +99,16 @@ agent_runtime_key_stat() {
   esac
 }
 
-# Fill the caller's parent array in stat argument order.
-agent_runtime_memo_parents() { # DIRECTORY
-  local parent="$1"
-  parents=()
-  while [ -n "$parent" ] && [ "$parent" != / ]; do
-    parents+=("$parent")
-    parent="${parent%/*}"
-  done
-  parents+=(/)
+agent_runtime_memo_private_dir() { # STAT_LINE
+  local owner mode
+  IFS=' ' read -r owner mode _ <<<"$1" || return 1
+  [[ $owner == "$EUID" && $mode == 4[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] ]] && (( (16#$mode & 022) == 0 ))
 }
 
-agent_runtime_memo_trust_dirs() { # CACHE
-  local directory owner mode
-  for directory in "${parents[@]}"; do
-    [ ! -L "$directory" ] || return 1
-    IFS=' ' read -r owner mode _ <<<"${stats%%$'\n'*}" || return 1
-    stats="${stats#*$'\n'}"
-    [[ $owner == "$EUID" || $owner == 0 ]] && [[ $mode == 4[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] ]] || return 1
-    if (( (16#$mode & 022) != 0 )); then
-      # A sticky system ancestor such as /tmp cannot replace our directory.
-      [[ $directory != "$1" && $directory != "${1%/}/"* ]] && (( (16#$mode & 01000) != 0 )) || return 1
-    fi
-  done
-}
-
-agent_runtime_read_memo() { # RUNTIME_DIR CACHE MEMO (open on descriptor 3)
+agent_runtime_read_memo() { # RUNTIME_DIR MEMO (open on descriptor 3)
   local record record_size origin key copy names offset expected stats owner mode identity size
   local held_owner held_mode held_identity LC_ALL=C IFS=$'\n' restore_glob=false
-  local -a lines parents paths
+  local -a lines paths
   record="$(</dev/fd/3)" || return 1
   record_size=$((${#record} + 1))
   [[ $- == *f* ]] || restore_glob=true
@@ -135,8 +125,7 @@ agent_runtime_read_memo() { # RUNTIME_DIR CACHE MEMO (open on descriptor 3)
   # Byte offsets isolate the short trust rows from the larger source inventory.
   offset=$((${#origin} + ${#key} + ${#copy} + ${#names} + 4))
   expected="${record:offset:${#record}-offset-3}"
-  agent_runtime_memo_parents "${3%/*}"
-  stats="$(agent_runtime_key_stat "${paths[@]}" "$3" /dev/fd/3 "${parents[@]}")" || return 1
+  stats="$(agent_runtime_key_stat "${paths[@]}" "$2" /dev/fd/3 .)" || return 1
   [[ ${stats:0:${#expected}} == "$expected" ]] || return 1
   stats="${stats:${#expected}}"
   IFS=' ' read -r owner mode identity size _ <<<"${stats%%$'\n'*}" || return 1
@@ -146,7 +135,7 @@ agent_runtime_read_memo() { # RUNTIME_DIR CACHE MEMO (open on descriptor 3)
   # Darwin masks write bits on /dev/fd, so match its inode to the named file's mode.
   [[ $owner == "$EUID" && $held_owner == "$owner" && $held_identity == "$identity" && $size == "$record_size" &&
     $mode == 8[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] && $held_mode == 8??? ]] && (( (16#$mode & 022) == 0 )) || return 1
-  agent_runtime_memo_trust_dirs "$2" || return 1
+  [ ! -L "$2" ] && agent_runtime_memo_private_dir "$stats" || return 1
   printf '%s\n' "$key"
 }
 
@@ -169,18 +158,13 @@ agent_runtime_key_snapshot() { # CRATE SCRATCH
   printf '%s\t' "${inputs[@]}" >>"$scratch/paths" && printf '%s\n' "$snapshot" >>"$scratch/stats"
 }
 
-agent_runtime_remember_key() ( # RUNTIME_DIR CACHE MEMO
-  local runtime="$1" cache="$2" memo="$3" directory="${3%/*}" existing scratch key stats paths_line
-  local -a parents paths
-  [[ $runtime != *[$'\t\n']* && $cache != *$'\n'* ]] || return 1
-  existing="$directory"
-  while [ -n "$existing" ] && [ ! -e "$existing" ] && [ ! -L "$existing" ]; do existing="${existing%/*}"; done
-  agent_runtime_memo_parents "${existing:-/}"
-  stats="$(agent_runtime_key_stat "${parents[@]}")" && agent_runtime_memo_trust_dirs "$cache" || return 1
+agent_runtime_remember_key() ( # RUNTIME_DIR MEMO
+  local runtime="$1" memo="$2" directory="${2%/*}" scratch key stats paths_line
+  local -a paths
+  [[ $runtime != *[$'\t\n']* && ! -L $memo ]] || return 1
+  stats="$(agent_runtime_key_stat .)" && agent_runtime_memo_private_dir "$stats" || return 1
   umask 077
   mkdir -p -- "$directory" || return 1
-  agent_runtime_memo_parents "$directory"
-  stats="$(agent_runtime_key_stat "${parents[@]}")" && agent_runtime_memo_trust_dirs "$cache" || return 1
   scratch="$(mktemp -d -- "$directory/.stage.XXXXXXXX")" || return 1
   trap 'rm -f -- "${scratch:?}/paths" "$scratch/stats" "$scratch/key"; rmdir -- "$scratch"' EXIT
   key="$(agent_runtime_key "$runtime" "$scratch")" || return 1
@@ -195,7 +179,6 @@ agent_runtime_remember_key() ( # RUNTIME_DIR CACHE MEMO
   fi
   printf '%s\n' "$key"
 )
-
 
 # The staged file has the binary's basename and lives on the same filesystem.
 # Link into its parent so a directory at the key path cannot become the

@@ -24,7 +24,10 @@ from threading import Barrier
 catalog = Path(sys.argv[1]).resolve()
 source = Path(os.environ.get("RUNTIME_KEY_UNDER_TEST", catalog))
 rows = ("unchanged", "built", "changed", "same-size-mtime", "added", "deleted", "moved",
-        "replaced", "lost", "damaged", "truncated", "foreign", "writable", "simultaneous")
+        "replaced", "lost", "damaged", "truncated", "foreign", "writable", "simultaneous",
+        "readonly-program-cache", "group-writable-parents", "symlink-memo",
+        "readonly-memo-cache", "inaccessible-memo-cache", "unsafe-memo-folder",
+        "unsafe-folder-with-memo", "no-home")
 selected = sys.argv[2:] or rows
 assert set(selected) <= set(rows), selected
 env = os.environ.copy()
@@ -66,7 +69,12 @@ with tempfile.TemporaryDirectory(prefix="runtime-key-") as scratch:
 
     failures = []
     for row in selected:
+        if os.geteuid() == 0 and row in ("readonly-program-cache", "readonly-memo-cache",
+                                         "inaccessible-memo-cache"):
+            print(f"skip: cached runtime key {row}: needs an unprivileged caller", flush=True)
+            continue
         setup_original = None
+        restore_permissions = []
         try:
             package = "agent-runtime" if row in ("unchanged", "built") else "orch"
             name = package if package == "agent-runtime" else "orch-runtime"
@@ -79,7 +87,14 @@ with tempfile.TemporaryDirectory(prefix="runtime-key-") as scratch:
                 binaries.mkdir(parents=True)
             trace = cache.parent / "digest"
             stat_trace = cache.parent / "stat"
+            home = cache.parent / "home"
+            xdg = home / ".cache"
+            memo_root = xdg / "kendex" / "source-keys"
+            home.mkdir()
             probe_env = dict(env, PATH=str(tools), AGENT_RUNTIME_CACHE=str(cache),
+                             HOME=str(home), XDG_CACHE_HOME=str(xdg),
+                             XDG_CONFIG_HOME=str(home / ".config"), XDG_DATA_HOME=str(home / ".data"),
+                             XDG_STATE_HOME=str(home / ".state"),
                              DIGEST_TRACE=str(trace), STAT_TRACE=str(stat_trace))
 
             def place(value, folder=binaries):
@@ -103,7 +118,26 @@ with tempfile.TemporaryDirectory(prefix="runtime-key-") as scratch:
                 (tools / "cargo").symlink_to(shutil.which("false"))
             else:
                 place(old_key)
-            if row != "simultaneous":
+            if row == "readonly-program-cache":
+                for directory in (cache, binaries):
+                    restore_permissions.append(directory)
+                    directory.chmod(0o555)
+                    assert not os.access(directory, os.W_OK), "fixture program cache is writable"
+            elif row == "group-writable-parents":
+                memo_root.parent.mkdir(parents=True)
+                for directory in (cache.parent, home, xdg, memo_root.parent):
+                    directory.chmod(0o775)
+            elif row == "inaccessible-memo-cache":
+                xdg.mkdir(mode=0o000)
+                restore_permissions.append(xdg)
+                assert not os.access(xdg, os.X_OK), "fixture user cache is searchable"
+            elif row == "unsafe-memo-folder":
+                memo_root.mkdir(parents=True, mode=0o775)
+                memo_root.chmod(0o775)
+            elif row == "no-home":
+                probe_env.pop("HOME")
+                probe_env.pop("XDG_CACHE_HOME")
+            if row not in ("simultaneous", "inaccessible-memo-cache", "unsafe-memo-folder", "no-home"):
                 assert start() == old_key, "cold start chose the wrong key"
                 assert trace.stat().st_size, "cold start did not compute the full key"
                 trace.unlink()
@@ -130,12 +164,15 @@ with tempfile.TemporaryDirectory(prefix="runtime-key-") as scratch:
                 os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
                 assert replacement.stat().st_ino != before.st_ino
                 replacement.replace(source_file)
-            elif row in ("lost", "damaged", "truncated", "foreign", "writable"):
-                memos = cache / "source-keys-v2"
+            elif row in ("lost", "damaged", "truncated", "foreign", "writable",
+                         "symlink-memo", "readonly-memo-cache", "unsafe-folder-with-memo"):
+                memos = memo_root
                 # Keep the source tree stable to distinguish an invalid memo
                 # from an ordinary source change. Recover the damaged key
                 # even when the new bytes are themselves valid hex digits.
-                memo, = memos.rglob(".key")
+                records = list(memos.rglob(".key"))
+                assert len(records) == 1, "no single memo in the private source-keys folder"
+                memo, = records
                 if row == "lost":
                     memo.unlink()
                 elif row == "damaged":
@@ -161,10 +198,23 @@ with tempfile.TemporaryDirectory(prefix="runtime-key-") as scratch:
                     foreign_memo, = (entry for entry in memos.rglob(".key") if entry != memo)
                     shutil.copyfile(foreign_memo, memo)
                     trace.unlink()
-                else:
+                elif row == "writable":
                     memo.chmod(0o666)
+                elif row == "symlink-memo":
+                    saved = memo.with_name(".saved")
+                    memo.rename(saved)
+                    memo.symlink_to(saved.name)
+                elif row == "readonly-memo-cache":
+                    memo_root.chmod(0o555)
+                    restore_permissions.append(memo_root)
+                    before = memo.stat()
+                    assert not os.access(memo_root, os.W_OK), "fixture memo cache is writable"
+                else:
+                    memo_root.chmod(0o775)
+                    before = memo.stat()
 
             expected = key(runtime)
+            program_entries = set(cache.rglob("*"))
             if row in ("changed", "same-size-mtime", "added", "deleted", "moved", "replaced"):
                 assert expected != old_key, "fixture did not change the full key"
                 place(expected)
@@ -181,11 +231,30 @@ with tempfile.TemporaryDirectory(prefix="runtime-key-") as scratch:
 
             stat_trace.unlink(missing_ok=True)
             assert start() == expected, "wrapper chose the wrong key"
-            warm = row in ("unchanged", "built", "simultaneous")
+            warm = row in ("unchanged", "built", "simultaneous", "readonly-program-cache",
+                           "group-writable-parents")
             assert trace.exists() != warm, (
                 "unexpected checksum" if trace.exists() else "no full key computation")
             if warm:
                 assert stat_trace.read_text() == "stat\n", "warm start did not call stat exactly once"
+                assert memo_root.stat().st_mode & 0o777 == 0o700, "memo folder is not private"
+                memo, = memo_root.rglob(".key")
+                assert memo.stat().st_mode & 0o777 == 0o600, "memo file is not private"
+            elif row == "symlink-memo":
+                assert memo.is_symlink(), "wrapper replaced a symlink memo"
+            elif row == "readonly-memo-cache":
+                assert memo.stat().st_ino == before.st_ino, "wrapper replaced a read-only memo"
+            elif row == "inaccessible-memo-cache":
+                xdg.chmod(0o700)
+                assert not any(xdg.iterdir()), "wrapper populated the inaccessible cache"
+            elif row == "unsafe-memo-folder":
+                assert memo_root.stat().st_mode & 0o777 == 0o775 and not any(memo_root.iterdir()), (
+                    "wrapper repaired or populated the unsafe memo folder")
+            elif row == "unsafe-folder-with-memo":
+                assert memo_root.stat().st_mode & 0o777 == 0o775 and memo.stat().st_ino == before.st_ino, (
+                    "wrapper repaired the unsafe memo folder or replaced its memo")
+            if row in ("inaccessible-memo-cache", "unsafe-memo-folder", "no-home"):
+                assert set(cache.rglob("*")) == program_entries, "wrapper wrote into the program cache"
             print(f"pass: cached runtime key {row}", flush=True)
         except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"fail: cached runtime key {row}: {error}", file=sys.stderr, flush=True)
@@ -194,6 +263,8 @@ with tempfile.TemporaryDirectory(prefix="runtime-key-") as scratch:
             if setup_original is not None:
                 setup.write_bytes(setup_original)
                 (tools / "cargo").unlink(missing_ok=True)
+            for directory in restore_permissions:
+                directory.chmod(0o700)
             for suffix in (".rs", ".added", ".moved", ".replacement"):
                 candidate = source_file.with_suffix(suffix)
                 if candidate.exists():
