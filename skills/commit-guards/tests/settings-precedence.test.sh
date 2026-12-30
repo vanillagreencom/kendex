@@ -74,6 +74,7 @@ fx_dotenv_only() { world dotenv-only; put .env 'COMMIT_GUARDS_TP=from-dotenv\n';
 toml() { world "$1"; shift; put kendex.settings.toml "$*"; } # NAME CONTENT... — the root file holds CONTENT, the fixture column's words rejoined
 fx_backslash() { world backslash; printf '[env]\nCOMMIT_GUARDS_TP = "a\\b"\n' >"$R/kendex.settings.toml"; }
 fx_bom() { world bom; printf '\357\273\277[env]\nCOMMIT_GUARDS_TP = "hidden"\n' >"$R/kendex.settings.toml"; }
+fx_nul() { world nul; printf '[env]\nCOMMIT_GUARDS_\000TP = "a"b"\n' >"$R/kendex.settings.toml"; }
 fx_dir_settings() { root dir-settings; mkdir -p "$R/nonregular.dir"; }
 fx_dangling() { root dangling; ln -s missing.toml "$R/dangling.settings.toml"; }
 fx_cyclic() { root cyclic; ln -s cycle-b.settings.toml "$R/cycle-a.settings.toml"; ln -s cycle-a.settings.toml "$R/cycle-b.settings.toml"; }
@@ -85,6 +86,10 @@ fx_env_bom() { root env-bom; put .env.local '\0357\0273\0277COMMIT_GUARDS_TP=hid
 fx_env_dangling() { root env-dangling; ln -s missing.env "$R/.env.local"; }
 dotenv() { root "$1"; shift; put .env.local "$*\n"; } # NAME LINE... — .env.local holds the rejoined words
 fx_nested_dup() { root nested-dup; put .kendex/settings.toml '[env]\nCOMMIT_GUARDS_TP = "a"\nCOMMIT_GUARDS_TP = "b"\n'; }
+# Bash drops the NUL byte that kept awk from reading the key. An awk that ends
+# the line at that byte hands over no assignment.
+NUL_WANT='rc=1 value= err=commit-guards: settings-string=kendex.settings.toml:COMMIT_GUARDS_TP'
+[ "$(printf 'a\000b\n' | awk '{ print }' | wc -c)" -eq 4 ] || NUL_WANT='rc=0 value=dflt'
 ERR_DUP='commit-guards: settings-duplicate=.kendex/settings.toml:COMMIT_GUARDS_TP'
 
 run_rows() { # label | world | envs | expect
@@ -142,6 +147,7 @@ run_rows \
   "a trailing comment is dropped from the decoded value, a quote inside it included|toml comment [env]\nCOMMIT_GUARDS_TP = \"kept\" # a \"quoted\" comment\n||rc=0 value=kept" \
   "a key assigned twice inside [env] is a config error naming the key, in the nested file under a good root file|fx_nested_dup||rc=1 value= err=$ERR_DUP" \
   "a backslash in the value is a config error, never decoded|fx_backslash||rc=1 value= err=commit-guards: settings-string=kendex.settings.toml:2:COMMIT_GUARDS_TP" \
+  "a NUL byte in a key never lets a value in another shape answer|fx_nul||$NUL_WANT" \
   "a commented [env] header is a config error naming its line, not an invisible table|toml header [env] # comment\nCOMMIT_GUARDS_TP = \"hidden\"\n||rc=1 value= err=commit-guards: settings-header=kendex.settings.toml:1" \
   "a leading byte-order mark is a config error, not a misread first line|fx_bom||rc=1 value= err=commit-guards: settings-bom=kendex.settings.toml" \
   "an unrelated non-contract assignment fails the read|toml unrelated-bare [env]\nUNRELATED = bare\nCOMMIT_GUARDS_TP = \"v\"\n||rc=1 value= err=commit-guards: settings-string=kendex.settings.toml:2:UNRELATED" \

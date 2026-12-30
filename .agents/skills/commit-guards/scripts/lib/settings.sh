@@ -365,6 +365,10 @@ gg_env_table() { # FILE [LABEL] — [env]-table lines on stdout; 1 + ::error on 
 # same way. A byte outside them can be whitespace in one locale and an
 # unreadable character in another, so a line that could be an assignment and
 # holds one leaves the answer to grep.
+# Where the host lacks the caller's locale, Bash warns as this function returns
+# and puts LC_ALL back. Only a redirection on the call covers that moment, so
+# each call discards stderr: a caller that captures it would read the warning
+# as part of a value.
 gg_settings_lines() { # NAME TEXT BEFORE AFTER — 0 = found; 1 = none; 2 = ask grep
   local LC_ALL=C nl=$'\n' text=$'\n'"$2" re line
   re="${nl}([^[:graph:]${nl}]*$3$1$4=[^${nl}]*)(${nl}.*)?\$"
@@ -387,7 +391,7 @@ gg_dotenv_layer() { # NAME
   [ -n "$src" ] || return 1
   if [ "${GG_SETTINGS_LOADED[2]}" = text ]; then
     status=0
-    gg_settings_lines "$name" "${GG_SETTINGS_LOADED[3]}" "(export[^[:graph:]"$'\n'"]+)?" "" || status=$?
+    gg_settings_lines "$name" "${GG_SETTINGS_LOADED[3]}" "(export[^[:graph:]"$'\n'"]+)?" "" 2>/dev/null || status=$?
   fi
   if [ "$status" -eq 2 ]; then
     status=0
@@ -477,7 +481,7 @@ gg_settings_load() { # 0 = loaded; 1 + ::error on an unusable source
 
 gg_setting() { # NAME DEFAULT — resolved value on stdout; nonzero + ::error on
                # a present-but-unparseable assignment (callers must propagate)
-  local name="$1" default="$2" val file table status matches="" quote context at asked=""
+  local name="$1" default="$2" val file table status matches="" quote context at asked="" shape
   # The name is interpolated into ERE patterns below; constrain it to the
   # identifier shape every real key has, so a metacharacter can neither
   # misgrep nor inject pattern syntax.
@@ -525,7 +529,7 @@ gg_setting() { # NAME DEFAULT — resolved value on stdout; nonzero + ::error on
     # A matched assignment can set an empty value. Command substitution
     # trims the last newline, and each matched line contains the name.
     status=0
-    gg_settings_lines "$name" "$table" "" "[^[:graph:]"$'\n'"]*" || status=$?
+    gg_settings_lines "$name" "$table" "" "[^[:graph:]"$'\n'"]*" 2>/dev/null || status=$?
     [ "$status" -ne 1 ] || continue
     if [ "$status" -eq 2 ]; then
       asked=1 status=0
@@ -537,9 +541,17 @@ gg_setting() { # NAME DEFAULT — resolved value on stdout; nonzero + ::error on
       gg_message settings-duplicate "$file:$name" "$name is assigned more than once in [env] (each key must be unique in the table)" >&2
       return 1
     fi
-    # Keep grep's refusal for a matching line with unreadable bytes even
-    # if awk skipped it when parsing the key.
-    if [ -n "$asked" ] && ! grep -Eq -- "^[[:space:]]*${name}[[:space:]]*=[[:space:]]*(\"[^\"\\\\]*\"|'[^']*')[[:space:]]*(#.*)?\$" <<<"$matches"; then
+    # awk skips a line whose key it cannot read, and the substitution that
+    # holds its output drops NUL bytes, so a line awk never checked can match
+    # here. Every match is checked, by grep where grep found the line.
+    shape="^[[:space:]]*${name}[[:space:]]*=[[:space:]]*(\"[^\"\\\\]*\"|'[^']*')[[:space:]]*(#.*)?\$"
+    status=0
+    if [ -n "$asked" ]; then
+      grep -Eq -- "$shape" <<<"$matches" || status=1
+    else
+      [[ $matches =~ $shape ]] || status=1
+    fi
+    if [ "$status" -ne 0 ]; then
       gg_message settings-string "$file:$name" "unsupported syntax for $name (expected a single-line basic string with no '\"' or '\\', or a literal string with no apostrophe inside)" >&2
       return 1
     fi
