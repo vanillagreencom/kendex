@@ -1558,6 +1558,36 @@ hosted_live_send
 assert_eq "$RC=$OUT" "0=lane-mail: sent item=LIVE-1 id=$LIVE_ID bytes=17 monitor=live" \
   "a hosted send reads a fresh watch record on the lane's host as a live monitor"
 
+# A provider that wrote the line and still has something to say, a bell that
+# did not ring, says it on stderr with exit 0. The send passes that on whole and
+# is otherwise the send it would have been.
+# item|the provider's stderr after its append lands
+hosted_append_stderr_rows() {
+  local provider="$TMP_ROOT/warning-host" row item warning id
+  {
+    printf '#!%s\n' "$BASH"
+    printf 'fixture=%q\n' "$FIXTURE_HOST"
+    cat <<'PROVIDER'
+"$fixture" "$@" || exit $?
+[ "$1" != append ] || [ -z "$APPEND_WARNING" ] || printf '%s\n' "$APPEND_WARNING" >&2
+PROVIDER
+  } > "$provider"
+  chmod +x "$provider"
+  for row in \
+    'WARNED-1|provider: bell=failed item=WARNED-1'$'\n''the line landed' \
+    'QUIET-1|'; do
+    item="${row%%|*}" warning="${row#*|}"
+    HOST_ENV=(ORCH_LANE_HOST="$provider" APPEND_WARNING="$warning")
+    host_lm send --item "$item" --root "$REMOTE_ROOT" --host --directive --file "$(text d 'Ring.')"
+    id="$(jq -r '.id' < "$REMOTE_DISK$REMOTE_ROOT/tmp/lane-mail/$item/to-lane.jsonl")"
+    assert_eq "$RC=$OUT" "0=lane-mail: sent item=$item id=$id bytes=5 monitor=none" \
+      "$item: a landed hosted send exits 0 with its receipt alone on stdout"
+    assert_eq "$(cat "$TMP_ROOT/err"; printf .)" "${warning:+$warning$'\n'}." \
+      "$item: its stderr is what the provider printed, and nothing else"
+  done
+}
+hosted_append_stderr_rows
+
 # A send the provider refused prints no receipt, so silence and a landed send
 # are never the same screen.
 HOST_ENV=(LANE_HOST_STUB_NO_APPEND=1)
