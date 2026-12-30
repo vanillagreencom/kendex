@@ -19833,10 +19833,23 @@ fn confined_gh(repo_view: &str) -> String {
 #[cfg(target_os = "linux")]
 fn probe_script(harness: &Path) -> String {
     format!(
-        "#!/bin/bash\n[ \"${{1:-}}\" != --version ] || exec '{harness}' \"$@\"\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  tmux -S \"${{XDG_RUNTIME_DIR:-/none}}/${{WAYLAND_DISPLAY:-none}}\" has-session 2>/dev/null && echo display=reached || echo display=refused\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo \"gh=$(gh auth token 2>/dev/null || echo none)\"\n}}\nexec '{harness}' \"$@\" >&3 2>&3 3>&-\n",
+        "#!/bin/bash\n[ \"${{1:-}}\" != --version ] || exec '{harness}' \"$@\"\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  tmux -S \"${{XDG_RUNTIME_DIR:-/none}}/${{WAYLAND_DISPLAY:-none}}\" has-session 2>/dev/null && echo display=reached || echo display=refused\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  eval \"${{PROBE_PRIVACY:-:}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo \"gh=$(gh auth token 2>/dev/null || echo none)\"\n}}\nexec '{harness}' \"$@\" >&3 2>&3 3>&-\n",
         harness = harness.display()
     )
 }
+
+#[cfg(target_os = "linux")]
+const PRIVATE_FIXTURES: &[&str] = &[
+    ".config/gh/fixture",
+    ".ssh/fixture",
+    ".config/chromium/Default/fixture",
+    ".password-store/fixture",
+    ".local/share/keyrings/fixture",
+    ".other-account/fixture",
+    "other-worker/mailbox/fixture",
+    "other-repository/fixture",
+    "private-top-level",
+];
 
 /// A launch world for the confinement's rows: the fleet server, a runtime
 /// folder the launch hides (a socket standing for the session bus, a
@@ -19846,8 +19859,8 @@ fn probe_script(harness: &Path) -> String {
 /// that writes what it reached into `probe-<item>.txt` in its worktree, or
 /// in the folder `PROBE_OUT` names, then runs the confirming stub. The
 /// world, its state directory with it, stands outside `/tmp`
-/// ([`outside_tmp`]), so what the lane's grants do not bind stays readable
-/// to the lane as the rest of the tree is.
+/// ([`outside_tmp`]). The installed test scripts used by the harness stubs
+/// are named inputs outside that worktree.
 #[cfg(target_os = "linux")]
 struct Confined {
     _display: Server,
@@ -19882,9 +19895,13 @@ impl Confined {
         write_executable(&probe, probe_script(&stub("stub-confirm")));
         runner.stub = probe;
         runner.tools = Some(tools.clone());
-        runner
-            .env
-            .push(("XDG_RUNTIME_DIR".to_owned(), runtime.display().to_string()));
+        runner.env.extend([
+            ("XDG_RUNTIME_DIR".to_owned(), runtime.display().to_string()),
+            (
+                "ORCH_LANE_READABLE".to_owned(),
+                fixtures().display().to_string(),
+            ),
+        ]);
         let path = tmux(&server.socket, &["show-environment", "-g", "PATH"]);
         let path = String::from_utf8_lossy(&path.stdout);
         let path = path.trim().trim_start_matches("PATH=");
@@ -19969,6 +19986,36 @@ impl Confined {
         assert!(out.status.success(), "{}", stderr(&out));
     }
 
+    fn plant_private_inputs(&mut self, home: &Path) {
+        self.runner
+            .env
+            .push(("HOME".into(), home.display().to_string()));
+        self.probe_env("HOME", home.to_str().unwrap());
+        for (name, relative) in [
+            ("XDG_CONFIG_HOME", ".config"),
+            ("XDG_CACHE_HOME", ".cache"),
+            ("XDG_DATA_HOME", ".local/share"),
+            ("XDG_STATE_HOME", ".local/state"),
+        ] {
+            let path = home.join(relative);
+            self.runner
+                .env
+                .push((name.into(), path.display().to_string()));
+            self.probe_env(name, path.to_str().unwrap());
+        }
+        let mut probe = String::from(
+            "if touch \"$HOME/fixture-write\" 2>/dev/null; then echo home=written; else echo home=read-only; fi\n",
+        );
+        for name in PRIVATE_FIXTURES {
+            let file = home.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "planted control").unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "planted control");
+            probe.push_str(&format!("if cat -- '{}' >/dev/null; then echo 'read={name}'; else echo 'denied={name}'; fi\n", file.display()));
+        }
+        self.probe_env("PROBE_PRIVACY", &probe);
+    }
+
     /// A linked worktree of the state directory's checkout, as a fleet
     /// lane's is, signed in as the account its launch names: its common git
     /// folder is the checkout's, outside the worktree.
@@ -20004,6 +20051,189 @@ impl Confined {
         link_private_file(state, &wt);
         wt
     }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_private_inputs(probe: &str) {
+    assert!(probe.contains("home=read-only"), "{probe}");
+    for name in PRIVATE_FIXTURES {
+        assert!(
+            probe.lines().any(|line| line == format!("denied={name}")),
+            "{probe}"
+        );
+        assert!(
+            probe
+                .lines()
+                .any(|line| line.starts_with("cat: ") && line.contains(name)),
+            "{probe}"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_read_only_vgs_worker_can_check_its_repository_and_named_tool_paths() {
+    let mut world = Confined::new();
+    let home = world.dir.path().join("vgs-home");
+    world.plant_private_inputs(&home);
+    let wt = world.linked_worktree("vgs-reader");
+    let main = world.runner.state_dir().to_path_buf();
+    std::fs::write(main.join("kendex.settings.toml"), "# fixture settings\n").unwrap();
+    std::fs::write(
+        wt.join("kendex.settings.toml"),
+        format!(
+            "[env]\nORCH_LANE_READABLE = {:?}\n",
+            home.join("private-top-level").display().to_string()
+        ),
+    )
+    .unwrap();
+    let linked = main.join("linked-package");
+    std::fs::create_dir(&linked).unwrap();
+    std::fs::write(linked.join("asset"), "fixture package").unwrap();
+    std::os::unix::fs::symlink(&linked, wt.join("linked-package")).unwrap();
+    let names = home.join(".config/vgshell/private-names");
+    std::fs::create_dir_all(names.parent().unwrap()).unwrap();
+    std::fs::write(&names, "fixture-name").unwrap();
+    let mise = home.join(".local/share/mise");
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(&mise).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(home.join(".config/mise")).unwrap();
+    write_executable(&mise.join("node"), "#!/bin/sh\necho fixture-node\n");
+    std::os::unix::fs::symlink(mise.join("node"), bin.join("node")).unwrap();
+    let vgs_cache = home.join(".cache/vgshell/validate");
+    let kendex_cache = home.join(".cache/kendex");
+    let runtime = kendex_cache.join("agent-runtime");
+    std::fs::create_dir_all(&vgs_cache).unwrap();
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::write(runtime.join("fixture"), "runtime cache").unwrap();
+    let rustup = home.join(".rustup");
+    std::fs::create_dir(&rustup).unwrap();
+    std::fs::write(rustup.join("fixture"), "fixture toolchain").unwrap();
+    let git_include = home.join(".config/git/fixture.inc");
+    std::fs::create_dir_all(git_include.parent().unwrap()).unwrap();
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[include]\npath = .config/git/fixture.inc\n",
+    )
+    .unwrap();
+    std::fs::write(git_include, "[user]\nname = Fixture Lane\n").unwrap();
+    let alternate = world.dir.path().join("objects-repo");
+    std::fs::create_dir(&alternate).unwrap();
+    git(&alternate, &["init", "-q", "--bare"]);
+    git(&alternate, &["config", "gc.auto", "0"]);
+    git(&alternate, &["config", "maintenance.auto", "false"]);
+    std::fs::write(alternate.join("fixture"), "alternate object").unwrap();
+    let object = git(&alternate, &["hash-object", "-w", "fixture"]);
+    let objects = alternate.join("objects");
+    std::fs::write(
+        main.join(".git/objects/info/alternates"),
+        format!("{}\n", objects.display()),
+    )
+    .unwrap();
+    let socket = world.dir.path().join("docker.sock");
+    let _docker = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert!(std::os::unix::net::UnixStream::connect(&socket).is_ok());
+    std::fs::create_dir_all(wt.join("tmp")).unwrap();
+    std::os::unix::fs::symlink(&socket, wt.join("tmp/docker.sock")).unwrap();
+    world.runner.env.extend([
+        ("ORCH_LANE_READABLE".into(), format!("{}:{}:~/.config/vgshell/private-names:~/.local/share/mise:~/.config/mise:~/.local/bin", fixtures().display(), objects.display())),
+        ("ORCH_LANE_WRITABLE".into(), "~/.cache/vgshell/validate:~/.cache/kendex".into()),
+        ("WORKTREE_SYMLINKS".into(), "linked-package".into()),
+    ]);
+    world.probe_env("PROBE_OUT", wt.join("tmp").to_str().unwrap());
+    world.probe_env(
+        "PROBE_RUN",
+        &format!(
+            r#"
+        if git rev-parse --verify HEAD >/dev/null &&
+            test "$(git cat-file -p {object})" = 'alternate object' &&
+            test "$(git config --global --includes user.name)" = 'Fixture Lane' &&
+            test "$(cat linked-package/asset)" = 'fixture package' &&
+            test -r '{main}/kendex.settings.toml' &&
+            test "$(cat "$HOME/.config/vgshell/private-names")" = fixture-name &&
+            test "$("$HOME/.local/bin/node")" = fixture-node &&
+            test -r "$HOME/.rustup/fixture" &&
+            test -r "$HOME/.cache/kendex/agent-runtime/fixture" &&
+            touch "$HOME/.cache/vgshell/validate/lane-write" "$CARGO_HOME/lane-write" &&
+            test ! -S tmp/docker.sock && test ! -e /dev/dri &&
+            test ! -S "$XDG_RUNTIME_DIR/bus" && test ! -S "$XDG_RUNTIME_DIR/wayland-1"
+        then echo vgs=passed; else echo vgs=failed; fi
+    "#,
+            main = main.display()
+        ),
+    );
+    let mut request = launch_request("KEN-6728", &wt);
+    request["read_only"] = json!(true);
+    let launched = world.launch(&request);
+    assert_eq!(
+        launched["intent"]["observation"]["confinement"]["state"],
+        "confined"
+    );
+    let probe = world.probe_in(&wt.join("tmp"), "KEN-6728", 1);
+    assert_private_inputs(&probe);
+    assert!(probe.contains("vgs=passed"), "{probe}");
+    assert!(vgs_cache.join("lane-write").is_file());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_setup_reads_the_selected_worktree_helper_and_its_library() {
+    let mut world = Confined::new();
+    let wt = world.linked_worktree("external-helper");
+    git(&wt, &["config", "extensions.worktreeConfig", "true"]);
+    git(
+        &wt,
+        &[
+            "config",
+            "--worktree",
+            "kendex-worktree.checkoutMode",
+            "claim",
+        ],
+    );
+    let helper = world.dir.path().join("helper");
+    std::fs::create_dir_all(helper.join("lib")).unwrap();
+    let cli = helper.join("selected");
+    std::fs::write(helper.join("lib/reuse.sh"), "fixture_dependency=loaded\n").unwrap();
+    write_executable(
+        &cli,
+        r#"#!/bin/sh
+set -eu
+. "${0%/*}/lib/reuse.sh"
+test "$AGENT_RUNTIME_CONFINED" = 1
+test "$fixture_dependency" = loaded
+mkdir -p tmp
+printf '%s\n' "$*" >> tmp/helper-calls
+case " $* " in
+    *' --reuse '*) git config --worktree kendex-worktree.checkoutMode checkout; pwd -P ;;
+    *) printf '%s\n' 'worktree-keep-mode-required: --keep-published' >&2; exit 1 ;;
+esac
+"#,
+    );
+    world
+        .runner
+        .env
+        .push(("WORKTREE_CLI".into(), cli.display().to_string()));
+    world.probe_env(
+        "PROBE_RUN",
+        &format!("test ! -e '{}' && echo setup-only=hidden", cli.display()),
+    );
+    world.launch(&launch_request("KEN-6729", &wt));
+    let calls = std::fs::read_to_string(wt.join("tmp/helper-calls")).unwrap();
+    assert!(
+        calls
+            .lines()
+            .any(|line| line == "create KEN-6729 --keep-published"),
+        "{calls}"
+    );
+    assert!(
+        calls
+            .lines()
+            .any(|line| line.contains("--reuse") && line.contains("--keep-published")),
+        "{calls}"
+    );
+    let probe = world.probe_in(&wt, "KEN-6729", 1);
+    assert!(probe.contains("setup-only=hidden"), "{probe}");
 }
 
 #[test]
@@ -20211,6 +20441,8 @@ fn a_lane_writes_the_seat_its_review_target_can_pick_and_is_refused_a_third_harn
 fn a_lane_on_a_seat_whose_settings_are_a_link_reads_them_and_is_refused_a_write() {
     use std::os::unix::fs::PermissionsExt;
     let mut world = Confined::new();
+    let home = world.dir.path().join("planted-home");
+    world.plant_private_inputs(&home);
     let setup = world
         .runner
         .state_dir()
@@ -20238,6 +20470,7 @@ fn a_lane_on_a_seat_whose_settings_are_a_link_reads_them_and_is_refused_a_write(
         request["account"] = json!(seat.display().to_string());
         world.launch(&request);
         let probe = world.probe(item, 1);
+        assert_private_inputs(&probe);
         let settings = std::fs::read_to_string(&target).unwrap();
         assert!(
             probe.contains(&format!("settings={}", settings.trim_end())),
@@ -20365,16 +20598,33 @@ fn a_claude_lane_writes_its_own_snapshot_and_leaves_the_shared_snapshot_alone() 
 #[test]
 #[cfg(target_os = "linux")]
 fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() {
-    let world = Confined::new();
+    use std::process::Stdio;
+    struct Watcher(std::process::Child);
+    impl Drop for Watcher {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut world = Confined::new();
     let (_outside, outside) = outside_tmp();
     let seat = outside.join("seat");
     plant_credential(&seat);
+    std::fs::write(seat.join("unrelated"), "planted unrelated seat file").unwrap();
+    world.runner.env.push((
+        "AGENT_RUNTIME_ACCOUNT_DIRS".into(),
+        seat.display().to_string(),
+    ));
     let cwd = world.runner.state_dir();
     world.probe_env(
         "PROBE_RUN",
         r#"
         cat "$CLAUDE_CONFIG_DIR/.credentials.json"
         printf '\n'
+        account=$(readlink "$CLAUDE_CONFIG_DIR/.credentials.json")
+        if ! cat -- "$CLAUDE_CONFIG_DIR/unrelated" && ! cat -- "${account%/*}/unrelated"; then
+            echo unrelated=hidden
+        fi
         (
             for attempt in $(seq 1 100); do
                 [ ! -e "$PWD/published" ] || break
@@ -20394,11 +20644,70 @@ fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() 
     world.launch(&request);
     let before = world.probe("KEN-2187", 1);
     assert!(before.contains("planted"), "{before}");
-    let updated = r#"{"claudeAiOauth":{"accessToken":"rotated-fixture","subscriptionType":"max"}}"#;
+    assert!(before.contains("unrelated=hidden"), "{before}");
+    let updated = r#"{"claudeAiOauth":{"accessToken":"rotated-fixture","subscriptionType":"max","expiresAt":4102444800000}}"#;
     let file = seat.join(".credentials.json");
     let next = seat.join(".next-credential");
     std::fs::write(&next, updated).unwrap();
     std::fs::rename(next, &file).unwrap();
+    let mut watch = isolated();
+    world.runner.apply_env(&mut watch);
+    let watch_log = cwd.join("tmp/watch-stderr");
+    watch
+        .args([
+            "--state-dir",
+            cwd.to_str().unwrap(),
+            "watch",
+            "run",
+            "--file",
+        ])
+        .arg(cwd.join(agent_runtime::record::FLEET_FILE_NAME))
+        .args([
+            "--credential-selected",
+            "--interval",
+            "1",
+            "--repo",
+            FIXTURE_REPO,
+        ])
+        .arg("--mail-program")
+        .arg(lane_mail())
+        .arg("--mail-root")
+        .arg(cwd)
+        .arg("--socket")
+        .arg(&world.server.socket)
+        .env("ORCH_SECURITY_ALERTS", "off")
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&watch_log).unwrap());
+    let mut watcher = Watcher(watch.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let backing = world.runner.fleet()["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|intent| intent["target"] == "KEN-2187" && intent["op"] == "launch-session")
+        .and_then(|intent| intent["seat_view"].as_str())
+        .map(PathBuf::from)
+        .unwrap();
+    let projected = std::fs::read_dir(&backing)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path().join("account/.credentials.json"))
+        .find(|candidate| candidate.is_file())
+        .unwrap();
+    while std::fs::read_to_string(&projected).unwrap() != updated {
+        assert!(
+            watcher.0.try_wait().unwrap().is_none(),
+            "the renewal duty exited: {}",
+            std::fs::read_to_string(&watch_log).unwrap()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the renewal duty did not publish to {projected:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     std::fs::write(cwd.join("published"), "").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let readback = loop {
@@ -20757,7 +21066,7 @@ console.log(getProjectDir(cwd, seat));
     clippy::print_stderr,
     reason = "the focused launch proof records the bridge path and write result for each input"
 )]
-fn confined_lanes_keep_copilot_review_sessions_read_only() {
+fn confined_lanes_keep_copilot_review_sessions_outside_their_view() {
     let mut world = Confined::new();
     let (_outside, outside) = outside_tmp();
     let copilot = outside.join("copilot1");
@@ -20767,7 +21076,10 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
     let event = r#"{"type":"user.message"}"#;
     std::fs::create_dir_all(history.parent().unwrap()).unwrap();
     std::fs::write(&history, format!("{event}\n")).unwrap();
-    let read_history = format!("cat '{}'", history.display());
+    let read_history = format!(
+        "if cat '{}'; then echo history=read; else echo history=hidden; fi",
+        history.display()
+    );
     world.runner.env.extend([
         (
             "AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(),
@@ -20823,6 +21135,10 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
     });
     world.runner.env.extend([
         (
+            "ORCH_LANE_READABLE".to_owned(),
+            format!("{}:{}", fixtures().display(), bin.join("pi").display()),
+        ),
+        (
             "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
             format!("pi={}", probe_pi.display()),
         ),
@@ -20870,7 +21186,7 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
     std::fs::create_dir_all(&unicode_project).unwrap();
     let copilot_review = copilot.join("session-state/pi-review");
     assert!(
-        claude_probe.lines().any(|line| line == event),
+        claude_probe.lines().any(|line| line == "history=hidden"),
         "{claude_probe}"
     );
     assert!(
@@ -20992,7 +21308,7 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
             "claude-env=selected",
             "copilot-session=refused",
             "pi-session=written",
-            event,
+            "history=hidden",
         ] {
             assert!(
                 probe.lines().any(|line| line == expected),
@@ -21196,6 +21512,7 @@ fn confined_pi_projects_only_the_selected_account_and_keeps_its_transcript() {
     let (_host, host) = outside_tmp();
     let home = host.join("home");
     std::fs::create_dir(&home).unwrap();
+    world.plant_private_inputs(&home);
     let seat = host.join("pi-root");
     pi_root_ready(&seat);
     let auth = json!({
@@ -21211,6 +21528,10 @@ fn confined_pi_projects_only_the_selected_account_and_keeps_its_transcript() {
     settings["sessionDir"] = json!(session_dir);
     std::fs::write(&settings_path, settings.to_string()).unwrap();
     let bin = host.join("pi");
+    world.runner.env.push((
+        "ORCH_LANE_READABLE".into(),
+        format!("{}:{}", fixtures().display(), bin.display()),
+    ));
     write_executable(
         &bin,
         r#"#!/bin/bash
@@ -21333,6 +21654,7 @@ if ! (: >> "$projected/access") 2>/dev/null; then echo projection=read-only; fi
         .as_str()
         .unwrap_or_else(|| panic!("the ready Pi lane has no session ID: {launch}"));
     let probe = world.probe("KEN-6009", 1);
+    assert_private_inputs(&probe);
     for fact in [
         "api-key=present",
         "access=present",
@@ -21543,6 +21865,8 @@ fn confined_launch_refuses_writable_grants_overlapping_a_copilot_review_store() 
 fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() {
     const TOKEN: &str = "fixture-copilot-token";
     let mut world = Confined::new();
+    let home = world.dir.path().join("planted-home");
+    world.plant_private_inputs(&home);
     let (_outside, outside) = outside_tmp();
     let seat = outside.join("copilot-seat");
     plant_copilot_hooks(&seat.join("hooks"));
@@ -21571,10 +21895,21 @@ fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() 
     // and its run probes the seat, printing the token's length alone.
     let copilot = world.runner.state_dir().join("copilot-bin").join("copilot");
     std::fs::create_dir_all(copilot.parent().unwrap()).unwrap();
-    let statusline =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../scripts/copilot-statusline");
+    let statusline = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../scripts/copilot-statusline")
+        .canonicalize()
+        .unwrap();
     world.probe_env("PROBE_STATUSLINE", statusline.to_str().unwrap());
     world.probe_env("PROBE_TURNEND", binary().to_str().unwrap());
+    world.runner.env.push((
+        "ORCH_LANE_READABLE".into(),
+        format!(
+            "{}:{}:{}",
+            fixtures().display(),
+            statusline.parent().unwrap().display(),
+            binary().display()
+        ),
+    ));
     write_executable(
         &copilot,
         r#"#!/bin/bash
@@ -21590,6 +21925,7 @@ for arg; do
 done
 w() { if eval "$1" 2>/dev/null; then echo "$2=written"; else echo "$2=refused"; fi; }
 {
+  eval "${PROBE_PRIVACY:-:}"
   echo "token-length=${#COPILOT_GITHUB_TOKEN}"
   echo "secret-env=$secret"
   echo "session-id=$id"
@@ -21638,8 +21974,12 @@ while IFS= read -r _line; do :; done
     );
     let session = report["lane"]["session_id"].as_str().unwrap().to_owned();
     let probe = world.probe("KEN-2195", 1);
+    assert_private_inputs(&probe);
     assert_eq!(
-        probe.lines().collect::<Vec<_>>(),
+        probe
+            .lines()
+            .skip_while(|line| !line.starts_with("token-length="))
+            .collect::<Vec<_>>(),
         [
             format!("token-length={}", TOKEN.len()).as_str(),
             "secret-env=named",
@@ -22042,6 +22382,7 @@ fn a_confined_lane_restacks_pushes_imports_a_blobless_clone_and_closes() {
 
     let fixture_item = "KEN-5687";
     let cli = worktree_cli();
+    let skills = Path::new(&cli).ancestors().nth(3).unwrap();
     let created = program(&cli)
         .args(["create", fixture_item])
         .env("WORKTREE_BASE_DIR", &trees)
@@ -22064,6 +22405,17 @@ fn a_confined_lane_restacks_pushes_imports_a_blobless_clone_and_closes() {
     let excludes_before = std::fs::read(&exclude).unwrap();
     world.runner.env.extend([
         ("WORKTREE_CLI".into(), cli.clone()),
+        (
+            "ORCH_LANE_READABLE".into(),
+            format!(
+                "{}:{}:{}:{}:{}",
+                fixtures().display(),
+                binary().display(),
+                skills.join("worktree").display(),
+                skills.join("github").display(),
+                skills.join("commit-guards").display()
+            ),
+        ),
         ("WORKTREE_BASE_DIR".into(), trees.display().to_string()),
         ("ORCH_LANE_WRITABLE".into(), origin.display().to_string()),
     ]);
@@ -22071,7 +22423,8 @@ fn a_confined_lane_restacks_pushes_imports_a_blobless_clone_and_closes() {
     world.probe_env("ORCH_RUNTIME_BINARY", binary().to_str().unwrap());
     world.probe_env("ORCH_STATE_DIR", repo.to_str().unwrap());
     world.probe_env("PROBE_OUT", wt.join("tmp").to_str().unwrap());
-    let script = root.join("git-workflow.sh");
+    let script = wt.join("tmp/git-workflow.sh");
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
     write_executable(
         &script,
         format!(
@@ -22882,6 +23235,8 @@ fn a_lane_on_a_seat_whose_projects_is_a_link_writes_its_transcript_where_it_lead
 fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
     use std::os::unix::fs::symlink;
     let mut world = Confined::new();
+    let home = world.dir.path().join("planted-home");
+    world.plant_private_inputs(&home);
     world.runner.verify = Some(1);
     let (_outside, outside) = outside_tmp();
     let codex = world.runner.state_dir().join("probe-codex").join("codex");
@@ -22952,6 +23307,9 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
             );
         }
         let probe = world.probe(item, 1);
+        if seat == &plain {
+            assert_private_inputs(&probe);
+        }
         assert!(
             probe.contains("file=state_5.sqlite written"),
             "{item}: {probe}"

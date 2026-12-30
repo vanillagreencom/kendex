@@ -433,7 +433,15 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
     let confinement = intent
         .grants
         .as_ref()
-        .map(|grants| crate::confine::confinement(crate::confine::Host::this(), h, grants))
+        .map(|grants| {
+            let mut grants = grants.clone();
+            if let Some(program) = intent.program.as_ref().filter(|program| {
+                program.is_absolute() && program.is_file() && !grants.readable.contains(program)
+            }) {
+                grants.readable.push(program.clone());
+            }
+            crate::confine::confinement(crate::confine::Host::this(), h, &grants)
+        })
         .transpose()?;
     for &name in LAUNCH_SCRUB.iter().chain(desktop) {
         if !env_remove.iter().any(|n| n == name) {
@@ -1955,6 +1963,7 @@ cat > /dev/null
         i.program = Some(root.join("harness"));
         i.env.insert("TMPDIR".to_owned(), "/host".to_owned());
         i.grants = Some(Grants {
+            readable: Vec::new(),
             writable: vec![root.to_path_buf()],
             seats: Vec::new(),
             seat_mounts: Vec::new(),

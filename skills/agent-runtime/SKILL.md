@@ -85,17 +85,19 @@ This package owns launch, account selection under the caller's policy, session i
 
 A launch intent that names `grants` runs the harness inside a kernel boundary. On Linux the runtime runs it under `bwrap`:
 
-- The whole tree is read-only, with a private `/tmp`.
+- The wrapper mounts named system folders and starts with an empty, read-only home. Named grants make the lane's tools and files visible. The wrapper gives the lane its own `/tmp` and `/dev`.
 - Each wrapper has its own Linux user namespace and shares the host's PID namespace.
+- The wrapper shares the network. The lane can still reach the home network, local network services and Linux abstract sockets.
 - Every process the harness starts runs inside too.
 - A controller's intent names no grants, so a controller runs unconfined.
 
 The wrapper applies each `Grants` member only as the intent spells it:
 
-- `writable`: each path is bound back writable.
+- `readable`: each path is bound read-only before the writable mounts. A writable worktree inside a readable main checkout stays writable.
+- `writable`: each path is bound back writable. The home mount itself stays read-only.
 - `read_only`: each path is bound read-only after the writable binds, so it stays read-only inside a writable path.
-- Each `read_only` path must exist; the wrapper refuses a missing one.
-- `runtime_dir`: the user's runtime folder is hidden, and with it the tmux and session-bus sockets. With no `runtime_dir`, the folder stays in reach.
+- A named input that is missing stops the launch and identifies the path.
+- `runtime_dir`: the wrapper makes a private view of the named runtime folder. The launch must name an input to expose it there.
 - `seats`: the account paths the launch records.
 - `seat_mounts`: ordered source and destination binds, each with an explicit read-only or writable mode. The wrapper applies them after the ordinary writable and read-only paths.
 - `copilot_token`: a `program` and a Copilot seat `home`. When starting Copilot CLI, the launcher runs `program copilot-token --home <home>` outside the wrapper and passes its output to Copilot as `COPILOT_GITHUB_TOKEN`. A failed or empty read stops the launch with `copilot-token-unread`. The launch also passes `--secret-env-vars=COPILOT_GITHUB_TOKEN`, so Copilot keeps the token out of the shell commands and MCP servers it starts.
@@ -123,9 +125,8 @@ Check the answer after a launch that must run confined:
 
 An account seat:
 
-- A confined Claude Code worker shares its own project transcript directory. Orch sets Claude's project-folder variable to a key for the physical checkout, using the variable available from Claude Code 2.1.234. Other projects stay read-only. Shell snapshots and memory belong to the lane's view.
-- A confined worker has read-only access to a Copilot review seat's host session store. Orch refuses the launch if a writable grant overlaps the store or its resolved target.
-- A confined Copilot CLI worker's view holds a private copy of `settings.json` and a private `logs/` directory. It shares `session-state/<session-id>/` with the host and sees that session's `lane-status/` directory at `$COPILOT_HOME/lane-status`. The seat's `config.json` and other session folders stay read-only.
+- A confined Claude Code worker shares its own project transcript directory. Orch sets Claude's project-folder variable to a key for the physical checkout, using the variable available from Claude Code 2.1.234. Shell snapshots and memory belong to the lane's view. The host's account renewal pass updates the sign-in file the lane reads.
+- A confined Copilot CLI worker sees `config.json` read-only and gets a private copy of `settings.json` and a private `logs/` directory. It shares `session-state/<session-id>/` with the host and sees that session's `lane-status/` directory at `$COPILOT_HOME/lane-status`.
 - For Codex, the whole home goes in `writable`. `Harness::home_writes` names the code entries that orch lists in `read_only` with the seat's settings file.
 - For a local confined Pi worker, see [Pi confinement](#pi-confinement) for sign-in and session requirements.
 - A Pi worker also takes the ordinary grants for the account it bills and configured review seats.

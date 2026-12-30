@@ -268,6 +268,8 @@ pub const REVIEW_TARGETS_KEY: &str = "SECOND_OPINION_MODELS";
 /// A repository's own tool folders a confined lane writes, `:`-separated
 /// absolute or `~/` paths, read from the overseer's settings alone.
 pub const LANE_WRITABLE_KEY: &str = "ORCH_LANE_WRITABLE";
+pub const LANE_READABLE_KEY: &str = "ORCH_LANE_READABLE";
+const WORKTREE_SYMLINKS_KEY: &str = "WORKTREE_SYMLINKS";
 /// The fleet's merge consent, `ask` or `auto`. Every lane's launch carries
 /// an `ask` from the overseer's settings, the one route that reaches a lane
 /// on either launch host: a lane whose provider owns its session runs in no
@@ -384,6 +386,8 @@ const READ_KEYS: &[&str] = &[
     PI_ROOT_KEY,
     REVIEW_TARGETS_KEY,
     LANE_WRITABLE_KEY,
+    LANE_READABLE_KEY,
+    WORKTREE_SYMLINKS_KEY,
     MERGE_AUTONOMY_KEY,
     OVERSEER_MAIL_ADVISORY_FILE_KEY,
     HOST_ACCOUNTS_TIMEOUT_KEY,
@@ -737,6 +741,8 @@ pub struct Settings {
     pub review_targets: Option<String>,
     /// `ORCH_LANE_WRITABLE` as written.
     pub lane_writable: Option<String>,
+    pub(crate) lane_readable: Option<String>,
+    pub(crate) worktree_links: Vec<String>,
     /// `ORCH_MERGE_AUTONOMY` as written, which the lane's own settings read
     /// judges.
     pub merge_autonomy: Option<String>,
@@ -1376,6 +1382,12 @@ pub fn load(
         pi_root: get(PI_ROOT_KEY).map(str::to_owned),
         review_targets: get(REVIEW_TARGETS_KEY).map(str::to_owned),
         lane_writable: get(LANE_WRITABLE_KEY).map(str::to_owned),
+        lane_readable: get(LANE_READABLE_KEY).map(str::to_owned),
+        worktree_links: get(WORKTREE_SYMLINKS_KEY)
+            .into_iter()
+            .flat_map(str::split_whitespace)
+            .map(str::to_owned)
+            .collect(),
         merge_autonomy: get(MERGE_AUTONOMY_KEY).map(str::to_owned),
         dispatch: crate::provider::Dispatch::read(|key| get(key).map(str::to_owned)),
         lane_output: Judged::word(

@@ -221,6 +221,7 @@ See [provider.rs](../runtime/src/provider.rs) for provider call limits and waits
 | `ORCH_LANE_CLOUD_REPOS` | `<name>=<owner>/<repo>` pairs: the repository each account can reach. |
 | `ORCH_LANE_CLOSE_SECS` | Seconds a lane stop waits after SIGTERM before SIGKILL. |
 | `ORCH_LANE_WRITABLE` | Further folders a confined local lane may write, `:`-separated, each absolute or `~/`. |
+| `ORCH_LANE_READABLE` | Further paths a confined local lane may read, `:`-separated, each absolute or `~/`. |
 | `SECOND_OPINION_MODELS` | The second-opinion roster a lane's review walks. |
 | `ORCH_MODEL_RECOVERY_LIMIT` | Model recoveries that may relaunch a lane since its last reset. |
 | `AGENT_RUNTIME_TMUX_VERIFY_SECS` | Seconds a launch waits for the harness to come up at its composer, the bound of each pane wait, and how long a started fleet server has to answer before `tmux-server-unstarted`. |
@@ -240,6 +241,9 @@ The keys' rules, in the table's order:
 - `ORCH_LANE_WRITABLE`: it is read from the overseer's settings alone, never the lane's tree.
 - `ORCH_LANE_WRITABLE`: a fleet whose `origin` is a local path or a `file://` remote names that repository here, or its lanes cannot push.
 - `ORCH_LANE_WRITABLE`: an entry that is relative, the home, a folder holding the home, or inside an account seat refuses the launch.
+- `ORCH_LANE_WRITABLE`: local runtime builds write to scratch in the worktree. The worker reads shared agent-runtime binaries from the host cache.
+- `ORCH_LANE_READABLE`: use the overseer's settings to name inputs the empty Linux home does not provide. For example, name `~/.local/share/mise:~/.config/mise:~/.local/bin` where tools use those directories. Name any external Git alternate object directory or target of a configured main-checkout link here.
+- `ORCH_LANE_READABLE`: a missing entry stops that launch and names the path. Entries cannot grant the home, an account seat, or a parent of either.
 - `SECOND_OPINION_MODELS`: a confined lane's grants bind each listed harness's accounts.
 - `ORCH_MODEL_RECOVERY_LIMIT`: the recovery that would reach it is refused and logged.
 

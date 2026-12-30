@@ -4132,6 +4132,9 @@ fn body<'a>(ctx: Observation) -> ReadBody<'a> {
         let Some(fleet) = read_fleet_if_present(&ctx.path)? else {
             return Ok(Produced::default());
         };
+        for line in crate::effects::refresh_claude_views(&fleet) {
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
         let watch = ctx.settings.watch.get()?;
         let succession = ctx.settings.controller.succession.get()?;
         let readers = LaneReaders::kernel();

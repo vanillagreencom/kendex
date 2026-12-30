@@ -455,6 +455,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sync:
         assert_eq!(ready.trim(), "ready");
 
         let grants = Grants {
+            readable: Vec::new(),
             writable: vec![seat.clone(), sessions.clone()],
             seats: vec![seat.clone()],
             seat_mounts: Vec::new(),

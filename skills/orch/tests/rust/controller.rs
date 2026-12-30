@@ -8031,6 +8031,7 @@ exec '{orch}' --no-private-env launch-job --name confined-row --run '{wt}/job' -
         ),
     );
     let grants = Grants {
+        readable: vec![bin.clone(), binary()],
         writable: vec![wt.clone()],
         seats: Vec::new(),
         seat_mounts: Vec::new(),
@@ -8054,7 +8055,11 @@ exec '{orch}' --no-private-env launch-job --name confined-row --run '{wt}/job' -
         .into_iter()
         .map(|(name, value)| (name, plain(value)))
         .collect();
-    let words: Vec<String> = linux_words(&grants).into_iter().map(plain).collect();
+    let words: Vec<String> = linux_words(&grants, &home)
+        .unwrap()
+        .into_iter()
+        .map(plain)
+        .collect();
     let out = program("bwrap")
         .args(&words)
         .arg(&harness)
