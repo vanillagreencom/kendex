@@ -1194,7 +1194,8 @@ any_outside() { # REGEX — is some changed path NOT inside it?
 # Directory build rows include prose that only an explicit read can reach.
 # Native shell duplicates stand down on portable text changes.
 PROSE='\.(md|markdown)$'
-SKILL_MARKDOWN='^(\.agents/)?skills/[^/]+/.*\.(md|markdown)$'
+SKILL_PACKAGE='^(\.agents/)?skills/[^/]+/'
+SKILL_MARKDOWN="$SKILL_PACKAGE.*$PROSE"
 # The selection's own inputs force full coverage: a changed selector cannot
 # supply independent proof that the checks it omitted were safe to skip.
 LANE_SOURCES='^(\.github/(workflows|actions)/|tools/(ci-job-set|ci-aggregate|guard|rust-reads|macos-test-contracts|macos-test-contracts\.json)$)'
@@ -2170,7 +2171,12 @@ select_row() { # DOCS PATHS EVENT
           | if $core_focused and .crate == "kendex-core" and .targets == ["--lib"]
             then . + {test_scope: "skill-markdown"} else . end)}
     ' <<<"$read_lines")" || die cargo-matrix-unread "jq could not group workspace targets"
-    [ "$matrix" = '{"include":[]}' ] || linux=true
+    if [ "$matrix" != '{"include":[]}' ]; then
+      linux=true
+      # Package-only changes keep their Linux readers. Other non-prose
+      # inputs can affect native setup or behavior.
+      any_outside "$SKILL_PACKAGE|$PROSE" && platform=true
+    fi
     if [[ $docs == false && $read_lines == *unplaced=1* || $read_lines == *linux-full=1* ]]; then
       linux=true
       matrix=""

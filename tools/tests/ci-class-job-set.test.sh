@@ -249,6 +249,22 @@ row_spawn skill_markdown_row folder
 row_spawn skill_markdown_row file
 row_spawn render_addition_row
 
+native_input_row() { # PATH [SHELL_SHARDS]
+  local path="$1" got
+  got="$(SELECT_EVENT=merge_group selection micro false "$path")"
+  check "$path keeps Linux and native Rust jobs" 'true true true' \
+    "$(field cargo_linux <<<"$got") $(field cargo_macos <<<"$got") $(field cargo_windows <<<"$got")"
+  if [ -n "${2:-}" ]; then
+    check "$path keeps its shell selection" "$(shell_lanes <<<"$SHARD_CODE")|" \
+      "$(shell_lanes <<<"${got% shards=*}")|$(shards_miss "$2" "$(field shards <<<"$got")")"
+  fi
+}
+# The macOS core leg installs Bun from the pin and its Rust tests run the
+# Pi carrier. The CLI also runs the checkout's installer on this host.
+row_spawn native_input_row .bun-version +node
+row_spawn native_input_row pi-extensions/pi-hooks/extensions/hooks.ts +node
+row_spawn native_input_row install".sh"
+
 UNPLACED_LANES="$(lanes both false false false)"
 selection_rows=0
 while IFS='|' read -r class docs paths want spec; do
@@ -282,12 +298,10 @@ micro|false|$SETTINGS_TOML|$SHARD_CODE|+guards-tools
 micro|false|$LOCAL_TOML|$SHARD_CODE|+guards-tools
 micro|false|$DISCOVER_RS|$SHARD_BUILD|+guards-hooks -guards-hooks-tail +rest
 micro|false|.claude/hooks/lane-mail-check|$SHARD_CODE|+guards-hooks +guards-hooks-tail +guards-tools-tail
-micro|false|.bun-version|$SHARD_CODE|+node
 micro|false|pi-extensions/pi-qol/src/x.ts|$SHARD_CODE|+node -pi-claude-bridge
 micro|false|pi-extensions/pi-claude-bridge/src/x.ts|$SHARD_CODE|+node +pi-claude-bridge
 micro|false|hooks/block-bare-cd.sh|$SHARD_CODE|+node
 micro|false|skills/deep-research/SKILL.md|$SHARD_PROSE|+node
-micro|false|pi-extensions/pi-hooks/extensions/hooks.ts|$SHARD_CODE|+node
 micro|false|$SKILLS_AGENTS|$SHARD_PROSE|+guards-scans
 micro|true|$SKILLS_AGENTS|$SHARD_PROSE|-guards-scans
 micro|true|skills/orch/scripts/notes.md|$SHARD_PROSE|+guards-scans
