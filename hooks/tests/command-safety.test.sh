@@ -4,6 +4,7 @@
 # Inputs: docs/authoring/command-safety.md, kendex.settings.toml,
 # hooks/block-argv-kill.sh, hooks/block-bare-cd.sh, hooks/block-repo-copy.sh,
 # hooks/block-unsafe-rm.sh, hooks/pre-commit-check.sh, hooks/reviewer-read-only.sh,
+# skills/commit-guards/scripts/lib/,
 # .claude/settings.json, .codex/hooks.json
 # Every refusal opens with
 # `command-safety: <key>=<value>` — the key naming the condition, the value
@@ -3082,14 +3083,18 @@ hooked_project() { # DIR HARNESS NAMES
     cp "$source" "$1/.$2/hooks/$name.sh"
   done
 }
-# One registered hook, started by the command its registration holds.
-start_registered() { # DIR HARNESS NAME PAYLOAD-FILE
+registered_command() { # HARNESS NAME
   local registry
-  case "$2" in claude) registry=.claude/settings.json ;; codex) registry=.codex/hooks.json ;; esac
-  registry=$(jq -er --arg h "/$3.sh" '[.hooks.PreToolUse[].hooks[].command | select(contains($h))]
-    | if length == 1 then .[0] else error("one registration expected") end' "$ROOT/$registry") || return 99
+  case "$1" in claude) registry=.claude/settings.json ;; codex) registry=.codex/hooks.json ;; esac
+  jq -er --arg h "/$2.sh" '[.hooks.PreToolUse[].hooks[].command | select(contains($h))]
+    | if length == 1 then .[0] else error("one registration expected") end' "$ROOT/$registry"
+}
+
+start_registered() { # DIR HARNESS NAME PAYLOAD-FILE [COMMAND]
+  local command=${5:-}
+  if [ -z "$command" ]; then command=$(registered_command "$2" "$3") || return 99; fi
   (cd -- "$1" && env -u COPILOT_PROJECT_DIR -u KENDEX_HOOK_SCOPE -u KENDEX_HOOK_ROOT -u CODEX_HOME -u COPILOT_HOME \
-    HOME="$1/home" CLAUDE_PROJECT_DIR="$1" "$BASH" -c "$registry") <"$4" >/dev/null 2>"$1/$3.stderr"
+    HOME="$1/home" CLAUDE_PROJECT_DIR="$1" "$BASH" -c "$command") <"$4" >/dev/null 2>"$1/$3.stderr"
 }
 
 # A check that fails, that hangs until its limit or that is missing gives its
@@ -3097,12 +3102,26 @@ start_registered() { # DIR HARNESS NAME PAYLOAD-FILE
 # check ends only when the row lets it, after the other one has answered.
 apart_rows() {
   local harness broken other state project script hung broken_rc other_rc want
+  local safety_command kill_command broken_command other_command
   jq -nc '{tool_input:{command:"pkill -f x; printenv"}}' >"$scratch/apart.json"
   for harness in claude codex; do
+    if ! safety_command=$(registered_command "$harness" command-safety) ||
+       ! kill_command=$(registered_command "$harness" block-argv-kill); then
+      assert_eq unreadable distinct "apart: $harness registered commands"
+      continue
+    fi
+    # The foreground call must never start the stub whose gate it releases.
+    if [ "$safety_command" = "$kill_command" ]; then
+      assert_eq shared distinct "apart: $harness registered commands"
+      continue
+    fi
     for state in works fails hangs missing; do
       for broken in command-safety block-argv-kill; do
-        other=block-argv-kill
-        [ "$broken" != "$other" ] || other=command-safety
+        if [ "$broken" = command-safety ]; then
+          other=block-argv-kill; broken_command=$safety_command; other_command=$kill_command
+        else
+          other=command-safety; broken_command=$kill_command; other_command=$safety_command
+        fi
         project="$scratch/apart/$harness-$state-$broken"
         hooked_project "$project" "$harness" "$broken $other"
         script="$project/.$harness/hooks/$broken.sh" broken_rc=0 other_rc=0
@@ -3119,7 +3138,7 @@ apart_rows() {
             printf 'echo >"%s"\nread -r _ <"%s"\nexit 143\n' "$project/started" "$project/limit" >"$script"
             # The child holds `started` open for writing, so a child that ends
             # before the script runs ends the read below too.
-            start_registered "$project" "$harness" "$broken" "$scratch/apart.json" 4>"$project/started" &
+            start_registered "$project" "$harness" "$broken" "$scratch/apart.json" "$broken_command" 4>"$project/started" &
             hung=$!
             if ! read -r _ <"$project/started"; then
               wait "$hung" || broken_rc=$?
@@ -3127,12 +3146,12 @@ apart_rows() {
               continue
             fi ;;
         esac
-        start_registered "$project" "$harness" "$other" "$scratch/apart.json" || other_rc=$?
+        start_registered "$project" "$harness" "$other" "$scratch/apart.json" "$other_command" || other_rc=$?
         if [ "$state" = hangs ]; then
           echo >"$project/limit"
           wait "$hung" || broken_rc=$?
         else
-          start_registered "$project" "$harness" "$broken" "$scratch/apart.json" || broken_rc=$?
+          start_registered "$project" "$harness" "$broken" "$scratch/apart.json" "$broken_command" || broken_rc=$?
         fi
         assert_eq "$broken=$broken_rc $other=$other_rc" "$broken=$want $other=2" "apart: $harness, $broken $state"
       done
@@ -3174,6 +3193,9 @@ copies_rows() {
     COMMAND_SAFETY_DENY_PATTERN=user-word start_registered "$user" claude command-safety "$scratch/copies.json" || user_rc=$?
     start_registered "$project" claude command-safety "$scratch/copies.json" || project_rc=$?
     assert_eq "user=$user_rc project=$project_rc" "user=$user_want project=$project_want" "copies: $copy $state, $command"
+    if [ "$state" = failed ]; then
+      assert_eq "$(first_line "$dir/command-safety.stderr")" 'command-safety: support=unreadable' "copies: $copy damaged support diagnostic"
+    fi
   done <<'COPIES'
 both|copies|user-word|2|0
 both|copies|project-word|0|2

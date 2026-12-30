@@ -198,17 +198,24 @@ project_root() { # PHYSICAL-DIRECTORY
 }
 
 bash_targets() ( # GIT-ROOT
-  local root=$1 answer status separator=$'\037'
-  # One capture holds git's words, then jq's answer, then both statuses, with
-  # a separator before each of the last two. jq answers only once git has
-  # closed its output, so git's words are complete before the separator jq
-  # writes. Both statuses are read, so neither may end this subshell first.
+  local root=$1 answer status jq_status entry separator=$'\037'
+  # One capture holds both readers' output and both statuses. On success,
+  # jq prefixes its answer with a separator after Git closes stdout. Both
+  # statuses follow another separator, so neither reader may end this
+  # subshell first.
   set +e
   answer=$( {
     LC_ALL=C git --no-optional-locks -C "$root" status --porcelain=v1 -z \
-      --untracked-files=no --no-renames 2>&3 |
+      --untracked-files=no --no-renames 2>&3 | {
       jq -Rrs --arg root "$root" '"\u001f" + ([split("\u0000")[] | select(length > 3) |
-        select(.[0:2] | contains("D") | not) | $root + "/" + .[3:]] | join("\n"))' 2>&1
+        select(.[0:2] | contains("D") | not) | $root + "/" + .[3:]] | join("\n"))'
+      jq_status=$?
+      # Keep Git's status independent of a parser that stops reading early.
+      if [ "$jq_status" -ne 0 ]; then
+        while IFS= read -r -d '' entry; do :; done
+      fi
+      exit "$jq_status"
+    } 2>&1
     printf '\037%s:%s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}"
   } 3>&1)
   status=${answer##*"$separator"} answer=${answer%"$separator"*}

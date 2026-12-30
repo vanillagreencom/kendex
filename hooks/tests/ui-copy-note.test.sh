@@ -172,6 +172,32 @@ if [ "$git_status" -ne 0 ] && [ -n "$expected_cause" ]; then failed=yes; else fa
 assert_eq "$failed" yes 'Git emits a cause for the corrupt fixture index'
 GIT_INDEX_FILE="$TMP_ROOT/corrupt-index" check 'Claude Bash preserves Git cause' claude \
   "$(jq -c '.session_id = "broken-index"' <<<"$BASH_EVENT")" 'ui-copy-note: reader=git-status' "$expected_cause"
+
+early_parser_failure_row() {
+  local bin="$TMP_ROOT/early-parser-bin" cause='jq fixture: status parser stopped before reading'
+  mkdir -p "$bin"
+  # The writer emits over 2 MiB of NUL records, exceeding the pipe buffer.
+  # The parser returns without reading any of them.
+  {
+    printf '#!%s\n' "$BASH"
+    cat <<'FIXTURE_GIT'
+if [ "${4:-}" = status ]; then
+  for ((record=0; record<8192; record++)); do
+    printf ' M shell/nested/%0240d.qml\0' "$record" || exit $?
+  done
+  exit 0
+fi
+FIXTURE_GIT
+    printf 'exec %q "$@"\n' "$(command -v git)"
+  } >"$bin/git"
+  printf '#!%s\nif [ "${1:-}" = -Rrs ]; then printf "%%s\\n" %q >&2; exit 5; fi\nexec %q "$@"\n' \
+    "$BASH" "$cause" "$(command -v jq)" >"$bin/jq"
+  chmod +x "$bin/git" "$bin/jq"
+  PATH="$bin:$PATH" check 'Claude Bash names the early parser failure' claude \
+    "$(jq -c '.session_id = "early-parser"' <<<"$BASH_EVENT")" 'ui-copy-note: reader=git-porcelain' "$cause"
+}
+early_parser_failure_row
+
 # A git that warns and still answers: its words are not a path record.
 mkdir -p "$TMP_ROOT/warning-git-bin"
 printf '#!%s\ncase " $* " in *" status "*) echo "warning: planted" >&2 ;; esac\nexec %q "$@"\n' "$BASH" "$(command -v git)" \
