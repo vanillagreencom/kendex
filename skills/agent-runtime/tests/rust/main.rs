@@ -7280,7 +7280,8 @@ fn a_shared_process_list_refuses_access_through_a_host_peers_proc_entries() {
     std::fs::create_dir(&home).unwrap();
     let planted = home.join("planted");
     std::fs::write(&planted, "host process fixture").unwrap();
-    let executable = home.join("mapped-peer");
+    // A multicall coreutils binary selects its applet by this basename.
+    let executable = home.join("sleep");
     std::fs::copy("/usr/bin/sleep", &executable).unwrap();
     let peer = Peer(
         Command::new("/bin/sh")

@@ -83,6 +83,8 @@ A repository's own value replaces the computer-wide value. Use absolute paths or
 
 A confined worker's commits carry no signature of yours, and a repository that requires signed commits on its branch refuses its push.
 
+On Ubuntu systems with AppArmor's Bubblewrap restrictions, a program inside a confined worker cannot start another user namespace.
+
 ## Account roster
 
 `agent-runtime accounts roster` returns each account's usage data in `result.rows[].record`.

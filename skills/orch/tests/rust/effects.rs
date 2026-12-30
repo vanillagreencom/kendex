@@ -10483,15 +10483,26 @@ fn a_launch_builds_its_installs_runtimes_before_the_window_and_a_failed_build_op
     let packages = cache.join("kendex/sources/fixture/skills");
     std::fs::create_dir_all(&packages).unwrap();
     let catalog = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for package in ["orch", "agent-runtime"] {
-        let copied = program("cp")
-            .args(["-a"])
-            .arg(catalog.join(package))
-            .arg(&packages)
-            .output()
-            .unwrap();
-        assert!(copied.status.success(), "{}", stderr(&copied));
-    }
+    // A default Cargo target can contain this fixture's destination.
+    let archive = dir.path().join("packages.tar");
+    let packed = program("tar")
+        .arg("-cf")
+        .arg(&archive)
+        .arg("--exclude=*/runtime/target")
+        .arg("-C")
+        .arg(&catalog)
+        .args(["orch", "agent-runtime"])
+        .output()
+        .unwrap();
+    assert!(packed.status.success(), "{}", stderr(&packed));
+    let unpacked = program("tar")
+        .arg("-xf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&packages)
+        .output()
+        .unwrap();
+    assert!(unpacked.status.success(), "{}", stderr(&unpacked));
     let skills = root.join(".agents/skills");
     std::fs::create_dir_all(&skills).unwrap();
     for package in ["orch", "agent-runtime"] {
@@ -19871,13 +19882,13 @@ fn confined_gh(repo_view: &str) -> String {
 }
 
 /// A harness stand-in that writes what the lane reaches into a probe file
-/// in its working directory, then runs `harness`: the display and the bus,
+/// in its working directory, then runs `harness`: the bus,
 /// a file made in each of `PROBE_SEATS`' folders, an append to each of
 /// `PROBE_FILES`, the runtime cache it names, `PROBE_RUN` and `gh`'s token.
 #[cfg(target_os = "linux")]
 fn probe_script(harness: &Path) -> String {
     format!(
-        "#!/bin/bash\n[ \"${{1:-}}\" != --version ] || {{ echo '2.1.234'; exit 0; }}\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  tmux -S \"${{XDG_RUNTIME_DIR:-/none}}/${{WAYLAND_DISPLAY:-none}}\" has-session 2>/dev/null && echo display=reached || echo display=refused\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  eval \"${{PROBE_PRIVACY:-:}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo \"gh=$(gh auth token 2>/dev/null || echo none)\"\n}}\nexec '{harness}' \"$@\" >&3 2>&3 3>&-\n",
+        "#!/bin/bash\n[ \"${{1:-}}\" != --version ] || {{ echo '2.1.234'; exit 0; }}\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  eval \"${{PROBE_PRIVACY:-:}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo \"gh=$(gh auth token 2>/dev/null || echo none)\"\n}}\nexec '{harness}' \"$@\" >&3 2>&3 3>&-\n",
         harness = harness.display()
     )
 }
@@ -21085,6 +21096,19 @@ fn a_confined_lane_keeps_its_kvm_grant_for_its_lifetime() {
 #[cfg(target_os = "linux")]
 fn a_desktop_lane_reaches_the_display_its_relaunch_still_does_and_a_lane_without_it_is_refused() {
     let world = Confined::new();
+    world.probe_env(
+        "PROBE_RUN",
+        // The grant exposes the socket. A tmux client may speak a different protocol.
+        r#"display="${XDG_RUNTIME_DIR:-/none}/${WAYLAND_DISPLAY:-none}"
+if [ -S "$display" ] && /usr/bin/python3 -I -B -c 'import socket, sys
+with socket.socket(socket.AF_UNIX) as client:
+    client.settimeout(2)
+    client.connect(sys.argv[1])' "$display"; then
+    echo display=reached
+else
+    echo display=refused
+fi"#,
+    );
     let mut request = launch_request("KEN-2133", world.runner.state_dir());
     request["desktop"] = json!(true);
     let report = world.launch(&request);

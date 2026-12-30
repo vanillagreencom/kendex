@@ -2950,7 +2950,7 @@ printf 'pushed and opened\n'
 "#,
         );
         let mut grant = grants(cwd.to_str().unwrap());
-        grant.writable.push(fixture("FIXTURE_ROOT").join("home"));
+        grant.readable.push(github.join("scripts"));
         grant.file = cwd.join("grants.json");
         grant.runtime_dir = Some(runtime);
         grant.gh_token = Some(token.clone());
