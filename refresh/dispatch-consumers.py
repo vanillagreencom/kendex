@@ -734,7 +734,7 @@ def confirm_urgent(pending, failures):
         waiting = []
         sweep_end = min(deadline, time.monotonic() + 15)
         for index, delivery in enumerate(pending):
-            timeout = (sweep_end - time.monotonic()) / (len(pending) - index)
+            timeout = min(15, (sweep_end - time.monotonic()) / (len(pending) - index))
             if timeout > 0:
                 try:
                     if refresh_started(delivery, timeout):
