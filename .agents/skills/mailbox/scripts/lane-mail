@@ -3615,7 +3615,10 @@ lm_append_host() { # FILE LINE
   printf '%s\n' "$2" >"$WORK_DIR/send.line" || refuse write-failed "$WORK_DIR/send.line"
   "$ORCH_SCRIPTS/orch-runtime" host append --item "$ITEM" "$1" <"$WORK_DIR/send.line" \
     >/dev/null 2>"$WORK_DIR/append.err" || rc=$?
-  [ "$rc" -ne 0 ] || return 0
+  if [ "$rc" -eq 0 ]; then
+    cat -- "$WORK_DIR/append.err" >&2 || refuse file-unreadable "$WORK_DIR/append.err"
+    return 0
+  fi
   if [ "$rc" -eq 4 ]; then
     report="$(cat -- "$WORK_DIR/append.err")" || refuse file-unreadable "$WORK_DIR/append.err"
     case "$report" in
