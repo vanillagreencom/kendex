@@ -75,7 +75,7 @@ Every issue carries a `Reached by:` line. It names the user action, run, check o
 
 ## Label priority
 
-- In the [project taxonomy](labels.md#project-taxonomy-contract), `priority_defaults` maps declared label names to Linear priorities from 1 (Urgent) through 4 (Low). With several matching final labels, the most urgent default wins. The repository may identify which label covers work on tests, builds, or their cost.
+- In the [project taxonomy](labels.md#project-taxonomy-contract), `priority_defaults` maps label names to Linear priorities from 1 (Urgent) through 4 (Low). With several matching final labels, the most urgent default wins. The repository may identify which label covers work on tests, builds, or their cost.
 - Issue field writes raise an unassigned (0) or lower priority to that default. Updates without a requested priority start from the stored priority. With no matching default, the write keeps its ordinary priority behavior.
 - A standalone `Priority exception: REASON; Revisit: CONDITION` line in the resulting description preserves a lower priority when both fields have text. Reconsider it when the condition is met.
 - To bind an exact priority for Triage, source `linear/scripts/lib/common.sh` from the installed linear skill and call `linear_issue_priority GIVEN 0 LABELS_JSON BODY`. Pass the proposed priority as GIVEN, or the stored priority (0 if unassigned) when none was proposed. Pass the final label names as a JSON array and the effective description as BODY. Bind the returned number and send it as `--priority`.

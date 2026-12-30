@@ -1760,7 +1760,7 @@ create_issue() {
     # declared label taxonomy every miss refuses: a declared label can be
     # committed before it is created, and skipping it would report success
     # for an issue missing a label its taxonomy requires)
-    local label_ids=()
+    local label_ids=() applied_labels=""
     if [ -n "$labels" ]; then
         IFS=',' read -ra label_names <<<"$labels"
         for label_name in "${label_names[@]}"; do
@@ -1769,6 +1769,7 @@ create_issue() {
             case "$label_rc" in
             0)
                 label_ids+=("\"$label_id\"")
+                applied_labels="${applied_labels:+$applied_labels,}$label_name"
                 ;;
             1)
                 echo "Warning: Label not found: '$label_name'" >&2
@@ -1882,9 +1883,9 @@ create_issue() {
         input_parts+=("\"cycleId\": \"$cycle\"")
     fi
 
-    if [[ -n "$declared" && ${#label_ids[@]} -gt 0 ]]; then
+    if [[ ${#label_ids[@]} -gt 0 ]]; then
         local priority_labels
-        priority_labels=$(jq -cn --arg labels "$labels" '$labels | split(",")') || return 1
+        priority_labels=$(jq -cn --arg labels "$applied_labels" '$labels | split(",")') || return 1
         priority=$(linear_issue_priority "$priority" 0 "$priority_labels" "$description")
     fi
     [[ -z "$priority" ]] || input_parts+=("\"priority\": $priority")
