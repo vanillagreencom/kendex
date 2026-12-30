@@ -911,28 +911,54 @@ fn a_closed_lane_looks_names_up_in_the_computer_s_search_domains() {
     let resolver = fs::canonicalize("/etc/resolv.conf").unwrap();
     let planted = root.join("resolv.conf");
     let read = vec!["cat".to_owned(), "/etc/resolv.conf".to_owned()];
-    let line = closed_lane(network, &root, Vec::new(), read).shell_line();
-    for (computer, lane) in [
+    let command = closed_lane(network, &root, Vec::new(), read);
+    let start = command.prepare_tmux().unwrap();
+    start.publish_inputs().unwrap();
+    // A new Linux pipe normally holds 16 pages. This search list exceeds
+    // that capacity even on Linux with 64 KiB pages.
+    let long_search = format!(
+        "search {}\n",
+        (0..65_536)
+            .map(|index| format!("domain{index}.example.test"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    for (case, computer, search) in [
         (
+            "search",
             "# search comment.test\nnameserver 192.0.2.1\nsearch a.test b.test\noptions edns0\n",
-            "nameserver 169.254.1.1\nsearch a.test b.test\n",
+            "search a.test b.test\n",
         ),
         (
+            "domain",
             "domain\tc.test\nnameserver 192.0.2.1",
-            "nameserver 169.254.1.1\ndomain\tc.test\n",
+            "domain\tc.test\n",
         ),
-        ("", "nameserver 169.254.1.1\n"),
+        ("empty", "", ""),
+        ("large", long_search.as_str(), long_search.as_str()),
     ] {
         fs::write(&planted, computer).unwrap();
-        let out = support::program("bwrap")
+        let out = support::program("timeout")
+            .args(["--kill-after=1s", "30s", "bwrap", "--die-with-parent"])
             .args(["--dev-bind", "/", "/", "--bind"])
             .args([&planted, &resolver])
-            .args(["--", "/bin/sh", "-c", &line])
+            .args(["--", "/bin/sh", "-c", &start.line])
             .env("PATH", support::tool_path(&[]))
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", support::stderr(&out));
-        assert_eq!(String::from_utf8_lossy(&out.stdout), lane, "{computer:?}");
+        assert!(
+            out.status.success(),
+            "{case}: {} {}",
+            out.status,
+            support::stderr(&out)
+        );
+        let contents = String::from_utf8(out.stdout).unwrap();
+        let actual = contents.strip_prefix("nameserver 169.254.1.1\n").unwrap();
+        assert_eq!(actual.len(), search.len(), "{case}");
+        assert!(
+            actual == search,
+            "{case}: resolver search directives differ"
+        );
     }
 }
 
@@ -956,7 +982,9 @@ fn a_closed_network_opens_its_named_port_alone_and_refuses_a_taken_one() {
     network.port = Some(port);
     let (_dir, root) = lane_root();
     let script = r#"
-import socket, sys, threading
+import os, socket, sys, threading
+assert os.path.basename(os.environ["PATH"].split(":")[0]) == "worker-bin"
+assert "AGENT_RUNTIME_NETWORK_HOST_PATH" not in os.environ
 def serve(port):
     service = socket.create_server(("127.0.0.1", int(port)))
     while True:
@@ -972,8 +1000,15 @@ for line in sys.stdin:
     let words = ["python3", "-I", "-B", "-u", "-c", script];
     let mut words = words.map(str::to_owned).to_vec();
     words.extend([port, other].map(|port| port.to_string()));
-    let command = closed_lane(network, &root, Vec::new(), words);
-    let line = command.shell_line();
+    let mut command = closed_lane(network, &root, Vec::new(), words);
+    let worker_bin = root.join("worker-bin");
+    fs::create_dir(&worker_bin).unwrap();
+    for tool in ["bwrap", "pasta"] {
+        support::write_executable(&worker_bin.join(tool), "#!/bin/sh\nexit 86\n");
+    }
+    command
+        .env
+        .insert("PATH".to_owned(), support::tool_path(&[&worker_bin]));
     let run = |line: &str| {
         support::program("/bin/sh")
             .args(["-c", line])
@@ -981,7 +1016,9 @@ for line in sys.stdin:
             .output()
             .unwrap()
     };
-    let refused = run(&line);
+    let start = command.prepare_tmux().unwrap();
+    start.publish_inputs().unwrap();
+    let refused = run(&start.line);
     assert_eq!(refused.status.code(), Some(1));
     let said = support::stderr(&refused);
     assert!(
@@ -992,9 +1029,18 @@ for line in sys.stdin:
     );
     drop(taken);
 
-    let setup = run(&command.setup_shell_line("true".to_owned(), Vec::new()));
-    assert!(setup.status.success(), "{}", support::stderr(&setup));
-    let mut lane = Answering::start(&line);
+    let setup = command
+        .prepare_setup("true".to_owned(), Vec::new())
+        .unwrap();
+    setup.publish_inputs().unwrap();
+    let setup_result = run(&setup.line);
+    assert!(
+        setup_result.status.success(),
+        "{}",
+        support::stderr(&setup_result)
+    );
+    start.publish_inputs().unwrap();
+    let mut lane = Answering::start(&start.line);
     lane.ask();
     let answer = |port: u16| {
         let mut peer = TcpStream::connect(("127.0.0.1", port)).ok()?;
@@ -1093,7 +1139,9 @@ for line in sys.stdin:
         words.extend([&guard, &worktree].map(|path| path.display().to_string()));
         words.push(owner.to_owned());
         let command = closed_lane(network.clone(), &root, vec![package.clone()], words);
-        let mut lane = Answering::start(&command.shell_line());
+        let start = command.prepare_tmux().unwrap();
+        start.publish_inputs().unwrap();
+        let mut lane = Answering::start(&start.line);
         let said = lane.ask();
         assert_eq!(said[0], "0", "{owner} takes the reservation");
         let pid: u32 = said[1].parse().unwrap();
@@ -1177,9 +1225,9 @@ fn ready_and_the_start_name_what_a_closed_network_lacks_and_its_fix() {
             "allow-the-launcher-unprivileged-user-namespaces",
         ),
     ] {
-        let run = |args: &[&str]| {
+        let run = |program: &str, args: &[&str]| {
             let mut words = before.to_vec();
-            words.push(env!("CARGO_BIN_EXE_orch-runtime"));
+            words.push(program);
             words.extend(args);
             let mut command = support::program(words[0]);
             command
@@ -1196,7 +1244,10 @@ fn ready_and_the_start_name_what_a_closed_network_lacks_and_its_fix() {
             }
             command.output().unwrap()
         };
-        let ready = run(&["--no-private-env", "ready", "--duty", "launch"]);
+        let ready = run(
+            env!("CARGO_BIN_EXE_orch-runtime"),
+            &["--no-private-env", "ready", "--duty", "launch"],
+        );
         let said = String::from_utf8_lossy(&ready.stdout).into_owned();
         assert_eq!(ready.status.code(), Some(1), "{cause}: {said}");
         let lines: Vec<&str> = said.lines().collect();
@@ -1213,19 +1264,16 @@ fn ready_and_the_start_name_what_a_closed_network_lacks_and_its_fix() {
             ],
             "{cause}"
         );
-        let port = port.map_or("none", String::as_str);
-        let start = run(&[
-            "--closed-network",
-            port,
-            "--",
-            "--ro-bind",
-            "/",
-            "/",
-            "--",
-            "true",
-        ]);
-        assert_eq!(start.status.code(), Some(1), "{cause}");
-        let said = support::stderr(&start);
+        let network = agent_runtime::confine::ClosedNetwork {
+            launcher: PathBuf::from(env!("CARGO_BIN_EXE_orch-runtime")),
+            port: port.map(|value| value.parse().unwrap()),
+        };
+        let command = closed_lane(network, &root, Vec::new(), vec!["true".to_owned()]);
+        let start = command.prepare_tmux().unwrap();
+        start.publish_inputs().unwrap();
+        let started = run("/bin/sh", &["-c", &start.line]);
+        assert_eq!(started.status.code(), Some(1), "{cause}");
+        let said = support::stderr(&started);
         assert!(
             said.starts_with(&format!(
                 "orch-runtime: closed-network-unavailable cause={cause} "
