@@ -44,7 +44,7 @@ Open `/extensions:settings`; settings appear under the **Output Policy** tab. Pr
 - `policyMode`: `balanced`, `compact` or `compat`.
 - Model output guard: `modelOutputGuard.enabled`, `modelOutputGuard.maxChars`, `modelOutputGuard.repetition.enabled`, `modelOutputGuard.maxConsecutiveRepeats`, `modelOutputGuard.minRepeatBlockChars`, `modelOutputGuard.minRepeatedChars`; changes apply to the next assistant message.
 - Truncation: `truncateReadOutputs`, `truncateMutationOutputs`, `spillThresholdKb`, `inlineTailKb`, `inlineTailLines`, `preserveFullOutput`.
-- Display limits: `maxTextBlockKb`, `maxLineCount`, `maxLineWidth`, `sanitizeDetails`, `sanitizeDetails.exceptTools`.
+- Display limits: `maxTextBlockKb`, `maxTextBlockKb.perTool`, `maxLineCount`, `maxLineWidth`, `sanitizeDetails`, `sanitizeDetails.exceptTools`.
 - Shell minimizer: `shellMinimizer.enabled`, `shellMinimizer.only`, `shellMinimizer.except`, `shellMinimizer.maxCaptureBytes`.
 
 Maintainer notes are in [DEVELOPMENT.md](DEVELOPMENT.md).

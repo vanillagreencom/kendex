@@ -68,6 +68,31 @@ describe("balanced policy caps inline text", () => {
 		}
 	});
 
+	test("a per-tool entry caps only the tool it names", async () => {
+		const text = Array.from({ length: 120 }, (_, i) => `batch=${Math.floor(i / 40)} row=${i % 40} ${"x".repeat(24)}`).join("\n");
+		for (const row of [
+			{ perTool: "codemode=2", tool: "codemode", capped: true },
+			{ perTool: "codemode=2", tool: "codemode", capped: true, preserveFullOutput: false },
+			{ perTool: "grep=80, Codemode = 2", tool: "ext.CodeMode", capped: true },
+			{ perTool: "grep=2", tool: "grep", capped: true },
+			{ perTool: "codemode=2", tool: "grep", capped: false },
+			...["", "codemode", "codemode=", "codemode=two", "codemode=0", "codemode=-2"].map((perTool) => ({ perTool, tool: "codemode", capped: false })),
+		]) {
+			const saving = "preserveFullOutput" in row ? row.preserveFullOutput : true;
+			await withConfigAsync({ policyMode: "compact", "maxTextBlockKb.perTool": row.perTool, preserveFullOutput: saving }, async (cwd) => {
+				const result = await processOne({ toolName: row.tool, toolCallId: "own", input: {} }, fakeCtx(cwd), text);
+				expect({ ...row, capped: result.text !== text }).toEqual(row);
+				if (!row.capped) return;
+				expect(Buffer.byteLength(result.text)).toBeLessThanOrEqual(2_048);
+				expect(result.meta!.shownLines).toBeGreaterThan(0);
+				// The agent acts on the notice: a script takes no offset, and a saved
+				// file, always under `cwd` here, is named only when it exists.
+				expect(result.text.includes("offset")).toBe(row.tool === "grep");
+				expect(result.text.includes(cwd)).toBe(saving);
+			});
+		}
+	});
+
 	test("explicit knob overrides mode default", async () => {
 		// compact caps: spill 16 KB / maxTextBlockKb 8 KB. Lift every triggering
 		// cap explicitly and verify a ~26 KB text passes through untruncated.
@@ -163,6 +188,8 @@ describe("one inline budget per tool result", () => {
 			{ ...bash, parts: blocks(3, 100), bytes: 16, lines: 400, config: {} },
 			{ ...grep, parts: repeat(2, "x", 20_000), bytes: 24, lines: 100_000, config: tight },
 			{ ...bash, parts: repeat(2, "x", 20_000), bytes: 16, lines: 100_000, config: tight },
+			// A tool's own cap covers all its parts, like the shared cap it replaces.
+			{ tool: "codemode", input: {}, direction: "head", parts: ["Script completed\nOutput:\n", ...blocks(3, 10)], bytes: 2, lines: 400, config: { "maxTextBlockKb.perTool": "codemode=2" } },
 			// The tail allowance is capped by the text block and line caps.
 			{ ...bash, parts: blocks(3, 100), bytes: 8, lines: 400, config: { inlineTailKb: 100, maxTextBlockKb: 8 } },
 			{ ...bash, parts: blocks(2, 200), bytes: 16, lines: 50, config: { inlineTailLines: 5_000, maxLineCount: 50 } },

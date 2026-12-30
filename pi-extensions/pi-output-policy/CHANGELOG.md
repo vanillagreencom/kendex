@@ -2,6 +2,12 @@
 
 ## Consumer-impacting changes
 
+### 2.2.0
+
+- `maxTextBlockKb.perTool` gives one tool its own text limit and leaves the other tools as they are. Its value is a comma-separated list of `tool=KB` entries, for example `codemode=2`.
+- Fixed: the shortened result of a failed Codemode script shows the script error. Before, it kept the start of the output and could drop the error.
+- The notice on a shortened Codemode result no longer says to call the same tool again with an offset.
+
 ### 2.1.4
 
 - Codemode scripts retain structured tool output when display text is shortened or details are capped. Details-only changes keep the original text.
