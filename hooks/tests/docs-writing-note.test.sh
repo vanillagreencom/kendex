@@ -310,6 +310,11 @@ failure_rows() {
   chmod +x "$TMP_ROOT/bin-failing/jq"
   check "a jq that fails" "$claude" "$(edit Edit "$rf" f1)" "docs-writing-note: reader=tool-name" "" "" "$TMP_ROOT/bin-failing:$PATH"
   assert_eq "$(has "$CONTEXT" "jq: planted fault")" present "a jq that fails: its own words below"
+  mkdir -p "$TMP_ROOT/bin-warning"
+  printf '#!%s\nprintf "jq: planted warning\\n" >&2\nexec %q "$@"\n' "$BASH_BIN" "$JQ_BIN" >"$TMP_ROOT/bin-warning/jq"
+  chmod +x "$TMP_ROOT/bin-warning/jq"
+  check "a successful jq that warns" "$claude" "$(edit Edit "$rf" warn)" "docs-writing-note: path=$rf type=readme" \
+    warn "harness=claude session=warn path=$rf" "$TMP_ROOT/bin-warning:$PATH"
   check "missing tool name" "$claude" '{}' "docs-writing-note: payload=invalid-json" "" ""
   check "unknown tool" "$claude" '{"tool_name":"Other","tool_input":{"command":"true"}}' "docs-writing-note: payload=unknown-tool" "" ""
   check "missing file path" "$claude" '{"tool_name":"Edit","tool_input":{}}' "docs-writing-note: payload=no-file-path" "" ""
