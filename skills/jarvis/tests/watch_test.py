@@ -3232,6 +3232,116 @@ with open(sys.argv[1], "ab") as out:
             self.assertEqual(reading[0], "failing")
             self.assertIn("cause=binding-missing", reading[1])
 
+    def test_quiet_reads_keep_the_messages_and_start_on_a_change_or_a_time(self):
+        # Slack's status command, orch's report-due answer and another
+        # computer's mail pass answer from planted state, so each row says what
+        # changed, what the watch tells and whether it asks for a report. The
+        # inputs of the report question are the real owners' answers.
+        base = 1800000000
+        side = "ssh:fixture"
+        calls, clock, due = (self.root / name for name in ("reads", "clock", "due"))
+        broken, link, status = self.root / "broken", self.root / "link", self.home / "tmp/slack/status.json"
+        q = lambda path: shlex.quote(str(path))
+        status.parent.mkdir(parents=True)
+        self.slack_command.write_text('#!/bin/sh\necho relay >> ' + q(calls) +
+                                      '\nprintf "slack: slack-relay=%s state=%s\\n" "$4" "$(cat ' + q(status) + ')"\n')
+        self.executable("ssh", '#!/bin/sh\ncat > /dev/null\necho host >> ' + q(calls) + '\n[ -e ' + q(link) + ' ] || exit 255\n'
+                        'echo "[{}, [], false, {}]"\n')
+        question = self.scripts / "jarvis-session"
+        question.write_text('#!/bin/sh\n[ "$1" = report-due ] || exit 97\n[ ! -e ' + q(broken) + ' ] || exit 1\n'
+                            '[ "$(cat ' + q(clock) + ')" -lt "$(cat ' + q(due) + ')" ] || '
+                            'echo "report-due reason=minutes since=$(cat ' + q(due) + ')"\n')
+        asked = question.read_text()
+        self.executable("date", '#!/bin/sh\ncat ' + q(clock) + '\n')
+        self.registry.write_text(listing(self.home))
+        settings = self.home / "kendex.settings.toml"
+        settings.write_text('[env]\nORCH_REPORT_EVERY_MINUTES="60"\n')
+        self.settings.update(ORCH_REPORT_EVERY_MINUTES="60", JARVIS_WAKE_SETTLE_SECS="86400", JARVIS_REMOTE_HOSTS="fixture")
+
+        class Inline:
+            def submit(self, work, *args, **kwargs):
+                if work.__name__ == "report":
+                    with calls.open("a") as out:
+                        out.write("report\n")
+                done = Future()
+                done.set_result(work(*args, **kwargs))
+                return done
+
+        def do(*steps):
+            return lambda: [step() for step in steps]
+
+        def restart():
+            self.watching = self.watch()
+            self.watching.next_wall = float("inf")
+            self.watching.next_presence = {"local": float("inf"), side: float("inf")}
+
+        def deliver():
+            named = self.command([REPO / "skills/orch/scripts/orch-runtime", "state", "progress-report-path"])
+            report = Path(json.loads(named.stdout)["result"]["path"])
+            report.write_text("checkpoint\n")
+            os.utime(report, (base + 4040, base + 4040))
+            due.write_text(str(base + 4040 + 3600))
+
+        relay = lambda state: lambda: status.write_text(state)
+        due_at = lambda second: lambda: due.write_text(str(base + second))
+        same = lambda: settings.write_text(settings.read_text())
+        private = lambda: settings.write_text(settings.read_text() + 'KENDEX_ENV_FILE="owner.env"\n')
+        nothing, lost, fails = do(), "root-unreachable repo=" + side, "root-unreachable repo=home"
+        rows = (
+            ("start with a relay down", 0, do(relay("failing"), link.touch), ["relay-down"], True),
+            ("inputs first known", 30, nothing, [], True),
+            ("quiet", 60, nothing, [], False),
+            ("repeated change", 90, do(relay("failing"), same), [], True),
+            ("relay back", 120, relay("ok"), ["relay-up"], False),
+            ("lost connection", 180, do(relay("stale"), link.unlink), ["relay-down", lost], False),
+            ("still lost", 210, nothing, [], False),
+            ("connection back", 240, do(relay("ok"), link.touch), ["relay-up"], False),
+            ("missed change", 300, due_at(290), ["report-due"], True),
+            ("restart", 360, do(restart, due_at(400)), [], True),
+            ("inputs known after it", 390, nothing, [], True),
+            ("due time, no change", 420, nothing, ["report-due"], True),
+            ("standing due", 450, nothing, [], False),
+            ("settings name another private file", 480, private, [], True),
+            ("its state first known", 510, nothing, [], True),
+            ("quiet again", 540, nothing, [], False),
+            ("private settings change", 570, lambda: (self.home / "owner.env").write_text("ORCH_REPORT=on\n"), [], True),
+            ("full read", 600, nothing, [], True),
+            ("program file missing", 630, question.unlink, [fails], True),
+            ("still missing", 660, nothing, [], True),
+            ("program file back", 690, lambda: question.write_text(asked), [], True),
+            ("quiet after it", 720, nothing, [], False),
+            ("program breaks, nothing changed or due", 4000, broken.touch, [fails], True),
+            ("standing due a period on", 4030, broken.unlink, ["report-due"], True),
+            ("report delivered", 4060, deliver, [], True),
+            ("quiet after the report", 4090, nothing, [], False),
+            ("full read before the next", 7620, nothing, [], True),
+            ("program broken when a report falls due", 7650, broken.touch, [fails], True),
+        )
+        due_at(400)()
+        with patch.dict(os.environ, self.env | {"JARVIS_BASH": BASH}, clear=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            session = load(self.scripts / "lib/session.py").Session(self.home)
+            session.path.parent.mkdir(parents=True)
+            session.write({"report_started_at": base + 400 - 3600})
+            restart()
+            told, started = [], []
+            for name, second, change, _, _ in rows:
+                change()
+                clock.write_text(str(base + second))
+                calls.write_text("")
+                log = self.watching.log
+                before = log.stat().st_size if log.exists() else 0
+                pending = Future()
+                pending.set_result([])
+                with patch.object(self.module.time, "monotonic", return_value=second):
+                    for _ in range(2):
+                        pending = self.watching._poll(Inline(), pending, base + second)
+                told.append((name, re.findall(r"^EVENT (root-unreachable repo=\S+|\S+)", log.read_bytes()[before:].decode(), re.M)))
+                started.append((name, sorted(calls.read_text().split())))
+        self.maxDiff = None
+        self.assertEqual(told, [(name, events) for name, _, _, events, _ in rows])
+        self.assertEqual(started, [(name, ["host", "relay"] + ["report"] * asks) for name, _, _, _, asks in rows])
+
     def test_relay_wait_keeps_mail_acquisition_and_pending_delivery(self):
         import threading
         self.settings["JARVIS_WAKE_SETTLE_SECS"] = "0"
@@ -4003,6 +4113,27 @@ with open(sys.argv[1], "ab") as out:
             finally:
                 if harness.poll() is None:
                     harness.terminate()
+
+    def test_controller_state_is_read_on_a_change_and_in_each_window(self):
+        with subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as harness:
+            try:
+                self.controller("s1", "/accounts/a", {"event": "Stop"}, identity=self.live_identity(harness.pid))
+                rows = self.home / "tmp/lane-mail/overseer/session-4242-3.jsonl"
+                with patch.dict(os.environ, self.env, clear=True), \
+                        patch.object(self.module, "run", wraps=self.module.run) as calls:
+                    watch = self.watch()
+                    for second, changed, reads in ((0, False, 1), (30, False, 0), (60, True, 1), (90, False, 0),
+                                                   (300, False, 1), (330, False, 0)):
+                        if changed:
+                            rows.write_text(rows.read_text() * 2)
+                        calls.reset_mock()
+                        self.wall_passes(watch, second)
+                        verbs = [call.args[0][2] for call in calls.call_args_list
+                                 if call.args[0][1] == self.scripts / "lib/jarvis-env.sh"]
+                        with self.subTest(second=second):
+                            self.assertEqual(verbs.count("wall"), reads)
+            finally:
+                harness.terminate()
 
     def test_copilot_first_turn_invalidates_workspace_only_wall_read(self):
         account = self.root / "copilot"
