@@ -8255,12 +8255,15 @@ fn a_confined_tmux_start_selects_a_checksum_before_opening_the_window() {
                 &world.lanes,
                 &["display-message", "-p", "-t", &target, "#{pane_dead}"],
             );
-            assert_ne!(
-                dead.trim(),
-                "1",
-                "{name}: {}",
-                tmux_at(&world.lanes, &["capture-pane", "-p", "-t", &target])
-            );
+            if dead.trim() == "1" {
+                // The worker can publish its report during the pane-status call.
+                assert!(
+                    output.is_file(),
+                    "{name}: {}",
+                    tmux_at(&world.lanes, &["capture-pane", "-p", "-t", &target])
+                );
+                return Some(());
+            }
             None
         });
         assert!(
