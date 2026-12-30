@@ -2140,7 +2140,7 @@ assert_eq "$(cat "$LANE/tmp/lane-mail/KEN-1/to-lane.jsonl")" "$before" \
 # engine's program logs each call with the mailbox lines and the mutex it saw,
 # and prints on both streams what must reach neither.
 LABEL_SOCKET="$TMP_ROOT/hc.sock"
-mkdir -p "$TMP_ROOT/label-hc" "$TMP_ROOT/label-core" "$TMP_ROOT/label-none"
+mkdir -p "$TMP_ROOT/label-hc" "$TMP_ROOT/label-core" "$TMP_ROOT/label-none" "$TMP_ROOT/label-uutils"
 cat >"$TMP_ROOT/label-hc/hc" <<'HC'
 #!/usr/bin/env bash
 echo label-noise
@@ -2149,8 +2149,8 @@ box="$PWD/tmp/lane-mail/KEN-1/to-overseer.jsonl"
 seen="lines=$(awk 'END { print NR }' "$box") mutex=$([ -d "$box.d" ] && echo 1 || echo 0)"
 case "$LABEL_MODE" in
   fail) exit 1 ;;
-  hang)
-    perl -MFcntl=:flock -e 'open(F, ">>", $ARGV[0]) or die; flock(F, LOCK_EX) or die; syswrite(F, "held\n"); sleep 30' "$LABEL_LOG/alive" &
+  hang*)
+    perl -MFcntl=:flock -e '$SIG{TERM} = "IGNORE"; open(F, ">>", $ARGV[0]) or die; flock(F, LOCK_EX) or die; syswrite(F, "held\n"); sleep 30' "$LABEL_LOG/alive" &
     wait ;;
   # The first caller lets a later one pass it, where no lock stops that one.
   yield)
@@ -2165,6 +2165,20 @@ printf '%s %s %s\n' "$HC_SOCKET" "$*" "$seen" >>"$LABEL_LOG/calls"
 HC
 chmod +x "$TMP_ROOT/label-hc/hc"
 cp "$TMP_ROOT/label-hc/hc" "$TMP_ROOT/label-core/herdr-core"
+# `timeout -s KILL LIMIT COMMAND...` as uutils coreutils runs it: it leads a
+# group of its own, and at the limit it kills the command alone.
+cat >"$TMP_ROOT/label-uutils/timeout" <<'TIMEOUT'
+#!/usr/bin/env python3
+import os, subprocess, sys
+os.setpgid(0, 0)
+command = subprocess.Popen(sys.argv[4:], close_fds=False)
+try:
+    sys.exit(command.wait(float(sys.argv[3])))
+except subprocess.TimeoutExpired:
+    command.kill()
+    sys.exit(124)
+TIMEOUT
+chmod +x "$TMP_ROOT/label-uutils/timeout"
 # The file a bound socket leaves; no server stays behind it.
 (cd "$TMP_ROOT" && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind("hc.sock")')
 # No engine program of the machine that runs the suite is ever reached.
@@ -2233,12 +2247,13 @@ for verb in notice inbox; do
 done
 
 # What fails to land changes nothing the caller reads: no program, a refusing
-# one, a hanging one, and a first read whose lock another reader keeps. The
-# least of three delays judges the second, so a loaded runner's own pauses do
-# not.
-for mode in none fail hang held; do
+# one, a hanging one under the machine's `timeout` and under uutils', and a
+# first read whose lock another reader keeps. The least of three delays judges
+# the second, so a loaded runner's own pauses do not.
+for mode in none fail hang hang-uutils held; do
   LABEL_BIN=""
   [ "$mode" != none ] || LABEL_BIN="$TMP_ROOT/label-none"
+  [ "$mode" != hang-uutils ] || LABEL_BIN="$TMP_ROOT/label-uutils:$TMP_ROOT/label-hc"
   args=(notice --item KEN-1 --file "$(label_note 1)")
   [ "$mode" != held ] || args=(inbox --item KEN-1)
   delay=""
@@ -2269,24 +2284,24 @@ for mode in none fail hang held; do
     # A plain half slower than the labelled one is no delay.
     [ "$spent" -ge 0 ] || spent=0
     [ -n "$delay" ] && [ "$delay" -le "$spent" ] || delay="$spent"
-    case "$mode" in hang | held) ;; *) break ;; esac
+    case "$mode" in hang* | held) ;; *) break ;; esac
   done
   assert_eq "$(sed 's/[0-9]*-[0-9]*-[0-9]*/ID/' <<<"$RC $OUT $(cat "$TMP_ROOT/err")")" \
     "$(sed 's/[0-9]*-[0-9]*-[0-9]*/ID/' <<<"$plain")" "$mode: the exit code, receipt and streams match a run with no terminal"
   assert_eq "$(jq -r .text "$LABEL_FILE")=$(label_calls)" 'Label message 1.=' \
     "$mode: the message stands and no label lands"
   case "$mode" in
-    hang | held) assert_le "$delay" 1000 "$mode: the label step delays the command by at most one second" ;;
+    hang* | held) assert_le "$delay" 1000 "$mode: the label step delays the command by at most one second" ;;
   esac
   # The mailbox lock is free at once. A killed holder keeps its own lock until
   # it gets a CPU to exit on, so that one is waited for, for less than its sleep.
-  [ "$mode" != hang ] || assert_eq "$(cat "$LABEL_LOG/alive")=$(python3 -c '
+  [ "${mode%-uutils}" != hang ] || assert_eq "$(cat "$LABEL_LOG/alive")=$(python3 -c '
 import fcntl, signal, sys
 fcntl.flock(open(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
 signal.alarm(10)
 fcntl.flock(open(sys.argv[2]), fcntl.LOCK_EX)
 print("free")' "$LABEL_FILE" "$LABEL_LOG/alive")" 'held=free' \
-    'a stopped label leaves no process of its group and no mailbox lock'
+    "$mode: a stopped label leaves no process of its group and no mailbox lock"
 done
 LABEL_BIN=""
 

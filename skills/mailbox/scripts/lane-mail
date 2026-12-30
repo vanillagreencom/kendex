@@ -2926,8 +2926,12 @@ lm_label() {
   if [ -e "$TO_OVERSEER.numbering" ]; then
     dropped="$(jq -er '.dropped | select(type == "number" and . >= 0 and . == floor)' "$TO_OVERSEER.numbering")" || return 0
   fi
-  HC_SOCKET="$HC_TERMINAL_SOCKET" timeout -s KILL 0.5 "$LABEL_PROGRAM" label "$HC_TERMINAL_ID" \
-    "mail-out=$((lines + dropped))" 7>&- 8>&- 9>&- || :
+  # uutils `timeout -s KILL` ends its command alone, so its group is killed here until uutils/coreutils#15768 is fixed.
+  (
+    HC_SOCKET="$HC_TERMINAL_SOCKET" timeout -s KILL 0.5 "$LABEL_PROGRAM" label "$HC_TERMINAL_ID" \
+      "mail-out=$((lines + dropped))" &
+    wait "$!" || kill -KILL -- "-$!"
+  ) 7>&- 8>&- 9>&- || :
 } </dev/null >/dev/null 2>&1
 
 # The first inbox read labels a worker that has written nothing. Three single
