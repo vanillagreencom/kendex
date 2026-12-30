@@ -859,7 +859,9 @@ fn a_closed_network_refuses_every_address_of_the_computer_s_own() {
     }
 
     let command = closed_lane(network, &root, Vec::new(), reach(outside.child.id()));
-    let mut lane = Answering::start(&command.tmux_shell_line().unwrap());
+    let start = command.prepare_tmux().unwrap();
+    start.publish_inputs().unwrap();
+    let mut lane = Answering::start(&start.line);
     let closed = lane.ask();
     let pasta = lane.pasta();
     assert_eq!(pasta.len(), 1, "{pasta:?}");
