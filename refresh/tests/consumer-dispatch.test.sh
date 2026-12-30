@@ -34,6 +34,7 @@ shipped = (root / "refresh/kendex-refresh.yml").read_bytes()
 sender = root / "refresh/dispatch-consumers.py"
 owner = "vanillagreencom"
 repository = f"{owner}/kendex"
+source_repo = f"repos/{repository}"
 repo_id = 42
 assert workflow.split("on:\n", 1)[1].split("\n\n", 1)[0].splitlines() == ["  push:", "    branches: [main]"]
 assert re.findall(r"(?m)^  (\w+):$", workflow.split("jobs:\n", 1)[1]) == ["send"]
@@ -75,6 +76,7 @@ repos = [
     repo("archived", 47, archived=True, disabled=False, private=True),
 ]
 real_run = subprocess.run
+publication = {}
 
 def git(*args, env=None):
     return real_run(["git", *args], cwd=fixture, env=env, capture_output=True,
@@ -93,31 +95,39 @@ def revision(parent, changes, day_hour, subject):
     git("add", "-A")
     date = f"2026-11-{day_hour}:00:00Z"
     git("commit", "-qm", subject, env=dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date))
-    return git("rev-parse", "HEAD")
+    sha = git("rev-parse", "HEAD")
+    publication[sha] = dict(before=parent or "0" * 40, after=sha, ref="refs/heads/main", timestamp=date,
+                            activity_type="merge_queue_merge" if parent else "push")
+    return sha
 
-def lock(*items, version=11):
+def lock(*items, version=11, bundles=None):
     installations = {}
     entries = {}
-    for index, (kind, name, revision, provenance) in enumerate(items):
+    for index, (kind, name, revision, provenance, *settings) in enumerate(items):
         key = str(index)
-        item = dict(kind=kind, name=name)
+        harness = settings[0] if settings else "claude"
+        item = dict(kind=kind, name=name, harness=harness)
         row = dict(sourceRepo=provenance, sourceCommit=revision)
+        if len(settings) > 1:
+            row["selector"] = settings[1]
         if version == 12:
             installations[key] = item
             entries[key] = dict(row, installation=key)
         else:
             entries[key] = dict(row, **item)
-    return dict(version=version, installations=installations, entries=entries)
+    return dict(version=version, installations=installations, entries=entries, bundles=bundles or {})
 
 def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=None, priorities=None, key="fictional",
-        inventory="full", post_faults=None, activity=None, starts=None, unread_tree=False, denied=False, trees=None,
-        script=sender):
+        inventory="full", post_faults=None, activity=None, starts=None, history=None, unread_tree=False, denied=False,
+        trees=None, script=sender):
     git("checkout", "--detach", "-q", after)
     git("update-ref", "refs/remotes/origin/main", main or after)
     activity = activity or {}
     post_faults = {name: list(faults) for name, faults in (post_faults or {}).items()}
     log, posts, lookups = [], [], []
     start_reads = {}
+    jobs_reads = {}
+    run_times = {}
     clock = 0.0
 
     def sleep(seconds):
@@ -162,6 +172,20 @@ def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=Non
             if inventory == "partial":
                 return answer(first_page + b'{"total_count":', code=1)
             return answer(first_page + page({"total_count": len(repos), "repositories": repos[3:]}))
+        if endpoint.startswith(source_repo + "/activity?"):
+            query = urllib.parse.parse_qs(endpoint.partition("?")[2])
+            assert query == dict(ref=["refs/heads/main"], direction=["desc"], time_period=["week"], per_page=["100"])
+            if history == "unreadable":
+                return answer(code=1)
+            if history is not None:
+                return answer(b"".join(page(rows) for rows in history))
+            rows = []
+            revision = before
+            while revision in publication:
+                row = publication[revision]
+                rows.append(row)
+                revision = row["before"]
+            return answer(page(rows))
         _, org, name, tail = endpoint.split("/", 3)
         assert org == owner and name in {private_repo, public_repo, "absent"}
         if tail == "actions/workflows":
@@ -180,6 +204,29 @@ def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=Non
         if tail == f"git/trees/{consumer_sha}?recursive=1":
             paths = (trees or {}).get(name, [root_lock])
             return answer(dict(truncated=False, tree=[dict(path=path, type="blob", mode="100644") for path in paths]))
+        if tail.startswith("actions/runs/") and "/jobs?" in tail:
+            run_id, attempt = re.fullmatch(r"actions/runs/(\d+)/attempts/(\d+)/jobs\?per_page=100", tail).groups()
+            assert attempt == "1"
+            jobs_reads[name] = jobs_reads.get(name, 0) + 1
+            mode = (starts or {}).get(name)
+            if mode == "jobs-failed" and jobs_reads[name] == 1:
+                return answer(code=1)
+            if run_id == "16":
+                status = "in_progress" if activity[name] == "stuck-running" else "queued"
+            else:
+                assert run_id == "20"
+                status = "in_progress"
+            release = dict(id=21, name="release / release", status="completed", conclusion="success",
+                           started_at=run_times.get(name))
+            refresh = dict(id=22, name="refresh / refresh", status=status, conclusion=None,
+                           started_at=run_times.get(name))
+            if mode == "release-only":
+                release.update(status="in_progress", conclusion=None)
+                return answer(page(dict(total_count=1, jobs=[release])))
+            if mode == "release-failed":
+                release["conclusion"] = "failure"
+                refresh.update(status="completed", conclusion="skipped")
+            return answer(page(dict(total_count=3 if mode == "jobs-incomplete" else 2, jobs=[release, refresh])))
         if tail.startswith("actions/workflows/kendex-refresh.yml/runs?"):
             query = urllib.parse.parse_qs(tail.partition("?")[2])
             if "event" in query:
@@ -190,6 +237,7 @@ def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=Non
                            event="repository_dispatch", run_attempt=1,
                            actor=dict(login="vanillagreen-fleet-lanes[bot]", type="Bot"), status="in_progress",
                            created_at=query["created"][0][2:], run_started_at=query["created"][0][2:])
+                run_times[name] = row["created_at"]
                 if name not in posts:
                     rows = [row] if mode == "prior-run" else []
                 else:
@@ -201,6 +249,8 @@ def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=Non
                         row["status"] = "queued"
                     if mode == "scheduled":
                         row["event"] = "schedule"
+                    if mode == "release-failed":
+                        row.update(status="completed", conclusion="failure")
                     rows = [] if mode == "after-retry" and posts.count(name) == 1 else [row]
                 return answer(dict(total_count=len(rows), workflow_runs=rows))
             status = query["status"][0]
@@ -208,9 +258,14 @@ def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=Non
             if case == "unreadable" or (case == "gate-unreadable" and status == "waiting"):
                 return answer(code=1)
             runs = []
-            if ((case in ("waiting", "stuck") and status == "waiting") or case == status):
-                updated = datetime.now(UTC) - timedelta(hours=1 if case == "stuck" else 0)
+            stuck = case is not None and case.startswith("stuck")
+            if (status == "waiting" and (stuck or case == "waiting")) or case == status:
+                updated = datetime.now(UTC) - timedelta(hours=1 if stuck else 0)
                 runs.append(dict(id=12, status=status, updated_at=updated.isoformat()))
+            if case == "stuck-queued" and status == "queued":
+                runs.append(dict(id=16, status=status, run_attempt=1))
+            if case in ("stuck-blocked", "stuck-running") and status == "in_progress":
+                runs.append(dict(id=16, status=status, run_attempt=1))
             reply = dict(total_count=len(runs), workflow_runs=runs)
             return answer(page(reply)) if query["per_page"] == ["100"] else answer(reply)
         if tail.startswith("pulls?"):
@@ -222,7 +277,8 @@ def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=Non
                 return answer([dict(updated_at=(datetime.now(UTC) - age).isoformat())])
             return answer([])
         if tail == "dispatches":
-            clear = str(activity.get(name) not in ("waiting", "stuck", "gate-unreadable", "unreadable")).lower()
+            mode = activity.get(name, "")
+            clear = str(mode not in ("waiting", "gate-unreadable", "unreadable") and not mode.startswith("stuck")).lower()
             assert args[4:-1] == ["--method", "POST", "--raw-field", "event_type=kendex-refresh",
                                   "--field", f"client_payload[gate_clear]={clear}"]
             posts.append(name)
@@ -275,14 +331,14 @@ def check_sender():
     files[hook] = "after"
     e = revision(d, files, "10T09", "fix(KEN-1003): large change")
 
-    def sk(sha, from_repo=repository):
-        return "skill", "review-gate", sha, from_repo
+    def sk(sha, from_repo=repository, selector=None):
+        return "skill", "review-gate", sha, from_repo, "claude", selector
 
-    def hk(sha, from_repo=repository):
-        return "hook", "cloud-git-hooks", sha, from_repo
+    def hk(sha, from_repo=repository, selector=None):
+        return "hook", "cloud-git-hooks", sha, from_repo, "claude", selector
 
-    def ag(name, sha):
-        return "agent", name, sha, repository
+    def ag(name, sha, harness="claude", from_repo=repository):
+        return "agent", name, sha, from_repo, harness
 
     def installs(private_install, public_install):
         return {(private_repo, root_lock): private_install, (public_repo, root_lock): public_install}
@@ -323,16 +379,24 @@ def check_sender():
         _, lookups, _ = check(a, head, [private_repo], message="arrival=immediate reason=" + reason, **flags)
         assert lookups == requests, (name, lookups)
     check(a, b, [private_repo], status=1, pushed_at=None, message="night=unreadable", **urgent_skill)
+    check(a, b, [private_repo], status=1, history="unreadable", message="night=unreadable", **urgent_skill)
 
     # The previous accepted push left the install unchanged. Its old skill is
     # due after a night even though the next merge changes only a hook.
     check(b, c, [private_repo], message="reason=missed-night")
+    check(b, c, [private_repo], history=[[publication[c]], [publication[b]]], message="reason=missed-night")
+    late_publication = dict(publication[b], timestamp="2026-11-10T09:00:00Z")
+    check(b, c, [], history=[[publication[c], late_publication], [publication[a]]])
+    check(b, c, [], status=1, history=[[publication[c], publication[a]]], message="activity-cutoff-unproved")
     check(b, c, [], pushed_at="2026-11-10T08:42:00Z")
     check(b, c, [], pushed_at="2026-11-10T08:43:00Z")
     check(b, c, [], locks=installs(lock(sk(b)), lock(hk(c))))
     check(b, c, [], locks=installs(lock(sk(a)), lock(hk(a))),
           activity={private_repo: "waiting"}, message="reason=refresh-active")
     check(b, c, [private_repo], activity={private_repo: "stuck"}, message="gate-clear=false")
+    check(b, c, [private_repo], activity={private_repo: "stuck-queued"}, message="gate-clear=false")
+    check(b, c, [private_repo], activity={private_repo: "stuck-blocked"}, message="gate-clear=false")
+    check(b, c, [], activity={private_repo: "stuck-running"}, message="reason=refresh-active")
     check(b, c, [], activity={private_repo: "recent-pr"}, message="reason=refresh-pr-recent")
     check(b, c, [private_repo], activity={private_repo: "older-pr"}, message="reason=missed-night")
     check(b, c, [], status=1, activity={private_repo: "unreadable"}, message="reason=activity-command-failed")
@@ -343,6 +407,19 @@ def check_sender():
     check(b, c, [private_repo], locks=installs(None, lock(hk(c))), message="reason=lock-command-failed")
     check(b, c, [], locks=installs(None, lock(hk(c))), activity={private_repo: "queued"},
           message="reason=refresh-active need=lock-command-failed")
+
+    source_pin = dict(sourceRev=a, rev=None)
+    package_pin = dict(sourceRev="main", rev=a)
+    moving_package_rev = dict(sourceRev=a, rev="main")
+    for version in (11, 12):
+        for selector in (source_pin, package_pin):
+            check(a, b, [], locks=installs(lock(sk(a, selector=selector), version=version), lock(hk(a))),
+                  **urgent_skill)
+        check(a, b, [private_repo], locks=installs(lock(sk(a, selector=moving_package_rev), version=version),
+                                                  lock(hk(a))), **urgent_skill)
+    check(b, c, [], locks=installs(lock(sk(a, selector=source_pin)), lock(hk(a))))
+    check(b, c, [private_repo], locks=installs(lock(sk(a, selector=source_pin), hk(a), version=12),
+                                              lock(hk(a, selector=package_pin))), **urgent_hook)
 
     log, lookups, _ = check(c, d, [], message="reason=no-rendered-package-changed")
     assert not log and not lookups
@@ -386,12 +463,61 @@ def check_sender():
          runtime_lock, reviewer, [private_repo]),
         ("role policy", config + '[role-policy.claude.reviewer]\ndeny-tools = ["AskUserQuestion"]\n',
          runtime_lock, reviewer, [public_repo]),
-        ("prompt prefix", 'agent-prompt-prefix = "Managed"\n' + config, runtime_lock, maintainer, both),
+        ("prompt prefix", 'agent-prompt-prefix = "Managed"\n' + config, runtime_lock,
+         lock(ag("runtime", config_base, "codex")), both),
         ("metadata", config + '[marketplace]\nname = "New Name"\n[bundles.example]\nagents = ["runtime"]\n',
          runtime_lock, maintainer, []),
     ):
         head = revision(config_base, {"kendex.toml": manifest}, "10T09", f"fix(KEN-1003): {name}")
         check(config_base, head, expected, locks=installs(private_install, public_install), **large_urgent)
+
+    claude_only = revision(config_base, {"kendex.toml": config.replace("false", "true")},
+                           "10T06", "fix(KEN-1003): Claude only")
+    next_change = revision(claude_only, {hook: "next"}, "10T09", "fix(KEN-1002): later hook")
+    later_body = revision(claude_only, {"agents/runtime.md": runtime + "routine body"},
+                          "10T09", "fix(KEN-1002): later agent body")
+    for version in (11, 12):
+        harness_locks = installs(lock(ag("engineer", config_base), version=version),
+                                 lock(ag("runtime", config_base, "codex"), version=version))
+        check(config_base, claude_only, [private_repo], locks=harness_locks, **large_urgent)
+        check(claude_only, next_change, [private_repo], locks=harness_locks, message="reason=missed-night")
+        check(config_base, later_body, [private_repo], locks=harness_locks, **large_urgent)
+    foreign_alias = lock(ag("engineer", config_base, from_repo=f"{owner}/another"))
+    check(config_base, claude_only, [], locks=installs(foreign_alias, maintainer), **large_urgent)
+    role_base = revision(a, {"kendex.toml": '[role-policy.claude.reviewer]\ndeny-tools = ["Old"]\n'},
+                         "10T06", "role baseline")
+    role_head = revision(role_base, {"kendex.toml": '[role-policy.claude.reviewer]\ndeny-tools = ["New"]\n'},
+                         "10T09", "fix(KEN-1003): Claude role")
+    check(role_base, role_head, [public_repo], locks=installs(lock(ag("reviewer-runtime", role_base, "codex")),
+                                                            lock(ag("reviewer-runtime", role_base))), **large_urgent)
+
+    mapped = revision(a, {"kendex.toml": '[agent-skills]\nmaintainer = ["future-skill"]\n'}, "10T06", "mapping")
+    skill_path = "skills/future-skill/SKILL.md"
+    available = revision(mapped, {skill_path: "name: future-skill"}, "10T09", "fix(KEN-1003): mapped skill arrives")
+    check(mapped, available, [private_repo], locks=installs(lock(ag("generalist", mapped)), lock(ag("runtime", mapped))),
+          **large_urgent)
+    removed = revision(available, {skill_path: None}, "10T09", "fix(KEN-1003): mapped skill leaves")
+    check(available, removed, [private_repo], locks=installs(lock(ag("maintainer", available)), lock(ag("runtime", available))),
+          **large_urgent)
+
+    bundle = '[bundles.example]\nskills = ["review-gate"]\n'
+    bundle_base = revision(a, {"kendex.toml": bundle}, "10T06", "bundle baseline")
+    addition = bundle + 'agents = ["runtime"]\n'
+    bundle_head = revision(bundle_base, {"kendex.toml": addition}, "10T09", "fix(KEN-1003): bundle member")
+    bundle_later = revision(bundle_head, {hook: "next night"}, "11T09", "fix(KEN-1002): later hook")
+    bundle_record = dict(source="kendex", sourceRepo=repository, commit=bundle_base)
+    for version in (11, 12):
+        bundle_locks = installs(lock(version=version, bundles={"example": bundle_record}), lock(ag("runtime", bundle_base)))
+        check(bundle_base, bundle_head, [private_repo], locks=bundle_locks, **large_urgent)
+        check(bundle_head, bundle_later, [private_repo], locks=bundle_locks, pushed_at="2026-11-11T09:30:00Z",
+              message="reason=missed-night")
+    pinned_bundle = dict(bundle_record, selector=dict(sourceRev=bundle_base, rev=None))
+    check(bundle_base, bundle_head, [], locks=installs(lock(bundles={"example": pinned_bundle}), lock()), **large_urgent)
+    metadata = revision(bundle_head, {"kendex.toml": addition + 'description = "New description"\n'},
+                        "10T09", "fix(KEN-1003): bundle description")
+    log, _, _ = check(bundle_head, metadata, [], locks=installs(lock(bundles={"example": bundle_record}), lock()),
+                      **large_urgent)
+    assert not log
 
     log, _, _ = check(a, b, [], unread_tree=True, status=1, message="catalog=unreadable", **urgent_skill)
     assert not log
@@ -409,9 +535,10 @@ def check_sender():
     # observed at the first check can have the same timestamp as the POST.
     check(a, b, [private_repo], message=f"consumer={private} start=confirmed", **urgent_skill)
     check(a, b, [private_repo], starts={private_repo: "read-failed"}, message="start-read-timeout", **urgent_skill)
+    check(a, b, [private_repo], starts={private_repo: "jobs-failed"}, message="start-read-command-failed", **urgent_skill)
     check(a, b, [private_repo, private_repo], starts={private_repo: "after-retry"},
           message=f"consumer={private} start=confirmed", **urgent_skill)
-    for mode in ("prior-run", "scheduled", "queued", "unreadable"):
+    for mode in ("prior-run", "scheduled", "queued", "unreadable", "release-only", "release-failed", "jobs-incomplete"):
         check(a, b, [private_repo, private_repo], starts={private_repo: mode}, status=1,
               message=f"consumer={private} start=unconfirmed", **urgent_skill)
     _, _, lines = check(d, e, both + both, starts={private_repo: "queued", public_repo: "unreadable"},
@@ -426,6 +553,10 @@ def check_sender():
         assert original.count(old) == 1
         mutant.write_text(original.replace(old, 'return True, "linear-urgent"'))
         check(a, b, [private_repo], script=mutant)
+        old = 'job["name"] != "refresh / refresh" or '
+        assert original.count(old) == 1
+        mutant.write_text(original.replace(old, ""))
+        check(a, b, [private_repo], starts={private_repo: "release-only"}, script=mutant, **urgent_skill)
 
 with tempfile.TemporaryDirectory() as temp:
     fixture = Path(temp).resolve()

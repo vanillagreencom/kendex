@@ -24,6 +24,12 @@ skill_root_exclusions = {"tests", "evals", "DEVELOPMENT.md"}
 skill_tree_exclusions = {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache"}
 # CACHE_TAG_SIGNATURE in the same walk identifies nested build output.
 cache_tag = b"Signature: 8a477f597d28d172789f06886806bc55"
+# crates/core/src/source/bundles.rs::MEMBER_LISTS owns the membership keys.
+bundle_member_lists = ("agents", "skills", "commands", "hooks", "mcp-servers")
+# crates/core/src/source/config/agent_names.rs::ALIASES applies to the
+# official catalog's recorded names.
+official_agent_aliases = {"engineer": "runtime", "generalist": "maintainer"}
+Package = tuple[str, str, str | None]
 
 class ApiError(Exception):
     def __init__(self, code, output=b""):
@@ -57,12 +63,12 @@ def contents(base, path, ref):
     return gh(f"{base}/contents/{urllib.parse.quote(path)}?ref={urllib.parse.quote(ref, safe='')}",
               "--header", "Accept: application/vnd.github.raw+json")
 
-def pages(endpoint):
+def pages(endpoint, *, timeout=45):
     # gh's jq filter writes one JSON line per fully read page. A later
     # request can fail before a slurped JSON array would have been closed.
     failure = None
     try:
-        output = gh(endpoint, "--paginate", "--jq", "@json")
+        output = gh(endpoint, "--paginate", "--jq", "@json", timeout=timeout)
     except ApiError as error:
         output, failure = error.output, error
     for line in output.split(b"\n")[:-1]:
@@ -96,8 +102,8 @@ def includes(older, newer):
 class PushRange(NamedTuple):
     after: str
     night: str | None
-    packages: set[tuple[str, str]]
-    immediate: set[tuple[str, str]]
+    packages: set[Package]
+    immediate: set[Package]
 
 class Need(NamedTuple):
     immediate: bool
@@ -126,10 +132,38 @@ def preceding_night(before, pushed_at):
     cutoff = pushed_at.replace(hour=8, minute=43, second=0, microsecond=0)
     if cutoff >= pushed_at:
         cutoff -= timedelta(days=1)
-    # Start at the pre-push SHA: no commit in this push was on main last
-    # night. First-parent committer time approximates when older merges
-    # reached main; merge queue preparation can predate publication.
-    return git("rev-list", "--first-parent", "-1", f"--before={cutoff.isoformat()}", before).decode().strip() or None
+    # GitHub's repository activity API supplies publication time, including
+    # for merge-queue commits prepared before they reached main. Verify the
+    # descending publication chain from the event's pre-push revision.
+    endpoint = f"{source}/activity?ref=refs%2Fheads%2Fmain&direction=desc&time_period=week&per_page=100"
+    expected = before
+    previous_time = None
+    last_change = None
+    found_before = False
+    for page in pages(endpoint, timeout=10):
+        if not isinstance(page, list):
+            raise ApiError("activity-page-unreadable")
+        for activity in page:
+            when = instant(activity["timestamp"])
+            if activity["ref"] != "refs/heads/main" or (previous_time and when > previous_time):
+                raise ApiError("activity-order-unreadable")
+            previous_time = when
+            change = activity["before"], activity["after"]
+            if change == last_change:
+                continue
+            last_change = change
+            if not found_before and activity["after"] != before:
+                continue
+            found_before = True
+            if activity["activity_type"] not in ("push", "pr_merge", "merge_queue_merge") or activity["after"] != expected:
+                raise ApiError("activity-chain-unreadable")
+            # A publication in the cutoff second can follow the nightly start.
+            if when < cutoff:
+                if not includes(expected, before):
+                    raise ApiError("activity-revision-unproved")
+                return expected
+            expected = activity["before"]
+    raise ApiError("activity-cutoff-unproved")
 
 @cache
 def catalog_tree(ref):
@@ -207,12 +241,8 @@ def agent_role(blob):
                 raise ApiError("agent-role-unreadable")
     raise ApiError("agent-frontmatter-unreadable")
 
-def agent_manifest_inputs(blob):
-    if blob is None:
-        return {}
-    manifest = tomllib.loads(git("cat-file", "blob", blob).decode())
-    # SourceConfig in crates/core/src/source/config.rs reads these agent
-    # render inputs. Marketplace and bundle metadata do not enter the render.
+def agent_manifest_inputs(manifest):
+    # crates/core/src/source/config.rs reads these catalog render inputs.
     return {key: manifest[key] for key in ("agent-frontmatter", "agent-skills", "role-skills",
                                           "role-policy", "agent-prompt-prefix") if key in manifest}
 
@@ -229,28 +259,60 @@ def agent_inputs(config, name, role, available):
                 if rules.get(role)}
     return config.get("agent-prompt-prefix", ""), skills, overrides, policies
 
-def changed_agent_inputs(previous, snapshot):
+@cache
+def catalog_skill_names(revision):
+    return {path.split("/")[1] for path in catalog_tree(revision)
+            if path.startswith("skills/") and path.endswith("/SKILL.md") and path.count("/") == 2}
+
+def changed_agent_inputs(previous, snapshot, old_config, new_config):
     old, new = catalog_tree(previous), catalog_tree(snapshot)
-    before, after = old.get(catalog_manifest), new.get(catalog_manifest)
-    if before == after:
+    old_skills, new_skills = catalog_skill_names(previous), catalog_skill_names(snapshot)
+    if old_config == new_config and old_skills == new_skills:
         return
-    old_config, new_config = agent_manifest_inputs(before), agent_manifest_inputs(after)
-    if old_config == new_config:
-        return
-
-    def available_skills(tree):
-        return {path.split("/")[1] for path in tree
-                if path.startswith("skills/") and path.endswith("/SKILL.md") and path.count("/") == 2}
-
-    old_skills, new_skills = available_skills(old), available_skills(new)
     for name in catalog_agent_names(previous) & catalog_agent_names(snapshot):
         path = f"agents/{name}.md"
         # The source-file comparison already selected agents whose own bytes changed.
         if old[path] != new[path]:
             continue
         role = agent_role(new[path])
-        if agent_inputs(old_config, name, role, old_skills) != agent_inputs(new_config, name, role, new_skills):
-            yield "agent", name
+        old_prefix, old_assigned, old_overrides, old_policies = agent_inputs(old_config, name, role, old_skills)
+        new_prefix, new_assigned, new_overrides, new_policies = agent_inputs(new_config, name, role, new_skills)
+        if (old_prefix, old_assigned) != (new_prefix, new_assigned):
+            yield "agent", name, None
+            continue
+        # crates/core/src/engine/desired_agent.rs::effective_agent reads
+        # overrides and role policy for the harness being rendered.
+        for harness in old_overrides.keys() | new_overrides.keys() | old_policies.keys() | new_policies.keys():
+            if (old_overrides.get(harness), old_policies.get(harness)) != (new_overrides.get(harness), new_policies.get(harness)):
+                yield "agent", name, harness
+
+@cache
+def read_manifest(blob):
+    return {} if blob is None else tomllib.loads(git("cat-file", "blob", blob).decode())
+
+def bundle_memberships(manifest):
+    memberships = {}
+    for name, body in manifest.get("bundles", {}).items():
+        members = set()
+        for kind in bundle_member_lists:
+            names = body.get(kind, [])
+            if not isinstance(names, list) or not all(isinstance(member, str) for member in names):
+                raise ApiError("bundle-membership-unreadable")
+            members.update((kind, member) for member in names)
+        memberships[name] = members
+    return memberships
+
+def changed_manifest_inputs(previous, snapshot):
+    before = catalog_tree(previous).get(catalog_manifest)
+    after = catalog_tree(snapshot).get(catalog_manifest)
+    if before == after and catalog_skill_names(previous) == catalog_skill_names(snapshot):
+        return
+    old, new = read_manifest(before), read_manifest(after)
+    yield from changed_agent_inputs(previous, snapshot, agent_manifest_inputs(old), agent_manifest_inputs(new))
+    old_bundles, new_bundles = bundle_memberships(old), bundle_memberships(new)
+    for name in old_bundles.keys() | new_bundles.keys():
+        if old_bundles.get(name, set()) != new_bundles.get(name, set()):
+            yield "bundle", name, None
 
 @cache
 def changed_packages(previous, snapshot):
@@ -266,9 +328,17 @@ def changed_packages(previous, snapshot):
         if before != after:
             for entry in (before, after):
                 if entry is not None:
-                    changed.update(entry[1])
-    changed.update(changed_agent_inputs(previous, snapshot))
-    return changed
+                    changed.update((kind, name, None) for kind, name in entry[1])
+    changed.update(changed_manifest_inputs(previous, snapshot))
+    return {official_package(key) for key in changed}
+
+def official_package(key):
+    kind, name, harness = key
+    return kind, official_agent_aliases.get(name, name) if kind == "agent" else name, harness
+
+def package_matches(key, changes):
+    kind, name, _ = key
+    return key in changes or (kind, name, None) in changes
 
 def github_catalog(reference):
     # crates/core/src/source_ref/identity.rs::owner_repo defines the GitHub
@@ -306,9 +376,9 @@ def package_need(key, source_repo, installed, push):
     if identity is not None and identity != catalog:
         return None
 
-    immediate = key in push.immediate
+    immediate = package_matches(key, push.immediate)
     if identity is None:
-        if key in push.packages:
+        if package_matches(key, push.packages):
             return Need(immediate, "lock-source-unrecognized")
         return None
 
@@ -322,7 +392,7 @@ def package_need(key, source_repo, installed, push):
         return None
     # Read historical catalog trees outside the lock-error fallback. A
     # missing package diff cannot authorize a request for that repository.
-    if key not in changed_packages(installed, push.after):
+    if not package_matches(key, changed_packages(installed, push.after)):
         return None
     if immediate:
         return Need(True, "urgent-package-behind")
@@ -331,9 +401,19 @@ def package_need(key, source_repo, installed, push):
             missed = behind(installed, push.night)
         except ApiError as error:
             return Need(False, error.code)
-        if missed and key in changed_packages(installed, push.night):
+        if missed and package_matches(key, changed_packages(installed, push.night)):
             return Need(False, "missed-night")
     return None
+
+def fixed_revision(selector):
+    # crates/core/src/lock.rs::DeclaredSelector records both declarations.
+    # crates/core/src/source.rs::resolve_at gives the package rev precedence.
+    if not isinstance(selector, dict):
+        return False
+    rev = selector.get("rev")
+    if rev is None:
+        rev = selector.get("sourceRev")
+    return isinstance(rev, str) and re.fullmatch(r"[0-9a-fA-F]{40}", rev) is not None
 
 def lock_entries(base, path, ref):
     lock = json.loads(contents(base, path, ref))
@@ -343,12 +423,24 @@ def lock_entries(base, path, ref):
     entries = []
     for row in lock["entries"].values():
         item = lock["installations"][row["installation"]] if version == 12 else row
-        source_repo, kind, name = row["sourceRepo"], item["kind"], item["name"]
-        if not all(isinstance(value, str) and value for value in (source_repo, kind, name)):
+        source_repo, kind, name, harness = row["sourceRepo"], item["kind"], item["name"], item["harness"]
+        if not all(isinstance(value, str) and value for value in (source_repo, kind, name, harness)):
             raise ApiError("malformed-response")
         # Both lock formats store sourceCommit on each entry, not the
         # version-12 shared installation identity.
-        entries.append(((kind, name), source_repo, row.get("sourceCommit")))
+        if not fixed_revision(row.get("selector")):
+            key = kind, name, harness
+            if github_catalog(source_repo) == source.removeprefix("repos/").casefold():
+                key = official_package(key)
+            entries.append((key, source_repo, row.get("sourceCommit")))
+    # crates/core/src/lock.rs::BundleRev records the set's own commit,
+    # including a newly added member absent from all package entries.
+    for name, row in lock.get("bundles", {}).items():
+        source_repo = row["sourceRepo"]
+        if not all(isinstance(value, str) and value for value in (name, source_repo)):
+            raise ApiError("malformed-response")
+        if not fixed_revision(row.get("selector")):
+            entries.append((("bundle", name, None), source_repo, row.get("commit")))
     return entries
 
 def scope_locks(base, ref):
@@ -393,12 +485,12 @@ def consumer_installs(repo, urgent):
 def failure_code(error):
     return error.code if isinstance(error, ApiError) else "malformed-response"
 
-def collect(endpoint, key):
+def collect(endpoint, key, *, timeout=45):
     rows = {}
     totals = set()
     duplicate = False
     try:
-        for page in pages(endpoint):
+        for page in pages(endpoint, timeout=timeout):
             total, items = page["total_count"], page[key]
             if type(total) is not int or not isinstance(items, list):
                 return rows, "malformed-response"
@@ -466,18 +558,41 @@ def gate_clear(base, *, timeout=45):
     except unreadable:
         return False
 
-def fresh_waiting_run(base):
+def waiting_runs(base):
     # .github/workflows/refresh-release.yml owns the 30-minute stuck
     # waiting limit. A new request lets that job clear a stale gate.
     waiting, failure = collect(f"{base}/actions/workflows/kendex-refresh.yml/runs?status=waiting&per_page=100", "workflow_runs")
     if failure:
         raise ApiError(failure)
-    recent = datetime.now(UTC) - timedelta(minutes=30)
-    return any(instant(run["updated_at"]) >= recent for run in waiting.values())
+    return waiting.values()
+
+def run_jobs(base, run_id, attempt, *, timeout=45):
+    # The attempt endpoint excludes jobs from any other run attempt.
+    if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
+        raise ApiError("run-identity-unreadable")
+    jobs, failure = collect(f"{base}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100", "jobs", timeout=timeout)
+    if failure:
+        raise ApiError(failure)
+    return jobs.values()
+
+def refresh_in_progress(base):
+    runs, failure = collect(f"{base}/actions/workflows/kendex-refresh.yml/runs?status=in_progress&per_page=100", "workflow_runs")
+    if failure:
+        raise ApiError(failure)
+    # A successor can still appear in progress at workflow level after
+    # release finished and its refresh job queued behind the stale gate.
+    return any(job["status"] == "in_progress" for run in runs.values()
+               for job in run_jobs(base, run["id"], run["run_attempt"]))
 
 def recovery_hold(repo, base):
     try:
-        if any(has_refresh_run(base, status) for status in ("in_progress", "queued", "pending", "requested")) or fresh_waiting_run(base):
+        waiting = waiting_runs(base)
+        recent = datetime.now(UTC) - timedelta(minutes=30)
+        if any(instant(run["updated_at"]) >= recent for run in waiting):
+            return "refresh-active"
+        if waiting and refresh_in_progress(base):
+            return "refresh-active"
+        if not waiting and any(has_refresh_run(base, status) for status in ("in_progress", "queued", "pending", "requested")):
             return "refresh-active"
         # GitHub's pull list filters the repository's rolling refresh head
         # and default base and orders the latest update first.
@@ -500,7 +615,7 @@ def target_need(repo, push):
             if install.immediate:
                 return install
             recovery = recovery or install
-        elif install[0] in push.immediate:
+        elif package_matches(install[0], push.immediate):
             need = package_need(*install, push)
             if need is not None:
                 return need
@@ -577,6 +692,8 @@ def refresh_started(pending, timeout):
     # actor and start time. The bot identity is the caller template's
     # existing fleet sender. A schedule, a rerun or a pre-send run cannot
     # prove that the consumer received this request.
+    deadline = time.monotonic() + timeout
+    base = "repos/" + pending.repo["full_name"]
     for run in urgent_runs(pending.repo, pending.sent_at, timeout):
         if (run["repository"]["id"] != pending.repo["id"] or run["head_branch"] != pending.repo["default_branch"]
                 or run["event"] != "repository_dispatch" or run["run_attempt"] != 1
@@ -590,8 +707,21 @@ def refresh_started(pending, timeout):
                 continue
         elif created < pending.sent_at or run["id"] in pending.before_send:
             continue
-        if instant(run["run_started_at"]) >= created:
-            return True
+        if instant(run["run_started_at"]) < created:
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ApiError("timeout")
+        # The shipped caller's reusable job appears as refresh / refresh.
+        # The release job may run or fail while refresh itself is skipped.
+        jobs = run_jobs(base, run["id"], 1, timeout=remaining)
+        for job in jobs:
+            if job["name"] != "refresh / refresh" or job["status"] not in ("in_progress", "completed"):
+                continue
+            if job["status"] == "completed" and job["conclusion"] not in ("success", "failure", "timed_out"):
+                continue
+            if instant(job["started_at"]) >= created:
+                return True
     return False
 
 def confirm_urgent(pending, failures):
@@ -698,7 +828,12 @@ def immediate_changes(before, after, changed):
     parent = before
     for revision, subject in zip(rows[::2], rows[1::2]):
         commit = revision.decode()
-        touched = changed & changed_packages(parent, commit)
+        step = changed_packages(parent, commit)
+        # Where one side is shared and the other names a harness, the
+        # overlap is that harness. A routine edit cannot widen urgency.
+        touched = {key for key in changed if package_matches(key, step)} | {
+            key for key in step if package_matches(key, changed)
+        }
         if touched:
             urgent, reason = classify(subject.decode(errors="replace"))
             print(f"consumer-dispatch: arrival={'immediate' if urgent else 'routine'} reason={reason}")
