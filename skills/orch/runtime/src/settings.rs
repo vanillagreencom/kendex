@@ -270,6 +270,7 @@ pub const REVIEW_TARGETS_KEY: &str = "SECOND_OPINION_MODELS";
 pub const LANE_WRITABLE_KEY: &str = "ORCH_LANE_WRITABLE";
 pub const LANE_READABLE_KEY: &str = "ORCH_LANE_READABLE";
 const WORKTREE_SYMLINKS_KEY: &str = "WORKTREE_SYMLINKS";
+const WORKTREE_COPIES_KEY: &str = "WORKTREE_COPIES";
 /// The fleet's merge consent, `ask` or `auto`. Every lane's launch carries
 /// an `ask` from the overseer's settings, the one route that reaches a lane
 /// on either launch host: a lane whose provider owns its session runs in no
@@ -388,6 +389,7 @@ const READ_KEYS: &[&str] = &[
     LANE_WRITABLE_KEY,
     LANE_READABLE_KEY,
     WORKTREE_SYMLINKS_KEY,
+    WORKTREE_COPIES_KEY,
     MERGE_AUTONOMY_KEY,
     OVERSEER_MAIL_ADVISORY_FILE_KEY,
     HOST_ACCOUNTS_TIMEOUT_KEY,
@@ -743,6 +745,7 @@ pub struct Settings {
     pub lane_writable: Option<String>,
     pub(crate) lane_readable: Option<String>,
     pub(crate) worktree_links: Vec<String>,
+    pub(crate) worktree_copies: Vec<String>,
     /// `ORCH_MERGE_AUTONOMY` as written, which the lane's own settings read
     /// judges.
     pub merge_autonomy: Option<String>,
@@ -1384,6 +1387,11 @@ pub fn load(
         lane_writable: get(LANE_WRITABLE_KEY).map(str::to_owned),
         lane_readable: get(LANE_READABLE_KEY).map(str::to_owned),
         worktree_links: get(WORKTREE_SYMLINKS_KEY)
+            .into_iter()
+            .flat_map(str::split_whitespace)
+            .map(str::to_owned)
+            .collect(),
+        worktree_copies: get(WORKTREE_COPIES_KEY)
             .into_iter()
             .flat_map(str::split_whitespace)
             .map(str::to_owned)

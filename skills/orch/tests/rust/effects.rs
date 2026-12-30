@@ -9786,10 +9786,11 @@ fn confined_reuse_with_installed_worktree(
         assert!(copied.status.success(), "{}", stderr(&copied));
     }
     let worktree = skills.join("worktree/scripts/worktree");
-    let write_probe = skills.join("setup-write-probe");
+    let lib = worktree.parent().unwrap().join("lib");
+    let write_probe = lib.join("setup-write-probe");
     // The actual package sources its installed help library before it
-    // parses the setup command. Record whether that process can write.
-    let help = worktree.parent().unwrap().join("lib/help.sh");
+    // parses the setup command. Probe writes inside the mounted library.
+    let help = lib.join("help.sh");
     let text = std::fs::read_to_string(&help).unwrap();
     std::fs::write(
         help,
@@ -9801,7 +9802,12 @@ fn confined_reuse_with_installed_worktree(
     .unwrap();
     let private = repo.join(".env.local");
     let text = std::fs::read_to_string(&private).unwrap();
-    std::fs::write(private, format!("{text}\nWORKTREE_SYMLINKS=.env.local\n")).unwrap();
+    std::fs::write(
+        private,
+        format!("{text}\nWORKTREE_SYMLINKS=.env.local\nWORKTREE_COPIES=lane-copy.txt\n"),
+    )
+    .unwrap();
+    std::fs::write(repo.join("lane-copy.txt"), "fixture copy\n").unwrap();
     write_executable(
         &world.runner.tools.as_ref().unwrap().join("gh"),
         confined_gh(&format!(
@@ -9841,7 +9847,11 @@ fn confined_reuse_with_installed_worktree(
     );
     link_private_file(&repo, &wt);
     let request = cloud_relaunch(item, &world.runner, &wt);
-    let mut settings = vec![("WORKTREE_CLI", worktree.to_str().unwrap())];
+    assert!(!wt.join("lane-copy.txt").exists());
+    let mut settings = vec![
+        ("WORKTREE_CLI", worktree.to_str().unwrap()),
+        ("WORKTREE_COPIES", "lane-copy.txt"),
+    ];
     if grant_install_parent {
         settings.push(("ORCH_LANE_WRITABLE", install_root.path().to_str().unwrap()));
     }
@@ -9852,6 +9862,10 @@ fn confined_reuse_with_installed_worktree(
         "confined"
     );
     assert!(checked_out(&wt) && wt.join("src.txt").is_file(), "{report}");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("lane-copy.txt")).unwrap(),
+        "fixture copy\n"
+    );
     assert_eq!(
         std::fs::read_to_string(wt.join("tmp/setup-skills-access")).unwrap(),
         setup_access
@@ -20114,11 +20128,30 @@ fn a_read_only_vgs_worker_can_check_its_repository_and_named_tool_paths() {
     std::fs::create_dir_all(git_include.parent().unwrap()).unwrap();
     std::fs::write(
         home.join(".gitconfig"),
-        "[include]\npath = .config/git/fixture.inc\n",
+        "[include]\npath = .config/git/fixture.inc\n[includeIf \"hasconfig:remote.*.url:https://github.com/o/r.git\"]\npath = .config/git/remote.inc\n",
     )
     .unwrap();
     std::fs::write(git_include, "[user]\nname = Fixture Lane\n").unwrap();
-    let alternate = world.dir.path().join("objects-repo");
+    std::fs::write(
+        home.join(".config/git/config"),
+        "[include]\npath = xdg.inc\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".config/git/xdg.inc"),
+        "[fixture]\nxdg = included\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".config/git/remote.inc"),
+        "[fixture]\nremote = included\n",
+    )
+    .unwrap();
+    git(
+        &main,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    let alternate = world.dir.path().join("objects-repó");
     std::fs::create_dir(&alternate).unwrap();
     git(&alternate, &["init", "-q", "--bare"]);
     git(&alternate, &["config", "gc.auto", "0"]);
@@ -20148,7 +20181,9 @@ fn a_read_only_vgs_worker_can_check_its_repository_and_named_tool_paths() {
             r#"
         if git rev-parse --verify HEAD >/dev/null &&
             test "$(git cat-file -p {object})" = 'alternate object' &&
-            test "$(git config --global --includes user.name)" = 'Fixture Lane' &&
+            test "$(git config user.name)" = 'Fixture Lane' &&
+            test "$(git config fixture.xdg)" = included &&
+            test "$(git config fixture.remote)" = included &&
             test "$(cat linked-package/asset)" = 'fixture package' &&
             test -r '{main}/kendex.settings.toml' &&
             test "$(cat "$HOME/.config/vgshell/private-names")" = fixture-name &&
@@ -20191,7 +20226,7 @@ fn a_confined_setup_reads_the_selected_worktree_helper_and_its_library() {
             "claim",
         ],
     );
-    let helper = world.dir.path().join("helper");
+    let helper = world.runner.state_dir().join("helper");
     std::fs::create_dir_all(helper.join("lib")).unwrap();
     let cli = helper.join("selected");
     std::fs::write(helper.join("lib/reuse.sh"), "fixture_dependency=loaded\n").unwrap();
@@ -20210,10 +20245,16 @@ case " $* " in
 esac
 "#,
     );
-    world
-        .runner
-        .env
-        .push(("WORKTREE_CLI".into(), cli.display().to_string()));
+    world.runner.env.extend([
+        ("WORKTREE_CLI".into(), "selected".into()),
+        (
+            "PATH".into(),
+            format!(
+                "helper:{}",
+                tool_path(&[world.runner.tools.as_deref().unwrap()])
+            ),
+        ),
+    ]);
     world.probe_env(
         "PROBE_RUN",
         &format!("test ! -e '{}' && echo setup-only=hidden", cli.display()),
@@ -21515,6 +21556,22 @@ fn confined_pi_projects_only_the_selected_account_and_keeps_its_transcript() {
     world.plant_private_inputs(&home);
     let seat = host.join("pi-root");
     pi_root_ready(&seat);
+    let review = host.join("claude-review");
+    plant_credential(&review);
+    let review_transcript = review.join("projects/other/fixture.jsonl");
+    std::fs::create_dir_all(review_transcript.parent().unwrap()).unwrap();
+    std::fs::write(&review_transcript, "planted transcript").unwrap();
+    world.runner.env.extend([
+        (
+            "AGENT_RUNTIME_ACCOUNT_DIRS".into(),
+            review.display().to_string(),
+        ),
+        ("SECOND_OPINION_MODELS".into(), "claude".into()),
+    ]);
+    world.probe_env(
+        "PROBE_REVIEW_TRANSCRIPT",
+        review_transcript.to_str().unwrap(),
+    );
     let auth = json!({
         "openai-codex": {"type":"oauth","access":"fixture-codex","refresh":"discard-codex","expires":0},
         "github-copilot": {"type":"oauth","access":"fixture-copilot","refresh":"discard-copilot","expires":0},
@@ -21606,6 +21663,7 @@ if [ -f "$projected/access" ] && grep -qx 'fixture-codex' "$projected/access"; t
 if [ -f "$projected/provider.json" ] && grep -q 'fixture-model' "$projected/provider.json"; then echo model=present; fi
 if ! (: >> "$root/auth.json") 2>/dev/null; then echo sign-in=read-only; fi
 if ! (: >> "$projected/access") 2>/dev/null; then echo projection=read-only; fi
+if [ ! -e "$PROBE_REVIEW_TRANSCRIPT" ]; then echo review-transcript=hidden; fi
 "#);
     let request = |item: &str, model: &str| {
         let mut request = launch_request(item, &worktree);
@@ -21661,6 +21719,7 @@ if ! (: >> "$projected/access") 2>/dev/null; then echo projection=read-only; fi
         "model=present",
         "sign-in=read-only",
         "projection=read-only",
+        "review-transcript=hidden",
     ] {
         assert!(probe.contains(fact), "missing {fact}: {probe}");
     }
@@ -23745,6 +23804,11 @@ fn a_lane_runs_its_runtimes_from_its_own_cache_and_cannot_write_kendex_s_or_the_
         if kendex_stands {
             std::fs::create_dir_all(source.parent().unwrap()).unwrap();
             std::fs::write(&source, "operator\n").unwrap();
+            for store in ["pi-sign-in", "linear-oauth"] {
+                let planted = cache.join("kendex").join(store);
+                std::fs::create_dir_all(&planted).unwrap();
+                std::fs::write(planted.join("fixture"), "controller-only control").unwrap();
+            }
         }
         assert_eq!(cache.join("kendex").exists(), kendex_stands, "{case}");
         write_executable(&shared.join("bin/agent-runtime-k"), "#!/bin/sh\n");
@@ -23774,9 +23838,7 @@ fn a_lane_runs_its_runtimes_from_its_own_cache_and_cannot_write_kendex_s_or_the_
             ("kendex", source.clone(), false),
             ("shared", shared.join("bin/agent-runtime-k"), false),
         ];
-        world.probe_env(
-            "PROBE_RUN",
-            &targets
+        let mut probe_script = targets
                 .iter()
                 .map(|(name, file, _)| {
                     format!(
@@ -23786,10 +23848,21 @@ fn a_lane_runs_its_runtimes_from_its_own_cache_and_cannot_write_kendex_s_or_the_
                     )
                 })
                 .collect::<Vec<_>>()
-                .join("\n"),
-        );
+                .join("\n");
+        probe_script.push_str(&format!("\n[ ! -e '{cache}/kendex/pi-sign-in/fixture' ] && [ ! -e '{cache}/kendex/linear-oauth/fixture' ] && echo host-sign-ins=hidden", cache = cache.display()));
+        if kendex_stands && matches!(granted, "" | "kendex/sources") {
+            probe_script.push_str(&format!(
+                "\n[ \"$(cat '{}')\" = operator ] && echo catalog=readable",
+                source.display()
+            ));
+        }
+        world.probe_env("PROBE_RUN", &probe_script);
         world.launch(&launch_request("KEN-2205", world.runner.state_dir()));
         let probe = world.probe("KEN-2205", 1);
+        assert!(probe.contains("host-sign-ins=hidden"), "{case}: {probe}");
+        if kendex_stands && matches!(granted, "" | "kendex/sources") {
+            assert!(probe.contains("catalog=readable"), "{case}: {probe}");
+        }
         assert!(
             probe.contains(&format!("cache={}\n", own.display())),
             "{case}: {probe}"

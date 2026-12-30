@@ -657,6 +657,7 @@ struct LaunchPrep {
     trust: Option<trust::Prepared>,
     /// What the harness may reach inside its wrapper.
     granted: super::grants::Granted,
+    worktree_cli: Option<PathBuf>,
 }
 
 /// The sign-in of the named Claude account a local lane bills, a Pi
@@ -931,6 +932,9 @@ fn prepare_launch(
                 .map_err(|e| agent_runtime::Error::io("resolve harness binary", &binary, e))?,
         );
     }
+    let worktree_cli = setup_only
+        .then(|| worktree_entry(&settings.worktree_cli))
+        .transpose()?;
     if granted.answer == confine::Answer::Confined {
         let readable = &mut granted.grants.readable;
         program_inputs(
@@ -952,8 +956,12 @@ fn prepare_launch(
                 program_inputs(&tool, readable)?;
             }
         }
-        if setup_only {
-            worktree_inputs(&settings.worktree_cli, readable)?;
+        if let Some(cli) = &worktree_cli {
+            worktree_inputs(cli, readable)?;
+            for (_, runtime) in crate::settings::worktree_env() {
+                // Guarded reuse asks this exact runtime about live work.
+                program_inputs(Path::new(runtime), readable)?;
+            }
         }
     }
     intent.grants = Some(granted.grants.clone());
@@ -965,6 +973,7 @@ fn prepare_launch(
     }
     Ok(LaunchPrep {
         granted,
+        worktree_cli,
         target: Target::new(&settings.engine.harness_binaries, harness)?,
         home: homes.sessions,
         home_implicit: homes.cleared,
@@ -1547,7 +1556,11 @@ fn local_launch(
                 .and_then(|()| setup.granted.write().map(drop))
                 .map_err(|e| refusal_observation(&e))
                 .and_then(|()| {
-                    match reuse_claim(&setup.command, &run.settings.worktree_cli, &r.item) {
+                    let cli = setup
+                        .worktree_cli
+                        .as_deref()
+                        .expect("setup pins its worktree helper");
+                    match reuse_claim(&setup.command, cli, &r.item) {
                         Ok(false) => Ok(()),
                         Ok(true) => {
                             let head = git_line(cwd, "head", &["rev-parse", "--verify", "HEAD"]);
@@ -2973,7 +2986,7 @@ fn git_line(
 pub(super) fn checkout_reads(
     settings: &Settings,
     checkout: &marker::Checkout,
-    config_home: Option<&Path>,
+    (config_home, setup_only): (Option<&Path>, bool),
     extra: &[PathBuf],
     readable: &mut Vec<PathBuf>,
     read_only: &mut Vec<PathBuf>,
@@ -2984,39 +2997,62 @@ pub(super) fn checkout_reads(
             .iter()
             .any(|path| target.starts_with(crate::archive::resolve(path)))
     };
+    let private = [
+        main,
+        checkout.root.as_path(),
+        settings.roots.common.as_path(),
+    ]
+    .into_iter()
+    .map(|checkout| {
+        settings
+            .private_env_name(checkout)?
+            .at(checkout)
+            .map_err(Error::from)
+    })
+    .collect::<Result<Vec<_>>>()?;
+    let private_targets = private
+        .iter()
+        .chain(settings.private_env_file.iter())
+        .chain(settings.user_settings_file().iter())
+        .map(|path| crate::archive::resolve(path))
+        .collect::<Vec<_>>();
+    let mut add_input = |path: PathBuf, cause| -> Result<()> {
+        if checkout_input(&path, main, named_extra, &private_targets, cause)? {
+            readable.push(path);
+        }
+        Ok(())
+    };
     for file in ["kendex.settings.toml", ".kendex/settings.toml"] {
         let path = main.join(file);
         if launch_input(&path)?.is_some_and(|meta| meta.is_file()) {
-            readable.push(path);
+            add_input(path, "grant-checkout-settings-outside")?;
         }
     }
-    for name in &settings.worktree_links {
-        let relative = Path::new(name);
-        if !relative
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)))
-        {
-            return Err(refused("grant-worktree-link", &[("path", name)]));
+    let copies = if setup_only {
+        &settings.worktree_copies[..]
+    } else {
+        &[]
+    };
+    for (key, names) in [
+        ("grant-worktree-link-outside", &settings.worktree_links[..]),
+        ("grant-worktree-copy-outside", copies),
+    ] {
+        for name in names {
+            let relative = Path::new(name);
+            if !relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+            {
+                return Err(refused("grant-worktree-link", &[("path", name)]));
+            }
+            let path = main.join(relative);
+            if key == "grant-worktree-copy-outside"
+                && !launch_input(&path)?.is_some_and(|meta| meta.is_file())
+            {
+                continue;
+            }
+            add_input(path, key)?;
         }
-        let path = main.join(relative);
-        let physical = crate::archive::resolve(&path);
-        if settings
-            .private_env_file
-            .as_deref()
-            .is_some_and(|file| physical == crate::archive::resolve(file))
-        {
-            continue;
-        }
-        if (physical == main || !physical.starts_with(main)) && !named_extra(&physical) {
-            return Err(refused(
-                "grant-worktree-link-outside",
-                &[
-                    ("path", &path.display().to_string()),
-                    ("target", &physical.display().to_string()),
-                ],
-            ));
-        }
-        readable.push(path);
     }
     let mut global = Vec::new();
     if let Some(home) = &settings.home {
@@ -3040,8 +3076,8 @@ pub(super) fn checkout_reads(
             "global-config-origins",
             &[
                 "config",
-                "--global",
                 "--includes",
+                "--show-scope",
                 "--show-origin",
                 "--null",
                 "--list",
@@ -3055,7 +3091,12 @@ pub(super) fn checkout_reads(
         })?;
         readable.extend(global_files);
         let mut fields = config.split_terminator('\0');
-        while let (Some(origin), Some(entry)) = (fields.next(), fields.next()) {
+        while let (Some(scope), Some(origin), Some(entry)) =
+            (fields.next(), fields.next(), fields.next())
+        {
+            if scope != "global" {
+                continue;
+            }
             if let Some(file) = origin.strip_prefix("file:") {
                 let input = checkout.root.join(file);
                 let target = crate::archive::resolve(&input);
@@ -3102,8 +3143,8 @@ pub(super) fn checkout_reads(
         for path in list
             .lines()
             .filter_map(|line| line.strip_prefix("alternate: "))
-            .map(PathBuf::from)
         {
+            let path = git_alternate_path(path)?;
             let target = path
                 .canonicalize()
                 .map_err(|error| agent_runtime::Error::io("resolve Git alternate", &path, error))?;
@@ -3120,6 +3161,73 @@ pub(super) fn checkout_reads(
         }
     }
     Ok(())
+}
+
+fn checkout_input(
+    path: &Path,
+    checkout: &Path,
+    named_extra: impl Fn(&Path) -> bool,
+    private_targets: &[PathBuf],
+    cause: &'static str,
+) -> Result<bool> {
+    let physical = crate::archive::resolve(path);
+    if private_targets.contains(&physical) {
+        // The lane settings mounts supply the filtered contents at this target.
+        return Ok(false);
+    }
+    if (physical == checkout || !physical.starts_with(checkout)) && !named_extra(&physical) {
+        return Err(refused(
+            cause,
+            &[
+                ("path", &path.display().to_string()),
+                ("target", &physical.display().to_string()),
+            ],
+        ));
+    }
+    Ok(true)
+}
+
+/// Git count-objects uses quote_c_style for alternate paths. Decode its
+/// byte escapes before judging the filesystem path.
+fn git_alternate_path(value: &str) -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let invalid = || refused("grant-git-alternate-encoding", &[("path", value)]);
+    let Some(body) = value.strip_prefix('"') else {
+        return Ok(PathBuf::from(value));
+    };
+    let mut rest = body.strip_suffix('"').ok_or_else(invalid)?.as_bytes();
+    let mut path = Vec::with_capacity(rest.len());
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
+        if byte != b'\\' {
+            if byte == b'"' {
+                return Err(invalid());
+            }
+            path.push(byte);
+            continue;
+        }
+        let (&escaped, tail) = rest.split_first().ok_or_else(invalid)?;
+        rest = tail;
+        path.push(match escaped {
+            b'a' => 7,
+            b'b' => 8,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => b'\r',
+            b'\\' | b'"' => escaped,
+            first @ b'0'..=b'3' => match rest {
+                [second @ b'0'..=b'7', third @ b'0'..=b'7', tail @ ..] => {
+                    rest = tail;
+                    (first - b'0') * 64 + (second - b'0') * 8 + (third - b'0')
+                }
+                _ => return Err(invalid()),
+            },
+            _ => return Err(invalid()),
+        });
+    }
+    Ok(std::ffi::OsString::from_vec(path).into())
 }
 
 fn program_inputs(entry: &Path, readable: &mut Vec<PathBuf>) -> Result<()> {
@@ -3146,7 +3254,7 @@ fn program_inputs(entry: &Path, readable: &mut Vec<PathBuf>) -> Result<()> {
 
 /// The configured helper is selected on the controller before either of
 /// the guarded reuse calls. Worktree also loads libraries next to its entry.
-fn worktree_inputs(cli: &Path, readable: &mut Vec<PathBuf>) -> Result<()> {
+fn worktree_entry(cli: &Path) -> Result<PathBuf> {
     let entry = if cli.is_absolute() {
         cli.to_path_buf()
     } else {
@@ -3157,10 +3265,28 @@ fn worktree_inputs(cli: &Path, readable: &mut Vec<PathBuf>) -> Result<()> {
             )
         })?
     };
-    program_inputs(&entry, readable)?;
+    let absolute = std::path::absolute(&entry)
+        .map_err(|error| agent_runtime::Error::io("locate worktree helper", &entry, error))?;
+    if absolute
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+        && let Some((parent, name)) = absolute.parent().zip(absolute.file_name())
+    {
+        return parent
+            .canonicalize()
+            .map(|path| path.join(name))
+            .map_err(|error| {
+                agent_runtime::Error::io("locate worktree helper", &absolute, error).into()
+            });
+    }
+    Ok(absolute)
+}
+
+fn worktree_inputs(entry: &Path, readable: &mut Vec<PathBuf>) -> Result<()> {
+    program_inputs(entry, readable)?;
     let target = entry
         .canonicalize()
-        .map_err(|error| agent_runtime::Error::io("resolve worktree helper", &entry, error))?;
+        .map_err(|error| agent_runtime::Error::io("resolve worktree helper", entry, error))?;
     for parent in [entry.parent(), target.parent()].into_iter().flatten() {
         let lib = parent.join("lib");
         if launch_input(&lib)?.is_some_and(|meta| meta.is_dir()) {
@@ -3820,6 +3946,41 @@ mod tests {
 
     use super::*;
     use crate::state::{LaneStatus, ModelClass};
+
+    #[test]
+    fn checkout_settings_links_use_only_contained_named_or_projected_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let checkout = root.join("checkout");
+        fs::create_dir_all(checkout.join(".kendex")).unwrap();
+        let contained = checkout.join("owned.toml");
+        let elsewhere = root.join("fixture.toml");
+        fs::write(&contained, "# contained fixture").unwrap();
+        fs::write(&elsewhere, "# shared fixture").unwrap();
+        let cause = "grant-checkout-settings-outside";
+        for relative in ["kendex.settings.toml", ".kendex/settings.toml"] {
+            let name = checkout.join(relative);
+            std::os::unix::fs::symlink(&contained, &name).unwrap();
+            assert!(checkout_input(&name, &checkout, |_| false, &[], cause).unwrap());
+            fs::remove_file(&name).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &name).unwrap();
+            let refused = checkout_input(&name, &checkout, |_| false, &[], cause).unwrap_err();
+            assert_eq!(refused.key(), cause);
+            assert!(
+                checkout_input(&name, &checkout, |target| target == elsewhere, &[], cause).unwrap()
+            );
+            assert!(
+                !checkout_input(
+                    &name,
+                    &checkout,
+                    |_| false,
+                    std::slice::from_ref(&elsewhere),
+                    cause
+                )
+                .unwrap()
+            );
+        }
+    }
 
     /// A tmux server the row started on its own socket, ended when the row
     /// ends.

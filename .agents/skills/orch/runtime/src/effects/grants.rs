@@ -2312,7 +2312,8 @@ pub(super) fn of(
                 };
                 for folder in folders {
                     let dir = seat_folder(seat.join(folder), &mut kept)?;
-                    if pi_claude_transcript.is_some()
+                    if seat_views
+                        && harness == Harness::Pi
                         && kind == Harness::Claude
                         && *folder == CLAUDE_PROJECTS
                     {
@@ -2372,6 +2373,8 @@ pub(super) fn of(
         &seat_paths,
     )?;
     let app_cache = kendex_cache(home.as_deref());
+    let mut cache_parent = None;
+    let mut cache_reads = Vec::new();
     writable.extend(
         lane_writable
             .iter()
@@ -2412,22 +2415,64 @@ pub(super) fn of(
     };
     let mut lane_readable = Vec::new();
     if answer == Answer::Confined {
-        let controller_sign_ins = app_cache
+        let mut controller_sign_ins = app_cache
             .iter()
             .flat_map(|cache| {
                 ["pi-sign-in", "linear-oauth"]
                     .map(|name| crate::archive::resolve(&cache.join(name)))
             })
             .collect::<Vec<_>>();
-        if let Some(path) = writable.iter().find(|path| {
-            controller_sign_ins
+        controller_sign_ins
+            .extend(confine::pi_sign_in_path().map(|path| crate::archive::resolve(&path)));
+        if let Some(cache) = &shared_cache
+            && controller_sign_ins
                 .iter()
-                .any(|store| paths_overlap(path, store))
+                .any(|store| paths_overlap(cache, store))
+        {
+            return Err(refused(
+                "grant-controller-sign-in-overlap",
+                &[("path", &cache.display().to_string())],
+            ));
+        }
+        cache_parent = app_cache
+            .as_ref()
+            .filter(|cache| writable.iter().any(|grant| cache.starts_with(grant)));
+        if let Some(path) = writable.iter().find(|path| {
+            controller_sign_ins.iter().any(|store| {
+                paths_overlap(path, store)
+                    && cache_parent
+                        .is_none_or(|cache| !store.starts_with(cache) || !cache.starts_with(path))
+            })
         }) {
             return Err(refused(
                 "grant-controller-sign-in-overlap",
                 &[("path", &path.display().to_string())],
             ));
+        }
+        if let Some(cache) = &app_cache {
+            writable.retain(|path| {
+                if path.starts_with(cache) {
+                    if path != cache {
+                        cache_reads.push(path.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            if cache_parent.is_none() {
+                read_only.extend(cache_reads.iter().cloned());
+            }
+        }
+        if cache_parent.is_some()
+            && let Some(spelling) = cache_folder(home.as_deref())
+            && let Some(physical) = resolved(&spelling)
+            && spelling != physical
+            && writable.iter().any(|grant| physical.starts_with(grant))
+        {
+            // Keep the link to a cache parent already granted writable.
+            // The app-cache projection below covers its controller state.
+            readable.push(spelling);
         }
         let mut accounts = configured
             .iter()
@@ -2480,13 +2525,58 @@ pub(super) fn of(
         super::launch::checkout_reads(
             settings,
             checkout,
-            config.as_deref(),
+            (config.as_deref(), setup_only),
             &lane_readable,
             &mut readable,
             &mut read_only,
         )?;
     }
     let mut views = SeatViews::default();
+    if let Some(cache) = cache_parent {
+        let sources = cache.join("sources");
+        if launch_input(&sources)?.is_some_and(|meta| meta.is_dir())
+            && resolved(&sources).as_ref() == Some(&sources)
+        {
+            cache_reads.push(sources);
+        }
+        cache_reads.extend(
+            shared_cache
+                .iter()
+                .filter(|path| path.starts_with(cache))
+                .cloned(),
+        );
+        cache_reads.extend(
+            lane_readable
+                .iter()
+                .map(|path| crate::archive::resolve(path))
+                .filter(|path| path.starts_with(cache) && path != cache),
+        );
+        let backing = view_root.join("application-cache");
+        views.directories.push(backing.clone());
+        views.bind(backing.clone(), cache.clone(), false);
+        cache_reads.sort_unstable();
+        cache_reads.dedup();
+        for path in cache_reads {
+            let relative = path.strip_prefix(cache).expect("projected cache child");
+            let is_file = launch_input(&path)?.is_some_and(|meta| meta.is_file());
+            let point = backing.join(relative);
+            let directories = point
+                .ancestors()
+                .take(relative.components().count())
+                .skip(usize::from(is_file));
+            views.directories.extend(
+                directories
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(Path::to_path_buf),
+            );
+            if is_file {
+                missing.push((point, ""));
+            }
+            views.bind(path.clone(), path, false);
+        }
+    }
     let mut claude_key = None;
     let mut implicit_claude_home = None;
     if answer == Answer::Confined && seat_views {

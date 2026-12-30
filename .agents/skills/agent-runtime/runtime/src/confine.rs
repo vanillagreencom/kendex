@@ -2128,12 +2128,22 @@ impl LocalView {
             return Ok(());
         };
         let runtime = self.runtime.as_ref().and_then(|path| locate(path));
+        let home_mounts = self
+            .mounts
+            .iter()
+            .filter(|mount| mount.point != self.home && mount.point.starts_with(&self.home));
         let overlaps = |disk: &str, physical: &Path, name: &Path| {
-            disk == device
-                && (home.starts_with(physical) || physical.starts_with(&home))
-                && !name
-                    .strip_prefix(&self.home)
-                    .is_ok_and(|relative| home.join(relative) == physical)
+            let alias = |host: &Path, dev: &str, filesystem: &Path| {
+                disk == dev
+                    && (filesystem.starts_with(physical) || physical.starts_with(filesystem))
+                    && !name
+                        .strip_prefix(host)
+                        .is_ok_and(|relative| filesystem.join(relative) == physical)
+            };
+            alias(&self.home, device, &home)
+                || home_mounts
+                    .clone()
+                    .any(|mount| alias(&mount.point, &mount.device, &mount.root))
         };
         let runtime_alias = |disk: &str, physical: &Path, name: &Path| {
             runtime
@@ -2491,6 +2501,40 @@ fn executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_home_disk_is_admitted_at_its_named_location_and_refused_at_aliases() {
+        let mount = |device, root, point| HostMount {
+            device: String::from(device),
+            root: PathBuf::from(root),
+            point: PathBuf::from(point),
+        };
+        let home = PathBuf::from("/home/fixture");
+        let view = LocalView {
+            words: Vec::new(),
+            home_name: home.clone(),
+            home,
+            runtime: None,
+            mounts: vec![
+                mount("8:1", "/", "/"),
+                mount("8:2", "/", "/home/fixture/disk"),
+                mount("8:2", "/named", "/opt/shared"),
+            ],
+            links: Default::default(),
+        };
+        assert!(
+            view.check_aliases(Path::new("/home/fixture/disk/named"), false)
+                .is_ok()
+        );
+        for (source, system, cause) in [
+            ("/opt/shared", false, "grant-source-home-alias"),
+            ("/opt", true, "grant-source-mount-alias"),
+        ] {
+            assert!(
+                matches!(view.check_aliases(Path::new(source), system), Err(Error::Refused { key, .. }) if key == cause)
+            );
+        }
+    }
 
     fn grants(writable: &str) -> Grants {
         Grants {

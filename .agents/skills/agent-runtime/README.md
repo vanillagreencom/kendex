@@ -2,6 +2,8 @@
 
 A command and Rust library that starts one AI coding-agent session, watches it, hands it work and stops it. It is for people and packages that run coding agents on one machine and must start, find and stop each session exactly.
 
+On Linux, a sandboxed worker and the helpers it starts can read only the system paths and work inputs named for the launch. They share the host network, including local services and abstract sockets. The existing systemd slices, resource limits and process monitoring still apply.
+
 ## Features
 
 - Turns one launch request into the command line for Claude Code, Codex, Copilot CLI or Pi.
@@ -45,7 +47,7 @@ You write a small JSON file that names the harness, the folder, how far the harn
 |---|---|---|
 | Claude Code | on Linux | 2.1.310 |
 | Codex | on Linux | 0.164.0 |
-| Copilot CLI | never: the sandbox would hide its sign-in | 1.0.103 |
+| Copilot CLI | on Linux with the supported token route | 1.0.103 |
 | Pi | on Linux | 1.4.0 |
 
 Each version was tested on Linux on 2026-10-26. The runtime refuses a harness name it does not know.
@@ -58,8 +60,9 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 | macOS | Sessions run outside the sandbox. |
 | Windows | Sessions are unsupported. |
 
-- On Linux, a launch whose grants ask for the sandbox runs in it.
+- On Linux, the sandbox is automatic for eligible launches that name grants. Copilot CLI can run inside it when the launcher supplies `COPILOT_GITHUB_TOKEN` through the supported token route.
 - [SKILL.md § Confinement](SKILL.md#confinement) names the launches that run outside it.
+- To let workers read your local tools, set `ORCH_LANE_READABLE = "~/.local/bin"` under `[env]` in the overseer's settings. [Orch fleet lane settings](https://github.com/vanillagreencom/kendex/blob/main/skills/orch/references/settings.md#fleet-lanes)
 - On Windows, only the library's logic builds and is tested.
 
 ## Account roster
