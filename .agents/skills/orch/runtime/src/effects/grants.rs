@@ -6963,6 +6963,8 @@ exec bash {} auth-check 2>&1
                     confinement: Some(confinement),
                     copilot_model_list_unavailable: None,
                 };
+                let start = command.prepare_tmux().unwrap();
+                start.publish_inputs().unwrap();
                 tmux(&[
                     "new-window",
                     "-d",
@@ -6972,7 +6974,7 @@ exec bash {} auth-check 2>&1
                     lane.to_str().unwrap(),
                     &format!(
                         "({}) >{} 2>&1; printf '%s\\n' \"$?\" >{}",
-                        command.shell_line(),
+                        start.line,
                         shell_quote(output.to_str().unwrap()),
                         shell_quote(status_file.to_str().unwrap()),
                     ),
