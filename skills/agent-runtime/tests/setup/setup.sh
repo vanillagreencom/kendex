@@ -343,10 +343,13 @@ claim_update_false_mkdir() {
 
 # After a false mkdir answer the holder can finish and remove its guard: as
 # mkdir returns, or once the start has the directory open and calls TOOL.
-claim_update_guard_gone() { # TOOL
-  local tool="$1" bin="$TMP_ROOT/gone-$1-bin" cache="$TMP_ROOT/cache-gone-$1" gone="$TMP_ROOT/gone-$1"
+# With blind, the start's shell gets the macOS answer: no directory is the one
+# on /dev/fd/N. With replaced, another start makes its guard at once.
+claim_update_guard_gone() { # TOOL [blind|replaced]
+  local tool="$1" mode="${2:-}" row="$1${2:+, $2}" bin="$TMP_ROOT/gone-$1${2:-}-bin"
+  local cache="$TMP_ROOT/cache-gone-$1${2:-}" gone="$TMP_ROOT/gone-$1${2:-}" bash_env=""
   local key guard before real
-  # macOS has no flock command.
+  # A host can lack flock: macOS ships none, though a Mac can have one installed.
   real="$(command -v "$tool")" || return 0
   key="$(bash -c '. "$1"; agent_runtime_key "$2"' _ "$PKG/scripts/lib/key.sh" "$PKG/runtime")"
   guard="$cache/build/agent-runtime/$key.lock.update"
@@ -356,10 +359,26 @@ claim_update_guard_gone() { # TOOL
     printf '#!/bin/sh\nexit 1\n' >"$bin/flock"
     printf '#!/bin/sh\nexit 1\n' >"$bin/perl"
   fi
+  case "$mode" in
+    blind)
+      bash_env="$bin/bash-env"
+      cat >"$bash_env" <<'SHIM'
+[() {
+  case "${2:-}:${3:-}" in -ef:/dev/fd/*) return 1 ;; esac
+  builtin [ "$@"
+}
+SHIM
+      ;;
+    replaced)
+      # Perl answers only on a host whose shell cannot compare descriptors.
+      printf '#!/bin/sh\n[ / -ef /dev/fd/8 ] 8</ && exit 1\nexec "%s" "$@"\n' "$(command -v perl)" >"$bin/perl"
+      ;;
+  esac
   cat >"$bin/$tool" <<'SHIM'
 #!/bin/sh
 end_holder() {
-  [ ! -e "$GONE_MARK" ] || { rm -- "$GONE_MARK" && rmdir -- "$GONE_GUARD"; }
+  [ ! -e "$GONE_MARK" ] || { rm -- "$GONE_MARK" && rmdir -- "$GONE_GUARD" || return
+    [ "$GONE_MODE" != replaced ] || "$REAL_MKDIR" -- "$GONE_GUARD"; }
 }
 case "${0##*/}:$*" in
   mkdir:*.lock.update) "$GONE_TOOL" "$@" || exit $?; end_holder; exit ;;
@@ -370,16 +389,26 @@ SHIM
   chmod -- 755 "$bin"/*
   : >"$gone"
   before="$(calls)"
-  GONE_TOOL="$real" GONE_MARK="$gone" GONE_GUARD="$guard" SETUP_FALSE_MKDIR="$gone.lie" PATH="$bin:$PATH" run "$cache" "$SETUP"
-  if [ -e "$gone" ]; then fail "claim update (gone at $tool): the guard was removed under the start"; fi
+  GONE_TOOL="$real" GONE_MARK="$gone" GONE_GUARD="$guard" GONE_MODE="$mode" BASH_ENV="$bash_env" \
+    SETUP_FALSE_MKDIR="$gone.lie" PATH="$bin:$PATH" run "$cache" "$SETUP"
+  if [ -e "$gone" ]; then fail "claim update (gone at $row): the guard was removed under the start"; fi
+  if [ "$mode" = replaced ]; then
+    assert_eq "$RC|$(calls)" "1|$before" "claim update (gone at $row): the start stays out of the other start's guard"
+    assert_contains "$ERR" "claim-update-timeout path=$guard" \
+      "claim update (gone at $row): the start waits its turn for that guard"
+    [ -d "$guard" ] || fail "claim update (gone at $row): the other start's guard stays"
+    return
+  fi
   assert_eq "$RC|$OUT|$(calls)" "0|agent-runtime-setup: key=$key binary=$cache/bin/agent-runtime-$key|$((before + 1))" \
-    "claim update (gone at $tool): the start makes its own guard and builds" "$TMP_ROOT/err"
+    "claim update (gone at $row): the start makes its own guard and builds" "$TMP_ROOT/err"
 }
 
 claim_update_shared() {
   local tool
   claim_update_false_mkdir
   for tool in mkdir flock perl; do claim_update_guard_gone "$tool"; done
+  claim_update_guard_gone flock blind
+  claim_update_guard_gone flock replaced
 }
 
 claim_update_cases() {
