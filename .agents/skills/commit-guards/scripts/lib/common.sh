@@ -14,10 +14,8 @@ set -euo pipefail
 
 # Sourced here rather than by each check: every one of them needs a repository
 # root, and that is a path capture.
-# not-a-path: this IS the bootstrap that loads the idiom, so it cannot use
-# it. A library directory whose name ends in a newline fails here loudly,
-# with the source unfound, rather than quietly resolving somewhere else.
-gg_common_lib="$(dirname -- "${BASH_SOURCE[0]}")"
+gg_common_lib="${BASH_SOURCE[0]%/*}"
+[ "$gg_common_lib" != "${BASH_SOURCE[0]}" ] || gg_common_lib=.
 # shellcheck source=paths.sh
 source "$gg_common_lib/paths.sh"
 # shellcheck source=messages.sh

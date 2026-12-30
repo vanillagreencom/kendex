@@ -12,9 +12,13 @@
 # status. With no jq on PATH the status is the shell's command-not-found status.
 # The loader returns 127 when no jq is on PATH, so a caller can report the
 # host rather than the inventory, and 2 for every other refusal.
-# not-a-path: standalone inventory reader loads the shared message emitter.
+# This inventory reader also loads alone, so it sources the shared message
+# emitter itself.
+gg_generated_lib="${BASH_SOURCE[0]%/*}"
+[ "$gg_generated_lib" != "${BASH_SOURCE[0]}" ] || gg_generated_lib=.
 # shellcheck source=messages.sh
-source "$(dirname -- "${BASH_SOURCE[0]}")/messages.sh"
+source "$gg_generated_lib/messages.sh"
+unset gg_generated_lib
 GENERATED_PATHS=""
 GENERATED_NL='
 '

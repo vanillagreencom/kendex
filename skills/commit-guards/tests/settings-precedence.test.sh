@@ -8,7 +8,9 @@
 # cyclic symlink, or an unreadable file at a source path is a loud refusal,
 # never a silent fall-through to the next layer. One table: a world builds
 # the directory, the key resolves under ENVS, and a row pins the exit
-# status with the value printed and every error line. The staged-index
+# status with the value printed and every error line. Every row resolves
+# twice, alone and after gg_settings_load, which must change no answer. The
+# staged-index
 # resolution of a tracked source is index-reads.test.sh's and
 # commit-msg-settings.test.sh's.
 set -euo pipefail
@@ -34,19 +36,22 @@ assert_eq() { # LABEL EXPECT ACTUAL
 # One line for a resolution in the row's world: the exit status, the value
 # printed, and every error line joined by ';'. The key and the settings-file
 # override are unset first, so only ENVS (comma-separated assignments)
-# reach the resolver.
+# reach the resolver. MODE `load` parses the sources before the read, `trace`
+# traces the read, and any other word is run as shell between the two.
 K=COMMIT_GUARDS_TP
 R=""
-resolve() { # ENVS [KEY [trace]]
+resolve() { # ENVS [KEY [MODE]]
   local envs=() rc=0 out="" err=""
   [ -z "$1" ] || IFS=',' read -ra envs <<<"$1"
   out="$(cd "$R" && { unset "$K" COMMIT_GUARDS_SETTINGS_FILE 2>/dev/null; env ${envs[@]+"${envs[@]}"} bash -c '
     set -euo pipefail
     source "$0"
-    if [ "${2:-}" = trace ]; then
-      PS4="+settings-test: "
-      set -x
-    fi
+    case "${2:-}" in
+      "") ;;
+      trace) PS4="+settings-test: "; set -x ;;
+      load) gg_settings_load 2>/dev/null || : ;;
+      *) gg_settings_load; eval "$2" ;;
+    esac
     gg_setting "$1" dflt
   ' "$SETTINGS" "${2:-$K}" "${3:-}" 2>"$TMP/err"; })" || rc=$?
   # bash names the resolver's own path and line when a redirect inside it is
@@ -74,6 +79,9 @@ fx_dangling() { root dangling; ln -s missing.toml "$R/dangling.settings.toml"; }
 fx_cyclic() { root cyclic; ln -s cycle-b.settings.toml "$R/cycle-a.settings.toml"; ln -s cycle-a.settings.toml "$R/cycle-b.settings.toml"; }
 fx_resolving() { root resolving; put link-target.settings.toml '[env]\nCOMMIT_GUARDS_TP = "linked"\n'; ln -s link-target.settings.toml "$R/link.settings.toml"; }
 fx_env_dir() { root "$1"; mkdir -p "$R/.env.local"; } # NAME
+fx_env_linked() { root env-linked; put target.env 'COMMIT_GUARDS_TP=linked\n'; ln -s target.env "$R/.env.local"; }
+fx_nested_linked() { root nested-linked; put target.toml '[env]\nCOMMIT_GUARDS_TP = "linked"\n'; ln -s ../target.toml "$R/.kendex/settings.toml"; }
+fx_env_bom() { root env-bom; put .env.local '\0357\0273\0277COMMIT_GUARDS_TP=hidden\n'; }
 fx_env_dangling() { root env-dangling; ln -s missing.env "$R/.env.local"; }
 dotenv() { root "$1"; shift; put .env.local "$*\n"; } # NAME LINE... — .env.local holds the rejoined words
 fx_nested_dup() { root nested-dup; put .kendex/settings.toml '[env]\nCOMMIT_GUARDS_TP = "a"\nCOMMIT_GUARDS_TP = "b"\n'; }
@@ -87,6 +95,7 @@ run_rows() { # label | world | envs | expect
     read -ra words <<<"$fx"
     "${words[@]}"
     assert_eq "$label" "$expect" "$(resolve "$envs")"
+    assert_eq "$label, sources loaded" "$expect" "$(resolve "$envs" "$K" load)"
   done
 }
 
@@ -97,6 +106,23 @@ result="$(resolve '' "$K" trace)"
 sources="$(LC_ALL=C awk '/^[+]+settings-test: gg_settings_source / { print $3 }' "$TMP/err" | LC_ALL=C sort)"
 assert_eq "the default fallback resolves each source once and takes the root value" \
   $'rc=0 value=root\n.env.local\n.kendex/settings.toml\nkendex.settings.toml' "$result"$'\n'"$sources"
+
+# Two keys after one load: each present file is parsed once.
+root counted-load
+put .kendex/settings.toml '[env]\nCOMMIT_GUARDS_OTHER = "nested"\n'
+result="$(resolve '' "$K" 'PS4="+settings-test: "; set -x; gg_settings_load; gg_setting COMMIT_GUARDS_OTHER dflt; printf " "')"
+tables="$(LC_ALL=C awk '/^[+]+settings-test: awk -v src=/ { print $4 }' "$TMP/err")"
+assert_eq "one load answers two keys from one parse of each file" \
+  $'rc=0 value=nested root\nsrc=.kendex/settings.toml\nsrc=kendex.settings.toml' "$result"$'\n'"$tables"
+
+echo "=== loaded sources answer in their own directory and process alone ==="
+root loaded-elsewhere
+mkdir "$R/other"
+assert_eq "sources loaded in one directory never answer in another" "rc=0 value=dflt" "$(resolve '' "$K" 'cd other')"
+assert_eq "a settings file named after the load answers in place of the loaded ones" "rc=0 value=dflt" \
+  "$(resolve '' "$K" 'COMMIT_GUARDS_SETTINGS_FILE=absent.settings.toml')"
+assert_eq "an inherited variable never answers as loaded sources" "rc=0 value=root" \
+  "$(export GG_SETTINGS_LOADED="$R"$'\n\n0\n'; resolve '')"
 
 echo "=== the resolution ladder, one layer at a time; .env is read by nothing ==="
 run_rows \
@@ -134,6 +160,8 @@ run_rows \
   "a CYCLIC symlink at the settings path is a config error|fx_cyclic|COMMIT_GUARDS_SETTINGS_FILE=cycle-a.settings.toml|rc=1 value= err=commit-guards: settings-symlink=cycle-a.settings.toml" \
   "control: a RESOLVING symlink reads its target|fx_resolving|COMMIT_GUARDS_SETTINGS_FILE=link.settings.toml|rc=0 value=linked" \
   "a DIRECTORY at .env.local is a config error where the settings file would have answered|fx_env_dir env-dir||rc=1 value= err=commit-guards: settings-regular=.env.local" \
+  "a RESOLVING .env.local symlink reads its target|fx_env_linked||rc=0 value=linked" \
+  "a RESOLVING .kendex/settings.toml symlink reads its target|fx_nested_linked||rc=0 value=linked" \
   "a DANGLING .env.local symlink is a config error, not a silent skip|fx_env_dangling||rc=1 value= err=commit-guards: settings-symlink=.env.local" \
   "control: with .env.local absent the settings file answers|root env-absent||rc=0 value=root"
 
@@ -144,19 +172,34 @@ run_rows \
   "double quotes are stripped and a comment after the closing quote dropped|dotenv env-dq COMMIT_GUARDS_TP=\"quoted value\" # comment||rc=0 value=quoted value" \
   "single quotes are stripped|dotenv env-sq COMMIT_GUARDS_TP='single'||rc=0 value=single" \
   "an unquoted value ends at the first whitespace|dotenv env-bare COMMIT_GUARDS_TP=abc def||rc=0 value=abc" \
+  "a value outside ASCII is read whole|dotenv env-utf8 COMMIT_GUARDS_TP=caf\0303\0251||rc=0 value=café" \
+  "a leading byte-order mark is a config error|fx_env_bom||rc=1 value= err=commit-guards: settings-bom=.env.local" \
   "a segment adjacent to the closing quote is a config error naming the key, not a truncated value|dotenv env-adjacent COMMIT_GUARDS_TP=\"abc\"#def||rc=1 value= err=commit-guards: settings-dotenv=.env.local:COMMIT_GUARDS_TP"
+dotenv env-other 'COMMIT_GUARDS_OTHER="abc"def\nCOMMIT_GUARDS_TP=good'
+for mode in '' load; do
+  assert_eq "a bad line for one key leaves another key its answer${mode:+, sources loaded}" "rc=0 value=good" "$(resolve '' "$K" "$mode")"
+  assert_eq "the bad line fails its own key${mode:+, sources loaded}" "rc=1 value= err=commit-guards: settings-dotenv=.env.local:COMMIT_GUARDS_OTHER" \
+    "$(resolve '' COMMIT_GUARDS_OTHER "$mode")"
+done
 assert_eq "a key that is not a shell identifier is refused before any source is read" "rc=1 value= err=commit-guards: settings-key=bad-key" "$(root bad-key; resolve '' bad-key)"
 
-echo "=== an unreadable .env.local fails loud, never falls through ==="
+echo "=== an unreadable source fails loud, never falls through ==="
 if [ "$(id -u)" -eq 0 ]; then
   printf '  skip  the unreadable-source pins need a non-root reader (chmod 000 cannot deny root)\n'
 else
-  root unreadable
-  put .env.local 'COMMIT_GUARDS_TP=dotenv\n'
-  chmod 000 "$R/.env.local"
-  assert_eq "an unreadable .env.local is a config error: falling through would have read root" "rc=1 value= err=commit-guards: settings-permission=.env.local" "$(resolve '')"
-  chmod 600 "$R/.env.local"
-  assert_eq "control: the same file, readable, supplies its value" "rc=0 value=dotenv" "$(resolve '')"
+  while IFS='|' read -r file value err; do
+    fx_dotenv "unreadable-${file//\//-}"
+    [ "$file" != .kendex/settings.toml ] || put .env.local ''
+    chmod 000 "$R/$file"
+    for mode in '' load; do
+      assert_eq "an unreadable $file is a config error${mode:+, sources loaded}: falling through would have read another source" "rc=1 value= err=commit-guards: $err" "$(resolve '' "$K" "$mode")"
+    done
+    chmod 600 "$R/$file"
+    assert_eq "control: the same $file, readable, supplies its value" "rc=0 value=$value" "$(resolve '')"
+  done <<'UNREADABLE'
+.env.local|dotenv|settings-permission=.env.local
+.kendex/settings.toml|nested|settings-awk=.kendex/settings.toml:1
+UNREADABLE
 fi
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
