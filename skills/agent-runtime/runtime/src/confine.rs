@@ -2188,6 +2188,7 @@ impl LocalView {
     fn direct(&mut self, verb: &str, path: &Path, required: bool) -> Result<()> {
         let source = self.source(path, required, false)?;
         self.check_destination(&source)?;
+        // Host work, scratch and temporary folders bind at their physical paths.
         pair(&mut self.words, verb, &source);
         self.links(&source, path)
     }
