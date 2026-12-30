@@ -172,6 +172,13 @@ if [ "$git_status" -ne 0 ] && [ -n "$expected_cause" ]; then failed=yes; else fa
 assert_eq "$failed" yes 'Git emits a cause for the corrupt fixture index'
 GIT_INDEX_FILE="$TMP_ROOT/corrupt-index" check 'Claude Bash preserves Git cause' claude \
   "$(jq -c '.session_id = "broken-index"' <<<"$BASH_EVENT")" 'ui-copy-note: reader=git-status' "$expected_cause"
+# A git that warns and still answers: its words are not a path record.
+mkdir -p "$TMP_ROOT/warning-git-bin"
+printf '#!%s\ncase " $* " in *" status "*) echo "warning: planted" >&2 ;; esac\nexec %q "$@"\n' "$BASH" "$(command -v git)" \
+  >"$TMP_ROOT/warning-git-bin/git"
+chmod +x "$TMP_ROOT/warning-git-bin/git"
+PATH="$TMP_ROOT/warning-git-bin:$PATH" check 'Claude Bash with a git warning' claude \
+  "$(jq -c '.session_id = "warning-git"' <<<"$BASH_EVENT")" 'ui-copy-note: path=shell/Tracked.qml'
 BASH_EVENT=$(jq -c '.session_id = "shell-other"' <<<"$BASH_EVENT")
 check 'Codex Bash stays silent' codex "$BASH_EVENT" ''
 

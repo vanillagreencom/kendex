@@ -228,7 +228,7 @@ assert_eq "$log" "" "the hook never executes repository checks"
 # Claude and each other harness runs the first row.
 context_rows() {
   local harness registry registered install row world form key path status context selected expected
-  local repo="$UNARMED" root="${HOOKS_DIR%/hooks}" tool real
+  local repo="$UNARMED" root="${HOOKS_DIR%/hooks}" tool real input
   for harness in claude codex copilot pi; do
     case "$harness" in
       claude)
@@ -258,12 +258,12 @@ context_rows() {
       mkdir -p "$path"
       for tool in git grep jq bash cat env printf awk; do
         [ "$world" != "no-$tool" ] || continue
-        case "$world:$tool" in broken-jq:jq | broken-cat:cat) continue ;; esac
+        [ "$world:$tool" != broken-jq:jq ] || continue
         real=$(type -P "$tool"); ln -sf "$real" "$path/$tool"
       done
       case "$world" in
-        broken-jq | broken-cat)
-          tool=${world#broken-}
+        broken-jq)
+          tool=jq
           printf '#!%s\nprintf '\''reader: cause="\\\\\\""\\t\\001\\n'\'' >&2\nexit 1\n' "$BASH" >"$path/$tool"
           chmod +x "$path/$tool" ;;
       esac
@@ -276,9 +276,15 @@ context_rows() {
         # old writer must hit EPIPE, even if it writes before the reader exits.
         form=$(jq -c '.padding = (" " * 131072)' <<<"$form")
       fi
+      # A directory opens as stdin and refuses every read.
+      input="$TMP_ROOT"
+      if [ "$world" != unreadable-stdin ]; then
+        input="$TMP_ROOT/context-input"
+        printf '%s\n' "$form" >"$input"
+      fi
       status=0
       (cd -- "$repo" && { [ "$world" != broken-jq ] || trap '' PIPE; } &&
-        env -i HOME="$TMP_ROOT" PATH="$path" CLAUDE_PROJECT_DIR="$repo" "$BASH" -c "$registered" <<<"$form") >"$OUT_FILE" 2>"$ERR_FILE" || status=$?
+        env -i HOME="$TMP_ROOT" PATH="$path" CLAUDE_PROJECT_DIR="$repo" "$BASH" -c "$registered" <"$input") >"$OUT_FILE" 2>"$ERR_FILE" || status=$?
       out=$(cat "$OUT_FILE"); err=$(cat "$ERR_FILE")
       if [ "$harness" = copilot ]; then
         selected='.additionalContext'
@@ -292,6 +298,7 @@ context_rows() {
       assert_eq "$context" "$err" "registered $harness $world $key context equals the keyed diagnostic"
     done <<'ROWS'
 tools|git commit -m test|unarmed=REPO
+unreadable-stdin|git commit -m test|payload=read-failed
 tools|git commit -m $TEXT -n|command=unresolved
 tools|cd "${REPO:-.}" && git commit -n -m wip|command=unresolved
 tools|echo ${X:-y}; git commit -n -m x|command=unresolved
@@ -301,15 +308,14 @@ no-jq|git commit -m test|missing-tools=jq
 no-cat|git commit -m test|missing-tools=cat
 no-grep|git commit -m test|missing-tools=grep
 broken-jq|git commit -m test|payload=invalid-json
-broken-cat|git commit -m test|payload=read-failed
 ROWS
   done
 }
 context_rows
 
 if [ -z "${HOOK_UNDER_TEST:-}" ]; then
-  # The shared control helper inserts code. This control must replace both
-  # redirections to restore the original pipeline on the disposable hook.
+  # The shared control helper inserts code. This control must replace the
+  # reader's own stdin with a writer that jq can leave behind.
   [ ! -L "$HOOK" ] || { echo 'pipe-reader-control: source=symlink' >&2; exit 2; }
   perl -e '
     use strict;
@@ -323,11 +329,8 @@ if [ -z "${HOOK_UNDER_TEST:-}" ]; then
     close $input or die "pipe-reader-control: source=unreadable\n$!\n";
     my $changed = $text;
     my $before = q{COMMAND=$(jq -r};
-    my $after = q{COMMAND=$(printf '\''%s'\'' "$INPUT" | jq -r};
+    my $after = q{COMMAND=$(cat | jq -r};
     ($changed =~ s/\Q$before\E/$after/g) == 1 or die "pipe-reader-control: command=ambiguous-or-missing\n";
-    $before = q{2>/dev/null <<<"$INPUT")};
-    $after = q{2>/dev/null)};
-    ($changed =~ s/\Q$before\E/$after/g) == 1 or die "pipe-reader-control: input=ambiguous-or-missing\n";
     die "pipe-reader-control: mutation=unchanged\n" if $changed eq $text;
     open my $output, ">", $target or die "pipe-reader-control: mutation=unwritable\n$!\n";
     print {$output} $changed or die "pipe-reader-control: mutation=unwritable\n$!\n";

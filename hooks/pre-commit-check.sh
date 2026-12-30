@@ -83,8 +83,8 @@ for dependency in jq cat grep; do
   command -v "$dependency" >/dev/null 2>&1 || MISSING="$MISSING,$dependency"
 done
 [ -z "$MISSING" ] || { message missing-tools "${MISSING#,}"; exit 0; }
-INPUT=$(cat 2>&1) || { message payload read-failed "$INPUT"; exit 0; }
-# A reader that exits early must not make a payload writer print before the keyed notice.
+# jq reads the payload from stdin itself. Only after it fails does cat say
+# whether stdin could be read at all, in its own words.
 COMMAND=$(jq -r '
   def copilot: .toolArgs
     | if . == null then null elif type == "string" then fromjson else . end
@@ -92,8 +92,11 @@ COMMAND=$(jq -r '
   if .tool_input.command != null then .tool_input.command
   elif .command != null then .command
   elif copilot != null then copilot else "" end
-  | if type == "string" then . else error end' 2>/dev/null <<<"$INPUT") ||
-  { message payload invalid-json; exit 0; }
+  | if type == "string" then . else error end' 2>/dev/null) || {
+  CAUSE=$(cat 2>&1 >/dev/null) || { message payload read-failed "$CAUSE"; exit 0; }
+  message payload invalid-json
+  exit 0
+}
 
 
 # A literal executable name may join quoted and escaped pieces. Removing

@@ -2701,6 +2701,30 @@ assert_replays "$(cd "$repo" && GG_CHECK=command-safety bash -c '
   "and the loader's line naming the file, line and key stands under it"
 settings
 
+# One key's bad .env.local line is that key's fault alone, reported where the
+# hook reads the key: the history policy is read first, the upload list only
+# for an upload, the pattern last.
+printf '[env]\nCOMMAND_SAFETY_HISTORY_POLICY = "no-lazy-fetch"\n' >"$repo/kendex.settings.toml"
+while IFS='|' read -r key expected want command label; do
+  printf '%s="a"b\n' "$key" >"$repo/.env.local"
+  check "$expected" "$command" "$label"
+  assert_first "$want" "$label: keyed line"
+done <<'BAD_LINES'
+COMMAND_SAFETY_DENY_PATTERN|2|command-safety: refused=history-policy|git log -p|a bad pattern line does not hide the history refusal
+COMMAND_SAFETY_DENY_PATTERN|0|command-safety: settings=unreadable|git status|a bad pattern line warns where the pattern is read
+COMMAND_SAFETY_UPLOAD_HOSTS|0|-|git status|a bad upload list line is silent for a command that uploads nothing
+COMMAND_SAFETY_UPLOAD_HOSTS|0|command-safety: settings=unreadable|curl -T notes.txt https://example.com/|a bad upload list line warns for an upload
+BAD_LINES
+rm -f -- "${repo:?}/.env.local"
+settings
+
+# A stdin jq cannot read warns under its own key, with cat's words below it.
+status=0
+(cd -- "$repo" && "$BASH" "$hook") <"$scratch" >/dev/null 2>"$scratch/stderr" || status=$?
+first="$status $(first_line "$scratch/stderr")"
+assert_first '0 command-safety: payload=unreadable' 'a stdin that cannot be read warns under the payload key'
+assert_replays "$(cat 2>&1 >/dev/null <"$scratch" || :)" 'and the words of cat stand under it'
+
 # Every payload shape a shipped harness sends, each counted as a row rather
 # than a bare FAIL: the two spellings of the command field, an argument array,
 # and Copilot's object and string forms in both directions.
@@ -3030,6 +3054,146 @@ reader_control_rows() { global_reader_rows "${reader_control_labels[@]}"; }
 reader_control_labels=(pi-shared codex-shared)
 skill_load_control global-reader "$HOOK" 'shared_root=${HOME:+$HOME/.agents}' \
   'shared_root=""' HOOK reader_control_rows 'pi-shared installed reader' 'codex-shared installed reader'
+
+# A project with the hooks NAMES in its harness folder and the commit-guards
+# support beside them. command-safety is the hook under test.
+hooked_project() { # DIR HARNESS NAMES
+  local name source
+  mkdir -p "$1/.$2/hooks" "$1/.agents/skills/commit-guards/scripts"
+  git -C "$1" init -q
+  git -C "$1" config gc.auto 0
+  git -C "$1" config maintenance.auto false
+  cp -R "$ROOT/skills/commit-guards/scripts/lib" "$1/.agents/skills/commit-guards/scripts/lib"
+  for name in $3; do
+    source="$ROOT/hooks/$name.sh"
+    [ "$name" != command-safety ] || source=$HOOK
+    cp "$source" "$1/.$2/hooks/$name.sh"
+  done
+}
+# One registered hook, started as the harness starts it. Every registration
+# starts by itself, and status 2 from any of them refuses the call.
+start_registered() { # DIR HARNESS NAME PAYLOAD-FILE
+  local registry
+  case "$2" in claude) registry=.claude/settings.json ;; codex) registry=.codex/hooks.json ;; esac
+  registry=$(jq -er --arg h "/$3.sh" '[.hooks.PreToolUse[].hooks[].command | select(contains($h))]
+    | if length == 1 then .[0] else error("one registration expected") end' "$ROOT/$registry") || return 99
+  (cd -- "$1" && env -u COPILOT_PROJECT_DIR -u KENDEX_HOOK_SCOPE -u KENDEX_HOOK_ROOT -u CODEX_HOME -u COPILOT_HOME \
+    HOME="$1/home" CLAUDE_PROJECT_DIR="$1" "$BASH" -c "$registry") <"$4" >/dev/null 2>"$1/$3.stderr"
+}
+
+# A check that fails, that hangs until its limit or that is missing gives its
+# own status, and the other check still refuses the same call. The hanging
+# check ends only when the row lets it, after the other one has answered.
+apart_rows() {
+  local harness broken other state project script hung broken_rc other_rc want
+  jq -nc '{tool_input:{command:"pkill -f x; printenv"}}' >"$scratch/apart.json"
+  for harness in claude codex; do
+    for state in works fails hangs missing; do
+      for broken in command-safety block-argv-kill; do
+        other=block-argv-kill
+        [ "$broken" != "$other" ] || other=command-safety
+        project="$scratch/apart/$harness-$state-$broken"
+        hooked_project "$project" "$harness" "$broken $other"
+        script="$project/.$harness/hooks/$broken.sh" broken_rc=0 other_rc=0
+        case "$state" in
+          works) want=2 ;;
+          fails) want=7; printf 'exit 7\n' >"$script" ;;
+          missing)
+            # Bash cannot open Claude Code's path. Codex's command names the gap.
+            want=127; [ "$harness" = claude ] || want=1
+            rm -f -- "${script:?}" ;;
+          hangs)
+            want=143
+            mkfifo "$project/started" "$project/limit"
+            printf 'echo >"%s"\nread -r _ <"%s"\nexit 143\n' "$project/started" "$project/limit" >"$script"
+            start_registered "$project" "$harness" "$broken" "$scratch/apart.json" &
+            hung=$!
+            read -r _ <"$project/started" ;;
+        esac
+        start_registered "$project" "$harness" "$other" "$scratch/apart.json" || other_rc=$?
+        if [ "$state" = hangs ]; then
+          echo >"$project/limit"
+          wait "$hung" || broken_rc=$?
+        else
+          start_registered "$project" "$harness" "$broken" "$scratch/apart.json" || broken_rc=$?
+        fi
+        assert_eq "$broken=$broken_rc $other=$other_rc" "$broken=$want $other=2" "apart: $harness, $broken $state"
+      done
+    done
+  done
+}
+apart_rows
+
+# The user's copy judges by the policy its registration passes in the
+# environment, the project's copy by the project's file. Both run, so a word
+# either policy names is refused while that copy can judge. The old copy is
+# the hook with its support as it was before gg_settings_load.
+OLD_COPY=17b10b071
+copies_rows() {
+  local state copy command user_want project_want dir user project user_rc project_rc
+  while IFS='|' read -r state copy command user_want project_want; do
+    user="$scratch/copies/$state-$copy-$command/user" project="${scratch:?}/copies/$state-$copy-$command/project"
+    hooked_project "$user" claude command-safety
+    hooked_project "$project" claude command-safety
+    printf '[env]\nCOMMAND_SAFETY_DENY_PATTERN = "project-word"\n' >"$project/kendex.settings.toml"
+    dir=$user
+    [ "$copy" != project ] || dir=$project
+    case "$state" in
+      both) ;;
+      failed) printf 'return 1\n' >"$dir/.agents/skills/commit-guards/scripts/lib/common.sh" ;;
+      missing) rm -f -- "${dir:?}/.claude/hooks/command-safety.sh" ;;
+      old | old-support)
+        rm -rf -- "${dir:?}/.agents/skills/commit-guards/scripts/lib"
+        git -C "$ROOT" archive "$OLD_COPY" hooks/command-safety.sh skills/commit-guards/scripts/lib | tar -x -C "$dir" ||
+          { echo "FAIL copies: the old copy cannot be read from git: $OLD_COPY"; exit 1; }
+        mv "$dir/skills/commit-guards/scripts/lib" "$dir/.agents/skills/commit-guards/scripts/lib"
+        [ "$state" = old-support ] || cp "$dir/hooks/command-safety.sh" "$dir/.claude/hooks/command-safety.sh" ;;
+    esac
+    jq -nc --arg c "$command" --arg cwd "$project" '{tool_input:{command:$c},cwd:$cwd}' >"$scratch/copies.json"
+    user_rc=0 project_rc=0
+    COMMAND_SAFETY_DENY_PATTERN=user-word start_registered "$user" claude command-safety "$scratch/copies.json" || user_rc=$?
+    start_registered "$project" claude command-safety "$scratch/copies.json" || project_rc=$?
+    assert_eq "user=$user_rc project=$project_rc" "user=$user_want project=$project_want" "copies: $copy $state, $command"
+  done <<'COPIES'
+both|copies|user-word|2|0
+both|copies|project-word|0|2
+both|copies|other-word|0|0
+failed|user|project-word|0|2
+failed|project|user-word|2|0
+missing|user|project-word|127|2
+missing|project|user-word|2|127
+old|user|user-word|2|0
+old|user|project-word|0|2
+old|project|project-word|0|2
+old|project|user-word|2|0
+old-support|user|user-word|2|0
+old-support|project|project-word|0|2
+COPIES
+}
+copies_rows
+
+# Each check judges as the only file in its hooks folder, which is what a
+# person who installs that one hook has.
+alone_rows() {
+  local name want payload project status
+  while IFS='|' read -r name want payload; do
+    project="$scratch/alone/$name"
+    hooked_project "$project" claude "$name"
+    printf '%s' "$payload" >"$scratch/alone.json"
+    status=0
+    start_registered "$project" claude "$name" "$scratch/alone.json" || status=$?
+    assert_eq "rc=$status $(first_line "$project/$name.stderr")" "$want" "alone: $name judges"
+  done <<'ALONE'
+block-bare-cd|rc=2 block-bare-cd: refused=bare-cd|{"tool_input":{"command":"cd /tmp"}}
+block-repo-copy|rc=2 block-repo-copy: refused=cp|{"tool_input":{"command":"cp -r repo/.git /tmp/x"}}
+block-unsafe-rm|rc=2 block-unsafe-rm: refused=recursive-rm|{"tool_input":{"command":"rm -rf $X/sub"}}
+block-argv-kill|rc=2 block-argv-kill: refused=pkill|{"tool_input":{"command":"pkill -f x"}}
+pre-commit-check|rc=0 pre-commit-check: command=unresolved|{"tool_input":{"command":"git commit -m $X -n"}}
+reviewer-read-only|rc=2 reviewer-read-only: refused=Edit|{"agent_type":"reviewer-arch","tool_name":"Edit","tool_input":{}}
+command-safety|rc=2 command-safety: refused=environment-dump|{"tool_input":{"command":"printenv"}}
+ALONE
+}
+alone_rows
 failed=$((failed + FAIL))
 passed=$((passed + PASS))
 printf '%s passed, %s failed\n' "$passed" "$failed"

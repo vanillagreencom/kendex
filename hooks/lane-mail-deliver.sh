@@ -24,4 +24,7 @@ if [ -z "$JUDGE" ] || [ ! -f "$JUDGE" ]; then
     "the lane-mail-check hook this one runs is not installed beside it, so whether the overseer sent this lane mail is unknown; install lane-mail-check in the same scope" >&2
   exit 2
 fi
-exec "$BASH" "$JUDGE" deliver
+# The judge runs in this shell, which spares a second bash. It takes its
+# directory and its argument from the source call as it does from a launch.
+# shellcheck source=lane-mail-check.sh
+source "$JUDGE" deliver

@@ -165,8 +165,9 @@ for dependency in jq cat; do
 done
 [ -z "$MISSING" ] || refuse missing-tools "${MISSING#,}"
 
-INPUT=$(cat 2>&1) || refuse payload unreadable "$INPUT"
-
+# jq reads the payload from stdin itself. Only after it fails does cat say
+# whether stdin could be read at all, in its own words.
+#
 # A payload that does not parse, or that names a command which is not a
 # string, produces a warning and allows the call. An absent command is the empty
 # string and passes. The command is read where each harness carries it:
@@ -175,16 +176,17 @@ INPUT=$(cat 2>&1) || refuse payload unreadable "$INPUT"
 # an object or as one JSON-encoded string. The null tests are spelled out
 # because jq's `//` reads `false` as absent, and `false` is not a command
 # either.
-COMMAND=$(printf '%s' "$INPUT" \
-  | jq -er 'def copilot: .toolArgs
+COMMAND=$(jq -er 'def copilot: .toolArgs
              | if . == null then null elif type == "string" then fromjson else . end
              | if . == null then null elif type == "object" then .command else error end;
            if .tool_input.command != null then .tool_input.command
            elif .command != null then .command
            elif copilot != null then copilot
            else "" end
-           | if type == "string" then . else error end' 2>/dev/null) ||
+           | if type == "string" then . else error end' 2>/dev/null) || {
+  CAUSE=$(cat 2>&1 >/dev/null) || refuse payload unreadable "$CAUSE"
   refuse payload invalid-json
+}
 
 # These hooks ship as standalone scripts; command-safety's receiver decision
 # depends on its environment-evidence parser and is not a callable interface.

@@ -412,7 +412,23 @@ row_key() {
   done
 }
 
-ROWS="mail arm copilot global relocated_pi unlocatable launcherless building failed boxless key legacy"
+# lane-mail-deliver gives the judge beside it the argument, its own directory
+# and the payload on stdin, and passes on what the judge says and its status,
+# a failure errexit ends included.
+row_carrier() {
+  lane carrier plain
+  local hook_dir="$LANE/.claude/hooks" want status=0
+  mkdir -p "$hook_dir"
+  cp -- "$HOOKS/lane-mail-deliver.sh" "$hook_dir/"
+  printf '%s\n' 'set -e' 'printf "%s|%s|" "$*" "${BASH_SOURCE[0]%/*}"' 'cat' 'grep -q absent /dev/null' 'printf survived' \
+    >"$hook_dir/lane-mail-check.sh"
+  want=$(printf 'deliver|%s|payload' "$hook_dir")
+  printf payload | "$BASH" "$hook_dir/lane-mail-deliver.sh" >"$OUT_FILE" 2>"$ERR_FILE" || status=$?
+  assert_eq "status=$status stdout=$(cat "$OUT_FILE")" "status=1 stdout=$want" \
+    "the delivery arm carries the judge's input, words and failure"
+}
+
+ROWS="carrier mail arm copilot global relocated_pi unlocatable launcherless building failed boxless key legacy"
 for name in ${ENTRY_ROW:-$ROWS}; do "row_$name"; done
 
 # The must-fail controls, each a copy of the entry with one whole line
