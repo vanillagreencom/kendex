@@ -2972,6 +2972,12 @@ lm_label_due() {
   [ "$HOST" -eq 0 ] && [ "$ITEM" != overseer ] && [ "${KENDEX_LANE_ORIGIN:-}" -ef "$MAIL_ROOT" ] &&
     [ -z "${TMUX_PANE:-}" ] && [ -n "${HC_TERMINAL_ID:-}" ] && [ -S "${HC_TERMINAL_SOCKET:-}" ] &&
     command -v timeout >/dev/null || return 1
+  local rendered="$MAIL_ROOT/.agents/skills/mailbox/scripts/lane-mail"
+  local source="$MAIL_ROOT/skills/mailbox/scripts/lane-mail"
+  # Another checkout's copy could advertise a count this worker never updates.
+  if [ -f "$rendered" ] || [ -f "$source" ]; then
+    [ "${BASH_SOURCE[0]}" -ef "$rendered" ] || [ "${BASH_SOURCE[0]}" -ef "$source" ] || return 1
+  fi
   LABEL_PROGRAM="$(type -P hc || type -P herdr-core)"
 }
 

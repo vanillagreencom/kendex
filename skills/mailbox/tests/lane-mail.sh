@@ -2269,6 +2269,7 @@ LABEL_MUTEX_BIN="$(mutant_scripts label-mutex/orch lib/file-lock.sh)"
 mutate_file "$LABEL_MUTEX_BIN/lib/file-lock.sh" 'if command -v flock >/dev/null 2>&1; then' 'if false; then'
 for verb in notice inbox; do
   label_lane "label-mutex-$verb"
+  ln -sfn "$LABEL_MUTEX_BIN" "$LANE/.agents/skills/mailbox/scripts"
   args=()
   [ "$verb" = inbox ] || args=(--file "$(label_note 1)")
   LANE_MAIL_BIN="$LABEL_MUTEX_BIN/lane-mail" labelled "$verb" --item KEN-1 ${args[@]+"${args[@]}"}
@@ -2336,17 +2337,41 @@ done
 LABEL_BIN=""
 
 # An empty origin is the lane's own folder, `none` a caller without the variable.
-while IFS='|' read -r name id at item verb pane origin; do
-  label_lane "label-outside-$name"
+while IFS='|' read -r name id at item verb pane origin copy count; do
+  label_lane "label-$name-$verb"
   LABEL_FILE="$LANE/tmp/lane-mail/$item/to-overseer.jsonl"
   case "$origin" in '') origin="$LANE" ;; none) origin="" ;; esac
+  render="$LANE/.agents/skills/mailbox"
+  program="$LANE_MAIL"
+  case "$copy" in
+    older | rendered | linked)
+      rm -- "$render/scripts"
+      cp -R "$REPO_ROOT/.agents/skills/mailbox/." "$render"
+      case "$copy" in
+        older)
+          # Stand-in for the checkout's older executable, which sets no label.
+          printf '#!/usr/bin/env bash\nexit 0\n' >"$render/scripts/lane-mail" ;;
+        rendered) program="$render/scripts/lane-mail" ;;
+        linked)
+          program="$render/scripts/linked-mail"
+          ln -s lane-mail "$program"
+          [ -L "$program" ] ;;
+      esac ;;
+    source)
+      mkdir -p "$LANE/skills"
+      cp -R "$REPO_ROOT/skills/mailbox" "$LANE/skills/mailbox"
+      program="$LANE/skills/mailbox/scripts/lane-mail" ;;
+    user) rm -- "$render/scripts" ;;
+  esac
   args=() stands=""
   [ "$verb" = inbox ] || { args=(--file "$(label_note 1)"); stands='Label message 1.'; }
   [ "$verb:$item" != notice:overseer ] || args+=(--to owner)
+  calls=""
+  [ -z "$count" ] || calls="label t7 mail-out=$count lines=$count mutex=0"
   LABEL_ID="$id" LABEL_AT="$at" LABEL_PANE="$pane" LABEL_ORIGIN="$origin" \
-    labelled "$verb" --item "$item" ${args[@]+"${args[@]}"}
-  assert_eq "$RC=$(label_calls)=$([ ! -e "$LABEL_FILE" ] || jq -r .text "$LABEL_FILE")" "0==$stands" \
-    "$name $verb: no label is tried, and a written message stands"
+    LANE_MAIL_BIN="$program" labelled "$verb" --item "$item" ${args[@]+"${args[@]}"}
+  assert_eq "$RC=$(label_calls)=$([ ! -e "$LABEL_FILE" ] || jq -r .text "$LABEL_FILE")" "0=$calls=$stands" \
+    "$name $verb: the label and mailbox reflect the caller"
 done <<ROWS
 no-terminal||$LABEL_SOCKET|KEN-1|notice
 no-socket|t7||KEN-1|notice
@@ -2357,6 +2382,16 @@ overseer-read|t7|$LABEL_SOCKET|overseer|inbox
 tmux-pane|t7|$LABEL_SOCKET|KEN-1|notice|%0
 no-origin|t7|$LABEL_SOCKET|KEN-1|notice||none
 other-origin|t7|$LABEL_SOCKET|KEN-1|notice||$TMP_ROOT/label-first-inbox
+outside-copy|t7|$LABEL_SOCKET|KEN-1|inbox|||older
+outside-copy|t7|$LABEL_SOCKET|KEN-1|notice|||older
+own-render|t7|$LABEL_SOCKET|KEN-1|inbox|||rendered|0
+own-render|t7|$LABEL_SOCKET|KEN-1|notice|||rendered|1
+own-link|t7|$LABEL_SOCKET|KEN-1|inbox|||linked|0
+own-link|t7|$LABEL_SOCKET|KEN-1|notice|||linked|1
+own-source|t7|$LABEL_SOCKET|KEN-1|inbox|||source|0
+own-source|t7|$LABEL_SOCKET|KEN-1|notice|||source|1
+user-install|t7|$LABEL_SOCKET|KEN-1|inbox|||user|0
+user-install|t7|$LABEL_SOCKET|KEN-1|notice|||user|1
 ROWS
 
 # The first holder's label waits for the second's to pass it. Under the
