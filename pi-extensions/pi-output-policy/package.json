@@ -150,7 +150,7 @@
         {
           "key": "maxTextBlockKb.perTool",
           "label": "Max text block by tool (KB)",
-          "description": "Comma-separated tool=KB entries, for example codemode=2. An entry replaces the max text block size for that tool only; an entry without a positive number is ignored. The limit also applies when a script calls that tool. read, edit and write stay exempt unless Truncate file reads or Truncate edits/writes is on.",
+          "description": "Comma-separated tool=KB entries, for example codemode=2. An entry replaces the max text block size for that tool only; an entry without a positive number is ignored. A script that calls the tool also gets the shortened text, except from tools that return structured output, such as bash. read, edit and write stay exempt unless Truncate file reads or Truncate edits/writes is on.",
           "type": "string",
           "default": "",
           "category": "UI Safety",
