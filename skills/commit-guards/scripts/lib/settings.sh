@@ -47,9 +47,13 @@
 # whitespace: KEY=500 # ceiling assigns 500.
 set -euo pipefail
 
-# not-a-path: this standalone settings reader loads its message emitter.
+# This settings reader also loads alone, so it sources its message emitter
+# itself.
+gg_settings_lib="${BASH_SOURCE[0]%/*}"
+[ "$gg_settings_lib" != "${BASH_SOURCE[0]}" ] || gg_settings_lib=.
 # shellcheck source=messages.sh
-source "$(dirname -- "${BASH_SOURCE[0]}")/messages.sh"
+source "$gg_settings_lib/messages.sh"
+unset gg_settings_lib
 
 gg_dotenv_value() { # RAW — value on stdout; nonzero on an unsupported shape
   local val="$1" rest
@@ -263,7 +267,12 @@ gg_settings_source() { # FILE — the path to actually read; nonzero + ::error o
 # as the header rule. Read via stdin so the path is never an operand.
 # LABEL is the path the refusal names: the configured source, never the
 # staged copy gg_settings_source materialized into a cache deleted on exit.
+# The first line answers without a program. read drops NUL bytes, which could
+# move a later mark to the front, so head confirms a mark before it refuses.
 gg_bom_guard() { # FILE [LABEL] — 0 = no leading BOM; 1 + ::error otherwise
+  local first=""
+  IFS= read -r first < "$1" 2>/dev/null || :
+  [[ $first == $'\357\273\277'* ]] || return 0
   if [ "$(head -c 3 < "$1" 2>/dev/null)" = $'\357\273\277' ]; then
     gg_message settings-bom "${2:-$1}" "file starts with a UTF-8 byte-order mark; remove it (the first header or assignment would otherwise be misread)" >&2
     return 1
@@ -350,62 +359,113 @@ gg_env_table() { # FILE [LABEL] — [env]-table lines on stdout; 1 + ::error on 
   fi
 }
 
-# One dotenv layer (.env.local): the LAST matching KEY= line wins
+# The lines of TEXT that assign NAME, the ones grep finds, in the caller's
+# `matches`. BEFORE and AFTER are the EREs that may stand on either side of
+# the name. Every locale's grep reads printable ASCII and ASCII whitespace the
+# same way. A byte outside them can be whitespace in one locale and an
+# unreadable character in another, so a line that could be an assignment and
+# holds one leaves the answer to grep.
+# Where the host lacks the caller's locale, Bash warns as this function returns
+# and puts LC_ALL back. Only a redirection on the call covers that moment, so
+# each call discards stderr: a caller that captures it would read the warning
+# as part of a value.
+gg_settings_lines() { # NAME TEXT BEFORE AFTER — 0 = found; 1 = none; 2 = ask grep
+  local LC_ALL=C nl=$'\n' text=$'\n'"$2" re line
+  re="${nl}([^[:graph:]${nl}]*$3$1$4=[^${nl}]*)(${nl}.*)?\$"
+  matches=""
+  while [[ $text =~ $re ]]; do
+    line="${BASH_REMATCH[1]}"
+    text="${BASH_REMATCH[${#BASH_REMATCH[@]}-1]}"
+    [[ $line != *[![:print:][:space:]]* ]] || return 2
+    matches="${matches:+$matches$nl}$line"
+  done
+  [ -n "$matches" ]
+}
+
+# The loaded dotenv layer (.env.local): the LAST matching KEY= line wins
 # (shell-sourcing semantics), optional surrounding quotes stripped. Parsed,
 # never sourced. 0 = value on stdout; 1 = this layer assigns nothing;
 # 2 = the layer is unusable and resolution must fail loud.
-gg_dotenv_layer() { # SRC FILE NAME — FILE is the configured source label
-  local src="$1" file="$2" name="$3" line val matches status=0
-  gg_settings_usable "$src" || return 2
-  [ -f "$src" ] || return 1
-  gg_bom_guard "$src" "$file" || return 2
-  matches="$(gg_settings_grep "^[[:space:]]*(export[[:space:]]+)?${name}=" "$src" "$file")" || status=$?
-  [ "$status" -le 1 ] || return 2
-  line="$(printf '%s\n' "$matches" | tail -n 1)"
-  [ -n "$line" ] || return 1
-  if ! val="$(gg_dotenv_value "${line#*=}")"; then
+gg_dotenv_layer() { # NAME
+  local name="$1" src="${GG_SETTINGS_LOADED[1]}" file=".env.local" val matches="" status=2
+  [ -n "$src" ] || return 1
+  if [ "${GG_SETTINGS_LOADED[2]}" = text ]; then
+    status=0
+    gg_settings_lines "$name" "${GG_SETTINGS_LOADED[3]}" "(export[^[:graph:]"$'\n'"]+)?" "" 2>/dev/null || status=$?
+  fi
+  if [ "$status" -eq 2 ]; then
+    status=0
+    matches="$(gg_settings_grep "^[[:space:]]*(export[[:space:]]+)?${name}=" "$src" "$file")" || status=$?
+    [ "$status" -le 1 ] || return 2
+  fi
+  matches="${matches##*$'\n'}"
+  [ -n "$matches" ] || return 1
+  if ! val="$(gg_dotenv_value "${matches#*=}")"; then
     gg_message settings-dotenv "$file:$name" "unsupported syntax for $name (a quoted value must end at its closing quote, optionally followed by a comment)" >&2
     return 2
   fi
   printf '%s' "$val"
 }
 
-gg_setting() { # NAME DEFAULT — resolved value on stdout; nonzero + ::error on
-               # a present-but-unparseable assignment (callers must propagate)
-  local name="$1" default="$2" val file src table status matches quote
-  # The name is interpolated into ERE patterns below; constrain it to the
-  # identifier shape every real key has, so a metacharacter can neither
-  # misgrep nor inject pattern syntax.
-  case "$name" in
-    "" | [0-9]* | *[!A-Za-z0-9_]*)
-      gg_message settings-key "$name" "invalid key name '$name' (shell identifier shape required: [A-Za-z_][A-Za-z0-9_]*)" >&2
-      return 1
-      ;;
-  esac
-  # Every applicable TOML source is validated BEFORE any source answers:
-  # kendex-env validates before its parent-env skip, and a malformed
-  # committed file must fail identically whatever the session exports or
-  # .env.local says — an override must never let a broken file pass
-  # silently. The list is the same one extraction walks below: an explicit
-  # COMMIT_GUARDS_SETTINGS_FILE consults only itself (set-but-EMPTY is
-  # unset: "" names no file), and /dev/null selects no sources at all, so
-  # nothing is checked for it.
+# The sources gg_settings_load parsed, held for this process alone: the
+# context they were read in, .env.local's path, how to read it and its text,
+# then one label and [env] table per TOML source. Loaded means more than one
+# element, which an inherited variable can never supply, and sourcing this
+# file forgets what an earlier load held.
+unset GG_SETTINGS_LOADED
+GG_SETTINGS_LOADED=()
+
+# What a load answers for: the directory the relative source paths start in,
+# and the settings that select or redirect a source.
+gg_settings_context() { # sets the caller's `context`
+  context="$PWD"$'\n'"${COMMIT_GUARDS_SETTINGS_FILE:-}"$'\n'"${GG_SETTINGS_FROM_INDEX:-0}"$'\n'"${GG_SETTINGS_INDEX_DIR:-}"
+}
+
+# A traced load or lookup can expand unrelated values from a whole source.
+# Keep the cache in the caller's process and restore tracing on error too.
+gg_settings_untraced() { # READER [ARG...]
+  local status=0
+  { set +x; } 2>/dev/null
+  "$@" || status=$?
+  { set -x; } 2>/dev/null
+  return "$status"
+}
+
+# Every applicable source, validated and parsed once. A caller that reads
+# several keys runs this in its own process before the $(gg_setting ...)
+# substitutions, which then share it; without it, each gg_setting loads for
+# itself. On a failure nothing is held, so a caller can discard this
+# diagnostic: the next gg_setting meets the same fault and reports it.
+#
+# Every TOML source is validated BEFORE any source answers: kendex-env
+# validates before its parent-env skip, and a malformed committed file must
+# fail identically whatever the session exports or .env.local says — an
+# override must never let a broken file pass silently. An explicit
+# COMMIT_GUARDS_SETTINGS_FILE consults only itself (set-but-EMPTY is unset:
+# "" names no file), and /dev/null selects no sources at all, so nothing is
+# checked for it.
+gg_settings_load() { # 0 = loaded; 1 + ::error on an unusable source
+  case $- in *x*) gg_settings_untraced gg_settings_load; return ;; esac
+  local file src table text="" kind="" context
+  local -a loaded
+  GG_SETTINGS_LOADED=()
+  gg_settings_context
+  loaded=("$context" "" "" "")
   if [ "${COMMIT_GUARDS_SETTINGS_FILE:-}" != "/dev/null" ]; then
     if [ -n "${COMMIT_GUARDS_SETTINGS_FILE:-}" ]; then
       set -- "$COMMIT_GUARDS_SETTINGS_FILE"
     else
       set -- ".kendex/settings.toml" "kendex.settings.toml"
     fi
-    # Replace each argument with a pair for fallback: the label and the path
-    # selected for it. The for loop walks the original argument list.
     for file in "$@"; do
       src="$(gg_settings_source "$file")" || return 1
-      shift
-      set -- "$@" "$file" "$src"
       gg_settings_usable "$src" || return 1
-      if [ -f "$src" ]; then
-        gg_env_table "$src" "$file" >/dev/null || return 1
-      fi
+      [ -f "$src" ] || continue
+      # This shell's own stderr is closed to its notice on a NUL byte, which
+      # a caller that captures stderr would read as part of a value.
+      { table="$(gg_env_table "$src" "$file" 2>&3)" || return 1; } 3>&2 2>/dev/null
+      loaded[${#loaded[@]}]="$file"
+      loaded[${#loaded[@]}]="$table"
     done
     # The dotenv layer is probed for usability too: an exported key must
     # not mask a broken .env.local (directory, dangling symlink, BOM,
@@ -419,7 +479,36 @@ gg_setting() { # NAME DEFAULT — resolved value on stdout; nonzero + ::error on
         gg_message settings-permission .env.local "unreadable while resolving a setting (permission denied)" >&2
         return 1
       fi
+      # A read that stops at a NUL byte, or that gives nothing from a file
+      # with a size, is not the file: grep reads that one for each key.
+      kind='text'
+      if IFS= read -r -d '' text < "$src"; then kind='grep'; fi
+      if [ -z "$text" ] && [ -s "$src" ]; then kind='grep'; fi
+      loaded[1]="$src" loaded[2]="$kind" loaded[3]="$text"
     fi
+  fi
+  GG_SETTINGS_LOADED=("${loaded[@]}")
+}
+
+gg_setting() { # NAME DEFAULT — resolved value on stdout; nonzero + ::error on
+               # a present-but-unparseable assignment (callers must propagate)
+  case $- in *x*) gg_settings_untraced gg_setting "$@"; return ;; esac
+  local name="$1" default="$2" val file table status matches="" quote context at asked="" shape
+  # The name is interpolated into ERE patterns below; constrain it to the
+  # identifier shape every real key has, so a metacharacter can neither
+  # misgrep nor inject pattern syntax.
+  case "$name" in
+    "" | [0-9]* | *[!A-Za-z0-9_]*)
+      gg_message settings-key "$name" "invalid key name '$name' (shell identifier shape required: [A-Za-z_][A-Za-z0-9_]*)" >&2
+      return 1
+      ;;
+  esac
+  # Sources loaded for this context answer; otherwise this call loads its own
+  # and forgets them, so a caller that never loads reads each time.
+  gg_settings_context
+  if [ "${#GG_SETTINGS_LOADED[@]}" -le 1 ] || [ "${GG_SETTINGS_LOADED[0]}" != "$context" ]; then
+    local -a GG_SETTINGS_LOADED
+    gg_settings_load || return 1
   fi
   # Indirect expansion, not eval: a non-literal NAME must never become code.
   # ${!name+x} tests set-ness of the variable NAMED by $name (Bash 3.2-safe).
@@ -438,45 +527,52 @@ gg_setting() { # NAME DEFAULT — resolved value on stdout; nonzero + ::error on
   fi
   # Standard project layering: .env.local beats the committed settings.
   status=0
-  val="$(gg_dotenv_layer "$src" ".env.local" "$name")" || status=$?
+  val="$(gg_dotenv_layer "$name")" || status=$?
   [ "$status" -ne 2 ] || return 1
   if [ "$status" -eq 0 ]; then
     printf '%s' "$val"
     return 0
   fi
   # Nested project settings override the root file (the standard loader
-  # order). Keep the source selected above, but check its current contents
-  # again in case the file changed since validation.
-  while [ "$#" -gt 0 ]; do
-    file="$1"
-    src="$2"
-    shift 2
-    gg_settings_usable "$src" || return 1
-    if [ -f "$src" ]; then
-      table="$(gg_env_table "$src" "$file")" || return 1
-      # A matched assignment can set an empty value. Command substitution
-      # trims the last newline, and each matched line contains the name.
-      status=0
+  # order).
+  for ((at=4; at<${#GG_SETTINGS_LOADED[@]}; at+=2)); do
+    file="${GG_SETTINGS_LOADED[at]}"
+    table="${GG_SETTINGS_LOADED[at+1]}"
+    # A matched assignment can set an empty value. Command substitution
+    # trims the last newline, and each matched line contains the name.
+    status=0
+    gg_settings_lines "$name" "$table" "" "[^[:graph:]"$'\n'"]*" 2>/dev/null || status=$?
+    [ "$status" -ne 1 ] || continue
+    if [ "$status" -eq 2 ]; then
+      asked=1 status=0
       matches="$(grep -E -- "^[[:space:]]*${name}[[:space:]]*=" <<<"$table")" || status=$?
       [ "$status" -le 1 ] || return 1
       [ "$status" -eq 0 ] || continue
-      if [[ "$matches" == *$'\n'* ]]; then
-        gg_message settings-duplicate "$file:$name" "$name is assigned more than once in [env] (each key must be unique in the table)" >&2
-        return 1
-      fi
-      # Keep grep's refusal for a matching line with unreadable bytes even
-      # if awk skipped it when parsing the key.
-      if ! grep -Eq -- "^[[:space:]]*${name}[[:space:]]*=[[:space:]]*(\"[^\"\\\\]*\"|'[^']*')[[:space:]]*(#.*)?\$" <<<"$matches"; then
-        gg_message settings-string "$file:$name" "unsupported syntax for $name (expected a single-line basic string with no '\"' or '\\', or a literal string with no apostrophe inside)" >&2
-        return 1
-      fi
-      val="${matches#*=}"
-      val="${val#"${val%%[![:space:]]*}"}"
-      quote="${val:0:1}"
-      val="${val:1}"
-      printf '%s' "${val%%"$quote"*}"
-      return 0
     fi
+    if [[ "$matches" == *$'\n'* ]]; then
+      gg_message settings-duplicate "$file:$name" "$name is assigned more than once in [env] (each key must be unique in the table)" >&2
+      return 1
+    fi
+    # awk skips a line whose key it cannot read, and the substitution that
+    # holds its output drops NUL bytes, so a line awk never checked can match
+    # here. Every match is checked, by grep where grep found the line.
+    shape="^[[:space:]]*${name}[[:space:]]*=[[:space:]]*(\"[^\"\\\\]*\"|'[^']*')[[:space:]]*(#.*)?\$"
+    status=0
+    if [ -n "$asked" ]; then
+      grep -Eq -- "$shape" <<<"$matches" || status=1
+    else
+      [[ $matches =~ $shape ]] || status=1
+    fi
+    if [ "$status" -ne 0 ]; then
+      gg_message settings-string "$file:$name" "unsupported syntax for $name (expected a single-line basic string with no '\"' or '\\', or a literal string with no apostrophe inside)" >&2
+      return 1
+    fi
+    val="${matches#*=}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    quote="${val:0:1}"
+    val="${val:1}"
+    printf '%s' "${val%%"$quote"*}"
+    return 0
   done
   printf '%s' "$default"
 }

@@ -68,8 +68,10 @@ mkdir -p "$FIRE_HOME"
 # state home given. Sets STATUS, CONTEXT, FIRST and ERR.
 fire() { # HOOK-PATH PAYLOAD [PATH] [STATE-HOME]
   STATUS=0
-  printf '%s' "$2" >"$TMP_ROOT/input"
-  (cd -- "$REPO" && HOME="$FIRE_HOME" XDG_CONFIG_HOME="$FIRE_HOME/config" XDG_DATA_HOME="$FIRE_HOME/data" XDG_CACHE_HOME="$FIRE_HOME/cache" PATH="${3:-$PATH}" XDG_STATE_HOME="${4:-$STATE}" "$BASH_BIN" "$1" <"$TMP_ROOT/input") \
+  # A directory opens as stdin and refuses every read.
+  local input="$TMP_ROOT"
+  if [ -n "$2" ]; then input="$TMP_ROOT/input"; printf '%s' "$2" >"$input"; fi
+  (cd -- "$REPO" && HOME="$FIRE_HOME" XDG_CONFIG_HOME="$FIRE_HOME/config" XDG_DATA_HOME="$FIRE_HOME/data" XDG_CACHE_HOME="$FIRE_HOME/cache" PATH="${3:-$PATH}" XDG_STATE_HOME="${4:-$STATE}" "$BASH_BIN" "$1" <"$input") \
     >"$TMP_ROOT/stdout" 2>"$TMP_ROOT/stderr" || STATUS=$?
   CONTEXT=""
   if [ -s "$TMP_ROOT/stdout" ]; then
@@ -166,6 +168,23 @@ bash_rows() {
   done
 }
 bash_rows
+
+# The companion reports a reader that is absent, that exits with a failure,
+# or that its own errexit ends.
+companion_rows() {
+  local reader state want
+  reader=$(scope companion claude "")
+  for state in exits fails missing; do
+    want=failed
+    case "$state" in
+      exits) printf 'exit 3\n' >"$reader" ;;
+      fails) printf 'set -e\nfalse\nprintf survived\n' >"$reader" ;;
+      missing) want=missing; rm -f -- "$reader" ;;
+    esac
+    check "companion, reader $state" "${reader%/*}/docs-writing-bash-note.sh" '{"tool_name":"Bash"}' "docs-writing-note: reader=$want" "" ""
+  done
+}
+companion_rows
 
 # Codex Delete headers name files, but only surviving Markdown edits route.
 deletion_rows() {
@@ -281,6 +300,21 @@ failure_rows() {
   bare=$(scope bare claude "docs-writing")
   nodocs=$(scope nodocs claude "commit-guards")
   check "invalid payload" "$claude" '{' "docs-writing-note: reader=tool-name" "" ""
+  assert_eq "$(has "$CONTEXT" "$(jq -r .tool_name 2>&1 <<<'{' || :)")" present "invalid payload: jq's own words below"
+  check "tool input that is not an object" "$claude" '{"tool_name":"Edit","tool_input":"x"}' "docs-writing-note: reader=target" "" ""
+  assert_eq "$(has "$CONTEXT" "$(jq -r .tool_input.file_path 2>&1 <<<'{"tool_name":"Edit","tool_input":"x"}' || :)")" present \
+    "tool input that is not an object: jq's own words below"
+  check "unreadable stdin" "$claude" "" "docs-writing-note: payload=unreadable" "" ""
+  mkdir -p "$TMP_ROOT/bin-failing"
+  printf '#!/bin/sh\necho "jq: planted fault" >&2\nexit 5\n' >"$TMP_ROOT/bin-failing/jq"
+  chmod +x "$TMP_ROOT/bin-failing/jq"
+  check "a jq that fails" "$claude" "$(edit Edit "$rf" f1)" "docs-writing-note: reader=tool-name" "" "" "$TMP_ROOT/bin-failing:$PATH"
+  assert_eq "$(has "$CONTEXT" "jq: planted fault")" present "a jq that fails: its own words below"
+  mkdir -p "$TMP_ROOT/bin-warning"
+  printf '#!%s\nprintf "jq: planted warning\\n" >&2\nexec %q "$@"\n' "$BASH_BIN" "$JQ_BIN" >"$TMP_ROOT/bin-warning/jq"
+  chmod +x "$TMP_ROOT/bin-warning/jq"
+  check "a successful jq that warns" "$claude" "$(edit Edit "$rf" warn)" "docs-writing-note: path=$rf type=readme" \
+    warn "harness=claude session=warn path=$rf" "$TMP_ROOT/bin-warning:$PATH"
   check "missing tool name" "$claude" '{}' "docs-writing-note: payload=invalid-json" "" ""
   check "unknown tool" "$claude" '{"tool_name":"Other","tool_input":{"command":"true"}}' "docs-writing-note: payload=unknown-tool" "" ""
   check "missing file path" "$claude" '{"tool_name":"Edit","tool_input":{}}' "docs-writing-note: payload=no-file-path" "" ""

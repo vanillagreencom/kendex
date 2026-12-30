@@ -198,16 +198,32 @@ project_root() { # PHYSICAL-DIRECTORY
 }
 
 bash_targets() ( # GIT-ROOT
-  local root=$1 porcelain failure paths
-  porcelain=$(mktemp 2>&1) || { printf 'git-status-scratch\n%s\n' "$porcelain"; return 1; }
-  trap 'rm -f -- "$porcelain"' EXIT
-  failure=$(LC_ALL=C git --no-optional-locks -C "$root" status --porcelain=v1 -z \
-    --untracked-files=no --no-renames 2>&1 >"$porcelain") ||
-    { printf 'git-status\n%s\n' "$failure"; return 1; }
-  paths=$(jq -Rrs --arg root "$root" 'split("\u0000")[] | select(length > 3) |
-    select(.[0:2] | contains("D") | not) | $root + "/" + .[3:]' <"$porcelain" 2>&1) ||
-    { printf 'git-porcelain\n%s\n' "$paths"; return 1; }
-  printf '%s\n' "$paths"
+  local root=$1 answer status jq_status entry separator=$'\037'
+  # One capture holds both readers' output and both statuses. On success,
+  # jq prefixes its answer with a separator after Git closes stdout. Both
+  # statuses follow another separator, so neither reader may end this
+  # subshell first.
+  set +e
+  answer=$( {
+    LC_ALL=C git --no-optional-locks -C "$root" status --porcelain=v1 -z \
+      --untracked-files=no --no-renames 2>&3 | {
+      jq -Rrs --arg root "$root" '"\u001f" + ([split("\u0000")[] | select(length > 3) |
+        select(.[0:2] | contains("D") | not) | $root + "/" + .[3:]] | join("\n"))'
+      jq_status=$?
+      # Keep Git's status independent of a parser that stops reading early.
+      if [ "$jq_status" -ne 0 ]; then
+        while IFS= read -r -d '' entry; do :; done
+      fi
+      exit "$jq_status"
+    } 2>&1
+    printf '\037%s:%s' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}"
+  } 3>&1)
+  status=${answer##*"$separator"} answer=${answer%"$separator"*}
+  case "$status" in
+    0:0) printf '%s\n' "${answer#*"$separator"}" ;;
+    0:*) printf 'git-porcelain\n%s\n' "$answer"; return 1 ;;
+    *) printf 'git-status\n%s\n' "${answer%%"$separator"*}"; return 1 ;;
+  esac
 )
 
 case "$TOOL" in

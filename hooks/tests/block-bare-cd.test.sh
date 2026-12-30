@@ -111,6 +111,14 @@ run_hook 'git checkout main'; assert_eq "$rc" 0 'a command with no cd at all pas
 PAYLOAD_COPILOT_TOOL=powershell
 payload_table "$HOOK" 'cd /tmp' '(cd /tmp && ls)'
 
+set +e
+"$BASH_BIN" "$HOOK" <"$TMP_ROOT" >/dev/null 2>"$ERR_FILE"
+rc=$?
+set -e
+assert_eq "rc=$rc first=$(first_line) cause=$(cause_below)" \
+  'rc=0 first=block-bare-cd: payload=unreadable cause=present' \
+  'a stdin that cannot be read allows with the keyed line first and the cause under it'
+
 # A persistent shell's bare cd is refused by the first-line table above.
 echo "=== block-bare-cd: Copilot's shell tools ==="
 first_table "\
@@ -138,12 +146,12 @@ a second body on one opening line keeps its judgement|command|2|block-bare-cd: r
 "
 
 # The disposable hook runs this same suite: the whole-command copy judges
-# the command as one string.
+# here-document bodies with the lines the shell runs.
 if [ -z "${HOOK_UNDER_TEST:-}" ]; then
   mkdir "$TMP_ROOT/whole"
-  marker_count=$(grep -cF 'STRIPPED=$(echo "$JUDGED"' "$HOOK")
+  marker_count=$(grep -cF 'i=$end; break' "$HOOK")
   assert_eq "$marker_count" 1 'the whole-command mutation has one target'
-  sed 's/echo "\$JUDGED"/echo "$COMMAND"/' "$HOOK" >"$TMP_ROOT/whole/block-bare-cd.sh"
+  sed 's/i=\$end; break/break/' "$HOOK" >"$TMP_ROOT/whole/block-bare-cd.sh"
   for mutant in whole; do
     if cmp -s "$HOOK" "$TMP_ROOT/$mutant/block-bare-cd.sh"; then
       assert_eq unchanged changed "$mutant changes its disposable hook"

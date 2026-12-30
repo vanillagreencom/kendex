@@ -462,6 +462,14 @@ tools_table() { # TOOLS
 }
 tools_table "jq git cat grep dirname"
 
+set +e
+"$BASH_BIN" "$HOOK" <"$TMP_ROOT" >/dev/null 2>"$ERR_FILE"
+rc=$?
+set -e
+assert_eq "rc=$rc first=$(first_line) cause=$(cause_below)" \
+  'rc=0 first=reviewer-read-only: payload=unreadable cause=present' \
+  'a stdin that cannot be read allows with the keyed line first and the cause under it'
+
 echo
 echo "pass: $PASS   fail: $FAIL"
 [ "$FAIL" -eq 0 ]

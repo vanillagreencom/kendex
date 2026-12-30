@@ -63,6 +63,8 @@ COMMAND_SAFETY_DENY_PATTERN = "(^|[[:space:];|&])qs[[:space:]]+(-c[[:space:]]+vs
 
 Missing settings support produces one keyed warning and leaves both project checks unavailable because the hook cannot determine whether a policy exists. Repair the installed commit-guards support. Keep the pattern specific to the commands the project must prohibit. The hook does not classify commands hidden inside scripts.
 
+Claude Code and Codex run both copies of the hook when it is installed for the user and for the project. Each copy reads the project's settings file. A value in the environment of a copy's own registration takes precedence for that copy. A refusal by either copy refuses the command, so the stricter policy counts. A copy that fails, is missing or is an older version does not hide the other copy's refusal. Pi runs one copy: the project copy where a trusted project has a usable one, and the user copy otherwise.
+
 ## Downloads, uploads and pushes
 
 These three refusals stop the ways an injected instruction turns into remote code, sent data or pushed code. They read the text a shell runs, as the environment check does: the command itself, a command string a shell or `eval` runs, the forwarded operands of a shell or `source` script, `exec` and `builtin`, and a body a shell reads as its input. A body that an unknown receiver gets, such as `git commit -F - <<'EOF'`, is data to these checks, so a commit message or a pull request body that quotes one of these commands passes.

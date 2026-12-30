@@ -2672,7 +2672,7 @@ environment_dump() { # command kind; arguments are already decoded data
     # Other unclassified forwarded argv retains the complete read evidence.
     if [ "$mode" = unclassified-forwarded ]; then
       mode=other
-      if [ -z "$stdin_program" ] && environment_main_evidence "${args[@]}"; then mode=dump-unknown; fi
+      if [ -z "$stdin_program" ] && environment_main_evidence ${args[@]+"${args[@]}"}; then mode=dump-unknown; fi
     fi
     # Scan all forwarded operands for conservative detection. Only the
     # selected builtin dispatch can transfer the stdin directory.
@@ -3031,7 +3031,10 @@ refuse() { # KEY VALUE [CAUSE]
 # inside a command substitution even when the substitution stands on the left
 # of `||`, which reads the settings loader's guarded probes as failures.
 # Support can explicitly exit with a guard's verdict status. While sourcing,
-# that status is a support failure, not an executable-command refusal.
+# that status is a support failure, not an executable-command refusal. The
+# handler then loads the support again, up to the file that failed, for the
+# words the first load discarded. errexit goes off around that substitution
+# and on inside it: on the left of || a failed nested import would continue.
 loading=""
 # The plain-stage rule reports and does not refuse until a replay of the
 # fleet's agent command logs shows which forms real work uses that it would
@@ -3044,10 +3047,16 @@ trap '
   rc=$?
   if [ -n "$loading" ]; then
     cause=$loading
-    while IFS= read -r detail <&5 || [ -n "$detail" ]; do
+    set +e
+    details=$(
+      set -e
+      source "$lib/common.sh" 2>&1 >/dev/null
+      source "$lib/settings.sh" 2>&1 >/dev/null
+    )
+    [ -z "$details" ] || while IFS= read -r detail; do
       cause="$cause
   $detail"
-    done
+    done <<<"$details"
     refuse support unreadable "$cause" 2>&3
   fi
   case $rc in
@@ -3063,7 +3072,8 @@ done
 if ! command -v jq >/dev/null 2>&1 || ! command -v cat >/dev/null 2>&1; then
   refuse missing-tools "${MISSING#,}"
 fi
-input="$(cat 2>&1)" || refuse payload unreadable "$input"
+# jq reads the payload from stdin itself. Only after it fails does cat say
+# whether stdin could be read at all, in its own words.
 fields="$(jq -er '
   def command_arg:
     if type == "object" then (.command // .cmd)
@@ -3085,7 +3095,10 @@ fields="$(jq -er '
      $command, $cwd_state,
      (if ($submitted | type) == "array" then "argv" else "shell" end),
      (if ($submitted | type) == "array" then ($submitted | length), $submitted[] else 0 end)] | @tsv
-' <<<"$input" 2>/dev/null)" || refuse payload invalid-json
+' 2>/dev/null)" || {
+  input="$(cat 2>&1 >/dev/null)" || refuse payload unreadable "$input"
+  refuse payload invalid-json
+}
 [ -n "$fields" ] || exit 0
 # TSV escapes tabs, newlines and backslashes, so only the field boundary is
 # a literal tab. Read each field once instead of repeatedly copying and
@@ -3341,20 +3354,14 @@ GG_CHECK=command-safety
 # continue past a failed nested import. EXIT owns the advisory outcome, and
 # its saved stderr survives the source command's diagnostic redirection.
 exec 3>&2
-# Capture installed support's stderr in an owned file. Open separate write and
-# read descriptions before unlinking it; EXIT can read from the beginning even
-# while source's stderr redirection remains active. Process exit owns teardown.
-support_capture=$(mktemp 2>&1) || refuse support unreadable "$support_capture"
-exec 4>"$support_capture" 5<"$support_capture"
-capture_err=$(rm -- "$support_capture" 2>&1) || refuse support unreadable "$capture_err"
 loading="$lib/common.sh"
 # shellcheck source=../skills/commit-guards/scripts/lib/common.sh
-source "$lib/common.sh" 2>&4
+source "$lib/common.sh" 2>/dev/null
 loading="$lib/settings.sh"
 # shellcheck source=../skills/commit-guards/scripts/lib/settings.sh
-source "$lib/settings.sh" 2>&4
+source "$lib/settings.sh" 2>/dev/null
 loading=""
-exec 3>&- 4>&- 5<&-
+exec 3>&-
 # cd runs twice on purpose: a substitution cannot move this shell, so the
 # probe is what carries the cause into the refusal and the second one is the
 # move. The second failure is unreachable in practice — the probe just
@@ -3369,6 +3376,14 @@ cd -- "$root" || refuse cwd "$root"
 # silent, so the pattern is not mixed with a diagnostic.
 # A failed whole-table settings read warns; the shell call remains available
 # so the operator can repair that file.
+#
+# One load parses the current directory's sources for every key below. Its
+# failure is not judged here: the next gg_setting meets the same fault and
+# reports it under its own key. An installed settings.sh from before
+# gg_settings_load lacks it, and each gg_setting there reads for itself.
+settings_load() {
+  if declare -F gg_settings_load >/dev/null; then gg_settings_load 2>/dev/null || :; fi
+}
 history_judge() { # REASON: judged against the current directory's settings
   history_reason=$1
   if ! history_policy="$(gg_setting COMMAND_SAFETY_HISTORY_POLICY off 2>&1)"; then
@@ -3390,11 +3405,13 @@ if [ "${#history_roots[@]}" -gt 0 ]; then
   history_unread=""
   for ((target=0; target<${#history_roots[@]}; target++)); do
     cd -- "${history_roots[$target]}" || refuse cwd "${history_roots[$target]}"
+    settings_load
     history_judge "${history_root_reasons[$target]}"
   done
   [ -z "$history_unread" ] || refuse settings unreadable "$history_unread"
   exit 0
 fi
+settings_load
 history_judge "${history_reasons[0]:-}"
 if [ -z "$owner_command" ] && [ "${#upload_programs[@]}" -gt 0 ]; then
   upload_list="$(gg_setting COMMAND_SAFETY_UPLOAD_HOSTS "" 2>&1)" || refuse settings unreadable "$upload_list"

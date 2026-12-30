@@ -208,6 +208,14 @@ a payload that is not JSON is refused unread|payload|0|block-repo-copy: payload=
 "
 payload_table "$HOOK" "cp -r $REPO/.git /tmp/copy" "cp -r $REPO/src /tmp/copy"
 
+set +e
+"$BASH_BIN" "$HOOK" <"$TMP_ROOT" >/dev/null 2>"$ERR_FILE"
+rc=$?
+set -e
+assert_eq "rc=$rc first=$(first_line) cause=$(cause_below)" \
+  'rc=0 first=block-repo-copy: payload=unreadable cause=present' \
+  'a stdin that cannot be read allows with the keyed line first and the cause under it'
+
 echo "=== block-repo-copy: the stated limits ==="
 # Reading the command's text rather than resolving its operands costs in both
 # directions, and every cost is a row so nobody grows a tokenizer back to close

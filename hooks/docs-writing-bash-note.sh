@@ -14,7 +14,17 @@ set -euo pipefail
 trap 'exit 0' EXIT
 READER="${BASH_SOURCE[0]%/*}/docs-writing-note.sh"
 if [ -f "$READER" ]; then
-  "$BASH" "$READER" post-bash && exit 0
+  # A subshell keeps the reader's exits, traps and failures its own and spares
+  # a second bash. Its status is taken apart from it: on the left of && the
+  # reader would run without errexit.
+  set +e
+  (
+    # shellcheck source=docs-writing-note.sh
+    source "$READER" post-bash
+  )
+  STATUS=$?
+  set -e
+  [ "$STATUS" -ne 0 ] || exit 0
   REASON=failed
 else
   REASON=missing

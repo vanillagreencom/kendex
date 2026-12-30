@@ -142,14 +142,56 @@ for dependency in jq cat; do
   command -v "$dependency" >/dev/null 2>&1 || MISSING="$MISSING,$dependency"
 done
 [ -z "$MISSING" ] || { notice missing-tools "${MISSING#,}"; exit 0; }
-INPUT=$(cat 2>&1) || { notice payload unreadable "$INPUT"; exit 0; }
-TOOL=$(jq -r '.tool_name | strings | select(length > 0)' 2>&1 <<<"$INPUT") ||
-  { notice reader tool-name "$TOOL"; exit 0; }
+
+# Parsed fields use jq's stdout. Warnings on a successful read are not fields.
+# On failure, return jq's diagnostic to the caller that owns the notice.
+jq_result() {
+  local diagnostic status
+  diagnostic=$(jq "$@" 2>&1 1>&3 3>&-) || {
+    status=$?
+    printf '%s\n' "$diagnostic"
+    return "$status"
+  }
+} 3>&1
+
+# One jq read of stdin for every field, a unit separator between them. The
+# last is the edited file or the patch, marked `ok`. Where jq cannot read the
+# payload or that field, the mark is `raw` and the whole payload follows it,
+# so jq names the fault in its own words where the field is used. Only after
+# jq itself fails does cat say whether stdin could be read at all. Where it
+# could, the words of jq are the cause.
+FIELDS=$(jq_result -Rrs '
+  . as $raw
+  | (try (fromjson as $payload
+      | [($payload.session_id, $payload.agent_id) | strings | select(length > 0)] as $key
+      | [($payload.tool_name | strings) // "", ($key | join(".")), ($payload.cwd | strings) // ""]
+      | map(sub("\n+$"; ""))
+      | .[0] as $tool
+      | . + (try ["ok", ($payload.tool_input
+            | if $tool == "apply_patch" then .command
+              elif $tool == "Edit" or $tool == "MultiEdit" or $tool == "Write" then .file_path
+              else null end | strings) // ""]
+          catch ["raw", $raw]))
+    catch ["", "", "", "raw", $raw])
+  | join("\u001f")') || {
+  CAUSE=$(cat 2>&1 >/dev/null) || { notice payload unreadable "$CAUSE"; exit 0; }
+  notice reader tool-name "$FIELDS"
+  exit 0
+}
+SEPARATOR=$'\037'
+TOOL=${FIELDS%%"$SEPARATOR"*} FIELDS=${FIELDS#*"$SEPARATOR"}
+KEY=${FIELDS%%"$SEPARATOR"*} FIELDS=${FIELDS#*"$SEPARATOR"}
+BASE=${FIELDS%%"$SEPARATOR"*} FIELDS=${FIELDS#*"$SEPARATOR"}
+MARK=${FIELDS%%"$SEPARATOR"*} TARGETS=${FIELDS#*"$SEPARATOR"}
+if [ "$MARK:$TOOL" = raw: ]; then
+  TOOL=$(jq_result -r '.tool_name | strings | select(length > 0)' <<<"$TARGETS") ||
+    { notice reader tool-name "$TOOL"; exit 0; }
+  TOOL=""
+fi
 [ -n "$TOOL" ] || { notice payload invalid-json; exit 0; }
 
 # One reminder per session: a Claude Code subagent carries its own agent_id
 # and counts apart; a Codex subagent carries its lead's session_id.
-KEY=$(jq -r '[.session_id, .agent_id] | map(strings | select(length > 0)) | join(".")' 2>/dev/null <<<"$INPUT") || KEY=""
 KEY_STATE=ok
 case "$KEY" in
   "") KEY_STATE=no-session-id ;;
@@ -163,7 +205,6 @@ if [ "$KEY_STATE" = ok ] && [ -e "$STATE_DIR/$KEY" ]; then exit 0; fi
 # against the session's directory. A rename is an Update header followed at
 # once by a Move header, and the file it leaves is the destination, so the
 # pair yields that path alone.
-BASE=$(jq -r '.cwd | strings | select(length > 0)' 2>/dev/null <<<"$INPUT") || BASE=""
 [ -n "$BASE" ] || BASE=$PWD
 ROOT=""
 case "$TOOL" in
@@ -175,11 +216,12 @@ case "$TOOL" in
     # per path. No changed Markdown costs one git read, including on unborn
     # branches. Existing dirty tracked docs also qualify for this reminder.
     TARGETS=$(git -C "$BASE" status --porcelain=v1 -z --untracked-files=no --no-renames -- ':(top)*.md' 2>&1 |
-      jq -Rs '.') || {
+      jq_result -Rs '.') || {
       case "$TARGETS" in *"not a git repository"*) exit 0 ;; esac
       notice reader git-status "$TARGETS"; exit 0;
     }
-    TARGETS=$(jq -r 'split("\u0000")[] | select(length > 3) | select(.[0:2] | contains("D") | not) | .[3:]' <<<"$TARGETS" 2>&1) ||
+    [ "$TARGETS" != '""' ] || exit 0
+    TARGETS=$(jq_result -r 'split("\u0000")[] | select(length > 3) | select(.[0:2] | contains("D") | not) | .[3:]' <<<"$TARGETS") ||
       { notice reader git-status "$TARGETS"; exit 0; }
     [ -n "$TARGETS" ] || exit 0
     ROOT=$(git -C "$BASE" rev-parse --show-toplevel 2>&1) ||
@@ -187,12 +229,16 @@ case "$TOOL" in
     BASE=$ROOT
     ;;
   Edit | MultiEdit | Write)
-    TARGETS=$(jq -r '.tool_input.file_path | strings | select(length > 0)' 2>&1 <<<"$INPUT") ||
-      { notice reader target "$TARGETS"; exit 0; }
+    if [ "$MARK" = raw ]; then
+      TARGETS=$(jq_result -r '.tool_input.file_path | strings | select(length > 0)' <<<"$TARGETS") ||
+        { notice reader target "$TARGETS"; exit 0; }
+    fi
     ;;
   apply_patch)
-    TARGETS=$(jq -r '.tool_input.command | strings' 2>&1 <<<"$INPUT") ||
-      { notice reader target "$TARGETS"; exit 0; }
+    if [ "$MARK" = raw ]; then
+      TARGETS=$(jq_result -r '.tool_input.command | strings' <<<"$TARGETS") ||
+        { notice reader target "$TARGETS"; exit 0; }
+    fi
     TARGETS=$(printf '%s\n' "$TARGETS" | awk '
       function flush() { if (held != "") { print held; edited = 1 }; held = "" }
       /^\*\*\* Add File: / { flush(); print substr($0, 15); edited = 1; next }

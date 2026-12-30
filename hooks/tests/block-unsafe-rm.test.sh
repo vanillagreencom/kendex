@@ -461,6 +461,14 @@ first_table 'reported-adjacent-redirection|command|2|block-unsafe-rm: refused=sh
 
 payload_table "$HOOK" 'rm -rf $X/sub' 'rm -rf -- "${X:?}/sub"'
 
+set +e
+"$BASH_BIN" "$HOOK" <"$TMP_ROOT" >/dev/null 2>"$ERR_FILE"
+rc=$?
+set -e
+assert_eq "rc=$rc first=$(first_line) cause=$(cause_below)" \
+  'rc=0 first=block-unsafe-rm: payload=unreadable cause=present' \
+  'a stdin that cannot be read allows with the keyed line first and the cause under it'
+
 run_hook 'rm "-rf" "$X/sub"';         assert_eq "$rc" 2 'a quoted flag does not hide a variable root'
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"

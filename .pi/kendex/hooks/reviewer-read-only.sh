@@ -287,7 +287,7 @@ judge_operand() {
 }
 
 # Every external command this hook runs. jq reads the payload and git answers
-# whether a path is inside a work tree; cat hands the payload over, grep decides
+# whether a path is inside a work tree; cat names a stdin jq could not read, grep decides
 # the Bash arm, and dirname walks up to the nearest existing directory. An
 # unchecked absence is not a stall but a pass: a missing grep makes the
 # git-write test a no-match, and a missing dirname aborts the Write arm on a
@@ -300,17 +300,20 @@ for dependency in jq git cat grep dirname; do
 done
 [ -z "$MISSING" ] || refuse missing-tools "${MISSING#,}"
 
-# cat's words are captured, not left to precede the refusal: on failure the
-# substitution holds what it wrote, and the refusal replays it under the keyed
-# line. A cat that succeeds is silent, so the payload is not mixed with a
-# diagnostic on the passing side.
-INPUT=$(cat 2>&1) || refuse payload unreadable "$INPUT"
-
-# One jq read for the strings the decision needs. A payload that does not
-# parse, or whose agent_type or tool_name is not a string, warns and allows.
-FIELDS=$(printf '%s' "$INPUT" | jq -er '
+# One jq read of stdin for the strings the decision needs. A payload that does
+# not parse, or whose agent_type or tool_name is not a string, warns and
+# allows. Only after jq fails does cat say whether stdin could be read at all,
+# in its own words. A reviewer's payload comes back on the second line for the
+# reads below; any other agent's call ends here.
+FIELDS=$(jq -er '
   def str($v): if $v == null then "" elif ($v | type) == "string" then $v else error("not a string") end;
-  [str(.agent_type), str(.tool_name)] | @tsv' 2>/dev/null) || refuse payload invalid-json
+  ([str(.agent_type), str(.tool_name)] | @tsv)
+  + (if str(.agent_type) | startswith("reviewer-") then "\n" + tojson else "" end)' 2>/dev/null) || {
+  CAUSE=$(cat 2>&1 >/dev/null) || refuse payload unreadable "$CAUSE"
+  refuse payload invalid-json
+}
+INPUT=${FIELDS#*$'\n'}
+FIELDS=${FIELDS%%$'\n'*}
 TAB=$'\t'
 AGENT_TYPE=${FIELDS%%"$TAB"*}
 TOOL_NAME=${FIELDS#*"$TAB"}

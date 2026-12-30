@@ -187,18 +187,11 @@ for dependency in jq cat; do
 done
 [ -z "$MISSING" ] || refuse missing-tools "${MISSING#,}"
 
-# cat's words are captured, not left to precede the refusal: on failure the
-# substitution holds what it wrote, and the refusal replays it under the keyed
-# line. A cat that succeeds is silent, so the payload is not mixed with a
-# diagnostic on the passing side.
-INPUT=$(cat 2>&1) || refuse payload unreadable "$INPUT"
-# An empty payload is no payload: jq reads nothing from it and says nothing,
-# which would pass as an absent command.
-case "$INPUT" in
-  *[![:space:]]*) ;;
-  *) refuse payload empty ;;
-esac
-
+# jq reads the payload from stdin itself. Only after it fails does cat say
+# whether stdin could be read at all, in its own words.
+# An empty payload is no payload: jq -e answers it with status 4, since it
+# read no value at all.
+#
 # A payload that does not parse, or that names a command which is not a
 # string, produces a warning and allows the call. An absent command is the empty
 # string and passes. The command is read where each harness carries it:
@@ -207,16 +200,19 @@ esac
 # an object or as one JSON-encoded string. The null tests are spelled out
 # because jq's `//` reads `false` as absent, and `false` is not a command
 # either.
-COMMAND=$(printf '%s' "$INPUT" \
-  | jq -er 'def copilot: .toolArgs
+COMMAND=$(jq -er 'def copilot: .toolArgs
              | if . == null then null elif type == "string" then fromjson else . end
              | if . == null then null elif type == "object" then .command else error end;
            if .tool_input.command != null then .tool_input.command
            elif .command != null then .command
            elif copilot != null then copilot
            else "" end
-           | if type == "string" then . else error end' 2>/dev/null) ||
+           | if type == "string" then . else error end' 2>/dev/null) || {
+  STATUS=$?
+  CAUSE=$(cat 2>&1 >/dev/null) || refuse payload unreadable "$CAUSE"
+  [ "$STATUS" -ne 4 ] || refuse payload empty
   refuse payload invalid-json
+}
 
 # The word between two edges: the ends of the command or any character an
 # identifier cannot hold, so `/usr/bin/pkill`, `"pkill"` and `$(which pkill)`
