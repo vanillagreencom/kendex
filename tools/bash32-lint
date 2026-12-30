@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The one scan for Bash 4+ syntax in the shell this repository ships.
+# The shell source scan for Bash 3.2 and macOS awk compatibility.
 #
 # This scanner stays at the repository level because skills install
 # independently and no consumer runs their source suites.
@@ -8,7 +8,7 @@
 # proving happens, and there is one of it.
 #
 # Usage: tools/bash32-lint [--list | --files | --pattern] [DIR...]
-#   no argument   scan the roster below
+#   no argument   scan the Bash roster below and check tools/ for awk regexes
 #   DIR...        scan those directories instead
 #   --list        print the roster the discovery resolved to
 #   --files       print the shell files under it, one per line, and scan
@@ -33,12 +33,9 @@ set -uo pipefail
 # scripts run on whatever bash the harness starts them with, which on a Mac
 # is the 3.2 in /bin.
 #
-# tools/ is NOT in the roster. This file defines the pattern set in string
-# literals and explains it in comments that quote the constructs, so the
-# scan reds on the definition it judges by. tools/tests/ reds as well, on a
-# construct name a check hands the scan as a narrowed pattern. Clearing
-# tools/ therefore takes more than a respell; `tools/bash32-lint tools`
-# lists what is there now.
+# The default scan reads tools/ for the awk rule only. This file and the
+# proofs under tools/tests/ deliberately spell the Bash constructs that the
+# Bash roster forbids.
 #
 # The exceptions are declared, with the reason, because a roster that
 # discovers its members cannot tell a directory that is exempt from one that
@@ -126,6 +123,17 @@ PATTERN="$PATTERN"'|\$('"$BASH4_VARS"')([^A-Za-z0-9_]|$)|\$\{('"$BASH4_VARS"')\}
 NESTED='\$\{[^}]*\}'
 BRACE_DEFAULT='"[^"]*\$\{([^}"]|'"$NESTED"')*[-=?+]([^"\\]|\\.)*\\\}'
 PATTERN="$PATTERN|$BRACE_DEFAULT"
+# macOS awk treats an unescaped slash as a delimiter even in a regexp
+# bracket expression. Require the closing bracket and regexp delimiter.
+# Consume escapes in pairs and keep POSIX named classes, collating elements
+# and equivalence classes together so their inner brackets stay paired.
+AWK_CLASS_START='\[\^?[]]?'
+AWK_CLASS_CHAR='([^]/\\]|\\.|\[[:.=][^]]+[:.=][]])'
+AWK_REGEX_CHAR='([^[/\\]|\\.|'"$AWK_CLASS_START$AWK_CLASS_CHAR*[]]"')'
+AWK_REGEX_FN='(^|[^[:alnum:]_])(g?sub[[:blank:]]*\(|match[[:blank:]]*\([^,]*,)[[:blank:]]*'
+AWK_REGEX_START="(^[[:blank:]]*|(^|[^=])~[[:blank:]]*|$AWK_REGEX_FN|(^|[[:blank:];(&|])awk[[:blank:]]+['\"])"
+AWK_SLASH="$AWK_REGEX_START/$AWK_REGEX_CHAR*$AWK_CLASS_START$AWK_CLASS_CHAR*/($AWK_CLASS_CHAR|/)*[]]$AWK_REGEX_CHAR*/"
+PATTERN="$PATTERN|$AWK_SLASH"
 # --- pattern set: end --------------------------------------------------
 #
 # WHAT THIS CANNOT DECIDE, named so the next reader does not file it again.
@@ -148,6 +156,10 @@ PATTERN="$PATTERN|$BRACE_DEFAULT"
 #   - a construct assembled at runtime — eval, a command in a variable, a
 #     heredoc piped to bash — and a declaration split over a backslash
 #     continuation, which a line-oriented scan does not see.
+#   - awk's regexp check recognizes same-line literals after a match
+#     operator, after sub/gsub or a simple first argument to match, or at
+#     the start of a pattern line or quoted program after awk. Similar
+#     spellings in comments and other languages can still be flagged.
 #   - what a BSD utility rejects in its argv — `dirname --`, `basename --`,
 #     `chmod` with a mode the GNU one accepts. A review-gate copy of this set
 #     once carried `(dirname|basename) +--( |$)`; no BSD-argv shape is in
@@ -210,12 +222,14 @@ message_text() { # KEY VALUE [EXTRA] — the English for one key, and all of it
     unclassified)
       echo "that file could not be read, so it was never classified as shell or not." ;;
     constructs)
-      echo "Bash 4+ constructs in shell that must run under Bash 3.2; every hit follows." ;;
+      echo "Shell portability violations. Every hit follows." ;;
     escaped-brace-default)
       echo "a double-quoted brace default holds an escaped brace: Bash 3.2 keeps the backslash, so \"\${4:-{\\}}\" defaults to {\\} there and to {} under Bash 4+."
       echo "Assign the default outside the expansion (v='{}'; [ \$# -lt 4 ] || v=\"\$4\"), or name it in a variable (\"\${4:-\$empty}\")." ;;
+    awk-regexp-slash)
+      echo 'macOS awk reads the unescaped slash as the end of the regexp. Write \/ inside the bracket expression.' ;;
     clean)
-      printf '%s shell file(s) across %s director(ies), and no Bash 4+ construct in any of them.\n' "$2" "$3" ;;
+      printf '%s shell file(s) across %s director(ies) passed the portability scan.\n' "$2" "$3" ;;
     *)
       echo "no explanation is defined for this key: tools/bash32-lint is broken." ;;
   esac
@@ -285,9 +299,14 @@ esac
 # path runs it once and the refusal path replays what it said.
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" ||
   die_cause not-in-repo "$PWD" "$(git rev-parse --show-toplevel 2>&1 >/dev/null)"
+awk_tools=false
 if [ "$#" -eq 0 ]; then
   cd "$ROOT" || die unenterable "$ROOT"
   set -- skills/*/scripts skills/*/tests hooks refresh
+  if [ "$MODE" = scan ] && [ -d tools ]; then
+    set -- "$@" tools
+    awk_tools=true
+  fi
 fi
 
 at_root() { # at_root PATH — a roster path, read from the toplevel.
@@ -381,7 +400,7 @@ if [ "$MODE" = files ]; then
 fi
 
 violations=""
-brace_defaults=""
+diagnostics=""
 violation_count=0
 count=0
 for f in $files; do
@@ -405,9 +424,13 @@ for f in $files; do
   # else a scan that did not run.
   hits=""
   status=0
-  hits="$(grep -nE -- "$PATTERN" "$f" 2>/dev/null)" || status=$?
+  scan_pattern="$PATTERN"
+  if [ "$awk_tools" = true ] && [[ "$f" == tools/* ]]; then
+    scan_pattern="$AWK_SLASH"
+  fi
+  hits="$(grep -nE -- "$scan_pattern" "$f" 2>/dev/null)" || status=$?
   [ "$status" -le 1 ] ||
-    die_cause scan "$f" "$(grep -nE -- "$PATTERN" "$f" 2>&1 >/dev/null)"
+    die_cause scan "$f" "$(grep -nE -- "$scan_pattern" "$f" 2>&1 >/dev/null)"
   # The name is data, never program text. Prefixing each hit with a sed
   # program built from "$f" made a path holding `|` close the s command's
   # delimiter: sed died, every hit for that file was discarded, and the run
@@ -420,8 +443,12 @@ for f in $files; do
 "
       violation_count=$((violation_count + 1))
       # The hit's text past grep's `N:` prefix is the source line itself.
-      if grep -qE -- "$BRACE_DEFAULT" <<<"${hit#*:}"; then
-        brace_defaults="$brace_defaults$f:${hit%%:*}
+      if [ "$scan_pattern" = "$PATTERN" ] && grep -qE -- "$BRACE_DEFAULT" <<<"${hit#*:}"; then
+        diagnostics="${diagnostics}escaped-brace-default $f:${hit%%:*}
+"
+      fi
+      if grep -qE -- "$AWK_SLASH" <<<"${hit#*:}"; then
+        diagnostics="${diagnostics}awk-regexp-slash $f:${hit%%:*}
 "
       fi
     done <<EOF
@@ -433,10 +460,10 @@ done
 if [ -n "$violations" ]; then
   say constructs "$violation_count"
   printf '%s' "$violations" >&2
-  while IFS= read -r site; do
-    [ -z "$site" ] || say escaped-brace-default "$site"
+  while IFS=' ' read -r key site; do
+    [ -z "$key" ] || say "$key" "$site"
   done <<EOF
-$brace_defaults
+$diagnostics
 EOF
   exit 1
 fi
