@@ -1997,7 +1997,6 @@ mod tests {
         use agent_runtime::settings::Roots;
         use serde_json::json;
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::{SystemTime, UNIX_EPOCH};
 
         struct ClockAt(Instant, Mutex<u64>);
@@ -2013,8 +2012,9 @@ mod tests {
             }
         }
 
-        fn await_fixture(ready: impl Fn() -> bool) {
-            let timeout = SystemClock.now() + Duration::from_secs(5);
+        // Only ends a hung run: no assertion rests on how soon a program starts.
+        fn await_fixture(mut ready: impl FnMut() -> bool) {
+            let timeout = SystemClock.now() + Duration::from_secs(100);
             while !ready() {
                 assert!(
                     SystemClock.now() < timeout,
@@ -2028,13 +2028,20 @@ mod tests {
         let root = scratch.path().canonicalize().unwrap();
         let paths = Paths::of(&root.join(agent_runtime::record::FLEET_FILE_NAME)).unwrap();
         let provider = root.join("provider");
-        fs::write(&provider, r#"#!/usr/bin/env python3
-import json, pathlib, sys, time
+        crate::write_executable(
+            &provider,
+            r#"#!/usr/bin/env python3
+import atexit, json, pathlib, sys, time
 root = pathlib.Path(__file__).parent
+sent = None
+def ended():
+    # Every end of the program but the watch's kill at its limit.
+    (root / "ended.new").write_text(json.dumps({"at": time.time(), "reply": sent}))
+    (root / "ended.new").replace(root / "ended")
 def gate(name):
     if (root / ("hold-" + name)).exists():
         (root / ("at-" + name)).touch()
-        deadline = time.monotonic() + 7
+        deadline = time.monotonic() + 100
         while (root / ("hold-" + name)).exists():
             if time.monotonic() >= deadline:
                 sys.exit(1)
@@ -2045,15 +2052,20 @@ if verb == "capabilities":
         gate("root")
     print("kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=verb" + ("\twatch-changes=verb" if args else ""))
 elif verb == "watch-changes":
+    atexit.register(ended)
+    report = json.loads((root / "report").read_text())
+    report["since"] = args[1]
     time.sleep(float((root / "watch-delay").read_text()))
-    print(json.dumps({"since": args[1], "position": args[1], "mail": {"complete": True, "as_of": int((root / "heartbeat").read_text()), "items": []}}))
+    line = json.dumps(report)
+    print(line, flush=True)
+    sent = line
 elif verb == "read-many":
     with (root / "snapshots").open("a") as log:
         log.write("read\n")
     gate("snapshot")
     print(json.dumps([dict(row, status=2, data="", error="") for row in json.load(sys.stdin)]))
-"#).unwrap();
-        fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
+"#,
+        );
         let set_lanes = |missing_root| {
             let mut lanes = vec![json!({
                 "item":"KEN-1", "host":provider, "kind":"ssh", "harness":"claude",
@@ -2135,6 +2147,10 @@ elif verb == "read-many":
             }
         }
         let host = provider.to_str().unwrap();
+        // The capability question's one-second limit is no fact of this row.
+        super::super::lock(&reports)
+            .supported
+            .insert(host.into(), true);
         let mut baseline = Baseline::default();
         baseline.apply(Change::Set {
             kind: MAIL_SOURCE.into(),
@@ -2145,16 +2161,78 @@ elif verb == "read-many":
             (0, 2, 0, "0", false, 1),
             (21, 21, 986, "1.25", false, 1),
             (41, 43, 1_007, "0", true, 2),
-            (61, 61, 1_060, "3", false, 3),
+            (61, 61, 1_060, "10", false, 3),
         ] {
             if start > 0 {
                 // The first eligible turn starts one poll late. Kick at
                 // T−2 from the scheduled recheck in all three cases.
-                set_time(start - if start == 21 { 3 } else { 2 });
-                fs::write(root.join("heartbeat"), heartbeat.to_string()).unwrap();
+                let kick = start - if start == 21 { 3 } else { 2 };
+                for (at, lead) in [(kick - 1, false), (kick, true)] {
+                    set_time(at);
+                    assert_eq!(
+                        requests(&reports, &tick(&clock, &baseline)).is_some(),
+                        lead,
+                        "a report leads the recheck by its two-second limit"
+                    );
+                }
+                let report = json!({
+                    "since":"a:0", "position":"a:0",
+                    "mail":{"complete":true, "as_of":heartbeat, "items":[]}
+                });
+                fs::write(root.join("report"), report.to_string()).unwrap();
                 fs::write(root.join("watch-delay"), delay).unwrap();
-                owner(&tick(&clock, &baseline), &hosted::PassReads::default()).unwrap();
-                await_fixture(|| super::super::lock(&reports).ready.contains_key(host));
+                let record = root.join("ended");
+                if let Err(e) = fs::remove_file(&record) {
+                    assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+                }
+                let (kicked, wall) = (SystemClock.now(), SystemClock.wall());
+                // The owner polls on: a kick starts nothing while the last
+                // batch's thread is still ending.
+                await_fixture(|| {
+                    owner(&tick(&clock, &baseline), &hosted::PassReads::default()).unwrap();
+                    super::super::lock(&reports).ready.contains_key(host)
+                });
+                let waited = SystemClock.now().saturating_duration_since(kicked);
+                // A provider that ended by itself sent this report whole,
+                // at any speed.
+                let ended = match fs::read(&record) {
+                    Ok(record) => {
+                        let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+                        let reply = record["reply"].as_str().unwrap_or_default();
+                        assert_eq!(
+                            serde_json::from_str::<serde_json::Value>(reply).ok(),
+                            Some(report.clone()),
+                            "the provider ended without its report"
+                        );
+                        let wall = wall.duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+                        Some(record["at"].as_f64().unwrap() - wall)
+                    }
+                    Err(e) => {
+                        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+                        None
+                    }
+                };
+                let mut reports = super::super::lock(&reports);
+                let (_, answer) = reports.ready.get_mut(host).unwrap();
+                if delay == "10" {
+                    assert!(answer.is_none(), "a report past its limit was used");
+                } else if answer.is_none() {
+                    // Only the watch's limit on a slow provider excuses an
+                    // absent answer. One that ended in the first half of the
+                    // limit left the watch as long again to read it.
+                    assert!(
+                        waited >= Duration::from_secs(2) && ended.is_none_or(|after| after >= 1.0),
+                        "a report was lost"
+                    );
+                    // The cut under test takes the report the provider
+                    // would have sent.
+                    writeln!(
+                        std::io::stderr(),
+                        "registered-mail: late-report cut={start} report=supplied"
+                    )
+                    .unwrap();
+                    *answer = Some(serde_json::from_value(report).unwrap());
+                }
             }
             set_time(start);
             set_lanes(root_hold);

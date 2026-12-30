@@ -1,22 +1,36 @@
 #!/usr/bin/env python3
+import atexit
 import base64
 import json
 import pathlib
 import subprocess
 import sys
+import time
 
 root = pathlib.Path(__file__).parent
 verb, *args = sys.argv[1:]
 world = json.loads((root / "provider.json").read_text())
 with (root / "provider.calls").open("a") as log:
     log.write(verb + "\n")
+scripted = False
+
+
+def ended():
+    # Every end of the program but the watch's kill at its limit.
+    record = root / "provider.ended.new"
+    record.write_text(json.dumps({"at": time.time(), "scripted": scripted}))
+    record.replace(root / "provider.ended")
+
+
 if verb == "capabilities":
     if args and (args != ["--watch-changes-v1"] or not world["advertise"]):
         sys.exit(2)
     print(world["capabilities"] + ("\twatch-changes=verb" if args else ""))
 elif verb == "watch-changes":
+    atexit.register(ended)
     report = world["report"]
     if report == "dropped":
+        scripted = True
         sys.exit(1)
     since = args[1] if args else None
     if "since" in report:
@@ -32,7 +46,8 @@ elif verb == "watch-changes":
             "items": report["items"],
         },
         "wake": {"complete": False, "items": []},
-    }))
+    }), flush=True)
+    scripted = True
 elif verb == "read-many":
     rows = json.load(sys.stdin)
     results = []
