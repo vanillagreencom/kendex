@@ -21,9 +21,12 @@
 //! service manager does not run its unit, so every duty that starts a job
 //! needs `setsid` whether or not `systemd-run` stands.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use agent_runtime::confine::{Answer, CopilotLaunch, Host, NETWORK, NetworkCause, WRAPPER};
+use agent_runtime::confine::{
+    Answer, ClosedNetwork, CopilotLaunch, Host, NETWORK, NetworkCause, WRAPPER,
+};
 use agent_runtime::effects::Operation;
 use agent_runtime::harness::Harness;
 use agent_runtime::host;
@@ -334,13 +337,14 @@ fn judge_needs(
                 .then(|| (program(name), "absent", format!("install-{name}")))
                 .into_iter()
                 .collect(),
-            Need::Confined => confined
-                .then(|| confinement_lacking(settings))
-                .transpose()?
-                .flatten()
-                .map(|(name, cause, fix)| (program(name), cause, fix))
-                .into_iter()
-                .collect(),
+            Need::Confined if confined => {
+                let path = std::env::var_os("PATH");
+                let network = settings.lane_network.get()?.map(LaneNetwork::grant);
+                confinement_lacking(Host::this(), path.as_deref(), network.transpose()?.as_ref())
+                    .into_iter()
+                    .collect()
+            }
+            Need::Confined => Vec::new(),
             Need::OwnerAsks => settings
                 .reads
                 .owner_asks
@@ -485,17 +489,22 @@ fn engine_lacking(bound: Option<&host::HerdrTerminal>) -> Option<(&'static str, 
 /// What the confinement lacks on this computer, by agent-runtime's probe
 /// over this process's `PATH`: `bwrap` absent, a trial the kernel refuses,
 /// or, where the settings close the lane's network, what that network
-/// lacks. A host other than Linux answers unconfined by name and lacks
-/// nothing.
+/// lacks. An unconfined answer permits an ordinary launch only.
 fn confinement_lacking(
-    settings: &Settings,
-) -> Result<Option<(&'static str, &'static str, String)>> {
-    let path = std::env::var_os("PATH");
-    let network = settings.lane_network.get()?.map(LaneNetwork::grant);
-    let probed =
-        agent_runtime::confine::probe(Host::this(), path.as_deref(), network.transpose()?.as_ref());
-    let Err(refusal) = probed else {
-        return Ok(None);
+    host: Host,
+    path: Option<&OsStr>,
+    network: Option<&ClosedNetwork>,
+) -> Option<(Lack, &'static str, String)> {
+    let refusal = match agent_runtime::confine::probe(host, path, network) {
+        Ok(Answer::Unconfined { .. }) if network.is_some() => {
+            return Some((
+                Lack::Setting(LANE_NETWORK_KEY),
+                "lane-network-unconfined",
+                LANE_NETWORK_OFF.to_owned(),
+            ));
+        }
+        Ok(_) => return None,
+        Err(refusal) => refusal,
     };
     if let Some((cause, detail)) = NetworkCause::of(&refusal) {
         let mut fix = cause.fix().to_owned();
@@ -509,17 +518,25 @@ fn confinement_lacking(
             | NetworkCause::PastaTimeout
             | NetworkCause::PortUnavailable => NETWORK,
         };
-        return Ok(Some((program, cause.name(), fix)));
+        return Some((Lack::Program(program.to_owned()), cause.name(), fix));
     }
     let missing = Error::from(refusal)
         .fields()
         .iter()
         .any(|(field, value)| field == "cause" && value == "bwrap-missing");
-    Ok(Some(if missing {
-        (WRAPPER, "bwrap-missing", format!("install-{WRAPPER}"))
+    Some(if missing {
+        (
+            Lack::Program(WRAPPER.to_owned()),
+            "bwrap-missing",
+            format!("install-{WRAPPER}"),
+        )
     } else {
-        (WRAPPER, "userns-off", USERNS_FIX.to_owned())
-    }))
+        (
+            Lack::Program(WRAPPER.to_owned()),
+            "userns-off",
+            USERNS_FIX.to_owned(),
+        )
+    })
 }
 
 /// How a line tells that a launch outside the wrapper refuses, where the
@@ -715,5 +732,22 @@ mod tests {
         }
         let err = Duty::from_word("nap").unwrap_err();
         assert_eq!(err.key(), "duty-unknown");
+    }
+
+    #[test]
+    fn an_unconfined_host_is_unready_for_a_closed_network_only() {
+        let network = ClosedNetwork {
+            launcher: PathBuf::from("unused-on-unconfined-host"),
+            port: None,
+        };
+        assert_eq!(
+            confinement_lacking(Host::Other, None, Some(&network)),
+            Some((
+                Lack::Setting(LANE_NETWORK_KEY),
+                "lane-network-unconfined",
+                LANE_NETWORK_OFF.to_owned(),
+            ))
+        );
+        assert!(confinement_lacking(Host::Other, None, None).is_none());
     }
 }
