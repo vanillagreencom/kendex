@@ -2988,6 +2988,7 @@ pub(super) fn checkout_reads(
     checkout: &marker::Checkout,
     (config_home, setup_only): (Option<&Path>, bool),
     extra: &[PathBuf],
+    source_cache: Option<&Path>,
     readable: &mut Vec<PathBuf>,
     read_only: &mut Vec<PathBuf>,
 ) -> Result<()> {
@@ -3016,6 +3017,38 @@ pub(super) fn checkout_reads(
         .chain(settings.user_settings_file().iter())
         .map(|path| crate::archive::resolve(path))
         .collect::<Vec<_>>();
+    let install = checkout.root.join(crate::settings::ORCH_SETUP);
+    if launch_input(&install)?.is_some_and(|meta| meta.is_file()) {
+        let orch = install
+            .ancestors()
+            .nth(2)
+            .expect("orch setup has a package");
+        let physical_orch = crate::archive::resolve(orch);
+        let agent_runtime = physical_orch.with_file_name("agent-runtime");
+        let cause = "grant-runtime-package-outside";
+        for (package, name) in [(orch, "orch"), (agent_runtime.as_path(), "agent-runtime")] {
+            let physical = crate::archive::resolve(package);
+            let named = |target: &Path| {
+                named_extra(target)
+                    || source_cache
+                        .is_some_and(|cache| target.starts_with(cache) && target.ends_with(name))
+            };
+            if checkout_input(package, &checkout.root, named, &private_targets, cause)?
+                && (physical != package || !physical.starts_with(&checkout.root))
+                && launch_input(package)?.is_some_and(|meta| meta.is_dir())
+            {
+                readable.push(package.to_path_buf());
+            }
+        }
+        // An entry linked out of an otherwise admitted package still needs its own grant.
+        checkout_input(
+            &install,
+            &physical_orch,
+            named_extra,
+            &private_targets,
+            cause,
+        )?;
+    }
     let mut add_input = |path: PathBuf, cause| -> Result<()> {
         if checkout_input(&path, main, named_extra, &private_targets, cause)? {
             readable.push(path);
@@ -3046,9 +3079,10 @@ pub(super) fn checkout_reads(
                 return Err(refused("grant-worktree-link", &[("path", name)]));
             }
             let path = main.join(relative);
-            if key == "grant-worktree-copy-outside"
-                && !launch_input(&path)?.is_some_and(|meta| meta.is_file())
-            {
+            let Some(meta) = launch_input(&path)? else {
+                continue;
+            };
+            if key == "grant-worktree-copy-outside" && !meta.is_file() {
                 continue;
             }
             add_input(path, key)?;
@@ -3121,7 +3155,9 @@ pub(super) fn checkout_reads(
                             .map(|home| Path::new(home).join(path))
                     })
                     .unwrap_or_else(|| checkout.root.join(file));
-                readable.push(file);
+                if launch_input(&file)?.is_some_and(|meta| meta.is_file()) {
+                    readable.push(file);
+                }
             }
         }
     }
@@ -3181,6 +3217,7 @@ fn checkout_input(
             &[
                 ("path", &path.display().to_string()),
                 ("target", &physical.display().to_string()),
+                ("setting", crate::settings::LANE_READABLE_KEY),
             ],
         ));
     }

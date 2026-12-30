@@ -9,9 +9,12 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::confine::{Confinement, Grants, Word};
 use crate::error::{Error, Result};
@@ -891,6 +894,7 @@ pub const COPILOT_TOKEN_UNREAD: &str = "copilot-token-unread";
 struct Startup<'a> {
     register: &'a str,
     token_unread: &'a str,
+    grants_written: bool,
 }
 
 impl LaunchCommand {
@@ -915,6 +919,7 @@ impl LaunchCommand {
             Some(Startup {
                 register: "herdr_launch_receipt opened",
                 token_unread: &format!("herdr_launch_receipt {COPILOT_TOKEN_UNREAD}; exit 1"),
+                ..Startup::default()
             }),
         ));
         ["/bin/sh".into(), "-c".into(), script]
@@ -935,6 +940,75 @@ impl LaunchCommand {
     /// writing any startup receipt, so these commands cannot inherit it.
     pub fn shell_line(&self) -> String {
         self.shell_line_for(None, Some(Startup::default()))
+    }
+
+    /// Keep the protected tmux line below terminal input limits by passing
+    /// its static Bubblewrap options through a descriptor Bubblewrap closes.
+    pub fn tmux_shell_line(&self) -> Result<String> {
+        let mut launch = self.clone();
+        let Some(Confinement::Confined { wrapper }) = &mut launch.confinement else {
+            return Ok(self.shell_line());
+        };
+        let start = if wrapper.program == crate::confine::WRAPPER {
+            0
+        } else {
+            wrapper
+                .words
+                .iter()
+                .position(|word| matches!(word, Word::Plain(word) if word == "--"))
+                .expect("shared SQLite options end with --")
+                + 1
+        };
+        let end = wrapper
+            .words
+            .iter()
+            .position(|word| matches!(word, Word::Display(_)))
+            .map_or(wrapper.words.len() - 1, |index| index - 1);
+        let mut words = Vec::new();
+        for word in &wrapper.words[start..end] {
+            let Word::Plain(word) = word else {
+                unreachable!("static Bubblewrap options")
+            };
+            words.extend_from_slice(word.as_bytes());
+            words.push(0);
+        }
+        wrapper.words.splice(
+            start..end,
+            [Word::Plain("--args".into()), Word::Plain("3".into())],
+        );
+        let grants_error = |error| Error::io("write launch grants", &wrapper.file, error);
+        let mut grants = std::fs::File::create(&wrapper.file).map_err(grants_error)?;
+        writeln!(grants, "{}", wrapper.text).map_err(grants_error)?;
+        let permissions = grants.metadata().map_err(grants_error)?.permissions();
+        let path = wrapper.file.with_added_extension("bwrap-args");
+        let staged = path.with_added_extension(format!("{}.tmp", std::process::id()));
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .map_err(|error| Error::io("create Bubblewrap options", &staged, error))?;
+        let saved = output
+            .write_all(&words)
+            .and_then(|()| output.set_permissions(permissions))
+            .and_then(|()| std::fs::rename(&staged, &path));
+        if let Err(error) = saved {
+            let _ = std::fs::remove_file(&staged);
+            return Err(Error::io("save Bubblewrap options", &path, error));
+        }
+        let mut checksum = String::with_capacity(64);
+        for byte in Sha256::digest(words) {
+            write!(checksum, "{byte:02x}").expect("writing to a string does not fail");
+        }
+        // Hash the descriptor that Bubblewrap will read, even if the pathname changes.
+        let startup = Startup {
+            grants_written: true,
+            ..Startup::default()
+        };
+        Ok(format!(
+            "{{ if [ \"$(/usr/bin/sha256sum </proc/self/fd/3)\" = '{checksum}  -' ]; then {}; else echo 'agent-runtime: bwrap-options-invalid' >&2; false; fi; }} 3<{}",
+            launch.shell_line_for(None, Some(startup)),
+            shell_quote(&path.display().to_string()),
+        ))
     }
 
     pub(crate) fn receipt_shell_line(&self, token_unread: &str) -> String {
@@ -987,11 +1061,16 @@ impl LaunchCommand {
         line.push_str(&shell_quote(&self.cwd.display().to_string()));
         line.push_str(" && ");
         if let Some(wrapper) = wrapper {
-            line.push_str(&format!(
-                "printf '%s\\n' {} > {} && ",
-                shell_quote(&wrapper.text),
-                shell_quote(&wrapper.file.display().to_string())
-            ));
+            if !startup
+                .as_ref()
+                .is_some_and(|startup| startup.grants_written)
+            {
+                line.push_str(&format!(
+                    "printf '%s\\n' {} > {} && ",
+                    shell_quote(&wrapper.text),
+                    shell_quote(&wrapper.file.display().to_string())
+                ));
+            }
             let mut exported = wrapper
                 .env
                 .iter()
@@ -1009,6 +1088,41 @@ impl LaunchCommand {
             line.push_str(&checked_export(
                 name,
                 &format!("\"$(cat {})\"", shell_quote(&file.display().to_string())),
+            ));
+        }
+        let git_config = |name: &str| {
+            wrapper.is_some()
+                && (name == "GIT_CONFIG_COUNT"
+                    || name
+                        .strip_prefix("GIT_CONFIG_KEY_")
+                        .or_else(|| name.strip_prefix("GIT_CONFIG_VALUE_"))
+                        .is_some_and(|index| {
+                            !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+                        }))
+        };
+        if wrapper.is_some() {
+            // Append to the effective pane environment, including pairs set by the launch.
+            for name in self.env_remove.iter().filter(|name| git_config(name)) {
+                if !self.env_files.contains_key(name) {
+                    line.push_str(&format!("unset {} && ", shell_quote(name)));
+                }
+            }
+            for (name, value) in self.env.iter().filter(|(name, _)| git_config(name)) {
+                if !self.env_files.contains_key(name) {
+                    line.push_str(&format!("export {} && ", env_word(name, value)));
+                }
+            }
+            line.push_str(concat!(
+                "{ agent_runtime_git_count=${GIT_CONFIG_COUNT:-0}; ",
+                "case \"$agent_runtime_git_count\" in *[!0-9]*) echo 'invalid GIT_CONFIG_COUNT' >&2; exit 1;; esac; ",
+                "while [ \"${agent_runtime_git_count#0}\" != \"$agent_runtime_git_count\" ]; do agent_runtime_git_count=${agent_runtime_git_count#0}; done; ",
+                "agent_runtime_git_count=${agent_runtime_git_count:-0}; ",
+                "{ [ \"${#agent_runtime_git_count}\" -le 10 ] && [ \"$agent_runtime_git_count\" -le 2147483645 ]; } || ",
+                "{ echo 'invalid GIT_CONFIG_COUNT' >&2; exit 1; }; ",
+                "export \"GIT_CONFIG_KEY_$agent_runtime_git_count=commit.gpgsign\" \"GIT_CONFIG_VALUE_$agent_runtime_git_count=false\" && ",
+                "agent_runtime_git_count=$((agent_runtime_git_count + 1)) && ",
+                "export \"GIT_CONFIG_KEY_$agent_runtime_git_count=tag.gpgsign\" \"GIT_CONFIG_VALUE_$agent_runtime_git_count=false\" ",
+                "\"GIT_CONFIG_COUNT=$((agent_runtime_git_count + 1))\" && unset agent_runtime_git_count; } && ",
             ));
         }
         let read_brief = self
@@ -1040,6 +1154,7 @@ impl LaunchCommand {
                 || (terminal_var.is_some() && name == "CLAUDE_CODE_CHILD_SESSION")
                 || wrapper.is_some_and(|w| w.env.iter().any(|(n, _)| n == name))
                 || self.env_files.contains_key(name)
+                || git_config(name)
         };
         let env_remove: Vec<&String> = self.env_remove.iter().filter(|n| !set(n)).collect();
         let env: Vec<(&String, &String)> = self.env.iter().filter(|(n, _)| !set(n)).collect();
@@ -1098,6 +1213,68 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    #[test]
+    fn the_confined_shell_appends_git_config_to_launch_and_pane_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = LaunchCommand {
+            program: "/usr/bin/env".into(),
+            args: Vec::new(),
+            env: BTreeMap::from([
+                ("GIT_CONFIG_KEY_1".into(), "fixture.launch".into()),
+                ("GIT_CONFIG_VALUE_1".into(), "launch-value".into()),
+            ]),
+            env_remove: Vec::new(),
+            env_files: Default::default(),
+            cwd: dir.path().to_path_buf(),
+            brief_arg: None,
+            brief_path: None,
+            confinement: Some(Confinement::Confined {
+                wrapper: crate::confine::Wrapper {
+                    program: "/usr/bin/env".into(),
+                    env: Vec::new(),
+                    words: Vec::new(),
+                    file: dir.path().join("grants.json"),
+                    text: "{}".into(),
+                },
+            }),
+            copilot_model_list_unavailable: None,
+        };
+        let show = |line: String| {
+            let output = Command::new("/bin/sh")
+                .args(["-c", &line])
+                .env_clear()
+                .env("GIT_CONFIG_COUNT", "2")
+                .env("GIT_CONFIG_KEY_0", "fixture.pane")
+                .env("GIT_CONFIG_VALUE_0", "pane-value")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let protected = show(command.shell_line());
+        for pair in [
+            "GIT_CONFIG_COUNT=4",
+            "GIT_CONFIG_KEY_0=fixture.pane",
+            "GIT_CONFIG_VALUE_0=pane-value",
+            "GIT_CONFIG_KEY_1=fixture.launch",
+            "GIT_CONFIG_VALUE_1=launch-value",
+            "GIT_CONFIG_KEY_2=commit.gpgsign",
+            "GIT_CONFIG_VALUE_2=false",
+            "GIT_CONFIG_KEY_3=tag.gpgsign",
+            "GIT_CONFIG_VALUE_3=false",
+        ] {
+            assert!(protected.lines().any(|line| line == pair), "{protected}");
+        }
+        command.confinement = None;
+        let bare = show(command.shell_line());
+        assert!(bare.lines().any(|line| line == "GIT_CONFIG_COUNT=2"));
+        assert!(!bare.contains("gpgsign"), "{bare}");
+    }
 
     fn intent(h: Harness) -> LaunchIntent {
         LaunchIntent {

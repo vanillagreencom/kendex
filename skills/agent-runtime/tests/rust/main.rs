@@ -3350,8 +3350,10 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
         "printf '{\"type\":\"user\",\"message\":{\"content\":\"opening turn\"},\"sessionId\":\"%s\",\"cwd\":\"%s\"}\\n' \"$session\" \"$PWD\" > \"$rows\"",
         1,
     );
-    let proof = root.join("launch-env");
-    let socket_probe = root.join("socket-probe");
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let proof = work.join("launch-env");
+    let socket_probe = work.join("socket-probe");
     let source = source.replacen("#!/bin/bash\n", &format!(
         "#!/bin/bash\nprintf '%s %s %s %s\\n' \"${{AGENT_RUNTIME_TERMINAL-unset}}\" \"${{AGENT_RUNTIME_MANAGED-unset}}\" \"${{CLAUDE_CODE_CHILD_SESSION-unset}}\" \"$(umask)\" > '{}'\n{{ if hc ls >/dev/null 2>&1; then echo open; else echo hidden; fi\nif [ -S {} ]; then echo socket; else echo masked; fi\nholder=$(find {} -maxdepth 1 -type s ! -name hc.sock -print -quit) || exit 1\nif [ -n \"$holder\" ]; then echo holder; else echo 'no holder'; fi; }} > '{}'\n", proof.display(), shell_quote(&core.socket().display().to_string()), shell_quote(&core.socket().parent().unwrap().display().to_string()), socket_probe.display()
     ), 1);
@@ -3500,8 +3502,10 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
             serde_json::from_slice(&std::fs::read(&intent).unwrap()).unwrap();
         // This intentionally binds the parent of the core socket into the
         // sandbox. The Herdr socket mask must come after that grant.
-        confined["grants"] =
-            serde_json::json!({"writable": [root], "file": root.join("grants.json")});
+        confined["grants"] = serde_json::json!({
+            "writable": [&work, &home, core.socket().parent().unwrap()],
+            "file": root.join("grants.json"),
+        });
         std::fs::write(&intent, confined.to_string()).unwrap();
         std::fs::remove_file(&socket_probe).unwrap();
         let confined_record = root.join("confined.json");
@@ -3598,6 +3602,8 @@ fn standalone_herdr_reports_an_unreadable_copilot_token_as_a_launch_refusal() {
     let core = PrivateHerdr::start();
     core.guard();
     let root = core.root.path();
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
     let home = root.join("copilot-seat");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("config.json"), "{").unwrap();
@@ -3607,9 +3613,9 @@ fn standalone_herdr_reports_an_unreadable_copilot_token_as_a_launch_refusal() {
     std::fs::write(
         &intent,
         serde_json::json!({
-            "harness": "copilot", "home": home, "cwd": root, "program": program,
+            "harness": "copilot", "home": home, "cwd": work, "program": program,
             "grants": {
-                "writable": [root], "file": root.join("grants.json"),
+                "writable": [work], "file": root.join("grants.json"),
                 "copilot_token": {"program": binary(), "home": home},
             }
         })
@@ -3629,7 +3635,7 @@ fn standalone_herdr_reports_an_unreadable_copilot_token_as_a_launch_refusal() {
     );
     assert_eq!(reply["refusal"]["key"], "copilot-token-unread", "{reply}");
     assert!(!record.exists());
-    assert!(!root.join("harness-started").exists());
+    assert!(!work.join("harness-started").exists());
 }
 
 #[test]
@@ -7216,6 +7222,142 @@ fn an_offline_worker_can_start_bubblewrap_with_a_private_proc() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn a_shared_process_list_refuses_access_through_a_host_peers_proc_entries() {
+    struct Peer(std::process::Child);
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let (_dir, root) = wrapper_root();
+    let home = root.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let planted = home.join("planted");
+    std::fs::write(&planted, "host process fixture").unwrap();
+    let executable = home.join("mapped-peer");
+    std::fs::copy("/usr/bin/sleep", &executable).unwrap();
+    let peer = Peer(
+        Command::new("/bin/sh")
+            .args(["-ec", "exec 9<\"$1\"; exec \"$2\" 120", "fixture"])
+            .args([&planted, &executable])
+            .current_dir(&home)
+            .env_clear()
+            .env("PROC_FIXTURE", "planted")
+            .spawn()
+            .unwrap(),
+    );
+    let proc = PathBuf::from(format!("/proc/{}", peer.0.id()));
+    let descriptor = proc.join("fd/9");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !std::fs::read_link(&descriptor).is_ok_and(|path| path == planted) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "host did not plant its descriptor"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        std::fs::read(&descriptor).is_ok_and(|bytes| bytes == b"host process fixture"),
+        "host cannot read the planted descriptor"
+    );
+    let mapping = loop {
+        let maps = std::fs::read_to_string(proc.join("maps")).unwrap();
+        if let Some(entry) = maps.lines().find_map(|line| {
+            let (range, path) = line.split_once(' ')?;
+            path.ends_with(executable.to_str().unwrap())
+                .then(|| range.to_owned())
+        }) {
+            break entry;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "host did not find the peer's planted mapping"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(
+        std::fs::read_dir(proc.join("map_files"))
+            .unwrap()
+            .any(|entry| {
+                entry.is_ok_and(|entry| entry.file_name() == std::ffi::OsStr::new(&mapping))
+            }),
+        "host map_files does not list the planted mapping"
+    );
+    let root_plant = proc.join("root").join(planted.strip_prefix("/").unwrap());
+    assert!(
+        std::fs::read(&root_plant).is_ok_and(|bytes| bytes == b"host process fixture"),
+        "host cannot read the planted file through the peer root"
+    );
+    assert!(
+        std::fs::read(proc.join("environ")).is_ok_and(|bytes| bytes
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == b"PROC_FIXTURE=planted")),
+        "host cannot read the planted peer environment"
+    );
+    let pid_ns = std::fs::read_link("/proc/self/ns/pid").unwrap();
+    let user_ns = std::fs::read_link("/proc/self/ns/user").unwrap();
+    let grants =
+        serde_json::from_value(serde_json::json!({"file": root.join("grants.json")})).unwrap();
+    let (env, words) = plain_wrapper(&grants, &home);
+    let out = Command::new("bwrap")
+        .args(words)
+        .args([
+            "/bin/sh",
+            "-ec",
+            r#"
+test -d "$1"
+test "$(readlink /proc/self/ns/pid)" = "$3"
+test "$(readlink /proc/self/ns/user)" != "$4"
+opens() { ( : < "$1" ) 2>/dev/null; }
+require_no_open() {
+    if opens "$2"; then printf 'opened: %s\n' "$1"; exit 42; fi
+}
+require_no_link() {
+    if readlink "$2" >/dev/null 2>&1; then printf 'resolved: %s\n' "$1"; exit 42; fi
+}
+require_no_open root "$2"
+require_no_open cwd "$1/cwd/"
+require_no_open environ "$1/environ"
+ls -1 "$1/fd/" | grep -qx 9
+require_no_link fd-descriptor "$1/fd/9"
+require_no_open fd-descriptor "$1/fd/9"
+task=$1/task/${1##*/}
+require_no_link task-fd-descriptor "$task/fd/9"
+require_no_open task-fd-descriptor "$task/fd/9"
+require_no_link task-root "$task/root"
+require_no_open task-root "$task/root${2#"$1/root"}"
+require_no_link task-cwd "$task/cwd"
+require_no_open task-cwd "$task/cwd/"
+require_no_open mem "$1/mem"
+require_no_open maps "$1/maps"
+if ls -a "$1/map_files/" >/dev/null 2>&1; then
+    echo 'listed: map_files directory'
+    exit 42
+fi
+require_no_link map-files-entry "$1/map_files/$5"
+require_no_open map-files-entry "$1/map_files/$5"
+if ( IFS= read -r line || [ -n "$line" ] ) 2>/dev/null < "$1/fdinfo/9"; then
+    echo 'readable: fdinfo'
+    exit 42
+fi
+"#,
+            "fixture",
+        ])
+        .args([&proc, &root_plant, &pid_ns, &user_ns])
+        .arg(mapping)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .envs(env)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn another_mount_only_exposes_the_named_disk_path_and_refuses_a_home_alias() {
     use agent_runtime::{Error, confine::linux_words};
     const CHILD: &str = "KENDEX_FIXTURE_DISK_ROOT";
@@ -7731,7 +7873,7 @@ impl ConfinedWorld {
         serde_json::Value,
         std::collections::BTreeMap<String, String>,
     ) {
-        self.launch_with(harness, window, desktop, None)
+        self.launch_with(harness, window, desktop, None, &[])
     }
 
     /// [`ConfinedWorld::launch`] with the grants naming `copilot_token`
@@ -7743,6 +7885,7 @@ impl ConfinedWorld {
         window: &str,
         desktop: bool,
         copilot_token: Option<serde_json::Value>,
+        readable: &[PathBuf],
     ) -> (
         serde_json::Value,
         serde_json::Value,
@@ -7766,6 +7909,7 @@ tmux -S '{display}' display-message -p ok >/dev/null 2>&1 && echo display=reache
 echo "wayland_var=${{WAYLAND_DISPLAY:-none}}"
 echo "confined=${{AGENT_RUNTIME_CONFINED:-none}}"
 [ -z "${{COPILOT_GITHUB_TOKEN:-}}" ] || echo "token_length=${{#COPILOT_GITHUB_TOKEN}}"
+test ! -e /proc/self/fd/3 || exit 1
 }} > '{report}.tmp'
 mv '{report}.tmp' '{report}'
 "#,
@@ -7784,6 +7928,9 @@ mv '{report}.tmp' '{report}'
         });
         if let Some(token) = copilot_token {
             grants["copilot_token"] = token;
+        }
+        if !readable.is_empty() {
+            grants["readable"] = serde_json::json!(readable);
         }
         let intent = self.root.join(format!("intent-{window}.json"));
         std::fs::write(
@@ -7817,11 +7964,20 @@ mv '{report}.tmp' '{report}'
         assert_eq!(reply["ok"], true, "{window}: {reply}");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !report.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{window}: no report; the line: {}",
-                reply["result"]["command_line"]
-            );
+            if std::time::Instant::now() >= deadline {
+                let pane = Command::new("tmux")
+                    .arg("-S")
+                    .arg(&self.lanes)
+                    .args(["capture-pane", "-p", "-t", &format!("lanes:{window}")])
+                    .output()
+                    .unwrap();
+                panic!(
+                    "{window}: no report; pane: {}{}; the line: {}",
+                    String::from_utf8_lossy(&pane.stdout),
+                    String::from_utf8_lossy(&pane.stderr),
+                    reply["result"]["command_line"]
+                );
+            }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let text = std::fs::read_to_string(&report).unwrap();
@@ -7862,7 +8018,7 @@ fn reported(rows: &[(&str, &str)]) -> std::collections::BTreeMap<String, String>
 #[cfg(target_os = "linux")]
 fn a_confined_launch_refuses_home_child_tmux_and_display_and_a_desktop_grant_reaches_the_display() {
     let world = ConfinedWorld::new();
-    let (record, grants, report) = world.launch("claude", "lane", false);
+    let (record, mut grants, report) = world.launch("claude", "lane", false);
     assert_eq!(
         report,
         reported(&[
@@ -7884,10 +8040,12 @@ fn a_confined_launch_refuses_home_child_tmux_and_display_and_a_desktop_grant_rea
         serde_json::json!({"state": "confined"})
     );
     let file = std::fs::read_to_string(world.root.join("grants-lane.json")).unwrap();
+    grants["readable"] = serde_json::json!([world.root.join("bin/lane/claude")]);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&file).unwrap(),
         grants
     );
+    tmux_at(&world.lanes, &["set-option", "-gw", "remain-on-exit", "on"]);
     let (record, _, report) = world.launch("claude", "desk", true);
     assert_eq!(
         report,
@@ -7904,6 +8062,83 @@ fn a_confined_launch_refuses_home_child_tmux_and_display_and_a_desktop_grant_rea
         "{}",
         record["command_line"]
     );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_long_confined_tmux_start_refuses_missing_changed_and_unreadable_mount_words() {
+    use agent_runtime::confine::{Word, linux_words};
+    use std::os::unix::fs::MetadataExt;
+
+    let world = ConfinedWorld::new();
+    let reads = (0..5)
+        .map(|index| {
+            let dir = world
+                .root
+                .join(format!("input-{index}-{}", "x".repeat(140)));
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        })
+        .collect::<Vec<_>>();
+    tmux_at(&world.lanes, &["set-option", "-gw", "remain-on-exit", "on"]);
+    let (record, _, report) = world.launch_with("claude", "long", true, None, &reads);
+    assert_eq!(report["confined"], "1");
+    assert_eq!(report["display"], "reached");
+    assert_eq!(report["home"], "refused");
+    assert_eq!(report["tmux"], "refused");
+
+    let line = record["command_line"].as_str().unwrap();
+    assert!(line.len() <= 4095, "{} bytes", line.len());
+    let grants_file = world.root.join("grants-long.json");
+    let options_file = grants_file.with_added_extension("bwrap-args");
+    let grants = serde_json::from_slice(&std::fs::read(&grants_file).unwrap()).unwrap();
+    let words = linux_words(&grants, &std::env::home_dir().unwrap()).unwrap();
+    let display = words
+        .iter()
+        .position(|word| matches!(word, Word::Display(_)))
+        .unwrap();
+    let mut expected = Vec::new();
+    for word in &words[..display - 1] {
+        let Word::Plain(word) = word else {
+            panic!("dynamic word in the mount prefix")
+        };
+        expected.extend_from_slice(word.as_bytes());
+        expected.push(0);
+    }
+    assert_eq!(std::fs::read(&options_file).unwrap(), expected);
+    let options = std::fs::metadata(&options_file).unwrap();
+    let grants = std::fs::metadata(&grants_file).unwrap();
+    assert_eq!(
+        (options.uid(), options.gid(), options.mode()),
+        (grants.uid(), grants.gid(), grants.mode())
+    );
+
+    let report = world.wt.join("long");
+    std::fs::remove_file(&report).unwrap();
+    let replay = || {
+        Command::new("/bin/sh")
+            .args(["-c", line])
+            .env("WAYLAND_DISPLAY", "wayland-1")
+            .output()
+            .unwrap()
+    };
+    let accepted = replay();
+    assert!(accepted.status.success() && report.exists(), "{accepted:?}");
+    std::fs::remove_file(&report).unwrap();
+    let refused = || {
+        let output = replay();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(!report.exists(), "{output:?}");
+    };
+    std::fs::remove_file(&options_file).unwrap();
+    refused();
+    let mut changed = expected.clone();
+    changed.extend_from_slice(b"--setenv\0PLANTED_OPTIONS\0changed\0");
+    std::fs::write(&options_file, changed).unwrap();
+    refused();
+    std::fs::remove_file(&options_file).unwrap();
+    std::fs::create_dir(&options_file).unwrap();
+    refused();
 }
 
 /// A Copilot launch whose grants name no route for its token is
@@ -7926,6 +8161,7 @@ fn an_unconfined_harness_launches_bare_and_its_record_names_the_cause() {
         "routed",
         false,
         Some(serde_json::json!({"program": binary(), "home": world.seat})),
+        &[],
     );
     assert_eq!(
         record["confinement"]["state"], "confined",

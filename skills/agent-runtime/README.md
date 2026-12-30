@@ -2,7 +2,7 @@
 
 A command and Rust library that starts one AI coding-agent session, watches it, hands it work and stops it. It is for people and packages that run coding agents on one machine and must start, find and stop each session exactly.
 
-On Linux, a sandboxed worker and the helpers it starts can read only the system paths and work inputs named for the launch. They share the host network, including local services and abstract sockets. The existing systemd slices, resource limits and process monitoring still apply.
+On Linux, a sandboxed worker and the helpers it starts can read only the system paths and work inputs named for the launch. They share the host network, including local services and abstract sockets. Workers can see the process IDs, command lines and open descriptor numbers of your programs, and can signal those programs to stop. The existing systemd slices, resource limits and process monitoring still apply.
 
 ## Features
 
@@ -62,8 +62,22 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 
 - On Linux, the sandbox is automatic for eligible launches that name grants. Copilot CLI can run inside it when the launcher supplies `COPILOT_GITHUB_TOKEN` through the supported token route.
 - [SKILL.md § Confinement](SKILL.md#confinement) names the launches that run outside it.
-- To let workers read your local tools, set `ORCH_LANE_READABLE = "~/.local/bin"` under `[env]` in the overseer's settings. [Orch fleet lane settings](https://github.com/vanillagreencom/kendex/blob/main/skills/orch/references/settings.md#fleet-lanes)
 - On Windows, only the library's logic builds and is tested.
+
+### Files in a Linux worker
+
+By default, a confined worker can read system files, its checkout, its harness files and the home paths named for the launch. Orch also includes eligible directories from the launcher's `PATH` and common tool manager folders where they exist. It leaves a tool folder out when it would expose a known sign-in file. The worker's existing write limits still apply. Confinement is automatic for eligible launches and has no off switch.
+
+Use `ORCH_LANE_READABLE` when a worker gets “command not found” or “No such file” for a tool or file you can use in your own shell. Put this example in `~/.config/kendex/user-settings/env.toml` to apply it to every repository and worktree on this computer.
+
+```toml
+[env]
+ORCH_LANE_READABLE = "~/.local/share/mise:~/.config/mise"
+```
+
+A repository's own value replaces the computer-wide value. Use absolute paths or paths starting with `~/`. The setting refuses missing paths, the whole home folder and its parents, and account folders along with paths inside or above them. [Orch fleet lane settings](https://github.com/vanillagreencom/kendex/blob/main/skills/orch/references/settings.md#fleet-lanes)
+
+A confined worker's commits carry no signature of yours, and a repository that requires signed commits on its branch refuses its push.
 
 ## Account roster
 

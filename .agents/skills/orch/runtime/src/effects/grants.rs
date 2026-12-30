@@ -72,6 +72,21 @@ const RUNTIME_DIR_VAR: &str = "XDG_RUNTIME_DIR";
 const CACHE_HOME_VAR: &str = "XDG_CACHE_HOME";
 const CONFIG_HOME_VAR: &str = "XDG_CONFIG_HOME";
 
+const TOOL_MANAGER_DIRS: &[&str] = &[
+    ".local/share/mise",
+    ".config/mise",
+    ".nvm",
+    ".asdf",
+    ".pyenv",
+    ".volta",
+    ".bun",
+    ".deno",
+    ".local/share/pnpm",
+    ".local/share/pipx",
+    ".local/share/uv",
+    "/home/linuxbrew/.linuxbrew",
+];
+
 /// The caches a confined lane's tools write, each in the lane's own tree
 /// under its checkout's `tmp`, named by the variable its tool reads:
 /// Cargo's home, npm's cache (`npm_config_cache`, npm's environment form of
@@ -202,6 +217,7 @@ pub(super) struct Granted {
     /// The folders `ORCH_LANE_WRITABLE` granted.
     lane_writable: Vec<PathBuf>,
     lane_readable: Vec<PathBuf>,
+    tool_reads_skipped: Vec<PathBuf>,
     /// A confined lane's own runtime cache, which its line names as
     /// `AGENT_RUNTIME_CACHE`: the pre-window build and the lane's own
     /// runtime calls build there what the shared cache, read-only inside,
@@ -1920,12 +1936,10 @@ impl SeatViews {
         shared_project: bool,
     ) -> Result<()> {
         let memory = project.join("memory");
-        let mut memory_at = destination.join("memory");
         match std::fs::symlink_metadata(&memory) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 let link = std::fs::read_link(&memory).map_err(|e| seat_read_failed(&memory, e))?;
-                // Masking a target leaves its link renameable in a shared
-                // transcript directory. A read-only project holds its links.
+                // A shared transcript directory exposes the original link.
                 if shared_project {
                     return Err(refused(
                         "grant-memory-link",
@@ -1937,13 +1951,11 @@ impl SeatViews {
                     ));
                 }
                 if link.is_absolute() {
-                    // An absolute target needs its own name before bwrap
-                    // switches its root.
-                    memory_at = read_only_bind(memory)?;
-                    if seat.starts_with(&memory_at) || cwd.starts_with(&memory_at) {
+                    let target = read_only_bind(memory)?;
+                    if seat.starts_with(&target) || cwd.starts_with(&target) {
                         return Err(refused(
                             "grant-memory-link",
-                            &[("path", &memory_at.display().to_string())],
+                            &[("path", &target.display().to_string())],
                         ));
                     }
                 }
@@ -1952,7 +1964,7 @@ impl SeatViews {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.shared_dirs.push(memory),
             Err(e) => return Err(seat_read_failed(&memory, e)),
         }
-        self.bind(local.to_path_buf(), memory_at, true);
+        self.bind(local.to_path_buf(), destination.join("memory"), true);
         Ok(())
     }
 }
@@ -2414,6 +2426,7 @@ pub(super) fn of(
         answer
     };
     let mut lane_readable = Vec::new();
+    let mut tool_reads_skipped = Vec::new();
     if answer == Answer::Confined {
         let mut controller_sign_ins = app_cache
             .iter()
@@ -2490,6 +2503,12 @@ pub(super) fn of(
             &accounts,
         )?;
         readable.extend(lane_readable.iter().cloned());
+        tool_reads_skipped = tool_reads(
+            home.as_deref(),
+            runtime_dir.as_deref(),
+            &accounts,
+            &mut readable,
+        )?;
         if lane.read_only {
             readable.extend([root.clone(), checkout.common.clone()]);
         }
@@ -2515,7 +2534,11 @@ pub(super) fn of(
             env_dir(CONFIG_HOME_VAR).or_else(|| home.as_ref().map(|home| home.join(".config")));
         if harness == Harness::Copilot || review.contains(&Harness::Copilot) {
             if let Some(skills) = std::env::var_os("COPILOT_SKILLS_DIRS") {
-                readable.extend(std::env::split_paths(&skills));
+                for path in std::env::split_paths(&skills) {
+                    if launch_input(&path)?.is_some_and(|meta| meta.is_dir()) {
+                        readable.push(path);
+                    }
+                }
             } else if let Some(skills) = home.as_ref().map(|home| home.join(".agents/skills"))
                 && launch_input(&skills)?.is_some_and(|meta| meta.is_dir())
             {
@@ -2527,6 +2550,12 @@ pub(super) fn of(
             checkout,
             (config.as_deref(), setup_only),
             &lane_readable,
+            app_cache
+                .as_ref()
+                .and_then(|cache| {
+                    resolved(&cache.join("sources")).filter(|path| path.starts_with(cache))
+                })
+                .as_deref(),
             &mut readable,
             &mut read_only,
         )?;
@@ -2915,6 +2944,7 @@ pub(super) fn of(
         kept,
         lane_writable,
         lane_readable,
+        tool_reads_skipped,
         own_cache,
         own_caches,
         shared_cache,
@@ -3521,6 +3551,149 @@ fn readable_paths(
     Ok(paths)
 }
 
+/// The launcher's PATH and the named manager installs share one directory check.
+fn tool_reads(
+    home: Option<&Path>,
+    runtime: Option<&Path>,
+    accounts: &[PathBuf],
+    readable: &mut Vec<PathBuf>,
+) -> Result<Vec<PathBuf>> {
+    let physical_home = home.and_then(resolved);
+    let runtime = runtime.and_then(resolved);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let installs = TOOL_MANAGER_DIRS.iter().filter_map(|name| {
+        let path = Path::new(name);
+        if path.is_absolute() {
+            Some(path.to_path_buf())
+        } else {
+            home.map(|home| home.join(path))
+        }
+    });
+    let sign_ins = tool_sign_in_paths(home);
+    let mut skipped = Vec::new();
+    for mut entry in std::env::split_paths(&path).chain(installs) {
+        if !entry.is_absolute() || entry.to_str().is_none() || confine::reserved_local_path(&entry)
+        {
+            continue;
+        }
+        let Some(real) = resolved(&entry) else {
+            continue;
+        };
+        if real.to_str().is_none()
+            || confine::reserved_local_path(&real)
+            || physical_home
+                .as_ref()
+                .is_some_and(|home| home.starts_with(&real))
+            || runtime
+                .as_ref()
+                .is_some_and(|runtime| paths_overlap(runtime, &real))
+            || accounts.iter().any(|seat| paths_overlap(seat, &real))
+            || !launch_input(&real)?.is_some_and(|metadata| metadata.is_dir())
+        {
+            continue;
+        }
+        if entry
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            entry = real.clone();
+        }
+        if sign_ins.iter().any(|file| file.starts_with(&real)) {
+            if !skipped.contains(&entry) {
+                skipped.push(entry);
+            }
+        } else if !readable.contains(&entry) {
+            readable.push(entry);
+        }
+    }
+    Ok(skipped)
+}
+
+/// Known credential locations, checked by name without reading the files.
+fn tool_sign_in_paths(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(home) = home {
+        let config = env_dir(CONFIG_HOME_VAR).unwrap_or_else(|| home.join(".config"));
+        let data = env_dir("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"));
+        let state = env_dir("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state"));
+        paths.extend([
+            home.join(".netrc"),
+            home.join(".npmrc"),
+            home.join(".gnupg/private-keys-v1.d"),
+            config.join(".npmrc"),
+            home.join(".bunfig.toml"),
+            config.join(".bunfig.toml"),
+            home.join(".local/share/uv/credentials/credentials.toml"),
+            data.join("uv/credentials/credentials.toml"),
+            home.join(".local/state/mise/github-oauth-tokens.toml"),
+            state.join("mise/github-oauth-tokens.toml"),
+        ]);
+        for dir in [
+            Some(home.join(".config/mise")),
+            Some(config.join("mise")),
+            env_dir("MISE_CONFIG_DIR"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            paths.extend(
+                [
+                    "github_tokens.toml",
+                    "gitlab_tokens.toml",
+                    "forgejo_tokens.toml",
+                ]
+                .map(|file| dir.join(file)),
+            );
+        }
+        for dir in [
+            Some(home.join(".config/pnpm")),
+            Some(config.join("pnpm")),
+            Some(home.join(".local/share/pnpm")),
+            env_dir("PNPM_CONFIG_HOME"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            paths.extend(["auth.ini", ".npmrc"].map(|file| dir.join(file)));
+        }
+    }
+    for (var, file) in [
+        ("UV_CREDENTIALS_DIR", "credentials.toml"),
+        ("MISE_STATE_DIR", "github-oauth-tokens.toml"),
+        ("GNUPGHOME", "private-keys-v1.d"),
+    ] {
+        paths.extend(env_dir(var).map(|dir| dir.join(file)));
+    }
+    paths.extend(
+        [
+            "NETRC",
+            "NPM_CONFIG_USERCONFIG",
+            "npm_config_userconfig",
+            "PNPM_CONFIG_NPMRC_AUTH_FILE",
+        ]
+        .into_iter()
+        .filter_map(env_dir),
+    );
+    paths.retain(|path| match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => !matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    });
+    paths
+        .iter()
+        .filter_map(|path| {
+            let parent = crate::archive::resolve(path.parent()?);
+            Some([
+                parent.join(path.file_name()?),
+                crate::archive::resolve(path),
+            ])
+        })
+        .flatten()
+        .collect()
+}
+
 /// The directory holding the one-repository token Fleet's renewer keeps for the
 /// lane's repository ([`crate::repo::of_lane`]) under the runtime folder.
 /// The repository is never read from the lane's checkout `checkout`, whose
@@ -3706,6 +3879,9 @@ impl Granted {
         }
         if !self.lane_readable.is_empty() {
             record["lane_readable"] = json!(self.lane_readable);
+        }
+        if !self.tool_reads_skipped.is_empty() {
+            record["tool_reads_skipped"] = json!(self.tool_reads_skipped);
         }
         if !self.lane_settings.is_empty() || !user_binds.is_empty() {
             record[PRIVATE_SETTINGS_BINDS] = settings_binds(&self.lane_settings, user_binds);
@@ -4169,12 +4345,12 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let mut views = SeatViews::default();
         views.bind_claude_credentials(&backing, &home, &seat);
-        let [mount] = views.mounts.as_slice() else {
-            panic!("expected one credential bind");
+        let [(source, projection)] = views.credential_views.as_slice() else {
+            panic!("expected one credential projection");
         };
-        assert_eq!(mount.source, seat);
-        assert!(!mount.writable);
-        std::fs::create_dir(&mount.destination).unwrap();
+        assert_eq!(source, &seat);
+        assert!(views.mounts.is_empty());
+        std::fs::create_dir(projection).unwrap();
         let (link, target) = &views.links[0];
 
         let since = "2026-12-08T00:00:00Z";
@@ -5346,6 +5522,7 @@ mod tests {
         // The overseer's own Linear sign-in store, which its linear.sh
         // fills when it signs in with the client pair.
         let store = xdg.join("kendex").join("linear-oauth");
+        std::fs::create_dir_all(&store).unwrap();
         for args in [
             &["init", "-q"][..],
             &["config", "gc.auto", "0"],
@@ -5819,7 +5996,8 @@ exec bash {} auth-check 2>&1
                     read_only: vec![
                         package.clone(),
                         test_exe.clone(),
-                        home.clone(),
+                        app.clone(),
+                        account_policy.clone(),
                         bin.clone(),
                         overseer.clone(),
                         linked_dir.clone(),

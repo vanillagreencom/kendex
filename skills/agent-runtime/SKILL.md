@@ -136,6 +136,7 @@ Inside the boundary:
 - `AGENT_RUNTIME_CONFINED` is `1`.
 - `AGENT_RUNTIME_GRANTS` names the grants file.
 - Read that file before you write outside the working tree: the kernel refuses a write outside the grants.
+- A home path reads as missing if the grants file does not name it. Send the path to your overseer by lane mail and continue the work you can do within the grants.
 
 ### Pi confinement
 

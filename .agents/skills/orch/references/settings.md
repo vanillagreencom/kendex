@@ -242,8 +242,9 @@ The keys' rules, in the table's order:
 - `ORCH_LANE_WRITABLE`: a fleet whose `origin` is a local path or a `file://` remote names that repository here, or its lanes cannot push.
 - `ORCH_LANE_WRITABLE`: an entry that is relative, the home, a folder holding the home, or inside an account seat refuses the launch.
 - `ORCH_LANE_WRITABLE`: local runtime builds write to scratch in the worktree. The worker reads shared agent-runtime binaries from the host cache.
-- `ORCH_LANE_READABLE`: use the overseer's settings to name inputs the empty Linux home does not provide. For example, name `~/.local/share/mise:~/.config/mise:~/.local/bin` where tools use those directories. Name any external Git alternate object directory or target of a configured main-checkout link here.
+- `ORCH_LANE_READABLE`: use the overseer's settings to name extra inputs. Eligible directories on the launcher's `PATH` and common tool manager folders are already readable unless they would expose a known sign-in file. Name any external Git alternate object directory and external targets of configured main-checkout links here.
 - `ORCH_LANE_READABLE`: a missing entry stops that launch and names the path. Entries cannot grant the home, an account seat, or a parent of either.
+- When a worker reports a missing home path, the overseer adds the needed folder to `ORCH_LANE_READABLE` and relaunches the lane. The lane keeps its session and work, and the overseer can do this without the owner.
 - `SECOND_OPINION_MODELS`: a confined lane's grants bind each listed harness's accounts.
 - `ORCH_MODEL_RECOVERY_LIMIT`: the recovery that would reach it is refused and logged.
 

@@ -83,6 +83,15 @@ const SYSTEM_PATHS: &[&str] = &[
     "/run/resolvconf/resolv.conf",
 ];
 
+/// Paths that already have a system view or belong to the wrapper itself.
+pub fn reserved_local_path(path: &Path) -> bool {
+    path.parent().is_none_or(|parent| parent == Path::new("/"))
+        || SYSTEM_PATHS.iter().any(|system| path.starts_with(system))
+        || ["/dev", "/proc", "/run", "/tmp"]
+            .iter()
+            .any(|reserved| path.starts_with(reserved))
+}
+
 /// The X server's socket folder, under the private `/tmp` and bound back
 /// for a desktop grant.
 const X11_SOCKETS: &str = "/tmp/.X11-unix";
@@ -2849,8 +2858,8 @@ printf 'pushed and opened\n'
     /// The probe row for a confined Copilot lane, run in a child under its
     /// own home ([`copilot_probe`]): the launch line reads the seat's token
     /// outside the wrapper, a stub Copilot takes one turn inside, which the
-    /// host reads from the session's folder; a sibling repository reads but
-    /// takes no write, and neither does the primary home. A token read that
+    /// host reads from the session's folder. The sibling repository stays
+    /// hidden, and the primary home refuses writes. A token read that
     /// fails stops the line before the harness starts.
     #[test]
     #[cfg(target_os = "linux")]
@@ -3006,7 +3015,7 @@ printf '%s\n' '{{"type":"user.message","data":{{"content":"go","delivery":"idle"
             [
                 format!("token-length={}", TOKEN.len()).as_str(),
                 "secret-env=named",
-                "sibling=read",
+                "sibling=hidden",
                 "sibling-write=refused",
                 "home-write=refused",
                 "confined=1",

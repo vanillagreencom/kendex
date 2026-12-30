@@ -3355,7 +3355,6 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     &[("path", &brief.display().to_string())],
                 ));
             }
-            let line = command.shell_line();
             // The leads that stand before the window opens, so the one that
             // appears after it is the launch's own. A store that cannot be
             // read is no baseline: the launch is refused before any window
@@ -3380,10 +3379,10 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 Some(_) | None => None,
             };
             let launched_at = clock::now();
-            let fields = LaunchFields {
+            let mut fields = LaunchFields {
                 harness: intent.harness,
                 intent,
-                command_line: line,
+                command_line: String::new(),
                 launched_at,
                 herdr_attempt: None,
                 harness_process: None,
@@ -3397,6 +3396,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 stopped: None,
             };
             if terminal_host == settings::LaunchHost::Herdr {
+                fields.command_line = command.shell_line();
                 let rec = start_herdr(&record_path, &command, fields)?;
                 return Ok(herdr_launch_reply(rec));
             }
@@ -3415,6 +3415,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     ],
                 ));
             }
+            fields.command_line = command.tmux_shell_line()?;
             let pane = match host::new_window(&server, &session, &window_name, &fields.intent.cwd) {
                 Ok(pane) => pane,
                 // A `new-window` that failed after its window opened named
