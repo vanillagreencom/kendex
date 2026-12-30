@@ -1236,6 +1236,10 @@ mod worker_network {
             let seat_rw = "19 17 8:1 /seat /run/kendex-seat rw - ext4 /dev/mock rw\n";
             let seat_ro = "19 17 8:1 /seat /run/kendex-seat ro - ext4 /dev/mock rw\n";
             let below = "20 18 0:6 / /run/kendex-fleet/nested ro - tmpfs tmpfs rw\n";
+            let sign_in = "/run/kendex-seat/.credentials.json";
+            let sign_in_ro = &format!("21 19 8:1 /staged {sign_in} ro - ext4 /dev/mock rw\n")[..];
+            let sign_in_rw = &format!("21 19 8:1 /staged {sign_in} rw - ext4 /dev/mock rw\n")[..];
+            let seat_below = "22 19 8:1 /other /run/kendex-seat/projects ro - ext4 /dev/mock rw\n";
             let mount = |point: &str, writable| WorkerMount {
                 point: point.to_owned(),
                 object: WorkerObject { dev: 1, ino: 2 },
@@ -1245,6 +1249,7 @@ mod worker_network {
                 mount("/run/kendex-fleet", false),
                 mount("/run/kendex-seat", true),
             ];
+            let covered = [mount("/run/kendex-seat", true), mount(sign_in, false)];
             for (case, rows, granted, admitted) in [
                 ("both granted", vec![fleet_ro, seat_rw], &both[..], true),
                 ("export writable", vec![fleet_rw, seat_rw], &both[..], false),
@@ -1258,6 +1263,25 @@ mod worker_network {
                 ),
                 ("export alone granted", vec![fleet_ro], &both[..1], true),
                 ("ungranted export", vec![fleet_ro], &[][..], false),
+                (
+                    "sign-in over the seat",
+                    vec![seat_rw, sign_in_ro],
+                    &covered[..],
+                    true,
+                ),
+                (
+                    "sign-in writable",
+                    vec![seat_rw, sign_in_rw],
+                    &covered[..],
+                    false,
+                ),
+                ("sign-in missing", vec![seat_rw], &covered[..], false),
+                (
+                    "mount below the seat",
+                    vec![seat_rw, sign_in_ro, seat_below],
+                    &covered[..],
+                    false,
+                ),
             ] {
                 let table = format!("{base}{}", rows.concat());
                 assert_eq!(

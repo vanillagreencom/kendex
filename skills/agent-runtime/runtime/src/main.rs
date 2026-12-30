@@ -1503,8 +1503,8 @@ enum ProcessOp {
     },
     /// Stage HARNESS's native sign-in file, and no other file, from the
     /// config directory FROM into TO for lane-host-worker. Refuses
-    /// `worker-seat-untrusted` with `seat-directory`, `sign-in-missing` or
-    /// `sign-in-untrusted`.
+    /// `worker-seat-untrusted` with `seat-directory`, `sign-in-missing`,
+    /// `sign-in-untrusted` or, with `--access-only`, `sign-in-expired`.
     #[command(hide = true)]
     WorkerSeat {
         #[arg(long, value_parser = harness_word)]
@@ -1660,7 +1660,13 @@ fn lead_worker(
 /// The most a native sign-in file holds; a larger file is not one.
 const SIGN_IN_LIMIT: u64 = 1024 * 1024;
 
-fn claude_access_sign_in(data: &[u8]) -> Option<Vec<u8>> {
+/// The least time in seconds a staged access token must still hold. The copy
+/// carries no refresh token, so the workload cannot renew it.
+const ACCESS_LEAD: u64 = 600;
+
+/// The access part of the sign-in `data` at `now` seconds, or the cause that
+/// refuses it.
+fn claude_access_sign_in(data: &[u8], now: u64) -> std::result::Result<Vec<u8>, &'static str> {
     #[derive(Deserialize, Serialize)]
     #[serde(rename_all = "camelCase")]
     struct SignIn {
@@ -1680,12 +1686,16 @@ fn claude_access_sign_in(data: &[u8]) -> Option<Vec<u8>> {
         rate_limit_tier: Option<String>,
     }
 
-    let sign_in: SignIn = serde_json::from_slice(data).ok()?;
+    let untrusted = "sign-in-untrusted";
+    let sign_in: SignIn = serde_json::from_slice(data).map_err(|_| untrusted)?;
     let access = &sign_in.claude_ai_oauth;
     if access.access_token.is_empty() || access.expires_at == 0 {
-        return None;
+        return Err(untrusted);
     }
-    serde_json::to_vec(&sign_in).ok()
+    if accounts::usage::expired(access.expires_at, now + ACCESS_LEAD) {
+        return Err("sign-in-expired");
+    }
+    serde_json::to_vec(&sign_in).map_err(|_| untrusted)
 }
 
 /// The copy runs as the worker on its own seat and assignment
@@ -1697,7 +1707,13 @@ fn claude_access_sign_in(data: &[u8]) -> Option<Vec<u8>> {
     unsafe_code,
     reason = "read the effective uid both seat directories and the sign-in file must belong to"
 )]
-fn worker_seat(harness: Harness, from: &Path, to: &Path, access_only: bool) -> Result<Value> {
+fn worker_seat(
+    harness: Harness,
+    from: &Path,
+    to: &Path,
+    access_only: bool,
+    now: u64,
+) -> Result<Value> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -1744,7 +1760,7 @@ fn worker_seat(harness: Harness, from: &Path, to: &Path, access_only: bool) -> R
         return Err(untrusted("sign-in-untrusted"));
     }
     if access_only {
-        data = claude_access_sign_in(&data).ok_or_else(|| untrusted("sign-in-untrusted"))?;
+        data = claude_access_sign_in(&data, now).map_err(untrusted)?;
     }
     let temp = to.join(format!(".sign-in.{}.tmp", std::process::id()));
     let mut staged = std::fs::OpenOptions::new()
@@ -3868,7 +3884,12 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 from,
                 to,
                 access_only,
-            } => worker_seat(harness, &from, &to, access_only),
+            } => {
+                let now = clock::Clock::wall(&clock::SystemClock)
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                worker_seat(harness, &from, &to, access_only, now)
+            }
             ProcessOp::Group { record, member } => {
                 agent_runtime::group::reading(&record.path()?, member)
             }
@@ -4552,7 +4573,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_access_staging_refuses_missing_access_and_non_metadata_shapes() {
+    fn claude_access_staging_takes_only_a_complete_sign_in_with_time_left() {
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
@@ -4563,12 +4584,52 @@ mod tests {
             std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
         }
         let filename = accounts::usage::CLAUDE_CREDENTIALS_FILE;
-        for oauth in [
-            json!({"expiresAt": 2_000_000_000_000_u64}),
-            json!({"accessToken": "", "expiresAt": 2_000_000_000_000_u64}),
-            json!({"accessToken": "fixture", "expiresAt": 0}),
-            json!({"accessToken": "fixture", "expiresAt": 2_000_000_000_000_u64,
-                   "scopes": [{"unsupported": "not a scope"}]}),
+        let now = 1_900_000_000_u64;
+        let ends = |secs: i64| now.checked_add_signed(secs).unwrap() * 1000;
+        let (untrusted, expired) = (Some("sign-in-untrusted"), Some("sign-in-expired"));
+        for (case, oauth, refused) in [
+            ("no token", json!({"expiresAt": ends(3600)}), untrusted),
+            (
+                "empty token",
+                json!({"accessToken": "", "expiresAt": ends(3600)}),
+                untrusted,
+            ),
+            (
+                "zero expiry",
+                json!({"accessToken": "fixture", "expiresAt": 0}),
+                untrusted,
+            ),
+            (
+                "missing expiry",
+                json!({"accessToken": "fixture"}),
+                untrusted,
+            ),
+            (
+                "unsupported scopes",
+                json!({"accessToken": "fixture", "expiresAt": ends(3600),
+                       "scopes": [{"unsupported": "not a scope"}]}),
+                untrusted,
+            ),
+            (
+                "ended",
+                json!({"accessToken": "fixture", "expiresAt": ends(-1)}),
+                expired,
+            ),
+            (
+                "nine minutes left",
+                json!({"accessToken": "fixture", "expiresAt": ends(9 * 60)}),
+                expired,
+            ),
+            (
+                "ten minutes left",
+                json!({"accessToken": "fixture", "expiresAt": ends(10 * 60)}),
+                expired,
+            ),
+            (
+                "eleven minutes left",
+                json!({"accessToken": "fixture", "expiresAt": ends(11 * 60)}),
+                None,
+            ),
         ] {
             use std::os::unix::fs::OpenOptionsExt;
             let mut sign_in = std::fs::OpenOptions::new()
@@ -4579,13 +4640,20 @@ mod tests {
                 .open(from.join(filename))
                 .unwrap();
             serde_json::to_writer(&mut sign_in, &json!({"claudeAiOauth": oauth})).unwrap();
-            assert!(matches!(
-                worker_seat(Harness::Claude, &from, &to, true),
-                Err(Error::Refused { key, fields })
-                    if key == "worker-seat-untrusted"
-                        && fields == [("cause".to_owned(), "sign-in-untrusted".to_owned())]
-            ));
-            assert!(!to.join(filename).exists());
+            let staged = worker_seat(Harness::Claude, &from, &to, true, now);
+            let landed: Vec<_> = std::fs::read_dir(&to)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            match (staged, refused) {
+                (Ok(_), None) => assert_eq!(landed, [filename], "{case}"),
+                (Err(Error::Refused { key, fields }), Some(cause)) => {
+                    assert_eq!(key, "worker-seat-untrusted", "{case}");
+                    assert_eq!(fields, [("cause".to_owned(), cause.to_owned())], "{case}");
+                    assert!(landed.is_empty(), "{case}: {landed:?}");
+                }
+                (other, _) => panic!("{case}: {other:?}"),
+            }
         }
     }
 
@@ -4738,7 +4806,7 @@ mod tests {
                 private(&path, 0o600);
             }
             plant(&from, &to);
-            let copied = worker_seat(Harness::Codex, &from, &to, false);
+            let copied = worker_seat(Harness::Codex, &from, &to, false, 0);
             let target = to.join("auth.json");
             match (copied, refused) {
                 (Ok(_), None) => {
