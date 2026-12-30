@@ -59,7 +59,7 @@
    - Apply the authorized current decision under [Authority](../references/decisions.md#authority).
    - Preserve superseded decisions as history.
    - When an awaited answer arrives, record the answer and apply [Reconcile tasks](#reconcile-tasks) to record the item's disposition in the same step. Resolve any linked ask through [Answer an ask](../references/agent-reach.md#answer-an-ask) in that step.
-   - When recording an owner's ruling, rewrite the item's story, title and open Done-when boxes to reflect what remains, and lift or rewrite each hold the ruling ends.
+   - When recording an owner's ruling, rewrite the item's open Done-when boxes, and its title and opening from the project-management skill's `templates/issue-description-template.md`, to reflect what remains. Lift or rewrite each hold the ruling ends.
    - An unresolved answer application remains work even when delivery succeeded.
 2. Before launching anything, inspect existing attempts and available results for this request and outcome.
    - Use the item's attempt references, the handoff's Sub-agents entries and the existing execution owner's records.
@@ -106,7 +106,7 @@
    - Add `--state-key KEY` when the local entry uses a different key.
    - For an old `Jarvis next action:` comment, write a line for each outcome it names. Add `--retire-comment ID` to the write that retains its last outstanding outcome. The progress record keeps the comment's text before deletion.
    - If the command refuses `tracker-body-changed`, run its `resume=` command after reading the item.
-   - If an update refuses `tracker-opening-invalid`, rewrite the item's Story or Why this matters in everyday words through the tracker's update route. Keep the original request and outcome where the item records them. Then run the command again.
+   - If an update refuses `tracker-opening-invalid`, rewrite the item's opening from the issue description template through the tracker's update route. Keep the original request and outcome where the item records them. Then run the command again.
    - If it refuses `tracker-box-outside`, move the named box under Done when through the tracker's update route, then run the command again.
    - If it refuses `tracker-item-synced` or `tracker-item-cross-team`, write the line on a check item in the session's own task project that links the item, under [Homes](../references/long-session.md#homes), and name that check item with `--item`.
    - For work outside the selected project, read back the open linked check under [Homes](../references/long-session.md#homes) before clearing State.
@@ -119,7 +119,8 @@
    - LEVEL is `urgent`, `high`, `normal` or `low`, and sets the priority of an item the command creates. An item discovery finds keeps its priority.
    - Without `--priority`, a create uses `normal` and prints `progress-log: priority-default=normal`. Set the item's priority through the tracker's update route when normal is wrong.
    - Use the original request reference and the same outcome text on repeat calls.
-   - If creation refuses `tracker-opening-invalid`, file the item through [Bind the request](#2-bind-the-request) with an opening in everyday words. Preserve the original request reference and the exact outcome text in the binding. Read it back, then run the command with `--item ID`.
+   - After the command creates an item, rewrite its title and opening from the issue description template through the tracker's update route. Keep its `Jarvis request source:` and `Jarvis requested outcome:` lines unchanged.
+   - If creation refuses `tracker-opening-invalid`, file the item through [Bind the request](#2-bind-the-request) with an opening from that template. Preserve the original request reference and the exact outcome text in the binding. Read it back, then run the command with `--item ID`.
    - If discovery reports ambiguity, read the named candidates.
    - Use `--item` once the binding is clear.
    - A tracker refusal leaves the handoff intact, except a refusal while deleting an old `Jarvis next action:` comment, which comes after the record that keeps its text. Read the tracker result before retrying.

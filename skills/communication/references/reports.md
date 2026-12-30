@@ -18,7 +18,7 @@ Read when writing a report, briefing, work-item description, comment or completi
 
 ## Work-item descriptions and comments
 
-Descriptions explain the person's problem and why the work matters. Follow the owning package's description template for its quoted Story and Why this matters opening and body sections.
+Write a work item's title, opening and body sections from the owning package's description template.
 
 Comments:
 

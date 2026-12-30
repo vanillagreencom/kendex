@@ -140,9 +140,9 @@ fi
 [[ ${GITHUB_ACTIONS:-} == true ]] || refuse create outside-actions
 run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
-body="> **Story:** A new version of the coding assistant is available. Check whether the release changes affect the add-ons. Fix any problems the check finds and record the result.
+body="> **Story:** Pi is a coding assistant, a program that writes and changes code when a person asks it to. The add-ons kept here give Pi extra features. A new version of Pi is out, and no check of the add-ons against it is on record. If an add-on does not fit, a person who updates Pi can find a feature missing or broken. After this, the add-ons have been checked against the new version, and each problem found is fixed or written down.
 
-> **Why this matters:** A compatibility check can catch problems before users encounter them in their work.
+> **Why this matters:** Until the check is done, the first to notice a broken add-on can be someone in the middle of their own work. They then have to find the cause themselves, or work without that feature.
 
 ## Done when
 

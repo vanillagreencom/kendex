@@ -83,9 +83,9 @@ Then:
 - The audit writer supplies `[SUPERSESSION]` from its execution result.
 
 ```markdown
-> **Story:** [Who needs this research.] [What they cannot decide today.] [What the findings let them decide, and its consequence.]
+> **Story:** [STORY]
 
-> **Why this matters:** [The cost of leaving the question unanswered, and the benefit of deciding with evidence.]
+> **Why this matters:** [WHY]
 
 ## Summary
 

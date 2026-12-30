@@ -133,7 +133,7 @@ Set `LINEAR_TEAM` and the lifecycle state and workflow label names in `kendex.se
 - `issues create` defaults to the target team's backlog state unless `--state` is supplied.
 - `issues create` needs a `LINEAR_AGENT_LABELS` label where that key is set. `--no-agent-label` allows a bare create.
 - A create body needs `Reached by:`, a `Supersession:` record and, with `--review-born --priority 2`, `Symptom:`. The fields: project-management references/filing.md § Name what reaches it.
-- An authored body opens with nonempty quoted `> **Story:**` and `> **Why this matters:**` blocks, and holds its checkboxes under `## Done when`.
+- An authored body opens with nonempty quoted `> **Story:**` and `> **Why this matters:**` blocks, and holds its checkboxes under `## Done when`. Write the title and both blocks, edits included, from project-management templates/issue-description-template.md rule 6.
 - A label refusal names the undeclared label and the taxonomy file (project-management references/labels.md § Project Taxonomy Contract).
 
 `issues create`, `issues update --project` and `issues bulk-update --project` accept a project UUID as given. A name must match exactly one project in the issue’s team outside the completed and canceled states. These writes skip admission checks. Read the project’s opening `Admits:`, `Kind:` and `Ends when:` lines before placing an issue. `projects audit` reports those lines and items in projects that admit nothing. See the project-management skill’s references/project-map.md § Admission lines and § Audit.

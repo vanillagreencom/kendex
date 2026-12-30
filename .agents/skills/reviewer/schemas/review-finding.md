@@ -78,7 +78,7 @@ Every item requires the fields marked Yes; one missing base field rejects the wh
 | Field | Required | Description |
 |-------|----------|-------------|
 | `id` | Yes | Sequential number within its array |
-| `title` | Yes | Concise title (5-10 words), used if the item becomes a tracked issue |
+| `title` | Yes | Concise title (5-10 words) |
 | `location` | Yes | One string: stable path plus symbol, no line numbers |
 | `owner` | No | One string in the `location` form naming the symbol that should hold the broken rule |
 | `description` | Yes | Problem statement |

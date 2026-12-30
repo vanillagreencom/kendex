@@ -109,7 +109,7 @@ List implementation issues for your domain only. Reply as a table with these col
 
 | Field | Description |
 |-------|-------------|
-| Title | Verb: outcome |
+| Title | `.agents/skills/project-management/templates/issue-description-template.md` rule 6, unique in this table |
 | Estimate | 1-5 points per PR unit — each child of a container is its own PR; a container carries no estimate |
 | Depends on (proposed) | Title reference to another proposed issue |
 | Depends on (existing) | Leave blank unless you know a real [ISSUE_ID]; never guess |

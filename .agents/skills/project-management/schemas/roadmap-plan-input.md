@@ -80,7 +80,7 @@ Written by `roadmap-plan.md` after specialist consultation, at `tmp/roadmap-inpu
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `title` | Yes | `Verb: outcome` |
+| `title` | Yes | [issue-description-template.md](../templates/issue-description-template.md) rule 6, unique in this file |
 | `estimate` | Yes | 1-5 points per PR unit |
 | `agent` | Yes | Source agent type |
 | `labels` | No | Full issue-label set when the specialist knows the taxonomy |
