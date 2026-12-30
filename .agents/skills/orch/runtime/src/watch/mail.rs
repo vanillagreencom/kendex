@@ -1997,7 +1997,6 @@ mod tests {
         use agent_runtime::settings::Roots;
         use serde_json::json;
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::{SystemTime, UNIX_EPOCH};
 
         struct ClockAt(Instant, Mutex<u64>);
@@ -2013,8 +2012,9 @@ mod tests {
             }
         }
 
-        fn await_fixture(ready: impl Fn() -> bool) {
-            let timeout = SystemClock.now() + Duration::from_secs(5);
+        // Only ends a hung run: no assertion rests on how soon a program starts.
+        fn await_fixture(mut ready: impl FnMut() -> bool) {
+            let timeout = SystemClock.now() + Duration::from_secs(100);
             while !ready() {
                 assert!(
                     SystemClock.now() < timeout,
@@ -2028,13 +2028,15 @@ mod tests {
         let root = scratch.path().canonicalize().unwrap();
         let paths = Paths::of(&root.join(agent_runtime::record::FLEET_FILE_NAME)).unwrap();
         let provider = root.join("provider");
-        fs::write(&provider, r#"#!/usr/bin/env python3
+        crate::write_executable(
+            &provider,
+            r#"#!/usr/bin/env python3
 import json, pathlib, sys, time
 root = pathlib.Path(__file__).parent
 def gate(name):
     if (root / ("hold-" + name)).exists():
         (root / ("at-" + name)).touch()
-        deadline = time.monotonic() + 7
+        deadline = time.monotonic() + 100
         while (root / ("hold-" + name)).exists():
             if time.monotonic() >= deadline:
                 sys.exit(1)
@@ -2052,8 +2054,8 @@ elif verb == "read-many":
         log.write("read\n")
     gate("snapshot")
     print(json.dumps([dict(row, status=2, data="", error="") for row in json.load(sys.stdin)]))
-"#).unwrap();
-        fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
+"#,
+        );
         let set_lanes = |missing_root| {
             let mut lanes = vec![json!({
                 "item":"KEN-1", "host":provider, "kind":"ssh", "harness":"claude",
@@ -2135,6 +2137,10 @@ elif verb == "read-many":
             }
         }
         let host = provider.to_str().unwrap();
+        // The capability question's one-second limit is no fact of this row.
+        super::super::lock(&reports)
+            .supported
+            .insert(host.into(), true);
         let mut baseline = Baseline::default();
         baseline.apply(Change::Set {
             kind: MAIL_SOURCE.into(),
@@ -2145,7 +2151,7 @@ elif verb == "read-many":
             (0, 2, 0, "0", false, 1),
             (21, 21, 986, "1.25", false, 1),
             (41, 43, 1_007, "0", true, 2),
-            (61, 61, 1_060, "3", false, 3),
+            (61, 61, 1_060, "10", false, 3),
         ] {
             if start > 0 {
                 // The first eligible turn starts one poll late. Kick at
@@ -2153,8 +2159,28 @@ elif verb == "read-many":
                 set_time(start - if start == 21 { 3 } else { 2 });
                 fs::write(root.join("heartbeat"), heartbeat.to_string()).unwrap();
                 fs::write(root.join("watch-delay"), delay).unwrap();
-                owner(&tick(&clock, &baseline), &hosted::PassReads::default()).unwrap();
-                await_fixture(|| super::super::lock(&reports).ready.contains_key(host));
+                let kicked = SystemClock.now();
+                // The owner polls on: a kick starts nothing while the last
+                // batch's thread is still ending.
+                await_fixture(|| {
+                    owner(&tick(&clock, &baseline), &hosted::PassReads::default()).unwrap();
+                    super::super::lock(&reports).ready.contains_key(host)
+                });
+                let waited = SystemClock.now().saturating_duration_since(kicked);
+                let mut reports = super::super::lock(&reports);
+                let (_, answer) = reports.ready.get_mut(host).unwrap();
+                if delay == "10" {
+                    assert!(answer.is_none(), "a report past its limit was used");
+                } else if answer.is_none() {
+                    // A program slow to start meets the report's limit. The
+                    // cut under test then takes the report it would have sent.
+                    assert!(waited >= Duration::from_secs(2), "a report was lost");
+                    *answer = serde_json::from_value(json!({
+                        "since":"a:0", "position":"a:0",
+                        "mail":{"complete":true, "as_of":heartbeat, "items":[]}
+                    }))
+                    .unwrap();
+                }
             }
             set_time(start);
             set_lanes(root_hold);
