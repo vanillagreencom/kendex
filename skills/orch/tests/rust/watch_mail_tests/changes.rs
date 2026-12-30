@@ -523,16 +523,25 @@ fn a_missing_report_is_recovered_on_the_fixed_full_read() {
     world.prefetch();
     world.pass(false, false);
     world.notice(ITEM, "unreported");
-    for seconds in [20, 260] {
-        world.clock.pass(secs(seconds - 1));
+    let initial_snapshots = world.snapshot_calls();
+    for elapsed in (40..=320).step_by(20) {
+        world.clock.pass(secs(19));
         world.report("a:0", true, &[]);
         world.prefetch();
+        assert_eq!(world.clock.elapsed(), secs(elapsed));
         let pass = world.pass(false, false);
         assert_eq!(
             pass.mail
                 .iter()
-                .any(|line| line == "EVENT lane-notice KEN-1 unreported"),
-            seconds == 260,
+                .filter(|line| *line == "EVENT lane-notice KEN-1 unreported")
+                .count(),
+            usize::from(elapsed == 300),
+            "notice at {elapsed}s",
+        );
+        assert_eq!(
+            world.snapshot_calls(),
+            initial_snapshots + usize::from(elapsed >= 300),
+            "snapshot count at {elapsed}s",
         );
     }
 }
