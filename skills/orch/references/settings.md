@@ -62,7 +62,7 @@ Write a value both readers read alike: a bare word or a quoted string with no `$
 
 The keys' rules, in the table's order:
 
-- `ORCH_STATE_DIR`: `--state-dir` wins over it.
+- `ORCH_STATE_DIR`: `--state-dir` wins over it. Keep the state folder outside installed package directories.
 - `ORCH_ARCHIVE_ROOT`: a set value is an absolute path outside linked worktrees and state or mailbox folders.
 - `ORCH_ARCHIVE_ROOT`: any other value refuses each archive write; a verb that writes no archive still runs.
 - `ORCH_POST_MERGE_CMD`: `ORCH_POST_MERGE_BEFORE` and `ORCH_POST_MERGE_AFTER` name the range.

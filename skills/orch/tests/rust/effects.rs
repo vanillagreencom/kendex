@@ -21850,13 +21850,17 @@ if unlink "$1" 2>/dev/null; then echo arguments-delete=allowed; else echo argume
 #[test]
 #[cfg(target_os = "linux")]
 fn a_confined_linked_worktree_runs_the_main_checkouts_armed_guards() {
-    for source_install in [false, true] {
+    for (case, source_install, ignored_install) in [
+        ("ignored-render", false, true),
+        ("tracked-render", false, false),
+        ("tracked-source", true, false),
+    ] {
         let world = Confined::new();
         let main = world.runner.state_dir();
         let origin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../commit-guards");
         let rendered = main.join(".agents/skills");
         let source = main.join("skills");
-        for target in [&rendered, &source] {
+        let copy_guards = |target: &Path| {
             std::fs::create_dir_all(target).unwrap();
             let copied = Command::new("cp")
                 .arg("-a")
@@ -21865,6 +21869,10 @@ fn a_confined_linked_worktree_runs_the_main_checkouts_armed_guards() {
                 .output()
                 .unwrap();
             assert!(copied.status.success(), "{}", stderr(&copied));
+        };
+        copy_guards(&rendered);
+        if !ignored_install {
+            copy_guards(&source);
         }
         std::fs::create_dir(main.join("shared-skill")).unwrap();
         std::fs::write(main.join("shared-skill/marker"), "linked skill").unwrap();
@@ -21879,19 +21887,32 @@ fn a_confined_linked_worktree_runs_the_main_checkouts_armed_guards() {
             &main.join("tools/check-arming"),
             "#!/bin/sh\nexec .agents/skills/commit-guards/scripts/install-git-hooks --check\n",
         );
-        git(
-            main,
-            &[
-                "add",
-                "--",
-                ".agents/skills",
-                "skills",
-                "shared-skill",
-                "kendex.settings.toml",
-                "tools/check-arming",
-            ],
-        );
+        let mut add = vec![
+            "add",
+            "--",
+            "shared-skill",
+            "kendex.settings.toml",
+            "tools/check-arming",
+        ];
+        if ignored_install {
+            std::fs::write(main.join(".gitignore"), "/.agents/skills/\n").unwrap();
+            git(
+                main,
+                &[
+                    "check-ignore",
+                    "--quiet",
+                    ".agents/skills/commit-guards/scripts/install-git-hooks",
+                ],
+            );
+            add.push(".gitignore");
+        } else {
+            add.extend([".agents/skills", "skills"]);
+        }
+        git(main, &add);
         let worktree = world.linked_worktree("guarded-fixture");
+        if ignored_install {
+            copy_guards(&worktree.join(".agents/skills"));
+        }
         let installed = if source_install { source } else { rendered };
         let script = installed.join("commit-guards/scripts/install-git-hooks");
         for args in [&[][..], &["--check"][..]] {
@@ -21926,10 +21947,7 @@ if (: >> '{main}/.agents/skills/commit-guards/scripts/install-git-hooks') 2>/dev
             "link=readable",
             "main-skill=read-only",
         ] {
-            assert!(
-                probe.contains(expected),
-                "source={source_install} {expected}: {probe}"
-            );
+            assert!(probe.contains(expected), "{case} {expected}: {probe}");
         }
         assert_eq!(
             git(&worktree, &["log", "-1", "--format=%s"]),
