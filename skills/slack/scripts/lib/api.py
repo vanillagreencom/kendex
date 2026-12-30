@@ -247,6 +247,7 @@ class Slack:
 
     def upload_files(
         self, files: List[Tuple[str, bytes]], channel: str, comment: str, thread_ts: Optional[str],
+        *, before_share: Optional[Callable[[List[str]], None]] = None,
     ) -> List[str]:
         """Upload every file before sharing the group in one completion."""
         uploaded = []
@@ -261,6 +262,8 @@ class Slack:
             except urllib.error.HTTPError as err:
                 raise Refusal("slack-api-failed", f"upload http={err.code}") from err
             uploaded.append({"id": ticket["file_id"], "title": filename})
+        if before_share is not None:
+            before_share([item["id"] for item in uploaded])
         done = self.post(
             "files.completeUploadExternal",
             files=uploaded,

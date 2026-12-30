@@ -1766,24 +1766,49 @@ class RootRelay:
             else:
                 files.append((name, data))
                 comments.append(f"{name} ({caption})" if caption else name)
-        self._out(group, kind, "inflight", thread=thread)
-        try:
-            if files:
+        previous = self.state.progress.get(group["id"], {})
+        attempts = previous.get("next", 0)
+        sharing = []
+
+        def before_share(ids):
+            self._out(group, kind, "inflight", thread=thread, files=ids)
+            sharing.extend(ids)
+
+        def remember_attempts(count):
+            digest = hashlib.sha256(json.dumps(pictures).encode()).hexdigest()
+            self._out(group, kind, "progress", thread=thread, next=count, hash=digest)
+
+        if files and attempts <= RETRIES:
+            try:
                 _, comment, _ = self.outbound_body(group, kind, "\n".join(comments), attach="pictures")
-                ids = self.api.upload_files(files, self.channel, comment, thread)
+                ids = self.api.upload_files(files, self.channel, comment, thread, before_share=before_share)
                 self._out(group, kind, "resolved", thread=thread, files=ids)
                 return
-            _, comment, body_arg = self.outbound_body(group, kind, "\n".join(comments))
+            except Refusal as err:
+                definite = (err.key in ("slack-auth-failed", "slack-rate-limited")
+                            or (err.error and err.error not in ("internal_error", "fatal_error", "unknown"))
+                            or re.search(r" http=4[0-9]{2}$", err.value))
+                if sharing and not definite:
+                    self._out(group, kind, "unknown", thread=thread, files=sharing)
+                    print_refusal(err)
+                    return
+                if not sharing and attempts < RETRIES:
+                    remember_attempts(attempts + 1)
+                    self.post_refused(err, group, kind, read=True)
+                    return
+                print_refusal(err)
+                remember_attempts(RETRIES + 1)
+
+        text = f"Slack could not share {', '.join(labels)}. The Linear issue may show these pictures."
+        if ask_issue(question):
+            text += "\n\n" + ask_issue(question)
+        try:
+            _, comment, body_arg = self.outbound_body(group, kind, text)
+            self._out(group, kind, "inflight", thread=thread)
             self.post_message(thread_ts=thread, **{body_arg: comment})
             self._out(group, kind, "resolved", thread=thread)
         except Refusal as err:
-            print_refusal(err)
-            # A failed completion may already have shared the group. The
-            # synced intent keeps it from being shared again after restart.
-            if err.key == "slack-response-lost" or err.value.startswith("files.completeUploadExternal "):
-                return
-            fallback = dict(group, id=group["id"] + ":unavailable")
-            self._send(fallback, kind, "\n".join(f"{name} is unavailable." for name in labels), thread)
+            self.post_refused(err, group, kind)
 
     def picture_is_local(self, path: str, route: Optional[Dict]) -> bool:
         if route is not None and route.get("destination") != "local":
@@ -1805,7 +1830,7 @@ class RootRelay:
         # successful chat.postMessage write, just like a lost response.
         ambiguous = (err.error in ("internal_error", "fatal_error")
                      and err.value.startswith("chat.postMessage ")
-                     and (kind in ("ask", "overdue", "presentation", "replacement-notice")
+                     and (kind in ("ask", "overdue", "presentation", "replacement-notice", "ask-pictures")
                           or envelope.get("owner_followup") == "issue"))
         if not read and (err.key == "slack-response-lost" or ambiguous):
             self._out(envelope, kind, "unknown")

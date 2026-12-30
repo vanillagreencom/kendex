@@ -1721,7 +1721,7 @@ owner_legacy_answers() {
 }
 
 owner_adapter() { # VERB REQUEST_JSON
-  (cd -- "$ROOT" && "$TRACKER" owner-ask "$1" <<<"$2") 2>"$WORK_DIR/tracker.err"
+  (cd -- "$ROOT" && _KENDEX_OWNER_ASK_ELAPSED="$SECONDS" "$TRACKER" owner-ask "$1" <<<"$2") 2>"$WORK_DIR/tracker.err"
 }
 
 owner_projection_receipt() { # ASK KEY BINDING_JSON CAUSE

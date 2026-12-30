@@ -16,8 +16,8 @@ set -uo pipefail
 
 sk_fake_start
 picture_posts() {
-  local root channel reports manifest ask first_post completion_count mode reading box files
-  for mode in late recovered unknown answered-open closed secret; do
+  local root channel reports manifest ask first_post completion_count mode reading box files name
+  for mode in late recovered unknown answered-open closed secret ticket-cut exhausted completion-rejected; do
     root="$(sk_new_root "picture-$mode")" || return 1
     sk_bind "$root"
     channel="$(sk_channel "$root")" || return 1
@@ -59,6 +59,15 @@ PY
       unknown)
         sk_ctl /_test/fault '{"method":"files.completeUploadExternal","cut":"length"}' >/dev/null
         ;;
+      ticket-cut)
+        sk_ctl /_test/fault '{"method":"files.getUploadURLExternal","cut":"length","after":1}' >/dev/null
+        ;;
+      exhausted)
+        sk_ctl /_test/fault '{"method":"files.getUploadURLExternal","error":"service_unavailable","times":4}' >/dev/null
+        ;;
+      completion-rejected)
+        sk_ctl /_test/fault '{"method":"files.completeUploadExternal","error":"invalid_arguments"}' >/dev/null
+        ;;
       closed)
         sk_lm "$root" resolve --item overseer --id "$ask" --text "$(sk_text picture-close 'First.')" >/dev/null || return 1
         ;;
@@ -70,12 +79,25 @@ PY
     sk_poll "$root"
     sk_poll "$root"
     sk_poll "$root"
+    if [ "$mode" = exhausted ]; then sk_poll "$root"; sk_poll "$root"; fi
     if [ "$mode" = closed ] || [ "$mode" = secret ]; then
       assert_eq "$(asks "$channel" 'Which preview')|$(sk_state '[.calls[] | select(. == "files.completeUploadExternal")] | length')" \
         "0|$completion_count" "$mode: an unposted question does not share a picture group"
       continue
     fi
     first_post="$(sk_state ".messages[$(jq -Rn --arg ch "$channel" '$ch')][] | select(.text | contains(\"Which preview\")) | .ts")"
+    if [ "$mode" = exhausted ] || [ "$mode" = completion-rejected ]; then
+      if [ "$mode" = completion-rejected ]; then completion_count=$((completion_count + 1)); fi
+      assert_eq "$(sk_state '[.calls[] | select(. == "files.completeUploadExternal")] | length')" "$completion_count" \
+        "$mode: nothing calls completion after the relay gives up"
+      reading="$(sk_ctl /_test/state | jq -c --arg ch "$channel" --arg thread "$first_post" '
+        [.messages[$ch][] | select(.thread_ts == $thread)]')" || return 1
+      assert_eq "$(jq 'length' <<<"$reading")" 1 "$mode: the question thread gets one availability reply"
+      for name in first.png second.png missing.png 'Linear issue'; do
+        assert_has "$reading" "$name" "$mode: the availability reply names $name"
+      done
+      continue
+    fi
     assert_eq "$(asks "$channel" 'Which preview')|$(sk_state '[.calls[] | select(. == "files.completeUploadExternal")] | length')" \
       "1|$((completion_count + 1))" "$mode: separate relay invocations send one question and try to share the group once"
     files="$(sk_ctl /_test/state | jq -c --arg ch "$channel" --arg thread "$first_post" '
@@ -90,6 +112,9 @@ PY
       assert_lacks "$reading" xoxb-example12345 "$mode: the group excludes secret values"
       assert_eq "$(jq -c --arg id "$ask:pictures" 'select(.id == $id and .state == "resolved") | .files' "$(sk_journal "$root")")" \
         "$(jq -c '[.[].files[].id]' <<<"$files")" "$mode: the journal preserves the shared file identifiers"
+    else
+      assert_eq "$(jq -c --arg id "$ask:pictures" 'select(.id == $id and .state == "unknown") | .files' "$(sk_journal "$root")")" \
+        "$(jq -c '[.[].files[].id]' <<<"$files")" "the uncertain share keeps its exact file identifiers"
     fi
   done
 }

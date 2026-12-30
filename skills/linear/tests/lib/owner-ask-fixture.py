@@ -265,8 +265,12 @@ def request(db):
     config = sys.stdin.read().splitlines()
     upload = next((line for line in config if line.startswith("upload-file = ")), None)
     if upload:
-        content = Path(json.loads(upload.split(" = ", 1)[1])).read_bytes()
+        path = Path(json.loads(upload.split(" = ", 1)[1]))
+        content = path.read_bytes()
         assert content.startswith(b"\x89PNG\r\n\x1a\n"), content[:16]
+        if path.name == os.environ.get("OWNER_ASK_STALL_UPLOAD"):
+            mark(db, "image_put_stalled")
+            time.sleep(60)
         mark(db, "image_put")
         print("200", end="")
         return
@@ -291,7 +295,7 @@ def main(argv):
             print(json.dumps(get(db, "issue", uid)))
         case ["picture-trace"]:
             print(json.dumps([row[0] for row in db.execute(
-                "select verb from trace where verb like 'upload:%' or verb in ('image_put', 'issue_create') order by rowid"
+                "select verb from trace where verb like 'upload:%' or verb in ('image_put', 'image_put_stalled', 'issue_create') order by rowid"
             )]))
         case ["readings"]:
             sources = [get(db, "issue", uid) for uid in SOURCES.values()]

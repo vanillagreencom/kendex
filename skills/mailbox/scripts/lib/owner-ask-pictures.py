@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
+import subprocess
 import sys
 
 # Slack shares up to ten files in one message. Linear Free accepts 10 MB.
@@ -79,23 +81,43 @@ def outbound_picture(picture, index, clean, allow_read=True):
     return name, caption, data if clean(data) else None
 
 
-def stage(pattern_path, directory):
-    """Stage checked bytes for Linear's existing path-based uploader."""
-    request = json.load(sys.stdin)
-    pictures = manifest(request["pictures"])
+def secret_pattern(pattern_path):
     try:
         lines = Path(pattern_path).read_bytes().split(b"\n")
         pattern, = [line for line in lines if line.strip() and not line.lstrip().startswith(b"#")]
-        regex = re.compile(pattern, re.I | re.M)
-    except (OSError, ValueError, re.error):
-        return [{"name": f"Picture {index}"} for index, _ in enumerate(pictures, 1)]
+        return re.compile(pattern, re.I | re.M)
+    except (OSError, ValueError, re.error) as error:
+        raise PictureError("secret-pattern-invalid") from error
+
+
+def check_question(pattern_path):
+    request = json.load(sys.stdin)
+    pictures = manifest(request["pictures"])
+    regex = secret_pattern(pattern_path)
     if regex.search(request["question"].encode()):
         raise PictureError("secret-value")
+    # Prepare safe names independently of the optional staging directory.
+    clean = lambda value: not regex.search(value)
+    unavailable = []
+    for index, picture in enumerate(pictures, 1):
+        name, _, _ = outbound_picture(picture, index, clean, False)
+        unavailable.append(f"{name} is unavailable.")
+    return unavailable
+
+
+def stage(pattern_path, directory, lane_mail):
+    """Stage checked bytes for Linear's existing path-based uploader."""
+    pictures = manifest(json.load(sys.stdin))
+    regex = secret_pattern(pattern_path)
 
     rows = []
     for index, picture in enumerate(pictures, 1):
-        name, caption, data = outbound_picture(picture, index, lambda value: not regex.search(value))
-        row = {"name": name, "caption": caption}
+        path = picture["path"]
+        checked = subprocess.run([lane_mail, "attach-check", "--attach", path], stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, text=True, check=False)
+        confined = checked.returncode == 0 and checked.stdout == f"lane-mail: attach={path}\n"
+        name, caption, data = outbound_picture(picture, index, lambda value: not regex.search(value), confined)
+        row = {"index": index - 1, "name": name, "caption": caption}
         if data is not None:
             folder = Path(directory) / str(index)
             try:
@@ -109,6 +131,25 @@ def stage(pattern_path, directory):
     return rows
 
 
+def within_budget(seconds, command):
+    # The optional worker and its curl/backoff children share a process group.
+    # Keep its completed rows even when a later picture runs out of time.
+    with subprocess.Popen(command, stdout=subprocess.PIPE, start_new_session=True) as worker:
+        try:
+            output, _ = worker.communicate(timeout=float(seconds))
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(worker.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            output, _ = worker.communicate()
+            print("picture-phase-timeout", file=sys.stderr)
+            sys.stdout.buffer.write(output)
+            return 124
+        sys.stdout.buffer.write(output)
+        return worker.returncode
+
+
 if __name__ == "__main__":
     action, *args = sys.argv[1:]
     try:
@@ -117,8 +158,14 @@ if __name__ == "__main__":
                 print(json.dumps(manifest(json.load(stream)), ensure_ascii=True))
         elif action == "verify":
             read_picture(args[0])
-        else:
+        elif action == "check-question":
+            print(json.dumps(check_question(*args), ensure_ascii=True))
+        elif action == "stage":
             print(json.dumps(stage(*args), ensure_ascii=True))
+        elif action == "within-budget":
+            sys.exit(within_budget(args[0], args[1:]))
+        else:
+            sys.exit(2)
     except (OSError, UnicodeError, ValueError) as err:
         print(str(err) if isinstance(err, PictureError) else
               ("picture-unreadable" if action == "verify" else "picture-list"), file=sys.stderr)

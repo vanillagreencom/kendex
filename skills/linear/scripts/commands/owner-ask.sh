@@ -142,35 +142,61 @@ draft_issue() {
 }
 
 draft_pictures() (
-    local variables="$1" scratch rows line name caption path upload url label text fallback
-    local skill="$SCRIPT_DIR/../../.." helper
+    local variables="$1" scratch fallback rows status=0 elapsed="${_KENDEX_OWNER_ASK_ELAPSED:-0}" budget
+    local skill="$SCRIPT_DIR/../../.." helper pattern check
     helper="$skill/mailbox/scripts/lib/owner-ask-pictures.py"
-    fallback=$(jq -c '[.pictures | keys[] | "Picture \( . + 1 ) unavailable."]' <<<"$request") || return 1
-    if ! scratch=$(mktemp -d); then printf '%s\n' "$fallback"; return; fi
-    trap 'rm -rf -- "${scratch:?}"' EXIT
-    if ! rows=$(jq -cs '{pictures:.[0].pictures, question:(.[1].input | .title + "\n" + .description)}' \
-        <<<"$request"$'\n'"$variables" | python3 -B "$helper" stage "$skill/orch/references/secret-value.ere" "$scratch" \
-        2>"$scratch/check.err"); then
-        if [[ "$(<"$scratch/check.err")" == secret-value ]]; then refuse secret-value; return 1; fi
-        printf '%s\n' "$fallback"
+    pattern="$skill/orch/references/secret-value.ere"
+    if ! fallback=$(jq -cs '{pictures:.[0].pictures, question:(.[1].input | .title + "\n" + .description)}' \
+        <<<"$request"$'\n'"$variables" | python3 -B "$helper" check-question "$pattern" 2>&1); then
+        if [[ "$fallback" == secret-value ]]; then
+            printf 'linear-owner-ask: picture-gate=secret-value\n' >&2
+        else
+            printf 'linear-owner-ask: picture-gate=unavailable\n' >&2
+        fi
+        jq -c '[.pictures | keys[] | "Picture \(. + 1) is unavailable."]' <<<"$request"
         return
     fi
-    # A stalled picture transfer must leave the question eligible for create.
-    curl() { command curl --max-time 10 "$@"; }
+    if ! scratch=$(mktemp -d); then printf '%s\n' "$fallback"; return; fi
+    trap 'rm -rf -- "${scratch:?}"' EXIT
+    # The watch bounds the entire owner-answers pass to 60 seconds. Share the
+    # first 12 with all picture work, leaving the rest for issues and replies.
+    [[ "$elapsed" =~ ^[0-9]{1,6}$ ]] || elapsed=0
+    budget=$((12 - 10#$elapsed - SECONDS))
+    if (( budget > 0 )); then
+        check="$skill/mailbox/scripts/lane-mail"
+        rows=$(cd -- "$PROJECT_ROOT" && python3 -B "$helper" within-budget "$budget" "$BASH" -c '
+            source "$1"
+            source "$SCRIPT_DIR/../lib/common.sh"
+            source "$SCRIPT_DIR/../lib/attachments.sh"
+            upload_picture_rows "$2" "$3" "$4" "$5"
+        ' _ "$SCRIPT_DIR/owner-ask.sh" "$helper" "$pattern" "$scratch" "$check" \
+            <<<"$(jq -c '.pictures' <<<"$request")") || status=$?
+    else
+        rows=""
+        status=124
+    fi
+    jq -Rcs --argjson fallback "$fallback" --arg status "$status" '
+      reduce (split("\n")[] | fromjson?) as $picture ($fallback; .[$picture.index] = $picture.markdown)
+      | if $status == "124" then . + ["The picture upload time limit elapsed."] else . end' <<<"$rows"
+)
+
+upload_picture_rows() {
+    local helper="$1" pattern="$2" scratch="$3" check="$4" rows line index name caption path upload url label text
+    rows=$(python3 -B "$helper" stage "$pattern" "$scratch" "$check") || return 1
     jq -c '.[]' <<<"$rows" >"$scratch/pictures" || return 1
     while IFS= read -r line; do
+        index=$(jq -er '.index' <<<"$line") || return 1
         name=$(jq -r '.name' <<<"$line") || return 1
         caption=$(jq -r '.caption // ""' <<<"$line") || return 1
         path=$(jq -r '.staged // ""' <<<"$line") || return 1
         label=$(attach_markdown_label "$name") || return 1
-        text="$label is unavailable."
         if [[ -n "$path" ]] && upload=$(attach_upload_file "$path") &&
             url=$(jq -er '.assetUrl | strings | select(test("^https://[^[:space:]<>()]+$"))' <<<"$upload"); then
-            text="![$label]($url)"
+            text="![$label]($url)${caption:+$'\n\n'$caption}"
+            jq -cn --argjson index "$index" --arg markdown "$text" '{index:$index,markdown:$markdown}' || return 1
         fi
-        printf '%s%s\n\0' "$text" "${caption:+$'\n\n'$caption}"
-    done <"$scratch/pictures" | jq -Rs 'split("\u0000") | map(select(length > 0) | sub("\n$"; ""))'
-)
+    done <"$scratch/pictures"
+}
 
 read_waiting() {
     local values refs=() ref rows workspace
@@ -534,6 +560,8 @@ restore() {
     jq -ces '.[0] + (.[1] | {state_id:.state.id,state_type:.state.type,url,identifier}) + {restored:true}' <<<"$binding"$'\n'"$status"
 }
 
+# The bounded picture worker reuses these functions inside its own process.
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 action="${1:-help}"
 case "$action" in
     help|--help|-h) usage; exit 0 ;;
