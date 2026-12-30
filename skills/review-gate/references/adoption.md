@@ -75,6 +75,7 @@ The release job clears a refresh that has waited on its environment gate for ove
 - It renders the default catalog from `main` when the source has no declared `rev`.
 - A package merge dispatches immediately to an affected fleet consumer that still needs the change when the merged issue is Urgent or its priority cannot be read.
 - Each package merge checks the revision recorded for each installed package. A fleet consumer can get a recovery request for a change it still needs from before its last nightly opportunity. An active refresh or a refresh pull request updated in the past 24 hours holds routine recovery. A stale waiting run can be cleared by the next refresh.
+- A routine change can arrive before the nightly run when the install record cannot distinguish an unimportant edit from a missed update.
 - When main requires a newer CLI, the existing compatibility refusal selects the release catalog for a retry. The run prints `catalog-held min=X engine=Y` and explains the hold in its pull request or run summary.
 - A declared `rev` takes precedence. The existing lock record prevents an older catalog reading.
 - A retry that still refuses stops the refresh.
