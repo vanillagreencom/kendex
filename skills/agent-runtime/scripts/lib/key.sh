@@ -108,6 +108,7 @@ agent_runtime_memo_private_dir() { # STAT_LINE
 agent_runtime_read_memo() { # RUNTIME_DIR MEMO (open on descriptor 3)
   local record record_size origin key copy names offset expected stats owner mode identity size
   local held_owner held_mode held_identity LC_ALL=C IFS=$'\n' restore_glob=false
+  local held_path=/dev/fd/3 held_stat
   local -a lines paths
   record="$(</dev/fd/3)" || return 1
   record_size=$((${#record} + 1))
@@ -125,14 +126,19 @@ agent_runtime_read_memo() { # RUNTIME_DIR MEMO (open on descriptor 3)
   # Byte offsets isolate the short trust rows from the larger source inventory.
   offset=$((${#origin} + ${#key} + ${#copy} + ${#names} + 4))
   expected="${record:offset:${#record}-offset-3}"
-  stats="$(agent_runtime_key_stat "${paths[@]}" "$2" /dev/fd/3 .)" || return 1
+  [[ $OSTYPE != darwin* ]] || held_path=
+  stats="$(agent_runtime_key_stat "${paths[@]}" "$2" ${held_path:+"$held_path"} .)" || return 1
   [[ ${stats:0:${#expected}} == "$expected" ]] || return 1
   stats="${stats:${#expected}}"
   IFS=' ' read -r owner mode identity size _ <<<"${stats%%$'\n'*}" || return 1
   stats="${stats#*$'\n'}"
+  if [ -z "$held_path" ]; then
+    # Darwin's /dev/fd path reports a different device from the open file.
+    held_stat="$(agent_runtime_key_stat <&3)" || return 1
+    stats="$held_stat"$'\n'"$stats"
+  fi
   IFS=' ' read -r held_owner held_mode held_identity _ <<<"${stats%%$'\n'*}" || return 1
   stats="${stats#*$'\n'}"
-  # Darwin masks write bits on /dev/fd, so match its inode to the named file's mode.
   [[ $owner == "$EUID" && $held_owner == "$owner" && $held_identity == "$identity" && $size == "$record_size" &&
     $mode == 8[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] && $held_mode == 8??? ]] && (( (16#$mode & 022) == 0 )) || return 1
   [ ! -L "$2" ] && agent_runtime_memo_private_dir "$stats" || return 1

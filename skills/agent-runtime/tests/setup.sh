@@ -236,7 +236,9 @@ with tempfile.TemporaryDirectory(prefix="runtime-key-") as scratch:
             assert trace.exists() != warm, (
                 "unexpected checksum" if trace.exists() else "no full key computation")
             if warm:
-                assert stat_trace.read_text() == "stat\n", "warm start did not call stat exactly once"
+                stat_calls = 2 if sys.platform == "darwin" else 1
+                assert stat_trace.read_text() == "stat\n" * stat_calls, (
+                    f"warm start expected {stat_calls} stat calls")
                 assert memo_root.stat().st_mode & 0o777 == 0o700, "memo folder is not private"
                 memo, = memo_root.rglob(".key")
                 assert memo.stat().st_mode & 0o777 == 0o600, "memo file is not private"
