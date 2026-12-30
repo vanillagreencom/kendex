@@ -1192,9 +1192,10 @@ any_outside() { # REGEX — is some changed path NOT inside it?
 }
 
 # Directory build rows include prose that only an explicit read can reach.
-# Native duplicate execution stands down on portable text changes.
+# Native shell duplicates stand down on portable text changes.
 PROSE='\.(md|markdown)$'
-SKILL_MARKDOWN='^(\.agents/)?skills/[^/]+/.*\.(md|markdown)$'
+SKILL_PACKAGE='^(\.agents/)?skills/[^/]+/'
+SKILL_MARKDOWN="$SKILL_PACKAGE.*$PROSE"
 # The selection's own inputs force full coverage: a changed selector cannot
 # supply independent proof that the checks it omitted were safe to skip.
 LANE_SOURCES='^(\.github/(workflows|actions)/|tools/(ci-job-set|ci-aggregate|guard|rust-reads|macos-test-contracts|macos-test-contracts\.json)$)'
@@ -1532,6 +1533,7 @@ reads() { # DOCS [SKILL_MARKDOWN_RENDER_PROOF]
       for (i = 1; i <= n; i++) render[rendered[i]] = 1
     }
     $1 == "complete" { next }
+    $1 == "package-root" { print }
     { kind[NR] = $1; read[NR] = $2; crate[NR] = $3; selector[NR] = $4; name[NR] = $5 }
     function select_target(r, focused,    target) {
       target = crate[r] " --" selector[r] (selector[r] == "lib" ? "" : " " name[r])
@@ -1774,6 +1776,7 @@ REACH_PLACED=""
 REACH_EXCLUDED=""
 CARGO_READ=false
 read_lines=""
+WORKSPACE_PACKAGE_ROOTS=""
 SUITE_INPUTS_READ=false
 FULL_RUNTIME_TARGETS='[]'
 LINEAR_CONTROLS_SUITE=skills/linear/tests/must-fail-controls.sh
@@ -1879,6 +1882,7 @@ read_selection() { # DOCS [SKILL_MARKDOWN_RENDER_PROOF]
     while IFS= read -r line; do
       case "$line" in
         skill-text$'\t'*) text="$text${line#*$'\t'}"$'\n' ;;
+        package-root$'\t'*) WORKSPACE_PACKAGE_ROOTS+="$line"$'\n' ;;
         *) rest="$rest$line"$'\n' ;;
       esac
     done <<<"$read_lines"
@@ -2161,6 +2165,8 @@ select_row() { # DOCS PATHS EVENT
     linux=true
     platform=true
   else
+    # A compiled include changes native builds even when Linux can name its readers.
+    [[ $read_lines != *included=1* ]] || platform=true
     case "$read_lines" in *core-focused=1*) core_focused=true ;; esac
     matrix="$(jq -Rcs --argjson core_focused "$core_focused" '
       split("\n") | map(select(startswith("target ")) | split(" ")[1:]) | group_by(.[0])
@@ -2170,7 +2176,9 @@ select_row() { # DOCS PATHS EVENT
     ' <<<"$read_lines")" || die cargo-matrix-unread "jq could not group workspace targets"
     if [ "$matrix" != '{"include":[]}' ]; then
       linux=true
-      any_outside "$PROSE" && platform=true
+      # Package-only changes keep their Linux readers. Other non-prose
+      # inputs can affect native setup or behavior.
+      any_outside "$SKILL_PACKAGE|$PROSE" && platform=true
     fi
     if [[ $docs == false && $read_lines == *unplaced=1* || $read_lines == *linux-full=1* ]]; then
       linux=true
@@ -2271,17 +2279,29 @@ guard_coverage_rows() { # SELECTION — existing projection of the pinned range
   # tests, so even a priority-only target gives its package formatting credit.
   # The workflow's cargo-lint and runtime-tests jobs run Clippy on Ubuntu.
   # Clippy and whole-crate tests need a run on the local platform for native code.
+  # A Linux target roster covers the reading crate if its tests run unfiltered.
   host_os="$(uname -s)" || die guard-platform-unread "could not identify the local Cargo platform"
-  jq -cn --arg host_os "$host_os" --argjson linux "$linux" --argjson lint "$lint" --argjson cargo_linux "$cargo_linux" \
+  jq -Rsc --arg host_os "$host_os" --argjson linux "$linux" --argjson lint "$lint" --argjson cargo_linux "$cargo_linux" \
     --argjson cargo_macos "$cargo_macos" --argjson matrix "$matrix" --argjson rust "$rust" \
     --arg suites "$suites" --arg pi "$pi" '
     def lines: split("\n") | map(select(length > 0)) | unique;
+    def workspace_test_manifests:
+      if $host_os == "Linux" and $cargo_linux and $matrix != null then
+        (reduce (lines[] | split("\t")) as $row ({};
+          if ($row | length) != 3 or $row[1] == "" or $row[2] == "" or has($row[2])
+          then error("unreadable Cargo package root: \($row)")
+          else .[$row[2]] = $row[1] end)) as $roots
+        | [$matrix.include[] | select(has("test_scope") | not) | .crate as $crate
+          | ($roots[$crate] // error("missing Cargo package root: \($crate)"))
+          | if . == "." then "Cargo.toml" else . + "/Cargo.toml" end]
+      else [] end;
     {guard_scans: ($linux | index("guards-scans") != null), test_roster: $cargo_linux,
      workspace_lint: $lint, clippy_same_platform: ($host_os == "Linux"),
      workspace_tests: (($host_os == "Darwin" and $cargo_macos) or
                                              ($host_os == "Linux" and $cargo_linux and $matrix == null)),
+     workspace_test_manifests: workspace_test_manifests,
      partition_cargo: $cargo_macos, runtime_packages: ($rust | map(split("/")[0]) | unique),
-     suites: ($suites | lines), pi: ($pi | lines)}'
+     suites: ($suites | lines), pi: ($pi | lines)}' <<<"$WORKSPACE_PACKAGE_ROOTS"
 }
 
 if [ "$faults" = true ]; then

@@ -158,12 +158,9 @@ ALL_ON="shell_shards=true shell_os=$BOTH ui=true bot_instructions=true cargo_lin
 # `render` and `trivial` run the one verify job and skip every suite, none
 # in the fixture checkouts the row is read in.
 VERIFY_ROW="shell_shards=false shell_os=[] ui=false bot_instructions=true cargo_linux=false cargo_macos=false cargo_lint=false cargo_windows=false cargo_windows_check=false catalog=false smoke=false shards=[] queue_macos_shards=[] skipped_suites=[] rust_targets=[]"
-# Every measured class runs cargo_linux and bot_instructions. The shell
-# shards run per package, on the runners LEGS names: none, linux or both;
-# the platform lanes stand down only on an all-prose or skill Markdown
-# diff, the macOS legs
-# also where no shard runs, the compile lanes where no build input changed,
-# and ui off ui/.
+# These expected rows keep cargo_linux and bot_instructions. LEGS names
+# the shell runners. PLATFORM supplies both native Cargo test flags, and
+# BUILD supplies the compile lane flags.
 lanes() { # LEGS UI PLATFORM BUILD [CATALOG] — a measured row's lanes
   local shell=true os
   case "$1" in

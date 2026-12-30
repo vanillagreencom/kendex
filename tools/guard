@@ -666,7 +666,7 @@ fi
 final_coverage=false
 covered_scans=false covered_roster=false covered_lint=false covered_tests=false covered_partition_cargo=false
 clippy_same_platform=false
-covered_runtimes=$'\n' covered_suites=$'\n' covered_pi=$'\n'
+covered_test_manifests=$'\n' covered_runtimes=$'\n' covered_suites=$'\n' covered_pi=$'\n'
 if [ "$MODE" = range ] && [ "$scoped_only" -eq 1 ] && [ -n "$merge_group_context" ]; then
   purpose=$(jq -ers 'select(length == 1) | .[0] | if has("purpose") then .purpose else "ordinary" end' -- "$merge_group_context") ||
     refuse merge-group-coverage context-unread
@@ -695,9 +695,10 @@ if [ "$MODE" = range ] && [ "$scoped_only" -eq 1 ] && [ -n "$merge_group_context
         select(length == 1) | .[0]
         | select((.guard_scans | boolean) and (.test_roster | boolean) and (.workspace_lint | boolean)
             and (.clippy_same_platform | boolean) and (.workspace_tests | boolean) and (.partition_cargo | boolean)
-            and (.runtime_packages | paths) and (.suites | paths) and (.pi | paths))
+            and (.workspace_test_manifests | paths) and (.runtime_packages | paths) and (.suites | paths) and (.pi | paths))
         | "guard_scans\t\(.guard_scans)", "test_roster\t\(.test_roster)", "workspace_lint\t\(.workspace_lint)",
           "clippy_same_platform\t\(.clippy_same_platform)", "workspace_tests\t\(.workspace_tests)", "partition_cargo\t\(.partition_cargo)",
+          (.workspace_test_manifests[] | "workspace-test\t" + .),
           (.runtime_packages[] | "runtime\t" + .), (.suites[] | "suite\t" + .), (.pi[] | "pi\t" + .)' <<<"$coverage") ||
         refuse merge-group-coverage selection-unread
       while IFS=$'\t' read -r kind value; do
@@ -708,6 +709,7 @@ if [ "$MODE" = range ] && [ "$scoped_only" -eq 1 ] && [ -n "$merge_group_context
           clippy_same_platform) clippy_same_platform=$value ;;
           workspace_tests) covered_tests=$value ;;
           partition_cargo) covered_partition_cargo=$value ;;
+          workspace-test) covered_test_manifests+="$value"$'\n' ;;
           runtime) covered_runtimes+="$value"$'\n' ;;
           suite) covered_suites+="$value"$'\n' ;;
           pi) covered_pi+="$value"$'\n' ;;
@@ -1694,11 +1696,13 @@ fi
 # A literal manifest read is direct test input, including descendants of its
 # directory. The extractor marks unresolved chains with `.`, which proves no
 # direct coverage. Keep these out of the compiler set and the full run, whose
-# workspace test command already covers every reader.
+# workspace test command already covers every reader. A narrowed hosted
+# Linux matrix covers its reading crates when it runs their selected targets.
 runtime_tests=""
 if [ "$MODE" = range ] && [ "$workspace_every" -eq 0 ] && [ "$covered_tests" = false ]; then
-  runtime_tests=$(CHANGED="$touched" awk -F '\t' '
+  runtime_tests=$(CHANGED="$touched" COVERED_TEST_MANIFESTS="$covered_test_manifests" awk -F '\t' '
     $1 == "manifest" && $2 != "." {
+      if (index(ENVIRON["COVERED_TEST_MANIFESTS"], "\n" $3 "\n")) next
       n = split(ENVIRON["CHANGED"], changed, "\n")
       for (i = 1; i <= n; i++)
         if (changed[i] == $2 || index(changed[i], $2 "/") == 1) print $3
@@ -3512,7 +3516,7 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
             case "$map_status" in
               0) ;;
               1) if [ "$scoped_only" -eq 1 ]; then continue; fi
-                 if [ "$run" != all ]; then note suites "all reason=unmapped path=$f"; run=all; fi
+                 if [ "$run" != all ]; then note suites "all reason=unmapped path=$f tree=$d"; run=all; fi
                  [ "$MODE" = suite-reach ] || break ;;
               2) if [ "$MODE" = suite-reach ] || [ "$release_plan_required" = true ]; then
                    say scan "$d operation=suite-read path=$f"

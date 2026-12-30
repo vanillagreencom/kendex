@@ -249,6 +249,22 @@ row_spawn skill_markdown_row folder
 row_spawn skill_markdown_row file
 row_spawn render_addition_row
 
+native_input_row() { # PATH [SHELL_SHARDS]
+  local path="$1" got
+  got="$(SELECT_EVENT=merge_group selection micro false "$path")"
+  check "$path keeps Linux and native Rust jobs" 'true true true' \
+    "$(field cargo_linux <<<"$got") $(field cargo_macos <<<"$got") $(field cargo_windows <<<"$got")"
+  if [ -n "${2:-}" ]; then
+    check "$path keeps its shell selection" "$(shell_lanes <<<"$SHARD_CODE")|" \
+      "$(shell_lanes <<<"${got% shards=*}")|$(shards_miss "$2" "$(field shards <<<"$got")")"
+  fi
+}
+# The macOS core leg installs Bun from the pin and its Rust tests run the
+# Pi carrier. The CLI also runs the checkout's installer on this host.
+row_spawn native_input_row .bun-version +node
+row_spawn native_input_row pi-extensions/pi-hooks/extensions/hooks.ts +node
+row_spawn native_input_row install".sh"
+
 UNPLACED_LANES="$(lanes both false false false)"
 selection_rows=0
 while IFS='|' read -r class docs paths want spec; do
@@ -282,12 +298,10 @@ micro|false|$SETTINGS_TOML|$SHARD_CODE|+guards-tools
 micro|false|$LOCAL_TOML|$SHARD_CODE|+guards-tools
 micro|false|$DISCOVER_RS|$SHARD_BUILD|+guards-hooks -guards-hooks-tail +rest
 micro|false|.claude/hooks/lane-mail-check|$SHARD_CODE|+guards-hooks +guards-hooks-tail +guards-tools-tail
-micro|false|.bun-version|$SHARD_CODE|+node
 micro|false|pi-extensions/pi-qol/src/x.ts|$SHARD_CODE|+node -pi-claude-bridge
 micro|false|pi-extensions/pi-claude-bridge/src/x.ts|$SHARD_CODE|+node +pi-claude-bridge
 micro|false|hooks/block-bare-cd.sh|$SHARD_CODE|+node
 micro|false|skills/deep-research/SKILL.md|$SHARD_PROSE|+node
-micro|false|pi-extensions/pi-hooks/extensions/hooks.ts|$SHARD_CODE|+node
 micro|false|$SKILLS_AGENTS|$SHARD_PROSE|+guards-scans
 micro|true|$SKILLS_AGENTS|$SHARD_PROSE|-guards-scans
 micro|true|skills/orch/scripts/notes.md|$SHARD_PROSE|+guards-scans
@@ -358,8 +372,8 @@ suite_read_row() {
 include_row() {
   local got
   got="$(SELECT_JOBS=true SELECT_CARGO_MATRIX=true SELECT_EVENT=merge_group selection trivial true docs/authoring/README.md)"
-  check "a docs-only include_str! file keeps the lint and the target compiling it" 'true true' \
-    "$(field cargo_lint <<<"$got") $(field cargo_linux_matrix <<<"$got" |
+  check "a docs-only include_str! file keeps lint, both native jobs and its Linux target" 'true true true true' \
+    "$(field cargo_lint <<<"$got") $(field cargo_macos <<<"$got") $(field cargo_windows <<<"$got") $(field cargo_linux_matrix <<<"$got" |
       jq 'any(.include[]; .crate == "kendex-app" and .targets == ["--lib"])')"
 }
 unread_docs_row() {
@@ -532,15 +546,26 @@ ROWS
 # Each declared build name is a build input. Read in the fixture checkout,
 # where no file names one, so the search adds no further shard.
 while IFS= read -r p; do
+  [ "$p" != crates ] || p=crates/demo/src/lib.rs
   check "build name $p is a build input" "$(sed 's/ catalog=[^ ]* smoke=[^ ]*//' <<<"$BUILD_ROW runtime_rust=false")" \
     "$(SELECT_IN="$READ_WORLD" selection micro false "$p" | sed 's/ catalog=[^ ]* smoke=[^ ]*//')"
 done <<<"$names"
 mkdir -p "$TMP/no-crates"
 for class in trivial micro; do
   got="$(SELECT_IN="$TMP/no-crates" SELECT_CARGO_MATRIX=true selection "$class" true docs/a.md)"
-  check "an unread crate tree keeps workspace tests and compile lanes on $class" 'true null true true' \
-    "$(field cargo_linux <<<"$got") $(field cargo_linux_matrix <<<"$got") $(field cargo_lint <<<"$got") $(field cargo_windows_check <<<"$got")"
+  check "an unread crate tree keeps workspace tests and compile lanes on $class" 'true true true null true true' \
+    "$(field cargo_linux <<<"$got") $(field cargo_macos <<<"$got") $(field cargo_windows <<<"$got") $(field cargo_linux_matrix <<<"$got") $(field cargo_lint <<<"$got") $(field cargo_windows_check <<<"$got")"
 done
+# The authored and rendered Slack settings paths from kendex#8394.
+# Split the diff input so the reach scan does not treat this test as a reader.
+slack_settings=skills/slack/kendex.settings.toml".example"
+got="$(SELECT_EVENT=merge_group SELECT_ARG=--event-parity SELECT_CARGO_MATRIX=true \
+  selection small false "$slack_settings"$'\n'".agents/$slack_settings")"
+check "package data keeps Linux and drops the macOS and Windows Rust jobs" 'true false false' \
+  "$(field cargo_linux <<<"$got") $(field cargo_macos <<<"$got") $(field cargo_windows <<<"$got")"
+check "package data keeps the existing Linux targets" \
+  '{"include":[{"crate":"kendex-cli","targets":["--test","catalog_render_lint","--test","integration"]},{"crate":"kendex-core","targets":["--lib","--test","integration"]}]}' \
+  "$(field cargo_linux_matrix <<<"$got")"
 # A compiled include reaches the compile lane, and a runtime read does not.
 check "an included file is a build input" true \
   "$(SELECT_IN="$READ_WORLD" selection micro false assets/x.json | field cargo_lint)"
