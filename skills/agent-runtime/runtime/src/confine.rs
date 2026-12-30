@@ -1591,13 +1591,29 @@ fn run_wrapper(closed: bool, words: &[OsString]) -> Result<i32> {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
 }
 
-/// Whether the port is free on the computer's `127.0.0.1`. The start and
-/// [`probe`] both ask here, since `pasta` reports a taken port in words.
+/// How long a port may stay in use before it reads as taken. The `pasta` of
+/// an ended lane looks for its launcher once a second and holds the port
+/// until then, so a relaunch meets it.
+const PORT_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether the port is free on the computer's `127.0.0.1`, or comes free
+/// within [`PORT_WAIT`]. The start and [`probe`] both ask here, since
+/// `pasta` reports a taken port in words.
 fn port_free(port: Option<u16>) -> std::result::Result<(), String> {
     let Some(port) = port else { return Ok(()) };
-    std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
-        .map(drop)
-        .map_err(|error| format!("127.0.0.1:{port} {error}"))
+    let deadline = std::time::Instant::now() + PORT_WAIT;
+    loop {
+        match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(format!("127.0.0.1:{port} {error}")),
+        }
+    }
 }
 
 /// The network a launcher makes for the lane it then becomes. The launcher
@@ -1641,8 +1657,8 @@ exec "$0" "$@" 3<&-"#;
             return Err(refused(NetworkCause::PastaMissing, ""));
         };
         port_free(port).map_err(|detail| refused(NetworkCause::PortUnavailable, &detail))?;
-        let resolver =
-            resolver_file().map_err(|error| Error::io("prepare resolver file", RESOLVER, error))?;
+        let resolver = resolver_file(&search_lines()?)
+            .map_err(|error| Error::io("prepare resolver file", RESOLVER, error))?;
         let failed = |error: std::io::Error| refused(NetworkCause::PastaFailed, &error.to_string());
         let inbound = port.map_or_else(|| NO_PORT.to_owned(), |port| format!("127.0.0.1/{port}"));
         // pasta outlives this step, so it gets none of the launch's
@@ -1729,15 +1745,38 @@ exec "$0" "$@" 3<&-"#;
         std::fs::write("/proc/self/gid_map", format!("{group} {group} 1"))
     }
 
+    /// The lines of the computer's resolver file that name its search
+    /// domains, as they stand: without them a short name does not resolve.
+    /// resolv.conf(5) has each keyword start its line.
+    fn search_lines() -> Result<Vec<u8>> {
+        let path = "/etc/resolv.conf";
+        let text = match std::fs::read(path) {
+            Ok(text) => text,
+            // resolv.conf(5): the file may be absent, which names none.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(Error::io("read resolver file", path, error)),
+        };
+        let mut lines = Vec::new();
+        for line in text.split(|byte| *byte == b'\n') {
+            let keyword = line.split(|byte| matches!(byte, b' ' | b'\t')).next();
+            if matches!(keyword, Some(b"search" | b"domain")) {
+                lines.extend_from_slice(line);
+                lines.push(b'\n');
+            }
+        }
+        Ok(lines)
+    }
+
     /// The resolver file's text, whole in a pipe at [`RESOLVER_FD`]. A file
     /// beside the grants would stand where an earlier lane can write.
     #[allow(
         unsafe_code,
         reason = "move the pipe to the descriptor Bubblewrap's words name"
     )]
-    fn resolver_file() -> std::io::Result<OwnedFd> {
+    fn resolver_file(search: &[u8]) -> std::io::Result<OwnedFd> {
         let (reader, mut writer) = std::io::pipe()?;
         writer.write_all(format!("nameserver {RESOLVER}\n").as_bytes())?;
+        writer.write_all(search)?;
         drop(writer);
         if reader.as_raw_fd() == RESOLVER_FD {
             return Ok(reader.into());
@@ -2090,7 +2129,7 @@ pub struct Wrapper {
 impl Wrapper {
     /// A setup runs before the harness and needs no port. pasta holds one
     /// for about a second after its launcher ends, so a setup that opened
-    /// it would leave the harness's own start a port in use.
+    /// it would keep the harness's own start waiting.
     pub(crate) fn close_port(&mut self) {
         if let [Word::Plain(entry), port, ..] = self.words.as_mut_slice()
             && entry == CLOSED_NETWORK_ARG
@@ -3130,7 +3169,8 @@ pub fn probe(
             }
             port_free(network.port)
                 .map_err(|detail| refused(NetworkCause::PortUnavailable, &detail))?;
-            // The trial opens no port: pasta would still hold it at the start.
+            // The trial opens no port: the start would wait for pasta to
+            // release it.
             let entry = vec![CLOSED_NETWORK_ARG, NO_PORT, "--"];
             ("launcher", network.launcher.as_path(), entry)
         }

@@ -899,6 +899,43 @@ fn a_closed_network_refuses_every_address_of_the_computer_s_own() {
     }
 }
 
+/// A worker's resolver file keeps the search lines of the computer's, which
+/// a short name needs, and none of its other lines.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_closed_lane_looks_names_up_in_the_computer_s_search_domains() {
+    let Some(network) = closed_network(None) else {
+        return;
+    };
+    let (_dir, root) = lane_root();
+    let resolver = fs::canonicalize("/etc/resolv.conf").unwrap();
+    let planted = root.join("resolv.conf");
+    let read = vec!["cat".to_owned(), "/etc/resolv.conf".to_owned()];
+    let line = closed_lane(network, &root, Vec::new(), read).shell_line();
+    for (computer, lane) in [
+        (
+            "# search comment.test\nnameserver 192.0.2.1\nsearch a.test b.test\noptions edns0\n",
+            "nameserver 169.254.1.1\nsearch a.test b.test\n",
+        ),
+        (
+            "domain\tc.test\nnameserver 192.0.2.1",
+            "nameserver 169.254.1.1\ndomain\tc.test\n",
+        ),
+        ("", "nameserver 169.254.1.1\n"),
+    ] {
+        fs::write(&planted, computer).unwrap();
+        let out = support::program("bwrap")
+            .args(["--dev-bind", "/", "/", "--bind"])
+            .args([&planted, &resolver])
+            .args(["--", "/bin/sh", "-c", &line])
+            .env("PATH", support::tool_path(&[]))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", support::stderr(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), lane, "{computer:?}");
+    }
+}
+
 /// The named port leads from the computer's `127.0.0.1` into the worker and
 /// no other port does. A taken port starts no worker, and the setup that
 /// runs just before the start leaves it free.

@@ -279,7 +279,7 @@ A lane started after that cannot reach this computer's `127.0.0.1`, its `::1` or
 
 These stay reachable:
 
-- Programs that listen on all addresses of the computer, for example at its tailnet address.
+- Programs that listen on all addresses of the computer, at its addresses outside the default-route interface, for example its tailnet address.
 - The home network.
 - The tailnet.
 - The computer's processes. The lane sees them and can stop those of the same user.
@@ -288,6 +288,7 @@ These stop working in the lane:
 
 - A sign-in that returns to `localhost`.
 - A tool server or a proxy on the computer's `127.0.0.1`.
+- A program on this computer, reached at an address of its default-route interface, usually its home network address. In the lane, that address leads to the lane itself.
 - A page the lane serves for a person outside it.
 - The network of a detached job, once its lane ends.
 

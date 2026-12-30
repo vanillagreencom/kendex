@@ -143,7 +143,8 @@ Inside the boundary:
 With `network` in the grants:
 
 - A connection to the computer's `127.0.0.1`, `::1` or abstract sockets fails. The gateway address leads to the gateway, never to the computer.
-- The internet, the home network, the tailnet and each program that listens on all addresses of the computer stay reachable.
+- The internet, the home network and the tailnet stay reachable.
+- The lane copies the addresses of the computer's default-route interface. In the lane, a connection to one of them leads to the lane itself. A program that listens on all addresses of the computer stays reachable only at the computer's other addresses, such as its tailnet address.
 - The lane's `/etc/resolv.conf` names one resolver, `169.254.1.1`. `pasta` passes its queries to the computer's first resolver.
 - `port` opens that TCP port of the computer's `127.0.0.1` into the lane for one launch. The setups that run before the harness do not open it.
 - The lane keeps the computer's process numbers. It can see your processes and stop those of your user.

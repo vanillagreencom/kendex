@@ -23549,6 +23549,96 @@ fn a_lane_s_network_follows_the_overseer_s_setting_and_never_its_own_tree() {
     }
 }
 
+/// A relaunch opens the port the ended lane opened, though that lane's
+/// `pasta` can still hold it when the relaunch starts. A lane that still
+/// runs keeps its port, and the relaunch refuses it as live.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_relaunched_lane_takes_over_the_port_its_ended_lane_opened() {
+    use std::io::Read as _;
+
+    if !closed_network_stands() {
+        return;
+    }
+    let world = Confined::new();
+    let usage = world.dir.path().join("usage-fixtures");
+    std::fs::create_dir_all(&usage).unwrap();
+    std::fs::write(
+        usage.join("planted.usage.json"),
+        json!({"five_hour": {"utilization": 5, "resets_at": "2027-01-01T00:00:00Z"},
+            "seven_day": {"utilization": 5, "resets_at": "2027-01-01T00:00:00Z"}})
+        .to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        account_fixtures().join("usage-curl/curl"),
+        world.runner.tools.as_ref().unwrap().join("curl"),
+    )
+    .unwrap();
+    // Below the range the kernel hands out, so no other row's service takes
+    // it between the two lanes.
+    let first = 10000 + (std::process::id() % 10000) as u16;
+    let port = (first..)
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .unwrap();
+    world.probe_env(
+        "PROBE_RUN",
+        &format!(
+            r#"python3 -I -c '
+import os, socket
+service = socket.create_server(("127.0.0.1", {port}))
+while True:
+    service.accept()[0].sendall(str(os.getpid()).encode())
+' &"#
+        ),
+    );
+    let port_setting = port.to_string();
+    let settings = [
+        ("ORCH_LANE_NETWORK", "closed"),
+        ("ORCH_LANE_NETWORK_PORT", port_setting.as_str()),
+        ("USAGE_FIXTURE_DIR", usage.to_str().unwrap()),
+    ];
+    // The process number of the lane's service, read through the port.
+    let answer = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut said = String::new();
+            if let Ok(mut peer) = std::net::TcpStream::connect(("127.0.0.1", port))
+                && peer.read_to_string(&mut said).is_ok()
+                && !said.is_empty()
+            {
+                return said;
+            }
+            assert!(Instant::now() < deadline, "the port stays closed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let item = "KEN-6015";
+    let request = launch_request(item, world.runner.state_dir());
+    let report = effect_report(&world.runner.op_fleet_env(&request, &settings));
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    let ended = answer();
+    let mut fleet = world.runner.fleet();
+    fleet["controller"] = json!({"server_socket": world.server.socket});
+    world.runner.write_fleet(&fleet);
+    let out = relaunch(&world.runner, world.dir.path(), item, &settings);
+    assert_eq!(refused_by(&out), "lane-live");
+    assert_eq!(answer(), ended);
+    let pid = harness_pid(&world.runner, item);
+    let pane = report["lane"]["launch"]["pane"].as_str().unwrap();
+    let killed = tmux(&world.server.socket, &["kill-pane", "-t", pane]);
+    assert!(killed.status.success(), "{}", stderr(&killed));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while live(pid) {
+        assert!(Instant::now() < deadline, "the lane's harness never ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let out = relaunch(&world.runner, world.dir.path(), item, &settings);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_ne!(answer(), ended);
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn a_confined_launch_refuses_before_opening_a_pane_when_the_user_namespace_is_denied() {
