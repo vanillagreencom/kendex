@@ -114,6 +114,9 @@ activate-undeclared|refused|linear-labels: undeclared labels=agent:rust taxonomy
 activate-kept|accepted||issueUpdate|activate KEN-2413 --agent runtime
 ROWS
 assert "create-undeclared: refused before any request" test ! -s "$TMP_ROOT/create-undeclared.jsonl"
+assert "taxonomy without a default leaves priority absent" jq -se '
+  [.[] | select(.query | contains("issueCreate")) | .variables.input]
+  | length == 1 and all(.[]; has("priority") | not)' "$TMP_ROOT/create-declared.jsonl"
 
 # No taxonomy keeps today's create, undeclared label and all; a declared one
 # the CLI cannot read refuses, since enforcing nothing would pass every label.
@@ -147,6 +150,125 @@ run_status rc run_label_team_request "$TMP_ROOT/no-json" label-less "" "$AGENTS"
 assert_eq "label-less: an unreadable taxonomy does not stop a create with no labels" "$rc" 0
 assert "label-less: the create is sent" grep -q issueCreate "$TMP_ROOT/label-less.jsonl"
 
+# The label resolver still uses the recorded responses. Only the issue read
+# and mutation replies differ for these priority cases.
+PRIORITY_PROJECT="$TMP_ROOT/priority"
+make_project "$PRIORITY_PROJECT" declared
+install_label_team_fixture "$PRIORITY_PROJECT"
+cat >"$PRIORITY_PROJECT/.agents/skills/project-management/SKILL.md" <<'MD'
+<!-- kendex:project-instructions:start -->
+### Project taxonomy
+
+Use `ci-infra` for work on tests, builds, or their cost.
+
+```json
+{
+  "categories": {"surface": {"labels": ["skills", "ci-infra"]}, "classification": {"labels": ["bug"]}},
+  "priority_defaults": {"skills": 2, "bug": 3, "ci-infra": 1}
+}
+```
+<!-- kendex:project-instructions:end -->
+MD
+PRIORITY_FIXTURES="$TMP_ROOT/priority-fixtures"
+mkdir -p "$PRIORITY_FIXTURES"
+cp -- "$FIXTURES/label-team-issue.json" "$PRIORITY_FIXTURES/"
+jq '.issueLabels.nodes += [{id: "0d6f3b8e-2a41-4c97-b5e2-8f1a7c3d9e61", name: "ci-infra", team: null}]' \
+  "$FIXTURES/issue-team-labels.json" >"$PRIORITY_FIXTURES/issue-team-labels.json"
+mv -- "$PRIORITY_PROJECT/bin/curl" "$PRIORITY_PROJECT/bin/curl-recorded"
+cat >"$PRIORITY_PROJECT/bin/curl" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+config=$(cat)
+payload=$(sed -n 's/^data = //p' <<<"$config" | jq -r)
+query=$(jq -r '.query' <<<"$payload")
+case "$query" in
+*"query GetIssue("*|*"issueUpdate(id:"*)
+  printf '%s\n' "$payload" >>"$CURL_LOG"
+  jq -cj --argjson request "$payload" '
+    .issue |= (.identifier = $request.variables.id
+      | .labels.nodes = [{name: "skills"}]
+      | .description = "" | .priority = 4
+      | if .identifier == "KEN-2414" then
+          .description = "Priority exception: Owner is collecting a full trace; Revisit: the next complete trace arrives"
+        elif .identifier == "KEN-2415" then .priority = 1
+        elif .identifier == "KEN-3000" then
+          .title = "Rerun took a while" | .priority = 0 | .labels.nodes = []
+          | .state = {name: "Triage", type: "triage"}
+          | .syncedWith = [{metadata: {owner: "mock", repo: "kendex", number: 17}}]
+          | .description = "The nightly package build ran the compile twice. The runner log shows the second compile added 24 minutes. Remove the duplicate CI build step."
+        else . end)
+    | if $request.variables.input then
+        {data: {issueUpdate: {success: true, issue: (.issue
+          | .priority = ($request.variables.input.priority // .priority))}}}
+      else {data: .} end' "$FIXTURE_DIR/label-team-issue.json"
+  printf '%s' '___HTTP_CODE___200'
+  ;;
+*"attachmentCreate(input:"*)
+  printf '%s\n' "$payload" >>"$CURL_LOG"
+  printf '%s' '{"data":{"attachmentCreate":{"success":true}}}___HTTP_CODE___200'
+  ;;
+*) printf '%s\n' "$config" | "${0%/*}/curl-recorded" "$@" ;;
+esac
+SH
+chmod +x "$PRIORITY_PROJECT/bin/curl"
+
+printf '%s\n' 'Priority exception: Keep it low until tests can reproduce it; Revisit: a failing trace arrives' >"$TMP_ROOT/exception"
+printf '%s\n' 'Priority exception:  ; Revisit: evidence arrives' >"$TMP_ROOT/no-reason"
+printf '%s\n' 'Priority exception: Owner asks for a pause; Revisit:  ' >"$TMP_ROOT/no-condition"
+
+while IFS='|' read -r name expected label given arguments; do
+  read -ra priority_args <<<"$arguments"
+  run_status rc run_label_team_request "$PRIORITY_PROJECT" "$name" "" "$AGENTS" FIXTURE_DIR="$PRIORITY_FIXTURES" "${priority_args[@]}"
+  assert_eq "$name: write accepted" "$rc" 0
+  assert "$name: mutation sends the intended priority" jq -se --argjson expected "$expected" '
+    [.[] | select(.query | test("issue(Create|Update)\\(")) | .variables.input.priority] == $expected' "$TMP_ROOT/$name.jsonl"
+  actual_notice=$(sed -n '/^linear-priority: /p' "$TMP_ROOT/$name.err")
+  expected_notice=""
+  if [[ -n "$label" ]]; then
+    expected_notice="linear-priority: label=\"$label\" given=$given applied=${expected:1:1}"
+  fi
+  assert_eq "$name: one priority notice per raise on stderr" "$actual_notice" "$expected_notice"
+done <<ROWS
+priority-create|[2]|skills|0|create --title T --labels skills,bug,agent:runtime
+priority-valid-exception|[4]|||create --title T --labels skills,agent:runtime --priority 4 --description-file $TMP_ROOT/exception
+priority-no-reason|[2]|skills|4|create --title T --labels skills,agent:runtime --priority 4 --description-file $TMP_ROOT/no-reason
+priority-no-condition|[2]|skills|4|create --title T --labels skills,agent:runtime --priority 4 --description-file $TMP_ROOT/no-condition
+priority-field-only|[2]|skills|4|update KEN-2413 --estimate 1
+priority-higher-stored|[null]|||update KEN-2415 --estimate 1
+priority-replaced-labels|[3]|bug|4|update KEN-2413 --labels bug
+priority-cleared-labels|[null]|||update KEN-2413 --clear-labels
+priority-replaced-body|[2]|skills|4|update KEN-2414 --description-file $TMP_ROOT/no-condition
+priority-bulk|[2,4]|skills|4|bulk-update KEN-2413 KEN-2414 --priority 4
+priority-triage-unassigned|[1]|ci-infra|0|update KEN-3000 --state Backlog --labels ci-infra,agent:runtime --format=safe
+priority-triage-ranked-low|[1]|ci-infra|3|update KEN-3000 --state Backlog --labels ci-infra,agent:runtime --priority 3 --format=safe
+ROWS
+
+for name in priority-triage-unassigned priority-triage-ranked-low; do
+  assert "$name: the Triage write carries the classified labels and keeps the synced body" jq -se '
+    [.[] | select(.query | contains("issueUpdate(")) | .variables.input]
+    | length == 1 and all(.[];
+      .stateId == "state-backlog" and (.labelIds | length) == 2
+      and (.labelIds | index("0d6f3b8e-2a41-4c97-b5e2-8f1a7c3d9e61")) != null
+      and (has("description") | not))' "$TMP_ROOT/$name.jsonl"
+  assert "$name: the writer returns the exact priority that landed" \
+    jq -e '.priority == 1' "$TMP_ROOT/$name.out"
+done
+
+for arguments in '' '--priority 7'; do
+  read -ra priority_args <<<"$arguments"
+  run_status rc run_label_team_request "$PRIORITY_PROJECT" priority-refused "" "$AGENTS" FIXTURE_DIR="$PRIORITY_FIXTURES" \
+    update KEN-2413 "${priority_args[@]}"
+  assert_ne "priority policy preserves the update refusal for '$arguments'" "$rc" 0
+  assert_not "refused update sends no mutation" grep -q issueUpdate "$TMP_ROOT/priority-refused.jsonl"
+done
+
+printf '%s\n' '[{"url":"https://uploads.linear.app/mock/log.txt","repo_path":"log.txt"}]' >"$TMP_ROOT/retained-attachment"
+run_status rc run_label_team_request "$PRIORITY_PROJECT" priority-attach-only "" "$AGENTS" FIXTURE_DIR="$PRIORITY_FIXTURES" \
+  update KEN-2413 --attach-uploaded "$TMP_ROOT/retained-attachment"
+assert_eq "priority-attach-only: attachment succeeds" "$rc" 0
+assert "priority-attach-only: only the attachment is written" jq -se '
+  [.[] | .query | scan("(?:issueUpdate|attachmentCreate)\\(")] == ["attachmentCreate("]' \
+  "$TMP_ROOT/priority-attach-only.jsonl"
 
 # `labels create`, `update` and `audit` against recorded labels and issues. The
 # stub applies each filter its request sends, as install_label_team_fixture

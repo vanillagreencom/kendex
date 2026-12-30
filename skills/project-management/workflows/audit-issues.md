@@ -364,7 +364,7 @@ Execute every § 5 correction. Linear routes follow the Linear CLI's workflow-ac
 
 | Finding | Pattern |
 |---------|---------|
-| `priority_misalignment` | `issues update [ID] --priority [P]` + reason comment |
+| `priority_misalignment` | `issues update [ID] --priority [P]` + reason comment. Raise to the label default without an ask. |
 | `agent_mismatch`, `label_cooccurrence` | § Labels (run § 7.0 first) |
 | `add_relations`, `remove_relations` | § Hierarchy and Relations |
 | `hierarchy` | § Hierarchy and Relations, then § Descriptions (parent rebuild) |
@@ -413,7 +413,7 @@ Order per issue: relations first, then priority and labels, then project/state, 
 
 **Existing Triage entries.** Take only the effective action authorized by § 6, using the bound UUID, original row and expected effects in the orch Triage decision. A replay starts here even if the issue has left Triage. An absent, unread or different UUID or a state outside the recorded transition leaves the decision unresolved for the overseer.
 
-- **Accept.** Reuse the fields already bound to the decision. In Backlog or the intended Todo state, verify the effects already applied before resuming. Before first writing fields, run § 7.0 and record the final labels, project, priority, Backlog state, and the § 7.2.1 destination and sort order if Todo is owed. Where Routing returns `project_needed`, record the missing project in the report, leave its live project field, and record Backlog as the destination.
+- **Accept.** Reuse the fields already bound to the decision. In Backlog or the intended Todo state, verify the effects already applied before resuming. Before first writing fields, run § 7.0 and record the final labels, project, Backlog state, and the § 7.2.1 destination and sort order if Todo is owed. Where Routing returns `project_needed`, record the missing project in the report, leave its live project field, and record Backlog as the destination.
 - Read the live description and verify whether the issue is GitHub-synced, using the triage handler's sync identity read. If the decision has a saved opening, use its expected effects. Otherwise judge the live opening against rule 6 and run the Linear check below. Keep compliant blocks from the description or, for a synced issue, from the verified fleet contract read through § 7.5.
 - When neither source supplies a compliant opening, use the bound row's `create_fields.opening`. For a pre-upgrade row without that field, compose just the missing blocks here under [the issue description template](../templates/issue-description-template.md) rule 6. Use the bound approval and live report as evidence, including the approved brief for a contribution take-over. Keep the original row, authorization and confirmed effects. Check the blocks before binding them to the same decision. If a required read fails, report what could not be read and keep the opening pending.
 
@@ -440,6 +440,7 @@ Order per issue: relations first, then priority and labels, then project/state, 
   ```
 
   If the parser lists outside entries, prefix only their reported line numbers with `> ` and preflight again. Keep the original report text and order, including its Done-when boxes and evidence. Require an empty outside list and a passing header check before recording the body to write. For any other refusal, report its rule and repair instruction and leave the description write pending. After a correction, prepare and validate from the corrected live body before recording a replacement for the unwritten body. Verify the live body still matches the input to the preflight before sending it.
+- Use [Label priority](../references/filing.md#label-priority) with the final labels and effective body (the prepared native description or the live description) before recording the exact priority to send and verify in the bound decision.
 - Bind the chosen opening, its destination and any exact description or comment to write in the decision's expected effects before any mutation. On replay use the saved plan. For a comment, read back the existing bound effect before posting. Recover its ID from a unique confirmed match by author, decision marker and body if the write left no saved ID. Post an owed comment through `linear.sh comments create [ID] --body-file [FILE]` only when a successful read confirms its absence. Confirm the comment through § 7.5 before accepting.
 - If the live issue is still in Triage, apply the bound fields and Backlog in one update:
 
@@ -614,7 +615,7 @@ Report any mismatch with an approved action in § 8.
 
 For Triage:
 
-- On acceptance, compare the live UUID, destination state, project, complete label set and priority with the bound decision. If Todo was owed, confirm its saved sort order.
+- On acceptance, compare the live UUID, destination state, project, complete label set and exact priority with the bound decision. If Todo was owed, confirm its saved sort order.
   - Read the bound opening from its recorded destination. Verify any contract comment as described below before taking the two quoted blocks after `Triage contract:` and before the Location or decision marker. Match both blocks to the saved text and run § 7.2's opening check.
 - On decline, confirm Canceled and the bound reason comment.
 - Verify a reason or contract comment through `linear.sh comments bulk-list [ID] --format=safe`. In the list keyed by the requested issue, match the exact comment ID and decision marker. For an app write, match `bot_actor_id` to the bound credential's author ID. For a human write, require explicit null in `bot_actor_id` and match `user_id`. Match the expected reason or contract body.

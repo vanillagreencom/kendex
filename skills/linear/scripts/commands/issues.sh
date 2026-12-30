@@ -1827,7 +1827,6 @@ create_issue() {
     fi
     if [ -n "$priority" ]; then
         linear_require_pattern --priority "$priority" '^[0-4]$' "an integer 0-4" || return 1
-        input_parts+=("\"priority\": $priority")
     fi
     if [ -n "$estimate" ]; then
         linear_require_pattern --estimate "$estimate" '^[0-9]+(\.[0-9]+)?$' "a non-negative number" || return 1
@@ -1882,6 +1881,13 @@ create_issue() {
         linear_require_pattern --cycle "$cycle" "$LINEAR_UUID_PATTERN" "a cycle UUID" || return 1
         input_parts+=("\"cycleId\": \"$cycle\"")
     fi
+
+    if [[ -n "$declared" && ${#label_ids[@]} -gt 0 ]]; then
+        local priority_labels
+        priority_labels=$(jq -cn --arg labels "$labels" '$labels | split(",")') || return 1
+        priority=$(linear_issue_priority "$priority" 0 "$priority_labels" "$description")
+    fi
+    [[ -z "$priority" ]] || input_parts+=("\"priority\": $priority")
 
     local input_json
     input_json=$(
@@ -2510,7 +2516,8 @@ write_issue_update() {
     local description_write
     description_write=$(issue_description_write "$description_set" ${attach_paths[@]+"${attach_paths[@]}"}) || return 1
     local stored_description=""
-    if [[ "$check_merge_stamp" == true || "$description_write" == true || "$completing" == true || -n "$state" || -n "$merge_at" ]]; then
+    if [[ "$check_merge_stamp" == true || "$description_write" == true || "$completing" == true ||
+        -n "$state" || -n "$merge_at" || ${#LINEAR_TAXONOMY_RENDERS[@]} -gt 0 ]]; then
         read_stored_issue_description "$issue_result" stored_description || return 1
     fi
     # Judge an owner action line against the stored body it was placed on.
@@ -2668,7 +2675,6 @@ write_issue_update() {
     [ -z "$due_date" ] || input_parts+=("\"dueDate\": $due_date")
     if [ -n "$priority" ]; then
         linear_require_pattern --priority "$priority" '^[0-4]$' "an integer 0-4" || return 1
-        input_parts+=("\"priority\": $priority")
     fi
 
     # Handle estimate. Real estimates are 1-5; Linear represents "no estimate" as
@@ -2760,7 +2766,7 @@ write_issue_update() {
         input_parts+=("\"cycleId\": \"$cycle\"")
     fi
 
-    if [ ${#input_parts[@]} -eq 0 ] && [ ${#attach_pending[@]} -eq 0 ]; then
+    if [ ${#input_parts[@]} -eq 0 ] && [ -z "$priority" ] && [ ${#attach_pending[@]} -eq 0 ]; then
         echo '{"error": "No update options provided"}' >&2
         return 1
     fi
@@ -2768,7 +2774,7 @@ write_issue_update() {
     # Attach-only update (non-image --attach, no field changes): there is
     # nothing to send through issueUpdate, so skip the mutation and only
     # create the attachments against the resolved issue.
-    if [ ${#input_parts[@]} -eq 0 ]; then
+    if [ ${#input_parts[@]} -eq 0 ] && [ -z "$priority" ]; then
         local attach_only_uuid attach_only_identifier attach_only_url
         attach_only_uuid=$(echo "$issue_result" | jq -r '.issue.id // empty')
         attach_only_identifier=$(echo "$issue_result" | jq -r '.issue.identifier // empty')
@@ -2789,6 +2795,16 @@ write_issue_update() {
              + (if $ok then {} else {partial: true, pending_attachments: $pending} end)'
         return "$attach_only_failed"
     fi
+
+    if [[ "$clear_labels" != true && ${#LINEAR_TAXONOMY_RENDERS[@]} -gt 0 ]]; then
+        local priority_labels current_priority
+        priority_labels=$(jq -c --arg labels "$labels" '
+            if $labels == "" then [.issue.labels.nodes[]?.name] else $labels | split(",") end' <<<"$issue_result") || return 1
+        current_priority=$(jq -r '.issue.priority // 0' <<<"$issue_result") || return 1
+        [[ "$description_set" != true && -z "$description" ]] || effective_description="$description"
+        priority=$(linear_issue_priority "$priority" "$current_priority" "$priority_labels" "$effective_description")
+    fi
+    [[ -z "$priority" ]] || input_parts+=("\"priority\": $priority")
 
     local input_json
     input_json=$(

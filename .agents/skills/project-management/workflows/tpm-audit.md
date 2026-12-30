@@ -394,8 +394,9 @@ The rule of each check:
 
 - **Priority:**
   - In `A blocks B` with both active, A's priority must not be lower-urgency than B's.
-  - A `critical-path` label demands P1.
-  - Proposed issues with no priority are skipped.
+  - Compare each open issue's priority with the default of its labels under [Label priority](../references/filing.md#label-priority). Recommend raising an unassigned or lower priority to the default as a `priority_misalignment` unless the description has a valid exception whose revisit condition is still unmet.
+  - When an exception's revisit condition is met, reconsider its reason and cite the evidence for any recommended raise.
+  - For a proposed issue with no priority, use the matching label's default if there is one. Skip the priority check when none matches.
 - **Agent label:**
   - Compare the issue's `agent` category label against its content and resolved target path (`ls`, `rg -n "pub fn\|export function\|def "`).
   - In `docs-only` mode infer ownership from the contract, project definition, and documented paths.
@@ -808,6 +809,7 @@ Run the checks below for one filing or one Triage batch, then § 12 and § 13. S
 
 **Triage entries.** Apply the installed skill's Intake rules where defined, and § 10.1 including finding-disposition Step 0 for every source. Use the live issue and linked report to establish the reach and evidence.
 
+- For every new entry, use its description and linked evidence alone to decide whether the work concerns tests, builds, or their cost. When it does, assign the repository's declared label for that work if it has one. The label supplies its default through [Label priority](../references/filing.md#label-priority).
 - Preserve the input index and identifier in each current row. Use `create` to accept the existing item. Fill the full label set, priority and project placement, and give its target state (Backlog or Todo under [audit-issues § 7.2.1](audit-issues.md#721-position-in-the-active-project)) in the reason.
 - Use `skip` for a decline with its specific reason. For a duplicate set `target` to the kept issue and name it in the reason. Set `target` to null for any other decline.
 - Supply the required [Label Contract](../schemas/audit-output.md#label-contract) and Triage acceptance fields for a `create` or any `skip` that may become a `keep` or `take-over`. Set `reach` from the live issue and linked report, and `review_born` as § 10.2 defines it. Follow the [project placement contract](../schemas/audit-output.md#project-placement-for-create-rows) when the route returns `project_needed`.

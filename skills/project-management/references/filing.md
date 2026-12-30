@@ -73,6 +73,13 @@ Every issue carries a `Reached by:` line. It names the user action, run, check o
 - A filing whose source is a review round carries, at priority 2, a `Symptom:` line. It names the run, the user or the red check that already showed the defect.
 - A Linear `issues create` for that filing passes `--review-born`. The GitHub route is [audit-issues § 7.2](../workflows/audit-issues.md#72-execute-approved-creations-and-cancellations).
 
+## Label priority
+
+- In the [project taxonomy](labels.md#project-taxonomy-contract), `priority_defaults` maps declared label names to Linear priorities from 1 (Urgent) through 4 (Low). With several matching final labels, the most urgent default wins. The repository may identify which label covers work on tests, builds, or their cost.
+- Issue field writes raise an unassigned (0) or lower priority to that default. Updates without a requested priority start from the stored priority. With no matching default, the write keeps its ordinary priority behavior.
+- A standalone `Priority exception: REASON; Revisit: CONDITION` line in the resulting description preserves a lower priority when both fields have text. Reconsider it when the condition is met.
+- To bind an exact priority for Triage, source `linear/scripts/lib/common.sh` from the installed linear skill and call `linear_issue_priority GIVEN 0 LABELS_JSON BODY`. Pass the proposed priority as GIVEN, or the stored priority (0 if unassigned) when none was proposed. Pass the final label names as a JSON array and the effective description as BODY. Bind the returned number and send it as `--priority`.
+
 ## Requirements
 
 1. Write each requirement, Done-when box and test plan against the code-quality skill's SKILL.md § Tests and § Over-Engineering, and against the repository's compatibility policy under § Cleanup.
