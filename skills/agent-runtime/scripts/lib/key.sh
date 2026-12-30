@@ -345,12 +345,11 @@ agent_runtime_legacy_read_key() { # NAME KEY
 
 # Version probes start with the newest usable-looking cache entry, and stop
 # at the first match. Only the setup's fixed-form keyed names reach ls.
-agent_runtime_older_reader() { # BINARY RUNTIME_DIR NAME
-  local binary="$1" runtime="$2" name="$3"
-  local candidate key generation sorted
+agent_runtime_older_reader() { # BINARY NAME GENERATION
+  local binary="$1" name="$2" generation="$3"
+  local candidate key sorted
   local -a entries probe
   entries=() probe=()
-  generation="$(agent_runtime_read_generation "$runtime")" || return 1
   if command -v timeout >/dev/null 2>&1; then
     probe=(timeout -k 1s 1s)
   elif command -v gtimeout >/dev/null 2>&1; then
@@ -387,8 +386,9 @@ agent_runtime_older_reader() { # BINARY RUNTIME_DIR NAME
 # A compatible read leaves the exact key's fetch and build to detached setup.
 # Its runtime owns the reply and stderr. Setup puts worker output in the log.
 agent_runtime_prepare_read() { # BINARY BUILDER RUNTIME_DIR NAME
-  local binary="$1" builder="$2" runtime="$3" name="$4" fallback
-  fallback="$(agent_runtime_older_reader "$binary" "$runtime" "$name")" || return 1
+  local binary="$1" builder="$2" runtime="$3" name="$4" generation fallback
+  generation="$(agent_runtime_read_generation "$runtime")" || return 1
+  fallback="$(agent_runtime_older_reader "$binary" "$name" "$generation")" || return 1
   "$builder" --runtime "$runtime" --name "$name" --detach --fetch >/dev/null 2>&1 || :
   if [ -x "$binary" ]; then
     printf '%s\n' "$binary"

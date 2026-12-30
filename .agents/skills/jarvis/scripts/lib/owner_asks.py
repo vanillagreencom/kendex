@@ -435,11 +435,9 @@ cd -- "$root"
 exec "$BASH" "$mail" "$verb" --item overseer "$@"
 """
 # The repo being inspected supplies no orch runtime. Locally the caller's
-# sibling orch package owns the read. At a host it is the destination
-# account's agent-runtime cache binary at the caller's own build key, $4: the
-# key digests the caller's runtime sources, so that binary is a build of the
-# caller's bytes, and the caller's key.sh names the cache. A host with no
-# binary at the key holds the presentation and names the binary to place.
+# sibling orch package owns the read. The caller sends key.sh, its own
+# build key and its read generation so the destination can select a cached
+# reader without access to the caller's sources.
 # The runtime asks each live watch's own bound mailbox program, the one that
 # compacts the mailbox, whether it keeps reply bindings.
 ORIGIN_RETENTION = r"""set -euo pipefail
@@ -451,18 +449,22 @@ if [ -z "$runtime" ]; then
   . "${1%/mailbox/scripts/lane-mail}/agent-runtime/scripts/lib/key.sh"
   runtime="$(agent_runtime_cache)/bin/orch-runtime-$4"
   if [ ! -f "$runtime" ] || [ ! -x "$runtime" ]; then
-    printf 'jarvis: runtime-absent=%s\n' "${runtime##*/}" >&2
-    exit 69
+    if [ -z "$5" ] || ! runtime="$(agent_runtime_older_reader "$runtime" orch-runtime "$5")"; then
+      printf 'jarvis: runtime-absent=orch-runtime-%s\n' "$4" >&2
+      exit 69
+    fi
   fi
 fi
 exec "$runtime" --no-private-env watch retention --mail-root "$root"
 """
 RETENTION_FILES = (*watch.MAILBOX_FILES, "agent-runtime/scripts/lib/key.sh")
-# The caller's orch runtime build key, by agent-runtime's own key.sh.
-RUNTIME_KEY = r"""set -euo pipefail
+# The caller's orch runtime build key and read generation.
+RUNTIME_IDENTITY = r"""set -euo pipefail
 refuse() { printf 'jarvis: runtime-key=%s\n' "$*" >&2; exit 1; }
 . "$1"
 agent_runtime_key "$2"
+# The exact build key suffices when the source has no read generation.
+agent_runtime_read_generation "$2" || :
 """
 # lane-mail's refusals of an answer to an ask closed, or compacted after closing.
 CLOSED = re.compile(r"lane-mail: (?:resolved-already|ask-unknown)=")
@@ -1378,15 +1380,17 @@ class Sources:
                          shell_args=["-c", script, "owner-asks"], data=data, check=check,
                          step="lane-mail/" + verb if self.trace is not None else None)
 
-    def runtime_key(self):
+    def runtime_identity(self):
         packages = watch.LIB.parents[2]
         with self.step("runtime-key", "local"):
-            key = watch.checked([self.session.env["JARVIS_BASH"], "-c", RUNTIME_KEY, "owner-asks",
-                                 packages / "agent-runtime/scripts/lib/key.sh", packages / "orch/runtime"],
-                                self.session.home, operation="owner-asks-runtime-key", timeout=self.remaining()).strip()
-        if not re.fullmatch(r"[0-9a-f]{64}", key):
-            raise watch.Failure("owner-asks-runtime-key", "invalid-key", "", key)
-        return key
+            identity = watch.checked([self.session.env["JARVIS_BASH"], "-c", RUNTIME_IDENTITY, "owner-asks",
+                                      packages / "agent-runtime/scripts/lib/key.sh", packages / "orch/runtime"],
+                                     self.session.home, operation="owner-asks-runtime-key",
+                                     timeout=self.remaining()).strip()
+        match = re.fullmatch(r"([0-9a-f]{64})(?:\n([0-9]+))?", identity)
+        if match is None:
+            raise watch.Failure("owner-asks-runtime-key", "invalid-identity", "", identity)
+        return match.group(1), match.group(2) or ""
 
     def require_retention(self, target, root, held):
         """Prove ROOT's watches keep the reply binding, else raise the presentation
@@ -1395,10 +1399,12 @@ class Sources:
         context = {"destination": target.key, "root": root}
         try:
             if target.host:
-                runtime, key = "", self.runtime_key()
+                runtime = ""
+                key, generation = self.runtime_identity()
             else:
-                runtime, key = str(watch.LIB.parents[2] / "orch/scripts/orch-runtime"), ""
-            result = self.call(target, root, "mailbox", "lane-mail", [root, runtime, key],
+                runtime = str(watch.LIB.parents[2] / "orch/scripts/orch-runtime")
+                key, generation = "", ""
+            result = self.call(target, root, "mailbox", "lane-mail", [root, runtime, key, generation],
                                shell_args=["-c", ORIGIN_RETENTION, "owner-asks"], check=False,
                                files=RETENTION_FILES)
         except watch.Failure as error:

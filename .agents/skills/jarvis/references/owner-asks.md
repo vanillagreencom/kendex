@@ -130,7 +130,7 @@ A native spoken ask stays in its original mailbox with its original deadline. Th
 For an ordinary ask, if either proof is unavailable, Jarvis holds the presentation. With `--reserved`, it must reserve the original before it returns the information for the manual copy. If the original is already closed or the reserve fails, Jarvis reports the failure without a `sourceRef`.
 
 - `sourceRef` names the original's row in the owner's list.
-- `missingRuntime` names the `orch-runtime-<KEY>` binary when the destination's cache lacks it. Fleet places it there.
+- `missingRuntime` names the caller's exact `orch-runtime-<KEY>` binary when Jarvis cannot find that build or a compatible reader in the destination's cache. Fleet places the named binary there.
 - For a decision reserved for the owner, confirm the original is reserved before sending the copy. Run `lane-mail reserve --item overseer --id [ASK_ID]` in the original's checkout as the destination's account if Jarvis has not already reserved it. Stop if the reserve fails.
 - Send the question as an owner ask from the Jarvis home with `lane-mail ask --source-ref` set to `sourceRef`.
 - While that copy is open in the home's own mailbox, the owner's list shows the copy and leaves out the original.
