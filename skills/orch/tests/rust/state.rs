@@ -4029,7 +4029,10 @@ fn a_surface_lane_is_created_whole_and_a_tmux_lane_is_refused() {
         |lane: &Value| json!({"op": "record-surface-lane", "step": "create", "lane": lane});
     let created = store.fleet_op_ok(&create(&lane));
     assert_eq!(created["pointer"], "/lanes/0");
-    assert_eq!(store.doc(&store.fleet_path())["lanes"], json!([lane]));
+    let mut stored = lane.clone();
+    stored["launch_priority"] = json!([{"cause": "unread"}]);
+    stored["launch_priority_at"] = json!(1_792_868_400);
+    assert_eq!(store.doc(&store.fleet_path())["lanes"], json!([stored]));
     let variant = |key: &str, value: Value| {
         let mut other = lane.clone();
         other["item"] = json!("KEN-4501");
