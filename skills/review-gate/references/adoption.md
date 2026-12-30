@@ -63,8 +63,8 @@ Before enabling automatic refresh, wire the consumer's CI through harness-ci's r
 
 ### Schedule and cancellation
 
-- The shipped caller, `refresh/kendex-refresh.yml` in the kendex release, requests update checks once a day.
-- Consumers take this schedule through `refresh/adopt-refresh.sh`. An existing workflow keeps its earlier schedule until adoption.
+- The shipped caller, `refresh/kendex-refresh.yml` in the kendex release, checks once a week as a backstop for a missed dispatch.
+- Consumers take this schedule through `refresh/adopt-refresh.sh`. A caller on the daily schedule keeps it until adoption.
 - GitHub can delay, drop or disable scheduled runs.
 - Every scheduled, dispatched and manual run takes the full refresh path.
 
@@ -74,7 +74,8 @@ The release job clears a refresh that has waited on its environment gate for ove
 
 - The shared workflow checks out the commit its own workflow file names. It installs the stable release tagged on that commit.
 - It renders the default catalog from `main` when the source has no declared `rev`.
-- Compatible package changes reach the consumer after merge at its next daily run, at the next release request, or at once through an on-demand `workflow_dispatch` start for that repository. Fleet-managed repositories can use `fleet repos kendex-refresh --repo NAME` for the on-demand start.
+- The central sender dispatches once each Pacific night to fleet consumers whose locks show an installed package with changes to its rendered files. A merge whose Linear issue has the `refresh-now` label can dispatch immediately through that merge. The night covers changes after the last recorded attempt.
+- A consumer can also pick up compatible changes on its own schedule or run its workflow on demand. Fleet-managed repositories can use `fleet repos kendex-refresh --repo NAME` for the on-demand start.
 - When main requires a newer CLI, the existing compatibility refusal selects the release catalog for a retry. The run prints `catalog-held min=X engine=Y` and explains the hold in its pull request or run summary.
 - A declared `rev` takes precedence. The existing lock record prevents an older catalog reading.
 - A retry that still refuses stops the refresh.

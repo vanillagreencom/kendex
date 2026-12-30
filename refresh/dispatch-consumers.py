@@ -1,4 +1,4 @@
-# Send the native main-push workflow's consumer refresh event.
+# Send consumer refresh requests for the uncovered catalog range on main.
 import http.client
 import io
 import json
@@ -15,6 +15,13 @@ from functools import cache
 
 caller = ".github/workflows/kendex-refresh.yml"
 workflow = ".github/workflows/consumer-dispatch.yml"
+catalog_dirs = ("agents", "commands", "hooks", "pi-extensions", "skills")
+# crates/core/src/source_read.rs owns this skill walk in rendered_item:
+# NOT_RENDERED applies at the skill root and TOOL_STATE at every depth.
+skill_root_exclusions = {"tests", "evals", "DEVELOPMENT.md"}
+skill_tree_exclusions = {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache"}
+# CACHE_TAG_SIGNATURE in the same walk identifies nested build output.
+cache_tag = b"Signature: 8a477f597d28d172789f06886806bc55"
 
 class ApiError(Exception):
     def __init__(self, code, output=b""):
@@ -70,140 +77,164 @@ def pages(endpoint, *, fleet=False):
     if not output.endswith(b"\n"):
         raise ApiError("incomplete-page")
 
+def git(*args, absent_ok=False):
+    try:
+        result = subprocess.run(["git", *args], capture_output=True, timeout=45)
+    except subprocess.TimeoutExpired:
+        raise ApiError("git-timeout") from None
+    if absent_ok and result.returncode == 1:
+        return None
+    if result.returncode:
+        raise ApiError("git-command-failed")
+    return result.stdout
+
 def includes(older, newer):
     if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (older, newer)):
-        raise ValueError("invalid-commit")
-    if older == newer:
-        return True
-    status = get(f"{source}/compare/{older}...{newer}")["status"]
-    if status not in ("ahead", "behind", "diverged"):
-        raise ValueError("invalid-comparison")
-    return status == "ahead"
+        raise ApiError("invalid-commit")
+    return git("merge-base", "--is-ancestor", older, newer, absent_ok=True) is not None
 
 def last_attempt():
-    rows, failure = collect(f"{source}/actions/artifacts?name={receipt_name}", "artifacts", fleet=False)
-    if failure:
-        raise ApiError(failure)
-    candidates = [
-        artifact for artifact in rows.values()
-        if artifact["workflow_run"]["repository_id"] == repo_id
-        and artifact["workflow_run"]["head_repository_id"] == repo_id
-        and artifact["workflow_run"]["head_branch"] == "main"
-    ]
-    if not candidates:
-        return None
-    latest = max(candidates, key=lambda artifact: (artifact["created_at"], artifact["id"]))
-    if latest["expired"] is not False:
-        raise ValueError("receipt-unavailable")
-    origin = latest["workflow_run"]
-    run_id = int(origin["id"])
-    run = get(f"{source}/actions/runs/{run_id}")
-    if (run["id"] != run_id or run["path"] != workflow or run["event"] != "push"
-            or run["head_branch"] != "main" or run["head_sha"] != origin["head_sha"]
-            or run["repository"]["id"] != repo_id or run["head_repository"]["id"] != repo_id):
-        raise ValueError("receipt-origin")
-    # Upload is the final business step. It can be visible while
-    # GitHub still marks the producer as running.
-    artifact_id = int(latest["id"])
-    archive = gh(f"{source}/actions/artifacts/{artifact_id}/zip")
-    with zipfile.ZipFile(io.BytesIO(archive)) as saved:
-        entry = saved.getinfo("receipt.json")
-        if entry.file_size > 1024:
-            raise ValueError("receipt-size")
-        receipt = json.loads(saved.read(entry))
-    attempt = int(receipt["attempt"])
-    if receipt["run"] != run_id or attempt < 1 or receipt["trigger"] != run["head_sha"]:
-        raise ValueError("receipt-identity")
-    producer = get(f"{source}/actions/runs/{run_id}/attempts/{attempt}")
-    if (producer["id"] != run_id or producer["run_attempt"] != attempt
-            or not producer["run_started_at"] <= latest["created_at"]):
-        raise ValueError("receipt-attempt")
-    attempted = receipt["attempted"]
-    if not isinstance(attempted, str):
-        raise ValueError("receipt-attempted")
-    return attempted
+    stage = "listing"
+    try:
+        rows, failure = collect(f"{source}/actions/artifacts?name={receipt_name}", "artifacts", fleet=False)
+        if failure:
+            raise ApiError(failure)
+        candidates = [
+            artifact for artifact in rows.values()
+            if artifact["workflow_run"]["repository_id"] == repo_id
+            and artifact["workflow_run"]["head_repository_id"] == repo_id
+            and artifact["workflow_run"]["head_branch"] == "main"
+        ]
+        if not candidates:
+            return None
+        latest = max(candidates, key=lambda artifact: (artifact["created_at"], artifact["id"]))
+        if latest["expired"] is not False:
+            raise ApiError("expired")
 
-def package(path):
-    if not isinstance(path, str):
-        raise ValueError("comparison-path")
-    directory, *parts = path.split("/")
-    if directory in ("skills", "pi-extensions") and len(parts) >= 2:
-        return directory.removesuffix("s"), parts[0]
-    if directory in ("agents", "commands", "hooks") and len(parts) == 1:
-        extension = ".sh" if directory == "hooks" else ".md"
-        if parts[0].endswith(extension):
-            return directory.removesuffix("s"), parts[0].removesuffix(extension)
-    return None
+        stage = "origin"
+        origin = latest["workflow_run"]
+        run_id = int(origin["id"])
+        run = get(f"{source}/actions/runs/{run_id}")
+        if (run["id"] != run_id or run["path"] != workflow or run["event"] not in ("push", "schedule")
+                or run["head_branch"] != "main" or run["head_sha"] != origin["head_sha"]
+                or run["repository"]["id"] != repo_id or run["head_repository"]["id"] != repo_id):
+            raise ApiError("mismatch")
 
-def changed_packages(previous, snapshot):
-    if previous is None:
-        return None, "no-attempt-receipt"
+        stage = "archive"
+        artifact_id = int(latest["id"])
+        archive = gh(f"{source}/actions/artifacts/{artifact_id}/zip")
+        with zipfile.ZipFile(io.BytesIO(archive)) as saved:
+            entry = saved.getinfo("receipt.json")
+            if entry.file_size > 1024:
+                raise ApiError("oversized")
+            stage = "payload"
+            receipt = json.loads(saved.read(entry))
+        attempt = receipt["attempt"]
+        if receipt["run"] != run_id or type(attempt) is not int or attempt < 1 or receipt["trigger"] != run["head_sha"]:
+            raise ApiError("identity-mismatch")
+
+        stage = "attempt"
+        # The artifact can be visible before GitHub marks the producer complete.
+        producer = get(f"{source}/actions/runs/{run_id}/attempts/{attempt}")
+        if (producer["id"] != run_id or producer["run_attempt"] != attempt
+                or not producer["run_started_at"] <= latest["created_at"]):
+            raise ApiError("mismatch")
+
+        stage = "coverage"
+        attempted = receipt["attempted"]
+        # Legacy push receipts could cover a later main snapshot. A nightly
+        # receipt always covers the scheduled SHA itself.
+        if not isinstance(attempted, str) or (run["event"] == "schedule" and attempted != receipt["trigger"]):
+            raise ApiError("invalid-revision")
+        if not includes(receipt["trigger"], attempted):
+            raise ApiError("invalid-ancestry")
+        return attempted
+    except unreadable + (EOFError, RuntimeError, NotImplementedError, zlib.error) as error:
+        raise ApiError(f"{stage}-{failure_code(error)}") from None
+
+def coverage():
+    for read in (1, 2):
+        stage = ""
+        try:
+            previous = last_attempt()
+            if previous is None:
+                return None, False
+            stage = "coverage-"
+            if includes(trigger, previous):
+                return previous, True
+            if not includes(previous, trigger):
+                raise ApiError("diverged")
+            return previous, False
+        except ApiError as error:
+            # Codes are local constants. API response bodies can name private repositories.
+            print(f"consumer-dispatch: receipt=unreadable read={read} cause={stage}{error.code}")
+            if read == 2:
+                raise
+
+@cache
+def catalog_tree(ref):
+    files = {}
+    # Read complete local trees, independent of the Compare API's file limit.
+    for row in git("ls-tree", "-r", "-z", ref, "--", *catalog_dirs).split(b"\0")[:-1]:
+        meta, path = row.split(b"\t", 1)
+        mode, _, blob = meta.split()
+        if mode in (b"100644", b"100755"):
+            files[os.fsdecode(path)] = blob.decode("ascii")
+    return files
+
+def catalog_files(ref):
+    tree = catalog_tree(ref)
 
     @cache
-    def generated(ref):
-        paths = json.loads(contents(source, ".kendex-generated.json", ref))
-        if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
-            raise ValueError("generated-inventory")
-        return set(paths)
+    def tagged(directory):
+        marker = tree.get(f"{directory}/CACHEDIR.TAG")
+        return marker is not None and git("cat-file", "blob", marker).startswith(cache_tag)
 
     @cache
-    def pi_name(directory, ref):
-        name = json.loads(contents(source, f"pi-extensions/{directory}/package.json", ref))["name"]
+    def pi_name(marker):
+        name = json.loads(git("cat-file", "blob", marker))["name"]
         if not isinstance(name, str) or not name:
-            raise ValueError("pi-package-name")
+            raise ApiError("pi-package-name")
         return name
 
-    try:
-        comparison = get(f"{source}/compare/{previous}...{snapshot}")
-        files = comparison["files"]
-        # Compare returns at most 300 files for the entire range.
-        if comparison["status"] != "ahead" or not isinstance(files, list) or len(files) >= 300:
-            return None, "comparison-incomplete"
-        changed = set()
-        for row in files:
-            status, name = row["status"], row["filename"]
-            if status == "renamed":
-                paths = [(row["previous_filename"], previous), (name, snapshot)]
-            elif status == "removed":
-                paths = [(name, previous)]
-            elif status in ("added", "copied"):
-                paths = [(name, snapshot)]
-            elif status in ("modified", "changed"):
-                paths = [(name, previous), (name, snapshot)]
-            else:
-                return None, "comparison-incomplete"
-            for path, ref in paths:
-                if path == "kendex.toml":
-                    return None, "shared-input"
-                key = package(path)
-                if key is None:
-                    # D007's install record and kendex-generated renders
-                    # describe this checkout, not additional catalog inputs.
-                    if path in (".kendex-lock.json", ".kendex-generated.json") or path in generated(ref):
-                        continue
-                    return None, "shared-input"
-                changed.add(key)
-                if key[0] == "pi-extension":
-                    changed.add((key[0], pi_name(key[1], ref)))
-        return changed, None
-    except unreadable as error:
-        return None, f"comparison-{failure_code(error)}"
+    for path, blob in tree.items():
+        directory, package, *parts = path.split("/")
+        if directory == "skills":
+            if not parts or parts[0] in skill_root_exclusions or skill_tree_exclusions.intersection(parts):
+                continue
+            if f"skills/{package}/SKILL.md" not in tree:
+                continue
+            if any(tagged("/".join(("skills", package, *parts[:depth]))) for depth in range(1, len(parts))):
+                continue
+            yield path, (blob, ((directory.removesuffix("s"), package),))
+        elif directory == "pi-extensions":
+            marker = tree.get(f"pi-extensions/{package}/package.json")
+            if parts and marker is not None:
+                yield path, (blob, (("pi-extension", package), ("pi-extension", pi_name(marker))))
+        elif not parts:
+            extension = ".sh" if directory == "hooks" else ".md"
+            if package.endswith(extension):
+                yield path, (blob, ((directory.removesuffix("s"), package.removesuffix(extension)),))
+
+def changed_packages(previous, snapshot):
+    # With no coverage, the current rendered catalog is the first range.
+    # Compare both sides so deletions, moves and Pi package renames preserve
+    # the names consumers may still have in their locks.
+    old = dict(catalog_files(previous)) if previous is not None else {}
+    new = dict(catalog_files(snapshot))
+    changed = set()
+    for path in old.keys() | new.keys():
+        before, after = old.get(path), new.get(path)
+        if before != after:
+            for entry in (before, after):
+                if entry is not None:
+                    changed.update(entry[1])
+    return changed
 
 @cache
 def catalog_agent_names(snapshot):
-    try:
-        entries = json.loads(contents(source, "agents", snapshot))
-        # A directory listing reaches the Contents API's cap at 1,000 files.
-        if not isinstance(entries, list) or len(entries) >= 1000:
-            return None
-        names = set()
-        for entry in entries:
-            key = package(entry["path"])
-            if entry["type"] == "file" and key and key[0] == "agent":
-                names.add(key[1])
-        return names
-    except unreadable:
-        return None
+    return {path.removeprefix("agents/").removesuffix(".md") for path in catalog_tree(snapshot)
+            if path.startswith("agents/") and path.endswith(".md") and path.count("/") == 1}
 
 def lock_match(base, path, ref, changed, snapshot):
     lock = json.loads(contents(base, path, ref, fleet=True))
@@ -237,17 +268,17 @@ def lock_match(base, path, ref, changed, snapshot):
         # A lock rewrite can retain an old name under a new schema. A
         # nonmatching name needs a current catalog path to prove distinction.
         names = catalog_agent_names(snapshot)
-        if names is None:
-            return "lock-agent-catalog-unavailable"
         if not unmatched_agents <= names:
             return "lock-agent-identity-unrecognized"
     return fallback
 
-def refresh_reason(repo, changed, fallback, snapshot):
-    if changed is None:
-        return fallback
-    if not changed:
-        return None
+def lock_reason(base, path, ref, changed, snapshot):
+    try:
+        return lock_match(base, path, ref, changed, snapshot)
+    except unreadable + (AttributeError,) as error:
+        return f"lock-{failure_code(error)}"
+
+def refresh_reason(repo, changed, snapshot):
     base = "repos/" + repo["full_name"]
     branch = urllib.parse.quote(repo["default_branch"], safe="")
     lock_path = ".kendex-lock.json"
@@ -255,8 +286,8 @@ def refresh_reason(repo, changed, fallback, snapshot):
         ref = get(f"{base}/git/ref/heads/{branch}", fleet=True)["object"]["sha"]
         if not re.fullmatch(r"[0-9a-f]{40}", ref):
             return "lock-head-unreadable"
-        reason = lock_match(base, lock_path, ref, changed, snapshot)
-        if reason is not None:
+        reason = lock_reason(base, lock_path, ref, changed, snapshot)
+        if reason == "installed-package-changed":
             return reason
         # A root non-match alone cannot rule out nested project scopes. Use
         # one immutable branch snapshot for all lock and Git tree reads.
@@ -264,7 +295,7 @@ def refresh_reason(repo, changed, fallback, snapshot):
         if tree["truncated"] is not False or not isinstance(tree["tree"], list):
             return "lock-tree-incomplete"
         expected_locks = set()
-        checked_locks = set()
+        found_locks = set()
         for entry in tree["tree"]:
             path = entry["path"]
             directory, _, name = path.rpartition("/")
@@ -274,14 +305,16 @@ def refresh_reason(repo, changed, fallback, snapshot):
                 expected_locks.add(f"{directory}/{lock_path}")
             elif name == lock_path:
                 if entry["type"] != "blob" or entry["mode"] not in ("100644", "100755"):
-                    return "lock-tree-incomplete"
-                reason = lock_match(base, path, ref, changed, snapshot)
-                if reason is not None:
-                    return reason
-                checked_locks.add(path)
+                    reason = reason or "lock-tree-incomplete"
+                    continue
+                nested = lock_reason(base, path, ref, changed, snapshot)
+                if nested == "installed-package-changed":
+                    return nested
+                reason = reason or nested
+                found_locks.add(path)
         # A refresh can install into a project without publishing a lock-only
         # update. A pinned manifest still needs usable sibling lock evidence.
-        return None if expected_locks <= checked_locks else "lock-scope-missing"
+        return reason or ("no-installed-package-changed" if expected_locks <= found_locks else "lock-scope-missing")
     except unreadable + (AttributeError,) as error:
         return f"lock-{failure_code(error)}"
 
@@ -356,35 +389,20 @@ def gate_clear(target):
     except unreadable:
         return False
 
-def attempt(targets, failures, previous):
-    if not targets:
-        # A known Fleet with no eligible callers gets a red run. There was
-        # no POST to duplicate, so a later trigger can retry discovery.
-        failures["no-eligible-callers"] += 1
-        return 0, 0
-
-    # Snapshot after discovery and before the first POST. A merge
-    # during fan-out must still get its own chance to dispatch.
-    try:
-        snapshot = get(f"{source}/git/ref/heads/main")["object"]["sha"]
-        if not includes(trigger, snapshot):
-            raise ApiError("trigger-missing")
-    except unreadable as error:
-        failures[f"main-{failure_code(error)}"] += 1
-        return 0, 0
-    # A newer normal push still goes through its own timer.
-    if os.environ.get("DISPATCH_URGENT") == "true":
-        snapshot = trigger
-
-    changed, fallback = changed_packages(previous, snapshot)
+def attempt(targets, failures, changed, covered):
     attempted = accepted = 0
     for repo in targets:
         # The source run is public. Repository IDs identify private targets
         # without disclosing their names.
         label = repo["full_name"] if repo.get("private") is False else str(repo["id"])
-        reason = refresh_reason(repo, changed, fallback, snapshot)
-        if reason is None:
-            print(f"consumer-dispatch: consumer={label} outcome=skipped reason=no-installed-package-changed")
+        if covered:
+            reason = "already-covered"
+        elif not changed:
+            reason = "no-rendered-package-changed"
+        else:
+            reason = refresh_reason(repo, changed, trigger)
+        if reason != "installed-package-changed":
+            print(f"consumer-dispatch: consumer={label} outcome=skipped reason={reason}")
             continue
         attempted += 1
         clear = gate_clear(repo["full_name"])
@@ -401,22 +419,23 @@ def attempt(targets, failures, previous):
             accepted += 1
             outcome = "sent"
         print(f"consumer-dispatch: consumer={label} outcome={outcome} reason={reason} gate-clear={str(clear).lower()}")
+    return attempted, accepted
 
-    # The daily backstop retries missed deliveries. The attempt receipt
-    # keeps later matured triggers from resending to healthy recipients.
+def write_receipt(failures):
+    # Record the attempt even when a POST failed. The caller's backstop
+    # can retry that repository without another dispatch to the whole fleet.
     record = pathlib.Path(os.environ["RUNNER_TEMP"]) / "receipt.json"
     try:
         record.write_text(json.dumps(dict(
-            attempted=snapshot, trigger=trigger,
+            attempted=trigger, trigger=trigger,
             run=int(os.environ["GITHUB_RUN_ID"]), attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
         )))
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             output.write(f"receipt={record}\n")
     except (OSError, ValueError):
         failures["receipt-write"] += 1
-    return attempted, accepted
 
-def read_priority():
+def read_repair():
     key = os.environ.get("KENDEX_DISPATCH_LINEAR_READ_KEY")
     if not key:
         return False, "secret-missing"
@@ -428,39 +447,62 @@ def read_priority():
         ids = {scope[1]} if scope else set(re.findall(r"\bKEN-[0-9]+\b", subject))
         if len(ids) != 1:
             return False, "subject-issue-missing" if not ids else "subject-issue-ambiguous"
-        payload = dict(query="query($id: String!) { issue(id: $id) { priority } }",
+        payload = dict(query="query($id: String!) { issue(id: $id) { "
+                             "labels(first: 100) { nodes { name } pageInfo { hasNextPage } } } }",
                        variables={"id": ids.pop()})
         request = urllib.request.Request("https://api.linear.app/graphql", json.dumps(payload).encode(),
                                          {"Authorization": key, "Content-Type": "application/json"})
         with urllib.request.urlopen(request, timeout=10) as reply:
             result = json.load(reply)
-        priority = result["data"]["issue"]["priority"]
-        if result.get("errors") or type(priority) is not int or not 0 <= priority <= 4:
+        labels = result["data"]["issue"]["labels"]
+        names = labels["nodes"]
+        if (result.get("errors") or labels["pageInfo"]["hasNextPage"] is not False
+                or not isinstance(names, list) or not all(isinstance(node["name"], str) for node in names)):
             return False, "linear-response-unreadable"
-        return priority == 1, "linear-urgent" if priority == 1 else "linear-not-urgent"
+        marked = any(node["name"] == "refresh-now" for node in names)
+        return marked, "linear-refresh-now" if marked else "linear-unmarked"
     except (AttributeError, KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
         return False, "linear-response-unreadable"
 
-def priority_route():
-    urgent, reason = read_priority()
+def repair_route():
+    marked, reason = read_repair()
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-        output.write(f"urgent={str(urgent).lower()}\n")
-    print(f"consumer-dispatch: arrival={'immediate' if urgent else 'normal-wait'} reason={reason}")
+        output.write(f"marked={str(marked).lower()}\n")
+    print(f"consumer-dispatch: arrival={'immediate' if marked else 'nightly'} reason={reason}")
 
 def send():
     try:
-        previous = last_attempt()
-        if previous is not None and includes(trigger, previous):
-            print("consumer-dispatch: outcome=covered")
-            return 0
-    except unreadable + (EOFError, RuntimeError, zlib.error):
-        # Preserve the throttle during a receipt outage. The daily
-        # backstop handles any event this sender cannot decide to send.
-        print("::error::consumer-dispatch: receipt=unreadable")
+        if git("rev-parse", "HEAD").decode().strip() != trigger:
+            raise ApiError("wrong-checkout")
+        # checkout's all-history refspec fetches refs/heads/* into refs/remotes/origin/*.
+        main = git("rev-parse", "--verify", "refs/remotes/origin/main").decode().strip()
+        if not includes(trigger, main):
+            raise ApiError("trigger-missing")
+    except unreadable as error:
+        print(f"::error::consumer-dispatch: main=unreadable cause={failure_code(error)}")
         return 1
+
+    try:
+        previous, covered = coverage()
+    except ApiError:
+        return 1
+    if covered and os.environ["GITHUB_EVENT_NAME"] == "push":
+        print("consumer-dispatch: outcome=covered")
+        return 0
+    try:
+        changed = set() if covered else changed_packages(previous, trigger)
+    except unreadable as error:
+        print(f"::error::consumer-dispatch: catalog=unreadable cause={failure_code(error)}")
+        return 1
+
     failures = Counter()
     repos, targets = destinations(failures)
-    attempted, accepted = attempt(targets, failures, previous)
+    attempted, accepted = attempt(targets, failures, changed, covered)
+    if not targets:
+        failures["no-eligible-callers"] += 1
+    elif not covered or previous == trigger:
+        # Renew a same-SHA nightly baseline so quiet weeks keep their coverage.
+        write_receipt(failures)
     causes = ",".join(f"{code}:{count}" for code, count in sorted(failures.items()))
     print(f"consumer-dispatch: installation={repos} eligible={len(targets)} "
           f"attempted={attempted} accepted={accepted} failures={causes or 'none'}")
@@ -469,8 +511,8 @@ def send():
 
 if __name__ == "__main__":
     import sys
-    if sys.argv[1:] == ["--priority"]:
-        priority_route()
+    if sys.argv[1:] == ["--repair"]:
+        repair_route()
     else:
         source = "repos/" + os.environ["GITHUB_REPOSITORY"]
         trigger = os.environ["GITHUB_SHA"]

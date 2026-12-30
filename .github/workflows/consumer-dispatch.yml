@@ -3,26 +3,23 @@ name: Dispatch consumer refresh
 on:
   push:
     branches: [main]
-    paths:
-      - 'skills/**'
-      - 'agents/**'
-      - 'hooks/**'
-      - 'commands/**'
-      - 'pi-extensions/**'
-      - 'kendex.toml'
+  schedule:
+    # https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule
+    - cron: "23 22 * * *"
+      timezone: "America/Los_Angeles"
 
 permissions: {}
 
 jobs:
-  priority:
-    if: github.repository == 'vanillagreencom/kendex'
+  repair:
+    if: ${{ github.repository == 'vanillagreencom/kendex' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.run_attempt == 1 }}
     environment: kendex
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
     outputs:
-      urgent: ${{ steps.linear.outputs.urgent }}
+      marked: ${{ steps.linear.outputs.marked }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,33 +27,22 @@ jobs:
           persist-credentials: false
           sparse-checkout: /refresh/dispatch-consumers.py
           sparse-checkout-cone-mode: false
-      - name: Read the merged issue priority
+      - name: Read the merged issue labels
         id: linear
         env:
           KENDEX_DISPATCH_LINEAR_READ_KEY: ${{ secrets.KENDEX_DISPATCH_LINEAR_READ_KEY }}
-        run: python3 refresh/dispatch-consumers.py --priority
-
-  wait:
-    needs: priority
-    if: ${{ !cancelled() && github.repository == 'vanillagreencom/kendex' && (needs.priority.result != 'success' || needs.priority.outputs.urgent != 'true') }}
-    # Before enabling this workflow, provision this secretless, main-only
-    # environment with a wait timer. KEN-5283 records its duration. Each
-    # qualifying push waits independently, so later pushes cannot extend
-    # the first unsent window. The wait uses no runner minutes.
-    environment: consumer-dispatch-wait
-    runs-on: ubuntu-latest
-    steps:
-      - run: ':'
+        run: python3 refresh/dispatch-consumers.py --repair
 
   send:
-    needs: [priority, wait]
-    if: ${{ !cancelled() && (needs.wait.result == 'success' || (needs.priority.result == 'success' && needs.priority.outputs.urgent == 'true')) }}
+    needs: repair
+    # Refuse reruns because a POST can succeed without a receipt.
+    # A push rerun could also read a label added after the merge.
+    if: ${{ !cancelled() && github.repository == 'vanillagreencom/kendex' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && (github.event_name == 'schedule' || (github.event_name == 'push' && needs.repair.result == 'success' && needs.repair.outputs.marked == 'true')) }}
     environment: kendex
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
-      # Admission order can differ from push order. Keep each matured request
-      # so a later arrival that is already covered cannot evict unsent work.
+      # Retain both scheduled and marked runs until each can read coverage.
       group: kendex-consumer-dispatch
       queue: max
       cancel-in-progress: false
@@ -68,8 +54,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Mint the fleet dispatch token
         id: fleet
@@ -81,12 +68,11 @@ jobs:
           permission-contents: write
           permission-actions: read
 
-      - name: Dispatch if this push is still uncovered
+      - name: Dispatch uncovered package changes
         id: dispatch
         env:
           GH_TOKEN: ${{ github.token }}
           FLEET_TOKEN: ${{ steps.fleet.outputs.token }}
-          DISPATCH_URGENT: ${{ needs.priority.result == 'success' && needs.priority.outputs.urgent == 'true' }}
         run: python3 refresh/dispatch-consumers.py
 
       - name: Publish the dispatch attempt receipt
