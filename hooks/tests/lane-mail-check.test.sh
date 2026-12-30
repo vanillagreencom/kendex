@@ -383,7 +383,7 @@ row_key() {
   lane key plain
   local hook_dir="$TMP_ROOT/observed/.claude/hooks"
   local install="$TMP_ROOT/observed/.claude/skills"
-  local log="$TMP_ROOT/key.log" arm
+  local log="$TMP_ROOT/key.log" arm ROW_HOME
   local -a ROW_ENV
   mkdir -p "$hook_dir" "$install/orch/scripts" "$install/agent-runtime/scripts/lib"
   cp -- "$HOOK" "$hook_dir/lane-mail-check.sh"
@@ -397,12 +397,18 @@ row_key() {
     /^agent_runtime_key\(\) \{/ { hits++; print "  printf \"key\\n\" >> \"$KEY_LOG\"" }
     END { if (hits != 1) exit 1 }
   ' "$KEY_LIB" > "$install/agent-runtime/scripts/lib/key.sh"
+  ROW_ENV=("KEY_LOG=$log")
   for arm in halt deliver; do
+    ROW_HOME="$TMP_ROOT/key-home-$arm"
+    mkdir -p "$ROW_HOME"
     : >"$log"
-    ROW_ENV=("KEY_LOG=$log")
     run "$hook_dir/lane-mail-$arm.sh" "$LANE" "$BUILT_CACHE"
     assert_eq "RC=$RC stderr=$(first_line) calls=$(cat "$log")" "RC=0 stderr=- calls=key" \
-      "$arm computes the cached runtime key once"
+      "$arm computes the full runtime key once on cold start"
+    : >"$log"
+    run "$hook_dir/lane-mail-$arm.sh" "$LANE" "$BUILT_CACHE"
+    assert_eq "RC=$RC stderr=$(first_line) calls=$(cat "$log")" "RC=0 stderr=- calls=" \
+      "$arm reuses the runtime key on the next start"
   done
 }
 
