@@ -1,4 +1,4 @@
-# Send refresh requests for urgent changes or missed consumer nights.
+# Send refresh requests for urgent repairs or missed consumer nights.
 import http.client
 import json
 import os
@@ -794,20 +794,27 @@ def attempt(targets, failures, push):
     return attempted, accepted
 
 @cache
-def read_priority(issue):
+def read_urgency(issue):
     key = os.environ.get("KENDEX_DISPATCH_LINEAR_READ_KEY")
     if not key:
         return True, "secret-missing"
     try:
-        payload = dict(query="query($id: String!) { issue(id: $id) { priority } }", variables={"id": issue})
+        payload = dict(query="query($id: String!) { issue(id: $id) { priority "
+                             "labels { nodes { name } pageInfo { hasNextPage } } } }", variables={"id": issue})
         request = urllib.request.Request("https://api.linear.app/graphql", json.dumps(payload).encode(),
                                          {"Authorization": key, "Content-Type": "application/json"})
         with urllib.request.urlopen(request, timeout=10) as reply:
             result = json.load(reply)
-        priority = result["data"]["issue"]["priority"]
-        if result.get("errors") or type(priority) is not int or not 0 <= priority <= 4:
+        answer = result["data"]["issue"]
+        priority, labels = answer["priority"], answer["labels"]
+        if (result.get("errors") or type(priority) is not int or not 0 <= priority <= 4
+                or not isinstance(labels["nodes"], list) or labels["pageInfo"]["hasNextPage"] is not False):
             return True, "linear-response-unreadable"
-        return priority == 1, "linear-urgent" if priority == 1 else "linear-routine"
+        # Urgent also marks work that only comes first in the queue. The bug
+        # label marks a repair, which alone is worth a consumer's extra run.
+        urgent = priority == 1
+        bug = "bug" in [label["name"].casefold() for label in labels["nodes"]]
+        return urgent and bug, f"linear-{'urgent' if urgent else 'routine'}-{'bug' if bug else 'other'}"
     except (AttributeError, KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
         return True, "linear-response-unreadable"
 
@@ -815,7 +822,7 @@ def classify(subject):
     issues = set(re.findall(r"\bKEN-[0-9]+\b", subject))
     if len(issues) != 1:
         return True, "subject-issue-ambiguous" if issues else "subject-issue-missing"
-    return read_priority(issues.pop())
+    return read_urgency(issues.pop())
 
 def immediate_changes(before, after, changed):
     # A push can contain several first-parent merges. Classify each one's

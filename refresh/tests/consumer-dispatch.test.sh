@@ -125,9 +125,12 @@ def lock(*items, version=11, bundles=None):
             entries[key] = dict(row, **item)
     return dict(version=version, installations=installations, entries=entries, bundles=bundles or {})
 
-def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=None, priorities=None, key="fictional",
-        inventory="full", post_faults=None, activity=None, starts=None, history=None, unread_tree=False, denied=False,
-        trees=None, script=sender):
+def labeled(*names, more=False):
+    return dict(nodes=[dict(name=name) for name in names], pageInfo=dict(hasNextPage=more))
+
+def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=None, priorities=None,
+        labels=labeled("bug"), errors=None, key="fictional", inventory="full", post_faults=None, activity=None,
+        starts=None, history=None, unread_tree=False, denied=False, trees=None, script=sender):
     git("checkout", "--detach", "-q", after)
     git("update-ref", "refs/remotes/origin/main", main or after)
     activity = activity or {}
@@ -148,12 +151,13 @@ def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=Non
         payload = json.loads(request.data)
         issue = payload["variables"]["id"]
         lookups.append(issue)
-        assert "priority" in payload["query"]
+        assert {"priority", "labels", "nodes", "name", "pageInfo", "hasNextPage"} <= set(re.findall(r"\w+", payload["query"]))
         priority = (priorities or {}).get(issue, 2)
         if priority == "failed":
             raise OSError("private-linear-error")
-        issue = None if priority == "missing" else dict(priority=priority)
-        return io.BytesIO(json.dumps(dict(data=dict(issue=issue))).encode())
+        issue = None if priority == "missing" else dict(priority=priority, labels=labels)
+        reply = dict(data=dict(issue=issue), **(dict(errors=errors) if errors else {}))
+        return io.BytesIO(json.dumps(reply).encode())
 
     def command(args, *, env=None, capture_output, timeout):
         nonlocal clock
@@ -364,7 +368,16 @@ def check_sender():
         return log, lookups, lines
 
     # A commit prepared before 08:43 still waits if this push first places it on main.
-    check(a, b, [], message="arrival=routine reason=linear-routine")
+    for priority, names, expected, arrival in (
+        (1, ("ci-infra", "Bug"), [private_repo], "immediate reason=linear-urgent-bug"),
+        (1, ("ci-infra",), [], "routine reason=linear-urgent-other"),
+        (1, (), [], "routine reason=linear-urgent-other"),
+        (2, ("ci-infra", "bug"), [], "routine reason=linear-routine-bug"),
+        (2, ("ci-infra",), [], "routine reason=linear-routine-other"),
+    ):
+        _, _, lines = check(a, b, expected, priorities={"KEN-1001": priority}, labels=labeled(*names))
+        assert f"consumer-dispatch: arrival={arrival}" in lines, (priority, names, lines)
+    ok("only an urgent bug sends at once")
     check(a, b, [private_repo], message="reason=urgent-package-behind", **urgent_skill)
     check(a, b, [private_repo], activity={private_repo: "in_progress"}, **urgent_skill)
     check(a, b, [private_repo], activity={private_repo: "recent-pr"}, **urgent_skill)
@@ -387,7 +400,18 @@ def check_sender():
         head = revision(a, {skill + "references/old.md": name}, "10T06", subject)
         _, lookups, _ = check(a, head, [private_repo], message="arrival=immediate reason=" + reason, **flags)
         assert lookups == requests, (name, lookups)
-    ok("unread priority sends at once")
+    # Each answer names a routine priority, so only the unread part can send.
+    for name, flags in (
+        ("labels missing", dict(labels=None)),
+        ("label nodes not a list", dict(labels=dict(labeled(), nodes={}))),
+        ("label without a name", dict(labels=labeled(None))),
+        ("label list cut short", dict(labels=labeled("ci-infra", more=True))),
+        ("label list end unknown", dict(labels=labeled("ci-infra", more=None))),
+        ("errors beside data", dict(errors=[dict(message="private-linear-error")])),
+    ):
+        _, _, lines = check(a, b, [private_repo], **flags)
+        assert "consumer-dispatch: arrival=immediate reason=linear-response-unreadable" in lines, (name, lines)
+    ok("unread priority or labels send at once")
     check(a, b, [private_repo], status=1, pushed_at=None, message="night=unreadable", **urgent_skill)
     check(a, b, [private_repo], status=1, history="unreadable", message="night=unreadable", **urgent_skill)
     ok("unread night cutoff fails the run and still sends an urgent change")
@@ -567,14 +591,17 @@ def check_sender():
     assert all(any(f"consumer={label} start=unconfirmed" in line for line in lines) for label in (private, public))
     ok("urgent start confirmation")
 
-    # Prove the same fixture detects a dispatcher that treats routine issues as urgent.
+    # Prove the same fixture detects a dispatcher that treats routine issues
+    # or urgent work without the bug label as an urgent repair.
     with tempfile.TemporaryDirectory() as temp:
         mutant = Path(temp) / sender.name
         original = sender.read_text()
-        old = 'return priority == 1, "linear-urgent"'
+        old = "return urgent and bug, "
         assert original.count(old) == 1
-        mutant.write_text(original.replace(old, 'return True, "linear-urgent"'))
+        mutant.write_text(original.replace(old, "return True, "))
         check(a, b, [private_repo], script=mutant)
+        mutant.write_text(original.replace(old, "return urgent, "))
+        check(a, b, [private_repo], labels=labeled("ci-infra"), script=mutant, **urgent_skill)
         old = 'job["name"] != "refresh / refresh" or '
         assert original.count(old) == 1
         mutant.write_text(original.replace(old, ""))

@@ -39,6 +39,8 @@ An organization setup request, one that names a host, account, repository or per
 
 `issues create` checks neither line, apart from its review-born priority-2 `Symptom:` refusal. The author applies this rule.
 
+An Urgent repair of a fault carries the label `bug`, because only then does it reach the repositories that install our packages at once.
+
 ### Project taxonomy
 
 Require one agent and one surface label. Surface means where a person meets the work. Agent names are declared by LINEAR_AGENT_LABELS in kendex.settings.toml. Labels outside these categories are not assigned.
