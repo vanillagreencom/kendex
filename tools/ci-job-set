@@ -1845,7 +1845,7 @@ linear_controls_needed() {
       n = split(ENVIRON["PATHS"], paths, "\n")
       for (i = 1; i <= n; i++) {
         changed[paths[i]] = 1
-        if (paths[i] ~ /^skills\/linear\/tests\/controls\/[^/]+\.control\.sh$/) needed = 1
+        if (paths[i] ~ /^skills\/linear\/tests\/controls\/[^\/]+\.control\.sh$/) needed = 1
       }
     }
     FNR == 1 { if (NR > 1 && !mutations) unread = 1; mutations = 0 }
