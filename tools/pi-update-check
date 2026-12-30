@@ -140,7 +140,7 @@ fi
 [[ ${GITHUB_ACTIONS:-} == true ]] || refuse create outside-actions
 run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
-body="> **Story:** Pi is a coding assistant, a program that helps a person write code and runs in a terminal, the window for typed commands. We publish add-ons for Pi, small programs that give it more features, such as a task list and web search. Pi now has a newer version than the last one we checked, and people can already install it. A new version can change something that an add-on uses, and a person could then see an error or find that a feature no longer works. We do not know yet whether this version does that. After this check, a person who uses the new version has add-ons that we checked with it, and each problem we found is fixed or has its own work item.
+body="> **Story:** Pi is a coding assistant, a program that helps a person write code and runs in a terminal, the window for typed commands. We publish add-ons for Pi, small programs that give it more features, such as a task list and web search. Pi now has a newer version than the last one we checked, and people can already install it. A new version can change something that an add-on uses, and a person could then see an error or find that a feature no longer works. We do not know yet whether this version does that. After this check, a person can read which version of Pi we last checked the add-ons with, and each problem we found is fixed or has its own work item.
 
 > **Why this matters:** If nobody does this check, we cannot tell people whether the add-ons work with the new version. If one of them does not, a person finds out in the middle of their work, and the fix starts only after they report it.
 
