@@ -60,6 +60,10 @@ An overseer's question to the owner is one owner ask through the mailbox skill's
 
    Leave out `--issue` and `--do` for an ask about no tracker item. A recommended option that is irreversible, spends, makes a commitment, acts as the owner or releases is a reserved ask, below.
 
+Add `--pictures FILE` to a decision or task when the owner needs pictures to answer. Write FILE as a JSON array with one `{"path":"tmp/progress-reports/preview.png","caption":"First preview"}` object per picture, in display order. Use the progress-report directory from the notice attachment rule. The ask accepts up to 10 PNG, JPG, GIF or WebP files of up to 10 MB each. Send draft approvals without `--pictures`.
+
+Slack posts the pictures as one group in the question's thread. The Linear issue shows them inline above the choices. Keep the files available until both have posted. When one cannot be read, the question shows that file as unavailable. A home Slack relay cannot read files on an SSH origin. For a manual copy, provide the picture list from the home checkout and keep the original `--source-ref`.
+
 ### Item asks
 
 `--issue [ITEM]` names the work that spawned the ask. Repeat `--blocks [ITEM]` for other waiting issues. An enabled [Linear projection](settings.md#talking-to-you) assigns the owner a separate ask issue and makes it block those issues. When a question concerns only one part of an item, move that part to its own item first and name that item with `--issue`, so the rest can start. Use a separate item, not a child ([Containers](skill-rules.md#containers)). The open ask itself blocks the items it names, so removing the tracker link frees nothing: to move an open question, send it again with `--replaces [ASK_ID]` and the new item. For an independent obligation, use `--source-ref` to record where it arose.

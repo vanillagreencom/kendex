@@ -87,6 +87,14 @@ PY
     assert_jq "a retry repairs the missing relation and attaches the late thread" "$(adapter project <<<"$request")" '
       (.relations | length) == 2 and .conversation.url == "https://slack.example.test/late"'
     assert_eq "the existing issue was never uploaded or created again" "$(fixture picture-trace)" "$before"
+    request=$(ask "secret-question" 'Should we disclose xoxb-example12345?' |
+        jq -c --argjson pictured "$request" '.pictures = $pictured.pictures')
+    if adapter project <<<"$request" >secret-binding 2>secret-error; then
+        echo "a question with a secret value was projected" >&2
+        exit 1
+    fi
+    assert_contains "the secret refusal names the check" "$(<secret-error)" "cause=secret-value"
+    assert_eq "the secret question creates no issue and attempts no upload" "$(fixture picture-trace)" "$before"
 }
 
 if [[ ${1:-} == --pictures ]]; then

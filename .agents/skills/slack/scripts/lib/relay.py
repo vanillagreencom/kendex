@@ -119,6 +119,7 @@ import json
 import os
 import queue
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -131,7 +132,7 @@ from typing import Callable, Dict, Iterable, List, NoReturn, Optional, Set, Tupl
 
 from api import MARKDOWN_LIMIT, RETRIES, Slack, markdown_checked
 from mailbox import (
-    CommandSetupError, EventMembers, EventView, LANE_MAIL_TIMEOUT_SECONDS, MAILBOX_READ_FILES,
+    CommandSetupError, EventMembers, EventView, LANE_MAIL_TIMEOUT_SECONDS, MAILBOX_READ_FILES, MAILBOX_SCRIPTS,
     LaneMail, ScratchKeys, run_bounded,
 )
 from markup import Verbatim, continuations, escape, outbound, plain
@@ -897,7 +898,8 @@ class RootRelay:
                 self.journal.append(t="hold", at=format_at(touched))
             events = self.mail.event_view()
             routes = (routed for routed in self.routes(events)
-                      if routed[1] in ("reply", "confirm", "presentation", "presentation-skipped", "owner-followup", "resolution"))
+                      if routed[1] in ("reply", "confirm", "presentation", "presentation-skipped", "owner-followup", "resolution")
+                      or routed[1] == "pictures" and routed[0]["kind"] == "notice")
             with self.route_snapshot(events, routes) as replay:
                 self.post_events(replay())
         else:
@@ -1462,6 +1464,7 @@ class RootRelay:
         """Each envelope not yet carried and what it takes: `ask`, `notice`, `reply`,
         `answer`, `resolution`, `seen` for an ask or notice the Jarvis session read on resume,
         `confirm` for a recorded presentation thread,
+        `pictures` for a landed question whose group is still owed,
         `presentation-skipped` for a presentation closed before posting,
         `overdue` for a posted reserved ask open past its deadline, or `skip`
         for another that never posts; answers carry their ask's record, and a
@@ -1498,6 +1501,12 @@ class RootRelay:
             presenting = envelope.get("kind") == "notice" and "route" in presentation
             thread = state.threads.get(state.by_envelope.get(env_id, ""))
             post = thread.presentations.get(env_id, thread) if thread is not None else None
+            pictures = presentation.get("question", {}).get("pictures") if presenting else envelope.get("pictures")
+            if (pictures and envelope.get("box") == "to-overseer" and envelope.get("to") == "owner"
+                    and (presenting or envelope["kind"] == "ask") and thread is not None and not thread.missing
+                    and env_id + ":pictures" not in state.carried and env_id not in closed
+                    and at_epoch(str(envelope["at"])) >= horizon):
+                yield events.with_body(envelope), "pictures", {}
             legacy_ask = (envelope.get("kind") == "ask" and not presentation
                           and thread is not None and thread.kind == "ask" and env_id not in closed)
             if (thread is not None and not thread.missing
@@ -1668,16 +1677,23 @@ class RootRelay:
     ) -> None:
         """Posts what `routes` gives each envelope; `landed`, when given,
         collects the ids of the asks whose post landed."""
+        pictures = []
         for envelope, route, record in routed:
             if route == "ask":
                 if self.post_ask(envelope) and landed is not None:
                     landed.append(str(envelope["id"]))
+                if envelope.get("pictures"):
+                    pictures.append(envelope)
             elif route == "overdue":
                 self.post_overdue(envelope)
             elif route == "confirm":
                 self.confirm_presentation(envelope)
             elif route == "presentation":
                 self.post_presentation(envelope, record)
+                if envelope["presentation"]["question"].get("pictures"):
+                    pictures.append(envelope)
+            elif route == "pictures":
+                pictures.append(envelope)
             elif route == "presentation-skipped":
                 self._out(envelope, "presentation", "refused", reason=PRESENTATION_CLOSED_BEFORE_POST)
             elif route == "owner-followup":
@@ -1696,6 +1712,8 @@ class RootRelay:
                 self.skipped.add(str(envelope["id"]))
             else:
                 raise AssertionError(f"route={route}")
+        for envelope in pictures:
+            self.post_question_pictures(envelope)
 
     def _out(self, envelope: Dict, kind: str, state: str, **fields: object) -> None:
         """One `out` line. Each carries the envelope's `at`, the age
@@ -1703,6 +1721,80 @@ class RootRelay:
         self.journal.append(
             t="out", channel=self.channel, id=str(envelope["id"]), kind=kind, state=state, at=str(envelope["at"]), **fields
         )
+
+    def post_question_pictures(self, envelope: Dict) -> None:
+        env_id = str(envelope["id"])
+        group = dict(envelope, id=env_id + ":pictures")
+        thread = self.state.post_thread(env_id)
+        if not thread or group["id"] in self.state.carried:
+            return
+        route = (envelope.get("presentation") or {}).get("route") if envelope["kind"] == "notice" else None
+        question = self.presentation_question(envelope) if route else envelope
+        self.post_picture_group(group, question, thread, route)
+
+    def post_picture_group(self, group: Dict, question: Dict, thread: str, route: Optional[Dict]) -> None:
+        kind = "ask-pictures"
+        try:
+            pieces = self.ask_pieces(question, self.ask_header(question))
+            body, _ = outbound(self.path, pieces)
+            secret_check(body.encode(), f"id={group['id']}")
+        except Refusal as err:
+            self._out(group, kind, "refused", reason=err.key)
+            print_refusal(err)
+            return
+
+        def clean(data):
+            try:
+                secret_check(data, f"id={group['id']}")
+                return True
+            except Refusal:
+                return False
+
+        try:
+            support = runpy.run_path(str(MAILBOX_SCRIPTS / "lib/owner-ask-pictures.py"))
+            pictures = support["manifest"](question["pictures"])
+        except (OSError, ValueError):
+            self._out(group, kind, "refused", reason="picture-list")
+            return
+        files, labels, comments = [], [], []
+        for index, picture in enumerate(pictures, 1):
+            allowed = self.picture_is_local(picture["path"], route)
+            name, caption, data = support["outbound_picture"](picture, index, clean, allowed)
+            labels.append(name)
+            if data is None:
+                comments.append(f"{name} is unavailable.")
+            else:
+                files.append((name, data))
+                comments.append(f"{name} ({caption})" if caption else name)
+        self._out(group, kind, "inflight", thread=thread)
+        try:
+            if files:
+                _, comment, _ = self.outbound_body(group, kind, "\n".join(comments), attach="pictures")
+                ids = self.api.upload_files(files, self.channel, comment, thread)
+                self._out(group, kind, "resolved", thread=thread, files=ids)
+                return
+            _, comment, body_arg = self.outbound_body(group, kind, "\n".join(comments))
+            self.post_message(thread_ts=thread, **{body_arg: comment})
+            self._out(group, kind, "resolved", thread=thread)
+        except Refusal as err:
+            print_refusal(err)
+            # A failed completion may already have shared the group. The
+            # synced intent keeps it from being shared again after restart.
+            if err.key == "slack-response-lost" or err.value.startswith("files.completeUploadExternal "):
+                return
+            fallback = dict(group, id=group["id"] + ":unavailable")
+            self._send(fallback, kind, "\n".join(f"{name} is unavailable." for name in labels), thread)
+
+    def picture_is_local(self, path: str, route: Optional[Dict]) -> bool:
+        if route is not None and route.get("destination") != "local":
+            return False
+        root = Path(route["root"]) if route else self.path
+        try:
+            checked = run_bounded([str(MAILBOX_SCRIPTS / "lane-mail"), "attach-check", "--attach", path],
+                                  root, LANE_MAIL_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return checked.returncode == 0 and checked.stdout == f"lane-mail: attach={path}\n"
 
     def post_refused(self, err: Refusal, envelope: Dict, kind: str, *, read: bool = False) -> None:
         """A failure preparing or sending one post: a lost write response is
@@ -1896,11 +1988,13 @@ class RootRelay:
             thread = self.state.threads.get(root)
             if root != ts:
                 if thread is None or envelope["id"] not in thread.presentations:
+                    self.retain_picture_history(envelope, presentation.get("question", {}))
                     state = "resolved" if closes_ask(events, envelope["id"]) else "open"
                     self._out(envelope, "notice", state, thread=root, message_ts=ts)
                 continue
             if thread is None or thread.kind == "parent":
                 env_id = envelope["id"]
+                self.retain_picture_history(envelope, presentation.get("question", {}) if delegated else envelope)
                 reminder = overdue_id(env_id)
                 closed = closes_ask(events, env_id)
                 if (envelope.get("reserved") is True and not closed
@@ -1911,6 +2005,13 @@ class RootRelay:
                 # Link publication still requires a Slack permalink read.
                 kind = "presentation" if delegated else "ask"
                 self.bind_presentation(envelope, {"ts": ts}, kind, closed=closed)
+
+    def retain_picture_history(self, envelope: Dict, question: Dict) -> None:
+        # A mailbox thread receipt can outlive the Slack journal. It proves
+        # the question posted, but cannot establish that its files did not.
+        group = dict(envelope, id=str(envelope["id"]) + ":pictures")
+        if question.get("pictures") and group["id"] not in self.state.carried:
+            self._out(group, "ask-pictures", "refused", reason="picture-history-unavailable")
 
     def bind_presentation(self, envelope: Dict, message: Dict, kind: str, retained: bool = True,
                           *, closed: bool = False) -> None:

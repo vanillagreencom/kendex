@@ -43,6 +43,7 @@ def owner_ask_text($bound):
                 (if $text == $question or ($text | split("\n")[0] | sub("\\r\\z"; "")) == $question
                  then $text else $question + "\n\n" + $text end) + "\n\nCompletion evidence: " + .evidence
               else $text end),
+             (.picture_markdown // [])[],
              ((.options // []) | map(ask_present) | select(length > 0) | "Options\n\n" + (map("- " + .) | join("\n"))),
              ($recommend | strings | "Recommendation: " + .),
              ($deadline_text | strings)

@@ -4267,6 +4267,31 @@ fi
             stream.write(json.dumps(projection) + "\n")
         return url
 
+    def test_remote_pictures_do_not_read_the_home_hosts_same_paths(self):
+        origin, _ = self.remote_origin("remote-picture-source")
+        runtime = "orch-runtime-" + self.orch_runtime_key()
+        remote_bin = Path(self.env["REMOTE_CACHE"]) / "bin"
+        remote_bin.mkdir(parents=True)
+        (remote_bin / runtime).symlink_to(Path(self.env["AGENT_RUNTIME_CACHE"]) / "bin" / runtime)
+        manifest, pictures = self.owner_pictures(origin)
+        relay, control, channel = self.slack_fixture()
+        ask = self.mail(origin, "ask", "Which remote preview should ship?", "--to", "owner",
+                        "--options", "yes,no", "--reserved", "--pictures", manifest)
+        result, receipt = self.run_cli("present", None, None, "--destination", "ssh:fixture",
+                                       "--root", origin, "--id", ask)
+        self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
+        notice, = self.box(self.home, "to-overseer")
+        self.assertEqual(notice["presentation"]["question"]["pictures"], pictures)
+        relay("listen", "--once")
+        relay("listen", "--once")
+        messages = control("state")["messages"][channel]
+        post, = [message for message in messages if "Which remote preview" in message["text"]]
+        unavailable, = [message for message in messages if message.get("thread_ts") == post["ts"]]
+        for picture in pictures:
+            self.assertIn(Path(picture["path"]).name, unavailable["text"])
+        self.assertFalse(any(message.get("files") for message in messages))
+        self.assertEqual(control("state")["uploads"], {})
+
     def test_stopped_session_retains_delegated_ask_and_thread(self):
         origin = make_project(self.root / "origin")
         self.register(self.registry, self.home, origin)
@@ -4676,8 +4701,10 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         project()
         original_issue = origin_asks()[original]["projection"]["binding"]["issue_id"]
         replacement_text = "Choose the revised setting?"
+        manifest, pictures = self.owner_pictures(origin)
         successor = self.mail(origin, "ask", replacement_text, "--to", "owner",
-                              "--options", "yes,no", "--recommend", "yes", "--effect", "none", "--replaces", original)
+                              "--options", "yes,no", "--recommend", "yes", "--effect", "none", "--replaces", original,
+                              "--pictures", manifest)
         home_mail = self.box(self.home, "to-overseer")
         result, receipt = present(successor, "--reserved")
         self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
@@ -4704,6 +4731,7 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         publication = json.loads((tracker_state / ("projection-" + successor_issue)).read_text())
         self.assertTrue(publication["reserved"])
         self.assertNotIn("recommend", publication)
+        self.assertEqual(publication["pictures"], pictures)
         predecessor = projected[original]["projection"]["binding"]
         self.assertEqual((predecessor["issue_id"], predecessor["completed"]), (original_issue, True))
         close, = [row for row in self.box(origin, "to-lane") if row["kind"] == "resolution"]
@@ -4715,6 +4743,9 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         relay("listen", "--once", expected=1)
         successor_post, = [message for message in control("state")["messages"][channel] if replacement_text in message["text"]]
         self.assertEqual(successor_post.get("thread_ts"), initial["ts"])
+        group, = [message for message in control("state")["messages"][channel] if message.get("files")]
+        self.assertEqual(group["thread_ts"], initial["ts"])
+        self.assertEqual([file["title"] for file in group["files"]], ["first.png", "second.png"])
 
         retained_cases = (
             ("reserved first claim", ("--reserved",), (), True),

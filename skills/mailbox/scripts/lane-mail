@@ -585,6 +585,11 @@ Options:
   --effect WORD ask --to owner only: what the recommended option does
   --wait N      ask --to owner only: minutes until the ask's deadline
   --draft PATH  ask --to owner only: the message the owner approves
+  --pictures FILE
+                ask --to owner only. FILE holds a JSON array of objects
+                with path and caption strings, in display order. Use up to
+                10 png, jpg, gif or webp files of up to 10 MB each from the
+                progress-report directory. Cannot be used with --draft.
   --reserved    ask --to owner only: a decision no deadline closes
   --replaces MSGID
                 ask --to owner only: an open owner ask this ask replaces
@@ -766,6 +771,7 @@ option-conflict, missing-value, option-required, item-invalid, after-invalid, bo
 seconds-invalid, minutes-invalid, to-invalid, ref-invalid, ref-unknown, progress-needs-ref, top-level-needs-ref,
 recommend-invalid, recommend-missing, recommend-required, effect-required, ask-reserved-effect, draft-field,
 draft-medium, attach-outside, attach-repeated,
+picture-list, picture-count, picture-unreadable, picture-format, picture-size,
 ask-unknown, ask-reserved, answer-present, resolved-already, delivery-repeated, owner-notice-repeated,
 open-invalid, source-invalid, forwarded-invalid, sender-invalid, purpose-invalid, memory-too-long,
 owner-action-missing,
@@ -910,6 +916,11 @@ terminal='"${LM_READER_TERMINAL:-none}" ;;
     lock-deadline-invalid) text='--lock-deadline-ns takes a nonnegative monotonic timestamp in nanoseconds.' ;;
     attach-outside) text='An attachment is a regular file, not itself a symlink, whose directory resolves physically to the progress-report directory, and it is recorded at that physical path. The report writer alone sets it; a path anywhere else is refused so nothing outside that directory can be carried to the owner.' ;;
     attach-repeated) text='A notice carries one attachment. Send each additional file in a separate notice.' ;;
+    picture-list) text='Use a JSON array of objects with path and caption strings.' ;;
+    picture-count) text='Use up to 10 pictures.' ;;
+    picture-unreadable) text='The picture could not be read.' ;;
+    picture-format) text='Use a png, jpg, gif or webp picture.' ;;
+    picture-size) text='Use a picture of up to 10 MB.' ;;
     ask-reserved) text='The ask is an owner-reserved decision: no default stands for it at its deadline. Record the owner'"'"'s answer with send --re, then close it with resolve, or record and close together with resolve --text.' ;;
     answer-present) text='An owner reply already stands. The automatic deadline left the ask open so its asker can judge the reply.' ;;
     ask-unknown) text='No eligible ask in the mailbox carries that id. An overseer send --re answers an owner ask; resolve closes any ask the overseer sent; reserve keeps an owner ask open. A lane reply names an ask that lane sent.' ;;
@@ -1015,6 +1026,8 @@ PRESENTER=""
 THREAD_URL=""
 OWNER_DELIVERED=0
 DRAFT=""
+PICTURES=""
+PICTURE_RECORD=/dev/null
 RESERVED=0
 DRAFT_RECORD=/dev/null
 THREAD_TS=""
@@ -1105,6 +1118,10 @@ while [ "$#" -gt 0 ]; do
     --effect) need_val "$@"; EFFECT="$2"; shift 2 ;;
     --wait) need_val "$@"; WAIT="$2"; WAIT_GIVEN=1; shift 2 ;;
     --draft) need_val "$@"; DRAFT="$2"; shift 2 ;;
+    --pictures)
+      need_val "$@"
+      [ -z "$PICTURES" ] || refuse option-conflict --pictures
+      PICTURES="$2"; shift 2 ;;
     --reserved) RESERVED=1; shift ;;
     --due) DUE=1; shift ;;
     --unanswered) UNANSWERED=1; shift ;;
@@ -1247,6 +1264,9 @@ for given in $OPTS_GIVEN; do
       [ "$VERB:$ITEM:$TO" = notice:overseer:owner ] || refuse option-unknown --top-level
       [ -n "$REF" ] || refuse top-level-needs-ref --top-level ;;
     --attach) case "$VERB:$ITEM" in notice:overseer | attach-check:) ;; *) refuse option-unknown --attach ;; esac ;;
+    --pictures)
+      [ "$VERB:$ITEM:$TO" = ask:overseer:owner ] || refuse option-unknown --pictures
+      [ -z "$DRAFT" ] || refuse option-conflict '--pictures,--draft' ;;
     --recommend | --effect | --wait | --draft) [ "$VERB:$ITEM" = ask:overseer ] || refuse option-unknown "$given" ;;
     --reserved) case "$VERB:$ITEM" in ask:overseer | present:overseer) ;; *) refuse option-unknown "$given" ;; esac ;;
     --due) [ "$VERB" = pending ] || refuse option-unknown --due ;;
@@ -1741,7 +1761,7 @@ owner_project() { # ASK_JSON
   request="$(jq -c --arg key "$key" '
     {origin, id, key: $key, issue: (.projection.binding.origin_issue_id // .identity.uuid // .issue), at, ask_type,
       reference: .source_ref, blocked_refs: (.blocked_refs // []), do, evidence, options,
-      text, recommend, deadline, reserved, default_stands_at_deadline, send_approval,
+      text, recommend, deadline, reserved, default_stands_at_deadline, send_approval, pictures,
       url: .presentation.thread, binding: .projection.binding}
     | if .reserved then del(.recommend) else . end
     | with_entries(select(.value != null))' <<<"$ask")" || return 1
@@ -2005,7 +2025,7 @@ owner_answers() {
     | if .draft != null or .purpose == "memory" then
         (if .draft != null then .send_approval = true else . end)
         | .text = owner_ask_private_prompt
-        | del(.source_ref, .evidence, .do, .options, .recommend)
+        | del(.source_ref, .evidence, .do, .options, .recommend, .pictures)
         | if .ask_type == "task" then .do = .text | .evidence = "Report completion in the originating conversation."
           else . end
       else . end' "$WORK_DIR/owner-asks" >"$WORK_DIR/project-asks" || { owner_pass_failure asks-format; return 0; }
@@ -2179,6 +2199,21 @@ lm_attach_confined() {
   dir="$(cd -- "$dir" 2>/dev/null && pwd -P)" || refuse attach-outside "$ATTACH"
   [ "$dir" = "$reports" ] || refuse attach-outside "$ATTACH"
   ATTACH="$dir/$base"
+}
+
+lm_pictures() {
+  local decoder="$SCRIPT_DIR/lib/owner-ask-pictures.py" list picture ATTACH cause
+  command -v python3 >/dev/null 2>&1 || refuse command-missing python3
+  list="$(python3 -B "$decoder" manifest "$PICTURES" 2>"$WORK_DIR/pictures.err")" ||
+    refuse "$(cat -- "$WORK_DIR/pictures.err")" "$PICTURES"
+  jq -c '.[]' <<<"$list" >"$WORK_DIR/pictures.list" || refuse picture-list "$PICTURES"
+  while IFS= read -r picture; do
+    ATTACH="$(jq -er '.path' <<<"$picture")" || refuse picture-list "$PICTURES"
+    lm_attach_confined
+    cause="$(python3 -B "$decoder" verify "$ATTACH" 2>&1)" || refuse "$cause" "$ATTACH"
+    jq -c --arg path "$ATTACH" '.path = $path' <<<"$picture" || refuse picture-list "$PICTURES"
+  done <"$WORK_DIR/pictures.list" >"$WORK_DIR/pictures.json"
+  PICTURE_RECORD="$WORK_DIR/pictures.json"
 }
 
 # A caller that carries a file beside its own message asks this rule rather
@@ -2811,6 +2846,7 @@ lm_envelope() { # KIND [RE] — prints the line; the id lands in WORK_DIR/id
     --arg evidence "$EVIDENCE" --arg source_ref "$SOURCE_REF" --arg origin "$ORIGIN" \
     --arg projection_requested "$PROJECTION_REQUESTED" \
     --arg reason "$REASON" --arg replaced_by "$REPLACED_BY" --arg actor "$ANSWER_ACTOR" \
+    --slurpfile pictures "$PICTURE_RECORD" \
     --slurpfile draft "$DRAFT_RECORD" --rawfile text "$FILE" '
       $parent[0] as $parent |
       {id: $id, kind: $kind, at: ($now | todate), from: $from}
@@ -2832,6 +2868,7 @@ lm_envelope() { # KIND [RE] — prints the line; the id lands in WORK_DIR/id
       + (if $progress == "1" then {progress: true} else {} end)
       + (if $top_level == "1" then {top_level: true} else {} end)
       + (if $attach == "" then {} else {attach: $attach} end)
+      + (if $pictures == [] then {} else {pictures: $pictures} end)
       + (if $open == "" then {} else {open: $open} end)
       + (if $purpose == "" then {} else {purpose: $purpose} end)
       + (if $recommend == "" then {} else {recommend: $recommend} end)
@@ -3061,7 +3098,7 @@ lm_present_notice() {
           and (.ref == null or ((.ref | type) == "string" and .ref != $id and (.ref | test("\\Ajarvis-[0-9a-f]{64}\\z")))))
         | {id: $id, text: "",
            presentation: {presenter: $id, route: (.route | {destination, root, ask, origin} | with_entries(select(.value != null))),
-             question: (.question | {id, from, text, ask_type, do, evidence, options, recommend, deadline, reserved, draft, projection}
+             question: (.question | {id, from, text, ask_type, do, evidence, options, recommend, deadline, reserved, draft, projection, pictures}
                | with_entries(select(.value != null)))}}
           + (if .ref == null then {} else {ref} end)
        end)' "$FILE" 2>"$WORK_DIR/presentation.err")" ||
@@ -3806,6 +3843,7 @@ case "$VERB" in
       lm_ref_find "$REF" owner-note "$TO_LANE" "$TO_OVERSEER" || refuse ref-unknown "$REF"
     fi
     [ -z "$ATTACH" ] || lm_attach_confined
+    [ -z "$PICTURES" ] || lm_pictures
     if [ "$VERB:$ITEM:$TO" = ask:overseer:owner ]; then
       if [ -n "$REPLACES" ]; then
         lm_ask "$REPLACES"

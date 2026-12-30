@@ -16,8 +16,8 @@ set -uo pipefail
 
 sk_fake_start
 picture_posts() {
-  local root channel reports manifest ask first_post completion_count mode reading
-  for mode in late recovered unknown closed secret; do
+  local root channel reports manifest ask first_post completion_count mode reading box files
+  for mode in late recovered unknown answered-open closed secret; do
     root="$(sk_new_root "picture-$mode")" || return 1
     sk_bind "$root"
     channel="$(sk_channel "$root")" || return 1
@@ -42,7 +42,6 @@ PY
     ask="$(sk_lm "$root" ask --item overseer --to owner --options first,second --reserved --wait 0 \
       --file "$(sk_text "picture-$mode" "$reading")")" || return 1
     ask="${ask#id=}"
-    local box
     box="$(sk_box "$root")/to-overseer.jsonl"
     jq -c --arg id "$ask" --argjson pictures "$manifest" '
       if .id == $id then .pictures = $pictures else . end' "$box" >"$box.picture-test" || return 1
@@ -63,6 +62,10 @@ PY
       closed)
         sk_lm "$root" resolve --item overseer --id "$ask" --text "$(sk_text picture-close 'First.')" >/dev/null || return 1
         ;;
+      answered-open)
+        sk_lm "$root" send --item overseer --re "$ask" --sender owner \
+          --file "$(sk_text picture-answer 'First.')" >/dev/null || return 1
+        ;;
     esac
     sk_poll "$root"
     sk_poll "$root"
@@ -75,15 +78,18 @@ PY
     first_post="$(sk_state ".messages[$(jq -Rn --arg ch "$channel" '$ch')][] | select(.text | contains(\"Which preview\")) | .ts")"
     assert_eq "$(asks "$channel" 'Which preview')|$(sk_state '[.calls[] | select(. == "files.completeUploadExternal")] | length')" \
       "1|$((completion_count + 1))" "$mode: separate relay invocations send one question and try to share the group once"
-    reading="$(sk_ctl /_test/state | jq -c --arg ch "$channel" --arg thread "$first_post" '
-      [.messages[$ch][] | select(.thread_ts == $thread and .files != null)
-        | [(.files | map(.title)), (.text // "")]]')" || return 1
-    assert_has "$reading" '["first.png","second.png"]' "$mode: the available safe images share the question thread in order"
+    files="$(sk_ctl /_test/state | jq -c --arg ch "$channel" --arg thread "$first_post" '
+      [.messages[$ch][] | select(.thread_ts == $thread and .files != null)]')" || return 1
+    assert_eq "$(jq -c 'map([.files[].title])' <<<"$files")" '[["first.png","second.png"]]' \
+      "$mode: the available safe images share the question thread in order"
     if [ "$mode" != unknown ]; then
+      reading="$(jq -r '.[].text' <<<"$files")"
       assert_has "$reading" Before "$mode: the group includes the first caption"
       assert_has "$reading" After "$mode: the group includes the second caption"
       assert_has "$reading" missing.png "$mode: the group names the unavailable file"
       assert_lacks "$reading" xoxb-example12345 "$mode: the group excludes secret values"
+      assert_eq "$(jq -c --arg id "$ask:pictures" 'select(.id == $id and .state == "resolved") | .files' "$(sk_journal "$root")")" \
+        "$(jq -c '[.[].files[].id]' <<<"$files")" "$mode: the journal preserves the shared file identifiers"
     fi
   done
 }

@@ -128,10 +128,10 @@ read_projection() {
 draft_issue() {
     local env="$1" formatter="$SCRIPT_DIR/../../../mailbox/scripts/lib"
     [[ -r "$formatter/owner-ask-text.jq" ]] || { refuse owner-ask-formatter-unavailable; return 1; }
-    jq -ces -L "$formatter" --arg key "$key" --arg marker "$OWNER_ASK_MARKER" '
+    jq -ces -L "$formatter" --arg key "$key" --arg marker "$OWNER_ASK_MARKER" --argjson pictures "${2:-[]}" '
       include "owner-ask-text";
       .[1] as $env | .[0]
-      | owner_ask_text(true) as $reading
+      | .picture_markdown = $pictures | owner_ask_text(true) as $reading
       | {input: {id: $key, title: $reading.title,
          teamId: $env.team_id, assigneeId: $env.owner_id, projectId: $env.project_id, stateId: $env.open_state_id,
          description: ([
@@ -140,6 +140,37 @@ draft_issue() {
            ("`" + $marker + $key + "`")
          ] | join("\n\n"))}}' <<<"$request"$'\n'"$env" || refuse invalid-ask-text
 }
+
+draft_pictures() (
+    local variables="$1" scratch rows line name caption path upload url label text fallback
+    local skill="$SCRIPT_DIR/../../.." helper
+    helper="$skill/mailbox/scripts/lib/owner-ask-pictures.py"
+    fallback=$(jq -c '[.pictures | keys[] | "Picture \( . + 1 ) unavailable."]' <<<"$request") || return 1
+    if ! scratch=$(mktemp -d); then printf '%s\n' "$fallback"; return; fi
+    trap 'rm -rf -- "${scratch:?}"' EXIT
+    if ! rows=$(jq -cs '{pictures:.[0].pictures, question:(.[1].input | .title + "\n" + .description)}' \
+        <<<"$request"$'\n'"$variables" | python3 -B "$helper" stage "$skill/orch/references/secret-value.ere" "$scratch" \
+        2>"$scratch/check.err"); then
+        if [[ "$(<"$scratch/check.err")" == secret-value ]]; then refuse secret-value; return 1; fi
+        printf '%s\n' "$fallback"
+        return
+    fi
+    # A stalled picture transfer must leave the question eligible for create.
+    curl() { command curl --max-time 10 "$@"; }
+    jq -c '.[]' <<<"$rows" >"$scratch/pictures" || return 1
+    while IFS= read -r line; do
+        name=$(jq -r '.name' <<<"$line") || return 1
+        caption=$(jq -r '.caption // ""' <<<"$line") || return 1
+        path=$(jq -r '.staged // ""' <<<"$line") || return 1
+        label=$(attach_markdown_label "$name") || return 1
+        text="$label is unavailable."
+        if [[ -n "$path" ]] && upload=$(attach_upload_file "$path") &&
+            url=$(jq -er '.assetUrl | strings | select(test("^https://[^[:space:]<>()]+$"))' <<<"$upload"); then
+            text="![$label]($url)"
+        fi
+        printf '%s%s\n\0' "$text" "${caption:+$'\n\n'$caption}"
+    done <"$scratch/pictures" | jq -Rs 'split("\u0000") | map(select(length > 0) | sub("\n$"; ""))'
+)
 
 read_waiting() {
     local values refs=() ref rows workspace
@@ -197,7 +228,7 @@ conversation_link() {
 }
 
 project() {
-    local expected previous issue variables waiting desired row target relation relation_id conversation receipts='[]' fresh=false
+    local expected previous issue variables waiting desired row target relation relation_id conversation pictures receipts='[]' fresh=false
     expected=$(destination) || return 1
     expected=$(jq -c --arg key "$key" '. + {key: $key, issue_id: $key}' <<<"$expected") || return 1
     previous=$(jq -c '.binding // {}' <<<"$request") || return 1
@@ -222,6 +253,10 @@ project() {
     waiting=$(read_waiting "$(jq -cs '.[0] + (.[1] | {workspace_id})' <<<"$previous"$'\n'"$expected")") || return 1
     if [[ "$fresh" == true ]]; then
         variables=$(draft_issue "$expected") || return 1
+        if jq -e '.pictures | type == "array" and length > 0' <<<"$request" >/dev/null; then
+            pictures=$(draft_pictures "$variables") || return 1
+            variables=$(draft_issue "$expected" "$pictures") || return 1
+        fi
         write_once 'mutation OwnerAskCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success } }' "$variables"
         issue=$(read_by_id issue "$key" "$ISSUE_ASK_FIELDS $ISSUE_BLOCKS_FIELDS $ISSUE_ASK_ATTACHMENTS") || return 1
         [[ "$issue" != null ]] || { refuse issue-create-unconfirmed; return 1; }
