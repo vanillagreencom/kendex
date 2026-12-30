@@ -4172,6 +4172,19 @@ fi
                                  [["mailbox/lane-mail", "refusal", "resolved-already"]])
                 self.assertEqual(self.box(self.home, "to-overseer"), [])
 
+    def owner_pictures(self, root):
+        reports = root / "tmp/progress-reports"
+        reports.mkdir(parents=True, exist_ok=True)
+        image = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR0cAAAAASUVORK5CYII=")
+        pictures = []
+        for name, caption in (("first.png", "Before"), ("second.png", "After")):
+            path = reports / name
+            path.write_bytes(image)
+            pictures.append({"path": str(path), "caption": caption})
+        manifest = root / "tmp/pictures.json"
+        manifest.write_text(json.dumps(pictures))
+        return manifest, pictures
+
     def test_a_held_asks_copy_is_its_one_owner_list_entry(self):
         origin, _ = self.remote_origin("held-overseer")
         ask = self.mail(origin, "ask", "Which archive should we use?", "--to", "owner", "--options", "a,b", "--reserved")
@@ -4179,10 +4192,13 @@ fi
         self.assertEqual((result.returncode, held["kind"]), (1, "unavailable"), result.stderr)
         result, page = self.run_cli()
         self.assertEqual([row["what"] for row in page["rows"]], ["Which archive should we use?"], result.stderr)
-        self.mail(self.home, "ask", "Passed on: which archive should we use?", "--to", "owner",
-                  "--options", "a,b", "--reserved", "--source-ref", held["sourceRef"])
+        manifest, pictures = self.owner_pictures(self.home)
+        copy_id = self.mail(self.home, "ask", "Passed on: which archive should we use?", "--to", "owner",
+                            "--options", "a,b", "--reserved", "--source-ref", held["sourceRef"], "--pictures", manifest)
         result, page = self.run_cli()
         self.assertEqual([row["what"] for row in page["rows"]], ["Passed on: which archive should we use?"], result.stderr)
+        copy_ask, = [row for row in self.box(self.home, "to-overseer") if row["id"] == copy_id]
+        self.assertEqual((copy_ask["source_ref"], copy_ask["pictures"]), (held["sourceRef"], pictures))
         pending = self.command([LANE_MAIL, "pending", "--item", "overseer", "--to", "owner"], origin)
         self.assertEqual((pending.returncode, json.loads(pending.stdout)["id"]), (0, ask), pending.stderr)
 
@@ -4251,11 +4267,37 @@ fi
             stream.write(json.dumps(projection) + "\n")
         return url
 
+    def test_remote_pictures_do_not_read_the_home_hosts_same_paths(self):
+        origin, _ = self.remote_origin("remote-picture-source")
+        runtime = "orch-runtime-" + self.orch_runtime_key()
+        remote_bin = Path(self.env["REMOTE_CACHE"]) / "bin"
+        remote_bin.mkdir(parents=True)
+        (remote_bin / runtime).symlink_to(Path(self.env["AGENT_RUNTIME_CACHE"]) / "bin" / runtime)
+        manifest, pictures = self.owner_pictures(origin)
+        relay, control, channel = self.slack_fixture()
+        ask = self.mail(origin, "ask", "Which remote preview should ship?", "--to", "owner",
+                        "--options", "yes,no", "--reserved", "--pictures", manifest)
+        result, receipt = self.run_cli("present", None, None, "--destination", "ssh:fixture",
+                                       "--root", origin, "--id", ask)
+        self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
+        notice, = self.box(self.home, "to-overseer")
+        self.assertEqual(notice["presentation"]["question"]["pictures"], pictures)
+        relay("listen", "--once")
+        relay("listen", "--once")
+        messages = control("state")["messages"][channel]
+        post, = [message for message in messages if "Which remote preview" in message["text"]]
+        unavailable, = [message for message in messages if message.get("thread_ts") == post["ts"]]
+        for picture in pictures:
+            self.assertIn(Path(picture["path"]).name, unavailable["text"])
+        self.assertFalse(any(message.get("files") for message in messages))
+        self.assertEqual(control("state")["uploads"], {})
+
     def test_stopped_session_retains_delegated_ask_and_thread(self):
         origin = make_project(self.root / "origin")
         self.register(self.registry, self.home, origin)
+        manifest, pictures = self.owner_pictures(origin)
         ask = self.mail(origin, "ask", "Read the monitor test.", "--to", "owner", "--ask-type", "task",
-                        "--do", "Read the monitor test.", "--evidence", "The monitor's status.")
+                        "--do", "Read the monitor test.", "--evidence", "The monitor's status.", "--pictures", manifest)
         runtime = LIB.parents[2] / "orch/scripts/orch-runtime"
         for checkout in (origin, self.home):
             result = self.command([runtime, "--no-private-env", "watch", "retention", "--mail-root", checkout], self.home)
@@ -4267,8 +4309,16 @@ fi
         relay, control, channel = self.slack_fixture()
         result, receipt = self.run_cli("present", None, None, *args)
         self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
+        notice, = self.box(self.home, "to-overseer")
+        self.assertEqual(notice["presentation"]["question"]["pictures"], pictures)
+        Path(pictures[1]["path"]).unlink()
         relay("listen", "--once")
-        post, = [message for message in control("state")["messages"][channel] if "Read the monitor test." in message["text"]]
+        messages = control("state")["messages"][channel]
+        post, = [message for message in messages if "Read the monitor test." in message["text"]]
+        group, = [message for message in messages if message.get("files")]
+        self.assertEqual([file["title"] for file in group["files"]], ["first.png"])
+        self.assertEqual(group["thread_ts"], post["ts"])
+        self.assertIn("second.png", group["text"])
         self.assertIn("The monitor's status.", post["text"])
         claim, = [row for row in self.box(origin, "to-overseer") if row["kind"] == "owner-presentation"]
         self.assertFalse(claim["reserved"])
@@ -4300,6 +4350,7 @@ fi
         clarification, = [message for message in control("state")["messages"][channel]
                            if message["text"] == "What did you decide or do?"]
         self.assertEqual(clarification["thread_ts"], post["ts"])
+        self.assertEqual([row for row in control("state")["messages"][channel] if row.get("files")], [group])
         result, page = self.run_cli()
         self.assertEqual((result.returncode, page["activeCount"]), (0, 1), result.stderr)
 
@@ -4650,8 +4701,10 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         project()
         original_issue = origin_asks()[original]["projection"]["binding"]["issue_id"]
         replacement_text = "Choose the revised setting?"
+        manifest, pictures = self.owner_pictures(origin)
         successor = self.mail(origin, "ask", replacement_text, "--to", "owner",
-                              "--options", "yes,no", "--recommend", "yes", "--effect", "none", "--replaces", original)
+                              "--options", "yes,no", "--recommend", "yes", "--effect", "none", "--replaces", original,
+                              "--pictures", manifest)
         home_mail = self.box(self.home, "to-overseer")
         result, receipt = present(successor, "--reserved")
         self.assertEqual((result.returncode, receipt["kind"]), (1, "unavailable"), result.stderr)
@@ -4678,6 +4731,7 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         publication = json.loads((tracker_state / ("projection-" + successor_issue)).read_text())
         self.assertTrue(publication["reserved"])
         self.assertNotIn("recommend", publication)
+        self.assertEqual(publication["pictures"], pictures)
         predecessor = projected[original]["projection"]["binding"]
         self.assertEqual((predecessor["issue_id"], predecessor["completed"]), (original_issue, True))
         close, = [row for row in self.box(origin, "to-lane") if row["kind"] == "resolution"]
@@ -4689,6 +4743,9 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         relay("listen", "--once", expected=1)
         successor_post, = [message for message in control("state")["messages"][channel] if replacement_text in message["text"]]
         self.assertEqual(successor_post.get("thread_ts"), initial["ts"])
+        group, = [message for message in control("state")["messages"][channel] if message.get("files")]
+        self.assertEqual(group["thread_ts"], initial["ts"])
+        self.assertEqual([file["title"] for file in group["files"]], ["first.png", "second.png"])
 
         retained_cases = (
             ("reserved first claim", ("--reserved",), (), True),

@@ -2,7 +2,7 @@
 # bash-runtime: 4
 # Surface: linear.sh owner-ask projects, imports, restores and closes mailbox asks.
 # Inputs: skills/linear/scripts/, skills/linear/tests/lib/owner-ask-fixture.py,
-# skills/mailbox/scripts/.
+# skills/mailbox/scripts/, skills/orch/scripts/, skills/orch/references/secret-value.ere.
 
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,6 +38,97 @@ ask() {
        blocked_refs:["OTHER-2"],ask_type:"decision", text:$text,at:"2026-11-29T12:00:00Z"}') || return 1
     adapter reserve <<<"$identity" | jq -c --argjson request "$identity" '$request + .'
 }
+
+picture_projection() {
+    local request key binding issue before name relation gate question gate_request descriptions trace
+    mkdir -p tmp/progress-reports tmp/other-reports
+    cp -R "$SKILL_DIR/../orch" .agents/skills/orch
+    python3 - <<'PY'
+from base64 import b64decode
+from pathlib import Path
+image = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR0cAAAAASUVORK5CYII=")
+for name in ("first.png", "second.png", "refused.png", "private.png", "caption.png", "xoxb-example12345.png", "slow.png"):
+    Path("tmp/progress-reports", name).write_bytes(image)
+Path("tmp/other-reports/outside.png").write_bytes(image)
+with Path("tmp/progress-reports/private.png").open("ab") as out:
+    out.write(b"\nxoxb-example12345\n")
+PY
+    request=$(ask pictures 'Which preview should ship?' | jq -c --arg dir "$PWD/tmp/progress-reports" '
+      . + {options:["First","Second"], pictures:[
+        {path:($dir+"/first.png"), caption:"Before"},
+        {path:($dir+"/missing.png"), caption:"Unavailable"},
+        {path:($dir+"/refused.png"), caption:"Rejected"},
+        {path:($dir | sub("/progress-reports$"; "/other-reports/outside.png")), caption:"Outside"},
+        {path:($dir+"/private.png"), caption:"Blocked bytes"},
+        {path:($dir+"/caption.png"), caption:"xoxb-example12345"},
+        {path:($dir+"/xoxb-example12345.png"), caption:"Blocked filename"},
+        {path:($dir+"/second.png"), caption:"After"}]}')
+    key=$(jq -r '.key' <<<"$request")
+    assert_eq "an absent unpresented recovery uploads no pictures" "$(adapter recover <<<"$request")" null
+    assert_eq "absent recovery sends no file operations" "$(fixture picture-trace)" '[]'
+    if OWNER_ASK_REFUSE_UPLOAD=refused.png OWNER_ASK_SWAP_FILE="$PWD/tmp/progress-reports/first.png" \
+        OWNER_ASK_LOSE_CREATE="$key" OWNER_ASK_FAIL_READBACK="$key" adapter project <<<"$request" >picture-binding 2>picture-error; then
+        echo "an unread picture issue should leave no confirmed binding" >&2
+        exit 1
+    fi
+    issue=$(fixture issue "$key")
+    printf 'Picture projection description:\n%s\n' "$(jq -r .description <<<"$issue")"
+    for name in first.png second.png; do
+        assert_contains "the issue shows $name inline" "$(jq -r .description <<<"$issue")" "](https://uploads.linear.app/$name)"
+    done
+    assert_jq "question, captions, and choices have the requested order" "$issue" '
+      .description | test("Which preview should ship\\?(.|\\n)*Before(.|\\n)*missing\\.png(.|\\n)*refused\\.png(.|\\n)*After(.|\\n)*Options")
+        and (contains("xoxb-example12345") | not)'
+    before=$(fixture picture-trace)
+    assert_jq "only permitted files are copied to Linear before one create, in order" "$before" '
+      . == ["upload:first.png","image_put","upload:refused.png","upload:second.png","image_put","issue_create"]'
+    binding=$(adapter project <<<"$request")
+    relation=$(jq -er '.relations[0].id' <<<"$binding")
+    fixture remove-blocker "$relation"
+    request=$(jq -c --argjson binding "$binding" '. + {binding:$binding,url:"https://slack.example.test/late"}' <<<"$request")
+    assert_jq "a retry repairs the missing relation and attaches the late thread" "$(adapter project <<<"$request")" '
+      (.relations | length) == 2 and .conversation.url == "https://slack.example.test/late"'
+    assert_eq "the existing issue was never uploaded or created again" "$(fixture picture-trace)" "$before"
+    assert_contains "the issue names the file outside the configured progress directory" \
+        "$(jq -r .description <<<"$issue")" "outside.png"
+    mv .agents/skills/orch/references/secret-value.ere saved-pattern
+    for gate in matched unavailable invalid; do
+        question='Which alternative should ship?'
+        case "$gate" in
+            matched) cp saved-pattern .agents/skills/orch/references/secret-value.ere
+                     question='Should we disclose xoxb-example12345?' ;;
+            unavailable) mv .agents/skills/orch/references/secret-value.ere displaced-pattern ;;
+            invalid) printf '[\n' >.agents/skills/orch/references/secret-value.ere ;;
+        esac
+        gate_request=$(ask "picture-gate-$gate" "$question" |
+            jq -c --argjson pictured "$request" '.pictures = $pictured.pictures')
+        binding=$(adapter project <<<"$gate_request")
+        descriptions=$(fixture issue "$(jq -r '.issue_id' <<<"$binding")")
+        assert_contains "$gate: the existing question text still reaches the issue" "$(jq -r .description <<<"$descriptions")" "$question"
+        assert_jq "$gate: placeholders omit unchecked names and captions" "$descriptions" '
+          .description | contains("Picture 1") and (contains("first.png") or contains("Before") | not)'
+        before=$(jq -c '. + ["issue_create"]' <<<"$before")
+        assert_eq "$gate: blocked picture work starts no file request" "$(fixture picture-trace | jq -c .)" "$before"
+    done
+    mv saved-pattern .agents/skills/orch/references/secret-value.ere
+    gate_request=$(ask "picture-timeout" 'Which time-limited picture is helpful?' | jq -c --arg dir "$PWD/tmp/progress-reports" '
+      . + {pictures:[{path:($dir+"/second.png"),caption:"Ready"},{path:($dir+"/slow.png"),caption:"Slow"}]}')
+    binding=$(OWNER_ASK_STALL_UPLOAD=slow.png adapter project <<<"$gate_request")
+    descriptions=$(fixture issue "$(jq -r '.issue_id' <<<"$binding")")
+    assert_jq "the stalled image did not stop issue creation or remove the completed image" "$descriptions" '
+      .description | contains("Which time-limited picture is helpful?") and contains("](https://uploads.linear.app/second.png)")
+        and contains("slow.png") and (contains("](https://uploads.linear.app/slow.png)") | not)'
+    trace=$(fixture picture-trace)
+    assert_jq "the stalled PUT was cut short before the one issue create" "$trace" '
+      .[-5:] == ["upload:second.png","image_put","upload:slow.png","image_put_stalled","issue_create"]'
+    adapter project <<<"$gate_request" >/dev/null
+    assert_eq "retry finds the timed-out image's issue without new image writes" "$(fixture picture-trace)" "$trace"
+}
+
+if [[ ${1:-} == --pictures ]]; then
+    picture_projection
+    exit
+fi
 
 first=$(ask one 'Should we continue?' | jq -c '. + {options:["Continue","Stop"],recommend:"Continue",url:"https://slack.example.test/thread"}')
 second=$(ask two 'Which result should we publish?')
@@ -362,3 +453,7 @@ for title_case in action markdown wildcards literal-markers long; do
     issue=$("$BASH" .agents/skills/linear/scripts/linear.sh issues get "$(jq -r '.issue_id' <<<"$binding")" --format raw)
     assert_eq "$title_case: new decision issue title" "$(jq -r '.issue.title' <<<"$issue")" "$expected"
 done
+
+OWNER_ASK_FIXTURE="$TMP_ROOT/pictures.db"
+fixture init
+picture_projection

@@ -3,6 +3,7 @@
 
 import json
 import os
+from pathlib import Path
 import re
 import sqlite3
 import sys
@@ -165,6 +166,19 @@ def respond(db, task, query, variables):
             return {"issue": row} if row else {"error": "Entity not found: Issue"}
         case "GetIssue" | "GetIssueWithBundle":
             return {"issue": read_issue(db, variables["id"], query, None)}
+        case "FileUpload":
+            name = variables["filename"]
+            assert variables["contentType"] == "image/png" and variables["size"] > 8
+            db.execute("insert into trace values (?)", ("upload:" + name,))
+            if name == os.environ.get("OWNER_ASK_REFUSE_UPLOAD"):
+                return {"error": "Fixture upload refused"}
+            swap = os.environ.get("OWNER_ASK_SWAP_FILE")
+            if swap and Path(swap).name == name:
+                Path(swap).unlink()
+                Path(swap).write_bytes(b"replacement bytes")
+            return {"fileUpload": {"success": True, "uploadFile": {
+                "uploadUrl": "https://storage.example.test/" + name,
+                "assetUrl": "https://uploads.linear.app/" + name, "headers": []}}}
         case "OwnerAskCreate":
             data = variables["input"]
             uid = data["id"]
@@ -249,6 +263,17 @@ def respond(db, task, query, variables):
 def request(db):
     mark(db, "request")
     config = sys.stdin.read().splitlines()
+    upload = next((line for line in config if line.startswith("upload-file = ")), None)
+    if upload:
+        path = Path(json.loads(upload.split(" = ", 1)[1]))
+        content = path.read_bytes()
+        assert content.startswith(b"\x89PNG\r\n\x1a\n"), content[:16]
+        if path.name == os.environ.get("OWNER_ASK_STALL_UPLOAD"):
+            mark(db, "image_put_stalled")
+            time.sleep(60)
+        mark(db, "image_put")
+        print("200", end="")
+        return
     payload = json.loads(json.loads(next(line[7:] for line in config if line.startswith("data = "))))
     query = payload["query"]
     task = re.search(r"(?:query|mutation)\s+(\w+)", query).group(1)
@@ -268,6 +293,10 @@ def main(argv):
                 put(db, "issue", uid, issue(uid, name, "<!-- kendex-owner-ask: copy -->", name, OTHER, "worker", OPEN, None))
         case ["issue", uid]:
             print(json.dumps(get(db, "issue", uid)))
+        case ["picture-trace"]:
+            print(json.dumps([row[0] for row in db.execute(
+                "select verb from trace where verb like 'upload:%' or verb in ('image_put', 'image_put_stalled', 'issue_create') order by rowid"
+            )]))
         case ["readings"]:
             sources = [get(db, "issue", uid) for uid in SOURCES.values()]
             print(json.dumps(dict(requests=count(db, "request"), issues=len(resources(db, "issue")) - len(SOURCES),

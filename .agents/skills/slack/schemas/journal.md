@@ -74,8 +74,10 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 | `in` | `channel`, `ts`, `kind` = `ignored`, `reason` | A message answered once and not routed |
 | `out` | `channel`, `id`, `kind`, `state`, `at`, `thread` | A mailbox envelope posted |
 | `out` | `channel`, `id`, `kind` = `notice`, `state` = `file`, `at`, `file` | A report uploaded |
+| `out` | `channel`, `id` = `<question id>:pictures`, `kind` = `ask-pictures`, `state` = `inflight`, `unknown` or `resolved`, `at`, `thread`, optional `files` | One picture share or availability reply. An in-flight share records the exact file IDs before completion. An uncertain completion keeps those IDs and never starts another share. |
 | `out` | `channel`, `id`, `kind`, `state` = `inflight`, `at` | Written and synced before sending a mailbox post or upload |
 | `out` | `channel`, `id`, `kind`, `state` = `progress`, `at`, `thread`, `next`, `hash` | An acknowledged report or answer Markdown continuation prefix under the original envelope id |
+| `out` | `channel`, `id` = `<question id>:pictures`, `kind` = `ask-pictures`, `state` = `progress`, `at`, `thread`, `next`, `hash` | The number of attempts before sharing against the picture manifest hash. Exhaustion or a definitive rejection of the share leaves one availability reply due. |
 | `out` | `channel`, `id`, `kind`, `state` = `unknown`, `at` | A post whose response was lost, including a truncated response |
 | `out` | `channel`, `id`, `kind`, `state` = `retry`, `at`, `reason` | Slack refused the post or never received it |
 | `out` | `channel`, `id`, `kind`, `state` = `refused`, `at`, `reason` | A post refused before sending |
