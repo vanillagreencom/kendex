@@ -22,6 +22,9 @@ use agent_runtime::confine::{
 use agent_runtime::context::COPILOT_STATUS_DIR;
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
+use agent_runtime::intent::{EffectOp, Intent};
+use agent_runtime::protocol::Outcome;
+use agent_runtime::record::Locking;
 use agent_runtime::session::{
     CLAUDE_PROJECT_NAME_VAR, CLAUDE_PROJECTS, COPILOT_SESSION_STATE, claude_owned_key, claude_slug,
 };
@@ -33,7 +36,7 @@ use super::refused;
 use crate::error::Result;
 use crate::ops::lane::{PRIVATE_SETTINGS_BINDS, SettingsBind};
 use crate::settings::Settings;
-use crate::state::Lane;
+use crate::state::{FleetState, Lane, LaneStatus};
 
 /// The grants as JSON, the lane's to read.
 const GRANTS_FILE: &str = "grants.json";
@@ -1508,72 +1511,125 @@ impl ClaudeCredentialView {
             .map_err(|error| failed(error.error))?;
         Ok(())
     }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a proved exit retires only the recorded launch's credential copy"
+    )]
+    fn refresh(&self, dir: &std::fs::File, gone: bool) -> Result<()> {
+        use std::os::fd::AsRawFd as _;
+        let credential = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+            .join(CLAUDE_CREDENTIALS_FILE);
+        let result = if gone {
+            std::fs::remove_file(&credential)
+        } else {
+            // Only launch can create a copy. An unread pane on a later pass
+            // cannot restore the sign-in the watch already retired.
+            credential.symlink_metadata().map(drop)
+        };
+        match result {
+            Ok(()) if !gone => self.publish(dir),
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) if gone => Err(view_remove_failed(&self.seat, &error.to_string())),
+            Err(error) => Err(seat_read_failed(&self.seat, error)),
+        }
+    }
 }
 
-/// The host's existing renewal pass publishes replacements to the live
-/// views from the corresponding confirmed launch record.
-pub(crate) fn refresh_claude_views(fleet: &crate::state::FleetState) -> Vec<String> {
-    use agent_runtime::{intent::EffectOp, protocol::Outcome};
-    let mut notes = Vec::new();
-    for lane in &fleet.lanes {
-        if lane.status != crate::state::LaneStatus::Running || lane.mail_host().is_some() {
-            continue;
-        }
-        let Some(launch) = fleet
-            .intents
-            .iter()
-            .rev()
-            .find(|intent| intent.op == EffectOp::LaunchSession && intent.target == lane.item)
-        else {
-            continue;
-        };
-        let Some(view) = launch.seat_view.as_deref().filter(|_| {
-            launch.outcome == Outcome::Confirmed
-                && launch.reconciled.is_none()
-                && lane
-                    .launch_attempt()
-                    .is_some_and(|attempt| attempt == launch.id)
-        }) else {
-            continue;
-        };
-        let Some(views) = launch
+fn claude_view_launch<'a>(fleet: &'a FleetState, lane: &Lane) -> Option<&'a Intent> {
+    if lane.status != LaneStatus::Running || lane.mail_host().is_some() || lane.session_channel() {
+        return None;
+    }
+    let launch = fleet
+        .intents
+        .iter()
+        .rev()
+        .find(|intent| intent.op == EffectOp::LaunchSession && intent.target == lane.item)?;
+    (launch.outcome == Outcome::Confirmed
+        && launch.reconciled.is_none()
+        && lane.launch_attempt() == Some(&launch.id)
+        && launch.seat_view.is_some()
+        && launch
             .observation
             .as_ref()
-            .and_then(|record| record.get(CLAUDE_CREDENTIAL_VIEWS))
-        else {
-            continue;
-        };
-        let views: Vec<ClaudeCredentialView> = match serde_json::from_value(views.clone()) {
-            Ok(views) => views,
-            Err(error) => {
+            .is_some_and(|record| record.get(CLAUDE_CREDENTIAL_VIEWS).is_some()))
+    .then_some(launch)
+}
+
+/// Hold off a replacement admission while updating the files: the next
+/// launch can reuse the same backing directory, including its inode.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the fleet lock binds each projected credential update to its confirmed launch"
+)]
+pub(crate) fn refresh_claude_views(
+    path: &Path,
+    locking: Locking,
+    observed: &FleetState,
+    gone: &BTreeSet<&str>,
+) -> Result<Vec<String>> {
+    let mut launches = observed
+        .lanes
+        .iter()
+        .filter_map(|lane| claude_view_launch(observed, lane))
+        .peekable();
+    if launches.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    agent_runtime::record::locked(path, locking, || {
+        let current = super::fleet(path)?;
+        let mut notes = Vec::new();
+        for launch in launches {
+            let Some(standing) = current
+                .lanes
+                .iter()
+                .find(|lane| lane.item == launch.target)
+                .and_then(|lane| claude_view_launch(&current, lane))
+                .filter(|standing| standing.id == launch.id)
+            else {
+                continue;
+            };
+            let result = refresh_claude_launch(standing, gone.contains(launch.id.as_str()));
+            for error in result {
                 notes.push(format!(
                     "claude-credential-view-unread item={} cause={error}",
-                    lane.item
+                    launch.target
                 ));
-                continue;
             }
-        };
-        for recorded in views {
+        }
+        Ok(notes)
+    })
+}
+
+fn refresh_claude_launch(launch: &Intent, gone: bool) -> Vec<crate::error::Error> {
+    let view = launch.seat_view.as_deref().expect("confirmed view");
+    let views = launch
+        .observation
+        .as_ref()
+        .and_then(|record| record.get(CLAUDE_CREDENTIAL_VIEWS))
+        .expect("confirmed credential views");
+    let views = match Vec::<ClaudeCredentialView>::deserialize(views) {
+        Ok(views) => views,
+        Err(error) => return vec![error.into()],
+    };
+    views
+        .into_iter()
+        .filter_map(|recorded| {
             let backing = seat_backing(view, &recorded.seat).join("account");
-            let result =
-                ClaudeCredentialView::open(&recorded.seat, &backing).and_then(|(standing, dir)| {
+            ClaudeCredentialView::open(&recorded.seat, &backing)
+                .and_then(|(standing, dir)| {
                     if (standing.device, standing.inode) != (recorded.device, recorded.inode) {
                         return Err(refused(
                             "grant-claude-projection-replaced",
                             &[("path", &backing.display().to_string())],
                         ));
                     }
-                    recorded.publish(&dir)
-                });
-            if let Err(error) = result {
-                notes.push(format!(
-                    "claude-credential-view-unread item={} cause={error}",
-                    lane.item
-                ));
-            }
-        }
-    }
-    notes
+                    recorded.refresh(&dir, gone)
+                })
+                .err()
+        })
+        .collect()
 }
 
 struct PiView {
@@ -5109,6 +5165,80 @@ mod tests {
                 && note.contains("read Claude seat credential metadata")
                 && note.contains(link.to_str().unwrap())
         }));
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "plant two attempts reusing one backing, then run the watch's locked update"
+    )]
+    fn a_gone_pane_cannot_retire_a_successors_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = agent_runtime::record::fleet_path(&root);
+        let item = "KEN-6728";
+        let seat = root.join("seat");
+        let view = seat_view_path(&root, item);
+        let backing = seat_backing(&view, &seat).join("account");
+        std::fs::create_dir(&seat).unwrap();
+        std::fs::create_dir_all(&backing).unwrap();
+        let source = seat.join(CLAUDE_CREDENTIALS_FILE);
+        std::fs::write(&source, "synthetic sign-in").unwrap();
+        let credential = backing.join(CLAUDE_CREDENTIALS_FILE);
+        let (projection, dir) = ClaudeCredentialView::open(&seat, &backing).unwrap();
+        projection.publish(&dir).unwrap();
+
+        let old = "launch-session:KEN-6728:old";
+        let new = "launch-session:KEN-6728:new";
+        let record = |attempt, status, outcome| {
+            let recorded = json!({
+                "id": attempt, "op": "launch-session", "target": item,
+                "created_at": "2026-12-30T15:00:00Z", "outcome": outcome,
+                "seat_view": view, "observation": {CLAUDE_CREDENTIAL_VIEWS: [projection]},
+            });
+            std::fs::write(
+                &path,
+                json!({
+                    "lanes": [{"item": item, "status": status, "launch_attempt": attempt}],
+                    "intents": [recorded],
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        record(old, "running", "confirmed");
+        let observed = super::super::fleet(&path).unwrap();
+        let gone = BTreeSet::from([old]);
+        let unread = BTreeSet::new();
+        let refresh = |gone| {
+            assert!(
+                refresh_claude_views(&path, Locking::FLOCK, &observed, gone)
+                    .unwrap()
+                    .is_empty()
+            );
+        };
+
+        refresh(&gone);
+        assert_eq!(
+            std::fs::symlink_metadata(&credential).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        refresh(&unread);
+        assert_eq!(
+            std::fs::symlink_metadata(&credential).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        for (status, outcome) in [("preparing", "not-started"), ("running", "confirmed")] {
+            record(new, status, outcome);
+            // The replacement writes to the very same inode after admission.
+            projection.publish(&dir).unwrap();
+            refresh(&gone);
+            assert_eq!(
+                std::fs::read_to_string(&credential).unwrap(),
+                "synthetic sign-in"
+            );
+        }
     }
 
     /// The key and `cause` of a refusal, failing on any other error.

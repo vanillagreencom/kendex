@@ -21361,7 +21361,8 @@ fn a_claude_lane_writes_its_own_snapshot_and_leaves_the_shared_snapshot_alone() 
     assert!(!views.exists());
 }
 
-/// A running confined reader sees a new credential inode published by the host.
+/// Renewal reaches a running confined reader. A gone pane loses its copy,
+/// an unread pane keeps it, and the replacement gets a fresh copy at start.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() {
@@ -21408,7 +21409,7 @@ fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() 
     );
     let mut request = launch_request("KEN-2187", cwd);
     request["account"] = json!(seat);
-    world.launch(&request);
+    let launched = world.launch(&request);
     let before = world.probe("KEN-2187", 1);
     assert!(before.contains("planted"), "{before}");
     assert!(before.contains("unrelated=hidden"), "{before}");
@@ -21420,6 +21421,8 @@ fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() 
     let mut watch = isolated();
     world.runner.apply_env(&mut watch);
     let watch_log = cwd.join("tmp/watch-stderr");
+    let fleet_path = cwd.join(agent_runtime::record::FLEET_FILE_NAME);
+    let watch_events = orch_runtime::watch::Paths::of(&fleet_path).unwrap().log;
     watch
         .args([
             "--state-dir",
@@ -21428,7 +21431,7 @@ fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() 
             "run",
             "--file",
         ])
-        .arg(cwd.join(agent_runtime::record::FLEET_FILE_NAME))
+        .arg(&fleet_path)
         .args([
             "--credential-selected",
             "--interval",
@@ -21443,6 +21446,7 @@ fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() 
         .arg("--socket")
         .arg(&world.server.socket)
         .env("ORCH_SECURITY_ALERTS", "off")
+        .env("ORCH_WALL_RELAUNCH", "ask")
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -21488,7 +21492,73 @@ fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() 
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(readback, updated);
+
+    let fleet = world.runner.fleet();
+    let lane_position = fleet["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|lane| lane["item"] == "KEN-2187")
+        .unwrap();
+    let lane = &fleet["lanes"][lane_position];
+    let pane = lane["launch"]["pane"].as_str().unwrap();
+    let window = lane["window"].as_str().unwrap();
+    let store = |fleet: &Value| {
+        let next = fleet_path.with_extension("fixture-next");
+        std::fs::write(&next, fleet.to_string()).unwrap();
+        std::fs::rename(next, &fleet_path).unwrap();
+    };
+    let mut unread = fleet.clone();
+    // The test's own live pid is provably not a reachable tmux server.
+    unread["lanes"][lane_position]["launch"]["server"] = json!(std::process::id());
+    store(&unread);
+    let mut await_watch = |event: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !std::fs::read_to_string(&watch_events)
+            .unwrap()
+            .lines()
+            .any(|line| line == event)
+        {
+            assert!(
+                watcher.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "the watch did not record {event}\n{}\n{}",
+                std::fs::read_to_string(&watch_events).unwrap(),
+                std::fs::read_to_string(&watch_log).unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    await_watch(&format!(
+        "EVENT lane-unreadable {window} cause=server-unreachable"
+    ));
+    assert_eq!(std::fs::read_to_string(&projected).unwrap(), updated);
+
+    store(&fleet);
+    let killed = tmux(&world.server.socket, &["kill-pane", "-t", pane]);
+    assert!(killed.status.success(), "{}", stderr(&killed));
+    await_watch(&format!("EVENT window-gone {window}"));
+    assert!(
+        std::fs::symlink_metadata(&projected)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "the gone pane kept its credential copy"
+    );
     assert_eq!(std::fs::read_to_string(file).unwrap(), updated);
+    let stopped = world
+        .runner
+        .run(&["watch", "stop", "--file", fleet_path.to_str().unwrap()]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+    assert!(watcher.0.wait().unwrap().success());
+    let retired = effect_report(&world.runner.op_fleet(&json!({
+        "op": "close-owned-resources", "item": "KEN-2187",
+        "no_landing": {"reason": "handoff", "source": "test"},
+    })));
+    assert_eq!(retired["intent"]["outcome"], "confirmed", "{retired}");
+    let relaunched = world.launch(&request);
+    assert_ne!(relaunched["intent"]["id"], launched["intent"]["id"]);
+    assert_eq!(relaunched["intent"]["selection"]["relaunch"], true);
+    assert_eq!(std::fs::read_to_string(projected).unwrap(), updated);
+    let probes = world.probe("KEN-2187", 2);
+    assert!(probes.contains("rotated-fixture"), "{probes}");
 }
 
 /// The projected settings file and projects root stay read-only while
