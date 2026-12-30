@@ -42,7 +42,7 @@ check_cadence() { # CALLER... -> structured failures, exit 0 or 1
       esac
     done
     cron="$(schedule_cron "$file")" || return 2
-    if [ "$cron" != '43 8 * * 0' ]; then
+    if [ "$cron" != '43 8 * * *' ]; then
       printf 'caller=%s cron=%s\n' "$index" "$cron"
       failed=1
     fi
@@ -54,7 +54,7 @@ PASS=0
 [ -f "$CALLER" ] && [ ! -L "$CALLER" ] || { printf 'refresh-workflow: input=not-a-regular-file value=%q\n' "$CALLER" >&2; exit 1; }
 
 # Each control uses the same assertions as the shipped caller.
-plant "$CALLER" '    - cron: "43 8 * * 0"' '    - cron: "43 8 * * *"' "$TMP_ROOT/caller.yml"
+plant "$CALLER" '    - cron: "43 8 * * *"' '    - cron: "17 */6 * * *"' "$TMP_ROOT/caller.yml"
 
 while IFS='|' read -r shape expected_exit; do
   case "$shape" in
@@ -65,7 +65,7 @@ while IFS='|' read -r shape expected_exit; do
   result="$(check_cadence "$@")" || status=$?
   expected=''
   if [ "$shape" = unfixed ]; then
-    expected='caller=1 cron=43 8 * * *'
+    expected='caller=1 cron=17 */6 * * *'
   fi
   if [ "$status" != "$expected_exit" ] || [ "$result" != "$expected" ]; then
     printf 'refresh-workflow: case=%s exit=%s result=[%s]\n' "$shape" "$status" "$result" >&2

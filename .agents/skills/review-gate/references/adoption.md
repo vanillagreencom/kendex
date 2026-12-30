@@ -63,8 +63,7 @@ Before enabling automatic refresh, wire the consumer's CI through harness-ci's r
 
 ### Schedule and cancellation
 
-- The shipped caller, `refresh/kendex-refresh.yml` in the kendex release, checks once a week as a backstop for a missed dispatch.
-- Consumers take this schedule through `refresh/adopt-refresh.sh`. A caller on the daily schedule keeps it until adoption.
+- The shipped caller, `refresh/kendex-refresh.yml` in the kendex release, checks for routine package updates each night at 08:43 UTC.
 - GitHub can delay, drop or disable scheduled runs.
 - Every scheduled, dispatched and manual run takes the full refresh path.
 
@@ -74,8 +73,8 @@ The release job clears a refresh that has waited on its environment gate for ove
 
 - The shared workflow checks out the commit its own workflow file names. It installs the stable release tagged on that commit.
 - It renders the default catalog from `main` when the source has no declared `rev`.
-- The central sender dispatches once each Pacific night to fleet consumers whose locks show an installed package with changes to its rendered files. A merge whose Linear issue has the `refresh-now` label can dispatch immediately through that merge. The night covers changes after the last recorded attempt.
-- A consumer can also pick up compatible changes on its own schedule or run its workflow on demand. Fleet-managed repositories can use `fleet repos kendex-refresh --repo NAME` for the on-demand start.
+- A package merge dispatches immediately to an affected fleet consumer that still needs the change when the merged issue is Urgent or its priority cannot be read.
+- Each package merge checks the revision recorded for each installed package. A fleet consumer can get a recovery request for a change it still needs from before its last nightly opportunity. An active refresh or a refresh pull request updated in the past 24 hours holds routine recovery. A stale waiting run can be cleared by the next refresh.
 - When main requires a newer CLI, the existing compatibility refusal selects the release catalog for a retry. The run prints `catalog-held min=X engine=Y` and explains the hold in its pull request or run summary.
 - A declared `rev` takes precedence. The existing lock record prevents an older catalog reading.
 - A retry that still refuses stops the refresh.
@@ -406,8 +405,6 @@ Live unfiled findings stay open and fail the run under the thread-resolution rul
 
 ### Immediate refresh
 
-An organization managed by fleet runs `fleet repos kendex-refresh` when a fix cannot wait for the schedule.
+If work is waiting for a repair, tell the person authorized to start the repository's refresh which repository needs it, the revision it needs, and what work is blocked. That person starts the repository's Refresh kendex workflow. After it completes, they check the affected package's `sourceCommit` in `.kendex-lock.json`.
 
-- Fleet owns installation-wide dispatch and sends the `kendex-refresh` event to consumer repositories.
-- The consumer's `repository_dispatch` receiver uses the same refresh workflow as scheduled and manual runs.
-- Other consumers use their schedule or run their refresh workflow by hand.
+If you receive a warning that an urgent request did not start a refresh, pass it to the person authorized to start that repository's workflow.

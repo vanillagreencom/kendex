@@ -66,6 +66,9 @@ ORCH_OVERSEER_LANES = "20"
 # skills/orch/references/lane-directive.md § Launch gate.
 ORCH_CONNECTED_REPOS = "vanillagreencom/kendex-web"
 
+# Main workflows that report failures through fleet watch.
+ORCH_MAIN_WORKFLOWS = "vanillagreencom/kendex:skill-tests.yml vanillagreencom/kendex:consumer-dispatch.yml"
+
 # The owner approved spending Codex credits: a Codex account with any
 # positive credit balance qualifies for a lane pick, below the package's
 # 5000-credit reserve (KEN-4091).
