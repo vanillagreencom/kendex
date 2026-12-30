@@ -2224,11 +2224,18 @@ labelled() { # ARGS... - lm in an engine terminal, as the lane's own worker
   local -x KENDEX_LANE_ORIGIN="${LABEL_ORIGIN-$LANE}"
   [ -n "$KENDEX_LANE_ORIGIN" ] || unset KENDEX_LANE_ORIGIN
   HC_TERMINAL_ID="${LABEL_ID-t7}" HC_TERMINAL_SOCKET="${LABEL_AT-$LABEL_SOCKET}" TMUX_PANE="${LABEL_PANE-}" \
+    LANE_MAIL_BIN="${LANE_MAIL_BIN:-$LANE/.agents/skills/mailbox/scripts/lane-mail}" \
     PATH="${LABEL_BIN:-$TMP_ROOT/label-hc}$LABEL_PATH" lm "$@"
 }
 export LABEL_LOG="" LABEL_MODE=ok
-label_lane() { # NAME
+label_lane() { # NAME [SKILLS_DIR]
   new_lane "$1"
+  rm -- "$LANE/.agents/skills/mailbox/scripts"
+  if [ "${2:-}" != none ]; then
+    local installed="$LANE/${2:-.agents/skills}/mailbox"
+    mkdir -p "$installed"
+    cp -R "$REPO_ROOT/.agents/skills/mailbox/." "$installed"
+  fi
   LABEL_LOG="$TMP_ROOT/$1-label"
   mkdir "$LABEL_LOG"
   : >"$LABEL_LOG/calls"
@@ -2265,14 +2272,13 @@ LABEL_BIN="$TMP_ROOT/label-core" labelled notice --item KEN-1 --file "$(label_no
 assert_eq "$(label_calls)" 'label t7 mail-out=1 lines=1 mutex=0' 'herdr-core sets the label where hc is absent'
 
 # Where flock is absent the mutex directory carries the same hold.
-LABEL_MUTEX_BIN="$(mutant_scripts label-mutex/orch lib/file-lock.sh)"
-mutate_file "$LABEL_MUTEX_BIN/lib/file-lock.sh" 'if command -v flock >/dev/null 2>&1; then' 'if false; then'
 for verb in notice inbox; do
   label_lane "label-mutex-$verb"
-  ln -sfn "$LABEL_MUTEX_BIN" "$LANE/.agents/skills/mailbox/scripts"
+  mutate_file "$LANE/.agents/skills/mailbox/scripts/lib/file-lock.sh" \
+    'if command -v flock >/dev/null 2>&1; then' 'if false; then'
   args=()
   [ "$verb" = inbox ] || args=(--file "$(label_note 1)")
-  LANE_MAIL_BIN="$LABEL_MUTEX_BIN/lane-mail" labelled "$verb" --item KEN-1 ${args[@]+"${args[@]}"}
+  labelled "$verb" --item KEN-1 ${args[@]+"${args[@]}"}
   assert_eq "$RC=$(sed 's/.* //' "$LABEL_LOG/calls")=$(find "$LANE/tmp/lane-mail" -name '*.d')" '0=mutex=1=' \
     "$verb without flock: the mutex is held through the label and released after it"
 done
@@ -2337,34 +2343,43 @@ done
 LABEL_BIN=""
 
 # An empty origin is the lane's own folder, `none` a caller without the variable.
-while IFS='|' read -r name id at item verb pane origin copy count; do
-  label_lane "label-$name-$verb"
+while IFS='|' read -r name id at item verb pane origin copy count place; do
+  label_lane "label-$name-$verb" "$place"
   LABEL_FILE="$LANE/tmp/lane-mail/$item/to-overseer.jsonl"
   case "$origin" in '') origin="$LANE" ;; none) origin="" ;; esac
-  render="$LANE/.agents/skills/mailbox"
-  program="$LANE_MAIL"
+  render="$LANE/${place:-.agents/skills}/mailbox"
+  program="$render/scripts/lane-mail"
   case "$copy" in
-    older | rendered | linked)
-      rm -- "$render/scripts"
-      cp -R "$REPO_ROOT/.agents/skills/mailbox/." "$render"
-      case "$copy" in
-        older)
-          # Stand-in for the checkout's older executable, which sets no label.
-          printf '#!/usr/bin/env bash\nexit 0\n' >"$render/scripts/lane-mail" ;;
-        rendered) program="$render/scripts/lane-mail" ;;
-        linked)
-          program="$render/scripts/linked-mail"
-          ln -s lane-mail "$program"
-          [ -L "$program" ] ;;
-      esac ;;
+    older)
+      # Stand-in for the checkout's older executable, which sets no label.
+      printf '#!/usr/bin/env bash\nexit 0\n' >"$program"
+      program="$LANE_MAIL" ;;
+    linked)
+      ln -s lane-mail "$render/scripts/linked-mail"
+      ln -s "$render/scripts" "$LABEL_LOG/scripts"
+      [ -L "$render/scripts/linked-mail" ] && [ -L "$LABEL_LOG/scripts" ] || exit 1
+      program="$LABEL_LOG/scripts/linked-mail" ;;
+    escape)
+      rm -- "$program"
+      ln -s "$LANE_MAIL" "$program"
+      [ -L "$program" ] ;;
+    native)
+      native="$LANE/.github/skills/mailbox"
+      mkdir -p "$native"
+      cp -R "$REPO_ROOT/.agents/skills/mailbox/." "$native"
+      program="$native/scripts/lane-mail" ;;
     source)
       mkdir -p "$LANE/skills"
       cp -R "$REPO_ROOT/skills/mailbox" "$LANE/skills/mailbox"
       program="$LANE/skills/mailbox/scripts/lane-mail" ;;
-    user) rm -- "$render/scripts" ;;
+    user) program="$LANE_MAIL" ;;
   esac
   args=() stands=""
-  [ "$verb" = inbox ] || { args=(--file "$(label_note 1)"); stands='Label message 1.'; }
+  case "$verb" in
+    inbox) ;;
+    peek) verb=inbox; args=(--peek) ;;
+    *) args=(--file "$(label_note 1)"); stands='Label message 1.' ;;
+  esac
   [ "$verb:$item" != notice:overseer ] || args+=(--to owner)
   calls=""
   [ -z "$count" ] || calls="label t7 mail-out=$count lines=$count mutex=0"
@@ -2390,8 +2405,12 @@ own-link|t7|$LABEL_SOCKET|KEN-1|inbox|||linked|0
 own-link|t7|$LABEL_SOCKET|KEN-1|notice|||linked|1
 own-source|t7|$LABEL_SOCKET|KEN-1|inbox|||source|0
 own-source|t7|$LABEL_SOCKET|KEN-1|notice|||source|1
-user-install|t7|$LABEL_SOCKET|KEN-1|inbox|||user|0
-user-install|t7|$LABEL_SOCKET|KEN-1|notice|||user|1
+outside-native|t7|$LABEL_SOCKET|KEN-1|peek|||older||.claude/skills
+own-native|t7|$LABEL_SOCKET|KEN-1|inbox|||native|0
+own-native|t7|$LABEL_SOCKET|KEN-1|notice|||native|1
+native-link-outside|t7|$LABEL_SOCKET|KEN-1|inbox|||escape||.claude/skills
+user-install|t7|$LABEL_SOCKET|KEN-1|inbox|||user|0|none
+user-install|t7|$LABEL_SOCKET|KEN-1|notice|||user|1|none
 ROWS
 
 # The first holder's label waits for the second's to pass it. Under the
