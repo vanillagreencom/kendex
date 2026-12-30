@@ -129,7 +129,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
 
 Run `jarvis-session forward-answer --home HOME --record PATH` on the computer that showed the question. The file holds one JSON object with `v` set to `1`, the request `key`, the `question` envelope ID, its `digest`, `answer` (`yes` or `no`) and a `confirmation` object. The confirmation has the forward record's `ref` and UTC `at`, and `method` set to `voice` or `physical`.
 
-On a satellite take the key and question from `status --main`. On the main use the request's envelope ID as the key and read the ask's `id`, `text` and `deadline` from the local mailbox. The digest is lowercase SHA-256 hex over exactly the decoded UTF-8 `text` bytes. The question's `expires_at` is its deadline in UTC `YYYY-MM-DDTHH:MM:SSZ`.
+On a satellite take the key and question from `status --main --agent`. On the main use the request's envelope ID as the key and read the ask's `id`, `text` and `deadline` through `lane-mail events --agent`. The digest is lowercase SHA-256 hex over exactly the decoded UTF-8 `text` bytes. The question's `expires_at` is its deadline in UTC `YYYY-MM-DDTHH:MM:SSZ`.
 
 - Exit 0 returns `v`, `key`, `question`, `answer`, `state` `accepted` and the answer's `envelope` ID. The answer lands immediately with `caller=unproved`.
 - Exit 2 prints `jarvis-session: forward-answer=refused cause=KEY`. `record-unreadable` and `record-invalid` mean the file or record failed validation. `approval-off` or `setting-invalid` means the route is unavailable. `question-unknown`, `question-closed`, `question-answered`, `question-changed` and `question-expired` report the mailbox decision. A refusal appends nothing.

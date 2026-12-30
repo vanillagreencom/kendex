@@ -275,6 +275,47 @@ class Forward(MailWorld):
         self.assertNotIn("screen_only", json.loads(waited.stdout))
         self.assertNotIn("screen_only", self.status()["answers"][0])
 
+    def test_unproved_presentation_retention_keeps_spoken_ask_on_its_native_route(self):
+        self.enable_approval()
+        self.registry.write_text(listing(self.main))
+        request = self.request()
+        spoken = self.spoken_ask(request["forwarded"])
+        ordinary = self.spoken_ask(request["forwarded"], "Approve the ordinary test step?", marker=False)
+        before = self.box(self.main, "to-overseer"), self.box(self.main, "to-lane")
+        # Force the actual presentation command down the retention-unavailable path.
+        shim = r'''
+import runpy, sys
+lib = sys.argv[1]
+sys.path.insert(0, lib)
+import owner_asks
+def unavailable(self, target, root, held):
+    raise owner_asks.Unavailable(owner_asks.PRESENTATION_HELD, fields=held)
+owner_asks.Sources.require_retention = unavailable
+sys.argv = [lib + "/session.py", *sys.argv[2:]]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+        for ask, manual_copy in ((spoken, False), (ordinary, True)):
+            with self.subTest(ask=ask["id"]):
+                result = self.command([sys.executable, "-I", "-B", "-c", shim, self.scripts / "lib",
+                                       "owner-asks", "present", "--home", self.main, "--destination", "local",
+                                       "--root", self.main, "--id", ask["id"], "--reserved"], self.main,
+                                      dict(self.env, JARVIS_BASH=BASH, JARVIS_MAIN_HOST=""))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                receipt = json.loads(result.stdout)
+                self.assertEqual(receipt["kind"], "unavailable")
+                self.assertEqual("sourceRef" in receipt, manual_copy)
+                if manual_copy:
+                    self.assertEqual(json.loads(receipt["sourceRef"]), ["mailbox", ordinary["origin"], ordinary["id"]])
+        self.assertEqual((self.box(self.main, "to-overseer"), self.box(self.main, "to-lane")), before)
+        pending = self.command([LANE_MAIL, "pending", "--item", "overseer", "--to", "owner"], self.main)
+        self.assertEqual(pending.returncode, 0, pending.stderr)
+        retained = next(row for row in map(json.loads, pending.stdout.splitlines()) if row["id"] == spoken["id"])
+        self.assertEqual((retained["id"], retained["text"], retained["deadline"]),
+                         (spoken["id"], spoken["text"], spoken["deadline"]))
+        self.collect()
+        question = self.status()["requests"][0]["question"]
+        self.assertEqual((question["id"], question["expires_at"]), (spoken["id"], spoken["deadline"]))
+
     def test_agent_status_projects_every_retained_marked_answer(self):
         bodies = ("Synthetic first screen body.", "Ordinary café result. \nSecond line.", "Synthetic other screen body.")
         projected = {}

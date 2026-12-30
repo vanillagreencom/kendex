@@ -1463,6 +1463,10 @@ class Sources:
                 return {"v": 1, "kind": "already-presented", **status}
         confirmed = status is not None and status["delivery"] == "confirmed"
         if not confirmed:
+            delivery_id = original.get("delivery_id")
+            if isinstance(delivery_id, str) and forward.SPOKEN_ASK.fullmatch(delivery_id):
+                raise Unavailable("This spoken question stays in its original mailbox. "
+                                  "If Slack is unavailable, open the owner's console.")
             # A held ask goes to the owner as a copy in the home's own mailbox,
             # whose source_ref names this original's row, so the list shows one.
             held = {"sourceRef": encoded(ask_identity(destination, root, original))}
