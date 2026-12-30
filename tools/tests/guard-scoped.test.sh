@@ -81,6 +81,8 @@ TOML
   cp "$R/skills/orch/runtime/Cargo.toml" "$R/.agents/skills/orch/runtime/Cargo.toml"
   cp "$R/skills/orch/runtime/src/lib.rs" "$R/.agents/skills/orch/runtime/src/lib.rs"
   printf 'fn fixture() {}\n' >"$R/skills/orch/tests/rust/validate.rs"
+  # The docs-only row leaves Bash lint local.
+  printf '#!/usr/bin/env bash\n:\n' >"$R/skills/orch/tests/fixture-helper.bash"
   printf '#!/usr/bin/env bash\nprintf "shell\\n" >>"$TRACE"\necho "pass: 1 fail: 0"\n' >"$R/skills/demo/tests/demo.test.sh"
   printf '\nFIXTURE_SCOPED_KEY = "a"\n' >>"$R/kendex.settings.toml"
   printf '[env]\nFIXTURE_SCOPED_KEY = "a"\n' >"$R/skills/slack/kendex.settings.toml.example"
