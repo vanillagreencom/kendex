@@ -336,9 +336,11 @@ def lock(kind, name, provenance=repository, version=11):
 
 def check_sender():
     skill = "skills/review-gate/"
+    runtime = "---\nname: runtime\nrole: engineer\n---\n"
     a = revision(None, {skill + "SKILL.md": "name: review-gate", skill + "references/old.md": "old",
-                        "hooks/cloud-git-hooks.sh": "old", "agents/runtime.md": "old",
-                        "agents/maintainer.md": "maintainer",
+                        "hooks/cloud-git-hooks.sh": "old", "agents/runtime.md": runtime + "old",
+                        "agents/maintainer.md": "---\nname: maintainer\nrole: engineer\n---\n",
+                        "agents/reviewer-runtime.md": "---\nname: reviewer-runtime\nrole: 'reviewer'\n---\n",
                         "pi-extensions/pi-hooks/package.json": '{"name":"@vanillagreen/pi-hooks"}',
                         "pi-extensions/pi-hooks/index.ts": "code"})
     b = revision(a, {skill + "references/old.md": "new"})
@@ -347,14 +349,15 @@ def check_sender():
                      skill + "DEVELOPMENT.md": "notes", skill + "build/CACHEDIR.TAG":
                      "Signature: 8a477f597d28d172789f06886806bc55", skill + "build/cached": "artifact",
                      skill + "scripts/__pycache__/module.pyc": "cache", ".agents/skills/review-gate/SKILL.md": "render",
-                     ".kendex-lock.json": "record", "docs/notes.md": "docs", "kendex.toml": "metadata"})
+                     ".kendex-lock.json": "record", "docs/notes.md": "docs",
+                     "kendex.toml": '[marketplace]\nname = "metadata"\n'})
     large = {skill + f"references/file-{index:03}.md": "content" for index in range(301)}
     large["hooks/cloud-git-hooks.sh"] = "after"
     e = revision(d, large)
     f = revision(e, {skill + "references/old.md": None, "skills/replacement/SKILL.md": "name: replacement",
                      "skills/replacement/references/old.md": "new",
                      "pi-extensions/pi-hooks/package.json": '{"name":"@vanillagreen/pi-hooks-next"}',
-                     "agents/runtime.md": "new", skill + "examples/tests/data": "shipped example"})
+                     "agents/runtime.md": runtime + "new", skill + "examples/tests/data": "shipped example"})
 
     def covered(sha):
         return dict(run=101, attempt=1, trigger=sha, attempted=sha)
@@ -392,6 +395,29 @@ def check_sender():
     for head in (deletion, example):
         assert run(head, previous=covered(e), locks=matches)[1] == [private_repo]
 
+    # An agent only gets the manifest inputs that apply to its name or role.
+    config = '[agent-frontmatter.claude]\nruntime = { pane = false }\n'
+    config_base = revision(a, {"kendex.toml": config})
+    runtime_lock = lock("agent", "runtime")
+    maintainer_lock = lock("agent", "maintainer")
+    reviewer_lock = lock("agent", "reviewer-runtime")
+    for name, manifest, private_install, public_install, expected in (
+        ("claude override", config.replace("false", "true"), runtime_lock, maintainer_lock, [private_repo]),
+        ("reviewer skill fallback", config + '[agent-skills]\nruntime = ["review-gate"]\n',
+         reviewer_lock, maintainer_lock, [private_repo]),
+        ("role skills", config + '[role-skills]\nengineer = ["review-gate"]\n',
+         runtime_lock, reviewer_lock, [private_repo]),
+        ("role policy", config + '[role-policy.claude.reviewer]\ndeny-tools = ["AskUserQuestion"]\n',
+         runtime_lock, reviewer_lock, [public_repo]),
+        ("shared prefix", 'agent-prompt-prefix = "Managed"\n' + config, runtime_lock, maintainer_lock, both),
+        ("metadata", config + '[marketplace]\nname = "New Name"\n[bundles.example]\nagents = ["runtime"]\n',
+         runtime_lock, maintainer_lock, []),
+    ):
+        head = revision(config_base, {"kendex.toml": manifest})
+        result, posts, _, _, lines, _ = run(head, previous=covered(config_base),
+            locks={(private_repo, root_lock): private_install, (public_repo, root_lock): public_install})
+        assert (result, posts) == (0, expected), (name, posts, lines)
+
     # A repair selects its own SHA even if main moved. The subsequent night takes the remainder.
     result, posts, repair_receipt, _, lines, _ = run(b, main=c, event="push", previous=covered(a), locks=matches)
     assert (result, posts, repair_receipt["attempted"]) == (0, [private_repo], b), lines
@@ -407,7 +433,7 @@ def check_sender():
     assert (result, posts, record["attempted"]) == (0, [], c)
     assert output_row(private, "skipped", "already-covered") in lines
 
-    # An exact nested install can prove a match and an inconclusive lock never admits a POST.
+    # A nested install can prove a match. An unread lock never admits a POST.
     manifest = dict(path="nested/kendex.toml", type="blob", mode="100644")
     nested = dict(path=nested_lock, type="blob", mode="100644")
     lock_cases = [
@@ -417,8 +443,6 @@ def check_sender():
         ({(public_repo, root_lock): no_match}, [], [manifest], "lock-scope-missing"),
         ({(public_repo, root_lock): no_match}, [], [manifest, nested], "lock-command-failed"),
         ({(public_repo, root_lock): {"version": 12, "entries": first["entries"]}}, [], [], "lock-malformed-response"),
-        ({(public_repo, root_lock): lock("skill", "review-gate", f"git@github.com:{repository}.git")},
-         [], [], "lock-source-unrecognized"),
         ({(public_repo, root_lock): lock("agent", "engineer")}, [], [], "lock-agent-identity-unrecognized"),
     ]
     for locks, expected, tree, reason in lock_cases:
@@ -427,6 +451,21 @@ def check_sender():
                                             trees={public_repo: dict(truncated=False, tree=tree)})
         outcome = "sent" if expected else "skipped"
         assert (result, posts) == (0, expected)
+        assert any(line.split(" gate-clear=")[0] == output_row(public, outcome, reason) for line in lines), lines
+    for provenance, expected, reason in (
+        (f"git@github.com:{repository.upper()}.git", [public_repo], "installed-package-changed"),
+        (f"https://www.github.com/{repository.upper()}.git/", [public_repo], "installed-package-changed"),
+        (f"ssh://git@github.com/{repository}.git", [public_repo], "installed-package-changed"),
+        (f"http://github.com/{repository}", [public_repo], "installed-package-changed"),
+        (f"git@github.com:{owner}/another.git", [], "no-installed-package-changed"),
+        ("./local-catalog", [public_repo], "lock-source-unrecognized"),
+    ):
+        # Exact installed names use the same source identity at the root and under a project.
+        locks = {(public_repo, root_lock): no_match, (public_repo, nested_lock): lock("skill", "review-gate", provenance)}
+        result, posts, _, _, lines, _ = run(b, previous=covered(a), locks=locks,
+            trees={public_repo: dict(truncated=False, tree=[manifest, nested])})
+        assert (result, posts) == (0, expected), (provenance, lines)
+        outcome = "sent" if expected else "skipped"
         assert any(line.split(" gate-clear=")[0] == output_row(public, outcome, reason) for line in lines), lines
     result, posts, _, _, lines, _ = run(b, previous=covered(a), locks={(public_repo, root_lock): no_match},
                                         trees={public_repo: dict(truncated=True, tree=[])})
@@ -485,7 +524,7 @@ def check_sender():
         mutant = Path(temp) / sender.name
         for old, new, head, before, faults, expected_posts, expected_reads in (
             ('parts[0] in skill_root_exclusions', 'False', d, c, (), [private_repo], 1),
-            ('reason != "installed-package-changed"', 'False', b, a, (), both, 1),
+            ('reason not in send_reasons', 'False', b, a, (), both, 1),
             ('for read in (1, 2):', 'for read in (2,):', b, a, ("listing",), [], 1),
         ):
             assert body.count(old) == 1

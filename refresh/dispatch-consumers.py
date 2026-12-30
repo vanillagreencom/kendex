@@ -6,6 +6,7 @@ import os
 import pathlib
 import re
 import subprocess
+import tomllib
 import urllib.parse
 import urllib.request
 import zipfile
@@ -16,12 +17,14 @@ from functools import cache
 caller = ".github/workflows/kendex-refresh.yml"
 workflow = ".github/workflows/consumer-dispatch.yml"
 catalog_dirs = ("agents", "commands", "hooks", "pi-extensions", "skills")
+catalog_manifest = "kendex.toml"
 # crates/core/src/source_read.rs owns this skill walk in rendered_item:
 # NOT_RENDERED applies at the skill root and TOOL_STATE at every depth.
 skill_root_exclusions = {"tests", "evals", "DEVELOPMENT.md"}
 skill_tree_exclusions = {".git", "node_modules", ".venv", "__pycache__", ".pytest_cache"}
 # CACHE_TAG_SIGNATURE in the same walk identifies nested build output.
 cache_tag = b"Signature: 8a477f597d28d172789f06886806bc55"
+send_reasons = {"installed-package-changed", "lock-source-unrecognized"}
 
 class ApiError(Exception):
     def __init__(self, code, output=b""):
@@ -175,7 +178,7 @@ def coverage():
 def catalog_tree(ref):
     files = {}
     # Read complete local trees, independent of the Compare API's file limit.
-    for row in git("ls-tree", "-r", "-z", ref, "--", *catalog_dirs).split(b"\0")[:-1]:
+    for row in git("ls-tree", "-r", "-z", ref, "--", *catalog_dirs, catalog_manifest).split(b"\0")[:-1]:
         meta, path = row.split(b"\t", 1)
         mode, _, blob = meta.split()
         if mode in (b"100644", b"100755"):
@@ -198,6 +201,8 @@ def catalog_files(ref):
         return name
 
     for path, blob in tree.items():
+        if path == catalog_manifest:
+            continue
         directory, package, *parts = path.split("/")
         if directory == "skills":
             if not parts or parts[0] in skill_root_exclusions or skill_tree_exclusions.intersection(parts):
@@ -216,6 +221,76 @@ def catalog_files(ref):
             if package.endswith(extension):
                 yield path, (blob, ((directory.removesuffix("s"), package.removesuffix(extension)),))
 
+@cache
+def catalog_agent_names(snapshot):
+    return {path.removeprefix("agents/").removesuffix(".md") for path in catalog_tree(snapshot)
+            if path.startswith("agents/") and path.endswith(".md") and path.count("/") == 1}
+
+def agent_role(blob):
+    # The catalog's top-level role scalar is read by parse_source_agent in
+    # crates/core/src/render/agent/source.rs. Ignore roles mentioned in the body.
+    lines = iter(git("cat-file", "blob", blob).decode().splitlines())
+    if next(lines, "").rstrip() != "---":
+        raise ApiError("agent-frontmatter-unreadable")
+    role = None
+    for line in lines:
+        if line.rstrip() in ("---", "..."):
+            return role
+        key, _, value = line.partition(":")
+        if key.rstrip() == "role":
+            role = value.strip()
+            quoted = re.fullmatch(r"""(['"])([a-z]+)\1(?:\s+#.*)?""", role)
+            if quoted:
+                role = quoted[2]
+            if role and not re.fullmatch(r"[a-z]+", role):
+                raise ApiError("agent-role-unreadable")
+    raise ApiError("agent-frontmatter-unreadable")
+
+def agent_manifest_inputs(blob):
+    if blob is None:
+        return {}
+    manifest = tomllib.loads(git("cat-file", "blob", blob).decode())
+    # SourceConfig in crates/core/src/source/config.rs reads these agent
+    # render inputs. Marketplace and bundle metadata do not enter the render.
+    return {key: manifest[key] for key in ("agent-frontmatter", "agent-skills", "role-skills",
+                                          "role-policy", "agent-prompt-prefix") if key in manifest}
+
+def agent_inputs(config, name, role, available):
+    # crates/core/src/mapping.rs::upstream_skills owns the reviewer- fallback
+    # and the union of the agent and role skill rows offered by the catalog.
+    mappings = config.get("agent-skills", {})
+    assigned = mappings.get(name, mappings.get(name.removeprefix("reviewer-"), []))
+    skills = available.intersection(assigned + config.get("role-skills", {}).get(role, []))
+    overrides = {harness: agents[name] for harness, agents in config.get("agent-frontmatter", {}).items()
+                 if agents.get(name)}
+    # crates/core/src/render/agent/role_policy.rs reads one rule per harness and role.
+    policies = {harness: rules[role] for harness, rules in config.get("role-policy", {}).items()
+                if rules.get(role)}
+    return config.get("agent-prompt-prefix", ""), skills, overrides, policies
+
+def changed_agent_inputs(previous, snapshot):
+    old, new = catalog_tree(previous), catalog_tree(snapshot)
+    before, after = old.get(catalog_manifest), new.get(catalog_manifest)
+    if before == after:
+        return
+    old_config, new_config = agent_manifest_inputs(before), agent_manifest_inputs(after)
+    if old_config == new_config:
+        return
+
+    def available_skills(tree):
+        return {path.split("/")[1] for path in tree
+                if path.startswith("skills/") and path.endswith("/SKILL.md") and path.count("/") == 2}
+
+    old_skills, new_skills = available_skills(old), available_skills(new)
+    for name in catalog_agent_names(previous) & catalog_agent_names(snapshot):
+        path = f"agents/{name}.md"
+        # The source-file comparison already selected agents whose own bytes changed.
+        if old[path] != new[path]:
+            continue
+        role = agent_role(new[path])
+        if agent_inputs(old_config, name, role, old_skills) != agent_inputs(new_config, name, role, new_skills):
+            yield "agent", name
+
 def changed_packages(previous, snapshot):
     # With no coverage, the current rendered catalog is the first range.
     # Compare both sides so deletions, moves and Pi package renames preserve
@@ -229,12 +304,25 @@ def changed_packages(previous, snapshot):
             for entry in (before, after):
                 if entry is not None:
                     changed.update(entry[1])
+    if previous is not None:
+        changed.update(changed_agent_inputs(previous, snapshot))
     return changed
 
-@cache
-def catalog_agent_names(snapshot):
-    return {path.removeprefix("agents/").removesuffix(".md") for path in catalog_tree(snapshot)
-            if path.startswith("agents/") and path.endswith(".md") and path.count("/") == 1}
+def github_catalog(reference):
+    # crates/core/src/source_ref/identity.rs::owner_repo defines the GitHub
+    # spellings and folds the host, case, trailing slash and .git suffix.
+    reference = reference.strip().lower().rstrip("/").removesuffix(".git")
+    for scheme in ("https://", "http://", "ssh://git@"):
+        if reference.startswith(scheme):
+            host, _, reference = reference.removeprefix(scheme).partition("/")
+            if host.removeprefix("www.") != "github.com":
+                return None
+            break
+    else:
+        reference = reference.removeprefix("git@github.com:")
+    if re.fullmatch(r"[a-z0-9-]+/[a-z0-9_.-]+", reference):
+        return reference
+    return None
 
 def lock_match(base, path, ref, changed, snapshot):
     lock = json.loads(contents(base, path, ref, fleet=True))
@@ -253,14 +341,14 @@ def lock_match(base, path, ref, changed, snapshot):
         exact = (kind, name) in changed
         if not exact and not (agent_change and kind == "agent"):
             continue
-        if provenance.casefold() == catalog:
-            if exact:
-                return "installed-package-changed"
-        # Only a plain, distinct GitHub owner/repo proves a non-match.
-        # The engine also accepts URL spellings; keep them conservative.
-        elif re.fullmatch(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+", provenance) and not provenance.casefold().endswith(".git"):
+        identity = github_catalog(provenance)
+        if identity is not None and identity != catalog:
             continue
         if exact:
+            if identity == catalog:
+                return "installed-package-changed"
+            # An exact installed package with an unproven source keeps the
+            # conservative dispatch. Unread locks and unknown names still skip.
             fallback = "lock-source-unrecognized"
         else:
             unmatched_agents.add(name)
@@ -287,7 +375,7 @@ def refresh_reason(repo, changed, snapshot):
         if not re.fullmatch(r"[0-9a-f]{40}", ref):
             return "lock-head-unreadable"
         reason = lock_reason(base, lock_path, ref, changed, snapshot)
-        if reason == "installed-package-changed":
+        if reason in send_reasons:
             return reason
         # A root non-match alone cannot rule out nested project scopes. Use
         # one immutable branch snapshot for all lock and Git tree reads.
@@ -308,7 +396,7 @@ def refresh_reason(repo, changed, snapshot):
                     reason = reason or "lock-tree-incomplete"
                     continue
                 nested = lock_reason(base, path, ref, changed, snapshot)
-                if nested == "installed-package-changed":
+                if nested in send_reasons:
                     return nested
                 reason = reason or nested
                 found_locks.add(path)
@@ -401,7 +489,7 @@ def attempt(targets, failures, changed, covered):
             reason = "no-rendered-package-changed"
         else:
             reason = refresh_reason(repo, changed, trigger)
-        if reason != "installed-package-changed":
+        if reason not in send_reasons:
             print(f"consumer-dispatch: consumer={label} outcome=skipped reason={reason}")
             continue
         attempted += 1
@@ -491,7 +579,7 @@ def send():
         return 0
     try:
         changed = set() if covered else changed_packages(previous, trigger)
-    except unreadable as error:
+    except unreadable + (AttributeError,) as error:
         print(f"::error::consumer-dispatch: catalog=unreadable cause={failure_code(error)}")
         return 1
 
