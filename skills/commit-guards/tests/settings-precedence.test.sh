@@ -36,19 +36,50 @@ assert_eq() { # LABEL EXPECT ACTUAL
 # One line for a resolution in the row's world: the exit status, the value
 # printed, and every error line joined by ';'. The key and the settings-file
 # override are unset first, so only ENVS (comma-separated assignments)
-# reach the resolver. MODE `load` parses the sources before the read, `trace`
-# traces the read, and any other word is run as shell between the two.
+# reach the resolver. MODE `load` parses the sources before the read. Other
+# named modes observe the source or trace contract. A shell snippet runs
+# between the load and lookup.
 K=COMMIT_GUARDS_TP
 R=""
 resolve() { # ENVS [KEY [MODE]]
   local envs=() rc=0 out="" err=""
   [ -z "$1" ] || IFS=',' read -ra envs <<<"$1"
-  out="$(cd "$R" && { unset "$K" COMMIT_GUARDS_SETTINGS_FILE 2>/dev/null; env ${envs[@]+"${envs[@]}"} bash -c '
+  out="$(cd "$R" && { unset "$K" COMMIT_GUARDS_SETTINGS_FILE GG_SETTINGS_FROM_INDEX GG_SETTINGS_INDEX_DIR 2>/dev/null; env ${envs[@]+"${envs[@]}"} "$BASH" -c '
     set -euo pipefail
     source "$0"
     case "${2:-}" in
       "") ;;
-      trace) PS4="+settings-test: "; set -x ;;
+      count-sources)
+        eval "counted_$(declare -f gg_settings_source)"
+        gg_settings_source() {
+          printf "%s\n" "$1" >> source-probes
+          counted_gg_settings_source "$@"
+        }
+        ;;
+      count-tables)
+        awk() {
+          case "${2:-}" in src=*) printf "%s\n" "$2" >> table-parses ;; esac
+          command awk "$@"
+        }
+        gg_settings_load
+        gg_setting COMMIT_GUARDS_OTHER dflt
+        printf " "
+        ;;
+      trace-load | trace-warm)
+        trace_state() { case $- in *x*) printf on ;; *) printf off ;; esac; }
+        if [ "$2" = trace-warm ]; then gg_settings_load; fi
+        PS4="+settings-test: "; set -x
+        status=0
+        if [ "$2" = trace-load ]; then
+          gg_settings_load || status=$?
+          printf "load=%s trace=" "$status"; trace_state
+          [ "$status" -eq 0 ] || exit "$status"
+          printf " "
+        fi
+        gg_setting "$1" dflt || status=$?
+        printf " lookup-trace="; trace_state
+        exit "$status"
+        ;;
       load) gg_settings_load 2>/dev/null || : ;;
       *) gg_settings_load; eval "$2" ;;
     esac
@@ -107,18 +138,50 @@ run_rows() { # label | world | envs | expect
 root counted-fallback
 put .kendex/settings.toml '[env]\nUNRELATED = "nested"\n'
 put .env.local 'UNRELATED=dotenv\n'
-result="$(resolve '' "$K" trace)"
-sources="$(LC_ALL=C awk '/^[+]+settings-test: gg_settings_source / { print $3 }' "$TMP/err" | LC_ALL=C sort)"
+result="$(resolve '' "$K" count-sources)"
+sources="$(LC_ALL=C sort "$R/source-probes")"
 assert_eq "the default fallback resolves each source once and takes the root value" \
   $'rc=0 value=root\n.env.local\n.kendex/settings.toml\nkendex.settings.toml' "$result"$'\n'"$sources"
 
 # Two keys after one load: each present file is parsed once.
 root counted-load
 put .kendex/settings.toml '[env]\nCOMMIT_GUARDS_OTHER = "nested"\n'
-result="$(resolve '' "$K" 'PS4="+settings-test: "; set -x; gg_settings_load; gg_setting COMMIT_GUARDS_OTHER dflt; printf " "')"
-tables="$(LC_ALL=C awk '/^[+]+settings-test: awk -v src=/ { print $4 }' "$TMP/err")"
+result="$(resolve '' "$K" count-tables)"
+tables="$(cat -- "$R/table-parses")"
 assert_eq "one load answers two keys from one parse of each file" \
   $'rc=0 value=nested root\nsrc=.kendex/settings.toml\nsrc=kendex.settings.toml' "$result"$'\n'"$tables"
+
+trace_visibility() { # TEXT — report presence without replaying the trace
+  local status=0
+  LC_ALL=C grep -F -- "$1" "$TMP/err" >/dev/null || status=$?
+  case "$status" in 0) printf present ;; 1) printf absent ;; *) printf unreadable ;; esac
+}
+
+trace_rows() {
+  local layer mode expected answer dummy=unrelated-fixture-value-6731
+  for layer in dotenv toml; do
+    world "traced-$layer"
+    case "$layer" in
+      dotenv) printf 'COMMIT_GUARDS_OTHER=%s\nCOMMIT_GUARDS_TP=wanted\n' "$dummy" >"$R/.env.local" ;;
+      toml) printf '[env]\nCOMMIT_GUARDS_OTHER = "%s"\nCOMMIT_GUARDS_TP = "wanted"\n' "$dummy" >"$R/kendex.settings.toml" ;;
+    esac
+    for mode in trace-load trace-warm; do
+      expected='rc=0 value='
+      [ "$mode" != trace-load ] || expected="$expected"'load=0 trace=on '
+      answer=$(resolve '' "$K" "$mode")
+      assert_eq "$layer $mode: value and trace state" "${expected}wanted lookup-trace=on" "$answer"
+      assert_eq "$layer $mode: unrelated value stays out of the trace" absent "$(trace_visibility "$dummy")"
+      assert_eq "$layer $mode: trace switch stays out of stderr" absent "$(trace_visibility 'settings-test: set +x')"
+    done
+  done
+  fx_env_dir traced-load-error
+  assert_eq 'failed load preserves keyed diagnostic and tracing' \
+    'rc=1 value=load=1 trace=on err=commit-guards: settings-regular=.env.local' "$(resolve '' "$K" trace-load)"
+  dotenv traced-lookup-error 'COMMIT_GUARDS_TP="wanted"suffix'
+  assert_eq 'failed lookup preserves keyed diagnostic and tracing' \
+    'rc=1 value= lookup-trace=on err=commit-guards: settings-dotenv=.env.local:COMMIT_GUARDS_TP' "$(resolve '' "$K" trace-warm)"
+}
+trace_rows
 
 echo "=== loaded sources answer in their own directory and process alone ==="
 root loaded-elsewhere

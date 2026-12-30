@@ -421,6 +421,16 @@ gg_settings_context() { # sets the caller's `context`
   context="$PWD"$'\n'"${COMMIT_GUARDS_SETTINGS_FILE:-}"$'\n'"${GG_SETTINGS_FROM_INDEX:-0}"$'\n'"${GG_SETTINGS_INDEX_DIR:-}"
 }
 
+# A traced load or lookup can expand unrelated values from a whole source.
+# Keep the cache in the caller's process and restore tracing on error too.
+gg_settings_untraced() { # READER [ARG...]
+  local status=0
+  { set +x; } 2>/dev/null
+  "$@" || status=$?
+  { set -x; } 2>/dev/null
+  return "$status"
+}
+
 # Every applicable source, validated and parsed once. A caller that reads
 # several keys runs this in its own process before the $(gg_setting ...)
 # substitutions, which then share it; without it, each gg_setting loads for
@@ -435,6 +445,7 @@ gg_settings_context() { # sets the caller's `context`
 # "" names no file), and /dev/null selects no sources at all, so nothing is
 # checked for it.
 gg_settings_load() { # 0 = loaded; 1 + ::error on an unusable source
+  case $- in *x*) gg_settings_untraced gg_settings_load; return ;; esac
   local file src table text="" kind="" context
   local -a loaded
   GG_SETTINGS_LOADED=()
@@ -481,6 +492,7 @@ gg_settings_load() { # 0 = loaded; 1 + ::error on an unusable source
 
 gg_setting() { # NAME DEFAULT — resolved value on stdout; nonzero + ::error on
                # a present-but-unparseable assignment (callers must propagate)
+  case $- in *x*) gg_settings_untraced gg_setting "$@"; return ;; esac
   local name="$1" default="$2" val file table status matches="" quote context at asked="" shape
   # The name is interpolated into ERE patterns below; constrain it to the
   # identifier shape every real key has, so a metacharacter can neither
