@@ -316,7 +316,7 @@ fn run(sequence: Sequence, advertise: bool) -> (Vec<Observation>, Vec<usize>) {
             }
             (Sequence::Dropped, 2) => world.report("a:1", true, &[ITEM]),
             (Sequence::Repeated | Sequence::Reordered, 2) => {
-                world.notice(ITEM, "second");
+                world.notice(B, "second");
                 if matches!(sequence, Sequence::Repeated) {
                     world.report("a:1", true, &[ITEM]);
                     world.provider["report"]["since"] = json!("a:0");
@@ -324,7 +324,7 @@ fn run(sequence: Sequence, advertise: bool) -> (Vec<Observation>, Vec<usize>) {
                     world.report("a:0", true, &[]);
                 }
             }
-            (Sequence::Repeated | Sequence::Reordered, 3) => world.report("a:2", true, &[ITEM]),
+            (Sequence::Repeated | Sequence::Reordered, 3) => world.report("a:2", true, &[B]),
             (Sequence::SilentEnd, 1 | 2) => {
                 if pass == 1 {
                     world.notice(ITEM, "hello");
@@ -385,7 +385,11 @@ fn run(sequence: Sequence, advertise: bool) -> (Vec<Observation>, Vec<usize>) {
             }
             (Sequence::IdleDuringQuietMail, 2) => world.provider["working"] = json!(false),
             (Sequence::AfterCleanCut, 2) => world.report("a:2", true, &[ITEM]),
-            (Sequence::Repeated | Sequence::Reordered | Sequence::RestartBeforeRecord, 1) => {
+            (Sequence::Repeated | Sequence::Reordered, 1) => {
+                world.notice(ITEM, "hello");
+                world.report("a:1", true, &[ITEM]);
+            }
+            (Sequence::RestartBeforeRecord, 1) => {
                 world.notice(ITEM, "hello");
                 world.directive(ITEM, "hello");
                 world.report("a:1", true, &[ITEM]);
@@ -449,6 +453,21 @@ fn a_change_report_preserves_the_mail_and_wake_decisions_at_the_same_cut() {
                     .map(|(item, _)| item.as_str())
                     .collect::<Vec<_>>(),
                 [ITEM, B]
+            );
+        }
+        if matches!(sequence, Sequence::Repeated | Sequence::Reordered) {
+            assert!(reports[1].wake_snapshot.is_empty());
+            assert!(
+                reports[2]
+                    .mail
+                    .iter()
+                    .any(|line| line == "EVENT lane-notice KEN-2 second")
+            );
+            assert_eq!(
+                snapshots[2],
+                snapshots[1] + 1,
+                "{} fallback",
+                sequence.name()
             );
         }
         if matches!(sequence, Sequence::IdleDuringQuietMail) {
@@ -580,4 +599,146 @@ fn twenty_quiet_workers_for_ten_minutes_count_provider_starts_and_reads() {
     eprintln!(
         "provider starts, snapshot calls, file requests, mailbox reader starts: full={full:?} reports={reports:?}"
     );
+}
+
+#[test]
+fn directive_repeats_credit_time_only_when_the_receipt_read_succeeds() {
+    if !isolated_row("changes::directive_repeats_credit_time_only_when_the_receipt_read_succeeds") {
+        return;
+    }
+    let mut world = Comparison::new(false, &[ITEM]);
+    world.report("a:0", true, &[]);
+    world.world.plant(
+        ITEM,
+        "to-lane.jsonl",
+        &directive("standing", "2026-01-29T15:10:00Z", "standing"),
+    );
+    let cursor = world.world.box_file(ITEM, "to-lane.cursor");
+    for at in [0, 20, 40, 60, 80, 100, 120] {
+        if at != 0 {
+            world.clock.pass(secs(20));
+        }
+        if at == 40 {
+            fs::write(&cursor, "invalid\n").unwrap();
+        } else if at == 60 {
+            fs::remove_file(&cursor).unwrap();
+        }
+        let pass = world.pass(false, false);
+        let repeated = pass
+            .mail
+            .iter()
+            .any(|line| line.starts_with("EVENT directive-unread KEN-1 standing "));
+        assert_eq!(repeated, at == 0 || at == 120, "at {at}: {pass:?}");
+        if at == 40 {
+            assert_eq!(
+                world.world.baseline().get("directive", ITEM),
+                Some("0 1:20000ms standing"),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_standing_busy_host_reports_by_elapsed_time_and_retries_each_turn() {
+    if !isolated_row("changes::a_standing_busy_host_reports_by_elapsed_time_and_retries_each_turn")
+    {
+        return;
+    }
+    use orch_runtime::provider::{self, Dispatch};
+    let mut world = Comparison::new(false, &[ITEM]);
+    let home = world.world.root.join("dispatch-home");
+    let settings = super::hold_host_slots(&home);
+    provider::install(Dispatch::read(|key| {
+        settings
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    }));
+    world.report("a:0", true, &[]);
+    world.write_report();
+    for (elapsed, expected) in [(0, false), (20, false), (60, true)] {
+        world.clock.pass(secs(elapsed));
+        let baseline = world.world.baseline();
+        let pass = world.turn(&baseline);
+        assert_eq!(
+            pass.failed
+                .as_deref()
+                .is_some_and(|cause| cause.contains("host-busy")),
+            expected,
+            "{pass:?}",
+        );
+        world.commit(Duty::Mail, pass, baseline);
+    }
+    let short = home.join(".cache/orch/host-slots/short");
+    let slot = fs::read_dir(&short)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("slot.")
+        })
+        .unwrap();
+    fs::remove_file(slot).unwrap();
+    world.clock.pass(secs(20));
+    let baseline = world.world.baseline();
+    let pass = world.turn(&baseline);
+    world.commit(Duty::Mail, pass, baseline);
+    assert_eq!(world.snapshot_calls(), 1);
+}
+
+#[test]
+fn a_failed_publication_reply_keeps_its_quiet_mailbox_due() {
+    if !isolated_row("changes::a_failed_publication_reply_keeps_its_quiet_mailbox_due") {
+        return;
+    }
+    let mut world = Comparison::new(true, &[ITEM]);
+    let mut fleet: Value =
+        serde_json::from_slice(&fs::read(&world.world.paths.state).unwrap()).unwrap();
+    fleet["lanes"][0]["repo"] = json!("o/r");
+    fs::write(&world.world.paths.state, fleet.to_string()).unwrap();
+    world.report("a:0", true, &[]);
+    world.pass(false, false);
+    world.clock.pass(secs(19));
+    world.report("a:0", true, &[]);
+    world.prefetch();
+    world.pass(false, false);
+    let request = json!({
+        "kind": "shared-publication",
+        "item": ITEM,
+        "repo": "o/r",
+        "ref": "refs/heads/ken-1",
+        "head": "a".repeat(40),
+        "transport": {"kind": "branch"},
+    });
+    world.world.plant(ITEM, "to-overseer.jsonl", &json!({
+        "id":"publication-1", "kind":"ask", "from":ITEM, "at":"2026-01-29T15:20:20Z", "text":request.to_string(),
+    }));
+    let prior = world
+        .world
+        .baseline()
+        .get("lane-mail", ITEM)
+        .map(str::to_owned);
+    let initial_snapshots = world.snapshot_calls();
+    for (pass, changed) in [(1, &[ITEM][..]), (2, &[][..])] {
+        world.clock.pass(secs(19));
+        world.report("a:1", true, changed);
+        world.prefetch();
+        let baseline = world.world.baseline();
+        let produced = world.turn(&baseline);
+        assert!(
+            produced
+                .failed
+                .as_deref()
+                .is_some_and(|cause| cause.contains("ask=publication-1")),
+            "{produced:?}"
+        );
+        world.commit(Duty::Mail, produced, baseline);
+        assert_eq!(
+            world.world.baseline().get("lane-mail", ITEM),
+            prior.as_deref()
+        );
+        assert_eq!(world.snapshot_calls(), initial_snapshots + pass);
+    }
 }
