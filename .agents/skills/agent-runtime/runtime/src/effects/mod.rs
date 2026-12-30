@@ -708,12 +708,6 @@ impl<'a> Operation<'a> {
         crate::session::check_claude_project(project, cwd)
     }
 
-    /// Check the executable the command will run before it relies on the
-    /// project-folder setting.
-    pub fn require_claude_project_version(&self, binary: &Path) -> Result<()> {
-        crate::harness::require_claude_project_version(binary)
-    }
-
     /// The command a local launch of `intent` runs, its context tier decided
     /// on this final intent ([`crate::launch::build_local`]): the decision
     /// starts the Copilot CLI to read its model list, so a caller of the
@@ -725,18 +719,31 @@ impl<'a> Operation<'a> {
         crate::launch::build_local(intent)
     }
 
-    pub fn check_confined_program(
-        &self,
-        command: &crate::launch::LaunchCommand,
+    /// The pre-admission probe cannot borrow a launch operation or its seats.
+    pub fn confined_program_version(
+        home: &Path,
+        path: &std::ffi::OsStr,
+        readable: &[PathBuf],
         program: &Path,
-        pane_path: Option<&str>,
-    ) -> Result<Option<PathBuf>> {
-        crate::launch::check_confined_program(command, program, pane_path)
+    ) -> std::result::Result<String, String> {
+        let output = crate::confine::program_version(home, path, readable, program)
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(crate::confine::command_detail(&output));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    /// The PATH available to an interpreter using `/usr/bin/env` in this session.
-    pub fn tmux_launch_path(&self, server: &Server, session: &str) -> Result<Option<String>> {
-        crate::host::inherited(server, session, "PATH")
+    pub fn resolve_mise_program(
+        manager: &Path,
+        home: &Path,
+        harness: Harness,
+    ) -> std::result::Result<PathBuf, String> {
+        crate::confine::mise_which(manager, home, harness.binary())
+    }
+
+    pub fn check_claude_project_version(program: &Path, output: &str) -> Result<()> {
+        crate::harness::check_claude_project_version(program, output)
     }
 
     /// The tier a Copilot launch of `model` starts on, from the model list

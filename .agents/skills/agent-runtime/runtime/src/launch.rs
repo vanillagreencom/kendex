@@ -12,7 +12,6 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -893,280 +892,6 @@ pub const COPILOT_TOKEN_UNREAD: &str = "copilot-token-unread";
 pub(crate) const BWRAP_OPTIONS_INVALID: &str = "bwrap-options-invalid";
 pub const HARNESS_BINARY_UNAVAILABLE_IN_VIEW: &str = "harness-binary-unavailable-in-view";
 
-/// A candidate refusal lets the local lane try the next PATH entry. Failure
-/// to enter or read the view leaves the entire preflight unconfirmed.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "check the selected program inside the same Bubblewrap view as setup"
-)]
-pub fn check_confined_program(
-    command: &LaunchCommand,
-    program: &Path,
-    pane_path: Option<&str>,
-) -> Result<Option<PathBuf>> {
-    if !matches!(command.confinement, Some(Confinement::Confined { .. })) {
-        return Ok(None);
-    }
-    let unavailable = |detail: &str| {
-        Error::refused(
-            HARNESS_BINARY_UNAVAILABLE_IN_VIEW,
-            &[
-                ("program", &program.display().to_string()),
-                ("detail", detail),
-                ("setting", crate::settings::HARNESS_BINARIES_KEY),
-            ],
-        )
-    };
-    // The shell follows exactly the links visible in this view. Opening the
-    // regular file also proves that an executable-only inode is not accepted.
-    const CHECK: &str = r#"unavailable() { printf 'agent-runtime: unavailable-in-view %s\n' "$1"; exit 77; }
-check_file() {
-    [ -f "$1" ] && [ -r "$1" ] && [ -x "$1" ] && ( : < "$1" ) ||
-        unavailable "$1"
-}
-path=$2
-if [ "$1" = search ]; then
-    case $path in
-        */*) ;;
-        *) path=$(command -v -- "$2") || unavailable "$2" ;;
-    esac
-fi
-check_file "$path"
-case $1 in
-    search) printf '%s' "$path" ;;
-    read) command -p head -c "$3" -- "$path" ;;
-    range) command -p dd if="$path" iflag=skip_bytes,count_bytes skip="$3" count="$4" status=none ;;
-esac"#;
-    let mut published = false;
-    let mut observe = |mode: &str,
-                       path: &Path,
-                       offset: u64,
-                       length: usize,
-                       lookup: Option<&str>|
-     -> Result<Vec<u8>> {
-        let path = path
-            .to_str()
-            .ok_or_else(|| unavailable("program path is not UTF-8"))?;
-        let args = ["-c", CHECK, "agent-runtime-program-check", mode, path];
-        let mut args: Vec<_> = args.into_iter().map(str::to_owned).collect();
-        if mode == "range" {
-            args.push(offset.to_string());
-        }
-        args.push(length.to_string());
-        let start = command.prepare_setup("/bin/sh".into(), args)?;
-        if !published {
-            start.publish_inputs()?;
-            published = true;
-        }
-        let environment = lookup.map(|value| [("PATH", OsStr::new(value))]);
-        let out = crate::host::run_tagged_in(
-            "launch",
-            "program-check",
-            Path::new("/bin/sh"),
-            "check confined program",
-            &["-c", &start.line],
-            crate::host::Place {
-                cwd: None,
-                env: environment.as_ref().map_or(&[], |env| env.as_slice()),
-            },
-            Duration::from_secs(30),
-        )?;
-        if out.status.success() {
-            return Ok(out.stdout);
-        }
-        if out.status.code() == Some(77)
-            && let Some(detail) =
-                crate::host::stdout_text(&out).strip_prefix("agent-runtime: unavailable-in-view ")
-        {
-            return Err(unavailable(detail.trim_end_matches('\n')));
-        }
-        let stderr = crate::host::stderr_text(&out);
-        let detail = stderr.lines().rev().find(|line| !line.trim().is_empty());
-        Err(Error::refused(
-            "confinement-failed",
-            &[
-                ("program", &program.display().to_string()),
-                (
-                    "detail",
-                    detail.unwrap_or("program check exited before reporting a result"),
-                ),
-            ],
-        ))
-    };
-    let mut files = Vec::new();
-    let mut path = command.cwd.join(program);
-    let mut search: Option<String> = None;
-    // Linux's binfmt recursion bound limits how many interpreter scripts can
-    // be opened while resolving one exec. The kernel uses a 256-byte header.
-    for _ in 0..5 {
-        if files.contains(&path) {
-            return Err(unavailable(&format!(
-                "interpreter cycle at {}",
-                path.display()
-            )));
-        }
-        let prefix = observe("read", &path, 0, 4096, None)?;
-        files.push(path.clone());
-        if prefix.starts_with(b"\x7fELF") {
-            let invalid = || unavailable(&format!("invalid ELF header at {}", path.display()));
-            if let Some(loader) = elf_interpreter(&prefix, |offset, length| {
-                observe("range", &path, offset, length, None)
-            })?
-            .ok_or_else(invalid)?
-            {
-                observe("check", &loader, 0, 0, None)?;
-            }
-            let Some(search) = search else {
-                return Ok(None);
-            };
-            let interpreter = Path::new(&search);
-            let found = match observe("search", interpreter, 0, 0, pane_path) {
-                Err(error)
-                    if pane_path.is_some() && error.key() == HARNESS_BINARY_UNAVAILABLE_IN_VIEW =>
-                {
-                    observe("search", interpreter, 0, 0, None)?
-                }
-                result => result?,
-            };
-            if search.contains('/') {
-                return Ok(None);
-            }
-            let found = String::from_utf8(found)
-                .map_err(|_| unavailable("interpreter path is not UTF-8"))?;
-            return Ok(command.cwd.join(found).parent().map(Path::to_path_buf));
-        }
-        let prefix = &prefix[..prefix.len().min(256)];
-        let script = prefix.strip_prefix(b"#!").ok_or_else(|| {
-            unavailable(&format!(
-                "unsupported executable format at {}",
-                path.display()
-            ))
-        })?;
-        let end = script.iter().position(|byte| *byte == b'\n' || *byte == 0);
-        let line = std::str::from_utf8(&script[..end.unwrap_or(script.len())])
-            .map_err(|_| unavailable(&format!("non-UTF-8 interpreter at {}", path.display())))?
-            .trim_start_matches([' ', '\t']);
-        let end_of_name = line.find([' ', '\t']);
-        let name = &line[..end_of_name.unwrap_or(line.len())];
-        if name.is_empty() || (end.is_none() && end_of_name.is_none() && prefix.len() == 256) {
-            return Err(unavailable(&format!(
-                "invalid interpreter at {}",
-                path.display()
-            )));
-        }
-        path = command.cwd.join(name);
-        if matches!(name, "/usr/bin/env" | "/bin/env") {
-            let argument = &line[name.len()..].trim_matches([' ', '\t']);
-            let word = argument
-                .strip_prefix("-S ")
-                .or_else(|| argument.strip_prefix("-S\t"))
-                .map(|rest| rest.split_ascii_whitespace().next().unwrap_or_default())
-                .unwrap_or(argument);
-            // Validate the program whose name is literal in the supported
-            // env forms. Assignments, shell expansion and quoting cannot
-            // identify an interpreter by a literal PATH lookup.
-            if word.is_empty()
-                || word.starts_with('-')
-                || word.contains(['=', ' ', '\t', '\r', '\\', '\'', '"', '$'])
-            {
-                return Err(unavailable(&format!(
-                    "unsupported env interpreter in {}",
-                    files.last().unwrap().display()
-                )));
-            }
-            search = Some(word.to_owned());
-        }
-    }
-    Err(unavailable(&format!(
-        "interpreter chain too long at {}",
-        path.display()
-    )))
-}
-
-fn elf_interpreter(
-    header: &[u8],
-    mut read_range: impl FnMut(u64, usize) -> Result<Vec<u8>>,
-) -> Result<Option<Option<PathBuf>>> {
-    let Some((little, offset, count, size, file_offset, file_size, width)) =
-        elf_program_table(header)
-    else {
-        return Ok(None);
-    };
-    let mut read = |offset: u64, length: u64| -> Result<Vec<u8>> {
-        let length = length as usize; // callers use the ELF bounds below
-        if let Ok(start) = usize::try_from(offset)
-            && let Some(end) = start.checked_add(length)
-            && let Some(bytes) = header.get(start..end)
-        {
-            return Ok(bytes.to_vec());
-        }
-        read_range(offset, length)
-    };
-    let rows = read(offset, count * size)?;
-    if rows.len() != (count * size) as usize {
-        return Ok(None);
-    }
-    for row in rows.chunks_exact(size as usize) {
-        if elf_number(little, row, 0, 4) != Some(3) {
-            // PT_INTERP
-            continue;
-        }
-        let len = elf_number(little, row, file_size, width).unwrap();
-        if !(2..=4096).contains(&len) {
-            return Ok(None);
-        }
-        let offset = elf_number(little, row, file_offset, width).unwrap();
-        let name = read(offset, len)?;
-        if name.len() != len as usize {
-            return Ok(None);
-        }
-        return Ok(name
-            .strip_suffix(&[0])
-            .and_then(|name| std::str::from_utf8(name).ok())
-            .filter(|name| !name.is_empty() && !name.contains('\0'))
-            .map(|name| Some(PathBuf::from(name))));
-    }
-    Ok(Some(None))
-}
-
-fn elf_program_table(header: &[u8]) -> Option<(bool, u64, u64, u64, usize, usize, usize)> {
-    // ELF's class controls the offsets and widths of e_phoff, e_phentsize,
-    // e_phnum and of PT_INTERP's p_offset and p_filesz. See <elf.h>.
-    let little = match *header.get(5)? {
-        1 => true,
-        2 => false,
-        _ => return None,
-    };
-    let (offset, entry, count, size, file_offset, file_size, width): (_, _, _, u64, _, _, _) =
-        match *header.get(4)? {
-            1 => (28, 42, 44, 32, 4, 16, 4),
-            2 => (32, 54, 56, 56, 8, 32, 8),
-            _ => return None,
-        };
-    if elf_number(little, header, entry, 2)? != size {
-        return None;
-    }
-    let count = elf_number(little, header, count, 2)?;
-    // Linux rejects program header tables larger than 64 KiB.
-    if count == 0 || count * size > 65536 {
-        return None;
-    }
-    let offset = elf_number(little, header, offset, width)?;
-    Some((little, offset, count, size, file_offset, file_size, width))
-}
-
-fn elf_number(little: bool, bytes: &[u8], offset: usize, width: usize) -> Option<u64> {
-    let part = bytes.get(offset..offset + width)?;
-    let mut wide = [0; 8];
-    if little {
-        wide[..width].copy_from_slice(part);
-        Some(u64::from_le_bytes(wide))
-    } else {
-        wide[8 - width..].copy_from_slice(part);
-        Some(u64::from_be_bytes(wide))
-    }
-}
-
 #[derive(Default)]
 struct Startup<'a> {
     register: &'a str,
@@ -1265,13 +990,20 @@ fn checksum_command() -> Result<String> {
 }
 
 impl LaunchCommand {
-    /// Keep the checked env interpreter first without losing paths that the
-    /// pane's login shell adds after tmux creates it.
-    pub fn use_interpreter_directory(&mut self, dir: PathBuf) {
+    /// The probe and worker share the opener's PATH. Set it after Bubblewrap
+    /// enters the view so the pane's own setup and credential helpers cannot
+    /// pick up a different command.
+    pub fn set_worker_path(&mut self, path: String) {
         if let Some(Confinement::Confined { wrapper }) = &mut self.confinement {
-            wrapper
-                .env
-                .push(("PATH".to_owned(), Word::Plain(dir.display().to_string())));
+            let last = wrapper.words.len() - 1;
+            wrapper.words.splice(
+                last..last,
+                [
+                    Word::Plain("--setenv".into()),
+                    Word::Plain("PATH".into()),
+                    Word::Plain(path),
+                ],
+            );
         }
     }
 
@@ -1504,9 +1236,6 @@ impl LaunchCommand {
                 line.push_str("export");
                 for (name, value) in exported {
                     line.push_str(&format!(" {name}={}", value.shell()));
-                    if name == "PATH" {
-                        line.push_str("\"${PATH:+:$PATH}\"");
-                    }
                 }
                 line.push_str(" && ");
             }

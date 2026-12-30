@@ -103,6 +103,7 @@ const NO_DISPLAY: &str = ".agent-runtime-no-display";
 
 /// How long the probe's trial run may take before it reads as refused.
 const TRIAL: Duration = Duration::from_secs(30);
+const VERSION_BOUND: Duration = Duration::from_secs(5);
 
 /// The installed launcher and the worker's base view.
 pub struct WorkerView<'a> {
@@ -1950,27 +1951,240 @@ fn check_pi_sign_in_mounts(grants: &Grants, harness: Harness) -> Result<()> {
 /// Bubblewrap applies mounts in argument order. Read inputs go below the
 /// writable mounts, while protections belonging to a writable grant go above.
 pub fn linux_words(grants: &Grants, home: &Path) -> Result<Vec<Word>> {
-    let mut view = LocalView::new(home, grants.runtime_dir.as_deref())?;
+    local_words(home, &grants.readable, Some(grants))
+}
+
+const PROBE_HOME: &str = "/tmp/agent-runtime-home";
+
+/// Read only the worker's tool projection. The worker's other mounts are
+/// assembled later, so a version check cannot see its credentials.
+#[cfg(target_os = "linux")]
+pub(crate) fn program_version(
+    home: &Path,
+    path: &OsStr,
+    readable: &[PathBuf],
+    program: &Path,
+) -> Result<std::process::Output> {
+    let bwrap = find(Some(path), WRAPPER).ok_or_else(|| unavailable("bwrap-missing", None))?;
+    let bwrap = bwrap
+        .canonicalize()
+        .map_err(|error| Error::io("locate version wrapper", &bwrap, error))?;
+
+    // Draining both streams through tail bounds the launcher's memory even
+    // when a broken candidate never stops writing before its deadline.
+    const RUN: &str = r#"set -o pipefail
+exec 4< <(printf '%b' "$1") || exit
+shift
+{ "$@" 2>&1 >&3 | command -p tail -c 4096 >&2; } 3>&1 | command -p tail -c 4096"#;
+    let utf8 = |entry: &Path| {
+        entry
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| grant_error("grant-path-encoding", entry))
+    };
+    let mut args = vec![
+        "-c".to_owned(),
+        RUN.to_owned(),
+        "agent-runtime-version".to_owned(),
+        probe_socket_filter()?,
+        utf8(&bwrap)?,
+        "--seccomp".to_owned(),
+        "4".to_owned(),
+    ];
+    args.extend(local_words(home, readable, None)?.into_iter().map(|word| {
+        let Word::Plain(word) = word else {
+            unreachable!("a probe has no dynamic mount words");
+        };
+        word
+    }));
+    args.extend(["--".to_owned(), utf8(program)?, "--version".to_owned()]);
+    let home = OsStr::new(PROBE_HOME);
+    crate::host::run_tagged_alone(
+        "launch",
+        "bwrap",
+        Path::new("/bin/bash"),
+        "confined program version",
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        crate::host::Place {
+            cwd: Some(Path::new("/")),
+            env: &[
+                ("PATH", path),
+                ("HOME", home),
+                (
+                    "XDG_CONFIG_HOME",
+                    OsStr::new("/tmp/agent-runtime-home/config"),
+                ),
+                ("XDG_DATA_HOME", OsStr::new("/tmp/agent-runtime-home/data")),
+                (
+                    "XDG_STATE_HOME",
+                    OsStr::new("/tmp/agent-runtime-home/state"),
+                ),
+                (
+                    "XDG_CACHE_HOME",
+                    OsStr::new("/tmp/agent-runtime-home/cache"),
+                ),
+                ("TMPDIR", OsStr::new("/tmp")),
+            ],
+        },
+        VERSION_BOUND,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn program_version(
+    _home: &Path,
+    _path: &OsStr,
+    _readable: &[PathBuf],
+    _program: &Path,
+) -> Result<std::process::Output> {
+    Err(unavailable("worker-linux-required", None))
+}
+
+/// A network namespace separates IP and abstract sockets. Pathname sockets
+/// inside read-only library mounts still accept connections without seccomp.
+#[cfg(target_os = "linux")]
+fn probe_socket_filter() -> Result<String> {
+    use std::fmt::Write as _;
+
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => 0xc000_003e,
+        "aarch64" => 0xc000_00b7,
+        _ => return Err(unavailable("version-filter-architecture", None)),
+    };
+    let denied = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+    let instructions = [
+        // struct seccomp_data: arch at byte 4, then load nr at byte 0.
+        (0x20u16, 0, 0, 4),
+        (0x15, 1, 0, arch),
+        (0x06, 0, 0, denied),
+        (0x20, 0, 0, 0),
+        // The x32 syscall flag shares the x86-64 architecture ID.
+        (0x54, 0, 0, !0x4000_0000),
+        (0x15, 3, 0, libc::SYS_socket as u32),
+        (0x15, 2, 0, libc::SYS_socketpair as u32),
+        (0x15, 1, 0, libc::SYS_io_uring_setup as u32),
+        (0x06, 0, 0, libc::SECCOMP_RET_ALLOW),
+        (0x06, 0, 0, denied),
+    ];
+    let mut filter = String::new();
+    for (code, yes, no, value) in instructions {
+        for byte in code
+            .to_ne_bytes()
+            .into_iter()
+            .chain([yes, no])
+            .chain(value.to_ne_bytes())
+        {
+            write!(filter, "\\0{byte:03o}").expect("writing to a string does not fail");
+        }
+    }
+    Ok(filter)
+}
+
+pub(crate) fn command_detail(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stderr
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|line| !line.is_empty())
+        .map_or_else(
+            || output.status.to_string(),
+            |line| line.chars().filter(|c| !c.is_control()).take(512).collect(),
+        )
+}
+
+/// The resolver runs in the owner's home context. The caller has already
+/// checked that the manager's real executable is outside worker writes.
+pub(crate) fn mise_which(
+    manager: &Path,
+    home: &Path,
+    name: &str,
+) -> std::result::Result<PathBuf, String> {
+    let output = crate::host::run_tagged_alone(
+        "launch",
+        "mise",
+        manager,
+        "resolve harness",
+        &["which", name],
+        crate::host::Place {
+            cwd: Some(home),
+            env: &[
+                ("HOME", home.as_os_str()),
+                ("PATH", OsStr::new("/usr/bin:/bin")),
+            ],
+        },
+        VERSION_BOUND,
+    )
+    .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(command_detail(&output));
+    }
+    let text = std::str::from_utf8(&output.stdout)
+        .map_err(|_| "mise returned a non-UTF-8 path".to_owned())?;
+    let path = Path::new(text.trim_end_matches(['\r', '\n']));
+    if !path.is_absolute()
+        || path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|c| c.is_ascii_control())
+    {
+        return Err("mise returned no absolute program path".to_owned());
+    }
+    Ok(path.to_path_buf())
+}
+
+fn local_words(home: &Path, readable: &[PathBuf], worker: Option<&Grants>) -> Result<Vec<Word>> {
+    let runtime = worker.and_then(|grants| grants.runtime_dir.as_deref());
+    let mut view = LocalView::new(home, runtime)?;
+    if worker.is_none() {
+        view.words.extend(
+            [
+                "--unshare-pid",
+                "--unshare-net",
+                "--unshare-ipc",
+                "--new-session",
+            ]
+            .map(plain),
+        );
+    }
     view.system()?;
     let home = view.home.clone();
     // Mounting home and marking that exact mount read-only are separate
     // operations. Recursively remounting it would close the writable children.
     view.words.extend([plain("--tmpfs"), path_word(&home)?]);
     view.links(home.as_path(), &view.home_name.clone())?;
-    if let Some((name, runtime)) = grants.runtime_dir.as_deref().zip(view.runtime.clone()) {
+    if let Some((name, runtime)) = runtime.zip(view.runtime.clone()) {
         view.check_destination(&runtime)?;
         view.words.extend([plain("--tmpfs"), path_word(&runtime)?]);
         view.links(&runtime, name)?;
     }
     let words = &mut view.words;
-    if grants.kvm {
+    if worker.is_some_and(|grants| grants.kvm) {
         pair(words, "--dev-bind-try", Path::new("/dev/kvm"));
     }
-    let mut readable = grants.readable.iter().collect::<Vec<_>>();
+    let mut readable = readable.iter().collect::<Vec<_>>();
     readable.sort_by_key(|path| path.components().count());
     for path in readable {
         view.direct("--ro-bind", path, true)?;
     }
+    let Some(grants) = worker else {
+        view.words.extend(
+            [
+                "--dir",
+                PROBE_HOME,
+                "--chdir",
+                PROBE_HOME,
+                "--remount-ro",
+                home.to_str()
+                    .ok_or_else(|| grant_error("grant-path-encoding", &home))?,
+                "--remount-ro",
+                "/",
+            ]
+            .map(plain),
+        );
+        return Ok(view.words);
+    };
     let mut writable = grants.writable.iter().collect::<Vec<_>>();
     writable.sort_by_key(|path| path.components().count());
     for path in writable {

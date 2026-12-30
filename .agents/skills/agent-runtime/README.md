@@ -114,7 +114,7 @@ The host renews Claude access tokens with ten minutes left, so it updates the sh
 | `AGENT_RUNTIME_ACCOUNT_DIRS` | The account folders a launch may pick from, separated by `:`. |
 | `AGENT_RUNTIME_HOST` | The host for standalone launches and controller starts. Use `tmux` (default) or `hc`. |
 | `AGENT_RUNTIME_LAUNCH_PERMISSION` | Whether a launch runs unattended or keeps the harness's own prompts. |
-| `AGENT_RUNTIME_HARNESS_BINARIES` | Explicit harness executables as `harness=/absolute/path` pairs. Use the installed program when the `PATH` entry is an account-selection wrapper. |
+| `AGENT_RUNTIME_HARNESS_BINARIES` | Explicit harness executables as `harness=/absolute/path` pairs. A confined lane otherwise takes the first program on the launcher's `PATH` that answers `--version` in a view with its tool inputs and an empty temporary home. |
 | `AGENT_RUNTIME_ACCOUNT_STATE_DIR` | Where account usage and limit records live: an absolute or `~/` path. |
 | `AGENT_RUNTIME_ACCOUNT_TOKEN_FILES` | The token file each Claude account signs in with, as `<account dir>=<token file>` pairs. |
 

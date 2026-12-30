@@ -248,7 +248,7 @@ The keys' rules, in the table's order:
 - When a worker reports a missing home path, the overseer adds the needed folder to `ORCH_LANE_READABLE` and relaunches the lane. The lane keeps its session and work, and the overseer can do this without the owner.
 - `SECOND_OPINION_MODELS`: a confined lane's grants bind each listed harness's accounts.
 - `ORCH_MODEL_RECOVERY_LIMIT`: the recovery that would reach it is refused and logged.
-- `AGENT_RUNTIME_HARNESS_BINARIES`: set the installed program's path directly when a `PATH` entry uses a wrapper that loads files from an unrelated checkout. A confined Codex or Claude launch checks its selected program in the view before opening a pane. With no explicit program it tries the launcher's `PATH` in order. The launch observation names the selected program and any skipped executables.
+- `AGENT_RUNTIME_HARNESS_BINARIES`: a confined launch runs `--version` before opening a pane, with the worker's program and library grants and an empty temporary home. Without an explicit program it tries the launcher's `PATH` in order. For a mise link it asks `mise which` from the user's home first. If every candidate fails, the refusal lists the paths and their errors. Set the installed program's absolute path if the launcher needs a different program or one that a login shell alone can find.
 
 A local lane on Linux runs confined, with two exceptions:
 

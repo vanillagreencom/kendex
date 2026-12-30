@@ -278,6 +278,7 @@ pub(super) struct Granted {
     lane_writable: Vec<PathBuf>,
     lane_readable: Vec<PathBuf>,
     tool_reads_skipped: Vec<PathBuf>,
+    pub(super) selected_program: Option<SelectedProgram>,
     /// A confined lane's own runtime cache, which its line names as
     /// `AGENT_RUNTIME_CACHE`: the pre-window build and the lane's own
     /// runtime calls build there what the shared cache, read-only inside,
@@ -2138,7 +2139,8 @@ pub(super) struct LaneLaunch<'a> {
     pub session_id: Option<&'a str>,
     pub confinement: Answer,
     pub pi_session_dir: Option<&'a Path>,
-    pub pi_program: Option<&'a Path>,
+    pub program: Option<&'a Path>,
+    pub worktree_cli: Option<&'a Path>,
     pub model: Option<&'a str>,
     pub setup_only: bool,
 }
@@ -2167,7 +2169,8 @@ pub(super) fn of(
         session_id,
         confinement,
         pi_session_dir,
-        pi_program,
+        program,
+        worktree_cli,
         model,
         setup_only,
     }: &LaneLaunch,
@@ -2198,9 +2201,7 @@ pub(super) fn of(
         (Harness::Copilot, Some(seat), Some(id)) => Some((seat, copilot_session_id(id)?)),
         _ => None,
     };
-    let own_pi = pi_session_dir
-        .zip(pi_program)
-        .zip(homes.sessions.as_deref());
+    let own_pi = pi_session_dir.zip(homes.sessions.as_deref());
     let answer = match confinement {
         Answer::Confined if harness == Harness::Copilot && own_copilot.is_none() => {
             Answer::Unconfined {
@@ -2491,6 +2492,8 @@ pub(super) fn of(
     };
     let mut lane_readable = Vec::new();
     let mut tool_reads_skipped = Vec::new();
+    let mut tool_accounts = Vec::new();
+    let mut tool_inputs = Vec::new();
     if answer == Answer::Confined {
         let mut controller_sign_ins = app_cache
             .iter()
@@ -2573,18 +2576,7 @@ pub(super) fn of(
                 [".claude", ".codex", ".copilot", ".pi"].map(|name| home.join(name))
             }),
         );
-        tool_reads_skipped = tool_reads(
-            home.as_deref(),
-            runtime_dir.as_deref(),
-            &accounts,
-            (!settings
-                .engine
-                .harness_binaries
-                .get()?
-                .contains_key(&harness))
-            .then_some(harness),
-            &mut readable,
-        );
+        tool_accounts = accounts;
         if lane.read_only {
             readable.extend([root.clone(), checkout.common.clone()]);
         }
@@ -2733,8 +2725,62 @@ pub(super) fn of(
             }
         }
     }
+    let mut selected_program = None;
+    if answer == Answer::Confined {
+        let home = home.as_deref().ok_or_else(|| refused("grant-home", &[]))?;
+        let path = std::env::var("PATH").map_err(|_| refused("harness-path-unread", &[]))?;
+        tool_accounts.extend(views.private_targets.iter().cloned());
+        tool_reads_skipped = tool_reads(
+            home,
+            runtime_dir.as_deref(),
+            &tool_accounts,
+            program.is_none().then_some(harness),
+            &path,
+            &mut tool_inputs,
+        );
+        launch_tools(settings, worktree_cli, &mut tool_inputs)?;
+        if !setup_only || own_pi.is_some() {
+            let transcript = match &pi_claude_transcript {
+                Some(PiClaudeTranscript::Writable(path)) => Some(path.as_path()),
+                Some(PiClaudeTranscript::NoProject | PiClaudeTranscript::Skipped { .. }) | None => {
+                    None
+                }
+            };
+            let protected = writable
+                .iter()
+                .chain(&tool_accounts)
+                .chain([&root, &checkout.common, &settings.roots.project])
+                .map(PathBuf::as_path)
+                .chain(
+                    views
+                        .mounts
+                        .iter()
+                        .filter(|mount| mount.writable)
+                        .map(|mount| mount.source.as_path()),
+                )
+                .chain(pi_session_dir)
+                .chain(transcript)
+                .map(crate::archive::resolve)
+                .collect::<Vec<_>>();
+            selected_program = Some(
+                ProgramSearch {
+                    home,
+                    path: &path,
+                    runtime: runtime_dir.as_deref(),
+                    accounts: &tool_accounts,
+                    protected: &protected,
+                }
+                .select(harness, program, &mut tool_inputs)?,
+            );
+        }
+        readable.extend(tool_inputs);
+    }
     let pi_view = match (answer, own_pi) {
-        (Answer::Confined, Some(((session_dir, program), home))) => {
+        (Answer::Confined, Some((session_dir, home))) => {
+            let program = &selected_program
+                .as_ref()
+                .expect("a confined Pi seat uses the version-checked program")
+                .program;
             if paths_overlap(&checkout.common, session_dir)
                 || paths_overlap(&checkout.git_dir, session_dir)
                 || (lane.read_only
@@ -3021,6 +3067,7 @@ pub(super) fn of(
         lane_writable,
         lane_readable,
         tool_reads_skipped,
+        selected_program,
         own_cache,
         own_caches,
         shared_cache,
@@ -3689,6 +3736,250 @@ fn system_program(path: &Path) -> bool {
         .any(|root| path.starts_with(root))
 }
 
+pub(super) struct SelectedProgram {
+    pub program: PathBuf,
+    pub version: String,
+    pub path: String,
+    pub skipped: Vec<PathBuf>,
+}
+
+struct ProgramSearch<'a> {
+    home: &'a Path,
+    path: &'a str,
+    runtime: Option<&'a Path>,
+    accounts: &'a [PathBuf],
+    /// Physical checkout and write paths, where a worker can replace a
+    /// program before the controller would run it outside confinement.
+    protected: &'a [PathBuf],
+}
+
+impl ProgramSearch<'_> {
+    fn select(
+        &self,
+        harness: Harness,
+        configured: Option<&Path>,
+        readable: &mut Vec<PathBuf>,
+    ) -> Result<SelectedProgram> {
+        let candidates = configured.map_or_else(
+            || {
+                std::env::split_paths(self.path)
+                    .map(|dir| dir.join(harness.binary()))
+                    .filter(|path| {
+                        !std::fs::symlink_metadata(path)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    })
+                    .collect::<Vec<_>>()
+            },
+            |path| vec![path.to_path_buf()],
+        );
+        let mut skipped = Vec::new();
+        let mut details = Vec::new();
+        for entry in candidates {
+            let count = readable.len();
+            match self.version(harness, &entry, configured.is_some(), readable) {
+                Ok((program, version)) => {
+                    return Ok(SelectedProgram {
+                        program,
+                        version,
+                        path: self.path.to_owned(),
+                        skipped,
+                    });
+                }
+                Err(detail) => {
+                    readable.truncate(count);
+                    details.push(format!("{}: {detail}", entry.display()));
+                    skipped.push(entry);
+                }
+            }
+        }
+        let binary = harness.binary();
+        let detail = if details.is_empty() {
+            "no executable on PATH".to_owned()
+        } else {
+            details.join("\n")
+        };
+        let program = skipped
+            .first()
+            .and_then(|path| path.to_str())
+            .unwrap_or(binary);
+        Err(refused(
+            agent_runtime::launch::HARNESS_BINARY_UNAVAILABLE_IN_VIEW,
+            &[
+                ("program", program),
+                ("detail", &detail),
+                ("setting", agent_runtime::settings::HARNESS_BINARIES_KEY),
+                ("value", &format!("{binary}=/absolute/path/to/{binary}")),
+            ],
+        ))
+    }
+
+    fn version(
+        &self,
+        harness: Harness,
+        entry: &Path,
+        configured: bool,
+        readable: &mut Vec<PathBuf>,
+    ) -> std::result::Result<(PathBuf, String), String> {
+        if !entry.is_absolute() {
+            return Err("the PATH entry is relative".to_owned());
+        }
+        let real = entry.canonicalize().map_err(|error| error.to_string())?;
+        if let Some(cause) = crate::ready::executable(&real) {
+            return Err(cause.to_owned());
+        }
+        if self
+            .accounts
+            .iter()
+            .any(|root| paths_overlap(root, &real) || paths_overlap(root, entry))
+        {
+            return Err("program overlaps an account seat".to_owned());
+        }
+        let program = if configured {
+            super::launch::program_inputs(entry, readable).map_err(|error| error.to_string())?;
+            entry.to_path_buf()
+        } else if real.file_name().is_some_and(|name| name == "mise") {
+            let trusted = |path: &Path| self.protected.iter().all(|root| !path.starts_with(root));
+            if !trusted(&real) || !trusted(&crate::archive::resolve(self.home)) {
+                return Err("mise executable overlaps a worker write path".to_owned());
+            }
+            if !real.metadata().is_ok_and(|file| file.nlink() == 1) {
+                return Err("mise executable has an unverified hard link".to_owned());
+            }
+            let program = Operation::resolve_mise_program(&real, self.home, harness)?
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
+            if !trusted(&program)
+                || !tool_path(self.home, self.runtime, self.accounts, &program)
+                || crate::ready::executable(&program).is_some()
+            {
+                return Err(format!(
+                    "mise returned an unavailable program {}",
+                    program.display()
+                ));
+            }
+            readable.push(program.clone());
+            program
+        } else {
+            entry.to_path_buf()
+        };
+        let version =
+            Operation::confined_program_version(self.home, self.path.as_ref(), readable, &program)?;
+        Ok((program, version))
+    }
+}
+
+fn launch_tools(
+    settings: &Settings,
+    worktree_cli: Option<&Path>,
+    readable: &mut Vec<PathBuf>,
+) -> Result<()> {
+    use super::launch::{program_inputs, worktree_inputs};
+
+    for helper in [&settings.agent_runtime, &settings.lane_mail_cli] {
+        if launch_input(helper)?.is_some_and(|meta| meta.is_file()) {
+            program_inputs(helper, readable)?;
+        }
+    }
+    for name in [
+        "cargo", "rustc", "rustup", "node", "npm", "npx", "corepack", "gh", "kendex",
+    ] {
+        if let Some(tool) = crate::ready::on_path(name) {
+            program_inputs(&tool, readable)?;
+        }
+    }
+    if let Some(cli) = worktree_cli {
+        worktree_inputs(cli, readable)?;
+        for (_, runtime) in crate::settings::worktree_env() {
+            // Guarded reuse asks this exact runtime about live work.
+            program_inputs(Path::new(runtime), readable)?;
+        }
+    }
+    Ok(())
+}
+
+/// Linux Copilot needs the capability reading before the launch intent.
+/// Use the same tool projection, then read help only on the selected file.
+pub(crate) fn copilot_program(
+    settings: &Settings,
+    request: &crate::ops::LaunchLane,
+) -> Result<PathBuf> {
+    let home = settings
+        .home
+        .as_deref()
+        .map(Path::new)
+        .ok_or_else(|| refused("grant-home", &[]))?;
+    let path = std::env::var("PATH").map_err(|_| refused("harness-path-unread", &[]))?;
+    let runtime = env_dir(RUNTIME_DIR_VAR);
+    let mut accounts = writable_beside_checkout(settings, false)?;
+    accounts.extend(request.account.as_deref().map(PathBuf::from));
+    accounts.extend([".claude", ".codex", ".copilot", ".pi"].map(|name| home.join(name)));
+    accounts.extend(confine::pi_sign_in_path());
+    accounts = accounts
+        .iter()
+        .map(|path| crate::archive::resolve(path))
+        .collect();
+    let mut protected = writable_beside_checkout(settings, true)?;
+    protected.extend(accounts.iter().cloned());
+    protected.extend(accounts.iter().flat_map(|seat| {
+        [COPILOT_SESSION_STATE, CLAUDE_PROJECTS]
+            .map(|name| seat.join(name))
+            .iter()
+            .filter_map(|path| resolved(path))
+            .collect::<Vec<_>>()
+    }));
+    protected.extend([
+        crate::archive::resolve(Path::new(&request.mail_root)),
+        crate::archive::resolve(&settings.roots.project),
+    ]);
+    if let Ok(checkout) = crate::marker::registered(Path::new(&request.mail_root), None) {
+        protected.push(checkout.common);
+    }
+    let mut readable = Vec::new();
+    tool_reads(
+        home,
+        runtime.as_deref(),
+        &accounts,
+        Some(Harness::Copilot),
+        &path,
+        &mut readable,
+    );
+    launch_tools(settings, None, &mut readable)?;
+    let program = ProgramSearch {
+        home,
+        path: &path,
+        runtime: runtime.as_deref(),
+        accounts: &accounts,
+        protected: &protected,
+    }
+    .select(Harness::Copilot, None, &mut readable)?
+    .program;
+    let real = crate::archive::resolve(&program);
+    if protected.iter().any(|root| real.starts_with(root)) {
+        return Err(refused(
+            "copilot-capability-unread",
+            &[
+                ("program", &program.display().to_string()),
+                ("cause", "program-is-worker-writable"),
+            ],
+        ));
+    }
+    Ok(program)
+}
+
+fn tool_path(home: &Path, runtime: Option<&Path>, accounts: &[PathBuf], name: &Path) -> bool {
+    name.is_absolute()
+        && name
+            .to_str()
+            .is_some_and(|name| !name.contains(['\r', '\n']))
+        && !name.components().any(|part| part == Component::ParentDir)
+        && (!confine::reserved_local_path(name) || system_program(name))
+        && !home.starts_with(name)
+        && !runtime
+            .into_iter()
+            .chain(accounts.iter().map(PathBuf::as_path))
+            .any(|protected| paths_overlap(protected, name))
+}
+
 // Executable mode alone does not distinguish a program on filesystems
 // that synthesize permissions. Accept native executables and interpreter
 // scripts without loading any file's text as configuration.
@@ -3711,32 +4002,20 @@ fn tool_program(path: &Path, scripts: bool) -> bool {
 /// PATH names individual programs. Managers add only recognized parts of
 /// their installed payloads, independently of whether the launcher uses them.
 fn tool_reads(
-    home: Option<&Path>,
+    home: &Path,
     runtime: Option<&Path>,
     accounts: &[PathBuf],
     path_harness: Option<Harness>,
+    path: &str,
     readable: &mut Vec<PathBuf>,
 ) -> Vec<PathBuf> {
-    let Some((home, physical_home)) = home.and_then(|home| resolved(home).map(|real| (home, real)))
-    else {
+    let Some(physical_home) = resolved(home) else {
         return Vec::new();
     };
     let physical_runtime = runtime.and_then(resolved);
     let permitted = |name: &Path| {
-        name.is_absolute()
-            && name
-                .to_str()
-                .is_some_and(|name| !name.contains(['\r', '\n']))
-            && !name.components().any(|part| part == Component::ParentDir)
-            && (!confine::reserved_local_path(name) || system_program(name))
-            && ![home, &physical_home]
-                .iter()
-                .any(|home| home.starts_with(name))
-            && !runtime
-                .into_iter()
-                .chain(physical_runtime.as_deref())
-                .chain(accounts.iter().map(PathBuf::as_path))
-                .any(|protected| paths_overlap(protected, name))
+        tool_path(home, runtime, accounts, name)
+            && tool_path(&physical_home, physical_runtime.as_deref(), accounts, name)
     };
     let checked = |dir: &ToolDir| permitted(&dir.name) && permitted(&dir.real);
     let mut managers = Vec::new();
@@ -3806,10 +4085,9 @@ fn tool_reads(
         }
         managers.push(root);
     }
-    let path = std::env::var_os("PATH").unwrap_or_default();
     let mut skipped = Vec::new();
     let mut native_path = Vec::new();
-    for name in std::env::split_paths(&path)
+    for name in std::env::split_paths(path)
         .filter(|path| permitted(path) && !confine::reserved_local_path(path))
     {
         let Some(dir) = ToolDir::open(name).filter(&checked) else {

@@ -19877,7 +19877,7 @@ fn confined_gh(repo_view: &str) -> String {
 #[cfg(target_os = "linux")]
 fn probe_script(harness: &Path) -> String {
     format!(
-        "#!/bin/bash\n[ \"${{1:-}}\" != --version ] || exec '{harness}' \"$@\"\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  tmux -S \"${{XDG_RUNTIME_DIR:-/none}}/${{WAYLAND_DISPLAY:-none}}\" has-session 2>/dev/null && echo display=reached || echo display=refused\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  eval \"${{PROBE_PRIVACY:-:}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo \"gh=$(gh auth token 2>/dev/null || echo none)\"\n}}\nexec '{harness}' \"$@\" >&3 2>&3 3>&-\n",
+        "#!/bin/bash\n[ \"${{1:-}}\" != --version ] || {{ echo '2.1.234'; exit 0; }}\nexec 3>&1 > \"${{PROBE_OUT:-$PWD}}/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt\" 2>&1\necho started\n{{\n  tmux -S \"${{XDG_RUNTIME_DIR:-/none}}/${{WAYLAND_DISPLAY:-none}}\" has-session 2>/dev/null && echo display=reached || echo display=refused\n  [ -e \"${{XDG_RUNTIME_DIR:-/none}}/bus\" ] && echo bus=visible || echo bus=hidden\n  for seat in ${{PROBE_SEATS:-}}; do touch \"$seat/probe\" 2>/dev/null && echo \"seat=${{seat##*/}} written\" || echo \"seat=${{seat##*/}} refused\"; done\n  for file in ${{PROBE_FILES:-}}; do (: >> \"$file\") 2>/dev/null && echo \"file=${{file##*/}} written\" || echo \"file=${{file##*/}} refused\"; done\n  echo \"cache=${{AGENT_RUNTIME_CACHE:-none}}\"\n  eval \"${{PROBE_PRIVACY:-:}}\"\n  [ -z \"${{PROBE_RUN:-}}\" ] || eval \"$PROBE_RUN\"\n  echo \"gh=$(gh auth token 2>/dev/null || echo none)\"\n}}\nexec '{harness}' \"$@\" >&3 2>&3 3>&-\n",
         harness = harness.display()
     )
 }
@@ -22215,8 +22215,12 @@ fn confined_path_launches_use_installed_harnesses_and_keep_private_files_hidden(
     let installs = home.join(".local/share/mise/installs");
     let claude = installs.join("claude/2.1.234");
     let codex = installs.join("codex/0.169.0");
+    let manager = home.join(".relocated-manager");
+    let shim_only = home.join("shim-only");
     let outside = world.dir.path().join("account-wrapper-checkout");
-    for dir in [&local, &shims, &claude, &codex, &outside] {
+    for dir in [
+        &local, &shims, &claude, &codex, &outside, &manager, &shim_only,
+    ] {
         std::fs::create_dir_all(dir).unwrap();
     }
     git(&outside, &["init", "-q"]);
@@ -22235,9 +22239,20 @@ fn confined_path_launches_use_installed_harnesses_and_keep_private_files_hidden(
         ),
     );
     for harness in ["claude", "codex"] {
-        symlink(shims.join(harness), local.join(harness)).unwrap();
-        symlink(&wrapper, shims.join(harness)).unwrap();
+        symlink(&wrapper, local.join(harness)).unwrap();
+        symlink(manager.join("mise"), shims.join(harness)).unwrap();
     }
+    for (harness, installed) in [("claude", &claude), ("codex", &codex)] {
+        symlink(installed, installs.join(harness).join("latest")).unwrap();
+    }
+    write_executable(
+        &manager.join("mise"),
+        r#"#!/bin/sh
+[ "$1" = which ] && [ "$PWD" = "$HOME" ] || exit 7
+[ ! -e "$PWD/mise.toml" ] || exit 8
+printf '%s/.local/share/mise/installs/%s/latest/%s\n' "$HOME" "$2" "$2"
+"#,
+    );
     let on_host = program(local.join("claude")).output().unwrap();
     assert!(on_host.status.success(), "{}", stderr(&on_host));
     assert_eq!(on_host.stdout, b"host wrapper support\n");
@@ -22272,6 +22287,8 @@ fn confined_path_launches_use_installed_harnesses_and_keep_private_files_hidden(
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 static int readable(const char *variable) {
     const char *path = getenv(variable);
@@ -22284,10 +22301,21 @@ static int readable(const char *variable) {
 
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+        const char *home = getenv("HOME"), *cache = getenv("XDG_CACHE_HOME");
+        if (home == NULL || cache == NULL || getenv("GH_TOKEN") != NULL ||
+            getenv("CLAUDE_CONFIG_DIR") != NULL || getenv("XDG_RUNTIME_DIR") != NULL ||
+            getenv("FIXTURE_WRAPPER_SUPPORT") != NULL || getchar() != EOF) return 8;
+        int sockets[2];
+        if (socket(AF_UNIX, SOCK_STREAM, 0) >= 0 ||
+            socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0) return 9;
+        char output[4096];
+        snprintf(output, sizeof(output), "%s/version-scratch", home);
+        if (access(output, F_OK) == 0) return 10;
+        FILE *scratch = fopen(output, "w");
+        if (scratch == NULL || fclose(scratch) != 0) return 10;
         puts("2.1.234 (Claude Code)");
         return 0;
     }
-    if (getenv("FIXTURE_LOGIN_TOOL") != NULL && system("planted-login-tool") != 0) return 8;
     if (argc < 2 || strstr(argv[argc - 1], "planted home opening brief") == NULL) return 3;
     const char *name = strrchr(argv[0], '/');
     if (name == NULL) return 3;
@@ -22332,12 +22360,13 @@ int main(int argc, char **argv) {
     let setup = base.join(orch_runtime::settings::ORCH_SETUP);
     let turn = base.join("tmp/planted-home-turn");
     let setup_receipt = base.join("tmp/planted-home-setup");
-    let path = tool_path(&[
-        world.runner.tools.as_deref().unwrap(),
-        &local,
-        &claude,
-        &codex,
-    ]);
+    std::fs::write(
+        base.join("mise.toml"),
+        "[tools]\nclaude = 'checkout-only'\n",
+    )
+    .unwrap();
+    let tools = world.runner.tools.as_deref().unwrap().to_path_buf();
+    let path = tool_path(&[&tools, &local, &shims]);
     // The existing rollout fixture records the Codex opening turn so the
     // launch can bind its session when the native program draws its composer.
     let transcript = fixtures().join("stub-codex-first-turn/codex");
@@ -22363,6 +22392,7 @@ int main(int argc, char **argv) {
     world.runner.env.extend([
         ("PATH".into(), path.clone()),
         ("AGENT_RUNTIME_HARNESS_BINARIES".into(), String::new()),
+        ("ORCH_OVERSEER_LANES".into(), "8".into()),
     ]);
 
     let launch_request_for = |harness, item, codex_seat: &Path| {
@@ -22418,16 +22448,21 @@ int main(int argc, char **argv) {
         assert_turn(&report, &selected);
     }
 
-    let selected = outside.join("configured-claude");
-    let interpreter = outside.join("interpreter");
-    write_executable(&interpreter, "#!/bin/sh\nexit 0\n");
-    write_executable(&selected, format!("#!{}\n", interpreter.display()));
-    let setting = format!("claude={}", selected.display());
-    let panes = world.server.panes();
-    let response = world.runner.op_fleet_env(
-        &launch_request("KEN-6730", &base),
-        &[("AGENT_RUNTIME_HARNESS_BINARIES", &setting)],
+    // An ordinary shim that needs an ungranted file fails inside the
+    // view. Its last stderr line is retained when there is no fallback.
+    let shim = shim_only.join("claude");
+    write_executable(
+        &shim,
+        format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] || exit 19\ncat {} || {{ echo fixture-no-version >&2; exit 19; }}\n",
+            shell_quote(support.to_str().unwrap())
+        ),
     );
+    let panes = world.server.panes();
+    let shim_path = tool_path(&[&tools, &shim_only]);
+    let response = world
+        .runner
+        .op_fleet_env(&launch_request("KEN-6730", &base), &[("PATH", &shim_path)]);
     let report = effect_report(&response);
     assert_eq!(report["intent"]["outcome"], "failed", "{report}");
     let observation = &report["intent"]["observation"];
@@ -22435,25 +22470,93 @@ int main(int argc, char **argv) {
         observation["cause"], "harness-binary-unavailable-in-view",
         "{report}"
     );
-    assert_eq!(observation["program"], json!(selected), "{report}");
-    assert_eq!(observation["detail"], json!(interpreter), "{report}");
+    assert_eq!(observation["program"], json!(shim), "{report}");
+    assert!(
+        observation["detail"]
+            .as_str()
+            .unwrap()
+            .ends_with(": fixture-no-version"),
+        "{report}"
+    );
     assert_eq!(
         observation["setting"], "AGENT_RUNTIME_HARNESS_BINARIES",
         "{report}"
     );
+    assert_eq!(
+        observation["value"], "claude=/absolute/path/to/claude",
+        "{report}"
+    );
     assert_eq!(world.server.panes(), panes, "{report}");
+
+    let configured = format!("claude={}", shim.display());
+    let response = world.runner.op_fleet_env(
+        &launch_request("KEN-6733", &base),
+        &[("AGENT_RUNTIME_HARNESS_BINARIES", &configured)],
+    );
+    let report = effect_report(&response);
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(
+        report["intent"]["observation"]["program"],
+        json!(shim),
+        "{report}"
+    );
+    assert_eq!(world.server.panes(), panes, "{report}");
+
+    let mut failed_shims = Vec::new();
+    for (mode, body) in [
+        ("empty", "exit 0"),
+        ("failed", "echo fixture-mise-failure >&2; exit 27"),
+        ("timeout", "sleep 60"),
+    ] {
+        let folder = home.join(mode);
+        std::fs::create_dir(&folder).unwrap();
+        write_executable(&folder.join("mise"), format!("#!/bin/sh\n{body}\n"));
+        symlink(folder.join("mise"), folder.join("claude")).unwrap();
+        failed_shims.push(folder);
+    }
+    let unsafe_manager = base.join("worker-managed-mise");
+    let unsafe_shims = home.join("worker-manager-shims");
+    std::fs::create_dir(&unsafe_manager).unwrap();
+    std::fs::create_dir(&unsafe_shims).unwrap();
+    write_executable(
+        &unsafe_manager.join("mise"),
+        "#!/bin/sh\ntouch ran-unsafe-mise\nexit 19\n",
+    );
+    symlink(unsafe_manager.join("mise"), unsafe_shims.join("claude")).unwrap();
+    failed_shims.push(unsafe_shims);
+    let dangling = home.join("dangling-shim");
+    std::fs::create_dir(&dangling).unwrap();
+    symlink(dangling.join("absent"), dangling.join("claude")).unwrap();
+    failed_shims.push(dangling);
+    let mut fallback_path = vec![tools.as_path(), shim_only.as_path()];
+    fallback_path.extend(failed_shims.iter().map(PathBuf::as_path));
+    fallback_path.push(&shims);
+    let path = tool_path(&fallback_path);
+    let response = world.runner.op_fleet_env(
+        &launch_request_for("claude", "KEN-6734", &seat),
+        &[("PATH", &path)],
+    );
+    let report = effect_report(&response);
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    let mut skipped = vec![shim];
+    skipped.extend(failed_shims.iter().map(|folder| folder.join("claude")));
+    assert_eq!(
+        report["intent"]["observation"]["program_skipped"],
+        json!(skipped),
+        "{report}"
+    );
+    assert_turn(&report, &claude.join("claude"));
+    assert!(!home.join("ran-unsafe-mise").exists());
 
     let claude_version = home.join(".local/share/claude/versions/2.1.234");
     let npm = home.join(".local/lib/node_modules/@openai/codex");
     let codex_js = npm.join("bin/codex.js");
     let codex_native = npm.join("bin/codex");
     let interpreter_bin = installs.join("node/22.0.0/bin");
-    let login_bin = installs.join("login-tools/1.0.0/bin");
     for dir in [
         claude_version.parent().unwrap(),
         codex_js.parent().unwrap(),
         interpreter_bin.as_path(),
-        login_bin.as_path(),
     ] {
         std::fs::create_dir_all(dir).unwrap();
     }
@@ -22468,36 +22571,7 @@ int main(int argc, char **argv) {
         &interpreter_bin.join("planted-codex-node"),
         "#!/bin/sh\nentry=$(realpath -- \"$1\") || exit\nshift\nexec \"${entry%/*}/codex\" \"$@\"\n",
     );
-    let pane_path = format!("{}:{path}", interpreter_bin.display());
-    let pane_env = tmux(
-        &world.server.socket,
-        &[
-            "set-environment",
-            "-t",
-            &world.server.session,
-            "PATH",
-            &pane_path,
-        ],
-    );
-    assert!(pane_env.status.success(), "{}", stderr(&pane_env));
-    write_executable(&login_bin.join("planted-login-tool"), "#!/bin/sh\nexit 0\n");
-    world.probe_env("FIXTURE_LOGIN_TOOL", "1");
-    let login = format!(
-        "export PATH={}:\"$PATH\"; exec /bin/sh",
-        shell_quote(login_bin.to_str().unwrap())
-    );
-    let set_login = tmux(
-        &world.server.socket,
-        &[
-            "set-option",
-            "-t",
-            &world.server.session,
-            "default-command",
-            &login,
-        ],
-    );
-    assert!(set_login.status.success(), "{}", stderr(&set_login));
-
+    let path = tool_path(&[&tools, &local, &interpreter_bin]);
     let npm_seat = home.join(".codex-npm");
     std::fs::create_dir_all(npm_seat.join("sessions")).unwrap();
     std::fs::write(npm_seat.join("auth.json"), "{}").unwrap();
@@ -22508,7 +22582,12 @@ int main(int argc, char **argv) {
         let entry = local.join(harness);
         std::fs::remove_file(&entry).unwrap();
         symlink(payload, &entry).unwrap();
-        let report = world.launch(&launch_request_for(harness, item, &npm_seat));
+        let response = world.runner.op_fleet_env(
+            &launch_request_for(harness, item, &npm_seat),
+            &[("PATH", &path)],
+        );
+        let report = effect_report(&response);
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
         let observation = &report["intent"]["observation"];
         assert_eq!(observation["confinement"]["state"], "confined", "{report}");
         assert_eq!(observation["program"], json!(entry), "{report}");
@@ -22597,6 +22676,22 @@ printf '%s' '{"status":"unsupported-oauth","provider":"openai"}' > "$KENDEX_PI_S
         assert_eq!(observation["provider"], "openai", "{report}");
     }
     assert_eq!(world.server.panes().len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+fn planted_mise(home: &Path, harness: &str, program: &Path) -> PathBuf {
+    let shims = home.join("relocated-shims");
+    let manager = home.join("mise");
+    std::fs::create_dir(&shims).unwrap();
+    let program = agent_runtime::launch::shell_quote(program.to_str().unwrap());
+    write_executable(
+        &manager,
+        format!(
+            "#!/bin/sh\n[ \"$1 $2\" = 'which {harness}' ] || exit 1\nprintf '%s\\n' {program}\n"
+        ),
+    );
+    std::os::unix::fs::symlink(manager, shims.join(harness)).unwrap();
+    shims
 }
 
 #[test]
@@ -22696,17 +22791,13 @@ done
             ),
         ),
     );
+    let shims = planted_mise(&home, "pi", &program);
+    let tools = world.runner.tools.as_deref().unwrap();
+    let path = tool_path(&[tools, &shims]);
     world.runner.env.extend([
+        ("PATH".into(), path),
         ("HOME".into(), home.display().to_string()),
         ("PI_CODING_AGENT_DIR".into(), seat.display().to_string()),
-        (
-            "AGENT_RUNTIME_HARNESS_BINARIES".into(),
-            format!(
-                "pi={},claude={}",
-                program.display(),
-                world.runner.stub.display()
-            ),
-        ),
     ]);
     world.probe_env("PROBE_RUN", r#"
 root=$PI_CODING_AGENT_DIR
@@ -23014,7 +23105,7 @@ fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() 
     );
     // Copilot's stand-in: its environment help names the token variable,
     // and its run probes the seat, printing the token's length alone.
-    let copilot = world.runner.state_dir().join("copilot-bin").join("copilot");
+    let copilot = home.join("copilot-bin").join("copilot");
     std::fs::create_dir_all(copilot.parent().unwrap()).unwrap();
     let statusline = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../scripts/copilot-statusline")
@@ -23034,6 +23125,7 @@ fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() 
     write_executable(
         &copilot,
         r#"#!/bin/bash
+[ "${1:-}" != --version ] || { echo 'copilot 1.0.124'; exit 0; }
 [ "${1:-}" != --no-auto-update ] || shift
 [ "${1:-} ${2:-}" != 'help environment' ] || { echo '`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`'; exit 0; }
 [ "${1:-}" != --help ] || { printf '%s\n' '  --secret-env-vars [<vars>...]' '  --session-id <id>'; exit 0; }
@@ -23076,11 +23168,12 @@ printf '\n'
 while IFS= read -r _line; do :; done
 "#,
     );
+    let shims = planted_mise(&home, "copilot", &copilot);
+    let tools = world.runner.tools.as_deref().unwrap();
+    write_executable(&tools.join("copilot"), "#!/bin/sh\nexit 19\n");
+    let path = tool_path(&[tools, &shims]);
     world.runner.env.extend([
-        (
-            "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
-            format!("copilot={}", copilot.display()),
-        ),
+        ("PATH".into(), path),
         (
             "AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(),
             seat.display().to_string(),
@@ -23094,6 +23187,11 @@ while IFS= read -r _line; do :; done
     let report = world.launch(&request);
     assert_eq!(
         report["intent"]["observation"]["confinement"]["state"], "confined",
+        "{report}"
+    );
+    assert_eq!(
+        report["intent"]["observation"]["program"],
+        json!(copilot),
         "{report}"
     );
     let session = report["lane"]["session_id"].as_str().unwrap().to_owned();

@@ -655,8 +655,6 @@ struct LaunchPrep {
     server: Server,
     session: String,
     command: LaunchCommand,
-    search_path: bool,
-    needs_project_version: bool,
     floor: SessionFloor,
     /// How the launch directory came to be trusted, where a home was
     /// prepared.
@@ -668,72 +666,6 @@ struct LaunchPrep {
 
 const LAUNCH_PROGRAM: &str = "program";
 const SKIPPED_PROGRAMS: &str = "program_skipped";
-
-fn program_unavailable(program: &Path, detail: &str) -> agent_runtime::Error {
-    agent_runtime::Error::refused(
-        agent_runtime::launch::HARNESS_BINARY_UNAVAILABLE_IN_VIEW,
-        &[
-            ("path", &program.display().to_string()),
-            ("setting", agent_runtime::settings::HARNESS_BINARIES_KEY),
-            ("detail", detail),
-        ],
-    )
-}
-
-impl LaunchPrep {
-    /// A PATH alias outside the mounted view is not evidence that its
-    /// payload should be mounted. Use the view the worker will get.
-    fn select_program(
-        &mut self,
-        operation: &Operation,
-        pane_path: Option<&str>,
-    ) -> agent_runtime::Result<(Vec<PathBuf>, Option<PathBuf>)> {
-        let mut skipped = Vec::new();
-        let mut interpreter_dir = None;
-        if self.search_path {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let mut first_failure = None;
-            let name = self.target.harness().binary();
-            let candidates = std::env::split_paths(&path)
-                .map(|dir| dir.join(name))
-                .filter(|entry| crate::ready::executable(entry).is_none());
-            for entry in candidates {
-                let entry = std::path::absolute(&entry)
-                    .map_err(|e| agent_runtime::Error::io("resolve harness binary", &entry, e))?;
-                match operation.check_confined_program(&self.command, &entry, pane_path) {
-                    Ok(dir) => {
-                        interpreter_dir = dir;
-                        self.command.program = entry.to_string_lossy().into_owned();
-                        break;
-                    }
-                    Err(error)
-                        if error.key()
-                            == agent_runtime::launch::HARNESS_BINARY_UNAVAILABLE_IN_VIEW =>
-                    {
-                        first_failure.get_or_insert(error);
-                        skipped.push(entry);
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            if !Path::new(&self.command.program).is_absolute() {
-                return Err(first_failure.unwrap_or_else(|| {
-                    program_unavailable(Path::new(name), "no executable on PATH")
-                }));
-            }
-        } else if self.granted.answer == confine::Answer::Confined {
-            interpreter_dir = operation.check_confined_program(
-                &self.command,
-                Path::new(&self.command.program),
-                pane_path,
-            )?;
-        }
-        if self.needs_project_version {
-            operation.require_claude_project_version(Path::new(&self.command.program))?;
-        }
-        Ok((skipped, interpreter_dir))
-    }
-}
 
 #[allow(
     clippy::print_stderr,
@@ -969,15 +901,10 @@ fn prepare_launch(
             session_file: if pi_worker { file.clone() } else { None },
         });
     }
-    if pi_worker && intent.program.is_none() {
-        let binary = crate::ready::on_path(harness.binary())
-            .ok_or_else(|| refused("harness-binary-missing", &[("program", harness.binary())]))?;
-        intent.program = Some(
-            std::path::absolute(&binary)
-                .map_err(|e| agent_runtime::Error::io("resolve harness binary", &binary, e))?,
-        );
-    }
-    let mut granted = super::grants::of(
+    let worktree_cli = setup_only
+        .then(|| worktree_entry(&settings.worktree_cli))
+        .transpose()?;
+    let granted = super::grants::of(
         operation,
         settings,
         checkout,
@@ -989,7 +916,8 @@ fn prepare_launch(
             session_id: floor.session_id(),
             confinement,
             pi_session_dir: pi_session_dir.as_deref(),
-            pi_program: intent.program.as_deref(),
+            program: intent.program.as_deref(),
+            worktree_cli: worktree_cli.as_deref(),
             model: intent.model.as_deref(),
             setup_only,
         },
@@ -1008,51 +936,18 @@ fn prepare_launch(
     let needs_project_version =
         harness == Harness::Claude && intent.env.contains_key(CLAUDE_PROJECT_NAME_VAR);
     let confined = granted.answer == confine::Answer::Confined;
-    let search_path = confined && intent.program.is_none();
-    if needs_project_version && !search_path && intent.program.is_none() {
-        // Pin the probed executable so the pane's PATH cannot select a
-        // different Claude after the check.
-        let binary = crate::ready::on_path(harness.binary())
-            .ok_or_else(|| refused("harness-binary-missing", &[("program", harness.binary())]))?;
-        intent.program = Some(
-            std::path::absolute(&binary)
-                .map_err(|e| agent_runtime::Error::io("resolve harness binary", &binary, e))?,
-        );
-    }
-    let worktree_cli = setup_only
-        .then(|| worktree_entry(&settings.worktree_cli))
-        .transpose()?;
-    if confined {
-        let readable = &mut granted.grants.readable;
-        if let Some(program) = &intent.program {
-            if let Some(cause) = crate::ready::executable(program) {
-                return Err(program_unavailable(program, cause).into());
-            }
-            program_inputs(program, readable)?;
+    if let Some(selected) = &granted.selected_program {
+        if needs_project_version {
+            Operation::check_claude_project_version(&selected.program, &selected.version)?;
         }
-        for helper in [&settings.agent_runtime, &settings.lane_mail_cli] {
-            if launch_input(helper)?.is_some_and(|meta| meta.is_file()) {
-                program_inputs(helper, readable)?;
-            }
-        }
-        for name in [
-            "cargo", "rustc", "rustup", "node", "npm", "npx", "corepack", "gh", "kendex",
-        ] {
-            if let Some(tool) = crate::ready::on_path(name) {
-                program_inputs(&tool, readable)?;
-            }
-        }
-        if let Some(cli) = &worktree_cli {
-            worktree_inputs(cli, readable)?;
-            for (_, runtime) in crate::settings::worktree_env() {
-                // Guarded reuse asks this exact runtime about live work.
-                program_inputs(Path::new(runtime), readable)?;
-            }
-        }
+        intent.program = Some(selected.program.clone());
     }
     intent.grants = Some(granted.grants.clone());
     // A local lane signs in on this machine, so its build decides its tier.
-    let command = operation.build_local(&mut intent)?;
+    let mut command = operation.build_local(&mut intent)?;
+    if let Some(selected) = &granted.selected_program {
+        command.set_worker_path(selected.path.clone());
+    }
     if !confined {
         check_program(&command)?;
     }
@@ -1066,8 +961,6 @@ fn prepare_launch(
         server: fleet.server.clone(),
         session: fleet.session.clone(),
         command,
-        search_path,
-        needs_project_version,
         floor,
         trust: homes.trust,
     })
@@ -1602,7 +1495,8 @@ fn local_launch(
     };
     let admitted = record::field(run.engine.path, &intent.extra, COPILOT_LAUNCH)?;
     let copilot = match (Harness::parse(&r.harness), admitted) {
-        (Some(Harness::Copilot), None) => match crate::ready::copilot_launch(run.settings) {
+        (Some(Harness::Copilot), None) => match crate::ready::copilot_launch(run.settings, Some(r))
+        {
             Ok(launch) => Some(launch),
             Err(error) => {
                 return Ok(operation.settle(Word::Failed, refusal_observation(&error)));
@@ -1703,7 +1597,7 @@ fn local_launch(
     }
     // Re-read the launch grants after guarded reuse installs the checkout's
     // links. The setup command had a separate, credential-free Linear view.
-    let mut prep = match prepare(&operation, false) {
+    let prep = match prepare(&operation, false) {
         Ok(prep) => prep,
         Err(failure) => {
             return Ok(rollback_local_views(
@@ -1750,26 +1644,12 @@ fn local_launch(
             ));
         }
     };
-    let select = (|| -> agent_runtime::Result<_> {
-        let pane_path = if confined {
-            operation.tmux_launch_path(&prep.server, &prep.session)?
-        } else {
-            None
-        };
-        prep.select_program(&operation, pane_path.as_deref())
-    })();
-    let (skipped, interpreter_dir) = match select {
-        Ok(selected) => selected,
-        Err(e) => {
-            return Ok(rollback_local_views(
-                operation.settle(Word::Failed, refusal_observation(&Error::from(e))),
-                Some(cwd),
-                &r.item,
-                view.as_deref(),
-            ));
-        }
-    };
-    note_program_choice(&r.item, &prep.command.program, &skipped);
+    let skipped = prep
+        .granted
+        .selected_program
+        .as_ref()
+        .map_or(&[][..], |choice| choice.skipped.as_slice());
+    note_program_choice(&r.item, &prep.command.program, skipped);
     let selected_program = prep.command.program.clone();
     let record_program = |mut outcome: EffectOutcome| {
         if confined {
@@ -1792,9 +1672,6 @@ fn local_launch(
             &r.item,
             view.as_deref(),
         ));
-    }
-    if let Some(dir) = interpreter_dir {
-        prep.command.use_interpreter_directory(dir);
     }
     let target = prep.target.clone();
     let mut outcome = open_and_confirm(
@@ -3389,7 +3266,7 @@ fn git_alternate_path(value: &str) -> Result<PathBuf> {
     Ok(std::ffi::OsString::from_vec(path).into())
 }
 
-fn program_inputs(entry: &Path, readable: &mut Vec<PathBuf>) -> Result<()> {
+pub(super) fn program_inputs(entry: &Path, readable: &mut Vec<PathBuf>) -> Result<()> {
     let entry = std::path::absolute(entry)
         .map_err(|error| agent_runtime::Error::io("locate launch program", entry, error))?;
     let target = entry
@@ -3441,7 +3318,7 @@ fn worktree_entry(cli: &Path) -> Result<PathBuf> {
     Ok(absolute)
 }
 
-fn worktree_inputs(entry: &Path, readable: &mut Vec<PathBuf>) -> Result<()> {
+pub(super) fn worktree_inputs(entry: &Path, readable: &mut Vec<PathBuf>) -> Result<()> {
     program_inputs(entry, readable)?;
     let target = entry
         .canonicalize()
