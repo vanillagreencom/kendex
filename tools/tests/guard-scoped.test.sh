@@ -9,16 +9,18 @@ source "$TEST_DIR/lib/guard-world.sh"
 final_publication_coverage() {
   local base head_tree context="$TMP/final-context.json" paths run workflow marker
   local trace="$TMP/final-invocations" fixture_bin="$TMP/final-bin" real_cargo real_uname expected expected_local
-  local platform hosted_rows="$TMP/hosted-cargo-rows" hosted_matrix read_kind native expected_test local_tests
+  local platform hosted_rows="$TMP/hosted-cargo-rows" hosted_matrix read_kind native docs linux_manifest darwin_manifest
+  local manifest expected_test local_tests mutation control mutant_tests coverage
   reset_world
   real_cargo=$(command -v cargo)
   real_uname=$(command -v uname)
   mkdir -p "$fixture_bin" "$R/.github/workflows" "$R/crates/core/src" "$R/crates/cli/tests" "$R/tools/tests" \
-    "$R/crates/app/src" "$R/crates/app/tests" "$R/skills/commit-guards/scripts/lib" \
+    "$R/crates/fixture-ui/src" "$R/crates/fixture-ui/tests" "$R/skills/commit-guards/scripts/lib" \
+    "$R/skills/commit-guards/docs" \
     "$R/skills/orch/runtime/src" "$R/skills/orch/tests/rust" "$R/.agents/skills/orch/runtime/src" \
     "$R/skills/slack/tests" "$R/pi-extensions/pi-hooks" "$R/pi-extensions/pi-questions" "$R/pi-extensions/uncovered"
   cp "$REPO/.github/workflows/skill-tests.yml" "$R/.github/workflows/"
-  printf '[workspace]\nresolver = "2"\nmembers = ["crates/core", "crates/cli", "crates/app"]\n' >"$R/Cargo.toml"
+  printf '[workspace]\nresolver = "2"\nmembers = ["crates/core", "crates/cli", "crates/fixture-ui"]\n' >"$R/Cargo.toml"
   printf '[package]\nname = "kendex-cli"\nversion = "0.1.0"\n\n[lints]\nworkspace = true\n' >"$R/crates/cli/Cargo.toml"
   printf '\n[workspace.lints.rust]\n' >>"$R/Cargo.toml"
   printf 'fn main() {}\n' >"$R/crates/cli/tests/cli_smoke.rs"
@@ -30,7 +32,14 @@ path = "tests/existing_temp.rs"
 TOML
   printf 'pub fn fixture() {}\n' >"$R/crates/core/src/lib.rs"
   printf '\nlet root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../pi-extensions/uncovered");\n' >>"$R/crates/core/tests/existing_temp.rs"
-  cat >"$R/crates/app/Cargo.toml" <<'TOML'
+  cat >>"$R/crates/core/src/lib.rs" <<'RUST'
+#[test]
+fn package_docs() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/commit-guards/docs");
+    assert!(dir.is_dir());
+}
+RUST
+  cat >"$R/crates/fixture-ui/Cargo.toml" <<'TOML'
 [package]
 name = "kendex-app"
 version = "0.1.0"
@@ -40,18 +49,25 @@ workspace = true
 name = "integration"
 path = "tests/integration.rs"
 TOML
-  printf '#[cfg(target_os = "linux")]\n#[test]\nfn linux_unit_test() {}\n' >"$R/crates/app/src/lib.rs"
-  cat >"$R/crates/app/tests/integration.rs" <<'RUST'
+  printf '#[cfg(target_os = "linux")]\n#[test]\nfn linux_unit_test() {}\n' >"$R/crates/fixture-ui/src/lib.rs"
+  cat >"$R/crates/fixture-ui/tests/integration.rs" <<'RUST'
 #[test]
 fn bundled_guards() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/commit-guards");
     assert!(root.is_dir());
     assert!(!include_str!("../../../skills/commit-guards/scripts/lib/compile-input.txt").is_empty());
 }
+
+#[test]
+fn reads_one_package_doc() {
+    let doc = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/commit-guards/docs/one.md");
+    assert!(doc.is_file());
+}
 RUST
   printf '# Commit Guards\n' >"$R/skills/commit-guards/SKILL.md"
   printf '#!/usr/bin/env bash\n' >"$R/skills/commit-guards/scripts/lib/skill-roots.sh"
   printf 'compile input\n' >"$R/skills/commit-guards/scripts/lib/compile-input.txt"
+  printf '# One package doc\n' >"$R/skills/commit-guards/docs/one.md"
   cat >"$R/skills/orch/runtime/Cargo.toml" <<'TOML'
 [package]
 name = "fixture-runtime"
@@ -117,15 +133,15 @@ SH
       {version: 1, purpose: "final-publication", base: $base, tree: $tree,
        change_class: "standard", paths: ($paths | split("\n"))}' >"$context"
   }
-  final_fixture_run() {
+  final_fixture_run() { # [PLATFORM] [GUARD] [DOCS_ONLY]
     final_fixture_context
     : >"$trace"
     RC=0
     OUT=$(cd "$R" && PATH="$fixture_bin:$PATH" REAL_CARGO="$real_cargo" TRACE="$trace" \
       REAL_UNAME="$real_uname" FIXTURE_HOST_OS="${1:-}" DEV_VALIDATE_SCOPED=true DEV_VALIDATE_MODE=ci \
       DEV_VALIDATE_CI_EVENT=merge_group DEV_VALIDATE_CI_ADMISSION=admitted DEV_VALIDATE_CLASS=standard \
-      DEV_VALIDATE_DOCS_ONLY=false DEV_VALIDATE_MERGE_GROUP_CONTEXT="$context" \
-      "$GUARD" --selection --range "$base" 2>&1) || RC=$?
+      DEV_VALIDATE_DOCS_ONLY="${3:-false}" DEV_VALIDATE_MERGE_GROUP_CONTEXT="$context" \
+      "${2:-$GUARD}" --selection --range "$base" 2>&1) || RC=$?
     run=$(LC_ALL=C sort "$trace")
   }
   expected_local=$'cargo tree -p kendex-core -e normal\nnpm pi-hooks run test:ci\nnpm uncovered run test:ci\nscoped shell'
@@ -148,18 +164,21 @@ EOF
     fi
   done
 
-  while IFS='|' read -r read_kind marker native; do
+  # The hosted docs selector keeps explicit file readers. The local rule
+  # also selects directory readers, which keeps core owed for docs/one.md.
+  while IFS='|' read -r read_kind marker native docs linux_manifest darwin_manifest; do
     git -C "$R" reset -q --hard "$base"
     printf '# changed\n' >>"$R/$marker"
     git -C "$R" commit -qam "$read_kind candidate"
     : >"$hosted_rows"
-    (cd "$R" && CHANGE_CLASS=standard DOCS_ONLY=false CHANGE_BASE="$base" CHANGED_PATHS="$marker" \
+    (cd "$R" && CHANGE_CLASS=standard DOCS_ONLY="$docs" CHANGE_BASE="$base" CHANGED_PATHS="$marker" \
       EVENT=merge_group GITHUB_OUTPUT="$hosted_rows" "$REPO/tools/ci-job-set") >"$TMP/hosted-cargo.log" 2>&1
     hosted_matrix=$(sed -n 's/^cargo_linux_matrix=//p' "$hosted_rows")
     for platform in Linux Darwin; do
-      expected_test='cargo test --manifest-path crates/app/Cargo.toml --quiet'
-      [ "$platform:$native" != Darwin:true ] || expected_test=''
-      final_fixture_run "$platform"
+      case "$platform" in Linux) manifest=$linux_manifest ;; Darwin) manifest=$darwin_manifest ;; esac
+      [ "$manifest" != skip ] || continue
+      expected_test=${manifest:+cargo test --manifest-path $manifest --quiet}
+      final_fixture_run "$platform" "$GUARD" "$docs"
       local_tests=$(sed -n '/^cargo test /p' <<<"$run")
       if [ "$RC" -eq 0 ] && [ "$local_tests" = "$expected_test" ] && grep -qx "cargo_macos=$native" "$hosted_rows" &&
         jq -e '.include == [{crate: "kendex-app", targets: ["--test", "integration"]}]' <<<"$hosted_matrix" >/dev/null; then
@@ -168,10 +187,51 @@ EOF
         bad "final publication applies $read_kind Rust coverage on $platform" "rc=$RC matrix=$hosted_matrix trace=$run out=$OUT"
       fi
     done
+    case "$read_kind" in
+      'runtime read')
+        control='must-fail: removing manifest coverage brings back the hosted crate'
+        mutation='/^      if (index(ENVIRON\["COVERED_TEST_MANIFESTS"\], /d'
+        mutant_tests='cargo test --manifest-path crates/fixture-ui/Cargo.toml --quiet' ;;
+      'uncovered crate')
+        control='must-fail: blanket manifest coverage drops the uncovered crate'
+        mutation='s/^      if (index(ENVIRON\["COVERED_TEST_MANIFESTS"\], .*$/      if (ENVIRON["COVERED_TEST_MANIFESTS"] != "\\n") next/'
+        mutant_tests='' ;;
+      *) continue ;;
+    esac
+    if mutant_guard "$mutation"; then
+      final_fixture_run Linux "$MUTANT_TOOLS/guard" "$docs"
+      local_tests=$(sed -n '/^cargo test /p' <<<"$run")
+      if [ "$RC" -eq 0 ] && [ "$local_tests" = "$mutant_tests" ]; then
+        ok "$control"
+      else
+        bad "$control" "rc=$RC trace=$run out=$OUT"
+      fi
+    else
+      bad "$control" 'the mutation changed nothing'
+    fi
   done <<'ROWS'
-runtime read|skills/commit-guards/scripts/lib/skill-roots.sh|false
-compiled include|skills/commit-guards/scripts/lib/compile-input.txt|true
+runtime read|skills/commit-guards/scripts/lib/skill-roots.sh|false|false||crates/fixture-ui/Cargo.toml
+compiled include|skills/commit-guards/scripts/lib/compile-input.txt|true|false||
+uncovered crate|skills/commit-guards/docs/one.md|false|true|crates/core/Cargo.toml|skip
 ROWS
+
+  git -C "$R" reset -q --hard "$base"
+  cat >>"$R/crates/core/src/lib.rs" <<'RUST'
+#[test]
+fn checkout_skills() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
+    assert!(dir.is_dir());
+}
+RUST
+  git -C "$R" commit -qam 'focused core reader fixture'
+  coverage=$(cd "$R" && PATH="$fixture_bin:$PATH" REAL_CARGO="$real_cargo" REAL_UNAME="$real_uname" \
+    FIXTURE_HOST_OS=Linux TRACE="$trace" CHANGE_CLASS=trivial DOCS_ONLY=true SKILL_MARKDOWN_RENDER_PROOF=true \
+    CHANGE_BASE="$base" CHANGED_PATHS=skills/commit-guards/SKILL.md EVENT=merge_group "$REPO/tools/ci-job-set" --guard-coverage)
+  if jq -e '.test_roster and (.workspace_tests | not) and .workspace_test_manifests == []' <<<"$coverage" >/dev/null; then
+    ok 'a focused core row gives no whole-crate coverage'
+  else
+    bad 'a focused core row gives no whole-crate coverage' "$coverage"
+  fi
 
   git -C "$R" reset -q --hard "$base"
   printf '\n' >>"$R/tools/tests/orch-shard-partition.test.sh"

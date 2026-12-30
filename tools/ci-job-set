@@ -1533,6 +1533,7 @@ reads() { # DOCS [SKILL_MARKDOWN_RENDER_PROOF]
       for (i = 1; i <= n; i++) render[rendered[i]] = 1
     }
     $1 == "complete" { next }
+    $1 == "package-root" { print }
     { kind[NR] = $1; read[NR] = $2; crate[NR] = $3; selector[NR] = $4; name[NR] = $5 }
     function select_target(r, focused,    target) {
       target = crate[r] " --" selector[r] (selector[r] == "lib" ? "" : " " name[r])
@@ -1775,6 +1776,7 @@ REACH_PLACED=""
 REACH_EXCLUDED=""
 CARGO_READ=false
 read_lines=""
+WORKSPACE_PACKAGE_ROOTS=""
 SUITE_INPUTS_READ=false
 FULL_RUNTIME_TARGETS='[]'
 LINEAR_CONTROLS_SUITE=skills/linear/tests/must-fail-controls.sh
@@ -1880,6 +1882,7 @@ read_selection() { # DOCS [SKILL_MARKDOWN_RENDER_PROOF]
     while IFS= read -r line; do
       case "$line" in
         skill-text$'\t'*) text="$text${line#*$'\t'}"$'\n' ;;
+        package-root$'\t'*) WORKSPACE_PACKAGE_ROOTS+="$line"$'\n' ;;
         *) rest="$rest$line"$'\n' ;;
       esac
     done <<<"$read_lines"
@@ -2276,17 +2279,29 @@ guard_coverage_rows() { # SELECTION — existing projection of the pinned range
   # tests, so even a priority-only target gives its package formatting credit.
   # The workflow's cargo-lint and runtime-tests jobs run Clippy on Ubuntu.
   # Clippy and whole-crate tests need a run on the local platform for native code.
+  # A Linux target roster covers the reading crate if its tests run unfiltered.
   host_os="$(uname -s)" || die guard-platform-unread "could not identify the local Cargo platform"
-  jq -cn --arg host_os "$host_os" --argjson linux "$linux" --argjson lint "$lint" --argjson cargo_linux "$cargo_linux" \
+  jq -Rsc --arg host_os "$host_os" --argjson linux "$linux" --argjson lint "$lint" --argjson cargo_linux "$cargo_linux" \
     --argjson cargo_macos "$cargo_macos" --argjson matrix "$matrix" --argjson rust "$rust" \
     --arg suites "$suites" --arg pi "$pi" '
     def lines: split("\n") | map(select(length > 0)) | unique;
+    def workspace_test_manifests:
+      if $host_os == "Linux" and $cargo_linux and $matrix != null then
+        (reduce (lines[] | split("\t")) as $row ({};
+          if ($row | length) != 3 or $row[1] == "" or $row[2] == "" or has($row[2])
+          then error("unreadable Cargo package root: \($row)")
+          else .[$row[2]] = $row[1] end)) as $roots
+        | [$matrix.include[] | select(has("test_scope") | not) | .crate as $crate
+          | ($roots[$crate] // error("missing Cargo package root: \($crate)"))
+          | if . == "." then "Cargo.toml" else . + "/Cargo.toml" end]
+      else [] end;
     {guard_scans: ($linux | index("guards-scans") != null), test_roster: $cargo_linux,
      workspace_lint: $lint, clippy_same_platform: ($host_os == "Linux"),
      workspace_tests: (($host_os == "Darwin" and $cargo_macos) or
                                              ($host_os == "Linux" and $cargo_linux and $matrix == null)),
+     workspace_test_manifests: workspace_test_manifests,
      partition_cargo: $cargo_macos, runtime_packages: ($rust | map(split("/")[0]) | unique),
-     suites: ($suites | lines), pi: ($pi | lines)}'
+     suites: ($suites | lines), pi: ($pi | lines)}' <<<"$WORKSPACE_PACKAGE_ROOTS"
 }
 
 if [ "$faults" = true ]; then
