@@ -28,27 +28,6 @@ on:
       - '.github/workflows/**'
       - '.github/actions/**'
       - '!**/*.md'
-  pull_request:
-    branches: [main]
-    paths:
-      - '**/*.rs'
-      - '**/*.js'
-      - '**/*.jsx'
-      - '**/*.mjs'
-      - '**/*.cjs'
-      - '**/*.ts'
-      - '**/*.tsx'
-      - '**/*.mts'
-      - '**/*.cts'
-      - '**/Cargo.toml'
-      - 'Cargo.lock'
-      - 'ui/package.json'
-      - 'ui/package-lock.json'
-      - '**/*.py'
-      - '**/*.rb'
-      - '.github/workflows/**'
-      - '.github/actions/**'
-      - '!**/*.md'
 
 permissions:
   contents: read
