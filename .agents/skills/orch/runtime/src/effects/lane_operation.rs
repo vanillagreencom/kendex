@@ -1115,13 +1115,23 @@ impl<'a> LaneOperation<'a> {
         Ok(Some(self.engine.read_process_end(&id)?))
     }
 
-    /// [`pending_ask`] through this run's reach's mailbox program.
+    /// A full provider close can answer a failed mailbox read by proving its sandbox absent.
     pub(super) fn unanswered_ask(
-        &self,
+        &mut self,
         lane: &Lane,
+        full_hosted_close: bool,
     ) -> std::result::Result<Option<String>, String> {
-        pending_ask(&self.run.engine.reach.mail_program, lane, None)
-            .map_err(|unread| unread.to_string())
+        let run = self.run;
+        let read = || pending_ask(&run.engine.reach.mail_program, lane, None);
+        let answer = if full_hosted_close {
+            match hosted::read_close_mail(|| self.sandbox(lane), read) {
+                Err(Unread::Gone { .. }) => Ok(None),
+                other => other,
+            }
+        } else {
+            read()
+        };
+        answer.map_err(|unread| unread.to_string())
     }
 
     pub(super) fn seed_close_reads(&mut self, reads: CloseReads) {
@@ -1141,12 +1151,21 @@ impl<'a> LaneOperation<'a> {
             .clone()
     }
 
-    pub(super) fn sandbox(
+    fn sandbox(
         &mut self,
         lane: &Lane,
     ) -> std::result::Result<Option<hosted::ListedSandbox>, String> {
         let scripts = crate::watch::overseer::scripts_dir(&self.run.settings.roots.project);
-        let read = self.reads.sandbox(&scripts, lane);
+        self.reads.sandbox(&scripts, lane)
+    }
+
+    /// A step that owns the listing records its answer. The ask guard owns
+    /// its fallback under `Ask`, so it reads the cache directly.
+    pub(super) fn observe_sandbox(
+        &mut self,
+        lane: &Lane,
+    ) -> std::result::Result<Option<hosted::ListedSandbox>, String> {
+        let read = self.sandbox(lane);
         self.observe_list(&read);
         read
     }
@@ -1197,7 +1216,7 @@ impl<'a> LaneOperation<'a> {
 
     fn resolve_mail_root_failure(&mut self, lane: &Lane, unread: Unread) -> Unread {
         unread.listed(|| {
-            self.sandbox(lane)
+            self.observe_sandbox(lane)
                 .map(|row| row.map(|sandbox| sandbox.state))
         })
     }
@@ -1215,7 +1234,7 @@ impl<'a> LaneOperation<'a> {
         let host = hosted::host_of(lane);
         let answer = match stopped_ask {
             Some(stopped) => Err(stopped),
-            None => hosted::read_close_mail(|| self.sandbox(lane), &mut read),
+            None => hosted::read_close_mail(|| self.observe_sandbox(lane), &mut read),
         };
         let Err(Unread::Stopped { sandbox, .. }) = &answer else {
             return Ok(answer);
@@ -1273,7 +1292,7 @@ impl<'a> LaneOperation<'a> {
         };
         let scripts = crate::watch::overseer::scripts_dir(&self.run.settings.roots.project);
         let host = hosted::host_of(lane);
-        match self.sandbox(lane) {
+        match self.observe_sandbox(lane) {
             Ok(None) => {}
             Ok(Some(current)) if current.name != sandbox => {
                 return Ok(Err("mail-sandbox-replaced".to_owned()));
@@ -1610,7 +1629,7 @@ impl<'a> LaneOperation<'a> {
                 Some(_) => true,
                 None => match self.host_capabilities(lane) {
                     Ok(caps) if caps.preserve_branch => true,
-                    Ok(_) => match self.sandbox(lane) {
+                    Ok(_) => match self.observe_sandbox(lane) {
                         Ok(None) => false,
                         Ok(Some(sandbox)) => {
                             return Ok(HostCloseDispatch::PreserveBlocked(format!(
@@ -2542,8 +2561,8 @@ mod tests {
             settings: &w.settings,
         };
         let lane = w.lane();
-        let close = LaneOperation::open_close(&run, &w.intent(), &lane).unwrap();
-        let _ = close.unanswered_ask(&lane);
+        let mut close = LaneOperation::open_close(&run, &w.intent(), &lane).unwrap();
+        let _ = close.unanswered_ask(&lane, false);
         let calls = Detached::calls(&w.named);
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert!(
