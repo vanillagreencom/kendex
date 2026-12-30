@@ -36,6 +36,13 @@ owner = "vanillagreencom"
 repository = f"{owner}/kendex"
 source_repo = f"repos/{repository}"
 repo_id = 42
+passed = 0
+
+def ok(name):
+    global passed
+    passed += 1
+    print(f"  ok    {name}", flush=True)
+
 assert workflow.split("on:\n", 1)[1].split("\n\n", 1)[0].splitlines() == ["  push:", "    branches: [main]"]
 assert re.findall(r"(?m)^  (\w+):$", workflow.split("jobs:\n", 1)[1]) == ["send"]
 assert "ref: ${{ github.sha }}" in workflow and "fetch-depth: 0" in workflow
@@ -57,6 +64,7 @@ for event, repo, branch, expected in (
     result = subprocess.run([sys.executable, gh_eval, "jobs", json.dumps(context)], input=f"send\t\t{clause}\n",
                             capture_output=True, text=True, check=True, timeout=10)
     assert result.stdout == expected
+ok("workflow route and settings")
 
 private_repo, public_repo = "private-first", "public-last"
 private, public = "43", f"{owner}/{public_repo}"
@@ -366,6 +374,7 @@ def check_sender():
     # The urgent range does not borrow a later routine commit from main or this push.
     check(a, b, [private_repo], main=c, **urgent_skill)
     check(a, c, [private_repo], **urgent_skill)
+    ok("urgent change sends at once and routine change waits")
 
     for name, subject, flags, reason, requests in (
         ("missing", "repair without issue", {}, "subject-issue-missing", []),
@@ -378,8 +387,10 @@ def check_sender():
         head = revision(a, {skill + "references/old.md": name}, "10T06", subject)
         _, lookups, _ = check(a, head, [private_repo], message="arrival=immediate reason=" + reason, **flags)
         assert lookups == requests, (name, lookups)
+    ok("unread priority sends at once")
     check(a, b, [private_repo], status=1, pushed_at=None, message="night=unreadable", **urgent_skill)
     check(a, b, [private_repo], status=1, history="unreadable", message="night=unreadable", **urgent_skill)
+    ok("unread night cutoff fails the run and still sends an urgent change")
 
     # The previous accepted push left the install unchanged. Its old skill is
     # due after a night even though the next merge changes only a hook.
@@ -391,6 +402,7 @@ def check_sender():
     check(b, c, [], pushed_at="2026-11-10T08:42:00Z")
     check(b, c, [], pushed_at="2026-11-10T08:43:00Z")
     check(b, c, [], locks=installs(lock(sk(b)), lock(hk(c))))
+    ok("missed-night cutoff")
     check(b, c, [], locks=installs(lock(sk(a)), lock(hk(a))),
           activity={private_repo: "waiting"}, message="reason=refresh-active")
     check(b, c, [private_repo], activity={private_repo: "stuck"}, message="gate-clear=false")
@@ -400,6 +412,7 @@ def check_sender():
     check(b, c, [], activity={private_repo: "recent-pr"}, message="reason=refresh-pr-recent")
     check(b, c, [private_repo], activity={private_repo: "older-pr"}, message="reason=missed-night")
     check(b, c, [], status=1, activity={private_repo: "unreadable"}, message="reason=activity-command-failed")
+    ok("active or recent refresh")
     check(b, c, [private_repo], locks=installs(lock(sk(b), hk(a), version=12), lock(hk(c))), **urgent_hook)
     check(b, c, [], locks=installs(lock(sk(a, f"{owner}/another"), hk(c), version=12), lock(hk(c))), **urgent_hook)
     check(b, c, [private_repo], locks=installs(lock(hk(None), version=12), lock(hk(c))),
@@ -407,6 +420,7 @@ def check_sender():
     check(b, c, [private_repo], locks=installs(None, lock(hk(c))), message="reason=lock-command-failed")
     check(b, c, [], locks=installs(None, lock(hk(c))), activity={private_repo: "queued"},
           message="reason=refresh-active need=lock-command-failed")
+    ok("per-package installed revisions and unreadable install records")
 
     source_pin = dict(sourceRev=a, rev=None)
     package_pin = dict(sourceRev="main", rev=a)
@@ -420,6 +434,7 @@ def check_sender():
     check(b, c, [], locks=installs(lock(sk(a, selector=source_pin)), lock(hk(a))))
     check(b, c, [private_repo], locks=installs(lock(sk(a, selector=source_pin), hk(a), version=12),
                                               lock(hk(a, selector=package_pin))), **urgent_hook)
+    ok("pinned packages")
 
     log, lookups, _ = check(c, d, [], message="reason=no-rendered-package-changed")
     assert not log and not lookups
@@ -436,6 +451,7 @@ def check_sender():
     check(e, nested_content, [private_repo], locks=installs(lock(sk(e)), lock(hk(e))), **large_urgent)
     revert = revision(b, {skill + "references/old.md": "old", hook: "new"}, "10T09", "fix(KEN-1002): revert")
     check(b, revert, [], locks=installed_a)
+    ok("rendered and non-rendered changes, large range, rename and revert")
 
     # The same lock reader handles nested installs and known GitHub spellings.
     for provenance, expected, reason in (
@@ -449,6 +465,7 @@ def check_sender():
         locks = {(private_repo, root_lock): lock(hk(a)), (public_repo, nested_lock): lock(sk(a, provenance))}
         check(a, b, expected, locks=locks, trees={public_repo: ["nested/kendex.toml", nested_lock]},
               message=f"consumer={public} outcome={'sent' if expected else 'skipped'} reason={reason}", **urgent_skill)
+    ok("catalog spellings and nested installs")
 
     config = '[agent-frontmatter.claude]\nruntime = { pane = false }\n'
     config_base = revision(a, {"kendex.toml": config}, "10T06", "fix(KEN-1003): config base")
@@ -499,6 +516,7 @@ def check_sender():
     removed = revision(available, {skill_path: None}, "10T09", "fix(KEN-1003): mapped skill leaves")
     check(available, removed, [private_repo], locks=installs(lock(ag("maintainer", available)), lock(ag("runtime", available))),
           **large_urgent)
+    ok("agent configuration")
 
     bundle = '[bundles.example]\nskills = ["review-gate"]\n'
     bundle_base = revision(a, {"kendex.toml": bundle}, "10T06", "bundle baseline")
@@ -518,18 +536,21 @@ def check_sender():
     log, _, _ = check(bundle_head, metadata, [], locks=installs(lock(bundles={"example": bundle_record}), lock()),
                       **large_urgent)
     assert not log
+    ok("bundles")
 
     log, _, _ = check(a, b, [], unread_tree=True, status=1, message="catalog=unreadable", **urgent_skill)
     assert not log
     check(a, b, [], main=a, status=1, message="cause=push-range-unproved", **urgent_skill)
     check(d, e, [public_repo], denied=True, status=1, message="caller-command-failed:1", **large_urgent)
     check(d, e, [private_repo], inventory="partial", status=1, message="inventory-command-failed:1", **large_urgent)
+    ok("unread catalog, range, caller and inventory")
     log, _, _ = check(d, e, [private_repo, private_repo, public_repo],
         post_faults={private_repo: ["timeout"]}, message="outcome=retrying", **large_urgent)
     assert sum(f"/{private_repo}/actions/workflows/kendex-refresh.yml/runs?status=waiting&per_page=1" in line
                for line in log) == 2
     check(d, e, [private_repo, private_repo, public_repo], status=1,
           post_faults={private_repo: ["refused", "timeout"]}, message="outcome=unconfirmed", **large_urgent)
+    ok("delivery retry")
 
     # An accepted POST must lead to a new fleet-triggered start. A start
     # observed at the first check can have the same timestamp as the POST.
@@ -544,6 +565,7 @@ def check_sender():
     _, _, lines = check(d, e, both + both, starts={private_repo: "queued", public_repo: "unreadable"},
                        status=1, message="urgent-start-unconfirmed:2", **large_urgent)
     assert all(any(f"consumer={label} start=unconfirmed" in line for line in lines) for label in (private, public))
+    ok("urgent start confirmation")
 
     # Prove the same fixture detects a dispatcher that treats routine issues as urgent.
     with tempfile.TemporaryDirectory() as temp:
@@ -557,6 +579,7 @@ def check_sender():
         assert original.count(old) == 1
         mutant.write_text(original.replace(old, ""))
         check(a, b, [private_repo], starts={private_repo: "release-only"}, script=mutant, **urgent_skill)
+    ok("must-fail mutants")
 
 with tempfile.TemporaryDirectory() as temp:
     fixture = Path(temp).resolve()
@@ -566,5 +589,5 @@ with tempfile.TemporaryDirectory() as temp:
         git("config", name, value)
     check_sender()
 
-print("consumer-dispatch: routing, per-install revisions, recovery, and urgent start checks passed")
+print(f"pass: {passed}   fail: 0")
 PY
