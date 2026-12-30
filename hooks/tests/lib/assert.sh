@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 # The value assertion and the must-fail control runner the hooks suites share.
+
+# A suite that a worker runs in its engine terminal inherits these, and
+# lane-mail would label that terminal with a fixture mailbox's count.
+unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SOCKET
+
 assert_eq() {
   local got="$1" want="$2" name="$3"
   if [[ "$got" == "$want" ]]; then

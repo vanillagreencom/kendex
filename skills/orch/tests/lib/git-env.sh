@@ -18,6 +18,10 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 # Lane state and host settings must resolve inside each suite's fixtures.
 unset ORCH_STATE_DIR ORCH_LANE_HOST
 
+# A suite that a worker runs in its engine terminal inherits these, and
+# lane-mail would label that terminal with a fixture mailbox's count.
+unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SOCKET
+
 # A scratch directory inside a checkout must not discover that checkout.
 # Recompute the ceiling when a nested suite sets its own TMPDIR, rather than
 # retaining its caller's search boundary.

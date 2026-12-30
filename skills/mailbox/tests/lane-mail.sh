@@ -2136,6 +2136,241 @@ assert_eq "$RC $ERR overlap=$(grep -c '^orch-runtime: archive-root-overlap ' "$T
 assert_eq "$(cat "$LANE/tmp/lane-mail/KEN-1/to-lane.jsonl")" "$before" \
   'a refused compaction archive keeps the expired message bytes'
 
+# The count label on a worker's own engine terminal. The stand-in for the
+# engine's program logs each call with the mailbox lines and the mutex it saw,
+# and prints on both streams what must reach neither.
+LABEL_SOCKET="$TMP_ROOT/hc.sock"
+mkdir -p "$TMP_ROOT/label-hc" "$TMP_ROOT/label-core" "$TMP_ROOT/label-none" "$TMP_ROOT/label-uutils"
+cat >"$TMP_ROOT/label-hc/hc" <<'HC'
+#!/usr/bin/env bash
+echo label-noise
+echo label-noise >&2
+box="$PWD/tmp/lane-mail/KEN-1/to-overseer.jsonl"
+seen="lines=$(awk 'END { print NR }' "$box") mutex=$([ -d "$box.d" ] && echo 1 || echo 0)"
+case "$LABEL_MODE" in
+  fail) exit 1 ;;
+  hang*)
+    perl -MFcntl=:flock -e '$SIG{TERM} = "IGNORE"; open(F, ">>", $ARGV[0]) or die; flock(F, LOCK_EX) or die; syswrite(F, "held\n"); sleep 30' "$LABEL_LOG/alive" &
+    wait ;;
+  # The first caller lets a later one pass it, where no lock stops that one.
+  yield)
+    if mkdir "$LABEL_LOG/first" 2>/dev/null; then
+      for ((turn = 0; turn < ${LABEL_TURNS:-6}; turn++)); do
+        [ ! -s "$LABEL_LOG/calls" ] || break
+        sleep 0.05
+      done
+    fi ;;
+esac
+printf '%s %s %s\n' "$HC_SOCKET" "$*" "$seen" >>"$LABEL_LOG/calls"
+HC
+chmod +x "$TMP_ROOT/label-hc/hc"
+cp "$TMP_ROOT/label-hc/hc" "$TMP_ROOT/label-core/herdr-core"
+# `timeout -s KILL LIMIT COMMAND...` as uutils coreutils runs it: it leads a
+# group of its own, and at the limit it kills the command alone.
+cat >"$TMP_ROOT/label-uutils/timeout" <<'TIMEOUT'
+#!/usr/bin/env python3
+import os, subprocess, sys
+os.setpgid(0, 0)
+command = subprocess.Popen(sys.argv[4:], close_fds=False)
+try:
+    sys.exit(command.wait(float(sys.argv[3])))
+except subprocess.TimeoutExpired:
+    command.kill()
+    sys.exit(124)
+TIMEOUT
+chmod +x "$TMP_ROOT/label-uutils/timeout"
+# The file a bound socket leaves; no server stays behind it.
+(cd "$TMP_ROOT" && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind("hc.sock")')
+# No engine program of the machine that runs the suite is ever reached.
+LABEL_PATH=""
+while IFS= read -r -d : dir; do
+  [ -e "$dir/hc" ] || [ -e "$dir/herdr-core" ] || LABEL_PATH="$LABEL_PATH:$dir"
+done <<<"$PATH:"
+
+# A worker that runs the suite passes its own folder on, and `unset` on the
+# local below would only uncover it.
+unset KENDEX_LANE_ORIGIN
+labelled() { # ARGS... - lm in an engine terminal, as the lane's own worker
+  local -x KENDEX_LANE_ORIGIN="${LABEL_ORIGIN-$LANE}"
+  [ -n "$KENDEX_LANE_ORIGIN" ] || unset KENDEX_LANE_ORIGIN
+  HC_TERMINAL_ID="${LABEL_ID-t7}" HC_TERMINAL_SOCKET="${LABEL_AT-$LABEL_SOCKET}" TMUX_PANE="${LABEL_PANE-}" \
+    PATH="${LABEL_BIN:-$TMP_ROOT/label-hc}$LABEL_PATH" lm "$@"
+}
+export LABEL_LOG="" LABEL_MODE=ok
+label_lane() { # NAME
+  new_lane "$1"
+  LABEL_LOG="$TMP_ROOT/$1-label"
+  mkdir "$LABEL_LOG"
+  : >"$LABEL_LOG/calls"
+}
+label_calls() { sed "s|^$LABEL_SOCKET ||" "$LABEL_LOG/calls"; }
+label_last() { sed -n 's/.* mail-out=\([0-9]*\) .*/count=\1/p' "$LABEL_LOG/calls" | tail -n 1; }
+label_note() { text "label-$1" "Label message $1."; }
+label_clock() { python3 -c 'import time; print(int(time.time() * 1000))'; }
+
+for first in inbox 'inbox --peek'; do
+  label_lane "label-first-${first##* }"
+  # shellcheck disable=SC2086 # the row is a verb and its option.
+  labelled $first --item KEN-1
+  assert_eq "$RC=$(label_calls)" '0=label t7 mail-out=0 lines=0 mutex=0' \
+    "$first: a worker that has written nothing has a zero label from its first read"
+  labelled inbox --item KEN-1
+  labelled inbox --peek --item KEN-1
+  assert_eq "$(label_calls)" 'label t7 mail-out=0 lines=0 mutex=0' "$first: later reads set no label"
+done
+labelled notice --item KEN-1 --file "$(label_note 1)"
+labelled ask --item KEN-1 --file "$(label_note 2)"
+labelled ask --item KEN-1 --delivery-id label-key --file "$(label_note 3)"
+labelled ask --item KEN-1 --delivery-id label-key --file "$(label_note 3)"
+assert_eq "$RC=$(label_calls)" "2=label t7 mail-out=0 lines=0 mutex=0
+label t7 mail-out=1 lines=1 mutex=0
+label t7 mail-out=2 lines=2 mutex=0
+label t7 mail-out=3 lines=3 mutex=0" 'each written message is labelled after its line, and a refused repeat is not'
+label_lane label-read-late
+lm notice --item KEN-1 --file "$(label_note 1)"
+labelled inbox --item KEN-1
+assert_eq "$(label_calls)" 'label t7 mail-out=1 lines=1 mutex=0' 'a first read labels the messages already written'
+label_lane label-core-program
+LABEL_BIN="$TMP_ROOT/label-core" labelled notice --item KEN-1 --file "$(label_note 1)"
+assert_eq "$(label_calls)" 'label t7 mail-out=1 lines=1 mutex=0' 'herdr-core sets the label where hc is absent'
+
+# Where flock is absent the mutex directory carries the same hold.
+LABEL_MUTEX_BIN="$(mutant_scripts label-mutex/orch lib/file-lock.sh)"
+mutate_file "$LABEL_MUTEX_BIN/lib/file-lock.sh" 'if command -v flock >/dev/null 2>&1; then' 'if false; then'
+for verb in notice inbox; do
+  label_lane "label-mutex-$verb"
+  args=()
+  [ "$verb" = inbox ] || args=(--file "$(label_note 1)")
+  LANE_MAIL_BIN="$LABEL_MUTEX_BIN/lane-mail" labelled "$verb" --item KEN-1 ${args[@]+"${args[@]}"}
+  assert_eq "$RC=$(sed 's/.* //' "$LABEL_LOG/calls")=$(find "$LANE/tmp/lane-mail" -name '*.d')" '0=mutex=1=' \
+    "$verb without flock: the mutex is held through the label and released after it"
+done
+
+# What fails to land changes nothing the caller reads: no program, a refusing
+# one, a hanging one under the machine's `timeout` and under uutils', and a
+# first read whose lock another reader keeps. The least of three delays judges
+# the second, so a loaded runner's own pauses do not.
+for mode in none fail hang hang-uutils held; do
+  LABEL_BIN=""
+  [ "$mode" != none ] || LABEL_BIN="$TMP_ROOT/label-none"
+  [ "$mode" != hang-uutils ] || LABEL_BIN="$TMP_ROOT/label-uutils:$TMP_ROOT/label-hc"
+  args=(notice --item KEN-1 --file "$(label_note 1)")
+  [ "$mode" != held ] || args=(inbox --item KEN-1)
+  delay=""
+  for turn in 1 2 3; do
+    label_lane "label-$mode-$turn-plain"
+    start="$(label_clock)"
+    lm "${args[@]}"
+    between="$(label_clock)"
+    plain="$RC $OUT $(cat "$TMP_ROOT/err")"
+    label_lane "label-$mode-$turn"
+    LABEL_FILE="$LANE/tmp/lane-mail/KEN-1/to-overseer.jsonl"
+    if [ "$mode" = held ]; then
+      mkdir -p "${LABEL_FILE%/*}"
+      lm notice --item KEN-1 --file "$(label_note 1)"
+      # Both lock mechanisms, so the row holds with and without flock.
+      mkdir "$LABEL_FILE.d"
+      exec 8<"$LABEL_FILE"
+      ! command -v flock >/dev/null || flock 8
+      again="$(label_clock)"
+      labelled "${args[@]}" 8<&-
+      spent=$(($(label_clock) - again - (between - start)))
+      exec 8<&-
+      rmdir "$LABEL_FILE.d"
+    else
+      LABEL_MODE="$mode" labelled "${args[@]}"
+      spent=$(($(label_clock) - between - (between - start)))
+    fi
+    # A plain half slower than the labelled one is no delay.
+    [ "$spent" -ge 0 ] || spent=0
+    [ -n "$delay" ] && [ "$delay" -le "$spent" ] || delay="$spent"
+    case "$mode" in hang* | held) ;; *) break ;; esac
+  done
+  assert_eq "$(sed 's/[0-9]*-[0-9]*-[0-9]*/ID/' <<<"$RC $OUT $(cat "$TMP_ROOT/err")")" \
+    "$(sed 's/[0-9]*-[0-9]*-[0-9]*/ID/' <<<"$plain")" "$mode: the exit code, receipt and streams match a run with no terminal"
+  assert_eq "$(jq -r .text "$LABEL_FILE")=$(label_calls)" 'Label message 1.=' \
+    "$mode: the message stands and no label lands"
+  case "$mode" in
+    hang* | held) assert_le "$delay" 1000 "$mode: the label step delays the command by at most one second" ;;
+  esac
+  # The mailbox lock is free at once. A killed holder keeps its own lock until
+  # it gets a CPU to exit on, so that one is waited for, for less than its sleep.
+  [ "${mode%-uutils}" != hang ] || assert_eq "$(cat "$LABEL_LOG/alive")=$(python3 -c '
+import fcntl, signal, sys
+fcntl.flock(open(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+signal.alarm(10)
+fcntl.flock(open(sys.argv[2]), fcntl.LOCK_EX)
+print("free")' "$LABEL_FILE" "$LABEL_LOG/alive")" 'held=free' \
+    "$mode: a stopped label leaves no process of its group and no mailbox lock"
+done
+LABEL_BIN=""
+
+# An empty origin is the lane's own folder, `none` a caller without the variable.
+while IFS='|' read -r name id at item verb pane origin; do
+  label_lane "label-outside-$name"
+  LABEL_FILE="$LANE/tmp/lane-mail/$item/to-overseer.jsonl"
+  case "$origin" in '') origin="$LANE" ;; none) origin="" ;; esac
+  args=() stands=""
+  [ "$verb" = inbox ] || { args=(--file "$(label_note 1)"); stands='Label message 1.'; }
+  [ "$verb:$item" != notice:overseer ] || args+=(--to owner)
+  LABEL_ID="$id" LABEL_AT="$at" LABEL_PANE="$pane" LABEL_ORIGIN="$origin" \
+    labelled "$verb" --item "$item" ${args[@]+"${args[@]}"}
+  assert_eq "$RC=$(label_calls)=$([ ! -e "$LABEL_FILE" ] || jq -r .text "$LABEL_FILE")" "0==$stands" \
+    "$name $verb: no label is tried, and a written message stands"
+done <<ROWS
+no-terminal||$LABEL_SOCKET|KEN-1|notice
+no-socket|t7||KEN-1|notice
+socket-gone|t7|$TMP_ROOT/gone.sock|KEN-1|notice
+socket-gone-read|t7|$TMP_ROOT/gone.sock|KEN-1|inbox
+overseer|t7|$LABEL_SOCKET|overseer|notice
+overseer-read|t7|$LABEL_SOCKET|overseer|inbox
+tmux-pane|t7|$LABEL_SOCKET|KEN-1|notice|%0
+no-origin|t7|$LABEL_SOCKET|KEN-1|notice||none
+other-origin|t7|$LABEL_SOCKET|KEN-1|notice||$TMP_ROOT/label-first-inbox
+ROWS
+
+# The first holder's label waits for the second's to pass it. Under the
+# mailbox lock it cannot, so the higher count is the one that stays.
+for row in 'notice 2' 'inbox 1'; do
+  verb="${row% *}"
+  label_lane "label-race-$verb"
+  args=()
+  [ "$verb" = inbox ] || args=(--file "$(label_note 1)")
+  (LABEL_MODE=yield labelled "$verb" --item KEN-1 ${args[@]+"${args[@]}"}) &
+  for ((turn = 0; turn < 200; turn++)); do
+    [ ! -d "$LABEL_LOG/first" ] || break
+    sleep 0.05
+  done
+  LABEL_MODE=yield labelled notice --item KEN-1 --file "$(label_note 2)"
+  wait "$!"
+  assert_eq "$([ -d "$LABEL_LOG/first" ] && echo met)=$(label_last)" "met=count=${row#* }" \
+    "$verb beside a writer: the higher count is the one that stays"
+done
+
+label_lane label-compact
+labels=""
+for turn in 1 2 3; do labelled notice --item KEN-1 --file "$(label_note "$turn")"; done
+LABEL_FILE="$LANE/tmp/lane-mail/KEN-1/to-overseer.jsonl"
+label_match() { # the label and drain's count
+  lm drain --item KEN-1 --root "$LANE" --after 0
+  labels="$labels $(label_last):$(count_line)"
+}
+label_match
+jq -c 'if .text == "Label message 3." then . else .at = "2000-01-01T00:00:00Z" end' "$LABEL_FILE" >"$TMP_ROOT/label-aged"
+cat "$TMP_ROOT/label-aged" >"$LABEL_FILE"
+ORCH_RECORD_RETENTION_DAYS=5 SLACK_THREAD_DAYS=5 labelled compact --item KEN-1 --root "$LANE"
+assert_eq "$RC=$(awk 'END { print NR }' "$LABEL_FILE")=$(label_last)=$(label_calls | awk 'END { print NR }')" 0=1=count=3=3 \
+  'the compaction drops lines and sets no label'
+label_match
+labelled notice --item KEN-1 --file "$(label_note 4)"
+label_match
+assert_eq "$labels" ' count=3:count=3 count=3:count=3 count=4:count=4' \
+  'the label equals the count drain prints before a compaction, after it and after the next message'
+printf 'torn\n' >"$LABEL_FILE.numbering"
+labelled notice --item KEN-1 --file "$(label_note 5)"
+assert_eq "$RC=$(tail -n 1 "$LABEL_FILE" | jq -r .text)=$(label_last)" '0=Label message 5.=count=4' \
+  'an unreadable numbering record sets no lower label'
+
 # C-locale Bash tracing can carry raw bytes beside its ASCII PID records.
 RAW_COUNT_DIR="$TMP_ROOT/raw-trace-count"
 mkdir -p "$RAW_COUNT_DIR"

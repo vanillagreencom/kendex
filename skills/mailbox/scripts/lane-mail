@@ -2901,6 +2901,52 @@ lm_duplicate() { # ID
   REPEAT_ID="$1"
 }
 
+# A worker's engine terminal carries `mail-out`, the count drain prints for
+# the worker's own to-overseer.jsonl, so an overseer hears of a message without
+# reading the mailbox. The label is advisory: no failure of it reaches the
+# message. `label` starts an engine server where none answers, so it is tried
+# only against a socket that exists. Only a worker sets it, for its own mailbox:
+# its launch names its checkout in KENDEX_LANE_ORIGIN, and an overseer has none.
+# A worker in a tmux pane can still inherit the variables of the terminal that
+# started the tmux server, so it sets no label.
+LABEL_PROGRAM="" LABEL_GUARD=""
+lm_label_due() {
+  [ "$HOST" -eq 0 ] && [ "$ITEM" != overseer ] && [ "${KENDEX_LANE_ORIGIN:-}" -ef "$MAIL_ROOT" ] &&
+    [ -z "${TMUX_PANE:-}" ] && [ -n "${HC_TERMINAL_ID:-}" ] && [ -S "${HC_TERMINAL_SOCKET:-}" ] &&
+    command -v timeout >/dev/null || return 1
+  LABEL_PROGRAM="$(type -P hc || type -P herdr-core)"
+}
+
+# Runs under to-overseer.jsonl's lock, so no lower count lands last. The label
+# may take half a second and the first read's lock 0.3, which keeps the whole
+# step below one. The program and its group die at the limit, with no lock.
+lm_label() {
+  local lines dropped=0
+  lines="$(wc -l <"$TO_OVERSEER")" || return 0
+  if [ -e "$TO_OVERSEER.numbering" ]; then
+    dropped="$(jq -er '.dropped | select(type == "number" and . >= 0 and . == floor)' "$TO_OVERSEER.numbering")" || return 0
+  fi
+  # uutils `timeout -s KILL` ends its command alone, so its group is killed here until uutils/coreutils#15768 is fixed.
+  (
+    HC_SOCKET="$HC_TERMINAL_SOCKET" timeout -s KILL 0.5 "$LABEL_PROGRAM" label "$HC_TERMINAL_ID" \
+      "mail-out=$((lines + dropped))" &
+    wait "$!" || kill -KILL -- "-$!"
+  ) 7>&- 8>&- 9>&- || :
+} </dev/null >/dev/null 2>&1
+
+# The first inbox read labels a worker that has written nothing. Three single
+# tries at the lock: a writer that keeps it sets the label itself.
+lm_label_first() (
+  : >>"$TO_OVERSEER" && exec 8<"$TO_OVERSEER" || exit 0
+  # The inherited value is the cursor's mutex, which this subshell must keep.
+  # shellcheck disable=SC2034 # orch_release_lock reads it.
+  ORCH_LOCK_MUTEX_DIR=""
+  for _ in 1 2 3; do
+    if orch_take_lock 8 "$TO_OVERSEER" 0; then lm_label; break; fi
+    sleep 0.1
+  done
+) >/dev/null 2>&1
+
 # Serialized on the file itself; to-overseer.jsonl has many writers, to-lane
 # one. The lock, the created file and the closing of an unterminated last line
 # are `lib/mailbox-append.sh`, the one owner a hosted append obeys too, so the
@@ -2911,7 +2957,7 @@ lm_duplicate() { # ID
 # Operational failures keep their diagnostics and never become a refusal
 # based on an incomplete scan.
 lm_append_local() { # FILE LINE [GUARD]
-  local rc=0 candidate="" report="" payload="$2" GUARDED_LINE="$2"
+  local rc=0 candidate="" report="" payload="$2" guard="${3:-}" GUARDED_LINE="$2"
   mkdir -p -- "$BOX" || refuse write-failed "$BOX"
   if [ "$VERB" != resolve ] && [ "$VERB" != present ] && [ -z "$DELIVERY_ID" ] &&
      [ "${3:-}" != : ] && [ "${3:-}" != lm_guard_reply_record ] &&
@@ -2919,15 +2965,19 @@ lm_append_local() { # FILE LINE [GUARD]
     candidate="$WORK_DIR/sent.json"
     printf '%s\n' "$2" >"$candidate" || refuse write-failed "$candidate"
   fi
+  if [ "$1" = "$TO_OVERSEER" ] && lm_label_due; then
+    LABEL_GUARD="$guard"
+    guard=lm_guard_label
+  fi
   # The library opens the file itself, so a mailbox the lane cannot write is
   # the shell's own message on its stderr. Captured here and replayed under
   # the key, like every other failing command this script runs, so the keyed
   # line stays first and a reader is never met by a library path instead.
-  case "${3:-}" in
-    lm_guard_close | lm_guard_owner_answer)
-      mailbox_append_locked "$1" 30 "$3" "$candidate" </dev/null 2>"$WORK_DIR/local.err" || rc=$? ;;
+  case "$guard" in
+    lm_guard_close | lm_guard_owner_answer | lm_guard_label)
+      mailbox_append_locked "$1" 30 "$guard" "$candidate" </dev/null 2>"$WORK_DIR/local.err" || rc=$? ;;
     *)
-      mailbox_append_locked "$1" 30 "${3:-}" "$candidate" <<<"$payload" 2>"$WORK_DIR/local.err" || rc=$? ;;
+      mailbox_append_locked "$1" 30 "$guard" "$candidate" <<<"$payload" 2>"$WORK_DIR/local.err" || rc=$? ;;
   esac
   trap lm_cleanup EXIT
   if [ "$rc" -eq 4 ]; then
@@ -2946,6 +2996,14 @@ lm_append_local() { # FILE LINE [GUARD]
 # would join, complete lines only, since the writer holding the lock has
 # closed any fragment, and leaves what it found in the work directory for the
 # verb's refusal to name.
+
+# The verb's own guard, then the line itself, so the label follows the line
+# under the library's lock.
+lm_guard_label() { # FILE
+  [ -z "$LABEL_GUARD" ] || "$LABEL_GUARD" "$1" || return "$?"
+  printf '%s\n' "$GUARDED_LINE" >&9 || return 3
+  lm_label
+}
 
 # The envelope already carrying this delivery id, its id into
 # WORK_DIR/delivery.earlier; refuses where one stands.
@@ -3631,7 +3689,8 @@ if [ "$FAST_READ" -eq 1 ]; then
       : >>"$CURSOR.lock" || refuse write-failed "$CURSOR.lock"
       exec 7>>"$CURSOR.lock"
       orch_take_lock 7 "$CURSOR.lock" 30 || { trap lm_cleanup EXIT; refuse lock-failed "$CURSOR.lock"; }
-      trap lm_cleanup EXIT ;;
+      trap lm_cleanup EXIT
+      if [ ! -e "$CURSOR" ] && lm_label_due; then lm_label_first || :; fi ;;
   esac
   # These functions are defined below for the other verbs. The fast path does
   # not use their scratch files or per-file filters.
