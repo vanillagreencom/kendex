@@ -1,6 +1,21 @@
 # Heartbeat audit
 
-Read when [oversee-events.md § `heartbeat`](oversee-events.md#heartbeat) step 5 applies this audit. The audit covers the fleet's Linear team. A GitHub-only fleet skips it with a note, since `audit-issues team` has no GitHub mode.
+Read when [oversee-events.md § `heartbeat`](oversee-events.md#heartbeat) checks label holds in step 4 and runs audits in step 5. The full backlog audit covers the fleet's Linear team. A GitHub-only fleet skips that audit with a note.
+
+## Labeled launch holds
+
+1. List open items by launch-hold label. Use the Linear team's effective `blocked` role from the linear skill's `SKILL.md` § Workflow roles, or the GitHub repository's `blocked` label.
+2. For each item, read the condition that releases the hold from its body, comments or linked decision. Check the named source once the condition can have been met. Report a missing condition or unread evidence and keep the hold.
+3. When live evidence confirms release, clear the label through the tracker's normal unblock route and verify the label is gone before live selection. Apply the remaining launch checks in [oversee.md § 2](../workflows/oversee.md#2-select-work).
+
+## Weekly test run times
+
+On the first heartbeat each Monday (UTC), review the preceding week's timings even when the full backlog audit is skipped. Check `orch-runtime --state-dir [OVERSEE_STATE_DIR] state log audit --fleet` for a `ruling` that already records that date's review.
+
+1. Read test-step durations and any per-test or per-suite timings from completed hosted CI jobs in the fleet's repositories.
+2. Read per-check or suite timings reported in saved worker validation logs, such as the runner's `[RUN_DIR]/log`, under [the dev skill's time readings](../../dev/references/validation.md#selection-and-time-readings). Report missing readings. The validation record's total wall time covers the whole run.
+3. Apply the code-quality skill's `SKILL.md` § Tests. File demonstrated waste through [§ File one item alone](oversee-events.md#file-one-item-alone), with the measured check and the protection to preserve.
+4. Record the review date, missing readings and any filed items in a fleet-log `ruling` under [§ Judgement rules](oversee-events.md#judgement-rules).
 
 ## Trigger
 
@@ -13,7 +28,7 @@ Each heartbeat input and its action:
   - Report the failure.
   - Never read it as zero, and never advance the audit record.
 
-The overseer reads counts and identifiers only. The TPM reads bodies, comments and source. Each state command names the fleet's `[OVERSEE_STATE_DIR]`:
+For the full audit trigger, the overseer reads counts and identifiers only. The TPM reads bodies, comments and source. Each state command names the fleet's `[OVERSEE_STATE_DIR]`:
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime --state-dir [OVERSEE_STATE_DIR] state get --fleet /last_backlog_audit

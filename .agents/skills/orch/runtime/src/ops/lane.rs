@@ -40,6 +40,7 @@ use crate::state::{
     self, CloseGround, CloseKind, DoneSandbox, FleetState, Lane, LaneMembers, LaneStatus,
     ModelClass, Reservation, Selection, TerminalVerdict,
 };
+use crate::watch::heartbeat::{LAUNCH_PRIORITY, launch_priority};
 use agent_runtime::accounts::{Naming, PickAnswer, PickRequest, ReadTime};
 use agent_runtime::intent::{EffectOp, Phase, PrincipalKeys, Role};
 use agent_runtime::intent::{Intent, LaunchIdentity, TmuxOpened};
@@ -2059,6 +2060,24 @@ pub(super) fn launch_lane(
     if let Some(judged) = &mut judged {
         admission::tier_judged(&r.item, tier.tier, judged, Path::new(&r.mail_root), host)?;
     }
+    let scope = host
+        .accounts
+        .and_then(|settings| settings.linear_team.as_deref())
+        .map(|team| (team, &admission));
+    let fleet = scope.and_then(|_| FleetState::view_matching(path, doc, Intent::open).ok());
+    let priority = launch_priority(
+        path,
+        fleet.as_ref(),
+        (
+            &r.item,
+            r.repo
+                .as_deref()
+                .or_else(|| record.and_then(|lane| lane.repo.as_deref())),
+            r.host(),
+        ),
+        env.now_secs,
+        scope,
+    );
     let at = env.iso();
     let mut previous_admission = None;
     let index = match position {
@@ -2272,6 +2291,9 @@ pub(super) fn launch_lane(
         ..LaneMembers::default()
     }
     .write(&mut intent.extra)?;
+    if let Some(priority) = priority {
+        record::set(&mut intent.extra, LAUNCH_PRIORITY, priority);
+    }
     if let Some(route) = tmux_route {
         record::set(
             &mut intent.extra,
@@ -4502,6 +4524,31 @@ pub(crate) fn record_surface_lane(
             obligation_held(&read.item, lane.get("obligation").unwrap_or(&Value::Null))?;
             if lane_index(doc, &read.item).is_some() {
                 return Err(surface_refused("lane-standing", &[("item", &read.item)]));
+            }
+            let mut lane = lane.clone();
+            if let Some(row) = lane.as_object_mut() {
+                record::delete(row, LAUNCH_PRIORITY);
+                if read.status == LaneStatus::Running {
+                    let fleet = FleetState::view_matching(path, doc, Intent::open).ok();
+                    let at = read
+                        .launched_at
+                        .as_deref()
+                        .and_then(clock::epoch_secs)
+                        .unwrap_or(u64::MAX);
+                    let host = read
+                        .host
+                        .as_deref()
+                        .filter(|host| !host.is_empty() && *host != "local");
+                    if let Some(priority) = launch_priority(
+                        path,
+                        fleet.as_ref(),
+                        (&read.item, read.repo.as_deref(), host),
+                        at,
+                        None,
+                    ) {
+                        record::set(row, LAUNCH_PRIORITY, priority);
+                    }
+                }
             }
             let rows = record::array_mut(path, doc, "lanes")?;
             rows.push(lane.clone());
