@@ -2972,7 +2972,22 @@ lm_label_due() {
   [ "$HOST" -eq 0 ] && [ "$ITEM" != overseer ] && [ "${KENDEX_LANE_ORIGIN:-}" -ef "$MAIL_ROOT" ] &&
     [ -z "${TMUX_PANE:-}" ] && [ -n "${HC_TERMINAL_ID:-}" ] && [ -S "${HC_TERMINAL_SOCKET:-}" ] &&
     command -v timeout >/dev/null || return 1
-  LABEL_PROGRAM="$(type -P hc || type -P herdr-core)"
+  local copy
+  # Project installs share the .<harness>/skills layout. A link there can
+  # still reach another checkout's program and advertise a count this lane never updates.
+  LABEL_PROGRAM="$(
+    type -P hc || type -P herdr-core || exit 1
+    for copy in "$MAIL_ROOT"/{skills,.[!.]*/skills}/mailbox/scripts/lane-mail; do
+      [ -f "$copy" ] || continue
+      exec python3 -c '
+from pathlib import Path
+from sys import argv
+
+root, script = (Path(path).resolve(strict=True) for path in argv[1:])
+raise SystemExit(not any(parent.samefile(root) for parent in script.parents))
+' "$MAIL_ROOT" "$SCRIPT_DIR/${BASH_SOURCE[0]##*/}" 2>/dev/null
+    done
+  )"
 }
 
 # Runs under to-overseer.jsonl's lock, so no lower count lands last. The label
