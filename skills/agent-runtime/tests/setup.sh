@@ -24,7 +24,7 @@ from threading import Barrier
 catalog = Path(sys.argv[1]).resolve()
 source = Path(os.environ.get("RUNTIME_KEY_UNDER_TEST", catalog))
 rows = ("unchanged", "built", "changed", "same-size-mtime", "added", "deleted", "moved",
-        "replaced", "lost", "damaged", "foreign", "writable", "simultaneous")
+        "replaced", "lost", "damaged", "truncated", "foreign", "writable", "simultaneous")
 selected = sys.argv[2:] or rows
 assert set(selected) <= set(rows), selected
 env = os.environ.copy()
@@ -32,11 +32,12 @@ for variable in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
     env.pop(variable, None)
 bash = shutil.which("bash")
 digest = shutil.which("sha256sum") or shutil.which("shasum")
-assert bash and digest
+stat = shutil.which("stat")
+assert bash and digest and stat
 
 with tempfile.TemporaryDirectory(prefix="runtime-key-") as scratch:
     case_root = Path(scratch).resolve()
-    install = case_root / "installed skills"
+    install = case_root / "installed skills [fixture] 'quoted'"
     for skill in ("agent-runtime", "orch"):
         shutil.copytree(source / skill, install / skill,
                         ignore=shutil.ignore_patterns("target", "__pycache__"), symlinks=True)
@@ -46,11 +47,15 @@ with tempfile.TemporaryDirectory(prefix="runtime-key-") as scratch:
     # without building or fetching a binary.
     tools = case_root / "bin"
     tools.mkdir()
-    for name in ("awk", "bash", "cat", "find", "mkdir", "mv", "python3", "rm", "sort", "wc"):
+    for name in ("awk", "bash", "cat", "find", "mkdir", "mktemp", "mv", "rm", "rmdir", "sort", "wc"):
         (tools / name).symlink_to(shutil.which(name))
     shim = tools / Path(digest).name
     shim.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >>"$DIGEST_TRACE"\n'
                     f'exec {shlex.quote(digest)} "$@"\n')
+    shim.chmod(0o755)
+    shim = tools / "stat"
+    shim.write_text('#!/bin/sh\nprintf "%s\\n" stat >>"$STAT_TRACE"\n'
+                    f'exec {shlex.quote(stat)} "$@"\n')
     shim.chmod(0o755)
 
     def key(runtime):
@@ -73,8 +78,9 @@ with tempfile.TemporaryDirectory(prefix="runtime-key-") as scratch:
             if row != "built":
                 binaries.mkdir(parents=True)
             trace = cache.parent / "digest"
+            stat_trace = cache.parent / "stat"
             probe_env = dict(env, PATH=str(tools), AGENT_RUNTIME_CACHE=str(cache),
-                             DIGEST_TRACE=str(trace))
+                             DIGEST_TRACE=str(trace), STAT_TRACE=str(stat_trace))
 
             def place(value, folder=binaries):
                 program = folder / f"{name}-{value}"
@@ -124,12 +130,12 @@ with tempfile.TemporaryDirectory(prefix="runtime-key-") as scratch:
                 os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
                 assert replacement.stat().st_ino != before.st_ino
                 replacement.replace(source_file)
-            elif row in ("lost", "damaged", "foreign", "writable"):
-                memos = cache / "source-keys-v1"
+            elif row in ("lost", "damaged", "truncated", "foreign", "writable"):
+                memos = cache / "source-keys-v2"
                 # Keep the source tree stable to distinguish an invalid memo
                 # from an ordinary source change. Recover the damaged key
                 # even when the new bytes are themselves valid hex digits.
-                memo, = memos.iterdir()
+                memo, = memos.rglob(".key")
                 if row == "lost":
                     memo.unlink()
                 elif row == "damaged":
@@ -138,6 +144,10 @@ with tempfile.TemporaryDirectory(prefix="runtime-key-") as scratch:
                     assert record.count(old_key.encode()) == 1
                     memo.write_bytes(record.replace(old_key.encode(), bad_key.encode()))
                     place(bad_key)
+                elif row == "truncated":
+                    record = memo.read_bytes()
+                    assert record.endswith(b"\nend\n")
+                    memo.write_bytes(record[:-4])
                 elif row == "foreign":
                     foreign = case_root / "foreign skills"
                     foreign_install = Path(shutil.copytree(install, foreign, symlinks=True))
@@ -148,7 +158,7 @@ with tempfile.TemporaryDirectory(prefix="runtime-key-") as scratch:
                     place(foreign_key)
                     assert subprocess.check_output([foreign_wrapper, "version"], env=probe_env,
                                                    text=True, timeout=15).strip() == foreign_key
-                    foreign_memo, = (entry for entry in memos.iterdir() if entry != memo)
+                    foreign_memo, = (entry for entry in memos.rglob(".key") if entry != memo)
                     shutil.copyfile(foreign_memo, memo)
                     trace.unlink()
                 else:
@@ -169,9 +179,13 @@ with tempfile.TemporaryDirectory(prefix="runtime-key-") as scratch:
                     assert list(workers.map(lambda _: start_together(), range(2))) == [expected] * 2
                 trace.unlink()
 
+            stat_trace.unlink(missing_ok=True)
             assert start() == expected, "wrapper chose the wrong key"
-            assert trace.exists() == (row not in ("unchanged", "built", "simultaneous")), (
+            warm = row in ("unchanged", "built", "simultaneous")
+            assert trace.exists() != warm, (
                 "unexpected checksum" if trace.exists() else "no full key computation")
+            if warm:
+                assert stat_trace.read_text() == "stat\n", "warm start did not call stat exactly once"
             print(f"pass: cached runtime key {row}", flush=True)
         except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"fail: cached runtime key {row}: {error}", file=sys.stderr, flush=True)

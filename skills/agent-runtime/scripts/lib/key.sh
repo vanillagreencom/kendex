@@ -68,131 +68,134 @@ agent_runtime_cache() {
   printf '%s\n' "${AGENT_RUNTIME_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/kendex/agent-runtime}"
 }
 
-# The wrapper cache is advisory. Setup and the publisher still compute the
-# full key, and a wrapper can start without Python or a writable cache.
 agent_runtime_cached_key() { # RUNTIME_DIR CACHE
-  if [ -d "$2/bin" ] && command -v python3 >/dev/null 2>&1; then
-    agent_runtime_key_memo read "$@" 2>/dev/null || agent_runtime_remember_key "$@"
-  else
-    agent_runtime_key "$1"
+  local runtime="$1" cache memo
+  if [ -d "$2/bin" ] && cache="$(cd -- "$2" && pwd -P)"; then
+    memo="${cache%/}/source-keys-v2$runtime/.key"
+    if [ -f "$memo" ] && [ -O "$memo" ] && [ ! -L "$memo" ] &&
+      agent_runtime_read_memo "$runtime" "$cache" "$memo" 2>/dev/null 3<"$memo"; then
+      return
+    fi
+    if agent_runtime_remember_key "$runtime" "$cache" "$memo" 2>/dev/null; then return; fi
   fi
+  agent_runtime_key "$runtime"
 }
 
-agent_runtime_remember_key() ( # RUNTIME_DIR CACHE
-  local staged key
-  if ! staged="$(agent_runtime_key_memo stage "$@" 2>/dev/null)"; then
-    agent_runtime_key "$1"
-    return
+agent_runtime_key_stat() {
+  # Both formats print integer seconds and all nine nanosecond digits.
+  case "$OSTYPE" in
+    linux*) LC_ALL=C stat -L -c '%u %f %d:%i %s %.9Z %n' -- "$@" ;;
+    darwin*) LC_ALL=C stat -L -f '%u %Xp %d:%i %z %.9Fc %N' -- "$@" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Fill the caller's parent array in stat argument order.
+agent_runtime_memo_parents() { # DIRECTORY
+  local parent="$1"
+  parents=()
+  while [ -n "$parent" ] && [ "$parent" != / ]; do
+    parents+=("$parent")
+    parent="${parent%/*}"
+  done
+  parents+=(/)
+}
+
+agent_runtime_memo_trust_dirs() { # CACHE
+  local directory owner mode
+  for directory in "${parents[@]}"; do
+    [ ! -L "$directory" ] || return 1
+    IFS=' ' read -r owner mode _ <<<"${stats%%$'\n'*}" || return 1
+    stats="${stats#*$'\n'}"
+    [[ $owner == "$EUID" || $owner == 0 ]] && [[ $mode == 4[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] ]] || return 1
+    if (( (16#$mode & 022) != 0 )); then
+      # A sticky system ancestor such as /tmp cannot replace our directory.
+      [[ $directory != "$1" && $directory != "${1%/}/"* ]] && (( (16#$mode & 01000) != 0 )) || return 1
+    fi
+  done
+}
+
+agent_runtime_read_memo() { # RUNTIME_DIR CACHE MEMO (open on descriptor 3)
+  local record record_size origin key copy names offset expected stats owner mode identity size
+  local held_owner held_mode held_identity LC_ALL=C IFS=$'\n' restore_glob=false
+  local -a lines parents paths
+  record="$(</dev/fd/3)" || return 1
+  record_size=$((${#record} + 1))
+  [[ $- == *f* ]] || restore_glob=true
+  set -f
+  # shellcheck disable=SC2206 # split record lines without globbing
+  lines=($record)
+  origin="${lines[0]:-}" key="${lines[1]:-}" copy="${lines[2]:-}" names="${lines[3]:-}"
+  IFS=$'\t'
+  # shellcheck disable=SC2206 # split paths at tabs without globbing
+  paths=($names)
+  if "$restore_glob"; then set +f; fi
+  [[ $origin == "$1" && ${#key} == 64 && $key != *[!0-9a-f]* &&
+    $copy == "${key:0:32} ${key:32}" && $names == "/"* && ${record: -4} == $'\n'end ]] || return 1
+  # Byte offsets isolate the short trust rows from the larger source inventory.
+  offset=$((${#origin} + ${#key} + ${#copy} + ${#names} + 4))
+  expected="${record:offset:${#record}-offset-3}"
+  agent_runtime_memo_parents "${3%/*}"
+  stats="$(agent_runtime_key_stat "${paths[@]}" "$3" /dev/fd/3 "${parents[@]}")" || return 1
+  [[ ${stats:0:${#expected}} == "$expected" ]] || return 1
+  stats="${stats:${#expected}}"
+  IFS=' ' read -r owner mode identity size _ <<<"${stats%%$'\n'*}" || return 1
+  stats="${stats#*$'\n'}"
+  IFS=' ' read -r held_owner held_mode held_identity _ <<<"${stats%%$'\n'*}" || return 1
+  stats="${stats#*$'\n'}"
+  # Darwin masks write bits on /dev/fd, so match its inode to the named file's mode.
+  [[ $owner == "$EUID" && $held_owner == "$owner" && $held_identity == "$identity" && $size == "$record_size" &&
+    $mode == 8[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F] && $held_mode == 8??? ]] && (( (16#$mode & 022) == 0 )) || return 1
+  agent_runtime_memo_trust_dirs "$2" || return 1
+  printf '%s\n' "$key"
+}
+
+agent_runtime_key_snapshot() { # CRATE SCRATCH
+  local dir="$1" scratch="$2" found rel snapshot repeated changed
+  local -a inputs=("$dir" "$dir/Cargo.toml" "$dir/Cargo.lock")
+  [[ $dir != *[$'\t\n']* ]] || return 1
+  found="$(cd -- "$dir" && find src -print)" || return 1
+  while IFS= read -r rel; do
+    [[ $rel == src* && $rel != *$'\t'* ]] || return 1
+    inputs+=("$dir/$rel")
+  done <<<"$found"
+  snapshot="$(agent_runtime_key_stat "${inputs[@]}")" || return 1
+  # Catch entries added between the first directory listing and its stat.
+  repeated="$(cd -- "$dir" && find src -print)" && [[ $found == "$repeated" ]] || return 1
+  # Fall back when stat or the filesystem cannot prove fractional ctime.
+  while IFS=' ' read -r _ _ _ _ changed _; do
+    [[ $changed =~ ^-?[0-9]+\.[0-9]{9}$ && $changed != *.000000000 ]] || return 1
+  done <<<"$snapshot"
+  printf '%s\t' "${inputs[@]}" >>"$scratch/paths" && printf '%s\n' "$snapshot" >>"$scratch/stats"
+}
+
+agent_runtime_remember_key() ( # RUNTIME_DIR CACHE MEMO
+  local runtime="$1" cache="$2" memo="$3" directory="${3%/*}" existing scratch key stats paths_line
+  local -a parents paths
+  [[ $runtime != *[$'\t\n']* && $cache != *$'\n'* ]] || return 1
+  existing="$directory"
+  while [ -n "$existing" ] && [ ! -e "$existing" ] && [ ! -L "$existing" ]; do existing="${existing%/*}"; done
+  agent_runtime_memo_parents "${existing:-/}"
+  stats="$(agent_runtime_key_stat "${parents[@]}")" && agent_runtime_memo_trust_dirs "$cache" || return 1
+  umask 077
+  mkdir -p -- "$directory" || return 1
+  agent_runtime_memo_parents "$directory"
+  stats="$(agent_runtime_key_stat "${parents[@]}")" && agent_runtime_memo_trust_dirs "$cache" || return 1
+  scratch="$(mktemp -d -- "$directory/.stage.XXXXXXXX")" || return 1
+  trap 'rm -f -- "${scratch:?}/paths" "$scratch/stats" "$scratch/key"; rmdir -- "$scratch"' EXIT
+  key="$(agent_runtime_key "$runtime" "$scratch")" || return 1
+  if paths_line="$(<"$scratch/paths")" && IFS=$'\t' read -r -a paths <<<"$paths_line" &&
+    stats="$(agent_runtime_key_stat "${paths[@]}")" && [[ $stats == "$(<"$scratch/stats")" ]]; then
+    # Splitting the repeated key catches a damaged key without a digest. The
+    # final line makes a truncated record a miss even at a line boundary.
+    if [ ! -L "$memo" ] && [ ! -d "$memo" ] &&
+      printf '%s\n' "$runtime" "$key" "${key:0:32} ${key:32}" "$paths_line" "$stats" end >"$scratch/key"; then
+      mv -f -- "$scratch/key" "$memo" || :
+    fi
   fi
-  trap 'rm -f -- "$staged"' EXIT
-  if key="$(agent_runtime_key "$1" "$staged" 2>/dev/null)"; then
-    agent_runtime_key_memo publish "$@" "$staged" "$key" 2>/dev/null || :
-    printf '%s\n' "$key"
-  else
-    agent_runtime_key "$1"
-  fi
+  printf '%s\n' "$key"
 )
 
-agent_runtime_key_memo() {
-  python3 -I -S -B - "$@" <<'PY'
-import hashlib
-import json
-import os
-import re
-import stat
-import sys
-import tempfile
-
-
-def stamp(path, follow):
-    info = os.stat(path, follow_symlinks=follow)
-    # A filesystem with seconds-only ctime cannot prove a same-second edit
-    # did not preserve every other part of the stamp.
-    if info.st_ctime_ns % 1_000_000_000 == 0:
-        raise ValueError("coarse ctime")
-    return [info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_ctime_ns]
-
-
-def inventory(path, follow):
-    fields = stamp(path, follow)
-    yield [path, follow, fields]
-    if not follow and stat.S_ISDIR(fields[2]):
-        with os.scandir(path) as entries:
-            for entry in entries:
-                yield from inventory(entry.path, False)
-
-
-def current(rows):
-    return all(stamp(path, follow) == fields for path, follow, fields in rows)
-
-
-def trusted_dir(path, owners, sticky=False):
-    info = os.lstat(path)
-    return (stat.S_ISDIR(info.st_mode) and info.st_uid in owners
-            and (not info.st_mode & 0o022 or (sticky and info.st_mode & stat.S_ISVTX)))
-
-
-def memo_dir(cache):
-    # The shared runtime cache is read-only inside workers. Check ownership
-    # and permissions when opening it outside that boundary as well.
-    cache = os.path.realpath(cache)
-    user = os.geteuid()
-    parent = cache
-    while parent != os.path.dirname(parent):
-        if not trusted_dir(parent, (user, 0), sticky=parent != cache):
-            raise ValueError("untrusted cache parent")
-        parent = os.path.dirname(parent)
-    return os.path.join(cache, "source-keys-v1")
-
-
-def run(action, runtime, *args):
-    if action == "snapshot":
-        rows = list(inventory(runtime, True))
-        for name, follow in (("Cargo.toml", True), ("Cargo.lock", True), ("src", False)):
-            rows.extend(inventory(os.path.join(runtime, name), follow))
-        print(json.dumps(rows, separators=(",", ":")))
-        return
-
-    directory = memo_dir(args[0])
-    if action == "stage":
-        os.makedirs(directory, mode=0o700, exist_ok=True)
-    if not trusted_dir(directory, (os.geteuid(),)):
-        raise ValueError("untrusted cache directory")
-    memo = os.path.join(directory, hashlib.sha256(os.fsencode(runtime)).hexdigest())
-    if action == "read":
-        with os.fdopen(os.open(memo, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as record:
-            info = os.fstat(record.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
-                raise ValueError("untrusted cache entry")
-            checksum, payload = record.read().split(b"\n", 1)
-        if checksum != hashlib.sha256(payload).hexdigest().encode():
-            raise ValueError("damaged cache entry")
-        origin, key, rows = json.loads(payload)
-        if origin != runtime or not re.fullmatch("[0-9a-f]{64}", key) or not current(rows):
-            raise ValueError("stale cache entry")
-        print(key)
-    elif action == "stage":
-        fd, path = tempfile.mkstemp(dir=directory)
-        os.close(fd)
-        print(path)
-    elif action == "publish":
-        staged, key = args[1:]
-        with open(staged, "rb") as inputs:
-            rows = [row for line in inputs for row in json.loads(line)]
-        if not rows or not current(rows):
-            raise ValueError("source changed during full key computation")
-        payload = json.dumps([runtime, key, rows], separators=(",", ":")).encode()
-        with open(staged, "wb") as record:
-            record.write(hashlib.sha256(payload).hexdigest().encode() + b"\n" + payload)
-        os.replace(staged, memo)
-
-
-try:
-    run(*sys.argv[1:])
-except (OSError, TypeError, ValueError):
-    sys.exit(1)
-PY
-}
 
 # The staged file has the binary's basename and lives on the same filesystem.
 # Link into its parent so a directory at the key path cannot become the
@@ -530,7 +533,7 @@ agent_runtime_manifest() { # RUNTIME_DIR PREFIX [INVENTORY]
   # Record each crate before the full manifest reads its inputs. Incomplete
   # inventory leaves the caller to use a full key without a memo.
   if [ -n "$inventory" ]; then
-    agent_runtime_key_memo snapshot "$dir" >>"$inventory" || return 1
+    agent_runtime_key_snapshot "$dir" "$inventory" || return 1
   fi
   # One stable order whatever the filesystem returns: byte order of the
   # relative paths. Source paths are the package's own and hold no newline
