@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::time::Instant;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use agent_runtime::clock::Clock;
 use orch_runtime::watch::baseline::{Cadences, Row};
@@ -14,6 +17,49 @@ use super::{
 const B: &str = "KEN-2";
 const FOREIGN: &str = "FLT-1";
 const CAPS: &str = "kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=verb";
+
+/// Where a row's isolated child names the cuts it left unjudged. The parent
+/// prints them, since it shows a child's own output only when the row fails.
+static SKIPPED: OnceLock<PathBuf> = OnceLock::new();
+
+/// [`isolated_row`], with the child's unjudged cuts in this run's output.
+fn timed_row(name: &str) -> bool {
+    let notes = |pid: u32| {
+        Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("{}.{pid}.skipped", name.replace("::", "-")))
+    };
+    let own = notes(std::process::id());
+    let read = || match fs::read(&own) {
+        Ok(text) => {
+            fs::remove_file(&own).unwrap();
+            text
+        }
+        Err(e) => {
+            assert_eq!(e.kind(), ErrorKind::NotFound, "{}", own.display());
+            Vec::new()
+        }
+    };
+    // An earlier process of the same number can have left one.
+    read();
+    if isolated_row(name) {
+        SKIPPED
+            .set(notes(std::os::unix::process::parent_id()))
+            .unwrap();
+        return true;
+    }
+    std::io::stderr().write_all(&read()).unwrap();
+    false
+}
+
+/// Say that `cut` went unjudged because its report was late.
+fn skip(cut: &str) {
+    let mut notes = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(SKIPPED.get().unwrap())
+        .unwrap();
+    writeln!(notes, "check-skipped cause=late-report cut={cut}").unwrap();
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Sequence {
@@ -65,11 +111,12 @@ struct Comparison {
     wake: watch::Body<'static>,
     provider: Value,
     started: bool,
-    /// Whether every report call so far ended inside the shortest real-time
-    /// limit the watch puts on one (`watch/hosted.rs`), its program's start
-    /// included. Past it the watch may rightly read every mailbox, so a row
-    /// judges which mailboxes a report spared only while this holds. The
-    /// decisions are the same on either path and are judged always.
+    /// Whether the last prefetch left the watch time to take its report,
+    /// judged by when the provider ended. Past one of the real-time limits
+    /// the watch puts on the calls (`watch/hosted.rs`) it may rightly read
+    /// every mailbox at that cut, so a row judges which mailboxes the report
+    /// spared only where this holds. The decisions are the same on either
+    /// path and are judged always.
     on_time: bool,
 }
 
@@ -189,12 +236,54 @@ impl Comparison {
     fn prefetch(&mut self) {
         self.write_report();
         let baseline = self.world.baseline();
+        self.on_time = true;
         if self.started {
-            let asked = Instant::now();
+            let record = self.world.root.join("provider.ended");
+            if let Err(e) = fs::remove_file(&record) {
+                assert_eq!(e.kind(), ErrorKind::NotFound);
+            }
+            let (asked, wall) = (Instant::now(), SystemTime::now());
             self.turn(&baseline);
-            self.on_time &= asked.elapsed() < secs(1);
+            let waited = asked.elapsed();
+            self.on_time = match fs::read(&record) {
+                Ok(record) => {
+                    let record: Value = serde_json::from_slice(&record).unwrap();
+                    assert_eq!(record["scripted"], json!(true), "the provider failed");
+                    let wall = wall.duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+                    // A provider that ended in the first half of the
+                    // report's two-second limit left the watch as long again
+                    // to read it.
+                    waited < secs(2) || record["at"].as_f64().unwrap() - wall < 1.0
+                }
+                // The capability question before it has one second.
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::NotFound);
+                    waited < secs(1)
+                }
+            };
         }
         self.clock.pass(secs(1));
+    }
+
+    /// Save the position a late report carried, so the next cut starts from
+    /// the position it starts from when the report is taken.
+    fn save_late_position(&self) {
+        if self.on_time {
+            return;
+        }
+        let report = &self.provider["report"];
+        let mut baseline = self.world.baseline();
+        baseline.apply(Change::Set {
+            kind: "mail-source".into(),
+            identity: self.world.root.join("provider").display().to_string(),
+            value: json!({
+                "position": report["position"],
+                "as_of": report["as_of"],
+                "fallback": false,
+            })
+            .to_string(),
+        });
+        baseline.store(&self.world.paths.baseline).unwrap();
     }
 
     fn pass(&mut self, wake_before_commit: bool, lose_mail_commit: bool) -> Observation {
@@ -315,9 +404,9 @@ fn lines(produced: &Produced) -> Vec<String> {
         .collect()
 }
 
-/// The passes, the snapshot calls after each, and whether the reports came
-/// on time.
-fn run(sequence: Sequence, advertise: bool) -> (Vec<Observation>, Vec<usize>, bool) {
+/// The passes, the snapshot calls after each, and whether each one's report
+/// came on time.
+fn run(sequence: Sequence, advertise: bool) -> (Vec<Observation>, Vec<usize>, Vec<bool>) {
     let mut world = Comparison::new(advertise, &[ITEM, B]);
     world.report("a:0", true, &[]);
     world.pass(false, false);
@@ -329,6 +418,8 @@ fn run(sequence: Sequence, advertise: bool) -> (Vec<Observation>, Vec<usize>, bo
     world.prefetch();
     let mut observed = vec![world.pass(false, false)];
     let mut snapshots = vec![world.snapshot_calls()];
+    let mut on_time = vec![world.on_time];
+    world.save_late_position();
     for pass in 1..=3 {
         world.clock.pass(secs(19));
         world.report("a:1", true, &[]);
@@ -456,9 +547,15 @@ fn run(sequence: Sequence, advertise: bool) -> (Vec<Observation>, Vec<usize>, bo
         world.prefetch();
         observed.push(world.pass(before, crash));
         snapshots.push(world.snapshot_calls());
-        if world.on_time
-            && let Some((expected, offset)) = expected_reads.zip(before_files)
-        {
+        on_time.push(world.on_time);
+        // The replayed report of the next cut is stale only against this
+        // cut's position.
+        if matches!(sequence, Sequence::Repeated | Sequence::Reordered) && pass == 1 {
+            world.save_late_position();
+        }
+        if expected_reads.is_some() && !world.on_time {
+            skip(&format!("{} at pass {pass}", sequence.name()));
+        } else if let Some((expected, offset)) = expected_reads.zip(before_files) {
             let requests = world.snapshot_files();
             assert_eq!(
                 requests[offset..].lines().collect::<BTreeSet<_>>(),
@@ -488,14 +585,13 @@ fn run(sequence: Sequence, advertise: bool) -> (Vec<Observation>, Vec<usize>, bo
             world.notice(ITEM, "hello");
         }
     }
-    (observed, snapshots, world.on_time)
+    (observed, snapshots, on_time)
 }
 
 #[test]
 fn a_change_report_preserves_the_mail_and_wake_decisions_at_the_same_cut() {
-    if !isolated_row(
-        "changes::a_change_report_preserves_the_mail_and_wake_decisions_at_the_same_cut",
-    ) {
+    if !timed_row("changes::a_change_report_preserves_the_mail_and_wake_decisions_at_the_same_cut")
+    {
         return;
     }
     for sequence in [
@@ -567,8 +663,10 @@ fn a_change_report_preserves_the_mail_and_wake_decisions_at_the_same_cut() {
             );
         }
         if matches!(sequence, Sequence::LostConnection | Sequence::AfterCleanCut) {
-            if on_time {
+            if on_time[1] {
                 assert_eq!(snapshots[1], snapshots[0], "{} quiet cut", sequence.name());
+            } else {
+                skip(&format!("{} quiet cut", sequence.name()));
             }
             assert_eq!(
                 snapshots[2],
@@ -600,7 +698,7 @@ fn a_change_report_preserves_the_mail_and_wake_decisions_at_the_same_cut() {
 
 #[test]
 fn a_missing_report_is_recovered_on_the_fixed_full_read() {
-    if !isolated_row("changes::a_missing_report_is_recovered_on_the_fixed_full_read") {
+    if !timed_row("changes::a_missing_report_is_recovered_on_the_fixed_full_read") {
         return;
     }
     let mut world = Comparison::new(true, &[ITEM]);
@@ -610,29 +708,39 @@ fn a_missing_report_is_recovered_on_the_fixed_full_read() {
     world.report("a:0", true, &[]);
     world.prefetch();
     world.pass(false, false);
+    world.save_late_position();
     world.notice(ITEM, "unreported");
-    let initial_snapshots = world.snapshot_calls();
     let mut notices = 0;
     for elapsed in (40..=320).step_by(20) {
         world.clock.pass(secs(19));
         world.report("a:0", true, &[]);
         world.prefetch();
         assert_eq!(world.clock.elapsed(), secs(elapsed));
+        let snapshots = world.snapshot_calls();
         let pass = world.pass(false, false);
         let said = pass
             .mail
             .iter()
             .filter(|line| *line == "EVENT lane-notice KEN-1 unreported")
             .count();
-        notices += said;
-        if world.on_time {
-            assert_eq!(said, usize::from(elapsed == 300), "notice at {elapsed}s");
+        // The fixed full read needs no report. It says the notice unless a
+        // late report's own read did.
+        let fixed = elapsed == 300;
+        if world.on_time || fixed {
             assert_eq!(
-                world.snapshot_calls(),
-                initial_snapshots + usize::from(elapsed >= 300),
-                "snapshot count at {elapsed}s",
+                said,
+                usize::from(fixed && notices == 0),
+                "notice at {elapsed}s"
             );
+            assert_eq!(
+                world.snapshot_calls() - snapshots,
+                usize::from(fixed),
+                "snapshots at {elapsed}s",
+            );
+        } else {
+            skip(&format!("missing report at {elapsed}s"));
         }
+        notices += said;
     }
     assert_eq!(notices, 1);
 }
@@ -660,9 +768,7 @@ fn a_provider_with_change_reports_still_answers_the_original_capability_reader()
     reason = "the workload reports observed call counts when run with output enabled"
 )]
 fn twenty_quiet_workers_for_ten_minutes_count_provider_starts_and_reads() {
-    if !isolated_row(
-        "changes::twenty_quiet_workers_for_ten_minutes_count_provider_starts_and_reads",
-    ) {
+    if !timed_row("changes::twenty_quiet_workers_for_ten_minutes_count_provider_starts_and_reads") {
         return;
     }
     let items: Vec<_> = (1..=20).map(|item| format!("KEN-{item}")).collect();
@@ -671,7 +777,22 @@ fn twenty_quiet_workers_for_ten_minutes_count_provider_starts_and_reads() {
         let mut world = Comparison::new(advertise, &items);
         world.report("a:0", true, &[]);
         assert!(world.pass(false, false).mail.is_empty());
-        for _ in 0..30 {
+        let read = |world: &Comparison, file| {
+            fs::read_to_string(world.world.root.join(file)).unwrap_or_default()
+        };
+        let count = |world: &Comparison| {
+            let calls = read(world, "provider.calls");
+            let verb = |verb| calls.lines().filter(|call| *call == verb).count();
+            [
+                verb("watch-changes"),
+                verb("read-many"),
+                read(world, "provider.files").lines().count(),
+                read(world, "client.calls").lines().count(),
+            ]
+        };
+        let mut late = 0;
+        for elapsed in (20..=600).step_by(20) {
+            let before = count(&world);
             world.clock.pass(secs(19));
             world.report("a:0", true, &[]);
             if advertise {
@@ -681,23 +802,42 @@ fn twenty_quiet_workers_for_ten_minutes_count_provider_starts_and_reads() {
                 world.clock.pass(secs(1));
             }
             assert!(world.pass(false, false).mail.is_empty());
+            if !advertise {
+                continue;
+            }
+            if world.on_time {
+                let after = count(&world);
+                // The first report fixes a position, and the full read has
+                // its own time.
+                let expected = if [20, 300, 600].contains(&elapsed) {
+                    [1, 1, 120, 1]
+                } else {
+                    [1, 0, 0, 0]
+                };
+                assert_eq!(
+                    std::array::from_fn(|n| after[n] - before[n]),
+                    expected,
+                    "at {elapsed}s"
+                );
+            } else {
+                late += 1;
+                skip(&format!("twenty quiet workers at {elapsed}s"));
+            }
+            if elapsed == 20 {
+                world.save_late_position();
+            }
         }
-        let read = |file| fs::read_to_string(world.world.root.join(file)).unwrap_or_default();
-        let calls = read("provider.calls");
-        let batch = calls.lines().filter(|verb| *verb == "read-many").count();
-        let counted = (
-            calls.lines().count(),
-            batch,
-            read("provider.files").lines().count(),
-            read("client.calls").lines().count(),
-        );
-        (counted, world.on_time)
+        let [_, batch, files, clients] = count(&world);
+        let starts = read(&world, "provider.calls").lines().count();
+        ((starts, batch, files, clients), late)
     };
     let (full, _) = counts(false);
-    let (reports, on_time) = counts(true);
+    let (reports, late) = counts(true);
     assert_eq!(full, (31, 31, 3720, 31));
-    if on_time {
+    if late == 0 {
         assert_eq!(reports, (35, 4, 480, 4));
+    } else {
+        skip("twenty quiet workers in total");
     }
     eprintln!(
         "provider starts, snapshot calls, file requests, mailbox reader starts: full={full:?} reports={reports:?}"
