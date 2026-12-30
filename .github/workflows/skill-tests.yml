@@ -2131,6 +2131,25 @@ jobs:
           fi
           bwrap --ro-bind / / -- /bin/true
           echo 'AGENT_RUNTIME_REQUIRE_HERDR_CONFINEMENT=1' >>"$GITHUB_ENV"
+      - name: Require a closed network for the local lane tests
+        if: contains(fromJSON(steps.runtime-selection.outputs.targets || '[]'), 'orch/integration') || contains(fromJSON(steps.runtime-selection.outputs.targets || '[]'), 'orch/effects') || contains(fromJSON(steps.runtime-selection.outputs.targets || '[]'), 'orch/*')
+        run: |
+          started=$SECONDS
+          packages=()
+          command -v bwrap >/dev/null || packages+=(bubblewrap)
+          command -v pasta >/dev/null || packages+=(passt)
+          if [ "${#packages[@]}" -gt 0 ]; then
+            APT_IMAGE_FIRST=1 tools/apt-install "${packages[@]}"
+          fi
+          # The lane launcher, pasta and Bubblewrap each make a user
+          # namespace. This disposable runner lets every program make one.
+          restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [ -r "$restriction" ] && [ "$(cat "$restriction")" = 1 ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare --user --net true
+          echo 'ORCH_REQUIRE_CLOSED_NETWORK=1' >>"$GITHUB_ENV"
+          printf 'closed-network-ready: seconds=%s\n' "$((SECONDS - started))"
 
       # The package runtimes' lockfiles, held by cargo-deny to the one policy
       # skills/agent-runtime/runtime/deny.toml names: advisories, licenses,

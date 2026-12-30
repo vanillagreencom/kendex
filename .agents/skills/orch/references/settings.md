@@ -222,6 +222,8 @@ See [provider.rs](../runtime/src/provider.rs) for provider call limits and waits
 | `ORCH_LANE_CLOSE_SECS` | Seconds a lane stop waits after SIGTERM before SIGKILL. |
 | `ORCH_LANE_WRITABLE` | Further folders a confined local lane may write, `:`-separated, each absolute or `~/`. |
 | `ORCH_LANE_READABLE` | Further paths a confined local lane may read, `:`-separated, each absolute or `~/`. |
+| `ORCH_LANE_NETWORK` | `closed` gives each local lane a network of its own: [Closed network](#closed-network). |
+| `ORCH_LANE_NETWORK_PORT` | The one TCP port that leads from this computer's `127.0.0.1` into the lane. |
 | `SECOND_OPINION_MODELS` | The second-opinion roster a lane's review walks. |
 | `ORCH_MODEL_RECOVERY_LIMIT` | Model recoveries that may relaunch a lane since its last reset. |
 | `AGENT_RUNTIME_TMUX_VERIFY_SECS` | Seconds a launch waits for the harness to come up at its composer, the bound of each pane wait, and how long a started fleet server has to answer before `tmux-server-unstarted`. |
@@ -245,6 +247,10 @@ The keys' rules, in the table's order:
 - `ORCH_LANE_READABLE`: use the overseer's settings to name extra inputs. Eligible `PATH` programs and separate program and library inputs from common tool managers are already readable. Name the needed paths for mixed or custom tool installs, external Git alternate object directories and external targets of configured main-checkout links here.
 - `ORCH_LANE_READABLE`: a missing entry stops that launch and names the path. Entries cannot grant the home, an account seat, or a parent of either.
 - When a worker reports a missing home path, the overseer adds the needed folder to `ORCH_LANE_READABLE` and relaunches the lane. The lane keeps its session and work, and the overseer can do this without the owner.
+- `ORCH_LANE_NETWORK`: unset, a lane shares this computer's network. Any value other than `closed` refuses the launch.
+- `ORCH_LANE_NETWORK`: it is read from the overseer's settings alone, never the lane's tree.
+- `ORCH_LANE_NETWORK_PORT`: name it in the environment of one start. In a settings file it applies to every lane, and only one lane at a time can hold the port.
+- `ORCH_LANE_NETWORK_PORT`: a port without `ORCH_LANE_NETWORK=closed`, or a port in use, refuses the launch.
 - `SECOND_OPINION_MODELS`: a confined lane's grants bind each listed harness's accounts.
 - `ORCH_MODEL_RECOVERY_LIMIT`: the recovery that would reach it is refused and logged.
 
@@ -253,7 +259,49 @@ A local lane on Linux runs confined, with two exceptions:
 - To run confined, a Copilot CLI lane needs `COPILOT_GITHUB_TOKEN` in `copilot help environment` and both `--session-id` and `--secret-env-vars` in `copilot --help`. The check uses the same executable that starts the lane. If a successful check shows that support is missing, the lane runs unconfined with cause `token-on-session-bus`. If a required check fails, launch refuses with `copilot-capability-unread`.
 - A Codex lane runs unconfined, named `linked-seat`, where its home holds a link leading outside its grants.
 
+With `ORCH_LANE_NETWORK=closed`, both exceptions refuse the launch.
+
 The launch record and `orch-runtime ready` name each exception. If the Copilot capability check fails, `orch-runtime ready --duty launch` reports `confinement=refused harness=copilot cause=copilot-capability-unread` with details of the failed check. Every lane on macOS runs unconfined.
+
+### Closed network
+
+Many programs on a computer listen on its own address, `127.0.0.1`, and ask for no password. The control port of a browser is one. A closed network keeps a local lane away from them. To close it for every repository on a Linux computer, install the package `passt` and put this in `~/.config/kendex/user-settings/env.toml`:
+
+```toml
+[env]
+ORCH_LANE_NETWORK = "closed"
+```
+
+A lane started after that cannot reach this computer's `127.0.0.1`, its `::1` or its abstract sockets. Name lookup, the internet, GitHub and the model provider still work.
+
+These stay reachable:
+
+- Programs that listen on all addresses of the computer, for example at its tailnet address.
+- The home network.
+- The tailnet.
+- The computer's processes. The lane sees them and can stop those of the same user.
+
+These stop working in the lane:
+
+- A sign-in that returns to `localhost`.
+- A tool server or a proxy on the computer's `127.0.0.1`.
+- A page the lane serves for a person outside it.
+- The network of a detached job, once its lane ends.
+
+To open one port, name it in the environment of one start: `ORCH_LANE_NETWORK_PORT=8123`. A program that listens on that port of `127.0.0.1` in the lane then answers at `127.0.0.1:8123` on the computer. No other port opens. A relaunch opens the port only if its own environment names it.
+
+No lane starts on the open network while the setting is on. On macOS, and for a lane that would run unconfined, the launch refuses with `lane-network-unconfined`. To turn the setting off, remove `ORCH_LANE_NETWORK`. `orch-runtime ready --duty launch` makes the same network as a start and names what it lacks:
+
+| Cause | Repair |
+|---|---|
+| `pasta-missing` | Install the package `passt`. |
+| `pasta-failed`, `pasta-timeout` | Repair what `pasta` reports in `detail`. A computer with no route to a network is one cause. |
+| `launcher-userns-off` | Let `orch-runtime` make a user namespace. |
+| `network-port-unavailable` | Free the port or name another. |
+
+For `launcher-userns-off`, read `user.max_user_namespaces`, which must be above 0. On Ubuntu, also read `kernel.apparmor_restrict_unprivileged_userns`. Where it is `1`, set it to `0` or give `orch-runtime`, `pasta` and `bwrap` an AppArmor profile that allows `userns`.
+
+If name lookup stops in a running lane after a change of network, relaunch the lane.
 
 ## Accounts
 
