@@ -346,8 +346,22 @@ fn create_sqlite_database(path: &Path, mode: &str) {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_codex_shared_store_survives_host_reopen_without_writable_siblings() {
-    if !support::isolated_row("a_codex_shared_store_survives_host_reopen_without_writable_siblings")
-    {
+    const ROW: &str = "a_codex_shared_store_survives_host_reopen_without_writable_siblings";
+    const CHILD: &str = "ORCH_TEST_SHARED_STORE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = support::program(std::env::current_exe().unwrap());
+        child.args([ROW, "--exact", "--test-threads=1"]);
+        child.env(CHILD, "1");
+        if let Some(required) = std::env::var_os("ORCH_REQUIRE_CLOSED_NETWORK") {
+            child.env("ORCH_REQUIRE_CLOSED_NETWORK", required);
+        }
+        let out = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{ROW} in its isolated child:\n{stdout}{}",
+            support::stderr(&out)
+        );
         return;
     }
     codex_shared_store(None);
@@ -512,7 +526,15 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sync:
             pos..pos,
             ["--ro-bind".into(), root.clone().into(), root.clone().into()],
         );
-        let worker = Command::new(&wrapper.program)
+        let mut worker = Command::new(&wrapper.program);
+        if network.is_some() {
+            // The prepared pane line supplies this before it enters the wrapper.
+            worker.env(
+                "AGENT_RUNTIME_NETWORK_HOST_PATH",
+                std::env::var_os("PATH").unwrap(),
+            );
+        }
+        let worker = worker
             .args(args)
             .args(["python3", "-I", "-B", "-c", script, "worker"])
             .arg(&seat)
