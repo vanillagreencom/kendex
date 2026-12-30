@@ -2273,11 +2273,14 @@ for mode in none fail hang held; do
   case "$mode" in
     hang | held) assert_le "$delay" 1000 "$mode: the label step delays the command by at most one second" ;;
   esac
+  # The mailbox lock is free at once. A killed holder keeps its own lock until
+  # it gets a CPU to exit on, so that one is waited for, for less than its sleep.
   [ "$mode" != hang ] || assert_eq "$(cat "$LABEL_LOG/alive")=$(python3 -c '
-import fcntl, sys
-for path in sys.argv[1:]:
-    fcntl.flock(open(path), fcntl.LOCK_EX | fcntl.LOCK_NB)
-print("free")' "$LABEL_LOG/alive" "$LABEL_FILE")" 'held=free' \
+import fcntl, signal, sys
+fcntl.flock(open(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+signal.alarm(10)
+fcntl.flock(open(sys.argv[2]), fcntl.LOCK_EX)
+print("free")' "$LABEL_FILE" "$LABEL_LOG/alive")" 'held=free' \
     'a stopped label leaves no process of its group and no mailbox lock'
 done
 LABEL_BIN=""
