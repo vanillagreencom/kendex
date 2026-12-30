@@ -195,7 +195,7 @@ On every surface the watch reports a lane's questions as `lane-question` and unh
    - Count an open item once if its `blocked_by_open` includes the candidate or its current launch refusal names the candidate as holder. Read blocking relations across the open tracker items, including those held out of selection. Use launch refusals from the heartbeat or account reset pass that prompted selection.
    - Read the recorded enqueue order with `orch-runtime state get --fleet /launch_queue_age` for the age tie. If the field is absent, use the current `launch_queue` order. Put new entries behind existing entries with equal priority and waiter count.
    - The tracker sets membership. Write the ordered queue as [oversee-events.md § Keep the report's inputs current](../references/oversee-events.md#keep-the-reports-inputs-current) says.
-   - When a holder releases a file, start its still-eligible waiters in this order as capacity permits. A fresh launch refusal holds that item while selection proceeds to the next.
+   - At the next fleet check, confirm live eligibility for the higher item named in a `launch-order wrong-choice` row and any item whose blocker cleared. Rank each eligible item with the other candidates using the same priority and tie rules. Offer it before lower-priority work as capacity permits. A fresh launch refusal holds that item while selection proceeds to the next.
    - Before leaving an item waiting on a file whose holder has a published pull request, read the holder's hunks in the same pass. Use `compare=pulls/N/files` or `holder=#N` from the watch pass that prompted selection when present. Compare both sets of hunks where both heads are pushed. Where the waiting item has no pushed head, judge the work described by its Location and brief against the holder's hunks.
    - Also judge each held item in the same pass when the cap has room and every queued item meets a holder.
    - For each judgement, narrow the item's Location to the paths it changes. Where the work can run beside the holder on a shared file, admit the path and name it in `in_scope` under [lane-launch.md § Shared files](../references/lane-launch.md#shared-files). An item waits when the edits overlap or the available evidence leaves the scope unresolved. Record the reason for that wait.
@@ -243,6 +243,7 @@ Launch each item in this order.
 2. For a local tmux or provider-hosted launch, follow [Caller steps](#caller-steps). For a harness-managed session, follow [§ 1](#1-resolve-the-launch-surface). A first launch judges the files the item touches under [§ Shared files](../references/lane-launch.md#shared-files).
    - Carry the answer to question 3 under the project-management skill's `references/filing.md` § Judge the approach in the launch ruling. If the item lacks that line or carries a different answer, post the current answer on the item before launch.
 3. Record it under [§ Lane record](../references/lane-launch.md#lane-record).
+   - For a harness-managed launch, `record-surface-lane` uses the last fleet check to write any `launch_priority` rows on the running lane record.
 
 ### Caller steps
 
@@ -310,6 +311,7 @@ Launch each item in this order.
    - Use the [launch outcome](../references/lane-launch.md#launch-outcome) to track each job start. Keep confirmed or possible starts in flight and start other eligible items while they run. On `job-launch-failed`, report the launcher cause and read any run files it left.
    - As jobs finish, read each `launch.exit` and the `op` JSON reply in `launch.log`. Interpret the recorded exit through the [launch outcome](../references/lane-launch.md#launch-outcome) rules only when both reads succeed. While the outcome is unread and the recorded runner may still be live, keep the job in flight.
    - When a launch job ends without a readable `op` outcome, report the interruption and any cause in `launch.log` or `launch.err`. If `op` may have run, inspect the fleet record and let reconcile settle any open launch intent as in [oversee.md § Controller start and adoption](#controller-start-and-adoption) before another launch of that item.
+   - A confirmed `launch-session` intent keeps `launch_priority` rows from the last fleet check. A row gives `higher` as the item passed over and `cause` as `file`, `account`, `dependency`, `worker-limit`, `none` or `unread`. `none` means the higher item was eligible. `unread` means evidence was missing or could not establish a cause, and omits `higher` if no higher item was readable. The existing launch checks decide admission.
 
 ### Recovery relaunch
 

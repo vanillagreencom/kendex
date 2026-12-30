@@ -131,6 +131,8 @@ pub enum OpenHold {
 pub struct Latest {
     pub tracker: Option<TrackerInventory>,
     pub ranking_current: bool,
+    /// Prioritized work with a tracker hold, from the same read as `tracker`.
+    pub launch_held: Vec<(OwedItem, OpenHold)>,
     /// Triage IDs from the same read as `tracker`, before local holds.
     pub triage: Vec<String>,
     pub fleet_inputs: FleetInventoryInputs,
@@ -1587,6 +1589,7 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
         latest.ranking_current = held.is_none() && ctx.settings.linear_team.is_some();
         if let Some(read) = tracker {
             latest.tracker = Some(read.open.inventory);
+            latest.launch_held = read.open.launch_held;
             latest.triage = read.open.triage;
             latest.fleet_inputs = fleet_inputs;
             latest.terminal = terminal;
@@ -1817,6 +1820,7 @@ fn read_tracker(
 
 struct OpenRead {
     inventory: TrackerInventory,
+    launch_held: Vec<(OwedItem, OpenHold)>,
     triage: Vec<String>,
 }
 
@@ -1920,13 +1924,14 @@ fn read_list(
         .filter(|parent| !parent.is_empty())
         .collect();
     let roles = linear.roles()?;
-    let inventory = inventory_of(&items, &containers, &parents, &roles, fleet, read_at);
-    let triage = items
-        .into_iter()
-        .filter(|item| item.state == "Triage")
-        .map(|item| item.id)
-        .collect();
-    Ok(Answered::Value(OpenRead { inventory, triage }))
+    Ok(Answered::Value(inventory_of(
+        &items,
+        &containers,
+        &parents,
+        &roles,
+        fleet,
+        read_at,
+    )))
 }
 
 /// Whether every Done-when box of `description` is checked, through the
@@ -1972,10 +1977,11 @@ fn inventory_of(
     roles: &WorkflowRoles,
     fleet: &FleetState,
     read_at: u64,
-) -> TrackerInventory {
+) -> OpenRead {
     let latest = state::latest_carrying_rows(fleet.lanes.iter().map(Lane::item_keys));
     let by_id: BTreeMap<&str, &OpenItem> = items.iter().map(|i| (i.id.as_str(), i)).collect();
     let mut owed = Vec::new();
+    let mut launch_held = Vec::new();
     let mut verifying = Vec::new();
     let mut verifying_blockers = BTreeMap::new();
     let mut open = BTreeMap::new();
@@ -1994,7 +2000,7 @@ fn inventory_of(
             OwedState::of_item(&item.state, &item.state_type, &roles.states)
         };
         let Some(state) = state else { continue };
-        let priority = priority.map_or_else(|| "-".to_owned(), |n| n.to_string());
+        let priority_word = priority.map_or_else(|| "-".to_owned(), |n| n.to_string());
         if state == OwedState::Verifying {
             if !item.blocked_by_verifying.is_empty() {
                 verifying_blockers.insert(item.id.clone(), item.blocked_by_verifying.clone());
@@ -2006,7 +2012,7 @@ fn inventory_of(
                     Nullable::Present(d) => d.clone(),
                     Nullable::Absent | Nullable::Null => String::new(),
                 },
-                priority,
+                priority: priority_word,
                 container,
                 blocked_by_open: item.blocked_by_open.clone(),
             });
@@ -2016,26 +2022,45 @@ fn inventory_of(
             .get(item.id.as_str())
             .map(|&index| &fleet.lanes[index]);
         let parked = record.is_some_and(|lane| lane.status == LaneStatus::Parked);
-        if hold == OpenHold::Label
-            || record.is_some_and(|lane| lane.status.in_flight())
+        if record.is_some_and(|lane| lane.status.in_flight()) {
+            continue;
+        }
+        let selection = launch_selection(item, &by_id, parents);
+        let excluded = hold == OpenHold::Label
             || (!parked && fleet.launch_queue.contains(&item.id))
-            || (state.unstarted() && !startable(item, &by_id, parents))
-        {
+            || (state.unstarted() && selection != LaunchSelection::Ready);
+        let hold = if selection == LaunchSelection::Dependency {
+            OpenHold::Relation
+        } else {
+            hold
+        };
+        let launch_hold = priority.is_some()
+            && hold != OpenHold::Unblocked
+            && !parked
+            && record.is_none_or(|lane| lane.item == item.id)
+            && selection != LaunchSelection::Excluded;
+        if excluded && !launch_hold {
             continue;
         }
         let text = |value: Option<&str>, none: &str| {
             value.filter(|v| !v.is_empty()).unwrap_or(none).to_owned()
         };
-        owed.push(OwedItem {
+        let row = OwedItem {
             id: item.id.clone(),
             state,
-            priority,
+            priority: priority_word,
             lane: record.map_or("none".to_owned(), |r| r.status.word().to_owned()),
             host: text(record.and_then(|r| r.host.as_deref()), "local"),
             harness: text(record.and_then(|r| r.harness.as_deref()), "-"),
             model: text(record.and_then(|r| r.model.as_deref()), "-"),
             delivery: record.and_then(|lane| lane_delivery(lane, &fleet.fleet_log)),
-        });
+        };
+        if launch_hold {
+            launch_held.push((row.clone(), hold));
+        }
+        if !excluded {
+            owed.push(row);
+        }
     }
     owed.sort_by(|a, b| {
         let rank = |id: &str| priority_rank(priorities.get(id).copied());
@@ -2053,14 +2078,22 @@ fn inventory_of(
         .filter(|(id, hold)| **hold == OpenHold::Unblocked && !held.contains(id.as_str()))
         .map(|(id, _)| id.clone())
         .collect();
-    TrackerInventory {
-        read_at,
-        owed,
-        priorities,
-        verifying,
-        verifying_blockers,
-        open_unblocked,
-        open,
+    OpenRead {
+        inventory: TrackerInventory {
+            read_at,
+            owed,
+            priorities,
+            verifying,
+            verifying_blockers,
+            open_unblocked,
+            open,
+        },
+        launch_held,
+        triage: items
+            .iter()
+            .filter(|item| item.state == "Triage")
+            .map(|item| item.id.clone())
+            .collect(),
     }
 }
 
@@ -2079,6 +2112,13 @@ fn lane_delivery(lane: &Lane, log: &[Value]) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchSelection {
+    Ready,
+    Dependency,
+    Excluded,
+}
+
 /// Whether work no lane has begun can start, on the rows this read holds:
 /// the launch's own container and chain-blocker rules
 /// (`ops::admission`) and the hold of an open in-PR bundle root ancestor,
@@ -2086,21 +2126,29 @@ fn lane_delivery(lane: &Lane, log: &[Value]) -> Option<String> {
 /// read does not hold, ended or in another team, which the admission's own
 /// read judges; a chain the walk cannot read is not startable, as the
 /// admission refuses it.
-fn startable(item: &OpenItem, by_id: &BTreeMap<&str, &OpenItem>, parents: &BTreeSet<&str>) -> bool {
+fn launch_selection(
+    item: &OpenItem,
+    by_id: &BTreeMap<&str, &OpenItem>,
+    parents: &BTreeSet<&str>,
+) -> LaunchSelection {
     let has_children = parents.contains(item.id.as_str());
     if admission::container_cause(item.in_pr_bundle, has_children, &item.labels).is_err() {
-        return false;
+        return LaunchSelection::Excluded;
     }
     let read = |parent: &str| Ok(by_id.get(parent).map(|row| row.chain_node()));
-    match admission::chain(&item.id, item.chain_node(), read) {
-        Ok(chain) => {
-            chain.blockers.is_empty()
-                && !chain
-                    .ancestors
-                    .iter()
-                    .any(|a| by_id.get(a.as_str()).is_some_and(|row| row.in_pr_bundle))
-        }
-        Err(_) => false,
+    let Ok(chain) = admission::chain(&item.id, item.chain_node(), read) else {
+        return LaunchSelection::Excluded;
+    };
+    if chain
+        .ancestors
+        .iter()
+        .any(|a| by_id.get(a.as_str()).is_some_and(|row| row.in_pr_bundle))
+    {
+        LaunchSelection::Excluded
+    } else if chain.blockers.is_empty() {
+        LaunchSelection::Ready
+    } else {
+        LaunchSelection::Dependency
     }
 }
 

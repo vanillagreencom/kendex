@@ -5266,6 +5266,7 @@ fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
         ("blocked label", Some(2), Some(3), "1", "ready"),
         ("owner ask", Some(2), Some(3), "1", "ready"),
         ("blocker", Some(2), Some(3), "1", "ready"),
+        ("unstarted with held parent", Some(1), Some(3), "1", "ready"),
         ("stopped", Some(2), Some(3), "1", "outranked by=KEN-9"),
         ("reserved", Some(2), Some(3), "2", "ready"),
         ("standing sandbox owed", Some(2), Some(3), "2", "ready"),
@@ -5394,6 +5395,10 @@ esac
             json!(priority),
             blockers,
         );
+        if case == "unstarted with held parent" {
+            owed["state"] = json!("Todo");
+            owed["state_type"] = json!("unstarted");
+        }
         if case == "blocked label" {
             owed["labels"] = json!(["blocked"]);
         }
@@ -5464,7 +5469,7 @@ esac
         };
         let (ctx, tracker) =
             priority_contexts(&mut world, &items, cap, case == "walled", owner_settings);
-        let (lines, failed) = run_priority_heartbeat(&world, ctx, tracker);
+        let (lines, failed, baseline) = run_priority_heartbeat(&world, ctx, tracker);
         let account = world.dir.path().join("home/.claude");
         let account = account.display();
         match case {
@@ -5475,6 +5480,33 @@ esac
             "excluded queued" => {
                 assert!(lines.contains(&format!("launch-queue KEN-9 verdict=account-excluded account={account} model=claude-fable-5-1")), "{lines:?}");
                 assert_eq!(failed, None, "{lines:?}");
+                baseline
+                    .store(&Paths::of(&world.fleet_path()).unwrap().baseline)
+                    .unwrap();
+                let lane = record_priority_surface_launch(&world, "KEN-Q", SINCE_EPOCH + 1000);
+                assert_eq!(
+                    lane["launch_priority"],
+                    json!([{"higher": "KEN-9", "cause": "account"}])
+                );
+            }
+            "blocker" | "unstarted with held parent" => {
+                let state = if case == "blocker" {
+                    "in-progress"
+                } else {
+                    "todo"
+                };
+                let owed: Vec<_> = lines
+                    .iter()
+                    .filter(|line| line.starts_with("owed KEN-9 "))
+                    .collect();
+                assert_eq!(
+                    owed,
+                    [&format!(
+                        "owed KEN-9 state={state} priority={} lane=none verdict=held cause=dependency",
+                        priority.unwrap()
+                    )],
+                    "{case}: {lines:?}"
+                );
             }
             "account unread" => {
                 assert!(lines.contains(&"owed KEN-9 state=in-progress priority=2 lane=stopped verdict=unjudged harness=claude".to_owned()), "{lines:?}");
@@ -5538,6 +5570,347 @@ esac
 }
 
 #[test]
+fn priority_heartbeat_names_a_held_urgent_item_when_lower_work_is_ready() {
+    if !isolated_row("priority_heartbeat_names_a_held_urgent_item_when_lower_work_is_ready") {
+        return;
+    }
+    let mut world = queued_world();
+    world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"]}));
+    let mut urgent = item("KEN-1", SINCE, "Todo", "unstarted", json!(1), &[]);
+    urgent["labels"] = json!(["blocked"]);
+    let lower = item("KEN-Q", SINCE, "Todo", "unstarted", json!(3), &[]);
+    let lines = priority_heartbeat(&mut world, &[urgent.clone(), lower], "1", false);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "launch-queue KEN-Q verdict=ready"),
+        "lower work should be ready: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| {
+            line.starts_with("owed KEN-1 ") && line.contains("verdict=held cause=blocked-label")
+        }),
+        "the heartbeat omitted the urgent item's label hold: {lines:?}"
+    );
+
+    let lower = item("KEN-2", SINCE, "In Progress", "started", json!(3), &[]);
+    let mut reserved = queue_lane(&world, "KEN-2", "stopped", None, &["src/a.sh"]);
+    reserved["checkout"] = json!(world.dir.path());
+    reserved["reservation"] = json!({"reason": "resume", "until": "2099-01-01T00:00:00Z"});
+    for (queue, expected) in [
+        (json!(["KEN-2"]), "launch-queue KEN-2 verdict=ready"),
+        (
+            json!([]),
+            "owed KEN-2 state=in-progress priority=3 lane=stopped verdict=queue",
+        ),
+    ] {
+        world.write_fleet(
+            &json!({"issue_id": "oversee", "launch_queue": queue, "lanes": [reserved]}),
+        );
+        let lines = priority_heartbeat(&mut world, &[urgent.clone(), lower.clone()], "1", false);
+        assert!(lines.iter().any(|line| line == expected), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.starts_with("owed KEN-1 ")
+                && line.ends_with("verdict=held cause=blocked-label")),
+            "the heartbeat omitted the urgent hold when lower work could use its reserved place: {lines:?}"
+        );
+    }
+}
+
+#[test]
+fn priority_launch_records_the_eligible_higher_item_it_passed_over() {
+    if !isolated_row("priority_launch_records_the_eligible_higher_item_it_passed_over") {
+        return;
+    }
+    for replaces in [false, true] {
+        check_priority_launch_record(replaces);
+    }
+}
+
+fn check_priority_launch_record(replaces: bool) {
+    let mut world = queued_world();
+    let higher = "KEN-1";
+    let lower = "KEN-2";
+    let checkout = world.dir.path().join("checkout");
+    let mut lanes = Vec::new();
+    if replaces {
+        registered_worktree(
+            world.dir.path(),
+            &checkout,
+            Some("https://github.com/owner/repo.git"),
+        );
+        let mut reserved = queue_lane(&world, lower, "stopped", None, &["src/b.sh"]);
+        reserved["checkout"] = json!(checkout);
+        reserved["mail_root"] = json!(checkout);
+        reserved["reservation"] = json!({"reason": "resume", "until": "2099-01-01T00:00:00Z"});
+        lanes.push(reserved);
+    }
+    world.write_fleet(&json!({
+        "issue_id": "oversee", "launch_queue": [higher, lower], "lanes": lanes, "fleet_log": []
+    }));
+    let mut urgent = item(higher, SINCE, "Todo", "unstarted", json!(1), &[]);
+    urgent["description"] = json!("**Location**: `src/a.sh`\n");
+    let (state, state_type) = if replaces {
+        ("In Progress", "started")
+    } else {
+        ("Todo", "unstarted")
+    };
+    let ordinary = item(lower, SINCE, state, state_type, json!(3), &[]);
+    let wall = agent_runtime::clock::epoch_secs(&agent_runtime::clock::now()).unwrap();
+    let mut baseline = Baseline::default();
+    let (mut heartbeat, mut tracker_body) = {
+        let (ctx, tracker) = priority_contexts(&mut world, &[urgent, ordinary], "1", false, &[]);
+        (heartbeat::body(ctx), tracker::body(tracker))
+    };
+    let clock = FakeClock::new();
+    pass(&mut tracker_body, &mut baseline, &clock, wall).unwrap();
+    let lines = rendered(&queue_pass(
+        &world,
+        &mut heartbeat,
+        &mut baseline,
+        &clock,
+        wall,
+    ));
+    if replaces {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "launch-queue KEN-2 verdict=ready"),
+            "{lines:?}"
+        );
+    } else {
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "launch-queue KEN-1 verdict=ready"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "launch-queue KEN-2 verdict=outranked by=KEN-1"),
+            "{lines:?}"
+        );
+    }
+
+    let root = world.dir.path();
+    baseline
+        .store(&Paths::of(&world.fleet_path()).unwrap().baseline)
+        .unwrap();
+    baseline.apply(Change::Pass {
+        duty: Duty::Heartbeat,
+        at: wall,
+    });
+    if !replaces {
+        registered_worktree(root, &checkout, Some("https://github.com/owner/repo.git"));
+    }
+    plant_worker_token(root);
+    link_private_file(root, &checkout);
+    let server = Server::start(root, "fleet");
+    let mut runner = support::Runner::new(&server, "stub-confirm");
+    runner.tools = Some(root.to_path_buf());
+    let runtime = root.join("runtime");
+    plant_fleet_token(&runtime, "owner/repo");
+    let mut request = launch_request(lower, &checkout);
+    request["tracker"] = json!("linear");
+    request["repo"] = json!("owner/repo");
+    let request_path = root.join("launch-request.json");
+    std::fs::write(&request_path, request.to_string()).unwrap();
+    let mut command = isolated();
+    runner.apply_env(&mut command);
+    let tracker_lists = || {
+        world
+            .linear_calls()
+            .iter()
+            .filter(|call| call.starts_with("issues list "))
+            .count()
+    };
+    let before = tracker_lists();
+    let result = command
+        .arg("--state-dir")
+        .arg(root)
+        .args(["op", "--fleet", "--request"])
+        .arg(&request_path)
+        .env("XDG_RUNTIME_DIR", runtime)
+        .env("OVERSEE_WATCH_TRACKER", root.join("priority-linear"))
+        .env("LINEAR_TEAM", "kendex")
+        .env("ORCH_OVERSEER_LANES", "1")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    let launch = effect_report(&result);
+    assert_eq!(launch["intent"]["outcome"], "confirmed", "{launch}");
+    assert_eq!(
+        tracker_lists(),
+        before,
+        "launch does not repeat the selection read"
+    );
+    let fleet = world.fleet();
+    let recorded = fleet["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|intent| intent["id"] == launch["intent"]["id"])
+        .unwrap();
+    if replaces {
+        assert_eq!(fleet["lanes"][0]["status"], "running", "{fleet}");
+        assert_eq!(
+            recorded["launch_priority"],
+            json!([{"higher": higher, "cause": "worker-limit"}]),
+            "the reserved resume lost the higher item's worker-limit cause: {recorded}"
+        );
+        return;
+    }
+    assert_eq!(
+        recorded["launch_priority"],
+        json!([{"higher": higher, "cause": "none"}]),
+        "a confirmed launch passed over eligible KEN-1 without a record: {recorded}"
+    );
+    let next = rendered(&queue_pass(
+        &world,
+        &mut heartbeat,
+        &mut baseline,
+        &clock,
+        wall + 240,
+    ));
+    assert!(
+        next.iter()
+            .any(|line| line == "launch-order wrong-choice item=KEN-2 higher=KEN-1 cause=none"),
+        "{next:?}"
+    );
+    assert_eq!(world.fleet()["lanes"][0]["status"], "running");
+
+    std::fs::write(
+        &request_path,
+        json!({"op": "record-surface-lane", "step": "create", "lane": {
+            "item": "KEN-3", "repo": "owner/repo", "tracker": "linear", "surface": "codex-app",
+            "status": "running", "launched_at": agent_runtime::clock::now()
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let external = reply(&command.output().unwrap());
+    assert_eq!(external["ok"], true, "{external}");
+    let fleet = world.fleet();
+    assert_eq!(
+        fleet["lanes"][1]["launch_priority"],
+        json!([{"cause": "unread"}])
+    );
+}
+
+fn priority_fleet_op(world: &World, request: Value) -> Value {
+    let request_file = world.dir.path().join("priority-request.json");
+    std::fs::write(&request_file, request.to_string()).unwrap();
+    let output = isolated()
+        .arg("--state-dir")
+        .arg(world.dir.path())
+        .args(["op", "--fleet", "--request"])
+        .arg(request_file)
+        .current_dir(world.dir.path())
+        .output()
+        .unwrap();
+    let answer = reply(&output);
+    assert_eq!(answer["ok"], true, "{answer}");
+    answer
+}
+
+fn record_priority_surface_launch(world: &World, item: &str, at: u64) -> Value {
+    priority_fleet_op(
+        world,
+        json!({"op": "record-surface-lane", "step": "create", "lane": {
+            "item": item, "repo": "owner/repo", "tracker": "linear", "surface": "codex-app",
+            "status": "running", "launched_at": agent_runtime::clock::iso_utc(at)
+        }}),
+    );
+    world.fleet()["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|lane| lane["item"] == item)
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn priority_surface_launch_advice_follows_the_queue_and_the_launch_stamp() {
+    if !isolated_row("priority_surface_launch_advice_follows_the_queue_and_the_launch_stamp") {
+        return;
+    }
+    let at = SINCE_EPOCH + 1000;
+    let higher = "KEN-1";
+    let lower = "KEN-2";
+    for label_released in [false, true] {
+        let mut world = queued_world();
+        let queue = if label_released {
+            vec![lower]
+        } else {
+            vec![higher, lower]
+        };
+        world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": queue}));
+        let mut urgent = item(higher, SINCE, "Todo", "unstarted", json!(1), &[]);
+        urgent["description"] = json!("**Location**: `src/a.sh`\n");
+        if label_released {
+            urgent["labels"] = json!(["blocked"]);
+        }
+        let ordinary = item(lower, SINCE, "Todo", "unstarted", json!(3), &[]);
+        let (ctx, tracker) = priority_contexts(
+            &mut world,
+            &[urgent.clone(), ordinary.clone()],
+            "1",
+            false,
+            &[],
+        );
+        let (lines, _, baseline) = run_priority_heartbeat(&world, ctx, tracker);
+        baseline
+            .store(&Paths::of(&world.fleet_path()).unwrap().baseline)
+            .unwrap();
+        if label_released {
+            assert!(
+                lines.iter().any(|line| line.starts_with("owed KEN-1 ")
+                    && line.ends_with("verdict=held cause=blocked-label")),
+                "{lines:?}"
+            );
+            urgent["labels"] = json!([]);
+            priority_tracker(&mut world, &[urgent, ordinary]);
+            priority_fleet_op(
+                &world,
+                json!({"op": "record-overseer-ledger", "entry": "launch-queue", "items": [higher, lower]}),
+            );
+            let lane = record_priority_surface_launch(&world, lower, at + 1);
+            assert_eq!(
+                lane["launch_priority"],
+                json!([{"cause": "unread"}]),
+                "new queue invalidates the old label hold: {lane}"
+            );
+        } else {
+            let lane = record_priority_surface_launch(&world, lower, at);
+            let previous = json!([{"higher": higher, "cause": "none"}]);
+            assert_eq!(lane["launch_priority"], previous, "{lines:?}");
+            let file = world.dir.path().join("priority-surface-merge.json");
+            let merge = |fields: Value| {
+                std::fs::write(&file, fields.to_string()).unwrap();
+                priority_fleet_op(
+                    &world,
+                    json!({"op": "record-surface-lane", "step": "merge", "item": lower, "file": file}),
+                );
+                world.fleet()["lanes"][0].clone()
+            };
+            let handoff = merge(json!({"session_id": "successor"}));
+            assert_eq!(
+                handoff["launch_priority"], previous,
+                "ordinary merge should keep the comparison"
+            );
+            let fresh = merge(json!({"launched_at": agent_runtime::clock::iso_utc(at + 1)}));
+            assert_eq!(
+                fresh["launch_priority"],
+                json!([{"cause": "unread"}]),
+                "fresh launch should not inherit an old wrong choice: {fresh}"
+            );
+        }
+    }
+}
+
+#[test]
 fn priority_only_strictly_higher_candidates_count_against_free_places() {
     if !isolated_row("priority_only_strictly_higher_candidates_count_against_free_places") {
         return;
@@ -5593,9 +5966,9 @@ fn priority_queue_reconsiders_after_the_first_worker_takes_a_shared_file() {
 
     let running = Owned::sleep();
     let started = queue_lane(&world, "KEN-Z", "running", Some(&running), &["src/b.sh"]);
-    world.write_fleet(
-        &json!({"issue_id": "oversee", "launch_queue": ["KEN-A", "KEN-Q"], "lanes": [started]}),
-    );
+    let mut fleet =
+        json!({"issue_id": "oversee", "launch_queue": ["KEN-A", "KEN-Q"], "lanes": [started]});
+    world.write_fleet(&fleet);
     let after = priority_heartbeat(&mut world, &items, "2", false);
     assert!(
         after.iter().any(
@@ -5608,6 +5981,20 @@ fn priority_queue_reconsiders_after_the_first_worker_takes_a_shared_file() {
         after.contains(&"launch-queue KEN-Q verdict=ready".to_owned()),
         "{after:?}"
     );
+    fleet["lanes"][0]["touched"] = json!(["src/z.sh"]);
+    world.write_fleet(&fleet);
+    let released = priority_heartbeat(&mut world, &items, "2", false);
+    let offered = released
+        .iter()
+        .position(|line| line == "launch-queue KEN-A verdict=ready");
+    let lower = released
+        .iter()
+        .position(|line| line == "launch-queue KEN-Q verdict=outranked by=KEN-A");
+    assert!(
+        matches!((offered, lower), (Some(a), Some(b)) if a < b),
+        "{released:?}"
+    );
+    assert!(live(running.pid()));
 }
 
 #[test]
@@ -5749,12 +6136,12 @@ fn priority_heartbeat(world: &mut World, items: &[Value], cap: &str, walled: boo
 }
 
 /// The release and heartbeat lines of one pass, and the heartbeat's
-/// failure.
+/// failure and committed comparison rows.
 fn run_priority_heartbeat(
     world: &World,
     ctx: heartbeat::Context,
     tracker: tracker::Context,
-) -> (Vec<String>, Option<String>) {
+) -> (Vec<String>, Option<String>, Baseline) {
     let wall = SINCE_EPOCH + 1000;
     let mut baseline = Baseline::default();
     let clock = FakeClock::new();
@@ -5784,7 +6171,7 @@ fn run_priority_heartbeat(
         .into_iter()
         .chain(rendered(&result))
         .collect();
-    (lines, result.failed)
+    (lines, result.failed, baseline)
 }
 
 /// The records and mailboxes of `world`, by path: the fleet record, the

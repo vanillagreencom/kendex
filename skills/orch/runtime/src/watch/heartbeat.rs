@@ -38,8 +38,11 @@
 
 use agent_runtime::intent::{EffectOp, Owner};
 use agent_runtime::record::Locking;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -52,12 +55,12 @@ use agent_runtime::clock;
 
 use crate::ops::Host;
 use crate::ops::admission::{HeartbeatReads, ListedPull, narrow_published_holds};
-use crate::ops::{CLOUD_KIND, Clis, accounts, lane};
+use crate::ops::{CLOUD_KIND, Clis, Occupancy, accounts, lane};
 use crate::settings::Settings;
 use crate::watch::hosted::PassReads;
 use crate::watch::tracker::{OpenHold, OwedItem, Shared, TerminalState, priority_rank};
 use crate::watch::verifying::Lines;
-use crate::watch::{Baseline, Body, Change, Event, Produced, Runner, Tick, ended, github};
+use crate::watch::{Baseline, Body, Change, Event, Paths, Produced, Runner, Tick, ended, github};
 use agent_runtime::accounts::{Naming, PickAnswer, PickRequest, ReadTime, Roster, text_or_dash};
 use agent_runtime::harness::Harness;
 use agent_runtime::journal::Env;
@@ -727,6 +730,202 @@ pub(super) fn queued_file(error: &Error) -> Option<(String, String)> {
     file.zip(holder)
 }
 
+pub(crate) const LAUNCH_PRIORITY: &str = "launch_priority";
+pub(crate) const LAUNCH_PRIORITY_AT: &str = "launch_priority_at";
+const PRIORITY_ROW: &str = "launch-priority";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum PriorityCause {
+    None,
+    File,
+    Account,
+    Dependency,
+    WorkerLimit,
+    Unread,
+}
+
+impl PriorityCause {
+    fn refused(error: &Error) -> Self {
+        match error {
+            Error::LaunchBlocked { .. } => Self::Dependency,
+            Error::CapReached { .. } => Self::WorkerLimit,
+            Error::AccountWalled { .. }
+            | Error::AccountReserved { .. }
+            | Error::AccountRetired { .. }
+            | Error::AccountExcluded { .. } => Self::Account,
+            error if queued_file(error).is_some() => Self::File,
+            _ => Self::Unread,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PrioritySkip {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    higher: Option<String>,
+    cause: PriorityCause,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PriorityEvidence {
+    at: u64,
+    until: u64,
+    team: String,
+    repo: String,
+    host: Option<String>,
+    occupied: Occupancy,
+    fleet: u64,
+    priorities: BTreeMap<String, Option<u64>>,
+    candidates: BTreeMap<String, PriorityCause>,
+}
+
+fn priority_fleet(fleet: &FleetState) -> u64 {
+    let controller = fleet
+        .overseer
+        .as_ref()
+        .map(|record| (record.generation, record.session_id.as_deref()));
+    let active: Vec<_> = fleet
+        .lanes
+        .iter()
+        .filter(|lane| lane.status != LaneStatus::Done)
+        .collect();
+    let intents: Vec<_> = fleet
+        .intents
+        .iter()
+        .filter(|intent| intent.open())
+        .map(|intent| &intent.id)
+        .collect();
+    let mut hash = DefaultHasher::new();
+    json!([
+        controller,
+        active,
+        intents,
+        fleet.alert_verdicts,
+        fleet.launch_queue
+    ])
+    .to_string()
+    .hash(&mut hash);
+    hash.finish()
+}
+
+/// Compare the launch with the last watch pass over the same fleet inputs.
+/// The caller persists this advice with the intent even if the baseline failed.
+pub(crate) fn launch_priority(
+    path: &Path,
+    fleet: Option<&FleetState>,
+    (item, repo, host): (&str, Option<&str>, Option<&str>),
+    now: u64,
+    scope: Option<(&str, &Occupancy)>,
+) -> Option<Value> {
+    let compare = || {
+        let (fleet, repo) = (fleet?, repo?);
+        let baseline = Baseline::load(&Paths::of(path).ok()?.baseline).ok()?;
+        let evidence: PriorityEvidence =
+            serde_json::from_str(baseline.get(PRIORITY_ROW, "fleet")?).ok()?;
+        let tracker_moved = baseline
+            .passes
+            .get(&crate::schedule::Duty::Tracker)
+            .is_some_and(|&at| at > evidence.at);
+        if tracker_moved
+            || baseline.get(super::tracker::QUOTA_ROW, "fleet").is_some()
+            || !(evidence.at..evidence.until).contains(&now)
+            || !evidence.repo.eq_ignore_ascii_case(repo)
+            || evidence.host.as_deref() != host
+            || scope.is_some_and(|(team, occupied)| {
+                evidence.team != team || &evidence.occupied != occupied
+            })
+            || evidence.fleet != priority_fleet(fleet)
+        {
+            return None;
+        }
+        let rank = priority_rank(*evidence.priorities.get(item)?);
+        let mut skips: Vec<_> = evidence
+            .candidates
+            .into_iter()
+            .filter_map(|(higher, cause)| {
+                let higher_rank = priority_rank(*evidence.priorities.get(&higher)?);
+                (higher_rank < rank).then_some((higher_rank, higher, cause))
+            })
+            .collect();
+        skips.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        Some(
+            skips
+                .into_iter()
+                .map(|(_, higher, cause)| PrioritySkip {
+                    higher: Some(higher),
+                    cause,
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    let skips = compare().unwrap_or_else(|| {
+        vec![PrioritySkip {
+            higher: None,
+            cause: PriorityCause::Unread,
+        }]
+    });
+    (!skips.is_empty()).then(|| json!(skips))
+}
+
+fn wrong_choices(fleet: &FleetState, tick: &Tick) -> impl Iterator<Item = String> {
+    let last = tick
+        .baseline
+        .passes
+        .get(&crate::schedule::Duty::Heartbeat)
+        .copied()
+        .unwrap_or(0);
+    let recent = move |at| (last..=tick.wall).contains(&at);
+    let launches = fleet
+        .intents
+        .iter()
+        .filter(move |intent| {
+            intent.op == EffectOp::LaunchSession
+                && intent.outcome == agent_runtime::protocol::Outcome::Confirmed
+                && intent.reconciled.is_none()
+                && intent
+                    .completed_at
+                    .as_deref()
+                    .and_then(clock::epoch_secs)
+                    .is_some_and(recent)
+        })
+        .map(|intent| (intent.target.as_str(), intent.extra.get(LAUNCH_PRIORITY)));
+    let external = fleet
+        .lanes
+        .iter()
+        .filter(move |lane| {
+            lane.surface
+                .as_deref()
+                .is_some_and(|surface| surface != "tmux")
+                && lane
+                    .launched_at
+                    .as_deref()
+                    .and_then(clock::epoch_secs)
+                    .is_some_and(|at| {
+                        recent(at)
+                            && lane.extra.get(LAUNCH_PRIORITY_AT).and_then(Value::as_u64)
+                                == Some(at)
+                    })
+        })
+        .map(|lane| (lane.item.as_str(), lane.extra.get(LAUNCH_PRIORITY)));
+    launches.chain(external).flat_map(|(item, priority)| {
+        priority
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(move |skip| {
+                let higher = skip.get("higher")?.as_str()?;
+                (skip["cause"] == "none").then(|| {
+                    format!(
+                        "launch-order wrong-choice item={} higher={} cause=none",
+                        item.escape_debug(),
+                        higher.escape_debug()
+                    )
+                })
+            })
+    })
+}
+
 const QUEUE_WAIT_ROW: &str = "launch-queue-file-wait";
 const QUEUE_WAIT_BOUND: u64 = 12 * 60 * 60;
 
@@ -808,12 +1007,13 @@ fn read_fleet(path: &Path, compare_owed: bool) -> crate::error::Result<FleetStat
     // Admission rejects an open intent even for an item outside the queue.
     // Join admission and occupancy also need some settled launch and close intents.
     snapshot.into_fleet_matching(path, |intent| {
-        (has_queue || compare_owed)
-            && (intent.open()
-                || matches!(
-                    intent.op,
-                    EffectOp::LaunchSession | EffectOp::CloseResources
-                ))
+        intent.extra.contains_key(LAUNCH_PRIORITY)
+            || (has_queue || compare_owed)
+                && (intent.open()
+                    || matches!(
+                        intent.op,
+                        EffectOp::LaunchSession | EffectOp::CloseResources
+                    ))
     })
 }
 
@@ -853,10 +1053,11 @@ fn produce(
     pass_reads: &super::hosted::PassReads,
 ) -> Produced {
     let host = admission_host(&ctx.settings, &ctx.gh);
-    let (owed, priorities, quota, open, github, (open_items, terminal), mut ranking_current) = {
+    let (owed, held, priorities, quota, open, github, (open_items, terminal), mut ranking_current) = {
         let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
         (
             latest.tracker.as_ref().map(|t| t.owed.clone()),
+            latest.launch_held.clone(),
             latest.tracker.as_ref().map(|t| t.priorities.clone()),
             latest.quota.clone(),
             latest.tracker.as_ref().map(|t| t.open_unblocked.clone()),
@@ -917,6 +1118,9 @@ fn produce(
             .first()
             .zip(items.last())
             .is_some_and(|(first, last)| rank(&first.id) != rank(&last.id))
+            || items
+                .last()
+                .is_some_and(|last| held.iter().any(|(item, _)| rank(&item.id) < rank(&last.id)))
     });
     let mut fleet = read_fleet(&ctx.path, compare_owed);
     if let Pass::Heartbeat { recovery } = pass {
@@ -1066,6 +1270,7 @@ fn produce(
         }
     }
     let mut ranked_queue = Vec::new();
+    let mut priority_evidence = None;
     let queue_lines = match &fleet {
         Ok(fleet) => {
             let repo = ctx.repos.first().map(String::as_str);
@@ -1114,21 +1319,27 @@ fn produce(
                         };
                         let mut checks = Vec::new();
                         let mut startable = Vec::new();
+                        let mut replacement_rank = None;
                         let mut owed_checks = Vec::new();
                         let mut queued_workers = std::collections::BTreeSet::new();
+                        let mut causes: BTreeMap<_, _> = held
+                            .iter()
+                            .map(|(item, _)| (item.id.as_str(), PriorityCause::Dependency))
+                            .collect();
                         for candidate in queued {
                             let item = candidate.item;
                             let record = candidate.record;
                             let replaces = replaces(record);
                             if !has_room(replaces) {
+                                causes.entry(item).or_insert(PriorityCause::WorkerLimit);
                                 continue;
                             }
-                            let competes = ranking_current
+                            let eligible = ranking_current
                                 && due(&candidate)
-                                && open_hold(item) == Some(&OpenHold::Unblocked)
-                                && !replaces;
+                                && open_hold(item) == Some(&OpenHold::Unblocked);
                             let mut verdict = judge(candidate);
                             if matches!(verdict, Ok(lane::LaunchPlace::Worker)) {
+                                let mut cause = PriorityCause::Unread;
                                 let account =
                                     recovery_account(ctx, &host, record, time, pass_reads);
                                 let can_spend = match account {
@@ -1141,7 +1352,7 @@ fn produce(
                                         .filter(|r| r.status == LaneStatus::Stopped)
                                         .is_none_or(|r| {
                                             r.harness.as_deref().is_none_or(|harness| {
-                                                wall_verdict(
+                                                let verdict = wall_verdict(
                                                     ctx,
                                                     &host,
                                                     &mut listings,
@@ -1152,33 +1363,62 @@ fn produce(
                                                     ),
                                                     time,
                                                     pass_reads,
-                                                ) == "verdict=queue"
+                                                );
+                                                if verdict.starts_with("verdict=dated ") {
+                                                    cause = PriorityCause::Account;
+                                                }
+                                                verdict == "verdict=queue"
                                             })
                                         }),
                                 };
-                                if competes && can_spend {
-                                    startable.push((rank(item), item));
-                                    queued_workers.insert(item);
+                                if eligible && can_spend {
+                                    cause = PriorityCause::None;
+                                    if replaces {
+                                        replacement_rank = replacement_rank.max(Some(rank(item)));
+                                    } else {
+                                        startable.push((rank(item), item));
+                                        queued_workers.insert(item);
+                                    }
                                 }
+                                if verdict.is_ok() {
+                                    causes.entry(item).or_insert(cause);
+                                }
+                            }
+                            if let Err(error) = &verdict {
+                                causes
+                                    .entry(item)
+                                    .or_insert_with(|| PriorityCause::refused(error));
                             }
                             checks.push((item, verdict));
                         }
                         let latest =
                             state::latest_carrying_rows(fleet.lanes.iter().map(Lane::item_keys));
                         for (index, (item, verdict)) in owed_verdicts.iter_mut().enumerate() {
+                            let item = *item;
                             let Some(candidate) = owed_candidate(item, fleet, &latest, repo) else {
                                 continue;
                             };
                             let record = candidate.record;
+                            if item.delivery.is_some() {
+                                continue;
+                            }
                             let hold = open_hold(candidate.item);
                             let resume = record.is_some_and(|r| {
                                 matches!(r.status, LaneStatus::Stopped | LaneStatus::Parked)
                             });
                             let replaces = replaces(record);
+                            let item_key = item.id.as_str();
+                            let due = due(&candidate);
+                            if matches!(hold, Some(OpenHold::Label | OpenHold::Relation)) {
+                                causes.insert(item_key, PriorityCause::Dependency);
+                            } else if !due {
+                                causes.insert(item_key, PriorityCause::Unread);
+                            } else if !has_room(replaces) {
+                                causes.insert(item_key, PriorityCause::WorkerLimit);
+                            }
                             if !ranking_current
-                                || !due(&candidate)
+                                || !due
                                 || !has_room(replaces)
-                                || item.delivery.is_some()
                                 || !(hold == Some(&OpenHold::Unblocked)
                                     || (hold == Some(&OpenHold::Relation) && resume))
                             {
@@ -1190,6 +1430,7 @@ fn produce(
                                 match account {
                                     Ok(()) => *verdict = "verdict=queue".to_owned(),
                                     Err(error) => {
+                                        causes.insert(item_key, PriorityCause::refused(&error));
                                         *verdict = match &error {
                                             Error::AccountWalled { window, .. } => format!(
                                                 "verdict=dated harness={} until={}",
@@ -1218,23 +1459,35 @@ fn produce(
                                 }
                             }
                             if verdict != "verdict=queue" {
+                                if verdict.starts_with("verdict=dated ") {
+                                    causes.insert(item_key, PriorityCause::Account);
+                                } else {
+                                    causes.entry(item_key).or_insert(PriorityCause::Unread);
+                                }
                                 continue;
                             }
                             match judge(candidate) {
                                 Ok(lane::LaunchPlace::Worker)
-                                    if !replaces && hold == Some(&OpenHold::Unblocked) =>
+                                    if hold == Some(&OpenHold::Unblocked) =>
                                 {
+                                    causes.insert(item_key, PriorityCause::None);
                                     let rank = rank(&item.id);
-                                    owed_checks.push((index, rank));
-                                    startable.push((rank, item.id.as_str()));
+                                    if replaces {
+                                        replacement_rank = replacement_rank.max(Some(rank));
+                                    } else {
+                                        owed_checks.push((index, rank));
+                                        startable.push((rank, item.id.as_str()));
+                                    }
                                 }
                                 Err(Error::LaunchBlocked { blockers, .. }) if resume => {
+                                    causes.insert(item_key, PriorityCause::Dependency);
                                     *verdict = format!(
                                         "verdict=launch-blocked blockers={}",
                                         blockers.join(",").escape_debug()
                                     );
                                 }
                                 Err(error) if queued_unread(&error) => {
+                                    causes.insert(item_key, PriorityCause::Unread);
                                     fail(format!(
                                         "owed-launch-unread item={} key={} {error}",
                                         item.id,
@@ -1242,13 +1495,80 @@ fn produce(
                                     ));
                                     *verdict = format!("verdict=unjudged harness={}", item.harness);
                                 }
-                                Ok(_) | Err(_) => {}
+                                Err(error) => {
+                                    causes
+                                        .entry(item_key)
+                                        .or_insert_with(|| PriorityCause::refused(&error));
+                                }
+                                Ok(_) => {}
                             }
                         }
                         startable.sort_unstable();
                         // Independent admissions do not reserve places together. This
                         // cutoff is provisional until the next launch or refusal.
                         let cutoff = free.checked_sub(1).and_then(|i| startable.get(i as usize));
+                        let lowest_ready = cutoff
+                            .or_else(|| startable.last())
+                            .map(|&(rank, _)| rank)
+                            .max(replacement_rank);
+                        if regular
+                            && ranking_current
+                            && let Some(last_rank) = lowest_ready
+                        {
+                            for (item, hold) in &held {
+                                if rank(&item.id) >= last_rank
+                                    || !matches!(item.priority.as_str(), "1" | "2")
+                                    || fleet.launch_queue.contains(&item.id)
+                                {
+                                    continue;
+                                }
+                                let cause = match hold {
+                                    OpenHold::Label => "blocked-label",
+                                    OpenHold::Relation => "dependency",
+                                    OpenHold::Unblocked => continue,
+                                };
+                                let held_verdict = format!("verdict=held cause={cause}");
+                                if let Some((_, verdict)) = owed_verdicts
+                                    .iter_mut()
+                                    .find(|(owed, _)| owed.id == item.id)
+                                {
+                                    if verdict == "verdict=queue" {
+                                        *verdict = held_verdict;
+                                    }
+                                } else {
+                                    ranked_queue
+                                        .push((rank(&item.id), owed_line(item, &held_verdict)));
+                                }
+                            }
+                        }
+                        if ranking_current
+                            && let (Some(team), Some(repo), Some(open)) =
+                                (&ctx.settings.linear_team, repo, &open_items)
+                            && let Ok(provider) = ctx.settings.provider.get()
+                        {
+                            priority_evidence = Some(PriorityEvidence {
+                                at: tick.wall,
+                                until: tick.wall.saturating_add(ctx.interval.as_secs()),
+                                team: team.clone(),
+                                repo: repo.to_owned(),
+                                host: provider.host.clone(),
+                                occupied: occupied.clone(),
+                                fleet: priority_fleet(fleet),
+                                priorities: open
+                                    .keys()
+                                    .map(|id| {
+                                        (
+                                            id.clone(),
+                                            priorities.as_ref().and_then(|p| p.get(id).copied()),
+                                        )
+                                    })
+                                    .collect(),
+                                candidates: causes
+                                    .into_iter()
+                                    .map(|(item, cause)| (item.to_owned(), cause))
+                                    .collect(),
+                            });
+                        }
                         let outranked_by = |rank| {
                             cutoff
                                 .filter(|(cutoff_rank, _)| *cutoff_rank < rank)
@@ -1302,6 +1622,18 @@ fn produce(
             vec!["launch-queue unread".to_owned()]
         }
     };
+    match priority_evidence.and_then(|evidence| serde_json::to_string(&evidence).ok()) {
+        Some(value) => changes.push(Change::Set {
+            kind: PRIORITY_ROW.to_owned(),
+            identity: "fleet".to_owned(),
+            value,
+        }),
+        None if tick.baseline.get(PRIORITY_ROW, "fleet").is_some() => changes.push(Change::Clear {
+            kind: PRIORITY_ROW.to_owned(),
+            identity: "fleet".to_owned(),
+        }),
+        None => {}
+    }
     // No successful tracker read is distinct from an empty owed list.
     if owed.is_none() {
         body("owed unread".to_owned());
@@ -1313,6 +1645,9 @@ fn produce(
         .collect();
     if !ranking_current && !ranked_rows.is_empty() {
         body("launch-order advisory cause=ranking-evidence-not-current".to_owned());
+    }
+    if regular && let Ok(fleet) = &fleet {
+        wrong_choices(fleet, tick).for_each(&mut body);
     }
     // Keep tracker ID order among owed ties and existing selection order among queued ties.
     ranked_rows.sort_by_key(|&(rank, _)| rank);
