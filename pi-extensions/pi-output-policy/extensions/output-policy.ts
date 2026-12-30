@@ -203,13 +203,18 @@ export function resolvePolicyMode(cwd?: string): PolicyMode {
 	return policyModeFrom(readkendexConfig(cwd));
 }
 
+/** Whether an entry names the tool: letter case is ignored, and an entry also
+ * matches as a dotted suffix, so a namespaced tool matches its bare name. */
+function matchesTool(toolName: string, entries: readonly string[]): boolean {
+	const name = toolName.toLowerCase();
+	return entries.some((entry) => entry !== "" && (name === entry || name.endsWith(`.${entry}`)));
+}
+
 /** `config` is the settings snapshot a tool-result handler already read, so
  * one result reads the settings files once. */
 export function isSanitizeExceptTool(toolName: string, cwd?: string, config: kendexConfig = readkendexConfig(cwd)): boolean {
-	const name = toolName.toLowerCase();
 	const configured = configList(config, "sanitizeDetails.exceptTools");
-	const allowlist = configured.length > 0 ? configured : DEFAULT_SANITIZE_EXCEPT_TOOLS;
-	return allowlist.includes(name) || allowlist.some((entry) => entry && name.endsWith(`.${entry}`));
+	return matchesTool(toolName, configured.length > 0 ? configured : DEFAULT_SANITIZE_EXCEPT_TOOLS);
 }
 
 export function __resetSessionCountersForTests(): void {
@@ -524,17 +529,28 @@ interface TextPolicy {
 
 type NumericModeKey = Exclude<keyof ModeDefaults, "sanitizeDetails">;
 
-function textPolicy(config: kendexConfig): TextPolicy {
+/** The tool's own text block cap in KB, from the first `tool=KB` entry that
+ * names it with a positive number. */
+function toolTextBlockKb(config: kendexConfig, toolName: string): number | undefined {
+	for (const entry of configList(config, "maxTextBlockKb.perTool")) {
+		const [tool, ...value] = entry.split("=");
+		const kb = Number(value.join("="));
+		if (Number.isFinite(kb) && kb > 0 && matchesTool(toolName, [tool.trim()])) return kb;
+	}
+	return undefined;
+}
+
+function textPolicy(config: kendexConfig, toolName: string): TextPolicy {
 	const mode = policyModeFrom(config);
 	const defaults = MODE_DEFAULTS[mode];
 	const count = (key: NumericModeKey, floor: number) => Math.max(floor, Math.floor(configNumber(config, key, defaults[key])));
-	const kilobytes = (key: NumericModeKey) => Math.max(1, Math.floor(configNumber(config, key, defaults[key]) * 1024));
+	const kilobytes = (key: NumericModeKey, own?: number) => Math.max(1, Math.floor((own ?? configNumber(config, key, defaults[key])) * 1024));
 	return {
 		inlineTailBytes: kilobytes("inlineTailKb"),
 		inlineTailLines: count("inlineTailLines", MIN_LINE_LIMIT),
 		maxLineCount: count("maxLineCount", MIN_LINE_LIMIT),
 		maxLineWidth: count("maxLineWidth", 80),
-		maxTextBytes: kilobytes("maxTextBlockKb"),
+		maxTextBytes: kilobytes("maxTextBlockKb", toolTextBlockKb(config, toolName)),
 		mode,
 		preserveFullOutput: configBoolean(config, "preserveFullOutput", true),
 		spillThresholdBytes: kilobytes("spillThresholdKb"),
@@ -649,13 +665,14 @@ function noticeLines(noticeText: string): number {
 }
 
 /** The truncation notice, followed by the write-error notice when the full
- * output could not be saved. */
-function notice(meta: TruncationMeta): string {
+ * output could not be saved. `offsetHint` is false for a tool that takes no
+ * offset. */
+function notice(meta: TruncationMeta, offsetHint = true): string {
 	const target = meta.direction === "tail" ? `Showing last ${meta.shownLines} lines / ${formatSize(meta.shownBytes)}` : `Showing ${meta.shownRange} of ${meta.totalLines} / ${formatSize(meta.shownBytes)}`;
 	const artifact = meta.artifactPath ? ` Full output: ${meta.artifactPath}` : "";
 	const minimized = meta.minimized ? ` Minimized ${meta.minimizedDroppedLines} noisy line(s) before truncation.` : "";
 	const saved = typeof meta.savedBytes === "number" && meta.savedBytes > 0 ? ` Saved ${formatSize(meta.savedBytes)} from transcript (turn total: ${formatSize(meta.turnSavedBytes ?? 0)}, session: ${formatSize(meta.sessionSavedBytes ?? 0)}).` : "";
-	const continuation = meta.direction === "head" && meta.totalLines > meta.shownLines ? ` Continue with the same tool using an offset past line ${meta.shownLines} to read more.` : "";
+	const continuation = offsetHint && meta.direction === "head" && meta.totalLines > meta.shownLines ? ` Continue with the same tool using an offset past line ${meta.shownLines} to read more.` : "";
 	const truncation = policyNotice("truncated-bytes", meta.totalBytes, `Output truncated (${meta.direction}). ${target}. Total: ${meta.totalLines} lines / ${formatSize(meta.totalBytes)}.${minimized}${saved}${artifact}${continuation}`);
 	return meta.artifactError === undefined ? truncation : appendNotice(truncation, policyNotice("artifact-error", meta.artifactError, "Full output was not saved. Only the preview above remains."));
 }
@@ -698,8 +715,11 @@ export interface ProcessedContent {
 export async function processContent(event: any, ctx: ExtensionContext, content: ContentPart[], config: kendexConfig = readkendexConfig(ctx.cwd)): Promise<ProcessedContent> {
 	const unchanged: ProcessedContent = { changed: false, content };
 	const toolName = String(event.toolName ?? "tool");
-	const policy = textPolicy(config);
-	const direction = directionForTool(toolName);
+	const policy = textPolicy(config, toolName);
+	const codemode = matchesTool(toolName, ["codemode"]);
+	// Pi writes a failed script's error after the script's output.
+	const failedScript = codemode && event.isError === true;
+	const direction = failedScript ? "tail" : directionForTool(toolName);
 	const command = toolName.toLowerCase() === "bash" && typeof event.input?.command === "string" ? event.input.command as string : undefined;
 	const texts: PolicedText[] = [];
 	let minimizedDroppedLines = 0;
@@ -762,16 +782,19 @@ export async function processContent(event: any, ctx: ExtensionContext, content:
 		shownLines: totalLines - 1,
 		shownRange: `lines ${totalLines}-${totalLines}`,
 		turnSavedBytes: session.turnSavedBytes + originalBytes,
-	});
+	}, !codemode);
 	const budget: InlineBudget = {
 		bytes: Math.max(0, byteLimit - byteLength(appendNotice("", worstNotice)) - NOTICE_SLACK_BYTES),
 		lines: Math.max(0, lineLimit - noticeLines(worstNotice)),
 		started: false,
 	};
+	// Pi lists every call the script made on one line below the error. Cut lines
+	// to a quarter of the budget, so that list cannot push the error out.
+	const maxLineWidth = failedScript ? Math.min(policy.maxLineWidth, Math.max(80, Math.floor(budget.bytes / 4))) : policy.maxLineWidth;
 	const shown = new Map<number, { lines: number; text: string }>();
 	for (const text of tail ? [...texts].reverse() : texts) {
 		if (budget.lines <= 0) break;
-		const lines = selectLines(text.working, direction, budget, policy.maxLineWidth);
+		const lines = selectLines(text.working, direction, budget, maxLineWidth);
 		if (lines.length > 0) shown.set(text.index, { lines: lines.length, text: lines.join("\n") });
 	}
 	let shownBytes = 0;
@@ -804,7 +827,7 @@ export async function processContent(event: any, ctx: ExtensionContext, content:
 		lastText = next.length;
 		next.push({ ...part, text: kept.text });
 	}
-	const policyText = notice(meta);
+	const policyText = notice(meta, !codemode);
 	if (lastText < 0) next.push({ text: policyText, type: "text" });
 	else {
 		const part = next[lastText] as Extract<ContentPart, { type: "text" }>;

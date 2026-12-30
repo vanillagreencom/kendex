@@ -1,6 +1,6 @@
 {
   "name": "@vanillagreen/pi-output-policy",
-  "version": "2.1.4",
+  "version": "2.2.0",
   "description": "Large-output policy for Pi: runaway model-output guards plus tool-result minimization, truncation, and spill preservation.",
   "license": "MIT",
   "keywords": [
@@ -144,6 +144,15 @@
           "label": "Max UI-safe text block (KB)",
           "description": "Hard cap for the inline text of one tool result: all its text blocks and the truncation notice together, even when spill is disabled or fails. When unset, policyMode picks: balanced 24, compact 8, compat 200.",
           "type": "number",
+          "category": "UI Safety",
+          "apply": "live"
+        },
+        {
+          "key": "maxTextBlockKb.perTool",
+          "label": "Max text block by tool (KB)",
+          "description": "Comma-separated tool=KB entries, for example codemode=2. An entry replaces the max text block size for that tool only; an entry without a positive number is ignored. A script that calls the tool also gets the shortened text, except from tools that return structured output, such as bash. read, edit and write stay exempt unless Truncate file reads or Truncate edits/writes is on.",
+          "type": "string",
+          "default": "",
           "category": "UI Safety",
           "apply": "live"
         },

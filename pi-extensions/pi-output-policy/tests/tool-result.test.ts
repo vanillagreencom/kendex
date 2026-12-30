@@ -6,17 +6,21 @@ beforeEach(() => { __resetSessionCountersForTests(); });
 
 test("tool-result presentation changes preserve structured tool output", async () => {
 	const noisy = Array.from({ length: 180 }, (_, i) => `   Compiling crate_${i} v0.1.0`).join("\n");
+	// What Pi returns for a failed script: its output, the error, then one line
+	// naming every call it made.
+	const failedScript = `${"output line\n".repeat(300)}Script error:\nError: boom\n    at <eval>\n\nTool calls made before the failure: ${Array(300).fill("read (ok)").join(", ")}`;
 	for (const row of [
+		{ name: "failed script", toolName: "codemode", isError: true, config: { "maxTextBlockKb.perTool": "codemode=2" }, text: failedScript, details: {}, changed: true, shows: "Error: boom" },
 		{ name: "details only", text: "hello", details: { big: "x".repeat(20_000) }, changed: false },
 		{ name: "truncated", text: "q".repeat(30_000), details: {}, changed: true },
 		{ name: "minimized", text: noisy, details: {}, changed: true },
 	]) {
 		for (const structuredContent of [{ output: row.text, truncated: false, exit_code: 0 }, undefined]) {
-			await withConfigAsync({}, async (cwd) => {
+			await withConfigAsync(row.config ?? {}, async (cwd) => {
 				const fake = createFakePi();
 				outputPolicy(fake.pi);
 				const content = [{ type: "text", text: row.text }];
-				const event = { toolName: "bash", toolCallId: row.name, input: { command: "cargo test" }, content, details: row.details, isError: false, ...(structuredContent === undefined ? {} : { structuredContent }) };
+				const event = { toolName: row.toolName ?? "bash", toolCallId: row.name, input: { command: "cargo test" }, content, details: row.details, isError: row.isError ?? false, ...(structuredContent === undefined ? {} : { structuredContent }) };
 				const result = await fake.fire("tool_result", event, fakeCtx(cwd));
 				expect(result).toBeDefined();
 				if (row.changed) {
@@ -26,6 +30,9 @@ test("tool-result presentation changes preserve structured tool output", async (
 					expect(result!.content).toBeUndefined();
 					expect(result!.details.big.length).toBeLessThan(row.details.big!.length);
 				}
+				if (row.shows) expect(result!.content[0].text).toContain(row.shows);
+				// Pi keeps the event's error mark unless the result replaces it.
+				expect({ ...event, ...result }.isError).toBe(row.isError ?? false);
 				expect(event.content).toBe(content);
 			});
 		}
