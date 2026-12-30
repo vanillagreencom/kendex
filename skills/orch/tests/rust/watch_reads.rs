@@ -5593,15 +5593,15 @@ fn priority_heartbeat_names_a_held_urgent_item_when_lower_work_is_ready() {
         "the heartbeat omitted the urgent item's label hold: {lines:?}"
     );
 
-    let lower = item("KEN-Q", SINCE, "In Progress", "started", json!(3), &[]);
-    let mut reserved = queue_lane(&world, "KEN-Q", "stopped", None, &["src/a.sh"]);
+    let lower = item("KEN-2", SINCE, "In Progress", "started", json!(3), &[]);
+    let mut reserved = queue_lane(&world, "KEN-2", "stopped", None, &["src/a.sh"]);
     reserved["checkout"] = json!(world.dir.path());
     reserved["reservation"] = json!({"reason": "resume", "until": "2099-01-01T00:00:00Z"});
     for (queue, expected) in [
-        (json!(["KEN-Q"]), "launch-queue KEN-Q verdict=ready"),
+        (json!(["KEN-2"]), "launch-queue KEN-2 verdict=ready"),
         (
             json!([]),
-            "owed KEN-Q state=in-progress priority=3 lane=stopped verdict=queue",
+            "owed KEN-2 state=in-progress priority=3 lane=stopped verdict=queue",
         ),
     ] {
         world.write_fleet(
