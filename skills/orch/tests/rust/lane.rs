@@ -3161,6 +3161,134 @@ fn kept_sandbox(item: &str) -> Value {
     lane
 }
 
+fn retry_after_hosted_close_dispatch(ground: &str, mode: &str, list: (&str, &str), closed: bool) {
+    let mut fleet = Fleet::hosted(4);
+    fleet.can_preserve_branch();
+    fleet.plant_tracker(
+        "KEN-1",
+        if ground == "terminal" {
+            "completed"
+        } else {
+            "started"
+        },
+    );
+    plant(fleet.state_dir(), "items/KEN-1/workflow-state-KEN-1.json");
+
+    // Capture the durable state as the provider receives teardown. Restoring
+    // it after the provider has answered models a lost caller at that point.
+    let snapshot = fleet.state_dir().join("close-dispatch.json");
+    let hook = fleet.state_dir().join("snapshot-provider");
+    let state = fleet.fleet_path();
+    write_executable(
+        &hook,
+        format!(
+            "#!/bin/sh\nset -e\nif [ \"$1\" = close ]; then cp -- '{state}' '{snapshot}'; fi\nexec '{provider}' \"$@\"\n",
+            state = state.display(),
+            snapshot = snapshot.display(),
+            provider = provider(),
+        ),
+    );
+    let mut lane = hosted_lane("KEN-1");
+    lane["viewer"] = json!(true);
+    lane["host"] = json!(hook);
+    fleet.write_lanes(vec![lane]);
+
+    let first = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
+    assert_eq!(first["result"]["word"], "closed", "{first}");
+    let saved = std::fs::read(&snapshot).unwrap();
+    let interrupted: Value = serde_json::from_slice(&saved).unwrap();
+    let intent = &interrupted["intents"][0];
+    assert_eq!(intent["close"]["ground"], ground, "{intent}");
+    assert_eq!(intent["outcome"], "unconfirmed", "{intent}");
+    assert_eq!(
+        intent["observation"]["close_failures"]["provider-close"]["host_close"], "unanswered",
+        "{intent}"
+    );
+    assert!(intent["observation"].get("host_stop").is_none(), "{intent}");
+    std::fs::write(state, saved).unwrap();
+    assert_eq!(fleet.lane("KEN-1")["status"], "running");
+
+    for (name, value) in MAIL_UNREACHABLE {
+        fleet.answer(name, value);
+    }
+    fleet.answer(list.0, list.1);
+    fleet.answer("STOP_STATUS", "75");
+    fleet.answer("STOP_ERROR", "stop-unowned item=KEN-1");
+    fleet.answer("CLOSE_LINE", "closed=absent item=KEN-1");
+    let before = fleet.provider_calls().len();
+    let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1", "mode": mode}));
+    let result = &answer["result"];
+    if closed {
+        assert_eq!(result["word"], "closed", "{answer}");
+        assert_eq!(fleet.lane("KEN-1")["status"], "done", "{answer}");
+    } else {
+        assert_eq!(result["word"], "unconfirmed", "{answer}");
+        assert_eq!(
+            result["observation"]["cause"], "ask-check-failed",
+            "{answer}"
+        );
+        let calls = fleet.provider_calls();
+        assert!(
+            calls[before..]
+                .iter()
+                .all(|call| !call.starts_with("stop ") && !call.starts_with("close ")),
+            "{calls:?}"
+        );
+        assert_eq!(fleet.lane("KEN-1")["status"], "running", "{answer}");
+    }
+    assert_eq!(
+        result["effect"]["report"]["intent"]["id"], intent["id"],
+        "{answer}"
+    );
+}
+
+macro_rules! interrupted_hosted_close_cases {
+    ($(($name:ident, $ground:literal, $mode:literal, $list:expr, $closed:literal)),+ $(,)?) => {
+        $(#[test]
+        fn $name() {
+            retry_after_hosted_close_dispatch($ground, $mode, $list, $closed);
+        })+
+    };
+}
+
+interrupted_hosted_close_cases!(
+    (
+        interrupted_hosted_close_terminal_absent,
+        "terminal",
+        "close",
+        ("LIST", ""),
+        true
+    ),
+    (
+        interrupted_hosted_close_ended_absent,
+        "ended",
+        "close",
+        ("LIST", ""),
+        true
+    ),
+    (
+        interrupted_hosted_close_if_terminal_absent,
+        "terminal",
+        "if-terminal",
+        ("LIST", ""),
+        true
+    ),
+    (
+        interrupted_hosted_close_listed,
+        "terminal",
+        "close",
+        ("LIST", "o/r/KEN-1\tstarted\t-\tlane.example"),
+        false
+    ),
+    (
+        interrupted_hosted_close_list_unread,
+        "terminal",
+        "close",
+        ("LIST_STATUS", "1"),
+        false
+    ),
+);
+
 #[test]
 fn a_fresh_launch_ignores_the_power_of_stopped_workers_kept_sandboxes() {
     for (power, list_status) in [("started", "0"), ("stopped", "0"), ("started", "1")] {

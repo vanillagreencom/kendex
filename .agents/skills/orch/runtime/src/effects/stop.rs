@@ -1107,7 +1107,8 @@ impl<'a> Close<'a> {
         &self,
         operation: &mut LaneOperation,
     ) -> std::result::Result<(), (&'static str, Value)> {
-        let (cause, fields) = match operation.unanswered_ask(self.lane) {
+        let full_hosted_close = provider_closes(self.ground, self.lane);
+        let (cause, fields) = match operation.unanswered_ask(self.lane, full_hosted_close) {
             Ok(None) => {
                 operation.close_step_answered(CloseStep::Ask);
                 return Ok(());
