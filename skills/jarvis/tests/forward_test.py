@@ -294,18 +294,23 @@ owner_asks.Sources.require_retention = unavailable
 sys.argv = [lib + "/session.py", *sys.argv[2:]]
 runpy.run_path(sys.argv[0], run_name="__main__")
 '''
-        for ask, manual_copy in ((spoken, False), (ordinary, True)):
+        for ask, manual_copy, cause in (
+                (spoken, False, "This spoken question stays in its original mailbox. "
+                                "If Slack is unavailable, open the owner's console."),
+                (ordinary, True, "Mailbox retention is unproved. Use the manual owner-ask route.")):
             with self.subTest(ask=ask["id"]):
                 result = self.command([sys.executable, "-I", "-B", "-c", shim, self.scripts / "lib",
                                        "owner-asks", "present", "--home", self.main, "--destination", "local",
                                        "--root", self.main, "--id", ask["id"], "--reserved"], self.main,
                                       dict(self.env, JARVIS_BASH=BASH, JARVIS_MAIN_HOST=""))
-                self.assertEqual(result.returncode, 1, result.stderr)
+                shown = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 1, shown)
                 receipt = json.loads(result.stdout)
-                self.assertEqual(receipt["kind"], "unavailable")
-                self.assertEqual("sourceRef" in receipt, manual_copy)
+                self.assertEqual((receipt["kind"], receipt["cause"]), ("unavailable", cause), shown)
+                self.assertEqual("sourceRef" in receipt, manual_copy, shown)
                 if manual_copy:
-                    self.assertEqual(json.loads(receipt["sourceRef"]), ["mailbox", ordinary["origin"], ordinary["id"]])
+                    self.assertEqual(json.loads(receipt["sourceRef"]), ["mailbox", ordinary["origin"], ordinary["id"]],
+                                     shown)
         self.assertEqual((self.box(self.main, "to-overseer"), self.box(self.main, "to-lane")), before)
         pending = self.command([LANE_MAIL, "pending", "--item", "overseer", "--to", "owner"], self.main)
         self.assertEqual(pending.returncode, 0, pending.stderr)
