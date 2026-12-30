@@ -7,6 +7,8 @@
     reason = "the rows plant mailboxes and records, run the real mailbox program and drive the one fake clock"
 )]
 
+#[path = "watch_mail_tests/changes.rs"]
+mod changes;
 #[path = "support.rs"]
 mod support;
 
@@ -894,8 +896,13 @@ fn an_unchanged_box_emits_no_line_and_asks_no_change() {
         identity: identity.into(),
         value: value.into(),
     };
+    let mailbox_rows = |produced: &orch_runtime::watch::Produced| {
+        produced.changes.iter().filter(|change| {
+            matches!(change, Change::Set { kind, .. } if kind == "lane-mail" || kind == "directive")
+        }).cloned().collect::<Vec<_>>()
+    };
     assert_eq!(
-        first.changes,
+        mailbox_rows(&first),
         vec![
             set("lane-mail", ITEM, "1 n-1"),
             set("directive", ITEM, "0 0:0 "),
@@ -913,14 +920,14 @@ fn an_unchanged_box_emits_no_line_and_asks_no_change() {
     );
     let again = duty.run(&tick(&baseline, &clock, start, 20)).unwrap();
     assert!(again.events.is_empty(), "{again:?}");
-    assert!(again.changes.is_empty(), "{again:?}");
+    assert!(mailbox_rows(&again).is_empty(), "{again:?}");
     w.plant(ITEM, "to-overseer.jsonl", &notice("n-2", ITEM, "Merged."));
     let more = duty.run(&tick(&baseline, &clock, start, 40)).unwrap();
     assert_eq!(
         more.events.iter().map(Event::render).collect::<Vec<_>>(),
         ["EVENT lane-notice KEN-1 n-2", "  Merged."]
     );
-    assert_eq!(more.changes, vec![set("lane-mail", ITEM, "2 n-1")]);
+    assert_eq!(mailbox_rows(&more), vec![set("lane-mail", ITEM, "2 n-1")]);
 }
 
 /// A watch with no `lane-mail` row of the lead's box continues from the

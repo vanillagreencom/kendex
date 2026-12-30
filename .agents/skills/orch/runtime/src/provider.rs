@@ -93,7 +93,7 @@ type Verb = (&'static str, Option<(Pool, Wait)>);
 
 /// Every verb the provider contract names (`schemas/lane-host.md`);
 /// `capabilities` takes no pool.
-const VERBS: [Verb; 23] = [
+const VERBS: [Verb; 24] = [
     ("capabilities", None),
     ("create", Some((Pool::Long, Wait::Bound))),
     ("wait", Some((Pool::Long, Wait::Bound))),
@@ -105,6 +105,7 @@ const VERBS: [Verb; 23] = [
     ("stop-sandbox", Some((Pool::Long, Wait::Pool))),
     ("validate", Some((Pool::Long, Wait::Pool))),
     ("read-many", Some((Pool::Short, Wait::Pool))),
+    ("watch-changes", Some((Pool::Short, Wait::Pool))),
     ("cat", Some((Pool::Short, Wait::Pool))),
     ("put", Some((Pool::Short, Wait::Pool))),
     ("append", Some((Pool::Short, Wait::Pool))),

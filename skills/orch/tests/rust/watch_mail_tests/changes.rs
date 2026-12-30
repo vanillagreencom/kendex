@@ -1,0 +1,583 @@
+use std::collections::BTreeMap;
+use std::fs;
+
+use agent_runtime::clock::Clock;
+use orch_runtime::watch::baseline::{Cadences, Row};
+use orch_runtime::watch::{self, EventLog, Produced, wake};
+
+use super::{
+    Baseline, Change, Duty, Event, FakeClock, ITEM, MailDuty, Tick, Value, World, directive, hold,
+    isolated_row, json, notice, secs, world_of, write_executable,
+};
+
+const B: &str = "KEN-2";
+const CAPS: &str = "kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=verb";
+
+#[derive(Debug, Clone, Copy)]
+enum Sequence {
+    Dropped,
+    Repeated,
+    Reordered,
+    SilentEnd,
+    RestartBeforeRecord,
+    WorkerExitAndRestart,
+    FailedRead,
+    TwoWorkers,
+    MailDuringDisconnect,
+    Reconnect,
+    LostConnection,
+    AfterCleanCut,
+    IdleDuringQuietMail,
+}
+
+impl Sequence {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Dropped => "dropped report",
+            Self::Repeated => "repeated report",
+            Self::Reordered => "reordered report",
+            Self::SilentEnd => "silent end of the source",
+            Self::RestartBeforeRecord => "restart between read and record",
+            Self::WorkerExitAndRestart => "worker exit and restart",
+            Self::FailedRead => "failed read beside another worker's success",
+            Self::TwoWorkers => "mail to two workers at the same time",
+            Self::MailDuringDisconnect => "mail during a disconnect",
+            Self::Reconnect => "reconnect",
+            Self::LostConnection => "lost connection",
+            Self::AfterCleanCut => "mail after a clean cut",
+            Self::IdleDuringQuietMail => "a worker becomes idle while mail stays unread",
+        }
+    }
+}
+
+struct Comparison {
+    world: World,
+    clock: FakeClock,
+    mail: MailDuty,
+    wake: watch::Body<'static>,
+    provider: Value,
+    started: bool,
+}
+
+impl Comparison {
+    fn new(advertise: bool, items: &[&str]) -> Self {
+        let client = hold();
+        let mut world = world_of(&client, 20, items);
+        world.settings.lane_mail_cli = world.script(
+            "count-mail",
+            &format!(
+                "#!/bin/sh\nif [ -n \"${{LANE_HOST_READ_DIR:-}}\" ]; then printf 'read\\n' >> '{}'; fi\nexec '{}' \"$@\"\n",
+                world.root.join("client.calls").display(),
+                client.display(),
+            ),
+        );
+        let provider = world.root.join("provider");
+        write_executable(&provider, include_str!("provider.py"));
+        let mut fleet: Value =
+            serde_json::from_slice(&fs::read(&world.paths.state).unwrap()).unwrap();
+        fleet["overseer"] = Value::Null;
+        for (lane, item) in fleet["lanes"].as_array_mut().unwrap().iter_mut().zip(items) {
+            lane["kind"] = json!("ssh");
+            lane["host"] = json!(provider);
+            lane["launch_attempt"] = json!(format!("launch-lane:{item}:a1"));
+            fs::write(
+                world.box_file(item, "session-rows.jsonl"),
+                "{\"event\":\"Stop\"}\n",
+            )
+            .unwrap();
+        }
+        fs::write(&world.paths.state, serde_json::to_vec(&fleet).unwrap()).unwrap();
+        Baseline {
+            cadences: Some(Cadences {
+                mail_secs: 20,
+                interval_secs: 240,
+                max_loops: 25,
+            }),
+            ..Baseline::default()
+        }
+        .store(&world.paths.baseline)
+        .unwrap();
+        Self {
+            mail: world.duty(),
+            wake: wake::body(&world.paths.state, &world.settings),
+            world,
+            clock: FakeClock::new(),
+            provider: json!({"capabilities": CAPS, "advertise": advertise, "working": false}),
+            started: false,
+        }
+    }
+
+    fn report(&mut self, position: &str, complete: bool, items: &[&str]) {
+        self.provider["report"] = json!({
+            "position": position,
+            "complete": complete,
+            "as_of": self.clock.wall_secs(),
+            "items": items,
+        });
+    }
+
+    fn notice(&self, item: &str, id: &str) {
+        self.world
+            .plant(item, "to-overseer.jsonl", &notice(id, item, id));
+    }
+
+    fn directive(&self, item: &str, id: &str) {
+        self.world.plant(
+            item,
+            "to-lane.jsonl",
+            &directive(id, "2026-01-29T15:20:00Z", id),
+        );
+    }
+
+    fn running(&self, running: bool) {
+        let mut fleet: Value =
+            serde_json::from_slice(&fs::read(&self.world.paths.state).unwrap()).unwrap();
+        fleet["lanes"][0]["status"] = json!(if running { "running" } else { "stopped" });
+        if running {
+            fleet["lanes"][0]["launch_attempt"] = json!("launch-lane:KEN-1:a2");
+        }
+        fs::write(&self.world.paths.state, serde_json::to_vec(&fleet).unwrap()).unwrap();
+    }
+
+    fn write_report(&self) {
+        fs::write(
+            self.world.root.join("provider.json"),
+            serde_json::to_vec(&self.provider).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn snapshot_calls(&self) -> usize {
+        fs::read_to_string(self.world.root.join("provider.calls"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|verb| *verb == "read-many")
+            .count()
+    }
+
+    fn turn(&mut self, baseline: &Baseline) -> Produced {
+        self.mail
+            .run(&Tick {
+                duty: Duty::Mail,
+                now: self.clock.now(),
+                wall: self.clock.wall_secs(),
+                baseline,
+                clock: &self.clock,
+            })
+            .unwrap()
+    }
+
+    fn prefetch(&mut self) {
+        self.write_report();
+        let baseline = self.world.baseline();
+        if self.started {
+            self.turn(&baseline);
+        }
+        self.clock.pass(secs(1));
+    }
+
+    fn pass(&mut self, wake_before_commit: bool, lose_mail_commit: bool) -> Observation {
+        self.write_report();
+        let prior = self.world.baseline();
+        let mail = self.turn(&prior);
+        let mail_lines = lines(&mail);
+        if !lose_mail_commit {
+            self.commit(Duty::Mail, mail, prior.clone());
+        }
+        let recorded = self.world.baseline();
+        let wake_inputs = if wake_before_commit {
+            &prior
+        } else {
+            &recorded
+        };
+        let wake_snapshot = wake_inputs
+            .rows
+            .iter()
+            .filter(|row| row.kind == wake::UNREAD_KIND)
+            .cloned()
+            .collect();
+        let wake = (self.wake)(&Tick {
+            duty: Duty::Wake,
+            now: self.clock.now(),
+            wall: self.clock.wall_secs(),
+            baseline: wake_inputs,
+            clock: &self.clock,
+        })
+        .unwrap();
+        let wake_lines = lines(&wake);
+        self.commit(Duty::Wake, wake, recorded);
+        if lose_mail_commit {
+            self.mail = self.world.duty();
+            self.wake = wake::body(&self.world.paths.state, &self.world.settings);
+        }
+        self.started = !lose_mail_commit;
+        let stored = self.world.baseline();
+        let sent = fs::read_to_string(self.world.root.join("provider.sent")).unwrap_or_default();
+        let mut marks: Value = fs::read(wake::record_path(&self.world.paths.state))
+            .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+            .unwrap_or(Value::Null);
+        if let Some(marks) = marks.get_mut("marks").and_then(Value::as_object_mut) {
+            for mark in marks.values_mut() {
+                mark["provider"]["host"] = json!("fake-provider");
+            }
+        }
+        Observation {
+            mail: mail_lines,
+            wake: wake_lines,
+            wake_snapshot,
+            sent: sent
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect(),
+            marks,
+            stored: stored
+                .rows
+                .into_iter()
+                .filter(|row| {
+                    matches!(
+                        row.kind.as_str(),
+                        "lane-mail" | "directive" | wake::UNREAD_KIND
+                    )
+                })
+                .collect(),
+            deadlines: watch::status(&self.world.paths).unwrap().due,
+        }
+    }
+
+    fn commit(&self, duty: Duty, produced: Produced, mut baseline: Baseline) {
+        EventLog::open(&self.world.paths.log)
+            .unwrap()
+            .append(&produced.events)
+            .unwrap();
+        for change in produced.changes {
+            baseline.apply(change);
+        }
+        baseline.apply(Change::Pass {
+            duty,
+            at: self.clock.wall_secs(),
+        });
+        baseline.store(&self.world.paths.baseline).unwrap();
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Observation {
+    mail: Vec<String>,
+    wake: Vec<String>,
+    wake_snapshot: Vec<Row>,
+    sent: Vec<(String, String)>,
+    marks: Value,
+    stored: Vec<Row>,
+    deadlines: BTreeMap<Duty, u64>,
+}
+
+fn lines(produced: &Produced) -> Vec<String> {
+    produced
+        .events
+        .iter()
+        .filter(|event| {
+            // Provider transport diagnostics describe which path was used.
+            // The comparison holds each decision that route leaves behind.
+            matches!(
+                event,
+                Event::LaneNotice { .. }
+                    | Event::DirectiveRead { .. }
+                    | Event::DirectiveUnread { .. }
+                    | Event::IdleUnread { .. }
+                    | Event::WakeDelivered { .. }
+                    | Event::WakeUnconfirmed { .. }
+                    | Event::WakeLimit { .. }
+                    | Event::Payload { .. }
+            )
+        })
+        .map(Event::render)
+        .collect()
+}
+
+fn run(sequence: Sequence, advertise: bool) -> (Vec<Observation>, Vec<usize>) {
+    let mut world = Comparison::new(advertise, &[ITEM, B]);
+    world.report("a:0", true, &[]);
+    world.pass(false, false);
+    world.clock.pass(secs(19));
+    world.report("a:0", true, &[]);
+    if matches!(sequence, Sequence::LostConnection) {
+        world.provider["report"]["as_of"] = json!(super::WALL + 5);
+    }
+    world.prefetch();
+    let mut observed = vec![world.pass(false, false)];
+    let mut snapshots = vec![world.snapshot_calls()];
+    for pass in 1..=3 {
+        world.clock.pass(secs(19));
+        world.report("a:1", true, &[]);
+        match (sequence, pass) {
+            (Sequence::Dropped, 1) => {
+                world.notice(ITEM, "hello");
+                world.provider["report"] = json!("dropped");
+            }
+            (Sequence::Dropped, 2) => world.report("a:1", true, &[ITEM]),
+            (Sequence::Repeated | Sequence::Reordered, 2) => {
+                world.notice(ITEM, "second");
+                if matches!(sequence, Sequence::Repeated) {
+                    world.report("a:1", true, &[ITEM]);
+                    world.provider["report"]["since"] = json!("a:0");
+                } else {
+                    world.report("a:0", true, &[]);
+                }
+            }
+            (Sequence::Repeated | Sequence::Reordered, 3) => world.report("a:2", true, &[ITEM]),
+            (Sequence::SilentEnd, 1 | 2) => {
+                if pass == 1 {
+                    world.notice(ITEM, "hello");
+                }
+                world.provider["report"]["as_of"] = json!(world.clock.wall_secs() - 35);
+            }
+            (Sequence::WorkerExitAndRestart, 1) => {
+                world.running(false);
+                world.report("a:1", true, &[ITEM]);
+            }
+            (Sequence::WorkerExitAndRestart, 2) => {
+                world.running(true);
+                world.notice(ITEM, "hello");
+            }
+            (Sequence::FailedRead, 1) => {
+                world.notice(ITEM, "hello");
+                world.notice(B, "other");
+                fs::write(world.world.box_file(ITEM, "to-lane.cursor"), "broken\n").unwrap();
+                world.report("a:1", true, &[B, ITEM]);
+            }
+            (Sequence::FailedRead, 2) => {
+                fs::remove_file(world.world.box_file(ITEM, "to-lane.cursor")).unwrap();
+            }
+            (Sequence::TwoWorkers, 1) => {
+                for (item, id) in [(ITEM, "hello"), (B, "other")] {
+                    world.notice(item, id);
+                    world.directive(item, id);
+                }
+                world.report("a:1", true, &[B, ITEM]);
+            }
+            (Sequence::MailDuringDisconnect | Sequence::Reconnect, 1) => {
+                world.notice(ITEM, "hello");
+                world.report("a:1", false, &[]);
+            }
+            (Sequence::Reconnect, 2) => {
+                world.notice(ITEM, "second");
+                world.report("b:0", false, &[]);
+            }
+            (Sequence::Reconnect, 3) => world.report("b:0", true, &[]),
+            (Sequence::LostConnection, 1 | 2) => {
+                // The last heartbeat is 35 seconds old at the first cut
+                // and 55 seconds old at the next ordinary cut.
+                if pass == 2 {
+                    world.notice(ITEM, "hello");
+                }
+                world.report("a:0", true, &[]);
+                world.provider["report"]["as_of"] = json!(super::WALL + 5);
+            }
+            (Sequence::IdleDuringQuietMail, 1) => {
+                world.notice(ITEM, "hello");
+                world.world.plant(
+                    ITEM,
+                    "to-lane.jsonl",
+                    &directive("hello", "2026-01-29T15:15:50Z", "hello"),
+                );
+                world.provider["working"] = json!(true);
+                world.report("a:1", true, &[ITEM]);
+            }
+            (Sequence::IdleDuringQuietMail, 2) => world.provider["working"] = json!(false),
+            (Sequence::AfterCleanCut, 2) => world.report("a:2", true, &[ITEM]),
+            (Sequence::Repeated | Sequence::Reordered | Sequence::RestartBeforeRecord, 1) => {
+                world.notice(ITEM, "hello");
+                world.directive(ITEM, "hello");
+                world.report("a:1", true, &[ITEM]);
+            }
+            _ => {}
+        }
+        let before = matches!(sequence, Sequence::TwoWorkers) && pass == 1;
+        let crash = matches!(sequence, Sequence::RestartBeforeRecord) && pass == 1;
+        world.prefetch();
+        observed.push(world.pass(before, crash));
+        snapshots.push(world.snapshot_calls());
+        if matches!(sequence, Sequence::AfterCleanCut) && pass == 1 {
+            world.notice(ITEM, "hello");
+        }
+    }
+    (observed, snapshots)
+}
+
+#[test]
+fn a_change_report_preserves_the_mail_and_wake_decisions_at_the_same_cut() {
+    if !isolated_row(
+        "changes::a_change_report_preserves_the_mail_and_wake_decisions_at_the_same_cut",
+    ) {
+        return;
+    }
+    for sequence in [
+        Sequence::Dropped,
+        Sequence::Repeated,
+        Sequence::Reordered,
+        Sequence::SilentEnd,
+        Sequence::RestartBeforeRecord,
+        Sequence::WorkerExitAndRestart,
+        Sequence::FailedRead,
+        Sequence::TwoWorkers,
+        Sequence::MailDuringDisconnect,
+        Sequence::Reconnect,
+        Sequence::LostConnection,
+        Sequence::AfterCleanCut,
+        Sequence::IdleDuringQuietMail,
+    ] {
+        let (full, _) = run(sequence, false);
+        let (reports, snapshots) = run(sequence, true);
+        assert_eq!(full, reports, "{}", sequence.name());
+        assert!(
+            reports.iter().any(|pass| pass
+                .mail
+                .iter()
+                .any(|line| line == "EVENT lane-notice KEN-1 hello")),
+            "{} did not exercise mail",
+            sequence.name()
+        );
+        if matches!(sequence, Sequence::TwoWorkers) {
+            assert_eq!(reports[1].mail[0], "EVENT lane-notice KEN-1 hello");
+            assert_eq!(reports[1].mail[2], "EVENT lane-notice KEN-2 other");
+            assert!(reports[1].wake_snapshot.is_empty());
+            assert!(reports[1].sent.is_empty());
+            assert_eq!(
+                reports[2]
+                    .sent
+                    .iter()
+                    .map(|(item, _)| item.as_str())
+                    .collect::<Vec<_>>(),
+                [ITEM, B]
+            );
+        }
+        if matches!(sequence, Sequence::IdleDuringQuietMail) {
+            assert!(reports[1].sent.is_empty());
+            assert_eq!(reports[2].sent.len(), 1);
+            assert!(
+                reports[2]
+                    .mail
+                    .iter()
+                    .any(|line| line.starts_with("EVENT directive-unread KEN-1 hello "))
+            );
+        }
+        if matches!(sequence, Sequence::LostConnection | Sequence::AfterCleanCut) {
+            assert_eq!(snapshots[1], snapshots[0], "{} quiet cut", sequence.name());
+            assert_eq!(
+                snapshots[2],
+                snapshots[1] + 1,
+                "{} next cut",
+                sequence.name()
+            );
+        }
+        if matches!(sequence, Sequence::FailedRead | Sequence::AfterCleanCut) {
+            assert!(
+                !reports[1]
+                    .mail
+                    .iter()
+                    .any(|line| line == "EVENT lane-notice KEN-1 hello")
+            );
+            assert!(
+                reports[2]
+                    .mail
+                    .iter()
+                    .any(|line| line == "EVENT lane-notice KEN-1 hello")
+            );
+            assert_eq!(
+                reports[2].deadlines[&Duty::Mail] - reports[1].deadlines[&Duty::Mail],
+                20
+            );
+        }
+    }
+}
+
+#[test]
+fn a_missing_report_is_recovered_on_the_fixed_full_read() {
+    if !isolated_row("changes::a_missing_report_is_recovered_on_the_fixed_full_read") {
+        return;
+    }
+    let mut world = Comparison::new(true, &[ITEM]);
+    world.report("a:0", true, &[]);
+    world.pass(false, false);
+    world.clock.pass(secs(19));
+    world.report("a:0", true, &[]);
+    world.prefetch();
+    world.pass(false, false);
+    world.notice(ITEM, "unreported");
+    for seconds in [20, 260] {
+        world.clock.pass(secs(seconds - 1));
+        world.report("a:0", true, &[]);
+        world.prefetch();
+        let pass = world.pass(false, false);
+        assert_eq!(
+            pass.mail
+                .iter()
+                .any(|line| line == "EVENT lane-notice KEN-1 unreported"),
+            seconds == 260,
+        );
+    }
+}
+
+#[test]
+fn a_provider_with_change_reports_still_answers_the_original_capability_reader() {
+    if !isolated_row(
+        "changes::a_provider_with_change_reports_still_answers_the_original_capability_reader",
+    ) {
+        return;
+    }
+    let mut world = Comparison::new(true, &[ITEM]);
+    world.report("a:0", true, &[]);
+    world.write_report();
+    let host = world.world.root.join("provider");
+    let line =
+        orch_runtime::provider::capabilities(host.to_str().unwrap(), secs(1), "mail").unwrap();
+    assert_eq!(line.kind, "ssh");
+    assert_eq!(line.files, orch_runtime::watch::hosted::Files::Verb);
+}
+
+#[test]
+#[allow(
+    clippy::print_stderr,
+    reason = "the workload reports observed call counts when run with output enabled"
+)]
+fn twenty_quiet_workers_for_ten_minutes_count_provider_starts_and_reads() {
+    if !isolated_row(
+        "changes::twenty_quiet_workers_for_ten_minutes_count_provider_starts_and_reads",
+    ) {
+        return;
+    }
+    let items: Vec<_> = (1..=20).map(|item| format!("KEN-{item}")).collect();
+    let items: Vec<_> = items.iter().map(String::as_str).collect();
+    let counts = |advertise| {
+        let mut world = Comparison::new(advertise, &items);
+        world.report("a:0", true, &[]);
+        assert!(world.pass(false, false).mail.is_empty());
+        for _ in 0..30 {
+            world.clock.pass(secs(19));
+            world.report("a:0", true, &[]);
+            if advertise {
+                world.prefetch();
+            } else {
+                // The reference watch does no change-source negotiation.
+                world.clock.pass(secs(1));
+            }
+            assert!(world.pass(false, false).mail.is_empty());
+        }
+        let read = |file| fs::read_to_string(world.world.root.join(file)).unwrap_or_default();
+        let calls = read("provider.calls");
+        let batch = calls.lines().filter(|verb| *verb == "read-many").count();
+        (
+            calls.lines().count(),
+            batch,
+            read("provider.files").lines().count(),
+            read("client.calls").lines().count(),
+        )
+    };
+    let full = counts(false);
+    let reports = counts(true);
+    assert_eq!(full, (31, 31, 3720, 31));
+    assert_eq!(reports, (35, 4, 480, 4));
+    eprintln!(
+        "provider starts, snapshot calls, file requests, mailbox reader starts: full={full:?} reports={reports:?}"
+    );
+}

@@ -60,13 +60,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use agent_runtime::intent::{EffectOp, Intent};
 use agent_runtime::journal::Env;
 use agent_runtime::protocol::Outcome;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::mailbox::{
@@ -81,13 +84,19 @@ use crate::settings::Settings;
 use crate::state::{self, FleetState, Lane, LaneStatus};
 use crate::verify::segment;
 use crate::watch::ended;
-use crate::watch::hosted::Unread;
+use crate::watch::hosted::{self, Unread, WatchChanges};
 use crate::watch::wake::{OVERSEER_TARGET, UNREAD_KIND};
 use crate::watch::{Baseline, Change, Event, Paths, Produced, Runner, Tick};
 
 /// The baseline row kinds of the `.mail` rows.
 const LANE_MAIL: &str = "lane-mail";
 const DIRECTIVE: &str = "directive";
+const MAIL_SOURCE: &str = "mail-source";
+const MAIL_BINDING: &str = "mail-binding";
+const RECONCILE: Duration = Duration::from_secs(300);
+// Fleet emits heartbeats every 15 seconds. Two missed heartbeats and the
+// provider's allowance put a report outside the trustworthy window.
+const HEARTBEAT_MAX_AGE: u64 = 35;
 /// The overseer box's identity among the `lane-mail` rows, and its item
 /// for `lane-mail`.
 const OVERSEER: &str = "overseer";
@@ -212,7 +221,12 @@ pub fn register(runner: &mut Runner<'_>, fleet: &Path, settings: &Settings) -> R
 /// Register the two mail bodies with the mailbox program they share.
 pub fn register_duty(runner: &mut Runner<'_>, mut duty: MailDuty) {
     let mut owner = MailDuty::new(duty.mailbox.clone(), duty.config.clone());
-    runner.register_owner_mail(Box::new(move |tick| Ok(owner.run_owner(tick))));
+    let mut prefetch = Prefetch::default();
+    let reports = Arc::clone(&duty.reports);
+    runner.register_owner_mail(Box::new(move |tick| {
+        prefetch.kick(&reports, tick, owner.config.interval);
+        Ok(owner.run_owner(tick))
+    }));
     runner.register_with_reads(
         Duty::Mail,
         Box::new(move |tick, reads| duty.run_lanes(tick, reads)),
@@ -229,6 +243,207 @@ pub struct MailDuty {
     /// The overseer box's inbound and outbound byte sizes at the last read.
     box_sizes: Option<[Option<u64>; 2]>,
     busy_hosts: BTreeMap<String, u32>,
+    reports: Arc<Mutex<Reports>>,
+    reconciled: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Reports {
+    hosts: BTreeSet<String>,
+    supported: BTreeMap<String, bool>,
+    ready: BTreeMap<String, (u64, Option<WatchChanges>)>,
+}
+
+type Requests = Vec<(String, Option<bool>, Option<String>)>;
+
+fn requests(reports: &Mutex<Reports>, baseline: &Baseline) -> Requests {
+    let reports = super::lock(reports);
+    reports
+        .hosts
+        .iter()
+        .filter_map(|host| {
+            let supported = reports.supported.get(host).copied();
+            (supported != Some(false)).then(|| {
+                let source = Source::read(baseline, host);
+                (host.clone(), supported, source.position)
+            })
+        })
+        .collect()
+}
+
+fn observe(reports: &Mutex<Reports>, requests: Requests, due: u64) {
+    thread::scope(|scope| {
+        for (host, supported, since) in requests {
+            scope.spawn(move || {
+                let supported = supported.or_else(|| hosted::watch_changes_supported(&host));
+                let answer = (supported == Some(true))
+                    .then(|| hosted::watch_changes(&host, since.as_deref()))
+                    .flatten();
+                let mut reports = super::lock(reports);
+                if let Some(supported) = supported {
+                    reports.supported.insert(host.clone(), supported);
+                }
+                if supported == Some(true) {
+                    reports.ready.insert(host, (due, answer));
+                }
+            });
+        }
+    });
+}
+
+/// The owner timer starts one bounded batch ahead of the ordinary mail
+/// decision. Neither duty waits for it. The owner joins it on shutdown.
+#[derive(Default)]
+struct Prefetch {
+    worker: Option<JoinHandle<()>>,
+    queued: Option<u64>,
+}
+
+impl Prefetch {
+    fn kick(&mut self, reports: &Arc<Mutex<Reports>>, tick: &Tick, interval: Duration) {
+        let Some(due) = observation_due(tick, interval) else {
+            return;
+        };
+        if self.queued == Some(due) || self.worker.as_ref().is_some_and(|job| !job.is_finished()) {
+            return;
+        }
+        let inputs = requests(reports, tick.baseline);
+        if inputs.is_empty() {
+            return;
+        }
+        // The worker above has completed if one was assigned.
+        drop(self.worker.take());
+        self.queued = Some(due);
+        let reports = Arc::clone(reports);
+        self.worker = thread::Builder::new()
+            .name("mail-observation".into())
+            .spawn(move || observe(&reports, inputs, due))
+            .ok();
+    }
+}
+
+impl Drop for Prefetch {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "owner shutdown reaps the bounded provider observation batch it owns"
+    )]
+    fn drop(&mut self) {
+        if let Some(job) = self.worker.take() {
+            let _ = job.join();
+        }
+    }
+}
+
+fn observation_due(tick: &Tick, interval: Duration) -> Option<u64> {
+    let due = tick
+        .baseline
+        .passes
+        .get(&Duty::Mail)?
+        .checked_add(interval.as_secs())?;
+    (tick.wall.checked_add(POLL.as_secs()) == Some(due)).then_some(due)
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Source {
+    position: Option<String>,
+    as_of: Option<u64>,
+    wall: Option<u64>,
+    fallback: bool,
+}
+
+impl Source {
+    fn read(baseline: &Baseline, host: &str) -> Self {
+        baseline
+            .get(MAIL_SOURCE, host)
+            .and_then(|stored| serde_json::from_str(stored).ok())
+            .unwrap_or_default()
+    }
+
+    fn changes(&mut self, report: WatchChanges, wall: u64) -> Option<BTreeSet<String>> {
+        let position = |value: &str| {
+            let (generation, seq) = value.split_once(':')?;
+            (!generation.is_empty()
+                && generation.bytes().all(|byte| byte.is_ascii_graphic())
+                && seq.bytes().all(|byte| byte.is_ascii_digit()))
+            .then_some((generation.to_owned(), seq.parse::<u64>().ok()?))
+        };
+        let (generation, seq) = position(&report.position)?;
+        if report.since != self.position {
+            return None;
+        }
+        let same_generation = match self.position.as_deref().and_then(position) {
+            Some((prior, sequence)) if prior == generation => {
+                if seq < sequence {
+                    return None;
+                }
+                true
+            }
+            _ => false,
+        };
+        let as_of = report.mail.as_of?;
+        if wall.checked_sub(as_of)? > HEARTBEAT_MAX_AGE || self.as_of.is_some_and(|t| as_of < t) {
+            return None;
+        }
+        if !same_generation && report.mail.complete {
+            return None;
+        }
+        self.position = Some(report.position);
+        self.as_of = Some(as_of);
+        report.mail.complete.then_some(report.mail.items)
+    }
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    len: u64,
+    modified_secs: i64,
+    modified_nanos: i64,
+}
+
+type MailboxStamp = [Option<FileStamp>; SNAPSHOT_FILES.len()];
+
+#[derive(Deserialize, Serialize)]
+struct Binding {
+    host: Option<String>,
+    root: PathBuf,
+    attempt: Option<String>,
+    stamp: Option<MailboxStamp>,
+    pending: bool,
+}
+
+impl Binding {
+    fn stamps(drain: &Drain) -> Option<MailboxStamp> {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = drain.root.join("tmp/lane-mail").join(&drain.item);
+        let mut stamps = [const { None }; SNAPSHOT_FILES.len()];
+        for (name, stamp) in SNAPSHOT_FILES.into_iter().zip(&mut stamps) {
+            match std::fs::metadata(root.join(name)) {
+                Ok(meta) => {
+                    *stamp = Some(FileStamp {
+                        device: meta.dev(),
+                        inode: meta.ino(),
+                        len: meta.len(),
+                        modified_secs: meta.mtime(),
+                        modified_nanos: meta.mtime_nsec(),
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+        Some(stamps)
+    }
+
+    fn matches(&self, old: &Self) -> bool {
+        !old.pending
+            && self.host == old.host
+            && self.root == old.root
+            && self.attempt == old.attempt
+            && self.stamp == old.stamp
+    }
 }
 
 /// One target a turn could not read: the item key, [`OVERSEER_TARGET`] or
@@ -857,6 +1072,8 @@ impl MailDuty {
             last_full: None,
             box_sizes: None,
             busy_hosts: BTreeMap::new(),
+            reports: Arc::default(),
+            reconciled: None,
         }
     }
 
@@ -871,6 +1088,11 @@ impl MailDuty {
         let full = self.full_due(tick.now);
         if full {
             self.lanes_turn(tick, &mut turn, &super::hosted::PassReads::default())?;
+        } else if let Some(due) = observation_due(tick, self.config.interval) {
+            // The combined caller drives the poll and the full turn itself.
+            // The standing watch uses the same observation on a joined worker.
+            let inputs = requests(&self.reports, tick.baseline);
+            observe(&self.reports, inputs, due);
         }
         self.poll_owner(tick, &mut turn, full);
         Ok(turn.deliver(self.next_poll(tick.now), !full))
@@ -1079,6 +1301,7 @@ impl MailDuty {
         })?;
         let mut local = Vec::new();
         let mut hosted = Vec::new();
+        let mut bindings = BTreeMap::new();
         let mut hosted_lanes = BTreeMap::new();
         let scripts = super::overseer::scripts_dir(&self.config.common_root);
         let hosts = super::hosted::Hosts::in_pass(
@@ -1114,6 +1337,19 @@ impl MailDuty {
                 Ok(Some((host, mut drain))) => {
                     let cursor = MailCursor::parse(tick.baseline.get(LANE_MAIL, &drain.item));
                     drain.after = cursor.announced;
+                    bindings.insert(
+                        drain.item.clone(),
+                        Binding {
+                            stamp: host.is_none().then(|| Binding::stamps(&drain)).flatten(),
+                            host: host.clone(),
+                            root: drain.root.clone(),
+                            attempt: lane
+                                .launch_attempt()
+                                .or(lane.launched_at.as_deref())
+                                .map(str::to_owned),
+                            pending: true,
+                        },
+                    );
                     match host {
                         Some(host) => {
                             hosted_lanes.insert(observed.item.as_str(), observed);
@@ -1125,6 +1361,42 @@ impl MailDuty {
                 Err(e) => turn.refuse(&lane.item, e),
             }
         }
+        let full = self
+            .reconciled
+            .is_none_or(|at| tick.now.saturating_duration_since(at) >= RECONCILE);
+        if full {
+            self.reconciled = Some(tick.now);
+        }
+        let changed = self.source_changes(tick, turn, &hosted);
+        let can_skip = |item: &str, binding: &Binding| {
+            !full
+                && tick.baseline.get(UNREAD_KIND, item).is_none()
+                && tick
+                    .baseline
+                    .get(MAIL_BINDING, item)
+                    .and_then(|row| serde_json::from_str(row).ok())
+                    .is_some_and(|old| binding.matches(&old))
+        };
+        let mut skipped = BTreeSet::new();
+        local.retain(|drain| {
+            let binding = &bindings[&drain.item];
+            let skip = binding.stamp.is_some() && can_skip(&drain.item, binding);
+            if skip {
+                skipped.insert(drain.item.clone());
+            }
+            !skip
+        });
+        hosted.retain(|(drain, host)| {
+            let skip = !prior_busy.contains_key(host)
+                && changed
+                    .get(host)
+                    .is_some_and(|items| !items.contains(&drain.item))
+                && can_skip(&drain.item, &bindings[&drain.item]);
+            if skip {
+                skipped.insert(drain.item.clone());
+            }
+            !skip
+        });
         let mut read: Vec<(Drain, Drained, Option<String>)> = self
             .drain_local(&local, turn)
             .into_iter()
@@ -1198,7 +1470,7 @@ impl MailDuty {
                     self.answer_publication(tick, &scripts, &lane, &host, observed, envelope, reads)
                 })
             });
-            self.lane_turn(
+            let settled = self.lane_turn(
                 tick,
                 turn,
                 &lane.item,
@@ -1213,8 +1485,98 @@ impl MailDuty {
                 &drained.receipts,
                 lane_read,
             );
+            if settled && !publication_retry {
+                bindings
+                    .get_mut(&lane.item)
+                    .expect("drained mailbox binding")
+                    .pending = false;
+            }
+        }
+        for item in tick.baseline.identities(MAIL_BINDING) {
+            if !bindings.contains_key(&item) {
+                turn.clear(tick.baseline, MAIL_BINDING, &item);
+            }
+        }
+        for (item, binding) in bindings {
+            if !skipped.contains(&item)
+                && (!binding.pending || tick.baseline.get(MAIL_BINDING, &item).is_some())
+            {
+                turn.set(
+                    tick.baseline,
+                    MAIL_BINDING,
+                    &item,
+                    serde_json::to_string(&binding).expect("mail binding serializes"),
+                );
+            }
         }
         Ok(())
+    }
+
+    fn source_changes(
+        &self,
+        tick: &Tick,
+        turn: &mut Turn,
+        hosted: &[(Drain, String)],
+    ) -> BTreeMap<String, BTreeSet<String>> {
+        let hosts = hosted
+            .iter()
+            .map(|(_, host)| host.clone())
+            .collect::<BTreeSet<_>>();
+        let (mut ready, supported) = self
+            .reports
+            .try_lock()
+            .ok()
+            .map(|mut reports| {
+                reports.hosts.clone_from(&hosts);
+                reports.supported.retain(|host, _| hosts.contains(host));
+                (
+                    std::mem::take(&mut reports.ready),
+                    reports.supported.clone(),
+                )
+            })
+            .unwrap_or_default();
+        let mut changed = BTreeMap::new();
+        for host in &hosts {
+            let prior = tick.baseline.get(MAIL_SOURCE, host);
+            if prior.is_none() && supported.get(host) != Some(&true) {
+                continue;
+            }
+            let mut source = Source::read(tick.baseline, host);
+            let chronological = source.wall.is_none_or(|past| past <= tick.wall);
+            let items = if chronological {
+                source.wall = Some(tick.wall);
+                ready
+                    .remove(host)
+                    .and_then(|(due, report)| (due == tick.wall).then_some(report).flatten())
+                    .and_then(|report| source.changes(report, tick.wall))
+            } else {
+                None
+            };
+            if let Some(items) = items {
+                changed.insert(host.clone(), items);
+                source.fallback = false;
+            } else {
+                if !source.fallback {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "watch-changes-fallback host={host} kind=mail"
+                    );
+                }
+                source.fallback = true;
+            }
+            turn.set(
+                tick.baseline,
+                MAIL_SOURCE,
+                host,
+                serde_json::to_string(&source).expect("mail report position serializes"),
+            );
+        }
+        for host in tick.baseline.identities(MAIL_SOURCE) {
+            if !hosts.contains(&host) {
+                turn.clear(tick.baseline, MAIL_SOURCE, &host);
+            }
+        }
+        changed
     }
 
     #[allow(
@@ -1422,7 +1784,7 @@ impl MailDuty {
         read: &Read<'_>,
         receipts: &Receipts,
         lane_read: u64,
-    ) {
+    ) -> bool {
         let stored = DirectiveRow::parse(tick.baseline.get(DIRECTIVE, item));
         // The wake's slot: the lane's box past its own cursor.
         if receipts.count > lane_read {
@@ -1460,7 +1822,7 @@ impl MailDuty {
         }
         turn.say_lane(tick.baseline, item, read);
         if hold_directives {
-            return;
+            return false;
         }
         // A directive reported unread and still unread is reported again
         // every MARK_REPEAT full turns; one mailbox's standing lines share
@@ -1504,6 +1866,7 @@ impl MailDuty {
             row.first = receipts.first.clone();
         }
         turn.set(tick.baseline, DIRECTIVE, item, row.render());
+        true
     }
 
     /// Close due decisions that do not need a tracker read. The next
