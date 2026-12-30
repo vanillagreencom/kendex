@@ -68,6 +68,8 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 
 By default, a confined worker can read system files, its checkout, its harness files and the home paths named for the launch. Orch also includes eligible programs on the launcher's `PATH` and separate program and library inputs from common tool managers. The worker's existing write limits still apply. Confinement is automatic for eligible launches and has no off switch.
 
+A worker can see the target path of a link in a tool folder, even when the target is outside the paths it can open. Keep sign-in files outside a tool's program and library folders because the worker can read those folders.
+
 Use `ORCH_LANE_READABLE` to name a needed input when its install layout mixes tools and settings or stores tools outside the usual paths. This example names a custom mise install in `~/.config/kendex/user-settings/env.toml` for every repository and worktree on this computer.
 
 ```toml

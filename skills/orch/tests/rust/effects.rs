@@ -20380,6 +20380,7 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabili
 #[test]
 #[cfg(target_os = "linux")]
 fn tool_manager_programs_run_without_their_private_configuration() {
+    use agent_runtime::launch::shell_quote;
     use std::fmt::Write as _;
 
     let mut world = Confined::new();
@@ -20392,7 +20393,49 @@ fn tool_manager_programs_run_without_their_private_configuration() {
         .env
         .push(("HOMEBREW_PREFIX".into(), brew.display().to_string()));
     let mut paths = vec![world.runner.tools.as_deref().unwrap().to_path_buf()];
-    let mut probe = String::new();
+    let checkout = world.dir.path().join("ungranted-package");
+    std::fs::create_dir(&checkout).unwrap();
+    git(&checkout, &["init", "-q"]);
+    git(&checkout, &["config", "gc.auto", "0"]);
+    git(&checkout, &["config", "maintenance.auto", "false"]);
+    let direct_file = checkout.join("fixture-file");
+    std::fs::write(&direct_file, "planted package file").unwrap();
+    let modules = home.join(".nvm/versions/node/v22.0.0/lib/node_modules");
+    std::fs::create_dir_all(&modules).unwrap();
+    let package = modules.join("linked-package");
+    let target: PathBuf = modules
+        .strip_prefix(world.dir.path())
+        .unwrap()
+        .components()
+        .map(|_| "..")
+        .chain(["ungranted-package"])
+        .collect();
+    std::os::unix::fs::symlink(&target, &package).unwrap();
+    let linked_file = package.join("fixture-file");
+    for file in [&linked_file, &direct_file] {
+        assert!(
+            std::fs::read(file).is_ok_and(|text| text == b"planted package file"),
+            "the planted package file must be readable outside the wrapper"
+        );
+    }
+    let quote = |path: &Path| shell_quote(path.to_str().unwrap());
+    let mut probe = format!(
+        r#"
+if cat -- {linked} >/dev/null 2>&1; then
+    echo 'package-file=read-through-link'
+elif cat -- {direct} >/dev/null 2>&1; then
+    echo 'package-file=read-at-target'
+else
+    echo 'package-file=denied-at-both'
+    if [ "$(readlink -- {package} 2>/dev/null)" = {target} ]; then
+        echo 'package-link=visible'
+    fi
+"#,
+        linked = quote(&linked_file),
+        direct = quote(&direct_file),
+        package = quote(&package),
+        target = quote(&target),
+    );
     let rows = [
         (
             "mise-data",
@@ -20526,6 +20569,7 @@ fn tool_manager_programs_run_without_their_private_configuration() {
         )
         .unwrap();
     }
+    probe.push_str("fi\n");
     let path = tool_path(&paths.iter().map(PathBuf::as_path).collect::<Vec<_>>());
     let out = tmux(
         &world.server.socket,
@@ -20542,6 +20586,24 @@ fn tool_manager_programs_run_without_their_private_configuration() {
     world.probe_env("PROBE_RUN", &probe);
     world.launch(&launch_request("KEN-6728", &wt));
     let observed = world.probe_in(&wt, "KEN-6728", 1);
+    assert!(
+        !observed
+            .lines()
+            .any(|line| line == "package-file=read-through-link"),
+        "the worker read the planted package file through its link"
+    );
+    assert!(
+        !observed
+            .lines()
+            .any(|line| line == "package-file=read-at-target"),
+        "the worker read the planted package file at its target"
+    );
+    for expected in ["package-file=denied-at-both", "package-link=visible"] {
+        assert!(
+            observed.lines().any(|line| line == expected),
+            "missing {expected}"
+        );
+    }
     for (name, _, _, _) in rows {
         assert!(
             observed
