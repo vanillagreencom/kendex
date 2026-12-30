@@ -152,7 +152,7 @@ class Forward(MailWorld):
         return json.loads(result.stdout)
 
     def spoken_ask(self, request, text="Approve this test step?", *, marker=True):
-        args = ["--reserved", "--options", "yes,no", "--wait", "5", "--ref", request]
+        args = ["--to", "owner", "--reserved", "--options", "yes,no", "--wait", "5", "--ref", request]
         if marker:
             args.extend(("--delivery-id", "spoken-ask-" + uuid.uuid4().hex[:12]))
         ask_id = self.mail(self.main, "ask", text, *args)
@@ -162,16 +162,16 @@ class Forward(MailWorld):
         return {"v": 1, "key": key, "question": ask["id"], "digest": hashlib.sha256(ask["text"].encode()).hexdigest(),
                 "answer": answer, "confirmation": {"ref": "transcript:approval", "at": CONFIRMED_AT, "method": "voice"}}
 
-    def submit_approval(self, record, *, local=False):
+    def submit_approval(self, record, *, local=False, env=None):
         path = self.write(record)
         if local:
             return self.command([BASH, self.scripts / "jarvis-session", "forward-answer", "--home", self.main,
                                  "--record", path], self.main, dict(self.env, JARVIS_MAIN_HOST=""))
-        return self.jarvis("forward-answer", "--record", path)
+        return self.jarvis("forward-answer", "--record", path, env=env)
 
-    def approval_refused(self, record, cause, *, local=False):
+    def approval_refused(self, record, cause, *, local=False, env=None):
         old = self.box(self.main, "to-lane"), self.box(self.main, "to-overseer")
-        result = self.submit_approval(record, local=local)
+        result = self.submit_approval(record, local=local, env=env)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(result.stderr.splitlines()[0].split()[2], "cause=" + cause)
         self.assertEqual((self.box(self.main, "to-lane"), self.box(self.main, "to-overseer")), old)
@@ -237,6 +237,8 @@ class Forward(MailWorld):
         ordinary = self.spoken_ask(request["forwarded"], "An ordinary Slack ask?", marker=False)
         other_ask = self.spoken_ask(other["forwarded"], "Approve another test step?")
         record = self.approval_record(request["key"], ask)
+        self.collect()
+        self.assertEqual(self.status()["spoken_approval"], "on")
         for cause, candidate in (
             ("record-invalid", dict(record, answer="maybe")),
             ("question-changed", dict(record, digest="0" * 64)),
@@ -245,8 +247,6 @@ class Forward(MailWorld):
         ):
             with self.subTest(cause=cause, question=candidate["question"]):
                 self.approval_refused(candidate, cause)
-        self.collect()
-        self.assertEqual(self.status()["spoken_approval"], "on")
         for mode, cause in (("off", "approval-off"), ("invalid", "setting-invalid")):
             self.approval_setting(self.main, mode)
             self.approval_refused(record, cause)
@@ -371,13 +371,47 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         request = self.request()
         ask = self.spoken_ask(request["forwarded"])
         record = self.approval_record(request["key"], ask, "no")
+        self.collect()
         self.mode.write_text("drop-answer")
         result = self.submit_approval(record)
         self.assertEqual(result.returncode, 75, result.stderr)
         self.assertEqual(json.loads(result.stdout)["state"], "unconfirmed")
         self.mode.write_text("up")
+        calls = len(self.ssh_calls())
         self.approval_refused(record, "question-answered")
+        self.assertEqual(len(self.ssh_calls()), calls + 1)
         self.assertEqual(self.box(self.main, "to-lane")[-1]["text"].splitlines()[0], "no")
+        self.collect()
+        self.assertIsNone(self.status()["requests"][0]["question"])
+        calls = self.ssh_calls()
+        self.approval_refused(record, "question-unknown")
+        self.assertEqual(self.ssh_calls(), calls)
+
+    def test_satellite_refuses_cached_answer_without_matching_open_forward(self):
+        self.enable_approval()
+        request = self.request()
+        ask = self.spoken_ask(request["forwarded"])
+        record = self.approval_record(request["key"], ask)
+        self.collect()
+        self.assertEqual(self.status()["requests"][0]["question"]["id"], record["question"])
+
+        changed = dict(self.env, JARVIS_MAIN_HOST="other.example:" + str(self.main))
+        calls = self.ssh_calls()
+        self.approval_refused(record, "question-unknown", env=changed)
+        self.assertEqual(self.ssh_calls(), calls)
+
+        self.age("delivered_at", 7)
+        self.assertIn("cause=answer-unseen", self.collect())
+        calls = self.ssh_calls()
+        self.approval_refused(record, "question-unknown")
+        self.assertEqual(self.ssh_calls(), calls)
+
+        self.age_closed(30)
+        self.request()
+        self.assertNotIn(record["key"], {entry["key"] for entry in self.outbox()["entries"]})
+        calls = self.ssh_calls()
+        self.approval_refused(record, "question-unknown")
+        self.assertEqual(self.ssh_calls(), calls)
 
     def test_spoken_approval_on_main_with_no_delivery_id(self):
         self.enable_approval()
@@ -481,6 +515,7 @@ os.execv(real, [real, *args])
         self.enable_approval()
         request = self.request()
         ask = self.spoken_ask(request["forwarded"])
+        self.collect()
         self.install_contention_probe()
         yes_waiting, no_waiting = self.root / "yes-waiting", self.root / "no-waiting"
         with contextlib.ExitStack() as contenders:
@@ -502,6 +537,7 @@ os.execv(real, [real, *args])
         self.enable_approval()
         request = self.request()
         ask = self.spoken_ask(request["forwarded"])
+        self.collect()
         self.install_contention_probe()
         close_waiting, answer_waiting = self.root / "close-waiting", self.root / "answer-waiting"
         with contextlib.ExitStack() as contenders:
@@ -534,6 +570,7 @@ os.execv(real, [real, *args])
                         + shlex.quote(shutil.which("date")) + ' "$@" ;; esac\n')
         request = self.request()
         ask = self.spoken_ask(request["forwarded"])
+        self.collect()
         self.install_contention_probe()
         record = self.approval_record(request["key"], ask)
         deadline = calendar.timegm(time.strptime(ask["deadline"], "%Y-%m-%dT%H:%M:%SZ"))
@@ -1948,7 +1985,8 @@ esac
              '            state["collection"] = dict(self.reach, at=watch.epoch())\n'),
             # The collection records no reach.
             ("test_collection_reports_its_own_reach", "lib/forward.py",
-             'state["collection"] = dict(self.reach, at=watch.epoch(), drain=True)', 'pass'),
+             'state["collection"] = dict(self.reach, at=watch.epoch(), drain=True,\n'
+             '                                               spoken_main=self.destination if self.main_spoken else None)', 'pass'),
             # A session's own drain records reach.
             ("test_collection_reports_its_own_reach", "lib/forward.py",
              '            if collection:\n', '            if collection or self.reach is not None:\n'),

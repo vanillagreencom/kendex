@@ -872,6 +872,11 @@ class Forwarder:
         local = self.role.kind == "main"
         if not local and self.spoken_approval != "on":
             raise Refusal("approval-off", "")
+        if not local:
+            entry = find(self.outbox.read(), record["key"])
+            if (entry is None or entry_state(entry) == "closed" or entry.get("destination") != self.destination
+                    or (entry.get("question") or {}).get("id") != record["question"]):
+                raise Refusal("question-unknown", "")
         confirmation = record["confirmation"]
         fields = {"computer": watch.line_value(os.uname().nodename, True), "question": record["question"],
                   "digest": record["digest"], "key": record["key"], "method": confirmation["method"],
