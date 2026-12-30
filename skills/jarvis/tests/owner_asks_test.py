@@ -1405,7 +1405,7 @@ class OwnerAsksContract(unittest.TestCase):
                  "PublicOwnerAsks.test_late_reply_reaches_a_closed_ask_and_an_unknown_ask_is_refused",
                  "(ask_state='unknown')"),
                 ("jarvis/scripts/lib/owner_asks.py",
-                 'for name in $(compgen -e); do case $name in GIT_TRACE*) unset "$name" ;; esac; done\n    ', "",
+                 'for name in $(compgen -e); do case $name in (GIT_TRACE*) unset "$name" ;; esac; done\n    ', "",
                  "PublicOwnerAsks.test_each_registered_folder_answers_through_its_own_mailbox", "(folder='outside-git-traced')"),
                 ("jarvis/scripts/lib/forward.py", 'reached is not None and reached in partial.split("\\n")', "False",
                  "PublicOwnerAsks.test_satellite_names_a_slow_main_apart_from_an_unreachable_one", "(main='reached')"),

@@ -3,6 +3,7 @@
 # a satellite's forwards to the main home and its standing watch service.
 # Inputs: skills/jarvis/scripts/jarvis-session, skills/jarvis/scripts/lib/forward.py,
 # skills/jarvis/scripts/lib/session.py, skills/jarvis/scripts/lib/owner_note.py,
+# skills/jarvis/scripts/lib/owner_asks.py, tools/bash32-parse,
 # skills/jarvis/scripts/lib/watch.py, skills/jarvis/scripts/lib/jarvis-env.sh,
 # skills/jarvis/scripts/watch-loop, skills/jarvis/scripts/lib/home.py,
 # skills/jarvis/systemd/jarvis-watch.service,

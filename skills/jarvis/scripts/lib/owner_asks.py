@@ -217,7 +217,7 @@ except FileNotFoundError:
   # Git's trace variables, GIT_TRACE and every GIT_TRACE_* and GIT_TRACE2*
   # name in git(1) § Debugging, can print to stderr ahead of the die text.
   status=0
-  inside="$(for name in $(compgen -e); do case $name in GIT_TRACE*) unset "$name" ;; esac; done
+  inside="$(for name in $(compgen -e); do case $name in (GIT_TRACE*) unset "$name" ;; esac; done
     LC_ALL=C git -C "$root" rev-parse --is-inside-work-tree 2>"$work/probe")" || status=$?
   first=
   IFS= read -r first <"$work/probe" || true

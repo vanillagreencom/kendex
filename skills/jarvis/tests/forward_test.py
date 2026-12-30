@@ -321,6 +321,19 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         question = self.status()["requests"][0]["question"]
         self.assertEqual((question["id"], question["expires_at"]), (spoken["id"], spoken["deadline"]))
 
+    def test_shell_programs_kept_in_python_parse_where_bash_3_2_cuts_them(self):
+        # The tool cuts each substitution body where Bash 3.2 does, so any host bash refuses a bad cut.
+        programs = {}
+        with patch.object(sys, "path", [str(self.scripts / "lib"), *sys.path]), patch.dict(sys.modules):
+            for module in map(importlib.import_module, ("forward", "owner_note", "owner_asks")):
+                programs.update({module.__name__ + "." + name: value for name, value in vars(module).items()
+                                 if isinstance(value, str) and "set -euo pipefail\n" in value})
+        self.assertIn("owner_asks.MAILBOX_READS", programs)
+        for name, program in programs.items():
+            (self.root / name).write_text(program)
+        result = self.command([BASH, REPO / "tools/bash32-parse", "--check", *programs], self.root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_agent_status_projects_every_retained_marked_answer(self):
         bodies = ("Synthetic first screen body.", "Ordinary café result. \nSecond line.", "Synthetic other screen body.")
         projected = {}
