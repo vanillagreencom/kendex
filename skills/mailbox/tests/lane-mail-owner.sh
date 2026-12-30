@@ -84,6 +84,74 @@ owner_ask() {
 # field FILE JQ — one jq read of the mailbox file.
 field() { jq -r "$2" < "$1"; }
 
+owner_pictures() {
+  local reports list initial successor picture_json invalid name expected file
+  new_repo pictures
+  reports="$LANE/tmp/progress-reports"
+  mkdir -p "$reports"
+  python3 - "$reports" <<'PY'
+from base64 import b64decode
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+image = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR0cAAAAASUVORK5CYII=")
+for name in ("first.png", "second.png"):
+    (root / name).write_bytes(image)
+(root / "not-image.png").write_text("Plain text")
+with (root / "big.png").open("wb") as out:
+    out.write(image)
+    out.truncate(10_000_001)
+PY
+  list="$LANE/pictures.json"
+  file="$(text pictures 'Which preview should ship?')"
+  for invalid in missing not-image large count; do
+    case "$invalid" in
+      missing) name=missing.png; expected=attach-outside ;;
+      not-image) name=not-image.png; expected=picture-format ;;
+      large) name=big.png; expected=picture-size ;;
+      count) name=first.png; expected=picture-count ;;
+    esac
+    jq -cn --arg path "$reports/$name" --arg mode "$invalid" '
+      [$path] | if $mode == "count" then [range(11) | $path] else . end
+      | map({path:.,caption:"Preview"})' >"$list"
+    lm ask --item overseer --to owner --options first,second --reserved --file "$file" --pictures "$list"
+    assert_eq "$RC|${ERR%%=*}" "2|lane-mail: $expected" "$invalid: the invalid list is refused with its cause"
+    [[ ! -s "$BOX/to-overseer.jsonl" ]] || { echo "$invalid: an invalid picture list wrote mail" >&2; exit 1; }
+  done
+  picture_json="$(jq -cn --arg dir "$reports" '
+    [{path:($dir+"/first.png"),caption:"Before"},{path:($dir+"/second.png"),caption:"After"}]')"
+  printf '%s\n' "$picture_json" >"$list"
+  lm ask --item KEN-1 --file "$file" --pictures "$list"
+  assert_eq "$RC|${ERR%%=*}" '2|lane-mail: option-unknown' "a lane ask cannot carry pictures"
+  lm notice --item overseer --to owner --file "$file" --pictures "$list"
+  assert_eq "$RC|${ERR%%=*}" '2|lane-mail: option-unknown' "an owner notice keeps its single-file route"
+  lm ask --item overseer --to owner --file "$file" --draft "$list" --pictures "$list"
+  assert_eq "$RC|$ERR" '2|lane-mail: option-conflict=--pictures,--draft' "a draft approval cannot carry pictures"
+  lm ask --item overseer --to owner --options first,second --recommend first --effect none --file "$file" --pictures "$list"
+  assert_eq "$RC" 0 "the initial decision is recorded"
+  initial="${OUT#id=}"
+  lm reserve --item overseer --id "$initial"
+  lm pending --item overseer --to owner
+  assert_eq "$(jq -c '.pictures' <<<"$OUT")" "$picture_json" "reservation keeps the ordered picture list in pending"
+  lm events --item overseer
+  assert_eq "$(jq -c --arg id "$initial" 'select(.id == $id) | .pictures' <<<"$OUT")" "$picture_json" "events retain the original list"
+  jq 'reverse' <<<"$picture_json" >"$list"
+  lm ask --item overseer --to owner --options first,second --reserved --file "$file" --pictures "$list" --replaces "$initial"
+  assert_eq "$RC" 0 "a replacement is recorded with its own pictures"
+  successor="${OUT#id=}"
+  assert_eq "$(jq -c --arg id "$successor" 'select(.id == $id) | .pictures' "$BOX/to-overseer.jsonl")" \
+    "$(jq -c 'reverse' <<<"$picture_json")" "the replacement keeps its own order"
+  assert_eq "$(jq -c --arg id "$initial" 'select(.id == $id) | .pictures' "$BOX/to-overseer.jsonl")" \
+    "$picture_json" "the predecessor keeps its original pictures"
+}
+
+owner_pictures
+if [[ ${1:-} == --pictures ]]; then
+  printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
+  [[ "$FAIL" -eq 0 ]]
+  exit
+fi
+
 echo "=== lane-mail owner channel ==="
 
 # A holder outlives each reader. The parent bounds the fixture independently

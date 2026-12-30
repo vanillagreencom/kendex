@@ -15,6 +15,81 @@ set -uo pipefail
 . "$(dirname "$0")/lib/harness.sh"
 
 sk_fake_start
+picture_posts() {
+  local root channel reports manifest ask first_post completion_count mode reading
+  for mode in late recovered unknown closed secret; do
+    root="$(sk_new_root "picture-$mode")" || return 1
+    sk_bind "$root"
+    channel="$(sk_channel "$root")" || return 1
+    reports="$root/tmp/progress-reports"
+    mkdir -p "$reports"
+    python3 - "$reports" <<'PY'
+from base64 import b64decode
+from pathlib import Path
+import sys
+image = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR0cAAAAASUVORK5CYII=")
+for name in ("first.png", "second.png"):
+    Path(sys.argv[1], name).write_bytes(image)
+Path(sys.argv[1], "private.png").write_bytes(image + b"\nxoxb-example12345\n")
+PY
+    manifest="$(jq -cn --arg dir "$reports" '
+      [{path:($dir+"/first.png"),caption:"Before"},
+       {path:($dir+"/missing.png"),caption:"Gone"},
+       {path:($dir+"/private.png"),caption:"Unsafe"},
+       {path:($dir+"/second.png"),caption:"After"}]')" || return 1
+    reading='Which preview should ship?'
+    if [ "$mode" = secret ]; then reading="$reading xoxb-example12345"; fi
+    ask="$(sk_lm "$root" ask --item overseer --to owner --options first,second --reserved --wait 0 \
+      --file "$(sk_text "picture-$mode" "$reading")")" || return 1
+    ask="${ask#id=}"
+    local box
+    box="$(sk_box "$root")/to-overseer.jsonl"
+    jq -c --arg id "$ask" --argjson pictures "$manifest" '
+      if .id == $id then .pictures = $pictures else . end' "$box" >"$box.picture-test" || return 1
+    mv -- "$box.picture-test" "$box" || return 1
+    completion_count="$(sk_state '[.calls[] | select(. == "files.completeUploadExternal")] | length')"
+    case "$mode" in
+      late)
+        touch "$root/tmp/presence"
+        sk_poll "$root" "SLACK_JARVIS_SESSION_FILE=$root/tmp/presence"
+        assert_eq "$(asks "$channel" 'Which preview')" 0 "the held ask does not appear before release"
+        ;;
+      recovered)
+        sk_ctl /_test/fault '{"method":"chat.postMessage","accepted":true,"error":"fatal_error"}' >/dev/null
+        ;;
+      unknown)
+        sk_ctl /_test/fault '{"method":"files.completeUploadExternal","cut":"length"}' >/dev/null
+        ;;
+      closed)
+        sk_lm "$root" resolve --item overseer --id "$ask" --text "$(sk_text picture-close 'First.')" >/dev/null || return 1
+        ;;
+    esac
+    sk_poll "$root"
+    sk_poll "$root"
+    sk_poll "$root"
+    if [ "$mode" = closed ] || [ "$mode" = secret ]; then
+      assert_eq "$(asks "$channel" 'Which preview')|$(sk_state '[.calls[] | select(. == "files.completeUploadExternal")] | length')" \
+        "0|$completion_count" "$mode: an unposted question does not share a picture group"
+      continue
+    fi
+    first_post="$(sk_state ".messages[$(jq -Rn --arg ch "$channel" '$ch')][] | select(.text | contains(\"Which preview\")) | .ts")"
+    assert_eq "$(asks "$channel" 'Which preview')|$(sk_state '[.calls[] | select(. == "files.completeUploadExternal")] | length')" \
+      "1|$((completion_count + 1))" "$mode: separate relay invocations send one question and try to share the group once"
+    reading="$(sk_ctl /_test/state | jq -c --arg ch "$channel" --arg thread "$first_post" '
+      [.messages[$ch][] | select(.thread_ts == $thread and .files != null)
+        | [(.files | map(.title)), (.text // "")]]')" || return 1
+    assert_has "$reading" '["first.png","second.png"]' "$mode: the available safe images share the question thread in order"
+    if [ "$mode" != unknown ]; then
+      assert_has "$reading" Before "$mode: the group includes the first caption"
+      assert_has "$reading" After "$mode: the group includes the second caption"
+      assert_has "$reading" missing.png "$mode: the group names the unavailable file"
+      assert_lacks "$reading" xoxb-example12345 "$mode: the group excludes secret values"
+    fi
+  done
+}
+picture_posts || exit 1
+if [[ ${1:-} == --pictures ]]; then sk_summary; exit; fi
+
 echo "=== slack owner task asker ==="
 HOME_ROOT="$(sk_new_root jarvis-home)" || exit 1
 REPO_ROOT="$(sk_new_root research)" || exit 1

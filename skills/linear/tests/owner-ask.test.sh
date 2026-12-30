@@ -2,7 +2,7 @@
 # bash-runtime: 4
 # Surface: linear.sh owner-ask projects, imports, restores and closes mailbox asks.
 # Inputs: skills/linear/scripts/, skills/linear/tests/lib/owner-ask-fixture.py,
-# skills/mailbox/scripts/.
+# skills/mailbox/scripts/, skills/orch/references/secret-value.ere.
 
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,6 +38,61 @@ ask() {
        blocked_refs:["OTHER-2"],ask_type:"decision", text:$text,at:"2026-11-29T12:00:00Z"}') || return 1
     adapter reserve <<<"$identity" | jq -c --argjson request "$identity" '$request + .'
 }
+
+picture_projection() {
+    local request key binding issue before name relation
+    mkdir -p .agents/skills/orch/references tmp/progress-reports
+    cp "$SKILL_DIR/../orch/references/secret-value.ere" .agents/skills/orch/references/
+    python3 - <<'PY'
+from base64 import b64decode
+from pathlib import Path
+image = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aR0cAAAAASUVORK5CYII=")
+for name in ("first.png", "second.png", "refused.png", "private.png", "caption.png", "xoxb-example12345.png"):
+    Path("tmp/progress-reports", name).write_bytes(image)
+with Path("tmp/progress-reports/private.png").open("ab") as out:
+    out.write(b"\nxoxb-example12345\n")
+PY
+    request=$(ask pictures 'Which preview should ship?' | jq -c --arg dir "$PWD/tmp/progress-reports" '
+      . + {options:["First","Second"], pictures:[
+        {path:($dir+"/first.png"), caption:"Before"},
+        {path:($dir+"/missing.png"), caption:"Unavailable"},
+        {path:($dir+"/refused.png"), caption:"Rejected"},
+        {path:($dir+"/private.png"), caption:"Blocked bytes"},
+        {path:($dir+"/caption.png"), caption:"xoxb-example12345"},
+        {path:($dir+"/xoxb-example12345.png"), caption:"Blocked filename"},
+        {path:($dir+"/second.png"), caption:"After"}]}')
+    key=$(jq -r '.key' <<<"$request")
+    assert_eq "an absent unpresented recovery uploads no pictures" "$(adapter recover <<<"$request")" null
+    assert_eq "absent recovery sends no file operations" "$(fixture picture-trace)" '[]'
+    if OWNER_ASK_REFUSE_UPLOAD=refused.png OWNER_ASK_SWAP_FILE="$PWD/tmp/progress-reports/first.png" \
+        OWNER_ASK_LOSE_CREATE="$key" OWNER_ASK_FAIL_READBACK="$key" adapter project <<<"$request" >picture-binding 2>picture-error; then
+        echo "an unread picture issue should leave no confirmed binding" >&2
+        exit 1
+    fi
+    issue=$(fixture issue "$key")
+    printf 'Picture projection description:\n%s\n' "$(jq -r .description <<<"$issue")"
+    for name in first.png second.png; do
+        assert_contains "the issue shows $name inline" "$(jq -r .description <<<"$issue")" "](https://uploads.linear.app/$name)"
+    done
+    assert_jq "question, captions, and choices have the requested order" "$issue" '
+      .description | test("Which preview should ship\\?(.|\\n)*Before(.|\\n)*missing\\.png(.|\\n)*refused\\.png(.|\\n)*After(.|\\n)*Options")
+        and (contains("xoxb-example12345") | not)'
+    before=$(fixture picture-trace)
+    assert_jq "only permitted files are copied to Linear before one create, in order" "$before" '
+      . == ["upload:first.png","image_put","upload:refused.png","upload:second.png","image_put","issue_create"]'
+    binding=$(adapter project <<<"$request")
+    relation=$(jq -er '.relations[0].id' <<<"$binding")
+    fixture remove-blocker "$relation"
+    request=$(jq -c --argjson binding "$binding" '. + {binding:$binding,url:"https://slack.example.test/late"}' <<<"$request")
+    assert_jq "a retry repairs the missing relation and attaches the late thread" "$(adapter project <<<"$request")" '
+      (.relations | length) == 2 and .conversation.url == "https://slack.example.test/late"'
+    assert_eq "the existing issue was never uploaded or created again" "$(fixture picture-trace)" "$before"
+}
+
+if [[ ${1:-} == --pictures ]]; then
+    picture_projection
+    exit
+fi
 
 first=$(ask one 'Should we continue?' | jq -c '. + {options:["Continue","Stop"],recommend:"Continue",url:"https://slack.example.test/thread"}')
 second=$(ask two 'Which result should we publish?')
@@ -362,3 +417,7 @@ for title_case in action markdown wildcards literal-markers long; do
     issue=$("$BASH" .agents/skills/linear/scripts/linear.sh issues get "$(jq -r '.issue_id' <<<"$binding")" --format raw)
     assert_eq "$title_case: new decision issue title" "$(jq -r '.issue.title' <<<"$issue")" "$expected"
 done
+
+OWNER_ASK_FIXTURE="$TMP_ROOT/pictures.db"
+fixture init
+picture_projection
