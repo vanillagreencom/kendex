@@ -121,7 +121,18 @@ cat >"$TMP_ROOT/bin/mkdir" <<'SHIM'
 status=0
 "$REAL_MKDIR" "$@" || status=$?
 case "$*" in
-  *.lock.update) if [ -n "${SETUP_CLAIM_WAIT_MARK:-}" ]; then : >"$SETUP_CLAIM_WAIT_MARK"; fi ;;
+  *.lock.update)
+    if [ -n "${SETUP_CLAIM_WAIT_MARK:-}" ]; then : >"$SETUP_CLAIM_WAIT_MARK"; fi
+    # One false success for a standing guard, then a mark at the next request.
+    if [ -n "${SETUP_FALSE_MKDIR:-}" ]; then
+      if [ -e "$SETUP_FALSE_MKDIR" ]; then
+        : >"$SETUP_FALSE_MKDIR.again"
+      elif [ "$status" -ne 0 ] && [ -d "$2" ]; then
+        : >"$SETUP_FALSE_MKDIR"
+        status=0
+      fi
+    fi
+    ;;
 esac
 exit "$status"
 SHIM
@@ -173,6 +184,17 @@ case "${4:-}" in
       exit 1
     fi
     ;;
+  *.lock.update/mirror)
+    hold=${SETUP_HANDOFF_HOLD:-}
+    if [ -n "$hold" ] && [ -e "$hold" ]; then
+      : >"$hold.ready"
+      i=0
+      while [ -e "$hold" ] && [ "$i" -lt 150 ]; do
+        sleep 0.1
+        i=$((i + 1))
+      done
+    fi
+    ;;
 esac
 case "${2:-}" in
   */bin/.setup.*/*)
@@ -205,6 +227,15 @@ key_of() { # OUT — the key the success line names
   local line="$1"
   line="${line#*key=}"
   printf '%s' "${line%% *}"
+}
+
+until_gone() { # PATH, a file or a symlink
+  local n=0
+  while [ -e "$1" ] || [ -L "$1" ]; do
+    n=$((n + 1))
+    [ "$n" -lt 100 ] || return 1
+    sleep 0.1
+  done
 }
 
 claim_update_recovery() {
@@ -283,11 +314,109 @@ SHIM
   [ -d "$guard" ] || fail "claim update ($state): the guard is left for manual recovery"
 }
 
+# mkdir in uutils before 0.11.0 can report success for a guard another start
+# holds. The first start's worker stands in its publish handoff, between its
+# two staged links, when the second start gets that answer.
+claim_update_false_mkdir() {
+  local cache="$TMP_ROOT/cache-false-mkdir" build="$TMP_ROOT/false-build" hold="$TMP_ROOT/false-hold" lie="$TMP_ROOT/false-mkdir"
+  local key log pid before expected status=0
+  key="$(bash -c '. "$1"; agent_runtime_key "$2"' _ "$PKG/scripts/lib/key.sh" "$PKG/runtime")"
+  log="$cache/build/agent-runtime/$key.log"
+  expected="agent-runtime-setup: key=$key binary=$cache/bin/agent-runtime-$key"
+  before="$(calls)"
+  : >"$build"
+  FAKE_CARGO_HOLD="$build" SETUP_HANDOFF_HOLD="$hold" run "$cache" "$SETUP" --detach
+  await_marker "$build.pid" || fail 'claim update (false mkdir): the first start reaches Cargo' "$TMP_ROOT/err"
+  : >"$hold"
+  rm -- "$build"
+  await_marker "$hold.ready" || fail 'claim update (false mkdir): the first start works inside its guard' "$log"
+  SETUP_FALSE_MKDIR="$lie" AGENT_RUNTIME_CACHE="$cache" "$SETUP" >"$TMP_ROOT/false-out" 2>"$TMP_ROOT/false-err" &
+  pid=$!
+  await_marker "$lie.again" || fail 'claim update (false mkdir): the second start asks for the guard again' "$TMP_ROOT/false-err"
+  rm -- "$hold"
+  wait "$pid" || status=$?
+  until_gone "$cache/build/agent-runtime/$key.lock" ||
+    fail 'claim update (false mkdir): the first start releases its claim' "$log"
+  assert_eq "$status|$(cat "$TMP_ROOT/false-out")|$(tail -n 1 "$log")|$(calls)" "0|$expected|$expected|$((before + 1))" \
+    'claim update (false mkdir): both starts end with the same program from one Cargo call' "$log"
+}
+
+# After a false mkdir answer the holder can finish and remove its guard: as
+# mkdir returns, or once the start has the directory open and calls TOOL.
+# With blind, the start's shell gets the macOS answer: no directory is the one
+# on /dev/fd/N. With replaced, another start makes its guard at once.
+claim_update_guard_gone() { # TOOL [blind|replaced]
+  local tool="$1" mode="${2:-}" row="$1${2:+, $2}" bin="$TMP_ROOT/gone-$1${2:-}-bin"
+  local cache="$TMP_ROOT/cache-gone-$1${2:-}" gone="$TMP_ROOT/gone-$1${2:-}" bash_env=""
+  local key guard before real
+  # A host can lack flock: macOS ships none, though a Mac can have one installed.
+  real="$(command -v "$tool")" || return 0
+  key="$(bash -c '. "$1"; agent_runtime_key "$2"' _ "$PKG/scripts/lib/key.sh" "$PKG/runtime")"
+  guard="$cache/build/agent-runtime/$key.lock.update"
+  mkdir -p -- "$guard" "$bin"
+  if [ "$tool" != mkdir ]; then
+    # The other provider answers nothing, so TOOL alone judges the directory.
+    printf '#!/bin/sh\nexit 1\n' >"$bin/flock"
+    printf '#!/bin/sh\nexit 1\n' >"$bin/perl"
+  fi
+  case "$mode" in
+    blind)
+      bash_env="$bin/bash-env"
+      cat >"$bash_env" <<'SHIM'
+[() {
+  case "${2:-}:${3:-}" in -ef:/dev/fd/*) return 1 ;; esac
+  builtin [ "$@"
+}
+SHIM
+      ;;
+    replaced)
+      # Perl answers only on a host whose shell cannot compare descriptors.
+      printf '#!/bin/sh\n[ / -ef /dev/fd/8 ] 8</ && exit 1\nexec "%s" "$@"\n' "$(command -v perl)" >"$bin/perl"
+      ;;
+  esac
+  cat >"$bin/$tool" <<'SHIM'
+#!/bin/sh
+end_holder() {
+  [ ! -e "$GONE_MARK" ] || { rm -- "$GONE_MARK" && rmdir -- "$GONE_GUARD" || return
+    [ "$GONE_MODE" != replaced ] || "$REAL_MKDIR" -- "$GONE_GUARD"; }
+}
+case "${0##*/}:$*" in
+  mkdir:*.lock.update) "$GONE_TOOL" "$@" || exit $?; end_holder; exit ;;
+  flock:* | perl:*.lock.update) end_holder ;;
+esac
+exec "$GONE_TOOL" "$@"
+SHIM
+  chmod -- 755 "$bin"/*
+  : >"$gone"
+  before="$(calls)"
+  GONE_TOOL="$real" GONE_MARK="$gone" GONE_GUARD="$guard" GONE_MODE="$mode" BASH_ENV="$bash_env" \
+    SETUP_FALSE_MKDIR="$gone.lie" PATH="$bin:$PATH" run "$cache" "$SETUP"
+  if [ -e "$gone" ]; then fail "claim update (gone at $row): the guard was removed under the start"; fi
+  if [ "$mode" = replaced ]; then
+    assert_eq "$RC|$(calls)" "1|$before" "claim update (gone at $row): the start stays out of the other start's guard"
+    assert_contains "$ERR" "claim-update-timeout path=$guard" \
+      "claim update (gone at $row): the start waits its turn for that guard"
+    [ -d "$guard" ] || fail "claim update (gone at $row): the other start's guard stays"
+    return
+  fi
+  assert_eq "$RC|$OUT|$(calls)" "0|agent-runtime-setup: key=$key binary=$cache/bin/agent-runtime-$key|$((before + 1))" \
+    "claim update (gone at $row): the start makes its own guard and builds" "$TMP_ROOT/err"
+}
+
+claim_update_shared() {
+  local tool
+  claim_update_false_mkdir
+  for tool in mkdir flock perl; do claim_update_guard_gone "$tool"; done
+  claim_update_guard_gone flock blind
+  claim_update_guard_gone flock replaced
+}
+
 claim_update_cases() {
   claim_update_recovery KILL 137
   claim_update_recovery TERM 143
   claim_update_unknown_holder legacy
   claim_update_unknown_holder perl-startup
+  claim_update_shared
 }
 
 if [ "${1:-}" = claim-update ]; then
@@ -295,6 +424,7 @@ if [ "${1:-}" = claim-update ]; then
     dead-only) claim_update_recovery KILL 137 dead-only ;;
     term) claim_update_recovery TERM 143 ;;
     perl-startup) claim_update_unknown_holder perl-startup ;;
+    shared) claim_update_shared ;;
     *) claim_update_cases ;;
   esac
   exit "$((FAIL != 0))"
@@ -330,15 +460,6 @@ concurrent_placement() {
     "0|0|agent-runtime-setup: key=$key binary=$cache/bin/agent-runtime-$key|agent-runtime-setup: key=$key binary=$cache/bin/agent-runtime-$key" \
     'concurrent setup: both foreground callers get the same binary' "$TMP_ROOT/wait-err"
   assert_eq "$(calls)" "$((before + 1))" 'concurrent setup: the claim prevents a second Cargo call before trim'
-}
-
-until_gone() { # PATH, a file or a symlink
-  local n=0
-  while [ -e "$1" ] || [ -L "$1" ]; do
-    n=$((n + 1))
-    [ "$n" -lt 100 ] || return 1
-    sleep 0.1
-  done
 }
 
 until_args() { # PID PREFIX

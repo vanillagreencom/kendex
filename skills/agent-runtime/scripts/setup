@@ -145,18 +145,28 @@ refuse() { # KEY FIELD=VALUE...
 
 # The lease follows fd 9 through fork and exec. Linux and macOS flock(2)
 # release it after the last duplicate closes, including a callback's children.
-# Return 2 for contention and 3 when we cannot establish ownership.
+# Return 2 when the guard is another start's: the lease is busy, or the path
+# no longer names the directory on fd 9. Return 3 when no provider can lease
+# the directory and tell whether the path still names it.
 claim_update_lease() {
   local result=0 reply
   if command -v flock >/dev/null 2>&1; then
     flock -n -E 2 9 2>/dev/null || result=$?
     case "$result" in
-      0) [ ! -L "$1" ] && [ "$1" -ef /dev/fd/9 ] && return 0 ;;
+      0)
+        if [ -L "$1" ] || [ ! -d "$1" ]; then return 2; fi
+        [ "$1" -ef /dev/fd/9 ] && return 0
+        # macOS gives /dev/fd/N the device of /dev, so -ef is false there for
+        # every directory. A false answer counts only where the parent, which
+        # does not move, equals its own descriptor. Otherwise Perl decides.
+        if { [ "${1%/*}" -ef /dev/fd/8 ]; } 2>/dev/null 8<"${1%/*}"; then return 2; fi
+        ;;
       2) return 2 ;;
     esac
   fi
-  # macOS has native flock(2) but no system flock command. Require native
-  # flock in Perl as its fcntl emulation would release the lease on exit.
+  # macOS has native flock(2) but ships no flock command, though one can be
+  # installed. Require native flock in Perl as its fcntl emulation would
+  # release the lease on exit.
   # Perl startup can exit with a status that also looks like contention.
   reply="$(perl -MConfig -MFcntl=:flock -MErrno=EAGAIN,EWOULDBLOCK -e '
     exit 1 unless ($Config{d_flock} || "") eq "define";
@@ -167,12 +177,13 @@ claim_update_lease() {
     }
     my @held = stat(STDIN);
     my @named = lstat($ARGV[0]);
-    exit 1 unless @held && @named && $held[0] == $named[0] && $held[1] == $named[1];
-    print "locked\n";
+    exit 1 unless @held;
+    my $same = @named && $held[0] == $named[0] && $held[1] == $named[1];
+    print $same ? "locked\n" : "replaced\n";
   ' -- "$1" <&9 2>/dev/null)" || return 3
   case "$reply" in
     locked) return 0 ;;
-    busy) return 2 ;;
+    busy | replaced) return 2 ;;
     *) return 3 ;;
   esac
 }
@@ -180,9 +191,19 @@ claim_update_lease() {
 # Only claim decisions touch this short guard. Cargo and publication hold
 # the keyed owner record instead, so a contender can inspect a live build.
 with_claim_update() (
-  local guard="$1" error attempts=0 status=0 lease=0 recovered=0
+  local guard="$1" error attempts=0 status=0 lease=0
   shift
-  until error="$(mkdir -- "$guard" 2>&1)"; do
+  # Before uutils 0.11.0, mkdir can report success for a directory another
+  # process just made (uutils/coreutils#14181). A made guard is ours only with
+  # its lease, or where no provider can lease it. Once no supported host has
+  # an older uutils, mkdir's success alone decides.
+  hold_made_guard() {
+    lease=0
+    { exec 9<"$guard"; } 2>/dev/null || return 1
+    claim_update_lease "$guard" || lease=$?
+    [ "$lease" -ne 2 ] || { exec 9<&-; return 1; }
+  }
+  until error="$(mkdir -- "$guard" 2>&1)" && hold_made_guard; do
     [ -w "${guard%/*}" ] && [ -x "${guard%/*}" ] ||
       refuse cache-unwritable "path=$guard cause=$error"
     lease=0
@@ -191,10 +212,7 @@ with_claim_update() (
       # created an unmarked directory in place of the one we observed.
       if [ -f "$guard/.flock" ]; then
         claim_update_lease "$guard" || lease=$?
-        if [ "$lease" -eq 0 ] && [ -f "$guard/.flock" ]; then
-          recovered=1
-          break
-        fi
+        if [ "$lease" -eq 0 ] && [ -f "$guard/.flock" ]; then break; fi
       fi
       exec 9<&-
     fi
@@ -214,9 +232,9 @@ with_claim_update() (
     rmdir -- "$guard"
   }
   trap remove_guard EXIT
-  if [ "$recovered" -eq 1 ]; then
+  if [ "$lease" -eq 0 ]; then
+    # A dead holder can leave its staged links behind.
     rm -f -- "$guard/claim" "$guard/mirror" || refuse cache-unwritable "path=$guard operation=clear-staging"
-  elif { exec 9<"$guard"; } 2>/dev/null && claim_update_lease "$guard"; then
     # A marker says every holder of this directory keeps the kernel lease.
     # Without a lease provider the mkdir guard still excludes contenders.
     : >"$guard/.flock" || refuse cache-unwritable "path=$guard operation=mark-lease"
