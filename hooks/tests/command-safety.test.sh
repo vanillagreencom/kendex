@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Tests for the fixed environment refusal and the optional project
 # COMMAND_SAFETY_DENY_PATTERN.
-# Inputs: docs/authoring/command-safety.md, kendex.settings.toml
+# Inputs: docs/authoring/command-safety.md, kendex.settings.toml,
+# hooks/block-argv-kill.sh, hooks/block-bare-cd.sh, hooks/block-repo-copy.sh,
+# hooks/block-unsafe-rm.sh, hooks/pre-commit-check.sh, hooks/reviewer-read-only.sh,
+# .claude/settings.json, .codex/hooks.json
 # Every refusal opens with
 # `command-safety: <key>=<value>` — the key naming the condition, the value
 # naming the state of the policy or the status a check left. `check` asserts
@@ -2716,6 +2719,14 @@ COMMAND_SAFETY_UPLOAD_HOSTS|0|-|git status|a bad upload list line is silent for 
 COMMAND_SAFETY_UPLOAD_HOSTS|0|command-safety: settings=unreadable|curl -T notes.txt https://example.com/|a bad upload list line warns for an upload
 BAD_LINES
 rm -f -- "${repo:?}/.env.local"
+
+# Bash warns each time it puts back a locale the host lacks. The hook reads a
+# policy together with stderr, so that warning must not become its value.
+jq -nc --arg cwd "$repo" '{tool_input:{command:"git log -p"},cwd:$cwd}' >"$scratch/locale.json"
+status=0
+env LC_ALL=xx_XX.UTF-8 "$BASH" "$hook" <"$scratch/locale.json" >/dev/null 2>"$scratch/stderr" || status=$?
+first="$status $(grep '^command-safety: refused=' "$scratch/stderr" || :)"
+assert_first '2 command-safety: refused=history-policy' 'a locale the host lacks does not hide the history refusal'
 settings
 
 # A stdin jq cannot read warns under its own key, with cat's words below it.
@@ -3070,8 +3081,7 @@ hooked_project() { # DIR HARNESS NAMES
     cp "$source" "$1/.$2/hooks/$name.sh"
   done
 }
-# One registered hook, started as the harness starts it. Every registration
-# starts by itself, and status 2 from any of them refuses the call.
+# One registered hook, started by the command its registration holds.
 start_registered() { # DIR HARNESS NAME PAYLOAD-FILE
   local registry
   case "$2" in claude) registry=.claude/settings.json ;; codex) registry=.codex/hooks.json ;; esac
@@ -3106,9 +3116,15 @@ apart_rows() {
             want=143
             mkfifo "$project/started" "$project/limit"
             printf 'echo >"%s"\nread -r _ <"%s"\nexit 143\n' "$project/started" "$project/limit" >"$script"
-            start_registered "$project" "$harness" "$broken" "$scratch/apart.json" &
+            # The child holds `started` open for writing, so a child that ends
+            # before the script runs ends the read below too.
+            start_registered "$project" "$harness" "$broken" "$scratch/apart.json" 4>"$project/started" &
             hung=$!
-            read -r _ <"$project/started" ;;
+            if ! read -r _ <"$project/started"; then
+              wait "$hung" || broken_rc=$?
+              assert_eq "$broken ended with $broken_rc before its script ran" "$broken hangs" "apart: $harness, $broken $state"
+              continue
+            fi ;;
         esac
         start_registered "$project" "$harness" "$other" "$scratch/apart.json" || other_rc=$?
         if [ "$state" = hangs ]; then
@@ -3124,10 +3140,13 @@ apart_rows() {
 }
 apart_rows
 
-# The user's copy judges by the policy its registration passes in the
-# environment, the project's copy by the project's file. Both run, so a word
-# either policy names is refused while that copy can judge. The old copy is
-# the hook with its support as it was before gg_settings_load.
+# Two separate installs, each started by the row itself through this
+# repository's project registration, the user's one with that user's policy in
+# its environment. Each copy judges by its own policy, whatever state the other
+# is in. That a harness starts both registrations, and refuses the call on
+# status 2 from either, is the harness's own behaviour, which no row here runs:
+# https://code.claude.com/docs/en/hooks and https://learn.chatgpt.com/docs/hooks.
+# The old copy is the hook with its support as it was before gg_settings_load.
 OLD_COPY=17b10b071
 copies_rows() {
   local state copy command user_want project_want dir user project user_rc project_rc

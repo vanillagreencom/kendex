@@ -305,6 +305,11 @@ failure_rows() {
   assert_eq "$(has "$CONTEXT" "$(jq -r .tool_input.file_path 2>&1 <<<'{"tool_name":"Edit","tool_input":"x"}' || :)")" present \
     "tool input that is not an object: jq's own words below"
   check "unreadable stdin" "$claude" "" "docs-writing-note: payload=unreadable" "" ""
+  mkdir -p "$TMP_ROOT/bin-failing"
+  printf '#!/bin/sh\necho "jq: planted fault" >&2\nexit 5\n' >"$TMP_ROOT/bin-failing/jq"
+  chmod +x "$TMP_ROOT/bin-failing/jq"
+  check "a jq that fails" "$claude" "$(edit Edit "$rf" f1)" "docs-writing-note: reader=tool-name" "" "" "$TMP_ROOT/bin-failing:$PATH"
+  assert_eq "$(has "$CONTEXT" "jq: planted fault")" present "a jq that fails: its own words below"
   check "missing tool name" "$claude" '{}' "docs-writing-note: payload=invalid-json" "" ""
   check "unknown tool" "$claude" '{"tool_name":"Other","tool_input":{"command":"true"}}' "docs-writing-note: payload=unknown-tool" "" ""
   check "missing file path" "$claude" '{"tool_name":"Edit","tool_input":{}}' "docs-writing-note: payload=no-file-path" "" ""

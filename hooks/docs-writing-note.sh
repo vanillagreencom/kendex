@@ -48,7 +48,8 @@ done
 # last is the edited file or the patch, marked `ok`. Where jq cannot read the
 # payload or that field, the mark is `raw` and the whole payload follows it,
 # so jq names the fault in its own words where the field is used. Only after
-# jq itself fails does cat say whether stdin could be read at all.
+# jq itself fails does cat say whether stdin could be read at all. Where it
+# could, the words of jq are the cause.
 FIELDS=$(jq -Rrs '
   . as $raw
   | (try (fromjson as $payload
@@ -62,9 +63,9 @@ FIELDS=$(jq -Rrs '
               else null end | strings) // ""]
           catch ["raw", $raw]))
     catch ["", "", "", "raw", $raw])
-  | join("\u001f")' 2>/dev/null) || {
+  | join("\u001f")' 2>&1) || {
   CAUSE=$(cat 2>&1 >/dev/null) || { notice payload unreadable "$CAUSE"; exit 0; }
-  notice payload invalid-json
+  notice reader tool-name "$FIELDS"
   exit 0
 }
 SEPARATOR=$'\037'
