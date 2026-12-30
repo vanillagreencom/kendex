@@ -885,6 +885,7 @@ environment_rows() {
 [2,"sh LAUNCH.sh WAIT TOOL --test 'bash <<'\\''EOF'\\''\nset -o pipefail\nEOF'","waiter-registry-set-action-body"]
 [2,"sh LAUNCH.sh WAIT TOOL --test 'printenv NAME; cat <<'\\''EOF'\\''\nordinary text\nEOF'","waiter-registry-complete-source"]
 [0,"sh LAUNCH.sh WAIT TOOL --test 'cat <<'\\''EOF'\\''\nordinary text\nEOF'","waiter-registry-plain-data"]
+[0,"sh wrapper.sh --test '> /dev/null; cat < /dev/null'","forwarded-redirect-only-stage-finishes"]
 [0,"sh LAUNCH.sh WAIT TOOL --test 'cat <<< ordinary'","waiter-registry-plain-here-string"]
 [2,"sh LAUNCH.sh WAIT .agents/skills/reviewer/scripts/mutation-stability --worktree REPO --sha 1716377973bdbe7474aff9de8e3d9591976156f9 --test 'xargs env' --build 'true' --mutate 'true'","waiter-result-test-xargs-env"]
 [2,"sh LAUNCH.sh WAIT .agents/skills/reviewer/scripts/mutation-stability --worktree REPO --sha 1716377973bdbe7474aff9de8e3d9591976156f9 --test 'xargs printenv' --build 'true' --mutate 'true'","waiter-result-test-xargs-printenv"]

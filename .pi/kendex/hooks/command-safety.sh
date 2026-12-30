@@ -2672,7 +2672,7 @@ environment_dump() { # command kind; arguments are already decoded data
     # Other unclassified forwarded argv retains the complete read evidence.
     if [ "$mode" = unclassified-forwarded ]; then
       mode=other
-      if [ -z "$stdin_program" ] && environment_main_evidence "${args[@]}"; then mode=dump-unknown; fi
+      if [ -z "$stdin_program" ] && environment_main_evidence ${args[@]+"${args[@]}"}; then mode=dump-unknown; fi
     fi
     # Scan all forwarded operands for conservative detection. Only the
     # selected builtin dispatch can transfer the stdin directory.
