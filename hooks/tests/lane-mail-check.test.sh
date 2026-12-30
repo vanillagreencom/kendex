@@ -329,14 +329,14 @@ row_failed() {
   lane failed
   unbuilt failed - fail
   run "$LANE/.claude/hooks/lane-mail-check.sh" "$LANE" "$CACHE"
-  assert_eq "RC=$RC said=$(said)" "RC=2 said=runtime-building:agent-runtime;runtime-building:orch-runtime" \
+  assert_building "RC=$RC said=$(said)" "RC=2 said=runtime-building:agent-runtime;runtime-building:orch-runtime" \
     "the first turn end on an unbuilt runtime holds while its builds start"
   builds_done "$CACHE"
   run "$LANE/.claude/hooks/lane-mail-check.sh" "$LANE" "$CACHE"
-  assert_eq "RC=$RC said=$(said)" "RC=2 said=runtime-unbuilt:agent-runtime;runtime-unbuilt:orch-runtime" \
+  assert_building "RC=$RC said=$(said)" "RC=2 said=runtime-unbuilt:agent-runtime;runtime-unbuilt:orch-runtime" \
     "a failed build holds the next turn end once with its lines"
   run "$LANE/.claude/hooks/lane-mail-check.sh" "$LANE" "$CACHE"
-  assert_eq "RC=$RC said=$(said)" "RC=0 said=runtime-unbuilt:agent-runtime;runtime-unbuilt:orch-runtime" \
+  assert_building "RC=$RC said=$(said)" "RC=0 said=runtime-unbuilt:agent-runtime;runtime-unbuilt:orch-runtime" \
     "after that the turn end passes with the lines on stderr"
 }
 
@@ -373,7 +373,7 @@ row_legacy() {
     unbuilt "legacy-$arm"
     ROW_HOME="$TMP_ROOT/legacy-home"
     run "$hook_dir/lane-mail-$arm.sh" "$LANE" "$CACHE"
-    assert_eq "RC=$RC said=$(said) stdout=$(cat "$OUT_FILE")" "RC=0 said=$building stdout=" \
+    assert_building "RC=$RC said=$(said) stdout=$(cat "$OUT_FILE")" "RC=0 said=$building stdout=" \
       "$arm detaches when a project Codex hook selects a cold older home install"
     builds_done "$CACHE"
   done
