@@ -66,13 +66,13 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 
 ### Files in a Linux worker
 
-By default, a confined worker can read system files, its checkout, its harness files and the home paths named for the launch. Orch also includes eligible directories from the launcher's `PATH` and common tool manager folders where they exist. It leaves a tool folder out when it would expose a known sign-in file. The worker's existing write limits still apply. Confinement is automatic for eligible launches and has no off switch.
+By default, a confined worker can read system files, its checkout, its harness files and the home paths named for the launch. Orch also includes eligible programs on the launcher's `PATH` and separate program and library inputs from common tool managers. The worker's existing write limits still apply. Confinement is automatic for eligible launches and has no off switch.
 
-Use `ORCH_LANE_READABLE` when a worker gets “command not found” or “No such file” for a tool or file you can use in your own shell. Put this example in `~/.config/kendex/user-settings/env.toml` to apply it to every repository and worktree on this computer.
+Use `ORCH_LANE_READABLE` to name a needed input when its install layout mixes tools and settings or stores tools outside the usual paths. This example names a custom mise install in `~/.config/kendex/user-settings/env.toml` for every repository and worktree on this computer.
 
 ```toml
 [env]
-ORCH_LANE_READABLE = "~/.local/share/mise:~/.config/mise"
+ORCH_LANE_READABLE = "~/.local/opt/mise/installs/node/22/bin:~/.local/opt/mise/installs/node/22/lib"
 ```
 
 A repository's own value replaces the computer-wide value. Use absolute paths or paths starting with `~/`. The setting refuses missing paths, the whole home folder and its parents, and account folders along with paths inside or above them. [Orch fleet lane settings](https://github.com/vanillagreencom/kendex/blob/main/skills/orch/references/settings.md#fleet-lanes)

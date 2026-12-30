@@ -4,6 +4,7 @@
 //! folder the launch hands it files through. The kernel holds them; the
 //! launch record names the answer, the seats and the token's handing.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -72,19 +73,78 @@ const RUNTIME_DIR_VAR: &str = "XDG_RUNTIME_DIR";
 const CACHE_HOME_VAR: &str = "XDG_CACHE_HOME";
 const CONFIG_HOME_VAR: &str = "XDG_CONFIG_HOME";
 
-const TOOL_MANAGER_DIRS: &[&str] = &[
-    ".local/share/mise",
-    ".config/mise",
-    ".nvm",
-    ".asdf",
-    ".pyenv",
-    ".volta",
-    ".bun",
-    ".deno",
-    ".local/share/pnpm",
-    ".local/share/pipx",
-    ".local/share/uv",
-    "/home/linuxbrew/.linuxbrew",
+struct ToolLayout {
+    root: &'static str,
+    programs: &'static [&'static str],
+    prefixes: &'static [&'static str],
+}
+
+const TOOL_LAYOUTS: &[ToolLayout] = &[
+    ToolLayout {
+        root: ".local/share/mise",
+        programs: &["shims"],
+        prefixes: &["installs/*/*"],
+    },
+    ToolLayout {
+        root: ".config/mise",
+        programs: &[],
+        prefixes: &[],
+    },
+    ToolLayout {
+        root: ".nvm",
+        programs: &[],
+        prefixes: &["versions/node/*"],
+    },
+    ToolLayout {
+        root: ".asdf",
+        programs: &["bin", "shims"],
+        prefixes: &["installs/*/*"],
+    },
+    ToolLayout {
+        root: ".pyenv",
+        programs: &["bin", "libexec", "shims"],
+        prefixes: &["versions/*"],
+    },
+    ToolLayout {
+        root: ".volta",
+        programs: &["bin"],
+        prefixes: &[
+            "tools/image/node/*",
+            "tools/image/npm/*",
+            "tools/image/pnpm/*",
+            "tools/image/yarn/*",
+        ],
+    },
+    ToolLayout {
+        root: ".bun",
+        programs: &["bin"],
+        prefixes: &[],
+    },
+    ToolLayout {
+        root: ".deno",
+        programs: &["bin"],
+        prefixes: &[],
+    },
+    ToolLayout {
+        root: ".local/share/pnpm",
+        programs: &[],
+        prefixes: &[".tools/pnpm/*", "global/*"],
+    },
+    ToolLayout {
+        root: ".local/share/pipx",
+        programs: &[],
+        prefixes: &["venvs/*", "shared"],
+    },
+    ToolLayout {
+        root: ".local/share/uv",
+        programs: &[],
+        prefixes: &["tools/*", "python/*"],
+    },
+    ToolLayout {
+        root: "/home/linuxbrew/.linuxbrew",
+        programs: &["bin", "sbin"],
+        prefixes: &["Cellar/*/*"],
+    },
 ];
 
 /// The caches a confined lane's tools write, each in the lane's own tree
@@ -2242,6 +2302,10 @@ pub(super) fn of(
         &mut notes,
     )
     .map_err(|cause| refused("grant-seats-unread", &[("cause", &cause)]))?;
+    let account_names = configured
+        .iter()
+        .map(|(_, dir)| PathBuf::from(dir))
+        .collect::<Vec<_>>();
     let configured: Vec<_> = configured
         .into_iter()
         .filter_map(|(kind, dir)| Some((resolved(Path::new(&dir))?, kind)))
@@ -2503,12 +2567,18 @@ pub(super) fn of(
             &accounts,
         )?;
         readable.extend(lane_readable.iter().cloned());
+        accounts.extend(account_names);
+        accounts.extend(
+            home.iter().flat_map(|home| {
+                [".claude", ".codex", ".copilot", ".pi"].map(|name| home.join(name))
+            }),
+        );
         tool_reads_skipped = tool_reads(
             home.as_deref(),
             runtime_dir.as_deref(),
             &accounts,
             &mut readable,
-        )?;
+        );
         if lane.read_only {
             readable.extend([root.clone(), checkout.common.clone()]);
         }
@@ -3551,147 +3621,240 @@ fn readable_paths(
     Ok(paths)
 }
 
-/// The launcher's PATH and the named manager installs share one directory check.
+/// A spelling the launch may need and the real directory it can inspect.
+struct ToolDir {
+    name: PathBuf,
+    real: PathBuf,
+}
+
+impl ToolDir {
+    fn open(name: PathBuf) -> Option<Self> {
+        let real = resolved(&name)?;
+        real.metadata()
+            .ok()?
+            .is_dir()
+            .then_some(Self { name, real })
+    }
+
+    /// Manager interior directories must stand in the installation. A link
+    /// at an install root is fine, but a link at lib or a version cannot
+    /// name another part of the manager (or a folder elsewhere) as its payload.
+    fn subdir(&self, relative: impl AsRef<Path>) -> Option<Self> {
+        let relative = relative.as_ref();
+        let dir = Self::open(self.name.join(relative))?;
+        (dir.real == self.real.join(relative)).then_some(dir)
+    }
+
+    fn entries(&self) -> impl Iterator<Item = std::ffi::OsString> {
+        std::fs::read_dir(&self.real)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+    }
+
+    /// '*' visits one level of the manager's version or tool-name directory.
+    fn prefixes(&self, layout: &str) -> Vec<Self> {
+        let mut dirs = vec![Self {
+            name: self.name.clone(),
+            real: self.real.clone(),
+        }];
+        for part in layout.split('/') {
+            dirs = dirs
+                .iter()
+                .flat_map(|dir| {
+                    if part == "*" {
+                        dir.entries()
+                            .filter(|name| name.to_str().is_some_and(|name| !name.starts_with('.')))
+                            .filter_map(|name| dir.subdir(name))
+                            .collect::<Vec<_>>()
+                    } else {
+                        dir.subdir(part).into_iter().collect()
+                    }
+                })
+                .collect();
+        }
+        dirs
+    }
+}
+
+fn system_program(path: &Path) -> bool {
+    ["/usr", "/opt", "/nix", "/bin", "/sbin"]
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
+// Executable mode alone does not distinguish a program on filesystems
+// that synthesize permissions. Accept native executables and interpreter
+// scripts without loading any file's text as configuration.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read just the format marker of a checked executable candidate before granting it"
+)]
+fn tool_program(path: &Path) -> bool {
+    use std::io::Read as _;
+
+    let mut magic = [0; 4];
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+        && std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut magic))
+            .is_ok()
+        && (magic.starts_with(b"#!") || &magic == b"\x7fELF")
+}
+
+/// PATH names individual programs. Managers add only recognized parts of
+/// their installed payloads, independently of whether the launcher uses them.
 fn tool_reads(
     home: Option<&Path>,
     runtime: Option<&Path>,
     accounts: &[PathBuf],
     readable: &mut Vec<PathBuf>,
-) -> Result<Vec<PathBuf>> {
-    let physical_home = home.and_then(resolved);
-    let runtime = runtime.and_then(resolved);
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let installs = TOOL_MANAGER_DIRS.iter().filter_map(|name| {
-        let path = Path::new(name);
-        if path.is_absolute() {
-            Some(path.to_path_buf())
+) -> Vec<PathBuf> {
+    let Some((home, physical_home)) = home.and_then(|home| resolved(home).map(|real| (home, real)))
+    else {
+        return Vec::new();
+    };
+    let physical_runtime = runtime.and_then(resolved);
+    let permitted = |name: &Path| {
+        name.is_absolute()
+            && name
+                .to_str()
+                .is_some_and(|name| !name.contains(['\r', '\n']))
+            && !name.components().any(|part| part == Component::ParentDir)
+            && (!confine::reserved_local_path(name) || system_program(name))
+            && ![home, &physical_home]
+                .iter()
+                .any(|home| home.starts_with(name))
+            && !runtime
+                .into_iter()
+                .chain(physical_runtime.as_deref())
+                .chain(accounts.iter().map(PathBuf::as_path))
+                .any(|protected| paths_overlap(protected, name))
+    };
+    let checked = |dir: &ToolDir| permitted(&dir.name) && permitted(&dir.real);
+    let mut managers = Vec::new();
+    let mut bins = BTreeMap::new();
+    let mut libraries = BTreeSet::new();
+    let mut inputs = BTreeSet::new();
+    let mut programs = BTreeMap::new();
+    for layout in TOOL_LAYOUTS {
+        let name = if layout.root.starts_with('/') {
+            // Linuxbrew names a non-default prefix through its shellenv.
+            env_dir("HOMEBREW_PREFIX").unwrap_or_else(|| PathBuf::from(layout.root))
         } else {
-            home.map(|home| home.join(path))
-        }
-    });
-    let sign_ins = tool_sign_in_paths(home);
-    let mut skipped = Vec::new();
-    for mut entry in std::env::split_paths(&path).chain(installs) {
-        if !entry.is_absolute() || entry.to_str().is_none() || confine::reserved_local_path(&entry)
-        {
-            continue;
-        }
-        let Some(real) = resolved(&entry) else {
+            home.join(layout.root)
+        };
+        let Some(root) = ToolDir::open(name).filter(&checked) else {
             continue;
         };
-        if real.to_str().is_none()
-            || confine::reserved_local_path(&real)
-            || physical_home
-                .as_ref()
-                .is_some_and(|home| home.starts_with(&real))
-            || runtime
-                .as_ref()
-                .is_some_and(|runtime| paths_overlap(runtime, &real))
-            || accounts.iter().any(|seat| paths_overlap(seat, &real))
-            || !launch_input(&real)?.is_some_and(|metadata| metadata.is_dir())
-        {
-            continue;
-        }
-        if entry
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
-        {
-            entry = real.clone();
-        }
-        if sign_ins.iter().any(|file| file.starts_with(&real)) {
-            if !skipped.contains(&entry) {
-                skipped.push(entry);
+        if layout.root == ".local/share/pnpm" {
+            for program in ["pnpm", "pnpx"] {
+                programs.insert(root.name.join(program), root.real.clone());
             }
-        } else if !readable.contains(&entry) {
-            readable.push(entry);
         }
-    }
-    Ok(skipped)
-}
-
-/// Known credential locations, checked by name without reading the files.
-fn tool_sign_in_paths(home: Option<&Path>) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Some(home) = home {
-        let config = env_dir(CONFIG_HOME_VAR).unwrap_or_else(|| home.join(".config"));
-        let data = env_dir("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"));
-        let state = env_dir("XDG_STATE_HOME").unwrap_or_else(|| home.join(".local/state"));
-        paths.extend([
-            home.join(".netrc"),
-            home.join(".npmrc"),
-            home.join(".gnupg/private-keys-v1.d"),
-            config.join(".npmrc"),
-            home.join(".bunfig.toml"),
-            config.join(".bunfig.toml"),
-            home.join(".local/share/uv/credentials/credentials.toml"),
-            data.join("uv/credentials/credentials.toml"),
-            home.join(".local/state/mise/github-oauth-tokens.toml"),
-            state.join("mise/github-oauth-tokens.toml"),
-        ]);
-        for dir in [
-            Some(home.join(".config/mise")),
-            Some(config.join("mise")),
-            env_dir("MISE_CONFIG_DIR"),
-        ]
-        .into_iter()
-        .flatten()
+        for bin in layout.programs.iter().filter_map(|name| root.subdir(name)) {
+            if checked(&bin) {
+                bins.insert(bin.name, bin.real);
+            }
+        }
+        for prefix in layout
+            .prefixes
+            .iter()
+            .flat_map(|layout| root.prefixes(layout))
         {
-            paths.extend(
-                [
-                    "github_tokens.toml",
-                    "gitlab_tokens.toml",
-                    "forgejo_tokens.toml",
-                ]
-                .map(|file| dir.join(file)),
-            );
+            for bin in ["bin", "sbin", "libexec"]
+                .into_iter()
+                .filter_map(|name| prefix.subdir(name))
+                .filter(&checked)
+            {
+                bins.insert(bin.name, bin.real);
+            }
+            for lib in ["lib", "lib64", "node_modules"]
+                .into_iter()
+                .filter_map(|name| ToolDir::open(prefix.name.join(name)))
+                .filter(&checked)
+            {
+                if lib.real == prefix.real.join(lib.name.file_name().unwrap())
+                    || (lib.name.ends_with("lib64")
+                        && lib.real == prefix.real.join("lib")
+                        && libraries.contains(&lib.real))
+                {
+                    libraries.insert(lib.real);
+                    inputs.insert(lib.name);
+                }
+            }
+            // A virtualenv's interpreter locates its libraries through this
+            // descriptor. The file must stand in the projected prefix itself.
+            let name = prefix.name.join("pyvenv.cfg");
+            let real = prefix.real.join("pyvenv.cfg");
+            if permitted(&name)
+                && permitted(&real)
+                && resolved(&name).as_ref() == Some(&real)
+                && real.metadata().is_ok_and(|meta| meta.is_file())
+            {
+                inputs.insert(name);
+            }
         }
-        for dir in [
-            Some(home.join(".config/pnpm")),
-            Some(config.join("pnpm")),
-            Some(home.join(".local/share/pnpm")),
-            env_dir("PNPM_CONFIG_HOME"),
-        ]
-        .into_iter()
-        .flatten()
+        managers.push(root);
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut skipped = Vec::new();
+    for name in std::env::split_paths(&path)
+        .filter(|path| permitted(path) && !confine::reserved_local_path(path))
+    {
+        let Some(dir) = ToolDir::open(name).filter(&checked) else {
+            continue;
+        };
+        if system_program(&dir.real)
+            && matches!(
+                dir.real.file_name().and_then(|name| name.to_str()),
+                Some("bin" | "sbin")
+            )
         {
-            paths.extend(["auth.ini", ".npmrc"].map(|file| dir.join(file)));
+            // The contents are already in the system view. Keep the alias.
+            inputs.insert(dir.name);
+        } else if bins.values().any(|real| *real == dir.real)
+            || !managers
+                .iter()
+                .any(|root| dir.name.starts_with(&root.name) || dir.real.starts_with(&root.real))
+        {
+            bins.insert(dir.name, dir.real);
+        } else {
+            skipped.push(dir.name);
         }
     }
-    for (var, file) in [
-        ("UV_CREDENTIALS_DIR", "credentials.toml"),
-        ("MISE_STATE_DIR", "github-oauth-tokens.toml"),
-        ("GNUPGHOME", "private-keys-v1.d"),
-    ] {
-        paths.extend(env_dir(var).map(|dir| dir.join(file)));
+    let program_dirs = bins.values().map(PathBuf::as_path).collect::<BTreeSet<_>>();
+    for (name, real) in &bins {
+        let dir = ToolDir {
+            name: name.clone(),
+            real: real.clone(),
+        };
+        for file in dir
+            .entries()
+            .filter(|name| name.to_str().is_some_and(|name| !name.starts_with('.')))
+        {
+            programs.insert(dir.name.join(file), dir.real.clone());
+        }
     }
-    paths.extend(
-        [
-            "NETRC",
-            "NPM_CONFIG_USERCONFIG",
-            "npm_config_userconfig",
-            "PNPM_CONFIG_NPMRC_AUTH_FILE",
-        ]
-        .into_iter()
-        .filter_map(env_dir),
-    );
-    paths.retain(|path| match std::fs::symlink_metadata(path) {
-        Ok(_) => true,
-        Err(error) => !matches!(
-            error.kind(),
-            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-        ),
-    });
-    paths
-        .iter()
-        .filter_map(|path| {
-            let parent = crate::archive::resolve(path.parent()?);
-            Some([
-                parent.join(path.file_name()?),
-                crate::archive::resolve(path),
-            ])
-        })
-        .flatten()
-        .collect()
+    for (name, dir) in programs {
+        let Some(real) = resolved(&name).filter(|real| permitted(&name) && permitted(real)) else {
+            continue;
+        };
+        if (system_program(&real)
+            || real
+                .parent()
+                .is_some_and(|parent| parent == dir || program_dirs.contains(parent))
+            || libraries.iter().any(|lib| real.starts_with(lib)))
+            && tool_program(&real)
+        {
+            inputs.insert(name);
+        }
+    }
+    // Keep the names with links as well as their targets. LocalView binds
+    // the physical input and recreates a link only for the named path.
+    inputs.retain(|path| !readable.contains(path));
+    readable.extend(inputs);
+    skipped
 }
 
 /// The directory holding the one-repository token Fleet's renewer keeps for the

@@ -897,6 +897,65 @@ struct Startup<'a> {
     grants_written: bool,
 }
 
+/// Prepared before opening a tmux window. Publish only after the launch owns its record.
+pub struct TmuxStart<'a> {
+    pub line: String,
+    options: Option<(&'a crate::confine::Wrapper, Vec<u8>)>,
+}
+
+impl TmuxStart<'_> {
+    pub fn publish_inputs(&self) -> Result<()> {
+        let Some((wrapper, words)) = &self.options else {
+            return Ok(());
+        };
+        let grants_error = |error| Error::io("write launch grants", &wrapper.file, error);
+        let mut grants = std::fs::File::create(&wrapper.file).map_err(grants_error)?;
+        writeln!(grants, "{}", wrapper.text).map_err(grants_error)?;
+        let permissions = grants.metadata().map_err(grants_error)?.permissions();
+        let path = wrapper.file.with_added_extension("bwrap-args");
+        let staged = path.with_added_extension(format!("{}.tmp", std::process::id()));
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .map_err(|error| Error::io("create Bubblewrap options", &staged, error))?;
+        let saved = output
+            .write_all(words)
+            .and_then(|()| output.set_permissions(permissions))
+            .and_then(|()| std::fs::rename(&staged, &path));
+        if let Err(error) = saved {
+            let _ = std::fs::remove_file(&staged);
+            return Err(Error::io("save Bubblewrap options", &path, error));
+        }
+        Ok(())
+    }
+}
+
+fn checksum_command() -> Result<String> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let cwd = std::env::current_dir().map_err(|e| Error::io("read working directory", ".", e))?;
+    for (program, options) in [("sha256sum", ""), ("shasum", " -a 256")] {
+        for dir in std::env::split_paths(&path) {
+            let candidate = cwd.join(dir).join(program);
+            if std::fs::metadata(&candidate).is_ok_and(|meta| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    meta.is_file() && meta.permissions().mode() & 0o111 != 0
+                }
+                #[cfg(not(unix))]
+                meta.is_file()
+            }) && let Some(name) = candidate
+                .to_str()
+                .filter(|name| !name.contains(['\r', '\n']))
+            {
+                return Ok(format!("{}{options}", shell_quote(name)));
+            }
+        }
+    }
+    Err(Error::refused("launch-checksum-unavailable", &[]))
+}
+
 impl LaunchCommand {
     /// The launch preparation runs as argv inside the host's first-start
     /// guard. Herdr supplies the local terminal id only after spawning it.
@@ -944,10 +1003,17 @@ impl LaunchCommand {
 
     /// Keep the protected tmux line below terminal input limits by passing
     /// its static Bubblewrap options through a descriptor Bubblewrap closes.
-    pub fn tmux_shell_line(&self) -> Result<String> {
+    pub fn prepare_tmux(&self) -> Result<TmuxStart<'_>> {
+        let Some(Confinement::Confined { wrapper: original }) = &self.confinement else {
+            return Ok(TmuxStart {
+                line: self.shell_line(),
+                options: None,
+            });
+        };
+        let checksum_command = checksum_command()?;
         let mut launch = self.clone();
         let Some(Confinement::Confined { wrapper }) = &mut launch.confinement else {
-            return Ok(self.shell_line());
+            unreachable!("cloned confined launch");
         };
         let start = if wrapper.program == crate::confine::WRAPPER {
             0
@@ -976,27 +1042,9 @@ impl LaunchCommand {
             start..end,
             [Word::Plain("--args".into()), Word::Plain("3".into())],
         );
-        let grants_error = |error| Error::io("write launch grants", &wrapper.file, error);
-        let mut grants = std::fs::File::create(&wrapper.file).map_err(grants_error)?;
-        writeln!(grants, "{}", wrapper.text).map_err(grants_error)?;
-        let permissions = grants.metadata().map_err(grants_error)?.permissions();
         let path = wrapper.file.with_added_extension("bwrap-args");
-        let staged = path.with_added_extension(format!("{}.tmp", std::process::id()));
-        let mut output = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)
-            .map_err(|error| Error::io("create Bubblewrap options", &staged, error))?;
-        let saved = output
-            .write_all(&words)
-            .and_then(|()| output.set_permissions(permissions))
-            .and_then(|()| std::fs::rename(&staged, &path));
-        if let Err(error) = saved {
-            let _ = std::fs::remove_file(&staged);
-            return Err(Error::io("save Bubblewrap options", &path, error));
-        }
         let mut checksum = String::with_capacity(64);
-        for byte in Sha256::digest(words) {
+        for byte in Sha256::digest(&words) {
             write!(checksum, "{byte:02x}").expect("writing to a string does not fail");
         }
         // Hash the descriptor that Bubblewrap will read, even if the pathname changes.
@@ -1004,11 +1052,14 @@ impl LaunchCommand {
             grants_written: true,
             ..Startup::default()
         };
-        Ok(format!(
-            "{{ if [ \"$(/usr/bin/sha256sum </proc/self/fd/3)\" = '{checksum}  -' ]; then {}; else echo 'agent-runtime: bwrap-options-invalid' >&2; false; fi; }} 3<{}",
-            launch.shell_line_for(None, Some(startup)),
-            shell_quote(&path.display().to_string()),
-        ))
+        Ok(TmuxStart {
+            line: format!(
+                "{{ if [ \"$({checksum_command} </proc/self/fd/3)\" = '{checksum}  -' ]; then {}; else echo 'agent-runtime: bwrap-options-invalid' >&2; false; fi; }} 3<{}",
+                launch.shell_line_for(None, Some(startup)),
+                shell_quote(&path.display().to_string()),
+            ),
+            options: Some((original, words)),
+        })
     }
 
     pub(crate) fn receipt_shell_line(&self, token_unread: &str) -> String {

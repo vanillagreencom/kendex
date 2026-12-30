@@ -20149,7 +20149,7 @@ fn a_read_only_vgs_worker_can_check_its_repository_and_named_tool_paths() {
     let account_child = account.join("bin");
     let outside = world.dir.path().join("outside-path");
     let external_bin = world.dir.path().join("external-path-bin");
-    let manager_bin = home.join(".nvm/bin");
+    let manager_bin = home.join(".nvm/versions/node/v22.0.0/bin");
     let signed_manager = home.join(".local/share/uv");
     for dir in [
         &path_bin,
@@ -20163,6 +20163,8 @@ fn a_read_only_vgs_worker_can_check_its_repository_and_named_tool_paths() {
     }
     let alias = home.join("account-path-link");
     std::os::unix::fs::symlink(&account_child, &alias).unwrap();
+    let system_alias = home.join("system-path-link");
+    std::os::unix::fs::symlink("/usr/bin", &system_alias).unwrap();
     for dir in [&account_parent, &account, &account_child, &outside] {
         std::fs::write(dir.join("path-denial"), "planted control").unwrap();
     }
@@ -20197,7 +20199,8 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabili
     )
     .unwrap();
     std::fs::write(signed_manager.join("unavailable"), "planted manager data").unwrap();
-    std::fs::write(path_bin.join("asset"), "PATH data").unwrap();
+    write_executable(&path_bin.join("asset"), "PATH data");
+    assert_eq!(std::fs::read(path_bin.join("asset")).unwrap(), b"PATH data");
     let path = tool_path(&[
         world.runner.tools.as_deref().unwrap(),
         &path_bin,
@@ -20210,6 +20213,8 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabili
         &signed_manager,
         &home.join("missing-path-dir"),
     ]);
+    // Keep the test server's tmux ahead of a possibly differently versioned system tmux.
+    let path = format!("{path}:{}", system_alias.display());
     let set_path = tmux(
         &world.server.socket,
         &[
@@ -20322,10 +20327,11 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabili
             test "$(printf '%s\n' '{{"hook_event_name":"SessionStart"}}' | fixture-hook)" = hook-ran &&
             printf '%s\n' '{{"jsonrpc":"2.0","id":1,"method":"initialize"}}' | fixture-tool-server | jq -e '.result.serverInfo.name == "fixture"' >/dev/null &&
             test "$(fixture-external-tool)" = external-tool &&
-            test "$("$HOME/.nvm/bin/fixture-managed-tool")" = managed-tool &&
-            test "$(cat "$HOME/path-bin/asset")" = 'PATH data' &&
+            test "$("$HOME/.nvm/versions/node/v22.0.0/bin/fixture-managed-tool")" = managed-tool &&
+            "$HOME/system-path-link/true" &&
+            test ! -e "$HOME/path-bin/asset" &&
             ! touch "$HOME/path-bin/cannot-write" 2>/dev/null &&
-            ! touch "$HOME/.nvm/bin/cannot-write" 2>/dev/null &&
+            ! touch "$HOME/.nvm/versions/node/v22.0.0/bin/cannot-write" 2>/dev/null &&
             test ! -e "$HOME/private-top-level" &&
             test ! -e "$HOME/accounts/path-denial" &&
             test ! -e "$HOME/accounts/10claude/path-denial" &&
@@ -20369,6 +20375,185 @@ echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabili
         json!([signed_manager])
     );
     assert!(vgs_cache.join("lane-write").is_file());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn tool_manager_programs_run_without_their_private_configuration() {
+    use std::fmt::Write as _;
+
+    let mut world = Confined::new();
+    let home = world.dir.path().join("tools-home");
+    world.plant_private_inputs(&home);
+    let wt = world.linked_worktree("tool-manager-grants");
+    let brew = home.join("linuxbrew");
+    world
+        .runner
+        .env
+        .push(("HOMEBREW_PREFIX".into(), brew.display().to_string()));
+    let mut paths = vec![world.runner.tools.as_deref().unwrap().to_path_buf()];
+    let mut probe = String::new();
+    let rows = [
+        (
+            "mise-data",
+            ".local/share/mise",
+            ".local/share/mise/installs/node/22",
+            ".local/share/mise/installs/node/22/etc/npmrc",
+        ),
+        (
+            "mise-config",
+            ".config/mise",
+            ".local/share/mise/installs/node/22",
+            ".config/mise/github_tokens.toml",
+        ),
+        (
+            "nvm",
+            ".nvm/versions/node/v22.0.0",
+            ".nvm/versions/node/v22.0.0",
+            ".nvm/versions/node/v22.0.0/etc/npmrc",
+        ),
+        (
+            "asdf",
+            ".asdf",
+            ".asdf/installs/nodejs/22.0.0",
+            ".asdf/installs/nodejs/22.0.0/etc/npmrc",
+        ),
+        (
+            "pyenv",
+            ".config/pip",
+            ".pyenv/versions/3.12.7",
+            ".config/pip/pip.conf",
+        ),
+        (
+            "volta",
+            ".volta",
+            ".volta/tools/image/node/22.0.0",
+            ".volta/tools/image/node/22.0.0/etc/npmrc",
+        ),
+        ("bun", ".bun", ".bun", ".bunfig.toml"),
+        ("deno", ".deno", ".deno", ".npmrc"),
+        (
+            "pnpm",
+            ".local/share/pnpm",
+            ".local/share/pnpm/.tools/pnpm/10.0.0",
+            ".local/share/pnpm/auth.ini",
+        ),
+        (
+            "pipx",
+            ".local/share/pipx",
+            ".local/share/pipx/venvs/fixture",
+            ".local/share/pipx/venvs/fixture/pip.conf",
+        ),
+        (
+            "uv",
+            ".local/share/uv",
+            ".local/share/uv/tools/fixture",
+            ".local/share/uv/credentials/credentials.toml",
+        ),
+        (
+            "linuxbrew",
+            "linuxbrew",
+            "linuxbrew/Cellar/node/22.0.0",
+            "linuxbrew/etc/npmrc",
+        ),
+    ];
+    for (name, mixed_path, prefix, sign_in) in rows {
+        let prefix = home.join(prefix);
+        let bin = prefix.join("bin");
+        let program = bin.join(format!("fixture-{name}"));
+        let mixed_path = home.join(mixed_path);
+        let sign_in = home.join(sign_in);
+        for dir in [&bin, &mixed_path, sign_in.parent().unwrap()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&sign_in, "planted sign-in").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&sign_in).unwrap(),
+            "planted sign-in"
+        );
+        let library = prefix.join("lib/fixture-runtime");
+        let mut script = "#!/bin/sh\n".to_owned();
+        if !matches!(name, "bun" | "deno") {
+            std::fs::create_dir_all(library.parent().unwrap()).unwrap();
+            std::fs::write(&library, "runtime-library").unwrap();
+            writeln!(
+                script,
+                "test \"$(cat '{}')\" = runtime-library || exit 1",
+                library.display()
+            )
+            .unwrap();
+        }
+        if matches!(name, "pipx" | "uv") {
+            let descriptor = prefix.join("pyvenv.cfg");
+            std::fs::write(&descriptor, "include-system-site-packages = false\n").unwrap();
+            writeln!(script, "test -r '{}' || exit 1", descriptor.display()).unwrap();
+        }
+        writeln!(script, "echo ran-{name}").unwrap();
+        let run = match name {
+            "nvm" => {
+                let target = prefix.join("lib/node_modules/npm/bin/fixture-npm");
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                write_executable(&target, script);
+                std::os::unix::fs::symlink("../lib/node_modules/npm/bin/fixture-npm", &program)
+                    .unwrap();
+                program
+            }
+            "pnpm" => {
+                write_executable(&program, script);
+                let alias = mixed_path.join("pnpm");
+                std::os::unix::fs::symlink(&program, &alias).unwrap();
+                alias
+            }
+            "linuxbrew" => {
+                write_executable(&program, script);
+                let bin = brew.join("bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                let alias = bin.join("fixture-linuxbrew");
+                std::os::unix::fs::symlink(&program, &alias).unwrap();
+                alias
+            }
+            _ => {
+                write_executable(&program, script);
+                program
+            }
+        };
+        paths.push(mixed_path);
+        writeln!(
+            probe,
+            "if cat -- '{}' >/dev/null; then echo 'sign-in={name}:read'; else echo 'sign-in={name}:denied'; fi\n'{}'",
+            sign_in.display(),
+            run.display(),
+        )
+        .unwrap();
+    }
+    let path = tool_path(&paths.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+    let out = tmux(
+        &world.server.socket,
+        &[
+            "set-environment",
+            "-t",
+            &world.server.session,
+            "PATH",
+            &path,
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    world.runner.env.push(("PATH".into(), path));
+    world.probe_env("PROBE_RUN", &probe);
+    world.launch(&launch_request("KEN-6728", &wt));
+    let observed = world.probe_in(&wt, "KEN-6728", 1);
+    for (name, _, _, _) in rows {
+        assert!(
+            observed
+                .lines()
+                .any(|line| line == format!("sign-in={name}:denied")),
+            "{name}: {observed}"
+        );
+        assert!(
+            observed.lines().any(|line| line == format!("ran-{name}")),
+            "{name}: {observed}"
+        );
+    }
 }
 
 /// Exercise the real transition from the previous launch runtime. Both

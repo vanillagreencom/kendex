@@ -3415,7 +3415,8 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     ],
                 ));
             }
-            fields.command_line = command.tmux_shell_line()?;
+            let start = command.prepare_tmux()?;
+            fields.command_line.clone_from(&start.line);
             let pane = match host::new_window(&server, &session, &window_name, &fields.intent.cwd) {
                 Ok(pane) => pane,
                 // A `new-window` that failed after its window opened named
@@ -3492,18 +3493,22 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     ),
                 });
             }
-            let loaded = match host::load_line(&pane, &rec.fields.command_line) {
+            let input = start.publish_inputs().map_err(|error| error.to_string());
+            let loaded = match input.and_then(|()| {
+                host::load_line(&pane, &rec.fields.command_line)
+                    .map_err(|error| error.key().to_owned())
+            }) {
                 Ok(loaded) => loaded,
-                Err(e) => {
+                Err(cause) => {
                     let record = record_path.display().to_string();
                     return Err(match host::kill_window(&pane) {
                         Close::Closed | Close::AlreadyGone => {
                             let _ = std::fs::remove_file(&record_path);
-                            Error::refused("launch-line-unsent", &[("cause", e.key())])
+                            Error::refused("launch-line-unsent", &[("cause", &cause)])
                         }
                         Close::Unreadable { .. } => Error::refused(
                             "launch-line-unsent",
-                            &[("cause", e.key()), ("record", &record)],
+                            &[("cause", &cause), ("record", &record)],
                         ),
                     });
                 }
