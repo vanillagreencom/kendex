@@ -1092,6 +1092,100 @@ HOLD="$TMP_ROOT/hold"
 building_line() { printf 'agent-runtime-setup: runtime-building key=%s log=%s/build/agent-runtime/%s.log' "$KEY" "$1" "$KEY"; }
 unbuilt_line() { printf 'agent-runtime-setup: runtime-unbuilt cause=%s key=%s log=%s/build/agent-runtime/%s.log' "$2" "$KEY" "$1" "$KEY"; }
 
+# Bash prints its own job-control lines while it starts a job: on macOS a
+# forked child whose setpgid is refused, anywhere a fork that fails. These
+# rows plant both in each place that starts a build under `set -m`. The plant
+# is a DEBUG trap, since a `set` function would take `set --` from its caller.
+JOB_NOTE="$TMP_ROOT/job-note.bash"
+cat >"$JOB_NOTE" <<'PLANT'
+set -T
+trap 'case "$BASH_COMMAND" in
+  "set -m" | "set +m") echo "child setpgid (1 to 1): Operation not permitted" >&2 ;;
+esac' DEBUG
+PLANT
+# Bash 5 retries a refused fork for fifteen seconds, so these two callers run
+# beside the rows below and are read after them.
+FORK_DENIED="$TMP_ROOT/fork-denied.bash"
+cat >"$FORK_DENIED" <<'PLANT'
+set -T
+trap 'case "$BASH_COMMAND" in "set -m") trap - DEBUG; ulimit -Su 1 ;; esac' DEBUG
+PLANT
+fork_denied_start() {
+  BASH_ENV="$FORK_DENIED" AGENT_RUNTIME_CACHE="$TMP_ROOT/cache-fork-setup" \
+    "$SETUP" --detach >"$TMP_ROOT/fork-setup.out" 2>"$TMP_ROOT/fork-setup.err" &
+  FORK_SETUP_PID=$!
+  BASH_ENV="$FORK_DENIED" AGENT_RUNTIME_CACHE="$TMP_ROOT/cache-fork-wrapper" \
+    "$WRAPPER" version >"$TMP_ROOT/fork-wrapper.out" 2>"$TMP_ROOT/fork-wrapper.err" &
+  FORK_WRAPPER_PID=$!
+}
+fork_denied_told() {
+  local log="$TMP_ROOT/cache-fork-setup/build/agent-runtime/$KEY.log" status=0
+  # Setup's cleanup forks too, so the shell can end with its own status.
+  if wait "$FORK_SETUP_PID"; then fail 'job start: setup whose build cannot fork fails'; fi
+  assert_eq "$(cat "$TMP_ROOT/fork-setup.out")|$(sed -n 1p "$TMP_ROOT/fork-setup.err")" \
+    "|agent-runtime-setup: build-start-failed key=$KEY operation=fork log=$log" \
+    'job start: setup whose build cannot fork tells its caller first' "$TMP_ROOT/fork-setup.err"
+  assert_contains "$(cat "$log")" 'fork: ' "job start: the named log holds the shell's own words"
+  wait "$FORK_WRAPPER_PID" || status=$?
+  assert_eq "$status|$(cat "$TMP_ROOT/fork-wrapper.out")|$(cat "$TMP_ROOT/fork-wrapper.err")" \
+    "69||$(printf '%s\n' "agent-runtime: setup-building key=$KEY run=$SETUP" \
+      "agent-runtime: setup-start-failed key=$KEY operation=fork run=$SETUP")" \
+    'job start: a wrapper whose build cannot fork tells its caller last and exits 69'
+}
+job_start() {
+  local cache="$TMP_ROOT/cache-job-setup" hold="$TMP_ROOT/job-hold" tools="$TMP_ROOT/no-gh-bin"
+  local pid group caller status=0
+  : >"$hold"
+  RC=0
+  # The substitution ends once no process holds either of its caller's streams.
+  OUT="$(BASH_ENV="$JOB_NOTE" FAKE_CARGO_HOLD="$hold" AGENT_RUNTIME_CACHE="$cache" "$SETUP" --detach 2>&1)" || RC=$?
+  assert_eq "$RC|$OUT" "0|$(building_line "$cache")" "job start: setup keeps the shell's job-control lines from its caller"
+  until_there "$hold.pid" || fail 'job start: the detached build reached cargo'
+  read -r pid group <"$hold.pid"
+  if kill -0 "$pid" 2>/dev/null; then
+    pass "job start: the detached build holds neither of its caller's output streams"
+  else
+    fail "job start: the detached build holds neither of its caller's output streams"
+  fi
+  kill -HUP -- "-$group" || fail 'job start: the detached build takes the hangup'
+  rm -- "${hold:?}"
+  until_gone "$cache/build/agent-runtime/$KEY.lock" || fail 'job start: the hung-up build released its claim'
+  if [ -x "$cache/bin/agent-runtime-$KEY" ]; then
+    pass 'job start: a detached build ignores a hangup'
+  else
+    fail 'job start: a detached build ignores a hangup'
+  fi
+
+  # No published build can stand in for the held one.
+  mkdir -- "$tools"
+  printf '#!/bin/sh\nexit 1\n' >"$tools/gh"
+  chmod -- 755 "$tools/gh"
+  rm -- "${hold:?}.pid"
+  : >"$hold"
+  PATH="$tools:$PATH" BASH_ENV="$JOB_NOTE" FAKE_CARGO_HOLD="$hold" AGENT_RUNTIME_CACHE="$TMP_ROOT/cache-job-wrapper" \
+    "$WRAPPER" version >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" &
+  caller=$!
+  until_there "$hold.pid" || fail "job start: the wrapper's build reached cargo"
+  read -r pid group <"$hold.pid"
+  kill -HUP -- "-$group" || fail "job start: the wrapper's build takes the hangup"
+  rm -- "${hold:?}"
+  wait "$caller" || status=$?
+  assert_eq "$status|$(cat "$TMP_ROOT/out")" '0|fake-binary argv=version' \
+    "job start: the wrapper's build ignores a hangup and the wrapper answers" "$TMP_ROOT/err"
+  assert_not_contains "$(cat "$TMP_ROOT/err")" 'child setpgid' \
+    "job start: the wrapper keeps the shell's job-control lines from its caller"
+}
+if [ "$(id -u)" -ne 0 ]; then
+  fork_denied_start
+else
+  echo 'note: running as root, so no process limit binds; the refused-fork rows did not run'
+fi
+job_start
+if [ "${1:-}" = job-start ]; then
+  [ -z "${FORK_SETUP_PID:-}" ] || fork_denied_told
+  exit "$((FAIL != 0))"
+fi
+
 # One build per key: the caller holding a mailbox is held while the build it
 # started runs, returns while it runs (a harness reads its hook's output to
 # its end), and a second caller starts nothing. The build is outside the
@@ -1323,6 +1417,8 @@ run "$TMP_ROOT/cache-usage" "$SETUP" --hold "$MAIL"
 assert_eq "$RC|$ERR" '1|agent-runtime-setup: usage argument=--hold|--cap wanted=--detach' '--hold without --detach is refused'
 run "$TMP_ROOT/cache-usage" "$SETUP" --detach --cap 0
 assert_eq "$RC|$ERR" '1|agent-runtime-setup: usage argument=--cap wanted=SECONDS got=0' 'a cap of zero is refused'
+
+[ -z "${FORK_SETUP_PID:-}" ] || fork_denied_told
 
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
