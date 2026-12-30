@@ -24,7 +24,9 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 # SKILL.md beside it: declared, none (no file),
 # no-heading, no-json (the heading with no JSON block), empty-json (an empty
 # block), unclosed-json (a block with no closing fence), json-in-next-section
-# (the only JSON block sits under a later heading) or invalid-json.
+# (the only JSON block sits under a later heading), invalid-json (unreadable
+# categories beside a readable default), defaults-only (`priority_defaults` with
+# no categories) or neither-key (an empty object).
 make_project() {
   local project="$1" kind="$2" root="${3:-.agents/skills}" taxonomy
   mkdir -p "$project/$root/project-management"
@@ -66,8 +68,17 @@ make_project() {
     ;;
   invalid-json)
     printf '%s\n' '<!-- kendex:project-instructions:start -->' '### Project taxonomy' '```json' \
-      '{"categories": {"surface": {"labels": ["skills", 7]}}}' '```' \
+      '{"categories": {"surface": {"labels": ["skills", 7]}}, "priority_defaults": {"skills": 2}}' '```' \
       '<!-- kendex:project-instructions:end -->' >"$taxonomy"
+    ;;
+  defaults-only)
+    printf '%s\n' '<!-- kendex:project-instructions:start -->' '### Project taxonomy' '```json' \
+      '{"priority_defaults": {"ci-infra": 1, "macos": 1}}' '```' \
+      '<!-- kendex:project-instructions:end -->' >"$taxonomy"
+    ;;
+  neither-key)
+    printf '%s\n' '<!-- kendex:project-instructions:start -->' '### Project taxonomy' '```json' \
+      '{}' '```' '<!-- kendex:project-instructions:end -->' >"$taxonomy"
     ;;
   *) assert_stop "make_project: unknown kind $kind" ;;
   esac
@@ -118,8 +129,9 @@ assert "taxonomy without a default leaves priority absent" jq -se '
   [.[] | select(.query | contains("issueCreate")) | .variables.input]
   | length == 1 and all(.[]; has("priority") | not)' "$TMP_ROOT/create-declared.jsonl"
 
-# No taxonomy keeps today's create, undeclared label and all; a declared one
-# the CLI cannot read refuses, since enforcing nothing would pass every label.
+# No taxonomy, or one with no categories, keeps today's create, undeclared label
+# and all; a declared one the CLI cannot read refuses, since enforcing nothing
+# would pass every label.
 while IFS='|' read -r kind want; do
   make_project "$TMP_ROOT/$kind" "$kind"
   install_label_team_fixture "$TMP_ROOT/$kind"
@@ -142,6 +154,8 @@ empty-json|refused
 unclosed-json|refused
 json-in-next-section|refused
 invalid-json|refused
+defaults-only|accepted
+neither-key|refused
 ROWS
 
 # A create with no labels is no label write: an unreadable taxonomy leaves it.
@@ -211,14 +225,17 @@ case "$query" in
 esac
 SH
 chmod +x "$PRIORITY_PROJECT/bin/curl"
+cp -- "$PRIORITY_PROJECT/bin/curl" "$PRIORITY_PROJECT/bin/curl-recorded" "$TMP_ROOT/defaults-only/bin/"
 
 printf '%s\n' 'Priority exception: Keep it low until tests can reproduce it; Revisit: a failing trace arrives' >"$TMP_ROOT/exception"
 printf '%s\n' 'Priority exception:  ; Revisit: evidence arrives' >"$TMP_ROOT/no-reason"
 printf '%s\n' 'Priority exception: Owner asks for a pause; Revisit:  ' >"$TMP_ROOT/no-condition"
 
-while IFS='|' read -r name expected label given arguments; do
+# A row's last field names its project, PRIORITY_PROJECT when absent. The
+# defaults-only rows also apply `baseline`, which no declaration names.
+while IFS='|' read -r name expected label given arguments project; do
   read -ra priority_args <<<"$arguments"
-  run_status rc run_label_team_request "$PRIORITY_PROJECT" "$name" "" "$AGENTS" FIXTURE_DIR="$PRIORITY_FIXTURES" "${priority_args[@]}"
+  run_status rc run_label_team_request "${project:-$PRIORITY_PROJECT}" "$name" "" "$AGENTS" FIXTURE_DIR="$PRIORITY_FIXTURES" "${priority_args[@]}"
   assert_eq "$name: write accepted" "$rc" 0
   assert "$name: mutation sends the intended priority" jq -se --argjson expected "$expected" '
     [.[] | select(.query | test("issue(Create|Update)\\(")) | .variables.input.priority] == $expected' "$TMP_ROOT/$name.jsonl"
@@ -241,6 +258,10 @@ priority-replaced-body|[2]|skills|4|update KEN-2414 --description-file $TMP_ROOT
 priority-bulk|[2,4]|skills|4|bulk-update KEN-2413 KEN-2414 --priority 4
 priority-triage-unassigned|[1]|ci-infra|0|update KEN-3000 --state Backlog --labels ci-infra,agent:runtime --format=safe
 priority-triage-ranked-low|[1]|ci-infra|3|update KEN-3000 --state Backlog --labels ci-infra,agent:runtime --priority 3 --format=safe
+defaults-only-create|[1]|ci-infra|0|create --title T --labels ci-infra,baseline,agent:runtime|$TMP_ROOT/defaults-only
+defaults-only-skipped-label|[null]|||create --title T --labels baseline,macos,agent:runtime|$TMP_ROOT/defaults-only
+defaults-only-update|[1]|ci-infra|4|update KEN-2413 --labels ci-infra,baseline|$TMP_ROOT/defaults-only
+defaults-only-bulk|[1,null]|ci-infra|4|bulk-update KEN-2413 KEN-2414 --labels ci-infra,baseline|$TMP_ROOT/defaults-only
 ROWS
 
 for name in priority-triage-unassigned priority-triage-ranked-low; do
@@ -467,11 +488,16 @@ assert_ne "audit-pages: refused" "$rc" 0
 assert_file_contains "audit-pages: a page with no pageInfo fails the audit" \
   "$TMP_ROOT/audit-pages.err" "linear-pages: incomplete=issues"
 
-run_status rc run_labels audit-absent "" "$NO_TAXONOMY" "$NO_TAXONOMY/.agents/skills/linear" audit
-assert_ne "audit-absent: refused" "$rc" 0
-assert_file_contains "audit-absent: no taxonomy has nothing to audit against" \
-  "$TMP_ROOT/audit-absent.err" "linear-labels: taxonomy-absent taxonomy=$NO_TAXONOMY/.agents/skills/project-management/SKILL.md"
-assert_not "audit-absent: no issue is read" grep -q AuditIssues "$TMP_ROOT/audit-absent.jsonl"
+while IFS='|' read -r name project; do
+  run_status rc run_labels "$name" "" "$project" "$project/.agents/skills/linear" audit
+  assert_ne "$name: refused" "$rc" 0
+  assert_file_contains "$name: no declared categories leave nothing to audit against" \
+    "$TMP_ROOT/$name.err" "linear-labels: taxonomy-absent taxonomy=$project/.agents/skills/project-management/SKILL.md"
+  assert_not "$name: no issue is read" grep -q AuditIssues "$TMP_ROOT/$name.jsonl"
+done <<ROWS
+audit-absent|$NO_TAXONOMY
+audit-defaults-only|$TMP_ROOT/defaults-only
+ROWS
 
 # `labels declared` splits by the declared set the refusals above read.
 run_status rc run_labels declared "" "$LABELS_PROJECT" "$LABELS_PROJECT/.agents/skills/linear" declared "skills,legacy, bug,agent:runtime,harness"

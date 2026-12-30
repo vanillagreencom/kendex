@@ -75,13 +75,21 @@ The block:
 }
 ```
 
+A repository that states only which labels are urgent declares the smallest block, `priority_defaults` alone:
+
+```json
+{"priority_defaults": {"ci-infra": 1}}
+```
+
+- `priority_defaults` maps label names to priorities: [filing.md § Label priority](filing.md#label-priority). It can stand beside `categories` or alone.
+- A block with `priority_defaults` and no `categories` declares no taxonomy. The linear CLI applies its priority defaults and refuses no label as undeclared. `labels audit` reports `taxonomy-absent`.
 - Category matching order: explicit `labels[]`, then `match.prefix`, then `match.parent` from live inventory, then a project-documented matcher.
 - A label matching two categories must be disambiguated by the taxonomy before mutation.
 - The declared names are every category's `labels[]` names and its `match.parent` group name, plus each name in `LINEAR_AGENT_LABELS`. A `match.prefix` declares none.
 - The group name declares none of its children, so a `match.parent` category lists in `labels[]` the child labels issues carry.
 - Under a declared taxonomy the linear CLI refuses, before any write, a label it does not declare, on the commands `linear.sh issues --help` § Label taxonomy names.
 - The taxonomy check does not refuse an undeclared label the issue already carries. `labels audit` lists such labels.
-- A `### Project taxonomy` heading with no readable JSON block, an empty one included, refuses every label write. So do two renders whose taxonomy sections differ.
+- A `### Project taxonomy` heading with no readable JSON block, an empty one included, refuses every label write. So do a block with neither `categories` nor `priority_defaults`, and two renders whose taxonomy sections differ.
 - With no heading the CLI enforces nothing.
 
 A taxonomy still in an earlier form (TOML, JSON or prose in `[skill-instructions]`, or a linked project doc or reference file) under no `### Project taxonomy` heading:

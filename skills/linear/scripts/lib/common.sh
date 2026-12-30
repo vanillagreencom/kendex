@@ -1860,6 +1860,8 @@ resolve_label_id() {
 # block, so two that differ refuse. Its declared names are every category's
 # `labels[]` and `match.parent`, plus each LINEAR_AGENT_LABELS name. With no
 # such heading the repository declares no taxonomy, and no rule below applies.
+# A block with `priority_defaults` and no `categories` declares no taxonomy
+# either: only its priority defaults apply.
 # LINEAR_TAXONOMY_FILE is the render a message names: the first found, or the
 # shared one when none is.
 
@@ -1940,7 +1942,7 @@ linear_label_message() {
     absent)
         printf 'linear-labels: taxonomy-absent taxonomy=%s\n' "$value"
         jq -cn --arg file "$value" \
-            '{error: ("No label taxonomy is declared (no ### Project taxonomy section in " + $file + "), so there is nothing to audit labels against.")}'
+            '{error: ("No label categories are declared (no ### Project taxonomy block with categories in " + $file + "), so there is nothing to audit labels against.")}'
         ;;
     workspace-duplicate)
         printf 'linear-labels: workspace-duplicate name=%s\n' "$value"
@@ -2003,15 +2005,18 @@ linear_declared_block() {
 # Print the declared label names as a JSON array, or nothing when the
 # repository declares no taxonomy. A declared taxonomy this cannot read
 # refuses: enforcing nothing then would pass every label it exists to stop.
+# `jq -e` refuses a filter with no output, so "declares none" is the empty
+# string, which -r prints as a blank line the caller's `$(...)` drops.
 linear_declared_labels() {
-    linear_declared_block "### Project taxonomy" linear_label_message --arg agents "${LINEAR_AGENT_LABELS:-}" '
+    linear_declared_block "### Project taxonomy" linear_label_message -r --arg agents "${LINEAR_AGENT_LABELS:-}" '
+        if type == "object" and (has("categories") | not) and (.priority_defaults | type == "object") then "" else
         select(type == "object" and (.categories | type == "object")
             and all(.categories[]; type == "object"
                 and ((.labels // []) | type == "array" and all(type == "string"))
                 and ((.match.parent // "") | type == "string")))
         | [.categories[] | (.labels // [])[], (.match.parent // empty)]
             + [$agents | splits("[, ]+") | select(length > 0)]
-        | unique'
+        | unique end'
 }
 
 # Print the priority field to send (empty leaves it alone). Triage uses the
