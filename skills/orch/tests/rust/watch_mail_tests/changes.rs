@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use agent_runtime::clock::Clock;
@@ -11,6 +11,7 @@ use super::{
 };
 
 const B: &str = "KEN-2";
+const FOREIGN: &str = "FLT-1";
 const CAPS: &str = "kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=verb";
 
 #[derive(Debug, Clone, Copy)]
@@ -28,6 +29,9 @@ enum Sequence {
     LostConnection,
     AfterCleanCut,
     IdleDuringQuietMail,
+    NamedAgain,
+    ForeignName,
+    NamedWorkersOnly,
 }
 
 impl Sequence {
@@ -46,6 +50,9 @@ impl Sequence {
             Self::LostConnection => "lost connection",
             Self::AfterCleanCut => "mail after a clean cut",
             Self::IdleDuringQuietMail => "a worker becomes idle while mail stays unread",
+            Self::NamedAgain => "a tmux worker named again at the same position",
+            Self::ForeignName => "a foreign repository's worker",
+            Self::NamedWorkersOnly => "only workers without counted heartbeats",
         }
     }
 }
@@ -153,6 +160,10 @@ impl Comparison {
             .lines()
             .filter(|verb| *verb == "read-many")
             .count()
+    }
+
+    fn snapshot_files(&self) -> String {
+        fs::read_to_string(self.world.root.join("provider.files")).unwrap_or_default()
     }
 
     fn turn(&mut self, baseline: &Baseline) -> Produced {
@@ -310,6 +321,30 @@ fn run(sequence: Sequence, advertise: bool) -> (Vec<Observation>, Vec<usize>) {
         world.clock.pass(secs(19));
         world.report("a:1", true, &[]);
         match (sequence, pass) {
+            (Sequence::NamedAgain | Sequence::ForeignName | Sequence::NamedWorkersOnly, 1) => {
+                world.notice(ITEM, "hello");
+                let items: &[&str] = match sequence {
+                    Sequence::NamedWorkersOnly => &[ITEM, B],
+                    Sequence::ForeignName => &[ITEM, FOREIGN],
+                    _ => &[ITEM],
+                };
+                world.report("a:1", true, items);
+            }
+            (Sequence::NamedAgain, 2 | 3) => {
+                if pass == 2 {
+                    world.notice(ITEM, "second");
+                }
+                world.report("a:1", true, &[ITEM]);
+            }
+            (Sequence::ForeignName, 2 | 3) => world.report("a:2", true, &[FOREIGN]),
+            (Sequence::NamedWorkersOnly, 2 | 3) => {
+                if pass == 2 {
+                    world.notice(B, "other");
+                }
+                // With no counted heartbeat the freshly emitted report
+                // uses its answer time, even when its position is unchanged.
+                world.report("a:1", true, &[ITEM, B]);
+            }
             (Sequence::Dropped, 1) => {
                 world.notice(ITEM, "hello");
                 world.provider["report"] = json!("dropped");
@@ -398,9 +433,43 @@ fn run(sequence: Sequence, advertise: bool) -> (Vec<Observation>, Vec<usize>) {
         }
         let before = matches!(sequence, Sequence::TwoWorkers) && pass == 1;
         let crash = matches!(sequence, Sequence::RestartBeforeRecord) && pass == 1;
+        let expected_reads: Option<&[&str]> = match (sequence, pass) {
+            (Sequence::NamedAgain, _) | (Sequence::ForeignName, 1) => Some(&[ITEM]),
+            (Sequence::ForeignName, _) => Some(&[]),
+            (Sequence::NamedWorkersOnly, _) => Some(&[ITEM, B]),
+            _ => None,
+        };
+        let expected_reads = expected_reads.filter(|_| advertise);
+        let before_files = expected_reads.map(|_| world.snapshot_files().len());
         world.prefetch();
         observed.push(world.pass(before, crash));
         snapshots.push(world.snapshot_calls());
+        if let Some((expected, offset)) = expected_reads.zip(before_files) {
+            let requests = world.snapshot_files();
+            assert_eq!(
+                requests[offset..].lines().collect::<BTreeSet<_>>(),
+                expected.iter().copied().collect::<BTreeSet<_>>(),
+                "{} at pass {pass}",
+                sequence.name(),
+            );
+            let baseline = world.world.baseline();
+            let host = world.world.root.join("provider");
+            let source: Value =
+                serde_json::from_str(baseline.get("mail-source", host.to_str().unwrap()).unwrap())
+                    .unwrap();
+            assert_eq!(
+                source["fallback"],
+                json!(false),
+                "{} at pass {pass}",
+                sequence.name()
+            );
+            assert_eq!(
+                source["as_of"],
+                world.provider["report"]["as_of"],
+                "{} at pass {pass}",
+                sequence.name()
+            );
+        }
         if matches!(sequence, Sequence::AfterCleanCut) && pass == 1 {
             world.notice(ITEM, "hello");
         }
@@ -429,6 +498,9 @@ fn a_change_report_preserves_the_mail_and_wake_decisions_at_the_same_cut() {
         Sequence::LostConnection,
         Sequence::AfterCleanCut,
         Sequence::IdleDuringQuietMail,
+        Sequence::NamedAgain,
+        Sequence::ForeignName,
+        Sequence::NamedWorkersOnly,
     ] {
         let (full, _) = run(sequence, false);
         let (reports, snapshots) = run(sequence, true);
