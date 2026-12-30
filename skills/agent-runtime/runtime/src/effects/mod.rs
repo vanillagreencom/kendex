@@ -729,8 +729,9 @@ impl<'a> Operation<'a> {
         &self,
         command: &crate::launch::LaunchCommand,
         program: &Path,
-    ) -> Result<()> {
-        crate::launch::check_confined_program(command, program)
+        pane_path: Option<&str>,
+    ) -> Result<Option<PathBuf>> {
+        crate::launch::check_confined_program(command, program, pane_path)
     }
 
     /// The PATH available to an interpreter using `/usr/bin/env` in this session.

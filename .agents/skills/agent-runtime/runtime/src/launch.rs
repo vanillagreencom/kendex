@@ -899,9 +899,13 @@ pub const HARNESS_BINARY_UNAVAILABLE_IN_VIEW: &str = "harness-binary-unavailable
     clippy::disallowed_methods,
     reason = "check the selected program inside the same Bubblewrap view as setup"
 )]
-pub fn check_confined_program(command: &LaunchCommand, program: &Path) -> Result<()> {
+pub fn check_confined_program(
+    command: &LaunchCommand,
+    program: &Path,
+    pane_path: Option<&str>,
+) -> Result<Option<PathBuf>> {
     if !matches!(command.confinement, Some(Confinement::Confined { .. })) {
-        return Ok(());
+        return Ok(None);
     }
     let unavailable = |detail: &str| {
         Error::refused(
@@ -929,11 +933,17 @@ if [ "$1" = search ]; then
 fi
 check_file "$path"
 case $1 in
+    search) printf '%s' "$path" ;;
     read) command -p head -c "$3" -- "$path" ;;
     range) command -p dd if="$path" iflag=skip_bytes,count_bytes skip="$3" count="$4" status=none ;;
 esac"#;
     let mut published = false;
-    let mut observe = |mode: &str, path: &Path, offset: u64, length: usize| -> Result<Vec<u8>> {
+    let mut observe = |mode: &str,
+                       path: &Path,
+                       offset: u64,
+                       length: usize,
+                       lookup: Option<&str>|
+     -> Result<Vec<u8>> {
         let path = path
             .to_str()
             .ok_or_else(|| unavailable("program path is not UTF-8"))?;
@@ -948,12 +958,17 @@ esac"#;
             start.publish_inputs()?;
             published = true;
         }
-        let out = crate::host::run_tagged(
+        let environment = lookup.map(|value| [("PATH", OsStr::new(value))]);
+        let out = crate::host::run_tagged_in(
             "launch",
             "program-check",
             Path::new("/bin/sh"),
             "check confined program",
             &["-c", &start.line],
+            crate::host::Place {
+                cwd: None,
+                env: environment.as_ref().map_or(&[], |env| env.as_slice()),
+            },
             Duration::from_secs(30),
         )?;
         if out.status.success() {
@@ -980,7 +995,7 @@ esac"#;
     };
     let mut files = Vec::new();
     let mut path = command.cwd.join(program);
-    let mut search = None;
+    let mut search: Option<String> = None;
     // Linux's binfmt recursion bound limits how many interpreter scripts can
     // be opened while resolving one exec. The kernel uses a 256-byte header.
     for _ in 0..5 {
@@ -990,21 +1005,35 @@ esac"#;
                 path.display()
             )));
         }
-        let prefix = observe("read", &path, 0, 4096)?;
+        let prefix = observe("read", &path, 0, 4096, None)?;
         files.push(path.clone());
         if prefix.starts_with(b"\x7fELF") {
             let invalid = || unavailable(&format!("invalid ELF header at {}", path.display()));
             if let Some(loader) = elf_interpreter(&prefix, |offset, length| {
-                observe("range", &path, offset, length)
+                observe("range", &path, offset, length, None)
             })?
             .ok_or_else(invalid)?
             {
-                observe("check", &loader, 0, 0)?;
+                observe("check", &loader, 0, 0, None)?;
             }
-            if let Some(search) = &search {
-                observe("search", Path::new(search), 0, 0)?;
+            let Some(search) = search else {
+                return Ok(None);
+            };
+            let interpreter = Path::new(&search);
+            let found = match observe("search", interpreter, 0, 0, pane_path) {
+                Err(error)
+                    if pane_path.is_some() && error.key() == HARNESS_BINARY_UNAVAILABLE_IN_VIEW =>
+                {
+                    observe("search", interpreter, 0, 0, None)?
+                }
+                result => result?,
+            };
+            if search.contains('/') {
+                return Ok(None);
             }
-            return Ok(());
+            let found = String::from_utf8(found)
+                .map_err(|_| unavailable("interpreter path is not UTF-8"))?;
+            return Ok(command.cwd.join(found).parent().map(Path::to_path_buf));
         }
         let prefix = &prefix[..prefix.len().min(256)];
         let script = prefix.strip_prefix(b"#!").ok_or_else(|| {
@@ -1236,6 +1265,16 @@ fn checksum_command() -> Result<String> {
 }
 
 impl LaunchCommand {
+    /// Keep the checked env interpreter first without losing paths that the
+    /// pane's login shell adds after tmux creates it.
+    pub fn use_interpreter_directory(&mut self, dir: PathBuf) {
+        if let Some(Confinement::Confined { wrapper }) = &mut self.confinement {
+            wrapper
+                .env
+                .push(("PATH".to_owned(), Word::Plain(dir.display().to_string())));
+        }
+    }
+
     /// The launch preparation runs as argv inside the host's first-start
     /// guard. Herdr supplies the local terminal id only after spawning it.
     /// Keep the same grant, secret-file and brief handling as the tmux line.
@@ -1465,6 +1504,9 @@ impl LaunchCommand {
                 line.push_str("export");
                 for (name, value) in exported {
                     line.push_str(&format!(" {name}={}", value.shell()));
+                    if name == "PATH" {
+                        line.push_str("\"${PATH:+:$PATH}\"");
+                    }
                 }
                 line.push_str(" && ");
             }

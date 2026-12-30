@@ -22287,6 +22287,7 @@ int main(int argc, char **argv) {
         puts("2.1.234 (Claude Code)");
         return 0;
     }
+    if (getenv("FIXTURE_LOGIN_TOOL") != NULL && system("planted-login-tool") != 0) return 8;
     if (argc < 2 || strstr(argv[argc - 1], "planted home opening brief") == NULL) return 3;
     const char *name = strrchr(argv[0], '/');
     if (name == NULL) return 3;
@@ -22447,10 +22448,12 @@ int main(int argc, char **argv) {
     let codex_js = npm.join("bin/codex.js");
     let codex_native = npm.join("bin/codex");
     let interpreter_bin = installs.join("node/22.0.0/bin");
+    let login_bin = installs.join("login-tools/1.0.0/bin");
     for dir in [
         claude_version.parent().unwrap(),
         codex_js.parent().unwrap(),
         interpreter_bin.as_path(),
+        login_bin.as_path(),
     ] {
         std::fs::create_dir_all(dir).unwrap();
     }
@@ -22477,6 +22480,23 @@ int main(int argc, char **argv) {
         ],
     );
     assert!(pane_env.status.success(), "{}", stderr(&pane_env));
+    write_executable(&login_bin.join("planted-login-tool"), "#!/bin/sh\nexit 0\n");
+    world.probe_env("FIXTURE_LOGIN_TOOL", "1");
+    let login = format!(
+        "export PATH={}:\"$PATH\"; exec /bin/sh",
+        shell_quote(login_bin.to_str().unwrap())
+    );
+    let set_login = tmux(
+        &world.server.socket,
+        &[
+            "set-option",
+            "-t",
+            &world.server.session,
+            "default-command",
+            &login,
+        ],
+    );
+    assert!(set_login.status.success(), "{}", stderr(&set_login));
 
     let npm_seat = home.join(".codex-npm");
     std::fs::create_dir_all(npm_seat.join("sessions")).unwrap();

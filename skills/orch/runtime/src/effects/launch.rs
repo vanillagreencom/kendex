@@ -687,12 +687,9 @@ impl LaunchPrep {
         &mut self,
         operation: &Operation,
         pane_path: Option<&str>,
-    ) -> agent_runtime::Result<Vec<PathBuf>> {
+    ) -> agent_runtime::Result<(Vec<PathBuf>, Option<PathBuf>)> {
         let mut skipped = Vec::new();
-        let mut command = self.command.clone();
-        if let Some(path) = pane_path {
-            command.env.insert("PATH".to_owned(), path.to_owned());
-        }
+        let mut interpreter_dir = None;
         if self.search_path {
             let path = std::env::var_os("PATH").unwrap_or_default();
             let mut first_failure = None;
@@ -703,8 +700,9 @@ impl LaunchPrep {
             for entry in candidates {
                 let entry = std::path::absolute(&entry)
                     .map_err(|e| agent_runtime::Error::io("resolve harness binary", &entry, e))?;
-                match operation.check_confined_program(&command, &entry) {
-                    Ok(()) => {
+                match operation.check_confined_program(&self.command, &entry, pane_path) {
+                    Ok(dir) => {
+                        interpreter_dir = dir;
                         self.command.program = entry.to_string_lossy().into_owned();
                         break;
                     }
@@ -724,12 +722,16 @@ impl LaunchPrep {
                 }));
             }
         } else if self.granted.answer == confine::Answer::Confined {
-            operation.check_confined_program(&command, Path::new(&command.program))?;
+            interpreter_dir = operation.check_confined_program(
+                &self.command,
+                Path::new(&self.command.program),
+                pane_path,
+            )?;
         }
         if self.needs_project_version {
             operation.require_claude_project_version(Path::new(&self.command.program))?;
         }
-        Ok(skipped)
+        Ok((skipped, interpreter_dir))
     }
 }
 
@@ -1754,10 +1756,9 @@ fn local_launch(
         } else {
             None
         };
-        let skipped = prep.select_program(&operation, pane_path.as_deref())?;
-        Ok((pane_path, skipped))
+        prep.select_program(&operation, pane_path.as_deref())
     })();
-    let (pane_path, skipped) = match select {
+    let (skipped, interpreter_dir) = match select {
         Ok(selected) => selected,
         Err(e) => {
             return Ok(rollback_local_views(
@@ -1792,8 +1793,8 @@ fn local_launch(
             view.as_deref(),
         ));
     }
-    if let Some(path) = pane_path {
-        prep.command.env.insert("PATH".to_owned(), path);
+    if let Some(dir) = interpreter_dir {
+        prep.command.use_interpreter_directory(dir);
     }
     let target = prep.target.clone();
     let mut outcome = open_and_confirm(
