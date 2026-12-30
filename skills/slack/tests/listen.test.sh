@@ -891,7 +891,7 @@ while read -r name age posted active mutant want_out want_root want_posts; do
   fi
   case "$mutant" in
     none) ;;
-    horizon) sk_mutant envelope-horizon relay.py 'elif at < horizon:' 'elif at < horizon and False:' ;;
+    horizon) sk_mutant envelope-horizon relay.py 'elif at < horizon and not spoken:' 'elif False and at < horizon and not spoken:' ;;
     retain) sk_mutant out-retention store.py 'drop = str\(line\["thread"\]\) not in live' 'drop = True' ;;
     *) printf 'unknown retention mutant: %s\n' "$mutant" >&2; exit 1 ;;
   esac

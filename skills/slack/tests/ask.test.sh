@@ -414,13 +414,15 @@ reserved_ask() {
   POSTED="$(sk_state "[.messages.${CH}[] | select(.ts == \"$ASK_TS\") | .text][0] // \"\"")"
   sk_poll "$ROOT"
 }
-# past_deadline: the ask's deadline moved into the past in the fixture's own
-# mailbox, then two polls, each a fresh relay reading the journal.
-past_deadline() {
+expire_ask() {
   local box
   box="$(sk_box "$ROOT")"
   jq -c --arg id "$ASK" 'if .id == $id then .deadline = "2000-01-01T00:00:00Z" else . end' "$box/to-overseer.jsonl" > "$SK_TMP/box.jsonl"
   mv "$SK_TMP/box.jsonl" "$box/to-overseer.jsonl"
+}
+# Each poll starts a fresh relay reading the journal.
+past_deadline() {
+  expire_ask
   sk_poll "$ROOT"
   sk_poll "$ROOT"
 }
@@ -541,6 +543,79 @@ assert_eq "$(answers_to_ask)|$(reminders)" "1|0" "a reserved ask the owner answe
 
 reserved_ask reserved-late 0
 assert_eq "$([ -n "$ASK_TS" ] && echo posted)|$(reminders)" "posted|0" "a reserved ask first posted past its deadline is posted once, its own reminder"
+
+spoken_ask_fixture() {
+  ROOT="$(sk_new_root "$1")"
+  sk_bind "$ROOT"
+  CH="$(sk_channel "$ROOT")"
+  sk_poll "$ROOT"
+  local request options=()
+  request="$(sk_lm "$ROOT" send --item overseer --directive --delivery-id "$(printf 'forward-%064x' 42)" \
+    --file "$(sk_text spoken-request 'A synthetic forwarded request.')")"
+  [ "${2:-spoken}" != spoken ] || options=(--delivery-id spoken-ask-0123456789ab)
+  ASK_TEXT='Approve the named test step?'
+  ASK="$(sk_lm "$ROOT" ask --item overseer --to owner --options yes,no --reserved --wait "${3:-5}" \
+    --ref "$(field "$request" id)" ${options[@]+"${options[@]}"} --file "$(sk_text spoken-ask "$ASK_TEXT")")"
+  ASK="${ASK#id=}"
+}
+
+for outcome in unanswered answered closed held resumed ordinary; do
+  options=()
+  spoken_ask_fixture "spoken-$outcome" "$([ "$outcome" = ordinary ] && echo ordinary || echo spoken)"
+  if [ "$outcome" = held ] || [ "$outcome" = resumed ]; then
+    SESSION_FILE="$ROOT/tmp/spoken-session"
+    touch "$SESSION_FILE"
+    options=("SLACK_JARVIS_SESSION_FILE=$SESSION_FILE")
+    sk_poll "$ROOT" "${options[@]}"
+    sk_lm "$ROOT" events --item overseer --box to-overseer --after 0 --mark-read >/dev/null
+  fi
+  sk_poll "$ROOT" ${options[@]+"${options[@]}"}
+  assert_eq "$RC" 0 "$outcome: the pre-deadline poll completes"
+  case "$outcome" in
+    ordinary) assert_eq "$(asks "$CH" "$ASK_TEXT")" 1 'an ordinary ask on a forward posts immediately'; continue ;;
+    answered) sk_lm "$ROOT" send --item overseer --re "$ASK" --file "$(sk_text spoken-answered 'A free-text answer.')" >/dev/null ;;
+    closed) sk_lm "$ROOT" resolve --item overseer --id "$ASK" >/dev/null ;;
+    resumed) sk_age_file "$SESSION_FILE" 600; sk_poll "$ROOT" "${options[@]}" ;;
+  esac
+  assert_eq "$(asks "$CH" "$ASK_TEXT")" 0 "$outcome: the relay has made no early post"
+  expire_ask
+  case "$outcome" in answered | closed) expected=0 ;; *) expected=1 ;; esac
+  for poll in first restart; do
+    sk_poll "$ROOT" ${options[@]+"${options[@]}"}
+    assert_eq "$RC|$(asks "$CH" "$ASK_TEXT")" "0|$expected" "$outcome: fallback on $poll"
+  done
+done
+
+spoken_ask_fixture spoken-accepted-error
+expire_ask
+sk_ctl /_test/fault '{"method":"chat.postMessage","accepted":true,"error":"fatal_error"}' >/dev/null
+for poll in accepted recovery restart; do
+  sk_poll "$ROOT"
+  assert_eq "$RC|$(sk_state "[(.messages.${CH} // [])[] | select(.user == \"UBOT\")] | length")" '0|1' \
+    "$poll: the uncertain fallback never sends a second Slack message"
+done
+assert_eq "$(jq -sr --arg id "$ASK" '[.[] | select(.id == $id and .t == "out") | .state] | unique | join("|")' \
+  "$(sk_journal "$ROOT")")" 'inflight|open|unknown' 'Slack readback recovers the unknown fallback as the open ask'
+
+spoken_ask_fixture spoken-old-window spoken 1440
+sk_age_envelope "$ROOT" "$ASK" 86410
+BOX="$(sk_box "$ROOT")"
+jq -c --arg id "$ASK" 'if .id == $id then .deadline = ((.at | fromdate) + 86400 | todate) else . end' \
+  "$BOX/to-overseer.jsonl" > "$SK_TMP/spoken-window.jsonl"
+mv -- "$SK_TMP/spoken-window.jsonl" "$BOX/to-overseer.jsonl"
+sk_poll "$ROOT" SLACK_THREAD_DAYS=1
+assert_eq "$RC|$(asks "$CH" "$ASK_TEXT")" '0|1' 'an open long-duration ask can first post beyond the horizon'
+sk_run SLACK_THREAD_DAYS=1 -- compact --root "$ROOT"
+assert_eq "$RC" 0 'Slack compacts the aged fallback journal'
+sk_poll "$ROOT" SLACK_THREAD_DAYS=1
+assert_eq "$RC|$(asks "$CH" "$ASK_TEXT")" '0|1' 'compaction and restart keep the long-duration fallback receipt'
+
+sk_mutant spoken-before-deadline relay.py 'at_epoch\(envelope\.get\("deadline", ""\)\) > spoken_now' 'False'
+spoken_ask_fixture spoken-deadline-control
+sk_poll "$ROOT"
+assert_eq "$RC" 0 'control: the early post poll completes'
+sk_assert_red "$(asks "$CH" "$ASK_TEXT")" 0 'control: removing the deadline guard posts the question early'
+sk_bin_reset
 
 reserved_ask reserved-lost 30 '{"method": "chat.postMessage", "drop": true, "times": 1}'
 past_deadline

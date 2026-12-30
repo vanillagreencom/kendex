@@ -119,6 +119,8 @@ The overseer records its ruling and closes the question. A reserved question wai
 
 Jarvis brings the answer to a forwarded request back to the original conversation. Slack shows owner questions, final answers sent more than ten minutes after the request, and notices that carry a file. A late answer or file includes the quoted request when the request has no Slack thread yet. The relay shortens the quote to make room for a long answer. Any remaining parts post in that answer's thread. Notices for requests with an existing Slack thread post there. A sender can also use `--top-level` to post a notice directly in the channel.
 
+A question Jarvis offers for spoken approval stays in the conversation until its deadline. An open unanswered question then posts once in Slack, even during a Jarvis session hold. For a final answer marked `--screen-only`, ordinary routing decides whether Slack posts. The post tells you where to read the answer on the asking computer's screen. See `jarvis/references/agent-reach.md` § Spoken approval.
+
 - Send text and file comments as standard Markdown; the package converts a file comment to Slack's mrkdwn. [Message standard](SKILL.md#message-standard) explains the difference.
 - Use `slack thread` for an explicit thread read.
 - Use `slack post --thread TS` for a reply confined to that thread.

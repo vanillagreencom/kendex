@@ -2026,12 +2026,13 @@ def main():
     parser = Arguments()
     verbs = parser.add_subparsers(dest="verb", required=True, parser_class=Arguments)
     for verb in ("start", "status", "stop", "succeed", "update-brief", "report-due", "attach", "forward", "forward-drain",
-                 "forward-wait", "main-host", "init", "resume"):
+                 "forward-wait", "forward-answer", "main-host", "init", "resume"):
         command = verbs.add_parser(verb)
         command.add_argument("--home", required=True)
         if verb == "status":
             # The default answer's key set is the VGS-1439 contract; --main is a separate shape.
             command.add_argument("--main", action="store_true")
+            command.add_argument("--agent", action="store_true", help="Omit screen-only answer text from --main output.")
             # The watch loop's read: it adds `unread` and `controller` to that key set.
             command.add_argument("--mark-unread", action="store_true")
         elif verb == "report-due":
@@ -2039,14 +2040,16 @@ def main():
         elif verb == "forward-drain":
             # The watch-loop's own drain, whose reach status --main reports.
             command.add_argument("--collection", action="store_true")
-        elif verb == "forward":
+        elif verb in ("forward", "forward-answer"):
             # Text crosses this file, never argv.
             command.add_argument("--record", required=True)
-            command.add_argument("--expected-destination")
-            command.add_argument("--expected-mode", choices=("on", "off"))
+            if verb == "forward":
+                command.add_argument("--expected-destination")
+                command.add_argument("--expected-mode", choices=("on", "off"))
         elif verb == "forward-wait":
             command.add_argument("--key", required=True)
             command.add_argument("--timeout", type=int)
+            command.add_argument("--question")
         elif verb == "main-host":
             operation = command.add_mutually_exclusive_group(required=True)
             operation.add_argument("--set")
@@ -2117,10 +2120,13 @@ def main():
             clean(adopted) and adopted and args.adopt_pid > 0 and args.origin == "manual" and args.mode == "new"):
         # Adoption replaces a running session with a new one, at a person's request.
         parser.error("adopt")
-    if args.verb == "forward" and not (clean(args.record) and args.record):
+    if args.verb in ("forward", "forward-answer") and not (clean(args.record) and args.record):
         parser.error("record")
+    if args.verb == "status" and args.agent and not args.main:
+        parser.error("--agent requires --main")
     if args.verb == "forward-wait" and not (re.fullmatch(r"forward-[0-9a-f]{64}", args.key, re.ASCII)
-                                            and (args.timeout is None or args.timeout > 0)):
+                                            and (args.timeout is None or args.timeout > 0)
+                                            and (args.question is None or re.fullmatch(r"[A-Za-z0-9._-]+", args.question))):
         parser.error("wait")
     if args.verb == "main-host":
         return main_host(args)
@@ -2134,7 +2140,7 @@ def main():
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import owner_asks
         return owner_asks.main(args, Session, Refusal)
-    if args.verb in ("forward", "forward-drain", "forward-wait") or (args.verb == "status" and args.main):
+    if args.verb in ("forward", "forward-drain", "forward-wait", "forward-answer") or (args.verb == "status" and args.main):
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import forward
         return forward.main(args, home_module().home_state)

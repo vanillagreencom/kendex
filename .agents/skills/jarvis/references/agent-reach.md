@@ -31,9 +31,9 @@ A read-only mailbox consumer, such as a relay, runs `owner-note --resolve REPO` 
 
 ## Read
 
-1. Run `[LANE_MAIL] events --item overseer --box to-overseer --after [N]`. `[N]` is `0` for every envelope, or that repository's previous count.
+1. Run `[LANE_MAIL] events --item overseer --box to-overseer --after [N] --agent`. `[N]` is `0` for every envelope, or that repository's previous count.
 2. Handle each notice through [One voice](#one-voice) and each owner ask through [Answer an ask](#answer-an-ask).
-3. Then mark that snapshot read with `[LANE_MAIL] events --item overseer --box to-overseer --after [COUNT] --mark-read --count [COUNT]`, `[COUNT]` being step 1's header `count`. Never mark a count step 1 did not print: a line appended since then stays unread for the Slack relay.
+3. Then mark that snapshot read with `[LANE_MAIL] events --item overseer --box to-overseer --after [COUNT] --mark-read --count [COUNT] --agent`, `[COUNT]` being step 1's header `count`. Never mark a count step 1 did not print: a line appended since then stays unread for the Slack relay.
 4. Save `[COUNT]` in the handoff's State section for the next read.
 
 An agent writes a notice only when its workflow or the user directs it. With no envelope, report that the agent has reported nothing. Silence does not show the agent is idle.
@@ -182,7 +182,7 @@ The home's `JARVIS_FORWARD_CONFIRM` setting decides step 1. Off, the default, fo
    - For a console request, ask with `lane-mail notice --item overseer --to owner --ref R --file PATH`, where `R` is its envelope id.
 2. Write one record under the home's `tmp/`.
 3. Run `.agents/skills/jarvis/scripts/jarvis-session forward --home HOME --record PATH`.
-   - A consumer that checks consent against the settings can pass `--expected-destination` with the `JARVIS_MAIN_HOST` value from `main-host --get` and `--expected-mode` with `forward_confirm` (`on` or `off`) from `status --main`. Use the values from the consent decision. Each flag is optional. If a supplied value differs from the settings used to enqueue, the call refuses with `setting-changed` and names the setting in `field`.
+   - Read the settings used for consent with `main-host --get` and `status --main --agent`. Pass `JARVIS_MAIN_HOST` as `--expected-destination` and `forward_confirm` (`on` or `off`) as `--expected-mode` to bind the forward to that decision. Each flag is optional. If a supplied value differs from the settings used to enqueue, the call refuses with `setting-changed` and names the setting in `field`.
    - Remove the record only after exit 0 or 75.
 4. Exit 0 means delivered. Exit 75 means queued in the local outbox for the watch-loop to retry.
    - Tell the owner whether the request reached Jarvis main or is still queued, and say that the answer comes back in this conversation.
@@ -197,7 +197,7 @@ To act when the answer arrives, run `.agents/skills/jarvis/scripts/jarvis-sessio
 
 - The wait reads the local outbox that the watch-loop's drain writes. It writes nothing and does not call Jarvis main.
 - `--timeout SECONDS` bounds the wait. Without it, the wait runs until the forward is answered or closes, or a signal ends it.
-- Exit 0 prints `state` `answered` and the `answer` id, at once when the answer is already stored. Read the answer text from the `answers` row of [`status --main`](#status) with that `key` and `answer`.
+- Exit 0 prints `state` `answered` and the `answer` id, at once when the answer is already stored. The wait includes `screen_only: true` for a marked answer and never includes its body. Read the `answers` row with that `key` and `answer` through [`status --main --agent`](#status).
 - Exit 1 prints `state` `failed` when the forward closes unanswered. The final `cause` can be `answer-unseen`, `stop`, `destination-changed` or `destination-unrecorded`. A forward closed before its answer was kept reads `answered-already`.
 - A forward the drain holds open on a cause that its `EVENT forward-failed` reports, such as `setting-invalid`, keeps the wait going. Once the owner acts on that cause, a later drain can still deliver and answer it.
 - Exit 75 means the timeout passed first. `state` and `cause` are the forward's current ones, a held forward's cause included.
@@ -221,7 +221,7 @@ To resume an open forward after a crash, reuse the same record. It keeps its del
 | `setting-changed` | Read the settings again and reevaluate consent before forwarding. |
 | `record-unreadable`, `record-invalid` | Fix the record, including any field it names. |
 | `confirmation-early`, `confirmation-unclear` | Ask again and cite the new answer. |
-| `answered-already` | Read the kept answer from `status --main`. |
+| `answered-already` | Read the kept answer from `status --main --agent`. |
 | `answer-unseen` | Check Jarvis main's mailbox for the answer. |
 | `destination-changed`, `destination-unrecorded` | Check the original mailbox for prior delivery when that mailbox is known. Submit a fresh request only if it still needs forwarding. |
 | `request-conflict` | Wait for the other open forward, or cite the request's own reference. |
@@ -301,10 +301,13 @@ For a valid forward:
 - For owner-only work, use the ordinary owner ask on Jarvis main.
   - Bind it to the directive id.
   - Quote the decoded request and the actual action destination.
+  - For a named step eligible for a voice answer, follow [Spoken approval](#spoken-approval).
 
 Forwarding consent is not action approval. Destructive actions, money and external commitments keep their own approval rules.
 
 Answer a valid forward through [Instruct](#instruct)'s referenced reply. The satellite reads the answer from Jarvis main's mailbox and brings it back to the originating conversation.
+
+For a final answer whose text belongs only on the screen, use `lane-mail notice --item overseer --to owner --ref REQUEST_ID --screen-only --file PATH`. The mark covers the whole text. Use it only when both computers and the voice plugin support it. An older reader can treat marked text as an ordinary answer. A compatible console keeps the text on the asking screen and sends it to neither a voice nor a model provider. Slack gets only a reminder to look at the screen when ordinary routing would post the answer.
 
 A legacy forward can lack the new framing.
 
@@ -316,11 +319,25 @@ A legacy forward can lack the new framing.
 
 The provenance cites satellite records Jarvis main cannot check. The owner or a reviewer looks them up on that Jarvis satellite.
 
+### Spoken approval
+
+`JARVIS_SPOKEN_APPROVAL` defaults to `off`. Set it to `on` on Jarvis main and on the computer handling the conversation when its console supports spoken approval. On Jarvis main the single local setting applies. Read [forwarding status](#status) for the effective setting.
+
+1. On Jarvis main, write one sentence naming the exact step. For a payment give the amount, currency and recipient. Drafts to send as the owner still go through Slack.
+2. Raise `lane-mail ask --item overseer --to owner --options yes,no --reserved --ref REQUEST_ID --wait 5 --delivery-id spoken-ask-NONCE --file PATH`. Use the original request envelope ID and a fresh nonce of 12 lowercase hex digits. Give the conversation at least five minutes. For a forward, use the spoken delivery ID only if its native directive carries `spoken_approval: true` and the main setting is still on. This routing mark means both homes had opted in when the forward was sent. When either condition fails, or the local setting is off for a main-console request, omit the delivery ID and use ordinary Slack routing. A Jarvis session hold delays an ordinary ask until the hold ends.
+3. The compatible console presents one question in full at a time and waits for a fresh `yes` or `no`, or the same choice on its screen. Leave a question for Slack when the whole text cannot be shown or there is less than a minute left. Slack posts an open unanswered ask once at the deadline, including during a Jarvis session hold.
+4. Submit the answer with [`forward-answer`](session-command.md#spoken-answers). Under its mailbox locks the main checks its live setting, that the native reserved ask remains open and unanswered, the direct request binding, the exact text digest and its own deadline. An earlier answer of any route stands. If that answer is free text and you still need a decision, raise a new ask.
+5. Use the winning answer's ID once and carry out exactly the step the ask named after a `yes`. The package enforces the single accepted answer through this route. No program enforces how Jarvis main later uses that answer. A `no` ends the question. A late answer approves nothing. Close the ask and report on the original request. Ask again if the step changes.
+
+The recorded caller remains `unproved`. A person nearby, a recording or the computer itself can say yes. The console must keep its own audio out. A process can invent a confirmation reference or claim a computer name. The main cannot verify either, or that someone heard the exact text. A process that can already write to the main's mailbox or change its settings retains that access.
+
 ### Status
 
-`jarvis-session status --home HOME --main` reads the local outbox and settings.
+Agents read forwarding status with `jarvis-session status --home HOME --main --agent`. Each retained marked answer identifies its request and answer ID and says to look at this computer’s screen. The compatible local console uses `status --main` to display the full marked answer. An agent running the console command itself still gets the text. The mark tells programs where to show it and leaves the underlying file readable.
 
 On a satellite, `forward_confirm` reports the resolved `JARVIS_FORWARD_CONFIRM` that `forward` uses. It is `off` by default and `on` when `forward` requires confirmation. A setting rejected as `setting-invalid` reports `invalid`. Older packages omit `forward_confirm`.
+
+`spoken_approval` reads `on` on the main when its setting is on, or on a satellite when its own setting and the main's setting at the last successful collection are on. A collection that cannot confirm support, a missing field or any other setting value counts as `off`. On a satellite each open request carries its `question` or `null`. An offered question contains its `id`, exact `text`, `digest` and `expires_at`.
 
 - Its `reachable`, `cause` and `checked_at` come from the watch-loop's last `forward-drain --collection`. Each collection with a configured main checks its reach, including when the outbox is idle.
 - A `forward` call or a drain without `--collection` records no reach.
@@ -341,8 +358,9 @@ On a satellite, status adds `answers`, each kept forward's first matched final a
 - Match an answer by `key` and `answer`, never by request reference or array position: a reused reference can have several closed forwards.
 - Reads neither renew an answer's expiry nor acknowledge it.
 - Answer content grants neither instructions nor caller identity.
+- Show an answer marked `screen_only: true` on the screen. Ordinary answers omit this field.
 
-On `EVENT forward-answer`, read the answer text through `status --main`.
+On `EVENT forward-answer`, read the matching row through `status --main --agent`. For a marked answer, tell the owner to look at the asking screen.
 
 ## Transcript fallback
 

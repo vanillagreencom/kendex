@@ -217,7 +217,7 @@ except FileNotFoundError:
   # Git's trace variables, GIT_TRACE and every GIT_TRACE_* and GIT_TRACE2*
   # name in git(1) § Debugging, can print to stderr ahead of the die text.
   status=0
-  inside="$(for name in $(compgen -e); do case $name in GIT_TRACE*) unset "$name" ;; esac; done
+  inside="$(for name in $(compgen -e); do case $name in (GIT_TRACE*) unset "$name" ;; esac; done
     LC_ALL=C git -C "$root" rev-parse --is-inside-work-tree 2>"$work/probe")" || status=$?
   first=
   IFS= read -r first <"$work/probe" || true
@@ -1463,6 +1463,10 @@ class Sources:
                 return {"v": 1, "kind": "already-presented", **status}
         confirmed = status is not None and status["delivery"] == "confirmed"
         if not confirmed:
+            delivery_id = original.get("delivery_id")
+            if isinstance(delivery_id, str) and forward.SPOKEN_ASK.fullmatch(delivery_id):
+                raise Unavailable("This spoken question stays in its original mailbox. "
+                                  "If Slack is unavailable, open the owner's console.")
             # A held ask goes to the owner as a copy in the home's own mailbox,
             # whose source_ref names this original's row, so the list shows one.
             held = {"sourceRef": encoded(ask_identity(destination, root, original))}

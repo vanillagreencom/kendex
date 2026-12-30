@@ -4,7 +4,7 @@ The outbox is machine-local and is the one record of each forward. `forward`
 checks the caller's record, enqueues the request and makes the first attempt.
 The watch loop runs `forward-drain`, which retries delivery and reads the
 main's answers. `forward-wait` reads one forward's outcome there and writes
-nothing.
+nothing. `forward-answer` submits an immediate answer to an opt-in approval.
 """
 import calendar
 from contextlib import contextmanager
@@ -49,11 +49,38 @@ REFERENCE = re.compile(r"(vgs-audit|transcript|lane-mail):[A-Za-z0-9._:@#+/=-]{1
 INSTANT = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z", re.ASCII)
 # A drain read past every line prints the header alone: the start of a read.
 HEADER_ONLY = "2147483647"
-HOST_READ = """set -euo pipefail
+HOST_SPOKEN = """spoken_on_here() {
+    local settings
+    settings="$("$BASH" "$1/.agents/skills/jarvis/scripts/lib/jarvis-env.sh" config "$1" 2>/dev/null)" &&
+        jq -e '.JARVIS_SPOKEN_APPROVAL == "on"' >/dev/null <<<"$settings"
+}
+"""
+HOST_READ = HOST_SPOKEN + """set -euo pipefail
 cd -- "$1"
 [ -f %(mail)s ] || { printf 'forward: mailbox-missing=%%s\\n' "$1" >&2; exit 2; }
-"$BASH" %(mail)s drain --item overseer --after "$2" ${3:+--receipts}
+if [ "${4:-off}" = on ] && spoken_on_here "$1"; then
+    "$BASH" %(mail)s drain --item overseer --after "$2" ${3:+--receipts} --unanswered
+    printf 'spoken_approval=on\\n'
+else
+    "$BASH" %(mail)s drain --item overseer --after "$2" ${3:+--receipts}
+fi
 """ % {"mail": owner_note.LANE_MAIL}
+HOST_FORWARD = HOST_SPOKEN + """set -euo pipefail
+root="$1" mode="$2"
+shift 2
+set -- "$root" "$@"
+if [ "$mode" = on ] && spoken_on_here "$root"; then
+    set -- "$@" --spoken-offer
+fi
+""" + owner_note.HOST_SEND
+HOST_ANSWER = """set -euo pipefail
+cd -- "$1"
+shift
+answer="$(mktemp)"
+trap 'rm -f -- "$answer"' EXIT
+cat >"$answer"
+"$BASH" %s send --item overseer --file "$answer" "$@"
+""" % owner_note.LANE_MAIL
 # The host refusal keys a forward names as its cause; any other refusal takes
 # the operation's own cause.
 HOST_CAUSES = ("mailbox-missing", "overseer-absent", "overseer-unreadable")
@@ -71,6 +98,9 @@ MAIN_SLOW = "main-slow"
 SESSION_ID = re.compile(r"vgs-voice:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.ASCII)
 STANDING_KEY = re.compile(r"fleet\.forward:[0-9a-f]{64}")
 STANDING_SETTING = "vgs.jarvis.alwaysAllow"
+ENVELOPE_ID = re.compile(r"[A-Za-z0-9._-]+", re.ASCII)
+SPOKEN_ASK = re.compile(r"spoken-ask-[0-9a-f]{12}", re.ASCII)
+ANSWER_REFUSAL = re.compile(r"^lane-mail: (approval-off|setting-invalid|question-(?:unknown|changed|expired|answered|closed))=", re.M)
 BOOT_ID = None
 
 
@@ -100,12 +130,7 @@ def canonical_at(value):
     return "%s-%s-%sT%s:%s:%s." % match.groups()[:6] + (match[7] or "").ljust(9, "0") + "Z"
 
 
-def checked_record(path, confirm):
-    """The caller's record at PATH after its shape and order checks; the first failure refuses.
-
-    CONFIRM requires a confirmation object. Without it a record may omit one,
-    but a scoped record always keeps its confirmation and grant bounds.
-    """
+def read_record(path):
     try:
         with open(path, "rb") as source:
             data = source.read(RECORD_BYTES + 1)
@@ -114,12 +139,19 @@ def checked_record(path, confirm):
         record = json.loads(data.decode("utf-8"))
         if not isinstance(record, dict):
             raise ValueError("not one JSON object")
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise Refusal("record-unreadable", str(error)) from error
+    return record
 
-    def invalid(field, valid):
-        if not valid:
-            raise Refusal("record-invalid", "field=" + field)
+
+def invalid(field, valid):
+    if not valid:
+        raise Refusal("record-invalid", "field=" + field)
+
+
+def checked_record(path, confirm):
+    """Read a forward record; CONFIRM or a scoped record requires its confirmation."""
+    record = read_record(path)
 
     scoped = "session" in record
     confirmed = confirm or scoped or "confirmation" in record
@@ -171,6 +203,44 @@ def checked_record(path, confirm):
     if form == "words" and not confirms(confirmation["words"]):
         raise Refusal("confirmation-unclear", "")
     return record
+
+
+def checked_answer(path):
+    record = read_record(path)
+    invalid("record", set(record) == {"v", "key", "question", "digest", "answer", "confirmation"}
+            and type(record["v"]) is int and record["v"] == 1)
+    for field in ("key", "question", "digest", "answer"):
+        invalid(field, isinstance(record[field], str))
+    invalid("key", ENVELOPE_ID.fullmatch(record["key"]))
+    invalid("question", ENVELOPE_ID.fullmatch(record["question"]))
+    invalid("digest", re.fullmatch(r"[0-9a-f]{64}", record["digest"]))
+    invalid("answer", record["answer"] in ("yes", "no"))
+    confirmation = record["confirmation"]
+    invalid("confirmation", isinstance(confirmation, dict) and set(confirmation) == {"ref", "at", "method"})
+    for field in ("ref", "at", "method"):
+        invalid("confirmation." + field, isinstance(confirmation[field], str))
+    invalid("confirmation.ref", REFERENCE.fullmatch(confirmation["ref"]))
+    invalid("confirmation.at", nanoseconds(confirmation["at"]) is not None)
+    invalid("confirmation.method", confirmation["method"] in METHODS)
+    return record
+
+
+def spoken_question(row, now):
+    marker, wait = row.get("delivery_id"), row.get("wait")
+    if (row.get("kind") != "ask" or row.get("from") != "overseer" or row.get("to") != "owner"
+            or row.get("reserved") is not True or row.get("options") != ["yes", "no"]
+            or row.get("ask_type", "decision") != "decision" or row.get("draft") is not None
+            or not isinstance(marker, str) or not SPOKEN_ASK.fullmatch(marker)
+            or type(wait) is not int or wait < 5):
+        return None
+    text, deadline = row.get("text"), row.get("deadline")
+    if not isinstance(text, str) or not 1 <= len(text) <= 600 or not isinstance(deadline, str):
+        return None
+    expires = nanoseconds(deadline)
+    if expires is None or expires <= now * 10 ** 9:
+        return None
+    return {"id": row["id"], "text": text, "digest": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "expires_at": deadline}
 
 
 def standing_settings():
@@ -338,6 +408,8 @@ def replaced(state, first):
         for entry in state["entries"]:
             if entry_state(entry) != "closed" and entry.get("after") is not None:
                 entry["after"] = 0
+                entry["spoken_after"] = 0
+                entry.pop("question", None)
         state["first"] = first
         return True
     state["first"] = first
@@ -387,9 +459,11 @@ class Forwarder:
         self.destination = self.settings["JARVIS_MAIN_HOST"]
         confirmation = self.settings["JARVIS_FORWARD_CONFIRM"]
         self.forward_confirm = confirmation if confirmation in ("off", "on") else "invalid"
+        self.spoken_approval = "on" if self.settings.get("JARVIS_SPOKEN_APPROVAL") == "on" else "off"
         self.outbox = Outbox(home, directory)
         self.deadline = time.monotonic() + DRAIN_SECONDS
         self.reach = None
+        self.main_spoken = False
 
     def satellite(self):
         if self.role.kind == "main":
@@ -423,9 +497,14 @@ class Forwarder:
                       "detail": None if reachable else detail}
 
     def read_header(self):
-        outcome, result = self.host(HOST_READ, [HEADER_ONLY])
+        outcome, result = self.host(HOST_READ, [HEADER_ONLY, "", self.spoken_approval])
         self.probe(outcome, result)
         return outcome, result
+
+    def approval_mode(self, state):
+        return ("on" if self.spoken_approval == "on" and self.role.kind != "invalid"
+                and (self.role.kind == "main" or (state.get("collection") or {}).get("spoken_main") == self.destination)
+                else "off")
 
     def take_cursor(self, keys):
         """Give the entries KEYS the main's current to-overseer end as their answer cursor.
@@ -447,6 +526,7 @@ class Forwarder:
             for entry in state["entries"]:
                 if entry["key"] in keys and entry.get("after") is None:
                     entry["after"] = header[0]
+                    entry["spoken_after"] = header[0]
         return None
 
     def send(self, keys=None):
@@ -489,7 +569,7 @@ class Forwarder:
                 continue
             if unreachable:
                 continue
-            outcome, result = self.host(owner_note.HOST_SEND, ["--delivery-id", entry["key"]], entry["text"])
+            outcome, result = self.host(HOST_FORWARD, [self.spoken_approval, "--delivery-id", entry["key"]], entry["text"])
             self.probe(outcome, result)
             if outcome != "ok":
                 self.record([entry], outcome, result)
@@ -544,10 +624,13 @@ class Forwarder:
                      or ("destination" not in entry and entry_state(entry) != "queued"))}
         if not keys:
             return
-        after = min(entry["after"] for entry in state["entries"] if entry["key"] in keys)
-        outcome, result = self.host(HOST_READ, [str(after), "receipts"])
+        after = min(min(entry["after"], entry.get("spoken_after", entry["after"]))
+                    if self.spoken_approval == "on" else entry["after"]
+                    for entry in state["entries"] if entry["key"] in keys)
+        outcome, result = self.host(HOST_READ, [str(after), "receipts", self.spoken_approval])
         self.probe(outcome, result)
         header = receipts = None
+        lines = []
         if outcome == "ok" and result.returncode:
             outcome = self.refusal(result, "read-failed")[0]
         elif outcome == "ok":
@@ -560,6 +643,7 @@ class Forwarder:
                 pass
             if not (header and receipts):
                 outcome = "read-failed"
+        self.main_spoken = outcome == "ok" and "spoken_approval=on" in lines[receipts[0] + 1:]
         now = watch.epoch()
         with self.outbox.locked() as state:
             reading = [entry for entry in state["entries"] if entry["key"] in keys and entry_state(entry) != "closed"]
@@ -572,11 +656,13 @@ class Forwarder:
             if replaced(state, header[1]):
                 return
             index, cursor, _, listed = receipts
-            # Each key's first final answer, and its place in the mailbox.
-            answers = {}
+            # Keep the first final answer per key, and each request's oldest open question.
+            answers, questions = {}, {}
             for place, row in enumerate(json.loads(line) for line in lines[1:index] if line):
                 if row.get("kind") == "notice" and not row.get("progress") and isinstance(row.get("re_delivery_id"), str):
                     answers.setdefault(row["re_delivery_id"], (place, row))
+                elif self.main_spoken and (question := spoken_question(row, now)) is not None:
+                    questions.setdefault((row.get("re_delivery_id"), row.get("ref")), (row["line"], question))
             directives = {directive: line for line, directive, _ in listed}
             latest = None
             for entry in reading:
@@ -589,10 +675,17 @@ class Forwarder:
                                 "key": entry["key"], "forwarded": entry.get("forwarded"),
                                 "answer": answer["id"], "at": answer["at"], "text": answer["text"],
                                 "closed_at": iso(now), "expires_at": iso(now + CLOSED_KEEP_DAYS * 86400)}
+                    if answer.get("screen_only") is True:
+                        retained["screen_only"] = True
                     close(entry, now)
                     entry["answer"] = retained
                     continue
+                entry.setdefault("spoken_after", entry["after"])
                 entry["after"] = header[0]
+                if self.main_spoken:
+                    open_question = questions.get((entry["key"], entry.get("forwarded")))
+                    entry["spoken_after"] = open_question[0] - 1 if open_question else header[0]
+                    entry["question"] = open_question[1] if open_question else None
                 if entry_state(entry) == "queued":
                     continue
                 line = directives.get(entry["forwarded"])
@@ -656,13 +749,16 @@ class Forwarder:
             self.read_main()
             if collection:
                 if self.reach is None:
-                    self.read_header()
+                    outcome, result = self.read_header()
+                    self.main_spoken = (outcome == "ok" and result.returncode == 0
+                                        and result.stdout.splitlines()[-1:] == ["spoken_approval=on"])
                 # A forward call or a session's own drain can reach the main
                 # from an environment the loop lacks. The old `probe` key
                 # held such reach, so it is dropped, never read.
                 with self.outbox.locked() as state:
                     state.pop("probe", None)
-                    state["collection"] = dict(self.reach, at=watch.epoch(), drain=True)
+                    state["collection"] = dict(self.reach, at=watch.epoch(), drain=True,
+                                               spoken_main=self.destination if self.main_spoken else None)
         return self.events()
 
     def forward(self, path, *, expected_destination=None, expected_mode=None):
@@ -742,26 +838,81 @@ class Forwarder:
         return {"v": 1, "request": request["ref"], "key": key, "state": "delivered" if delivered else "queued",
                 "forwarded": entry.get("forwarded"), "cause": None if delivered else entry.get("cause")}
 
-    def status(self):
+    def status(self, *, agent=False):
         if self.role.kind == "main":
-            return {"v": 1, "role": "main"}
+            return {"v": 1, "role": "main", "forward_confirm": self.forward_confirm,
+                    "spoken_approval": self.approval_mode({})}
         state = self.outbox.read()
         reach = state.get("collection") or {}
+        mode = self.approval_mode(state)
+        now = watch.epoch()
         requests = [{"request": entry["request"], "key": entry["key"], "state": entry_state(entry),
                      "cause": entry.get("cause"), "forwarded": entry.get("forwarded"),
                      "queued_at": iso(entry.get("queued_at")), "delivered_at": iso(entry.get("delivered_at")),
-                     "attempts": entry.get("attempts", 0)}
+                     "attempts": entry.get("attempts", 0),
+                     "question": self.live_question(entry, now) if mode == "on" else None}
                     for entry in state["entries"] if entry_state(entry) != "closed"]
         answers = sorted((entry["answer"] for entry in state["entries"]
-                          if entry.get("answer") and kept(entry, watch.epoch())),
+                          if entry.get("answer") and kept(entry, now)),
                          key=lambda answer: (answer["closed_at"], answer["key"]))
+        if agent and answers:
+            answers = json.loads(watch.checked([self.bash, watch.lane_mail(), "agent-view"],
+                                               data=json.dumps(answers), operation="agent-view"))
         return {"v": 1, "role": "satellite", "main": self.role.dest, "forward_confirm": self.forward_confirm,
+                "spoken_approval": mode,
                 "standing": {"forward": True, "drain": reach.get("drain")},
                 "reachable": reach.get("reachable"), "checked_at": iso(reach.get("at")),
                 "cause": "setting-invalid" if self.role.kind == "invalid" else reach.get("cause"),
                 "last_answer": state.get("last_answer"), "requests": requests, "answers": answers}
 
-    def wait(self, key, timeout):
+    def submit_answer(self, path):
+        record = checked_answer(path)
+        if self.role.kind == "invalid":
+            raise Refusal("setting-invalid", "field=JARVIS_MAIN_HOST")
+        local = self.role.kind == "main"
+        if not local and self.spoken_approval != "on":
+            raise Refusal("approval-off", "")
+        if not local:
+            entry = find(self.outbox.read(), record["key"])
+            if (entry is None or entry_state(entry) == "closed" or entry.get("destination") != self.destination
+                    or (entry.get("question") or {}).get("id") != record["question"]):
+                raise Refusal("question-unknown", "")
+        confirmation = record["confirmation"]
+        fields = {"computer": watch.line_value(os.uname().nodename, True), "question": record["question"],
+                  "digest": record["digest"], "key": record["key"], "method": confirmation["method"],
+                  "ref": confirmation["ref"], "at": confirmation["at"]}
+        data = record["answer"] + "\ncaller=unproved " + " ".join(f"{key}={value}" for key, value in fields.items())
+        args = ["--re", record["question"], "--spoken-answer", "local" if local else "forward", record["key"], record["digest"]]
+        if local:
+            try:
+                result = watch.run([self.bash, "-c", HOST_ANSWER, "forward", self.home, *args], data=data,
+                                   operation="forward-answer", timeout=DRAIN_SECONDS)
+            except (OSError, watch.Failure):
+                outcome, result = "send-failed", None
+            else:
+                outcome = "ok"
+        else:
+            outcome, result = self.host(HOST_ANSWER, args, data)
+        output = {"v": 1, **{field: record[field] for field in ("key", "question", "answer")}}
+        if outcome == "ok":
+            receipt = watch.send_receipt(result, "spoken-answer-" + record["question"])
+            if receipt is not None and not receipt[1]:
+                return dict(output, state="accepted", envelope=receipt[0]), 0
+            refusal = ANSWER_REFUSAL.search(result.stderr)
+            if result.returncode == 2 and refusal is not None:
+                raise Refusal(refusal[1], "")
+            if result.returncode == 2 and "lane-mail: option-unknown=--spoken-answer" in result.stderr.splitlines():
+                raise Refusal("approval-off", "")
+            outcome = "send-failed"
+        return dict(output, state="unconfirmed", cause=outcome), 75
+
+    def live_question(self, entry, now):
+        question = entry.get("question")
+        if question is not None and entry.get("destination") == self.destination and question["expires_at"] > iso(now):
+            return question
+        return None
+
+    def wait(self, key, timeout, seen=None):
         """KEY's outcome once the drain stores its answer or closes it unanswered, or its open state at TIMEOUT seconds.
 
         An open forward held on a cause in FAILURES is not final: a later
@@ -772,16 +923,23 @@ class Forwarder:
         self.satellite()
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
-            entry = find(self.outbox.read(), key)
+            state = self.outbox.read()
+            entry = find(state, key)
             closed = entry is not None and entry_state(entry) == "closed"
             if entry is None or closed and not kept(entry, watch.epoch()):
                 raise Refusal("key-unknown", "")
             outcome = {"v": 1, "key": key, "state": "failed", "answer": None, "cause": entry.get("cause")}
             if entry.get("answer"):
+                if entry["answer"].get("screen_only") is True:
+                    outcome["screen_only"] = True
                 return dict(outcome, state="answered", answer=entry["answer"]["answer"], cause=None), 0
             if closed:
                 # An entry closed before answers were kept holds neither answer nor cause.
                 return dict(outcome, cause=entry.get("cause") or "answered-already"), 1
+            if seen is not None and self.approval_mode(state) == "on":
+                question = self.live_question(entry, watch.epoch())
+                if question is not None and question["id"] != seen:
+                    return dict(outcome, state="question", question=question, cause=None), 0
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
                 return dict(outcome, state=entry_state(entry)), WAIT_TIMEOUT
@@ -812,11 +970,14 @@ def main(args, home_state):
         if args.verb == "forward-drain":
             sys.stdout.write(forwarder.drain(args.collection))
             return 0
-        if args.verb == "forward-wait":
-            outcome, code = forwarder.wait(args.key, args.timeout)
+        if args.verb in ("forward-wait", "forward-answer"):
+            if args.verb == "forward-wait":
+                outcome, code = forwarder.wait(args.key, args.timeout, args.question)
+            else:
+                outcome, code = forwarder.submit_answer(args.record)
             print(json.dumps(outcome, separators=(",", ":")), flush=True)
             return code
-        print(json.dumps(forwarder.status(), separators=(",", ":")), flush=True)
+        print(json.dumps(forwarder.status(agent=args.agent), separators=(",", ":")), flush=True)
         return 0
     except Refusal as refusal:
         key, detail = refusal.args

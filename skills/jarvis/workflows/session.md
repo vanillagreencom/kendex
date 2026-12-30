@@ -32,7 +32,7 @@ Use `.agents/skills/jarvis/scripts/jarvis-section FILE 'Heading text'` to read a
 5. Register and start the event source:
    - For control-host events, follow [Control-host events](#control-host-events) to register, start or recover `watch-loop`.
    - For another selected event source, use its supported registration and delivery interface.
-6. On a satellite, read `jarvis-session status --home HOME --main`.
+6. On a satellite, read `jarvis-session status --home HOME --main --agent`.
    - Report each open forward that has a cause.
    - A request a crash left unforwarded is forwarded by running `forward` again with the same record.
    - A console request or confirmation with no reply still shows in `owner-unanswered`.

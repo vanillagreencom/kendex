@@ -125,7 +125,9 @@ An answer that no `list` or `render` reads before mailbox compaction archives it
 
 Use the destination, repository root and ask ID from the original mailbox event. The command checks the destination's registry and reads any existing receipt. A new presentation requires proof that all live watches on the origin and relay home keep the reply binding. Jarvis uses the installed orch package beside it for local reads. For a remote read it runs `<cache>/bin/orch-runtime-<KEY>` in the destination account, where `<KEY>` is the build key of Jarvis's own orch runtime sources and `<cache>` is the account's agent-runtime cache. It runs no orch runtime from the inspected checkout. The runtime asks each live watch's own bound mailbox program, the program that compacts the mailbox, whether it keeps reply bindings. An admitted presentation creates one notice for the home relay.
 
-If either proof is unavailable, Jarvis holds the presentation. With `--reserved`, it must reserve the original before it returns the information for the manual copy. If the original is already closed or the reserve fails, Jarvis reports the failure without a `sourceRef`.
+A native spoken ask stays in its original mailbox with its original deadline. The relay owns its one Slack post when the ask is due, open and unanswered. If Slack is unavailable then, keep the original pending. Show that same retained ask in the owner's existing Owner Tasks view, or tell the owner how to find it there while you restore the relay. Use the original ask ID and deadline throughout.
+
+For an ordinary ask, if either proof is unavailable, Jarvis holds the presentation. With `--reserved`, it must reserve the original before it returns the information for the manual copy. If the original is already closed or the reserve fails, Jarvis reports the failure without a `sourceRef`.
 
 - `sourceRef` names the original's row in the owner's list.
 - `missingRuntime` names the `orch-runtime-<KEY>` binary when the destination's cache lacks it. Fleet places it there.

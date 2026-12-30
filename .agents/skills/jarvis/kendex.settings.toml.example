@@ -31,6 +31,9 @@ JARVIS_MAIN_HOST = ""
 # before owner-only, destructive, paid or external actions.
 # values: off | on
 JARVIS_FORWARD_CONFIRM = "off"
+# Offer one named step in a compatible voice conversation when both homes opt in.
+# A spoken answer carries an unproved caller. An unanswered ask goes to Slack at its deadline.
+JARVIS_SPOKEN_APPROVAL = "off"
 # Default when unset: ${XDG_STATE_HOME:-$HOME/.local/state}/jarvis.
 # Each home that runs at the same time needs a separate directory.
 JARVIS_LOG_DIR = "~/.local/state/jarvis"

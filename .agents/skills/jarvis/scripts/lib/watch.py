@@ -757,9 +757,9 @@ def notice_receipt(result):
 
 
 def mailbox_events(bash, root, box, after=0):
-    """One `lane-mail events --item overseer --box` read in root, as ((count, first), rows)."""
+    """One agent-safe mailbox events read in root, as ((count, first), rows)."""
     operation = "mailbox-events-" + box
-    args = [bash, lane_mail(), "events", "--item", "overseer", "--box", box, "--after", str(after)]
+    args = [bash, lane_mail(), "events", "--item", "overseer", "--box", box, "--after", str(after), "--agent"]
     lines = checked(args, root, operation=operation).split("\n")
     header = mailbox_header(lines[0])
     if not header:
@@ -777,7 +777,7 @@ def mailbox_peer_asks(bash, home):
 def mailbox_mark(bash, root, count):
     """Save count, lines of root's to-overseer.jsonl the Jarvis session took in a drained batch, for the Slack relay's hold resume."""
     checked([bash, lane_mail(), "events", "--item", "overseer", "--box", "to-overseer", "--after", str(count),
-             "--mark-read", "--count", str(count)], root, operation="mailbox-mark")
+             "--mark-read", "--count", str(count), "--agent"], root, operation="mailbox-mark")
 
 
 def mark_holds(mark, box):
@@ -2605,7 +2605,7 @@ class Watch:
                              self.home, operation="forward-drain")
             # Status shares the forwarding owners state location and lifecycle.
             # This local read starts no remote call or independent polling task.
-            status = json.loads(checked([*command, "status", "--main", "--home", self.home],
+            status = json.loads(checked([*command, "status", "--main", "--agent", "--home", self.home],
                                         self.home, operation="forward-status"))
             requests = status.get("requests")
             if not isinstance(requests, list) or not all(isinstance(row, dict) for row in requests):

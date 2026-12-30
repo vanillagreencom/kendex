@@ -671,6 +671,11 @@ def notice_uses_thread(row: Dict) -> bool:
     return bool(row.get("ref")) and row.get("top_level") is not True
 
 
+def spoken_ask(row: Dict) -> bool:
+    return (row.get("box") == "to-overseer" and row.get("kind") == "ask" and row.get("to") == "owner"
+            and re.fullmatch(r"spoken-ask-[0-9a-f]{12}", str(row.get("delivery_id", ""))) is not None)
+
+
 def closes_ask(events: EventView, env_id: str) -> bool:
     return (any(row.get("box") == "to-lane" and row.get("mail_class") == "close"
                 for row in events.find("re", env_id))
@@ -897,17 +902,18 @@ class RootRelay:
             if not self.state.held:
                 self.journal.append(t="hold", at=format_at(touched))
             events = self.mail.event_view()
-            routes = (routed for routed in self.routes(events)
+            routes = (routed for routed in self.routes(events, spoken_now=now)
                       if routed[1] in ("reply", "confirm", "presentation", "presentation-skipped", "owner-followup", "resolution")
-                      or routed[1] == "pictures" and routed[0]["kind"] == "notice")
+                      or routed[1] == "pictures" and routed[0]["kind"] == "notice"
+                      or routed[1] == "ask" and spoken_ask(routed[0]))
             with self.route_snapshot(events, routes) as replay:
                 self.post_events(replay())
         else:
             events = self.mail.event_view()
             if self.state.held:
-                self.resume(events)
+                self.resume(events, spoken_now=now)
             else:
-                with self.route_snapshot(events, self.routes(events)) as replay:
+                with self.route_snapshot(events, self.routes(events, spoken_now=now)) as replay:
                     self.post_events(replay())
             self.post_owner_unread(events)
 
@@ -1438,13 +1444,13 @@ class RootRelay:
 
             yield replay
 
-    def resume(self, events: EventView | List[Dict]) -> None:
+    def resume(self, events: EventView | List[Dict], *, spoken_now: Optional[float] = None) -> None:
         """End a hold, post unread notices and asks, then journal the seen
         count, skipped notice and ask ids and asks whose posts landed."""
         if not isinstance(events, EventView):
             events = EventView(self.mail, events)
         seen = self.jarvis_session_read(events)
-        with self.route_snapshot(events, self.routes(events, seen or 0)) as replay:
+        with self.route_snapshot(events, self.routes(events, seen or 0, spoken_now=spoken_now)) as replay:
             skipped = [str(envelope["id"]) for envelope, route, _ in replay() if route == "seen"]
             asks: List[str] = []
             # Stamp the resume now, not when presence expired: skipped notices
@@ -1460,7 +1466,8 @@ class RootRelay:
                     seen=seen if seen is not None else "none", skipped=skipped, asks=asks
                 )
 
-    def routes(self, events: EventView | List[Dict], seen: int = 0) -> Iterable[Tuple[Dict, str, Dict | EventView]]:
+    def routes(self, events: EventView | List[Dict], seen: int = 0, *,
+               spoken_now: Optional[float] = None) -> Iterable[Tuple[Dict, str, Dict | EventView]]:
         """Each envelope not yet carried and what it takes: `ask`, `notice`, `reply`,
         `answer`, `resolution`, `seen` for an ask or notice the Jarvis session read on resume,
         `confirm` for a recorded presentation thread,
@@ -1472,6 +1479,7 @@ class RootRelay:
         if not isinstance(events, EventView):
             events = EventView(self.mail, events)
         horizon = self.settings.horizon(self.clock())
+        spoken_now = self.clock() if spoken_now is None else spoken_now
         state = self.state
         pending_files = set(state.pending_files.values())
         forward_headers = None
@@ -1485,6 +1493,7 @@ class RootRelay:
                                         and str(row.get("delivery_id", "")).startswith(self.channel + ":"))
         answered = events.members("re", lambda row: row.get("box") == "to-lane"
                                   and row.get("mail_class") == "resolution")
+        any_answer = events.members("re", lambda row: row.get("box") == "to-lane" and row.get("kind") == "answer")
         replacements = events.members("ref", lambda row: owner_notice(row) and (row.get("presentation") or {}).get("route"))
         closed = EventMembers(lambda key: closes_ask(events, key) or key in replacements)
 
@@ -1501,6 +1510,12 @@ class RootRelay:
             presenting = envelope.get("kind") == "notice" and "route" in presentation
             thread = state.threads.get(state.by_envelope.get(env_id, ""))
             post = thread.presentations.get(env_id, thread) if thread is not None else None
+            spoken = spoken_ask(envelope)
+            # Judge the deadline against a clock sampled before the mailbox
+            # read. An answer can still land in a snapshot taken before expiry.
+            if spoken and (at_epoch(envelope.get("deadline", "")) > spoken_now
+                           or env_id in closed or env_id in any_answer):
+                continue
             pictures = presentation.get("question", {}).get("pictures") if presenting else envelope.get("pictures")
             if (pictures and envelope.get("box") == "to-overseer" and envelope.get("to") == "owner"
                     and (presenting or envelope["kind"] == "ask") and thread is not None and not thread.missing
@@ -1545,7 +1560,7 @@ class RootRelay:
                 if envelope["kind"] == "resolution":
                     continue
             # The original post must be confirmed before a reminder can post.
-            if (envelope.get("reserved") is True and env_id in state.carried and env_id not in closed
+            if (envelope.get("reserved") is True and env_id in state.carried and env_id not in closed and not spoken
                     and env_id in state.by_envelope
                     and env_id not in answered and overdue_id(env_id) not in state.carried
                     and at_epoch(str(envelope["deadline"])) <= self.clock()):
@@ -1634,12 +1649,13 @@ class RootRelay:
             # when the Jarvis session has already read it on this host.
             unkeyed_final = (owner and kind == "notice" and not forward_key
                              and envelope.get("progress") is not True and ref in quiet_forwards)
-            if (owner and kind in ("notice", "ask") and not reply and not unkeyed_final
+            if (owner and kind in ("notice", "ask") and not spoken and not reply and not unkeyed_final
                     and envelope["line"] is not None and envelope["line"] <= seen and not parent_needed):
                 route = "seen"
-            # `store.compact` drops an `out` line by this same age, so an
-            # envelope whose line it may drop must never post again.
-            elif at < horizon:
+            # The native spoken fallback keeps its presentation receipt with
+            # the ask. Its deadline may be later than the ordinary horizon.
+            # Other posts age out with their journal receipts.
+            elif at < horizon and not spoken:
                 route = "skip"
             elif owner and kind == "ask":
                 route = "skip" if (env_id in closed or presentation.get("thread")
@@ -1667,10 +1683,18 @@ class RootRelay:
                     posting_progress.add(env_id)
                 record = {"citation": citation, "forward_ref": forward_ref}
             elif route == "notice" and notice_parent and ref not in quiet_forwards:
-                record = {"notice_parent": previous_notice}
+                record = {"notice_parent": previous_notice is not None}
             else:
                 record = {}
-            yield envelope if route in ("skip", "seen") else events.with_body(envelope), route, record
+            if route in ("skip", "seen"):
+                yield envelope, route, record
+            elif route in ("notice", "reply") and envelope.get("screen_only") is True:
+                source = record.pop("citation", None)
+                text = (f"Your answer is on {source['satellite']}’s screen." if source is not None
+                        else "Your answer is on the screen of the computer where you asked.")
+                yield dict(envelope, text=text, attach=""), route, record
+            else:
+                yield events.with_body(envelope), route, record
 
     def post_events(
         self, routed: Iterable[Tuple[Dict, str, Dict | EventView]], landed: Optional[List[str]] = None
@@ -1831,7 +1855,7 @@ class RootRelay:
         ambiguous = (err.error in ("internal_error", "fatal_error")
                      and err.value.startswith("chat.postMessage ")
                      and (kind in ("ask", "overdue", "presentation", "replacement-notice", "ask-pictures")
-                          or envelope.get("owner_followup") == "issue"))
+                          or envelope.get("owner_followup") == "issue" or envelope.get("screen_only") is True))
         if not read and (err.key == "slack-response-lost" or ambiguous):
             self._out(envelope, kind, "unknown")
             print_refusal(err)
@@ -1922,13 +1946,16 @@ class RootRelay:
             root = progress["thread"] if progress else thread_ts
             start = progress["next"] if progress else 0
             metadata = None
-            if presentation:
+            screen_only = envelope.get("screen_only") is True
+            if presentation or screen_only:
                 payload = {"id": env_id}
+                if screen_only:
+                    payload["screen_only"] = True
                 if kind == "ask" and projected_ask_link(envelope):
                     payload["issue_link"] = True
                 metadata = {"event_type": "kendex_owner_presentation", "event_payload": payload}
             for index in range(start, len(parts)):
-                fields = {"thread": root} if kind == "presentation" and root else {}
+                fields = {"thread": root} if (kind == "presentation" or screen_only) and root else {}
                 self._out(envelope, kind, "inflight", **fields)
                 ts = str(self.post_message(thread_ts=root, metadata=metadata, **{body_arg: parts[index]})["ts"])
                 root = root or ts
@@ -1950,7 +1977,9 @@ class RootRelay:
         return root
 
     def reply_metadata(self) -> Optional[str]:
-        return "true" if any(kind in ("presentation", "replacement-notice") for kind in self.state.unknown.values()) else None
+        return "true" if any(kind in ("presentation", "replacement-notice")
+                             or kind == "notice" and env_id in self.state.unknown_threads
+                             for env_id, kind in self.state.unknown.items()) else None
 
     def recover_presentation(self, message: Dict, bot_user: str) -> None:
         """Rebind an accepted post after a stop before its Slack stamp was saved."""
@@ -1966,6 +1995,10 @@ class RootRelay:
         kind = self.state.unknown.get(env_id)
         at = format_at(float(message["ts"]))
         thread_ts = str(message.get("thread_ts") or message["ts"])
+        if kind == "notice" and payload.get("screen_only") is True:
+            self.record_notice_post({"id": env_id, "at": at}, thread_ts,
+                                    message if thread_ts == str(message["ts"]) else None)
+            return
         if thread_ts != str(message["ts"]):
             if kind == "presentation":
                 self._out({"id": env_id, "at": at}, "notice", "open", thread=thread_ts, message_ts=message["ts"])
@@ -2022,7 +2055,7 @@ class RootRelay:
                 self.retain_picture_history(envelope, presentation.get("question", {}) if delegated else envelope)
                 reminder = overdue_id(env_id)
                 closed = closes_ask(events, env_id)
-                if (envelope.get("reserved") is True and not closed
+                if (envelope.get("reserved") is True and not closed and not spoken_ask(envelope)
                         and reminder not in self.state.carried and at_epoch(str(envelope["deadline"])) <= self.clock()):
                     # The lost journal may have recorded a reminder. Refuse
                     # its resend before this binding makes it eligible.
@@ -2119,8 +2152,9 @@ class RootRelay:
 
     def post_ask(self, envelope: Dict) -> bool:
         """Whether the ask landed and its `open` line was journaled."""
+        spoken = spoken_ask(envelope)
         established = (envelope.get("presentation") or {}).get("presenter") == self.presenter
-        retained = established or self.mail.retains_presentations()
+        retained = spoken or established or self.mail.retains_presentations()
         if retained:
             receipt = self.mail.present(str(envelope["id"]), self.presenter)
             if receipt is None or receipt.get("presenter") != self.presenter:
@@ -2140,7 +2174,7 @@ class RootRelay:
         if retained:
             self.confirm_presentation(envelope)
         # A reserved ask first posted past its deadline is its own reminder.
-        if envelope.get("reserved") is True and at_epoch(str(envelope["deadline"])) <= self.clock():
+        if envelope.get("reserved") is True and at_epoch(str(envelope["deadline"])) <= self.clock() and not spoken:
             self._out(dict(envelope, id=overdue_id(str(envelope["id"]))), "overdue", "resolved", thread=ts)
         return True
 
@@ -2337,15 +2371,15 @@ class RootRelay:
         if notice_uses_thread(envelope):
             ref = envelope["ref"]
             thread_ts = self.state.post_thread(str(ref))
-            if thread_ts is None and record and "citation" in record:
+            if thread_ts is None and record and "forward_ref" in record:
                 thread_ts = self.state.post_thread(record["forward_ref"])
                 if thread_ts is None:
-                    citation = record["citation"]
+                    citation = record.get("citation")
             followup = record is not None and "notice_parent" in record
             if followup and thread_ts is None:
                 parent = record["notice_parent"]
                 state = self.state
-                if (parent is not None and ref not in state.by_envelope and ref not in state.unknown
+                if (parent and ref not in state.by_envelope and ref not in state.unknown
                         and ref not in state.refused and ref not in self.skipped):
                     return
                 notice("notice-parent-unavailable", f"id={envelope['id']} ref={ref}", file=sys.stderr)
@@ -2361,9 +2395,12 @@ class RootRelay:
         if attach:
             self._out(envelope, "notice", "file", file=landed)
         else:
-            fields = {} if thread_ts else {"parent": self.parent_of(
-                {"ts": landed, "text": body}, "bot", str(envelope["id"]))}
-            self._out(envelope, "notice", "resolved", thread=thread_ts or landed, **fields)
+            parent = None if thread_ts else {"ts": landed, "text": body}
+            self.record_notice_post(envelope, thread_ts or landed, parent)
+
+    def record_notice_post(self, envelope: Dict, thread_ts: str, parent: Optional[Dict]) -> None:
+        fields = {} if parent is None else {"parent": self.parent_of(parent, "bot", str(envelope["id"]))}
+        self._out(envelope, "notice", "resolved", thread=thread_ts, **fields)
 
     def post_answer(self, envelope: Dict, ask: Dict) -> None:
         ask_id = str(envelope.get("re", ""))

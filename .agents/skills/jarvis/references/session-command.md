@@ -69,11 +69,13 @@ Read by section, only for the step that needs it: [Session command](#session-com
 - On a satellite, `jarvis-session forward --home HOME --record PATH` forwards an owner request to the main, under [Agent reach: Forward](agent-reach.md#forward).
 - Use `jarvis-session forward-drain --home HOME` under [Agent reach: Status](agent-reach.md#status).
 - Wait for one forward's answer with `jarvis-session forward-wait --home HOME --key KEY` under [Agent reach: Forward](agent-reach.md#forward).
-- Read `jarvis-session status --home HOME --main` for forwarding status.
+- Add `--question SEEN` to also wake on an open spoken question whose ID differs from `SEEN`. Start with `none`. The wait exits 0 with `state` `question` and the `question` object shown on the request in status. A final answer takes precedence. When the wait reports a marked final answer, it carries `screen_only: true` as the status answer does.
+- Read `jarvis-session status --home HOME --main --agent` for agent forwarding status. It replaces every marked answer's body with a screen reminder and keeps its request, answer ID and mark. The local console uses `status --main` to display the marked text on-device.
   - The satellite's `standing.forward` reports whether this `jarvis-session` supports standing forward records. `standing.drain` reports support from the package copy that last ran `forward-drain --collection`.
   - `standing.drain` reads `null` until a collection records support and whenever an older copy replaces that collection without the field. Ordinary `forward` and `forward-drain` calls leave the recorded capability as it is.
   - Offer Always allow only when both fields are `true`.
 - See [Agent reach: Status](agent-reach.md#status) for the satellite's `forward_confirm` field and kept answers.
+
 - While the main session is unregistered, a request whose receipt was lost reads `queued` with `overseer-absent`, though the main already holds it. The next delivery or the answer settles it.
 - Stop through `.agents/skills/jarvis/scripts/jarvis-session stop --home HOME`.
   - An app that turns Jarvis off uses `--origin app-off`.
@@ -122,6 +124,16 @@ Read by section, only for the step that needs it: [Session command](#session-com
   - A registry it cannot read prints `refused kind=projects cause=project-list-unread`. A checkout whose fleet it cannot read prints `refused kind=fleet`.
   - A registered checkout `kendex project list --json` lists as `folder-not-found`, `not-a-folder`, `unreadable` or `git-unclassified` prints `refused kind=fleet checkout=PATH cause=STATE`, as a volume not mounted yet leaves it.
   - It exits 0 when every line reads `resumed`, and 1 otherwise.
+
+## Spoken answers
+
+Run `jarvis-session forward-answer --home HOME --record PATH` on the computer that showed the question. The file holds one JSON object with `v` set to `1`, the request `key`, the `question` envelope ID, its `digest`, `answer` (`yes` or `no`) and a `confirmation` object. The confirmation has the forward record's `ref` and UTC `at`, and `method` set to `voice` or `physical`.
+
+On a satellite take the key and question from `status --main --agent`. On the main use the request's envelope ID as the key and read the ask's `id`, `text` and `deadline` through `lane-mail events --agent`. The digest is lowercase SHA-256 hex over exactly the decoded UTF-8 `text` bytes. The question's `expires_at` is its deadline in UTC `YYYY-MM-DDTHH:MM:SSZ`.
+
+- Exit 0 returns `v`, `key`, `question`, `answer`, `state` `accepted` and the answer's `envelope` ID. The answer lands immediately with `caller=unproved`.
+- Exit 2 prints `jarvis-session: forward-answer=refused cause=KEY`. `record-unreadable` and `record-invalid` mean the file or record failed validation. `approval-off` or `setting-invalid` means the route is unavailable. A satellite sends only for an open forward at its current destination with the same question ID still saved. Otherwise it refuses `question-unknown` before sending. The main decides whether to accept a sent answer under its mailbox lock, even if the satellite closes the forward while the answer is on its way. The mailbox can refuse `question-unknown`, `question-closed`, `question-answered`, `question-changed` or `question-expired`. A refusal appends nothing.
+- Exit 75 returns `state` `unconfirmed` with `cause`. Retry with the identical record. On a satellite, if a collection cleared the saved question, the retry returns `question-unknown` without determining whether the earlier answer landed. If the main returns `question-answered`, some answer stands, which may be a `no` or a Slack reply. Wait for the main to report the request's outcome.
 
 ## Task command
 
