@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Surface: kendex's main-push dispatch workflow and its executed sender.
+# Surface: the main-push workflow and installed-revision refresh sender.
 # Inputs: .github/workflows/consumer-dispatch.yml, refresh/dispatch-consumers.py,
-# refresh/kendex-refresh.yml, skills/harness-ci/tests/lib/gh-eval.py.
+# refresh/kendex-refresh.yml, skills/harness-ci/tests/lib/gh-eval.py,
+# .github/workflows/refresh-release.yml, kendex.settings.toml.
 set -euo pipefail
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 TEST_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT="$TEST_DIR/../.."
 
@@ -11,510 +13,581 @@ import contextlib
 import io
 import json
 import os
-import pathlib
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 import re
 import runpy
 import subprocess
 import sys
 import tempfile
+import time
+import tomllib
 import unittest.mock
+import urllib.parse
 import urllib.request
-import zipfile
 
-root = pathlib.Path(sys.argv[1])
+root = Path(sys.argv[1])
 workflow = (root / ".github/workflows/consumer-dispatch.yml").read_text()
-gh_eval = str(root / "skills/harness-ci/tests/lib/gh-eval.py")
+gh_eval = root / "skills/harness-ci/tests/lib/gh-eval.py"
 caller = ".github/workflows/kendex-refresh.yml"
 shipped = (root / "refresh/kendex-refresh.yml").read_bytes()
-
-# The hosted run proves elapsed timing.
-trigger = re.search(r"^on:\n((?: +[^\n]+\n)+)", workflow, re.M)[1]
-assert trigger.splitlines() == [
-    "  push:", "    branches: [main]", "    paths:",
-    "      - 'skills/**'", "      - 'agents/**'", "      - 'hooks/**'",
-    "      - 'commands/**'", "      - 'pi-extensions/**'",
-    "      - 'kendex.toml'",
-]
-assert not re.search(r"^concurrency:", workflow, re.M)
-def workflow_jobs(text):
-    return dict(re.findall(r"(?m)^  (\w+):\n((?: {4}[^\n]*\n|\n)+)", text.split("jobs:\n", 1)[1]))
-
-jobs = workflow_jobs(workflow)
-assert re.search(r"^    environment: consumer-dispatch-wait$", jobs["wait"], re.M)
-assert "needs: priority" in jobs["wait"]
-assert not re.search(r"^    (concurrency|env):|secrets\.", jobs["wait"], re.M)
-priority_job = jobs["priority"]
-assert "environment: kendex" in priority_job
-assert "urgent: ${{ steps.linear.outputs.urgent }}" in priority_job
-assert "KENDEX_DISPATCH_LINEAR_READ_KEY: ${{ secrets.KENDEX_DISPATCH_LINEAR_READ_KEY }}" in priority_job
-assert "run: python3 refresh/dispatch-consumers.py --priority" in priority_job
-send_job = jobs["send"]
-assert "needs: [priority, wait]" in send_job and "environment: kendex" in send_job
-assert re.search(r"^    concurrency:\n(?:      #[^\n]+\n)*      group: \S+\n"
-                 r"      queue: max\n      cancel-in-progress: false$", send_job, re.M)
-
-steps = re.split(r"(?m)^      - ", send_job.split("    steps:\n", 1)[1])[1:]
-checkout, mint, dispatch, upload = steps
-assert re.search(r"^uses: actions/checkout@[0-9a-f]{40}\b", checkout)
-assert "ref: ${{ github.workflow_sha }}" in checkout and "persist-credentials: false" in checkout
-assert re.search(r"^        id: fleet$", mint, re.M)
-dispatch_id = re.search(r"^        id: (\w+)$", dispatch, re.M)[1]
-sender_path = re.search(r"^        run: python3 (\S+)$", dispatch, re.M)[1]
-assert sender_path == "refresh/dispatch-consumers.py"
-sender = root / sender_path
-receipt_name = re.search(r"^      DISPATCH_RECEIPT_NAME: (\S+)$", send_job, re.M)[1]
-receipt_output = f"steps.{dispatch_id}.outputs.receipt"
-assert "if: ${{ always() && " + receipt_output + " != '' }}" in upload
-assert re.search(r"^        uses: actions/upload-artifact@[0-9a-f]{40}\b", upload, re.M)
-assert "name: ${{ env.DISPATCH_RECEIPT_NAME }}" in upload
-assert "path: ${{ " + receipt_output + " }}" in upload
-
-def check_routes(text):
-    parsed = workflow_jobs(text)
-    requests = []
-    for name, dependencies in (("wait", "priority"), ("send", "priority,wait")):
-        clause = re.search(r"^    if: \$\{\{ (.+) \}\}$", parsed[name], re.M)[1]
-        requests.append(f"{name}\t{dependencies}\t{clause}\n")
-    flag = re.search(r"^          DISPATCH_URGENT: \$\{\{ (.+) \}\}$", parsed["send"], re.M)[1]
-    for priority, urgent, wait, wanted_jobs, wanted_flag in (
-        ("success", "true", "skipped", ["send"], True),
-        ("success", "false", "skipped", ["wait"], False),
-        ("success", "false", "success", ["wait", "send"], False),
-        ("failure", "", "success", ["wait", "send"], False),
-        ("failure", "true", "skipped", ["wait"], False),
-        ("success", "false", "failure", ["wait"], False),
-    ):
-        context = json.dumps(dict(github=dict(repository="vanillagreencom/kendex"),
-                                  needs=dict(priority=dict(result=priority, outputs=dict(urgent=urgent)),
-                                             wait=dict(result=wait))))
-        def evaluate(*args, **kwargs):
-            return subprocess.run([sys.executable, gh_eval, *args], text=True, capture_output=True,
-                                  timeout=10, check=True, **kwargs).stdout
-        assert evaluate("jobs", context, input="".join(requests)).splitlines() == wanted_jobs, "wrong job route"
-        assert json.loads(evaluate("value", context, flag)) is wanted_flag, "wrong urgent flag"
-
-check_routes(workflow)
-for old, new, verdict in (
-    ("!cancelled() && (needs.wait.result", "success() && (needs.wait.result", "wrong job route"),
-    ("DISPATCH_URGENT: ${{ needs.priority.result == 'success' && ", "DISPATCH_URGENT: ${{ ", "wrong urgent flag"),
-):
-    assert workflow.count(old) == 1
-    try:
-        check_routes(workflow.replace(old, new))
-    except AssertionError as error:
-        assert error.args == (verdict,)
-    else:
-        raise AssertionError("must-fail control accepted a changed dispatch job route")
-
-source = "repos/vanillagreencom/kendex"
+sender = root / "refresh/dispatch-consumers.py"
+owner = "vanillagreencom"
+repository = f"{owner}/kendex"
+source_repo = f"repos/{repository}"
 repo_id = 42
-a, b, c, d, e, f = [char * 40 for char in "abcdef"]
+passed = 0
 
-def repository(name, identifier, **fields):
-    return dict(id=identifier, full_name="vanillagreencom/" + name, default_branch="trunk",
-                archived=False, disabled=False, **fields)
+def ok(name):
+    global passed
+    passed += 1
+    print(f"  ok    {name}", flush=True)
+
+assert workflow.split("on:\n", 1)[1].split("\n\n", 1)[0].splitlines() == ["  push:", "    branches: [main]"]
+assert re.findall(r"(?m)^  (\w+):$", workflow.split("jobs:\n", 1)[1]) == ["send"]
+assert "ref: ${{ github.sha }}" in workflow and "fetch-depth: 0" in workflow
+assert "persist-credentials: false" in workflow
+assert "permission-pull-requests: read" in workflow
+assert "43 8 * * *" in shipped.decode()
+assert f"run: python3 {sender.relative_to(root)}" in workflow
+watched = tomllib.loads((root / "kendex.settings.toml").read_text())["env"]["ORCH_MAIN_WORKFLOWS"].split()
+assert {f"{repository}:skill-tests.yml", f"{repository}:consumer-dispatch.yml"} <= set(watched)
+clause = re.search(r"^    if: \$\{\{ (.+) \}\}$", workflow, re.M)[1]
+for event, repo, branch, expected in (
+    ("push", repository, "main", "send\n"),
+    ("push", repository, "other", ""),
+    ("push", "someone/fork", "main", ""),
+    ("schedule", repository, "main", ""),
+    ("pull_request", repository, "main", ""),
+):
+    context = dict(github=dict(repository=repo, ref=f"refs/heads/{branch}", event_name=event))
+    result = subprocess.run([sys.executable, gh_eval, "jobs", json.dumps(context)], input=f"send\t\t{clause}\n",
+                            capture_output=True, text=True, check=True, timeout=10)
+    assert result.stdout == expected
+ok("workflow route and settings")
+
+private_repo, public_repo = "private-first", "public-last"
+private, public = "43", f"{owner}/{public_repo}"
+both = [private_repo, public_repo]
+root_lock, nested_lock = ".kendex-lock.json", "nested/.kendex-lock.json"
+consumer_sha = "f" * 40
+
+def repo(name, identifier, **fields):
+    return dict(id=identifier, full_name=f"{owner}/{name}", default_branch="trunk", **fields)
 
 repos = [
-    repository("kendex", repo_id), repository("private-first", 43, private=True),
-    repository("private-absent", 44), repository("private-disabled", 45, fork=True),
-    repository("public-last", 46, fork=True, private=False),
+    repo("kendex", repo_id, archived=False, disabled=False, private=False),
+    repo(private_repo, 43, archived=False, disabled=False, private=True),
+    repo("absent", 44, archived=False, disabled=False, private=True),
+    repo("disabled", 45, archived=False, disabled=True, private=True),
+    repo(public_repo, 46, archived=False, disabled=False, private=False),
+    repo("archived", 47, archived=True, disabled=False, private=True),
 ]
+real_run = subprocess.run
+publication = {}
 
-def run(trigger, main, *, script=sender, previous=None, receipt_failure=None, inventory="full",
-        denied=False, post_failure=None, files=None, locks=None, urgent=False, expected_lines=(), gates=None,
-        compares=None, trees=None, catalog_files=None):
-    log = []
-    gates = gates or {}
-    ranges = list(compares if compares is not None else [(trigger, main, "ahead" if trigger < main else "behind")])
-    run_id = 101 if previous is None else 102
-    conf = dict(
-        GITHUB_REPOSITORY=source.removeprefix("repos/"), GITHUB_REPOSITORY_ID=str(repo_id),
-        GITHUB_SHA=trigger, GITHUB_RUN_ID=str(run_id), GITHUB_RUN_ATTEMPT="1",
-        GH_TOKEN="source-fixture", FLEET_TOKEN="fleet-fixture", DISPATCH_RECEIPT_NAME=receipt_name,
-        DISPATCH_URGENT=str(urgent).lower(),
-    )
+def git(*args, env=None):
+    return real_run(["git", *args], cwd=fixture, env=env, capture_output=True,
+                    text=True, check=True, timeout=10).stdout.strip()
 
-    def api(args, *, env, capture_output, timeout):
+def revision(parent, changes, day_hour, subject):
+    if parent is not None:
+        git("checkout", "--detach", "-q", parent)
+    for name, value in changes.items():
+        path = fixture / name
+        if value is None:
+            path.unlink()
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(value)
+    git("add", "-A")
+    date = f"2026-11-{day_hour}:00:00Z"
+    git("commit", "-qm", subject, env=dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date))
+    sha = git("rev-parse", "HEAD")
+    publication[sha] = dict(before=parent or "0" * 40, after=sha, ref="refs/heads/main", timestamp=date,
+                            activity_type="merge_queue_merge" if parent else "push")
+    return sha
+
+def lock(*items, version=11, bundles=None):
+    installations = {}
+    entries = {}
+    for index, (kind, name, revision, provenance, *settings) in enumerate(items):
+        key = str(index)
+        harness = settings[0] if settings else "claude"
+        item = dict(kind=kind, name=name, harness=harness)
+        row = dict(sourceRepo=provenance, sourceCommit=revision)
+        if len(settings) > 1:
+            row["selector"] = settings[1]
+        if version == 12:
+            installations[key] = item
+            entries[key] = dict(row, installation=key)
+        else:
+            entries[key] = dict(row, **item)
+    return dict(version=version, installations=installations, entries=entries, bundles=bundles or {})
+
+def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=None, priorities=None, key="fictional",
+        inventory="full", post_faults=None, activity=None, starts=None, history=None, unread_tree=False, denied=False,
+        trees=None, script=sender):
+    git("checkout", "--detach", "-q", after)
+    git("update-ref", "refs/remotes/origin/main", main or after)
+    activity = activity or {}
+    post_faults = {name: list(faults) for name, faults in (post_faults or {}).items()}
+    log, posts, lookups = [], [], []
+    start_reads = {}
+    jobs_reads = {}
+    run_times = {}
+    clock = 0.0
+
+    def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def linear(request, *, timeout):
+        assert request.full_url == "https://api.linear.app/graphql" and timeout > 0
+        assert request.get_header("Authorization") == key
+        payload = json.loads(request.data)
+        issue = payload["variables"]["id"]
+        lookups.append(issue)
+        assert "priority" in payload["query"]
+        priority = (priorities or {}).get(issue, 2)
+        if priority == "failed":
+            raise OSError("private-linear-error")
+        issue = None if priority == "missing" else dict(priority=priority)
+        return io.BytesIO(json.dumps(dict(data=dict(issue=issue))).encode())
+
+    def command(args, *, env=None, capture_output, timeout):
+        nonlocal clock
+        if args[0] == "git":
+            if unread_tree and args[1] == "ls-tree":
+                return subprocess.CompletedProcess(args, 128, b"", b"private-git-error")
+            return real_run(args, cwd=fixture, capture_output=capture_output, timeout=timeout)
         assert args[:4] == ["gh", "api", "--hostname", "github.com"]
         endpoint = args[-1]
         log.append(endpoint)
-        assert "FLEET_TOKEN" not in env and capture_output and timeout > 0
-        assert env["GH_TOKEN"] == ("source-fixture" if endpoint.startswith(source + "/") else "fleet-fixture")
+        assert "FLEET_TOKEN" not in env and env["GH_TOKEN"] == "fleet-fixture"
+        assert capture_output and timeout > 0
 
-        def answer(value=b"", code=0, stderr=b""):
+        def answer(value=b"", code=0):
             data = value if isinstance(value, bytes) else json.dumps(value).encode()
-            return subprocess.CompletedProcess(args, code, data, stderr)
+            return subprocess.CompletedProcess(args, code, data, b"private-transport-error")
 
         def page(value):
             assert args[4:-1] == ["--paginate", "--jq", "@json"]
             return json.dumps(value).encode() + b"\n"
 
-        if endpoint == source + f"/actions/artifacts?name={receipt_name}":
-            if receipt_failure == "listing":
-                return answer(b"private-api-body", code=1, stderr=b"private-transport-error")
-            artifacts = []
-            if previous is not None:
-                artifacts.append(dict(id=7, expired=False, created_at="2026-11-18T08:00:00Z",
-                                      workflow_run=dict(id=101, head_branch="main", head_sha=a,
-                                                        repository_id=repo_id, head_repository_id=repo_id)))
-            total = len(artifacts) + (receipt_failure == "incomplete")
-            return answer(page({"total_count": total, "artifacts": artifacts}))
-        if endpoint == source + "/actions/runs/101":
-            return answer(dict(id=101, path=".github/workflows/consumer-dispatch.yml", event="push",
-                               head_branch="main", head_sha=a, repository=dict(id=repo_id),
-                               head_repository=dict(id=repo_id), status="in_progress"))
-        if endpoint == source + "/actions/runs/101/attempts/1":
-            return answer(dict(id=101, run_attempt=1, run_started_at="2026-11-18T00:00:00Z"))
-        if endpoint == source + "/actions/runs/101/attempts/2":
-            return answer(code=1, stderr=b"gh: missing (HTTP 404)\n")
-        if endpoint == source + "/actions/artifacts/7/zip":
-            archive = io.BytesIO()
-            with zipfile.ZipFile(archive, "w") as saved:
-                saved.writestr("receipt.json", json.dumps(previous))
-            return answer(archive.getvalue())
-        if endpoint == source + "/git/ref/heads/main":
-            return answer({"object": {"sha": main}})
-        if endpoint.startswith(source + "/compare/"):
-            old, new = endpoint.rsplit("/", 1)[1].split("...")
-            assert ranges, "unexpected comparison"
-            requested_old, requested_new, status, *with_files = ranges.pop(0)
-            assert (old, new) == (requested_old, requested_new), "wrong comparison range"
-            if receipt_failure == "comparison":
-                return answer({"status": None})
-            return answer(dict(status=status, **({"files": files} if with_files else {})))
-        if endpoint.startswith(source + "/contents/"):
-            assert args[4:-1] == ["--header", "Accept: application/vnd.github.raw+json"]
-            key = endpoint.removeprefix(source + "/contents/")
-            data = (catalog_files or {}).get(key)
-            return answer(data) if data is not None else answer(code=1)
-
         if endpoint == "installation/repositories":
             first_page = page({"total_count": len(repos), "repositories": repos[:3]})
-            if inventory == "timeout":
-                raise subprocess.TimeoutExpired(args, timeout, output=first_page, stderr=b"private-transport-error")
-            if inventory == "interrupted":
-                return answer(first_page + b'{"total_count":', code=1, stderr=b"private-transport-error")
-            if inventory == "missing-page":
-                return answer(first_page)
-            if inventory == "no-source":
-                return answer(page({"total_count": len(repos) - 1, "repositories": repos[1:]}))
-            if inventory == "source-only":
-                return answer(page({"total_count": 1, "repositories": repos[:1]}))
+            if inventory == "partial":
+                return answer(first_page + b'{"total_count":', code=1)
             return answer(first_page + page({"total_count": len(repos), "repositories": repos[3:]}))
-
-        _, owner, repo, tail = endpoint.split("/", 3)
-        assert owner == "vanillagreencom" and repo != "kendex"
+        if endpoint.startswith(source_repo + "/activity?"):
+            query = urllib.parse.parse_qs(endpoint.partition("?")[2])
+            assert query == dict(ref=["refs/heads/main"], direction=["desc"], time_period=["week"], per_page=["100"])
+            if history == "unreadable":
+                return answer(code=1)
+            if history is not None:
+                return answer(b"".join(page(rows) for rows in history))
+            rows = []
+            revision = before
+            while revision in publication:
+                row = publication[revision]
+                rows.append(row)
+                revision = row["before"]
+            return answer(page(rows))
+        _, org, name, tail = endpoint.split("/", 3)
+        assert org == owner and name in {private_repo, public_repo, "absent"}
         if tail == "actions/workflows":
-            workflows = [] if repo == "private-absent" else [dict(
-                id=8, path=caller, state="disabled_manually" if repo == "private-disabled" else "active",
-            )]
+            workflows = [] if name == "absent" else [dict(id=8, path=caller, state="active")]
             return answer(page(dict(total_count=len(workflows), workflows=workflows)))
         if tail == f"contents/{caller}?ref=trunk":
-            assert repo not in {"private-absent", "private-disabled"}
-            if repo == "private-first" and denied:
-                return answer(code=1, stderr=b"gh: private-api-error (HTTP 404)\n")
-            return answer(shipped)
+            return answer(code=1) if name == private_repo and denied else answer(shipped)
         if tail == "git/ref/heads/trunk":
-            return answer(dict(object=dict(sha=f)))
+            return answer(dict(object=dict(sha=consumer_sha)))
         if tail.startswith("contents/"):
             assert args[4:-1] == ["--header", "Accept: application/vnd.github.raw+json"]
             path, ref = tail.removeprefix("contents/").split("?ref=")
-            assert ref == f
-            lock = (locks or {}).get(repo if path == ".kendex-lock.json" else (repo, path))
-            return answer(lock) if lock is not None else answer(code=1, stderr=b"private-api-error")
-        if tail == f"git/trees/{f}?recursive=1":
-            default = dict(truncated=False, tree=[dict(path=".kendex-lock.json")])
-            tree = (trees or {}).get(repo, default)
-            return answer(tree) if tree is not None else answer(code=1, stderr=b"private-api-error")
-        if tail == "actions/workflows/kendex-refresh.yml/runs?status=waiting&per_page=1":
-            case = gates.get(repo, "clear")
-            if case == "unreadable":
-                return answer(code=1, stderr=b"private-api-error")
-            waiting = [dict(id=12, status="waiting")] if case == "waiting" else []
-            return answer(dict(total_count=len(waiting), workflow_runs=waiting))
+            assert ref == consumer_sha
+            install = (locks or {}).get((name, path))
+            return answer(install) if install is not None else answer(code=1)
+        if tail == f"git/trees/{consumer_sha}?recursive=1":
+            paths = (trees or {}).get(name, [root_lock])
+            return answer(dict(truncated=False, tree=[dict(path=path, type="blob", mode="100644") for path in paths]))
+        if tail.startswith("actions/runs/") and "/jobs?" in tail:
+            run_id, attempt = re.fullmatch(r"actions/runs/(\d+)/attempts/(\d+)/jobs\?per_page=100", tail).groups()
+            assert attempt == "1"
+            jobs_reads[name] = jobs_reads.get(name, 0) + 1
+            mode = (starts or {}).get(name)
+            if mode == "jobs-failed" and jobs_reads[name] == 1:
+                return answer(code=1)
+            if run_id == "16":
+                status = "in_progress" if activity[name] == "stuck-running" else "queued"
+            else:
+                assert run_id == "20"
+                status = "in_progress"
+            release = dict(id=21, name="release / release", status="completed", conclusion="success",
+                           started_at=run_times.get(name))
+            refresh = dict(id=22, name="refresh / refresh", status=status, conclusion=None,
+                           started_at=run_times.get(name))
+            if mode == "release-only":
+                release.update(status="in_progress", conclusion=None)
+                return answer(page(dict(total_count=1, jobs=[release])))
+            if mode == "release-failed":
+                release["conclusion"] = "failure"
+                refresh.update(status="completed", conclusion="skipped")
+            return answer(page(dict(total_count=3 if mode == "jobs-incomplete" else 2, jobs=[release, refresh])))
+        if tail.startswith("actions/workflows/kendex-refresh.yml/runs?"):
+            query = urllib.parse.parse_qs(tail.partition("?")[2])
+            if "event" in query:
+                assert query["event"] == ["repository_dispatch"] and query["branch"] == ["trunk"]
+                assert timeout <= 15
+                mode = (starts or {}).get(name, "started")
+                row = dict(id=20, repository=dict(id=43 if name == private_repo else 46), head_branch="trunk",
+                           event="repository_dispatch", run_attempt=1,
+                           actor=dict(login="vanillagreen-fleet-lanes[bot]", type="Bot"), status="in_progress",
+                           created_at=query["created"][0][2:], run_started_at=query["created"][0][2:])
+                run_times[name] = row["created_at"]
+                if name not in posts:
+                    rows = [row] if mode == "prior-run" else []
+                else:
+                    start_reads[name] = start_reads.get(name, 0) + 1
+                    if mode in ("read-failed", "unreadable") and (mode == "unreadable" or start_reads[name] == 1):
+                        clock += timeout
+                        raise subprocess.TimeoutExpired(args, timeout)
+                    if mode == "queued":
+                        row["status"] = "queued"
+                    if mode == "scheduled":
+                        row["event"] = "schedule"
+                    if mode == "release-failed":
+                        row.update(status="completed", conclusion="failure")
+                    rows = [] if mode == "after-retry" and posts.count(name) == 1 else [row]
+                return answer(dict(total_count=len(rows), workflow_runs=rows))
+            status = query["status"][0]
+            case = activity.get(name)
+            if case == "unreadable" or (case == "gate-unreadable" and status == "waiting"):
+                return answer(code=1)
+            runs = []
+            stuck = case is not None and case.startswith("stuck")
+            if (status == "waiting" and (stuck or case == "waiting")) or case == status:
+                updated = datetime.now(UTC) - timedelta(hours=1 if stuck else 0)
+                runs.append(dict(id=12, status=status, updated_at=updated.isoformat()))
+            if case == "stuck-queued" and status == "queued":
+                runs.append(dict(id=16, status=status, run_attempt=1))
+            if case in ("stuck-blocked", "stuck-running") and status == "in_progress":
+                runs.append(dict(id=16, status=status, run_attempt=1))
+            reply = dict(total_count=len(runs), workflow_runs=runs)
+            return answer(page(reply)) if query["per_page"] == ["100"] else answer(reply)
+        if tail.startswith("pulls?"):
+            query = urllib.parse.parse_qs(tail.partition("?")[2])
+            assert query == dict(state=["open"], head=[f"{owner}:kendex/refresh"], base=["trunk"],
+                                 sort=["updated"], direction=["desc"], per_page=["1"])
+            if activity.get(name) in ("recent-pr", "older-pr"):
+                age = timedelta(days=2 if activity[name] == "older-pr" else 0)
+                return answer([dict(updated_at=(datetime.now(UTC) - age).isoformat())])
+            return answer([])
         if tail == "dispatches":
-            clear = str(gates.get(repo, "clear") == "clear").lower()
+            mode = activity.get(name, "")
+            clear = str(mode not in ("waiting", "gate-unreadable", "unreadable") and not mode.startswith("stuck")).lower()
             assert args[4:-1] == ["--method", "POST", "--raw-field", "event_type=kendex-refresh",
                                   "--field", f"client_payload[gate_clear]={clear}"]
-            if repo == "private-first" and post_failure == "refused":
-                return answer(code=1, stderr=b"gh: private-api-error (HTTP 422)\n")
-            if repo == "private-first" and post_failure == "timeout":
-                raise subprocess.TimeoutExpired(args, timeout, stderr=b"private-transport-error")
-            return answer()
+            posts.append(name)
+            failures = post_faults.get(name, [])
+            fault = failures.pop(0) if failures else None
+            if fault == "timeout":
+                raise subprocess.TimeoutExpired(args, timeout)
+            return answer(code=int(fault == "refused"))
         raise AssertionError(endpoint)
 
-    with tempfile.TemporaryDirectory() as owner:
-        temp = pathlib.Path(owner).resolve()
-        output = temp / "output"
-        printed = io.StringIO()
-        with unittest.mock.patch.dict(os.environ, dict(conf, RUNNER_TEMP=str(temp), GITHUB_OUTPUT=str(output)), clear=True):
-            with unittest.mock.patch.object(subprocess, "run", side_effect=api), \
-                 unittest.mock.patch.object(sys, "argv", [str(script)]), contextlib.redirect_stdout(printed):
-                try:
-                    runpy.run_path(str(script), run_name="__main__")
-                except SystemExit as exit:
-                    result = exit.code
-                else:
-                    raise AssertionError("sender exited without a verdict")
-        receipt = None
-        if output.exists():
-            record = temp / "receipt.json"
-            assert output.read_text().splitlines() == [f"receipt={record}"]
-            receipt = json.loads(record.read_text())
-        assert "private-" not in printed.getvalue()
-
-    posts = [endpoint.split("/")[2] for endpoint in log if endpoint.endswith("/dispatches")]
-    if compares is not None:
-        assert not ranges, "missing comparison"
-    lines = printed.getvalue().splitlines()
-    for line in expected_lines:
-        assert any(row.split(" gate-clear=")[0] == "consumer-dispatch: " + line for row in lines), "wrong consumer log"
-    summary = dict(re.findall(r"(\w+)=(\S+)", lines[-1]))
-    return result, posts, receipt, log, summary
-
-both = ["private-first", "public-last"]
-private, public = "43", "vanillagreencom/public-last"
-result, posts, receipt, log, summary = run(a, b)
-assert result == 0 and posts == both
-assert receipt == dict(attempted=b, trigger=a, run=101, attempt=1)
-assert summary == dict(installation="5", eligible="2", attempted="2", accepted="2", failures="none")
-snapshot = log.index(source + "/git/ref/heads/main")
-assert log.index(f"repos/vanillagreencom/public-last/contents/{caller}?ref=trunk") < snapshot
-assert snapshot < log.index("repos/vanillagreencom/private-first/dispatches")
-
-# The sender attempted all callers at C even though the first POST failed.
-# B is later than the original trigger A and earlier than the attempt's C.
-result, posts, partial, _, summary = run(a, c, post_failure="refused")
-assert result == 1 and posts == both
-assert partial == dict(attempted=c, trigger=a, run=101, attempt=1)
-assert summary == dict(installation="5", eligible="2", attempted="2", accepted="1", failures="post-command-failed:1")
-
-def assert_covered(script):
-    result, posts, receipt_output, log, _ = run(b, d, previous=partial, script=script,
-                                                compares=[(b, c, "ahead")])
-    assert (result, posts, receipt_output) == (0, [], None), "covered push dispatched again"
-    assert f"{source}/compare/{b}...{c}" in log
-    assert "installation/repositories" not in log
-
-assert_covered(sender)
-# D matures on its own timer. A still later E can be included in that batch.
-normal_compares = [(d, c, "behind"), (d, e, "ahead"), (c, e, "ahead", "files")]
-result, posts, newer, _, _ = run(d, e, previous=partial, compares=normal_compares)
-assert result == 0 and posts == both and newer["attempted"] == e
-result, posts, _, _, _ = run(a, b, gates={both[0]: "waiting", both[1]: "unreadable"})
-assert result == 0 and posts == both
-
-def entry(kind, name, provenance="vanillagreencom/kendex"):
-    return dict(kind=kind, name=name, sourceRepo=provenance)
-
-first = dict(version=12, installations={"ref": dict(kind="skill", name="review-gate")},
-             entries={"item": dict(installation="ref", sourceRepo="vanillagreencom/kendex")})
-last = dict(version=11, entries={"alias": entry("skill", "review-gate", "vanillagreencom/another"),
-                                 "hook": entry("hook", "cloud-git-hooks")})
-renamed = [dict(status="renamed", filename="skills/new/references/deep.md",
-                previous_filename="skills/review-gate/references/deep.md")]
-def row(path, status="modified"):
-    return dict(status=status, filename=path)
-
-result, posts, urgent_receipt, _, _ = run(d, e, previous=partial, urgent=True,
-    files=[row("skills/review-gate/references/adoption.md")], locks=dict(zip(both, [first, last])),
-    compares=[(d, c, "behind"), (d, e, "ahead"), (c, d, "ahead", "files")],
-    expected_lines=[f"consumer={private} outcome=sent reason=installed-package-changed",
-                    f"consumer={public} outcome=skipped reason=no-installed-package-changed"])
-assert result == 0 and posts == both[:1] and urgent_receipt["attempted"] == d
-
-def lock_for(kind, name, provenance="vanillagreencom/kendex"):
-    return dict(version=11, entries={"item": entry(kind, name, provenance)})
-
-render = ".agents/skills/jarvis/references/finance.md"
-source_files = {f".kendex-generated.json?ref={ref}": [render] for ref in (c, e)}
-for ref in (c, e):
-    source_files[f"pi-extensions/pi-hooks/package.json?ref={ref}"] = dict(name="@vanillagreen/pi-hooks")
-source_files[f"pi-extensions/pi-hooks-next/package.json?ref={e}"] = dict(name="@vanillagreen/pi-hooks-next")
-nested_path = "nested/.kendex-lock.json"
-nested_manifest = dict(path="nested/kendex.toml", type="blob", mode="100644")
-nested_entry = dict(path=nested_path, type="blob", mode="100644")
-nested_lock = dict(truncated=False, tree=[nested_entry, nested_manifest])
-pi_renamed = [dict(status="renamed", filename="pi-extensions/pi-hooks-next/index.ts",
-                   previous_filename="pi-extensions/pi-hooks/index.ts")]
-
-unlocked_scope = (
-    renamed, {both[0]: first, both[1]: last, (both[1], "other/.kendex-lock.json"): last}, both,
-    [f"{public} outcome=sent reason=lock-scope-missing"],
-    {both[1]: dict(truncated=False, tree=[dict(nested_entry, path="other/.kendex-lock.json"), nested_manifest])},
-)
-
-selection_rows = [
-    (renamed, dict(zip(both, [first, last])), both[:1],
-     [f"{private} outcome=sent reason=installed-package-changed", f"{public} outcome=skipped reason=no-installed-package-changed"], {}),
-    (renamed, {both[0]: first}, both,
-     [f"{public} outcome=sent reason=lock-command-failed"], {}),
-    (renamed, {both[0]: first, both[1]: dict(version=12, entries=first["entries"])}, both,
-     [f"{public} outcome=sent reason=lock-malformed-response"], {}),
-    ([row("kendex.toml")], {}, both,
-     [f"{private} outcome=sent reason=shared-input", f"{public} outcome=sent reason=shared-input"], {}),
-    ([row("docs/unmapped.md")], {}, both, [f"{private} outcome=sent reason=shared-input"], {}),
-    ([row("skills/review-gate/" + str(i)) for i in range(300)], {}, both,
-     [f"{private} outcome=sent reason=comparison-incomplete"], {}),
-    ([row("hooks/cloud-git-hooks.sh")], dict(zip(both, [first, last])), both[1:],
-     [f"{private} outcome=skipped reason=no-installed-package-changed", f"{public} outcome=sent reason=installed-package-changed"], {}),
-    ([row("skills/jarvis/references/finance.md"), row(render), row(".kendex-lock.json")],
-     {both[0]: lock_for("skill", "jarvis"), both[1]: last}, both[:1],
-     [f"{public} outcome=skipped reason=no-installed-package-changed"], {}),
-    (renamed, {both[0]: first, both[1]: last, (both[1], nested_path): first}, both,
-     [f"{public} outcome=sent reason=installed-package-changed"], {both[1]: nested_lock}),
-    (renamed, {both[0]: first, both[1]: last, (both[1], nested_path): last}, both[:1],
-     [f"{public} outcome=skipped reason=no-installed-package-changed"], {both[1]: nested_lock}),
-    unlocked_scope,
-    (renamed, {both[0]: first, both[1]: last}, both,
-     [f"{public} outcome=sent reason=lock-tree-incomplete"], {both[1]: dict(tree=[], truncated=True)}),
-    (renamed, {both[0]: first, both[1]: last}, both,
-     [f"{public} outcome=sent reason=lock-command-failed"], {both[1]: nested_lock}),
-    (renamed, {both[0]: lock_for("skill", "review-gate", "git@github.com:VanillaGreenCom/kendex.git"), both[1]: last}, both[:1],
-     [f"{private} outcome=sent reason=lock-source-unrecognized", f"{public} outcome=skipped reason=no-installed-package-changed"], {}),
-    (pi_renamed, {both[0]: lock_for("pi-extension", "@vanillagreen/pi-hooks"), both[1]: last}, both[:1],
-     [f"{private} outcome=sent reason=installed-package-changed", f"{public} outcome=skipped reason=no-installed-package-changed"], {}),
-    ([row("pi-extensions/pi-hooks/package.json")],
-     {both[0]: lock_for("pi-extension", "@vanillagreen/pi-hooks"), both[1]: last}, both[:1],
-     [f"{private} outcome=sent reason=installed-package-changed", f"{public} outcome=skipped reason=no-installed-package-changed"], {}),
-    ([row("pi-extensions/unreadable/index.ts", "removed")], {}, both,
-     [f"{private} outcome=sent reason=comparison-command-failed", f"{public} outcome=sent reason=comparison-command-failed"], {}),
-]
-
-def assert_selection(script, case, catalog_files=source_files):
-    files, locks, expected, reasons, trees = case
-    result, posts, record, log, _ = run(d, e, script=script, previous=partial, files=files, locks=locks,
-        expected_lines=["consumer=" + line for line in reasons], compares=normal_compares,
-        catalog_files=catalog_files, trees=trees)
-    assert (result, posts, record["attempted"]) == (0, expected, e)
-    if locks:
-        assert all(f"repos/vanillagreencom/{name}/contents/.kendex-lock.json?ref={f}" in log for name in both)
-    return log
-
-for case in selection_rows:
-    assert_selection(sender, case)
-
-agent_directory = f"agents?ref={e}"
-agents = [dict(path=f"agents/{name}.md", type="file") for name in ("runtime", "maintainer")]
-legacy = lock_for("agent", "engineer")
-upgraded = dict(version=12, installations={"ref": dict(kind="agent", name="engineer")},
-                entries={"item": dict(installation="ref", sourceRepo="vanillagreencom/kendex")})
-exact = lock_for("agent", "engineer")
-exact["entries"]["match"] = entry("agent", "runtime")
-foreign = lock_for("agent", "engineer", "vanillagreencom/another")
-legacy_upgrade = (
-    legacy, upgraded, both, agents, 1,
-    [f"{private} outcome=sent reason=lock-agent-identity-unrecognized",
-     f"{public} outcome=sent reason=lock-agent-identity-unrecognized"],
-)
-agent_rows = [
-    legacy_upgrade,
-    (lock_for("agent", "maintainer"), foreign, [], agents, 1,
-     [f"{private} outcome=skipped reason=no-installed-package-changed",
-      f"{public} outcome=skipped reason=no-installed-package-changed"]),
-    (upgraded, lock_for("agent", "generalist"), both, None, 1,
-     [f"{private} outcome=sent reason=lock-agent-catalog-unavailable",
-      f"{public} outcome=sent reason=lock-agent-catalog-unavailable"]),
-    (exact, foreign, both[:1], None, 0,
-     [f"{private} outcome=sent reason=installed-package-changed",
-      f"{public} outcome=skipped reason=no-installed-package-changed"]),
-]
-def assert_agent_selection(script, case):
-    private_lock, public_lock, expected, listing, reads, reasons = case
-    log = assert_selection(script, ([row("agents/runtime.md")], dict(zip(both, [private_lock, public_lock])),
-                                     expected, reasons, {}), {agent_directory: listing})
-    assert log.count(f"{source}/contents/{agent_directory}") == reads, "wrong agent catalog fetch count"
-
-for case in agent_rows:
-    assert_agent_selection(sender, case)
-
-# Unreadable evidence supplies no coverage decision, so even the inventory waits.
-for flags in [
-    {"previous": dict(partial, attempt=2), "compares": []},
-    {"previous": dict(partial, attempted=None), "compares": []},
-    {"receipt_failure": "listing", "compares": []},
-    {"receipt_failure": "incomplete", "compares": []},
-    {"previous": partial, "receipt_failure": "comparison", "compares": [(b, c, "ahead")]},
-]:
-    result, posts, receipt_output, log, summary = run(b, d, **flags)
-    assert (result, posts, receipt_output) == (1, [], None), flags
-    assert "installation/repositories" not in log, flags
-    assert summary == dict(receipt="unreadable"), flags
-
-# The live main SHA cannot attest a trigger outside its ancestry.
-result, posts, receipt_output, _, summary = run(c, b)
-assert (result, posts, receipt_output) == (1, [], None)
-assert summary["failures"] == "main-trigger-missing:1"
-
-for flags, expected_posts, accepted, installed, failure in [
-    ({"denied": True}, ["public-last"], 1, 5, "caller-command-failed"),
-    ({"inventory": "timeout"}, ["private-first"], 1, 3, "inventory-timeout"),
-    ({"inventory": "interrupted"}, ["private-first"], 1, 3, "inventory-command-failed"),
-    ({"inventory": "missing-page"}, ["private-first"], 1, 3, "inventory-incomplete"),
-    ({"inventory": "no-source"}, both, 2, 4, "inventory-source-missing"),
-    ({"post_failure": "timeout"}, both, 1, 5, "post-timeout"),
-]:
-    result, posts, attempt, _, summary = run(a, b, **flags)
-    assert (result, posts, attempt) == (1, expected_posts, receipt), flags
-    assert summary == dict(installation=str(installed), eligible=str(len(expected_posts)),
-                           attempted=str(len(expected_posts)), accepted=str(accepted), failures=f"{failure}:1"), flags
-
-result, posts, receipt_output, _, summary = run(a, b, inventory="source-only")
-assert (result, posts, receipt_output) == (1, [], None)
-assert summary == dict(installation="1", eligible="0", attempted="0", accepted="0", failures="no-eligible-callers:1")
-
-body = sender.read_text()
-with tempfile.TemporaryDirectory() as owner:
-    mutant = pathlib.Path(owner) / sender.name
-    for old, new, probe, verdict in (
-        ("previous is not None and includes(trigger, previous)", "False",
-         assert_covered, "wrong comparison range"),
-        ("compare/{previous}...{snapshot}", "compare/{trigger}...{snapshot}",
-         lambda path: assert_selection(path, selection_rows[0]), "wrong comparison range"),
-        ('repo["full_name"] if repo.get("private") is False else str(repo["id"])', 'str(repo["id"])',
-         lambda path: assert_selection(path, selection_rows[0]), "wrong consumer log"),
-        ("expected_locks <= checked_locks", "True",
-         lambda path: assert_selection(path, unlocked_scope), "wrong consumer log"),
-        ('agent_change = any(kind == "agent" for kind, _ in changed)',
-         'agent_change = version == 11 and any(kind == "agent" for kind, _ in changed)',
-         lambda path: assert_agent_selection(path, legacy_upgrade), "wrong consumer log"),
-    ):
-        assert body.count(old) == 1
-        mutant.write_text(body.replace(old, new))
-        try:
-            probe(mutant)
-        except AssertionError as error:
-            assert error.args == (verdict,), error.args
-        else:
-            raise AssertionError("must-fail control did not catch sender change")
-
-scoped_subject = "fix(KEN-5294): Follow KEN-5283"
-for key, subject, reply, output, reason in [
-    ("fixture", scoped_subject, {"data": {"issue": {"priority": 1}}}, "true", "linear-urgent"),
-    ("fixture", "Refresh KEN-5294", {"data": {"issue": {"priority": 2}}}, "false", "linear-not-urgent"),
-    ("fixture", scoped_subject, {"errors": [{"message": "private-error"}]}, "false", "linear-response-unreadable"),
-    ("fixture", "Refresh KEN-5294 and KEN-5283", None, "false", "subject-issue-ambiguous"),
-    ("", scoped_subject, None, "false", "secret-missing"),
-]:
-    def linear(request, *, timeout):
-        assert request.full_url == "https://api.linear.app/graphql" and timeout > 0
-        assert request.get_header("Authorization") == key
-        assert json.loads(request.data)["variables"] == {"id": "KEN-5294"}
-        return io.BytesIO(json.dumps(reply).encode())
-
-    with tempfile.TemporaryDirectory() as owner:
-        event = pathlib.Path(owner) / "event.json"
-        github_output = pathlib.Path(owner) / "output"
-        event.write_text(json.dumps(dict(head_commit=dict(message=subject + "\n\nKEN-5284"))))
-        conf = dict(GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(github_output), KENDEX_DISPATCH_LINEAR_READ_KEY=key)
-        printed = io.StringIO()
-        with unittest.mock.patch.dict(os.environ, conf, clear=True), \
-             unittest.mock.patch.object(sys, "argv", [str(sender), "--priority"]), \
-             unittest.mock.patch.object(urllib.request, "urlopen", side_effect=linear) as request, \
+    printed = io.StringIO()
+    with tempfile.TemporaryDirectory() as temp:
+        payload = Path(temp) / "event.json"
+        payload.write_text(json.dumps(dict(before=before, after=after, repository=dict(pushed_at=pushed_at))))
+        env = dict(os.environ, GITHUB_REPOSITORY=repository, GITHUB_REPOSITORY_ID=str(repo_id), GITHUB_SHA=after,
+                   GITHUB_EVENT_PATH=str(payload), FLEET_TOKEN="fleet-fixture", KENDEX_DISPATCH_LINEAR_READ_KEY=key)
+        with unittest.mock.patch.dict(os.environ, env, clear=True), \
+             unittest.mock.patch.object(subprocess, "run", side_effect=command), \
+             unittest.mock.patch.object(urllib.request, "urlopen", side_effect=linear), \
+             unittest.mock.patch.object(time, "monotonic", side_effect=lambda: clock), \
+             unittest.mock.patch.object(time, "sleep", side_effect=sleep), \
              contextlib.redirect_stdout(printed):
-            runpy.run_path(str(sender), run_name="__main__")
-        assert request.call_count == (reply is not None)
-        assert github_output.read_text() == f"urgent={output}\n"
-        assert printed.getvalue().strip().endswith(f"reason={reason}") and "private-error" not in printed.getvalue()
-print(f"pass: {37 + len(selection_rows) + len(agent_rows)}   fail: 0")
+            try:
+                runpy.run_path(str(script), run_name="__main__")
+            except SystemExit as exit:
+                result = exit.code
+            else:
+                raise AssertionError("sender exited without a verdict")
+    assert "private-" not in printed.getvalue()
+    return result, posts, log, lookups, printed.getvalue().splitlines()
+
+def check_sender():
+    skill = "skills/review-gate/"
+    hook = "hooks/cloud-git-hooks.sh"
+    runtime = "---\nname: runtime\nrole: engineer\n---\n"
+    a = revision(None, {skill + "SKILL.md": "name: review-gate", skill + "references/old.md": "old",
+                        hook: "old", "agents/runtime.md": runtime + "old",
+                        "agents/maintainer.md": "---\nname: maintainer\nrole: engineer\n---\n",
+                        "agents/reviewer-runtime.md": "---\nname: reviewer-runtime\nrole: 'reviewer'\n---\n",
+                        "pi-extensions/pi-hooks/package.json": '{"name":"@vanillagreen/pi-hooks"}',
+                        "pi-extensions/pi-hooks/index.ts": "code"}, "09T01", "fixture catalog")
+    b = revision(a, {skill + "references/old.md": "new"}, "10T06", "fix(KEN-1001): skill")
+    c = revision(b, {hook: "new"}, "10T09", "fix(KEN-1002): hook")
+    d = revision(c, {skill + "tests/row.sh": "test", skill + "evals/demo.md": "eval", skill + "DEVELOPMENT.md": "notes",
+                     skill + "build/CACHEDIR.TAG": "Signature: 8a477f597d28d172789f06886806bc55",
+                     skill + "build/cached": "artifact", skill + "scripts/__pycache__/module.pyc": "cache",
+                     ".agents/skills/review-gate/SKILL.md": "render", ".kendex-lock.json": "record",
+                     "docs/notes.md": "docs", "kendex.toml": '[marketplace]\nname = "metadata"\n'}, "10T09", "irrelevant")
+    files = {skill + f"references/file-{index:03}.md": "content" for index in range(301)}
+    files[hook] = "after"
+    e = revision(d, files, "10T09", "fix(KEN-1003): large change")
+
+    def sk(sha, from_repo=repository, selector=None):
+        return "skill", "review-gate", sha, from_repo, "claude", selector
+
+    def hk(sha, from_repo=repository, selector=None):
+        return "hook", "cloud-git-hooks", sha, from_repo, "claude", selector
+
+    def ag(name, sha, harness="claude", from_repo=repository):
+        return "agent", name, sha, from_repo, harness
+
+    def installs(private_install, public_install):
+        return {(private_repo, root_lock): private_install, (public_repo, root_lock): public_install}
+
+    installed_a = installs(lock(sk(a), version=12), lock(hk(a)))
+    urgent_skill = dict(priorities={"KEN-1001": 1})
+    urgent_hook = dict(priorities={"KEN-1002": 1})
+    large_urgent = dict(priorities={"KEN-1003": 1})
+
+    def check(before, after, expected, *, locks=installed_a, status=0, message=None, **options):
+        result, posts, log, lookups, lines = run(before, after, locks=locks, **options)
+        assert (result, posts) == (status, expected), (posts, lookups, lines)
+        if message:
+            assert any(message in line for line in lines), (message, lines)
+        return log, lookups, lines
+
+    # A commit prepared before 08:43 still waits if this push first places it on main.
+    check(a, b, [], message="arrival=routine reason=linear-routine")
+    check(a, b, [private_repo], message="reason=urgent-package-behind", **urgent_skill)
+    check(a, b, [private_repo], activity={private_repo: "in_progress"}, **urgent_skill)
+    check(a, b, [private_repo], activity={private_repo: "recent-pr"}, **urgent_skill)
+    check(a, b, [private_repo], activity={private_repo: "gate-unreadable"}, message="gate-clear=false", **urgent_skill)
+    check(a, b, [], locks=installs(lock(sk(b)), lock(hk(a))), **urgent_skill)
+    check(a, b, [], locks=installs(lock(sk(c)), lock(hk(c))), main=c, **urgent_skill)
+    # The urgent range does not borrow a later routine commit from main or this push.
+    check(a, b, [private_repo], main=c, **urgent_skill)
+    check(a, c, [private_repo], **urgent_skill)
+    ok("urgent change sends at once and routine change waits")
+
+    for name, subject, flags, reason, requests in (
+        ("missing", "repair without issue", {}, "subject-issue-missing", []),
+        ("ambiguous", "fix(KEN-1001): Repair from KEN-1002", {}, "subject-issue-ambiguous", []),
+        ("key", "fix(KEN-1001): repair", dict(key=""), "secret-missing", []),
+        ("read", "fix(KEN-1001): repair", dict(priorities={"KEN-1001": "failed"}), "linear-response-unreadable", ["KEN-1001"]),
+        ("issue absent", "fix(KEN-1001): repair", dict(priorities={"KEN-1001": "missing"}), "linear-response-unreadable", ["KEN-1001"]),
+        ("invalid priority", "fix(KEN-1001): repair", dict(priorities={"KEN-1001": True}), "linear-response-unreadable", ["KEN-1001"]),
+    ):
+        head = revision(a, {skill + "references/old.md": name}, "10T06", subject)
+        _, lookups, _ = check(a, head, [private_repo], message="arrival=immediate reason=" + reason, **flags)
+        assert lookups == requests, (name, lookups)
+    ok("unread priority sends at once")
+    check(a, b, [private_repo], status=1, pushed_at=None, message="night=unreadable", **urgent_skill)
+    check(a, b, [private_repo], status=1, history="unreadable", message="night=unreadable", **urgent_skill)
+    ok("unread night cutoff fails the run and still sends an urgent change")
+
+    # The previous accepted push left the install unchanged. Its old skill is
+    # due after a night even though the next merge changes only a hook.
+    check(b, c, [private_repo], message="reason=missed-night")
+    check(b, c, [private_repo], history=[[publication[c]], [publication[b]]], message="reason=missed-night")
+    late_publication = dict(publication[b], timestamp="2026-11-10T09:00:00Z")
+    check(b, c, [], history=[[publication[c], late_publication], [publication[a]]])
+    check(b, c, [], status=1, history=[[publication[c], publication[a]]], message="activity-cutoff-unproved")
+    check(b, c, [], pushed_at="2026-11-10T08:42:00Z")
+    check(b, c, [], pushed_at="2026-11-10T08:43:00Z")
+    check(b, c, [], locks=installs(lock(sk(b)), lock(hk(c))))
+    ok("missed-night cutoff")
+    check(b, c, [], locks=installs(lock(sk(a)), lock(hk(a))),
+          activity={private_repo: "waiting"}, message="reason=refresh-active")
+    check(b, c, [private_repo], activity={private_repo: "stuck"}, message="gate-clear=false")
+    check(b, c, [private_repo], activity={private_repo: "stuck-queued"}, message="gate-clear=false")
+    check(b, c, [private_repo], activity={private_repo: "stuck-blocked"}, message="gate-clear=false")
+    check(b, c, [], activity={private_repo: "stuck-running"}, message="reason=refresh-active")
+    check(b, c, [], activity={private_repo: "recent-pr"}, message="reason=refresh-pr-recent")
+    check(b, c, [private_repo], activity={private_repo: "older-pr"}, message="reason=missed-night")
+    check(b, c, [], status=1, activity={private_repo: "unreadable"}, message="reason=activity-command-failed")
+    ok("active or recent refresh")
+    check(b, c, [private_repo], locks=installs(lock(sk(b), hk(a), version=12), lock(hk(c))), **urgent_hook)
+    check(b, c, [], locks=installs(lock(sk(a, f"{owner}/another"), hk(c), version=12), lock(hk(c))), **urgent_hook)
+    check(b, c, [private_repo], locks=installs(lock(hk(None), version=12), lock(hk(c))),
+          message="reason=lock-source-commit-unreadable")
+    check(b, c, [private_repo], locks=installs(None, lock(hk(c))), message="reason=lock-command-failed")
+    check(b, c, [], locks=installs(None, lock(hk(c))), activity={private_repo: "queued"},
+          message="reason=refresh-active need=lock-command-failed")
+    ok("per-package installed revisions and unreadable install records")
+
+    source_pin = dict(sourceRev=a, rev=None)
+    package_pin = dict(sourceRev="main", rev=a)
+    moving_package_rev = dict(sourceRev=a, rev="main")
+    for version in (11, 12):
+        for selector in (source_pin, package_pin):
+            check(a, b, [], locks=installs(lock(sk(a, selector=selector), version=version), lock(hk(a))),
+                  **urgent_skill)
+        check(a, b, [private_repo], locks=installs(lock(sk(a, selector=moving_package_rev), version=version),
+                                                  lock(hk(a))), **urgent_skill)
+    check(b, c, [], locks=installs(lock(sk(a, selector=source_pin)), lock(hk(a))))
+    check(b, c, [private_repo], locks=installs(lock(sk(a, selector=source_pin), hk(a), version=12),
+                                              lock(hk(a, selector=package_pin))), **urgent_hook)
+    ok("pinned packages")
+
+    log, lookups, _ = check(c, d, [], message="reason=no-rendered-package-changed")
+    assert not log and not lookups
+    check(d, e, both, locks=installs(lock(sk(c)), lock(hk(c))), **large_urgent)
+    check(d, e, [private_repo], locks=installs(lock(sk(c)), lock(hk(e))), **large_urgent)
+
+    renamed = revision(e, {skill + "references/old.md": None, "skills/replacement/SKILL.md": "new",
+                           "skills/replacement/references/old.md": "new",
+                           "pi-extensions/pi-hooks/package.json": '{"name":"@vanillagreen/pi-hooks-next"}'},
+                       "10T10", "fix(KEN-1003): rename")
+    check(e, renamed, both, locks=installs(lock(sk(e)), lock(("pi-extension", "@vanillagreen/pi-hooks", e, repository))),
+          **large_urgent)
+    nested_content = revision(e, {skill + "examples/tests/data": "shipped"}, "10T10", "fix(KEN-1003): nested content")
+    check(e, nested_content, [private_repo], locks=installs(lock(sk(e)), lock(hk(e))), **large_urgent)
+    revert = revision(b, {skill + "references/old.md": "old", hook: "new"}, "10T09", "fix(KEN-1002): revert")
+    check(b, revert, [], locks=installed_a)
+    ok("rendered and non-rendered changes, large range, rename and revert")
+
+    # The same lock reader handles nested installs and known GitHub spellings.
+    for provenance, expected, reason in (
+        (f"git@github.com:{repository.upper()}.git", [public_repo], "urgent-package-behind"),
+        (f"https://www.github.com/{repository.upper()}.git/", [public_repo], "urgent-package-behind"),
+        (f"ssh://git@github.com/{repository}.git", [public_repo], "urgent-package-behind"),
+        (f"http://github.com/{repository}", [public_repo], "urgent-package-behind"),
+        (f"git@github.com:{owner}/another.git", [], "no-update-due"),
+        ("./local-catalog", [public_repo], "lock-source-unrecognized"),
+    ):
+        locks = {(private_repo, root_lock): lock(hk(a)), (public_repo, nested_lock): lock(sk(a, provenance))}
+        check(a, b, expected, locks=locks, trees={public_repo: ["nested/kendex.toml", nested_lock]},
+              message=f"consumer={public} outcome={'sent' if expected else 'skipped'} reason={reason}", **urgent_skill)
+    ok("catalog spellings and nested installs")
+
+    config = '[agent-frontmatter.claude]\nruntime = { pane = false }\n'
+    config_base = revision(a, {"kendex.toml": config}, "10T06", "fix(KEN-1003): config base")
+    runtime_lock = lock(ag("runtime", config_base))
+    maintainer = lock(ag("maintainer", config_base))
+    reviewer = lock(ag("reviewer-runtime", config_base))
+    for name, manifest, private_install, public_install, expected in (
+        ("Claude override", config.replace("false", "true"), runtime_lock, maintainer, [private_repo]),
+        ("reviewer skill fallback", config + '[agent-skills]\nruntime = ["review-gate"]\n',
+         reviewer, maintainer, [private_repo]),
+        ("role skills", config + '[role-skills]\nengineer = ["review-gate"]\n',
+         runtime_lock, reviewer, [private_repo]),
+        ("role policy", config + '[role-policy.claude.reviewer]\ndeny-tools = ["AskUserQuestion"]\n',
+         runtime_lock, reviewer, [public_repo]),
+        ("prompt prefix", 'agent-prompt-prefix = "Managed"\n' + config, runtime_lock,
+         lock(ag("runtime", config_base, "codex")), both),
+        ("metadata", config + '[marketplace]\nname = "New Name"\n[bundles.example]\nagents = ["runtime"]\n',
+         runtime_lock, maintainer, []),
+    ):
+        head = revision(config_base, {"kendex.toml": manifest}, "10T09", f"fix(KEN-1003): {name}")
+        check(config_base, head, expected, locks=installs(private_install, public_install), **large_urgent)
+
+    claude_only = revision(config_base, {"kendex.toml": config.replace("false", "true")},
+                           "10T06", "fix(KEN-1003): Claude only")
+    next_change = revision(claude_only, {hook: "next"}, "10T09", "fix(KEN-1002): later hook")
+    later_body = revision(claude_only, {"agents/runtime.md": runtime + "routine body"},
+                          "10T09", "fix(KEN-1002): later agent body")
+    for version in (11, 12):
+        harness_locks = installs(lock(ag("engineer", config_base), version=version),
+                                 lock(ag("runtime", config_base, "codex"), version=version))
+        check(config_base, claude_only, [private_repo], locks=harness_locks, **large_urgent)
+        check(claude_only, next_change, [private_repo], locks=harness_locks, message="reason=missed-night")
+        check(config_base, later_body, [private_repo], locks=harness_locks, **large_urgent)
+    foreign_alias = lock(ag("engineer", config_base, from_repo=f"{owner}/another"))
+    check(config_base, claude_only, [], locks=installs(foreign_alias, maintainer), **large_urgent)
+    role_base = revision(a, {"kendex.toml": '[role-policy.claude.reviewer]\ndeny-tools = ["Old"]\n'},
+                         "10T06", "role baseline")
+    role_head = revision(role_base, {"kendex.toml": '[role-policy.claude.reviewer]\ndeny-tools = ["New"]\n'},
+                         "10T09", "fix(KEN-1003): Claude role")
+    check(role_base, role_head, [public_repo], locks=installs(lock(ag("reviewer-runtime", role_base, "codex")),
+                                                            lock(ag("reviewer-runtime", role_base))), **large_urgent)
+
+    mapped = revision(a, {"kendex.toml": '[agent-skills]\nmaintainer = ["future-skill"]\n'}, "10T06", "mapping")
+    skill_path = "skills/future-skill/SKILL.md"
+    available = revision(mapped, {skill_path: "name: future-skill"}, "10T09", "fix(KEN-1003): mapped skill arrives")
+    check(mapped, available, [private_repo], locks=installs(lock(ag("generalist", mapped)), lock(ag("runtime", mapped))),
+          **large_urgent)
+    removed = revision(available, {skill_path: None}, "10T09", "fix(KEN-1003): mapped skill leaves")
+    check(available, removed, [private_repo], locks=installs(lock(ag("maintainer", available)), lock(ag("runtime", available))),
+          **large_urgent)
+    ok("agent configuration")
+
+    bundle = '[bundles.example]\nskills = ["review-gate"]\n'
+    bundle_base = revision(a, {"kendex.toml": bundle}, "10T06", "bundle baseline")
+    addition = bundle + 'agents = ["runtime"]\n'
+    bundle_head = revision(bundle_base, {"kendex.toml": addition}, "10T09", "fix(KEN-1003): bundle member")
+    bundle_later = revision(bundle_head, {hook: "next night"}, "11T09", "fix(KEN-1002): later hook")
+    bundle_record = dict(source="kendex", sourceRepo=repository, commit=bundle_base)
+    for version in (11, 12):
+        bundle_locks = installs(lock(version=version, bundles={"example": bundle_record}), lock(ag("runtime", bundle_base)))
+        check(bundle_base, bundle_head, [private_repo], locks=bundle_locks, **large_urgent)
+        check(bundle_head, bundle_later, [private_repo], locks=bundle_locks, pushed_at="2026-11-11T09:30:00Z",
+              message="reason=missed-night")
+    pinned_bundle = dict(bundle_record, selector=dict(sourceRev=bundle_base, rev=None))
+    check(bundle_base, bundle_head, [], locks=installs(lock(bundles={"example": pinned_bundle}), lock()), **large_urgent)
+    metadata = revision(bundle_head, {"kendex.toml": addition + 'description = "New description"\n'},
+                        "10T09", "fix(KEN-1003): bundle description")
+    log, _, _ = check(bundle_head, metadata, [], locks=installs(lock(bundles={"example": bundle_record}), lock()),
+                      **large_urgent)
+    assert not log
+    ok("bundles")
+
+    log, _, _ = check(a, b, [], unread_tree=True, status=1, message="catalog=unreadable", **urgent_skill)
+    assert not log
+    check(a, b, [], main=a, status=1, message="cause=push-range-unproved", **urgent_skill)
+    check(d, e, [public_repo], denied=True, status=1, message="caller-command-failed:1", **large_urgent)
+    check(d, e, [private_repo], inventory="partial", status=1, message="inventory-command-failed:1", **large_urgent)
+    ok("unread catalog, range, caller and inventory")
+    log, _, _ = check(d, e, [private_repo, private_repo, public_repo],
+        post_faults={private_repo: ["timeout"]}, message="outcome=retrying", **large_urgent)
+    assert sum(f"/{private_repo}/actions/workflows/kendex-refresh.yml/runs?status=waiting&per_page=1" in line
+               for line in log) == 2
+    check(d, e, [private_repo, private_repo, public_repo], status=1,
+          post_faults={private_repo: ["refused", "timeout"]}, message="outcome=unconfirmed", **large_urgent)
+    ok("delivery retry")
+
+    # An accepted POST must lead to a new fleet-triggered start. A start
+    # observed at the first check can have the same timestamp as the POST.
+    check(a, b, [private_repo], message=f"consumer={private} start=confirmed", **urgent_skill)
+    check(a, b, [private_repo], starts={private_repo: "read-failed"}, message="start-read-timeout", **urgent_skill)
+    check(a, b, [private_repo], starts={private_repo: "jobs-failed"}, message="start-read-command-failed", **urgent_skill)
+    check(a, b, [private_repo, private_repo], starts={private_repo: "after-retry"},
+          message=f"consumer={private} start=confirmed", **urgent_skill)
+    for mode in ("prior-run", "scheduled", "queued", "unreadable", "release-only", "release-failed", "jobs-incomplete"):
+        check(a, b, [private_repo, private_repo], starts={private_repo: mode}, status=1,
+              message=f"consumer={private} start=unconfirmed", **urgent_skill)
+    _, _, lines = check(d, e, both + both, starts={private_repo: "queued", public_repo: "unreadable"},
+                       status=1, message="urgent-start-unconfirmed:2", **large_urgent)
+    assert all(any(f"consumer={label} start=unconfirmed" in line for line in lines) for label in (private, public))
+    ok("urgent start confirmation")
+
+    # Prove the same fixture detects a dispatcher that treats routine issues as urgent.
+    with tempfile.TemporaryDirectory() as temp:
+        mutant = Path(temp) / sender.name
+        original = sender.read_text()
+        old = 'return priority == 1, "linear-urgent"'
+        assert original.count(old) == 1
+        mutant.write_text(original.replace(old, 'return True, "linear-urgent"'))
+        check(a, b, [private_repo], script=mutant)
+        old = 'job["name"] != "refresh / refresh" or '
+        assert original.count(old) == 1
+        mutant.write_text(original.replace(old, ""))
+        check(a, b, [private_repo], starts={private_repo: "release-only"}, script=mutant, **urgent_skill)
+    ok("must-fail mutants")
+
+with tempfile.TemporaryDirectory() as temp:
+    fixture = Path(temp).resolve()
+    git("init", "-q")
+    for name, value in (("user.email", "fixture@example.test"), ("user.name", "Fixture"), ("gc.auto", "0"),
+                        ("maintenance.auto", "false"), ("core.hooksPath", "/dev/null"), ("commit.gpgsign", "false")):
+        git("config", name, value)
+    check_sender()
+
+print(f"pass: {passed}   fail: 0")
 PY
