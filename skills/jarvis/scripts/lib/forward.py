@@ -838,7 +838,7 @@ class Forwarder:
         return {"v": 1, "request": request["ref"], "key": key, "state": "delivered" if delivered else "queued",
                 "forwarded": entry.get("forwarded"), "cause": None if delivered else entry.get("cause")}
 
-    def status(self):
+    def status(self, *, agent=False):
         if self.role.kind == "main":
             return {"v": 1, "role": "main", "forward_confirm": self.forward_confirm,
                     "spoken_approval": self.approval_mode({})}
@@ -855,6 +855,9 @@ class Forwarder:
         answers = sorted((entry["answer"] for entry in state["entries"]
                           if entry.get("answer") and kept(entry, now)),
                          key=lambda answer: (answer["closed_at"], answer["key"]))
+        if agent and answers:
+            answers = json.loads(watch.checked([self.bash, watch.lane_mail(), "agent-view"],
+                                               data=json.dumps(answers), operation="agent-view"))
         return {"v": 1, "role": "satellite", "main": self.role.dest, "forward_confirm": self.forward_confirm,
                 "spoken_approval": mode,
                 "standing": {"forward": True, "drain": reach.get("drain")},
@@ -969,7 +972,7 @@ def main(args, home_state):
                 outcome, code = forwarder.submit_answer(args.record)
             print(json.dumps(outcome, separators=(",", ":")), flush=True)
             return code
-        print(json.dumps(forwarder.status(), separators=(",", ":")), flush=True)
+        print(json.dumps(forwarder.status(agent=args.agent), separators=(",", ":")), flush=True)
         return 0
     except Refusal as refusal:
         key, detail = refusal.args

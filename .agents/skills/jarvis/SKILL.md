@@ -47,7 +47,8 @@ The assistant app gives `persona.md` to its sessions. Here, a line in `AGENTS.md
 
 At first load, and when the user asks which repositories Jarvis can reach, judge each `folder` that `kendex project list --json` prints. Judge an entry whose `worktree` names a `main` by that `main`.
 
-- Run the folder's own `.agents/skills/mailbox/scripts/lane-mail events --item overseer --box to-overseer`, with the folder as the working directory. Exit 0 means reachable. An unwritten mailbox prints no envelope and exits 0. The probe records no read position.
+- Run the folder's own `.agents/skills/mailbox/scripts/lane-mail events --item overseer --box to-overseer --agent`, with the folder as the working directory. Exit 0 means reachable. An unwritten mailbox prints no envelope and exits 0. The probe records no read position.
+- Use `--agent` for every mailbox `events` read that an agent makes. Screen-only text stays available to the local console.
   - Read session messages through [Agent reach: Read](references/agent-reach.md#read).
 - Any other result means unreachable. The cause is the entry's `state` other than `ok`, a missing mailbox script, or the key `lane-mail` printed.
 - A folder with `.agents/skills/orch/` but no mailbox script has an orch older than the mailbox package. Its cause is "refresh needed". Offer `kendex refresh` in that folder.

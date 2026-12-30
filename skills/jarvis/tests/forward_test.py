@@ -21,7 +21,7 @@ import unittest
 import uuid
 from unittest.mock import patch
 
-from mail_world import BASH, LANE_MAIL, REPO, SCRIPTS, MailWorld, make_project
+from mail_world import BASH, LANE_MAIL, REPO, SCRIPTS, MailWorld, listing, make_project
 
 ORCH_RUNTIME = REPO / "skills/orch/scripts/orch-runtime"
 
@@ -274,6 +274,56 @@ class Forward(MailWorld):
         self.assertEqual(waited.returncode, 0, waited.stderr)
         self.assertNotIn("screen_only", json.loads(waited.stdout))
         self.assertNotIn("screen_only", self.status()["answers"][0])
+
+    def test_agent_status_projects_every_retained_marked_answer(self):
+        bodies = ("Synthetic first screen body.", "Ordinary café result. \nSecond line.", "Synthetic other screen body.")
+        projected = {}
+        for index, body in enumerate(bodies):
+            request = self.request()
+            marked = index != 1
+            options = ("--screen-only",) if marked else ()
+            answer = self.mail(self.main, "notice", body, "--to", "owner", "--ref", request["forwarded"], *options)
+            projected[request["key"]] = (request["request"], answer, body, marked)
+        wake = self.collect()
+        safe = self.jarvis("status", "--main", "--agent")
+        self.assertEqual(safe.returncode, 0, safe.stderr)
+        agent = satellite_status(safe.stdout)
+        console = self.status()
+        self.assertEqual(agent["last_answer"], console["last_answer"])
+        self.assertNotIn("text", agent["last_answer"])
+        self.assertEqual({row["key"] for row in agent["answers"]}, set(projected))
+        for row, raw in zip(agent["answers"], console["answers"]):
+            request, answer, body, marked = projected[raw["key"]]
+            self.assertEqual((raw["request"], raw["answer"], raw["text"]), (request, answer, body))
+            self.assertNotIn(body, wake)
+            if marked:
+                self.assertIs(raw["screen_only"], True)
+                self.assertEqual(row, dict(raw, text="The answer is on the screen of the computer where you asked."))
+                self.assertNotIn(body, safe.stdout)
+            else:
+                self.assertNotIn("screen_only", raw)
+                self.assertEqual(json.dumps(row).encode(), json.dumps(raw).encode())
+
+    def test_watch_event_uses_the_agent_view_for_non_home_mail(self):
+        self.registry.write_text(listing(self.main))
+        request = self.request()
+        marked = self.mail(self.main, "notice", "Synthetic screen-only watch body.", "--to", "owner",
+                           "--ref", request["forwarded"], "--screen-only")
+        ordinary = self.mail(self.main, "notice", "Ordinary watch body. \nSecond line.", "--to", "owner")
+        spec = importlib.util.spec_from_file_location("jarvis_screen_watch", self.scripts / "lib/watch.py")
+        watch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(watch)
+        with patch.dict(os.environ, self.env, clear=True):
+            output = watch.mail_pass(BASH, self.satellite, "local", {})
+            loop = watch.Watch(self.satellite, BASH, dict(watch.config(BASH, self.satellite),
+                                                       JARVIS_LOG_DIR=str(self.root / "watch-log")))
+            loop.append(output)
+            self.assertEqual(loop.log.read_text(), output)
+        self.assertNotIn("Synthetic screen-only watch body.", output)
+        self.assertIn(f"{marked} notice to=owner ref={request['forwarded']} options= recommend= deadline=\n"
+                      "The answer is on the screen of the computer where you asked.\n", output)
+        self.assertIn(f"{ordinary} notice to=owner ref= options= recommend= deadline=\n"
+                      "Ordinary watch body. \nSecond line.\n", output)
 
     def test_decline_survives_a_lost_receipt(self):
         self.enable_approval()

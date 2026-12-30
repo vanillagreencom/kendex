@@ -70,7 +70,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
 - Use `jarvis-session forward-drain --home HOME` under [Agent reach: Status](agent-reach.md#status).
 - Wait for one forward's answer with `jarvis-session forward-wait --home HOME --key KEY` under [Agent reach: Forward](agent-reach.md#forward).
 - Add `--question SEEN` to also wake on an open spoken question whose ID differs from `SEEN`. Start with `none`. The wait exits 0 with `state` `question` and the `question` object shown on the request in status. A final answer takes precedence. When the wait reports a marked final answer, it carries `screen_only: true` as the status answer does.
-- Read `jarvis-session status --home HOME --main` for forwarding status.
+- Read `jarvis-session status --home HOME --main --agent` for agent forwarding status. It replaces every marked answer's body with a screen reminder and keeps its request, answer ID and mark. The local console uses `status --main` to display the marked text on-device.
   - The satellite's `standing.forward` reports whether this `jarvis-session` supports standing forward records. `standing.drain` reports support from the package copy that last ran `forward-drain --collection`.
   - `standing.drain` reads `null` until a collection records support and whenever an older copy replaces that collection without the field. Ordinary `forward` and `forward-drain` calls leave the recorded capability as it is.
   - Offer Always allow only when both fields are `true`.

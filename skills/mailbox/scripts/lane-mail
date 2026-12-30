@@ -30,6 +30,9 @@ set -euo pipefail
 
 NL='
 '
+AGENT_VIEW_JQ='def agent_view:
+  if .screen_only == true then .text = "The answer is on the screen of the computer where you asked."
+  else . end;'
 
 usage() {
   cat <<'USAGE'
@@ -38,6 +41,7 @@ Usage: lane-mail ask|notice|wait|inbox|watch --item ITEM [options]
        lane-mail drain-many --file REQUEST
        lane-mail owner-answers --item ITEM [--root ROOT]
        lane-mail owner-evidence --item overseer [--root ROOT] --file REQUEST
+       lane-mail agent-view < ROWS.json
        lane-mail compact --item ITEM [--root ROOT] [--set-aside]
        lane-mail attach-check --attach PATH
        lane-mail resolve --item overseer --id MSGID [--text PATH [--sender WHO] | --default] [options]
@@ -266,7 +270,7 @@ Overseer side:
               --unanswered omits asks that already have a reply. Either
               reads no cursor and prints no inbound ask, so a cursor
               read that missed refuses neither
-  events --item ITEM [--box to-lane|to-overseer [--after N]] [--mark-read [--count N]]
+  events --item ITEM [--box to-lane|to-overseer [--after N]] [--mark-read [--count N]] [--agent]
               print public envelopes of both files, to-overseer.jsonl then
               to-lane.jsonl, each with `box` naming the file it came from,
               `line` its logical line number and `count` that file's logical
@@ -280,6 +284,7 @@ Overseer side:
               whose `line` is past --after N (0 when not given), in file
               order. For the overseer, --box to-lane adds answered:true
               where the outbound mailbox records a reply to that envelope.
+              --agent replaces screen-only notice text with a screen reminder.
               Logical numbers survive compaction, so a watcher keeps
               each box's last `line` or `count` and passes it back as N.
               --mark-read is the Jarvis read: local --item overseer with
@@ -977,6 +982,13 @@ lm_data_source_valid() {
 
 case "${1:-}" in
   --help | -h | help | '') usage; exit 0 ;;
+  agent-view)
+    # jarvis-session status projects its retained answers through the same
+    # form as mailbox events before writing any of them to stdout.
+    [ "$#" -eq 1 ] || refuse option-unknown "$2"
+    jq -cse "$AGENT_VIEW_JQ"' select(length == 1) | .[0] | arrays
+      | select(all(.[]; type == "object")) | map(agent_view)' 2>/dev/null || refuse file-unreadable stdin
+    exit 0 ;;
   presentation-retention)
     [ "$#" -eq 1 ] || refuse option-unknown "$2"
     exec python3 "${BASH_SOURCE[0]%/*}/lib/lane-mail-store.py" presentation-retention ;;
@@ -1009,6 +1021,7 @@ AFTER=""
 EVENT_BOX=""
 LOCK_DEADLINE_NS=""
 MARK_READ=0
+AGENT_VIEW=0
 MARK_COUNT=""
 SET_ASIDE=0
 MSGID=""
@@ -1109,6 +1122,7 @@ while [ "$#" -gt 0 ]; do
     --box) need_val "$@"; EVENT_BOX="$2"; shift 2 ;;
     --lock-deadline-ns) need_val "$@"; LOCK_DEADLINE_NS="$2"; shift 2 ;;
     --mark-read) MARK_READ=1; shift ;;
+    --agent) AGENT_VIEW=1; shift ;;
     --count) need_val "$@"; MARK_COUNT="$2"; shift 2 ;;
     --set-aside) SET_ASIDE=1; shift ;;
     --id) need_val "$@"; MSGID="$2"; shift 2 ;;
@@ -1323,6 +1337,7 @@ for given in $OPTS_GIVEN; do
     --mark-read)
       [ "$VERB:$ITEM:$EVENT_BOX:$HOST" = events:overseer:to-overseer:0 ] || refuse option-unknown --mark-read
       ;;
+    --agent) [ "$VERB" = events ] || refuse option-unknown --agent ;;
     --count)
       [ "$MARK_READ" -eq 1 ] || refuse option-unknown --count
       case "$MARK_COUNT" in *[!0-9]*) refuse count-invalid "$MARK_COUNT" ;; esac
@@ -1457,6 +1472,8 @@ AGENT_RUNTIME_SCRIPTS="$SCRIPT_DIR/../../agent-runtime/scripts"
 . "$SCRIPT_DIR/lib/file-lock.sh"
 # shellcheck source=lib/mailbox-append.sh
 . "$SCRIPT_DIR/lib/mailbox-append.sh"
+SPOKEN_MARKER_JQ='def spoken_marker:
+  (.delivery_id | strings | test("\\Aspoken-ask-[0-9a-f]{12}\\z")) // false;'
 # shellcheck source=lib/common-root.sh
 . "$SCRIPT_DIR/lib/common-root.sh"
 
@@ -2701,14 +2718,15 @@ lm_objects() { # FILE [BOX [AFTER [OUTBOUND]]]
   # Posting evidence and a reservation land after the immutable ask. Fold them
   # before cursor selection, while keeping the ask's original logical position.
   jq -c -R -n --arg box "${2:-}" --arg after "${3:-}" --argjson count "$count" \
-    --argjson snapshot "$snapshot" --argjson now "$now" \
-    --rawfile outbound "${4:-/dev/null}" --slurpfile numbers "$numbers" "$MAILBOX_TIME_JQ$MAILBOX_CLASS_JQ$OWNER_TRACKER_JQ"'
+    --argjson snapshot "$snapshot" --argjson now "$now" --arg agent "$AGENT_VIEW" \
+    --rawfile outbound "${4:-/dev/null}" --slurpfile numbers "$numbers" "$MAILBOX_TIME_JQ$MAILBOX_CLASS_JQ$OWNER_TRACKER_JQ$AGENT_VIEW_JQ"'
     [inputs | input_line_number as $physical | (fromjson? // empty) | objects
       | {physical: $physical, envelope: .}] as $rows
     | ([$rows[].envelope] | owner_private_by_re) as $by_re
     | ($outbound | split("\n") | [.[] | fromjson? | objects] | mailbox_answers) as $answers
     | $rows[] | .physical as $physical | .envelope
     | owner_tracker_fold($by_re)
+    | if $agent == "1" then agent_view else . end
     # Snapshot consumers reread every ask; cursor consumers must retain pending
     # asks at their original line. The bound releases interrupted tracker writes.
     | if $snapshot then owner_tracker_snapshot($now) else . end
@@ -3119,7 +3137,7 @@ lm_spoken_setting() {
 lm_spoken_question() { # INBOUND_FILE
   jq -cn --rawfile outbound "$TO_OVERSEER" --rawfile inbound "$1" \
     --arg id "$MSGID" --arg key "$SPOKEN_REQUEST" --arg route "$SPOKEN_ROUTE" \
-    "$MAILBOX_TIME_JQ$MAILBOX_LINE_JQ$MAILBOX_CLASS_JQ"'
+    "$MAILBOX_TIME_JQ$MAILBOX_LINE_JQ$MAILBOX_CLASS_JQ$SPOKEN_MARKER_JQ"'
     def rows: split("\n")[:-1][]
       | if mailbox_line_invalid then error("damaged mailbox line") else fromjson? | objects end;
     def forward_key: strings | select(test("\\Aforward-[0-9a-f]{64}\\z"));
@@ -3128,7 +3146,7 @@ lm_spoken_question() { # INBOUND_FILE
         and .reserved == true and (.ask_type // "decision") == "decision" and .draft == null
         and (.wait | type) == "number" and .wait >= 5
         and .options == ["yes", "no"] and (.text | type) == "string"
-        and (.delivery_id | strings | test("\\Aspoken-ask-[0-9a-f]{12}\\z")))) // null) as $ask
+        and spoken_marker)) // null) as $ask
     | if $ask == null then {cause: "question-unknown"} else
       (first($in[] | select(.re == $id and (.kind == "answer" or overseer_mail_class == "close"))) // {}) as $decision
       | if $decision.kind == "answer" then {cause: "question-answered"}
@@ -3202,7 +3220,7 @@ lm_present_notice() {
   local line saved now PRESENT_NOTICE_ID
   lm_read_file
   now="$(date -u +%s)" || refuse write-failed "$BOX"
-  line="$(jq -cse --arg id "$MSGID" --argjson now "$now" '
+  line="$(jq -cse --arg id "$MSGID" --argjson now "$now" "$SPOKEN_MARKER_JQ"'
     select(length == 1) | .[0]
     | {kind: "notice", at: ($now | todate), from: "overseer", to: "owner"} +
       (if .event != null then
@@ -3215,6 +3233,7 @@ lm_present_notice() {
           and (.route.ask | test("\\A[A-Za-z0-9._-]+\\z"))
           and (.route.origin == null or ((.route.origin | type) == "string" and (.route.origin | length) > 0))
           and .question.id == .route.ask and (.question.text | type) == "string"
+          and (.question | spoken_marker | not)
           and (.question.from | type) == "string"
           and (.ref == null or ((.ref | type) == "string" and .ref != $id and (.ref | test("\\Ajarvis-[0-9a-f]{64}\\z")))))
         | {id: $id, text: "",
@@ -4242,6 +4261,11 @@ case "$VERB" in
         refuse presentation-held "$MSGID"
       fi
       lm_ask "$MSGID"
+      if [[ "$PRESENTER" == jarvis-* ]]; then
+        SPOKEN_PRESENTATION="$(jq -r "$SPOKEN_MARKER_JQ"' spoken_marker' <<<"$ASK_JSON")" || refuse file-unreadable "$TO_OVERSEER"
+        # A delegated claim would take the direct Slack fallback away from its ask.
+        [ "$SPOKEN_PRESENTATION" = false ] || refuse presentation-held "$MSGID"
+      fi
       lm_reserve_unclosed locked
       PRESENT_KIND=owner-presentation
       PRESENT_RESERVED="$(jq -r --arg reserve "$RESERVED" '.reserved == true or $reserve == "1"' <<<"$ASK_JSON")" ||

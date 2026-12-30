@@ -1982,10 +1982,40 @@ done
 lm notice --item overseer --to owner --ref "$REQUEST" --file "$F" --screen-only
 assert_eq "$RC|$(field "$BOX/to-overseer.jsonl" '[.screen_only,.ref,.re_delivery_id] | join("|")')" \
   "0|true|$REQUEST|$KEY" 'a final screen-only answer retains its direct forward binding'
+lm notice --item overseer --to owner --file "$(text ordinary-agent-view $'Ordinary café answer. \nSecond line.')"
+ORDINARY_ID="${OUT#* id=}"
+ORDINARY_ID="${ORDINARY_ID%% *}"
+lm events --item overseer --box to-overseer
+assert_eq "$RC" 0 'the console can read mailbox envelopes'
+CONSOLE_ROWS="$OUT"
+lm events --item overseer --box to-overseer --after 0 --agent --mark-read
+assert_eq "$RC|$(jq -Rc '[fromjson? | select(.screen_only == true) | [.ref,.text]][]' <<<"$OUT")" \
+  "0|[\"$REQUEST\",\"The answer is on the screen of the computer where you asked.\"]" 'agent mailbox reads retain the reference and replace the marked body'
+assert_eq "$(jq -Rr --arg id "$ORDINARY_ID" 'select((fromjson? | .id) == $id)' <<<"$OUT")" \
+  "$(jq -Rr --arg id "$ORDINARY_ID" 'select((fromjson? | .id) == $id)' <<<"$CONSOLE_ROWS")" 'the unmarked event row is byte-for-byte the same'
+assert_eq "$(jq -Rr 'fromjson? | select(.screen_only == true) | .text' <<<"$CONSOLE_ROWS")" \
+  'Synthetic on-screen value.' 'the unprojected mailbox read keeps the marked body for the console'
 
 lm ask --item overseer --to owner --options yes,no --reserved --wait 5 --ref "$REQUEST" \
   --delivery-id spoken-ask-81c3fa000000 --file "$(text late-spoken 'Approve this synthetic step?')"
 ASK="${OUT#id=}"
+DELEGATE="$(printf 'jarvis-%064x' 7)"
+for phase in before after; do
+  if [ "$phase" = after ]; then
+    jq -c --arg id "$ASK" 'if .id == $id then .deadline = "2000-01-01T00:00:00Z" else . end' \
+      "$BOX/to-overseer.jsonl" > "$TMP_ROOT/spoken-expired"
+    mv -- "$TMP_ROOT/spoken-expired" "$BOX/to-overseer.jsonl"
+  fi
+  lm present --item overseer --id "$ASK" --presenter "$DELEGATE"
+  assert_eq "$RC|${ERR%%=*}" '2|lane-mail: presentation-held' "${phase} deadline: a delegate cannot claim the native question"
+done
+ROUTE="$TMP_ROOT/spoken-presentation.json"
+jq -c --arg id "$ASK" --arg root "$LANE" 'select(.id == $id)
+  | {route:{destination:"local", $root, ask:$id}, question:.}' "$BOX/to-overseer.jsonl" > "$ROUTE"
+lm present --item overseer --id "$DELEGATE" --presenter "$DELEGATE" --file "$ROUTE"
+assert_eq "$RC|${ERR%%=*}" '2|lane-mail: option-conflict' 'a delegated notice cannot copy the native spoken question'
+lm present --item overseer --id "$ASK" --presenter slack:C123
+assert_eq "$RC|$(jq -r '.presenter' <<<"$OUT")" '0|slack:C123' 'the native fallback can claim its own question'
 lm resolve --item overseer --id "$ASK"
 lm send --item overseer --re "$ASK" --sender owner --delivery-id typed:late --file "$(text late-typed 'yes')"
 assert_eq "$RC|$(field "$BOX/to-lane.jsonl" 'select(.delivery_id == "typed:late") | [.late,.ask_status,.sender] | join("|")')" \

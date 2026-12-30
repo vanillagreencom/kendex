@@ -351,20 +351,39 @@ screen_only_fixture() (
   request="$(forward_directive "$1-request" "$local_key" "Look up the synthetic answer.
 
 $(forward_line "$local_key" physical null "$2")")"
-  sk_lm "$ROOT" notice --item overseer --to owner --ref "$request" --screen-only \
-    --file "$(sk_text "$1-answer" 'Synthetic screen-only answer body.')" >/dev/null
+  THREAD=""
+  if [ "${4:-}" = thread ]; then
+    THREAD="$(sk_inject "$CH" UBOT 'Existing screen request thread.')"
+    jq -cn --arg id "$request" --arg channel "$CH" --arg thread "$THREAD" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      '{t:"out", kind:"notice", state:"resolved", $id, $channel, $thread, $at}' >>"$(sk_journal "$ROOT")"
+  fi
+  receipt="$(sk_lm "$ROOT" notice --item overseer --to owner --ref "$request" --screen-only \
+    --file "$(sk_text "$1-answer" 'Synthetic screen-only answer body.')")"
+  if [ -n "${3:-}" ]; then
+    sk_ctl /_test/fault "{\"method\":\"chat.postMessage\",\"accepted\":true,\"error\":\"$3\"}" >/dev/null
+  fi
   for poll in first restart; do
     sk_poll "$ROOT"
-    post="$(sk_state "[(.messages.${CH} // [])[] | select(.user == \"UBOT\") | .text]")"
+    [ "$RC" -eq 0 ] || exit "$RC"
+    post="$(sk_state "[(.messages.${CH} // [])[] | select(.user == \"UBOT\" and .ts != \"$THREAD\") | .text]")"
     jq -c 'map([(contains("px13") and contains("screen")), contains("Synthetic screen-only answer body.")])' <<<"$post"
   done
   jq -s 'any(.[]; tostring | contains("Synthetic screen-only answer body."))' "$(sk_journal "$ROOT")"
+  if [ -n "${3:-}" ]; then
+    jq -sr --arg id "$(field "$receipt" id)" '[.[] | select(.id == $id and .t == "out") | .state] | join("|")' "$(sk_journal "$ROOT")"
+  fi
 )
 
 assert_eq "$(screen_only_fixture screen-quiet "$(date -u +%Y-%m-%dT%H:%M:%SZ)")" $'[]\n[]\nfalse' \
   'a recent screen-only answer stays quiet after restart'
 assert_eq "$(screen_only_fixture screen-late '2000-01-01T00:00:00Z')" $'[[true,false]]\n[[true,false]]\nfalse' \
   'a late screen-only answer posts the computer and screen once and keeps its body out of Slack and the journal'
+assert_eq "$(screen_only_fixture screen-accepted-root '2000-01-01T00:00:00Z' fatal_error)" \
+  $'[[true,false]]\n[[true,false]]\nfalse\ninflight|unknown|resolved' \
+  'an accepted root reminder with an uncertain response is recovered once'
+assert_eq "$(screen_only_fixture screen-accepted-thread '2000-01-01T00:00:00Z' internal_error thread)" \
+  $'[[true,false]]\n[[true,false]]\nfalse\ninflight|unknown|resolved' \
+  'an accepted threaded reminder with an uncertain response is recovered once'
 sk_mutant screen-only-notice relay.py 'elif route in \("notice", "reply"\) and envelope\.get\("screen_only"\) is True:' 'elif False:'
 sk_assert_red "$(screen_only_fixture screen-control '2000-01-01T00:00:00Z')" $'[[true,false]]\n[[true,false]]\nfalse' \
   'control: removing screen-only replacement discloses the answer body'

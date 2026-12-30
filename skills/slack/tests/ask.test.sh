@@ -554,7 +554,7 @@ spoken_ask_fixture() {
     --file "$(sk_text spoken-request 'A synthetic forwarded request.')")"
   [ "${2:-spoken}" != spoken ] || options=(--delivery-id spoken-ask-0123456789ab)
   ASK_TEXT='Approve the named test step?'
-  ASK="$(sk_lm "$ROOT" ask --item overseer --to owner --options yes,no --reserved --wait 5 \
+  ASK="$(sk_lm "$ROOT" ask --item overseer --to owner --options yes,no --reserved --wait "${3:-5}" \
     --ref "$(field "$request" id)" ${options[@]+"${options[@]}"} --file "$(sk_text spoken-ask "$ASK_TEXT")")"
   ASK="${ASK#id=}"
 }
@@ -585,6 +585,30 @@ for outcome in unanswered answered closed held resumed ordinary; do
     assert_eq "$RC|$(asks "$CH" "$ASK_TEXT")" "0|$expected" "$outcome: fallback on $poll"
   done
 done
+
+spoken_ask_fixture spoken-accepted-error
+expire_ask
+sk_ctl /_test/fault '{"method":"chat.postMessage","accepted":true,"error":"fatal_error"}' >/dev/null
+for poll in accepted recovery restart; do
+  sk_poll "$ROOT"
+  assert_eq "$RC|$(sk_state "[(.messages.${CH} // [])[] | select(.user == \"UBOT\")] | length")" '0|1' \
+    "$poll: the uncertain fallback never sends a second Slack message"
+done
+assert_eq "$(jq -sr --arg id "$ASK" '[.[] | select(.id == $id and .t == "out") | .state] | unique | join("|")' \
+  "$(sk_journal "$ROOT")")" 'inflight|open|unknown' 'Slack readback recovers the unknown fallback as the open ask'
+
+spoken_ask_fixture spoken-old-window spoken 1440
+sk_age_envelope "$ROOT" "$ASK" 86410
+BOX="$(sk_box "$ROOT")"
+jq -c --arg id "$ASK" 'if .id == $id then .deadline = ((.at | fromdate) + 86400 | todate) else . end' \
+  "$BOX/to-overseer.jsonl" > "$SK_TMP/spoken-window.jsonl"
+mv -- "$SK_TMP/spoken-window.jsonl" "$BOX/to-overseer.jsonl"
+sk_poll "$ROOT" SLACK_THREAD_DAYS=1
+assert_eq "$RC|$(asks "$CH" "$ASK_TEXT")" '0|1' 'an open long-duration ask can first post beyond the horizon'
+sk_run SLACK_THREAD_DAYS=1 -- compact --root "$ROOT"
+assert_eq "$RC" 0 'Slack compacts the aged fallback journal'
+sk_poll "$ROOT" SLACK_THREAD_DAYS=1
+assert_eq "$RC|$(asks "$CH" "$ASK_TEXT")" '0|1' 'compaction and restart keep the long-duration fallback receipt'
 
 sk_mutant spoken-before-deadline relay.py 'at_epoch\(envelope\.get\("deadline", ""\)\) > spoken_now' 'False'
 spoken_ask_fixture spoken-deadline-control

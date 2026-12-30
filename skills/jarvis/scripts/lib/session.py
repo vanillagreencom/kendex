@@ -2027,6 +2027,7 @@ def main():
         if verb == "status":
             # The default answer's key set is the VGS-1439 contract; --main is a separate shape.
             command.add_argument("--main", action="store_true")
+            command.add_argument("--agent", action="store_true", help="Omit screen-only answer text from --main output.")
             # The watch loop's read: it adds `unread` and `controller` to that key set.
             command.add_argument("--mark-unread", action="store_true")
         elif verb == "forward-drain":
@@ -2114,6 +2115,8 @@ def main():
         parser.error("adopt")
     if args.verb in ("forward", "forward-answer") and not (clean(args.record) and args.record):
         parser.error("record")
+    if args.verb == "status" and args.agent and not args.main:
+        parser.error("--agent requires --main")
     if args.verb == "forward-wait" and not (re.fullmatch(r"forward-[0-9a-f]{64}", args.key, re.ASCII)
                                             and (args.timeout is None or args.timeout > 0)
                                             and (args.question is None or re.fullmatch(r"[A-Za-z0-9._-]+", args.question))):
