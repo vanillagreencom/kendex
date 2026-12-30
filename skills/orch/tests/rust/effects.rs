@@ -19883,17 +19883,21 @@ fn probe_script(harness: &Path) -> String {
 }
 
 #[cfg(target_os = "linux")]
-const PRIVATE_FIXTURES: &[&str] = &[
-    ".config/gh/fixture",
-    ".ssh/fixture",
-    ".config/chromium/Default/fixture",
-    ".password-store/fixture",
-    ".local/share/keyrings/fixture",
-    ".other-account/fixture",
-    "other-worker/mailbox/fixture",
-    "other-repository/fixture",
-    "private-top-level",
-];
+fn private_fixture_paths() -> impl Iterator<Item = PathBuf> {
+    [
+        ".config/gh",
+        ".ssh",
+        ".config/chromium/Default",
+        ".password-store",
+        ".local/share/keyrings",
+        ".other-account",
+        "other-worker/mailbox",
+        "other-repository",
+    ]
+    .into_iter()
+    .map(|dir| Path::new(dir).join("fixture"))
+    .chain(std::iter::once(PathBuf::from("private-top-level")))
+}
 
 /// A launch world for the confinement's rows: the fleet server, a runtime
 /// folder the launch hides (a socket standing for the session bus, a
@@ -20050,11 +20054,12 @@ impl Confined {
         let mut probe = String::from(
             "if touch \"$HOME/fixture-write\" 2>/dev/null; then echo home=written; else echo home=read-only; fi\n",
         );
-        for name in PRIVATE_FIXTURES {
-            let file = home.join(name);
+        for relative in private_fixture_paths() {
+            let file = home.join(&relative);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, "planted control").unwrap();
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "planted control");
+            let name = relative.display();
             probe.push_str(&format!("if cat -- '{}' >/dev/null; then echo 'read={name}'; else echo 'denied={name}'; fi\n", file.display()));
         }
         self.probe_env("PROBE_PRIVACY", &probe);
@@ -20100,7 +20105,8 @@ impl Confined {
 #[cfg(target_os = "linux")]
 fn assert_private_inputs(probe: &str) {
     assert!(probe.contains("home=read-only"), "{probe}");
-    for name in PRIVATE_FIXTURES {
+    for relative in private_fixture_paths() {
+        let name = relative.to_str().unwrap();
         assert!(
             probe.lines().any(|line| line == format!("denied={name}")),
             "{probe}"
