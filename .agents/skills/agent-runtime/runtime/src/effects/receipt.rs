@@ -17,7 +17,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::launch::{COPILOT_TOKEN_UNREAD, LaunchCommand, shell_quote};
+use crate::launch::{
+    BWRAP_OPTIONS_INVALID, COPILOT_TOKEN_UNREAD, LaunchCommand, TmuxStart, shell_quote,
+};
 use serde::Deserialize;
 
 use crate::error::Result;
@@ -40,6 +42,7 @@ impl Receipt {
     pub(super) fn refusal(&self) -> Option<&'static str> {
         self.refusal.map(|refusal| match refusal {
             StartupRefusal::CopilotTokenUnread => COPILOT_TOKEN_UNREAD,
+            StartupRefusal::BwrapOptionsInvalid => BWRAP_OPTIONS_INVALID,
         })
     }
 }
@@ -72,6 +75,7 @@ struct Wire {
 #[serde(rename_all = "kebab-case")]
 enum StartupRefusal {
     CopilotTokenUnread,
+    BwrapOptionsInvalid,
 }
 
 /// Read and validate the receipt at `path` for `intent_id`.
@@ -195,11 +199,10 @@ pub(super) fn launch_line(path: &Path, intent_id: &str, command: &LaunchCommand)
         )
     };
     let token_unread = format!("{}; exit 1", registration(Some(COPILOT_TOKEN_UNREAD)));
-    let script = format!(
-        "{} && {}\n",
-        registration(None),
-        command.receipt_shell_line(&token_unread),
-    );
+    let options_invalid = format!("{}; exit 1", registration(Some(BWRAP_OPTIONS_INVALID)));
+    let start = command.prepare_receipt(&token_unread, &options_invalid)?;
+    start.publish_inputs()?;
+    let script = format!("{} && {}\n", registration(None), start.line);
     let file = launch_path(path);
     fs::write(&file, script).map_err(|e| crate::Error::io("write-launch", &file, e))?;
     Ok(format!(
@@ -241,6 +244,7 @@ enum HerdrOutcome {
     Opened,
     SocketDirectoryUnsafe,
     CopilotTokenUnread,
+    BwrapOptionsInvalid,
 }
 
 pub enum HerdrOpened {
@@ -280,23 +284,28 @@ impl HerdrReceipt {
         })
     }
 
-    pub fn argv(&self, [shell, flag, command]: [String; 3]) -> Result<Vec<String>> {
+    pub fn argv(&self) -> Result<Vec<String>> {
         let path = self
             .path
             .to_str()
             .ok_or_else(|| crate::Error::refused("receipt-path-invalid", &[]))?;
         let temp = shell_quote(&format!("{path}.tmp"));
         let receipt = shell_quote(path);
+        let launch = shell_quote(
+            launch_path(&self.path)
+                .to_str()
+                .ok_or_else(|| crate::Error::refused("receipt-path-invalid", &[]))?,
+        );
         // The check and exec run in this shell. The socket mask uses the
         // directory checked before the shell marks the launch opened.
         let script = format!(
             "attempt=$1\nherdr_launch_receipt() {{ (umask 077 && \
              printf '{{\"intent\":\"%s\",\"pane\":\"%s\",\"pid\":%s,\"outcome\":\"%s\"}}\\n' \
-             \"$attempt\" \"${{HC_TERMINAL_ID:?}}\" \"$$\" \"$1\" > {temp} && mv {temp} {receipt}); }}\n{command}"
+             \"$attempt\" \"${{HC_TERMINAL_ID:?}}\" \"$$\" \"$1\" > {temp} && mv {temp} {receipt}); }}\n. {launch}"
         );
         Ok(vec![
-            shell,
-            flag,
+            "/bin/sh".into(),
+            "-c".into(),
             script,
             host::HERDR_RECEIPT_ARG0.into(),
             self.attempt.clone(),
@@ -305,6 +314,12 @@ impl HerdrReceipt {
 
     pub fn arm(&self) -> Result<()> {
         arm(&self.path)
+    }
+
+    pub fn publish_launch(&self, start: &TmuxStart<'_>) -> Result<()> {
+        start.publish_inputs()?;
+        let path = launch_path(&self.path);
+        fs::write(&path, &start.line).map_err(|e| crate::Error::io("write-launch", &path, e))
     }
 
     /// Resolve a receipt only to its exact terminal and original process on
@@ -330,17 +345,25 @@ impl HerdrReceipt {
             return Err(crate::Error::refused("receipt-terminal-mismatch", &[]));
         }
         match wire.outcome {
-            HerdrOutcome::Opened | HerdrOutcome::CopilotTokenUnread => {
+            HerdrOutcome::Opened
+            | HerdrOutcome::CopilotTokenUnread
+            | HerdrOutcome::BwrapOptionsInvalid => {
                 let disposition =
                     terminal.launch_disposition(&self.attempt, wire.pid, self.controller)?;
-                if matches!(wire.outcome, HerdrOutcome::CopilotTokenUnread) {
+                let refused = match wire.outcome {
+                    HerdrOutcome::Opened => None,
+                    HerdrOutcome::CopilotTokenUnread => Some(COPILOT_TOKEN_UNREAD),
+                    HerdrOutcome::BwrapOptionsInvalid => Some(BWRAP_OPTIONS_INVALID),
+                    HerdrOutcome::SocketDirectoryUnsafe => unreachable!("separate disposition"),
+                };
+                if let Some(cause) = refused {
                     // The receipt is written before exit. The existing
                     // attempt proof still owns the terminal until it ends.
                     return Ok(match disposition {
                         host::HerdrLaunchDisposition::Live(_) => None,
-                        host::HerdrLaunchDisposition::Ended(_) => Some(HerdrOpened::Ended {
-                            cause: COPILOT_TOKEN_UNREAD,
-                        }),
+                        host::HerdrLaunchDisposition::Ended(_) => {
+                            Some(HerdrOpened::Ended { cause })
+                        }
                     });
                 }
                 Ok(Some(match disposition {

@@ -228,7 +228,7 @@ See [provider.rs](../runtime/src/provider.rs) for provider call limits and waits
 | `AGENT_RUNTIME_JOB_CLAIM_SECS` | Seconds a transfer's or a stop's caller waits for its detached job to claim the intent. |
 | `AGENT_RUNTIME_TMUX_SESSION` | The tmux session every harness window opens in, where the caller names none. |
 | `AGENT_RUNTIME_LAUNCH_PERMISSION` | `bypass` runs every launch unattended. `native` keeps the harness's own prompts. |
-| `AGENT_RUNTIME_HARNESS_BINARIES` | `harness=/absolute/path` pairs, comma-separated, for a harness not on `PATH`. |
+| `AGENT_RUNTIME_HARNESS_BINARIES` | `harness=/absolute/path` pairs, comma-separated, to select a harness executable explicitly. |
 
 The keys' rules, in the table's order:
 
@@ -243,10 +243,12 @@ The keys' rules, in the table's order:
 - `ORCH_LANE_WRITABLE`: an entry that is relative, the home, a folder holding the home, or inside an account seat refuses the launch.
 - `ORCH_LANE_WRITABLE`: local runtime builds write to scratch in the worktree. The worker reads shared agent-runtime binaries from the host cache.
 - `ORCH_LANE_READABLE`: use the overseer's settings to name extra inputs. Eligible `PATH` programs and separate program and library inputs from common tool managers are already readable. Name the needed paths for mixed or custom tool installs, external Git alternate object directories and external targets of configured main-checkout links here.
+- `ORCH_LANE_READABLE`: a tool manager's mixed `PATH` directory contributes individual native executables. Its established program directories can also contribute interpreter scripts. A worker that needs a script from a mixed directory or an additional library needs a grant for that input.
 - `ORCH_LANE_READABLE`: a missing entry stops that launch and names the path. Entries cannot grant the home, an account seat, or a parent of either.
 - When a worker reports a missing home path, the overseer adds the needed folder to `ORCH_LANE_READABLE` and relaunches the lane. The lane keeps its session and work, and the overseer can do this without the owner.
 - `SECOND_OPINION_MODELS`: a confined lane's grants bind each listed harness's accounts.
 - `ORCH_MODEL_RECOVERY_LIMIT`: the recovery that would reach it is refused and logged.
+- `AGENT_RUNTIME_HARNESS_BINARIES`: set the installed program's path directly when a `PATH` entry uses a wrapper that loads files from an unrelated checkout. A confined Codex or Claude launch checks its selected program in the view before opening a pane. With no explicit program it tries the launcher's `PATH` in order. The launch observation names the selected program and any skipped executables.
 
 A local lane on Linux runs confined, with two exceptions:
 

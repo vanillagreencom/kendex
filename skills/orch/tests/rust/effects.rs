@@ -22203,6 +22203,302 @@ fn confined_lanes_keep_copilot_review_sessions_outside_their_view() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn confined_path_launches_use_installed_harnesses_and_keep_private_files_hidden() {
+    use agent_runtime::launch::shell_quote;
+    use std::os::unix::fs::symlink;
+
+    let mut world = Confined::new();
+    let home = world.dir.path().join("home");
+    world.plant_private_inputs(&home);
+    let local = home.join(".local/bin");
+    let shims = home.join(".mise-bins");
+    let installs = home.join(".local/share/mise/installs");
+    let claude = installs.join("claude/2.1.234");
+    let codex = installs.join("codex/0.169.0");
+    let outside = world.dir.path().join("account-wrapper-checkout");
+    for dir in [&local, &shims, &claude, &codex, &outside] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    git(&outside, &["init", "-q"]);
+    git(&outside, &["config", "gc.auto", "0"]);
+    git(&outside, &["config", "maintenance.auto", "false"]);
+    let support = outside.join("account-selection");
+    let private = outside.join("private-file");
+    std::fs::write(&support, "host wrapper support\n").unwrap();
+    std::fs::write(&private, "host private fixture\n").unwrap();
+    let wrapper = outside.join("account-wrapper");
+    write_executable(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n[ \"${{1:-}}\" != --version ] || {{ echo '2.1.234 (Claude Code)'; exit 0; }}\ncat {}\n",
+            shell_quote(support.to_str().unwrap())
+        ),
+    );
+    for harness in ["claude", "codex"] {
+        symlink(shims.join(harness), local.join(harness)).unwrap();
+        symlink(&wrapper, shims.join(harness)).unwrap();
+    }
+    let on_host = program(local.join("claude")).output().unwrap();
+    assert!(on_host.status.success(), "{}", stderr(&on_host));
+    assert_eq!(on_host.stdout, b"host wrapper support\n");
+
+    let sign_in = codex.join("account-sign-in");
+    write_executable(
+        &sign_in,
+        "#!/bin/sh\nprintf '%s\\n' 'fixture-fake-sign-in-token'\n",
+    );
+    // The home has local programs and installed libraries even when a
+    // launch uses only one installed version.
+    for index in 0..290 {
+        let name = format!(
+            "workspace-package-{index:03}-build-workspace-configuration-generate-package-targets-and-check-runtime-environment"
+        );
+        write_executable(&local.join(name), "#!/bin/sh\nexit 0\n");
+    }
+    for version in 0..24 {
+        for lib in ["lib", "lib64", "node_modules"] {
+            std::fs::create_dir_all(installs.join(format!("fixture-tool/2.{version}.0/{lib}")))
+                .unwrap();
+        }
+    }
+
+    // Both names are actual ELF programs placed directly in the version
+    // directories. The stand-in observes the opening brief, draws the
+    // harness's composer and answers one input line on the pane.
+    let native = world.dir.path().join("fixture.c");
+    std::fs::write(
+        &native,
+        r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int readable(const char *variable) {
+    const char *path = getenv(variable);
+    if (path == NULL) exit(2);
+    FILE *file = fopen(path, "r");
+    if (file == NULL) return 0;
+    fclose(file);
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+        puts("2.1.234 (Claude Code)");
+        return 0;
+    }
+    if (argc < 2 || strstr(argv[argc - 1], "planted home opening brief") == NULL) return 3;
+    const char *name = strrchr(argv[0], '/');
+    if (name == NULL) return 3;
+    int claude = strcmp(name, "/claude") == 0;
+    if (!claude && system("printf '%s\\n' 'planted home opening brief' | "
+        "\"$FIXTURE_CODEX_TRANSCRIPT\" >/dev/null") != 0) return 7;
+    puts(claude
+        ? "\xe2\x9d\xaf\xc2\xa0\n  ? for shortcuts"
+        : "\xe2\x80\xba Ask Codex to do anything");
+    fflush(stdout);
+    char turn[128];
+    if (fgets(turn, sizeof(turn), stdin) == NULL) return 4;
+    FILE *probe = fopen("tmp/planted-home-turn", "w");
+    if (probe == NULL) return 5;
+    fprintf(probe, "%s\nsupport=%d\nprivate=%d\nsign-in=%d\n%s", argv[0],
+        readable("FIXTURE_WRAPPER_SUPPORT"), readable("FIXTURE_WRAPPER_PRIVATE"),
+        readable("FIXTURE_SIGN_IN"), turn);
+    if (fclose(probe) != 0) return 6;
+    puts("planted home turn answered");
+    fflush(stdout);
+    while (fgets(turn, sizeof(turn), stdin) != NULL) {}
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let built = program("cc")
+        .arg(&native)
+        .arg("-o")
+        .arg(claude.join("claude"))
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", stderr(&built));
+    copy_executable(&claude.join("claude"), &codex.join("codex"));
+
+    let base = world.runner.state_dir().to_path_buf();
+    let seat = home.join(".codex");
+    std::fs::create_dir_all(seat.join("sessions")).unwrap();
+    std::fs::write(seat.join("auth.json"), "{}").unwrap();
+    let brief = base.join("fixture-brief");
+    std::fs::write(&brief, "planted home opening brief\n").unwrap();
+    let setup = base.join(orch_runtime::settings::ORCH_SETUP);
+    let turn = base.join("tmp/planted-home-turn");
+    let setup_receipt = base.join("tmp/planted-home-setup");
+    let path = tool_path(&[
+        world.runner.tools.as_deref().unwrap(),
+        &local,
+        &claude,
+        &codex,
+    ]);
+    // The existing rollout fixture records the Codex opening turn so the
+    // launch can bind its session when the native program draws its composer.
+    let transcript = fixtures().join("stub-codex-first-turn/codex");
+    for (name, value) in [
+        ("FIXTURE_CODEX_TRANSCRIPT", transcript.to_str().unwrap()),
+        ("FIXTURE_WRAPPER_SUPPORT", support.to_str().unwrap()),
+        ("FIXTURE_WRAPPER_PRIVATE", private.to_str().unwrap()),
+        ("FIXTURE_SIGN_IN", sign_in.to_str().unwrap()),
+    ] {
+        world.probe_env(name, value);
+    }
+    let pane_path = tmux(
+        &world.server.socket,
+        &[
+            "set-environment",
+            "-t",
+            &world.server.session,
+            "PATH",
+            &path,
+        ],
+    );
+    assert!(pane_path.status.success(), "{}", stderr(&pane_path));
+    world.runner.env.extend([
+        ("PATH".into(), path.clone()),
+        ("AGENT_RUNTIME_HARNESS_BINARIES".into(), String::new()),
+    ]);
+
+    let launch_request_for = |harness, item, codex_seat: &Path| {
+        let mut request = launch_request(item, &base);
+        request["brief_file"] = json!(brief);
+        if harness == "codex" {
+            request["harness"] = json!("codex");
+            request["model"] = json!("gpt-5.6-sol");
+            request["account"] = json!(codex_seat);
+        }
+        request
+    };
+    let assert_turn = |report: &Value, program: &Path| {
+        let pane = report["lane"]["launch"]["pane"].as_str().unwrap();
+        world.server.send_line(pane, "planted home first input");
+        await_drawn(&world.server, pane, "planted home turn answered");
+        assert_eq!(
+            std::fs::read_to_string(&turn).unwrap(),
+            format!(
+                "{}\nsupport=0\nprivate=0\nsign-in=0\nplanted home first input\n",
+                program.display()
+            )
+        );
+        std::fs::remove_file(&turn).unwrap();
+    };
+    for (harness, item, installed, setup_runs) in [
+        ("claude", "KEN-6728", &claude, false),
+        ("codex", "KEN-6729", &codex, true),
+    ] {
+        if setup_runs {
+            std::fs::create_dir_all(setup.parent().unwrap()).unwrap();
+            write_executable(&setup, "#!/bin/sh\nprintf built > tmp/planted-home-setup\n");
+        }
+        let report = world.launch(&launch_request_for(harness, item, &seat));
+        let observation = &report["intent"]["observation"];
+        let selected = installed.join(harness);
+        assert_eq!(observation["confinement"]["state"], "confined", "{report}");
+        assert_eq!(observation["program"], json!(selected), "{report}");
+        assert_eq!(
+            observation["program_skipped"],
+            json!([local.join(harness)]),
+            "{report}"
+        );
+        if harness == "codex" {
+            assert!(
+                report["lane"]["session_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("stub-")),
+                "{report}"
+            );
+        }
+        assert_eq!(setup_receipt.is_file(), setup_runs, "{report}");
+        assert_turn(&report, &selected);
+    }
+
+    let selected = outside.join("configured-claude");
+    let interpreter = outside.join("interpreter");
+    write_executable(&interpreter, "#!/bin/sh\nexit 0\n");
+    write_executable(&selected, format!("#!{}\n", interpreter.display()));
+    let setting = format!("claude={}", selected.display());
+    let panes = world.server.panes();
+    let response = world.runner.op_fleet_env(
+        &launch_request("KEN-6730", &base),
+        &[("AGENT_RUNTIME_HARNESS_BINARIES", &setting)],
+    );
+    let report = effect_report(&response);
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    let observation = &report["intent"]["observation"];
+    assert_eq!(
+        observation["cause"], "harness-binary-unavailable-in-view",
+        "{report}"
+    );
+    assert_eq!(observation["program"], json!(selected), "{report}");
+    assert_eq!(observation["detail"], json!(interpreter), "{report}");
+    assert_eq!(
+        observation["setting"], "AGENT_RUNTIME_HARNESS_BINARIES",
+        "{report}"
+    );
+    assert_eq!(world.server.panes(), panes, "{report}");
+
+    let claude_version = home.join(".local/share/claude/versions/2.1.234");
+    let npm = home.join(".local/lib/node_modules/@openai/codex");
+    let codex_js = npm.join("bin/codex.js");
+    let codex_native = npm.join("bin/codex");
+    let interpreter_bin = installs.join("node/22.0.0/bin");
+    for dir in [
+        claude_version.parent().unwrap(),
+        codex_js.parent().unwrap(),
+        interpreter_bin.as_path(),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    copy_executable(&claude.join("claude"), &claude_version);
+    copy_executable(&codex.join("codex"), &codex_native);
+    std::fs::write(npm.join("package.json"), r#"{"name":"@openai/codex"}"#).unwrap();
+    write_executable(
+        &codex_js,
+        "#!/usr/bin/env planted-codex-node\n// The Node stand-in runs the packaged native binary.\n",
+    );
+    write_executable(
+        &interpreter_bin.join("planted-codex-node"),
+        "#!/bin/sh\nentry=$(realpath -- \"$1\") || exit\nshift\nexec \"${entry%/*}/codex\" \"$@\"\n",
+    );
+    let pane_path = format!("{}:{path}", interpreter_bin.display());
+    let pane_env = tmux(
+        &world.server.socket,
+        &[
+            "set-environment",
+            "-t",
+            &world.server.session,
+            "PATH",
+            &pane_path,
+        ],
+    );
+    assert!(pane_env.status.success(), "{}", stderr(&pane_env));
+
+    let npm_seat = home.join(".codex-npm");
+    std::fs::create_dir_all(npm_seat.join("sessions")).unwrap();
+    std::fs::write(npm_seat.join("auth.json"), "{}").unwrap();
+    for (harness, item, payload, running) in [
+        ("claude", "KEN-6731", &claude_version, local.join("claude")),
+        ("codex", "KEN-6732", &codex_js, codex_native),
+    ] {
+        let entry = local.join(harness);
+        std::fs::remove_file(&entry).unwrap();
+        symlink(payload, &entry).unwrap();
+        let report = world.launch(&launch_request_for(harness, item, &npm_seat));
+        let observation = &report["intent"]["observation"];
+        assert_eq!(observation["confinement"]["state"], "confined", "{report}");
+        assert_eq!(observation["program"], json!(entry), "{report}");
+        assert!(observation["program_skipped"].is_null(), "{report}");
+        assert_turn(&report, &running);
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn a_confined_launch_refuses_before_opening_a_pane_when_the_user_namespace_is_denied() {
     let world = Confined::new();
     let tools = world.runner.tools.as_deref().unwrap();

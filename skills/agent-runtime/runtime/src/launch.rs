@@ -12,6 +12,7 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -889,46 +890,324 @@ fn checked_export(name: &str, value: &str) -> String {
 }
 
 pub const COPILOT_TOKEN_UNREAD: &str = "copilot-token-unread";
+pub(crate) const BWRAP_OPTIONS_INVALID: &str = "bwrap-options-invalid";
+pub const HARNESS_BINARY_UNAVAILABLE_IN_VIEW: &str = "harness-binary-unavailable-in-view";
+
+/// A candidate refusal lets the local lane try the next PATH entry. Failure
+/// to enter or read the view leaves the entire preflight unconfirmed.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "check the selected program inside the same Bubblewrap view as setup"
+)]
+pub fn check_confined_program(command: &LaunchCommand, program: &Path) -> Result<()> {
+    if !matches!(command.confinement, Some(Confinement::Confined { .. })) {
+        return Ok(());
+    }
+    let unavailable = |detail: &str| {
+        Error::refused(
+            HARNESS_BINARY_UNAVAILABLE_IN_VIEW,
+            &[
+                ("program", &program.display().to_string()),
+                ("detail", detail),
+                ("setting", crate::settings::HARNESS_BINARIES_KEY),
+            ],
+        )
+    };
+    // The shell follows exactly the links visible in this view. Opening the
+    // regular file also proves that an executable-only inode is not accepted.
+    const CHECK: &str = r#"unavailable() { printf 'agent-runtime: unavailable-in-view %s\n' "$1"; exit 77; }
+check_file() {
+    [ -f "$1" ] && [ -r "$1" ] && [ -x "$1" ] && ( : < "$1" ) ||
+        unavailable "$1"
+}
+path=$2
+if [ "$1" = search ]; then
+    case $path in
+        */*) ;;
+        *) path=$(command -v -- "$2") || unavailable "$2" ;;
+    esac
+fi
+check_file "$path"
+case $1 in
+    read) command -p head -c "$3" -- "$path" ;;
+    range) command -p dd if="$path" iflag=skip_bytes,count_bytes skip="$3" count="$4" status=none ;;
+esac"#;
+    let mut published = false;
+    let mut observe = |mode: &str, path: &Path, offset: u64, length: usize| -> Result<Vec<u8>> {
+        let path = path
+            .to_str()
+            .ok_or_else(|| unavailable("program path is not UTF-8"))?;
+        let args = ["-c", CHECK, "agent-runtime-program-check", mode, path];
+        let mut args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+        if mode == "range" {
+            args.push(offset.to_string());
+        }
+        args.push(length.to_string());
+        let start = command.prepare_setup("/bin/sh".into(), args)?;
+        if !published {
+            start.publish_inputs()?;
+            published = true;
+        }
+        let out = crate::host::run_tagged(
+            "launch",
+            "program-check",
+            Path::new("/bin/sh"),
+            "check confined program",
+            &["-c", &start.line],
+            Duration::from_secs(30),
+        )?;
+        if out.status.success() {
+            return Ok(out.stdout);
+        }
+        if out.status.code() == Some(77)
+            && let Some(detail) =
+                crate::host::stdout_text(&out).strip_prefix("agent-runtime: unavailable-in-view ")
+        {
+            return Err(unavailable(detail.trim_end_matches('\n')));
+        }
+        let stderr = crate::host::stderr_text(&out);
+        let detail = stderr.lines().rev().find(|line| !line.trim().is_empty());
+        Err(Error::refused(
+            "confinement-failed",
+            &[
+                ("program", &program.display().to_string()),
+                (
+                    "detail",
+                    detail.unwrap_or("program check exited before reporting a result"),
+                ),
+            ],
+        ))
+    };
+    let mut files = Vec::new();
+    let mut path = command.cwd.join(program);
+    let mut search = None;
+    // Linux's binfmt recursion bound limits how many interpreter scripts can
+    // be opened while resolving one exec. The kernel uses a 256-byte header.
+    for _ in 0..5 {
+        if files.contains(&path) {
+            return Err(unavailable(&format!(
+                "interpreter cycle at {}",
+                path.display()
+            )));
+        }
+        let prefix = observe("read", &path, 0, 4096)?;
+        files.push(path.clone());
+        if prefix.starts_with(b"\x7fELF") {
+            let invalid = || unavailable(&format!("invalid ELF header at {}", path.display()));
+            if let Some(loader) = elf_interpreter(&prefix, |offset, length| {
+                observe("range", &path, offset, length)
+            })?
+            .ok_or_else(invalid)?
+            {
+                observe("check", &loader, 0, 0)?;
+            }
+            if let Some(search) = &search {
+                observe("search", Path::new(search), 0, 0)?;
+            }
+            return Ok(());
+        }
+        let prefix = &prefix[..prefix.len().min(256)];
+        let script = prefix.strip_prefix(b"#!").ok_or_else(|| {
+            unavailable(&format!(
+                "unsupported executable format at {}",
+                path.display()
+            ))
+        })?;
+        let end = script.iter().position(|byte| *byte == b'\n' || *byte == 0);
+        let line = std::str::from_utf8(&script[..end.unwrap_or(script.len())])
+            .map_err(|_| unavailable(&format!("non-UTF-8 interpreter at {}", path.display())))?
+            .trim_start_matches([' ', '\t']);
+        let end_of_name = line.find([' ', '\t']);
+        let name = &line[..end_of_name.unwrap_or(line.len())];
+        if name.is_empty() || (end.is_none() && end_of_name.is_none() && prefix.len() == 256) {
+            return Err(unavailable(&format!(
+                "invalid interpreter at {}",
+                path.display()
+            )));
+        }
+        path = command.cwd.join(name);
+        if matches!(name, "/usr/bin/env" | "/bin/env") {
+            let argument = &line[name.len()..].trim_matches([' ', '\t']);
+            let word = argument
+                .strip_prefix("-S ")
+                .or_else(|| argument.strip_prefix("-S\t"))
+                .map(|rest| rest.split_ascii_whitespace().next().unwrap_or_default())
+                .unwrap_or(argument);
+            // Validate the program whose name is literal in the supported
+            // env forms. Assignments, shell expansion and quoting cannot
+            // identify an interpreter by a literal PATH lookup.
+            if word.is_empty()
+                || word.starts_with('-')
+                || word.contains(['=', ' ', '\t', '\r', '\\', '\'', '"', '$'])
+            {
+                return Err(unavailable(&format!(
+                    "unsupported env interpreter in {}",
+                    files.last().unwrap().display()
+                )));
+            }
+            search = Some(word.to_owned());
+        }
+    }
+    Err(unavailable(&format!(
+        "interpreter chain too long at {}",
+        path.display()
+    )))
+}
+
+fn elf_interpreter(
+    header: &[u8],
+    mut read_range: impl FnMut(u64, usize) -> Result<Vec<u8>>,
+) -> Result<Option<Option<PathBuf>>> {
+    let Some((little, offset, count, size, file_offset, file_size, width)) =
+        elf_program_table(header)
+    else {
+        return Ok(None);
+    };
+    let mut read = |offset: u64, length: u64| -> Result<Vec<u8>> {
+        let length = length as usize; // callers use the ELF bounds below
+        if let Ok(start) = usize::try_from(offset)
+            && let Some(end) = start.checked_add(length)
+            && let Some(bytes) = header.get(start..end)
+        {
+            return Ok(bytes.to_vec());
+        }
+        read_range(offset, length)
+    };
+    let rows = read(offset, count * size)?;
+    if rows.len() != (count * size) as usize {
+        return Ok(None);
+    }
+    for row in rows.chunks_exact(size as usize) {
+        if elf_number(little, row, 0, 4) != Some(3) {
+            // PT_INTERP
+            continue;
+        }
+        let len = elf_number(little, row, file_size, width).unwrap();
+        if !(2..=4096).contains(&len) {
+            return Ok(None);
+        }
+        let offset = elf_number(little, row, file_offset, width).unwrap();
+        let name = read(offset, len)?;
+        if name.len() != len as usize {
+            return Ok(None);
+        }
+        return Ok(name
+            .strip_suffix(&[0])
+            .and_then(|name| std::str::from_utf8(name).ok())
+            .filter(|name| !name.is_empty() && !name.contains('\0'))
+            .map(|name| Some(PathBuf::from(name))));
+    }
+    Ok(Some(None))
+}
+
+fn elf_program_table(header: &[u8]) -> Option<(bool, u64, u64, u64, usize, usize, usize)> {
+    // ELF's class controls the offsets and widths of e_phoff, e_phentsize,
+    // e_phnum and of PT_INTERP's p_offset and p_filesz. See <elf.h>.
+    let little = match *header.get(5)? {
+        1 => true,
+        2 => false,
+        _ => return None,
+    };
+    let (offset, entry, count, size, file_offset, file_size, width): (_, _, _, u64, _, _, _) =
+        match *header.get(4)? {
+            1 => (28, 42, 44, 32, 4, 16, 4),
+            2 => (32, 54, 56, 56, 8, 32, 8),
+            _ => return None,
+        };
+    if elf_number(little, header, entry, 2)? != size {
+        return None;
+    }
+    let count = elf_number(little, header, count, 2)?;
+    // Linux rejects program header tables larger than 64 KiB.
+    if count == 0 || count * size > 65536 {
+        return None;
+    }
+    let offset = elf_number(little, header, offset, width)?;
+    Some((little, offset, count, size, file_offset, file_size, width))
+}
+
+fn elf_number(little: bool, bytes: &[u8], offset: usize, width: usize) -> Option<u64> {
+    let part = bytes.get(offset..offset + width)?;
+    let mut wide = [0; 8];
+    if little {
+        wide[..width].copy_from_slice(part);
+        Some(u64::from_le_bytes(wide))
+    } else {
+        wide[8 - width..].copy_from_slice(part);
+        Some(u64::from_be_bytes(wide))
+    }
+}
 
 #[derive(Default)]
 struct Startup<'a> {
     register: &'a str,
     token_unread: &'a str,
-    grants_written: bool,
+    options_invalid: &'a str,
 }
 
-/// Prepared before opening a tmux window. Publish only after the launch owns its record.
+/// Publish the inputs only after the caller owns the launch or its setup.
 pub struct TmuxStart<'a> {
     pub line: String,
-    options: Option<(&'a crate::confine::Wrapper, Vec<u8>)>,
+    grants: Option<&'a crate::confine::Wrapper>,
+    options: Option<Vec<u8>>,
 }
 
 impl TmuxStart<'_> {
     pub fn publish_inputs(&self) -> Result<()> {
-        let Some((wrapper, words)) = &self.options else {
+        let Some(wrapper) = self.grants else {
             return Ok(());
         };
-        let grants_error = |error| Error::io("write launch grants", &wrapper.file, error);
-        let mut grants = std::fs::File::create(&wrapper.file).map_err(grants_error)?;
-        writeln!(grants, "{}", wrapper.text).map_err(grants_error)?;
-        let permissions = grants.metadata().map_err(grants_error)?.permissions();
-        let path = wrapper.file.with_added_extension("bwrap-args");
-        let staged = path.with_added_extension(format!("{}.tmp", std::process::id()));
-        let mut output = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)
-            .map_err(|error| Error::io("create Bubblewrap options", &staged, error))?;
-        let saved = output
-            .write_all(words)
-            .and_then(|()| output.set_permissions(permissions))
-            .and_then(|()| std::fs::rename(&staged, &path));
-        if let Err(error) = saved {
-            let _ = std::fs::remove_file(&staged);
-            return Err(Error::io("save Bubblewrap options", &path, error));
+        let grants = format!("{}\n", wrapper.text);
+        let permissions = match std::fs::symlink_metadata(&wrapper.file) {
+            Ok(metadata) if metadata.is_file() => Some(metadata.permissions()),
+            Ok(_) => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(Error::io("inspect launch grants", &wrapper.file, error)),
+        };
+        let permissions = publish_input(&wrapper.file, grants.as_bytes(), permissions)?;
+        if let Some(words) = &self.options {
+            publish_input(
+                &wrapper.file.with_added_extension("bwrap-args"),
+                words,
+                Some(permissions),
+            )?;
         }
         Ok(())
     }
+}
+
+fn publish_input(
+    path: &Path,
+    bytes: &[u8],
+    permissions: Option<std::fs::Permissions>,
+) -> Result<std::fs::Permissions> {
+    let staged = path.with_added_extension(format!("{}.tmp", std::process::id()));
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .map_err(|error| Error::io("create launch input", &staged, error))?;
+    let saved = (|| {
+        if let Some(permissions) = permissions {
+            output.set_permissions(permissions)?;
+        }
+        output.write_all(bytes)?;
+        let p = output.metadata()?.permissions();
+        std::fs::rename(&staged, path)?;
+        Ok(p)
+    })();
+    saved.map_err(|error| {
+        let _ = std::fs::remove_file(&staged);
+        Error::io("save launch input", path, error)
+    })
+}
+
+fn checksum(bytes: &[u8]) -> String {
+    let mut checksum = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        write!(checksum, "{byte:02x}").expect("writing to a string does not fail");
+    }
+    checksum
 }
 
 fn checksum_command() -> Result<String> {
@@ -960,7 +1239,7 @@ impl LaunchCommand {
     /// The launch preparation runs as argv inside the host's first-start
     /// guard. Herdr supplies the local terminal id only after spawning it.
     /// Keep the same grant, secret-file and brief handling as the tmux line.
-    pub(crate) fn herdr_argv(&self, core_id: &str) -> [String; 3] {
+    pub(crate) fn prepare_herdr(&self, core_id: &str) -> Result<TmuxStart<'_>> {
         let terminal = crate::host::HERDR_TERMINAL_VAR;
         let core_id = shell_quote(core_id);
         let mut script = format!(
@@ -973,15 +1252,17 @@ impl LaunchCommand {
                 crate::host::HERDR_SOCKET_REFUSAL_EXIT
             ));
         }
-        script.push_str(&self.shell_line_for(
+        let mut start = self.prepare_start(
             Some(terminal),
             Some(Startup {
                 register: "herdr_launch_receipt opened",
                 token_unread: &format!("herdr_launch_receipt {COPILOT_TOKEN_UNREAD}; exit 1"),
-                ..Startup::default()
+                options_invalid: &format!("herdr_launch_receipt {BWRAP_OPTIONS_INVALID}; exit 1"),
             }),
-        ));
-        ["/bin/sh".into(), "-c".into(), script]
+        )?;
+        script.push_str(&start.line);
+        start.line = script;
+        Ok(start)
     }
 
     /// The one-line shell form a pane runs: `cd DIR && exec env -u ...
@@ -998,19 +1279,55 @@ impl LaunchCommand {
     /// execution. The shell exports it only after preparing the brief and
     /// writing any startup receipt, so these commands cannot inherit it.
     pub fn shell_line(&self) -> String {
-        self.shell_line_for(None, Some(Startup::default()))
+        self.shell_line_for(None, Some(Startup::default()), false)
     }
 
     /// Keep the protected tmux line below terminal input limits by passing
     /// its static Bubblewrap options through a descriptor Bubblewrap closes.
     pub fn prepare_tmux(&self) -> Result<TmuxStart<'_>> {
+        self.prepare_start(None, Some(Startup::default()))
+    }
+
+    fn prepare_start(
+        &self,
+        terminal_var: Option<&str>,
+        startup: Option<Startup<'_>>,
+    ) -> Result<TmuxStart<'_>> {
         let Some(Confinement::Confined { wrapper: original }) = &self.confinement else {
             return Ok(TmuxStart {
-                line: self.shell_line(),
+                line: self.shell_line_for(terminal_var, startup, true),
+                grants: None,
                 options: None,
             });
         };
         let checksum_command = checksum_command()?;
+        let grants_path = shell_quote(&original.file.display().to_string());
+        let grants_bytes = format!("{}\n", original.text);
+        let grants_checksum = checksum(grants_bytes.as_bytes());
+        let grants_check = format!(
+            "[ -f {grants_path} ] && [ \"$({checksum_command} <{grants_path})\" = '{grants_checksum}  -' ]"
+        );
+        let options_invalid = startup
+            .as_ref()
+            .map_or("", |startup| startup.options_invalid);
+        let diagnostic = format!("echo 'agent-runtime: {BWRAP_OPTIONS_INVALID}' >&2");
+        let options_invalid = if options_invalid.is_empty() {
+            diagnostic
+        } else {
+            format!("{diagnostic}; {options_invalid}")
+        };
+        // Some command producers supply a wrapper other than Bubblewrap.
+        // Its grants still travel by file, and its own argv is left intact.
+        if original.words.is_empty() {
+            return Ok(TmuxStart {
+                line: format!(
+                    "{{ if {grants_check}; then {}; else {options_invalid}; false; fi; }}",
+                    self.shell_line_for(terminal_var, startup, true),
+                ),
+                grants: Some(original),
+                options: None,
+            });
+        }
         let mut launch = self.clone();
         let Some(Confinement::Confined { wrapper }) = &mut launch.confinement else {
             unreachable!("cloned confined launch");
@@ -1042,31 +1359,36 @@ impl LaunchCommand {
             start..end,
             [Word::Plain("--args".into()), Word::Plain("3".into())],
         );
-        let path = wrapper.file.with_added_extension("bwrap-args");
-        let mut checksum = String::with_capacity(64);
-        for byte in Sha256::digest(&words) {
-            write!(checksum, "{byte:02x}").expect("writing to a string does not fail");
-        }
+        let path = shell_quote(
+            &wrapper
+                .file
+                .with_added_extension("bwrap-args")
+                .display()
+                .to_string(),
+        );
+        let checksum = checksum(&words);
         // Hash the descriptor that Bubblewrap will read, even if the pathname changes.
-        let startup = Startup {
-            grants_written: true,
-            ..Startup::default()
-        };
+        // Redirect a tested group so a failed open gets the same refusal as a failed hash.
         Ok(TmuxStart {
             line: format!(
-                "{{ if [ \"$({checksum_command} </proc/self/fd/3)\" = '{checksum}  -' ]; then {}; else echo 'agent-runtime: bwrap-options-invalid' >&2; false; fi; }} 3<{}",
-                launch.shell_line_for(None, Some(startup)),
-                shell_quote(&path.display().to_string()),
+                "{{ agent_runtime_bwrap_ok=0; if {grants_check} && [ -f {path} ] && {{ if [ \"$({checksum_command} </proc/self/fd/3)\" = '{checksum}  -' ]; then agent_runtime_bwrap_ok=1; {}; else false; fi; }} 3<{path}; then :; elif [ \"$agent_runtime_bwrap_ok\" = 0 ]; then {options_invalid}; false; else false; fi; }}",
+                launch.shell_line_for(terminal_var, startup, true),
             ),
-            options: Some((original, words)),
+            grants: Some(original),
+            options: Some(words),
         })
     }
 
-    pub(crate) fn receipt_shell_line(&self, token_unread: &str) -> String {
-        self.shell_line_for(
+    pub(crate) fn prepare_receipt(
+        &self,
+        token_unread: &str,
+        options_invalid: &str,
+    ) -> Result<TmuxStart<'_>> {
+        self.prepare_start(
             None,
             Some(Startup {
                 token_unread,
+                options_invalid,
                 ..Startup::default()
             }),
         )
@@ -1074,18 +1396,33 @@ impl LaunchCommand {
 
     /// Setup and the wrapper trial share the confinement grants. They
     /// must never read or inherit the Copilot seat's token.
-    pub fn setup_shell_line(&self, program: String, args: Vec<String>) -> String {
-        Self {
+    pub fn prepare_setup(&self, program: String, args: Vec<String>) -> Result<TmuxStart<'_>> {
+        let setup = Self {
             program,
             args,
             brief_arg: None,
             brief_path: None,
             ..self.clone()
-        }
-        .shell_line_for(None, None)
+        };
+        let TmuxStart { line, options, .. } = setup.prepare_start(None, None)?;
+        // The replacement program changes neither the grants nor Bubblewrap's words.
+        let grants = match &self.confinement {
+            Some(Confinement::Confined { wrapper }) => Some(wrapper),
+            Some(Confinement::Unconfined { .. }) | None => None,
+        };
+        Ok(TmuxStart {
+            line,
+            grants,
+            options,
+        })
     }
 
-    fn shell_line_for(&self, terminal_var: Option<&str>, startup: Option<Startup<'_>>) -> String {
+    fn shell_line_for(
+        &self,
+        terminal_var: Option<&str>,
+        startup: Option<Startup<'_>>,
+        grants_written: bool,
+    ) -> String {
         let mut line = String::new();
         let wrapper = match &self.confinement {
             Some(Confinement::Confined { wrapper }) => Some(wrapper),
@@ -1112,10 +1449,7 @@ impl LaunchCommand {
         line.push_str(&shell_quote(&self.cwd.display().to_string()));
         line.push_str(" && ");
         if let Some(wrapper) = wrapper {
-            if !startup
-                .as_ref()
-                .is_some_and(|startup| startup.grants_written)
-            {
+            if !grants_written {
                 line.push_str(&format!(
                     "printf '%s\\n' {} > {} && ",
                     shell_quote(&wrapper.text),

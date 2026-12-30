@@ -725,6 +725,19 @@ impl<'a> Operation<'a> {
         crate::launch::build_local(intent)
     }
 
+    pub fn check_confined_program(
+        &self,
+        command: &crate::launch::LaunchCommand,
+        program: &Path,
+    ) -> Result<()> {
+        crate::launch::check_confined_program(command, program)
+    }
+
+    /// The PATH available to an interpreter using `/usr/bin/env` in this session.
+    pub fn tmux_launch_path(&self, server: &Server, session: &str) -> Result<Option<String>> {
+        crate::host::inherited(server, session, "PATH")
+    }
+
     /// The tier a Copilot launch of `model` starts on, from the model list
     /// `client` (run as `program` with `words`) relays from the machine the
     /// session signs in on, such as `ssh` to a lane's host running

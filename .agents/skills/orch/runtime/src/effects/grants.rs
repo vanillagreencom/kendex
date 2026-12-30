@@ -2577,6 +2577,12 @@ pub(super) fn of(
             home.as_deref(),
             runtime_dir.as_deref(),
             &accounts,
+            (!settings
+                .engine
+                .harness_binaries
+                .get()?
+                .contains_key(&harness))
+            .then_some(harness),
             &mut readable,
         );
         if lane.read_only {
@@ -3690,7 +3696,7 @@ fn system_program(path: &Path) -> bool {
     clippy::disallowed_methods,
     reason = "read just the format marker of a checked executable candidate before granting it"
 )]
-fn tool_program(path: &Path) -> bool {
+fn tool_program(path: &Path, scripts: bool) -> bool {
     use std::io::Read as _;
 
     let mut magic = [0; 4];
@@ -3699,7 +3705,7 @@ fn tool_program(path: &Path) -> bool {
         && std::fs::File::open(path)
             .and_then(|mut file| file.read_exact(&mut magic))
             .is_ok()
-        && (magic.starts_with(b"#!") || &magic == b"\x7fELF")
+        && (&magic == b"\x7fELF" || (scripts && magic.starts_with(b"#!")))
 }
 
 /// PATH names individual programs. Managers add only recognized parts of
@@ -3708,6 +3714,7 @@ fn tool_reads(
     home: Option<&Path>,
     runtime: Option<&Path>,
     accounts: &[PathBuf],
+    path_harness: Option<Harness>,
     readable: &mut Vec<PathBuf>,
 ) -> Vec<PathBuf> {
     let Some((home, physical_home)) = home.and_then(|home| resolved(home).map(|real| (home, real)))
@@ -3735,6 +3742,7 @@ fn tool_reads(
     let mut managers = Vec::new();
     let mut bins = BTreeMap::new();
     let mut libraries = BTreeSet::new();
+    let mut installs = BTreeSet::new();
     let mut inputs = BTreeSet::new();
     let mut programs = BTreeMap::new();
     for layout in TOOL_LAYOUTS {
@@ -3762,6 +3770,7 @@ fn tool_reads(
             .iter()
             .flat_map(|layout| root.prefixes(layout))
         {
+            installs.insert(prefix.real.clone());
             for bin in ["bin", "sbin", "libexec"]
                 .into_iter()
                 .filter_map(|name| prefix.subdir(name))
@@ -3799,6 +3808,7 @@ fn tool_reads(
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut skipped = Vec::new();
+    let mut native_path = Vec::new();
     for name in std::env::split_paths(&path)
         .filter(|path| permitted(path) && !confine::reserved_local_path(path))
     {
@@ -3820,7 +3830,7 @@ fn tool_reads(
         {
             bins.insert(dir.name, dir.real);
         } else {
-            skipped.push(dir.name);
+            native_path.push(dir);
         }
     }
     let program_dirs = bins.values().map(PathBuf::as_path).collect::<BTreeSet<_>>();
@@ -3836,18 +3846,77 @@ fn tool_reads(
             programs.insert(dir.name.join(file), dir.real.clone());
         }
     }
+    let claude_versions = physical_home.join(".local/share/claude/versions");
+    let codex_npm = physical_home.join(".local/lib/node_modules/@openai/codex");
     for (name, dir) in programs {
         let Some(real) = resolved(&name).filter(|real| permitted(&name) && permitted(real)) else {
             continue;
         };
+        // Native Claude and global npm Codex install their launcher outside
+        // the directory that holds its payload.
+        if path_harness == Some(Harness::Claude)
+            && name.ends_with("claude")
+            && real.parent() == Some(claude_versions.as_path())
+            && tool_program(&real, false)
+        {
+            inputs.insert(name);
+            continue;
+        }
+        if path_harness == Some(Harness::Codex)
+            && name.ends_with("codex")
+            && real == codex_npm.join("bin/codex.js")
+            && permitted(&codex_npm)
+            && codex_npm
+                .join("package.json")
+                .metadata()
+                .is_ok_and(|entry| entry.is_file())
+            && tool_program(&real, true)
+        {
+            inputs.insert(codex_npm.clone());
+            inputs.insert(name);
+            continue;
+        }
         if (system_program(&real)
             || real
                 .parent()
                 .is_some_and(|parent| parent == dir || program_dirs.contains(parent))
             || libraries.iter().any(|lib| real.starts_with(lib)))
-            && tool_program(&real)
+            && tool_program(&real, true)
         {
             inputs.insert(name);
+        }
+    }
+    for dir in native_path {
+        // A mixed manager directory may hold an executable sign-in script.
+        // Outside its established program layouts, admit native files in
+        // installed payloads only.
+        let Some(install) = dir.real.ancestors().find(|path| installs.contains(*path)) else {
+            skipped.push(dir.name);
+            continue;
+        };
+        let mut admitted = false;
+        for file in dir
+            .entries()
+            .filter(|name| name.to_str().is_some_and(|name| !name.starts_with('.')))
+        {
+            let name = dir.name.join(file);
+            let Some(real) = resolved(&name).filter(|real| permitted(&name) && permitted(real))
+            else {
+                continue;
+            };
+            if (system_program(&real)
+                || real.parent() == Some(dir.real.as_path())
+                || real.starts_with(install)
+                || program_dirs.iter().any(|path| real.parent() == Some(*path))
+                || libraries.iter().any(|lib| real.starts_with(lib)))
+                && tool_program(&real, false)
+            {
+                inputs.insert(name);
+                admitted = true;
+            }
+        }
+        if !admitted {
+            skipped.push(dir.name);
         }
     }
     // Keep the names with links as well as their targets. LocalView binds

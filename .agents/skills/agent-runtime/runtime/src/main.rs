@@ -2144,12 +2144,14 @@ fn start_herdr(
             &[("path", &path.display().to_string())],
         ));
     }
-    let (core, argv) = agent_runtime::effects::prepare::herdr_launch(command)?;
+    let (core, start) = agent_runtime::effects::prepare::herdr_launch(command)?;
     let attempt = Env::system()?.round_id();
     let receipt = HerdrReceipt::for_record(path, &attempt)?;
-    let argv = receipt.argv(argv)?;
+    let argv = receipt.argv()?;
     let mut revision = None;
+    let mut prepared = false;
     fields.herdr_attempt = Some(attempt.clone());
+    fields.command_line.clone_from(&argv[2]);
     let pending = LaunchRecord {
         pane: PendingTarget::HerdrOpening(HerdrOpening { core: core.clone() }),
         fields,
@@ -2164,13 +2166,15 @@ fn start_herdr(
             &Map::new(),
             Expect::Absent,
         )?);
+        receipt.publish_launch(&start)?;
+        prepared = true;
         Ok(())
     });
     match (run, revision) {
         (Ok(terminal), Some(revision)) => {
             Ok(finish_herdr_launch(path, &core, &attempt, revision, Some(&terminal))?.0)
         }
-        (Err(error), Some(revision)) if error.key() == "hc-launch-refused" => {
+        (Err(error), Some(revision)) if !prepared || error.key() == "hc-launch-refused" => {
             settle_herdr_launch(path, &core, &attempt, revision, None)?;
             receipt.remove();
             Err(error)
@@ -3396,7 +3400,6 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 stopped: None,
             };
             if terminal_host == settings::LaunchHost::Herdr {
-                fields.command_line = command.shell_line();
                 let rec = start_herdr(&record_path, &command, fields)?;
                 return Ok(herdr_launch_reply(rec));
             }

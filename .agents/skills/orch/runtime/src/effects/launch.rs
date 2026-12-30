@@ -532,15 +532,19 @@ fn reuse_claim(
     item: &str,
 ) -> std::result::Result<bool, String> {
     let run = |operation, args: &[&str]| {
-        let line = command.setup_shell_line(
-            cli.display().to_string(),
-            args.iter().map(|arg| (*arg).to_owned()).collect(),
-        );
+        let failed = |error: agent_runtime::Error| Package::Failed(error.to_string());
+        let start = command
+            .prepare_setup(
+                cli.display().to_string(),
+                args.iter().map(|arg| (*arg).to_owned()).collect(),
+            )
+            .map_err(failed)?;
+        start.publish_inputs().map_err(failed)?;
         package(
             Path::new("/bin/sh"),
             &command.cwd,
             operation,
-            &["-c", &line],
+            &["-c", &start.line],
             WORKTREE_BOUND,
         )
     };
@@ -651,6 +655,8 @@ struct LaunchPrep {
     server: Server,
     session: String,
     command: LaunchCommand,
+    search_path: bool,
+    needs_project_version: bool,
     floor: SessionFloor,
     /// How the launch directory came to be trusted, where a home was
     /// prepared.
@@ -658,6 +664,85 @@ struct LaunchPrep {
     /// What the harness may reach inside its wrapper.
     granted: super::grants::Granted,
     worktree_cli: Option<PathBuf>,
+}
+
+const LAUNCH_PROGRAM: &str = "program";
+const SKIPPED_PROGRAMS: &str = "program_skipped";
+
+fn program_unavailable(program: &Path, detail: &str) -> agent_runtime::Error {
+    agent_runtime::Error::refused(
+        agent_runtime::launch::HARNESS_BINARY_UNAVAILABLE_IN_VIEW,
+        &[
+            ("path", &program.display().to_string()),
+            ("setting", agent_runtime::settings::HARNESS_BINARIES_KEY),
+            ("detail", detail),
+        ],
+    )
+}
+
+impl LaunchPrep {
+    /// A PATH alias outside the mounted view is not evidence that its
+    /// payload should be mounted. Use the view the worker will get.
+    fn select_program(
+        &mut self,
+        operation: &Operation,
+        pane_path: Option<&str>,
+    ) -> agent_runtime::Result<Vec<PathBuf>> {
+        let mut skipped = Vec::new();
+        let mut command = self.command.clone();
+        if let Some(path) = pane_path {
+            command.env.insert("PATH".to_owned(), path.to_owned());
+        }
+        if self.search_path {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut first_failure = None;
+            let name = self.target.harness().binary();
+            let candidates = std::env::split_paths(&path)
+                .map(|dir| dir.join(name))
+                .filter(|entry| crate::ready::executable(entry).is_none());
+            for entry in candidates {
+                let entry = std::path::absolute(&entry)
+                    .map_err(|e| agent_runtime::Error::io("resolve harness binary", &entry, e))?;
+                match operation.check_confined_program(&command, &entry) {
+                    Ok(()) => {
+                        self.command.program = entry.to_string_lossy().into_owned();
+                        break;
+                    }
+                    Err(error)
+                        if error.key()
+                            == agent_runtime::launch::HARNESS_BINARY_UNAVAILABLE_IN_VIEW =>
+                    {
+                        first_failure.get_or_insert(error);
+                        skipped.push(entry);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if !Path::new(&self.command.program).is_absolute() {
+                return Err(first_failure.unwrap_or_else(|| {
+                    program_unavailable(Path::new(name), "no executable on PATH")
+                }));
+            }
+        } else if self.granted.answer == confine::Answer::Confined {
+            operation.check_confined_program(&command, Path::new(&command.program))?;
+        }
+        if self.needs_project_version {
+            operation.require_claude_project_version(Path::new(&self.command.program))?;
+        }
+        Ok(skipped)
+    }
+}
+
+#[allow(
+    clippy::print_stderr,
+    reason = "the launch reports which executable replaced the opener's PATH choice"
+)]
+fn note_program_choice(item: &str, program: &str, skipped: &[PathBuf]) {
+    if !skipped.is_empty() {
+        eprintln!(
+            "orch-runtime: harness-program-selected item={item} skipped={skipped:?} program={program:?}"
+        );
+    }
 }
 
 /// The sign-in of the named Claude account a local lane bills, a Pi
@@ -920,9 +1005,9 @@ fn prepare_launch(
     intent.env.extend(granted.user_settings_env());
     let needs_project_version =
         harness == Harness::Claude && intent.env.contains_key(CLAUDE_PROJECT_NAME_VAR);
-    if (needs_project_version || granted.answer == confine::Answer::Confined)
-        && intent.program.is_none()
-    {
+    let confined = granted.answer == confine::Answer::Confined;
+    let search_path = confined && intent.program.is_none();
+    if needs_project_version && !search_path && intent.program.is_none() {
         // Pin the probed executable so the pane's PATH cannot select a
         // different Claude after the check.
         let binary = crate::ready::on_path(harness.binary())
@@ -935,15 +1020,14 @@ fn prepare_launch(
     let worktree_cli = setup_only
         .then(|| worktree_entry(&settings.worktree_cli))
         .transpose()?;
-    if granted.answer == confine::Answer::Confined {
+    if confined {
         let readable = &mut granted.grants.readable;
-        program_inputs(
-            intent
-                .program
-                .as_deref()
-                .expect("the confined launch pins its program"),
-            readable,
-        )?;
+        if let Some(program) = &intent.program {
+            if let Some(cause) = crate::ready::executable(program) {
+                return Err(program_unavailable(program, cause).into());
+            }
+            program_inputs(program, readable)?;
+        }
         for helper in [&settings.agent_runtime, &settings.lane_mail_cli] {
             if launch_input(helper)?.is_some_and(|meta| meta.is_file()) {
                 program_inputs(helper, readable)?;
@@ -967,9 +1051,8 @@ fn prepare_launch(
     intent.grants = Some(granted.grants.clone());
     // A local lane signs in on this machine, so its build decides its tier.
     let command = operation.build_local(&mut intent)?;
-    check_program(&command)?;
-    if needs_project_version {
-        operation.require_claude_project_version(Path::new(&command.program))?;
+    if !confined {
+        check_program(&command)?;
     }
     Ok(LaunchPrep {
         granted,
@@ -981,6 +1064,8 @@ fn prepare_launch(
         server: fleet.server.clone(),
         session: fleet.session.clone(),
         command,
+        search_path,
+        needs_project_version,
         floor,
         trust: homes.trust,
     })
@@ -1155,12 +1240,14 @@ const CREATE_STDERR_ELIDED: &str = "create_stderr_elided";
 /// The launch observation's members only the launcher establishes: the
 /// confinement of the pane, the stderr of the provider's create and why a
 /// local Copilot lane's model list was not read.
-const LAUNCHER_READINGS: [&str; 5] = [
+const LAUNCHER_READINGS: [&str; 7] = [
     "confinement",
     PRIVATE_SETTINGS_BINDS,
     CREATE_STDERR,
     CREATE_STDERR_ELIDED,
     COPILOT_MODEL_LIST_UNAVAILABLE,
+    LAUNCH_PROGRAM,
+    SKIPPED_PROGRAMS,
 ];
 
 pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Result<EffectOutcome> {
@@ -1614,7 +1701,7 @@ fn local_launch(
     }
     // Re-read the launch grants after guarded reuse installs the checkout's
     // links. The setup command had a separate, credential-free Linear view.
-    let prep = match prepare(&operation, false) {
+    let mut prep = match prepare(&operation, false) {
         Ok(prep) => prep,
         Err(failure) => {
             return Ok(rollback_local_views(
@@ -1661,6 +1748,37 @@ fn local_launch(
             ));
         }
     };
+    let select = (|| -> agent_runtime::Result<_> {
+        let pane_path = if confined {
+            operation.tmux_launch_path(&prep.server, &prep.session)?
+        } else {
+            None
+        };
+        let skipped = prep.select_program(&operation, pane_path.as_deref())?;
+        Ok((pane_path, skipped))
+    })();
+    let (pane_path, skipped) = match select {
+        Ok(selected) => selected,
+        Err(e) => {
+            return Ok(rollback_local_views(
+                operation.settle(Word::Failed, refusal_observation(&Error::from(e))),
+                Some(cwd),
+                &r.item,
+                view.as_deref(),
+            ));
+        }
+    };
+    note_program_choice(&r.item, &prep.command.program, &skipped);
+    let selected_program = prep.command.program.clone();
+    let record_program = |mut outcome: EffectOutcome| {
+        if confined {
+            outcome.annotate(LAUNCH_PROGRAM, json!(selected_program));
+            if !skipped.is_empty() {
+                outcome.annotate(SKIPPED_PROGRAMS, json!(skipped));
+            }
+        }
+        outcome
+    };
     // The tree's setups run once what the grants bind stands: a confined
     // checkout's code runs under its own grants. An unconfined relaunch
     // leaves checkout-selected code to the session or the trusted owner.
@@ -1668,11 +1786,14 @@ fn local_launch(
         && let Err(e) = build_runtimes(run.settings.inherited().setups, &prep.command)
     {
         return Ok(rollback_local_views(
-            operation.settle(Word::Failed, refusal_observation(&Error::from(e))),
+            record_program(operation.settle(Word::Failed, refusal_observation(&Error::from(e)))),
             Some(cwd),
             &r.item,
             view.as_deref(),
         ));
+    }
+    if let Some(path) = pane_path {
+        prep.command.env.insert("PATH".to_owned(), path);
     }
     let target = prep.target.clone();
     let mut outcome = open_and_confirm(
@@ -1713,7 +1834,7 @@ fn local_launch(
         }
     }
     Ok(rollback_local_views(
-        outcome,
+        record_program(outcome),
         Some(cwd),
         &r.item,
         view.as_deref(),

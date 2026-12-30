@@ -205,10 +205,12 @@ pub fn read_brief(brief: &Path) -> Result<String> {
 
 /// The Herdr opener uses the same executable and environment preparation
 /// as tmux. The host prepends the effective guarded entry to these words.
-pub fn herdr_launch(command: &LaunchCommand) -> Result<(host::HerdrCore, [String; 3])> {
+pub fn herdr_launch(
+    command: &LaunchCommand,
+) -> Result<(host::HerdrCore, crate::launch::TmuxStart<'_>)> {
     let core = host::HerdrCore::local()?;
-    let argv = command.herdr_argv(core.id());
-    Ok((core, argv))
+    let start = command.prepare_herdr(core.id())?;
+    Ok((core, start))
 }
 
 pub fn up(state: &State) -> bool {
@@ -507,18 +509,20 @@ pub fn build_runtimes(setups: &[&str], command: &LaunchCommand) -> Result<()> {
     for setup in setups.iter().map(|setup| cwd.join(setup)) {
         let at = setup.display().to_string();
         let out = match &command.confinement {
-            Some(Confinement::Confined { .. }) => {
-                let line = command.setup_shell_line(at.clone(), Vec::new());
-                host::run_tagged_in(
-                    "launch",
-                    "setup",
-                    Path::new(SHELL),
-                    "build",
-                    &["-c", &line],
-                    place,
-                    SETUP_BOUND,
-                )
-            }
+            Some(Confinement::Confined { .. }) => command
+                .prepare_setup(at.clone(), Vec::new())
+                .and_then(|start| {
+                    start.publish_inputs()?;
+                    host::run_tagged_in(
+                        "launch",
+                        "setup",
+                        Path::new(SHELL),
+                        "build",
+                        &["-c", &start.line],
+                        place,
+                        SETUP_BOUND,
+                    )
+                }),
             Some(Confinement::Unconfined { .. }) | None => {
                 host::run_tagged_in("launch", "setup", &setup, "build", &[], place, SETUP_BOUND)
             }
@@ -565,13 +569,15 @@ fn wrapper_refusal(command: &LaunchCommand, place: Place) -> Option<String> {
         Some(Confinement::Confined { .. }) => {}
         Some(Confinement::Unconfined { .. }) | None => return None,
     }
-    let line = command.setup_shell_line(SHELL.to_owned(), vec!["-c".to_owned(), ":".to_owned()]);
+    let start = command
+        .prepare_setup(SHELL.to_owned(), vec!["-c".to_owned(), ":".to_owned()])
+        .ok()?;
     let out = host::run_tagged_in(
         "launch",
         "wrapper-trial",
         Path::new(SHELL),
         "trial",
-        &["-c", &line],
+        &["-c", &start.line],
         place,
         SETUP_BOUND,
     )
