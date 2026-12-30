@@ -1192,7 +1192,7 @@ any_outside() { # REGEX — is some changed path NOT inside it?
 }
 
 # Directory build rows include prose that only an explicit read can reach.
-# Native duplicate execution stands down on portable text changes.
+# Native shell duplicates stand down on portable text changes.
 PROSE='\.(md|markdown)$'
 SKILL_MARKDOWN='^(\.agents/)?skills/[^/]+/.*\.(md|markdown)$'
 # The selection's own inputs force full coverage: a changed selector cannot
@@ -2161,6 +2161,8 @@ select_row() { # DOCS PATHS EVENT
     linux=true
     platform=true
   else
+    # A compiled include changes native builds even when Linux can name its readers.
+    [[ $read_lines != *included=1* ]] || platform=true
     case "$read_lines" in *core-focused=1*) core_focused=true ;; esac
     matrix="$(jq -Rcs --argjson core_focused "$core_focused" '
       split("\n") | map(select(startswith("target ")) | split(" ")[1:]) | group_by(.[0])
@@ -2168,10 +2170,7 @@ select_row() { # DOCS PATHS EVENT
           | if $core_focused and .crate == "kendex-core" and .targets == ["--lib"]
             then . + {test_scope: "skill-markdown"} else . end)}
     ' <<<"$read_lines")" || die cargo-matrix-unread "jq could not group workspace targets"
-    if [ "$matrix" != '{"include":[]}' ]; then
-      linux=true
-      any_outside "$PROSE" && platform=true
-    fi
+    [ "$matrix" = '{"include":[]}' ] || linux=true
     if [[ $docs == false && $read_lines == *unplaced=1* || $read_lines == *linux-full=1* ]]; then
       linux=true
       matrix=""

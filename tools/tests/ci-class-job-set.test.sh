@@ -358,8 +358,8 @@ suite_read_row() {
 include_row() {
   local got
   got="$(SELECT_JOBS=true SELECT_CARGO_MATRIX=true SELECT_EVENT=merge_group selection trivial true docs/authoring/README.md)"
-  check "a docs-only include_str! file keeps the lint and the target compiling it" 'true true' \
-    "$(field cargo_lint <<<"$got") $(field cargo_linux_matrix <<<"$got" |
+  check "a docs-only include_str! file keeps lint, both native jobs and its Linux target" 'true true true true' \
+    "$(field cargo_lint <<<"$got") $(field cargo_macos <<<"$got") $(field cargo_windows <<<"$got") $(field cargo_linux_matrix <<<"$got" |
       jq 'any(.include[]; .crate == "kendex-app" and .targets == ["--lib"])')"
 }
 unread_docs_row() {
@@ -532,15 +532,26 @@ ROWS
 # Each declared build name is a build input. Read in the fixture checkout,
 # where no file names one, so the search adds no further shard.
 while IFS= read -r p; do
+  [ "$p" != crates ] || p=crates/demo/src/lib.rs
   check "build name $p is a build input" "$(sed 's/ catalog=[^ ]* smoke=[^ ]*//' <<<"$BUILD_ROW runtime_rust=false")" \
     "$(SELECT_IN="$READ_WORLD" selection micro false "$p" | sed 's/ catalog=[^ ]* smoke=[^ ]*//')"
 done <<<"$names"
 mkdir -p "$TMP/no-crates"
 for class in trivial micro; do
   got="$(SELECT_IN="$TMP/no-crates" SELECT_CARGO_MATRIX=true selection "$class" true docs/a.md)"
-  check "an unread crate tree keeps workspace tests and compile lanes on $class" 'true null true true' \
-    "$(field cargo_linux <<<"$got") $(field cargo_linux_matrix <<<"$got") $(field cargo_lint <<<"$got") $(field cargo_windows_check <<<"$got")"
+  check "an unread crate tree keeps workspace tests and compile lanes on $class" 'true true true null true true' \
+    "$(field cargo_linux <<<"$got") $(field cargo_macos <<<"$got") $(field cargo_windows <<<"$got") $(field cargo_linux_matrix <<<"$got") $(field cargo_lint <<<"$got") $(field cargo_windows_check <<<"$got")"
 done
+# The authored and rendered Slack settings paths from kendex#8394.
+# Split the diff input so the reach scan does not treat this test as a reader.
+slack_settings=skills/slack/kendex.settings.toml".example"
+got="$(SELECT_EVENT=merge_group SELECT_ARG=--event-parity SELECT_CARGO_MATRIX=true \
+  selection small false "$slack_settings"$'\n'".agents/$slack_settings")"
+check "package data keeps Linux and drops the macOS and Windows Rust jobs" 'true false false' \
+  "$(field cargo_linux <<<"$got") $(field cargo_macos <<<"$got") $(field cargo_windows <<<"$got")"
+check "package data keeps the existing Linux targets" \
+  '{"include":[{"crate":"kendex-cli","targets":["--test","catalog_render_lint","--test","integration"]},{"crate":"kendex-core","targets":["--lib","--test","integration"]}]}' \
+  "$(field cargo_linux_matrix <<<"$got")"
 # A compiled include reaches the compile lane, and a runtime read does not.
 check "an included file is a build input" true \
   "$(SELECT_IN="$READ_WORLD" selection micro false assets/x.json | field cargo_lint)"

@@ -3512,7 +3512,7 @@ if [ "$MODE" != default ] && lane_on shell_shards; then
             case "$map_status" in
               0) ;;
               1) if [ "$scoped_only" -eq 1 ]; then continue; fi
-                 if [ "$run" != all ]; then note suites "all reason=unmapped path=$f"; run=all; fi
+                 if [ "$run" != all ]; then note suites "all reason=unmapped path=$f tree=$d"; run=all; fi
                  [ "$MODE" = suite-reach ] || break ;;
               2) if [ "$MODE" = suite-reach ] || [ "$release_plan_required" = true ]; then
                    say scan "$d operation=suite-read path=$f"

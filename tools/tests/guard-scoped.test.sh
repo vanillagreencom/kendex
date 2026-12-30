@@ -9,7 +9,7 @@ source "$TEST_DIR/lib/guard-world.sh"
 final_publication_coverage() {
   local base head_tree context="$TMP/final-context.json" paths run workflow marker
   local trace="$TMP/final-invocations" fixture_bin="$TMP/final-bin" real_cargo real_uname expected expected_local
-  local platform hosted_rows="$TMP/hosted-cargo-rows" hosted_matrix expected_test
+  local platform hosted_rows="$TMP/hosted-cargo-rows" hosted_matrix read_kind native expected_test local_tests
   reset_world
   real_cargo=$(command -v cargo)
   real_uname=$(command -v uname)
@@ -46,10 +46,12 @@ TOML
 fn bundled_guards() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/commit-guards");
     assert!(root.is_dir());
+    assert!(!include_str!("../../../skills/commit-guards/scripts/lib/compile-input.txt").is_empty());
 }
 RUST
   printf '# Commit Guards\n' >"$R/skills/commit-guards/SKILL.md"
   printf '#!/usr/bin/env bash\n' >"$R/skills/commit-guards/scripts/lib/skill-roots.sh"
+  printf 'compile input\n' >"$R/skills/commit-guards/scripts/lib/compile-input.txt"
   cat >"$R/skills/orch/runtime/Cargo.toml" <<'TOML'
 [package]
 name = "fixture-runtime"
@@ -146,24 +148,30 @@ EOF
     fi
   done
 
-  git -C "$R" reset -q --hard "$base"
-  marker=skills/commit-guards/scripts/lib/skill-roots.sh
-  printf '# changed\n' >>"$R/$marker"
-  git -C "$R" commit -qam 'manifest reader candidate'
-  : >"$hosted_rows"
-  (cd "$R" && CHANGE_CLASS=standard DOCS_ONLY=false CHANGE_BASE="$base" CHANGED_PATHS="$marker" \
-    EVENT=merge_group GITHUB_OUTPUT="$hosted_rows" "$REPO/tools/ci-job-set") >"$TMP/hosted-cargo.log" 2>&1
-  hosted_matrix=$(sed -n 's/^cargo_linux_matrix=//p' "$hosted_rows")
-  platform=$(uname -s)
-  expected_test='cargo test --manifest-path crates/app/Cargo.toml --quiet'
-  [ "$platform" != Darwin ] || expected_test=''
-  final_fixture_run
-  if [ "$RC" -eq 0 ] && [ "$run" = "$expected_test" ] && grep -qx 'cargo_macos=true' "$hosted_rows" &&
-    jq -e '.include == [{crate: "kendex-app", targets: ["--test", "integration"]}]' <<<"$hosted_matrix" >/dev/null; then
-    ok "final publication uses whole-crate test coverage for $platform"
-  else
-    bad "final publication uses whole-crate test coverage for $platform" "rc=$RC matrix=$hosted_matrix trace=$run out=$OUT"
-  fi
+  while IFS='|' read -r read_kind marker native; do
+    git -C "$R" reset -q --hard "$base"
+    printf '# changed\n' >>"$R/$marker"
+    git -C "$R" commit -qam "$read_kind candidate"
+    : >"$hosted_rows"
+    (cd "$R" && CHANGE_CLASS=standard DOCS_ONLY=false CHANGE_BASE="$base" CHANGED_PATHS="$marker" \
+      EVENT=merge_group GITHUB_OUTPUT="$hosted_rows" "$REPO/tools/ci-job-set") >"$TMP/hosted-cargo.log" 2>&1
+    hosted_matrix=$(sed -n 's/^cargo_linux_matrix=//p' "$hosted_rows")
+    for platform in Linux Darwin; do
+      expected_test='cargo test --manifest-path crates/app/Cargo.toml --quiet'
+      [ "$platform:$native" != Darwin:true ] || expected_test=''
+      final_fixture_run "$platform"
+      local_tests=$(sed -n '/^cargo test /p' <<<"$run")
+      if [ "$RC" -eq 0 ] && [ "$local_tests" = "$expected_test" ] && grep -qx "cargo_macos=$native" "$hosted_rows" &&
+        jq -e '.include == [{crate: "kendex-app", targets: ["--test", "integration"]}]' <<<"$hosted_matrix" >/dev/null; then
+        ok "final publication applies $read_kind Rust coverage on $platform"
+      else
+        bad "final publication applies $read_kind Rust coverage on $platform" "rc=$RC matrix=$hosted_matrix trace=$run out=$OUT"
+      fi
+    done
+  done <<'ROWS'
+runtime read|skills/commit-guards/scripts/lib/skill-roots.sh|false
+compiled include|skills/commit-guards/scripts/lib/compile-input.txt|true
+ROWS
 
   git -C "$R" reset -q --hard "$base"
   printf '\n' >>"$R/tools/tests/orch-shard-partition.test.sh"
