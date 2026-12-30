@@ -72,9 +72,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::mailbox::{
-    BoxEvents, Cursor, Drain, Drained, Envelope, Mailbox, PUBLICATION_WAIT, PublicationRequest,
-    PublicationTransport, Receipts, Refusal, Resolved, publication_branch, publication_oid,
-    publication_wait,
+    BoxEvents, Cursor, Drain, Drained, Envelope, MAIL_RECONCILE_INTERVAL, Mailbox,
+    PUBLICATION_WAIT, PublicationRequest, PublicationTransport, Receipts, Refusal, Resolved,
+    publication_branch, publication_oid, publication_wait,
 };
 use crate::ops::admission::{holder_branch, shared_publication_evidence};
 use crate::ops::mail::MailCursor;
@@ -92,7 +92,6 @@ const LANE_MAIL: &str = "lane-mail";
 const DIRECTIVE: &str = "directive";
 const MAIL_SOURCE: &str = "mail-source";
 const MAIL_BINDING: &str = "mail-binding";
-const RECONCILE: Duration = Duration::from_secs(300);
 // Fleet emits heartbeats every 15 seconds. Two missed heartbeats and the
 // provider's allowance put a report outside the trustworthy window.
 const HEARTBEAT_MAX_AGE: u64 = 35;
@@ -1365,7 +1364,7 @@ impl MailDuty {
         }
         let full = self
             .reconciled
-            .is_none_or(|at| tick.now.saturating_duration_since(at) >= RECONCILE);
+            .is_none_or(|at| tick.now.saturating_duration_since(at) >= MAIL_RECONCILE_INTERVAL);
         if full {
             self.reconciled = Some(tick.now);
         }
@@ -2393,8 +2392,6 @@ elif verb == "read-many":
         let limit = PUBLICATION_WAIT.as_secs();
         for (at, remaining) in [
             (Some(stamp(now)), Some(PUBLICATION_WAIT)),
-            (Some(stamp(now - limit + 1)), Some(Duration::from_secs(1))),
-            (Some(stamp(now - limit)), None),
             (Some(stamp(now + 1)), Some(PUBLICATION_WAIT)),
             (Some(stamp(now + limit + 1)), None),
             (None, None),
@@ -2402,6 +2399,22 @@ elif verb == "read-many":
             assert_eq!(
                 publication_time_left(at.as_deref(), now, Duration::ZERO),
                 remaining
+            );
+        }
+        // The turn before reconciliation can start just short of its threshold.
+        for (interval, full_read) in [(0, 300), (20, 320), (299, 599)] {
+            let interval = Duration::from_secs(interval);
+            assert_eq!(
+                publication_time_left(Some(&stamp(now - full_read)), now, interval),
+                Some(PUBLICATION_WAIT)
+            );
+            assert_eq!(
+                publication_time_left(Some(&stamp(now - full_read - limit + 1)), now, interval),
+                Some(Duration::from_secs(1))
+            );
+            assert_eq!(
+                publication_time_left(Some(&stamp(now - full_read - limit)), now, interval),
+                None
             );
         }
     }

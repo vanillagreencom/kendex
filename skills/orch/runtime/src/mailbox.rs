@@ -64,9 +64,13 @@ const KEYED: &str = "lane-mail: ";
 /// The maximum evidence lookup time per scoped publication request.
 pub(crate) const PUBLICATION_WAIT: Duration = Duration::from_secs(120);
 
-/// Allow one scheduled mail turn in addition to the evidence lookup.
+pub(crate) const MAIL_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
+
+/// The first turn after reconciliation comes due can take one more mail interval.
 pub(crate) fn publication_wait(mail_interval: Duration) -> Duration {
-    mail_interval.saturating_add(PUBLICATION_WAIT)
+    MAIL_RECONCILE_INTERVAL
+        .saturating_add(mail_interval)
+        .saturating_add(PUBLICATION_WAIT)
 }
 
 // Same polling interval as lane-mail wait.
@@ -2017,7 +2021,7 @@ mod tests {
 
         impl Clock for CadenceClock {
             fn now(&self) -> Instant {
-                self.start + Duration::from_secs(if *self.ready.lock().unwrap() { 180 } else { 0 })
+                self.start + Duration::from_secs(if *self.ready.lock().unwrap() { 300 } else { 0 })
             }
 
             fn wall(&self) -> SystemTime {
@@ -2130,12 +2134,12 @@ esac
             ready: Mutex::new(false),
         };
         let evidence = mail
-            .request_shared_publication(dir.path(), &request, Duration::from_secs(180), &clock)
+            .request_shared_publication(dir.path(), &request, Duration::from_secs(20), &clock)
             .unwrap();
         assert!(
             evidence.scope.is_empty() && evidence.paths.is_none() && evidence.holders.is_empty()
         );
-        assert_eq!(clock.now() - clock.start, Duration::from_secs(180));
+        assert_eq!(clock.now() - clock.start, Duration::from_secs(300));
         assert!(!dir.path().join("cursor-moved").exists());
     }
 
@@ -2156,7 +2160,7 @@ esac
         impl Clock for EarlyAnswerClock {
             fn now(&self) -> Instant {
                 if *self.expired.lock().unwrap() {
-                    self.start + PUBLICATION_WAIT
+                    self.start + publication_wait(Duration::ZERO)
                 } else {
                     self.start
                 }
