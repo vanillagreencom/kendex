@@ -39,10 +39,9 @@ ask() {
     adapter reserve <<<"$identity" | jq -c --argjson request "$identity" '$request + .'
 }
 
-picture_projection() {
-    local request key binding issue before name relation gate question gate_request descriptions trace
+picture_files() {
     mkdir -p tmp/progress-reports tmp/other-reports
-    cp -R "$SKILL_DIR/../orch" .agents/skills/orch
+    [[ -d .agents/skills/orch ]] || cp -R "$SKILL_DIR/../orch" .agents/skills/orch
     python3 - <<'PY'
 from base64 import b64decode
 from pathlib import Path
@@ -50,9 +49,16 @@ image = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/
 for name in ("first.png", "second.png", "refused.png", "private.png", "caption.png", "xoxb-example12345.png", "slow.png"):
     Path("tmp/progress-reports", name).write_bytes(image)
 Path("tmp/other-reports/outside.png").write_bytes(image)
+for index in range(1, 7):
+    Path("tmp/progress-reports", f"preview-{index}.png").write_bytes(image)
 with Path("tmp/progress-reports/private.png").open("ab") as out:
     out.write(b"\nxoxb-example12345\n")
 PY
+}
+
+picture_projection() {
+    local request key binding issue before name relation gate question gate_request descriptions trace started elapsed
+    picture_files
     request=$(ask pictures 'Which preview should ship?' | jq -c --arg dir "$PWD/tmp/progress-reports" '
       . + {options:["First","Second"], pictures:[
         {path:($dir+"/first.png"), caption:"Before"},
@@ -80,8 +86,9 @@ PY
       .description | test("Which preview should ship\\?(.|\\n)*Before(.|\\n)*missing\\.png(.|\\n)*refused\\.png(.|\\n)*After(.|\\n)*Options")
         and (contains("xoxb-example12345") | not)'
     before=$(fixture picture-trace)
-    assert_jq "only permitted files are copied to Linear before one create, in order" "$before" '
-      . == ["upload:first.png","image_put","upload:refused.png","upload:second.png","image_put","issue_create"]'
+    assert_jq "only permitted files are copied to Linear before one create" "$before" '
+      .[-1] == "issue_create" and
+      (.[0:-1] | sort) == ["image_put","image_put","upload:first.png","upload:refused.png","upload:second.png"]'
     binding=$(adapter project <<<"$request")
     relation=$(jq -er '.relations[0].id' <<<"$binding")
     fixture remove-blocker "$relation"
@@ -112,21 +119,51 @@ PY
     done
     mv saved-pattern .agents/skills/orch/references/secret-value.ere
     gate_request=$(ask "picture-timeout" 'Which time-limited picture is helpful?' | jq -c --arg dir "$PWD/tmp/progress-reports" '
-      . + {pictures:[{path:($dir+"/second.png"),caption:"Ready"},{path:($dir+"/slow.png"),caption:"Slow"}]}')
-    binding=$(OWNER_ASK_STALL_UPLOAD=slow.png adapter project <<<"$gate_request")
+      . + {pictures:["slow","preview-1","preview-2","refused","preview-3","preview-4","preview-5"]
+        | map({path:($dir+"/"+.+".png"),caption:.})}')
+    started=$SECONDS
+    binding=$(_KENDEX_OWNER_ASK_ELAPSED=20 OWNER_ASK_STALL_UPLOAD=slow.png OWNER_ASK_REFUSE_UPLOAD=refused.png \
+        adapter project <<<"$gate_request" 2>picture-timeout-error)
+    elapsed=$((SECONDS - started))
+    printf 'With 20 seconds already used by the pass, Linear confirmed the issue in %s seconds.\n' "$elapsed"
+    assert "pictures get the remaining ten seconds, with time for issue confirmation" test "$elapsed" -le 14
+    assert_contains "the remaining picture budget elapsed" "$(<picture-timeout-error)" picture-phase-timeout
+    assert "the timed-out PUT released its process-owned lock" fixture stalled-upload-stopped
     descriptions=$(fixture issue "$(jq -r '.issue_id' <<<"$binding")")
-    assert_jq "the stalled image did not stop issue creation or remove the completed image" "$descriptions" '
-      .description | contains("Which time-limited picture is helpful?") and contains("](https://uploads.linear.app/second.png)")
-        and contains("slow.png") and (contains("](https://uploads.linear.app/slow.png)") | not)'
+    assert_jq "slow and refused uploads leave only their own placeholders, in manifest order" "$descriptions" '
+      [.description | split("\n")[] |
+        if startswith("![") then capture("\\(https://uploads\\.linear\\.app/(?<file>[^)]+)\\)$").file
+        elif endswith(" is unavailable.") then . else empty end]
+      == ["slow.png is unavailable.","preview-1.png","preview-2.png","refused.png is unavailable.",
+          "preview-3.png","preview-4.png","preview-5.png"]'
     trace=$(fixture picture-trace)
-    assert_jq "the stalled PUT was cut short before the one issue create" "$trace" '
-      .[-5:] == ["upload:second.png","image_put","upload:slow.png","image_put_stalled","issue_create"]'
     adapter project <<<"$gate_request" >/dev/null
     assert_eq "retry finds the timed-out image's issue without new image writes" "$(fixture picture-trace)" "$trace"
 }
 
+picture_throughput() {
+    local request binding issue inline
+    local -x OWNER_ASK_FIXTURE="$TMP_ROOT/throughput.db"
+    fixture init
+    picture_files
+    request=$(ask six-previews 'Which of these six previews should ship?' | jq -c --arg dir "$PWD/tmp/progress-reports" '
+      . + {pictures:[range(1;7) | {path:($dir+"/preview-\(.).png"),caption:"Preview \(.)"}]}')
+    binding=$(OWNER_ASK_PUT_BARRIER=4 OWNER_ASK_PUT_DELAY=2 adapter project <<<"$request")
+    issue=$(fixture issue "$(jq -r '.issue_id' <<<"$binding")")
+    inline=$(jq -c '[.description | scan("https://uploads\\.linear\\.app/preview-[0-9]+\\.png") | split("/")[-1]]' <<<"$issue")
+    printf 'Linear placed %s of six pictures on the confirmed issue.\n' "$(jq 'length' <<<"$inline")"
+    assert_eq "six two-second pictures finish before the issue create in manifest order" "$inline" \
+        '["preview-1.png","preview-2.png","preview-3.png","preview-4.png","preview-5.png","preview-6.png"]'
+    assert_eq "six uploads overlap with a peak of four in-flight PUTs" "$(fixture picture-peak)" 4
+}
+
 if [[ ${1:-} == --pictures ]]; then
     picture_projection
+    picture_throughput
+    exit
+fi
+if [[ ${1:-} == --picture-throughput ]]; then
+    picture_throughput
     exit
 fi
 
@@ -457,3 +494,4 @@ done
 OWNER_ASK_FIXTURE="$TMP_ROOT/pictures.db"
 fixture init
 picture_projection
+picture_throughput

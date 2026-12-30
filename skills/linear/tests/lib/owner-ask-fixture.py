@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """GraphQL transport fixture for the real Linear owner-ask command."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ OWNER = "44444444-4444-4444-a444-444444444444"
 OPEN = {"id": "55555555-5555-4555-a555-555555555555", "type": "unstarted", "name": "Todo"}
 DONE = {"id": "66666666-6666-4666-a666-666666666666", "type": "completed", "name": "Done"}
 OTHER = "77777777-7777-4777-a777-777777777777"
+STALL_LOCK = Path(os.environ["OWNER_ASK_FIXTURE"] + ".stalled-upload")
 SOURCES = {
     "OTHER-1": "88888888-8888-4888-a888-888888888888",
     "OTHER-2": "99999999-9999-4999-a999-999999999999",
@@ -268,9 +270,19 @@ def request(db):
         path = Path(json.loads(upload.split(" = ", 1)[1]))
         content = path.read_bytes()
         assert content.startswith(b"\x89PNG\r\n\x1a\n"), content[:16]
+        mark(db, "image_put_start")
+        if width := os.environ.get("OWNER_ASK_PUT_BARRIER"):
+            deadline = time.monotonic() + 8
+            while count(db, "image_put_start") < int(width):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("image PUTs did not reach the overlap barrier")
+                time.sleep(0.02)
         if path.name == os.environ.get("OWNER_ASK_STALL_UPLOAD"):
-            mark(db, "image_put_stalled")
-            time.sleep(60)
+            with STALL_LOCK.open("w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                mark(db, "image_put_stalled")
+                time.sleep(20)
+        time.sleep(float(os.environ.get("OWNER_ASK_PUT_DELAY", "0")))
         mark(db, "image_put")
         print("200", end="")
         return
@@ -297,6 +309,15 @@ def main(argv):
             print(json.dumps([row[0] for row in db.execute(
                 "select verb from trace where verb like 'upload:%' or verb in ('image_put', 'image_put_stalled', 'issue_create') order by rowid"
             )]))
+        case ["picture-peak"]:
+            active = peak = 0
+            for verb, in db.execute("select verb from trace where verb in ('image_put_start', 'image_put') order by rowid"):
+                active += 1 if verb == "image_put_start" else -1
+                peak = max(peak, active)
+            print(peak)
+        case ["stalled-upload-stopped"]:
+            with STALL_LOCK.open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         case ["readings"]:
             sources = [get(db, "issue", uid) for uid in SOURCES.values()]
             print(json.dumps(dict(requests=count(db, "request"), issues=len(resources(db, "issue")) - len(SOURCES),

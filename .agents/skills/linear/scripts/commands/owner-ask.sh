@@ -142,8 +142,8 @@ draft_issue() {
 }
 
 draft_pictures() (
-    local variables="$1" scratch fallback rows status=0 elapsed="${_KENDEX_OWNER_ASK_ELAPSED:-0}" budget
-    local skill="$SCRIPT_DIR/../../.." helper pattern check
+    local variables="$1" scratch fallback status=0 elapsed="${_KENDEX_OWNER_ASK_ELAPSED:-0}" budget
+    local skill="$SCRIPT_DIR/../../.." helper pattern check manifest
     helper="$skill/mailbox/scripts/lib/owner-ask-pictures.py"
     pattern="$skill/orch/references/secret-value.ere"
     if ! fallback=$(jq -cs '{pictures:.[0].pictures, question:(.[1].input | .title + "\n" + .description)}' \
@@ -159,44 +159,54 @@ draft_pictures() (
     if ! scratch=$(mktemp -d); then printf '%s\n' "$fallback"; return; fi
     trap 'rm -rf -- "${scratch:?}"' EXIT
     # The watch bounds the entire owner-answers pass to 60 seconds. Share the
-    # first 12 with all picture work, leaving the rest for issues and replies.
+    # first 30 with all picture work, leaving the rest for issues and replies.
     [[ "$elapsed" =~ ^[0-9]{1,6}$ ]] || elapsed=0
-    budget=$((12 - 10#$elapsed - SECONDS))
+    budget=$((30 - 10#$elapsed - SECONDS))
     if (( budget > 0 )); then
         check="$skill/mailbox/scripts/lane-mail"
-        rows=$(cd -- "$PROJECT_ROOT" && python3 -B "$helper" within-budget "$budget" "$BASH" -c '
+        (cd -- "$PROJECT_ROOT" && manifest=$(jq -c '.pictures' <<<"$request") &&
+            python3 -B "$helper" within-budget "$budget" "$BASH" -c '
             source "$1"
             source "$SCRIPT_DIR/../lib/common.sh"
             source "$SCRIPT_DIR/../lib/attachments.sh"
             upload_picture_rows "$2" "$3" "$4" "$5"
-        ' _ "$SCRIPT_DIR/owner-ask.sh" "$helper" "$pattern" "$scratch" "$check" \
-            <<<"$(jq -c '.pictures' <<<"$request")") || status=$?
+        ' _ "$SCRIPT_DIR/owner-ask.sh" "$helper" "$pattern" "$scratch" "$check" <<<"$manifest") || status=$?
     else
-        rows=""
         status=124
     fi
-    jq -Rcs --argjson fallback "$fallback" --arg status "$status" '
-      reduce (split("\n")[] | fromjson?) as $picture ($fallback; .[$picture.index] = $picture.markdown)
-      | if $status == "124" then . + ["The picture upload time limit elapsed."] else . end' <<<"$rows"
+    shopt -s nullglob
+    jq -cs --argjson fallback "$fallback" --arg status "$status" '
+      reduce .[] as $picture ($fallback; .[$picture.index] = $picture.markdown)
+      | if $status == "124" then . + ["The picture upload time limit elapsed."] else . end' "$scratch"/result-*.json </dev/null
 )
 
-upload_picture_rows() {
+upload_picture_rows() (
     local helper="$1" pattern="$2" scratch="$3" check="$4" rows line index name caption path upload url label text
     rows=$(python3 -B "$helper" stage "$pattern" "$scratch" "$check") || return 1
     jq -c '.[]' <<<"$rows" >"$scratch/pictures" || return 1
+    # Reuse each slot as soon as its worker exits, even if an earlier upload stalls.
+    { mkfifo "$scratch/slots" && exec 3<>"$scratch/slots"; } || return 1
+    printf '\n\n\n\n' >&3 || return 1
     while IFS= read -r line; do
-        index=$(jq -er '.index' <<<"$line") || return 1
-        name=$(jq -r '.name' <<<"$line") || return 1
-        caption=$(jq -r '.caption // ""' <<<"$line") || return 1
-        path=$(jq -r '.staged // ""' <<<"$line") || return 1
-        label=$(attach_markdown_label "$name") || return 1
-        if [[ -n "$path" ]] && upload=$(attach_upload_file "$path") &&
-            url=$(jq -er '.assetUrl | strings | select(test("^https://[^[:space:]<>()]+$"))' <<<"$upload"); then
-            text="![$label]($url)${caption:+$'\n\n'$caption}"
-            jq -cn --argjson index "$index" --arg markdown "$text" '{index:$index,markdown:$markdown}' || return 1
-        fi
+        IFS= read -r -u 3 || return 1
+        (
+            trap 'printf "\n" >&3' EXIT
+            index=$(jq -er '.index' <<<"$line") || return 1
+            name=$(jq -r '.name' <<<"$line") || return 1
+            caption=$(jq -r '.caption // ""' <<<"$line") || return 1
+            path=$(jq -r '.staged // ""' <<<"$line") || return 1
+            label=$(attach_markdown_label "$name") || return 1
+            if [[ -n "$path" ]] && upload=$(attach_upload_file "$path") &&
+                url=$(jq -er '.assetUrl | strings | select(test("^https://[^[:space:]<>()]+$"))' <<<"$upload"); then
+                text="![$label]($url)${caption:+$'\n\n'$caption}"
+                # The deadline may cut a write short. Only publish complete rows.
+                jq -cn --argjson index "$index" --arg markdown "$text" '{index:$index,markdown:$markdown}' >"$scratch/result-$index.tmp" &&
+                    mv -- "$scratch/result-$index.tmp" "$scratch/result-$index.json"
+            fi
+        ) &
     done <"$scratch/pictures"
-}
+    wait
+)
 
 read_waiting() {
     local values refs=() ref rows workspace
