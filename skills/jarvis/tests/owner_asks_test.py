@@ -4150,6 +4150,70 @@ fi
         self.assertIn("not registered", receipt["cause"])
         self.assertFalse(stamp.exists())
 
+    def cached_retention_reader(self, key, version, *, modified, reply=None, status=0):
+        binary = Path(self.env["REMOTE_CACHE"]) / "bin" / ("orch-runtime-" + key)
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        if reply is None:
+            reply = json.dumps({"ok": True, "result": {
+                "inventory": "complete", "retention": "proved", "watches": [], "causes": []}})
+        binary.write_text(
+            '#!/bin/sh\n'
+            f'if [ "$*" = version ]; then printf "%s\\n" {shlex.quote(json.dumps(version))}; exit; fi\n'
+            '[ "$#" = 5 ] && [ "$1 $2 $3 $4" = "--no-private-env watch retention --mail-root" ] || exit 98\n'
+            f'printf "%s\\n" {shlex.quote(reply)}\nexit {status}\n')
+        binary.chmod(0o755)
+        os.utime(binary, (modified, modified))
+
+    def remote_retention_ask(self):
+        origin, _ = self.remote_origin("remote-retention")
+        ask = self.mail(origin, "ask", "Should this safe step go ahead?", "--to", "owner",
+                        "--options", "yes,no", "--recommend", "no", "--effect", "none", "--wait", "0")
+        original, = self.box(origin, "to-overseer")
+        command = [LIB.parents[2] / "orch/scripts/orch-runtime", "version"]
+        runtime = self.command(command, self.home)
+        runtime.check_returncode()
+        return origin, ask, original["origin"], json.loads(runtime.stdout)
+
+    def test_newest_compatible_origin_reader_presents_the_ask(self):
+        origin, ask, origin_id, version = self.remote_retention_ask()
+        incompatible = copy.deepcopy(version)
+        incompatible["result"]["read_compatibility"] += "0"
+        self.cached_retention_reader("a" * 64, version, modified=1, reply="{")
+        self.cached_retention_reader("b" * 64, version, modified=2)
+        self.cached_retention_reader("c" * 64, incompatible, modified=3, reply="{")
+
+        result, receipt = self.run_cli("present", None, None, "--destination", "ssh:fixture",
+                                       "--root", origin, "--id", ask, "--reserved")
+        self.assertEqual((result.returncode, receipt["kind"]), (0, "presented"), result.stderr)
+        notice, = self.box(self.home, "to-overseer")
+        self.assertEqual(notice["presentation"]["route"],
+                         {"destination": "ssh:fixture", "root": str(origin), "ask": ask, "origin": origin_id})
+
+    def test_older_origin_reader_must_prove_retention(self):
+        origin, ask, origin_id, version = self.remote_retention_ask()
+        source_ref = json.dumps(["mailbox", origin_id, ask], separators=(",", ":"))
+        # A failed retention check must hold the ask even when another build would prove it.
+        self.cached_retention_reader("a" * 64, version, modified=1)
+        unproved = json.dumps({"ok": True, "result": {
+            "inventory": "complete", "retention": "unproved", "watches": [],
+            "causes": ["watch-cleanup-unproved"]}})
+        for name, reply, status, key in (
+            ("unproved", unproved, 0, ["unproved"]),
+            ("unreadable", "{", 0, ["invalid-reply"]),
+            ("failed", None, 42, ["exit", "42"]),
+        ):
+            with self.subTest(name=name):
+                self.cached_retention_reader("b" * 64, version, modified=2, reply=reply, status=status)
+                result, receipt = self.run_cli("present", None, None, "--destination", "ssh:fixture",
+                                               "--root", origin, "--id", ask, "--reserved")
+                self.assertEqual((result.returncode, receipt["kind"], receipt["sourceRef"]),
+                                 (1, "unavailable", source_ref), result.stderr)
+                self.assertNotIn("missingRuntime", receipt)
+                record, = failure_records(result.stderr)
+                self.assertEqual((record["key"], record["destination"], record["root"]),
+                                 (["owner-asks-retention", *key], "ssh:fixture", str(origin)))
+                self.assertEqual(self.box(self.home, "to-overseer"), [])
+
     def test_closed_original_has_no_manual_presentation_route(self):
         origin, _ = self.remote_origin("closing-overseer")
         ask = self.mail(origin, "ask", "Should this safe step go ahead?", "--to", "owner",
