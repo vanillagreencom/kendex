@@ -98,6 +98,7 @@ done
 exit "\$rc"
 SHIM
 "$REAL_CHMOD" 755 "$TMP_ROOT/bin/chmod"
+export REAL_PATH="$PATH"
 export PATH="$TMP_ROOT/bin:$PATH"
 : >"$TMP_ROOT/probe-after"
 : >"$TMP_ROOT/probe-before"
@@ -136,6 +137,9 @@ case "$*" in
 esac
 exit "$status"
 SHIM
+# The caller's rm can be a wrapper that finds itself on PATH to reach the next
+# rm, so it runs on the PATH it came from: on a row's closed PATH the next rm is
+# this shim again.
 cat >"$TMP_ROOT/bin/rm" <<'SHIM'
 #!/bin/sh
 hold=
@@ -151,7 +155,7 @@ if [ -n "$hold" ]; then
     i=$((i + 1))
   done
 fi
-exec "$REAL_RM" "$@"
+PATH="$REAL_PATH" exec "$REAL_RM" "$@"
 SHIM
 cat >"$TMP_ROOT/bin/mv" <<'SHIM'
 #!/bin/sh
@@ -564,6 +568,13 @@ prune_before_cargo() {
   fi
 }
 
+# A package as its folder holds it, uncommitted changes included, without the
+# runtime's build output, which can be gigabytes.
+copy_package() {
+  mkdir -p "$2"
+  tar -C "$1" --exclude ./runtime/target -cf - . | tar -C "$2" -xf -
+}
+
 hosted_prune() {
   local source="$TMP_ROOT/hosted-source" clone="$TMP_ROOT/hosted clone" lane="$TMP_ROOT/hosted-worktree"
   local cache="$TMP_ROOT/cache-hosted-prune" name package runtime old old_key key lane_key output before fixture_key
@@ -574,9 +585,9 @@ hosted_prune() {
   local -a protected_bins=() protected_builds=()
   old_key="$(printf '%064d' 1)"
 
-  mkdir -p "$source/.agents/skills" "$cache/bin"
-  cp -R "${AGENT_RUNTIME_UNDER_TEST:-$SRC}" "$source/.agents/skills/agent-runtime"
-  cp -R "$ROOT/skills/orch" "$source/.agents/skills/orch"
+  mkdir -p "$cache/bin"
+  copy_package "${AGENT_RUNTIME_UNDER_TEST:-$SRC}" "$source/.agents/skills/agent-runtime"
+  copy_package "$ROOT/skills/orch" "$source/.agents/skills/orch"
   git -C "$source" init -q
   git -C "$source" config gc.auto 0
   git -C "$source" config maintenance.auto false
