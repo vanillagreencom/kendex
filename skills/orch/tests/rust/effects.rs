@@ -21115,9 +21115,8 @@ fn a_desktop_lane_reaches_the_display_its_relaunch_still_does_and_a_lane_without
 }
 
 /// A lane's second opinion runs on the accounts its configured targets can
-/// pick: a Claude lane whose roster names Codex writes the configured Codex
-/// account's seat, and is refused a Copilot account's and another Claude
-/// account's, which no target of it can pick. The Codex view preserves
+/// pick: a Claude lane writes the Codex account with room and cannot reach
+/// the empty-sign-in Codex account or an unrelated harness's seat. The view preserves
 /// standing hook registrations and instructions and keeps new files local.
 #[test]
 #[cfg(target_os = "linux")]
@@ -21136,12 +21135,35 @@ fn a_lane_writes_the_seat_its_review_target_can_pick_and_is_refused_a_third_harn
         std::fs::write(seat.join(file), "{}").unwrap();
         seat.display().to_string()
     });
+    let usage = world.dir.path().join("usage");
+    std::fs::create_dir(&usage).unwrap();
+    std::os::unix::fs::symlink(
+        account_fixtures().join("usage-curl/curl"),
+        world.runner.tools.as_deref().unwrap().join("curl"),
+    )
+    .unwrap();
+    std::fs::write(
+        Path::new(&planted[0]).join("auth.json"),
+        r#"{"tokens":{"access_token":"fixture-codex-writable","account_id":"fixture-codex"}}"#,
+    )
+    .unwrap();
+    let now = now_ms() / 1000;
+    std::fs::write(
+        usage.join("fixture-codex-writable.usage.json"),
+        json!({"rate_limit": {
+            "primary_window": {"used_percent": 10, "reset_at": now + 1800, "limit_window_seconds": 18_000},
+            "secondary_window": {"used_percent": 10, "reset_at": now + 86_400, "limit_window_seconds": 604_800},
+        }})
+        .to_string(),
+    )
+    .unwrap();
     let operators_hooks = "{\"hooks\": {\"Stop\": []}}\n";
     let standing = Path::new(&planted[1]);
     std::fs::write(standing.join("hooks.json"), operators_hooks).unwrap();
     std::fs::write(standing.join("AGENTS.md"), "operator\n").unwrap();
     world.runner.env.extend([
         ("AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(), planted.join(":")),
+        ("USAGE_FIXTURE_DIR".into(), usage.display().to_string()),
         (
             "SECOND_OPINION_MODELS".to_owned(),
             "claude codex".to_owned(),
@@ -21172,6 +21194,7 @@ fn a_lane_writes_the_seat_its_review_target_can_pick_and_is_refused_a_third_harn
         "the absent rules folder stands empty"
     );
     assert!(probe.contains("seat=codex1 written"), "{probe}");
+    assert!(probe.contains("seat=codex2 refused"), "{probe}");
     assert!(probe.contains("file=state_5.sqlite written"), "{probe}");
     assert_eq!(
         probe.matches("file=hooks.json refused").count(),
@@ -21201,6 +21224,7 @@ fn a_lane_writes_the_seat_its_review_target_can_pick_and_is_refused_a_third_harn
         named.contains(&codex.display().to_string()),
         "the record names the review seat: {named:?}"
     );
+    assert!(!named.contains(&planted[1]), "{named:?}");
     assert_eq!(
         std::fs::read_to_string(codex.join("config.toml")).unwrap(),
         "",
@@ -23005,8 +23029,8 @@ int main(int argc, char **argv) {
         assert_turn(&report, &selected);
     }
 
-    // An ordinary shim that needs an ungranted file fails inside the
-    // view. Its last stderr line is retained when there is no fallback.
+    // The shim needs an ungranted file. Its failure is reported by path
+    // even when the host has other program candidates.
     let shim = shim_only.join("claude");
     write_executable(
         &shim,
@@ -23028,11 +23052,13 @@ int main(int argc, char **argv) {
         "{report}"
     );
     assert_eq!(observation["program"], json!(shim), "{report}");
+    let reason = format!("{}: fixture-no-version", shim.display());
     assert!(
         observation["detail"]
             .as_str()
             .unwrap()
-            .ends_with(": fixture-no-version"),
+            .lines()
+            .any(|line| line == reason),
         "{report}"
     );
     assert_eq!(
@@ -23383,6 +23409,7 @@ fn confined_pi_refuses_an_unsupported_subscription_before_opening_a_pane() {
         &binary,
         r#"#!/bin/bash
 set -eu
+if [[ ${1:-} == --version ]]; then printf '%s\n' 1.6.0; exit 0; fi
 [[ $1 == --print && $KENDEX_PI_SIGN_IN_OTHER_OAUTH == '["openai"]' ]]
 umask 077
 printf '%s' '{"status":"unsupported-oauth","provider":"openai"}' > "$KENDEX_PI_SIGN_IN_REPLY"
@@ -25053,7 +25080,7 @@ fn a_pi_lane_starts_past_pi_s_project_trust_question() {
     std::fs::create_dir_all(pi.parent().unwrap()).unwrap();
     write_executable(
         &pi,
-        "#!/bin/bash\napproved=\nfor a; do [ \"$a\" = --approve ] && approved=1; done\nif [ -z \"$approved\" ] && ! grep -qF \"\\\"$PWD\\\": true\" \"$PI_CODING_AGENT_DIR/trust.json\" 2>/dev/null; then\n  printf 'Trust project folder?\\n%s\\n' \"$PWD\"\n  while :; do read -r _line || sleep 1; done\nfi\nprintf '%s\\n' '────────────────────────────────' '────────────────────────────────' '~/work (main)' '0.4%/1.0M'\nwhile IFS= read -r _line; do :; done\n",
+        "#!/bin/bash\nif [ \"${1:-}\" = --version ]; then printf '%s\\n' 1.6.0; exit 0; fi\napproved=\nfor a; do [ \"$a\" = --approve ] && approved=1; done\nif [ -z \"$approved\" ] && ! grep -qF \"\\\"$PWD\\\": true\" \"$PI_CODING_AGENT_DIR/trust.json\" 2>/dev/null; then\n  printf 'Trust project folder?\\n%s\\n' \"$PWD\"\n  while :; do read -r _line || sleep 1; done\nfi\nprintf '%s\\n' '────────────────────────────────' '────────────────────────────────' '~/work (main)' '0.4%/1.0M'\nwhile IFS= read -r _line; do :; done\n",
     );
     world.runner.env.extend([
         (

@@ -7119,40 +7119,77 @@ fn wrapper_root() -> (tempfile::TempDir, PathBuf) {
     (dir, root)
 }
 
+#[cfg(target_os = "linux")]
+fn wrapper_fixture(test: &str) -> Option<PathBuf> {
+    const ROOT: &str = "KENDEX_WRAPPER_FIXTURE_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        return Some(root.into());
+    }
+    let (_dir, root) = wrapper_root();
+    let home = root.join("home");
+    let out = isolation::program(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(ROOT, &root)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed;"),
+        "{test}: {stdout}\n{}",
+        isolation::stderr(&out)
+    );
+    None
+}
+
 /// The wrapper's environment and words for `grants`, run as the pane's
 /// line would run them: the environment set on the wrapper's process, the
 /// words after its name. Grants with no display and no token spell no word
-/// the pane's shell expands.
+/// the pane's shell expands. The launch publisher uses the fixture's home.
 #[cfg(target_os = "linux")]
 fn plain_wrapper(
     grants: &agent_runtime::confine::Grants,
     home: &Path,
 ) -> (Vec<(String, String)>, Vec<String>) {
-    use agent_runtime::confine::{Word, linux_env, linux_words};
+    use agent_runtime::confine::{Confinement, Word};
+    use agent_runtime::launch;
+
+    assert_eq!(std::env::home_dir().as_deref(), Some(home));
+    let intent = serde_json::from_value(serde_json::json!({
+        "harness": "claude", "cwd": home, "grants": grants,
+    }))
+    .unwrap();
+    let command = launch::build(&intent).unwrap();
+    let Some(Confinement::Confined { wrapper }) = &command.confinement else {
+        panic!("expected a confined fixture")
+    };
+    command.prepare_tmux().unwrap().publish_inputs().unwrap();
     let plain = |word| match word {
         Word::Plain(word) => word,
         Word::Display(_) | Word::Text(_) | Word::CopilotToken(_) => {
             panic!("a shell word without its grant")
         }
     };
-    let env = linux_env(grants)
+    let env = wrapper
+        .env
+        .clone()
         .into_iter()
         .map(|(name, value)| (name, plain(value)))
         .collect();
-    (
-        env,
-        linux_words(grants, home)
-            .unwrap()
-            .into_iter()
-            .map(plain)
-            .collect(),
-    )
+    (env, wrapper.words.iter().cloned().map(plain).collect())
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn a_readable_main_checkout_keeps_its_nested_worktree_writable() {
-    let (_dir, root) = wrapper_root();
+    let Some(root) = wrapper_fixture("a_readable_main_checkout_keeps_its_nested_worktree_writable")
+    else {
+        return;
+    };
     let home = root.join("home");
     let main = home.join("main");
     let worktree = main.join("worktrees/lane");
@@ -7189,7 +7226,10 @@ touch "$2/lane-write""#,
 #[test]
 #[cfg(target_os = "linux")]
 fn an_offline_worker_can_start_bubblewrap_with_a_private_proc() {
-    let (_dir, root) = wrapper_root();
+    let Some(root) = wrapper_fixture("an_offline_worker_can_start_bubblewrap_with_a_private_proc")
+    else {
+        return;
+    };
     let home = root.join("home");
     std::fs::create_dir(&home).unwrap();
     let grants =
@@ -7231,7 +7271,11 @@ fn a_shared_process_list_refuses_access_through_a_host_peers_proc_entries() {
         }
     }
 
-    let (_dir, root) = wrapper_root();
+    let Some(root) =
+        wrapper_fixture("a_shared_process_list_refuses_access_through_a_host_peers_proc_entries")
+    else {
+        return;
+    };
     let home = root.join("home");
     std::fs::create_dir(&home).unwrap();
     let planted = home.join("planted");
@@ -7465,7 +7509,11 @@ fn another_mount_only_exposes_the_named_disk_path_and_refuses_a_home_alias() {
 fn a_program_under_the_words_writes_its_worktree_and_is_refused_its_home_and_the_runtime_sockets() {
     use agent_runtime::confine::Grants;
     use std::os::unix::net::UnixListener;
-    let (_dir, root) = wrapper_root();
+    let Some(root) = wrapper_fixture(
+        "a_program_under_the_words_writes_its_worktree_and_is_refused_its_home_and_the_runtime_sockets",
+    ) else {
+        return;
+    };
     let [home, wt, seat, rt] = ["home", "wt", "seat", "rt"].map(|n| root.join(n));
     for dir in [&home, &wt, &seat.join("projects"), &rt] {
         std::fs::create_dir_all(dir).unwrap();
@@ -7550,7 +7598,11 @@ echo "confined=${AGENT_RUNTIME_CONFINED:-none}"
 #[cfg(target_os = "linux")]
 fn a_program_under_the_words_whose_tmpdir_is_outside_the_grants_writes_its_scratch() {
     use agent_runtime::confine::Grants;
-    let (_dir, root) = wrapper_root();
+    let Some(root) = wrapper_fixture(
+        "a_program_under_the_words_whose_tmpdir_is_outside_the_grants_writes_its_scratch",
+    ) else {
+        return;
+    };
     let [home, wt, outside] = ["home", "wt", "outside"].map(|n| root.join(n));
     for dir in [&home, &wt, &outside] {
         std::fs::create_dir_all(dir).unwrap();
@@ -8050,7 +8102,10 @@ fn a_confined_launch_refuses_home_child_tmux_and_display_and_a_desktop_grant_rea
         record["confinement"],
         serde_json::json!({"state": "confined"})
     );
-    let file = std::fs::read_to_string(world.root.join("grants-lane.json")).unwrap();
+    let mailbox = world.root.join("grants-lane.json");
+    assert!(!mailbox.exists());
+    let published = agent_runtime::confine::launch_grants_path(&mailbox).unwrap();
+    let file = std::fs::read_to_string(published).unwrap();
     grants["readable"] = serde_json::json!([world.root.join("bin/lane/claude")]);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&file).unwrap(),
