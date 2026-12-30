@@ -463,12 +463,24 @@ agent_runtime_setup_step() { # COMPONENT KEY STEP
 # has its own process group, so it survives a caller's group timeout. Relay
 # both streams to the caller's stderr while it reads. If that pipe closes,
 # keep draining so setup never writes to a broken pipe.
-agent_runtime_run_setup() { # BINARY SETUP_PATH
+#
+# On macOS the forked job can print `child setpgid ... Operation not
+# permitted` before its own redirects apply, and that line tells of no fault.
+# So this shell's stderr is /dev/null while the job starts, and its stdout,
+# which nothing here writes, holds the caller's stderr. A failed fork ends the
+# shell it happens in, so the EXIT trap tells the caller. Bash 5.2 can give
+# the first command of that trap the status 127, which must not end it, and
+# the callers' local variables are gone there, so the line is made before. The
+# subshell keeps the trap out of the wrapper and lets the wrapper exit 69.
+agent_runtime_run_setup() ( # BINARY SETUP_PATH
+  binary="$1" setup="$2" entry="${1##*/}" key="${1##*-}"
+  name="${entry%-*}"
+  exec >&2 2>/dev/null
+  start_failed="$name: setup-start-failed key=$key operation=fork run=$setup"
+  trap 'set +e; printf "%s\n" "$start_failed"' EXIT
   set -m
   (
     trap '' HUP
-    local binary="$1" setup="$2" entry="${1##*/}" key="${1##*-}" name log
-    name="${entry%-*}"
     log="${binary%/bin/*}/build/$name/$key.log"
     prepare() {
       agent_runtime_setup_step "$name" "$key" fetch
@@ -488,10 +500,12 @@ agent_runtime_run_setup() { # BINARY SETUP_PATH
       trap '' TTOU
       cat 2>/dev/null || cat >/dev/null
     )
-  ) >&2 &
+  ) 2>&1 &
   set +m
+  exec 2>&1
+  trap - EXIT
   wait "$!"
-}
+)
 
 # agent_runtime_path_dependencies RUNTIME_DIR prints the `path` of every
 # dependency the manifest's [dependencies] tables declare, one per line, in

@@ -49,7 +49,9 @@ Keys: usage, runtime-missing, cargo-missing, digest-tool-missing,
 inputs-missing, inputs-unreadable, manifest-unreadable, digest-failed,
 cache-unwritable, toolchain-missing (its fix= names the rustup install, to
 the line's end), build-failed, binary-missing, place-failed, sources-changed,
-build-lost, build-capped, claim-update-timeout and claim-wait-timeout. A
+build-lost, build-capped, build-start-failed (--detach could not fork the
+build; the shell's own words are in log=), claim-update-timeout and
+claim-wait-timeout. A
 claim-update-timeout with holder=unknown names the guard and how to clear it
 after stopping the setups that use its cache. bin/ never
 holds a partial binary: setup stages the copy beside the target and links it
@@ -136,10 +138,14 @@ retry_build=0
 hold=""
 cap=""
 
-refuse() { # KEY FIELD=VALUE...
+report() { # KEY FIELD=VALUE...
   local key="$1"
   shift
   printf '%s-setup: %s%s\n' "$name" "$key" "${*:+ $*}" >&2
+}
+
+refuse() { # KEY FIELD=VALUE...
+  report "$@"
   exit 1
 }
 
@@ -780,6 +786,22 @@ if [ "$detach" -eq 1 ]; then
     # signals the hook's group or session when it ends, never reaches it. It
     # bounds preparation: past the cap it signals its own group and records
     # the cap. Placement and trimming run only after preparation exits.
+    #
+    # On macOS the forked child can print `child setpgid ... Operation not
+    # permitted` before its own redirects apply, and that line tells of no
+    # fault. So this shell's stderr is the log while the build starts. A
+    # failed fork ends the shell there, so the EXIT trap tells the caller,
+    # and does so before the cleanup, which has to fork. Bash 5.2 can give the
+    # first command of that trap the status 127, which must not end it.
+    start_failed() {
+      set +e
+      exec 2>&4
+      report build-start-failed "key=$key" "operation=fork" "log=$worker_log"
+      clean_build
+      exit 1
+    }
+    trap start_failed EXIT
+    exec 4>&2 2>&3
     set -m
     (
       trap '' HUP
@@ -798,9 +820,11 @@ if [ "$detach" -eq 1 ]; then
         refuse cache-unwritable "path=$worker_log" "operation=open-log"
       fi
       detached_build
-    ) </dev/null >&3 2>&1 3>&- &
+    ) </dev/null >&3 2>&1 3>&- 4>&- &
     worker=$!
     set +m
+    exec 2>&4 4>&-
+    trap clean_build EXIT
     next="$start $cap $worker"
     with_claim_update "$guard" change_claim "$next" || exit $?
     build_claim="$next"
