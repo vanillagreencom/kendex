@@ -342,6 +342,34 @@ assert_eq "$(jq -r --arg id "$LATE_ID" 'select(.t == "out" and .id == $id and .s
   [.thread, (.parent.excerpt | contains("Book the dentist"))] | @json' "$(sk_journal "$ROOT")")" \
   "[$(jq -c '.[0].ts' <<<"$POST"),true]" 'the late notice id owns the Slack post and its quoted request context'
 
+screen_only_fixture() (
+  ROOT="$(sk_new_root "$1")"
+  sk_bind "$ROOT"
+  CH="$(sk_channel "$ROOT")"
+  sk_poll "$ROOT"
+  local_key="$(forward_key 42)"
+  request="$(forward_directive "$1-request" "$local_key" "Look up the synthetic answer.
+
+$(forward_line "$local_key" physical null "$2")")"
+  sk_lm "$ROOT" notice --item overseer --to owner --ref "$request" --screen-only \
+    --file "$(sk_text "$1-answer" 'Synthetic screen-only answer body.')" >/dev/null
+  for poll in first restart; do
+    sk_poll "$ROOT"
+    post="$(sk_state "[(.messages.${CH} // [])[] | select(.user == \"UBOT\") | .text]")"
+    jq -c 'map([(contains("px13") and contains("screen")), contains("Synthetic screen-only answer body.")])' <<<"$post"
+  done
+  jq -s 'any(.[]; tostring | contains("Synthetic screen-only answer body."))' "$(sk_journal "$ROOT")"
+)
+
+assert_eq "$(screen_only_fixture screen-quiet "$(date -u +%Y-%m-%dT%H:%M:%SZ)")" $'[]\n[]\nfalse' \
+  'a recent screen-only answer stays quiet after restart'
+assert_eq "$(screen_only_fixture screen-late '2000-01-01T00:00:00Z')" $'[[true,false]]\n[[true,false]]\nfalse' \
+  'a late screen-only answer posts the computer and screen once and keeps its body out of Slack and the journal'
+sk_mutant screen-only-notice relay.py 'elif route in \("notice", "reply"\) and envelope\.get\("screen_only"\) is True:' 'elif False:'
+sk_assert_red "$(screen_only_fixture screen-control '2000-01-01T00:00:00Z')" $'[[true,false]]\n[[true,false]]\nfalse' \
+  'control: removing screen-only replacement discloses the answer body'
+sk_bin_reset
+
 FORWARD_ASK="$(sk_lm "$ROOT" ask --item overseer --to owner --ref "$FWD_QUIET" --options yes,no --recommend no --effect none --file "$(sk_text forwarded-ask 'Choose a test plan?')")"
 sk_poll "$ROOT"
 ASK_POST="$(sk_state "[.messages.${CH}[] | select(.text | contains(\"Choose a test plan?\"))]")"

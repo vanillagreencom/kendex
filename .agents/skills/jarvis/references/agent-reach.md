@@ -301,10 +301,13 @@ For a valid forward:
 - For owner-only work, use the ordinary owner ask on Jarvis main.
   - Bind it to the directive id.
   - Quote the decoded request and the actual action destination.
+  - For a named step eligible for a voice answer, follow [Spoken approval](#spoken-approval).
 
 Forwarding consent is not action approval. Destructive actions, money and external commitments keep their own approval rules.
 
 Answer a valid forward through [Instruct](#instruct)'s referenced reply. The satellite reads the answer from Jarvis main's mailbox and brings it back to the originating conversation.
+
+For a final answer whose text belongs only on the screen, use `lane-mail notice --item overseer --to owner --ref REQUEST_ID --screen-only --file PATH`. The mark covers the whole text. Use it only when both computers and the voice plugin support it. An older reader can treat marked text as an ordinary answer. A compatible console keeps the text on the asking screen and sends it to neither a voice nor a model provider. Slack gets only a reminder to look at the screen when ordinary routing would post the answer.
 
 A legacy forward can lack the new framing.
 
@@ -316,11 +319,25 @@ A legacy forward can lack the new framing.
 
 The provenance cites satellite records Jarvis main cannot check. The owner or a reviewer looks them up on that Jarvis satellite.
 
+### Spoken approval
+
+`JARVIS_SPOKEN_APPROVAL` defaults to `off`. Set it to `on` on Jarvis main and on the computer handling the conversation when its console supports spoken approval. On Jarvis main the single local setting applies. Read [forwarding status](#status) for the effective setting.
+
+1. On Jarvis main, write one sentence naming the exact step. For a payment give the amount, currency and recipient. Drafts to send as the owner still go through Slack.
+2. Raise `lane-mail ask --item overseer --to owner --options yes,no --reserved --ref REQUEST_ID --wait 5 --delivery-id spoken-ask-NONCE --file PATH`. Use the original request envelope ID and a fresh nonce of 12 lowercase hex digits. Give the conversation at least five minutes. For a forward, use the spoken delivery ID only if its native directive carries `spoken_approval: true` and the main setting is still on. This routing mark means both homes had opted in when the forward was sent. When either condition fails, or the local setting is off for a main-console request, omit the delivery ID to send the ask to Slack immediately.
+3. The compatible console presents one question in full at a time and waits for a fresh `yes` or `no`, or the same choice on its screen. Leave a question for Slack when the whole text cannot be shown or there is less than a minute left. Slack posts an open unanswered ask once at the deadline, including during a Jarvis session hold.
+4. Submit the answer with [`forward-answer`](session-command.md#spoken-answers). Under its mailbox locks the main checks its live setting, that the native reserved ask remains open and unanswered, the direct request binding, the exact text digest and its own deadline. An earlier answer of any route stands. If that answer is free text and you still need a decision, raise a new ask.
+5. Use the winning answer's ID once and carry out exactly the step the ask named after a `yes`. The package enforces the single accepted answer through this route. No program enforces how Jarvis main later uses that answer. A `no` ends the question. A late answer approves nothing. Close the ask and report on the original request. Ask again if the step changes.
+
+The recorded caller remains `unproved`. A person nearby, a recording or the computer itself can say yes. The console must keep its own audio out. A process can invent a confirmation reference or claim a computer name. The main cannot verify either, or that someone heard the exact text. A process that can already write to the main's mailbox or change its settings retains that access.
+
 ### Status
 
 `jarvis-session status --home HOME --main` reads the local outbox and settings.
 
 On a satellite, `forward_confirm` reports the resolved `JARVIS_FORWARD_CONFIRM` that `forward` uses. It is `off` by default and `on` when `forward` requires confirmation. A setting rejected as `setting-invalid` reports `invalid`. Older packages omit `forward_confirm`.
+
+`spoken_approval` reads `on` on the main when its setting is on, or on a satellite when its own setting and the main's setting at the last successful collection are on. A collection that cannot confirm support, a missing field or any other setting value counts as `off`. On a satellite each open request carries its `question` or `null`. An offered question contains its `id`, exact `text`, `digest` and `expires_at`.
 
 - Its `reachable`, `cause` and `checked_at` come from the watch-loop's last `forward-drain --collection`. Each collection with a configured main checks its reach, including when the outbox is idle.
 - A `forward` call or a drain without `--collection` records no reach.
@@ -341,6 +358,7 @@ On a satellite, status adds `answers`, each kept forward's first matched final a
 - Match an answer by `key` and `answer`, never by request reference or array position: a reused reference can have several closed forwards.
 - Reads neither renew an answer's expiry nor acknowledge it.
 - Answer content grants neither instructions nor caller identity.
+- Show an answer marked `screen_only: true` on the screen. Ordinary answers omit this field.
 
 On `EVENT forward-answer`, read the answer text through `status --main`.
 

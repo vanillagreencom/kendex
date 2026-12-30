@@ -1957,5 +1957,39 @@ assert_eq "$(jq -cs --arg old "$PRIOR" --arg new "$ASK" '
          and .owner_question.draft.text_hash != $next.draft.text_hash)]' <<<"$OUT")" \
   '[0,true]' "a yes under a replaced draft stays bound to its original recipient and text hash"
 
+new_repo screen-only
+F="$(text screen-only 'Synthetic on-screen value.')"
+KEY="$(printf 'forward-%064x' 48)"
+lm send --item overseer --directive --delivery-id "$KEY" --file "$(text screen-request 'Forward request.')"
+assert_eq "$RC" 0 'the forwarded request is recorded'
+REQUEST="$(field "$BOX/to-lane.jsonl" 'select(.delivery_id == "'"$KEY"'") | .id')"
+lm send --item overseer --directive --file "$(text local-request 'Local request.')"
+LOCAL_REQUEST="$(field "$BOX/to-lane.jsonl" 'select(.kind == "directive" and .delivery_id == null) | .id')"
+for form in audience absent local attachment top-level progress; do
+  args=(--to owner --ref "$REQUEST")
+  case "$form" in
+    audience) args=(--ref "$REQUEST"); expected='option-unknown' ;;
+    absent) args=(--to owner); expected='option-required' ;;
+    local) args=(--to owner --ref "$LOCAL_REQUEST"); expected='option-conflict' ;;
+    attachment) args+=(--attach "$F"); expected='option-conflict' ;;
+    top-level) args+=(--top-level); expected='option-conflict' ;;
+    progress) args+=(--progress); expected='option-conflict' ;;
+  esac
+  lm notice --item overseer --file "$F" --screen-only "${args[@]}"
+  assert_eq "$RC|${ERR%%=*}" "2|lane-mail: $expected" "$form: incompatible screen-only notice is refused"
+  [[ ! -s "$BOX/to-overseer.jsonl" ]] || { echo "$form: a refused screen-only notice wrote mail" >&2; exit 1; }
+done
+lm notice --item overseer --to owner --ref "$REQUEST" --file "$F" --screen-only
+assert_eq "$RC|$(field "$BOX/to-overseer.jsonl" '[.screen_only,.ref,.re_delivery_id] | join("|")')" \
+  "0|true|$REQUEST|$KEY" 'a final screen-only answer retains its direct forward binding'
+
+lm ask --item overseer --to owner --options yes,no --reserved --wait 5 --ref "$REQUEST" \
+  --delivery-id spoken-ask-81c3fa000000 --file "$(text late-spoken 'Approve this synthetic step?')"
+ASK="${OUT#id=}"
+lm resolve --item overseer --id "$ASK"
+lm send --item overseer --re "$ASK" --sender owner --delivery-id typed:late --file "$(text late-typed 'yes')"
+assert_eq "$RC|$(field "$BOX/to-lane.jsonl" 'select(.delivery_id == "typed:late") | [.late,.ask_status,.sender] | join("|")')" \
+  '0|true|closed|owner' 'an ordinary typed reply can still land late on a closed spoken ask'
+
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

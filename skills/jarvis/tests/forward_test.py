@@ -27,8 +27,8 @@ ORCH_RUNTIME = REPO / "skills/orch/scripts/orch-runtime"
 
 # Independent of the producer: the status --main shape a consumer validates.
 SATELLITE_KEYS = {"v", "role", "main", "reachable", "checked_at", "cause", "last_answer", "requests", "answers",
-                  "forward_confirm", "standing"}
-REQUEST_KEYS = {"request", "key", "state", "cause", "forwarded", "queued_at", "delivered_at", "attempts"}
+                  "forward_confirm", "standing", "spoken_approval"}
+REQUEST_KEYS = {"request", "key", "state", "cause", "forwarded", "queued_at", "delivered_at", "attempts", "question"}
 STATES = {"queued", "delivered", "read"}
 SSH = r'''#!/bin/sh
 while [ "$1" = "-o" ]; do shift 2; done
@@ -41,6 +41,7 @@ case "$mode" in
   refused) printf 'ssh: connect to host main.example port 22: Connection refused\n' >&2; exit 255 ;;
   hang) exec sleep 30 ;;
   drop-receipt) case "$*" in *--delivery-id*) sh -c "$*" >/dev/null 2>&1; exit 255 ;; esac ;;
+  drop-answer) case "$*" in *--spoken-answer*) sh -c "$*" >/dev/null 2>&1; exit 255 ;; esac ;;
   revoke-after-cursor)
     case "$*" in *--delivery-id*) ;; *) sh -c "$*"; result=$?; printf '{}' > "$STANDING_SETTINGS"; exit "$result" ;; esac ;;
 esac
@@ -134,6 +135,335 @@ class Forward(MailWorld):
         result = self.jarvis("status", "--main")
         self.assertEqual(result.returncode, 0, result.stderr)
         return satellite_status(result.stdout)
+
+    def approval_setting(self, root, mode):
+        (root / "kendex.settings.toml").write_text(f'[env]\nJARVIS_SPOKEN_APPROVAL = "{mode}"\n')
+
+    def enable_approval(self):
+        package = self.main / ".agents/skills/jarvis"
+        package.mkdir()
+        (package / "scripts").symlink_to(SCRIPTS, target_is_directory=True)
+        for root in (self.main, self.satellite):
+            self.approval_setting(root, "on")
+
+    def request(self):
+        result = self.forward(self.record())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def spoken_ask(self, request, text="Approve this test step?", *, marker=True):
+        args = ["--reserved", "--options", "yes,no", "--wait", "5", "--ref", request]
+        if marker:
+            args.extend(("--delivery-id", "spoken-ask-" + uuid.uuid4().hex[:12]))
+        ask_id = self.mail(self.main, "ask", text, *args)
+        return next(row for row in self.box(self.main, "to-overseer") if row["id"] == ask_id)
+
+    def approval_record(self, key, ask, answer="yes"):
+        return {"v": 1, "key": key, "question": ask["id"], "digest": hashlib.sha256(ask["text"].encode()).hexdigest(),
+                "answer": answer, "confirmation": {"ref": "transcript:approval", "at": CONFIRMED_AT, "method": "voice"}}
+
+    def submit_approval(self, record, *, local=False):
+        path = self.write(record)
+        if local:
+            return self.command([BASH, self.scripts / "jarvis-session", "forward-answer", "--home", self.main,
+                                 "--record", path], self.main, dict(self.env, JARVIS_MAIN_HOST=""))
+        return self.jarvis("forward-answer", "--record", path)
+
+    def approval_refused(self, record, cause, *, local=False):
+        old = self.box(self.main, "to-lane"), self.box(self.main, "to-overseer")
+        result = self.submit_approval(record, local=local)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stderr.splitlines()[0].split()[2], "cause=" + cause)
+        self.assertEqual((self.box(self.main, "to-lane"), self.box(self.main, "to-overseer")), old)
+
+    def collect(self):
+        result = self.jarvis("forward-drain", "--collection")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_spoken_question_and_final_screen_only_answer(self):
+        self.enable_approval()
+        self.assertEqual(self.status()["spoken_approval"], "off")
+        request = self.request()
+        key = request["key"]
+        self.assertIs(self.directives()[0]["spoken_approval"], True)
+        # The answer binds the decoded bytes, including whitespace that a shell substitution would lose.
+        ask = self.spoken_ask(request["forwarded"], "Approve the café test step? \n\n")
+        calls = len(self.ssh_calls())
+        self.collect()
+        self.assertEqual(len(self.ssh_calls()), calls + 1)
+        status = self.status()
+        self.assertEqual(status["spoken_approval"], "on")
+        question = {"id": ask["id"], "text": ask["text"], "expires_at": ask["deadline"],
+                    "digest": hashlib.sha256(ask["text"].encode()).hexdigest()}
+        self.assertEqual(status["requests"][0]["question"], question)
+        woke = self.jarvis("forward-wait", "--key", key, "--question", "none", "--timeout", "1")
+        self.assertEqual(woke.returncode, 0, woke.stderr)
+        self.assertEqual((json.loads(woke.stdout)["state"], json.loads(woke.stdout)["question"]), ("question", question))
+        for args in ((), ("--question", ask["id"])):
+            stayed = self.jarvis("forward-wait", "--key", key, "--timeout", "1", *args)
+            self.assertEqual(stayed.returncode, 75, stayed.stderr)
+            self.assertNotIn("question", json.loads(stayed.stdout))
+        # A later collection must still see a question from the earlier cursor.
+        self.collect()
+        self.assertEqual(self.status()["requests"][0]["question"], question)
+        record = self.approval_record(key, ask)
+        accepted = self.submit_approval(record)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        answer = self.box(self.main, "to-lane")[-1]
+        self.assertEqual(json.loads(accepted.stdout), {"v": 1, "key": key, "question": ask["id"], "answer": "yes",
+                                                       "state": "accepted", "envelope": answer["id"]})
+        self.assertEqual((answer["re"], answer["delivery_id"], answer["text"].splitlines()[0]),
+                         (ask["id"], "spoken-answer-" + ask["id"], "yes"))
+        self.assertIn("caller=unproved", answer["text"].splitlines()[1])
+        self.assertNotIn("sender", answer)
+        self.assertNotIn("late", answer)
+        self.approval_refused(record, "question-answered")
+        self.collect()
+        self.assertIsNone(self.status()["requests"][0]["question"])
+        self.mail(self.main, "notice", "Synthetic screen-only answer.", "--to", "owner", "--ref", request["forwarded"], "--screen-only")
+        logged = self.collect()
+        self.assertNotIn("Synthetic screen-only", logged)
+        waited = self.jarvis("forward-wait", "--key", key, "--question", "none", "--timeout", "1")
+        self.assertEqual(waited.returncode, 0, waited.stderr)
+        self.assertEqual((json.loads(waited.stdout)["state"], json.loads(waited.stdout)["screen_only"]), ("answered", True))
+        self.assertEqual(self.status()["answers"][0]["text"], "Synthetic screen-only answer.")
+        self.assertIs(self.status()["answers"][0]["screen_only"], True)
+
+    def test_spoken_refusals_preserve_the_mailbox(self):
+        self.enable_approval()
+        request, other = self.request(), self.request()
+        ask = self.spoken_ask(request["forwarded"])
+        ordinary = self.spoken_ask(request["forwarded"], "An ordinary Slack ask?", marker=False)
+        other_ask = self.spoken_ask(other["forwarded"], "Approve another test step?")
+        record = self.approval_record(request["key"], ask)
+        for cause, candidate in (
+            ("record-invalid", dict(record, answer="maybe")),
+            ("question-changed", dict(record, digest="0" * 64)),
+            ("question-unknown", self.approval_record(request["key"], ordinary)),
+            ("question-unknown", self.approval_record(request["key"], other_ask)),
+        ):
+            with self.subTest(cause=cause, question=candidate["question"]):
+                self.approval_refused(candidate, cause)
+        self.collect()
+        self.assertEqual(self.status()["spoken_approval"], "on")
+        for mode, cause in (("off", "approval-off"), ("invalid", "setting-invalid")):
+            self.approval_setting(self.main, mode)
+            self.approval_refused(record, cause)
+            self.collect()
+            self.assertEqual(self.status()["spoken_approval"], "off")
+            self.assertTrue(all(row["question"] is None for row in self.status()["requests"]))
+        self.approval_setting(self.main, "on")
+        self.approval_setting(self.satellite, "off")
+        calls = len(self.ssh_calls())
+        self.approval_refused(record, "approval-off")
+        self.assertEqual(len(self.ssh_calls()), calls)
+        self.approval_setting(self.satellite, "on")
+        result = self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask["id"]], self.main)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.approval_refused(record, "question-closed")
+        self.mail(self.main, "send", "A free-text reply.", "--re", other_ask["id"])
+        self.approval_refused(self.approval_record(other["key"], other_ask), "question-answered")
+        replacement = self.spoken_ask(request["forwarded"], "Approve the replacement test step?")
+        self.collect()
+        self.assertEqual(self.status()["requests"][0]["question"]["id"], replacement["id"])
+        self.mail(self.main, "notice", "Ordinary final answer.", "--to", "owner", "--ref", request["forwarded"])
+        self.approval_refused(self.approval_record(request["key"], replacement), "question-unknown")
+        self.collect()
+        waited = self.jarvis("forward-wait", "--key", request["key"], "--timeout", "1")
+        self.assertEqual(waited.returncode, 0, waited.stderr)
+        self.assertNotIn("screen_only", json.loads(waited.stdout))
+        self.assertNotIn("screen_only", self.status()["answers"][0])
+
+    def test_decline_survives_a_lost_receipt(self):
+        self.enable_approval()
+        request = self.request()
+        ask = self.spoken_ask(request["forwarded"])
+        record = self.approval_record(request["key"], ask, "no")
+        self.mode.write_text("drop-answer")
+        result = self.submit_approval(record)
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["state"], "unconfirmed")
+        self.mode.write_text("up")
+        self.approval_refused(record, "question-answered")
+        self.assertEqual(self.box(self.main, "to-lane")[-1]["text"].splitlines()[0], "no")
+
+    def test_spoken_approval_on_main_with_no_delivery_id(self):
+        self.enable_approval()
+        request = self.mail(self.main, "send", "A local test request.", "--directive")
+        ask = self.spoken_ask(request)
+        record = self.approval_record(request, ask)
+        self.approval_refused(record, "question-unknown")
+        accepted = self.submit_approval(record, local=True)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.approval_refused(record, "question-answered", local=True)
+        self.assertEqual(self.box(self.main, "to-lane")[-1]["id"], json.loads(accepted.stdout)["envelope"])
+
+    def test_older_main_and_overlength_questions_are_unavailable(self):
+        self.approval_setting(self.satellite, "on")
+        request = self.request()
+        self.assertNotIn("spoken_approval", self.directives()[0])
+        self.collect()
+        self.assertEqual(self.status()["spoken_approval"], "off")
+        self.enable_approval()
+        self.approval_setting(self.satellite, "off")
+        self.request()
+        self.assertNotIn("spoken_approval", self.directives()[-1])
+        self.approval_setting(self.satellite, "on")
+        self.spoken_ask(request["forwarded"], "x" * 601)
+        self.collect()
+        status = self.status()
+        self.assertEqual(status["spoken_approval"], "on")
+        self.assertIsNone(status["requests"][0]["question"])
+
+    def install_contention_probe(self):
+        # The probe acknowledges a failed nonblocking attempt on the same
+        # inode, or a failed mkdir of the native fallback mutex. The real
+        # command owns the actual lock and its wait.
+        mailbox = self.main / "tmp/lane-mail/overseer"
+        flock = shutil.which("flock", path=self.env["PATH"])
+        name, executable = ("flock", flock) if flock else ("mkdir", shutil.which("mkdir", path=self.env["PATH"]))
+        self.executable(name, f"#!{sys.executable}\n" + """
+import fcntl, os, subprocess, sys
+from pathlib import Path
+real, files = """ + repr((executable, [str(mailbox / name) for name in ("to-lane.jsonl", "to-overseer.jsonl")])) + """
+receipt = os.environ.get('WAITING_LOCK')
+args = sys.argv[1:]
+if receipt and sys.argv[0].endswith('/flock') and args[-1].isdigit():
+    fd = int(args[-1])
+    if any(os.path.samestat(os.fstat(fd), os.stat(path)) for path in files):
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            Path(receipt).touch()
+elif receipt and args[-1] in [path + '.d' for path in files]:
+    code = subprocess.run([real, *args]).returncode
+    if code and Path(args[-1]).is_dir():
+        Path(receipt).touch()
+    sys.exit(code)
+os.execv(real, [real, *args])
+""")
+
+    @contextlib.contextmanager
+    def contention_process(self, args, *, waiting=None):
+        env = dict(self.env)
+        if waiting is not None:
+            env["WAITING_LOCK"] = str(waiting)
+        process = subprocess.Popen(list(map(str, args)), cwd=self.main, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+
+    def wait_contender(self, process, receipt):
+        end = time.monotonic() + 15
+        while not receipt.exists() and process.poll() is None and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertTrue(receipt.exists(), f"process never contended for a mailbox lock (exit {process.poll()})")
+        self.assertIsNone(process.poll())
+
+    @contextlib.contextmanager
+    def hold_answer_lock(self):
+        helper = LANE_MAIL.parent / "lib/file-lock.sh"
+        inbox = self.main / "tmp/lane-mail/overseer/to-lane.jsonl"
+        script = 'set -eu; . "$1"; exec 9>>"$2"; orch_take_lock 9 "$2" 30; printf "locked\\n"; IFS= read -r release'
+        with self.contention_process([BASH, "-c", script, "lock", helper, inbox]) as holder:
+            self.assertTrue(select.select([holder.stdout], [], [], 10)[0], "holder did not acquire the mailbox lock")
+            self.assertEqual(holder.stdout.readline(), "locked\n")
+            yield
+            _, errors = holder.communicate("release\n", timeout=10)
+            self.assertEqual(holder.returncode, 0, errors)
+
+    def contend_answer(self, record, receipt):
+        self.records += 1
+        return self.contention_process([BASH, self.scripts / "jarvis-session", "forward-answer", "--home",
+                                        self.satellite, "--record", self.write(record)], waiting=receipt)
+
+    def test_two_overlapping_spoken_answers_have_one_winner(self):
+        self.enable_approval()
+        request = self.request()
+        ask = self.spoken_ask(request["forwarded"])
+        self.install_contention_probe()
+        yes_waiting, no_waiting = self.root / "yes-waiting", self.root / "no-waiting"
+        with contextlib.ExitStack() as contenders:
+            with self.hold_answer_lock():
+                yes = contenders.enter_context(self.contend_answer(self.approval_record(request["key"], ask), yes_waiting))
+                self.wait_contender(yes, yes_waiting)
+                no = contenders.enter_context(self.contend_answer(self.approval_record(request["key"], ask, "no"), no_waiting))
+                self.wait_contender(no, no_waiting)
+            accepted, yes_error = yes.communicate(timeout=15)
+            _, no_error = no.communicate(timeout=15)
+            self.assertEqual(yes.returncode, 0, yes_error)
+            self.assertEqual(no.returncode, 2, no_error)
+            self.assertIn("cause=question-answered", no_error)
+        landed = [row for row in self.box(self.main, "to-lane") if row.get("re") == ask["id"]]
+        self.assertEqual([(row["id"], row["text"].splitlines()[0]) for row in landed],
+                         [(json.loads(accepted)["envelope"], "yes")])
+
+    def test_overlapping_close_and_spoken_answer_never_append_a_late_approval(self):
+        self.enable_approval()
+        request = self.request()
+        ask = self.spoken_ask(request["forwarded"])
+        self.install_contention_probe()
+        close_waiting, answer_waiting = self.root / "close-waiting", self.root / "answer-waiting"
+        with contextlib.ExitStack() as contenders:
+            with self.hold_answer_lock():
+                closer = contenders.enter_context(self.contention_process(
+                    [LANE_MAIL, "resolve", "--item", "overseer", "--id", ask["id"]], waiting=close_waiting))
+                self.wait_contender(closer, close_waiting)
+                answer = contenders.enter_context(self.contend_answer(self.approval_record(request["key"], ask), answer_waiting))
+                self.wait_contender(answer, answer_waiting)
+            _, close_error = closer.communicate(timeout=15)
+            accepted, answer_error = answer.communicate(timeout=15)
+            self.assertEqual(closer.returncode, 0, close_error)
+        rows = [row for row in self.box(self.main, "to-lane") if row.get("re") == ask["id"]]
+        if answer.returncode == 0:
+            self.assertEqual([row["kind"] for row in rows], ["answer", "resolution"])
+            self.assertEqual(rows[1]["answer_id"], json.loads(accepted)["envelope"])
+            self.assertNotIn("late", rows[0])
+        else:
+            self.assertEqual(answer.returncode, 2, answer_error)
+            self.assertIn("cause=question-closed", answer_error)
+            self.assertEqual([row["kind"] for row in rows], ["resolution"])
+
+    def test_live_clock_and_setting_are_judged_after_lock_contention(self):
+        self.enable_approval()
+        clock = self.root / "clock"
+        now = int(time.time())
+        clock.write_text(str(now) + "\n")
+        self.env["APPROVAL_CLOCK"] = str(clock)
+        self.executable("date", '#!/bin/sh\ncase "$*" in *+%s) cat "$APPROVAL_CLOCK" ;; *) exec '
+                        + shlex.quote(shutil.which("date")) + ' "$@" ;; esac\n')
+        request = self.request()
+        ask = self.spoken_ask(request["forwarded"])
+        self.install_contention_probe()
+        record = self.approval_record(request["key"], ask)
+        deadline = calendar.timegm(time.strptime(ask["deadline"], "%Y-%m-%dT%H:%M:%SZ"))
+        before = self.box(self.main, "to-lane")
+        for change in ("clock", "setting"):
+            with self.subTest(change=change), contextlib.ExitStack() as contender:
+                clock.write_text(str(deadline - 1) + "\n")
+                receipt = self.root / (change + "-waiting")
+                with self.hold_answer_lock():
+                    answer = contender.enter_context(self.contend_answer(record, receipt))
+                    self.wait_contender(answer, receipt)
+                    if change == "clock":
+                        clock.write_text(str(deadline) + "\n")
+                        expected = "question-expired"
+                    else:
+                        self.approval_setting(self.main, "off")
+                        expected = "approval-off"
+                _, errors = answer.communicate(timeout=15)
+                self.assertEqual(answer.returncode, 2, errors)
+                self.assertIn("cause=" + expected, errors)
+                self.assertEqual(self.box(self.main, "to-lane"), before)
 
     def test_status_reports_the_resolved_forward_confirmation_setting(self):
         enabled = '[env]\nJARVIS_FORWARD_CONFIRM = "on"\n'
@@ -1464,7 +1794,8 @@ esac
         self.assertEqual(self.directives(), [])
         status = self.jarvis("status", "--main", env=invalid)
         self.assertEqual(satellite_status(status.stdout)["cause"], "setting-invalid")
-        self.assertEqual(json.loads(self.jarvis("status", "--main", env=main).stdout), {"v": 1, "role": "main"})
+        self.assertEqual(json.loads(self.jarvis("status", "--main", env=main).stdout),
+                         {"v": 1, "role": "main", "forward_confirm": "off", "spoken_approval": "off"})
 
     def test_request_framing_control(self):
         # Keep the forged input and production operation; remove only JSON-string framing.

@@ -221,6 +221,7 @@ Read communication's [voice wording](../../communication/references/voice.md) be
   - Acknowledge with communication's [action acknowledgement](../../communication/references/voice.md#action-acknowledgement) before acting. No code, on-screen card or option word is needed.
 - A destructive or irreversible step (a delete, a force-push, a revoke, an offboard) and a money step (a payment, a purchase, new spending) wait for explicit confirmation, whatever a plain yes answered.
   - On a call, the step waits for the caller's on-screen Approve, bound to the exact operation id and the caller. Read `approved_by` and `approval` from the directive's first line. Act only when both stand and `approval` is `on-screen`.
+  - In an opted-in Jarvis conversation, a spoken answer can answer one native reserved yes/no ask about the exact step. See `jarvis/references/agent-reach.md` § Spoken approval.
   - In Slack, the step waits for a typed yes to a message that names the step.
   - A transcription alone, or a yes to anything else, confirms no such step.
   - A correction voids an earlier confirmation. The corrected step needs a new one.

@@ -30,6 +30,8 @@ A Jarvis satellite handles local screen, files, apps and sign-in. It forwards a 
 
 A confirmation covers forwarding only. Neither path establishes the caller's identity or approves a reserved action on Jarvis main. Jarvis applies the action's own decision boundary.
 
+When you turn on spoken approval and your console supports it, Jarvis can ask you to approve one named step in the conversation. Answer that question with a fresh yes or no, or choose on the screen. If you leave it unanswered, it moves to Slack at the deadline. Jarvis can also put a final answer only on the asking screen. [Spoken approval](../references/agent-reach.md#spoken-approval)
+
 ## Your choices
 
 You choose the channels, declared machines, Jarvis main and report schedule. A connection or reach setting changes where messages can travel; your responsibility map still controls the actions they request.

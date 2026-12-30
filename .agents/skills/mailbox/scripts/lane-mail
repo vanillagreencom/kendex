@@ -84,6 +84,9 @@ on stdout in place of the final read state.
               append an ask to to-overseer.jsonl; print `id=<id>`
   notice --item ITEM --file PATH
               append a notice to to-overseer.jsonl
+              --screen-only marks a final notice to owner that directly answers
+              a forward. It takes no --progress, --attach or --top-level.
+              Compatible clients show the text only on the asking screen.
   wait --item ITEM --id MSGID [--timeout S] [--interval S]
               block until an answer with re=MSGID appears in to-lane.jsonl and
               print its text; exit 124 at --timeout. The whole file is
@@ -231,6 +234,7 @@ Overseer side:
               a recorded reply is also omitted
               --check-unseen keeps the damage check of --after 0 for Jarvis
               receipt reads. --after still limits the outbound envelopes
+              --unanswered on an overseer drain omits asks with an owner response.
   drain-many --file REQUEST [--host]
               one process draining every lane named in REQUEST, one line per
               lane, `<item> <after> <root>` (the root is the
@@ -472,6 +476,13 @@ Owner channel, the overseer's own mailbox from any of its checkouts:
               between the append and the sender's mark lands nothing twice.
               Local only: a hosted append passes through a provider that
               judges no key
+  send --item overseer --re MSGID --spoken-answer local|forward KEY DIGEST --file PATH
+              Jarvis's immediate answer to its reserved yes/no ask. The mailbox
+              checks its live setting, first answer or close, request binding,
+              text digest and deadline before appending. Jarvis reads the receipt.
+  send --item overseer --directive --delivery-id KEY --spoken-offer --file PATH
+              Jarvis marks a forwarded directive with both homes opted in. The
+              mark selects how to ask for a decision and grants no authority.
 
 Optional orch package:
   --host, compact, notice --attach and attach-check need orch
@@ -642,6 +653,7 @@ source (a data notice only: the program or origin its text came from),
 halt (true on a directive sent with --halt), text and options (asks with
 choices), and the owner-channel fields each verb above writes: to, ref, progress
 (true only with --progress), top_level (true only with --top-level), open, purpose,
+screen_only (true only with --screen-only), spoken_approval (true only with --spoken-offer),
 attach, recommend, wait, deadline (UTC, at plus wait minutes), delivery_id,
 re_delivery_id (an ask's or notice's copy of its --ref envelope's
 delivery_id, or a notice's copy of a progress notice's re_delivery_id when
@@ -773,6 +785,7 @@ recommend-invalid, recommend-missing, recommend-required, effect-required, ask-r
 draft-medium, attach-outside, attach-repeated,
 picture-list, picture-count, picture-unreadable, picture-format, picture-size,
 ask-unknown, ask-reserved, answer-present, resolved-already, delivery-repeated, owner-notice-repeated,
+approval-off, setting-invalid, question-unknown, question-answered, question-closed, question-changed, question-expired,
 open-invalid, source-invalid, forwarded-invalid, sender-invalid, purpose-invalid, memory-too-long,
 owner-action-missing,
 overseer-only, not-owner-ask, overseer-unreadable, no-reader, reader-unjudged,
@@ -924,6 +937,8 @@ terminal='"${LM_READER_TERMINAL:-none}" ;;
     ask-reserved) text='The ask is an owner-reserved decision: no default stands for it at its deadline. Record the owner'"'"'s answer with send --re, then close it with resolve, or record and close together with resolve --text.' ;;
     answer-present) text='An owner reply already stands. The automatic deadline left the ask open so its asker can judge the reply.' ;;
     ask-unknown) text='No eligible ask in the mailbox carries that id. An overseer send --re answers an owner ask; resolve closes any ask the overseer sent; reserve keeps an owner ask open. A lane reply names an ask that lane sent.' ;;
+    approval-off | setting-invalid | question-unknown | question-answered | question-closed | question-changed | question-expired)
+      text='The spoken answer did not land. Use the refusal key to read the question state.' ;;
     resolved-already) text='This ask is already closed by the record named above. Record a later owner reply under the original ask ID with send --re and its --delivery-id.' ;;
     delivery-repeated) text='An envelope carrying this delivery id already stands in the mailbox, named by id= above: this send is a retry of a delivery that landed, so nothing is appended. Record that id against the delivery and go on.' ;;
     owner-notice-repeated) text='The owner already holds this notice: the owner notice named by id= above carries the same text and was sent within the last 24 hours, so nothing is appended whatever the attachment or reference. That id is the receipt of the send that landed. New words send it again; waiting does not.' ;;
@@ -1011,6 +1026,7 @@ TO=""
 REF=""
 PROGRESS=0
 TOP_LEVEL=0
+SCREEN_ONLY=0
 ATTACH=""
 OPEN=""
 PURPOSE=""
@@ -1039,6 +1055,10 @@ ONCE=0
 SESSION=""
 SESSION_GIVEN=0
 SENDER=""
+SPOKEN_OFFER=0
+SPOKEN_ROUTE=""
+SPOKEN_REQUEST=""
+SPOKEN_DIGEST=""
 ACCOUNT=""
 ISSUE=""
 OWNER_DO=""
@@ -1110,6 +1130,7 @@ while [ "$#" -gt 0 ]; do
     --ref) need_val "$@"; REF="$2"; shift 2 ;;
     --progress) PROGRESS=1; shift ;;
     --top-level) TOP_LEVEL=1; shift ;;
+    --screen-only) SCREEN_ONLY=1; shift ;;
     --attach)
       need_val "$@"
       [ -z "$ATTACH" ] || refuse attach-repeated --attach
@@ -1131,6 +1152,10 @@ while [ "$#" -gt 0 ]; do
     --thread-url) need_val "$@"; THREAD_URL="$2"; shift 2 ;;
     --owner-delivered) OWNER_DELIVERED=1; shift ;;
     --sender) need_val "$@"; SENDER="$2"; shift 2 ;;
+    --spoken-offer) SPOKEN_OFFER=1; shift ;;
+    --spoken-answer)
+      [ "$#" -ge 4 ] || refuse missing-value --spoken-answer
+      SPOKEN_ROUTE="$2" SPOKEN_REQUEST="$3" SPOKEN_DIGEST="$4"; shift 4 ;;
     --thread-ts) need_val "$@"; THREAD_TS="$2"; shift 2 ;;
     --parent) need_val "$@"; PARENT="$2"; shift 2 ;;
     --forwarded) need_val "$@"; FORWARDED="$2"; shift 2 ;;
@@ -1263,6 +1288,10 @@ for given in $OPTS_GIVEN; do
     --top-level)
       [ "$VERB:$ITEM:$TO" = notice:overseer:owner ] || refuse option-unknown --top-level
       [ -n "$REF" ] || refuse top-level-needs-ref --top-level ;;
+    --screen-only)
+      [ "$VERB:$ITEM:$TO:$HOST" = notice:overseer:owner:0 ] || refuse option-unknown --screen-only
+      [ "$PROGRESS:$TOP_LEVEL:$ATTACH" = 0:0: ] || refuse option-conflict --screen-only
+      [ -n "$REF" ] || refuse option-required --ref ;;
     --attach) case "$VERB:$ITEM" in notice:overseer | attach-check:) ;; *) refuse option-unknown --attach ;; esac ;;
     --pictures)
       [ "$VERB:$ITEM:$TO" = ask:overseer:owner ] || refuse option-unknown --pictures
@@ -1272,7 +1301,7 @@ for given in $OPTS_GIVEN; do
     --due) [ "$VERB" = pending ] || refuse option-unknown --due ;;
     --unanswered)
       case "$VERB:$ITEM:$DUE:$DEFAULT" in
-        pending:overseer:1:0 | resolve:overseer:0:1) ;;
+        pending:overseer:1:0 | resolve:overseer:0:1 | drain:overseer:0:0) ;;
         *) refuse option-unknown --unanswered ;;
       esac ;;
     --after)
@@ -1343,6 +1372,15 @@ for given in $OPTS_GIVEN; do
         *) refuse option-unknown --sender ;;
       esac
       case "$SENDER" in owner | jarvis) ;; *) refuse sender-invalid "$SENDER" ;; esac ;;
+    --spoken-offer)
+      [ "$VERB:$ITEM:$HOST:$DIRECTIVE" = send:overseer:0:1 ] &&
+        [[ "$DELIVERY_ID" =~ ^forward-[0-9a-f]{64}$ ]] || refuse option-conflict --spoken-offer ;;
+    --spoken-answer)
+      [ "$VERB:$ITEM:$HOST:$DIRECTIVE:$DATA_SOURCE:$SENDER:$DELIVERY_ID:$PRESENTER" = send:overseer:0:0:::: ] ||
+        refuse option-conflict --spoken-answer
+      case "$SPOKEN_ROUTE" in local | forward) ;; *) refuse option-conflict --spoken-answer ;; esac
+      [[ "$MSGID" =~ ^[A-Za-z0-9._-]+$ && "$SPOKEN_REQUEST" =~ ^[A-Za-z0-9._-]+$ && "$SPOKEN_DIGEST" =~ ^[0-9a-f]{64}$ ]] ||
+        refuse option-conflict --spoken-answer ;;
     --once) [ "$VERB" = watch ] || refuse option-unknown --once ;;
     --set-aside) [ "$VERB" = compact ] || refuse option-unknown --set-aside ;;
     --session) [ "$VERB" = send ] && [ "$ITEM" != overseer ] || refuse option-unknown --session ;;
@@ -2836,7 +2874,7 @@ lm_envelope() { # KIND [RE] — prints the line; the id lands in WORK_DIR/id
   line="$(jq -cn --arg id "$id" --arg kind "$1" --argjson now "$now" --arg re "${2:-}" \
     --arg from "$FROM" --arg halt "$HALT" --arg options "$OPTIONS" \
     --arg to "$TO" --arg ref "$REF" --arg progress "$PROGRESS" --arg attach "$ATTACH" --arg recommend "$RECOMMEND" \
-    --arg top_level "$TOP_LEVEL" \
+    --arg top_level "$TOP_LEVEL" --arg screen_only "$SCREEN_ONLY" --arg spoken_offer "$SPOKEN_OFFER" \
     --arg purpose "$PURPOSE" --arg open "$OPEN" --arg reserved "$RESERVED" --arg issue "$ISSUE" --arg action "$OWNER_DO" \
     --arg wait "$WAIT" --arg delivery "$DELIVERY_ID" --arg re_delivery "$RE_DELIVERY_ID" --arg by "$BY" --arg verb "$VERB" \
     --arg re_owner_notice "$RE_OWNER_NOTICE" --slurpfile question "$OWNER_QUESTION_RECORD" \
@@ -2867,6 +2905,8 @@ lm_envelope() { # KIND [RE] — prints the line; the id lands in WORK_DIR/id
       + (if $ref == "" then {} else {ref: $ref} end)
       + (if $progress == "1" then {progress: true} else {} end)
       + (if $top_level == "1" then {top_level: true} else {} end)
+      + (if $screen_only == "1" then {screen_only: true} else {} end)
+      + (if $spoken_offer == "1" then {spoken_approval: true} else {} end)
       + (if $attach == "" then {} else {attach: $attach} end)
       + (if $pictures == [] then {} else {pictures: $pictures} end)
       + (if $open == "" then {} else {open: $open} end)
@@ -3025,6 +3065,8 @@ lm_guard_owner_notice() { # FILE
     | ($candidate.at | at_epoch) as $now
     | [inputs | (fromjson? // empty) | objects
       | select(.kind == "notice" and .to == "owner" and .text == $candidate.text)
+      | select($candidate.screen_only != true or
+          (.screen_only == true and .re_delivery_id == $candidate.re_delivery_id))
       | (.at | at_epoch) as $at
       | select($now != null and $at != null and ($now - $at) >= 0 and ($now - $at) <= 86400)
       | .id | strings]
@@ -3057,6 +3099,85 @@ lm_guard_owner_answer() { # FILE
   printf '%s\n' "$line" >"$WORK_DIR/owner.answer" || return 3
   printf '%s\n' "$line" >&9 || return 3
 }
+
+lm_spoken_setting() {
+  # shellcheck source=lib/kendex-env.sh
+  . "$SCRIPT_DIR/lib/kendex-env.sh"
+  if ! kendex_load_project_env "$ROOT" -- JARVIS_SPOKEN_APPROVAL >/dev/null 2>&1; then
+    printf 'setting-invalid\n'
+    return
+  fi
+  case "${JARVIS_SPOKEN_APPROVAL-off}" in
+    on) ;;
+    off) printf 'approval-off\n' ;;
+    *) printf 'setting-invalid\n' ;;
+  esac
+}
+
+# The outbound lock holds the exact ask and the request's final notices still.
+# The inbound append lock decides whether an answer or close already won.
+lm_spoken_question() { # INBOUND_FILE
+  jq -cn --rawfile outbound "$TO_OVERSEER" --rawfile inbound "$1" \
+    --arg id "$MSGID" --arg key "$SPOKEN_REQUEST" --arg route "$SPOKEN_ROUTE" \
+    "$MAILBOX_TIME_JQ$MAILBOX_LINE_JQ$MAILBOX_CLASS_JQ"'
+    def rows: split("\n")[:-1][]
+      | if mailbox_line_invalid then error("damaged mailbox line") else fromjson? | objects end;
+    def forward_key: strings | select(test("\\Aforward-[0-9a-f]{64}\\z"));
+    [$outbound | rows] as $out | [$inbound | rows] as $in
+    | (first($out[] | select(.id == $id and .kind == "ask" and .from == "overseer" and .to == "owner"
+        and .reserved == true and (.ask_type // "decision") == "decision" and .draft == null
+        and (.wait | type) == "number" and .wait >= 5
+        and .options == ["yes", "no"] and (.text | type) == "string"
+        and (.delivery_id | strings | test("\\Aspoken-ask-[0-9a-f]{12}\\z")))) // null) as $ask
+    | if $ask == null then {cause: "question-unknown"} else
+      (first($in[] | select(.re == $id and (.kind == "answer" or overseer_mail_class == "close"))) // {}) as $decision
+      | if $decision.kind == "answer" then {cause: "question-answered"}
+        elif $decision.kind == "resolution" then {cause: "question-closed"}
+        else
+          (first($in[] | select(.id == $ask.ref and .kind == "directive" and overseer_mail_class == "owner-note")) // {}) as $request
+          | (($request.delivery_id | forward_key) // null) as $forward
+          | if (if $route == "local" then $request.id else $forward end) != $key
+               or any($out[]; .kind == "notice" and .from == "overseer" and .to == "owner" and .progress != true
+                  and (.ref == $request.id or ($forward != null and .re_delivery_id == $forward)))
+            then {cause: "question-unknown"} else {text: $ask.text, deadline: ($ask.deadline | at_epoch)} end
+        end end'
+}
+
+lm_spoken_refusal() { # CAUSE
+  printf '%s\n' "$1" >"$WORK_DIR/spoken.refusal" || return 3
+  return 1
+}
+
+lm_guard_spoken_answer() { # FILE
+  local cause question digest deadline now
+  cause="$(lm_spoken_setting)" || return 2
+  [ -z "$cause" ] || { lm_spoken_refusal "$cause"; return $?; }
+  question="$(lm_spoken_question "$1")" || return 2
+  cause="$(jq -r '.cause // empty' <<<"$question")" || return 2
+  [ -z "$cause" ] || { lm_spoken_refusal "$cause"; return $?; }
+  digest="$(jq -j '.text' <<<"$question" |
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')" || return 2
+  [ "$digest" = "$SPOKEN_DIGEST" ] || { lm_spoken_refusal question-changed; return $?; }
+  deadline="$(jq -r '.deadline // 0' <<<"$question")" || return 2
+  now="$(date -u +%s)" || return 2
+  [ "$now" -lt "$deadline" ] || { lm_spoken_refusal question-expired; return $?; }
+}
+
+lm_send_spoken() (
+  local line cause
+  # The fallback's append mutex is independent of the outbound mutex in the parent.
+  # shellcheck disable=SC2034  # file-lock.sh reads it via its release trap.
+  ORCH_LOCK_MUTEX_DIR=""
+  DELIVERY_ID="spoken-answer-$MSGID"
+  BY=text
+  line="$(lm_envelope answer "$MSGID")" || exit "$?"
+  lm_receipt_fields "$line"
+  if ! lm_append_local "$TO_LANE" "$line" lm_guard_spoken_answer; then
+    IFS= read -r cause <"$WORK_DIR/spoken.refusal" || refuse file-unreadable "$BOX"
+    refuse "$cause" "$MSGID"
+  fi
+  lm_sent
+)
 
 lm_late_answer() { # LINE
   jq -c --slurpfile ask "$WORK_DIR/accepted.ask" "$OWNER_ANSWER_QUESTION_JQ"'
@@ -3260,6 +3381,11 @@ lm_ref_find() { # ID CLASS TO_LANE [TO_OVERSEER]; empty CLASS accepts any line
       RE_DELIVERY_ID="$(jq -r '
         .delivery_id // (if .kind == "notice" and .to == "owner" and .from == "overseer" and .progress == true
                         then .re_delivery_id else null end) // empty' <<<"$ref_json")" || refuse file-unreadable "$path"
+      if [ "$SCREEN_ONLY" -eq 1 ]; then
+        [ "$path" = "$lane" ] && jq -e '.kind == "directive" and
+          (.delivery_id | strings | test("\\Aforward-[0-9a-f]{64}\\z"))' >/dev/null <<<"$ref_json" ||
+          refuse option-conflict --screen-only
+      fi
       if [ "$path" != "$lane" ] && jq -e '.kind == "notice"' <<<"$ref_json" >/dev/null; then
         RE_OWNER_NOTICE=1
       fi
@@ -3890,6 +4016,17 @@ case "$VERB" in
 
   send)
     lm_read_file
+    if [ -n "$SPOKEN_ROUTE" ]; then
+      # A missing file cannot contain this request and ask. Stop here so a
+      # first ask appearing concurrently cannot admit an unlocked answer.
+      if [ ! -f "$TO_OVERSEER" ] || [ ! -f "$TO_LANE" ]; then
+        CAUSE="$(lm_spoken_setting)" || refuse mail-read-failed "$ITEM"
+        refuse "${CAUSE:-question-unknown}" "$MSGID"
+      fi
+      # Compaction and paired readers take the outbound lock first as well.
+      lm_locked 8 "$TO_OVERSEER" lm_send_spoken
+      exit 0
+    fi
     [ "$ITEM" = overseer ] || lm_send_channel
     if [ "$DIRECTIVE" -eq 1 ] && [ -n "$MSGID" ]; then
       [ "$HALT" -eq 0 ] || refuse option-conflict '--re,--halt'
