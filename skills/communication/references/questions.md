@@ -16,6 +16,7 @@ Read when requesting a decision or action. The caller decides whether to ask and
 ## Today and After
 
 - Show Today and After side by side in the words of the screen or app the person uses.
+- For a fault or behaviour with no screen to show, tell the events in order. Say what the person does, what the program does next, and what goes wrong for the person. Say when the case is made up.
 - A comment or completion summary states only the changed result, with its comparison where a decision needs it.
 - A goal statement alone never replaces the Today and After picture.
 - For a folder change, show the folders today and where each moves.
