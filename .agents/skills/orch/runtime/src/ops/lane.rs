@@ -40,7 +40,7 @@ use crate::state::{
     self, CloseGround, CloseKind, DoneSandbox, FleetState, Lane, LaneMembers, LaneStatus,
     ModelClass, Reservation, Selection, TerminalVerdict,
 };
-use crate::watch::heartbeat::{LAUNCH_PRIORITY, launch_priority};
+use crate::watch::heartbeat::{LAUNCH_PRIORITY, LAUNCH_PRIORITY_AT, launch_priority};
 use agent_runtime::accounts::{Naming, PickAnswer, PickRequest, ReadTime};
 use agent_runtime::intent::{EffectOp, Phase, PrincipalKeys, Role};
 use agent_runtime::intent::{Intent, LaunchIdentity, TmuxOpened};
@@ -4511,6 +4511,41 @@ fn lane_index(doc: &Document, item: &str) -> Option<usize> {
         })
 }
 
+fn surface_launch_at(value: &Value) -> Option<u64> {
+    let stamp = value.get("launched_at")?.as_str()?;
+    clock::epoch_secs(stamp).filter(|&at| clock::iso_utc(at) == stamp)
+}
+
+fn record_surface_priority(
+    path: &Path,
+    fleet: Option<&FleetState>,
+    lane: &Lane,
+    row: &mut Document,
+    at: Option<u64>,
+) {
+    record::delete(row, LAUNCH_PRIORITY);
+    record::delete(row, LAUNCH_PRIORITY_AT);
+    if lane.status != LaneStatus::Running {
+        return;
+    }
+    let host = lane
+        .host
+        .as_deref()
+        .filter(|host| !host.is_empty() && *host != "local");
+    if let Some(priority) = launch_priority(
+        path,
+        fleet,
+        (&lane.item, lane.repo.as_deref(), host),
+        at.unwrap_or(u64::MAX),
+        None,
+    ) {
+        record::set(row, LAUNCH_PRIORITY, priority);
+        if let Some(at) = at {
+            record::set(row, LAUNCH_PRIORITY_AT, at);
+        }
+    }
+}
+
 pub(crate) fn record_surface_lane(
     path: &Path,
     doc: &mut Document,
@@ -4525,30 +4560,12 @@ pub(crate) fn record_surface_lane(
             if lane_index(doc, &read.item).is_some() {
                 return Err(surface_refused("lane-standing", &[("item", &read.item)]));
             }
+            let at = surface_launch_at(lane);
             let mut lane = lane.clone();
             if let Some(row) = lane.as_object_mut() {
-                record::delete(row, LAUNCH_PRIORITY);
-                if read.status == LaneStatus::Running {
-                    let fleet = FleetState::view_matching(path, doc, Intent::open).ok();
-                    let at = read
-                        .launched_at
-                        .as_deref()
-                        .and_then(clock::epoch_secs)
-                        .unwrap_or(u64::MAX);
-                    let host = read
-                        .host
-                        .as_deref()
-                        .filter(|host| !host.is_empty() && *host != "local");
-                    if let Some(priority) = launch_priority(
-                        path,
-                        fleet.as_ref(),
-                        (&read.item, read.repo.as_deref(), host),
-                        at,
-                        None,
-                    ) {
-                        record::set(row, LAUNCH_PRIORITY, priority);
-                    }
-                }
+                let fleet =
+                    at.and_then(|_| FleetState::view_matching(path, doc, Intent::open).ok());
+                record_surface_priority(path, fleet.as_ref(), &read, row, at);
             }
             let rows = record::array_mut(path, doc, "lanes")?;
             rows.push(lane.clone());
@@ -4558,12 +4575,27 @@ pub(crate) fn record_surface_lane(
         RecordSurfaceLane::Merge { item, file } => {
             let index =
                 lane_index(doc, item).ok_or_else(|| Error::LaneMissing { item: item.clone() })?;
-            tmux_refused(
-                item,
-                &Value::Object(lane_doc_mut(path, doc, index)?.clone()),
-            )?;
-            let mut merged = merge_lane(path, doc, item, super::store::one_value(file)?)?;
+            let old = Value::Object(lane_doc_mut(path, doc, index)?.clone());
+            tmux_refused(item, &old)?;
+            let mut update = super::store::one_value(file)?;
+            let renewed = surface_launch_at(&update)
+                .filter(|&at| surface_launch_at(&old).is_none_or(|prior| at > prior));
+            if let Some(fields) = update.as_object_mut() {
+                record::delete(fields, LAUNCH_PRIORITY);
+                record::delete(fields, LAUNCH_PRIORITY_AT);
+            }
+            let fleet =
+                renewed.and_then(|_| FleetState::view_matching(path, doc, Intent::open).ok());
+            let mut merged = merge_lane(path, doc, item, update)?;
             tmux_refused(item, &merged["value"])?;
+            if let Some(at) = renewed
+                && let Ok(read) = serde_json::from_value::<Lane>(merged["value"].clone())
+                && read.status == LaneStatus::Running
+            {
+                let row = lane_doc_mut(path, doc, index)?;
+                record_surface_priority(path, fleet.as_ref(), &read, row, Some(at));
+                merged["value"] = Value::Object(row.clone());
+            }
             merged["step"] = json!("merge");
             Ok(merged)
         }

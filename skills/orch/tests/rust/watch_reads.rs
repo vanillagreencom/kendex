@@ -5266,6 +5266,7 @@ fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
         ("blocked label", Some(2), Some(3), "1", "ready"),
         ("owner ask", Some(2), Some(3), "1", "ready"),
         ("blocker", Some(2), Some(3), "1", "ready"),
+        ("unstarted with held parent", Some(1), Some(3), "1", "ready"),
         ("stopped", Some(2), Some(3), "1", "outranked by=KEN-9"),
         ("reserved", Some(2), Some(3), "2", "ready"),
         ("standing sandbox owed", Some(2), Some(3), "2", "ready"),
@@ -5394,6 +5395,10 @@ esac
             json!(priority),
             blockers,
         );
+        if case == "unstarted with held parent" {
+            owed["state"] = json!("Todo");
+            owed["state_type"] = json!("unstarted");
+        }
         if case == "blocked label" {
             owed["labels"] = json!(["blocked"]);
         }
@@ -5464,7 +5469,7 @@ esac
         };
         let (ctx, tracker) =
             priority_contexts(&mut world, &items, cap, case == "walled", owner_settings);
-        let (lines, failed) = run_priority_heartbeat(&world, ctx, tracker);
+        let (lines, failed, baseline) = run_priority_heartbeat(&world, ctx, tracker);
         let account = world.dir.path().join("home/.claude");
         let account = account.display();
         match case {
@@ -5475,6 +5480,33 @@ esac
             "excluded queued" => {
                 assert!(lines.contains(&format!("launch-queue KEN-9 verdict=account-excluded account={account} model=claude-fable-5-1")), "{lines:?}");
                 assert_eq!(failed, None, "{lines:?}");
+                baseline
+                    .store(&Paths::of(&world.fleet_path()).unwrap().baseline)
+                    .unwrap();
+                let lane = record_priority_surface_launch(&world, "KEN-Q", SINCE_EPOCH + 1000);
+                assert_eq!(
+                    lane["launch_priority"],
+                    json!([{"higher": "KEN-9", "cause": "account"}])
+                );
+            }
+            "blocker" | "unstarted with held parent" => {
+                let state = if case == "blocker" {
+                    "in-progress"
+                } else {
+                    "todo"
+                };
+                let owed: Vec<_> = lines
+                    .iter()
+                    .filter(|line| line.starts_with("owed KEN-9 "))
+                    .collect();
+                assert_eq!(
+                    owed,
+                    [&format!(
+                        "owed KEN-9 state={state} priority={} lane=none verdict=held cause=dependency",
+                        priority.unwrap()
+                    )],
+                    "{case}: {lines:?}"
+                );
             }
             "account unread" => {
                 assert!(lines.contains(&"owed KEN-9 state=in-progress priority=2 lane=stopped verdict=unjudged harness=claude".to_owned()), "{lines:?}");
@@ -5697,6 +5729,118 @@ fn priority_launch_records_the_eligible_higher_item_it_passed_over() {
         fleet["lanes"][1]["launch_priority"],
         json!([{"cause": "unread"}])
     );
+}
+
+fn priority_fleet_op(world: &World, request: Value) -> Value {
+    let request_file = world.dir.path().join("priority-request.json");
+    std::fs::write(&request_file, request.to_string()).unwrap();
+    let output = isolated()
+        .arg("--state-dir")
+        .arg(world.dir.path())
+        .args(["op", "--fleet", "--request"])
+        .arg(request_file)
+        .current_dir(world.dir.path())
+        .output()
+        .unwrap();
+    let answer = reply(&output);
+    assert_eq!(answer["ok"], true, "{answer}");
+    answer
+}
+
+fn record_priority_surface_launch(world: &World, item: &str, at: u64) -> Value {
+    priority_fleet_op(
+        world,
+        json!({"op": "record-surface-lane", "step": "create", "lane": {
+            "item": item, "repo": "owner/repo", "tracker": "linear", "surface": "codex-app",
+            "status": "running", "launched_at": agent_runtime::clock::iso_utc(at)
+        }}),
+    );
+    world.fleet()["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|lane| lane["item"] == item)
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn priority_surface_launch_advice_follows_the_queue_and_the_launch_stamp() {
+    if !isolated_row("priority_surface_launch_advice_follows_the_queue_and_the_launch_stamp") {
+        return;
+    }
+    let at = SINCE_EPOCH + 1000;
+    let higher = "KEN-1";
+    let lower = "KEN-2";
+    for label_released in [false, true] {
+        let mut world = queued_world();
+        let queue = if label_released {
+            vec![lower]
+        } else {
+            vec![higher, lower]
+        };
+        world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": queue}));
+        let mut urgent = item(higher, SINCE, "Todo", "unstarted", json!(1), &[]);
+        urgent["description"] = json!("**Location**: `src/a.sh`\n");
+        if label_released {
+            urgent["labels"] = json!(["blocked"]);
+        }
+        let ordinary = item(lower, SINCE, "Todo", "unstarted", json!(3), &[]);
+        let (ctx, tracker) = priority_contexts(
+            &mut world,
+            &[urgent.clone(), ordinary.clone()],
+            "1",
+            false,
+            &[],
+        );
+        let (lines, _, baseline) = run_priority_heartbeat(&world, ctx, tracker);
+        baseline
+            .store(&Paths::of(&world.fleet_path()).unwrap().baseline)
+            .unwrap();
+        if label_released {
+            assert!(
+                lines.iter().any(|line| line.starts_with("owed KEN-1 ")
+                    && line.ends_with("verdict=held cause=blocked-label")),
+                "{lines:?}"
+            );
+            urgent["labels"] = json!([]);
+            priority_tracker(&mut world, &[urgent, ordinary]);
+            priority_fleet_op(
+                &world,
+                json!({"op": "record-overseer-ledger", "entry": "launch-queue", "items": [higher, lower]}),
+            );
+            let lane = record_priority_surface_launch(&world, lower, at + 1);
+            assert_eq!(
+                lane["launch_priority"],
+                json!([{"cause": "unread"}]),
+                "new queue invalidates the old label hold: {lane}"
+            );
+        } else {
+            let lane = record_priority_surface_launch(&world, lower, at);
+            let previous = json!([{"higher": higher, "cause": "none"}]);
+            assert_eq!(lane["launch_priority"], previous, "{lines:?}");
+            let file = world.dir.path().join("priority-surface-merge.json");
+            let merge = |fields: Value| {
+                std::fs::write(&file, fields.to_string()).unwrap();
+                priority_fleet_op(
+                    &world,
+                    json!({"op": "record-surface-lane", "step": "merge", "item": lower, "file": file}),
+                );
+                world.fleet()["lanes"][0].clone()
+            };
+            let handoff = merge(json!({"session_id": "successor"}));
+            assert_eq!(
+                handoff["launch_priority"], previous,
+                "ordinary merge should keep the comparison"
+            );
+            let fresh = merge(json!({"launched_at": agent_runtime::clock::iso_utc(at + 1)}));
+            assert_eq!(
+                fresh["launch_priority"],
+                json!([{"cause": "unread"}]),
+                "fresh launch should not inherit an old wrong choice: {fresh}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -5925,12 +6069,12 @@ fn priority_heartbeat(world: &mut World, items: &[Value], cap: &str, walled: boo
 }
 
 /// The release and heartbeat lines of one pass, and the heartbeat's
-/// failure.
+/// failure and committed comparison rows.
 fn run_priority_heartbeat(
     world: &World,
     ctx: heartbeat::Context,
     tracker: tracker::Context,
-) -> (Vec<String>, Option<String>) {
+) -> (Vec<String>, Option<String>, Baseline) {
     let wall = SINCE_EPOCH + 1000;
     let mut baseline = Baseline::default();
     let clock = FakeClock::new();
@@ -5960,7 +6104,7 @@ fn run_priority_heartbeat(
         .into_iter()
         .chain(rendered(&result))
         .collect();
-    (lines, result.failed)
+    (lines, result.failed, baseline)
 }
 
 /// The records and mailboxes of `world`, by path: the fleet record, the

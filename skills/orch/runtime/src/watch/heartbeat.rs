@@ -731,6 +731,7 @@ pub(super) fn queued_file(error: &Error) -> Option<(String, String)> {
 }
 
 pub(crate) const LAUNCH_PRIORITY: &str = "launch_priority";
+pub(crate) const LAUNCH_PRIORITY_AT: &str = "launch_priority_at";
 const PRIORITY_ROW: &str = "launch-priority";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -796,9 +797,15 @@ fn priority_fleet(fleet: &FleetState) -> u64 {
         .map(|intent| &intent.id)
         .collect();
     let mut hash = DefaultHasher::new();
-    json!([controller, active, intents, fleet.alert_verdicts])
-        .to_string()
-        .hash(&mut hash);
+    json!([
+        controller,
+        active,
+        intents,
+        fleet.alert_verdicts,
+        fleet.launch_queue
+    ])
+    .to_string()
+    .hash(&mut hash);
     hash.finish()
 }
 
@@ -868,8 +875,7 @@ fn wrong_choices(fleet: &FleetState, tick: &Tick) -> impl Iterator<Item = String
         .get(&crate::schedule::Duty::Heartbeat)
         .copied()
         .unwrap_or(0);
-    let recent =
-        move |at: Option<&str>| at.and_then(clock::epoch_secs).is_some_and(|at| at >= last);
+    let recent = move |at| (last..=tick.wall).contains(&at);
     let launches = fleet
         .intents
         .iter()
@@ -877,7 +883,11 @@ fn wrong_choices(fleet: &FleetState, tick: &Tick) -> impl Iterator<Item = String
             intent.op == EffectOp::LaunchSession
                 && intent.outcome == agent_runtime::protocol::Outcome::Confirmed
                 && intent.reconciled.is_none()
-                && recent(intent.completed_at.as_deref())
+                && intent
+                    .completed_at
+                    .as_deref()
+                    .and_then(clock::epoch_secs)
+                    .is_some_and(recent)
         })
         .map(|intent| (intent.target.as_str(), intent.extra.get(LAUNCH_PRIORITY)));
     let external = fleet
@@ -887,7 +897,15 @@ fn wrong_choices(fleet: &FleetState, tick: &Tick) -> impl Iterator<Item = String
             lane.surface
                 .as_deref()
                 .is_some_and(|surface| surface != "tmux")
-                && recent(lane.launched_at.as_deref())
+                && lane
+                    .launched_at
+                    .as_deref()
+                    .and_then(clock::epoch_secs)
+                    .is_some_and(|at| {
+                        recent(at)
+                            && lane.extra.get(LAUNCH_PRIORITY_AT).and_then(Value::as_u64)
+                                == Some(at)
+                    })
         })
         .map(|lane| (lane.item.as_str(), lane.extra.get(LAUNCH_PRIORITY)));
     launches.chain(external).flat_map(|(item, priority)| {
@@ -1359,7 +1377,9 @@ fn produce(
                                         queued_workers.insert(item);
                                     }
                                 }
-                                causes.entry(item).or_insert(cause);
+                                if verdict.is_ok() {
+                                    causes.entry(item).or_insert(cause);
+                                }
                             }
                             if let Err(error) = &verdict {
                                 causes
@@ -1371,6 +1391,7 @@ fn produce(
                         let latest =
                             state::latest_carrying_rows(fleet.lanes.iter().map(Lane::item_keys));
                         for (index, (item, verdict)) in owed_verdicts.iter_mut().enumerate() {
+                            let item = *item;
                             let Some(candidate) = owed_candidate(item, fleet, &latest, repo) else {
                                 continue;
                             };
@@ -1489,7 +1510,6 @@ fn produce(
                                 if rank(&item.id) >= last_rank
                                     || !matches!(item.priority.as_str(), "1" | "2")
                                     || fleet.launch_queue.contains(&item.id)
-                                    || owed.iter().flatten().any(|owed| owed.id == item.id)
                                 {
                                     continue;
                                 }
@@ -1498,10 +1518,18 @@ fn produce(
                                     OpenHold::Relation => "dependency",
                                     OpenHold::Unblocked => continue,
                                 };
-                                ranked_queue.push((
-                                    rank(&item.id),
-                                    owed_line(item, &format!("verdict=held cause={cause}")),
-                                ));
+                                let held_verdict = format!("verdict=held cause={cause}");
+                                if let Some((_, verdict)) = owed_verdicts
+                                    .iter_mut()
+                                    .find(|(owed, _)| owed.id == item.id)
+                                {
+                                    if verdict == "verdict=queue" {
+                                        *verdict = held_verdict;
+                                    }
+                                } else {
+                                    ranked_queue
+                                        .push((rank(&item.id), owed_line(item, &held_verdict)));
+                                }
                             }
                         }
                         if ranking_current

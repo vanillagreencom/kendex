@@ -2025,19 +2025,20 @@ fn inventory_of(
         if record.is_some_and(|lane| lane.status.in_flight()) {
             continue;
         }
+        let selection = launch_selection(item, &by_id, parents);
         let excluded = hold == OpenHold::Label
             || (!parked && fleet.launch_queue.contains(&item.id))
-            || (state.unstarted() && !startable(item, &by_id, parents));
+            || (state.unstarted() && selection != LaunchSelection::Ready);
+        let hold = if selection == LaunchSelection::Dependency {
+            OpenHold::Relation
+        } else {
+            hold
+        };
         let launch_hold = priority.is_some()
             && hold != OpenHold::Unblocked
             && !parked
             && record.is_none_or(|lane| lane.item == item.id)
-            && admission::container_cause(
-                item.in_pr_bundle,
-                parents.contains(item.id.as_str()),
-                &item.labels,
-            )
-            .is_ok();
+            && selection != LaunchSelection::Excluded;
         if excluded && !launch_hold {
             continue;
         }
@@ -2111,6 +2112,13 @@ fn lane_delivery(lane: &Lane, log: &[Value]) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchSelection {
+    Ready,
+    Dependency,
+    Excluded,
+}
+
 /// Whether work no lane has begun can start, on the rows this read holds:
 /// the launch's own container and chain-blocker rules
 /// (`ops::admission`) and the hold of an open in-PR bundle root ancestor,
@@ -2118,21 +2126,29 @@ fn lane_delivery(lane: &Lane, log: &[Value]) -> Option<String> {
 /// read does not hold, ended or in another team, which the admission's own
 /// read judges; a chain the walk cannot read is not startable, as the
 /// admission refuses it.
-fn startable(item: &OpenItem, by_id: &BTreeMap<&str, &OpenItem>, parents: &BTreeSet<&str>) -> bool {
+fn launch_selection(
+    item: &OpenItem,
+    by_id: &BTreeMap<&str, &OpenItem>,
+    parents: &BTreeSet<&str>,
+) -> LaunchSelection {
     let has_children = parents.contains(item.id.as_str());
     if admission::container_cause(item.in_pr_bundle, has_children, &item.labels).is_err() {
-        return false;
+        return LaunchSelection::Excluded;
     }
     let read = |parent: &str| Ok(by_id.get(parent).map(|row| row.chain_node()));
-    match admission::chain(&item.id, item.chain_node(), read) {
-        Ok(chain) => {
-            chain.blockers.is_empty()
-                && !chain
-                    .ancestors
-                    .iter()
-                    .any(|a| by_id.get(a.as_str()).is_some_and(|row| row.in_pr_bundle))
-        }
-        Err(_) => false,
+    let Ok(chain) = admission::chain(&item.id, item.chain_node(), read) else {
+        return LaunchSelection::Excluded;
+    };
+    if chain
+        .ancestors
+        .iter()
+        .any(|a| by_id.get(a.as_str()).is_some_and(|row| row.in_pr_bundle))
+    {
+        LaunchSelection::Excluded
+    } else if chain.blockers.is_empty() {
+        LaunchSelection::Ready
+    } else {
+        LaunchSelection::Dependency
     }
 }
 
