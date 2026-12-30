@@ -15,9 +15,9 @@
 //!
 //! A directive's receipt is the lane's own cursor (`drain --receipts`):
 //! `directive-read` only once the lane's read moved it, `directive-unread`
-//! while it stands past `ORCH_DIRECTIVE_UNREAD_SECS`, repeated every
-//! `ORCH_OVERSEER_MARK_REPEAT` turns. A box whose count and first id are
-//! unchanged emits no line and asks no change.
+//! while it stands past `ORCH_DIRECTIVE_UNREAD_SECS`, repeated after
+//! `ORCH_OVERSEER_MARK_REPEAT` mail intervals of eligible read time. A box
+//! whose count and first id are unchanged emits no line and asks no change.
 //!
 //! The wake's slot ([`UNREAD_KIND`]): for each target read,
 //! a row of that kind, identity the target, stands while the target's box
@@ -41,8 +41,7 @@
 //! took its box with it, so nothing of that lane is delivered and it is
 //! not refused; it is read again each turn until the overseer's close.
 //! A busy short pool defers that host's whole snapshot to the next full
-//! lane turn. Sustained saturation reports one cause per host once its
-//! streak reaches `ORCH_OVERSEER_MARK_REPEAT`.
+//! lane turn. The first busy observation starts the host's reporting timer.
 //!
 //! A provider's `sandbox-stopped` notice from a sender on the owner's
 //! channel, or in a `data` envelope whose `source` is `reap`, in the
@@ -60,13 +59,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use agent_runtime::intent::{EffectOp, Intent};
 use agent_runtime::journal::Env;
 use agent_runtime::protocol::Outcome;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::mailbox::{
@@ -81,13 +83,19 @@ use crate::settings::Settings;
 use crate::state::{self, FleetState, Lane, LaneStatus};
 use crate::verify::segment;
 use crate::watch::ended;
-use crate::watch::hosted::Unread;
+use crate::watch::hosted::{self, Unread, WatchChanges};
 use crate::watch::wake::{OVERSEER_TARGET, UNREAD_KIND};
 use crate::watch::{Baseline, Change, Event, Paths, Produced, Runner, Tick};
 
 /// The baseline row kinds of the `.mail` rows.
 const LANE_MAIL: &str = "lane-mail";
 const DIRECTIVE: &str = "directive";
+const MAIL_SOURCE: &str = "mail-source";
+const MAIL_BINDING: &str = "mail-binding";
+const RECONCILE: Duration = Duration::from_secs(300);
+// Fleet emits heartbeats every 15 seconds. Two missed heartbeats and the
+// provider's allowance put a report outside the trustworthy window.
+const HEARTBEAT_MAX_AGE: u64 = 35;
 /// The overseer box's identity among the `lane-mail` rows, and its item
 /// for `lane-mail`.
 const OVERSEER: &str = "overseer";
@@ -212,7 +220,12 @@ pub fn register(runner: &mut Runner<'_>, fleet: &Path, settings: &Settings) -> R
 /// Register the two mail bodies with the mailbox program they share.
 pub fn register_duty(runner: &mut Runner<'_>, mut duty: MailDuty) {
     let mut owner = MailDuty::new(duty.mailbox.clone(), duty.config.clone());
-    runner.register_owner_mail(Box::new(move |tick| Ok(owner.run_owner(tick))));
+    let mut prefetch = Prefetch::default();
+    let reports = Arc::clone(&duty.reports);
+    runner.register_owner_mail(Box::new(move |tick| {
+        prefetch.kick(&reports, tick);
+        Ok(owner.run_owner(tick))
+    }));
     runner.register_with_reads(
         Duty::Mail,
         Box::new(move |tick, reads| duty.run_lanes(tick, reads)),
@@ -228,7 +241,205 @@ pub struct MailDuty {
     last_full: Option<Instant>,
     /// The overseer box's inbound and outbound byte sizes at the last read.
     box_sizes: Option<[Option<u64>; 2]>,
-    busy_hosts: BTreeMap<String, u32>,
+    busy_hosts: BTreeMap<String, Instant>,
+    last_lane_turn: Option<Instant>,
+    reports: Arc<Mutex<Reports>>,
+    reconciled: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Reports {
+    due: Option<Instant>,
+    hosts: BTreeSet<String>,
+    supported: BTreeMap<String, bool>,
+    ready: BTreeMap<String, (Instant, Option<WatchChanges>)>,
+}
+
+type Requests = Vec<(String, Option<bool>, Option<String>)>;
+
+fn requests(reports: &Mutex<Reports>, tick: &Tick) -> Option<(Instant, Requests)> {
+    let reports = super::lock(reports);
+    let due = reports.due.filter(|&due| {
+        tick.now.saturating_duration_since(due) <= POLL
+            && due.saturating_duration_since(tick.now) <= hosted::WATCH_CHANGES_BOUND
+    })?;
+    let inputs = reports
+        .hosts
+        .iter()
+        .filter_map(|host| {
+            let supported = reports.supported.get(host).copied();
+            (supported != Some(false)).then(|| {
+                let source = Source::read(tick.baseline, host);
+                (host.clone(), supported, source.position)
+            })
+        })
+        .collect();
+    Some((due, inputs))
+}
+
+fn observe(reports: &Mutex<Reports>, requests: Requests, due: Instant) {
+    thread::scope(|scope| {
+        for (host, supported, since) in requests {
+            scope.spawn(move || {
+                let supported = supported.or_else(|| hosted::watch_changes_supported(&host));
+                let answer = (supported == Some(true))
+                    .then(|| hosted::watch_changes(&host, since.as_deref()))
+                    .flatten();
+                let mut reports = super::lock(reports);
+                if let Some(supported) = supported {
+                    reports.supported.insert(host.clone(), supported);
+                }
+                if supported == Some(true) {
+                    reports.ready.insert(host, (due, answer));
+                }
+            });
+        }
+    });
+}
+
+/// The owner timer starts one bounded batch ahead of the ordinary mail
+/// decision. Neither duty waits for it. The owner joins it on shutdown.
+#[derive(Default)]
+struct Prefetch {
+    worker: Option<JoinHandle<()>>,
+    queued: Option<Instant>,
+}
+
+impl Prefetch {
+    fn kick(&mut self, reports: &Arc<Mutex<Reports>>, tick: &Tick) {
+        let Some((due, inputs)) = requests(reports, tick) else {
+            return;
+        };
+        if self.queued == Some(due) || self.worker.as_ref().is_some_and(|job| !job.is_finished()) {
+            return;
+        }
+        if inputs.is_empty() {
+            return;
+        }
+        // The worker above has completed if one was assigned.
+        drop(self.worker.take());
+        self.queued = Some(due);
+        let reports = Arc::clone(reports);
+        self.worker = thread::Builder::new()
+            .name("mail-observation".into())
+            .spawn(move || observe(&reports, inputs, due))
+            .ok();
+    }
+}
+
+impl Drop for Prefetch {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "owner shutdown reaps the bounded provider observation batch it owns"
+    )]
+    fn drop(&mut self) {
+        if let Some(job) = self.worker.take() {
+            let _ = job.join();
+        }
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Source {
+    position: Option<String>,
+    as_of: Option<u64>,
+    wall: Option<u64>,
+    fallback: bool,
+}
+
+impl Source {
+    fn read(baseline: &Baseline, host: &str) -> Self {
+        baseline
+            .get(MAIL_SOURCE, host)
+            .and_then(|stored| serde_json::from_str(stored).ok())
+            .unwrap_or_default()
+    }
+
+    fn changes(&mut self, report: WatchChanges, wall: u64) -> Option<BTreeSet<String>> {
+        let position = |value: &str| {
+            let (generation, seq) = value.split_once(':')?;
+            (!generation.is_empty()
+                && generation.bytes().all(|byte| byte.is_ascii_graphic())
+                && seq.bytes().all(|byte| byte.is_ascii_digit()))
+            .then_some((generation.to_owned(), seq.parse::<u64>().ok()?))
+        };
+        let (generation, seq) = position(&report.position)?;
+        if report.since != self.position {
+            return None;
+        }
+        let same_generation = match self.position.as_deref().and_then(position) {
+            Some((prior, sequence)) if prior == generation => {
+                if seq < sequence {
+                    return None;
+                }
+                true
+            }
+            _ => false,
+        };
+        let as_of = report.mail.as_of?;
+        if wall.checked_sub(as_of)? > HEARTBEAT_MAX_AGE || self.as_of.is_some_and(|t| as_of < t) {
+            return None;
+        }
+        if !same_generation && report.mail.complete {
+            return None;
+        }
+        self.position = Some(report.position);
+        self.as_of = Some(as_of);
+        report.mail.complete.then_some(report.mail.items)
+    }
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    len: u64,
+    modified_secs: i64,
+    modified_nanos: i64,
+}
+
+type MailboxStamp = [Option<FileStamp>; SNAPSHOT_FILES.len()];
+
+#[derive(Deserialize, Serialize)]
+struct Binding {
+    host: Option<String>,
+    root: PathBuf,
+    attempt: Option<String>,
+    stamp: Option<MailboxStamp>,
+    pending: bool,
+}
+
+impl Binding {
+    fn stamps(drain: &Drain) -> Option<MailboxStamp> {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = drain.root.join("tmp/lane-mail").join(&drain.item);
+        let mut stamps = [const { None }; SNAPSHOT_FILES.len()];
+        for (name, stamp) in SNAPSHOT_FILES.into_iter().zip(&mut stamps) {
+            match std::fs::metadata(root.join(name)) {
+                Ok(meta) => {
+                    *stamp = Some(FileStamp {
+                        device: meta.dev(),
+                        inode: meta.ino(),
+                        len: meta.len(),
+                        modified_secs: meta.mtime(),
+                        modified_nanos: meta.mtime_nsec(),
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+        Some(stamps)
+    }
+
+    fn matches(&self, old: &Self) -> bool {
+        !old.pending
+            && self.host == old.host
+            && self.root == old.root
+            && self.attempt == old.attempt
+            && self.stamp == old.stamp
+    }
 }
 
 /// One target a turn could not read: the item key, [`OVERSEER_TARGET`] or
@@ -451,41 +662,49 @@ fn invalid(item: &str, value: String) -> Error {
 }
 
 /// The `directive` row: the cursor `directive-read` was last reported up
-/// to, the last line reported `directive-unread` with the turns since
+/// to, the last line reported `directive-unread` with eligible time since
 /// unread lines were last reported, and the id `to-lane.jsonl` opened with.
 struct DirectiveRow {
     read_at: u64,
     unread_at: u64,
-    passes: u32,
+    eligible_ms: u128,
     first: String,
 }
 
 impl DirectiveRow {
     /// `None` for no row or one whose counts do not read, which reads as a
     /// lane having read up to its cursor.
-    fn parse(row: Option<&str>) -> Option<DirectiveRow> {
+    fn parse(row: Option<&str>, interval: Duration) -> Option<DirectiveRow> {
         let row = row?;
         let mut fields = row.splitn(3, ' ');
         let read_at = fields.next()?.parse().ok()?;
         let unread = fields.next()?;
         let first = fields.next().unwrap_or("").to_owned();
-        let (unread_at, passes) = match unread.split_once(':') {
-            Some((at, passes)) => (at.parse().ok()?, passes.parse().ok()?),
+        let (unread_at, eligible_ms) = match unread.split_once(':') {
+            Some((at, time)) => {
+                let ms = match time.strip_suffix("ms") {
+                    Some(ms) => ms.parse().ok()?,
+                    None => interval.as_millis() * u128::from(time.parse::<u32>().ok()?),
+                };
+                (at.parse().ok()?, ms)
+            }
             None => (unread.parse().ok()?, 0),
         };
         Some(DirectiveRow {
             read_at,
             unread_at,
-            passes,
+            eligible_ms,
             first,
         })
     }
 
     fn render(&self) -> String {
-        format!(
-            "{} {}:{} {}",
-            self.read_at, self.unread_at, self.passes, self.first
-        )
+        let time = if self.eligible_ms == 0 {
+            "0".to_owned()
+        } else {
+            format!("{}ms", self.eligible_ms)
+        };
+        format!("{} {}:{time} {}", self.read_at, self.unread_at, self.first)
     }
 }
 
@@ -857,6 +1076,9 @@ impl MailDuty {
             last_full: None,
             box_sizes: None,
             busy_hosts: BTreeMap::new(),
+            last_lane_turn: None,
+            reports: Arc::default(),
+            reconciled: None,
         }
     }
 
@@ -871,6 +1093,10 @@ impl MailDuty {
         let full = self.full_due(tick.now);
         if full {
             self.lanes_turn(tick, &mut turn, &super::hosted::PassReads::default())?;
+        } else if let Some((due, inputs)) = requests(&self.reports, tick) {
+            // The combined caller drives the poll and the full turn itself.
+            // The standing watch uses the same observation on a joined worker.
+            observe(&self.reports, inputs, due);
         }
         self.poll_owner(tick, &mut turn, full);
         Ok(turn.deliver(self.next_poll(tick.now), !full))
@@ -878,10 +1104,8 @@ impl MailDuty {
 
     fn run_lanes(&mut self, tick: &Tick, reads: &super::hosted::PassReads) -> Result<Produced> {
         let mut turn = Turn::default();
-        self.lanes_turn(tick, &mut turn, reads)?;
-        Ok(Turn::report(
-            turn.deliver(Some(tick.now + self.config.interval), false),
-        ))
+        let due = self.lanes_turn(tick, &mut turn, reads)?;
+        Ok(Turn::report(turn.deliver(Some(due), false)))
     }
 
     fn full_due(&self, now: Instant) -> bool {
@@ -1069,7 +1293,7 @@ impl MailDuty {
         tick: &Tick,
         turn: &mut Turn,
         reads: &super::hosted::PassReads,
-    ) -> Result<()> {
+    ) -> Result<Instant> {
         // A failed fleet read leaves no evidence of consecutive saturation.
         let prior_busy = std::mem::take(&mut self.busy_hosts);
         let fleet = fleet(&self.config.fleet, |intent| {
@@ -1079,6 +1303,7 @@ impl MailDuty {
         })?;
         let mut local = Vec::new();
         let mut hosted = Vec::new();
+        let mut bindings = BTreeMap::new();
         let mut hosted_lanes = BTreeMap::new();
         let scripts = super::overseer::scripts_dir(&self.config.common_root);
         let hosts = super::hosted::Hosts::in_pass(
@@ -1114,6 +1339,19 @@ impl MailDuty {
                 Ok(Some((host, mut drain))) => {
                     let cursor = MailCursor::parse(tick.baseline.get(LANE_MAIL, &drain.item));
                     drain.after = cursor.announced;
+                    bindings.insert(
+                        drain.item.clone(),
+                        Binding {
+                            stamp: host.is_none().then(|| Binding::stamps(&drain)).flatten(),
+                            host: host.clone(),
+                            root: drain.root.clone(),
+                            attempt: lane
+                                .launch_attempt()
+                                .or(lane.launched_at.as_deref())
+                                .map(str::to_owned),
+                            pending: true,
+                        },
+                    );
                     match host {
                         Some(host) => {
                             hosted_lanes.insert(observed.item.as_str(), observed);
@@ -1125,12 +1363,48 @@ impl MailDuty {
                 Err(e) => turn.refuse(&lane.item, e),
             }
         }
+        let full = self
+            .reconciled
+            .is_none_or(|at| tick.now.saturating_duration_since(at) >= RECONCILE);
+        if full {
+            self.reconciled = Some(tick.now);
+        }
+        let changed = self.source_changes(tick, turn, &hosted);
+        let can_skip = |item: &str, binding: &Binding| {
+            !full
+                && tick.baseline.get(UNREAD_KIND, item).is_none()
+                && tick
+                    .baseline
+                    .get(MAIL_BINDING, item)
+                    .and_then(|row| serde_json::from_str(row).ok())
+                    .is_some_and(|old| binding.matches(&old))
+        };
+        let mut skipped = BTreeSet::new();
+        local.retain(|drain| {
+            let binding = &bindings[&drain.item];
+            let skip = binding.stamp.is_some() && can_skip(&drain.item, binding);
+            if skip {
+                skipped.insert(drain.item.clone());
+            }
+            !skip
+        });
+        hosted.retain(|(drain, host)| {
+            let skip = !prior_busy.contains_key(host)
+                && changed
+                    .get(host)
+                    .is_some_and(|items| !items.contains(&drain.item))
+                && can_skip(&drain.item, &bindings[&drain.item]);
+            if skip {
+                skipped.insert(drain.item.clone());
+            }
+            !skip
+        });
         let mut read: Vec<(Drain, Drained, Option<String>)> = self
             .drain_local(&local, turn)
             .into_iter()
             .map(|(lane, drained)| (lane, drained, None))
             .collect();
-        let snapshots = self.snapshots(&hosted, &prior_busy, turn);
+        let snapshots = self.snapshots(&hosted, &prior_busy, tick.now, turn);
         let mut listings = Listings::new();
         read.extend(
             self.drain_hosted(&hosted, &snapshots, &mut listings, turn)
@@ -1198,7 +1472,7 @@ impl MailDuty {
                     self.answer_publication(tick, &scripts, &lane, &host, observed, envelope, reads)
                 })
             });
-            self.lane_turn(
+            let settled = self.lane_turn(
                 tick,
                 turn,
                 &lane.item,
@@ -1213,8 +1487,107 @@ impl MailDuty {
                 &drained.receipts,
                 lane_read,
             );
+            if settled && !publication_retry {
+                bindings
+                    .get_mut(&lane.item)
+                    .expect("drained mailbox binding")
+                    .pending = false;
+            }
         }
-        Ok(())
+        for item in tick.baseline.identities(MAIL_BINDING) {
+            if !bindings.contains_key(&item) {
+                turn.clear(tick.baseline, MAIL_BINDING, &item);
+            }
+        }
+        for (item, binding) in bindings {
+            if !skipped.contains(&item)
+                && (!binding.pending || tick.baseline.get(MAIL_BINDING, &item).is_some())
+            {
+                turn.set(
+                    tick.baseline,
+                    MAIL_BINDING,
+                    &item,
+                    serde_json::to_string(&binding).expect("mail binding serializes"),
+                );
+            }
+        }
+        // The standing runner uses this earlier recheck instead of the
+        // ordinary cadence it records from the end of the pass.
+        let due = tick.now + self.config.interval;
+        super::lock(&self.reports).due = Some(due);
+        self.last_lane_turn = Some(tick.now);
+        Ok(due)
+    }
+
+    fn source_changes(
+        &self,
+        tick: &Tick,
+        turn: &mut Turn,
+        hosted: &[(Drain, String)],
+    ) -> BTreeMap<String, BTreeSet<String>> {
+        let hosts = hosted
+            .iter()
+            .map(|(_, host)| host.clone())
+            .collect::<BTreeSet<_>>();
+        let (mut ready, supported, scheduled) = self
+            .reports
+            .try_lock()
+            .ok()
+            .map(|mut reports| {
+                reports.hosts.clone_from(&hosts);
+                reports.supported.retain(|host, _| hosts.contains(host));
+                (
+                    std::mem::take(&mut reports.ready),
+                    reports.supported.clone(),
+                    reports.due,
+                )
+            })
+            .unwrap_or_default();
+        let selection_wall = super::epoch(tick.clock);
+        let scheduled = scheduled
+            .filter(|&due| due <= tick.now && tick.now.saturating_duration_since(due) <= POLL);
+        let mut changed = BTreeMap::new();
+        for host in &hosts {
+            let prior = tick.baseline.get(MAIL_SOURCE, host);
+            if prior.is_none() && supported.get(host) != Some(&true) {
+                continue;
+            }
+            let mut source = Source::read(tick.baseline, host);
+            let chronological = source.wall.is_none_or(|past| past <= selection_wall);
+            let items = if chronological {
+                source.wall = Some(selection_wall);
+                ready
+                    .remove(host)
+                    .and_then(|(due, report)| (Some(due) == scheduled).then_some(report).flatten())
+                    .and_then(|report| source.changes(report, selection_wall))
+            } else {
+                None
+            };
+            if let Some(items) = items {
+                changed.insert(host.clone(), items);
+                source.fallback = false;
+            } else {
+                if !source.fallback {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "watch-changes-fallback host={host} kind=mail"
+                    );
+                }
+                source.fallback = true;
+            }
+            turn.set(
+                tick.baseline,
+                MAIL_SOURCE,
+                host,
+                serde_json::to_string(&source).expect("mail report position serializes"),
+            );
+        }
+        for host in tick.baseline.identities(MAIL_SOURCE) {
+            if !hosts.contains(&host) {
+                turn.clear(tick.baseline, MAIL_SOURCE, &host);
+            }
+        }
+        changed
     }
 
     #[allow(
@@ -1372,7 +1745,8 @@ impl MailDuty {
     fn snapshots(
         &mut self,
         hosted: &[(Drain, String)],
-        prior_busy: &BTreeMap<String, u32>,
+        prior_busy: &BTreeMap<String, Instant>,
+        now: Instant,
         turn: &mut Turn,
     ) -> BTreeMap<String, PathBuf> {
         let mut files: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
@@ -1391,9 +1765,14 @@ impl MailDuty {
                     dirs.insert(host.to_owned(), dir);
                 }
                 Ok(crate::provider::Snapshot::Busy(cause)) => {
-                    let count = prior_busy.get(host).copied().unwrap_or(0).saturating_add(1);
-                    self.busy_hosts.insert(host.to_owned(), count);
-                    if count >= self.config.mark_repeat {
+                    let since = prior_busy.get(host).copied().unwrap_or(now);
+                    self.busy_hosts.insert(host.to_owned(), since);
+                    let delay = self
+                        .config
+                        .interval
+                        .max(POLL)
+                        .saturating_mul(self.config.mark_repeat.saturating_sub(1));
+                    if now.saturating_duration_since(since) >= delay {
                         turn.refuse("read-many", format!("host={host} {cause}"));
                     }
                 }
@@ -1422,8 +1801,9 @@ impl MailDuty {
         read: &Read<'_>,
         receipts: &Receipts,
         lane_read: u64,
-    ) {
-        let stored = DirectiveRow::parse(tick.baseline.get(DIRECTIVE, item));
+    ) -> bool {
+        let interval = self.config.interval.max(POLL);
+        let stored = DirectiveRow::parse(tick.baseline.get(DIRECTIVE, item), interval);
         // The wake's slot: the lane's box past its own cursor.
         if receipts.count > lane_read {
             let newest = receipts
@@ -1445,7 +1825,7 @@ impl MailDuty {
             None => DirectiveRow {
                 read_at: lane_read,
                 unread_at: 0,
-                passes: 0,
+                eligible_ms: 0,
                 first: String::new(),
             },
             Some(stored) => stored,
@@ -1454,19 +1834,21 @@ impl MailDuty {
         if !receipts.first.is_empty() && !row.first.is_empty() && receipts.first != row.first {
             row.read_at = 0;
             row.unread_at = 0;
-            row.passes = 0;
+            row.eligible_ms = 0;
         } else if lane_read < row.read_at {
             hold_directives = true;
         }
         turn.say_lane(tick.baseline, item, read);
         if hold_directives {
-            return;
+            return false;
         }
-        // A directive reported unread and still unread is reported again
-        // every MARK_REPEAT full turns; one mailbox's standing lines share
-        // the count, which any unread line it reports starts over.
-        row.passes += 1;
-        let repeat = row.passes >= self.config.mark_repeat;
+        // Only an eligible receipt read credits time. A long or missing
+        // turn cannot make up for the reads that did not settle in it.
+        let elapsed = self.last_lane_turn.map_or(interval, |last| {
+            tick.now.saturating_duration_since(last).min(interval)
+        });
+        row.eligible_ms = row.eligible_ms.saturating_add(elapsed.as_millis());
+        let repeat = row.eligible_ms >= interval.as_millis() * u128::from(self.config.mark_repeat);
         let mut standing = false;
         let mut reported = false;
         let unread = self.config.unread.as_secs();
@@ -1497,13 +1879,14 @@ impl MailDuty {
             }
         }
         if !standing || reported {
-            row.passes = 0;
+            row.eligible_ms = 0;
         }
         row.read_at = lane_read;
         if !receipts.first.is_empty() {
             row.first = receipts.first.clone();
         }
         turn.set(tick.baseline, DIRECTIVE, item, row.render());
+        true
     }
 
     /// Close due decisions that do not need a tracker read. The next
@@ -1602,6 +1985,215 @@ impl MailDuty {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the row's gate files advance the injected clock only after the fake provider reaches each ordinary read"
+    )]
+    fn registered_mail_uses_the_start_recheck_and_checks_heartbeat_at_selection() {
+        use agent_runtime::clock::{Clock, SystemClock};
+        use agent_runtime::process::Identity;
+        use agent_runtime::settings::Roots;
+        use serde_json::json;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct ClockAt(Instant, Mutex<u64>);
+        impl Clock for ClockAt {
+            fn now(&self) -> Instant {
+                self.0 + Duration::from_secs(*super::super::lock(&self.1))
+            }
+            fn wall(&self) -> SystemTime {
+                UNIX_EPOCH + Duration::from_secs(1_000 + *super::super::lock(&self.1))
+            }
+            fn sleep(&self, _: Duration) {
+                unreachable!("the test drives the registered calls")
+            }
+        }
+
+        fn await_fixture(ready: impl Fn() -> bool) {
+            let timeout = SystemClock.now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(
+                    SystemClock.now() < timeout,
+                    "the provider did not reach its gate"
+                );
+                SystemClock.sleep(Duration::from_millis(5));
+            }
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().canonicalize().unwrap();
+        let paths = Paths::of(&root.join(agent_runtime::record::FLEET_FILE_NAME)).unwrap();
+        let provider = root.join("provider");
+        fs::write(&provider, r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+root = pathlib.Path(__file__).parent
+def gate(name):
+    if (root / ("hold-" + name)).exists():
+        (root / ("at-" + name)).touch()
+        deadline = time.monotonic() + 7
+        while (root / ("hold-" + name)).exists():
+            if time.monotonic() >= deadline:
+                sys.exit(1)
+            time.sleep(0.005)
+verb, *args = sys.argv[1:]
+if verb == "capabilities":
+    if not args:
+        gate("root")
+    print("kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=verb" + ("\twatch-changes=verb" if args else ""))
+elif verb == "watch-changes":
+    time.sleep(float((root / "watch-delay").read_text()))
+    print(json.dumps({"since": args[1], "position": args[1], "mail": {"complete": True, "as_of": int((root / "heartbeat").read_text()), "items": []}}))
+elif verb == "read-many":
+    with (root / "snapshots").open("a") as log:
+        log.write("read\n")
+    gate("snapshot")
+    print(json.dumps([dict(row, status=2, data="", error="") for row in json.load(sys.stdin)]))
+"#).unwrap();
+        fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
+        let set_lanes = |missing_root| {
+            let mut lanes = vec![json!({
+                "item":"KEN-1", "host":provider, "kind":"ssh", "harness":"claude",
+                "status":"running", "mail_root": root
+            })];
+            if missing_root {
+                lanes.push(json!({
+                    "item":"KEN-2", "host":provider, "kind":"ssh", "harness":"claude",
+                    "status":"running"
+                }));
+            }
+            fs::write(
+                &paths.state,
+                json!({"issue_id":"oversee", "lanes":lanes}).to_string(),
+            )
+            .unwrap();
+        };
+        set_lanes(false);
+        let clock = ClockAt(SystemClock.now(), Mutex::new(0));
+        let set_time = |at| *super::super::lock(&clock.1) = at;
+        let settings = crate::settings::load(
+            &Roots {
+                project: root.clone(),
+                common: root.clone(),
+            },
+            &[],
+            &crate::settings::Flags {
+                state_dir: Some(root.clone()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let interval = Duration::from_secs(20);
+        let mut runner = Runner::new(
+            paths.clone(),
+            &clock,
+            &settings,
+            super::super::Flags {
+                interval,
+                max_loops: 5,
+                since: None,
+                repos: Vec::new(),
+                fresh: false,
+            },
+            Identity {
+                pid: std::process::id(),
+                start: "test".into(),
+            },
+            super::super::Recorded {
+                pane: "none".into(),
+                script: "test".into(),
+                cwd: root.display().to_string(),
+            },
+        )
+        .unwrap();
+        let mut config = Config::of(&settings, &paths).unwrap();
+        config.interval = interval;
+        let duty = MailDuty::new(
+            Mailbox::new(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mailbox/scripts/lane-mail"),
+            ),
+            config,
+        );
+        let reports = Arc::clone(&duty.reports);
+        register_duty(&mut runner, duty);
+        let owner = runner.owner_mail.as_mut().unwrap();
+        let (_, mail) = runner
+            .bodies
+            .iter_mut()
+            .find(|(duty, _)| *duty == Duty::Mail)
+            .unwrap();
+        fn tick<'a>(clock: &'a ClockAt, baseline: &'a Baseline) -> Tick<'a> {
+            Tick {
+                duty: Duty::Mail,
+                now: clock.now(),
+                wall: super::super::epoch(clock),
+                baseline,
+                clock,
+            }
+        }
+        let host = provider.to_str().unwrap();
+        let mut baseline = Baseline::default();
+        baseline.apply(Change::Set {
+            kind: MAIL_SOURCE.into(),
+            identity: host.into(),
+            value: json!({"position":"a:0", "fallback":false}).to_string(),
+        });
+        for (start, finish, heartbeat, delay, root_hold, expected_reads) in [
+            (0, 2, 0, "0", false, 1),
+            (21, 21, 986, "1.25", false, 1),
+            (41, 43, 1_007, "0", true, 2),
+            (61, 61, 1_060, "3", false, 3),
+        ] {
+            if start > 0 {
+                // The first eligible turn starts one poll late. Kick at
+                // T−2 from the scheduled recheck in all three cases.
+                set_time(start - if start == 21 { 3 } else { 2 });
+                fs::write(root.join("heartbeat"), heartbeat.to_string()).unwrap();
+                fs::write(root.join("watch-delay"), delay).unwrap();
+                owner(&tick(&clock, &baseline), &hosted::PassReads::default()).unwrap();
+                await_fixture(|| super::super::lock(&reports).ready.contains_key(host));
+            }
+            set_time(start);
+            set_lanes(root_hold);
+            let gate = if root_hold { "root" } else { "snapshot" };
+            let hold = root.join(format!("hold-{gate}"));
+            let advance = start != finish;
+            if advance {
+                fs::write(&hold, "").unwrap();
+            }
+            let produced = thread::scope(|scope| {
+                if advance {
+                    scope.spawn(|| {
+                        await_fixture(|| root.join(format!("at-{gate}")).exists());
+                        set_time(finish);
+                        fs::remove_file(&hold).unwrap();
+                    });
+                }
+                mail(&tick(&clock, &baseline), &hosted::PassReads::default()).unwrap()
+            });
+            assert_eq!(
+                produced.next_due,
+                Some(clock.0 + Duration::from_secs(start + 20))
+            );
+            for change in produced.changes {
+                baseline.apply(change);
+            }
+            baseline.apply(Change::Pass {
+                duty: Duty::Mail,
+                at: 1_000 + finish,
+            });
+            assert_eq!(
+                fs::read_to_string(root.join("snapshots"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                expected_reads
+            );
+        }
+    }
 
     #[test]
     fn publication_replies_keep_ordinary_questions_visible_and_retry_failed_sends() {
@@ -1905,13 +2497,22 @@ mod tests {
         assert!(!replaced(3, "a", 1, "a"), "the same first id, shorter");
         assert!(replaced(3, "", 2, "b"), "no first recorded, fewer lines");
         assert!(!replaced(3, "", 3, "b"), "no first recorded, as many");
-        let row = DirectiveRow::parse(Some("4 2:3 d-1")).unwrap();
-        assert_eq!((row.read_at, row.unread_at, row.passes), (4, 2, 3));
+        let parse = |value| DirectiveRow::parse(value, Duration::from_secs(20));
+        let row = parse(Some("4 2:3 d-1")).unwrap();
+        assert_eq!(
+            (row.read_at, row.unread_at, row.eligible_ms),
+            (4, 2, 60_000)
+        );
         assert_eq!(row.first, "d-1");
-        let short = DirectiveRow::parse(Some("4 2 d-1")).unwrap();
-        assert_eq!((short.read_at, short.unread_at, short.passes), (4, 2, 0));
-        assert!(DirectiveRow::parse(Some("x 2:3 d-1")).is_none());
-        assert!(DirectiveRow::parse(None).is_none());
+        assert_eq!(row.render(), "4 2:60000ms d-1");
+        assert_eq!(parse(Some("4 2:60000ms d-1")).unwrap().eligible_ms, 60_000);
+        let short = parse(Some("4 2 d-1")).unwrap();
+        assert_eq!(
+            (short.read_at, short.unread_at, short.eligible_ms),
+            (4, 2, 0)
+        );
+        assert!(parse(Some("x 2:3 d-1")).is_none());
+        assert!(parse(None).is_none());
         assert_eq!(MailCursor::parse(Some("7 a-1")).announced, 7);
         assert_eq!(MailCursor::parse(Some("7")).announced, 7);
         assert_eq!(MailCursor::parse(Some("seven a-1")).announced, 0);

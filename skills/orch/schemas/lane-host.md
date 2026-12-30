@@ -93,6 +93,7 @@ Each verb, its arguments, and its answer:
 - `capabilities`, no arguments.
   - The host kind's capability line on stdout, exit `0`.
   - It reads no host state.
+- `capabilities --watch-changes-v1` opts in to change reports. A supporting provider appends a tab and `watch-changes=verb` to its normal line. Callers that pass no arguments receive the original line. Exit `2` or the original line means the extension is unavailable.
 - `create --item ID --repo OWNER/REPO --harness claude|codex|pi|copilot --account CONFIG_DIR [--relaunch] [--admission]`.
   - One stdout line of tab-separated fields.
   - Required and non-empty: `ssh-target=TARGET`, `path=WORKTREE`, `remote-prefix=PREFIX`.
@@ -145,6 +146,13 @@ Each verb, its arguments, and its answer:
   - A failed transport to one host fails only that host's rows.
   - Exit `0` only after every row is written.
   - Read each path as `cat` does, under the mailbox rule below.
+- `watch-changes [--since GENERATION:SEQUENCE]` returns one JSON object on exit `0`. `since` echoes the requested position or is null. `position` is the provider's high-water mark taken before the mailbox read. The provider uses a new generation when its history restarts and increasing unsigned decimal sequence numbers within a generation.
+  - Mail can start the report call two seconds before its ordinary recheck. The call has a two-second budget in the short pool. A call that exceeds this budget is unanswered. Mail takes the ordinary read when a usable report is still unavailable at the read decision.
+  - Each kind has `complete`, `items` and `as_of`. One answer covers all repositories on the provider. `items` lists item identifiers and the watch only uses identifiers from its own fleet. A complete answer requires gap-free history since the requested position and an open connection to each covered worker that supplies heartbeats. A running tmux worker appears in every answer, including at the same position. Its name can appear in a complete answer and its heartbeat does not count toward `as_of`.
+  - `as_of` is the oldest worker heartbeat the answer relies on, in Unix epoch seconds. If no heartbeat counts, `as_of` is the time of the answer. Engine heartbeats run every 15 seconds. The watch accepts `as_of` through age 35 seconds inclusive. A missing or future timestamp, a backwards clock or older heartbeat makes coverage unknown.
+  - `mail` covers mail in both directions, including cursors and receipts. For example, `{"since":"a:41","position":"a:45","mail":{"complete":true,"items":["KEN-1"],"as_of":1769700000}}`. The same position and empty list can establish quiet mail when backed by a fresh heartbeat. A repeated answer must still cover the position the caller requested. The provider includes an event in flight on a subsequent call under a later sequence.
+  - The first request, a changed generation, a gap or a lost worker connection returns incomplete coverage. A silent lost connection can take up to 35 seconds to detect. The next ordinary pass reads mail at the existing pace once coverage is unknown.
+  - Exit `2` means the verb is absent. Another nonzero exit has empty stdout and one keyed stderr cause. An unavailable, incomplete, malformed, replayed or older answer leaves the ordinary reader in charge. A new complete answer resumes selecting workers. Wake and screen reads keep their own cadence and evidence.
 - `status --item ID --harness claude|codex|pi|copilot`.
   - `running` on stdout while a process of the named harness of the item's lane runs, else `exited`, exit `0`, signalling nothing.
   - An item the host holds nothing of answers `exited`.
@@ -252,7 +260,8 @@ A provider that judges a Pi lane's session rows on the host runs `agent-runtime 
   - It asks `cat` and `put` for the host files of § Launch on a provider and § Launch record.
   - On a `pane=verb` host it asks `status`, `capture`, `viewer-prefix` and, after a failure, `stop`. Under the `hc` launch host (`AGENT_RUNTIME_HOST=hc`) it asks no `viewer-prefix`.
 - The watch observes lanes in flight. Reconciliation of a held Done close also reads `list` to check provider presence.
-  - Each pass reads each host's `capabilities` once and makes one `read-many` per host for the hosted lanes' mailbox files under `<lane root>/tmp/lane-mail/<item>/`.
+  - Mail batches reads under `<lane root>/tmp/lane-mail/<item>/` into one `read-many` per host. When a report is already ready at the ordinary read decision, Mail can skip a quiet mailbox it has read for that launch and root. A mail write after a healthy cut can be found on the next ordinary pass, 20 seconds later at the default cadence. Without a usable report, Mail reads the whole host at that decision. Startup and five-minute reconciliation also read the whole host.
+  - The ordinary reader alone decides and announces. A pending mailbox, an unread directive, a failed publication reply or a busy provider keeps its ordinary read. Mail records report progress and each mailbox's pending work with the read result. A successful read settles only that mailbox.
   - Its lane duty asks `cat`, `touch`, `status` on a `status=verb` host and `capture` on a `pane=verb` host.
   - On each pass its lane duty asks `read-many` for the checkout and handoff files of an in-flight lane on a `files=verb` host when the lane has a usable recorded root.
   - Before a hosted relaunch it asks `stop`.

@@ -607,6 +607,57 @@ fn read_capabilities(
         .map_err(|cause| format!("host-capabilities-unread host={host} cause={cause}"))
 }
 
+/// Mail's opt-in is independent of the ordinary capability line and cache.
+pub(super) fn watch_changes_supported(host: &str) -> Option<bool> {
+    let out = crate::provider::call(
+        host,
+        &["capabilities", "--watch-changes-v1"],
+        None,
+        Duration::from_secs(1),
+        "mail",
+    )
+    .ok()?;
+    if out.status.code() == Some(2) {
+        return Some(false);
+    }
+    if !out.status.success() {
+        return None;
+    }
+    let line = std::str::from_utf8(&out.stdout).ok()?;
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    if let Some(base) = line.strip_suffix("\twatch-changes=verb") {
+        return Capabilities::parse(base).ok().map(|_| true);
+    }
+    Capabilities::parse(line).ok().map(|_| false)
+}
+
+/// The report's short-call budget and Mail's prefetch lead.
+pub(super) const WATCH_CHANGES_BOUND: Duration = Duration::from_secs(2);
+
+#[derive(Deserialize)]
+pub(super) struct WatchChanges {
+    pub since: Option<String>,
+    pub position: String,
+    pub mail: MailChanges,
+}
+
+#[derive(Deserialize)]
+pub(super) struct MailChanges {
+    pub complete: bool,
+    pub as_of: Option<u64>,
+    pub items: BTreeSet<String>,
+}
+
+pub(super) fn watch_changes(host: &str, since: Option<&str>) -> Option<WatchChanges> {
+    let args: &[&str] = match since {
+        Some(position) => &["watch-changes", "--since", position],
+        None => &["watch-changes"],
+    };
+    let out = crate::provider::call(host, args, None, WATCH_CHANGES_BOUND, "mail").ok()?;
+    out.status.success().then_some(())?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
 /// The provider's sandbox instance and generation, as one wire value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SandboxProof(String);
