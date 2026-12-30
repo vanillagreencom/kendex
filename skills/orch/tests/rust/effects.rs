@@ -25233,9 +25233,8 @@ fn a_lane_on_a_seat_whose_projects_is_a_link_writes_its_transcript_where_it_lead
     assert!(std::fs::symlink_metadata(outside.join("shared/absent")).is_err());
 }
 
-/// A Codex seat whose state store and session folder are links into a
-/// folder no grant names, as every operator Codex seat's are, cannot hold a
-/// confined lane: Codex writes through the links into the read-only tree.
+/// A Codex seat whose state stores and session folder link into a folder
+/// no grant names cannot hold a confined lane.
 /// The lane on it launches unconfined under the cause `linked-seat`, which
 /// its record names even after reconciliation, and writes through the links.
 /// A seat whose one link is its settings file, read-only by design, keeps its
@@ -25258,7 +25257,7 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
     ));
     let shared = outside.join("shared");
     std::fs::create_dir_all(shared.join("sessions")).unwrap();
-    for name in ["state_5.sqlite", "config.toml"] {
+    for name in ["logs_2.sqlite", "state_5.sqlite", "config.toml"] {
         std::fs::write(shared.join(name), "").unwrap();
     }
     let linked = outside.join("codex-linked");
@@ -25268,7 +25267,11 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
         std::fs::write(seat.join("auth.json"), "{}").unwrap();
         symlink(shared.join("config.toml"), seat.join("config.toml")).unwrap();
     }
-    for name in ["state_5.sqlite", "sessions"] {
+    let dangling = ["logs_2.sqlite-shm", "logs_2.sqlite-wal"];
+    for name in ["logs_2.sqlite", "state_5.sqlite", "sessions"]
+        .into_iter()
+        .chain(dangling)
+    {
         symlink(shared.join(name), linked.join(name)).unwrap();
     }
     let claude = outside.join("claude-review");
@@ -25308,6 +25311,18 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
         );
         if seat == &linked {
             assert_eq!(report["intent"]["outcome"], "unconfirmed", "{report}");
+            let observation = &report["intent"]["observation"];
+            let home = agent_runtime::trust::home_path(seat, world.runner.state_dir());
+            assert_eq!(
+                observation["account_link_blocker"],
+                json!(home.join("logs_2.sqlite")),
+                "{report}"
+            );
+            assert_eq!(
+                observation["account_links_skipped"],
+                json!(dangling.map(|name| home.join(name))),
+                "{report}"
+            );
             let replay = world.runner.reconcile_one();
             assert_eq!(replay["intent"]["id"], report["intent"]["id"], "{replay}");
             assert_eq!(
@@ -25327,6 +25342,13 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
         assert!(probe.contains("folder=sessions written"), "{item}: {probe}");
     }
     assert!(shared.join("sessions/probe").is_file());
+    for name in dangling {
+        assert_eq!(
+            std::fs::read_link(linked.join(name)).unwrap(),
+            shared.join(name)
+        );
+        assert!(!shared.join(name).exists());
+    }
     // A read-only lane holds no path only while its grants hold it.
     let mut request = launch_request("KEN-2203", world.runner.state_dir());
     request["harness"] = json!("codex");
@@ -25340,6 +25362,212 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
         (&json!("read-only-unconfined"), &json!("linked-seat")),
         "{report}"
     );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_codex_launch_with_dangling_sidecars_uses_its_linked_sqlite_grant() {
+    probe_codex_sqlite_launch("KEN-67287", true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_codex_launch_keeps_the_host_sqlite_failure_with_a_local_database_and_dangling_sidecars() {
+    probe_codex_sqlite_launch("KEN-67288", false);
+}
+
+#[cfg(target_os = "linux")]
+fn codex_database_world() -> Confined {
+    let mut world = Confined::new();
+    let codex = world.runner.state_dir().join("codex");
+    write_executable(
+        &codex,
+        probe_script(&fixtures().join("stub-codex-first-turn/codex"))
+            .replace("2.1.234", "codex-cli 0.140.0")
+            .as_str(),
+    );
+    world.runner.env.push((
+        "AGENT_RUNTIME_HARNESS_BINARIES".into(),
+        format!("codex={}", codex.display()),
+    ));
+    world
+}
+
+#[cfg(target_os = "linux")]
+fn preapproved_codex_request(item: &str, cwd: &Path, seat: &Path) -> Value {
+    plant_codex_credential(seat);
+    std::fs::write(
+        seat.join("config.toml"),
+        format!(
+            "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+            cwd.display()
+        ),
+    )
+    .unwrap();
+    let mut request = launch_request(item, cwd);
+    request["harness"] = json!("codex");
+    request["account"] = json!(seat);
+    request["model"] = json!("gpt-5.6-sol");
+    request
+}
+
+#[cfg(target_os = "linux")]
+fn probe_codex_sqlite_launch(item: &str, linked: bool) {
+    use agent_runtime::launch::shell_quote;
+    use std::os::unix::fs::symlink;
+
+    let mut world = codex_database_world();
+    let (_outside, outside) = outside_tmp();
+    let shared = outside.join("codex-dotfiles");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("config.toml"), "").unwrap();
+    let hidden = shared.join("unrelated");
+    std::fs::write(&hidden, "outside the database grant").unwrap();
+    world.runner.env.push((
+        "AGENT_RUNTIME_ACCOUNT_DIRS".into(),
+        shared.display().to_string(),
+    ));
+    let cwd = world.runner.state_dir();
+    let script = cwd.join("sqlite-fixture.py");
+    std::fs::write(&script, r#"
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import sys
+
+mode, name = sys.argv[1:]
+path = Path(name)
+with closing(sqlite3.connect(path)) as db:
+    if mode == 'init':
+        assert db.execute('PRAGMA journal_mode = WAL').fetchone() == ('wal',)
+        db.execute('CREATE TABLE proof (value TEXT)')
+        db.execute("INSERT INTO proof VALUES ('host')")
+        db.commit()
+    elif mode == 'read':
+        assert db.execute('SELECT value FROM proof ORDER BY rowid').fetchall() == [('host',), ('worker',)]
+    else:
+        try:
+            assert db.execute('SELECT value FROM proof').fetchall() == [('host',)]
+            db.execute("INSERT INTO proof VALUES ('worker')")
+            db.commit()
+        except sqlite3.OperationalError as error:
+            if mode != 'refused' or error.sqlite_errorcode != sqlite3.SQLITE_CANTOPEN:
+                raise
+            print('sqlite=SQLITE_CANTOPEN')
+        else:
+            assert mode == 'write'
+            assert db.execute('SELECT value FROM proof ORDER BY rowid').fetchall() == [('host',), ('worker',)]
+            for suffix in ('-wal', '-shm'):
+                assert Path(str(path.resolve()) + suffix).is_file()
+            print('sqlite=committed')
+"#).unwrap();
+    let host = |mode, db: &Path| {
+        let out = program("/usr/bin/python3")
+            .args(["-I", "-B"])
+            .arg(&script)
+            .arg(mode)
+            .arg(db)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{mode}: {}", stderr(&out));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let db_name = "state_5.sqlite";
+    let absent = outside.join("missing");
+    let seat = outside.join(item);
+    let request = preapproved_codex_request(item, cwd, &seat);
+    let local_db = seat.join(db_name);
+    let db = if linked {
+        let db = shared.join(db_name);
+        symlink(&db, &local_db).unwrap();
+        db
+    } else {
+        local_db.clone()
+    };
+    host("init", &db);
+    let companions = ["state_5.sqlite-shm", "state_5.sqlite-wal"];
+    let target = if linked { &shared } else { &absent };
+    for name in companions {
+        assert!(!target.join(name).exists());
+        symlink(target.join(name), seat.join(name)).unwrap();
+    }
+    let dead_plain = seat.join("ordinary-link");
+    symlink(absent.join("ordinary"), &dead_plain).unwrap();
+    let before = std::fs::read(&db).unwrap();
+    let expected = if linked {
+        "sqlite=committed"
+    } else {
+        assert_eq!(host("refused", &local_db), "sqlite=SQLITE_CANTOPEN\n");
+        "sqlite=SQLITE_CANTOPEN"
+    };
+    let mode = if linked { "write" } else { "refused" };
+    world.probe_env("PROBE_RUN", &format!(
+            "[ -L \"$CODEX_HOME/ordinary-link\" ] && [ ! -e \"$CODEX_HOME/ordinary-link\" ] && echo plain=dangling\n[ ! -r {} ] && echo sibling=hidden\n/usr/bin/python3 -I -B {} {mode} \"$CODEX_HOME/{db_name}\"",
+            shell_quote(hidden.to_str().unwrap()), shell_quote(script.to_str().unwrap()),
+        ));
+    let report = world.launch(&request);
+    let observation = &report["intent"]["observation"];
+    assert_eq!(observation["confinement"]["state"], "confined", "{report}");
+    assert_eq!(
+        observation["account_links_skipped"],
+        json!([
+            dead_plain,
+            seat.join(companions[0]),
+            seat.join(companions[1])
+        ]),
+        "{report}"
+    );
+    let probe = world.probe(item, 1);
+    for proof in [expected, "plain=dangling", "sibling=hidden"] {
+        assert!(probe.lines().any(|line| line == proof), "{probe}");
+    }
+    let closed = effect_report(&world.runner.op_fleet(&terminal_close(item)));
+    assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+    if linked {
+        host("read", &db);
+        assert_eq!(std::fs::read_link(&local_db).unwrap(), db);
+    } else {
+        assert_eq!(std::fs::read(&db).unwrap(), before, "the database changed");
+        assert!(!absent.exists());
+    }
+    for name in companions {
+        assert_eq!(
+            std::fs::read_link(seat.join(name)).unwrap(),
+            target.join(name)
+        );
+    }
+    assert_eq!(
+        std::fs::read_link(dead_plain).unwrap(),
+        absent.join("ordinary")
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_codex_launch_refuses_a_link_to_a_present_unreadable_account_file() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let world = codex_database_world();
+    let (_outside, outside) = outside_tmp();
+    let seat = outside.join("unreadable-seat");
+    let request = preapproved_codex_request("KEN-67289", world.runner.state_dir(), &seat);
+    let present = outside.join("present-unreadable");
+    std::fs::write(&present, "present").unwrap();
+    std::fs::set_permissions(&present, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let link = seat.join("ordinary-link");
+    symlink(&present, &link).unwrap();
+    assert_eq!(
+        std::fs::File::open(&present).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let panes = world.server.panes();
+    let refused = effect_report(&world.runner.op_fleet(&request));
+    assert_eq!(
+        refused["intent"]["observation"]["cause"], "grant-link-unreadable",
+        "{refused}"
+    );
+    assert_eq!(refused["intent"]["observation"]["path"], json!(link));
+    assert_eq!(world.server.panes(), panes);
 }
 
 /// The pane hands the lane a temporary-folder variable naming a host folder,

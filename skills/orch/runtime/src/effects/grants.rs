@@ -281,6 +281,8 @@ pub(super) struct Granted {
     lane_writable: Vec<PathBuf>,
     lane_readable: Vec<PathBuf>,
     tool_reads_skipped: Vec<PathBuf>,
+    account_links_skipped: Vec<PathBuf>,
+    account_link_blocker: Option<PathBuf>,
     pub(super) selected_program: Option<SelectedProgram>,
     /// A confined lane's own runtime cache, which its line names as
     /// `AGENT_RUNTIME_CACHE`: the pre-window build and the lane's own
@@ -1281,14 +1283,17 @@ fn review_harnesses(roster: Option<&str>, lane: Harness) -> Vec<Harness> {
 }
 
 /// A bad or cross-account link makes a Codex review home optional as a whole.
-fn codex_review_home(seat: &Path, known: &[(PathBuf, Harness)]) -> bool {
-    CodexSeatLinks::read(seat, known, None).is_ok_and(|links| {
-        links.0.iter().all(|link| {
+fn codex_review_home(seat: &Path, known: &[(PathBuf, Harness)]) -> Option<Vec<PathBuf>> {
+    let links = CodexSeatLinks::read(seat, known, None).ok()?;
+    links
+        .links
+        .iter()
+        .all(|link| {
             !known
                 .iter()
                 .any(|(other, _)| other != seat && paths_overlap(other, &link.target))
         })
-    })
+        .then_some(links.skipped)
 }
 
 /// A path as the kernel resolves it, so a bind names the folder a link
@@ -1320,19 +1325,37 @@ pub(super) fn launch_input(path: &Path) -> Result<Option<std::fs::Metadata>> {
 /// absent target. Any other path binds where it stands, or where
 /// [`Granted::write`] makes it.
 fn read_only_bind(path: PathBuf) -> Result<PathBuf> {
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(&path)
-            .and_then(|target| std::fs::File::open(&target).map(|_| target))
-            .map_err(|e| {
-                refused(
-                    "grant-link-unreadable",
-                    &[
-                        ("path", &path.display().to_string()),
-                        ("cause", &e.to_string()),
-                    ],
-                )
-            }),
-        Ok(_) | Err(_) => Ok(path),
+    Ok(read_only_entry(&path, false)?.expect("a required link cannot be skipped"))
+}
+
+fn unreadable_account_link(path: &Path, error: std::io::Error) -> crate::error::Error {
+    refused(
+        "grant-link-unreadable",
+        &[
+            ("path", &path.display().to_string()),
+            ("cause", &error.to_string()),
+        ],
+    )
+}
+
+fn account_link_target(path: &Path, optional: bool) -> Result<Option<PathBuf>> {
+    match path.canonicalize() {
+        Ok(target) => Ok(Some(target)),
+        Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(unreadable_account_link(path, error)),
+    }
+}
+
+fn read_only_entry(path: &Path, optional: bool) -> Result<Option<PathBuf>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let Some(target) = account_link_target(path, optional)? else {
+                return Ok(None);
+            };
+            std::fs::File::open(&target).map_err(|error| unreadable_account_link(path, error))?;
+            Ok(Some(target))
+        }
+        Ok(_) | Err(_) => Ok(Some(path.to_path_buf())),
     }
 }
 
@@ -1426,6 +1449,7 @@ struct SeatViews {
     /// the seat's file to the copy; one the seat lacks is not copied.
     copies: Vec<(PathBuf, PathBuf)>,
     credential_views: Vec<(PathBuf, PathBuf)>,
+    skipped_links: Vec<PathBuf>,
 }
 
 /// What a seat's view keeps of the launch's own: a Claude home's
@@ -1684,7 +1708,10 @@ impl PiView {
                     }
                     views.copies.push((path, local_home.join("trust.json")));
                 }
-                _ => views.bind(read_only_bind(path.clone())?, path, false),
+                name => {
+                    let optional = name != Some(settings_file(Harness::Pi).0);
+                    views.bind_account_entry(path, optional)?;
+                }
             }
         }
         let kendex = home.join("kendex");
@@ -1880,6 +1907,15 @@ impl SeatViews {
         });
     }
 
+    fn bind_account_entry(&mut self, path: PathBuf, optional: bool) -> Result<()> {
+        if let Some(source) = read_only_entry(&path, optional)? {
+            self.bind(source, path, false);
+        } else {
+            self.skipped_links.push(path);
+        }
+        Ok(())
+    }
+
     fn bind_claude_credentials(&mut self, backing: &Path, home: &Path, seat: &Path) {
         // The host renews by replacement. The directory bind exposes the
         // updated projection without exposing the rest of the seat.
@@ -1901,6 +1937,7 @@ impl SeatViews {
         self.private_targets.extend(view.private_targets);
         self.copies.extend(view.copies);
         self.credential_views.extend(view.credential_views);
+        self.skipped_links.extend(view.skipped_links);
     }
 
     /// Cover an unpicked seat wherever a parent directory bind exposes it.
@@ -1995,7 +2032,25 @@ impl SeatViews {
             {
                 continue;
             }
-            self.bind(read_only_bind(path.clone())?, path, false);
+            let required = name == Some(settings_file(kind).0)
+                || match kind {
+                    Harness::Claude => matches!(
+                        name,
+                        Some(
+                            "settings.local.json"
+                                | "managed-settings.json"
+                                | "hooks"
+                                | "mcp.json"
+                                | ".mcp.json"
+                        )
+                    ),
+                    Harness::Copilot => matches!(
+                        name,
+                        Some("config.json" | COPILOT_SESSION_STATE | COPILOT_STATUS_DIR)
+                    ),
+                    Harness::Codex | Harness::Pi => false,
+                };
+            self.bind_account_entry(path, !required)?;
         }
         match own {
             SeatOwn::CopilotSession(id) => self.copilot_own(seat, &home, id)?,
@@ -2432,6 +2487,7 @@ pub(super) fn of(
     }
     let review = review_harnesses(settings.review_targets.as_deref(), harness);
     let mut review_seats = Vec::new();
+    let mut account_links_skipped = Vec::new();
     if let (Answer::Confined, Some(fleet)) = (answer, review_fleet) {
         for kind in &review {
             let Some(seat) = super::lane_operation::pick_review_account(settings, fleet, *kind)
@@ -2447,8 +2503,13 @@ pub(super) fn of(
                     .iter()
                     .chain(&seats)
                     .any(|(other, _)| other != &seat && paths_overlap(other, &seat))
-                && (*kind != Harness::Codex || codex_review_home(&seat, &configured))
             {
+                if *kind == Harness::Codex {
+                    let Some(skipped) = codex_review_home(&seat, &configured) else {
+                        continue;
+                    };
+                    account_links_skipped.extend(skipped);
+                }
                 review_seats.push(seat.clone());
                 seats.push((seat, *kind));
             }
@@ -2614,10 +2675,11 @@ pub(super) fn of(
         kept.push(protected.clone());
     }
     let runtime_dir = env_dir(RUNTIME_DIR_VAR);
-    let linked = codex_links
+    let account_link_blocker = codex_links
         .blocked(&writable, &read_only, &seat_paths, runtime_dir.as_deref())
         .next()
-        .is_some();
+        .map(|link| link.path.clone());
+    let linked = account_link_blocker.is_some();
     let answer = if linked {
         Answer::Unconfined {
             cause: Cause::LinkedSeat,
@@ -3223,6 +3285,10 @@ pub(super) fn of(
     } else {
         None
     };
+    account_links_skipped.extend(codex_links.skipped);
+    account_links_skipped.extend(views.skipped_links);
+    account_links_skipped.sort_unstable();
+    account_links_skipped.dedup();
     kept.extend(views.shared_dirs);
     let grants = Grants {
         readable,
@@ -3257,6 +3323,8 @@ pub(super) fn of(
         lane_writable,
         lane_readable,
         tool_reads_skipped,
+        account_links_skipped,
+        account_link_blocker,
         selected_program,
         own_cache,
         own_caches,
@@ -3466,7 +3534,10 @@ enum CodexLinkAccess {
 }
 
 #[derive(Debug, Default)]
-struct CodexSeatLinks(Vec<CodexSeatLink>);
+struct CodexSeatLinks {
+    links: Vec<CodexSeatLink>,
+    skipped: Vec<PathBuf>,
+}
 
 impl CodexSeatLinks {
     /// Inspect top-level links as Codex uses them. The read-only entry names
@@ -3487,7 +3558,7 @@ impl CodexSeatLinks {
             )
         };
         let entries = std::fs::read_dir(seat).map_err(|e| failed("grant-seats-unread", seat, e))?;
-        let mut links = Vec::new();
+        let mut found = Self::default();
         for entry in entries {
             let entry = entry.map_err(|e| failed("grant-seats-unread", seat, e))?;
             let path = entry.path();
@@ -3497,13 +3568,25 @@ impl CodexSeatLinks {
             if !kind.is_symlink() {
                 continue;
             }
-            let target = path
-                .canonicalize()
-                .map_err(|e| failed("grant-link-unreadable", &path, e))?;
+            let name = entry.file_name();
+            let required = codex_read_only_name(&name)
+                || [
+                    "skills",
+                    "auth.json",
+                    agent_runtime::session::CODEX_SESSIONS,
+                ]
+                .iter()
+                .any(|entry| name == *entry);
+            let Some(target) = account_link_target(&path, !required)? else {
+                found.skipped.push(path);
+                continue;
+            };
             let metadata = target
                 .metadata()
-                .map_err(|e| failed("grant-link-unreadable", &path, e))?;
-            let name = entry.file_name();
+                .map_err(|e| unreadable_account_link(&path, e))?;
+            if metadata.is_file() || metadata.is_dir() {
+                std::fs::File::open(&target).map_err(|e| unreadable_account_link(&path, e))?;
+            }
             // A private launch home mirrors the billed account's entries.
             // Its alias of an ordinary skills directory preserves its writes.
             let linked_skills = name == "skills"
@@ -3512,24 +3595,22 @@ impl CodexSeatLinks {
             let access = if (codex_read_only_name(&name) || linked_skills)
                 && (metadata.is_file() || metadata.is_dir())
             {
-                std::fs::File::open(&target)
-                    .map_err(|e| failed("grant-link-unreadable", &path, e))?;
                 CodexLinkAccess::ReadOnly
             } else {
                 codex_write_access(&target, &metadata, known, seat, account)
             };
-            links.push(CodexSeatLink {
+            found.links.push(CodexSeatLink {
                 path,
                 target,
                 access,
             });
         }
-        links.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        Ok(Self(links))
+        found.links.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Ok(found)
     }
 
     fn shared_folders(&self) -> impl Iterator<Item = &Path> {
-        self.0
+        self.links
             .iter()
             .filter(|link| matches!(link.access, CodexLinkAccess::SharedFolder))
             .map(|link| link.target.as_path())
@@ -3537,7 +3618,7 @@ impl CodexSeatLinks {
 
     fn grant_shared_folders(&self, writable: &mut Vec<PathBuf>) {
         if self
-            .0
+            .links
             .iter()
             .any(|link| link.outside_writable_scope(writable))
         {
@@ -3556,7 +3637,7 @@ impl CodexSeatLinks {
         &'a self,
         writable: &'a [PathBuf],
     ) -> impl Iterator<Item = &'a CodexSeatLink> {
-        self.0.iter().filter(move |link| {
+        self.links.iter().filter(move |link| {
             matches!(link.access, CodexLinkAccess::SharedFile)
                 && !writable.iter().any(|path| link.target.starts_with(path))
         })
@@ -3614,7 +3695,7 @@ impl CodexSeatLinks {
         preserve: &'a [PathBuf],
         runtime_dir: Option<&'a Path>,
     ) -> impl Iterator<Item = &'a CodexSeatLink> {
-        self.0.iter().filter(move |link| match &link.access {
+        self.links.iter().filter(move |link| match &link.access {
             CodexLinkAccess::ReadOnly => {
                 writable
                     .iter()
@@ -3637,7 +3718,7 @@ impl CodexSeatLinks {
                     read_only.iter().any(|path| {
                         target.starts_with(path)
                             || resolved(path).is_some_and(|path| target.starts_with(path))
-                    }) || self.0.iter().any(|other| {
+                    }) || self.links.iter().any(|other| {
                         matches!(other.access, CodexLinkAccess::ReadOnly)
                             && target.starts_with(&other.target)
                     })
@@ -3652,7 +3733,7 @@ impl CodexSeatLinks {
     }
 
     fn mount_read_only(&self, read_only: &mut Vec<PathBuf>, mounts: &mut Vec<SeatMount>) {
-        for link in &self.0 {
+        for link in &self.links {
             if !matches!(link.access, CodexLinkAccess::ReadOnly) {
                 continue;
             }
@@ -4621,6 +4702,12 @@ impl Granted {
         }
         if !self.tool_reads_skipped.is_empty() {
             record["tool_reads_skipped"] = json!(self.tool_reads_skipped);
+        }
+        if !self.account_links_skipped.is_empty() {
+            record["account_links_skipped"] = json!(self.account_links_skipped);
+        }
+        if let Some(link) = &self.account_link_blocker {
+            record["account_link_blocker"] = json!(link);
         }
         if !self.lane_settings.is_empty() || !user_binds.is_empty() {
             record[PRIVATE_SETTINGS_BINDS] = settings_binds(&self.lane_settings, user_binds);

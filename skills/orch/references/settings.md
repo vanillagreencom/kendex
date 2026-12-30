@@ -243,6 +243,7 @@ The keys' rules, in the table's order:
 - `ORCH_LANE_WRITABLE`: an entry that is relative, the home, a folder holding the home, or inside an account seat refuses the launch.
 - `ORCH_LANE_WRITABLE`: local runtime builds write to scratch in the worktree. The worker reads shared agent-runtime binaries from the host cache.
 - `ORCH_LANE_READABLE`: use the overseer's settings to name extra inputs. Eligible `PATH` programs and separate program and library inputs from common tool managers are already readable. Name the needed paths for mixed or custom tool installs, external Git alternate object directories and external targets of configured main-checkout links here.
+- `ORCH_LANE_READABLE`: for text in the main checkout's hidden `tmp`, put it in the brief or a tracked file, or grant the individual file by name here.
 - `ORCH_LANE_READABLE`: a tool manager's mixed `PATH` directory contributes individual native executables. Its established program directories can also contribute interpreter scripts. A worker that needs a script from a mixed directory or an additional library needs a grant for that input.
 - `ORCH_LANE_READABLE`: a missing entry stops that launch and names the path. Entries cannot grant the home, an account seat, or a parent of either.
 - When a worker reports a missing home path, the overseer adds the needed folder to `ORCH_LANE_READABLE` and relaunches the lane. The lane keeps its session and work, and the overseer can do this without the owner.
