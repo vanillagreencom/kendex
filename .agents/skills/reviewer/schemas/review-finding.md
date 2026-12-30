@@ -22,7 +22,7 @@ Read when writing a review or QA artifact.
   "blockers": [
     {
       "id": 1,
-      "title": "Concise issue title (5-10 words)",
+      "title": "Concise title (5-10 words)",
       "location": "src/auth/token.rs (`refresh_token`)",
       "description": "What the issue is",
       "recommendation": "How to fix it",
@@ -33,7 +33,7 @@ Read when writing a review or QA artifact.
   "suggestions": [
     {
       "id": 1,
-      "title": "Concise issue title (5-10 words)",
+      "title": "Concise title (5-10 words)",
       "location": "src/ipc/ring_buffer.rs (`RingBuffer::grow`)",
       "description": "What could be improved (2-3 sentences for category:issue)",
       "recommendation": "How to improve it (bullet-list for category:issue)",
@@ -78,7 +78,7 @@ Every item requires the fields marked Yes; one missing base field rejects the wh
 | Field | Required | Description |
 |-------|----------|-------------|
 | `id` | Yes | Sequential number within its array |
-| `title` | Yes | Concise title (5-10 words), used if the item becomes a tracked issue |
+| `title` | Yes | Concise title (5-10 words) |
 | `location` | Yes | One string: stable path plus symbol, no line numbers |
 | `owner` | No | One string in the `location` form naming the symbol that should hold the broken rule |
 | `description` | Yes | Problem statement |

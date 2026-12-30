@@ -483,7 +483,7 @@ A `create` whose `review_born` is false is the same command without that flag.
   1. Run `gh issue comment [N] --repo [OWNER/REPO] --body "[REASON]"`.
   2. Then run `gh issue close [N] --repo [OWNER/REPO] --reason "not planned"`.
 
-**Create template**: [issue-description-template.md](../templates/issue-description-template.md), or [parent-issue-template.md](../templates/parent-issue-template.md) for a bundle parent (`create_fields.is_bundle_parent: true`).
+**Create template**, for the title and body of a create, expand or update: [issue-description-template.md](../templates/issue-description-template.md), or [parent-issue-template.md](../templates/parent-issue-template.md) for a bundle parent (`create_fields.is_bundle_parent: true`).
 
 - Preserve the marked owner directive block in the returned `create_fields.description` unchanged when writing the body file. Never summarize it.
 - In `analyzed` mode the create fields come from `issues[].create_fields`:

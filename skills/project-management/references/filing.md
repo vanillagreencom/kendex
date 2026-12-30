@@ -2,7 +2,7 @@
 
 Read before you judge, write, split or file a tracked item, and at a launch read.
 
-- Write an issue body from [templates/issue-description-template.md](../templates/issue-description-template.md).
+- Write or edit an issue's title and body from [templates/issue-description-template.md](../templates/issue-description-template.md).
 - Write a parent's body from [templates/parent-issue-template.md](../templates/parent-issue-template.md).
 
 These rules decide whether an item can be filed. They do not approve a create: [audit-issues § 6](../workflows/audit-issues.md#6-approve-creations-and-cancellations) approves the creates and cancellations of this skill's workflows, and [orch skill-rules.md § Tracked issue creation](../../orch/references/skill-rules.md#tracked-issue-creation) governs an orchestration session.
@@ -28,7 +28,7 @@ Then:
 1. Decide go, change or drop.
 2. Write the short cause-and-effect answer in the item's existing outcome, evidence or ruling text. Add question 3's answer as one line on the item: `Patch check: none, [why this is the fix at the source]` or `Patch check: [source]; fixed by [ITEM or unfiled]`.
 
-- If the need is valid and the text is weak, repair the same item from its source request, and keep its date.
+- If the need is valid and the text is weak, or its title or opening lacks the template's format, repair the same item from its source request, and keep its date.
 - Drop an item only when its need is absent, duplicated, satisfied or superseded.
 
 ## Creation bar

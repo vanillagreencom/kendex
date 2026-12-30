@@ -22,7 +22,7 @@ Input file for `audit-issues --issues` and `audit-issues --single`, written by t
   "items": [
     {
       "index": 1,
-      "title": "Issue title (5-10 words)",
+      "title": "Issue title",
       "location": "file.rs (`fn_name`)",
       "description": "2-3 sentences: what and why",
       "impact": "who hits this, on what real path",
@@ -81,7 +81,7 @@ An existing-issue entry is `{"index": 1, "identifier": "PROJ-123"}` (or `issue-N
 | Field | Required | Description |
 |-------|----------|-------------|
 | `index` | Yes | Sequential, 1-based |
-| `title` | Yes | Concise title |
+| `title` | Yes | [issue-description-template.md](../templates/issue-description-template.md) rule 6 |
 | `location` | Yes | File path |
 | `description` | Yes | 2-3 sentences: what and why |
 | `impact` | Before create | Who hits this, on what real path |
@@ -188,7 +188,8 @@ Set top-level `tracker` from the caller's resolved tracker (plus `repository` fo
 
 **Suggestions** (`category=issue`):
 
-- Map field for field: `title`, `location`, `description`, `recommendation`, `priority`, `estimate`, and `labels` when provided.
+- Write `title` under [issue-description-template.md](../templates/issue-description-template.md) rule 6, not from the finding's title.
+- Map field for field: `location`, `description`, `recommendation`, `priority`, `estimate`, and `labels` when provided.
 - Labels not provided are completed through the taxonomy before create.
 - `found_by` is the reporting agent.
 - `origin` is `"suggestion"`.
@@ -203,7 +204,7 @@ Set top-level `tracker` from the caller's resolved tracker (plus `repository` fo
 
 **Discovered work** from dev completion summaries:
 
-- Map the bullet text to `title` and `description`.
+- Map the bullet text to `description`, and write `title` under the same rule.
 - Map `estimate: N` to `estimate` (default 2).
 - Infer `priority` from the type (bug 2, tech-debt 3, enhancement 4).
 - Infer `labels` from the taxonomy and source context.

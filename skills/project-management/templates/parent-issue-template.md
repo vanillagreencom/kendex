@@ -12,9 +12,9 @@ A parent with children is a **container**: never orchestrated directly, never it
 ## Template
 
 ```markdown
-> **Story:** [Who this is about.] [What happens today.] [What happens after the change, and its consequence.]
+> **Story:** [STORY]
 
-> **Why this matters:** [The harm or cost today, and what the change buys.]
+> **Why this matters:** [WHY]
 
 ## Done when
 
@@ -66,7 +66,6 @@ The one Done-when box is the parent's whole checklist.
    - Its `[SUPERSESSION]` comes from the comparison that run made.
 8. After any hierarchy change, regenerate Story, Why this matters and Sub-Issues from the current children.
    - Link each child identifier.
-9. The opening and filing headers follow [issue-description-template.md](issue-description-template.md) § Field Mapping and § Rules.
-   - Keep filing headers under Filing record, in the same order, with a blank line between each field and around every section heading.
-   - Synthesize the opening from all children.
+9. The title, opening and filing headers follow [issue-description-template.md](issue-description-template.md) § Field Mapping and § Rules.
+   - The opening covers all children.
    - Add Evidence after Context only when it holds source facts.

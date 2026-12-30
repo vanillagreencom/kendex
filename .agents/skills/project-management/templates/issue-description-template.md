@@ -1,9 +1,9 @@
 # Issue Description Template
 
 ```markdown
-> **Story:** [Who this is about.] [What happens today.] [What happens after the change, and its consequence.]
+> **Story:** [STORY]
 
-> **Why this matters:** [The harm or cost today, and what the change buys.]
+> **Why this matters:** [WHY]
 
 ## Done when
 
@@ -51,11 +51,7 @@
 
 ## Field Mapping
 
-- Story / Why this matters: `items[].description`, or `create_fields.description` in analyzed mode.
-  - Story is a simple user or agent story in three or four everyday sentences: who is affected, what they notice today, what changes and its consequence.
-  - Name the person's result. Name a package, program, file or storage location only when the reader must act on it.
-  - Why this matters states the big-picture cost and benefit in time, money, failed work or the owner's attention, without retelling the sequence.
-  - Authors and reviewers judge the prose.
+- Title, `[STORY]` and `[WHY]`: the item's `title` and `description`, or `create_fields.description` in analyzed mode, written under rule 6.
 - `[OBSERVABLE_ACCEPTANCE]`: the description and requirements.
   - List observable checks under Done when, per [filing.md](../references/filing.md) § Done when.
   - A box is a one-line `Post-merge:` box, in the form that section gives with `Deadline: +Nh`, only when it needs a deployment or installation, live use over time, or a person's screen or hands.
@@ -120,16 +116,17 @@
    - A description must not contradict an active decision.
 4. Every create passes the validated final `labels[]` from the label preflight.
 5. Every create passes `--project` with the project [project-map.md § Routing](../references/project-map.md#routing) routes the item to from the team's live projects, a child included; an item it routes to `project_needed` is held.
-6. Opening and sections:
-   - Write Story and Why this matters for the non-engineer product owner who reads only those two blocks.
-   - Keep code spans, paths, flags, file names and identifiers such as snake_case or camelCase out of both blocks. Remove code formatting from ordinary words and replace code-shaped words with everyday descriptions.
-   - Keep code-site counts and engineering jargon out of both blocks.
-   - Name a system by what it does.
-   - Put technical details in Requirements, Context or Evidence.
+6. Title, opening and sections:
+   - Write for a reader who is new to the subject and reads only the title, Story and Why this matters.
+   - The title names what changes in everyday words: what will be true for the person who uses the thing. Keep a title or prefix that a program finds the item by.
+   - The Story first says what the thing is and what it is for. It shows one real moment from the item's source in which it goes wrong today or, for something new, a person does without it. It ends with what the person will experience after the change.
+   - Why this matters says what goes on happening, or what nobody can use, if the work is never done.
+   - Explain each term at its first use, or leave it out.
+   - Keep code spans, paths, flags, file names and identifiers such as snake_case or camelCase out of both blocks. Put technical details in Requirements, Context or Evidence.
+   - Give an existing item this format only at triage, at the start of its work or at an edit of its title, opening or requirements. A GitHub-synced item keeps its title and description, and [audit-issues § 7.2](../workflows/audit-issues.md) places its opening.
    - Keep the opening before the first heading, with an unquoted blank line between the quoted blocks and before that heading.
    - Keep the section order shown above.
    - Requirements constrain the solution without repeating acceptance checks.
-   - Triage applies this rule when it completes an existing opening, under the orch skill's `references/oversee-events.md` § `triage`.
 7. Headers and evidence:
    - Keep each `**Key**:` header at line start, with a blank line between every filing-record field and around every section heading.
    - Each prose header value is one sentence with links.
@@ -147,10 +144,16 @@
 
 ### Before
 
-The bad opening named lane_host, check-lane-host, altered, mutant_module, Package.mutant, m, a stub SDK, fixture/site counts, needles, moved callbacks and reddened this lane. Keep those engineering facts below the opening.
+Title: format-check.test: the nested-input row returns no verdict at random and ejects merge groups
+
+> **Story:** A change can be sent back through the merge queue because a check sometimes returns no result. Today the report gives the worker no clue about what failed. After this change, the check will report its error when it cannot finish and stop failing at random on the same valid input.
+
+> **Why this matters:** Workers can diagnose real failures, and passing changes avoid a needless return to the queue.
 
 ### After
 
-> **Story:** Fleet has an automatic test for the code that runs agents on cloud machines. To prove the test catches real faults, it breaks that code on purpose in small ways. Today it does that by editing the code's exact text, so when someone moves or tidies the code, the test fails even though nothing is wrong. After this change, the test breaks the code in a way that does not depend on its exact text, so it fails only when something is really wrong.
+Title: A test that fails at random no longer holds up a good change
 
-> **Why this matters:** Each false failure stops the work and spends test runs while an agent looks for a problem that does not exist. This happened on FLT-1408. Fewer false failures means changes finish sooner and cost less.
+> **Story:** The merge queue is a line in which each change to a program waits while automatic tests check it one last time. On 12 March one of those tests got no answer from the tool it runs, and a good change fell out of the queue. The same test passed when it was run again. After this, a person with a good change no longer sees this test stop it at random. When the test cannot finish, they can read why.
+
+> **Why this matters:** Until the cause is found, the same test can stop another good change on any day. Someone then looks for a fault that the change does not have, and the change waits in the queue a second time.

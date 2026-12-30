@@ -28,11 +28,11 @@ Written by `roadmap-plan.md` after specialist consultation, at `tmp/roadmap-inpu
   "teams": ["PROJ", "OPS"],
   "proposed_issues": [
     {
-      "title": "Add dispose safety seam",
+      "title": "Closing a window keeps unsaved work",
       "estimate": 2,
       "agent": "backend",
       "labels": ["agent:[TYPE]", "[DOMAIN_LABEL]"],
-      "depends_on_proposed": ["Add error propagation"],
+      "depends_on_proposed": ["A failed save says why"],
       "depends_on_existing": ["PROJ-301"],
       "conflicts_with": ["Current dispose pattern"],
       "breaking_changes": ["Order validation API signature"],
@@ -80,7 +80,7 @@ Written by `roadmap-plan.md` after specialist consultation, at `tmp/roadmap-inpu
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `title` | Yes | `Verb: outcome` |
+| `title` | Yes | [issue-description-template.md](../templates/issue-description-template.md) rule 6, unique in this file |
 | `estimate` | Yes | 1-5 points per PR unit |
 | `agent` | Yes | Source agent type |
 | `labels` | No | Full issue-label set when the specialist knows the taxonomy |

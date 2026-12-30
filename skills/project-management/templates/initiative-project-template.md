@@ -25,9 +25,9 @@ Admits: [One sentence: which items belong in the project.]
 Kind: deliverable
 Ends when: [One sentence: the condition that completes it.]
 
-> **Story:** [Who this outcome is for.] [What they face today.] [What changes once it ships, and its consequence.]
+> **Story:** [STORY]
 
-> **Why this matters:** [The cost today, and what the outcome buys.]
+> **Why this matters:** [WHY]
 
 ## What ships
 

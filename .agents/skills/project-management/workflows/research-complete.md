@@ -153,7 +153,6 @@ If no decision is recorded:
 
 - Skip section 6.2 and decision-only updates.
 - Use the research findings for requirements and scope.
-- Omit the decision suffix from child titles.
 - Set decision_ref to null.
 - Use the Key Findings and Outcome output below.
 
@@ -207,7 +206,7 @@ Agent-reported refactors go into the audit input as standalone items in step 7 b
       - Leave the blocked issue as it is in § 6.5.
       - Report the project it needs in § 6.6, with the fields [project-map.md § Routing](../references/project-map.md#routing) names.
       - Run this section again once Linear holds that project.
-1. One sub-issue per domain, in the parent's project, titled `[Domain verb]: [scope] for [DECISION_ID]`.
+1. One sub-issue per domain, in the parent's project, titled under [issue-description-template.md](../templates/issue-description-template.md) rule 6.
 2. Full validated `labels[]` per sub-issue — `agent:[TYPE]` for the domain plus the required domain, stack, workflow, and classification labels, validated against the § 2 inventory before the file is written.
 3. Blocking order between the sub-issues, recorded as `blocks_items`/`blocked_by_items`.
 4. Supplementary findings fold into the sub-issue for their domain — never a separate issue for a small item in the same domain.
@@ -242,7 +241,7 @@ For each blocked issue, keeping the Research, Artifacts, and Decision references
      4. Update.
   4. Clear the parent's estimate.
 - **No children** →
-  1. Replace the vague summary with the concrete scope from the decision (1-2 sentences).
+  1. Rewrite the title and opening for the decision's scope, under [issue-description-template.md](../templates/issue-description-template.md) rule 6.
   2. Add `## Requirements` with one bullet per deliverable.
   3. Add `## Context` with the key constraints and cross-references.
 
