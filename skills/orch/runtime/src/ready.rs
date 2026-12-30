@@ -23,7 +23,7 @@
 
 use std::path::{Path, PathBuf};
 
-use agent_runtime::confine::{Answer, CopilotLaunch, Host, WRAPPER};
+use agent_runtime::confine::{Answer, CopilotLaunch, Host, NETWORK, NetworkCause, WRAPPER};
 use agent_runtime::effects::Operation;
 use agent_runtime::harness::Harness;
 use agent_runtime::host;
@@ -31,7 +31,7 @@ use agent_runtime::reading::Reading;
 
 use crate::effects::WatchController;
 use crate::error::{Error, Result};
-use crate::settings::{ORCH_SETUP, Settings};
+use crate::settings::{LANE_NETWORK_KEY, LANE_NETWORK_OFF, LaneNetwork, ORCH_SETUP, Settings};
 
 /// A wrapper's exit for a runtime whose sources are unbuilt.
 const SETUP_REQUIRED: i32 = 69;
@@ -335,7 +335,8 @@ fn judge_needs(
                 .into_iter()
                 .collect(),
             Need::Confined => confined
-                .then(confinement_lacking)
+                .then(|| confinement_lacking(settings))
+                .transpose()?
                 .flatten()
                 .map(|(name, cause, fix)| (program(name), cause, fix))
                 .into_iter()
@@ -385,8 +386,13 @@ pub(crate) fn admit_launch(
     settings: &Settings,
     copilot: Option<&CopilotLaunch>,
 ) -> Result<()> {
-    let confined = request.unconfined_cause(copilot)?.is_none();
-    match judge_needs(Duty::Launch, settings, confined, None)?.first() {
+    let unconfined = request.unconfined_cause(copilot)?;
+    if request.host().is_none()
+        && let (Some(cause), Some(network)) = (&unconfined, settings.lane_network.get()?)
+    {
+        return Err(network.unconfined(&request.harness, cause));
+    }
+    match judge_needs(Duty::Launch, settings, unconfined.is_none(), None)?.first() {
         Some(unready) => Err(unready.refusal()),
         None => Ok(()),
     }
@@ -410,8 +416,9 @@ pub fn report(
         ready &= lacking.is_empty();
         lines.extend(lacking.iter().map(Unready::line));
         if duty == Duty::Launch {
-            lines.extend(confinement_lines(settings));
+            lines.extend(confinement_lines(settings)?);
             if agent_runtime::confine::Host::this() == agent_runtime::confine::Host::Linux {
+                let words = unconfined_words(settings)?;
                 // Seat lines describe the configured grants. The launch duty
                 // reports whether the host can run the wrapper.
                 for status in crate::effects::linked_seats(settings)? {
@@ -422,11 +429,9 @@ pub fn report(
                             status.seat.display()
                         ));
                     } else {
-                        lines.extend(
-                            status.blocked.iter().map(|link| {
-                                linked_seat_line(&status.seat, &link.path, &link.target)
-                            }),
-                        );
+                        lines.extend(status.blocked.iter().map(|link| {
+                            linked_seat_line(&words, &status.seat, &link.path, &link.target)
+                        }));
                         lines.extend(status.sqlite_refusals.iter().map(|(link, cause)| {
                             format!(
                                 "confinement=refused harness={} cause={cause} seat={} link={} target={}",
@@ -478,27 +483,62 @@ fn engine_lacking(bound: Option<&host::HerdrTerminal>) -> Option<(&'static str, 
 }
 
 /// What the confinement lacks on this computer, by agent-runtime's probe
-/// over this process's `PATH`: `bwrap` absent, or a trial the kernel
-/// refuses. A host other than Linux answers unconfined by name and lacks
+/// over this process's `PATH`: `bwrap` absent, a trial the kernel refuses,
+/// or, where the settings close the lane's network, what that network
+/// lacks. A host other than Linux answers unconfined by name and lacks
 /// nothing.
-fn confinement_lacking() -> Option<(&'static str, &'static str, String)> {
+fn confinement_lacking(
+    settings: &Settings,
+) -> Result<Option<(&'static str, &'static str, String)>> {
     let path = std::env::var_os("PATH");
-    let refusal = agent_runtime::confine::probe(Host::this(), path.as_deref()).err()?;
+    let network = settings.lane_network.get()?.map(LaneNetwork::grant);
+    let probed =
+        agent_runtime::confine::probe(Host::this(), path.as_deref(), network.transpose()?.as_ref());
+    let Err(refusal) = probed else {
+        return Ok(None);
+    };
+    if let Some((cause, detail)) = NetworkCause::of(&refusal) {
+        let mut fix = cause.fix().to_owned();
+        if !detail.is_empty() {
+            fix.push_str(&format!(" detail={detail}"));
+        }
+        let program = match cause {
+            NetworkCause::UsernsOff => "orch-runtime",
+            NetworkCause::PastaMissing
+            | NetworkCause::PastaFailed
+            | NetworkCause::PastaTimeout
+            | NetworkCause::PortUnavailable => NETWORK,
+        };
+        return Ok(Some((program, cause.name(), fix)));
+    }
     let missing = Error::from(refusal)
         .fields()
         .iter()
         .any(|(field, value)| field == "cause" && value == "bwrap-missing");
-    Some(if missing {
+    Ok(Some(if missing {
         (WRAPPER, "bwrap-missing", format!("install-{WRAPPER}"))
     } else {
         (WRAPPER, "userns-off", USERNS_FIX.to_owned())
+    }))
+}
+
+/// How a line tells that a launch outside the wrapper refuses, where the
+/// settings close the lane's network, or runs unconfined.
+fn unconfined_words(settings: &Settings) -> Result<(&'static str, String)> {
+    Ok(match settings.lane_network.get()? {
+        Some(_) => (
+            "refused",
+            format!(" setting={LANE_NETWORK_KEY} fix={LANE_NETWORK_OFF}"),
+        ),
+        None => ("off", String::new()),
     })
 }
 
 /// Each harness whose launch cannot confine on this host, alongside the
 /// launch duty. An unread Copilot probe reports its refusal instead.
-fn confinement_lines(settings: &Settings) -> Vec<String> {
+fn confinement_lines(settings: &Settings) -> Result<Vec<String>> {
     let mut lines = Vec::new();
+    let (state, off) = unconfined_words(settings)?;
     let host = Host::this();
     for harness in Harness::ALL {
         let answer = if harness == Harness::Copilot && host == Host::Linux {
@@ -529,7 +569,7 @@ fn confinement_lines(settings: &Settings) -> Vec<String> {
         };
         if let Answer::Unconfined { cause } = answer {
             lines.push(format!(
-                "confinement=off harness={} cause={}",
+                "confinement={state} harness={} cause={}{off}",
                 harness.name(),
                 serde_json::to_value(cause)
                     .ok()
@@ -538,7 +578,7 @@ fn confinement_lines(settings: &Settings) -> Vec<String> {
             ));
         }
     }
-    lines
+    Ok(lines)
 }
 
 /// Read the local Copilot CLI under the same configuration used for launch.
@@ -560,15 +600,20 @@ pub(crate) fn copilot_launch(
     Ok(Operation::copilot_launch(program.as_deref())?)
 }
 
-/// The line naming a configured Codex seat whose lanes run unconfined,
+/// The line naming a configured Codex seat whose lanes cannot confine,
 /// including the link and where it leads.
-fn linked_seat_line(seat: &Path, link: &Path, target: &Path) -> String {
+fn linked_seat_line(
+    (state, off): &(&str, String),
+    seat: &Path,
+    link: &Path,
+    target: &Path,
+) -> String {
     let cause = serde_json::to_value(agent_runtime::confine::Cause::LinkedSeat)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default();
     format!(
-        "confinement=off harness={} cause={cause} seat={} link={} target={}",
+        "confinement={state} harness={} cause={cause} seat={} link={} target={}{off}",
         Harness::Codex.name(),
         seat.display(),
         link.display(),

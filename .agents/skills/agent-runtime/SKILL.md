@@ -84,7 +84,7 @@ A launch intent that names `grants` runs the harness inside a kernel boundary. O
 
 - The wrapper mounts named system folders and starts with an empty, read-only home. Named grants make the lane's tools and files visible. The wrapper gives the lane its own `/tmp` and `/dev`.
 - Each wrapper has its own Linux user namespace and shares the host's PID namespace.
-- The wrapper shares the network. The lane can still reach the home network, local network services and Linux abstract sockets.
+- The wrapper shares the network. The lane can still reach the home network, local network services and Linux abstract sockets. The `network` member closes the computer's own addresses and abstract sockets.
 - Every process the harness starts runs inside too.
 - A controller's intent names no grants, so a controller runs unconfined.
 
@@ -98,6 +98,7 @@ The wrapper applies each `Grants` member only as the intent spells it:
 - `seats`: the account paths the launch records.
 - `seat_mounts`: ordered source and destination binds, each with an explicit read-only or writable mode. The wrapper applies them after the ordinary writable and read-only paths.
 - `copilot_token`: a `program` and a Copilot seat `home`. When starting Copilot CLI, the launcher runs `program copilot-token --home <home>` outside the wrapper and passes its output to Copilot as `COPILOT_GITHUB_TOKEN`. A failed or empty read stops the launch with `copilot-token-unread`. The launch also passes `--secret-env-vars=COPILOT_GITHUB_TOKEN`, so Copilot keeps the token out of the shell commands and MCP servers it starts.
+- `network`: a `launcher` and an optional `port`. The launcher makes a network of the lane's own and `pasta`, from the package `passt`, joins it to the computer's. `launcher` is the absolute path of a program that passes its arguments to `run_with_shared_sqlite` in `runtime/src/confine.rs`, as `orch-runtime` does. See [Closed network](#closed-network).
 - `Grants` in `runtime/src/confine.rs` names the other members.
 
 For Codex, the launcher puts the targets of linked settings, instructions, hooks, rules and skills in `seat_mounts` as read-only binds. A private launch home's alias of its account's ordinary skills directory keeps its existing access. A linked state directory uses a writable bind of the directory itself. A state file linked into another Codex account uses a writable file bind. For a SQLite database outside an existing writable directory, the launcher holds a shared database lock until Bubblewrap exits and binds the database, WAL and SHM separately. The shared database must already use WAL mode. A link the launcher cannot grant the required access gives the launch the `linked-seat` cause.
@@ -109,6 +110,7 @@ When a launch runs unconfined:
 - Every harness runs unconfined on a host other than Linux.
 - The launch record names the answer and its cause.
 - No setting changes it.
+- A launch whose grants name `network` never runs unconfined. It refuses with `closed-network-unconfined` and the cause.
 
 Check the answer after a launch that must run confined:
 
@@ -135,6 +137,18 @@ Inside the boundary:
 - `AGENT_RUNTIME_GRANTS` names the read-only grants file.
 - Read that file before you write outside the working tree: the kernel refuses a write outside the grants.
 - A home path reads as missing if the grants file does not name it. Send the path to your overseer by lane mail and continue the work you can do within the grants.
+
+### Closed network
+
+With `network` in the grants:
+
+- A connection to the computer's `127.0.0.1`, `::1` or abstract sockets fails. The gateway address leads to the gateway, never to the computer.
+- The internet, the home network, the tailnet and each program that listens on all addresses of the computer stay reachable.
+- The lane's `/etc/resolv.conf` names one resolver, `169.254.1.1`. `pasta` passes its queries to the computer's first resolver.
+- `port` opens that TCP port of the computer's `127.0.0.1` into the lane for one launch. The setups that run before the harness do not open it.
+- The lane keeps the computer's process numbers. It can see your processes and stop those of your user.
+- `pasta` ends when the lane ends. A detached job that outlives the lane has no network.
+- A network that cannot be made stops the launch before Bubblewrap starts, with `closed-network-unavailable`, the cause and the fix.
 
 ### Pi confinement
 

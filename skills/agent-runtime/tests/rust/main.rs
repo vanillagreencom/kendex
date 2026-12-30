@@ -7540,6 +7540,7 @@ fn a_program_under_the_words_writes_its_worktree_and_is_refused_its_home_and_the
         seats: vec![seat.clone()],
         seat_mounts: Vec::new(),
         shared_sqlite: None,
+        network: None,
         read_only: vec![seat.join("settings.json")],
         runtime_dir: Some(rt.clone()),
         sockets: vec![rt.join("agent.sock")],
@@ -7626,6 +7627,7 @@ fn a_program_under_the_words_whose_tmpdir_is_outside_the_grants_writes_its_scrat
         seats: Vec::new(),
         seat_mounts: Vec::new(),
         shared_sqlite: None,
+        network: None,
         read_only: Vec::new(),
         runtime_dir: None,
         sockets: Vec::new(),
@@ -7702,6 +7704,7 @@ fn a_confined_setup_whose_words_fail_names_the_wrapper_and_one_that_fails_itself
             seats: Vec::new(),
             seat_mounts: Vec::new(),
             shared_sqlite: None,
+            network: None,
             read_only,
             runtime_dir: None,
             sockets: Vec::new(),
@@ -7838,7 +7841,8 @@ exec "$@"
 fn the_probe_names_a_missing_bwrap_and_a_refused_trial_and_answers_a_working_one() {
     use agent_runtime::Error;
     use agent_runtime::confine::{Answer, Host};
-    let probe = |path: Option<&std::ffi::OsStr>| agent_runtime::confine::probe(Host::Linux, path);
+    let probe =
+        |path: Option<&std::ffi::OsStr>| agent_runtime::confine::probe(Host::Linux, path, None);
     let (_dir, root) = wrapper_root();
     let empty = root.join("empty");
     let planted = root.join("planted");

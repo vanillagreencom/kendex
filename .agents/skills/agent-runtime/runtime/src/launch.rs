@@ -1071,7 +1071,7 @@ impl LaunchCommand {
                 .words
                 .iter()
                 .position(|word| matches!(word, Word::Plain(word) if word == "--"))
-                .expect("shared SQLite options end with --")
+                .expect("the launcher's inputs end with --")
                 + 1
         };
         let end = wrapper
@@ -1121,15 +1121,18 @@ impl LaunchCommand {
     }
 
     /// Setup and the wrapper trial share the confinement grants. They
-    /// must never read or inherit the Copilot seat's token.
+    /// must never read or inherit the Copilot seat's token, and open no port.
     pub fn prepare_setup(&self, program: String, args: Vec<String>) -> Result<TmuxStart<'_>> {
-        let setup = Self {
+        let mut setup = Self {
             program,
             args,
             brief_arg: None,
             brief_path: None,
             ..self.clone()
         };
+        if let Some(Confinement::Confined { wrapper }) = &mut setup.confinement {
+            wrapper.close_port();
+        }
         let TmuxStart { line, options, .. } = setup.prepare_start(None, None)?;
         let grants = options.as_ref().and(match &self.confinement {
             Some(Confinement::Confined { wrapper }) => Some(wrapper),
@@ -2243,6 +2246,7 @@ cat > /dev/null
             seats: Vec::new(),
             seat_mounts: Vec::new(),
             shared_sqlite: None,
+            network: None,
             read_only: Vec::new(),
             runtime_dir: None,
             sockets: Vec::new(),

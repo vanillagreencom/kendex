@@ -269,6 +269,12 @@ pub const REVIEW_TARGETS_KEY: &str = "SECOND_OPINION_MODELS";
 /// absolute or `~/` paths, read from the overseer's settings alone.
 pub const LANE_WRITABLE_KEY: &str = "ORCH_LANE_WRITABLE";
 pub const LANE_READABLE_KEY: &str = "ORCH_LANE_READABLE";
+/// `closed` gives each local confined lane a network of its own. Read from
+/// the overseer's settings alone.
+pub const LANE_NETWORK_KEY: &str = "ORCH_LANE_NETWORK";
+/// The one TCP port of this computer's `127.0.0.1` that leads into the lane
+/// one start opens.
+pub const LANE_NETWORK_PORT_KEY: &str = "ORCH_LANE_NETWORK_PORT";
 const WORKTREE_SYMLINKS_KEY: &str = "WORKTREE_SYMLINKS";
 const WORKTREE_COPIES_KEY: &str = "WORKTREE_COPIES";
 /// The fleet's merge consent, `ask` or `auto`. Every lane's launch carries
@@ -388,6 +394,8 @@ const READ_KEYS: &[&str] = &[
     REVIEW_TARGETS_KEY,
     LANE_WRITABLE_KEY,
     LANE_READABLE_KEY,
+    LANE_NETWORK_KEY,
+    LANE_NETWORK_PORT_KEY,
     WORKTREE_SYMLINKS_KEY,
     WORKTREE_COPIES_KEY,
     MERGE_AUTONOMY_KEY,
@@ -744,6 +752,9 @@ pub struct Settings {
     /// `ORCH_LANE_WRITABLE` as written.
     pub lane_writable: Option<String>,
     pub(crate) lane_readable: Option<String>,
+    /// The closed network a local lane starts in, `None` for the
+    /// computer's own.
+    pub(crate) lane_network: Judged<Option<LaneNetwork>>,
     pub(crate) worktree_links: Vec<String>,
     pub(crate) worktree_copies: Vec<String>,
     /// `ORCH_MERGE_AUTONOMY` as written, which the lane's own settings read
@@ -867,6 +878,57 @@ impl Settings {
         }
     }
 }
+
+/// `ORCH_LANE_NETWORK=closed`, with the port its one start opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LaneNetwork {
+    port: Option<u16>,
+}
+
+impl LaneNetwork {
+    fn read(network: Option<&str>, port: Option<&str>) -> Judged<Option<LaneNetwork>> {
+        let read = match (network, port) {
+            (None, None) => Ok(None),
+            (Some("closed"), None) => Ok(Some(LaneNetwork { port: None })),
+            (Some("closed"), Some(text)) => match text.parse::<u16>() {
+                Ok(port) if port > 0 => Ok(Some(LaneNetwork { port: Some(port) })),
+                _ => Err((LANE_NETWORK_PORT_KEY, text.to_owned())),
+            },
+            (Some(text), _) => Err((LANE_NETWORK_KEY, text.to_owned())),
+            // A port alone would start the lane on the open network.
+            (None, Some(_)) => Err((LANE_NETWORK_KEY, String::new())),
+        };
+        Judged { read }
+    }
+
+    /// The network as a launch grants it, made by this runtime.
+    pub(crate) fn grant(self) -> Result<agent_runtime::confine::ClosedNetwork> {
+        let launcher = THIS_RUNTIME
+            .clone()
+            .ok_or_else(|| refused("lane-network-launcher", &[("setting", LANE_NETWORK_KEY)]))?;
+        Ok(agent_runtime::confine::ClosedNetwork {
+            launcher,
+            port: self.port,
+        })
+    }
+
+    /// The refusal of a lane that would run outside the wrapper, and so on
+    /// the open network.
+    pub(crate) fn unconfined(self, harness: &str, cause: &str) -> crate::Error {
+        refused(
+            "lane-network-unconfined",
+            &[
+                ("harness", harness),
+                ("cause", cause),
+                ("setting", LANE_NETWORK_KEY),
+                ("fix", LANE_NETWORK_OFF),
+            ],
+        )
+    }
+}
+
+/// How a person turns the closed network off.
+pub(crate) const LANE_NETWORK_OFF: &str = "unset-ORCH_LANE_NETWORK";
 
 pub const LANE_OUTPUT_KEY: &str = "ORCH_LANE_OUTPUT";
 
@@ -1386,6 +1448,7 @@ pub fn load(
         review_targets: get(REVIEW_TARGETS_KEY).map(str::to_owned),
         lane_writable: get(LANE_WRITABLE_KEY).map(str::to_owned),
         lane_readable: get(LANE_READABLE_KEY).map(str::to_owned),
+        lane_network: LaneNetwork::read(get(LANE_NETWORK_KEY), get(LANE_NETWORK_PORT_KEY)),
         worktree_links: get(WORKTREE_SYMLINKS_KEY)
             .into_iter()
             .flat_map(str::split_whitespace)
@@ -1906,6 +1969,7 @@ mod tests {
             (USAGE_MAX_AGE_KEY, "+1"),
             (HOST_ACCOUNTS_TIMEOUT_KEY, "-30"),
             (LANE_OUTPUT_KEY, "verbose"),
+            (LANE_NETWORK_KEY, "open"),
         ];
         for (key, value) in refused {
             let settings = load(&roots, &env(&[(key, value)]), &FLAGS).unwrap();
@@ -1959,6 +2023,7 @@ mod tests {
             s.store.ci_fix_max_cycles.get().map(drop),
             s.accounts_now().map(drop),
             s.lane_output.get().map(drop),
+            s.lane_network.get().map(drop),
         ];
         judged
             .into_iter()
@@ -1970,6 +2035,60 @@ mod tests {
                 (fields[0].1.clone(), fields[1].1.clone())
             })
             .collect()
+    }
+
+    /// The user's own file turns the closed network on for a repository that
+    /// says nothing, and a port never stands without it.
+    #[test]
+    fn the_closed_network_is_off_until_a_setting_names_it_and_refuses_any_other_word() {
+        let closed = |port| Ok(Some(LaneNetwork { port }));
+        let refused = |key, value: &str| Err((key, value.to_owned()));
+        for (user_file, environment, expected) in [
+            ("", &[][..], Ok(None)),
+            ("ORCH_LANE_NETWORK = \"closed\"", &[], closed(None)),
+            ("", &[(LANE_NETWORK_KEY, "closed")], closed(None)),
+            (
+                "ORCH_LANE_NETWORK = \"closed\"",
+                &[(LANE_NETWORK_PORT_KEY, "8123")],
+                closed(Some(8123)),
+            ),
+            (
+                "ORCH_LANE_NETWORK = \"on\"",
+                &[],
+                refused(LANE_NETWORK_KEY, "on"),
+            ),
+            (
+                "",
+                &[(LANE_NETWORK_PORT_KEY, "8123")],
+                refused(LANE_NETWORK_KEY, ""),
+            ),
+            (
+                "ORCH_LANE_NETWORK = \"closed\"",
+                &[(LANE_NETWORK_PORT_KEY, "0")],
+                refused(LANE_NETWORK_PORT_KEY, "0"),
+            ),
+            (
+                "ORCH_LANE_NETWORK = \"closed\"",
+                &[(LANE_NETWORK_PORT_KEY, "80,81")],
+                refused(LANE_NETWORK_PORT_KEY, "80,81"),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let roots = roots_in(dir.path());
+            let config = dir.path().join("config");
+            write(
+                &config,
+                "kendex/user-settings/env.toml",
+                &format!("[env]\n{user_file}\n"),
+            );
+            let mut environment = environment.to_vec();
+            environment.push(("XDG_CONFIG_HOME", config.to_str().unwrap()));
+            let settings = load(&roots, &env(&environment), &FLAGS).unwrap();
+            assert_eq!(
+                settings.lane_network.read, expected,
+                "{user_file} {environment:?}"
+            );
+        }
     }
 
     /// The read duties' keys and the opt-in projection settings.

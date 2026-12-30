@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 use super::refused;
 use crate::error::Result;
 use crate::ops::lane::{PRIVATE_SETTINGS_BINDS, SettingsBind};
-use crate::settings::Settings;
+use crate::settings::{LaneNetwork, Settings};
 use crate::state::{FleetState, Lane, LaneStatus};
 
 /// The grants as JSON, the lane's to read.
@@ -2687,6 +2687,11 @@ pub(super) fn of(
     } else {
         answer
     };
+    let network = settings.lane_network.get()?;
+    if let (Some(network), Answer::Unconfined { cause }) = (network, answer) {
+        let cause = serde_json::to_value(cause)?;
+        return Err(network.unconfined(harness.name(), cause.as_str().unwrap_or_default()));
+    }
     let mut lane_readable = Vec::new();
     let mut tool_reads_skipped = Vec::new();
     let mut tool_accounts = Vec::new();
@@ -3296,6 +3301,7 @@ pub(super) fn of(
         seats: seat_paths,
         seat_mounts,
         shared_sqlite,
+        network: network.map(LaneNetwork::grant).transpose()?,
         read_only,
         runtime_dir,
         sockets: Vec::new(),
@@ -4684,6 +4690,9 @@ impl Granted {
         });
         if self.grants.gh_token.is_some() {
             record["gh_token"] = json!("handed");
+        }
+        if let Some(network) = &self.grants.network {
+            record["network"] = json!({"state": "closed", "port": network.port});
         }
         if let Some(dir) = &self.pi_bridge {
             record["pi_bridge_dir"] = json!(dir);
@@ -6892,6 +6901,7 @@ exec bash {} auth-check 2>&1
                     seats: Vec::new(),
                     seat_mounts: mounts,
                     shared_sqlite: None,
+                    network: None,
                     // Keep the script package reachable when scratch is under /tmp.
                     read_only: vec![
                         package.clone(),
