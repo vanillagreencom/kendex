@@ -68,6 +68,132 @@ agent_runtime_cache() {
   printf '%s\n' "${AGENT_RUNTIME_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/kendex/agent-runtime}"
 }
 
+# The wrapper cache is advisory. Setup and the publisher still compute the
+# full key, and a wrapper can start without Python or a writable cache.
+agent_runtime_cached_key() { # RUNTIME_DIR CACHE
+  if [ -d "$2/bin" ] && command -v python3 >/dev/null 2>&1; then
+    agent_runtime_key_memo read "$@" 2>/dev/null || agent_runtime_remember_key "$@"
+  else
+    agent_runtime_key "$1"
+  fi
+}
+
+agent_runtime_remember_key() ( # RUNTIME_DIR CACHE
+  local staged key
+  if ! staged="$(agent_runtime_key_memo stage "$@" 2>/dev/null)"; then
+    agent_runtime_key "$1"
+    return
+  fi
+  trap 'rm -f -- "$staged"' EXIT
+  if key="$(agent_runtime_key "$1" "$staged" 2>/dev/null)"; then
+    agent_runtime_key_memo publish "$@" "$staged" "$key" 2>/dev/null || :
+    printf '%s\n' "$key"
+  else
+    agent_runtime_key "$1"
+  fi
+)
+
+agent_runtime_key_memo() {
+  python3 -I -S -B - "$@" <<'PY'
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+
+
+def stamp(path, follow):
+    info = os.stat(path, follow_symlinks=follow)
+    # A filesystem with seconds-only ctime cannot prove a same-second edit
+    # did not preserve every other part of the stamp.
+    if info.st_ctime_ns % 1_000_000_000 == 0:
+        raise ValueError("coarse ctime")
+    return [info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_ctime_ns]
+
+
+def inventory(path, follow):
+    fields = stamp(path, follow)
+    yield [path, follow, fields]
+    if not follow and stat.S_ISDIR(fields[2]):
+        with os.scandir(path) as entries:
+            for entry in entries:
+                yield from inventory(entry.path, False)
+
+
+def current(rows):
+    return all(stamp(path, follow) == fields for path, follow, fields in rows)
+
+
+def trusted_dir(path, owners, sticky=False):
+    info = os.lstat(path)
+    return (stat.S_ISDIR(info.st_mode) and info.st_uid in owners
+            and (not info.st_mode & 0o022 or (sticky and info.st_mode & stat.S_ISVTX)))
+
+
+def memo_dir(cache):
+    # The shared runtime cache is read-only inside workers. Check ownership
+    # and permissions when opening it outside that boundary as well.
+    cache = os.path.realpath(cache)
+    user = os.geteuid()
+    parent = cache
+    while parent != os.path.dirname(parent):
+        if not trusted_dir(parent, (user, 0), sticky=parent != cache):
+            raise ValueError("untrusted cache parent")
+        parent = os.path.dirname(parent)
+    return os.path.join(cache, "source-keys-v1")
+
+
+def run(action, runtime, *args):
+    if action == "snapshot":
+        rows = list(inventory(runtime, True))
+        for name, follow in (("Cargo.toml", True), ("Cargo.lock", True), ("src", False)):
+            rows.extend(inventory(os.path.join(runtime, name), follow))
+        print(json.dumps(rows, separators=(",", ":")))
+        return
+
+    directory = memo_dir(args[0])
+    if action == "stage":
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    if not trusted_dir(directory, (os.geteuid(),)):
+        raise ValueError("untrusted cache directory")
+    memo = os.path.join(directory, hashlib.sha256(os.fsencode(runtime)).hexdigest())
+    if action == "read":
+        with os.fdopen(os.open(memo, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as record:
+            info = os.fstat(record.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise ValueError("untrusted cache entry")
+            checksum, payload = record.read().split(b"\n", 1)
+        if checksum != hashlib.sha256(payload).hexdigest().encode():
+            raise ValueError("damaged cache entry")
+        origin, key, rows = json.loads(payload)
+        if origin != runtime or not re.fullmatch("[0-9a-f]{64}", key) or not current(rows):
+            raise ValueError("stale cache entry")
+        print(key)
+    elif action == "stage":
+        fd, path = tempfile.mkstemp(dir=directory)
+        os.close(fd)
+        print(path)
+    elif action == "publish":
+        staged, key = args[1:]
+        with open(staged, "rb") as inputs:
+            rows = [row for line in inputs for row in json.loads(line)]
+        if not rows or not current(rows):
+            raise ValueError("source changed during full key computation")
+        payload = json.dumps([runtime, key, rows], separators=(",", ":")).encode()
+        with open(staged, "wb") as record:
+            record.write(hashlib.sha256(payload).hexdigest().encode() + b"\n" + payload)
+        os.replace(staged, memo)
+
+
+try:
+    run(*sys.argv[1:])
+except (OSError, TypeError, ValueError):
+    sys.exit(1)
+PY
+}
+
 # The staged file has the binary's basename and lives on the same filesystem.
 # Link into its parent so a directory at the key path cannot become the
 # destination directory. A competing placement keeps its inode.
@@ -393,14 +519,19 @@ agent_runtime_path_dependencies() { # RUNTIME_DIR
   ' "$1/Cargo.toml"
 }
 
-# agent_runtime_manifest RUNTIME_DIR PREFIX prints the manifest lines of
+# agent_runtime_manifest RUNTIME_DIR PREFIX [INVENTORY] prints the manifest lines of
 # RUNTIME_DIR and its path dependencies, each path under PREFIX.
-agent_runtime_manifest() { # RUNTIME_DIR PREFIX
-  local dir="$1" prefix="$2" rel paths digests row deps dep
+agent_runtime_manifest() { # RUNTIME_DIR PREFIX [INVENTORY]
+  local dir="$1" prefix="$2" inventory="${3:-}" rel paths digests row deps dep
   local -a inputs
   [ -f "$dir/Cargo.toml" ] && [ -f "$dir/Cargo.lock" ] && [ -d "$dir/src" ] ||
     refuse inputs-missing "runtime=$dir"
   [ -r "$dir/Cargo.toml" ] || refuse manifest-unreadable "path=$dir/Cargo.toml"
+  # Record each crate before the full manifest reads its inputs. Incomplete
+  # inventory leaves the caller to use a full key without a memo.
+  if [ -n "$inventory" ]; then
+    agent_runtime_key_memo snapshot "$dir" >>"$inventory" || return 1
+  fi
   # One stable order whatever the filesystem returns: byte order of the
   # relative paths. Source paths are the package's own and hold no newline
   # and no backslash, so each digest line is the hex, two spaces and the path.
@@ -427,16 +558,16 @@ EOF
   deps="$(agent_runtime_path_dependencies "$dir")" || refuse manifest-unreadable "path=$dir/Cargo.toml"
   while IFS= read -r dep; do
     [ -n "$dep" ] || continue
-    agent_runtime_manifest "$dir/$dep" "$prefix$dep/"
+    agent_runtime_manifest "$dir/$dep" "$prefix$dep/" "$inventory" || return "$?"
   done <<EOF
 $deps
 EOF
 }
 
-agent_runtime_key() { # RUNTIME_DIR
+agent_runtime_key() { # RUNTIME_DIR [INVENTORY]
   local manifest key
   agent_runtime_digest </dev/null >/dev/null 2>&1 || refuse digest-tool-missing "wanted=sha256sum|shasum"
-  manifest="$(agent_runtime_manifest "$1" "")" || exit 1
+  manifest="$(agent_runtime_manifest "$1" "" "${2:-}")" || exit 1
   key="$(printf '%s\n' "$manifest" | agent_runtime_digest)" || refuse digest-failed "runtime=$1"
   [ "${#key}" -eq 64 ] || refuse digest-failed "runtime=$1 got=$key"
   printf '%s\n' "$key"

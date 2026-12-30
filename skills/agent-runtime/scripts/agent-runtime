@@ -37,7 +37,9 @@ refuse() { # KEY FIELD=VALUE...
 
 runtime="$(cd -- "$here/../runtime" 2>/dev/null && pwd -P)" || refuse runtime-missing "runtime=$here/../runtime"
 cache="$(agent_runtime_cache)"
-key="$(agent_runtime_key "$runtime")"
+cache_present=false
+[ ! -d "$cache/bin" ] || cache_present=true
+key="$(agent_runtime_cached_key "$runtime" "$cache")"
 binary="$cache/bin/agent-runtime-$key"
 if [ ! -x "$binary" ] && [ "$#" -eq 4 ] && [ "$1" = controller ] && [ "$2" = status ] && [ "$3" = --record ]; then
   if reader="$(agent_runtime_prepare_read "$binary" "$here/setup" "$runtime" agent-runtime)"; then
@@ -53,4 +55,6 @@ if [ ! -x "$binary" ]; then
   agent_runtime_setup_required "$binary" "$here/setup" "$key"
   exit 69
 fi
+# A successful first build or fetch makes a cache available for the next start.
+"$cache_present" || agent_runtime_cached_key "$runtime" "$cache" >/dev/null 2>&1 || :
 exec "$binary" "$@"
