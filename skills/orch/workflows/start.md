@@ -113,6 +113,8 @@ gh issue view [N] --repo [OWNER/REPO] --json number,title,body,url,labels,state
 
 An issue that is not open stops: ask for another item.
 
+On a start with no overseer launch, judge the item under the project-management skill's `references/filing.md` § Judge the approach.
+
 ## 4. Prepare Worktree
 
 ```bash

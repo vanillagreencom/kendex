@@ -119,11 +119,11 @@
 6. Title, opening and sections:
    - Write for a reader who is new to the subject and reads only the title, Story and Why this matters.
    - The title names what changes in everyday words: what will be true for the person who uses the thing. Keep a title or prefix that a program finds the item by.
-   - The Story first says what the thing is and what it is for. It shows one real moment in which it goes wrong today. It ends with what the person will experience, starting with "After this".
+   - The Story first says what the thing is and what it is for. It shows one real moment from the item's source in which it goes wrong today or, for something new, a person does without it. It ends with what the person will experience after the change.
    - Why this matters says what goes on happening, or what nobody can use, if the work is never done.
    - Explain each term at its first use, or leave it out.
    - Keep code spans, paths, flags, file names and identifiers such as snake_case or camelCase out of both blocks. Put technical details in Requirements, Context or Evidence.
-   - Give an existing item this format only at triage (the orch skill's `references/oversee-events.md` § `triage`), at the start of its work or at an edit of its text.
+   - Give an existing item this format only at triage, at the start of its work or at an edit of its title, opening or requirements. A GitHub-synced item keeps its title and description, and [audit-issues § 7.2](../workflows/audit-issues.md) places its opening.
    - Keep the opening before the first heading, with an unquoted blank line between the quoted blocks and before that heading.
    - Keep the section order shown above.
    - Requirements constrain the solution without repeating acceptance checks.
@@ -154,6 +154,6 @@ Title: format-check.test: the nested-input row returns no verdict at random and 
 
 Title: A test that fails at random no longer holds up a good change
 
-> **Story:** The merge queue is a line in which each change to a program waits while automatic tests check it one last time. Last week one of those tests got no answer from the tool it runs, and a good change fell out of the queue. The same test passed when it was run again. After this, the test gets an answer each time, or says why it did not, and it no longer stops a good change at random.
+> **Story:** The merge queue is a line in which each change to a program waits while automatic tests check it one last time. On 12 March one of those tests got no answer from the tool it runs, and a good change fell out of the queue. The same test passed when it was run again. After this, a person with a good change no longer sees this test stop it at random. When the test cannot finish, they can read why.
 
 > **Why this matters:** Until the cause is found, the same test can stop another good change on any day. Someone then looks for a fault that the change does not have, and the change waits in the queue a second time.

@@ -188,7 +188,7 @@ Set top-level `tracker` from the caller's resolved tracker (plus `repository` fo
 
 **Suggestions** (`category=issue`):
 
-- Write `title` under that rule 6, not from the finding's title.
+- Write `title` under [issue-description-template.md](../templates/issue-description-template.md) rule 6, not from the finding's title.
 - Map field for field: `location`, `description`, `recommendation`, `priority`, `estimate`, and `labels` when provided.
 - Labels not provided are completed through the taxonomy before create.
 - `found_by` is the reporting agent.
@@ -204,7 +204,7 @@ Set top-level `tracker` from the caller's resolved tracker (plus `repository` fo
 
 **Discovered work** from dev completion summaries:
 
-- Map the bullet text to `description`, and write `title` under that rule 6.
+- Map the bullet text to `description`, and write `title` under the same rule.
 - Map `estimate: N` to `estimate` (default 2).
 - Infer `priority` from the type (bug 2, tech-debt 3, enhancement 4).
 - Infer `labels` from the taxonomy and source context.

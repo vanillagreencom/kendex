@@ -153,7 +153,6 @@ If no decision is recorded:
 
 - Skip section 6.2 and decision-only updates.
 - Use the research findings for requirements and scope.
-- Omit the decision suffix from child titles.
 - Set decision_ref to null.
 - Use the Key Findings and Outcome output below.
 
@@ -242,7 +241,7 @@ For each blocked issue, keeping the Research, Artifacts, and Decision references
      4. Update.
   4. Clear the parent's estimate.
 - **No children** →
-  1. Replace the vague summary with the concrete scope from the decision (1-2 sentences).
+  1. Rewrite the title and opening for the decision's scope, under [issue-description-template.md](../templates/issue-description-template.md) rule 6.
   2. Add `## Requirements` with one bullet per deliverable.
   3. Add `## Context` with the key constraints and cross-references.
 
