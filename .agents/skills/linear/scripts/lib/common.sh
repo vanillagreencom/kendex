@@ -2014,6 +2014,31 @@ linear_declared_labels() {
         | unique'
 }
 
+# Print the priority field to send (empty leaves it alone). Triage uses the
+# same calculation before binding its expected write in audit-issues § 7.2.
+# The default is advisory: only the existing label checks refuse taxonomy drift.
+linear_issue_priority() {
+    local requested="$1" current="$2" labels="$3" description="$4"
+    local given="${requested:-${current:-0}}" matched=""
+    if [[ "$given" =~ ^[0234]$ && "$labels" != '[]' ]]; then
+        matched=$(linear_declared_block "### Project taxonomy" linear_label_message -r \
+            --argjson labels "$labels" --argjson given "$given" --rawfile body <(printf '%s' "$description") '
+            (.priority_defaults | objects // {}) | to_entries
+            | map(select((.key as $label | $labels | index($label)) != null
+                and (.value | IN(1, 2, 3, 4)) and ($given == 0 or .value < $given)))
+            | min_by([.value, .key])
+            | if . == null or ($body | test("(?m)^Priority exception:[ \\t]*[^\\s;][^\\r\\n]*;[ \\t]*Revisit:[ \\t]*\\S"))
+              then "" else [(.value | tostring), (.key | tojson)] | join("\t") end' 2>/dev/null) || matched=""
+    fi
+    if [[ -n "$matched" ]]; then
+        local applied="${matched%%$'\t'*}" label="${matched#*$'\t'}"
+        printf 'linear-priority: label=%s given=%s applied=%s\n' "$label" "$given" "$applied" >&2
+        printf '%s\n' "$applied"
+    else
+        printf '%s\n' "$requested"
+    fi
+}
+
 # Refuse, before any write, a label name the taxonomy does not declare.
 # Usage: linear_require_declared_labels "a,b" ['["name already on the issue"]']
 #        linear_require_declared_labels --name NAME
