@@ -313,6 +313,7 @@ Claude account metadata survives collection with another opinion|20|union|listed
 control: without orch the review stays on the walled account it inherits|20|no|listed|claude|first
 with orch installed and no account listed the review runs on the account it inherits|20|yes|unset|claude|first
 Claude pool exhaustion selects the next cross-model reviewer|100|yes|listed|my-model|none
+a walled granted Claude account skips to the next reviewer when another listed account is outside the view|20|yes|projected|my-model|none
 '
 claude_row=0
 while IFS='|' read -r label weekly checked listed reviewer account; do
@@ -340,7 +341,18 @@ SH
   chmod +x "$ROW/bin/lane-claude"
   W_ENV+=("USAGE_FIXTURE_DIR=$USAGE" "AGENT_RUNTIME_ACCOUNT_STATE_DIR=$ROW/state"
     "CLAUDE_CONFIG_DIR=$H/.firstclaude" "AGENT_RUNTIME_CACHE=$RUNTIME_CACHE")
-  [[ "$listed" != listed ]] || W_ENV+=("AGENT_RUNTIME_ACCOUNT_DIRS=$H/.firstclaude:$H/.secondclaude")
+  [[ "$listed" == unset ]] || W_ENV+=("AGENT_RUNTIME_ACCOUNT_DIRS=$H/.firstclaude:$H/.secondclaude")
+  if [[ "$listed" == projected ]]; then
+    # The other listed account wins outside the view. Leave its path in
+    # the list when simulating the worker's one-account projection.
+    control="$(run review)"
+    assert_eq "${control%% *}" rc=0 "$label: outside control succeeds"
+    assert_eq "$(jq -r '.qa_metadata.attempts[0].account' "$ROW/out/out.json")" .secondclaude \
+      "$label: outside control chooses the other listed account"
+    mv "$H/.secondclaude" "$ROW/outside-claude-seat"
+    mv "$ROW/out/out.json" "$ROW/outside-claude-review.json"
+    mv "$ROW/count-claude" "$ROW/outside-claude-count"
+  fi
   [[ "$checked" != union ]] || W_ENV+=("SECOND_OPINION_COUNT=2")
   got="$(run review)"
   assert_eq "${got%% *}" rc=0 "$label: review completes"
@@ -363,6 +375,11 @@ SH
     # This selection diagnostic is the room-check caller's program-readable
     # classification; the existing room table also checks its full record.
     assert_eq "$(grep -c 'skipping claude: room check refused' "$ROW/stderr")" 1 "$label: selection records the room refusal"
+  fi
+  if [[ "$listed" == projected ]]; then
+    got="$(run 'review --target claude')"
+    assert_eq "${got%% *}" rc=1 "$label: with no fallback the review is unavailable"
+    assert_eq "$(count claude)" 0 "$label: the unavailable review never runs Claude"
   fi
 done <<<"$CLAUDE_ROWS"
 

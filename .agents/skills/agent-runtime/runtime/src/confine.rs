@@ -32,6 +32,7 @@ pub fn confined() -> bool {
 
 /// Names the grants file inside the wrapper.
 pub const GRANTS_VAR: &str = "AGENT_RUNTIME_GRANTS";
+const GRANTS_IN_VIEW: &str = "/tmp/agent-runtime-grants.json";
 
 /// The variables a harness or its runtime takes its temporary folder from,
 /// each pointed at the wrapper's private `/tmp`: a value inherited from the
@@ -1382,7 +1383,7 @@ pub struct Grants {
     /// would confine it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconfined: Option<Cause>,
-    /// Where the launch writes these grants for the lane to read.
+    /// The launch identity's logical grants path, used to name its backing.
     pub file: PathBuf,
 }
 
@@ -1746,8 +1747,8 @@ impl Word {
     }
 }
 
-/// The wrapper a confined launch runs its harness under, and the grants
-/// file its line writes first.
+/// The wrapper a confined launch runs its harness under, with the identity
+/// and contents of the grants the launcher publishes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Wrapper {
     pub program: String,
@@ -1927,6 +1928,38 @@ fn check_pi_sign_in_mounts(grants: &Grants, harness: Harness) -> Result<()> {
         return Ok(());
     };
     let own = pi_sign_in_backing(&root, &grants.file).join("files");
+    let overlaps = |path: &Path| root.starts_with(path) || path.starts_with(&root);
+    let covered = grants.seat_mounts.iter().any(|mount| {
+        !mount.writable
+            && mount.source != mount.destination
+            && root.starts_with(&mount.destination)
+            && !overlaps(
+                &physical_grant(&mount.source, false).unwrap_or_else(|_| mount.source.clone()),
+            )
+    });
+    let shared = grants
+        .shared_sqlite
+        .iter()
+        .flat_map(|shared| shared.databases.iter().flat_map(|path| sqlite_files(path)));
+    for (source, covered) in grants
+        .writable
+        .iter()
+        .map(|path| (path.clone(), covered))
+        .chain(
+            shared.map(|path| (path, false)).chain(
+                grants
+                    .seat_mounts
+                    .iter()
+                    .filter(|mount| mount.writable)
+                    .map(|mount| (mount.source.clone(), false)),
+            ),
+        )
+    {
+        let source = physical_grant(&source, false).unwrap_or(source);
+        if overlaps(&source) && !(covered && root.starts_with(&source) && root != source) {
+            return Err(grant_error("grant-launch-input-overlap", &source));
+        }
+    }
     for mount in &grants.seat_mounts {
         if mount.source == mount.destination {
             continue;
@@ -1935,7 +1968,7 @@ fn check_pi_sign_in_mounts(grants: &Grants, harness: Harness) -> Result<()> {
             .source
             .canonicalize()
             .unwrap_or_else(|_| mount.source.clone());
-        if (root.starts_with(&source) || source.starts_with(&root))
+        if overlaps(&source)
             && !(harness == Harness::Pi && !mount.writable && source.starts_with(&own))
         {
             return Err(Error::refused(
@@ -2198,6 +2231,14 @@ fn local_words(
             bind(&mut view.words, verb, &source, &mount.destination);
         }
     }
+    let input =
+        launch_grants_path(&grants.file).ok_or_else(|| Error::refused("grant-home", &[]))?;
+    bind(
+        &mut view.words,
+        "--ro-bind",
+        &input,
+        Path::new(GRANTS_IN_VIEW),
+    );
     let words = &mut view.words;
     for path in &grants.sockets {
         pair(words, "--bind-try", path);
@@ -2582,6 +2623,33 @@ pub fn pi_sign_in_backing(root: &Path, grants_file: &Path) -> PathBuf {
     root.join(name)
 }
 
+/// Launch inputs use the same protected backing and cleanup as seat sign-in.
+pub fn launch_grants_path(grants_file: &Path) -> Option<PathBuf> {
+    pi_sign_in_path().map(|root| pi_sign_in_backing(&root, grants_file).join("grants.json"))
+}
+
+#[cfg(unix)]
+pub(crate) fn prepare_launch_input_dir(grants_file: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = pi_sign_in_root()?.ok_or_else(|| Error::refused("grant-home", &[]))?;
+    let path = pi_sign_in_backing(&root, grants_file);
+    make_private_folder(&path)?;
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|error| Error::io("inspect launch input folder", &path, error))?;
+    if !metadata.is_dir()
+        || metadata.mode() & 0o077 != 0
+        || path.canonicalize().as_ref().ok() != Some(&path)
+    {
+        return Err(grant_error("grant-launch-input-folder", &path));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn prepare_launch_input_dir(_: &Path) -> Result<()> {
+    Err(Error::refused("grant-home", &[]))
+}
+
 /// `path` and each absent folder above it made owner-only, as the linear
 /// package's own store under its `umask 077` makes them; one that stands
 /// is kept as it is.
@@ -2604,10 +2672,7 @@ fn make_private_folder(path: &Path) -> Result<()> {
 pub fn linux_env(grants: &Grants) -> Vec<(String, Word)> {
     let mut env = vec![
         (CONFINED_VAR.to_owned(), plain("1")),
-        (
-            GRANTS_VAR.to_owned(),
-            plain(&grants.file.display().to_string()),
-        ),
+        (GRANTS_VAR.to_owned(), plain(GRANTS_IN_VIEW)),
     ];
     env.extend(TEMP_VARS.map(|name| (name.to_owned(), plain("/tmp"))));
     if let Some(file) = &grants.gh_token {
@@ -2903,9 +2968,11 @@ printf 'pushed and opened\n'
             "grants": grant,
         }))
         .unwrap();
-        let line = crate::launch::build(&intent).unwrap().shell_line();
+        let command = crate::launch::build(&intent).unwrap();
+        let start = command.prepare_tmux().unwrap();
+        start.publish_inputs().unwrap();
         let mut child = Command::new("timeout")
-            .args(["--kill-after=1s", "30s", "/bin/sh", "-c", &line])
+            .args(["--kill-after=1s", "30s", "/bin/sh", "-c", &start.line])
             .env_remove("HTTPS_PROXY")
             .env_remove("https_proxy")
             .env_remove("ALL_PROXY")
@@ -3176,8 +3243,10 @@ printf '%s\n' '{{"type":"user.message","data":{{"content":"go","delivery":"idle"
                 command.confinement.as_ref().map(Confinement::answer),
                 Some(Answer::Confined)
             );
+            let start = command.prepare_tmux().unwrap();
+            start.publish_inputs().unwrap();
             std::process::Command::new("/bin/sh")
-                .args(["-c", &command.shell_line()])
+                .args(["-c", &start.line])
                 .env_clear()
                 .env("HOME", &home)
                 .env("PATH", "/usr/bin:/bin")

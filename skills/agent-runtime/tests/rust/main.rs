@@ -8077,7 +8077,7 @@ fn a_confined_launch_refuses_home_child_tmux_and_display_and_a_desktop_grant_rea
 
 #[test]
 #[cfg(target_os = "linux")]
-fn a_long_confined_tmux_start_refuses_missing_changed_and_unreadable_mount_words() {
+fn a_long_confined_tmux_start_refuses_missing_mount_words() {
     use agent_runtime::confine::{Word, linux_words};
     use std::os::unix::fs::MetadataExt;
 
@@ -8100,8 +8100,11 @@ fn a_long_confined_tmux_start_refuses_missing_changed_and_unreadable_mount_words
 
     let line = record["command_line"].as_str().unwrap();
     assert!(line.len() <= 4095, "{} bytes", line.len());
-    let grants_file = world.root.join("grants-long.json");
+    let mailbox = world.root.join("grants-long.json");
+    let grants_file = agent_runtime::confine::launch_grants_path(&mailbox).unwrap();
     let options_file = grants_file.with_added_extension("bwrap-args");
+    assert!(!mailbox.exists());
+    assert!(!mailbox.with_added_extension("bwrap-args").exists());
     let grants = serde_json::from_slice(&std::fs::read(&grants_file).unwrap()).unwrap();
     let words = linux_words(&grants, &std::env::home_dir().unwrap()).unwrap();
     let display = words
@@ -8163,122 +8166,51 @@ fn a_long_confined_tmux_start_refuses_missing_changed_and_unreadable_mount_words
     };
     std::fs::remove_file(&options_file).unwrap();
     refused();
-    let mut changed = expected.clone();
-    changed.extend_from_slice(b"--setenv\0PLANTED_OPTIONS\0changed\0");
-    std::fs::write(&options_file, changed).unwrap();
-    refused();
-    std::fs::remove_file(&options_file).unwrap();
     std::fs::create_dir(&options_file).unwrap();
     refused();
 }
 
 #[test]
 #[cfg(target_os = "linux")]
-fn a_confined_tmux_start_selects_a_checksum_before_opening_the_window() {
-    use agent_runtime::launch::shell_quote;
-
+fn a_confined_tmux_start_needs_no_checksum_program() {
     let world = ConfinedWorld::new();
-    tmux_at(&world.lanes, &["set-option", "-gw", "remain-on-exit", "on"]);
     let (_, _, report) = world.launch("claude", "checksum", false);
     assert_eq!(report["confined"], "1");
-    let intent = world.root.join("intent-checksum.json");
-    let mut candidate: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&intent).unwrap()).unwrap();
     let output = world.wt.join("checksum");
     std::fs::remove_file(&output).unwrap();
-    let host_path = std::env::var_os("PATH").unwrap();
-    // Only checksum selection uses the launcher fixture's restricted PATH.
-    candidate["env"] = serde_json::json!({ "PATH": host_path.to_str().unwrap() });
-    let providers = [("sha256sum", ""), ("shasum", " -a 256")]
-        .into_iter()
-        .filter_map(|(name, args)| {
-            std::env::split_paths(&host_path)
-                .map(|dir| dir.join(name))
-                .find(|file| file.is_file())
-                .map(|file| (name, (shell_quote(file.to_str().unwrap()), args)))
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let bin = world.root.join("checksum tools");
+
+    let mut intent: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(world.root.join("intent-checksum.json")).unwrap())
+            .unwrap();
+    intent["env"] = serde_json::json!({"PATH": std::env::var("PATH").unwrap()});
+    intent["grants"]["file"] = serde_json::json!(world.root.join("grants-again.json"));
+    let intent_path = world.root.join("intent-again.json");
+    std::fs::write(&intent_path, intent.to_string()).unwrap();
+    tmux_at(&world.lanes, &["set-option", "-gw", "remain-on-exit", "on"]);
+    let bin = world.root.join("without-checksums");
     let path = isolation::path_without(&bin, &["sha256sum", "shasum"]);
-    let record = world.root.join("record-missing-checksum.json");
-    let list = || {
-        tmux_at(
-            &world.lanes,
-            &["list-windows", "-t", "lanes", "-F", "#{window_id}"],
-        )
-    };
-    let windows = list();
-    let missing = world
-        .launch_command(&intent, &record, "missing-checksum")
+    let run = world
+        .launch_command(&intent_path, &world.root.join("record-again.json"), "again")
         .env("PATH", &path)
         .output()
         .unwrap();
-    let reply: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
-    assert_eq!(
-        reply["refusal"]["key"], "launch-checksum-unavailable",
-        "{missing:?}"
-    );
-    assert!(!missing.status.success(), "{missing:?}");
-    assert!(!record.exists());
-    assert_eq!(list(), windows);
-
-    for (name, invocation) in [("sha256sum", ""), ("shasum", "-a 256")] {
-        let called = world.root.join(format!("called-{name}"));
-        let tool = bin.join(name);
-        let (digest, args) = providers
-            .get(name)
-            .unwrap_or_else(|| providers.values().next().unwrap());
-        write_executable(
-            &tool,
-            format!(
-                "#!/bin/sh\ntest \"$*\" = '{invocation}' || exit 1\n: > {}\nexec {digest}{args}\n",
-                shell_quote(called.to_str().unwrap()),
-            ),
-        );
-        let grants = world.root.join(format!("grants-{name}.json"));
-        candidate["grants"]["file"] = serde_json::json!(grants);
-        let intent = world.root.join(format!("intent-{name}.json"));
-        std::fs::write(&intent, candidate.to_string()).unwrap();
-        let record = world.root.join(format!("record-{name}.json"));
-        let started = world
-            .launch_command(&intent, &record, name)
-            .env("PATH", &path)
-            .output()
-            .unwrap();
-        assert!(started.status.success(), "{started:?}");
-        standalone_wait(name, || {
-            if output.is_file() {
-                return Some(());
-            }
-            let target = format!("lanes:{name}");
-            let dead = tmux_at(
+    assert!(run.status.success(), "{run:?}");
+    standalone_wait("start without a checksum program", || {
+        if !output.is_file()
+            && tmux_at(
                 &world.lanes,
-                &["display-message", "-p", "-t", &target, "#{pane_dead}"],
+                &["display-message", "-p", "-t", "lanes:again", "#{pane_dead}"],
+            )
+            .trim()
+                == "1"
+        {
+            panic!(
+                "worker exited: {}",
+                tmux_at(&world.lanes, &["capture-pane", "-p", "-t", "lanes:again"])
             );
-            if dead.trim() == "1" {
-                // The worker can publish its report during the pane-status call.
-                assert!(
-                    output.is_file(),
-                    "{name}: {}",
-                    tmux_at(&world.lanes, &["capture-pane", "-p", "-t", &target])
-                );
-                return Some(());
-            }
-            None
-        });
-        assert!(
-            called.is_file(),
-            "{name} did not verify the options descriptor"
-        );
-        assert!(
-            std::fs::read_to_string(&output)
-                .unwrap()
-                .lines()
-                .any(|line| line == "confined=1")
-        );
-        std::fs::remove_file(&output).unwrap();
-        std::fs::remove_file(&tool).unwrap();
-    }
+        }
+        output.is_file().then_some(())
+    });
 }
 
 /// A Copilot launch whose grants name no route for its token is

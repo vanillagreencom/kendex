@@ -1277,6 +1277,17 @@ fn review_harnesses(roster: Option<&str>, lane: Harness) -> Vec<Harness> {
     harnesses
 }
 
+/// A bad or cross-account link makes a Codex review home optional as a whole.
+fn codex_review_home(seat: &Path, known: &[(PathBuf, Harness)]) -> bool {
+    CodexSeatLinks::read(seat, known, None).is_ok_and(|links| {
+        links.0.iter().all(|link| {
+            !known
+                .iter()
+                .any(|(other, _)| other != seat && paths_overlap(other, &link.target))
+        })
+    })
+}
+
 /// A path as the kernel resolves it, so a bind names the folder a link
 /// leads to; `None` for one that does not stand.
 fn resolved(path: &Path) -> Option<PathBuf> {
@@ -1414,7 +1425,7 @@ struct SeatViews {
     credential_views: Vec<(PathBuf, PathBuf)>,
 }
 
-/// What a seat's view keeps of the launch's own: a cleared Claude home's
+/// What a seat's view keeps of the launch's own: a Claude home's
 /// state file, bound read-only in its place, or a Copilot lane's session,
 /// whose folder alone the view shares writable.
 #[derive(Clone, Copy)]
@@ -1826,6 +1837,46 @@ impl SeatViews {
         ));
     }
 
+    fn extend(&mut self, view: SeatViews) {
+        self.mounts.extend(view.mounts);
+        self.directories.extend(view.directories);
+        self.links.extend(view.links);
+        self.shared_dirs.extend(view.shared_dirs);
+        self.private_targets.extend(view.private_targets);
+        self.copies.extend(view.copies);
+        self.credential_views.extend(view.credential_views);
+    }
+
+    /// Cover an unpicked seat wherever a parent directory bind exposes it.
+    fn hide_unpicked(
+        &mut self,
+        view_root: &Path,
+        seat: &Path,
+        mut direct: impl Iterator<Item = PathBuf>,
+    ) {
+        let hidden = view_root.join("unpicked-seat");
+        let mut targets = self
+            .mounts
+            .iter()
+            .filter_map(|mount| {
+                let physical = crate::archive::resolve(&mount.source);
+                let relative = seat.strip_prefix(&physical).ok()?;
+                Some(mount.destination.join(relative))
+            })
+            .collect::<Vec<_>>();
+        if direct.any(|path| seat.starts_with(crate::archive::resolve(&path))) {
+            targets.push(seat.to_path_buf());
+        }
+        if !targets.is_empty() && !self.directories.contains(&hidden) {
+            self.directories.push(hidden.clone());
+        }
+        targets.sort();
+        targets.dedup();
+        for destination in targets {
+            self.bind(hidden.clone(), destination, false);
+        }
+    }
+
     fn add(
         &mut self,
         operation: &Operation,
@@ -1908,7 +1959,7 @@ impl SeatViews {
             self.directories.push(store.clone());
             self.bind(store, seat.join(COPILOT_SESSION_STATE), false);
         }
-        if kind == Harness::Claude {
+        if matches!(own, SeatOwn::ClaudeState(_)) {
             self.claude_projects(operation, seat, &backing, project)?;
         }
         Ok(())
@@ -2143,6 +2194,7 @@ pub(super) struct LaneLaunch<'a> {
     pub worktree_cli: Option<&'a Path>,
     pub model: Option<&'a str>,
     pub setup_only: bool,
+    pub review_fleet: Option<&'a Path>,
 }
 
 /// Confined launches give the lane its checkout, item records, caches and
@@ -2173,6 +2225,7 @@ pub(super) fn of(
         worktree_cli,
         model,
         setup_only,
+        review_fleet,
     }: &LaneLaunch,
 ) -> Result<Granted> {
     let item = crate::marker::item_name(&lane.item)?;
@@ -2322,9 +2375,27 @@ pub(super) fn of(
         codex_links = CodexSeatLinks::read(&seat, &known, account.as_deref())?;
     }
     let review = review_harnesses(settings.review_targets.as_deref(), harness);
-    for (dir, kind) in &configured {
-        if review.contains(kind) {
-            seats.push((dir.clone(), *kind));
+    let mut review_seats = Vec::new();
+    if let (Answer::Confined, Some(fleet)) = (answer, review_fleet) {
+        for kind in &review {
+            let Some(seat) = super::lane_operation::pick_review_account(settings, fleet, *kind)
+                .as_deref()
+                .and_then(resolved)
+            else {
+                continue;
+            };
+            if configured.contains(&(seat.clone(), *kind))
+                && !root.starts_with(&seat)
+                && !seats.iter().any(|(own, _)| own == &seat)
+                && !configured
+                    .iter()
+                    .chain(&seats)
+                    .any(|(other, _)| other != &seat && paths_overlap(other, &seat))
+                && (*kind != Harness::Codex || codex_review_home(&seat, &configured))
+            {
+                review_seats.push(seat.clone());
+                seats.push((seat, *kind));
+            }
         }
     }
     let view_root = private.join(SEAT_VIEWS);
@@ -2351,9 +2422,12 @@ pub(super) fn of(
     if seat_views {
         seats.sort_by_key(|(seat, _)| seat.components().count());
     }
-    let uses_view = |kind| {
+    let uses_view = |seat: &Path, kind| {
         seat_views
-            && (kind == Harness::Copilot || (kind == Harness::Claude && harness != Harness::Pi))
+            && (kind == Harness::Copilot
+                || (kind == Harness::Claude
+                    && (harness != Harness::Pi
+                        || review_seats.iter().any(|review| review == seat))))
     };
     seats.retain(|(seat, _)| {
         if seat_paths.contains(seat) {
@@ -2364,7 +2438,7 @@ pub(super) fn of(
     });
     for (seat, kind) in &seats {
         let kind = *kind;
-        if uses_view(kind) || (kind == Harness::Pi && own_pi.is_some()) {
+        if uses_view(seat, kind) || (kind == Harness::Pi && own_pi.is_some()) {
             continue;
         }
         let (name, empty) = settings_file(kind);
@@ -2444,10 +2518,15 @@ pub(super) fn of(
         .as_deref()
         .map(PathBuf::from)
         .filter(|h| h.is_absolute());
+    let protected_seats = seat_paths
+        .iter()
+        .chain(configured.iter().map(|(seat, _)| seat))
+        .cloned()
+        .collect::<Vec<_>>();
     let lane_writable = lane_writable(
         settings.lane_writable.as_deref(),
         home.as_deref(),
-        &seat_paths,
+        &protected_seats,
     )?;
     let app_cache = kendex_cache(home.as_deref());
     let mut cache_parent = None;
@@ -2666,6 +2745,7 @@ pub(super) fn of(
     }
     let mut claude_key = None;
     let mut implicit_claude_home = None;
+    let mut omitted_reviews = Vec::new();
     if answer == Answer::Confined && seat_views {
         let repository = if checkout.common != checkout.git_dir {
             checkout.common.parent().unwrap_or(&root)
@@ -2678,38 +2758,69 @@ pub(super) fn of(
             repository,
             key: &native_slug,
         };
-        let implicit = if harness == Harness::Claude && homes.cleared {
-            homes.sessions.as_deref()
+        let own_claude = if harness == Harness::Claude {
+            homes.sessions.as_deref().and_then(resolved)
         } else {
             None
         };
-        let implicit_seat = implicit.and_then(resolved);
         for (seat, kind) in &seats {
-            if uses_view(*kind) {
+            if uses_view(seat, *kind) {
                 if root.starts_with(seat) {
                     return Err(refused(
                         "grant-seat-contains-checkout",
                         &[("path", &seat.display().to_string())],
                     ));
                 }
-                let implicit_state = implicit
-                    .filter(|_| implicit_seat.as_ref() == Some(seat))
-                    .and_then(Path::parent)
-                    .map(|root| root.join(CLAUDE_STATE_FILE));
+                let claude_state = own_claude.as_ref().filter(|own| *own == seat).map(|own| {
+                    let root = if homes.cleared {
+                        homes
+                            .sessions
+                            .as_deref()
+                            .and_then(Path::parent)
+                            .unwrap_or(own)
+                    } else {
+                        own
+                    };
+                    root.join(CLAUDE_STATE_FILE)
+                });
                 let own_session = own_copilot
                     .as_ref()
                     .filter(|(own, _)| own == seat && *kind == Harness::Copilot)
                     .map(|(_, id)| *id);
-                let own = match (implicit_state.as_deref(), own_session) {
+                let own = match (claude_state.as_deref(), own_session) {
                     (Some(path), _) => SeatOwn::ClaudeState(path),
                     (None, Some(id)) => SeatOwn::CopilotSession(id),
                     (None, None) => SeatOwn::Nothing,
                 };
-                views.add(operation, &view_root, seat, *kind, &project, own)?;
-                if *kind == Harness::Claude {
+                if review_seats.contains(seat) {
+                    let mut view = SeatViews::default();
+                    let other_seat = |source: &Path| {
+                        configured
+                            .iter()
+                            .any(|(other, _)| other != seat && paths_overlap(other, source))
+                    };
+                    if view
+                        .add(operation, &view_root, seat, *kind, &project, own)
+                        .is_err()
+                        || (*kind == Harness::Claude
+                            && resolved(&seat.join(CLAUDE_CREDENTIALS_FILE))
+                                .is_some_and(|source| other_seat(&source)))
+                        || view.mounts.iter().any(|mount| {
+                            let source = crate::archive::resolve(&mount.source);
+                            other_seat(&source)
+                        })
+                    {
+                        omitted_reviews.push(seat.clone());
+                        continue;
+                    }
+                    views.extend(view);
+                } else {
+                    views.add(operation, &view_root, seat, *kind, &project, own)?;
+                }
+                if *kind == Harness::Claude && harness != Harness::Pi {
                     claude_key = Some(native_slug.clone());
-                    if implicit_state.is_some() {
-                        implicit_claude_home = implicit.map(Path::to_path_buf);
+                    if claude_state.is_some() && homes.cleared {
+                        implicit_claude_home.clone_from(&homes.sessions);
                     }
                 }
             }
@@ -2914,10 +3025,17 @@ pub(super) fn of(
         });
     }
     if answer == Answer::Confined {
-        let copilot_seats = seats
+        let mut copilot_seats = seats
             .iter()
+            .chain(
+                configured
+                    .iter()
+                    .filter(|_| review.contains(&Harness::Copilot)),
+            )
             .filter_map(|(seat, kind)| (*kind == Harness::Copilot).then_some(seat.clone()))
             .collect::<Vec<_>>();
+        copilot_seats.sort_unstable();
+        copilot_seats.dedup();
         check_copilot_stores(
             &copilot_seats,
             &writable,
@@ -2950,6 +3068,18 @@ pub(super) fn of(
         }),
         (Answer::Confined, None) | (Answer::Unconfined { .. }, _) => None,
     };
+    if answer == Answer::Confined {
+        seat_paths.retain(|seat| !omitted_reviews.contains(seat));
+        for (seat, _) in &configured {
+            if !seat_paths.contains(seat) && !root.starts_with(seat) {
+                views.hide_unpicked(
+                    &view_root,
+                    seat,
+                    writable.iter().chain(&readable).chain(&read_only).cloned(),
+                );
+            }
+        }
+    }
     let shared_sqlite = if databases.is_empty() {
         None
     } else {
@@ -4360,8 +4490,7 @@ fn fleet_token_directory(
 
 impl Granted {
     pub fn view_path(&self) -> Option<PathBuf> {
-        (!self.view_dirs.is_empty() || matches!(self.user_settings, UserSettings::View(_)))
-            .then(|| self.grants.file.with_file_name(SEAT_VIEWS))
+        (self.answer == Answer::Confined).then(|| self.grants.file.with_file_name(SEAT_VIEWS))
     }
 
     pub fn user_settings_env(&self) -> Option<(String, String)> {

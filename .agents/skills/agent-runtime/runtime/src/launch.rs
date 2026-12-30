@@ -9,12 +9,10 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::confine::{Confinement, Grants, Word};
 use crate::error::{Error, Result};
@@ -634,7 +632,14 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
         match sign_in {
             ClaudeSignIn::StoredLogin => {}
             ClaudeSignIn::TokenFile(file) => {
-                env_files.insert(CLAUDE_TOKEN_VAR.to_owned(), file.clone());
+                let file = if let (Some(Confinement::Confined { .. }), Some(grants)) =
+                    (&confinement, &intent.grants)
+                {
+                    declared_launch_token(file, grants)?
+                } else {
+                    file.clone()
+                };
+                env_files.insert(CLAUDE_TOKEN_VAR.to_owned(), file);
             }
         }
     }
@@ -733,6 +738,36 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
         confinement,
         copilot_model_list_unavailable,
     })
+}
+
+/// The shell reads a declared login before entering the worker view.
+/// Pin the resolved file and deny paths under any worker's write input.
+fn declared_launch_token(file: &Path, grants: &crate::confine::Grants) -> Result<PathBuf> {
+    let physical = file
+        .canonicalize()
+        .map_err(|error| Error::io("resolve declared launch token", file, error))?;
+    let databases = grants.shared_sqlite.iter().flat_map(|shared| {
+        shared
+            .databases
+            .iter()
+            .flat_map(|path| crate::confine::sqlite_files(path))
+    });
+    for writable in grants.writable.iter().cloned().chain(databases).chain(
+        grants
+            .seat_mounts
+            .iter()
+            .filter(|mount| mount.writable)
+            .map(|mount| mount.source.clone()),
+    ) {
+        let writable = writable.canonicalize().unwrap_or(writable);
+        if file.starts_with(&writable) || physical.starts_with(&writable) {
+            return Err(Error::refused(
+                "grant-launch-token-overlap",
+                &[("path", &file.display().to_string())],
+            ));
+        }
+    }
+    Ok(physical)
 }
 
 /// The command that starts Copilot's SDK server for `intent`'s session, the
@@ -911,82 +946,37 @@ impl TmuxStart<'_> {
         let Some(wrapper) = self.grants else {
             return Ok(());
         };
-        let grants = format!("{}\n", wrapper.text);
-        let permissions = match std::fs::symlink_metadata(&wrapper.file) {
-            Ok(metadata) if metadata.is_file() => Some(metadata.permissions()),
-            Ok(_) => None,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(Error::io("inspect launch grants", &wrapper.file, error)),
-        };
-        let permissions = publish_input(&wrapper.file, grants.as_bytes(), permissions)?;
+        let input = crate::confine::launch_grants_path(&wrapper.file)
+            .ok_or_else(|| Error::refused("grant-home", &[]))?;
+        crate::confine::prepare_launch_input_dir(&wrapper.file)?;
+        publish_input(&input, format!("{}\n", wrapper.text).as_bytes())?;
         if let Some(words) = &self.options {
-            publish_input(
-                &wrapper.file.with_added_extension("bwrap-args"),
-                words,
-                Some(permissions),
-            )?;
+            publish_input(&input.with_added_extension("bwrap-args"), words)?;
         }
         Ok(())
     }
 }
 
-fn publish_input(
-    path: &Path,
-    bytes: &[u8],
-    permissions: Option<std::fs::Permissions>,
-) -> Result<std::fs::Permissions> {
+fn publish_input(path: &Path, bytes: &[u8]) -> Result<()> {
     let staged = path.with_added_extension(format!("{}.tmp", std::process::id()));
-    let mut output = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut output = options
         .open(&staged)
         .map_err(|error| Error::io("create launch input", &staged, error))?;
     let saved = (|| {
-        if let Some(permissions) = permissions {
-            output.set_permissions(permissions)?;
-        }
         output.write_all(bytes)?;
-        let p = output.metadata()?.permissions();
-        std::fs::rename(&staged, path)?;
-        Ok(p)
+        std::fs::rename(&staged, path)
     })();
     saved.map_err(|error| {
         let _ = std::fs::remove_file(&staged);
         Error::io("save launch input", path, error)
     })
-}
-
-fn checksum(bytes: &[u8]) -> String {
-    let mut checksum = String::with_capacity(64);
-    for byte in Sha256::digest(bytes) {
-        write!(checksum, "{byte:02x}").expect("writing to a string does not fail");
-    }
-    checksum
-}
-
-fn checksum_command() -> Result<String> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let cwd = std::env::current_dir().map_err(|e| Error::io("read working directory", ".", e))?;
-    for (program, options) in [("sha256sum", ""), ("shasum", " -a 256")] {
-        for dir in std::env::split_paths(&path) {
-            let candidate = cwd.join(dir).join(program);
-            if std::fs::metadata(&candidate).is_ok_and(|meta| {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    meta.is_file() && meta.permissions().mode() & 0o111 != 0
-                }
-                #[cfg(not(unix))]
-                meta.is_file()
-            }) && let Some(name) = candidate
-                .to_str()
-                .filter(|name| !name.contains(['\r', '\n']))
-            {
-                return Ok(format!("{}{options}", shell_quote(name)));
-            }
-        }
-    }
-    Err(Error::refused("launch-checksum-unavailable", &[]))
 }
 
 impl LaunchCommand {
@@ -1024,7 +1014,7 @@ impl LaunchCommand {
     /// run time. The shell is replaced, so the pane lives exactly as long
     /// as the harness: a pane gone is a harness exited, which is the one
     /// positive reading of an exit a launcher can take from the host.
-    /// A confined command writes its grants file first, exports the
+    /// A confined command exports the
     /// wrapper's variables with the shell's own `export`, which starts no
     /// process, and runs the wrapper as the program, the harness its
     /// command: the wrapper's process holds the pane, the harness below it.
@@ -1033,7 +1023,7 @@ impl LaunchCommand {
     /// execution. The shell exports it only after preparing the brief and
     /// writing any startup receipt, so these commands cannot inherit it.
     pub fn shell_line(&self) -> String {
-        self.shell_line_for(None, Some(Startup::default()), false)
+        self.shell_line_for(None, Some(Startup::default()))
     }
 
     /// Keep the protected tmux line below terminal input limits by passing
@@ -1049,18 +1039,11 @@ impl LaunchCommand {
     ) -> Result<TmuxStart<'_>> {
         let Some(Confinement::Confined { wrapper: original }) = &self.confinement else {
             return Ok(TmuxStart {
-                line: self.shell_line_for(terminal_var, startup, true),
+                line: self.shell_line_for(terminal_var, startup),
                 grants: None,
                 options: None,
             });
         };
-        let checksum_command = checksum_command()?;
-        let grants_path = shell_quote(&original.file.display().to_string());
-        let grants_bytes = format!("{}\n", original.text);
-        let grants_checksum = checksum(grants_bytes.as_bytes());
-        let grants_check = format!(
-            "[ -f {grants_path} ] && [ \"$({checksum_command} <{grants_path})\" = '{grants_checksum}  -' ]"
-        );
         let options_invalid = startup
             .as_ref()
             .map_or("", |startup| startup.options_invalid);
@@ -1070,15 +1053,10 @@ impl LaunchCommand {
         } else {
             format!("{diagnostic}; {options_invalid}")
         };
-        // Some command producers supply a wrapper other than Bubblewrap.
-        // Its grants still travel by file, and its own argv is left intact.
         if original.words.is_empty() {
             return Ok(TmuxStart {
-                line: format!(
-                    "{{ if {grants_check}; then {}; else {options_invalid}; false; fi; }}",
-                    self.shell_line_for(terminal_var, startup, true),
-                ),
-                grants: Some(original),
+                line: self.shell_line_for(terminal_var, startup),
+                grants: None,
                 options: None,
             });
         }
@@ -1113,20 +1091,14 @@ impl LaunchCommand {
             start..end,
             [Word::Plain("--args".into()), Word::Plain("3".into())],
         );
-        let path = shell_quote(
-            &wrapper
-                .file
-                .with_added_extension("bwrap-args")
-                .display()
-                .to_string(),
-        );
-        let checksum = checksum(&words);
-        // Hash the descriptor that Bubblewrap will read, even if the pathname changes.
-        // Redirect a tested group so a failed open gets the same refusal as a failed hash.
+        let path = crate::confine::launch_grants_path(&wrapper.file)
+            .ok_or_else(|| Error::refused("grant-home", &[]))?
+            .with_added_extension("bwrap-args");
+        let path = shell_quote(&path.display().to_string());
         Ok(TmuxStart {
             line: format!(
-                "{{ agent_runtime_bwrap_ok=0; if {grants_check} && [ -f {path} ] && {{ if [ \"$({checksum_command} </proc/self/fd/3)\" = '{checksum}  -' ]; then agent_runtime_bwrap_ok=1; {}; else false; fi; }} 3<{path}; then :; elif [ \"$agent_runtime_bwrap_ok\" = 0 ]; then {options_invalid}; false; else false; fi; }}",
-                launch.shell_line_for(terminal_var, startup, true),
+                "{{ [ -f {path} ] && exec 3<{path}; }} || {{ {options_invalid}; exit 1; }}; {}",
+                launch.shell_line_for(terminal_var, startup),
             ),
             grants: Some(original),
             options: Some(words),
@@ -1159,11 +1131,10 @@ impl LaunchCommand {
             ..self.clone()
         };
         let TmuxStart { line, options, .. } = setup.prepare_start(None, None)?;
-        // The replacement program changes neither the grants nor Bubblewrap's words.
-        let grants = match &self.confinement {
+        let grants = options.as_ref().and(match &self.confinement {
             Some(Confinement::Confined { wrapper }) => Some(wrapper),
             Some(Confinement::Unconfined { .. }) | None => None,
-        };
+        });
         Ok(TmuxStart {
             line,
             grants,
@@ -1171,12 +1142,7 @@ impl LaunchCommand {
         })
     }
 
-    fn shell_line_for(
-        &self,
-        terminal_var: Option<&str>,
-        startup: Option<Startup<'_>>,
-        grants_written: bool,
-    ) -> String {
+    fn shell_line_for(&self, terminal_var: Option<&str>, startup: Option<Startup<'_>>) -> String {
         let mut line = String::new();
         let wrapper = match &self.confinement {
             Some(Confinement::Confined { wrapper }) => Some(wrapper),
@@ -1203,13 +1169,6 @@ impl LaunchCommand {
         line.push_str(&shell_quote(&self.cwd.display().to_string()));
         line.push_str(" && ");
         if let Some(wrapper) = wrapper {
-            if !grants_written {
-                line.push_str(&format!(
-                    "printf '%s\\n' {} > {} && ",
-                    shell_quote(&wrapper.text),
-                    shell_quote(&wrapper.file.display().to_string())
-                ));
-            }
             let mut exported = wrapper
                 .env
                 .iter()
@@ -2313,11 +2272,10 @@ cat > /dev/null
             .lines()
             .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
             .collect();
-        let grants = file.display().to_string();
         for (name, value) in [
             ("GH_TOKEN", TOKEN),
             ("AGENT_RUNTIME_CONFINED", "1"),
-            ("AGENT_RUNTIME_GRANTS", &grants),
+            ("AGENT_RUNTIME_GRANTS", "/tmp/agent-runtime-grants.json"),
             ("TMPDIR", "/tmp"),
             ("CLAUDE_CODE_TMPDIR", "/tmp"),
             ("CLAUDE_TMPDIR", "/tmp"),

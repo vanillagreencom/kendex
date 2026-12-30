@@ -122,16 +122,17 @@ Check the answer after a launch that must run confined:
 
 An account seat:
 
-- A confined Claude Code worker shares its own project transcript directory. Orch sets Claude's project-folder variable to a key for the physical checkout, using the variable available from Claude Code 2.1.234. Shell snapshots and memory belong to the lane's view. The host's account renewal pass updates the sign-in file the lane reads.
+- A confined Claude Code worker shares its own project transcript directory and reads its own `.claude.json` for onboarding and worktree trust. Orch sets Claude's project-folder variable to a key for the physical checkout, using the variable available from Claude Code 2.1.234. Shell snapshots and memory belong to the lane's view. The host's account renewal pass updates the sign-in file the lane reads.
 - A confined Copilot CLI worker sees `config.json` read-only and gets a private copy of `settings.json` and a private `logs/` directory. It shares `session-state/<session-id>/` with the host and sees that session's `lane-status/` directory at `$COPILOT_HOME/lane-status`.
 - For Codex, the whole home goes in `writable`. `Harness::home_writes` names the code entries that orch lists in `read_only` with the seat's settings file.
 - For a local confined Pi worker, see [Pi confinement](#pi-confinement) for sign-in and session requirements.
-- A Pi worker also takes the ordinary grants for the account it bills and configured review seats.
+- A Pi worker also takes the ordinary grants for the account it bills.
+- A confined worker can read its own sign-in and one configured sign-in with room per harness on its review list. A review uses that sign-in for its second opinion. If no account qualifies, the worker starts without a review account for that harness.
 
 Inside the boundary:
 
 - `AGENT_RUNTIME_CONFINED` is `1`.
-- `AGENT_RUNTIME_GRANTS` names the grants file.
+- `AGENT_RUNTIME_GRANTS` names the read-only grants file.
 - Read that file before you write outside the working tree: the kernel refuses a write outside the grants.
 - A home path reads as missing if the grants file does not name it. Send the path to your overseer by lane mail and continue the work you can do within the grants.
 

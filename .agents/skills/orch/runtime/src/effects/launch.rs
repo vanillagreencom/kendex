@@ -715,13 +715,14 @@ fn lane_sign_in(
 /// than fixing a fresh id.
 fn prepare_launch(
     operation: &Operation,
-    settings: &Settings,
+    run: &Run,
     r: &LaunchLane,
     lane: &Lane,
     local: &LocalLaunch,
     route: &Route,
     (copilot, setup_only): (Option<&CopilotLaunch>, bool),
 ) -> std::result::Result<LaunchPrep, Unready> {
+    let settings = run.settings;
     let harness = Harness::parse(&r.harness)
         .ok_or_else(|| refused("harness-unknown", &[("harness", &r.harness)]))?;
     let LocalLaunch {
@@ -920,6 +921,7 @@ fn prepare_launch(
             worktree_cli: worktree_cli.as_deref(),
             model: intent.model.as_deref(),
             setup_only,
+            review_fleet: (!setup_only).then_some(run.engine.path),
         },
     )?;
     if let Some(dir) = &pi_session_dir {
@@ -936,6 +938,13 @@ fn prepare_launch(
     let needs_project_version =
         harness == Harness::Claude && intent.env.contains_key(CLAUDE_PROJECT_NAME_VAR);
     let confined = granted.answer == confine::Answer::Confined;
+    if confined && checkout.common != checkout.git_dir {
+        // Git must cross the bind boundary between the main checkout's
+        // installed packages and its common Git directory.
+        intent
+            .env
+            .insert("GIT_DISCOVERY_ACROSS_FILESYSTEM".to_owned(), "1".to_owned());
+    }
     if let Some(selected) = &granted.selected_program {
         if needs_project_version {
             Operation::check_claude_project_version(&selected.program, &selected.version)?;
@@ -1504,7 +1513,7 @@ fn local_launch(
     let prepare = |operation: &Operation, setup_only| {
         prepare_launch(
             operation,
-            run.settings,
+            run,
             r,
             lane,
             local,
@@ -3013,6 +3022,52 @@ pub(super) fn checkout_reads(
         .chain(settings.user_settings_file().iter())
         .map(|path| crate::archive::resolve(path))
         .collect::<Vec<_>>();
+    if main != checkout.root {
+        let installed = main.join(".agents/skills");
+        let cause = "grant-main-skills-outside";
+        if launch_input(&installed)?.is_some_and(|meta| meta.is_dir())
+            && crate::archive::resolve(&installed) == installed
+            && checkout_input(&installed, main, named_extra, &private_targets, cause)?
+        {
+            read_only.push(installed.clone());
+            for entry in std::fs::read_dir(&installed)
+                .map_err(|error| agent_runtime::Error::io("read main skills", &installed, error))?
+            {
+                let entry = entry.map_err(|error| {
+                    agent_runtime::Error::io("read main skill", &installed, error)
+                })?;
+                let path = entry.path();
+                let physical = crate::archive::resolve(&path);
+                if physical != path
+                    && !private_targets
+                        .iter()
+                        .chain([&checkout.common, &main.join("tmp")])
+                        .any(|target| physical.starts_with(target) || target.starts_with(&physical))
+                    && (physical.starts_with(main)
+                        || named_extra(&physical)
+                        || source_cache.is_some_and(|cache| physical.starts_with(cache)))
+                {
+                    read_only.push(path);
+                }
+            }
+        }
+        if let Some(helper) =
+            main_guard_scripts(checkout, main).filter(|dir| !dir.starts_with(&installed))
+        {
+            let package = helper
+                .parent()
+                .expect("helper scripts are in the main checkout");
+            let descriptor = ["SKILL.md", "SKILL.md.disabled"]
+                .into_iter()
+                .map(|name| package.join(name))
+                .find(|path| tracked_main_file(main, path));
+            for path in std::iter::once(helper).chain(descriptor) {
+                if checkout_input(&path, main, |_| false, &private_targets, cause)? {
+                    read_only.push(path);
+                }
+            }
+        }
+    }
     let install = checkout.root.join(crate::settings::ORCH_SETUP);
     if launch_input(&install)?.is_some_and(|meta| meta.is_file()) {
         let orch = install
@@ -3193,6 +3248,46 @@ pub(super) fn checkout_reads(
         }
     }
     Ok(())
+}
+
+/// The directory the existing helper names, where the main checkout
+/// actually tracks its installer. Read assignments as data only.
+fn main_guard_scripts(checkout: &marker::Checkout, main: &Path) -> Option<PathBuf> {
+    let helper = checkout.common.join("hooks/kendex-guards");
+    if !std::fs::symlink_metadata(&helper).ok()?.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(helper).ok()?;
+    let setting = |name: &str| {
+        let literal = text.lines().find_map(|line| line.strip_prefix(name))?;
+        let quoted = literal.strip_prefix('\'')?.strip_suffix('\'')?;
+        if quoted.split("'\\''").any(|part| part.contains('\'')) {
+            return None;
+        }
+        Some(PathBuf::from(quoted.replace("'\\''", "'")))
+    };
+    let named = setting("installed_scripts=")?;
+    let relative = setting("installed_scripts_rel=")?;
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+        || main.join(&relative) != named
+        || named.starts_with(main.join("tmp"))
+        || named.canonicalize().ok()? != named
+        || !std::fs::metadata(&named).ok()?.is_dir()
+    {
+        return None;
+    }
+    tracked_main_file(main, &named.join("install-git-hooks")).then_some(named)
+}
+
+fn tracked_main_file(main: &Path, path: &Path) -> bool {
+    let Some(relative) = path.strip_prefix(main).ok().and_then(Path::to_str) else {
+        return false;
+    };
+    let file = format!("HEAD:{relative}");
+    git_line(main, "main-guard-input", &["cat-file", "-t", &file]).is_ok_and(|kind| kind == "blob")
 }
 
 fn checkout_input(

@@ -21268,7 +21268,7 @@ fn a_lane_on_a_seat_whose_settings_are_a_link_reads_them_and_is_refused_a_write(
         );
     }
 
-    // Review seats, which no trust record writes before the grants.
+    // An unmeasured review home with a bad link cannot refuse the worker.
     let refused_file = world.dir.path().join("operator/refused.toml");
     std::fs::write(&refused_file, "").unwrap();
     std::fs::set_permissions(&refused_file, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -21301,21 +21301,9 @@ fn a_lane_on_a_seat_whose_settings_are_a_link_reads_them_and_is_refused_a_write(
                 .runner
                 .op_fleet(&launch_request(item, world.runner.state_dir())),
         );
-        assert_eq!(report["intent"]["outcome"], "failed", "{item}: {report}");
-        let observation = &report["intent"]["observation"];
-        assert_eq!(
-            observation["cause"], "grant-link-unreadable",
-            "{item}: {report}"
-        );
-        assert_eq!(
-            observation["path"],
-            std::fs::canonicalize(&seat)
-                .unwrap()
-                .join("config.toml")
-                .display()
-                .to_string(),
-            "{item}: the refusal names the link: {report}"
-        );
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{item}: {report}");
+        let seats = report["intent"]["observation"]["seats"].as_array().unwrap();
+        assert!(!seats.contains(&json!(seat)), "{item}: {report}");
     }
     assert!(
         std::fs::symlink_metadata(world.dir.path().join("operator/gone.toml")).is_err(),
@@ -21686,6 +21674,462 @@ fn a_lane_on_a_claude_seat_is_refused_new_settings_and_writes_its_session() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn confined_startup_inputs_are_host_owned_and_cleaned_on_rollback_and_close() {
+    let mut world = Confined::new();
+    let (_outside, outside) = outside_tmp();
+    let home = outside.join("home");
+    std::fs::create_dir(&home).unwrap();
+    world.plant_private_inputs(&home);
+    let worktree = world.runner.state_dir().to_path_buf();
+    let root = worktree.as_path();
+    let item = "KEN-67284";
+    let args = agent_runtime::confine::pi_sign_in_backing(
+        &home.join(".cache/kendex/pi-sign-in"),
+        &orch_runtime::marker::mailbox_path(root, item).join("grants.json"),
+    )
+    .join("grants.json.bwrap-args");
+    let setup = root.join(orch_runtime::settings::ORCH_SETUP);
+    std::fs::create_dir_all(setup.parent().unwrap()).unwrap();
+    write_executable(
+        &root.join("startup-input-probe"),
+        r#"#!/bin/sh
+# The old launch is a placement control only. Never alter its inputs.
+if [ "$AGENT_RUNTIME_GRANTS" != /tmp/agent-runtime-grants.json ]; then
+  echo metadata=mailbox
+  exit 0
+fi
+file=/tmp/agent-runtime-grants.json
+test -s "$file" && echo metadata=readable
+cp "$file" "$PWD/fixture-replacement"
+if (: >> "$file") 2>/dev/null; then echo metadata-write=allowed; else echo metadata-write=refused; fi
+if mv -f "$PWD/fixture-replacement" "$file" 2>/dev/null; then echo metadata-replace=allowed; else echo metadata-replace=refused; fi
+if unlink "$file" 2>/dev/null; then echo metadata-delete=allowed; else echo metadata-delete=refused; fi
+if test -r "$1"; then echo arguments=readable; else echo arguments=hidden; fi
+if (: >> "$1") 2>/dev/null; then echo arguments-write=allowed; else echo arguments-write=refused; fi
+if mv -f "$PWD/fixture-replacement" "$1" 2>/dev/null; then echo arguments-replace=allowed; else echo arguments-replace=refused; fi
+if unlink "$1" 2>/dev/null; then echo arguments-delete=allowed; else echo arguments-delete=refused; fi
+"#,
+    );
+    let command = format!(
+        "./startup-input-probe {}",
+        agent_runtime::launch::shell_quote(args.to_str().unwrap())
+    );
+    write_executable(
+        &setup,
+        format!("#!/bin/sh\n{command} > startup-input-setup\n[ ! -f fail-fixture-setup ]\n"),
+    );
+    world.probe_env("PROBE_RUN", &command);
+    let backing = |report: &Value| {
+        let view = Path::new(report["intent"]["seat_view"].as_str().unwrap());
+        let mailbox = view.with_file_name("grants.json");
+        let protected = agent_runtime::confine::pi_sign_in_backing(
+            &home.join(".cache/kendex/pi-sign-in"),
+            &mailbox,
+        );
+        (mailbox, protected)
+    };
+    let launch = world.launch(&launch_request(item, root));
+    let (mailbox, protected) = backing(&launch);
+    let mailbox_options = mailbox.with_added_extension("bwrap-args");
+    assert!(
+        protected.join("grants.json").is_file()
+            && protected.join("grants.json.bwrap-args").is_file(),
+        "startup inputs are not at {} (mailbox arguments: {})",
+        protected.display(),
+        mailbox_options.is_file(),
+    );
+    assert!(!mailbox.exists());
+    assert!(!mailbox_options.exists());
+    let setup_probe = std::fs::read_to_string(root.join("startup-input-setup")).unwrap();
+    for observed in [setup_probe, world.probe(item, 1)] {
+        for line in [
+            "metadata=readable",
+            "metadata-write=refused",
+            "metadata-replace=refused",
+            "metadata-delete=refused",
+            "arguments=hidden",
+            "arguments-write=refused",
+            "arguments-replace=refused",
+            "arguments-delete=refused",
+        ] {
+            assert!(
+                observed.lines().any(|actual| actual == line),
+                "{line}: {observed}"
+            );
+        }
+    }
+    let pane = launch["lane"]["launch"]["pane"].as_str().unwrap();
+    assert!(
+        tmux(&world.server.socket, &["kill-pane", "-t", pane])
+            .status
+            .success()
+    );
+    let close = effect_report(&world.runner.op_fleet(&terminal_close(item)));
+    assert_eq!(close["intent"]["outcome"], "confirmed", "{close}");
+    assert!(!protected.exists(), "{close}");
+
+    std::fs::write(root.join("fail-fixture-setup"), "").unwrap();
+    let failed = effect_report(&world.runner.op_fleet(&launch_request("KEN-67285", root)));
+    assert_eq!(
+        failed["intent"]["observation"]["cause"], "runtime-unbuilt",
+        "{failed}"
+    );
+    assert!(!backing(&failed).1.exists(), "{failed}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_linked_worktree_runs_the_main_checkouts_armed_guards() {
+    for source_install in [false, true] {
+        let world = Confined::new();
+        let main = world.runner.state_dir();
+        let origin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../commit-guards");
+        let rendered = main.join(".agents/skills");
+        let source = main.join("skills");
+        for target in [&rendered, &source] {
+            std::fs::create_dir_all(target).unwrap();
+            let copied = Command::new("cp")
+                .arg("-a")
+                .arg(&origin)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(copied.status.success(), "{}", stderr(&copied));
+        }
+        std::fs::create_dir(main.join("shared-skill")).unwrap();
+        std::fs::write(main.join("shared-skill/marker"), "linked skill").unwrap();
+        std::os::unix::fs::symlink("../../shared-skill", rendered.join("linked-fixture")).unwrap();
+        std::fs::write(
+            main.join("kendex.settings.toml"),
+            "[env]\nCOMMIT_GUARDS_CHECKS = \"conflict-markers\"\nCOMMIT_GUARDS_PRE_COMMIT_LOCAL = \"tools/check-arming\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(main.join("tools")).unwrap();
+        write_executable(
+            &main.join("tools/check-arming"),
+            "#!/bin/sh\nexec .agents/skills/commit-guards/scripts/install-git-hooks --check\n",
+        );
+        git(
+            main,
+            &[
+                "add",
+                "--",
+                ".agents/skills",
+                "skills",
+                "shared-skill",
+                "kendex.settings.toml",
+                "tools/check-arming",
+            ],
+        );
+        let worktree = world.linked_worktree("guarded-fixture");
+        let installed = if source_install { source } else { rendered };
+        let script = installed.join("commit-guards/scripts/install-git-hooks");
+        for args in [&[][..], &["--check"][..]] {
+            let out = Command::new(&script)
+                .args(args)
+                .arg("--repo")
+                .arg(main)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        let item = "KEN-67286";
+        world.probe_env("PROBE_RUN", &format!(
+            r#"
+printf '%s\n' 'good content' > guarded.txt
+git add guarded.txt
+git -c user.name=Fixture -c user.email=fixture@example.test commit -m 'feat: fixture guarded commit' && echo commit=accepted
+printf '%s\n' '<<<<<<< HEAD' 'one' '=======' 'two' '>>>>>>> conflict' > guarded.txt
+git add guarded.txt
+if git -c user.name=Fixture -c user.email=fixture@example.test commit -m 'feat: fixture refused commit'; then echo guard=missed; else echo guard=refused; fi
+if cat '{main}/.agents/skills/linked-fixture/marker'; then echo link=readable; fi
+if (: >> '{main}/.agents/skills/commit-guards/scripts/install-git-hooks') 2>/dev/null; then echo main-skill=writable; else echo main-skill=read-only; fi
+"#,
+            main = main.display(),
+        ));
+        world.launch(&launch_request(item, &worktree));
+        let probe = world.probe_in(&worktree, item, 1);
+        for expected in [
+            "commit=accepted",
+            "guard=refused",
+            "conflict-markers",
+            "link=readable",
+            "main-skill=read-only",
+        ] {
+            assert!(
+                probe.contains(expected),
+                "source={source_install} {expected}: {probe}"
+            );
+        }
+        assert_eq!(
+            git(&worktree, &["log", "-1", "--format=%s"]),
+            "feat: fixture guarded commit"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn confined_review_accounts_grant_one_configured_sign_in_per_harness() {
+    review_account_views(true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn confined_review_accounts_without_room_leave_only_the_worker_sign_in() {
+    review_account_views(false);
+}
+
+#[cfg(target_os = "linux")]
+fn review_account_views(with_room: bool) {
+    let mut world = Confined::new();
+    let (_outside, outside) = outside_tmp();
+    let usage = outside.join("usage");
+    std::fs::create_dir(&usage).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../agent-runtime/tests/rust/fixtures/usage-curl/curl"),
+        world.runner.tools.as_deref().unwrap().join("curl"),
+    )
+    .unwrap();
+    let roles = [
+        ("claude", ".credentials.json", "projects/other/secret.jsonl"),
+        ("codex", "auth.json", "sessions/other/secret.jsonl"),
+        ("copilot", "config.json", "session-state/other/secret.jsonl"),
+    ];
+    let mut accounts = Vec::new();
+    let mut files = Vec::new();
+    for (harness, login, history) in roles {
+        for index in 0..3 {
+            let name = format!("{harness}-{index}");
+            let seat = outside.join(&name);
+            let token = format!("fixture-{name}");
+            let pct = if with_room && index == 1 { 10 } else { 100 };
+            let reset = "2099-08-01T06:00:00Z";
+            let (credentials, body, endpoint) = match harness {
+                "claude" => (
+                    json!({"claudeAiOauth": {"accessToken": token, "refreshToken": name,
+                        "expiresAt": now_ms() + 3_600_000, "subscriptionType": "max"}}),
+                    json!({"five_hour": {"utilization": pct, "resets_at": reset},
+                        "seven_day": {"utilization": pct, "resets_at": reset}}),
+                    "usage",
+                ),
+                "codex" => (
+                    json!({"tokens": {"access_token": token, "refresh_token": name, "account_id": name}}),
+                    json!({"rate_limit": {
+                        "primary_window": {"used_percent": pct, "reset_at": now_ms() / 1000 + 1800, "limit_window_seconds": 18_000},
+                        "secondary_window": {"used_percent": pct, "reset_at": now_ms() / 1000 + 86_400, "limit_window_seconds": 604_800}
+                    }}),
+                    "usage",
+                ),
+                "copilot" => (
+                    json!({"copilotTokens": token}),
+                    json!({"copilot_plan": "business", "quota_reset_date_utc": "2099-08-01",
+                        "quota_snapshots": {"premium_interactions":
+                            {"unlimited": false, "entitlement": 100, "remaining": 100 - pct}}}),
+                    "copilot",
+                ),
+                _ => unreachable!(),
+            };
+            let sign_in = seat.join(login);
+            let history = seat.join(history);
+            std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+            std::fs::write(&sign_in, credentials.to_string()).unwrap();
+            std::fs::write(&history, format!("fixture-history-{name}")).unwrap();
+            std::fs::write(
+                usage.join(format!("{token}.{endpoint}.json")),
+                body.to_string(),
+            )
+            .unwrap();
+            let review_state = if harness == "claude" {
+                let path = seat.join(".claude.json");
+                std::fs::write(&path, "{}").unwrap();
+                Some(path)
+            } else {
+                None
+            };
+            accounts.push(seat);
+            files.push((harness, index, sign_in, history, review_state));
+        }
+    }
+    world.runner.env.extend([
+        ("USAGE_FIXTURE_DIR".into(), usage.display().to_string()),
+        ("ORCH_LANE_HOST".into(), "local".into()),
+        (
+            "AGENT_RUNTIME_ACCOUNT_DIRS".into(),
+            std::env::join_paths(&accounts)
+                .unwrap()
+                .into_string()
+                .unwrap(),
+        ),
+        (
+            "SECOND_OPINION_MODELS".into(),
+            "claude codex pi-copilot".into(),
+        ),
+    ]);
+    let codex_dir = outside.join("codex-probe");
+    std::fs::create_dir(&codex_dir).unwrap();
+    let codex = codex_dir.join("codex");
+    write_executable(
+        &codex,
+        probe_script(&fixtures().join("stub-codex-first-turn/codex"))
+            .replace("2.1.234", "codex-cli 0.140.0")
+            .as_str(),
+    );
+    world.runner.env.push((
+        "AGENT_RUNTIME_HARNESS_BINARIES".into(),
+        format!(
+            "claude={},codex={}",
+            world.runner.stub.display(),
+            codex.display()
+        ),
+    ));
+    let checkout = world.runner.state_dir();
+    for (actor, item) in [("claude", "KEN-67281"), ("codex", "KEN-67282")] {
+        let mut request = launch_request(item, checkout);
+        let own = outside.join(format!("{actor}-own"));
+        let sign_in = if actor == "codex" {
+            plant_codex_credential(&own);
+            request["harness"] = json!("codex");
+            request["model"] = json!("gpt-5.6-sol");
+            own.join("auth.json")
+        } else {
+            plant_credential(&own);
+            own.join(".credentials.json")
+        };
+        request["account"] = json!(own);
+        let mut probe = "read_file() { printf 'read %s\n' \"$1\"; if cat -- \"$1\"; then printf '\nreadable\n'; fi; }\n".to_owned();
+        let mut checks = vec![(sign_in, true)];
+        for (harness, index, sign_in, history, state) in &files {
+            let picked = *harness != actor && *index == 1 && with_room;
+            checks.push((sign_in.clone(), picked));
+            checks.push((history.clone(), picked && *harness == "codex"));
+            if let Some(state) = state {
+                checks.push((state.clone(), false));
+            }
+        }
+        for (path, _) in &checks {
+            let control = Command::new("cat").arg(path).output().unwrap();
+            assert!(
+                control.status.success(),
+                "outside {}: {}",
+                path.display(),
+                stderr(&control)
+            );
+            use std::fmt::Write as _;
+            writeln!(probe, "read_file '{}'", path.display()).unwrap();
+        }
+        world.probe_env("PROBE_RUN", &probe);
+        world.launch(&request);
+        let observed = world.probe(item, 1);
+        let mut failures = Vec::new();
+        for (path, readable) in checks {
+            let marker = format!("read {}\n", path.display());
+            let section = observed
+                .split_once(&marker)
+                .unwrap_or_else(|| panic!("{marker}: {observed}"))
+                .1;
+            let section = section.split("\nread ").next().unwrap();
+            let expected = if readable {
+                "readable"
+            } else {
+                "No such file or directory"
+            };
+            if !section.contains(expected) {
+                failures.push(format!(
+                    "{}: expected {expected}: {section}",
+                    path.display()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{actor}: {}", failures.join("\n"));
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_named_claude_starts_after_reading_its_onboarding_and_trust() {
+    claude_start_with_onboarding(true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn an_implicit_claude_starts_after_reading_its_onboarding_and_trust() {
+    claude_start_with_onboarding(false);
+}
+
+#[cfg(target_os = "linux")]
+fn claude_start_with_onboarding(named: bool) {
+    let world = Confined::new();
+    let (_outside, outside) = outside_tmp();
+    let home = outside.join("home");
+    let seat = home.join(".claude");
+    plant_credential(&seat);
+    let worktree = world.runner.state_dir();
+    let guard = r#"
+sed -n '/"hasCompletedOnboarding"[[:space:]]*:[[:space:]]*true/p' "$CLAUDE_CONFIG_DIR/.claude.json" | grep -q true || { echo startup=onboarding-missing; exit 1; }
+jq -e --arg cwd "$PWD" '.projects[$cwd].hasTrustDialogAccepted == true' "$CLAUDE_CONFIG_DIR/.claude.json" || { echo startup=trust-missing; exit 1; }
+jq -e '.skipDangerousModePermissionPrompt == true' "$CLAUDE_CONFIG_DIR/settings.json" || { echo startup=bypass-missing; exit 1; }
+if (: >> "$CLAUDE_CONFIG_DIR/.claude.json") 2>/dev/null; then echo startup=state-writable; exit 1; fi
+echo startup=onboarded
+"#;
+    world.probe_env("HOME", home.to_str().unwrap());
+    world.probe_env("PROBE_RUN", guard);
+    let item = "KEN-67283";
+    let mut request = launch_request(item, worktree);
+    let state = if named {
+        request["account"] = json!(seat);
+        let state = seat.join(".claude.json");
+        std::fs::write(&state, r#"{"hasCompletedOnboarding":false}"#).unwrap();
+        state
+    } else {
+        request.as_object_mut().unwrap().remove("account");
+        let state = home.join(".claude.json");
+        std::fs::write(
+            &state,
+            json!({"hasCompletedOnboarding": true,
+            "projects": {worktree.display().to_string(): {"hasTrustDialogAccepted": true}}})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            seat.join("settings.json"),
+            r#"{"skipDangerousModePermissionPrompt":true}"#,
+        )
+        .unwrap();
+        state
+    };
+    let report = effect_report(
+        &world
+            .runner
+            .op_fleet_env(&request, &[("HOME", home.to_str().unwrap())]),
+    );
+    let host_state: Value = serde_json::from_slice(&std::fs::read(state).unwrap()).unwrap();
+    assert_eq!(host_state["hasCompletedOnboarding"], true, "{report}");
+    assert_eq!(
+        host_state["projects"][worktree.to_str().unwrap()]["hasTrustDialogAccepted"],
+        true,
+        "{report}"
+    );
+    if report["intent"]["outcome"] != "confirmed" {
+        let probe = std::fs::read_dir(worktree)
+            .unwrap()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("probe-{item}-"))
+            })
+            .and_then(|entry| std::fs::read_to_string(entry.path()).ok());
+        panic!("{report}; probe: {probe:?}");
+    }
+    let probe = world.probe(item, 1);
+    assert!(probe.contains("startup=onboarded"), "{probe}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn the_implicit_claude_view_reads_the_original_trust_and_credential_paths() {
     let world = Confined::new();
     let (_outside, outside) = outside_tmp();
@@ -21865,6 +22309,10 @@ fn confined_lanes_keep_copilot_review_sessions_outside_their_view() {
             copilot.display().to_string(),
         ),
         ("SECOND_OPINION_MODELS".to_owned(), "pi-copilot".to_owned()),
+        (
+            "AGENT_RUNTIME_COPILOT_POOL".to_owned(),
+            format!("{}=0/100", copilot.display()),
+        ),
     ]);
     world.probe_env(
         "PROBE_RUN",
@@ -22036,9 +22484,18 @@ fn confined_lanes_keep_copilot_review_sessions_outside_their_view() {
             "{report}"
         );
         let view = Path::new(report["intent"]["seat_view"].as_str().unwrap());
+        let command = isolated();
+        let home = command
+            .get_envs()
+            .find_map(|(name, value)| (name == "HOME").then_some(value).flatten())
+            .map(Path::new)
+            .unwrap();
+        let backing = agent_runtime::confine::pi_sign_in_backing(
+            &home.join(".cache/kendex/pi-sign-in"),
+            &view.with_file_name("grants.json"),
+        );
         let grants: agent_runtime::confine::Grants =
-            serde_json::from_slice(&std::fs::read(view.with_file_name("grants.json")).unwrap())
-                .unwrap();
+            serde_json::from_slice(&std::fs::read(backing.join("grants.json")).unwrap()).unwrap();
         let projects = [seat.join("projects"), review.join("projects")];
         let in_projects = |path: &Path| projects.iter().any(|dir| path.starts_with(dir));
         assert!(
