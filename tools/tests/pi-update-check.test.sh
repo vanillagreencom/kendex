@@ -184,9 +184,9 @@ world 1.5.2 1.6.0 1.6.1 none ok
 run_in "$DIR"
 body=$(cat -- "$DIR/created-body")
 # Triage reads these two blocks as the plain-language opening of the filed issue.
-expected_opening='> **Story:** A new version of the coding assistant is available. Check whether the release changes affect the add-ons. Fix any problems the check finds and record the result.
+expected_opening='> **Story:** Pi is a coding assistant, a program that helps a person write code and runs in a terminal, the window for typed commands. We publish add-ons for Pi, small programs that give it more features, such as a task list and web search. Pi now has a newer version than the last one we checked, and people can already install it. A new version can change something that an add-on uses, and a person could then see an error or find that a feature no longer works. We do not know yet whether this version does that. After this check, a person can read which version of Pi we last checked the add-ons with, and each problem we found is fixed or has its own work item.
 
-> **Why this matters:** A compatibility check can catch problems before users encounter them in their work.'
+> **Why this matters:** If nobody does this check, we cannot tell people whether the add-ons work with the new version. If one of them does not, a person finds out in the middle of their work, and the fix starts only after they report it.'
 if ! refusal=$(require_issue_opening "$body" 2>&1); then
   bad 'the issue body passes the opening check' "$refusal"
 elif [[ $body != "$expected_opening"$'\n\n## '* ]]; then
