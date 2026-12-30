@@ -2905,10 +2905,11 @@ lm_duplicate() { # ID
 # the worker's own to-overseer.jsonl, so an overseer hears of a message without
 # reading the mailbox. The label is advisory: no failure of it reaches the
 # message. `label` starts an engine server where none answers, so it is tried
-# only against a socket that exists.
+# only against a socket that exists. A tmux pane can inherit the variables of
+# the terminal that started its server, so a caller in one sets no label.
 LABEL_PROGRAM="" LABEL_GUARD=""
 lm_label_due() {
-  [ "$HOST" -eq 0 ] && [ "$ITEM" != overseer ] && [ -n "${HC_TERMINAL_ID:-}" ] &&
+  [ "$HOST" -eq 0 ] && [ "$ITEM" != overseer ] && [ -z "${TMUX_PANE:-}" ] && [ -n "${HC_TERMINAL_ID:-}" ] &&
     [ -S "${HC_TERMINAL_SOCKET:-}" ] && command -v timeout >/dev/null || return 1
   LABEL_PROGRAM="$(type -P hc || type -P herdr-core)"
 }

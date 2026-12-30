@@ -12,8 +12,6 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"
 # shellcheck source=../../orch/tests/lib/git-env.sh
 source "$REPO_ROOT/skills/orch/tests/lib/git-env.sh"
 unset ORCH_ARCHIVE_ROOT
-# A run inside a worker's engine terminal would label that terminal.
-unset HC_TERMINAL_ID HC_TERMINAL_SOCKET HC_SOCKET
 export MSYS=winsymlinks:nativestrict
 
 LANE_MAIL="$REPO_ROOT/skills/mailbox/scripts/lane-mail"
@@ -2176,7 +2174,7 @@ while IFS= read -r -d : dir; do
 done <<<"$PATH:"
 
 labelled() { # ARGS... - lm in an engine terminal
-  HC_TERMINAL_ID="${LABEL_ID-t7}" HC_TERMINAL_SOCKET="${LABEL_AT-$LABEL_SOCKET}" \
+  HC_TERMINAL_ID="${LABEL_ID-t7}" HC_TERMINAL_SOCKET="${LABEL_AT-$LABEL_SOCKET}" TMUX_PANE="${LABEL_PANE-}" \
     PATH="${LABEL_BIN:-$TMP_ROOT/label-hc}$LABEL_PATH" lm "$@"
 }
 export LABEL_LOG="" LABEL_MODE=ok
@@ -2284,12 +2282,12 @@ print("free")' "$LABEL_LOG/alive" "$LABEL_FILE")" 'held=free' \
 done
 LABEL_BIN=""
 
-while IFS='|' read -r name id at item verb; do
+while IFS='|' read -r name id at item verb pane; do
   label_lane "label-outside-$name"
   args=()
   [ "$verb" = inbox ] || args=(--file "$(label_note 1)")
   [ "$verb:$item" != notice:overseer ] || args+=(--to owner)
-  LABEL_ID="$id" LABEL_AT="$at" labelled "$verb" --item "$item" ${args[@]+"${args[@]}"}
+  LABEL_ID="$id" LABEL_AT="$at" LABEL_PANE="$pane" labelled "$verb" --item "$item" ${args[@]+"${args[@]}"}
   assert_eq "$RC=$(label_calls)" '0=' "$name $verb: no label is tried"
 done <<ROWS
 no-terminal||$LABEL_SOCKET|KEN-1|notice
@@ -2298,6 +2296,7 @@ socket-gone|t7|$TMP_ROOT/gone.sock|KEN-1|notice
 socket-gone-read|t7|$TMP_ROOT/gone.sock|KEN-1|inbox
 overseer|t7|$LABEL_SOCKET|overseer|notice
 overseer-read|t7|$LABEL_SOCKET|overseer|inbox
+tmux-pane|t7|$LABEL_SOCKET|KEN-1|notice|%0
 ROWS
 
 # The first holder's label waits for the second's to pass it. Under the

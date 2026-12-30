@@ -36,11 +36,26 @@ const NEXT = "Continue.";
 /** lane-mail watch's default --interval, the delay a directive to a lane with a live monitor waits at most. */
 const MAIL_INTERVAL_MS = 5_000;
 
+/** A suite that a worker runs in its engine terminal inherits these, and
+ * lane-mail, run here and by the hooks, would label that terminal with a
+ * fixture mailbox's count. */
+const TERMINAL = ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SOCKET"] as const;
+
 let world: string;
+const savedTerminal: Record<string, string | undefined> = {};
 beforeAll(() => {
 	world = realpathSync(mkdtempSync(join(tmpdir(), "pi-hooks-lane-wake-")));
+	for (const name of TERMINAL) {
+		savedTerminal[name] = process.env[name];
+		delete process.env[name];
+	}
 });
-afterAll(() => rmSync(world, { recursive: true, force: true }));
+afterAll(() => {
+	for (const [name, value] of Object.entries(savedTerminal)) {
+		if (value !== undefined) process.env[name] = value;
+	}
+	rmSync(world, { recursive: true, force: true });
+});
 
 /**
  * A launched lane as `lane-marker` records one, with the orch scripts and the
