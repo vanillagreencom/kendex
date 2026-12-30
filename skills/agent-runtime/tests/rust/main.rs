@@ -1553,7 +1553,7 @@ struct PrivateHerdr {
 impl PrivateHerdr {
     fn start() -> Self {
         let core = Self {
-            root: tempfile::tempdir().unwrap(),
+            root: tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap(),
         };
         std::fs::create_dir_all(core.root.path().join("config/herdr-core")).unwrap();
         std::fs::create_dir_all(core.root.path().join(".local/bin")).unwrap();
@@ -2726,6 +2726,8 @@ done
             opening_line,
             1,
         );
+        let inputs = cwd.join(".cache/kendex/pi-sign-in");
+        assert!(std::fs::read_dir(inputs).unwrap().next().is_none());
         let saved = &original["herdr"];
         let address = saved["terminal"]["address"].as_str().unwrap();
         let detail = || core.engine(&["get", "--json", address]);
@@ -3641,6 +3643,8 @@ fn standalone_herdr_reports_an_unreadable_copilot_token_as_a_launch_refusal() {
 #[test]
 #[cfg(unix)]
 fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     if !herdr_available() {
         return;
     }
@@ -3709,6 +3713,13 @@ fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
     assert!(saved["pane"].get("attempt").is_none());
     let attempt = saved["herdr_attempt"].as_str().unwrap().to_owned();
     let receipt = agent_runtime::record::receipt_path(root, &attempt);
+    let input = agent_runtime::confine::pi_sign_in_backing(
+        &root.join(".cache/kendex/pi-sign-in"),
+        &receipt,
+    )
+    .join("herdr-launch");
+    let mode = std::fs::metadata(&input).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     while !receipt.exists() {
         assert!(
@@ -3820,6 +3831,7 @@ fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
     );
     assert_eq!(std::fs::read_to_string(opened).unwrap(), opened_once);
     assert!(!receipt.exists());
+    assert!(!input.exists());
     let published: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
     assert_eq!(published["herdr_attempt"], attempt);

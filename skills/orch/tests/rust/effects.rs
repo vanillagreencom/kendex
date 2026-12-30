@@ -20133,6 +20133,43 @@ fn assert_private_inputs(probe: &str) {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn a_confined_lane_applies_the_users_default_git_attributes_and_ignores() {
+    let mut world = Confined::new();
+    let home = world.dir.path().join("git-home");
+    world.plant_private_inputs(&home);
+    let config = home.join(".config/git");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("attributes"),
+        "annotated.fixture fixture-marker\n",
+    )
+    .unwrap();
+    std::fs::write(config.join("ignore"), "ignored.fixture\n").unwrap();
+    assert!(!home.join(".gitconfig").exists());
+    assert!(!config.join("config").exists());
+
+    let checkout = world.runner.state_dir();
+    std::fs::write(checkout.join("ignored.fixture"), "ignored fixture\n").unwrap();
+    world.probe_env(
+        "PROBE_RUN",
+        "git check-attr fixture-marker -- annotated.fixture\ngit check-ignore -- ignored.fixture",
+    );
+    world.launch(&launch_request("KEN-2048", checkout));
+    let probe = world.probe("KEN-2048", 1);
+    assert!(
+        probe
+            .lines()
+            .any(|line| line == "annotated.fixture: fixture-marker: set"),
+        "{probe}"
+    );
+    assert!(
+        probe.lines().any(|line| line == "ignored.fixture"),
+        "{probe}"
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn a_read_only_vgs_worker_can_check_its_repository_and_named_tool_paths() {
     let mut world = Confined::new();
     let home = world.dir.path().join("vgs-home");

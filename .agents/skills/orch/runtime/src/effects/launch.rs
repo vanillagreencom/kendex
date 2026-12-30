@@ -3140,11 +3140,23 @@ pub(super) fn checkout_reads(
         }
     }
     let mut global = Vec::new();
+    let mut defaults = Vec::new();
     if let Some(home) = &settings.home {
         global.push(Path::new(home).join(".gitconfig"));
     }
     if let Some(config) = config_home {
         global.push(config.join("git/config"));
+        // Git uses these files even when there is no global config.
+        for (key, name) in [
+            ("core.attributesfile", "git/attributes"),
+            ("core.excludesfile", "git/ignore"),
+        ] {
+            let path = config.join(name);
+            let regular = launch_input(&path).map(|meta| meta.is_some_and(|meta| meta.is_file()));
+            if !matches!(regular, Ok(false)) {
+                defaults.push((key, path, regular));
+            }
+        }
     }
     if let Some(path) = std::env::var_os("GIT_CONFIG_GLOBAL") {
         global = vec![checkout.root.join(path)];
@@ -3155,7 +3167,7 @@ pub(super) fn checkout_reads(
             global_files.push(path);
         }
     }
-    if !global_files.is_empty() {
+    if !global_files.is_empty() || !defaults.is_empty() {
         let config = git_line(
             &checkout.root,
             "global-config-origins",
@@ -3179,6 +3191,9 @@ pub(super) fn checkout_reads(
         while let (Some(scope), Some(origin), Some(entry)) =
             (fields.next(), fields.next(), fields.next())
         {
+            let (key, file) = entry.split_once('\n').unwrap_or((entry, ""));
+            // Any scope can replace a default, including with an empty value.
+            defaults.retain(|(default_key, _, _)| *default_key != key);
             if scope != "global" {
                 continue;
             }
@@ -3193,10 +3208,7 @@ pub(super) fn checkout_reads(
                 }
                 readable.push(input);
             }
-            if let Some((key, file)) = entry.split_once('\n')
-                && matches!(key, "core.attributesfile" | "core.excludesfile")
-                && !file.is_empty()
-            {
+            if matches!(key, "core.attributesfile" | "core.excludesfile") && !file.is_empty() {
                 let file = file
                     .strip_prefix("~/")
                     .and_then(|path| {
@@ -3210,6 +3222,11 @@ pub(super) fn checkout_reads(
                     readable.push(file);
                 }
             }
+        }
+    }
+    for (_, path, regular) in defaults {
+        if regular? {
+            readable.push(path);
         }
     }
     let objects = checkout.common.join("objects");

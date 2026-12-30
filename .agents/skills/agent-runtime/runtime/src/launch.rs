@@ -957,7 +957,7 @@ impl TmuxStart<'_> {
     }
 }
 
-fn publish_input(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn publish_input(path: &Path, bytes: &[u8]) -> Result<()> {
     let staged = path.with_added_extension(format!("{}.tmp", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
