@@ -613,7 +613,7 @@ pub(super) fn watch_changes_supported(host: &str) -> Option<bool> {
         host,
         &["capabilities", "--watch-changes-v1"],
         None,
-        WATCH_CHANGES_BOUND,
+        Duration::from_secs(1),
         "mail",
     )
     .ok()?;
@@ -631,9 +631,8 @@ pub(super) fn watch_changes_supported(host: &str) -> Option<bool> {
     Capabilities::parse(line).ok().map(|_| false)
 }
 
-// The owner poll can start an observation one second ahead of Mail. Leave
-// no time for the hint to wait in the short provider pool.
-const WATCH_CHANGES_BOUND: Duration = Duration::from_secs(1);
+/// The report's short-call budget and Mail's prefetch lead.
+pub(super) const WATCH_CHANGES_BOUND: Duration = Duration::from_secs(2);
 
 #[derive(Deserialize)]
 pub(super) struct WatchChanges {

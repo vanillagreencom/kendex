@@ -261,7 +261,7 @@ fn requests(reports: &Mutex<Reports>, tick: &Tick) -> Option<(Instant, Requests)
     let reports = super::lock(reports);
     let due = reports.due.filter(|&due| {
         tick.now.saturating_duration_since(due) <= POLL
-            && due.saturating_duration_since(tick.now) <= POLL
+            && due.saturating_duration_since(tick.now) <= hosted::WATCH_CHANGES_BOUND
     })?;
     let inputs = reports
         .hosts
@@ -2045,6 +2045,7 @@ if verb == "capabilities":
         gate("root")
     print("kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=verb" + ("\twatch-changes=verb" if args else ""))
 elif verb == "watch-changes":
+    time.sleep(float((root / "watch-delay").read_text()))
     print(json.dumps({"since": args[1], "position": args[1], "mail": {"complete": True, "as_of": int((root / "heartbeat").read_text()), "items": []}}))
 elif verb == "read-many":
     with (root / "snapshots").open("a") as log:
@@ -2140,21 +2141,23 @@ elif verb == "read-many":
             identity: host.into(),
             value: json!({"position":"a:0", "fallback":false}).to_string(),
         });
-        for (start, finish, heartbeat, root_hold, expected_reads) in [
-            (0, 2, 0, false, 1),
-            (21, 21, 986, false, 1),
-            (41, 43, 1_007, true, 2),
+        for (start, finish, heartbeat, delay, root_hold, expected_reads) in [
+            (0, 2, 0, "0", false, 1),
+            (21, 21, 986, "1.25", false, 1),
+            (41, 43, 1_007, "0", true, 2),
+            (61, 61, 1_060, "3", false, 3),
         ] {
             if start > 0 {
-                set_time(start - if start == 21 { 2 } else { 1 });
+                // The first eligible turn starts one poll late. Kick at
+                // T−2 from the scheduled recheck in all three cases.
+                set_time(start - if start == 21 { 3 } else { 2 });
                 fs::write(root.join("heartbeat"), heartbeat.to_string()).unwrap();
+                fs::write(root.join("watch-delay"), delay).unwrap();
                 owner(&tick(&clock, &baseline), &hosted::PassReads::default()).unwrap();
                 await_fixture(|| super::super::lock(&reports).ready.contains_key(host));
             }
             set_time(start);
-            if root_hold {
-                set_lanes(true);
-            }
+            set_lanes(root_hold);
             let gate = if root_hold { "root" } else { "snapshot" };
             let hold = root.join(format!("hold-{gate}"));
             let advance = start != finish;
