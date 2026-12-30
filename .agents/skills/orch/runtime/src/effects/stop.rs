@@ -613,7 +613,7 @@ fn done_close(
         return Ok(operation.refuse("lane-moved", json!({"item": item})));
     }
     operation.seed_close_reads(reads);
-    match operation.sandbox(lane) {
+    match operation.observe_sandbox(lane) {
         Ok(None) => return settle_absent(operation, lane),
         Ok(Some(_)) => {}
         Err(_) => return Ok(operation.hold(json!({}))),
@@ -672,7 +672,7 @@ fn done_close(
     };
     operation.close_step_answered(CloseStep::Ownership);
     if matches!(asked, FailedLaunchClose::Ordinary(_)) {
-        match operation.sandbox(lane) {
+        match operation.observe_sandbox(lane) {
             Ok(None) => return settle_absent(operation, lane),
             Ok(Some(sandbox)) if sandbox.state == "stopped" => {
                 operation.close_step_answered(CloseStep::Stop)

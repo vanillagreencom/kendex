@@ -3290,6 +3290,77 @@ interrupted_hosted_close_cases!(
 );
 
 #[test]
+fn a_recovered_hosted_ask_allows_keeping_a_sandbox_held_for_preservation() {
+    let mut fleet = Fleet::verb_pane("❯ do the thing\n● Done.\n\n❯\u{a0}\n  ? for shortcuts\n");
+    fleet.answer(
+        "CAPABILITIES",
+        &format!("{VERB_PANE_LINE}\tpreserve-branch=verb"),
+    );
+    fleet.answer("STOP_ENDS", "1");
+    let mut lane = hosted_lane("KEN-1");
+    lane["viewer"] = json!(true);
+    fleet.write_lanes(vec![lane]);
+    fleet.plant_tracker("KEN-1", "completed");
+    plant(fleet.state_dir(), "items/KEN-1/workflow-state-KEN-1.json");
+    let full = json!({"op": "close-lane", "item": "KEN-1"});
+
+    fleet.answer("STOP_STATUS", "1");
+    let first = fleet.close(full.clone());
+    assert_eq!(first["result"]["word"], "unconfirmed", "{first}");
+    assert_eq!(
+        first["result"]["observation"]["host_stop"], "stop-failed",
+        "{first}"
+    );
+    assert!(
+        !fleet
+            .provider_calls()
+            .iter()
+            .any(|call| call.starts_with("close "))
+    );
+
+    fleet.answer("LIST_STATUS", "1");
+    let readable = fleet.env.len();
+    for (name, value) in MAIL_UNREACHABLE {
+        fleet.answer(name, value);
+    }
+    let unread = fleet.close(full.clone());
+    assert_eq!(unread["result"]["word"], "unconfirmed", "{unread}");
+    let ask = &unread["result"]["observation"]["close_failures"]["ask"];
+    assert_eq!(ask["cause"], "ask-check-failed", "{unread}");
+    assert!(
+        ask["detail"].as_str().unwrap().contains("list=list exit=1"),
+        "{unread}"
+    );
+
+    // The mailbox recovers while the provider's list remains unreadable.
+    fleet.env.truncate(readable);
+    fleet.answer("STOP_STATUS", "0");
+    fleet.answer("CLOSE_STATUS", "75");
+    fleet.answer(
+        "CLOSE_ERROR",
+        "close-preserve-failed item=KEN-1 cause=push-refused fix=retry-push",
+    );
+    let held = fleet.close(full);
+    assert_eq!(held["result"]["word"], "unconfirmed", "{held}");
+    let observation = &held["result"]["observation"];
+    assert_eq!(observation["host_close"], "refused", "{held}");
+    assert!(observation["close_failures"].get("ask").is_none(), "{held}");
+    assert!(
+        fleet
+            .provider_calls()
+            .iter()
+            .any(|call| call.contains("--preserve-branch"))
+    );
+
+    let kept = fleet.close(json!({"op": "close-lane", "item": "KEN-1", "mode": "keep-sandbox"}));
+    assert_eq!(
+        kept["result"]["word"], "stopped",
+        "{kept}\nPrevious close: {held}"
+    );
+    assert_eq!(fleet.lane("KEN-1")["sandbox"], "standing", "{kept}");
+}
+
+#[test]
 fn a_fresh_launch_ignores_the_power_of_stopped_workers_kept_sandboxes() {
     for (power, list_status) in [("started", "0"), ("stopped", "0"), ("started", "1")] {
         let mut fleet = Fleet::hosted(1);
