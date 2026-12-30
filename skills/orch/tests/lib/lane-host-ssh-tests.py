@@ -479,6 +479,8 @@ exit 2
                 assignment.process = root / "test-1.g1.process"
                 assignment.checkout = root / "test-1.g1.checkout"
                 assignment.seat_view = root / "test-1.g1.seat"
+                assignment.seat_stage = root / "test-1.g1.seat-stage"
+                assignment.settings_view = root / "test-1.g1.settings"
                 assignment.process_result = mock.Mock(return_value={"stop": {"outcome": "already-gone"}})
                 assignment.write_phase(phase)
                 assignment.process.write_text("{}")
@@ -522,6 +524,8 @@ exit 2
                 assignment.registration = "test-1.g1"
                 assignment.process = root / "test-1.g1.process"
                 assignment.seat_view = root / "test-1.g1.seat"
+                assignment.seat_stage = root / "test-1.g1.seat-stage"
+                assignment.settings_view = root / "test-1.g1.settings"
                 assignment.seat_view.mkdir()
                 old_record = "previous group record"
                 assignment.process.write_text(old_record)
@@ -553,23 +557,24 @@ exit 2
                     check_locked()
                     return group
 
-                def stage(_source, _target):
+                def stage(_source, target):
                     check_locked()
                     if stage_fails:
                         raise Staging
+                    (target / "sign-in").touch()
 
                 assignment.process_result = mock.Mock(side_effect=read_group)
                 assignment.copy_sign_in = mock.Mock(side_effect=stage)
                 if refusal is not None:
                     with self.assertRaises(self.entry["Refusal"]) as error:
-                        assignment.seat_mount()
+                        assignment.seat_mounts()
                     self.assertEqual(error.exception.reply(), refusal)
                     assignment.copy_sign_in.assert_not_called()
                 elif stage_fails:
                     with self.assertRaises(Staging):
-                        assignment.seat_mount()
+                        assignment.seat_mounts()
                 else:
-                    assignment.seat_mount()
+                    assignment.seat_mounts()
                 assignment.process_result.assert_called_once_with("group")
                 self.assertEqual(json.loads(registration.read_text())["process"], str(assignment.process))
                 if refusal is not None or stage_fails:
@@ -594,7 +599,7 @@ exit 2
         launcher.binding = {"worker_uid": 11, "worker_gid": 12}
         call_error = OSError(errno.EPERM, "sensitive details")
         for failed, expected in [
-            ("setns", "worker-setns"), ("setgroups", "worker-setgroups"),
+            ("setns", "worker-setns"), ("port", "worker-port"), ("setgroups", "worker-setgroups"),
             ("setresgid", "worker-setresgid"), ("setresuid", "worker-setresuid"),
             ("prctl", "worker-parent-death"),
         ]:
@@ -608,6 +613,7 @@ exit 2
                        for name in ("setgroups", "setresgid", "setresuid")},
                     write=mock.Mock(), _exit=mock.Mock(side_effect=SystemExit(1)),
                 )
+                launcher.open_worker_port = mock.Mock(side_effect=call_error if failed == "port" else None)
                 with mock.patch.dict(launcher.start_worker.__globals__, os=child_os,
                                      close_other_fds=mock.Mock(), kernel_call=kernel_call):
                     with self.assertRaises(SystemExit):
@@ -6274,7 +6280,8 @@ def worker_fleet_fixture(runtime):
     git_core = Path(subprocess.check_output([native_git, "--exec-path"], text=True).strip())
     http = (git_core / "git-remote-http").resolve()
     interpreter = Path("/bin/bash").resolve()
-    auxiliary = tuple(Path(shutil.which(name)) for name in ("env", "dirname", "readlink", "mv", "ln"))
+    auxiliary = tuple(Path(shutil.which(name)) for name in (
+        "env", "dirname", "readlink", "mv", "ln", "unlink", "chmod", "mkdir", "unshare"))
     image = SshHostTests.worker_image(SimpleNamespace(root=fixture, env={"REAL_GIT": str(native_git)}),
                                      extra=(native_gh, http, interpreter, *auxiliary, runtime))
     # The in-image gate is the installed runtime, entered by its canonical path.
@@ -6356,11 +6363,11 @@ def worker_fleet_fixture(runtime):
         return [*command("exec", item, **kwargs), "--bwrap", refusing, "--image", image,
                 "--", "/bin/bash", "-ec", workload]
 
-    def route_words(item, workload, *, seat=None):
+    def route_words(item, workload, *, seat=None, wrapper=None):
         # The root launcher's route with Fleet's supervisor left out. The
         # forge's namespace is the network the workload joins.
         return [sys.executable, "-B", Path(__file__).resolve(), "--worker-fleet-route", entry,
-                *options("exec", item, True, directory, seat), "--bwrap", bwrap, "--image", image,
+                *options("exec", item, True, directory, seat), "--bwrap", wrapper or bwrap, "--image", image,
                 "--worker-network", route_proof, "--", "/bin/bash", "-ec", workload]
 
     def refusal(result):
@@ -6420,11 +6427,71 @@ printf planted > "${variable}/settings.json"
         assert (seat[1] / native_seats[seat[0]][1]).read_text() == expected
         assert not (seat[1] / "settings.json").exists()
 
+    def network_port():
+        import socket
+
+        # The caller's namespace is the launcher's computer here. UID 0 owns
+        # the job's network, so UID 1 has no right over it but the setting's.
+        namespace = runpy.run_path(entry, run_name="lane-host-worker-fixture")["operate"].__globals__
+        launcher = namespace["WorkerNetwork"].__new__(namespace["WorkerNetwork"])
+        launcher.binding = {"worker_uid": 1, "worker_gid": 1, "transport_uid": 0, "transport_gid": 0}
+        computer = namespace["object_identity"](os.stat("/proc/self/ns/net"))
+        launcher.probe, launcher.gate = False, None
+        state = fixture / "network"
+        state.mkdir()
+        job = state / "net"
+        launcher.make_namespaces([state / "user", job])
+        setting = Path("/proc/sys/net/ipv4/ip_unprivileged_port_start")
+        own = setting.read_text()
+        assert own.strip() != "53", own
+        kernel_call = namespace["kernel_call"]
+
+        def open_port(args, _command, _boundary):
+            for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+                with socket.socket(socket.AF_INET, kind) as listener:
+                    listener.bind(("", 53))
+            os.write(args.network_grant["proof_fd"], json.dumps({"opened": os.getresuid()}).encode() + b"\n")
+            os._exit(0)
+
+        def stay(name, *words):
+            return None if name == "setns" else kernel_call(name, *words)
+
+        # case, the computer's network, the job's, how the start joins it, the
+        # setting's file, the refusal
+        for case, launcher.host_net, network, join, path, refused in (
+            ("the computer's own network", computer, "/proc/self/ns/net", kernel_call, setting,
+             "worker-port-network"),
+            ("a network the start did not join", None, job, stay, setting, "worker-port-network"),
+            ("a failed write", computer, job, kernel_call, fixture, f"worker-port-errno-{errno.EISDIR}"),
+            ("another value reads back", computer, job, kernel_call, Path(os.devnull), "worker-port-readback"),
+            ("opened", computer, job, kernel_call, setting, None),
+        ):
+            reader, writer = os.pipe()
+            descriptors = {"net_fd": os.open(network, os.O_RDONLY), "proof_fd": writer}
+            parent = os.getpid()
+            with mock.patch.dict(launcher.start_worker.__globals__, operate=open_port, kernel_call=join,
+                                 WORKER_PORT_SETTING=path):
+                child = os.fork()
+                if child == 0:
+                    launcher.start_worker(SimpleNamespace(), ["job"], descriptors, {}, parent, 0)
+            for fd in descriptors.values():
+                os.close(fd)
+            try:
+                observed = namespace["worker_view_frame"](reader)
+            except namespace["Refusal"] as error:
+                observed = error.reply()
+            os.close(reader)
+            os.waitpid(child, 0)
+            expected = {"opened": [1, 1, 1]} if refused is None else {
+                "key": "worker-network-unavailable", "cause": refused}
+            after = setting.read_text()
+            assert (observed, after) == (expected, own), (case, observed, after)
+
     def claude_seats():
         filename = native_seats["claude"][1]
         host_pid_namespace = os.readlink("/proc/self/ns/pid")
         observed = {}
-        for item, sibling in (("claude-one", "claude-two"), ("claude-two", "claude-one")):
+        for item in ("claude-one", "claude-two"):
             access = {"accessToken": f"fixture-{item}", "expiresAt": 2_000_000_000_000,
                       "scopes": ["user:inference"], "subscriptionType": "max", "rateLimitTier": "tier"}
             source = {"claudeAiOauth": {**access, "refreshToken": "fixture-refresh",
@@ -6435,17 +6502,53 @@ printf planted > "${variable}/settings.json"
             original = enrolled.read_bytes()
             call("create", item, seat=seat)
             staged = pool / f"{item}.first.seat" / filename
+            # Each act first succeeds on another file or folder of the job's
+            # own, so its refusal belongs to the sign-in file's mount. Mounting,
+            # remounting and unmounting need CAP_SYS_ADMIN, which both unshare
+            # acts ask the kernel for: util-linux umount and mount refuse a
+            # non-root caller themselves.
             result = invoke(route_words(item, f"""
 test "$CLAUDE_CONFIG_DIR" = /run/kendex-seat
-test -f "$CLAUDE_CONFIG_DIR/{filename}"
 test ! -e {shlex.quote(str(enrolled))}
-test ! -e {shlex.quote(str(pool / f"{sibling}.first.seat"))}
-if (: >> "$CLAUDE_CONFIG_DIR/{filename}") 2>/dev/null; then exit 41; fi
-if (: > "$CLAUDE_CONFIG_DIR/another") 2>/dev/null; then exit 42; fi
+test ! -e {shlex.quote(str(pool))}
+sign_in="$CLAUDE_CONFIG_DIR/{filename}"
+other="$CLAUDE_CONFIG_DIR/another"
+before=$(<"$sign_in")
+append() {{ printf x >> "$1"; }}
+empty() {{ printf '' > "$1"; }}
+open() {{ chmod 600 "$1"; }}
+drop() {{ unlink "$1"; }}
+move() {{ mv "$1" "$1-moved"; }}
+replace() {{ printf x > "$CLAUDE_CONFIG_DIR/next"; mv -f "$CLAUDE_CONFIG_DIR/next" "$1"; }}
+link() {{ ln "$1" "$1-linked"; }}
+link_out() {{ ln "$1" "/workspace/${{1##*/}}-linked"; }}
+refused() {{
+    local code=0
+    "$@" 2>/dev/null || code=$?
+    if test "$code" = 0 || test "$code" -ge 126; then printf '%s\n' "$* ended $code" >&2; exit 41; fi
+}}
+for act in append empty open drop move replace link; do
+    printf x > "$other"
+    "$act" "$other"
+    refused "$act" "$sign_in"
+done
+printf x > /workspace/own
+link_out /workspace/own
+refused link_out "$sign_in"
+mkdir /run/plain
+mv /run/plain /run/moved
+refused mv "$CLAUDE_CONFIG_DIR" /run/seat-moved
+refused unshare --mount readlink /proc/self/ns/mnt
+refused unshare --user --map-root-user --mount readlink /proc/self/ns/mnt
+test "$(<"$sign_in")" = "$before"
+refused append "$sign_in"
 readlink /proc/self/ns/pid
 """, seat=seat))
             observed[item] = (seat, enrolled, original, staged, access, result)
 
+        # The same unshare gives the same UID its own namespaces outside the box.
+        unboxed = invoke([*worker, image / "bin/unshare", "--user", "--map-root-user", "--mount", "/bin/true"])
+        assert unboxed.returncode == 0, unboxed
         assert not os.path.samefile(observed["claude-one"][3], observed["claude-two"][3])
         failures = {}
         for item, (seat, enrolled, original, staged, access, result) in observed.items():
@@ -6462,56 +6565,152 @@ readlink /proc/self/ns/pid
             failures[item] = [
                 name for name, passed in (
                     ("access-only", projected == {"claudeAiOauth": access}),
-                    ("read-only", result.returncode == 0 and mode == 0o400),
+                    (f"sign-in-kept {result.stderr}", result.returncode == 0 and mode == 0o400),
                     ("private-pid", result.stdout.strip().startswith("pid:[")
                      and result.stdout.strip() != host_pid_namespace),
                     ("no-write-back", enrolled.read_bytes() == original),
                     ("closed", closed["state"] == "closed" and closed.get("seat") == {
-                        "returned": False, "cause": "write-back-disabled"} and not staged.parent.exists()),
+                        "returned": False, "cause": "write-back-disabled"} and not any(pool.glob(f"{item}.*"))),
                 ) if not passed
             ]
         assert not any(failures.values()), failures
 
-        legacy = "claude-legacy"
-        seat = enroll("claude", legacy)
-        enrolled = seat[1] / filename
-        original = enrolled.read_bytes()
-        call("create", legacy, seat=seat)
-        # The old provider recorded this digest before publishing its full copy.
-        staged = pool / f"{legacy}.first.seat"
-        staged.mkdir(mode=0o700)
-        os.chown(staged, 1, 1)
-        shutil.copy2(enrolled, staged / filename)
-        os.chown(staged / filename, 1, 1)
-        record_path = pool / f"{legacy}.json"
-        record = json.loads(record_path.read_bytes())
-        record["seat"]["sign_in"] = {"name": filename, "sha256": hashlib.sha256(original).hexdigest()}
-        record_path.write_text(json.dumps(record))
-        assert refusal(invoke(route_words(legacy, "exit 0", seat=seat))) == \
-            ["worker-seat-untrusted", "cause=seat-view-legacy"]
-        assert call("close", legacy, seat=seat)["seat"] == {"returned": False, "cause": "write-back-disabled"}
-        assert enrolled.read_bytes() == original and not staged.exists()
+        # An assignment from before the settings folder holds a staged folder
+        # alone. The oldest provider also recorded its full copy's digest.
+        for item, recorded in (("claude-legacy", True), ("claude-before", False)):
+            seat = enroll("claude", item)
+            enrolled = seat[1] / filename
+            original = enrolled.read_bytes()
+            call("create", item, seat=seat)
+            staged = pool / f"{item}.first.seat"
+            staged.mkdir(mode=0o700)
+            os.chown(staged, 1, 1)
+            shutil.copy2(enrolled, staged / filename)
+            os.chown(staged / filename, 1, 1)
+            if recorded:
+                record_path = pool / f"{item}.json"
+                record = json.loads(record_path.read_bytes())
+                record["seat"]["sign_in"] = {"name": filename, "sha256": hashlib.sha256(original).hexdigest()}
+                record_path.write_text(json.dumps(record))
+                assert refusal(invoke(route_words(item, "exit 0", seat=seat))) == \
+                    ["worker-seat-untrusted", "cause=seat-view-legacy"]
+            closed = call("close", item, seat=seat)
+            assert (closed["state"], closed["seat"]) == (
+                "closed", {"returned": False, "cause": "write-back-disabled"}), (item, closed)
+            assert enrolled.read_bytes() == original and not any(pool.glob(f"{item}.*")), item
 
-        # A renewal may rotate the enrolled token once a launch's group is
-        # gone; the read-only view cannot refresh, so a relaunch needs the new one.
         relaunched = "claude-relaunched"
-        seat = enroll("claude", relaunched, {"claudeAiOauth": {
-            "accessToken": "fixture-first", "expiresAt": 2_000_000_000_000, "refreshToken": "fixture-refresh"}})
+        seat = enroll("claude", relaunched)
         enrolled = seat[1] / filename
-        call("create", relaunched, seat=seat)
-        for token in ("fixture-first", "fixture-renewed"):
+        staged = pool / f"{relaunched}.first.seat"
+        settings = pool / f"{relaunched}.first.settings"
+        point = settings / filename
+
+        def renew(token, expires=2_000_000_000_000):
             renewed = enrolled.with_name("renewed")
             renewed.write_text(json.dumps({"claudeAiOauth": {
-                "accessToken": token, "expiresAt": 2_000_000_000_000, "refreshToken": "fixture-refresh"}}))
+                "accessToken": token, "expiresAt": expires, "refreshToken": "fixture-refresh"}}))
             os.chown(renewed, 1, 1)
             renewed.chmod(0o600)
             renewed.replace(enrolled)
+
+        def staged_token():
+            assert os.listdir(staged) == [filename] and not staged.with_name(f"{staged.name}-stage").exists()
+            return json.loads((staged / filename).read_bytes())["claudeAiOauth"]["accessToken"]
+
+        settings.mkdir()
+        call("create", relaunched, seat=seat, refused="assignment-path-occupied")
+        settings.rmdir()
+        call("create", relaunched, seat=seat)
+        unrelated = pool / "unrelated"
+        unrelated.write_text("unrelated")
+        os.chown(unrelated, 1, 1)
+
+        def plant_stage():
+            # What a killed start leaves: its stage with an unfinished copy.
+            stage = staged.with_name(f"{staged.name}-stage")
+            stage.mkdir(mode=0o700)
+            os.chown(stage, 1, 1)
+            (stage / ".sign-in.1.tmp").touch()
+
+        def plant_link():
+            point.unlink()
+            point.symlink_to(unrelated)
+
+        def plant_file():
+            point.unlink()
+            point.write_text("planted")
+            os.chown(point, 1, 1)
+
+        # Each start reads what the earlier ones wrote and the newly staged
+        # token, whatever stands where the sign-in file binds.
+        earlier = ""
+        for token, plant in (("fixture-first", None), ("fixture-leftover", plant_stage),
+                             ("fixture-link", plant_link), ("fixture-file", plant_file)):
+            renew(token)
+            if plant is not None:
+                plant()
             launched = invoke(route_words(relaunched, f"""
+conversation="$CLAUDE_CONFIG_DIR/projects/conversation.jsonl"
+mkdir -p "$CLAUDE_CONFIG_DIR/projects"
+earlier=
+if test -f "$conversation"; then earlier=$(<"$conversation"); fi
+test "$earlier" = {shlex.quote(earlier)} || {{ printf '%s\n' "read $earlier" >&2; exit 44; }}
+printf '%s,' {token} >> "$conversation"
 sign_in=$(<"$CLAUDE_CONFIG_DIR/{filename}")
 case "$sign_in" in *'"{token}"'*) ;; *) exit 45 ;; esac
+ln -sfn {shlex.quote(str(unrelated))} "$CLAUDE_CONFIG_DIR/elsewhere"
 """, seat=seat))
             assert launched.returncode == 0, (token, launched)
+            earlier += token + ","
+            assert staged_token() == token
+            assert not point.is_symlink() and point.read_bytes() == b"", token
+            assert unrelated.read_text() == "unrelated", token
+
+        # The in-view check pins the sign-in file too, not only the folder.
+        swapping = fixture / "swapping-bwrap"
+        swapping.write_text(f"""#!/bin/sh
+printf swapped > {shlex.quote(str(staged / "next"))}
+mv -f {shlex.quote(str(staged / "next"))} {shlex.quote(str(staged / filename))}
+exec {shlex.quote(str(bwrap))} "$@"
+""")
+        swapping.chmod(0o755)
+        swapped = invoke(route_words(relaunched, "exit 0", seat=seat, wrapper=swapping))
+        assert refusal(swapped) == ["worker-network-unavailable", "cause=view-identity"], swapped
+
+        # A folder at the sign-in file's name, then a link in place of the
+        # settings folder.
+        point.unlink()
+        point.mkdir()
+        refused = refusal(invoke(route_words(relaunched, "exit 0", seat=seat)))
+        assert refused == ["worker-seat-untrusted", "cause=seat-view"], refused
+        point.rmdir()
+        kept = settings.with_name("kept-settings")
+        settings.rename(kept)
+        settings.symlink_to(kept)
+        refused = refusal(invoke(route_words(relaunched, "exit 0", seat=seat)))
+        assert refused == ["worker-seat-untrusted", "cause=seat-view"], refused
+        settings.unlink()
+        kept.rename(settings)
+
+        # A refused staging keeps the folder the last start staged.
+        renew("fixture-ended", 1_000)
+        refused = refusal(invoke(route_words(relaunched, "exit 0", seat=seat)))
+        assert refused == ["worker-seat-untrusted", "cause=sign-in-expired"], refused
+        assert staged_token() == "fixture-file"
+
+        # A start killed while it replaced the staged folder leaves its stage
+        # and the settings folder, where the job removed its own permissions.
+        original, names = enrolled.read_bytes(), sorted(os.listdir(seat[1]))
+        shutil.rmtree(staged)
+        plant_stage()
+        (settings / "projects").chmod(0)
         assert call("close", relaunched, seat=seat)["state"] == "closed"
+        assert not any(pool.glob(f"{relaunched}.*")) and unrelated.read_text() == "unrelated"
+        assert (enrolled.read_bytes(), sorted(os.listdir(seat[1]))) == (original, names)
+
+    # Every route start joins this namespace, so its own setting reads first.
+    network_port()
 
     # Each probe of the export path names its own cause.
     linked = fixture / "linked-export"
@@ -6670,7 +6869,7 @@ done
             ["worker-seat-untrusted", f"cause={cause}"]
         if not credential.is_symlink():
             credential.symlink_to(parent_seat[1] / "auth.json")
-    call("close", "unsigned", seat=unsigned)
+    assert "seat" not in call("close", "unsigned", seat=unsigned)
     assert credential.is_symlink()
 
     call("create", "seat-replacement", seat=parent_seat)
@@ -6758,6 +6957,9 @@ def worker_fleet_route(entry, words):
                             "launcher": "fixture", "worker_uid": 1, "worker_gid": 1,
                             "transport_uid": 2, "transport_gid": 2}
             self.proof_path = args.worker_network
+            # The caller's namespace stands for the job's network, and
+            # network_port proves the comparison with the computer's own.
+            self.host_net = None
             self.entered = args.root / f"{args.item.lower()}.{args.assignment.lower()}.checkout/entered"
 
         def run(self, args, command):

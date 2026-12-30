@@ -192,6 +192,9 @@ NETWORK_TIMEOUT = 30
 NETWORK_RELEASE = b"worker-network-release-v1\n"
 FLEET_VERDICTS = ("systemd_independent", "forbidden_paths", "encrypted_dns", "github_tls", "model_tls")
 VIEW_VERDICTS = ("mounts", "sockets", "descriptors", "environment")
+# The worker's own lookup program answers on port 53.
+WORKER_PORT = "53"
+WORKER_PORT_SETTING = Path("/proc/sys/net/ipv4/ip_unprivileged_port_start")
 NET_NS = 0x40000000
 USER_NS = 0x10000000
 
@@ -722,12 +725,24 @@ class WorkerNetwork:
         elif not fleet_qualification(network_json(self.qualification_path), ready["policy"], self.binding["image"]):
             raise network_refusal("fleet-qualification")
 
+    def open_worker_port(self, net_fd):
+        # The kernel applies this setting to the writing process's own
+        # network, so prove that it is the job's before the write.
+        joined = object_identity(os.stat("/proc/self/ns/net"))
+        if joined != object_identity(os.fstat(net_fd)) or joined == self.host_net:
+            raise network_refusal("worker-port-network")
+        WORKER_PORT_SETTING.write_text(WORKER_PORT)
+        if WORKER_PORT_SETTING.read_text().strip() != WORKER_PORT:
+            raise network_refusal("worker-port-readback")
+
     def start_worker(self, args, command, descriptors, proof_object, parent_pid, deadline_ns):
         operation = "worker-descriptors"
         try:
             close_other_fds(set(descriptors.values()))
             operation = "worker-setns"
             kernel_call("setns", descriptors["net_fd"], NET_NS)
+            operation = "worker-port"
+            self.open_worker_port(descriptors["net_fd"])
             uid, gid = self.binding["worker_uid"], self.binding["worker_gid"]
             operation = "worker-setgroups"
             os.setgroups([])
@@ -1246,8 +1261,14 @@ class Assignment:
         stem = f"{self.item}.{self.generation}"
         self.checkout = self.root / f"{stem}.checkout"
         self.process = self.root / f"{stem}.process"
-        # The assignment's own native config directory, never another's.
+        # The assignment's own native config directory, never another's. For
+        # Claude it holds only the staged sign-in file, and no view binds it.
         self.seat_view = self.root / f"{stem}.seat"
+        # Where a start stages before it replaces seat_view.
+        self.seat_stage = self.root / f"{stem}.seat-stage"
+        # The Claude settings folder every start of this assignment writes.
+        # The launcher reads and copies nothing from it.
+        self.settings_view = self.root / f"{stem}.settings"
         # Its name in the Claude account's fenced folder.
         self.registration = stem
         self.binding = {"version": 1, "uid": self.uid, "repo": self.repo,
@@ -1405,66 +1426,105 @@ class Assignment:
         if answer.returncode or reply.get("ok") is not True:
             raise runtime_refusal(reply, failure)
 
-    def seat_mount(self):
+    def seat_folder(self, path):
+        entry = metadata(path)
+        if entry is not None and (not stat.S_ISDIR(entry.st_mode) or entry.st_uid != self.uid):
+            raise Refusal("worker-seat-untrusted", "seat-view")
+        return entry
+
+    def seat_mounts(self):
+        """The seat's mounts, in the order the runtime binds them."""
         if self.seat.access_only and self.seat.sign_in is not None:
             # Older assignments may already hold a full sign-in. Close must
             # discard that view before another launch can use the seat.
             raise Refusal("worker-seat-untrusted", "seat-view-legacy")
-        if self.seat.access_only or metadata(self.seat_view) is None:
-            self.seat.check()
+        if not self.seat.access_only:
+            if self.seat_folder(self.seat_view) is None:
+                self.seat.check()
+                self.stage_seat()
+            entry = self.seat_folder(self.seat_view)
+            return [view_mount(self.seat_view, VIEW_SEAT, (entry.st_dev, entry.st_ino), writable=True)]
+        self.seat.check()
         # Every Claude launch is an admission and stages the enrolled file's
         # current token: a renewal may have rotated it after an earlier
         # launch of this assignment ended.
-        admitted = (self.seat.admission(self.registration, self.process) if self.seat.access_only
-                    else contextlib.nullcontext())
-        with admitted:
-            previous_group = self.seat.access_only and metadata(self.process) is not None
+        with self.seat.admission(self.registration, self.process):
+            previous_group = metadata(self.process) is not None
             if previous_group:
                 result = self.process_result("group")
                 if result.get("reading") == "live":
                     raise Refusal("group-live")
                 if result.get("reading") != "gone":
                     raise Refusal("group-unread", result.get("cause"))
-            if metadata(self.seat_view) is None:
-                self.stage_seat()
-            elif self.seat.access_only:
-                self.copy_sign_in(self.seat.path, self.seat_view)
-            entry = metadata(self.seat_view)
-            if entry is None or not stat.S_ISDIR(entry.st_mode) or entry.st_uid != self.uid:
-                raise Refusal("worker-seat-untrusted", "seat-view")
+            made = self.seat_folder(self.settings_view) is not None
+            name = self.stage_seat()
+            if not made:
+                self.settings_view.mkdir(mode=0o700)
+            self.clear_mount_point(name)
             if previous_group:
                 # Until agent-runtime records the next group, renewal must
                 # see a pending launch instead of the previous group's stop.
                 self.process.unlink()
                 os.fsync(self.root_fd)
-        return view_mount(self.seat_view, VIEW_SEAT, (entry.st_dev, entry.st_ino),
-                          writable=not self.seat.access_only)
+        # The file covers its name in the writable folder, so it binds second.
+        settings, sign_in = self.settings_view.lstat(), (self.seat_view / name).lstat()
+        return [view_mount(self.settings_view, VIEW_SEAT, (settings.st_dev, settings.st_ino), writable=True),
+                view_mount(self.seat_view / name, VIEW_SEAT / name, (sign_in.st_dev, sign_in.st_ino),
+                           writable=False)]
+
+    def clear_mount_point(self, name):
+        # Bubblewrap makes an empty file where the sign-in file binds, and it
+        # outlives the start. Remove what stands there without following it,
+        # so a link never chooses where the next start binds. The removal
+        # also drops the mount in any view that still stands
+        # (mount_namespaces(7)), so the previous group must be gone first.
+        try:
+            (self.settings_view / name).unlink(missing_ok=True)
+        except IsADirectoryError:
+            raise Refusal("worker-seat-untrusted", "seat-view") from None
 
     def stage_seat(self):
-        stage = Path(tempfile.mkdtemp(dir=self.root, prefix=".seat-"))
+        """Replace the staged folder whole and return its sign-in file's name.
+
+        A refused copy keeps the folder an earlier launch staged. The pool
+        lease admits one start, so a stage found here is a killed start's.
+        """
+        if self.seat_folder(self.seat_stage) is not None:
+            self.discard_tree(self.seat_stage)
+        self.seat_stage.mkdir(mode=0o700)
         try:
-            self.copy_sign_in(self.seat.path, stage)
+            self.copy_sign_in(self.seat.path, self.seat_stage)
+            staged = os.listdir(self.seat_stage)
+            if len(staged) != 1:
+                raise Refusal("worker-seat-unconfirmed")
             if not self.seat.access_only:
-                staged = os.listdir(stage)
-                if len(staged) != 1:
-                    raise Refusal("worker-seat-unconfirmed")
                 # Close compares the enrolled file with this record, so the
                 # record lands before the directory any close would find.
-                self.seat.sign_in = {"name": staged[0],
-                                     "sha256": hashlib.sha256((stage / staged[0]).read_bytes()).hexdigest()}
+                self.seat.sign_in = {
+                    "name": staged[0],
+                    "sha256": hashlib.sha256((self.seat_stage / staged[0]).read_bytes()).hexdigest()}
                 self.write_phase(self.current_phase)
-            os.rename(stage, self.seat_view)
+            if self.seat_folder(self.seat_view) is not None:
+                self.discard_tree(self.seat_view)
+            os.rename(self.seat_stage, self.seat_view)
             os.fsync(self.root_fd)
         finally:
-            if metadata(stage) is not None:
-                shutil.rmtree(stage)
+            if metadata(self.seat_stage) is not None:
+                shutil.rmtree(self.seat_stage)
+        return staged[0]
 
     def return_seat(self):
-        if self.seat is None or metadata(self.seat_view) is None:
+        if self.seat is None:
             return None
+        if metadata(self.seat_stage) is not None:
+            self.discard_tree(self.seat_stage)
         if self.seat.access_only:
-            self.discard_tree(self.seat_view)
-            return {"returned": False, "cause": "write-back-disabled"}
+            held = [path for path in (self.settings_view, self.seat_view) if metadata(path) is not None]
+            for path in held:
+                self.discard_tree(path)
+            return {"returned": False, "cause": "write-back-disabled"} if held else None
+        if metadata(self.seat_view) is None:
+            return None
         cause = None
         try:
             self.seat.check()
@@ -1488,7 +1548,7 @@ class Assignment:
         if self.fleet is not None:
             self.fleet.view(image, grant)
         if self.seat is not None:
-            grant["mounts"].append(self.seat_mount())
+            grant["mounts"].extend(self.seat_mounts())
             grant["seat"] = {"harness": self.seat.harness, "point": str(VIEW_SEAT)}
         return grant
 
@@ -1508,7 +1568,8 @@ class Assignment:
         if phase in TASK_PHASES | {"stopping", "stopped", "closing"}:
             raise Refusal(f"assignment-{phase}")
         if phase is None:
-            if any(metadata(path) is not None for path in (self.checkout, self.process, self.seat_view)):
+            if any(metadata(path) is not None for path in (
+                    self.checkout, self.process, self.seat_view, self.seat_stage, self.settings_view)):
                 raise Refusal("assignment-path-occupied")
             # Claim the generation before Git makes any files. A retry owns
             # that same destination even if Git stopped halfway through.
