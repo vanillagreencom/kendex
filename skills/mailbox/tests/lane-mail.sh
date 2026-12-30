@@ -2173,7 +2173,12 @@ while IFS= read -r -d : dir; do
   [ -e "$dir/hc" ] || [ -e "$dir/herdr-core" ] || LABEL_PATH="$LABEL_PATH:$dir"
 done <<<"$PATH:"
 
-labelled() { # ARGS... - lm in an engine terminal
+# A worker that runs the suite passes its own folder on, and `unset` on the
+# local below would only uncover it.
+unset KENDEX_LANE_ORIGIN
+labelled() { # ARGS... - lm in an engine terminal, as the lane's own worker
+  local -x KENDEX_LANE_ORIGIN="${LABEL_ORIGIN-$LANE}"
+  [ -n "$KENDEX_LANE_ORIGIN" ] || unset KENDEX_LANE_ORIGIN
   HC_TERMINAL_ID="${LABEL_ID-t7}" HC_TERMINAL_SOCKET="${LABEL_AT-$LABEL_SOCKET}" TMUX_PANE="${LABEL_PANE-}" \
     PATH="${LABEL_BIN:-$TMP_ROOT/label-hc}$LABEL_PATH" lm "$@"
 }
@@ -2285,13 +2290,18 @@ print("free")' "$LABEL_FILE" "$LABEL_LOG/alive")" 'held=free' \
 done
 LABEL_BIN=""
 
-while IFS='|' read -r name id at item verb pane; do
+# An empty origin is the lane's own folder, `none` a caller without the variable.
+while IFS='|' read -r name id at item verb pane origin; do
   label_lane "label-outside-$name"
-  args=()
-  [ "$verb" = inbox ] || args=(--file "$(label_note 1)")
+  LABEL_FILE="$LANE/tmp/lane-mail/$item/to-overseer.jsonl"
+  case "$origin" in '') origin="$LANE" ;; none) origin="" ;; esac
+  args=() stands=""
+  [ "$verb" = inbox ] || { args=(--file "$(label_note 1)"); stands='Label message 1.'; }
   [ "$verb:$item" != notice:overseer ] || args+=(--to owner)
-  LABEL_ID="$id" LABEL_AT="$at" LABEL_PANE="$pane" labelled "$verb" --item "$item" ${args[@]+"${args[@]}"}
-  assert_eq "$RC=$(label_calls)" '0=' "$name $verb: no label is tried"
+  LABEL_ID="$id" LABEL_AT="$at" LABEL_PANE="$pane" LABEL_ORIGIN="$origin" \
+    labelled "$verb" --item "$item" ${args[@]+"${args[@]}"}
+  assert_eq "$RC=$(label_calls)=$([ ! -e "$LABEL_FILE" ] || jq -r .text "$LABEL_FILE")" "0==$stands" \
+    "$name $verb: no label is tried, and a written message stands"
 done <<ROWS
 no-terminal||$LABEL_SOCKET|KEN-1|notice
 no-socket|t7||KEN-1|notice
@@ -2300,6 +2310,8 @@ socket-gone-read|t7|$TMP_ROOT/gone.sock|KEN-1|inbox
 overseer|t7|$LABEL_SOCKET|overseer|notice
 overseer-read|t7|$LABEL_SOCKET|overseer|inbox
 tmux-pane|t7|$LABEL_SOCKET|KEN-1|notice|%0
+no-origin|t7|$LABEL_SOCKET|KEN-1|notice||none
+other-origin|t7|$LABEL_SOCKET|KEN-1|notice||$TMP_ROOT/label-first-inbox
 ROWS
 
 # The first holder's label waits for the second's to pass it. Under the
