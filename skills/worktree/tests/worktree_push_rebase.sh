@@ -289,9 +289,10 @@ EOF
       cat >"$ROOT/bin/git" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-for arg in "\$@"; do
-  [[ "\$arg" != branch.topic.remote ]] || exit 23
-done
+if [[ \$# -eq 5 && "\$3" == config && "\$4" == branch.topic.remote ]]; then
+  printf '%s\n' 'error: injected-tracking-write-failure' >&2
+  exit 23
+fi
 exec "$REAL_GIT" "\$@"
 EOF
       ;;
@@ -1490,7 +1491,7 @@ echo "=== fixed candidate publication keeps declared history and native admissio
 # Each input is produced by a caller holding a validated candidate or by
 # concurrent Git activity. The control removes only the declared-base check;
 # native containment still passes, so the stale declaration must detect it.
-for candidate_case in first tracked explicit-upstream head-mismatch stale-base uncontained-base fetch-failed remote-work race equivalence authorized unmapped detached default claim short missing incompatible tracking-failed base-control; do
+for candidate_case in first tracked explicit-upstream head-mismatch stale-base uncontained-base fetch-failed remote-work race equivalence authorized unmapped detached default claim short missing incompatible tracking-failed tracking-failed-recorded base-control; do
   candidate_world='pair fix fix2'
   case "$candidate_case" in
     tracked|explicit-upstream) candidate_world='pair fix publish fix2' ;;
@@ -1560,7 +1561,13 @@ for candidate_case in first tracked explicit-upstream head-mismatch stale-base u
     short) candidate_declared_head="${candidate_head:0:12}"; candidate_key=worktree-push-candidate-identities ;;
     missing) candidate_declared_base=""; candidate_key=worktree-push-candidate-identities ;;
     incompatible) candidate_options=(--no-rebase); candidate_key=worktree-push-candidate-options ;;
-    tracking-failed) git_shim tracking-fails; candidate_key=worktree-push-candidate-tracking-failed ;;
+    tracking-failed|tracking-failed-recorded)
+      git_shim tracking-fails
+      candidate_key=worktree-push-candidate-tracking-failed
+      candidate_rc_want=0
+      if [[ "$candidate_case" == tracking-failed-recorded ]]; then
+        candidate_options=(--record-attempt "$ROOT/attempt.json")
+      fi ;;
   esac
   candidate_tree="$(git -C "$WT" rev-parse 'HEAD^{tree}')"
   candidate_parents="$(git -C "$WT" show -s --format=%P HEAD)"
@@ -1573,9 +1580,9 @@ for candidate_case in first tracked explicit-upstream head-mismatch stale-base u
   assert_eq "$(git -C "$WT" rev-parse 'HEAD^{tree}')" "$candidate_tree" "$candidate_case: candidate tree unchanged"
   assert_eq "$(git -C "$WT" show -s --format=%P HEAD)" "$candidate_parents" "$candidate_case: candidate parents unchanged"
   assert_eq "$(grep -c '^rebase-map:' "$ROOT/candidate.out" || true)" 0 "$candidate_case: no rewrite map"
-  if [[ "$candidate_rc_want" == 0 || "$candidate_case" == tracking-failed ]]; then
+  if [[ "$candidate_rc_want" == 0 ]]; then
     assert_eq "$(remote_oid "$candidate_tracking")" "$candidate_head" "$candidate_case: exact declared candidate published"
-    if [[ "$candidate_case" != tracking-failed ]]; then
+    if [[ "$candidate_case" != tracking-failed* ]]; then
       assert_eq "$(git -C "$WT" config "branch.$ISSUE.remote")" "$candidate_tracking" "$candidate_case: tracking remote"
       candidate_merge="refs/heads/$ISSUE"
       [[ "$candidate_case" != tracked ]] || candidate_merge=refs/heads/other
@@ -1591,8 +1598,15 @@ for candidate_case in first tracked explicit-upstream head-mismatch stale-base u
     [[ "$candidate_case" != race ]] || candidate_remote_want="$EXTERNAL"
     assert_eq "$(remote_oid origin)" "$candidate_remote_want" "$candidate_case: remote work preserved"
   fi
-  if [[ "$candidate_case" == tracking-failed ]]; then
-    assert_eq "$(grep "^$candidate_key:" "$ROOT/candidate.err" | cut -d: -f1)" "$candidate_key" "tracking failure reports publication already succeeded"
+  if [[ "$candidate_case" == tracking-failed* ]]; then
+    assert_eq "$(grep -c "^$candidate_key:" "$ROOT/candidate.err" || true)" 1 "$candidate_case: one tracking notice"
+    assert_eq "$(grep -c "^$candidate_key:.*injected-tracking-write-failure" "$ROOT/candidate.err" || true)" 1 "$candidate_case: tracking notice carries Git's cause"
+    assert_eq "$(grep -c '^error:' "$ROOT/candidate.err" || true)" 0 "$candidate_case: no separate Git error"
+    assert_eq "$(git -C "$WT" config "branch.$ISSUE.remote" || true)" "" "$candidate_case: tracking remote was not saved"
+    if [[ "$candidate_case" == tracking-failed-recorded ]]; then
+      assert_eq "$(jq -r '.phase, .head, .ref' "$ROOT/attempt.json")" \
+        "$(printf '%s\n' sending "$candidate_head" "refs/heads/$ISSUE")" "$candidate_case: attempt records the sent head and ref"
+    fi
   elif [[ "$candidate_case" == base-control ]]; then
     assert_eq "$candidate_rc:$(remote_oid origin)" "0:$candidate_head" "must-fail: stale-base refusal assertion detects the changed comparison"
   fi

@@ -789,7 +789,7 @@ admission, then a target-specific pinned lease with the exact refspec
 HEAD_OID:refs/heads/<item>. Git atomically guards the item destination at update;
 this does not lock the base or prove the remote never moved between reads.
 Automatic first-push tracking and explicit -u install tracking after transport.
-A tracking setup failure reports that publication succeeded but tracking failed.
+If Git cannot save tracking, publication still exits successfully and reports the cause.
 Existing tracking is preserved otherwise. This form cannot combine with
 --no-rebase, --prepare-base or --to-base. It prints no rebase map.
 

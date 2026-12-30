@@ -2651,10 +2651,11 @@ record_push_attempt() ( # FILE WT REMOTE REF HEAD LEASE BEFORE [REPOSITORIES]
 )
 
 install_push_tracking() { # WT REMOTE BRANCH
-  if ! git -C "$1" config "branch.$3.remote" "$2" ||
-     ! git -C "$1" config "branch.$3.merge" "refs/heads/$3"; then
-    worktree_message push-candidate-tracking-failed "$2/$3" "The commit was published, but Git tracking setup failed. Repair the branch tracking configuration." >&2
-    return 1
+  local cause
+  if ! cause="$(git -C "$1" config "branch.$3.remote" "$2" 2>&1)" ||
+     ! cause="$(git -C "$1" config "branch.$3.merge" "refs/heads/$3" 2>&1)"; then
+    worktree_message push-candidate-tracking-failed \
+      "$2/$3: The commit was published, but the upstream was not saved.${cause:+ Git: ${cause#error: }}" >&2
   fi
 }
 
@@ -7131,7 +7132,7 @@ case "${1:-}" in
       clear_restack_push_authorization "$WT_PATH"
     fi
     if [[ ( -n "$PUSH_CANDIDATE_HEAD" || -n "$PUSH_ATTEMPT_FILE" ) && -n "$SET_UPSTREAM" && -z "$PUSH_TO_BASE" ]]; then
-      install_push_tracking "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" || exit 1
+      install_push_tracking "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH"
     fi
     if [[ -n "$PUSH_TO_BASE" ]]; then
       BASE_PUSH_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || exit 1
