@@ -627,7 +627,7 @@ reserved_ask control-again 30
 past_deadline
 sk_assert_red "$(reminders)" "1" "control: without the journal rule the reminder posts on every poll"
 
-sk_mutant reserved-closed relay.py 'state\.carried and env_id not in closed' 'state.carried'
+sk_mutant reserved-closed relay.py 'env_id in state\.carried and env_id not in closed' 'env_id in state.carried'
 reserved_ask control-closed 30
 sk_lm "$ROOT" resolve --item overseer --id "$ASK" >/dev/null
 past_deadline
