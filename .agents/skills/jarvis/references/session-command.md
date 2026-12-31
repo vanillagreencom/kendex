@@ -225,8 +225,9 @@ On Linux a desktop task runs protected. The harness and each program it starts s
   .agents/skills/jarvis/scripts/task launch --home ~/jarvis --name "Update the notes" --harness claude --model standard --task-file brief.md --result-file ~/jarvis/results/notes.md --cwd ~/dev/notes --input ~/dev/app --write ~/dev/shared
   ```
 
-- Add a repository with `--write` to let the task commit there. A linked worktree or a submodule keeps its history in another folder, so commits in one fail.
-- `git config`, `git remote add` and `git push -u` fail inside a task, because it reads a repository's Git settings and hooks and cannot change them. A repository deeper inside a named folder does not have this protection.
+- Add a repository with `--write` to let the task commit there. Give `--write` no bare repository. A linked worktree or a submodule keeps its history in another folder, so commits in one fail.
+- `git config`, `git remote add` and `git push -u` fail inside a task, and so does `git worktree add` in a repository that has linked checkouts, because the task reads a repository's Git settings, hooks and list of linked checkouts and cannot change them. A repository deeper inside a named folder does not have this protection.
+- A small file `commondir` stays in the Git folder of each repository a task can write. It does no harm, and Git outside the task works as before.
 - Set `--cwd` to the narrowest folder that holds the work. With an explicit `--cwd` on `HOME`, or a result file directly in it, the task can change files there.
 - Add `--desktop` when the task uses the owner's screen. `--browser` includes it. Either one opens the Wayland and X11 displays alone, so `human-input move` and `human-input click` fail inside the task. When a page shows a robot check, the task leaves the page open, says so in its Output and ends, and the Jarvis session does the clicks.
 - The private settings file is hidden: `.env.local` and the file that `KENDEX_ENV_FILE` names read as empty at the top of each folder the launch names. Name the narrowest folder that holds the work. A variable that such a file sets is not in the task's environment.

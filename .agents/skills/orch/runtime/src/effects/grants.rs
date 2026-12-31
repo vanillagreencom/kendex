@@ -3598,6 +3598,17 @@ fn task_plan(
         if meta.is_dir() {
             kept.push(git.join("hooks"));
             read_only.push(git.join("hooks"));
+            // Git reads its settings in the folder this file names. An absent
+            // one is written to name its own folder, so it binds.
+            let commondir = git.join("commondir");
+            if !same_common_file(&commondir)? {
+                missing.push((commondir.clone(), ".\n"));
+            }
+            read_only.push(commondir);
+            let worktrees = git.join("worktrees");
+            if launch_input(&worktrees)?.is_some() {
+                read_only.push(worktrees);
+            }
             // A mount of its own, which the kernel does not move.
             writable.push(git);
         }

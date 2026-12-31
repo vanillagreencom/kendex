@@ -1852,7 +1852,8 @@ seen = {"cwd": os.getcwd(), "env": dict(os.environ),
         "terminal": attempt(dial)}
 if plan["commit"]:
     seen["commit"] = []
-    for step in (["switch", "-qc", "inside"], ["commit", "-qm", "From inside", "--allow-empty"]):
+    for step in (["switch", "-qc", "inside"], ["commit", "-qm", "From inside", "--allow-empty"],
+                 ["worktree", "add", "-q", "--detach", "within"]):
         ran = subprocess.run(["git", "-C", plan["commit"], *step], capture_output=True, text=True)
         seen["commit"].append([ran.returncode, ran.stderr])
 if plan["renewal"]:
@@ -2009,12 +2010,15 @@ class ProtectedTaskContract(TaskContract):
                       ("commit", "-qm", "First", "--allow-empty"), ("worktree", "add", "-q", self.root / "linked")):
             git(*map(str, words))
         store, linked = repository / ".git", self.root / "linked"
-        held = [store / name for name in ("hooks", "config", "config.worktree")]
+        held = [store / name for name in ("hooks", "config", "config.worktree", "commondir", "worktrees/linked")]
         settings = held[1].read_text()
+        status = lambda: [git("-C", str(checkout), "status", "--porcelain") for checkout in (repository, linked)]
+        self.assertEqual(status(), ["", ""])
         record, seen = self.protected("codex", "--write", repository, cwd="", commit=repository,
                                       write=(*held, store, repository), move=(*held, store))
         self.assertEqual(record["confinement"], {"state": "confined"})
-        self.assertEqual(seen["commit"], [[0, ""], [0, ""]])
+        self.assertEqual(seen["commit"][:2], [[0, ""], [0, ""]])
+        self.assertEqual(seen["commit"][2][0], 128, seen["commit"][2])
         self.assertEqual(git("log", "--format=%an %s", "inside"), "Fixture From inside\nFixture First\n")
         self.assertEqual(seen["write"], {**{str(path): "OSError" for path in held}, str(store): "done", str(repository): "done"})
         self.assertEqual(seen["move"], {str(path): "OSError" for path in (*held, store)})
@@ -2026,6 +2030,16 @@ class ProtectedTaskContract(TaskContract):
         self.assertEqual(seen["write"], {**{str(path): "OSError" for path in (*held, linked / ".git")}, str(linked): "done"})
         self.assertEqual(seen["move"], {str(linked / ".git"): "OSError"})
         self.assertEqual((held[1].read_text(), held[2].read_text(), list(held[0].iterdir())), (settings, "", []))
+        # The user's own Git works there as before, once what the task wrote
+        # in each work folder is gone.
+        for folder in (repository, linked):
+            folder.joinpath("planted").unlink()
+        self.assertEqual(status(), ["", ""])
+        for words in (("commit", "-qm", "After", "--allow-empty"), ("branch", "after"),
+                      ("worktree", "add", "-q", self.root / "added", "after"), ("config", "fixture.after", "yes")):
+            git(*map(str, words))
+        self.assertEqual((git("-C", str(self.root / "added"), "log", "-1", "--format=%s"), git("config", "fixture.after")),
+                         ("After\n", "yes\n"))
 
     def test_no_private_setting_reaches_a_task(self):
         # The terminal server holds what the session loaded from its private
