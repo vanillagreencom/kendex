@@ -118,7 +118,7 @@ The satellite handles voice, the local console, windows, apps, files, the screen
 
 Run `kendex refresh` in your Jarvis home. With a satellite, update Jarvis main first, then each satellite. An older Jarvis main acts on nothing in a forward that a newer satellite sends without asking, while the satellite reports it delivered. Until Jarvis main is updated, set `JARVIS_FORWARD_CONFIRM` to `on` on each satellite.
 
-`kendex refresh` updates package files on disk and restarts no unit. It preserves your instructions, own skills, memory and handoffs. Opening the home in VGS only checks the installed package and starting files. VGS Setup offers an explicit **Update** action when a package update is available there.
+`kendex refresh` updates package files on disk and restarts no unit. It preserves your instructions, own skills, memory and handoffs. Opening the home in VGS only checks the installed package and starting files. The Settings page of Jarvis Voice in VGS offers an explicit **Update** action when a package update is available there.
 
 Restart a watch loop that predates automatic replacement. Use `systemctl --user restart jarvis-watch.service` for a satellite service or follow [Control-host events](workflows/session.md#control-host-events) for a session-owned watch. A loop with automatic replacement switches to compatible updates after any controller recovery finishes. Check for `EVENT watch-replaced` with the old and new code keys. The loop keeps its event log and batch state.
 
