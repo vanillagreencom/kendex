@@ -85,6 +85,35 @@ A confined worker's commits carry no signature of yours, and a repository that r
 
 On Ubuntu systems with AppArmor's Bubblewrap restrictions, a program inside a confined worker cannot start another user namespace.
 
+### Refuse unprotected starts
+
+Some starts on Linux cannot run in the sandbox. By default such a start goes on, and its launch record names the cause. To have this computer refuse them, put this in `~/.config/kendex/user-settings/env.toml`:
+
+```toml
+[env]
+AGENT_RUNTIME_UNCONFINED_START = "refuse"
+```
+
+An unprotected start then stops before a window opens and prints one line with the cause and the repair:
+
+```text
+agent-runtime: launch-unconfined harness=copilot cause=token-on-session-bus setting=AGENT_RUNTIME_UNCONFINED_START fix=update-copilot-cli
+```
+
+- To turn the setting off, remove its line.
+- The setting is for one computer. A value in a repository's settings, in `.env.local` or in the environment changes nothing.
+- `refuse` is its one word. Any other word, or a settings file that cannot be read, also refuses an unprotected start. The line names the word or the file.
+- `orch-runtime ready --duty launch` names each assistant that would be refused, before a start. A start that names no grants is refused only when it starts.
+
+These starts stay outside the setting:
+
+- An assistant you start by hand.
+- A helper process that `agent-runtime process lead` starts.
+- A controller, such as an overseer or Jarvis's own session.
+- A hosted start. Its host protects it.
+- A service that asks for `unattended-words` and runs the assistant itself.
+- Every start on macOS.
+
 ## Account roster
 
 `agent-runtime accounts roster` returns each account's usage data in `result.rows[].record`.

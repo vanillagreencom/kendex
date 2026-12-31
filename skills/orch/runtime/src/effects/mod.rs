@@ -68,10 +68,10 @@ mod stop;
 
 pub use close::{Closed, Word as CloseWord, close_lane, owned_landing};
 pub(crate) use close::{LandingGithub, account_room, owned_landing_with_github, room_measured};
-pub use grants::hosted_worker_token;
+pub use grants::{TaskLaunch, hosted_worker_token, task_launch};
 pub(crate) use grants::{
-    claude_credential_forked, copilot_program, linked_seats, refresh_claude_views, seat_view_path,
-    writable_beside_checkout,
+    check_worker_token, claude_credential_forked, copilot_program, linked_seats,
+    refresh_claude_views, seat_view_path, writable_beside_checkout,
 };
 pub use lane_operation::follow_base;
 pub(crate) use lane_operation::{

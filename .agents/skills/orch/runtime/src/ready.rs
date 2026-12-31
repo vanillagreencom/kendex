@@ -25,7 +25,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use agent_runtime::confine::{
-    Answer, ClosedNetwork, CopilotLaunch, Host, NETWORK, NetworkCause, WRAPPER,
+    Answer, Cause, ClosedNetwork, CopilotLaunch, Host, NETWORK, NetworkCause, WRAPPER,
 };
 use agent_runtime::effects::Operation;
 use agent_runtime::harness::Harness;
@@ -390,21 +390,76 @@ pub(crate) fn admit_launch(
     settings: &Settings,
     copilot: Option<&CopilotLaunch>,
 ) -> Result<()> {
-    let unconfined = request.unconfined_cause(copilot)?;
-    if request.host().is_none()
-        && let (Some(cause), Some(network)) = (&unconfined, settings.lane_network.get()?)
-    {
-        return Err(network.unconfined(&request.harness, cause));
+    let mut confined = false;
+    if request.host().is_none() {
+        let harness = Harness::named(&request.harness)?;
+        let answer = copilot.map_or_else(
+            || agent_runtime::confine::answer(Host::this(), harness),
+            CopilotLaunch::confinement,
+        );
+        if let Answer::Unconfined { cause } = answer {
+            admit_unconfined(settings, harness, cause)?;
+        } else {
+            confined = true;
+            // A relaunch closes the old lane before its build judges the
+            // seat, so a seat that would be refused refuses here. Its links
+            // are read only where that refusal stands.
+            if harness == Harness::Codex
+                && let Err(refusal) = admit_unconfined(settings, harness, Cause::LinkedSeat)
+                && crate::effects::linked_seats(settings, Some(request))?
+                    .iter()
+                    .any(|seat| !seat.blocked.is_empty())
+            {
+                return Err(refusal);
+            }
+        }
     }
-    match judge_needs(Duty::Launch, settings, unconfined.is_none(), None)?.first() {
+    match judge_needs(Duty::Launch, settings, confined, None)?.first() {
         Some(unready) => Err(unready.refusal()),
         None => Ok(()),
     }
 }
 
+/// Whether a local start of `harness` that `cause` puts outside the wrapper
+/// goes on: the closed network refuses it first, which no such start could
+/// have, then this computer's own setting.
+fn admit_unconfined(settings: &Settings, harness: Harness, cause: Cause) -> Result<()> {
+    if let Some(network) = settings.lane_network.get()? {
+        let cause = serde_json::to_value(cause)?;
+        return Err(network.unconfined(harness.name(), cause.as_str().unwrap_or_default()));
+    }
+    agent_runtime::effects::admit_unconfined(
+        harness,
+        Some(Answer::Unconfined { cause }),
+        &std::env::vars_os().collect::<Vec<_>>(),
+    )?;
+    Ok(())
+}
+
+/// How a line tells of a start of `harness` that `cause` puts outside the
+/// wrapper: refused, by the refusal's own fields, or let through.
+fn unconfined_line(settings: &Settings, harness: Harness, cause: Cause) -> Result<String> {
+    Ok(match admit_unconfined(settings, harness, cause) {
+        Err(refusal) => format!("confinement=refused {}", words(refusal.fields())),
+        Ok(()) => format!(
+            "confinement=off harness={} cause={}",
+            harness.name(),
+            serde_json::to_value(cause)?.as_str().unwrap_or_default()
+        ),
+    })
+}
+
+fn words(fields: Vec<(String, String)>) -> String {
+    fields
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Every line `orch-runtime ready` prints for `duties`: `ready duty=D`, or
-/// one `unready` line per program or setting a duty lacks; `watch` as
-/// [`judge`] takes it.
+/// one `unready` line per program, setting or worker token a duty lacks;
+/// `watch` as [`judge`] takes it.
 pub fn report(
     duties: &[Duty],
     settings: &Settings,
@@ -413,19 +468,40 @@ pub fn report(
     let mut lines = Vec::new();
     let mut ready = true;
     for &duty in duties {
-        let lacking = judge(duty, settings, watch)?;
+        let mut lacking: Vec<_> = judge(duty, settings, watch)?
+            .iter()
+            .map(Unready::line)
+            .collect();
+        // Every protected start hands its lane this token and refuses
+        // without it, for its own checkout; the answer here is for this one.
+        if duty == Duty::Launch
+            && Host::this() == Host::Linux
+            && let Err(refusal) = crate::effects::check_worker_token(settings)
+        {
+            lacking.push(format!(
+                "unready duty={} refused={} {} fix={}",
+                duty.name(),
+                refusal.key(),
+                words(refusal.fields()),
+                if refusal.key() == "repo-unresolved" {
+                    "name-the-repository-in-the-origin-remote"
+                } else {
+                    "enroll-the-repository-in-the-fleet-token-renewer"
+                }
+            ));
+        }
         if lacking.is_empty() {
             lines.push(format!("ready duty={}", duty.name()));
         }
         ready &= lacking.is_empty();
-        lines.extend(lacking.iter().map(Unready::line));
+        lines.extend(lacking);
         if duty == Duty::Launch {
             lines.extend(confinement_lines(settings)?);
-            if agent_runtime::confine::Host::this() == agent_runtime::confine::Host::Linux {
-                let words = unconfined_words(settings)?;
+            if Host::this() == Host::Linux {
+                let refused = unconfined_line(settings, Harness::Codex, Cause::LinkedSeat)?;
                 // Seat lines describe the configured grants. The launch duty
                 // reports whether the host can run the wrapper.
-                for status in crate::effects::linked_seats(settings)? {
+                for status in crate::effects::linked_seats(settings, None)? {
                     if status.blocked.is_empty() && status.sqlite_refusals.is_empty() {
                         lines.push(format!(
                             "confinement=on harness={} seat={}",
@@ -434,7 +510,12 @@ pub fn report(
                         ));
                     } else {
                         lines.extend(status.blocked.iter().map(|link| {
-                            linked_seat_line(&words, &status.seat, &link.path, &link.target)
+                            format!(
+                                "{refused} seat={} link={} target={}",
+                                status.seat.display(),
+                                link.path.display(),
+                                link.target.display()
+                            )
                         }));
                         lines.extend(status.sqlite_refusals.iter().map(|(link, cause)| {
                             format!(
@@ -539,44 +620,26 @@ fn confinement_lacking(
     })
 }
 
-/// How a line tells that a launch outside the wrapper refuses, where the
-/// settings close the lane's network, or runs unconfined.
-fn unconfined_words(settings: &Settings) -> Result<(&'static str, String)> {
-    Ok(match settings.lane_network.get()? {
-        Some(_) => (
-            "refused",
-            format!(" setting={LANE_NETWORK_KEY} fix={LANE_NETWORK_OFF}"),
-        ),
-        None => ("off", String::new()),
-    })
-}
-
 /// Each harness whose launch cannot confine on this host, alongside the
 /// launch duty. An unread Copilot probe reports its refusal instead.
 fn confinement_lines(settings: &Settings) -> Result<Vec<String>> {
     let mut lines = Vec::new();
-    let (state, off) = unconfined_words(settings)?;
     let host = Host::this();
     for harness in Harness::ALL {
         let answer = if harness == Harness::Copilot && host == Host::Linux {
             match copilot_launch(settings, None) {
                 Ok(launch) => launch.confinement(),
                 Err(error) => {
-                    let fields = error
-                        .fields()
-                        .into_iter()
-                        .map(|(name, value)| {
-                            format!(
-                                "{}={}",
-                                if name == "cause" { "probe" } else { &name },
-                                value
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    let mut fields = error.fields();
+                    for (name, _) in &mut fields {
+                        if name == "cause" {
+                            "probe".clone_into(name);
+                        }
+                    }
                     lines.push(format!(
-                        "confinement=refused harness=copilot cause={} {fields}",
-                        error.key()
+                        "confinement=refused harness=copilot cause={} {}",
+                        error.key(),
+                        words(fields)
                     ));
                     continue;
                 }
@@ -585,14 +648,7 @@ fn confinement_lines(settings: &Settings) -> Result<Vec<String>> {
             agent_runtime::confine::answer(host, harness)
         };
         if let Answer::Unconfined { cause } = answer {
-            lines.push(format!(
-                "confinement={state} harness={} cause={}{off}",
-                harness.name(),
-                serde_json::to_value(cause)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_default()
-            ));
+            lines.push(unconfined_line(settings, harness, cause)?);
         }
     }
     Ok(lines)
@@ -615,27 +671,6 @@ pub(crate) fn copilot_launch(
         (program, _) => program.cloned(),
     };
     Ok(Operation::copilot_launch(program.as_deref())?)
-}
-
-/// The line naming a configured Codex seat whose lanes cannot confine,
-/// including the link and where it leads.
-fn linked_seat_line(
-    (state, off): &(&str, String),
-    seat: &Path,
-    link: &Path,
-    target: &Path,
-) -> String {
-    let cause = serde_json::to_value(agent_runtime::confine::Cause::LinkedSeat)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_default();
-    format!(
-        "confinement={state} harness={} cause={cause} seat={} link={} target={}{off}",
-        Harness::Codex.name(),
-        seat.display(),
-        link.display(),
-        target.display()
-    )
 }
 
 /// The file `name` resolves to on this process's search path, a regular

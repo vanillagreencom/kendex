@@ -4922,6 +4922,7 @@ fn a_launch_whose_line_never_reached_its_window_closes_it_and_one_whose_paste_we
         ))
         .unwrap();
         let out = Command::new(binary())
+            .env("XDG_CONFIG_HOME", &root)
             .args(["launch", "--intent"])
             .arg(&intent)
             .arg("--record")
@@ -4995,6 +4996,7 @@ fn a_launch_whose_record_cannot_be_written_closes_its_window_or_names_the_one_it
         ))
         .unwrap();
         let out = Command::new(binary())
+            .env("XDG_CONFIG_HOME", &root)
             .args(["launch", "--intent"])
             .arg(&intent)
             .arg("--record")
@@ -5097,6 +5099,7 @@ fn a_new_window_tmux_refused_is_refused_and_one_that_gave_no_answer_is_unanswere
         ))
         .unwrap();
         let out = Command::new(binary())
+            .env("XDG_CONFIG_HOME", &root)
             .args(["launch", "--intent"])
             .arg(&intent)
             .arg("--record")
@@ -5151,6 +5154,7 @@ fn a_launch_whose_uid_cannot_be_read_refuses_and_names_no_socket() {
     )))
     .unwrap();
     let out = Command::new(binary())
+        .env("XDG_CONFIG_HOME", &root)
         .args(["launch", "--intent"])
         .arg(&intent)
         .arg("--record")
@@ -6434,6 +6438,7 @@ fn a_launch_under_a_waiting_shell_records_the_harness_itself() {
     .unwrap();
     let record = dir.path().join("record.json");
     let out = Command::new(binary())
+        .env("XDG_CONFIG_HOME", dir.path())
         .args(["launch", "--intent"])
         .arg(&intent)
         .arg("--record")
@@ -6643,6 +6648,7 @@ fn a_launch_naming_a_claude_home_signs_in_as_that_home_alone() {
         let windows = pane.tmux(&["list-windows", "-a", "-F", "#{window_id}"]);
         let out = Command::new(binary())
             .current_dir(&row)
+            .env("XDG_CONFIG_HOME", &row)
             .args(["launch", "--intent"])
             .arg(&intent)
             .arg("--record")
@@ -7948,6 +7954,7 @@ impl ConfinedWorld {
     fn launch_command(&self, intent: &Path, record: &Path, window: &str) -> Command {
         let mut command = Command::new(binary());
         command
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
             .args(["launch", "--intent"])
             .arg(intent)
             .arg("--record")
@@ -8285,6 +8292,150 @@ fn a_confined_tmux_start_needs_no_checksum_program() {
         }
         output.is_file().then_some(())
     });
+}
+
+/// A start outside the wrapper goes on unless this computer's user settings
+/// say `refuse`, and is refused before a window opens where they do, where
+/// they hold another word and where they cannot be read. The refusal names
+/// the harness, the cause, the setting and the repair, in that order. No
+/// repository, variable or name in the intent decides, and a protected start
+/// never asks.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_unconfined_start_is_refused_only_where_the_user_s_own_settings_say_so() {
+    const KEY: &str = "AGENT_RUNTIME_UNCONFINED_START";
+    let world = ConfinedWorld::new();
+    let refuse = format!("[env]\n{KEY} = \"refuse\"\n");
+    let settings = world.root.join("config/kendex/user-settings/env.toml");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(world.wt.join("kendex.settings.toml"), &refuse).unwrap();
+    // The windows stay to be counted, each start's harness ended or not.
+    tmux_at(&world.lanes, &["set-option", "-gw", "remain-on-exit", "on"]);
+    let windows = || {
+        tmux_at(
+            &world.lanes,
+            &["list-windows", "-t", "lanes", "-F", "#{window_name}"],
+        )
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    };
+    let program = world.root.join("bin/harness");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    write_executable(&program, "#!/bin/sh\nexit 0\n");
+    let start = |window: &str, harness: &str, grants: Option<serde_json::Value>| {
+        let mut intent = serde_json::json!({
+            "harness": harness, "home": world.seat, "cwd": world.wt, "program": program,
+            "agent": "controller",
+        });
+        if let Some(mut grants) = grants {
+            grants["writable"] = serde_json::json!([world.wt]);
+            grants["file"] = serde_json::json!(world.root.join(format!("grants-{window}.json")));
+            intent["grants"] = grants;
+        }
+        let path = world.root.join(format!("intent-{window}.json"));
+        std::fs::write(&path, intent.to_string()).unwrap();
+        let record = world.root.join(format!("record-{window}.json"));
+        let out = world
+            .launch_command(&path, &record, window)
+            .env(KEY, "refuse")
+            .output()
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(record.exists(), reply["ok"] == true, "{window}: {reply}");
+        assert_eq!(
+            windows().iter().any(|name| name == window),
+            reply["ok"] == true,
+            "{window}: {reply}"
+        );
+        reply
+    };
+    let causes = [
+        (
+            "codex",
+            None,
+            "grants-missing",
+            "name-the-grants-of-the-start",
+        ),
+        (
+            "copilot",
+            Some(serde_json::json!({})),
+            "token-on-session-bus",
+            "update-copilot-cli",
+        ),
+        (
+            "codex",
+            Some(serde_json::json!({"unconfined": "linked-seat"})),
+            "linked-seat",
+            "move-the-linked-files-into-the-codex-home",
+        ),
+    ];
+    let shown = settings.display().to_string();
+    // What the settings hold: `None` no file, `Some(None)` a folder in its
+    // place; the repair where it is not the cause's own, and what follows it.
+    let empty = format!("[env]\n{KEY} = \"\"\n");
+    let word = format!("[env]\n{KEY} = \"on\"\n");
+    let unread = [
+        ("path", shown.as_str()),
+        ("key", ""),
+        ("reason", "not-file"),
+    ];
+    for (state, text, refused) in [
+        ("absent", None, None),
+        ("empty", Some(Some(&empty)), None),
+        ("refuse", Some(Some(&refuse)), Some((None, &[][..]))),
+        (
+            "word",
+            Some(Some(&word)),
+            Some((Some("set-refuse-or-unset-it"), &[("value", "on")][..])),
+        ),
+        (
+            "unread",
+            Some(None),
+            Some((Some("repair-the-settings-file"), &unread[..])),
+        ),
+    ] {
+        let _ = std::fs::remove_file(&settings);
+        match text {
+            None => {}
+            Some(Some(text)) => std::fs::write(&settings, text).unwrap(),
+            Some(None) => std::fs::create_dir(&settings).unwrap(),
+        }
+        for (harness, grants, cause, repair) in &causes {
+            let window = format!("{state}-{cause}");
+            let reply = start(&window, harness, grants.clone());
+            let Some((fix, more)) = refused else {
+                assert_eq!(reply["ok"], true, "{window}: {reply}");
+                continue;
+            };
+            let mut fields = vec![
+                ("harness", *harness),
+                ("cause", *cause),
+                ("setting", KEY),
+                ("fix", fix.unwrap_or(*repair)),
+            ];
+            fields.extend(more);
+            assert_eq!(
+                reply["refusal"]["key"], "launch-unconfined",
+                "{window}: {reply}"
+            );
+            assert_eq!(
+                reply["refusal"]["fields"],
+                serde_json::json!(fields),
+                "{window}: {reply}"
+            );
+        }
+        let window = format!("{state}-protected");
+        let reply = start(
+            &window,
+            "codex",
+            Some(serde_json::json!({"seats": [world.seat]})),
+        );
+        assert_eq!(
+            reply["result"]["confinement"]["state"], "confined",
+            "{window}: {reply}"
+        );
+    }
 }
 
 /// A Copilot launch whose grants name no route for its token is

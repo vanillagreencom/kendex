@@ -88,6 +88,14 @@ enum Verb {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// The grants of a session a controller starts beside itself for one
+    /// task, from the JSON request at REQUEST: `confinement` reads
+    /// `confined`, with the `grants`, `program`, `home`, `env` and the
+    /// folder of its launch `inputs`, or `unconfined` with its `cause`. It
+    /// writes what the grants stand on and starts nothing. An `added`
+    /// folder that cannot be granted, or a closed network that cannot be
+    /// made, answers `refused`, with its `key`.
+    TaskLaunch { request: PathBuf },
     DevReturn {
         #[arg(long)]
         text: bool,
@@ -1888,6 +1896,9 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             std::process::exit(orch_runtime::provider::verb(host.as_deref(), &args))
         }
         Verb::State { op } => state_verb(op, &flags, locking)?,
+        Verb::TaskLaunch { request } => {
+            effects::task_launch(&resolve_settings(&flags)?, &read_request(&request)?)
+        }
         Verb::Archive { op } => orch_runtime::archive::verb(op, &resolve_settings(&flags)?)?,
         Verb::Report {
             action,

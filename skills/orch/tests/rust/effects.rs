@@ -573,6 +573,20 @@ fn relaunch(
     runner.run_env(&["lane", "relaunch", "--fleet", item], &env)
 }
 
+/// A configuration folder under `dir` whose user settings hold `value` for
+/// what this computer does with a start outside the wrapper.
+fn unconfined_starts(dir: &Path, value: &str) -> String {
+    let config = dir.join(format!("config-{value}"));
+    let settings = config.join("kendex/user-settings");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("env.toml"),
+        format!("[env]\nAGENT_RUNTIME_UNCONFINED_START = \"{value}\"\n"),
+    )
+    .unwrap();
+    config.display().to_string()
+}
+
 /// The key of the refusal a run printed, its exit 1.
 fn refused_by(out: &std::process::Output) -> String {
     assert_eq!(out.status.code(), Some(1), "{}", stderr(out));
@@ -728,7 +742,14 @@ fn lane_relaunch_brings_a_recorded_local_lane_back_from_its_record_alone() {
     std::fs::write(&context, reading.to_string()).unwrap();
     end_server(&server, harness_pid(&runner, "KEN-1"));
     std::fs::remove_dir_all(&sockets).unwrap();
-    let out = relaunch(&runner, dir.path(), "KEN-1", &[]);
+    // A protected lane comes back on a computer that refuses any other.
+    let config = unconfined_starts(dir.path(), "refuse");
+    let out = relaunch(
+        &runner,
+        dir.path(),
+        "KEN-1",
+        &[("XDG_CONFIG_HOME", &config)],
+    );
     let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     assert_eq!(out.status.code(), Some(0), "{line} {}", stderr(&out));
     let words: Vec<&str> = line.split(' ').collect();
@@ -782,6 +803,21 @@ fn lane_relaunch_brings_a_recorded_local_lane_back_from_its_record_alone() {
             .to_string(),
         "{request}"
     );
+}
+
+/// An overseer's own session starts without the wrapper on a computer that
+/// refuses every other such start.
+#[test]
+fn a_controller_starts_where_this_computer_refuses_an_unprotected_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = Runner::new(&server, "stub-confirm");
+    runner.init_fleet();
+    let report = effect_report(&runner.op_fleet_env(
+        &json!({"op": "start-controller", "controller": pending(runner.state_dir())}),
+        &[("XDG_CONFIG_HOME", &unconfined_starts(dir.path(), "refuse"))],
+    ));
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
 }
 
 /// A resumed lane can read its kept context even when the mailbox denies
@@ -944,8 +980,8 @@ fn a_relaunch_brief_says_the_session_ended_without_a_handoff_only_where_none_sta
 /// item with no lane, a hosted lane, whose server is its host's, a lane
 /// whose own account the launch's judge reads walled, a recorded path a
 /// live lane holds now, a launch its admission refuses, here on a setting
-/// only a launch reads, a harness that would leave a closed network, and a
-/// launch whose established tmux server is gone while the controller names
+/// only a launch reads, a harness that would leave a closed network, one
+/// whose start outside the wrapper this computer refuses, and a launch whose established tmux server is gone while the controller names
 /// another socket. The lane
 /// stands running after each, with no close sent.
 #[test]
@@ -1025,6 +1061,18 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
     let legacy = format!("copilot={}", legacy.display());
     let no_confinement = [("AGENT_RUNTIME_HARNESS_BINARIES", legacy.as_str())];
     let closed = [no_confinement[0], ("ORCH_LANE_NETWORK", "closed")];
+    let config = unconfined_starts(dir.path(), "refuse");
+    let refusing = [no_confinement[0], ("XDG_CONFIG_HOME", config.as_str())];
+    // The lane names no account, so its seat is the user's own Codex home.
+    let home = dir.path().join("home");
+    let shared = dir.path().join("shared-sessions");
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::create_dir(&shared).unwrap();
+    std::os::unix::fs::symlink(&shared, home.join(".codex/sessions")).unwrap();
+    let home = home.display().to_string();
+    let linked = [("HOME", home.as_str()), ("XDG_CONFIG_HOME", &config)];
+    let mut codex = accountless.clone();
+    codex["lanes"][0]["harness"] = json!("codex");
     let shut = dir.path().join("shut");
     std::fs::create_dir(&shut).unwrap();
     std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -1043,7 +1091,7 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
         &'a str,
         Option<Value>,
     );
-    let rows: [Row; 10] = [
+    let rows: [Row; 12] = [
         (
             "KEN-1",
             &unrecorded,
@@ -1095,9 +1143,26 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
             "lane-network-unconfined",
             Some(json!(["fix", "unset-ORCH_LANE_NETWORK"])),
         ),
+        (
+            "KEN-1",
+            &copilot,
+            &refusing,
+            "launch-unconfined",
+            Some(json!(["cause", "token-on-session-bus"])),
+        ),
+        (
+            "KEN-1",
+            &codex,
+            &linked,
+            "launch-unconfined",
+            Some(json!(["cause", "linked-seat"])),
+        ),
         ("KEN-1", &unserved, &[], "tmux-server-absent", None),
     ];
     for (item, record, extra, key, field) in rows {
+        if key == "launch-unconfined" && !cfg!(target_os = "linux") {
+            continue;
+        }
         runner.write_fleet(record);
         let out = relaunch(&runner, dir.path(), item, extra);
         assert_eq!(refused_by(&out), key, "{item}");
@@ -14044,6 +14109,11 @@ fn hosted_launch_over_ssh(launch_host: &str) {
         .runner
         .env
         .push(("AGENT_RUNTIME_HOST".to_owned(), launch_host.to_owned()));
+    // This computer's refusal of an unprotected start is not the host's.
+    world.runner.env.push((
+        "XDG_CONFIG_HOME".to_owned(),
+        unconfined_starts(dir.path(), "refuse"),
+    ));
     let clone = world.clone().display().to_string();
     let panes_before = server.panes().len();
     let (child, fifo, provider_pid) = world.hold_create();
@@ -25730,22 +25800,78 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
         (&json!("read-only-unconfined"), &json!("linked-seat")),
         "{report}"
     );
-    if !closed_network_stands() {
-        return;
+    // Outside the wrapper it would have the computer's network, or would
+    // break this computer's own setting: each refuses at the admission, and
+    // the closed network first.
+    let refuse = unconfined_starts(world.dir.path(), "refuse");
+    let word = unconfined_starts(world.dir.path(), "on");
+    let unread = world.dir.path().join("config-unread");
+    std::fs::create_dir_all(unread.join("kendex/user-settings/env.toml")).unwrap();
+    let unread = unread.display().to_string();
+    let network = ("ORCH_LANE_NETWORK", "closed");
+    request["read_only"] = json!(false);
+    request["item"] = json!("KEN-2204");
+    let panes = world.server.panes();
+    let own = |fix: &str, more: Value| {
+        let mut fields = json!([
+            ["harness", "codex"],
+            ["cause", "linked-seat"],
+            ["setting", "AGENT_RUNTIME_UNCONFINED_START"],
+            ["fix", fix]
+        ]);
+        let more = more.as_array().unwrap().iter().cloned();
+        fields.as_array_mut().unwrap().extend(more);
+        fields
+    };
+    let closed = json!([
+        ["harness", "codex"],
+        ["cause", "linked-seat"],
+        ["setting", "ORCH_LANE_NETWORK"],
+        ["fix", "unset-ORCH_LANE_NETWORK"]
+    ]);
+    let file = format!("{unread}/kendex/user-settings/env.toml");
+    for (env, key, fields) in [
+        (
+            vec![network, ("XDG_CONFIG_HOME", refuse.as_str())],
+            "lane-network-unconfined",
+            closed,
+        ),
+        (
+            vec![("XDG_CONFIG_HOME", &refuse)],
+            "launch-unconfined",
+            own("move-the-linked-files-into-the-codex-home", json!([])),
+        ),
+        (
+            vec![("XDG_CONFIG_HOME", &word)],
+            "launch-unconfined",
+            own("set-refuse-or-unset-it", json!([["value", "on"]])),
+        ),
+        // orch reads the same file for its own settings, and stops there.
+        (
+            vec![("XDG_CONFIG_HOME", &unread)],
+            "settings-invalid",
+            json!([["path", file], ["key", ""], ["reason", "not-file"]]),
+        ),
+    ] {
+        let out = world.runner.op_fleet_env(&request, &env);
+        assert_eq!(refused_by(&out), key, "{}", stderr(&out));
+        assert_eq!(reply(&out)["refusal"]["fields"], fields, "{key}");
+        assert_eq!(world.server.panes(), panes, "{key}: no window");
     }
-    // Outside the wrapper it would have the computer's network.
-    request = launch_request("KEN-2204", world.runner.state_dir());
-    request["harness"] = json!("codex");
-    request["account"] = json!(linked.display().to_string());
-    let closed = [("ORCH_LANE_NETWORK", "closed")];
-    let report = effect_report(&world.runner.op_fleet_env(&request, &closed));
+    // A home the terminal server serves is the build's to judge, which
+    // refuses before its window too.
+    world.probe_env("CODEX_HOME", &linked.display().to_string());
+    request.as_object_mut().unwrap().remove("account");
+    let env = [("XDG_CONFIG_HOME", refuse.as_str())];
+    let report = effect_report(&world.runner.op_fleet_env(&request, &env));
     assert_eq!(report["intent"]["outcome"], "failed", "{report}");
     let observation = &report["intent"]["observation"];
     assert_eq!(
         (&observation["cause"], &observation["detail"]),
-        (&json!("lane-network-unconfined"), &json!("linked-seat")),
+        (&json!("launch-unconfined"), &json!("linked-seat")),
         "{report}"
     );
+    assert_eq!(world.server.panes(), panes, "no window");
 }
 
 #[test]

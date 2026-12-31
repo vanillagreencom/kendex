@@ -8,6 +8,7 @@ import shlex
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -37,9 +38,35 @@ def install(skills):
     (skills / "orch/runtime").symlink_to(SKILLS / "orch/runtime", target_is_directory=True)
 
 
+HARNESSES = ("claude", "codex", "copilot", "pi")
+
+
+def without_harnesses(path, scratch):
+    """PATH with every installed harness left out. A row's own programs stand
+    ahead of it, and a launch that cannot use one looks further along PATH:
+    it must never reach the real CLI of the computer the suite runs on."""
+    kept = []
+    for index, entry in enumerate(path.split(os.pathsep)):
+        folder = Path(entry)
+        if any((folder / name).exists() for name in HARNESSES):
+            shims = scratch / ("tools-" + str(index))
+            shims.mkdir()
+            for tool in folder.iterdir():
+                if tool.name not in HARNESSES:
+                    (shims / tool.name).symlink_to(tool)
+            entry = str(shims)
+        kept.append(entry)
+    return os.pathsep.join(kept)
+
+
 class TaskContract(unittest.TestCase):
+    # Where the row's computer stands. The wrapper replaces /tmp, so no
+    # harness installed there can run protected: these rows start without
+    # grants, as on a computer that cannot protect a task.
+    scratch = None
+
     def setUp(self):
-        self.allocation = tempfile.TemporaryDirectory()
+        self.allocation = tempfile.TemporaryDirectory(dir=self.scratch)
         self.root = Path(self.allocation.name).resolve()
         self.home = self.root / "home with spaces"
         self.home.mkdir()
@@ -106,7 +133,8 @@ class TaskContract(unittest.TestCase):
         # them, would have the tasks read the lane as theirs. tmux
         # writes the tabs in its replies only under a UTF-8 locale.
         self.env = {name: value for name, value in os.environ.items() if name.startswith("JARVIS_TEST_")}
-        self.env.update(PATH=str(self.bin) + os.pathsep + os.environ["PATH"], LANG="C.UTF-8",
+        self.env.update(PATH=str(self.bin) + os.pathsep + without_harnesses(os.environ["PATH"], self.root),
+                        LANG="C.UTF-8",
                         XDG_STATE_HOME=str(self.root / "state"), CLAUDECODE="parent",
                         CLAUDE_CODE_SESSION_ID="parent", CODEX_THREAD_ID="parent",
                         PI_SUBAGENT_PARENT_SESSION_ID="parent", JARVIS_BROWSER_PROFILE="/parent/browser",
@@ -1505,18 +1533,20 @@ sys.exit(task.main())
                 "shutil.rmtree(scratch)"),), "test_failed_browser_launch_stops_its_browser"),
             ("cleanup-browser", "task.py", (("self.stop_browser(record)\n                if scratch.exists():",
                 "if scratch.exists():"),), "test_failed_browser_launch_stops_its_browser"),
-            ("complete-teardown", "task.py", (('            if not record["cleanup"]:\n', "            if False:\n"),),
+            ("complete-teardown", "task.py", ((
+                '        if not record["cleanup"]:\n            # A refused teardown', "        if False:\n            # A refused teardown"),),
              "test_complete_closes_the_task_s_window_and_browser"),
             ("complete-retry", "task.py", (
                 ('                return self.finish_worker(record, outcome)\n            if record["completion"] is None:',
                  '                return self.finish_worker(record, outcome)\n'
                  '            first_completion = record["completion"] is None\n'
                  '            if record["completion"] is None:'),
-                ('            if not record["cleanup"]:\n', '            if not record["cleanup"] and first_completion:\n')),
+                ('            return record if INSIDE else self.tear_down(record)\n',
+                 '            return record if INSIDE or not first_completion else self.tear_down(record)\n')),
              "test_an_unconfirmed_close_keeps_the_cleanup_pending"),
             ("browser-endpoint", "task.py", (('env["JARVIS_BROWSER_PORT"] = "0"',
                 'env["JARVIS_BROWSER_PORT"] = "9222"'),), "test_launch_contract"),
-            ("desktop", "task.py", (("                    env.update({name: os.environ[name] for name in DESKTOP_DISPLAY if name in os.environ})\n", ""),),
+            ("desktop", "task.py", (("                        env.update({name: os.environ[name] for name in DESKTOP_DISPLAY if name in os.environ})\n", "                        pass\n"),),
              "test_launch_contract"),
             ("unconfirmed-close", "task.py", (('if code or stopped["window"]["close"] == "unreadable":', 'if code:'),),
              "test_an_unconfirmed_close_keeps_the_cleanup_pending"),
@@ -1683,6 +1713,425 @@ sys.exit(task.main())
         self.assertFalse(Path(record["scratch"]).exists())
 
 
+    @unittest.skipUnless(sys.platform == "linux", "only Linux has the wrapper")
+    def test_a_task_starts_without_grants_where_the_computer_has_no_wrapper(self):
+        # A computer that cannot protect a task keeps its helpers: the task
+        # starts as it did, and its record says that it runs unprotected.
+        tools = self.root / "no-wrapper"
+        tools.mkdir()
+        for entry in reversed(self.env["PATH"].split(os.pathsep)):
+            for tool in Path(entry).iterdir() if Path(entry).is_dir() else ():
+                if tool.name != "bwrap":
+                    (tools / tool.name).unlink(missing_ok=True)
+                    (tools / tool.name).symlink_to(tool)
+        self.env["PATH"] = str(tools)
+        record = self.launch("codex")
+        observed = self.acknowledgement(record)
+        self.assertEqual((record["confinement"]["state"], record["confinement"]["cause"]),
+                         ("unconfined", "confinement-unavailable"))
+        self.assertIn("cause=bwrap-missing", record["confinement"]["detail"])
+        self.assertNotIn("AGENT_RUNTIME_CONFINED", observed["env_keys"])
+        launched = self.record_path.parent / "tasks/launches" / (record["id"] + ".json")
+        self.assertIsNone(json.loads(launched.read_text()).get("confinement"))
+
+
+    @unittest.skipUnless(sys.platform == "linux", "only Linux has the wrapper")
+    def test_a_task_starts_without_grants_when_its_question_gets_no_answer(self):
+        # Each answer is one that names no refused folder: the helper goes on.
+        runtime = self.skills / "orch/scripts/orch-runtime"
+        real = runtime.with_name("orch-runtime-real")
+        runtime.rename(real)
+        for name, answer in (("refusal", "echo '{\"refusal\":{\"key\":\"settings-unread\"}}'; echo fixture-cause >&2; exit 1"),
+                             ("no answer", "echo fixture-cause >&2; exit 69"),
+                             ("other shape", "echo '{\"result\":null}'; echo fixture-cause >&2")):
+            with self.subTest(answer=name):
+                runtime.write_text("#!/bin/sh\n[ \"$1\" != task-launch ] || { " + answer + "; exit; }\nexec "
+                                   + shlex.quote(str(real)) + ' "$@"\n')
+                runtime.chmod(0o755)
+                record = self.launch("codex", suffix=name.replace(" ", "-"))
+                self.assertEqual((record["state"], record["confinement"]),
+                                 ("running", {"state": "unconfined", "cause": "grants-unread", "detail": "fixture-cause"}))
+                self.assertNotIn("AGENT_RUNTIME_CONFINED", self.acknowledgement(record)["env_keys"])
+        self.refuse_unprotected()
+        windows = self.task_windows()
+        self.assert_unprotected_refused(self.launch("codex", suffix="refused", success=False), "grants-unread")
+        self.assertEqual(self.task_windows(), windows)
+
+    @unittest.skipUnless(sys.platform == "linux", "only Linux has the wrapper")
+    def test_a_task_never_starts_unprotected_while_orch_is_being_built(self):
+        # The wrapper of an unbuilt orch prints this line, then waits for the
+        # build past the question's time.
+        session = self.skills / "jarvis/scripts/lib/session.py"
+        text = session.read_text()
+        self.assertEqual(text.count("\nCALL_SECONDS = 55\n"), 1)
+        session.write_text(text.replace("\nCALL_SECONDS = 55\n", "\nCALL_SECONDS = 12\n"))
+        runtime = self.skills / "orch/scripts/orch-runtime"
+        real = runtime.with_name("orch-runtime-real")
+        runtime.rename(real)
+        runtime.write_text("#!/bin/sh\n[ \"$1\" != task-launch ] || { echo 'orch-runtime: setup-building key=k run=r' >&2; exec sleep 60; }\n"
+                           + "exec " + shlex.quote(str(real)) + ' "$@"\n')
+        runtime.chmod(0o755)
+        self.assertIn("refused=orch-building", self.launch("codex", success=False).stderr)
+        self.assertEqual(self.task_windows(), [self.terminal["window"]])
+
+    def refuse_unprotected(self):
+        """This computer's own settings, which refuse an unprotected start."""
+        settings = Path(self.env["XDG_CONFIG_HOME"], "kendex/user-settings/env.toml")
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text('[env]\nAGENT_RUNTIME_UNCONFINED_START = "refuse"\n')
+
+    def assert_unprotected_refused(self, answer, cause):
+        self.assertIn("refused=launch-refused", answer.stderr)
+        self.assertIn("agent-runtime: launch-unconfined ", answer.stderr)
+        self.assertIn("cause=" + cause, answer.stderr)
+
+
+# What a protected harness finds: its answers to the probes its launch makes,
+# then what it reads, writes and records from inside the wrapper.
+PROTECTED = "#!" + sys.executable + r"""
+import json, os, shlex, signal, socket, subprocess, sys
+from pathlib import Path
+name, words = Path(sys.argv[0]).name, sys.argv[1:]
+if "--version" in words:
+    sys.exit(print({"claude": "2.1.358 (Claude Code)"}.get(name, "9.9.9")))
+if name == "copilot" and words[:1] == ["--no-auto-update"]:
+    sys.exit(print("  --session-id <id>\n  --secret-env-vars [<vars>...]" if words[1] == "--help"
+                   else "`COPILOT_GITHUB_TOKEN`"))
+if words[:2] == ["auth", "check"]:
+    held = json.loads(Path(os.environ["PI_CODING_AGENT_DIR"], "auth.json").read_text())
+    ready = words[words.index("--model") + 1].split("/")[0] in held
+    print(json.dumps({"status": "ready" if ready else "not_ready"}))
+    sys.exit(0 if ready else 1)
+plan = json.loads(Path(os.environ["JARVIS_TASK_PLAN"]).read_text())
+def attempt(act):
+    try:
+        act()
+    except OSError as error:
+        return type(error).__name__
+    return "done"
+def dial():
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.connect(plan["terminal"])
+seen = {"cwd": os.getcwd(), "env": dict(os.environ),
+        "read": {path: attempt(lambda: Path(path).stat()) for path in plan["read"]},
+        "text": {path: Path(path).read_text() for path in plan["text"]},
+        "write": {path: attempt(lambda: Path(path, "planted").write_text("planted")) for path in plan["write"]},
+        "scratch": attempt(lambda: Path(os.environ["JARVIS_TASK_SCRATCH"], "planted").write_text("planted")),
+        "terminal": attempt(dial)}
+if plan["commit"]:
+    committed = subprocess.run(["git", "-C", plan["commit"], "commit", "-qm", "From inside", "--allow-empty"],
+                               capture_output=True, text=True)
+    seen["commit"] = [committed.returncode, committed.stderr]
+if plan["complete"]:
+    Path(plan["result"]).write_text("Output: from inside\n")
+    command = words[-1].split("record completion with ", 1)[1].split(" --outcome ", 1)[0]
+    done = subprocess.run([*shlex.split(command), "--outcome", plan["complete"]], capture_output=True, text=True)
+    seen["complete"] = [done.returncode, done.stdout, done.stderr]
+Path(plan["report"]).write_text(json.dumps(seen))
+sys.stdout.write(plan["screens"][name])
+sys.stdout.flush()
+while True:
+    signal.pause()
+"""
+
+
+@unittest.skipUnless(sys.platform == "linux", "only Linux has the wrapper")
+class ProtectedTaskContract(TaskContract):
+    """A task whose computer has the wrapper, launched and ended through it."""
+    # Outside /tmp, where an installed harness and its folders stand.
+    scratch = ROOT / "tmp"
+
+    def setUp(self):
+        self.scratch.mkdir(exist_ok=True)
+        trial = subprocess.run(["bwrap", "--unshare-user", "--ro-bind", "/", "/", "true"], capture_output=True, timeout=10)
+        if trial.returncode:
+            self.skipTest("the wrapper needs an unprivileged user namespace: " + trial.stderr.decode().strip())
+        super().setUp()
+        for harness in HARNESSES:
+            self.bin.joinpath(harness).write_text(PROTECTED)
+        # A Copilot account that holds its login is measured: no live quota
+        # endpoint is read.
+        self.bin.joinpath("curl").write_text("#!/bin/sh\nprintf 'HTTP/1.1 200 OK\\r\\n\\r\\n%s\\n200' '" + json.dumps({
+            "copilot_plan": "pro", "quota_reset_date_utc": "2099-10-01",
+            "quota_snapshots": {"premium_interactions": {"entitlement": 100, "remaining": 95}}}) + "'\n")
+        self.bin.joinpath("curl").chmod(0o755)
+        self.accounts["copilot"].joinpath("config.json").write_text(json.dumps({"copilotTokens": "fixture-token"}))
+        self.accounts["pi"].joinpath("auth.json").write_text(json.dumps({"github-copilot": {"type": "api_key", "key": "k"}}))
+        # The program a Copilot launch line reads its token through.
+        self.env["ORCH_AGENT_RUNTIME"] = str(self.skills / "agent-runtime/scripts/agent-runtime")
+        self.work = self.root / "work"
+        self.results = self.root / "results"
+        self.outside = self.root / "login/private"
+        for folder in (self.work, self.results, self.outside):
+            folder.mkdir()
+        self.tasks = self.record_path.parent / "tasks"
+
+    def open_controller(self):
+        # Either host hands a task the environment it started with.
+        self.env["JARVIS_TASK_PLAN"] = str(self.root / "work/plan.json")
+        return super().open_controller()
+
+    def protected(self, harness, *options, complete="succeeded", read=(), write=(), success=True, account=None,
+                  cwd=None, commit=None, text=()):
+        """HARNESS launched on what this row names, and what it found. Its
+        work folder is `work`, or CWD, where "" names none."""
+        cwd = self.work if cwd is None else cwd
+        result, report = self.results / "result.md", self.work / "report.json"
+        report.unlink(missing_ok=True)
+        plan = self.work / "plan.json"
+        plan.write_text(json.dumps({
+            "read": list(map(str, read)), "write": list(map(str, write)), "terminal": self.env.get("HC_SOCKET", self.terminal["server"]),
+            "text": list(map(str, text)), "complete": complete, "commit": commit and str(commit), "result": str(result), "report": str(report),
+            "screens": {name: IDLE.joinpath(name + "-idle.txt").read_text().rstrip("\n") for name in HARNESSES}}))
+        answer = self.call("launch", "--name", "Protected " + harness, "--harness", harness,
+                           "--model", "github-copilot/gpt-5" if harness == "pi" else "standard",
+                           "--task-file", self.task_file, "--result-file", result,
+                           *(("--cwd", cwd) if cwd else ()), *(() if cwd == self.work else ("--write", self.work)),
+                           "--account", account or self.accounts[harness], *options, success=success)
+        return (answer, json.loads(report.read_text())) if success else answer
+
+    def test_a_protected_task_reaches_what_its_launch_names_and_records_its_outcome(self):
+        self.outside.joinpath("key").write_text("private")
+        # A task that commits signs its work as the user, whose stored Git
+        # sign-ins stand beside that setting.
+        settings, stored = (self.root / "login/.config/git" / name for name in ("config", "credentials"))
+        settings.parent.mkdir(parents=True)
+        for path in (settings, stored):
+            path.write_text("")
+        given = self.root / "input.md"
+        given.write_text("Input.\n")
+        for harness in HARNESSES:
+            with self.subTest(harness=harness):
+                other = self.accounts["codex" if harness == "claude" else "claude"]
+                record, seen = self.protected(
+                    harness, "--input", given, "--write", self.root / "work",
+                    read=(given, self.task_file, settings, self.outside / "key", stored, other), write=(self.work, self.results, self.home))
+                task = self.tasks / (record["id"] + ".json")
+                self.assertEqual(record["confinement"], {"state": "confined"})
+                self.assertEqual(json.loads((self.tasks / "launches" / task.name).read_text())["confinement"],
+                                 {"state": "confined"})
+                self.assertEqual(seen["cwd"], str(self.work))
+                self.assertEqual(seen["env"]["AGENT_RUNTIME_CONFINED"], "1")
+                self.assertEqual({path for path, found in seen["read"].items() if found == "done"},
+                                 {str(given), str(self.task_file), str(settings)})
+                self.assertEqual({seen["read"][str(path)] for path in (self.outside / "key", stored, other)},
+                                 {"FileNotFoundError"})
+                self.assertEqual(seen["write"], {str(self.work): "done", str(self.results): "done",
+                                                 str(self.home): "OSError"})
+                self.assertEqual(seen["terminal"], "FileNotFoundError")
+                # A task that asks for no screen is handed none.
+                self.assertNotIn("WAYLAND_DISPLAY", seen["env"])
+                # The task's own command records the outcome, and the window
+                # it ran in stays for a command outside to close.
+                self.assertEqual(seen["complete"][0], 0, seen["complete"])
+                status = self.call("status", "--id", record["id"])
+                self.assertEqual((status["state"], status["completion"]["outcome"], status["cleanup"]),
+                                 ("completed", "succeeded", None))
+                self.assertIn(record["terminal"]["window"], self.task_windows())
+                self.assertEqual(json.loads(task.read_text()), status)
+                closed = self.call("complete", "--id", record["id"], "--outcome", "failed")
+                self.assertEqual((closed["completion"]["outcome"], closed["cleanup"]["state"]), ("succeeded", "done"))
+                self.assertEqual(self.task_windows(), [self.terminal["window"]])
+                for folder in (record["scratch"], record["launch_inputs"], task.with_suffix("")):
+                    self.assertFalse(Path(folder).exists(), folder)
+                self.assertEqual(Path(record["result_path"]).read_text(), "Output: from inside\n")
+
+    def test_a_task_without_a_work_folder_only_reads_the_home(self):
+        self.results = self.home / "results"
+        added = self.home / "projects/notes"
+        added.mkdir(parents=True)
+        record, seen = self.protected("claude", "--write", added, cwd="", read=(self.home / "kendex.settings.toml",),
+                                      write=(self.home, added.parent, added, self.results))
+        self.assertEqual(record["confinement"], {"state": "confined"})
+        self.assertEqual((seen["cwd"], seen["complete"][0]), (str(self.home), 0))
+        self.assertEqual(seen["read"], {str(self.home / "kendex.settings.toml"): "done"})
+        self.assertEqual(seen["write"], {str(self.home): "OSError", str(added.parent): "OSError",
+                                         str(added): "done", str(self.results): "done"})
+        self.assertEqual(seen["scratch"], "done")
+
+    def test_a_task_commits_in_an_added_repository(self):
+        # The repository's own folder holds its history, and the user's Git
+        # settings name who commits.
+        identity = self.root / "login/.config/git/config"
+        identity.parent.mkdir(parents=True)
+        identity.write_text("[user]\n\tname = Fixture\n\temail = fixture@example.invalid\n")
+        repository = self.root / "second repository"
+        git = lambda *words: subprocess.run(["git", "-C", str(repository), *words], env=self.env, check=True,
+                                            capture_output=True, text=True).stdout
+        repository.mkdir()
+        for words in (("init", "-q"), ("config", "gc.auto", "0"), ("config", "maintenance.auto", "false")):
+            git(*words)
+        record, seen = self.protected("codex", "--write", repository, cwd="", commit=repository)
+        self.assertEqual(record["confinement"], {"state": "confined"})
+        self.assertEqual(seen["commit"], [0, ""])
+        self.assertEqual(git("log", "--format=%an %s"), "Fixture From inside\n")
+
+    def test_no_private_setting_reaches_a_task(self):
+        # The terminal server holds what the session loaded from its private
+        # settings file, and a task inherits that server's environment.
+        value = "made-up value"
+        settings = self.home / "kendex.settings.toml"
+        settings.write_text(settings.read_text() + 'KENDEX_ENV_FILE = "config/private.env"\n')
+        linked = self.outside / "linked.env"
+        linked.write_text("export LINKED_KEY='%s'\n" % value)
+        self.work.joinpath(".env.local").symlink_to(linked)
+        private = [self.home / ".env.local", self.home / "config/private.env", self.work / "config/private.env"]
+        for index, path in enumerate(private):
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("# Fixture\nFIRST_%d_KEY='%s'; export SECOND_%d_KEY='%s'\nPATH=$PATH:/fixture\n"
+                            % (index, value, index, value))
+        names = ["LINKED_KEY"] + [place + "_%d_KEY" % index for index in range(3) for place in ("FIRST", "SECOND")]
+        for name in (*names, "PLAIN_KEY"):
+            self.tmux("set-environment", "-g", name, value)
+        # A login profile exports these to the terminal itself.
+        tokens = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
+        self.root.joinpath("login/.bash_profile").write_text("".join("export %s=made-up\n" % name for name in (*tokens, "PROFILE_KEY")))
+        broker = self.home / "broker"
+        broker.mkdir()
+        broker.joinpath("socket").write_text("")
+        self.env["JARVIS_OP_DIRECTORY"] = str(broker)
+        hidden = [*private, self.work / ".env.local"]
+        for cwd in ("", self.home, self.work):
+            with self.subTest(cwd=cwd):
+                in_view = hidden[2:] if cwd == self.work else hidden
+                record, seen = self.protected("claude", cwd=cwd, text=in_view, read=(broker / "socket",))
+                self.assertEqual(record["confinement"], {"state": "confined"})
+                self.assertEqual(seen["text"], {str(path): "" for path in in_view})
+                self.assertEqual({name for name in (*names, *tokens, "PLAIN_KEY", "PROFILE_KEY") if name in seen["env"]},
+                                 {"PLAIN_KEY", "PROFILE_KEY"})
+                self.assertEqual(seen["read"], {str(broker / "socket"): "FileNotFoundError"})
+                self.assertEqual(seen["complete"][0], 0, seen["complete"])
+                self.call("complete", "--id", record["id"], "--outcome", "succeeded")
+        self.assertEqual([path.read_text().count(value) for path in hidden], [2, 2, 2, 1])
+
+    def test_a_pi_task_on_the_gateway_browses_on_its_own_profile(self):
+        sign_in = self.accounts["pi"] / "auth.json"
+        sign_in.write_text(json.dumps({"vercel-ai-gateway": {"type": "api_key", "key": "made-up-key"}}))
+        record, seen = self.protected("pi", "--model", "vercel-ai-gateway/zai/glm-5.3-fast", "--browser", text=(sign_in,))
+        self.assertEqual(record["confinement"], {"state": "confined"})
+        self.assertEqual(seen["env"]["PI_CODING_AGENT_DIR"], str(self.accounts["pi"]))
+        self.assertIn("made-up-key", seen["text"][str(sign_in)])
+        self.assertEqual((seen["env"]["JARVIS_BROWSER_PROFILE"], seen["env"]["JARVIS_BROWSER_PORT"]),
+                         (record["scratch"] + "/browser", "0"))
+        self.assertEqual((seen["scratch"], seen["complete"][0]), ("done", 0))
+
+    def test_a_task_cannot_write_a_record(self):
+        # Commands outside act on what these records say.
+        first, _ = self.protected("claude", complete=None)
+        _, seen = self.protected("codex", complete=None,
+                                 write=(self.tasks, self.tasks / "launches", self.record_path.parent,
+                                        self.tasks / first["id"]))
+        self.assertEqual(set(seen["write"].values()) - {"OSError", "FileNotFoundError"}, set(), seen["write"])
+
+    def test_the_sweep_closes_a_task_that_recorded_its_own_outcome(self):
+        for outcome, cleaned, state in (("succeeded", True, "done"), ("failed", False, "kept")):
+            with self.subTest(outcome=outcome):
+                record, seen = self.protected("claude", complete=outcome)
+                self.assertEqual(seen["complete"][0], 0, seen["complete"])
+                self.assertEqual(self.call("cleanup", "--expired"),
+                                 {"cleaned": [record["id"]] if cleaned else [], "kept": []})
+                self.assertEqual(self.task_windows(), [self.terminal["window"]])
+                self.assertEqual(self.call("status", "--id", record["id"])["cleanup"]["state"], state)
+                self.assertEqual(Path(record["scratch"]).exists(), not cleaned)
+
+    def test_an_outcome_the_task_planted_is_not_followed(self):
+        # The task writes that folder, and commands outside read it under
+        # the record's lock: a pipe or a link there ends nothing.
+        record, _ = self.protected("claude", complete=None)
+        outcome = self.tasks / record["id"] / "own/outcome"
+        self.outside.joinpath("word").write_text("succeeded")
+        for name, plant in (("pipe", lambda: os.mkfifo(outcome)),
+                            ("link", lambda: outcome.symlink_to(self.outside / "word")),
+                            ("word", lambda: outcome.write_text("cancelled"))):
+            with self.subTest(planted=name):
+                plant()
+                self.assertIsNone(self.call("status", "--id", record["id"])["completion"])
+                outcome.unlink()
+
+    def test_the_screen_is_handed_only_to_a_task_that_asks(self):
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        self.env["XDG_RUNTIME_DIR"] = str(runtime)
+        screen, bus = runtime / "fixture-wayland", runtime / "bus"
+        for name in (screen, bus):
+            # A path past a socket's length binds through its folder's descriptor.
+            folder = os.open(runtime, os.O_RDONLY)
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind("/proc/self/fd/%d/%s" % (folder, name.name))
+            os.close(folder)
+        _, unasked = self.protected("codex", read=(screen,))
+        self.assertEqual(unasked["read"], {str(screen): "FileNotFoundError"})
+        for options in (("--desktop",), ("--browser",)):
+            with self.subTest(options=options):
+                record, seen = self.protected("codex", *options, read=(screen, bus))
+                self.assertEqual(record["confinement"]["state"], "confined")
+                # The runtime folder holds the session bus beside the screen.
+                self.assertEqual(seen["read"], {str(screen): "done", str(bus): "FileNotFoundError"})
+                self.assertEqual((seen["env"].get("WAYLAND_DISPLAY"), seen["env"].get("DISPLAY")),
+                                 ("fixture-wayland", ":fixture"))
+                self.call("cleanup", "--id", record["id"])
+
+    def test_a_folder_that_cannot_be_added_refuses_before_a_window_opens(self):
+        rows = ((self.root / "absent", "path-missing"), (self.task_file, "path-missing"),
+                (self.root / "login", "lane-writable-home"), (self.accounts["codex"], "lane-writable-seat"),
+                (self.root, "lane-writable-home"),
+                (Path(self.terminal["server"]).parent, "grant-terminal-server"),
+                (self.root / "login/.cache/kendex", "grant-controller-sign-in-overlap"))
+        rows[-1][0].mkdir(parents=True)
+        for path, reason in rows:
+            with self.subTest(path=path):
+                refused = self.protected("claude", "--write", path, success=False)
+                self.assertIn("refused=" + reason, refused.stderr)
+                self.assertIn(str(path), refused.stderr)
+                self.assertEqual(self.task_windows(), [self.terminal["window"]])
+
+    def test_a_task_the_wrapper_cannot_hold_starts_with_its_cause_named(self):
+        # Each of these ran before the wrapper stood, and still does.
+        stray = self.outside / "state.sqlite"
+        stray.write_text("")
+        linked = self.plant("codex", 5, self.root / "linked-codex")
+        linked.joinpath("state_5.sqlite").symlink_to(stray)
+        rows = (("codex", linked, (), "linked-seat", {"state": "unconfined", "cause": "linked-seat"}),
+                ("pi", self.accounts["claude"], ("--model", "pi-claude/standard"), "grant-home", None),
+                ("claude", None, ("--cwd", self.root / "login"), "lane-writable-home", None))
+        for harness, account, options, cause, launched in rows:
+            with self.subTest(cause=cause):
+                record, seen = self.protected(harness, *options, account=account, complete=None)
+                self.assertEqual((record["state"], record["confinement"]["state"], record["confinement"]["cause"]),
+                                 ("running", "unconfined", cause))
+                self.assertNotIn("AGENT_RUNTIME_CONFINED", seen["env"])
+                self.assertEqual(seen["env"]["DISPLAY"], ":fixture")
+                self.assertEqual(json.loads((self.tasks / "launches" / (record["id"] + ".json")).read_text())
+                                 .get("confinement"), launched)
+        self.refuse_unprotected()
+        windows = self.task_windows()
+        for harness, account, options, cause, _ in rows:
+            with self.subTest(refused=cause):
+                self.assert_unprotected_refused(self.protected(harness, *options, account=account, success=False), cause)
+                self.assertEqual(self.task_windows(), windows)
+        record, _ = self.protected("claude")
+        self.assertEqual(record["confinement"], {"state": "confined"})
+
+    def test_a_task_without_a_browser_takes_the_closed_network(self):
+        # Where that network cannot be made, the two starts tell which one
+        # asked for it.
+        self.bin.joinpath("pasta").write_text("#!/bin/sh\nexit 1\n")
+        self.bin.joinpath("pasta").chmod(0o755)
+        self.env["ORCH_LANE_NETWORK"] = "closed"
+        refused = self.protected("codex", "--desktop", success=False)
+        self.assertIn("refused=confinement-unavailable", refused.stderr)
+        self.assertIn("cause=pasta-failed", refused.stderr)
+        self.assertEqual(self.task_windows(), [self.terminal["window"]])
+        record, _ = self.protected("codex", "--browser")
+        self.assertEqual(record["confinement"], {"state": "confined"})
+
+
+# The rows of the unprotected world stay there.
+for _name in dir(TaskContract):
+    if _name.startswith("test_"):
+        setattr(ProtectedTaskContract, _name, ProtectedTaskContract.__dict__.get(_name))
+
+
 @herdr_row_class
 class HerdrTaskContract(TaskContract):
     """A task beside a controller adopted in a terminal of a private Herdr
@@ -1774,6 +2223,29 @@ HERDR_TASK_SKIPS = {
 }
 for _name, _reason in HERDR_TASK_SKIPS.items():
     setattr(HerdrTaskContract, _name, unittest.skip(_reason)(getattr(TaskContract, _name)))
+
+
+class HerdrProtectedTaskContract(ProtectedTaskContract, HerdrTaskContract):
+    """A protected task beside a controller on a private Herdr core, whose
+    launch prepares its start by a route of its own."""
+
+    def test_a_protected_task_ends_on_its_herdr_core(self):
+        beside = self.task_windows()
+        record, seen = self.protected("claude", write=(self.home,))
+        address = record["terminal"]["pane"]
+        self.assertEqual(record["confinement"], {"state": "confined"})
+        self.assertEqual((seen["env"]["AGENT_RUNTIME_CONFINED"], seen["write"]), ("1", {str(self.home): "OSError"}))
+        self.assertEqual(seen["terminal"], "FileNotFoundError")
+        self.assertEqual(seen["complete"][0], 0, seen["complete"])
+        self.assertIn(address, self.task_windows())
+        closed = self.call("complete", "--id", record["id"], "--outcome", "succeeded")
+        self.assertEqual((closed["completion"]["outcome"], closed["cleanup"]["state"]), ("succeeded", "done"))
+        self.assertEqual(self.task_windows(), beside)
+
+
+for _name in {*dir(ProtectedTaskContract), *dir(HerdrTaskContract)}:
+    if _name.startswith("test_"):
+        setattr(HerdrProtectedTaskContract, _name, None)
 
 
 if __name__ == "__main__":

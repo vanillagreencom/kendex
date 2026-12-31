@@ -3350,7 +3350,17 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             }
             intent.claude_sign_in = claude_sign_in(&intent)?;
             prepare_home(&mut intent)?;
-            let command = launch::build_local(&mut intent)?;
+            let mut command = launch::build_local(&mut intent)?;
+            unset_in_wrapper(&mut command, &intent.env_remove);
+            let confinement = command
+                .confinement
+                .as_ref()
+                .map(agent_runtime::confine::Confinement::answer);
+            agent_runtime::effects::admit_unconfined(
+                intent.harness,
+                confinement,
+                &std::env::vars_os().collect::<Vec<_>>(),
+            )?;
             if let Some(brief) = &command.brief_path
                 && !brief.is_file()
             {
@@ -3392,10 +3402,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 harness_process: None,
                 native_session: None,
                 baseline,
-                confinement: command
-                    .confinement
-                    .as_ref()
-                    .map(agent_runtime::confine::Confinement::answer),
+                confinement,
                 copilot_model_list_unavailable: command.copilot_model_list_unavailable.clone(),
                 stopped: None,
             };
@@ -4033,6 +4040,31 @@ fn prepare_home(intent: &mut LaunchIntent) -> Result<()> {
         intent.account = None;
     }
     Ok(())
+}
+
+/// Have a protected launch's wrapper unset the opener's NAMES. Its options
+/// travel in a file, while the start line is typed into a terminal that
+/// takes 4096 bytes, however many names the opener lists. A name the launch
+/// sets, and Git's numbered settings, which the line extends, stay on it.
+fn unset_in_wrapper(command: &mut launch::LaunchCommand, names: &[String]) {
+    use agent_runtime::confine::{Confinement, Word};
+    let Some(Confinement::Confined { wrapper }) = &mut command.confinement else {
+        return;
+    };
+    for name in names {
+        if command.env.contains_key(name)
+            || command.env_files.contains_key(name)
+            || name.starts_with("GIT_CONFIG_")
+        {
+            continue;
+        }
+        command.env_remove.retain(|listed| listed != name);
+        let end = wrapper.words.len() - 1;
+        wrapper.words.splice(
+            end..end,
+            ["--unsetenv", name].map(|word| Word::Plain(word.to_owned())),
+        );
+    }
 }
 
 /// A controller start launches no companion of agent-runtime's own: a

@@ -74,7 +74,7 @@ kendex installs the skills orch requires, agent-runtime among them. Build the ru
 
 The build needs Rust 1.96 or later. orch also needs `tmux` 3.1 or later, `git`, `setsid`, `gh`, `jq` and Bash 3.2 or later. The included SSH host provider needs Python 3 and `flock`. On Linux the lane sandbox needs `bwrap` with unprivileged user namespaces. `.agents/skills/orch/scripts/orch-runtime ready` names the programs and the sandbox each duty lacks.
 
-On Linux a sandboxed lane also needs Fleet's token renewer on the host, enrolled for each repository a lane works in. The renewer keeps that repository's one-repository GitHub token at `$XDG_RUNTIME_DIR/fleet-worker/<owner>/<name>/token`, and the lane pushes with it. `orch-runtime ready` does not check for the token. Each launch does, and refuses `lane-gh-token-missing` where none stands.
+On Linux a sandboxed lane also needs Fleet's token renewer on the host, enrolled for each repository a lane works in. The renewer keeps that repository's one-repository GitHub token at `$XDG_RUNTIME_DIR/fleet-worker/<owner>/<name>/token`, and the lane pushes with it. Each launch refuses `lane-gh-token-missing` where none stands. `orch-runtime ready --duty launch` names the same refusal for the checkout it runs in, before a launch.
 
 A sandboxed lane that works a Linear item needs `LINEAR_WORKER_APP_TOKEN`, the workers' Linear token with the `read` and `comments:create` grants, in the main checkout's private env file. The caller's `KENDEX_ENV_FILE` takes precedence over the main checkout's settings. The default is `.env.local`. Name that file in the worktree skill's `WORKTREE_SYMLINKS` setting, so new worktrees link it. For an existing worktree, run the worktree skill's `fix-links` for it from the main checkout.
 
