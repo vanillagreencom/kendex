@@ -307,6 +307,8 @@ For `launcher-userns-off`, read `user.max_user_namespaces`, which must be above 
 
 If name lookup stops in a running lane after a change of network, relaunch the lane.
 
+After a VPN change, a turn that was running can wait for some minutes, and an interrupt with the same message sent again continues it.
+
 ## Accounts
 
 The account judge, `orch-runtime lane pick`, reads these through [agent-runtime settings](../../agent-runtime/runtime/src/settings.rs). See `AccountSettings::read_without_policy` for the judge's defaults and `account_state_dir` for the records folder.
