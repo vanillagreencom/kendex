@@ -3628,7 +3628,7 @@ fn task_plan(
             )?;
             // No watch renews a task's copy, so the view shows the folder
             // the host renews the sign-in in.
-            for (seat, projection) in views.credential_views.drain(..) {
+            for (seat, projection) in std::mem::take(&mut views.credential_views) {
                 let file = seat.join(CLAUDE_CREDENTIALS_FILE);
                 let source = resolved(&file)
                     .filter(|file| file.ends_with(CLAUDE_CREDENTIALS_FILE))
@@ -3639,11 +3639,12 @@ fn task_plan(
                             &[("path", &file.display().to_string())],
                         )
                     })?;
-                views.mounts.push(SeatMount {
-                    source,
-                    destination: projection,
-                    writable: false,
-                });
+                views.bind(source.clone(), projection, false);
+                // The task's own session stands at the account's usual path.
+                let (HomeWrites::Folders(saved) | HomeWrites::Whole(saved)) = harness.home_writes();
+                for folder in saved.iter().filter_map(|name| resolved(&source.join(name))) {
+                    views.hide_unpicked(&view_root, &folder, std::iter::empty());
+                }
             }
             claude_key = Some(key);
         }

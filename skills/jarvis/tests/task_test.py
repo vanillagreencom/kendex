@@ -1819,7 +1819,7 @@ sys.exit(task.main())
 # What a protected harness finds: its answers to the probes its launch makes,
 # then what it reads, writes and records from inside the wrapper.
 PROTECTED = "#!" + sys.executable + r"""
-import json, os, shlex, signal, socket, subprocess, sys
+import json, os, shlex, signal, socket, subprocess, sys, time
 from pathlib import Path
 name, words = Path(sys.argv[0]).name, sys.argv[1:]
 if "--version" in words:
@@ -1855,14 +1855,25 @@ if plan["commit"]:
     for step in (["switch", "-qc", "inside"], ["commit", "-qm", "From inside", "--allow-empty"]):
         ran = subprocess.run(["git", "-C", plan["commit"], *step], capture_output=True, text=True)
         seen["commit"].append([ran.returncode, ran.stderr])
+if plan["renewal"]:
+    sign_in = Path(os.environ["CLAUDE_CONFIG_DIR"], ".credentials.json")
+    beside = sign_in.resolve().parent
+    seen["sessions"] = [str(path.relative_to(beside)) for path in beside.glob("*/**/*")]
+    for project in sign_in.with_name("projects").iterdir():
+        attempt(lambda: project.joinpath("own.jsonl").write_text("own"))
 if plan["complete"]:
     Path(plan["result"]).write_text("Output: from inside\n")
     command = words[-1].split("record completion with ", 1)[1].split(" --outcome ", 1)[0]
     done = subprocess.run([*shlex.split(command), "--outcome", plan["complete"]], capture_output=True, text=True)
     seen["complete"] = [done.returncode, done.stdout, done.stderr]
 Path(plan["report"]).write_text(json.dumps(seen))
+renewed = Path(plan["report"] + ".renewed")
 sys.stdout.write(plan["screens"][name])
 sys.stdout.flush()
+while plan["renewal"] and not renewed.exists():
+    if plan["renewal"] in sign_in.read_text():
+        renewed.write_text("")
+    time.sleep(.05)
 while True:
     signal.pause()
 """
@@ -1905,7 +1916,7 @@ class ProtectedTaskContract(TaskContract):
         return super().open_controller()
 
     def protected(self, harness, *options, complete="succeeded", read=(), write=(), success=True, account=None,
-                  cwd=None, commit=None, text=(), move=()):
+                  cwd=None, commit=None, text=(), move=(), renewal=None):
         """HARNESS launched on what this row names, and what it found. Its
         work folder is `work`, or CWD, where "" names none."""
         cwd = self.work if cwd is None else cwd
@@ -1915,7 +1926,7 @@ class ProtectedTaskContract(TaskContract):
         plan.write_text(json.dumps({
             "read": list(map(str, read)), "write": list(map(str, write)), "terminal": self.env.get("HC_SOCKET", self.terminal["server"]),
             "text": list(map(str, text)), "complete": complete, "commit": commit and str(commit),
-            "move": list(map(str, move)), "result": str(result), "report": str(report),
+            "move": list(map(str, move)), "renewal": renewal, "result": str(result), "report": str(report),
             "screens": {name: IDLE.joinpath(name + "-idle.txt").read_text().rstrip("\n") for name in HARNESSES}}))
         answer = self.call("launch", "--name", "Protected " + harness, "--harness", harness,
                            "--model", "github-copilot/gpt-5" if harness == "pi" else "standard",
@@ -2143,6 +2154,25 @@ class ProtectedTaskContract(TaskContract):
                 self.assertEqual({path for path, found in seen["read"].items() if found == "done"},
                                  {str(path) for path in (*notes, own) if path})
                 self.assertEqual(seen["complete"][0], 0, seen["complete"])
+
+    def test_a_claude_task_holds_its_sign_in_and_its_own_session_alone(self):
+        account = self.accounts["claude"]
+        for folder in ("projects/-another-project", "file-history/another-session"):
+            account.joinpath(folder).mkdir(parents=True)
+            account.joinpath(folder, "saved").write_text("another")
+        record, seen = self.protected("claude", renewal="renewed-token")
+        self.assertEqual((record["confinement"], seen["sessions"]), ({"state": "confined"}, []))
+        self.assertEqual(len(list(account.glob("projects/*/own.jsonl"))), 1)
+        self.assertFalse(account.joinpath("projects/-another-project/own.jsonl").exists())
+        # The host renews by replacing the file.
+        sign_in = account / ".credentials.json"
+        fresh = account / "fresh"
+        fresh.write_text(sign_in.read_text().replace('"token"', '"renewed-token"'))
+        fresh.replace(sign_in)
+        noticed, deadline = self.work / "report.json.renewed", time.monotonic() + 20
+        while not noticed.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue(noticed.exists(), "the task never read the renewed sign-in")
 
     def test_a_folder_that_cannot_be_added_refuses_before_a_window_opens(self):
         rows = ((self.root / "absent", "path-missing"), (self.task_file, "path-missing"),
