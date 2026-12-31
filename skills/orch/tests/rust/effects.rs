@@ -18037,7 +18037,7 @@ fn a_hosted_pi_lane_on_the_copilot_pool_hands_its_pane_agents_the_login_environm
     let report = effect_report(&world.runner.op_fleet(&request));
     assert_ne!(report["intent"]["outcome"], "failed", "{report}");
     let deadline = Instant::now() + Duration::from_secs(10);
-    while std::fs::metadata(&child_env).is_err() {
+    while !std::fs::read_to_string(&child_env).is_ok_and(|env| env.ends_with('\n')) {
         assert!(Instant::now() < deadline, "the pane agent never ran");
         std::thread::sleep(Duration::from_millis(20));
     }

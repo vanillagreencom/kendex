@@ -6587,7 +6587,7 @@ fn a_switch_kept_on_a_lanes_item_record_is_recovered_once_by_the_lane_pass() {
         if said.is_none() {
             let cwd = release.with_extension("cwd");
             let deadline = Instant::now() + Duration::from_secs(10);
-            while !cwd.exists() {
+            while !std::fs::read_to_string(&cwd).is_ok_and(|dir| dir.ends_with('\n')) {
                 assert!(
                     Instant::now() < deadline,
                     "the recovery job did not enter its controller"
