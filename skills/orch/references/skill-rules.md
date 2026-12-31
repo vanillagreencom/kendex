@@ -289,6 +289,23 @@ The lane's notice to the overseer says "confirmed in the dev agent's transcript 
 - A brief or workflow names a setting and its reader, `orch-env NAME DEFAULT` ([scripts/orch-env](../scripts/orch-env)), never the private env file.
 - An agent never opens, prints, greps or sources the private env file: `.env.local` or the file `KENDEX_ENV_FILE` names. The one exception is a setup workflow that writes one named secret into it.
 
+### Private findings
+
+- A security fault that is not yet repaired on the base branch goes into no branch, save branch, commit text, pull request, issue or comment of a public repository.
+- No scratch file and no write-up goes into any commit, in any repository.
+
+On such a fault in a public repository, take these steps in place of each push or public save a workflow orders:
+
+1. Publish nothing. Open no pull request before the repair is finished and the overseer says to publish it.
+2. Tell the overseer by [§ Lane mail](#lane-mail). The write-up goes to the private item, never to an item that mirrors a public issue. A delegated agent sends no lane mail. It writes the finding to a file under the worktree's `tmp/` and names only the path in its return, and its lane sends the finding.
+3. Commit the repair locally, with text that says what the change does. Save each new head with `git bundle create tmp/save.bundle origin/[BASE_BRANCH]..HEAD`. Send the file's path, its SHA-256 hash and the head by lane mail. The overseer copies the file ([oversee-lanes.md § Copying a private save](oversee-lanes.md#copying-a-private-save)).
+4. Stop and ask the overseer where the program needs the push:
+   - A changed fix round does not close successfully without its review checkpoint on `origin`.
+   - A park refuses a head that `origin` does not hold, and any stash.
+   - The close of a hosted lane that has not merged can publish its branch.
+
+A `session` lane has no lane mail. It pushes nothing about the fault. Where its cloud session words ask for the blocker, it says only that it stopped, then ends its turn. A report those words tell it to commit is the one write-up a commit can hold, and it names no such fault.
+
 ### File searches
 
 - A lane, or a dev, fix, review or QA agent, searches files only inside its worktree or under a path it names, with a shell command or with the harness's own search tool. It never searches from `/` or the home folder.
@@ -418,7 +435,7 @@ After the workflow confirms successful item close-out and sends any final notice
 
 ### Preserve the branch before retirement
 
-When a ruling ends the lane's work without a landing, bind `[ITEM_KEY]` and `[WORKTREE_PATH]` to the lane's item and own worktree. From that worktree, preserve the item branch:
+When a ruling ends the lane's work without a landing, bind `[ITEM_KEY]` and `[WORKTREE_PATH]` to the lane's item and own worktree. From that worktree, preserve the item branch, with [§ Private findings](#private-findings) as the exception:
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime op --item [ITEM_KEY] --request-json '{"op":"record-push","mode":"branch","preserve":true,"worktree":"[WORKTREE_PATH]"}'

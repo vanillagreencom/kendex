@@ -38,11 +38,11 @@ Once the proof is ready, write a notice to `tmp/park-request.md`. Name the repos
 
 ### Proof for a dependency, ask or hold park
 
-1. Commit the work and push the branch to `origin`.
+1. Commit the work and push the branch to `origin`. Exception: [skill-rules.md § Private findings](skill-rules.md#private-findings).
 2. In the worktree, read `git status --porcelain` and `git stash list`. Continue once both commands succeed and both outputs are empty.
    - Clear a nonempty stash list from oldest to newest. Drop an entry directly if its work is already merged. For each other entry, resolve its commit with `git rev-parse --verify 'stash@{N}^{commit}'`. Use that SHA as `[STASH_SHA]`.
    - Create a fresh scratch directory under the lane worktree's `tmp/` and use its absolute path as `[SCRATCH_WORKTREE]`. Run `git worktree add --detach "[SCRATCH_WORKTREE]" [STASH_SHA]` from the lane worktree so the push hook can check the stash commit and its index.
-   - Choose an unused numeric suffix `M` for the recovery ref. From the lane worktree, run `.agents/skills/github/scripts/git-https-auth -C "[SCRATCH_WORKTREE]" push origin HEAD:refs/heads/recovery/[ITEM]/stash-M`.
+   - Choose an unused numeric suffix `M` for the recovery ref. From the lane worktree, run `.agents/skills/github/scripts/git-https-auth -C "[SCRATCH_WORKTREE]" push origin HEAD:refs/heads/recovery/[ITEM]/stash-M`. The exception of step 1 holds here too.
    - Read the recovery ref with `.agents/skills/github/scripts/git-https-auth ls-remote --exit-code origin refs/heads/recovery/[ITEM]/stash-M` and check that it names `[STASH_SHA]`. Remove only the scratch checkout with `git worktree remove "[SCRATCH_WORKTREE]"`.
    - Drop the original entry with `git stash drop 'stash@{N}'` only after the push succeeds, the remote ref names `[STASH_SHA]` and `git rev-parse --verify 'stash@{N}^{commit}'` still names that SHA. If a push or verification fails, keep the stash.
    - Read `git rev-parse HEAD`, `git branch --show-current` and `date -u +%Y-%m-%dT%H:%M:%SZ`.
@@ -137,7 +137,7 @@ After a directive, wait for the watch's `directive-read` for its id, on every ha
 
 ### Saving an open round
 
-Direct a lane to save its round when its commits must reach `origin` before the round returns, such as before a long step or on a seat near its limit. In a fix round a branch push still refuses `live-round`, and the save leaves the pull request and the item branch unchanged.
+Direct a lane to save its round when its commits must reach `origin` before the round returns, such as before a long step or on a seat near its limit. In a fix round a branch push still refuses `live-round`, and the save leaves the pull request and the item branch unchanged. Exception: [skill-rules.md § Private findings](skill-rules.md#private-findings).
 
 1. The lane binds `[HEAD]` to `git -C [WORKTREE_PATH] rev-parse HEAD` and `[DEV_ROUND_ID]` to its delegation's `Round ID:`.
 2. The lane writes `[WORKTREE_PATH]/tmp/round-save-[ISSUE_ID].json` with the harness file tool and runs it:
@@ -156,6 +156,17 @@ Direct a lane to save its round when its commits must reach `origin` before the 
 - A later save moves the save ref only from the commit the item's record last confirmed there. A `worktree-push-rejected` line means the save ref does not hold the commit the record last confirmed there, and the save leaves it as it is. Check whether the ref exists on `origin`; when it does, read its commit before deciding what to keep.
 - On exit 75, take the retry route in [merge-pr-restack.md](../workflows/merge-pr-restack.md) step 3 with the save ref as `ref`.
 - The merged item's close-out releases the save ref with its review checkpoints.
+
+### Copying a private save
+
+A lane under [skill-rules.md § Private findings](skill-rules.md#private-findings) sends the path, SHA-256 hash and head of a bundle in place of a push. For each one:
+
+1. Bind `[ITEM_DIR]` to the parent of the `result.path` that `orch-runtime state path --item [ITEM]` prints on the overseer's own computer.
+2. Copy the bundle into `[ITEM_DIR]`. For a local lane use `cp`. For a hosted lane use the `host ... cat --item` read of [oversee-reads.md § Bounded lane reads](oversee-reads.md#bounded-lane-reads), redirected to the file.
+3. Check that the copy's SHA-256 hash is the one the lane sent.
+4. In a checkout that holds the lane's base commit, run `git bundle verify [FILE]` and `git bundle list-heads [FILE]`. Continue once the first succeeds and the second names the head the lane sent.
+
+Park or close no such lane before the copy of its newest head stands. The close of a hosted lane that has not merged can still publish its branch after that ([lane-reach.md § What the close does](lane-reach.md#what-the-close-does)). Hold that close until the repair can be public. Do not cancel or complete the lane's item before then, because the watch closes a stopped lane of such an item by itself, and that close can publish the branch.
 
 ### Cloud session lanes
 

@@ -83,6 +83,7 @@ Code standards are [`../code-quality/SKILL.md`](../code-quality/SKILL.md): corre
 - Execute workflow sections in order.
 - A "**Skip if**" condition is the workflow's decision, never your own scope assessment.
 - Never push and never open a PR.
+- At the start of the round, before its first commit and before any write to a tracker or a pull request, read [orch's private findings rule](../orch/references/skill-rules.md#private-findings).
 - A finding on a mechanism this diff introduces or arms is a fix whatever the round, unless Step 0 of the disposition flow excludes it.
 - A `Declined:` there takes one of the reason forms [`../reviewer/references/finding-disposition.md`](../reviewer/references/finding-disposition.md) § Decision flow sets out, never a label or a test count.
 

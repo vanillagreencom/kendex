@@ -302,7 +302,7 @@ Record whether `autoMergeRequest` is set. Keep an existing pull request's number
 - After § 6.1 confirms every merge gate, an armed standalone submit enters [merge-pr.md](merge-pr.md) from its entry point.
 - An armed managed submit returns that recorded decision with its final result, and the caller's merge stage owns the lifecycle.
 
-1. **Push.** For a quick change accepted in [micro.md § 2](micro.md#2-edit-and-commit), apply [publication.md § Before pushing a revised head](../references/publication.md#before-pushing-a-revised-head) with `[STATE_KEY]` set to `[ISSUE_ID]` and `[STOP_DIR]` set to `[WORKTREE_PATH]/tmp`. From the scratch checkout, bind `[COMMIT]` to the full SHA from `git rev-parse --verify HEAD`. Take the quick-change check of [publication.md § Final head proof](../references/publication.md#final-head-proof) for `[COMMIT]`, then push it to the directive's branch:
+1. **Push.** Exception: [skill-rules.md § Private findings](../references/skill-rules.md#private-findings). For a quick change accepted in [micro.md § 2](micro.md#2-edit-and-commit), apply [publication.md § Before pushing a revised head](../references/publication.md#before-pushing-a-revised-head) with `[STATE_KEY]` set to `[ISSUE_ID]` and `[STOP_DIR]` set to `[WORKTREE_PATH]/tmp`. From the scratch checkout, bind `[COMMIT]` to the full SHA from `git rev-parse --verify HEAD`. Take the quick-change check of [publication.md § Final head proof](../references/publication.md#final-head-proof) for `[COMMIT]`, then push it to the directive's branch:
 
    ```bash
    .agents/skills/github/scripts/git-https-auth push --no-follow-tags --recurse-submodules=no origin "[COMMIT]:refs/heads/[BRANCH]"
@@ -364,7 +364,7 @@ Record whether `autoMergeRequest` is set. Keep an existing pull request's number
 
    For a quick change, use the explicit branch read above with `--json number,state`. A `no_pr` status means create a pull request in step 4. Stop and report any other failed read.
 
-3. **Build and check the PR body** by [publication.md § PR body](../references/publication.md#pr-body). Before step 4 publishes it, the agent running this workflow checks the body's claims and uses the diff and the repository's release policy to check for any required `## Callers` section. Bind the file's path as `BODY_FILE`.
+3. **Build and check the PR body** by [publication.md § PR body](../references/publication.md#pr-body). The description names what the change does, and no open weakness that it leaves. Before step 4 publishes it, the agent running this workflow checks the body's claims and uses the diff and the repository's release policy to check for any required `## Callers` section. Bind the file's path as `BODY_FILE`.
 
 4. **Create or update the pull request.**
 

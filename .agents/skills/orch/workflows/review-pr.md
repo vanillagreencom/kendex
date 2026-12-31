@@ -550,7 +550,7 @@ Complete [Record verified findings](../schemas/workflow-state.md#record-verified
 
 ### Fix Round Checkpoint
 
-Checkpoint every changed round before its close, including a QA fix or a group handing off to the next group. Use a separate recovery branch on `origin` so the pull request keeps its current head and review order. Keep the lane's pending Review line through these checkpoints. Submit-pr publishes the final head to the pull request branch. The checkpoint requests no Copilot review or approval.
+Checkpoint every changed round before its close, including a QA fix or a group handing off to the next group. Exception: [skill-rules.md § Private findings](../references/skill-rules.md#private-findings). Use a separate recovery branch on `origin` so the pull request keeps its current head and review order. Keep the lane's pending Review line through these checkpoints. Submit-pr publishes the final head to the pull request branch. The checkpoint requests no Copilot review or approval.
 
 The same request sent before the round's dev return saves the head to the round's save ref, `refs/heads/recovery/[LOWERCASE_ISSUE_ID]-save-[DEV_ROUND_ID]` ([oversee-lanes.md § Saving an open round](../references/oversee-lanes.md#saving-an-open-round)). The save ref is separate from the review checkpoint ref. A save never closes the round: the close below accepts only the review checkpoint.
 
