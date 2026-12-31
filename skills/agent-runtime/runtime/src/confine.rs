@@ -1349,8 +1349,7 @@ pub struct Grants {
     /// Folders the lane writes: its worktree, its mailbox, its own state.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writable: Vec<PathBuf>,
-    /// Account seats the lane and its review can read. The launch record
-    /// lists them because the lane still holds those accounts' credentials.
+    /// Account seats the lane can read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seats: Vec<PathBuf>,
     /// Mounts from a host path to another path inside, in parent-first

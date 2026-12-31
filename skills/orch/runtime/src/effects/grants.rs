@@ -2659,17 +2659,22 @@ pub(super) fn of(
         let config =
             env_dir(CONFIG_HOME_VAR).or_else(|| home.as_ref().map(|home| home.join(".config")));
         // Codex, Copilot and Pi load the user's shared skills themselves,
-        // and a user's instructions can name one in any harness.
-        if let Some(skills) = std::env::var_os("COPILOT_SKILLS_DIRS") {
-            for path in std::env::split_paths(&skills) {
-                if launch_input(&path)?.is_some_and(|meta| meta.is_dir()) {
-                    readable.push(path);
-                }
+        // and a user's instructions can name one in any harness. Copilot
+        // splits its variable at commas and reads a leading `~` as the home
+        // folder (`copilot help environment`, 1.0.129).
+        let named = std::env::var_os("COPILOT_SKILLS_DIRS").unwrap_or_default();
+        let named = named.to_string_lossy();
+        let named = named.split(',').map(str::trim).map(|entry| {
+            match (entry.strip_prefix("~/"), home.as_ref()) {
+                (Some(relative), Some(home)) => home.join(relative),
+                _ => PathBuf::from(entry),
             }
-        } else if let Some(skills) = home.as_ref().map(|home| home.join(".agents/skills"))
-            && launch_input(&skills)?.is_some_and(|meta| meta.is_dir())
-        {
-            readable.push(skills);
+        });
+        let shared = home.as_ref().map(|home| home.join(".agents/skills"));
+        for path in shared.into_iter().chain(named) {
+            if launch_input(&path)?.is_some_and(|meta| meta.is_dir()) {
+                readable.push(path);
+            }
         }
         super::launch::checkout_reads(
             settings,

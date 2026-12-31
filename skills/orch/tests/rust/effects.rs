@@ -22027,7 +22027,9 @@ if (: >> '{main}/.agents/skills/commit-guards/scripts/install-git-hooks') 2>/dev
 /// A worker of each harness reads its own sign-in and none of the other
 /// configured accounts', each of which has room: not beside its own
 /// account, below a folder it writes or below the shared skills folder it
-/// reads. The files the worker cannot read are read outside its view first.
+/// reads. It also reads the folder `COPILOT_SKILLS_DIRS` names beside the
+/// shared one, and writes neither. The files the worker cannot read are read
+/// outside its view first.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_confined_worker_of_each_harness_reads_no_sign_in_but_its_own() {
@@ -22043,6 +22045,10 @@ fn a_confined_worker_of_each_harness_reads_no_sign_in_but_its_own() {
     let skill = skills.join("fixture/SKILL.md");
     std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
     std::fs::write(&skill, "shared skill text\n").unwrap();
+    let named_skills = outside.join("named-skills");
+    let named_skill = named_skills.join("fixture/SKILL.md");
+    std::fs::create_dir_all(named_skill.parent().unwrap()).unwrap();
+    std::fs::write(&named_skill, "named skill text\n").unwrap();
     let writable = outside.join("writable");
     let usage = outside.join("usage");
     std::fs::create_dir(&usage).unwrap();
@@ -22160,6 +22166,10 @@ fn a_confined_worker_of_each_harness_reads_no_sign_in_but_its_own() {
         ("ORCH_LANE_WRITABLE".into(), writable.display().to_string()),
         ("PI_CODING_AGENT_DIR".into(), pi_root.display().to_string()),
         ("FIXTURE_COPILOT_CAPABLE".into(), "1".into()),
+        (
+            "COPILOT_SKILLS_DIRS".into(),
+            named_skills.display().to_string(),
+        ),
     ]);
     let checkout = world.runner.state_dir();
     for (actor, item, model) in [
@@ -22198,7 +22208,7 @@ fn a_confined_worker_of_each_harness_reads_no_sign_in_but_its_own() {
             _ => unreachable!(),
         };
         let mut probe = "read_file() { printf 'read %s\n' \"$1\"; if cat -- \"$1\"; then printf '\nreadable\n'; fi; }\n".to_owned();
-        let shown = [&sign_in, &skill];
+        let shown = [&sign_in, &skill, &named_skill];
         for path in shown.into_iter().chain(&files) {
             let control = Command::new("cat").arg(path).output().unwrap();
             assert!(
@@ -22209,13 +22219,18 @@ fn a_confined_worker_of_each_harness_reads_no_sign_in_but_its_own() {
             );
             writeln!(probe, "read_file '{}'", path.display()).unwrap();
         }
-        writeln!(
-            probe,
-            "if (: > '{skills}/planted') 2>/dev/null || (: >> '{skill}') 2>/dev/null; then echo skills=written; else echo skills=read-only; fi",
-            skills = skills.display(),
-            skill = skill.display()
-        )
-        .unwrap();
+        for (name, folder, file) in [
+            ("shared", &skills, &skill),
+            ("named", &named_skills, &named_skill),
+        ] {
+            writeln!(
+                probe,
+                "if (: > '{}/planted') 2>/dev/null || (: >> '{}') 2>/dev/null; then echo {name}-skills=written; else echo {name}-skills=read-only; fi",
+                folder.display(),
+                file.display()
+            )
+            .unwrap();
+        }
         world.probe_env("PROBE_RUN", &probe);
         let report = effect_report(&world.runner.op_fleet(&request));
         assert_eq!(
@@ -22244,7 +22259,12 @@ fn a_confined_worker_of_each_harness_reads_no_sign_in_but_its_own() {
             }
         }
         assert!(failures.is_empty(), "{actor}: {}", failures.join("\n"));
-        assert!(observed.contains("skills=read-only"), "{actor}: {observed}");
+        for name in ["shared", "named"] {
+            assert!(
+                observed.contains(&format!("{name}-skills=read-only")),
+                "{actor}: {observed}"
+            );
+        }
     }
 }
 
@@ -24012,7 +24032,7 @@ fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() 
     std::fs::write(visible_skills.join("fixture"), "allowed skill").unwrap();
     world.runner.env.push((
         "COPILOT_SKILLS_DIRS".into(),
-        format!("{}:{}", absent_skills.display(), visible_skills.display()),
+        format!("{},{}", absent_skills.display(), visible_skills.display()),
     ));
     let (_outside, outside) = outside_tmp();
     let seat = outside.join("copilot-seat");
