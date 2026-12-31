@@ -59,6 +59,10 @@ const FLEET_TOKEN_FILE: &str = "token";
 /// token file's path from, before the `GH_TOKEN` the launch read.
 const LANE_GH_TOKEN_FILE_VAR: &str = "ORCH_LANE_GH_TOKEN_FILE";
 
+/// The github package's folder in a checkout's install that holds its `gh`
+/// reader alone: plain `gh` found there takes the token file's current text.
+const LANE_GH_FOLDER: &str = ".agents/skills/github/scripts/lane-gh";
+
 /// The Pi session bridge's folder: the lane's own, so its socket is out of
 /// every other lane's reach and the overseer's `pi-bridge` names it.
 const PI_BRIDGE_FOLDER: &str = "pi-bridge";
@@ -291,6 +295,9 @@ pub(super) struct Granted {
     pi_view: Option<PiView>,
     lane_settings: Vec<LaneSettings>,
     user_settings: UserSettings,
+    /// The folder of the main checkout's `gh` reader, first on the lane's
+    /// `PATH`.
+    gh_reader: Option<PathBuf>,
 }
 
 /// The read-only view a confined lane sees over a settings source, with
@@ -2999,6 +3006,10 @@ pub(super) fn of(
         }
         Answer::Unconfined { .. } => None,
     };
+    let gh_reader = match &gh_token {
+        Some(_) => lane_gh_folder(checkout.common.parent().unwrap_or(&root))?,
+        None => None,
+    };
     let copilot_token = match (answer, &own_copilot) {
         (Answer::Confined, Some((seat, _))) => Some(CopilotToken {
             program: settings.agent_runtime.clone(),
@@ -3154,7 +3165,16 @@ pub(super) fn of(
         pi_view,
         lane_settings,
         user_settings,
+        gh_reader,
     })
+}
+
+/// The folder of the `gh` reader the main checkout `main` installs; `None`
+/// where its github package has none, so the lane keeps the `gh` it has.
+fn lane_gh_folder(main: &Path) -> Result<Option<PathBuf>> {
+    let folder = main.join(LANE_GH_FOLDER);
+    let stands = launch_input(&folder.join("gh"))?.is_some_and(|meta| meta.is_file());
+    Ok(stands.then_some(folder))
 }
 
 /// The common store's `commondir` may name itself, including in a bare
@@ -4512,6 +4532,12 @@ impl Granted {
                 token.display().to_string(),
             ));
         }
+        // The pane's shell expands its own `PATH` behind the reader.
+        env.extend(
+            self.gh_reader
+                .iter()
+                .map(|folder| ("PATH".to_owned(), format!("{}:$PATH", folder.display()))),
+        );
         env.extend(self.lane_settings.iter().find_map(LaneSettings::linear_env));
         env
     }

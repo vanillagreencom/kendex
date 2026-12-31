@@ -973,6 +973,91 @@ a replaced Fleet token file is the token the ladder validates and prints|$TMP_RO
 an unreadable Fleet token file leaves the launch token validated and printed|$TMP_ROOT/missing-lane-token|printed=GH_TOKEN=ghs_launch validated=ghs_launch
 ROWS
 
+echo "=== a confined local lane's plain gh ==="
+# lane-gh/gh stands first on the lane's PATH. Each row runs it, then the native
+# gh alone with the token the row names, and wants one answer from both: the
+# token sent, the arguments, standard input, both outputs, the exit code and
+# the names of the variables passed on.
+LANE_GH="$REPO_ROOT/skills/github/scripts/lane-gh"
+mkdir -p "$TMP_ROOT/lane-gh/"{native,link,copy/lane-gh,home}
+cat >"$TMP_ROOT/lane-gh/native/gh" <<'EOF'
+#!/usr/bin/env bash
+sent="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
+case "${1:-} ${2:-}" in
+  "auth status") echo "not logged in" >&2; exit 1 ;;
+  "api user")
+    [[ "$sent" == ghs_own ]] || { echo 'gh: Bad credentials (HTTP 401)' >&2; exit 1; }
+    echo test-user; exit 0 ;;
+  "pr create") printf 'sent=%s\n' "$sent"; exit 0 ;;
+esac
+printf 'sent=%s\n' "$sent"
+printf 'argument=[%s]\n' "$@"
+printf 'input=[%s]\n' "$(cat; printf .)"
+printf 'name=%s\n' $(compgen -e | sort)
+echo 'gh: refused (HTTP 422)' >&2
+exit 22
+EOF
+chmod +x "$TMP_ROOT/lane-gh/native/gh"
+ln -s "$LANE_GH/gh" "$TMP_ROOT/lane-gh/link/gh"
+cp "$LANE_GH/gh" "$TMP_ROOT/lane-gh/copy/lane-gh/gh"
+cp -R "$REPO_ROOT/skills/github/scripts/lib" "$TMP_ROOT/lane-gh/copy/lib"
+# The alarm outlives each exec, so a reader that starts itself again ends.
+lane_gh() { # FOLDERS ASSIGNMENT...
+  local folders="$1" status=0
+  shift
+  printf 'a body\n\nits last line' | env -i HOME="$TMP_ROOT/lane-gh/home" \
+    PATH="$folders$TMP_ROOT/lane-gh/native:$PATH" "$@" perl -e 'alarm 10; exec @ARGV' \
+    gh api repos/owner/repo/pulls --input - -f 'title=two  spaces "and" quotes' '' 2>"$TMP_ROOT/lane-gh/err" || status=$?
+  printf 'exit=%s stderr=%s' "$status" "$(<"$TMP_ROOT/lane-gh/err")"
+}
+lane_file="ORCH_LANE_GH_TOKEN_FILE=$TMP_ROOT/lane-token"
+missing_file="ORCH_LANE_GH_TOKEN_FILE=$TMP_ROOT/missing-lane-token"
+unreadable_file="ORCH_LANE_GH_TOKEN_FILE=$TMP_ROOT"
+while IFS='|' read -r label folders token file mark sent; do
+  assigned=("$file" ${token:+"GH_TOKEN=$token"} ${mark:+"KENDEX_GITHUB_SELECTED_TOKEN_SOURCE=$mark"})
+  direct=("$file" ${sent:+"GH_TOKEN=$sent"} ${mark:+"KENDEX_GITHUB_SELECTED_TOKEN_SOURCE=$mark"})
+  assert_eq "$(lane_gh "$folders" "${assigned[@]}")" "$(lane_gh "" "${direct[@]}")" "$label"
+done <<ROWS
+a replaced token file is the token plain gh sends|$LANE_GH:|ghs_launch|$lane_file||ghs_renewed
+an unset GH_TOKEN stays unset|$LANE_GH:||$lane_file||
+a token that is no installation token is sent as it is|$LANE_GH:|ghp_person|$lane_file||ghp_person
+a missing token file leaves the launch token|$LANE_GH:|ghs_launch|$missing_file||ghs_launch
+an unreadable token file leaves the launch token|$LANE_GH:|ghs_launch|$unreadable_file||ghs_launch
+a token a kendex command selected is sent as it is|$LANE_GH:|ghs_own|$lane_file|GH_BOT_TOKEN|ghs_own
+the reader reached through a link starts the native gh|$TMP_ROOT/lane-gh/link:|ghs_launch|$lane_file||ghs_renewed
+its folder twice on PATH starts the native gh|$LANE_GH:$LANE_GH:|ghs_launch|$lane_file||ghs_renewed
+a link and a second installed copy between its two places start the native gh|$LANE_GH:$TMP_ROOT/lane-gh/link:$TMP_ROOT/lane-gh/copy/lane-gh:$LANE_GH:|ghs_launch|$lane_file||ghs_renewed
+ROWS
+assert_eq "$(lane_gh "$LANE_GH:" GH_TOKEN=ghs_launch "$lane_file" | grep -v '^name=')" "sent=ghs_renewed
+argument=[api]
+argument=[repos/owner/repo/pulls]
+argument=[--input]
+argument=[-]
+argument=[-f]
+argument=[title=two  spaces \"and\" quotes]
+argument=[]
+input=[a body
+
+its last line.]
+exit=22 stderr=gh: refused (HTTP 422)" "a failing call keeps its arguments, input, outputs and exit code"
+assert_eq "$(find "$LANE_GH" -mindepth 1 | sed 's#.*/##')" gh "the reader's folder adds no other program to PATH"
+
+# The two kendex routes on which a lane can choose an installation token of
+# its own, a project's GH_BOT_TOKEN, and hand it to a gh child.
+lane_own() { # COMMAND...
+  env -i HOME="$TMP_ROOT/lane-gh/home" PATH="$LANE_GH:$TMP_ROOT/lane-gh/native:$PATH" \
+    GH_TOKEN=ghs_launch GH_BOT_TOKEN=ghs_own "$lane_file" "$@" </dev/null 2>/dev/null
+}
+assert_eq "$(lane_own "$REPO_ROOT/skills/github/scripts/github.sh" -C "$(repo_of https)" \
+  pr-create --force --title Fixture --body Fixture --base main --head feature)" "sent=ghs_own" \
+  "pr-create sends the bot token it selected"
+selected=()
+while IFS= read -r line; do
+  selected+=("$line")
+done < <(lane_own "$REPO_ROOT/skills/github/scripts/gh-auth-ladder" --project "$TMP_ROOT")
+assert_eq "$(lane_own "${selected[@]}" gh api repos/owner/repo | head -n 1)" "sent=ghs_own" \
+  "the bot token the ladder selects after a refused lane token is the one gh sends"
+
 wire_probe_error=""
 if [[ "$(uname -s)" != Linux ]] || ! wire_probe_error="$(wire_probe single 2>&1)"; then
   if [[ "${WORKER_NAMESPACE_EVIDENCE_SUITE:-}" == skills/github/tests/git-https-auth.test.sh ]]; then

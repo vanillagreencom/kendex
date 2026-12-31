@@ -25891,6 +25891,81 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
     assert!(probe.contains("gh=fleet-o-renamed\n"), "{probe}");
 }
 
+/// Plain `gh` in a confined lane sends the token Fleet put in place of the
+/// one the launch read, through the github package the main checkout
+/// installs. A main checkout whose package has no such reader starts the
+/// lane with the `gh` its `PATH` already held.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_lane_s_plain_gh_sends_the_token_that_replaced_its_start_token() {
+    let world = Confined::new();
+    let main = world.runner.state_dir().canonicalize().unwrap();
+    let native = world.runner.tools.as_ref().unwrap().join("gh");
+    write_executable(
+        &native,
+        confined_gh(&format!(
+            "{GH_REPO_VIEW}[ \"$1\" != api ] || {{ echo \"sent=$GH_TOKEN\"; exit 0; }}\n"
+        )),
+    );
+    let package = main.join(".agents/skills/github");
+    std::fs::remove_file(&package).unwrap();
+    std::fs::create_dir(&package).unwrap();
+    let copied = program("cp")
+        .arg("-R")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../github/scripts"))
+        .arg(&package)
+        .output()
+        .unwrap();
+    assert!(copied.status.success(), "{}", stderr(&copied));
+    let reader = package.join("scripts/lane-gh");
+    let fleet = world.dir.path().join("rt/fleet-worker").join(FIXTURE_REPO);
+    world.probe_env(
+        "PROBE_RUN",
+        r#"
+        echo "first=$(type -P gh)"
+        gh api repos/o/r
+        (
+            for attempt in $(seq 1 200); do
+                [ ! -e "$PWD/replaced" ] || break
+                sleep 0.05
+            done
+            [ -e "$PWD/replaced" ] || exit 1
+            gh api repos/o/r > "$PWD/readback.tmp" 2>&1
+            mv "$PWD/readback.tmp" "$PWD/readback"
+        ) &
+    "#,
+    );
+
+    publish(&fleet, "token", "ghs_start\n");
+    let lane = world.linked_worktree("ken-67603");
+    world.launch(&launch_request("KEN-67603", &lane));
+    let probe = world.probe_in(&lane, "KEN-67603", 1);
+    assert!(
+        probe.lines().any(|line| line == "sent=ghs_start"),
+        "{probe}"
+    );
+    publish(&fleet, "token", "ghs_replacement\n");
+    std::fs::write(lane.join("replaced"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let readback = loop {
+        if let Ok(text) = std::fs::read_to_string(lane.join("readback")) {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "no call after the replacement");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(readback, "sent=ghs_replacement\n");
+    let first = format!("first={}", reader.join("gh").display());
+    assert!(probe.lines().any(|line| line == first), "{probe}");
+
+    std::fs::remove_dir_all(&reader).unwrap();
+    let lane = world.linked_worktree("ken-67604");
+    world.launch(&launch_request("KEN-67604", &lane));
+    let probe = world.probe_in(&lane, "KEN-67604", 1);
+    let first = format!("first={}", native.display());
+    assert!(probe.lines().any(|line| line == first), "{probe}");
+}
+
 /// A confined launch on a host that keeps no token for the lane's
 /// repository refuses with the cause before any window opens, and hands
 /// the lane nothing in its place: no repository the record or the fleet's

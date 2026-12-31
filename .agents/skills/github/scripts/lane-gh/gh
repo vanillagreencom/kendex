@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# The gh a confined local lane finds first on its PATH. It takes the current
+# token of the lane's file through lib/gh-auth.sh, whose conditions decide
+# whether GH_TOKEN changes, then becomes the lane's own gh. The folder stands
+# on that PATH, so it holds this file alone.
+set +x
+set -euo pipefail
+
+entry="${BASH_SOURCE[0]}"
+if [[ -L "$entry" ]]; then
+  entry="$(readlink -f -- "$entry")"
+fi
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=../lib/gh-auth.sh
+source "$(dirname -- "$entry")/../lib/gh-auth.sh"
+
+# The first gh after this file's last place on PATH. Starting over at the
+# front instead would let two installed copies of this file start each other.
+next=""
+while IFS= read -r candidate; do
+  if [[ "$candidate" -ef "$entry" ]]; then
+    next=""
+  elif [[ -z "$next" ]]; then
+    next="$candidate"
+  fi
+done < <(type -aP gh)
+[[ -n "$next" ]] || { echo 'lane-gh: refused=gh-missing: no other gh on PATH' >&2; exit 127; }
+exec "$next" "$@"

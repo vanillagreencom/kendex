@@ -906,9 +906,14 @@ pub fn shell_quote(word: &str) -> String {
 /// One `NAME=VALUE` word for `env`. A value opening with `$HOME/` names a
 /// path under the pane's own home, which that shell expands: the one place
 /// the builder names a directory of the person rather than of the harness.
+/// A `PATH` closing with `:$PATH` stands ahead of the pane's own, which that
+/// shell expands too: its login shell can add folders the launcher lacks.
 fn env_word(name: &str, value: &str) -> String {
-    match value.strip_prefix("$HOME/") {
-        Some(rest) => format!("{}=\"$HOME\"/{}", shell_quote(name), shell_quote(rest)),
+    if let Some(rest) = value.strip_prefix("$HOME/") {
+        return format!("{}=\"$HOME\"/{}", shell_quote(name), shell_quote(rest));
+    }
+    match value.strip_suffix(":$PATH").filter(|_| name == "PATH") {
+        Some(front) => format!("{}:\"$PATH\"", shell_quote(&format!("{name}={front}"))),
         None => shell_quote(&format!("{name}={value}")),
     }
 }
