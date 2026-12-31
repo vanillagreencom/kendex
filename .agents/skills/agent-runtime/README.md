@@ -68,7 +68,7 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 
 By default, a confined worker can read system files, its checkout, its harness files and the home paths named for the launch. Orch also includes eligible programs on the launcher's `PATH` and separate program and library inputs from common tool managers. The worker's existing write limits still apply. Confinement is automatic for eligible launches and has no off switch.
 
-The worker can read its own sign-in. Orch also grants one configured account with room for each harness on the worker's review list, so a second opinion can use that harness. A start with no qualifying review account for a harness grants none for it.
+The worker can read its own sign-in and no other account's. A review through the second-opinion skill needs another account, so it is not available in the worker. The overseer can run it outside.
 
 A worker can see the target path of a link in a tool folder, even when the target is outside the paths it can open. Keep sign-in files outside a tool's program and library folders because the worker can read those folders.
 

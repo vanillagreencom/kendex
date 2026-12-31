@@ -205,7 +205,7 @@ What stays immediate during `ORCH_REPORT_QUIET_HOURS`: [oversee-events.md](overs
 
 Launch settings and Codex compaction: [skill-rules.md](skill-rules.md) § Coordination.
 
-See [provider.rs](../runtime/src/provider.rs) for provider call limits and waits, [agent-runtime settings](../../agent-runtime/runtime/src/settings.rs) for the launch settings it reads, and [effects/grants.rs](../runtime/src/effects/grants.rs) for the `SECOND_OPINION_MODELS` fallback used by lane grants. For target selection, see `second-opinion --help`.
+See [provider.rs](../runtime/src/provider.rs) for provider call limits and waits and [agent-runtime settings](../../agent-runtime/runtime/src/settings.rs) for the launch settings it reads. For target selection, see `second-opinion --help`.
 
 | Key | What it changes |
 |---|---|
@@ -253,7 +253,7 @@ The keys' rules, in the table's order:
 - `ORCH_LANE_NETWORK`: it is read from the overseer's settings alone, never the lane's tree.
 - `ORCH_LANE_NETWORK_PORT`: name it in the environment of one start. In a settings file it applies to every lane, and only one lane at a time can hold the port.
 - `ORCH_LANE_NETWORK_PORT`: a port without `ORCH_LANE_NETWORK=closed`, or a port in use, refuses the launch.
-- `SECOND_OPINION_MODELS`: a confined lane can read its own sign-in and one configured sign-in with room per harness on its review list, for second-opinion reviews. A fresh start or relaunch uses the existing account picker. With no qualifying account, the lane starts without a review seat for that harness.
+- `SECOND_OPINION_MODELS`: a confined local lane on Linux cannot run a second-opinion review, because it holds only its own sign-in. The overseer can run the review outside the lane.
 - `ORCH_MODEL_RECOVERY_LIMIT`: the recovery that would reach it is refused and logged.
 - `AGENT_RUNTIME_HARNESS_BINARIES`: a confined launch runs `--version` before opening a pane, with the worker's tool inputs, explicit read grants and an empty temporary home. Without an explicit program it tries the launcher's `PATH` in order. For a mise link it asks `mise which` from the user's home first. If every candidate fails, the refusal lists the paths and their errors. Set the installed program's absolute path if the launcher needs a different program or one that a login shell alone can find.
 

@@ -282,4 +282,31 @@ global-cwd|claude|Claude|codex|install:global|review|AGENT_RUNTIME_ACCOUNT_DIRS
 claude-launch|codex|Codex|claude|-|launch|AGENT_RUNTIME_ACCOUNT_DIRS
 main-checkout|claude|Claude|codex|-|main|AGENT_RUNTIME_ACCOUNT_DIRS
 ROWS
+# A protected local worker carries both variables, a cloud worker the first
+# alone. The world would select codex, and in the protected rows it also has
+# an undeclared model, so the one reason shown is the worker's own.
+echo "=== protected worker ==="
+while IFS='|' read -r scenario grants current command rc out calls; do
+  # shellcheck disable=SC2086
+  build "protected-$scenario" $DEFAULTS "current:$current" ps:copilot
+  W_ENV+=("AGENT_RUNTIME_CONFINED=1")
+  [[ "$grants" == - ]] || W_ENV+=("AGENT_RUNTIME_GRANTS=$grants")
+  got="$(run "$command")"
+  assert_eq "${got%% err=*}" "rc=$rc out=$out" "$scenario: exit and answer"
+  assert_eq "claude:$(count claude),codex:$(count codex)" "$calls" "$scenario: reviewers run"
+  if [[ "$rc" == 1 ]]; then
+    assert_eq "$(grep -c '^wait: ' "$ROW/stdout" || :)" 0 "$scenario: nothing to wait for"
+    assert_eq "$(grep -c '^→ skipping ' "$ROW/stderr" || :)" 1 "$scenario: one line"
+    # review-pr.md copies the reason to the overseer from the refusal's JSON.
+    assert_eq "$(sed -n '/^{$/,/^}$/p' "$ROW/stderr" | jq -r '.candidates | join(";")')" \
+      "session: the review is not available in a protected worker; the overseer can run it" \
+      "$scenario: the reason"
+  fi
+done <<'ROWS'
+detect|/fixture/grants.json|-|detect|1|none|claude:0,codex:0
+review|/fixture/grants.json|-|review --foreground|1|-|claude:0,codex:0
+quick|/fixture/grants.json|-|quick --foreground|1|-|claude:0,codex:0
+cloud-detect|-|claude|detect|0|codex|claude:0,codex:0
+cloud-review|-|claude|review|0|<out>|claude:0,codex:1
+ROWS
 finish
