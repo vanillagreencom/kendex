@@ -59,19 +59,19 @@ layout() { # NAME HOOKS SKILLS PARTS — the hook's path on stdout
   printf '%s\n' "$dir/$2/docs-writing-note.sh"
 }
 
-STATE="$TMP_ROOT/state"
+CACHE="$TMP_ROOT/cache"
 # The home a run sees: empty unless a row names one, so no skill the host
 # installed globally answers for a scope.
 FIRE_HOME="$TMP_ROOT/home"
 mkdir -p "$FIRE_HOME"
 # One run: the hook over PAYLOAD from the repository, under PATH and the
-# state home given. Sets STATUS, CONTEXT, FIRST and ERR.
-fire() { # HOOK-PATH PAYLOAD [PATH] [STATE-HOME]
+# cache home given. Sets STATUS, CONTEXT, FIRST and ERR.
+fire() { # HOOK-PATH PAYLOAD [PATH] [CACHE-HOME]
   STATUS=0
   # A directory opens as stdin and refuses every read.
   local input="$TMP_ROOT"
   if [ -n "$2" ]; then input="$TMP_ROOT/input"; printf '%s' "$2" >"$input"; fi
-  (cd -- "$REPO" && HOME="$FIRE_HOME" XDG_CONFIG_HOME="$FIRE_HOME/config" XDG_DATA_HOME="$FIRE_HOME/data" XDG_CACHE_HOME="$FIRE_HOME/cache" PATH="${3:-$PATH}" XDG_STATE_HOME="${4:-$STATE}" "$BASH_BIN" "$1" <"$input") \
+  (cd -- "$REPO" && HOME="$FIRE_HOME" XDG_CONFIG_HOME="$FIRE_HOME/config" XDG_DATA_HOME="$FIRE_HOME/data" XDG_CACHE_HOME="${4:-$CACHE}" PATH="${3:-$PATH}" XDG_STATE_HOME="$FIRE_HOME/.local/state" "$BASH_BIN" "$1" <"$input") \
     >"$TMP_ROOT/stdout" 2>"$TMP_ROOT/stderr" || STATUS=$?
   CONTEXT=""
   if [ -s "$TMP_ROOT/stdout" ]; then
@@ -84,11 +84,11 @@ fire() { # HOOK-PATH PAYLOAD [PATH] [STATE-HOME]
 edit() { jq -cn --arg tool "$1" --arg path "$2" --arg s "$3" '{tool_name:$tool,session_id:$s,tool_input:{file_path:$path}}'; } # TOOL PATH SESSION
 patch() { jq -cn --arg patch "$1" --arg s "$2" --arg cwd "$REPO" '{tool_name:"apply_patch",session_id:$s,cwd:$cwd,tool_input:{command:$patch}}'; } # PATCH SESSION
 has() { case "$1" in *"$2"*) echo present ;; *) echo missing ;; esac; } # TEXT PART
-marker() { if [ -f "$STATE/kendex/docs-writing-note/$1" ]; then "$CAT_BIN" -- "$STATE/kendex/docs-writing-note/$1"; else echo none; fi; } # KEY
+marker() { if [ -f "$CACHE/kendex/docs-writing-note/$1" ]; then "$CAT_BIN" -- "$CACHE/kendex/docs-writing-note/$1"; else echo none; fi; } # KEY
 
 # Each row: a hook, a payload, the keyed first line it must print (empty for
 # silence), and the marker its session key must leave.
-check() { # ROW HOOK PAYLOAD FIRST KEY MARKER-PREFIX [PATH] [STATE-HOME]
+check() { # ROW HOOK PAYLOAD FIRST KEY MARKER-PREFIX [PATH] [CACHE-HOME]
   fire "$2" "$3" "${7:-}" "${8:-}"
   assert_eq "$STATUS" 0 "$1: edit stays allowed"
   assert_eq "$ERR" "" "$1: no hidden diagnostic"
@@ -98,7 +98,7 @@ check() { # ROW HOOK PAYLOAD FIRST KEY MARKER-PREFIX [PATH] [STATE-HOME]
 
 delivery_rows() {
   local claude codex pi rf=$REPO/README.md
-  rm -rf -- "$STATE"
+  rm -rf -- "$CACHE"
   claude=$(scope full-claude claude "commit-guards docs-writing")
   codex=$(scope full-codex codex "commit-guards docs-writing")
   pi=$(scope full-pi pi "commit-guards docs-writing")
@@ -123,13 +123,26 @@ delivery_rows() {
   KENDEX_HOOK_SCOPE=project KENDEX_HOOK_ROOT="${pi%/.pi/kendex/hooks/docs-writing-note.sh}" \
     check "pi write" "$pi" "$(edit Write "$rf" p1)" "docs-writing-note: path=$rf type=readme" p1 "harness=pi session=p1 path=$rf"
 }
+confined_session_row() {
+  local FIRE_HOME="$TMP_ROOT/confined-home" hook payload rf="$REPO/README.md"
+  local CACHE="$FIRE_HOME/cache"
+  mkdir -p "$CACHE"
+  printf 'not a directory' >"$FIRE_HOME/.local"
+  hook=$(scope confined-claude claude "commit-guards docs-writing")
+  payload=$(edit Edit "$rf" confined)
+  check "confined session, first edit" "$hook" "$payload" "docs-writing-note: path=$rf type=readme" "" ""
+  assert_eq "$(has "$CONTEXT" "docs-writing-note: marker=unwritable")" missing "confined session: no marker warning"
+  check "confined session, second edit" "$hook" "$payload" "" "" ""
+}
+
+confined_session_row
 delivery_rows
 
 # Claude reports a command rather than written paths. Exercise the actual
 # PostToolUse companion after a Bash python write, with git as the producer.
 bash_rows() {
   local hook cwd payload path mode
-  rm -rf -- "$STATE"
+  rm -rf -- "$CACHE"
   hook=$(scope bash-claude claude "commit-guards docs-writing")
   hook=${hook%/*}/docs-writing-bash-note.sh
   local REPO
@@ -189,7 +202,7 @@ companion_rows
 # Codex Delete headers name files, but only surviving Markdown edits route.
 deletion_rows() {
   local codex rf=$REPO/README.md
-  rm -rf -- "$STATE"
+  rm -rf -- "$CACHE"
   codex=$(scope delete-codex codex "commit-guards docs-writing")
   check "codex delete README.md" "$codex" "$(patch $'*** Begin Patch\n*** Delete File: README.md\n*** End Patch' delete-readme)" "" delete-readme none
   assert_eq "$([ -s "$TMP_ROOT/stdout" ] && echo nonempty || echo empty)" empty "codex delete README.md: whole stdout is empty"
@@ -238,7 +251,7 @@ relocated_pi_row
 project_rows() {
   local REPO="$TMP_ROOT/project" home="$TMP_ROOT/project-home" rf hook harness hooks pi_scope pi_root
   rf="$REPO/README.md"
-  rm -rf -- "$STATE" "${TMP_ROOT:?}/project" "${TMP_ROOT:?}/project-home" "${TMP_ROOT:?}/home-sentinel"
+  rm -rf -- "$CACHE" "${TMP_ROOT:?}/project" "${TMP_ROOT:?}/project-home" "${TMP_ROOT:?}/home-sentinel"
   mkdir -p "$REPO/.agents/skills" "$home/.agents/skills/commit-guards/scripts"
   git -C "$REPO" -c init.defaultBranch=main init -q
   git -C "$REPO" config gc.auto 0
@@ -277,7 +290,7 @@ project_rows
 catalog_rows() {
   local REPO="$TMP_ROOT/catalog" rf hook
   rf="$REPO/README.md"
-  rm -rf -- "$STATE" "${TMP_ROOT:?}/catalog" "${TMP_ROOT:?}/catalog-sentinel"
+  rm -rf -- "$CACHE" "${TMP_ROOT:?}/catalog" "${TMP_ROOT:?}/catalog-sentinel"
   mkdir -p "$REPO/.agents/skills" "$REPO/skills/commit-guards/scripts" "$REPO/.claude/hooks"
   git -C "$REPO" -c init.defaultBranch=main init -q
   git -C "$REPO" config gc.auto 0
@@ -295,7 +308,7 @@ catalog_rows
 
 failure_rows() {
   local claude bare nodocs rf=$REPO/README.md
-  rm -rf -- "$STATE" "$TMP_ROOT/sentinel"
+  rm -rf -- "$CACHE" "$TMP_ROOT/sentinel"
   claude=$(scope fail-claude claude "commit-guards docs-writing")
   bare=$(scope bare claude "docs-writing")
   nodocs=$(scope nodocs claude "commit-guards")
@@ -322,9 +335,9 @@ failure_rows() {
   check "no session id" "$claude" "$(jq -cn --arg p "$rf" '{tool_name:"Edit",tool_input:{file_path:$p}}')" "docs-writing-note: payload=no-session-id" "" ""
   assert_eq "$(has "$CONTEXT" "docs-writing-note: path=$rf type=readme")" present "no session id: route still delivered"
   check "invalid session id" "$claude" "$(edit Edit "$rf" ../escape)" "docs-writing-note: payload=session-id-invalid" "" ""
-  printf 'not a directory' >"$TMP_ROOT/state-file"
-  check "unwritable marker" "$claude" "$(edit Edit "$rf" u1)" "docs-writing-note: path=$rf type=readme" "" "" "" "$TMP_ROOT/state-file"
-  assert_eq "$(has "$CONTEXT" "docs-writing-note: marker=unwritable")" present "unwritable marker: named"
+  printf 'not a directory' >"$TMP_ROOT/cache-file"
+  check "unwritable cache" "$claude" "$(edit Edit "$rf" u1)" "docs-writing-note: path=$rf type=readme" "" "" "" "$TMP_ROOT/cache-file"
+  assert_eq "$(has "$CONTEXT" "docs-writing-note: marker=unwritable")" present "unwritable cache: named"
   check "judge outside the hook's scope" "$bare" "$(edit Edit "$rf" j1)" "docs-writing-note: judge=missing" j1 "harness=claude session=j1 path=$rf"
   assert_eq "$([ -e "$TMP_ROOT/sentinel" ] && echo ran || echo not-run)" not-run "judge outside the hook's scope: the edited repository's md-type never runs"
   check "no docs-writing for the route" "$nodocs" "$(edit Edit "$rf" r1)" "docs-writing-note: route=failed" r1 "harness=claude session=r1 path=$rf"
