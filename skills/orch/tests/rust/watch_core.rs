@@ -2739,16 +2739,18 @@ fn a_succession_under_a_live_scheduler_leaves_its_claim_and_log_and_the_successo
         &["watch", "log", "--fleet", "--since", &last_line.to_string()],
     );
     let answer = reply(&read);
-    let lines: Vec<String> = answer["result"]["lines"]
+    let lines = answer["result"]["lines"]
         .as_array()
-        .unwrap_or_else(|| panic!("{answer}"))
-        .iter()
-        .map(|l| l["line"].as_str().unwrap_or_default().to_owned())
+        .unwrap_or_else(|| panic!("{answer}"));
+    // The live watch can log more between the two reads, so the answer opens
+    // with the lines `after` holds and can go on past them.
+    let held: Vec<Value> = (last_line..)
+        .zip(&after[before.len() - 1..])
+        .map(|(n, line)| json!({"n": n, "line": line}))
         .collect();
-    assert_eq!(
-        lines,
-        after[before.len() - 1..],
-        "the successor reads the handoff's last line at its number and what followed: {answer}"
+    assert!(
+        lines.starts_with(&held),
+        "the successor reads the handoff's last line at its number and what followed: {answer}, the log held {held:?}"
     );
     let stop = watch_cmd(&state_dir, &["watch", "stop", "--fleet"]);
     assert!(

@@ -1268,21 +1268,26 @@ impl Runner {
     /// record once this returns meets no write of the job's.
     pub fn wait_intent_settled(&self, prefix: &str, bound: Duration) -> Value {
         let deadline = Instant::now() + bound;
-        loop {
-            let fleet = self.fleet();
-            let intent = fleet["intents"]
+        let recorded = || {
+            self.fleet()["intents"]
                 .as_array()
                 .and_then(|intents| {
                     intents
                         .iter()
                         .find(|i| i["id"].as_str().is_some_and(|id| id.starts_with(prefix)))
                 })
-                .cloned();
-            if let Some(intent) = intent {
-                let ended = intent["completed_at"].is_string();
+                .cloned()
+        };
+        loop {
+            if let Some(mut intent) = recorded() {
                 let owner_gone = intent["owner"]["pid"]
                     .as_u64()
                     .is_none_or(|pid| !live(pid as u32));
+                // The owner can write its last and exit after the first read.
+                if owner_gone {
+                    intent = recorded().expect("the intent stands once recorded");
+                }
+                let ended = intent["completed_at"].is_string();
                 let marked = intent["notice"]["owner"] != "owed" || owner_gone;
                 if (ended || (intent["outcome"] == "unconfirmed" && owner_gone)) && marked {
                     return intent;

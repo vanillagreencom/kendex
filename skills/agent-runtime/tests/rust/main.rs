@@ -8275,6 +8275,8 @@ fn a_confined_tmux_start_needs_no_checksum_program() {
             )
             .trim()
                 == "1"
+            // The worker can write its file and end after the first read.
+            && !output.is_file()
         {
             panic!(
                 "worker exited: {}",

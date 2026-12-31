@@ -6900,7 +6900,7 @@ fn a_recovered_copilot_transfer_retries_only_its_retained_draft_within_the_bound
         let identity = await_named(&server, &pane, "copilot");
         let session_file = root.join(".stub-session-id");
         wait_until("the stub opened its session", SETTLE, || {
-            session_file.is_file()
+            std::fs::read_to_string(&session_file).is_ok_and(|id| id.ends_with('\n'))
         });
         let session = std::fs::read_to_string(session_file).unwrap();
         let session = session.trim();
@@ -17018,7 +17018,9 @@ fn a_stale_start_less_claim_is_taken_over_by_the_starts_watch_with_one_line() {
         claim.start.is_some(),
         "the claim names an identity: {claim:?}"
     );
-    assert!(live(claim.pid), "a live runtime claim: {claim:?}");
+    // The watch claims before it opens its log, so the log is read once it
+    // has ended.
+    stop_live_watch(&runner, &state);
     let lines: Vec<String> = std::fs::read_to_string(&paths.log)
         .unwrap()
         .lines()
@@ -17039,7 +17041,6 @@ fn a_stale_start_less_claim_is_taken_over_by_the_starts_watch_with_one_line() {
     );
     let intent = runner.fleet()["intents"][0].clone();
     assert_eq!(discharged_by(&intent, "watch-claimed").len(), 1, "{intent}");
-    stop_live_watch(&runner, &state);
 }
 
 // ---------------------------------------------------------------------------
