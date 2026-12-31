@@ -51,6 +51,18 @@ const TEMP_VARS: [&str; 5] = [
 /// The Linux wrapper, found on the pane's `PATH`.
 pub const WRAPPER: &str = "bwrap";
 
+/// The program that joins a closed network to the computer's, found on the
+/// pane's `PATH`; the package that ships it is `passt`.
+pub const NETWORK: &str = "pasta";
+
+/// The pane's PATH before the launch applies the worker's environment.
+/// The closed-network helper uses it for host tools and drops it for the worker.
+pub(crate) const NETWORK_HOST_PATH: &str = "AGENT_RUNTIME_NETWORK_HOST_PATH";
+
+/// Where Bubblewrap reads the closed network's resolver file. Descriptor 3
+/// carries the options file of a tmux line.
+const RESOLVER_FD: i32 = 4;
+
 /// The pane observer needs the foreground group and its host PIDs. The
 /// worker gets a user namespace and can create its own nested namespaces.
 const BASE: [&str; 8] = [
@@ -64,10 +76,12 @@ const BASE: [&str; 8] = [
     "/tmp",
 ];
 
+const RESOLVER_FILE: &str = "/etc/resolv.conf";
+
 const SYSTEM_PATHS: &[&str] = &[
     "/usr",
     "/etc",
-    "/etc/resolv.conf",
+    RESOLVER_FILE,
     "/opt",
     "/nix",
     "/bin",
@@ -1348,6 +1362,10 @@ pub struct Grants {
     /// Linked Codex databases outside the seat's writable directories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_sqlite: Option<SharedSqlite>,
+    /// A network of the lane's own, without the computer's loopback and
+    /// abstract sockets. Absent, the lane shares the computer's network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<ClosedNetwork>,
     /// Paths inside a writable grant kept read-only, such as the settings
     /// and the code folders of a seat its harness must write whole.
     /// Each must stand: the wrapper refuses a missing one.
@@ -1411,7 +1429,98 @@ pub struct SharedSqlite {
     pub databases: Vec<PathBuf>,
 }
 
+/// The launch command that makes the lane's own network, then starts
+/// Bubblewrap in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedNetwork {
+    pub launcher: PathBuf,
+    /// The one TCP port of the computer's `127.0.0.1` that leads into the
+    /// lane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+/// The launcher's entry words, followed by the shared database paths, or by
+/// the closed network's port or [`NO_PORT`] and the protected grants path when sharing databases.
+/// The prefix ends with `--` and Bubblewrap's own words follow.
 pub const SHARED_SQLITE_ARG: &str = "--hold-shared-sqlite";
+pub const CLOSED_NETWORK_ARG: &str = "--closed-network";
+const NO_PORT: &str = "none";
+
+/// The key a launcher refuses with before Bubblewrap starts.
+const NETWORK_UNAVAILABLE: &str = "closed-network-unavailable";
+
+/// Why a closed network could not be made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkCause {
+    PastaMissing,
+    PastaFailed,
+    PastaTimeout,
+    UsernsOff,
+    PortUnavailable,
+}
+
+impl NetworkCause {
+    const ALL: [NetworkCause; 5] = [
+        NetworkCause::PastaMissing,
+        NetworkCause::PastaFailed,
+        NetworkCause::PastaTimeout,
+        NetworkCause::UsernsOff,
+        NetworkCause::PortUnavailable,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            NetworkCause::PastaMissing => "pasta-missing",
+            NetworkCause::PastaFailed => "pasta-failed",
+            NetworkCause::PastaTimeout => "pasta-timeout",
+            NetworkCause::UsernsOff => "launcher-userns-off",
+            NetworkCause::PortUnavailable => "network-port-unavailable",
+        }
+    }
+
+    pub fn fix(self) -> &'static str {
+        match self {
+            NetworkCause::PastaMissing => "install-passt",
+            NetworkCause::PastaFailed | NetworkCause::PastaTimeout => "repair-pasta",
+            NetworkCause::UsernsOff => "allow-the-launcher-unprivileged-user-namespaces",
+            NetworkCause::PortUnavailable => "free-the-port-or-name-another",
+        }
+    }
+
+    /// The cause an error of [`probe`] or of the launcher carries.
+    pub fn of(error: &Error) -> Option<(NetworkCause, &str)> {
+        let Error::Refused { fields, .. } = error else {
+            return None;
+        };
+        let field = |name| fields.iter().find(|(key, _)| key == name);
+        let (_, word) = field("cause")?;
+        let cause = Self::ALL.into_iter().find(|cause| cause.name() == word)?;
+        Some((
+            cause,
+            field("detail").map_or("", |(_, detail)| detail.as_str()),
+        ))
+    }
+
+    fn refusal(self, key: &'static str, detail: &str) -> Error {
+        let mut fields = vec![("cause", self.name()), ("fix", self.fix())];
+        if !detail.is_empty() {
+            fields.push(("detail", detail));
+        }
+        Error::refused(key, &fields)
+    }
+
+    /// The refusal a launcher's stderr carries. The detail is its last
+    /// field, since it is another program's text.
+    fn read(stderr: &str) -> Option<Error> {
+        let entry = format!("{NETWORK_UNAVAILABLE} cause=");
+        let said = stderr.split_once(&entry)?.1.lines().next()?;
+        let word = said.split(' ').next()?;
+        let cause = Self::ALL.into_iter().find(|cause| cause.name() == word)?;
+        let detail = said.split_once(" detail=").map_or("", |(_, rest)| rest);
+        Some(cause.refusal("confinement-unavailable", detail))
+    }
+}
 
 pub fn sqlite_files(database: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     ["", "-wal", "-shm"].into_iter().map(move |suffix| {
@@ -1421,27 +1530,347 @@ pub fn sqlite_files(database: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     })
 }
 
+/// The step a launcher runs outside Bubblewrap when its arguments open with
+/// [`SHARED_SQLITE_ARG`] or [`CLOSED_NETWORK_ARG`], `None` for any other:
+/// it makes the closed network, then runs Bubblewrap with the shared
+/// databases held. It answers the exit status where it holds any; without
+/// them the process becomes Bubblewrap.
+#[cfg(target_os = "linux")]
+pub fn run_with_shared_sqlite(args: &[OsString]) -> Option<Result<i32>> {
+    let (entry, words) = args.split_first()?;
+    let closed = entry == CLOSED_NETWORK_ARG;
+    (closed || entry == SHARED_SQLITE_ARG).then(|| run_wrapper(closed, words))
+}
+
 /// Take the database locks before creating or binding the WAL and SHM files.
 /// The launcher waits for Bubblewrap so the file handles outlive its mounts.
 #[cfg(target_os = "linux")]
 #[allow(
     clippy::disallowed_methods,
-    reason = "the confined launch owns the database locks until Bubblewrap exits"
+    reason = "the confined launch makes the lane's network and owns the database locks until Bubblewrap exits"
 )]
-pub fn run_with_shared_sqlite(
-    databases: &[PathBuf],
-    words: &[std::ffi::OsString],
-) -> Result<std::process::ExitStatus> {
+fn run_wrapper(closed: bool, words: &[OsString]) -> Result<i32> {
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+    let invalid = || Error::refused("wrapper-step-arguments", &[]);
+    let end = words
+        .iter()
+        .position(|word| word == "--")
+        .ok_or_else(invalid)?;
+    let (inputs, wrapper) = (&words[..end], &words[end + 1..]);
+    let (port, databases) = if closed {
+        let (word, inputs) = inputs.split_first().ok_or_else(invalid)?;
+        let port = if word == NO_PORT {
+            None
+        } else {
+            let read = word.to_str().and_then(|word| word.parse::<u16>().ok());
+            Some(read.ok_or_else(invalid)?)
+        };
+        let databases = match inputs {
+            [] => Vec::new(),
+            [path] if Path::new(path).is_absolute() => launch_databases(Path::new(path))?,
+            _ => return Err(invalid()),
+        };
+        (port, databases)
+    } else {
+        (None, inputs.iter().map(PathBuf::from).collect())
+    };
+    if databases.iter().any(|path| !path.is_absolute())
+        || wrapper.is_empty()
+        || (databases.is_empty() && !closed)
+    {
+        return Err(invalid());
+    }
+    let host_path = std::env::var_os(NETWORK_HOST_PATH);
+    let bwrap = if closed {
+        find_host_tool(host_path.as_deref(), WRAPPER)
+            .ok_or_else(|| unavailable("bwrap-missing", None))?
+    } else {
+        PathBuf::from(WRAPPER)
+    };
+    let resolver = closed
+        .then(|| closed_network::join(port, host_path.as_deref()))
+        .transpose()?;
+    if let Some(resolver) = &resolver {
+        closed_network::hand_over(resolver)?;
+    }
+    let mut command = std::process::Command::new(&bwrap);
+    command.args(wrapper).env_remove(NETWORK_HOST_PATH);
+    let failed = |error| Error::io("run confinement", &bwrap, error);
+    if databases.is_empty() {
+        return Err(failed(command.exec()));
+    }
     let locks = databases
         .iter()
         .map(|database| lock_shared_sqlite(database))
         .collect::<Result<Vec<_>>>()?;
-    let status = std::process::Command::new(WRAPPER)
-        .args(words)
-        .status()
-        .map_err(|error| Error::io("run shared SQLite confinement", Path::new(WRAPPER), error));
+    let status = command.status().map_err(failed)?;
     drop(locks);
-    status
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
+/// Get the shared database paths from the same protected grants the
+/// prepared start mounts into the worker's view.
+#[cfg(target_os = "linux")]
+fn launch_databases(path: &Path) -> Result<Vec<PathBuf>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let invalid = || Error::refused(crate::launch::BWRAP_OPTIONS_INVALID, &[]);
+    let failed = |e| Error::io("read launch grants", path, e);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(failed)?;
+    if !file.metadata().map_err(failed)?.is_file() {
+        return Err(invalid());
+    }
+    let grants: Grants = serde_json::from_reader(file).map_err(|source| Error::Json {
+        path: path.to_owned(),
+        source,
+    })?;
+    match grants.shared_sqlite {
+        Some(shared) if !shared.databases.is_empty() => Ok(shared.databases),
+        _ => Err(invalid()),
+    }
+}
+
+/// How long a port may stay in use before it reads as taken. The `pasta` of
+/// an ended lane looks for its launcher once a second and holds the port
+/// until then, so a relaunch meets it.
+const PORT_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether the port is free on the computer's `127.0.0.1`, or comes free
+/// within [`PORT_WAIT`]. The start and [`probe`] both ask here, since
+/// `pasta` reports a taken port in words.
+fn port_free(port: Option<u16>) -> std::result::Result<(), String> {
+    let Some(port) = port else { return Ok(()) };
+    let deadline = std::time::Instant::now() + PORT_WAIT;
+    loop {
+        match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(format!("127.0.0.1:{port} {error}")),
+        }
+    }
+}
+
+/// The network a launcher makes for the lane it then becomes. The launcher
+/// owns the namespaces and `pasta` joins them by its process number from
+/// the computer's side, so the lane keeps the computer's process numbers,
+/// which the worktree reservation and the pane observer record.
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the confined launch starts pasta before the process becomes Bubblewrap"
+)]
+mod closed_network {
+    use std::io::{Read as _, Seek as _, Write as _};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    use super::*;
+
+    /// The only name server the lane has: `pasta` forwards its queries to
+    /// the computer's first resolver.
+    const RESOLVER: &str = "169.254.1.1";
+
+    /// How long `pasta` may take before the network reads as unavailable.
+    const NETWORK_WAIT: Duration = Duration::from_secs(10);
+
+    /// Delivers a connection to the named port to the lane's `127.0.0.1`,
+    /// where its service listens. A `pasta` without the option refuses it
+    /// and delivers there anyway; one with it delivers to the lane's public
+    /// address unless told so: pasta(1), "Handling of local traffic in
+    /// pasta". Pass it unasked once every supported `pasta` has it.
+    const TO_LOOPBACK: &str = "--host-lo-to-ns-lo";
+
+    /// Waits outside the new network until the launcher stands in it. End
+    /// of file, which a failed launcher leaves, ends it without a network.
+    /// `$0` is pasta and `$1` the option to pass where pasta has it, empty
+    /// for none. The exit status answers, since some versions cut the text
+    /// of `--help` short on a pipe.
+    const HELPER: &str = r#"read -r family || exit 0
+"$0" --version 3<&- || exit 1
+[ -n "$1" ] && "$0" "$1" --version 2>/dev/null 3<&- || shift
+[ "$family" = both ] || set -- -4 "$@"
+exec "$0" "$@" 3<&-"#;
+
+    /// Put this process in a network of its own, joined to the computer's
+    /// by `pasta`, and return the lane's resolver file.
+    pub(super) fn join(port: Option<u16>, path: Option<&OsStr>) -> Result<OwnedFd> {
+        let refused =
+            |cause: NetworkCause, detail: &str| cause.refusal(NETWORK_UNAVAILABLE, detail);
+        let Some(pasta) = find_host_tool(path, NETWORK) else {
+            return Err(refused(NetworkCause::PastaMissing, ""));
+        };
+        port_free(port).map_err(|detail| refused(NetworkCause::PortUnavailable, &detail))?;
+        let resolver = resolver_file(&search_lines()?)
+            .map_err(|error| Error::io("prepare resolver file", RESOLVER, error))?;
+        let failed = |error: std::io::Error| refused(NetworkCause::PastaFailed, &error.to_string());
+        let inbound = port.map_or_else(|| NO_PORT.to_owned(), |port| format!("127.0.0.1/{port}"));
+        // pasta outlives this step, so it gets none of the launch's
+        // credentials.
+        let mut helper = Command::new("/bin/sh")
+            .args(["-c", HELPER])
+            .arg(pasta)
+            .arg(port.map_or("", |_| TO_LOOPBACK))
+            .args(["--config-net", "--no-map-gw", "--dns-forward", RESOLVER])
+            .args(["-t", &inbound, "-u", NO_PORT, "-T", NO_PORT, "-U", NO_PORT])
+            .arg(std::process::id().to_string())
+            .env_clear()
+            .envs(path.map(|path| ("PATH", path)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(failed)?;
+        enter().map_err(|error| {
+            let mut detail = error.to_string();
+            let limit = "kernel.apparmor_restrict_unprivileged_userns";
+            if std::fs::read_to_string(format!("/proc/sys/{}", limit.replace('.', "/")))
+                .is_ok_and(|value| value.trim() == "1")
+            {
+                detail.push_str(&format!("; {limit}=1"));
+            }
+            refused(NetworkCause::UsernsOff, &detail)
+        })?;
+        // A current pasta stops where it cannot give a new network the
+        // IPv6 address the computer has. `/proc/sys/net` shows the reader's
+        // own network.
+        let family = std::fs::read_to_string("/proc/sys/net/ipv6/conf/default/disable_ipv6")
+            .ok()
+            .filter(|value| value.trim() == "0")
+            .map_or("ipv4\n", |_| "both\n");
+        let mut release = helper.stdin.take().expect("the helper's stdin is piped");
+        release.write_all(family.as_bytes()).map_err(failed)?;
+        drop(release);
+        // pasta exits 0 once it runs in the background with the network up.
+        let deadline = Instant::now() + NETWORK_WAIT;
+        let status = loop {
+            if let Some(status) = helper.try_wait().map_err(failed)? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = helper.kill();
+                let _ = helper.wait();
+                return Err(refused(NetworkCause::PastaTimeout, ""));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        if status.success() {
+            return Ok(resolver);
+        }
+        let mut said = Vec::new();
+        let mut stderr = helper.stderr.take().expect("the helper's stderr is piped");
+        stderr.read_to_end(&mut said).map_err(failed)?;
+        let said = String::from_utf8_lossy(&said);
+        let last = said.lines().rev().find(|line| !line.trim().is_empty());
+        Err(refused(
+            NetworkCause::PastaFailed,
+            last.unwrap_or("").trim(),
+        ))
+    }
+
+    /// Move this process to a user and a network namespace of its own, its
+    /// user and group mapped to themselves.
+    #[allow(
+        unsafe_code,
+        reason = "read this process's ids and move it to new namespaces"
+    )]
+    fn enter() -> std::io::Result<()> {
+        // SAFETY: both calls take no arguments and touch no caller memory.
+        let (user, group) = unsafe { (libc::geteuid(), libc::getegid()) };
+        // SAFETY: unshare takes only flags. A user namespace needs a
+        // process of one thread, which a launcher is: it runs this step
+        // first in `main`. The kernel refuses any other.
+        if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // The kernel takes a group map without privilege only once the
+        // process gave up setgroups: user_namespaces(7).
+        std::fs::write("/proc/self/setgroups", "deny")?;
+        std::fs::write("/proc/self/uid_map", format!("{user} {user} 1"))?;
+        std::fs::write("/proc/self/gid_map", format!("{group} {group} 1"))
+    }
+
+    /// The lines of the computer's resolver file that name its search
+    /// domains, as they stand: without them a short name does not resolve.
+    /// resolv.conf(5) has each keyword start its line.
+    fn search_lines() -> Result<Vec<u8>> {
+        let path = "/etc/resolv.conf";
+        let text = match std::fs::read(path) {
+            Ok(text) => text,
+            // resolv.conf(5): the file may be absent, which names none.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(Error::io("read resolver file", path, error)),
+        };
+        let mut lines = Vec::new();
+        for line in text.split(|byte| *byte == b'\n') {
+            let keyword = line.split(|byte| matches!(byte, b' ' | b'\t')).next();
+            if matches!(keyword, Some(b"search" | b"domain")) {
+                lines.extend_from_slice(line);
+                lines.push(b'\n');
+            }
+        }
+        Ok(lines)
+    }
+
+    /// Read the resolver at start time. A seekable file accepts the whole
+    /// search list before Bubblewrap starts, and an anonymous file gives an
+    /// earlier lane no pathname to replace.
+    #[allow(
+        unsafe_code,
+        reason = "create an anonymous file and move it to Bubblewrap's resolver descriptor"
+    )]
+    fn resolver_file(search: &[u8]) -> std::io::Result<OwnedFd> {
+        // SAFETY: the name is a static NUL-terminated string, and the flags
+        // request a new owned descriptor on success.
+        let fd =
+            unsafe { libc::memfd_create(c"agent-runtime-resolver".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: memfd_create returned an open descriptor with no other owner.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        writeln!(file, "nameserver {RESOLVER}")?;
+        file.write_all(search)?;
+        file.rewind()?;
+        if fd == RESOLVER_FD {
+            return Ok(file.into());
+        }
+        // SAFETY: file owns fd for the call. Descriptor 4 is reserved for the
+        // resolver handoff and distinct from the Bubblewrap options on 3.
+        let moved = unsafe { libc::dup3(fd, RESOLVER_FD, libc::O_CLOEXEC) };
+        if moved < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: dup3 just opened `moved`, and no other owner has it.
+        Ok(unsafe { OwnedFd::from_raw_fd(moved) })
+    }
+
+    /// Let Bubblewrap inherit the resolver file. Until here the descriptor
+    /// closes on exec, so the helper never held it.
+    #[allow(unsafe_code, reason = "clear close-on-exec on one owned descriptor")]
+    pub(super) fn hand_over(resolver: &OwnedFd) -> Result<()> {
+        // SAFETY: resolver keeps the descriptor open for this scalar call.
+        if unsafe { libc::fcntl(resolver.as_raw_fd(), libc::F_SETFD, 0) } < 0 {
+            return Err(Error::io(
+                "hand over resolver file",
+                RESOLVER,
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1763,6 +2192,21 @@ pub struct Wrapper {
 }
 
 impl Wrapper {
+    pub(crate) fn uses_closed_network(&self) -> bool {
+        matches!(self.words.first(), Some(Word::Plain(entry)) if entry == CLOSED_NETWORK_ARG)
+    }
+
+    /// A setup runs before the harness and needs no port. pasta holds one
+    /// for about a second after its launcher ends, so a setup that opened
+    /// it would keep the harness's own start waiting.
+    pub(crate) fn close_port(&mut self) {
+        if let [Word::Plain(entry), port, ..] = self.words.as_mut_slice()
+            && entry == CLOSED_NETWORK_ARG
+        {
+            *port = plain(NO_PORT);
+        }
+    }
+
     /// The core sets the effective endpoint at spawn. Resolve and inspect it
     /// there, where socket overrides and the core's own environment agree.
     pub(crate) fn herdr_socket_directory_check(&self) -> String {
@@ -1826,12 +2270,14 @@ impl Confinement {
 /// with: the answer, confined for a Copilot launch on Linux whose grants
 /// name its token's route, unconfined by the grants' own cause where the
 /// answer would confine, and for a confined one the wrapper. A relative path is
-/// refused, since the pane's directory is not this process's.
+/// refused, since the pane's directory is not this process's, and so is an
+/// unconfined launch that names a closed network, which it could not have.
 pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Confinement> {
     let shared_paths = grants
         .shared_sqlite
         .iter()
-        .flat_map(|shared| std::iter::once(&shared.launcher).chain(&shared.databases));
+        .flat_map(|shared| std::iter::once(&shared.launcher).chain(&shared.databases))
+        .chain(grants.network.iter().map(|network| &network.launcher));
     let paths = grants
         .writable
         .iter()
@@ -1890,25 +2336,56 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
         };
     Ok(match (own, grants.unconfined) {
         (Answer::Unconfined { cause }, _) | (Answer::Confined, Some(cause)) => {
+            if grants.network.is_some() {
+                let cause = serde_json::to_value(cause).expect("a cause serializes");
+                return Err(Error::refused(
+                    "closed-network-unconfined",
+                    &[
+                        ("harness", harness.name()),
+                        ("cause", cause.as_str().unwrap_or_default()),
+                    ],
+                ));
+            }
             Confinement::Unconfined { cause }
         }
         (Answer::Confined, None) => {
             check_pi_sign_in_mounts(grants, harness)?;
             let home = std::env::home_dir().ok_or_else(|| Error::refused("grant-home", &[]))?;
             let words = linux_words(grants, &home)?;
-            let (program, words) = if let Some(shared) = &grants.shared_sqlite {
-                let mut guarded = vec![plain(SHARED_SQLITE_ARG)];
-                guarded.extend(
-                    shared
-                        .databases
-                        .iter()
-                        .map(|path| plain(&path.display().to_string())),
-                );
-                guarded.push(plain("--"));
-                guarded.extend(words);
-                (shared.launcher.display().to_string(), guarded)
-            } else {
-                (WRAPPER.to_owned(), words)
+            let entry = match (&grants.network, &grants.shared_sqlite) {
+                (Some(network), _) => {
+                    let port = network
+                        .port
+                        .map_or_else(|| NO_PORT.to_owned(), |port| port.to_string());
+                    Some((
+                        &network.launcher,
+                        vec![plain(CLOSED_NETWORK_ARG), plain(&port)],
+                    ))
+                }
+                (None, Some(shared)) => Some((&shared.launcher, vec![plain(SHARED_SQLITE_ARG)])),
+                (None, None) => None,
+            };
+            let (program, words) = match entry {
+                Some((launcher, mut guarded)) => {
+                    if let Some(shared) = &grants.shared_sqlite {
+                        if grants.network.is_some() {
+                            let path = launch_grants_path(&grants.file)
+                                .ok_or_else(|| Error::refused("grant-home", &[]))?;
+                            guarded.push(plain(&path.display().to_string()));
+                        } else {
+                            guarded.extend(
+                                shared
+                                    .databases
+                                    .iter()
+                                    .map(|path| plain(&path.display().to_string())),
+                            );
+                        }
+                    }
+                    guarded.push(plain("--"));
+                    guarded.extend(words);
+                    (launcher.display().to_string(), guarded)
+                }
+                None => (WRAPPER.to_owned(), words),
             };
             Confinement::Confined {
                 wrapper: Wrapper {
@@ -2163,7 +2640,7 @@ fn local_words(
             .map(plain),
         );
     }
-    view.system()?;
+    view.system(worker.is_some_and(|grants| grants.network.is_some()))?;
     let home = view.home.clone();
     // Mounting home and marking that exact mount read-only are separate
     // operations. Recursively remounting it would close the writable children.
@@ -2299,14 +2776,27 @@ impl LocalView {
         })
     }
 
-    fn system(&mut self) -> Result<()> {
+    /// With `closed`, the lane reads its network's own resolver file. The
+    /// kernel drops a mount from a file the computer replaces, as a change
+    /// of network does, so below `/run` the computer's file is left out and
+    /// not mounted over. Below `/etc` the computer's whole folder stands,
+    /// and there the lane reads the replacement.
+    fn system(&mut self, closed: bool) -> Result<()> {
+        let resolver = Path::new(RESOLVER_FILE);
+        let own = closed.then(|| physical_grant(resolver, true)).transpose()?;
         for path in SYSTEM_PATHS.iter().map(Path::new) {
             if path
                 .try_exists()
                 .map_err(|e| Error::io("inspect system input", path, e))?
             {
                 let source = self.source(path, true, true)?;
-                pair(&mut self.words, "--ro-bind", &source);
+                if own.as_ref() != Some(&source) {
+                    pair(&mut self.words, "--ro-bind", &source);
+                } else if path == resolver {
+                    let fd = plain(&RESOLVER_FD.to_string());
+                    self.words
+                        .extend([plain("--ro-bind-data"), fd, path_word(&source)?]);
+                }
                 self.links(&source, path)?;
             }
         }
@@ -2725,33 +3215,76 @@ fn unavailable(cause: &str, detail: Option<&str>) -> Error {
 /// judged on `path_var` (the `PATH` the launch's shell searches): on Linux
 /// `bwrap` must be found and a trial run of its base words must succeed,
 /// which it cannot where the kernel refuses an unprivileged user namespace,
-/// and either failure refuses with bwrap's own first line as `detail`. A
+/// and either failure refuses with bwrap's own first line as `detail`. With
+/// `network`, the trial runs through its launcher, so it makes the network
+/// a start makes, and a failure of that carries its [`NetworkCause`]. A
 /// host other than Linux answers unconfined by name and runs nothing.
-pub fn probe(host: Host, path_var: Option<&OsStr>) -> Result<Answer> {
+pub fn probe(
+    host: Host,
+    path_var: Option<&OsStr>,
+    network: Option<&ClosedNetwork>,
+) -> Result<Answer> {
     if host == Host::Other {
         return Ok(Answer::Unconfined {
             cause: Cause::MacosProfileUnbuilt,
         });
     }
-    let Some(bwrap) = find(path_var, WRAPPER) else {
+    let bwrap = if network.is_some() {
+        find_host_tool(path_var, WRAPPER)
+    } else {
+        find(path_var, WRAPPER)
+    };
+    let Some(bwrap) = bwrap else {
         return Err(unavailable("bwrap-missing", None));
     };
     let home = std::env::home_dir().ok_or_else(|| Error::refused("grant-home", &[]))?;
     let mut view = LocalView::new(&home, None)?;
-    view.system()?;
-    let mut args = view
-        .words
-        .iter()
-        .map(|word| match word {
-            Word::Plain(word) => word.as_str(),
-            _ => unreachable!("the system view uses literal paths"),
-        })
-        .collect::<Vec<_>>();
+    view.system(network.is_some())?;
+    let (program, launcher, mut args) = match network {
+        Some(network) => {
+            let refused = |cause: NetworkCause, detail: &str| {
+                cause.refusal("confinement-unavailable", detail)
+            };
+            if find_host_tool(path_var, NETWORK).is_none() {
+                return Err(refused(NetworkCause::PastaMissing, ""));
+            }
+            port_free(network.port)
+                .map_err(|detail| refused(NetworkCause::PortUnavailable, &detail))?;
+            // The trial opens no port: the start would wait for pasta to
+            // release it.
+            let entry = vec![CLOSED_NETWORK_ARG, NO_PORT, "--"];
+            ("launcher", network.launcher.as_path(), entry)
+        }
+        None => (WRAPPER, bwrap.as_path(), Vec::new()),
+    };
+    args.extend(view.words.iter().map(|word| match word {
+        Word::Plain(word) => word.as_str(),
+        _ => unreachable!("the system view uses literal paths"),
+    }));
     args.extend(["--", "/bin/sh", "-c", ":"]);
-    match crate::host::run(WRAPPER, &bwrap, "confinement-trial", &args, TRIAL) {
+    let trial = if network.is_some() {
+        crate::host::run_tagged_in(
+            "confinement",
+            program,
+            launcher,
+            "confinement-trial",
+            &args,
+            crate::host::Place {
+                cwd: None,
+                env: &[(NETWORK_HOST_PATH, path_var.unwrap_or_default())],
+            },
+            TRIAL,
+        )
+    } else {
+        crate::host::run(program, launcher, "confinement-trial", &args, TRIAL)
+    };
+    match trial {
         Ok(out) if out.status.success() => Ok(Answer::Confined),
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
+            if let Some(refusal) = NetworkCause::read(&stderr) {
+                return Err(refusal);
+            }
             let line = stderr.lines().next().unwrap_or("").trim();
             Err(unavailable("userns-off", Some(line)))
         }
@@ -2762,6 +3295,15 @@ pub fn probe(host: Host, path_var: Option<&OsStr>) -> Result<Answer> {
 /// The executable `name` in the first folder of `path_var` that holds one.
 fn find(path_var: Option<&OsStr>, name: &str) -> Option<PathBuf> {
     std::env::split_paths(path_var?)
+        .map(|dir| dir.join(name))
+        .find(|candidate| executable(candidate))
+}
+
+/// An empty or relative PATH entry would make the working directory choose
+/// the host executable. Resolve host tools only through absolute entries.
+fn find_host_tool(path_var: Option<&OsStr>, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path_var?)
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
         .find(|candidate| executable(candidate))
 }
@@ -2822,6 +3364,7 @@ mod tests {
             seats: Vec::new(),
             seat_mounts: Vec::new(),
             shared_sqlite: None,
+            network: None,
             read_only: Vec::new(),
             runtime_dir: None,
             sockets: Vec::new(),
@@ -2831,6 +3374,54 @@ mod tests {
             copilot_token: None,
             unconfined: None,
             file: PathBuf::from("/x/grants.json"),
+        }
+    }
+
+    /// A launch that names no closed network starts Bubblewrap itself under
+    /// the words of its mounts, and its grants file does not speak of one.
+    /// One that names it never starts outside the wrapper.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_closed_network_is_spelled_only_where_named_and_never_unconfined() {
+        let work = tempfile::tempdir().unwrap();
+        let mut named = grants(work.path().canonicalize().unwrap().to_str().unwrap());
+        let home = std::env::home_dir().unwrap();
+        let Confinement::Confined { wrapper } =
+            confinement(Host::Linux, Harness::Claude, &named).unwrap()
+        else {
+            panic!("a Claude launch confines on Linux");
+        };
+        assert_eq!(wrapper.program, WRAPPER);
+        assert_eq!(wrapper.words, linux_words(&named, &home).unwrap());
+        assert!(!wrapper.words.contains(&plain("--ro-bind-data")));
+        assert!(!wrapper.text.contains("network"), "{}", wrapper.text);
+
+        named.network = Some(ClosedNetwork {
+            launcher: PathBuf::from("/x/launcher"),
+            port: None,
+        });
+        let refusal = |host, harness, cause| {
+            let named = Grants {
+                unconfined: cause,
+                ..named.clone()
+            };
+            match confinement(host, harness, &named) {
+                Err(Error::Refused { key, fields }) => (key, fields[1].1.clone()),
+                other => panic!("{other:?}"),
+            }
+        };
+        let key = "closed-network-unconfined";
+        for (host, harness, cause, refused) in [
+            (Host::Other, Harness::Claude, None, "macos-profile-unbuilt"),
+            (Host::Linux, Harness::Copilot, None, "token-on-session-bus"),
+            (
+                Host::Linux,
+                Harness::Codex,
+                Some(Cause::LinkedSeat),
+                "linked-seat",
+            ),
+        ] {
+            assert_eq!(refusal(host, harness, cause), (key, refused.to_owned()));
         }
     }
 
@@ -3330,7 +3921,7 @@ printf '%s\n' '{{"type":"user.message","data":{{"content":"go","delivery":"idle"
                 "{h}"
             );
         }
-        assert_eq!(probe(Host::Other, None).unwrap(), host_cause);
+        assert_eq!(probe(Host::Other, None, None).unwrap(), host_cause);
         assert_eq!(
             serde_json::to_value(host_cause).unwrap(),
             serde_json::json!({"state": "unconfined", "cause": "macos-profile-unbuilt"})

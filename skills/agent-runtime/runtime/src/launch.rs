@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::confine::{Confinement, Grants, Word};
+use crate::confine::{Confinement, Grants, NETWORK_HOST_PATH, Word};
 use crate::error::{Error, Result};
 use crate::harness::{
     COPILOT_LONG_TIER, COPILOT_SERVER_WORDS, Harness, PermissionMeaning, copilot_long_tier_at_par,
@@ -1023,6 +1023,11 @@ impl LaunchCommand {
     /// execution. The shell exports it only after preparing the brief and
     /// writing any startup receipt, so these commands cannot inherit it.
     pub fn shell_line(&self) -> String {
+        if let Some(Confinement::Confined { wrapper }) = &self.confinement
+            && wrapper.uses_closed_network()
+        {
+            return format!("echo 'agent-runtime: {BWRAP_OPTIONS_INVALID}' >&2; false");
+        }
         self.shell_line_for(None, Some(Startup::default()))
     }
 
@@ -1071,7 +1076,7 @@ impl LaunchCommand {
                 .words
                 .iter()
                 .position(|word| matches!(word, Word::Plain(word) if word == "--"))
-                .expect("shared SQLite options end with --")
+                .expect("the launcher's inputs end with --")
                 + 1
         };
         let end = wrapper
@@ -1121,15 +1126,18 @@ impl LaunchCommand {
     }
 
     /// Setup and the wrapper trial share the confinement grants. They
-    /// must never read or inherit the Copilot seat's token.
+    /// must never read or inherit the Copilot seat's token, and open no port.
     pub fn prepare_setup(&self, program: String, args: Vec<String>) -> Result<TmuxStart<'_>> {
-        let setup = Self {
+        let mut setup = Self {
             program,
             args,
             brief_arg: None,
             brief_path: None,
             ..self.clone()
         };
+        if let Some(Confinement::Confined { wrapper }) = &mut setup.confinement {
+            wrapper.close_port();
+        }
         let TmuxStart { line, options, .. } = setup.prepare_start(None, None)?;
         let grants = options.as_ref().and(match &self.confinement {
             Some(Confinement::Confined { wrapper }) => Some(wrapper),
@@ -1148,6 +1156,11 @@ impl LaunchCommand {
             Some(Confinement::Confined { wrapper }) => Some(wrapper),
             Some(Confinement::Unconfined { .. }) | None => None,
         };
+        let closed = wrapper.is_some_and(|wrapper| wrapper.uses_closed_network());
+        let host_path = |name: &str| closed && name == NETWORK_HOST_PATH;
+        if closed {
+            line.push_str(&format!("export {NETWORK_HOST_PATH}=\"${{PATH-}}\" && "));
+        }
         let copilot_token = wrapper.and_then(|wrapper| {
             wrapper
                 .env
@@ -1172,7 +1185,7 @@ impl LaunchCommand {
             let mut exported = wrapper
                 .env
                 .iter()
-                .filter(|(_, value)| !matches!(value, Word::CopilotToken(_)))
+                .filter(|(name, value)| !host_path(name) && !matches!(value, Word::CopilotToken(_)))
                 .peekable();
             if exported.peek().is_some() {
                 line.push_str("export");
@@ -1182,7 +1195,7 @@ impl LaunchCommand {
                 line.push_str(" && ");
             }
         }
-        for (name, file) in &self.env_files {
+        for (name, file) in self.env_files.iter().filter(|(name, _)| !host_path(name)) {
             line.push_str(&checked_export(
                 name,
                 &format!("\"$(cat {})\"", shell_quote(&file.display().to_string())),
@@ -1252,6 +1265,7 @@ impl LaunchCommand {
                 || (terminal_var.is_some() && name == "CLAUDE_CODE_CHILD_SESSION")
                 || wrapper.is_some_and(|w| w.env.iter().any(|(n, _)| n == name))
                 || self.env_files.contains_key(name)
+                || host_path(name)
                 || git_config(name)
         };
         let env_remove: Vec<&String> = self.env_remove.iter().filter(|n| !set(n)).collect();
@@ -2243,6 +2257,7 @@ cat > /dev/null
             seats: Vec::new(),
             seat_mounts: Vec::new(),
             shared_sqlite: None,
+            network: None,
             read_only: Vec::new(),
             runtime_dir: None,
             sockets: Vec::new(),

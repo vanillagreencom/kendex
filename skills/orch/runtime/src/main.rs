@@ -4914,31 +4914,27 @@ fn admit(
 /// Exit status of a usage error, clap's convention.
 const USAGE_EXIT: i32 = 2;
 
+/// A confined launch re-executes this program for its step outside
+/// Bubblewrap, which ends the process. The step makes namespaces, so it
+/// runs while the process has its one thread.
 #[cfg(target_os = "linux")]
 #[allow(
     clippy::disallowed_methods,
-    reason = "the native launch entry holds the database lock outside Bubblewrap until its child exits"
+    reason = "the native launch entry makes the lane's network and holds the database lock outside Bubblewrap until its child exits"
 )]
-fn shared_sqlite_step(words: Vec<std::ffi::OsString>) -> Result<i32> {
-    use std::os::unix::process::ExitStatusExt as _;
-
-    let invalid = || agent_runtime::Error::refused("shared-sqlite-arguments", &[]);
-    let end = words
-        .iter()
-        .position(|word| word == "--")
-        .ok_or_else(invalid)?;
-    let databases: Vec<_> = words[..end].iter().map(PathBuf::from).collect();
-    let wrapper = &words[end + 1..];
-    if databases.is_empty()
-        || databases.iter().any(|path| !path.is_absolute())
-        || wrapper.is_empty()
-    {
-        return Err(invalid().into());
+fn launcher_step() {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    match agent_runtime::confine::run_with_shared_sqlite(&args) {
+        None => {}
+        Some(Ok(code)) => std::process::exit(code),
+        Some(Err(error)) => {
+            let error = Error::from(error);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "{}", protocol::diagnostic_line(&error));
+            let _ = writeln!(stderr, "{error}");
+            std::process::exit(1);
+        }
     }
-    let status = agent_runtime::confine::run_with_shared_sqlite(&databases, wrapper)?;
-    Ok(status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
 }
 
 fn main() {
@@ -4948,21 +4944,7 @@ fn main() {
         return;
     }
     #[cfg(target_os = "linux")]
-    if std::env::args_os().nth(1).as_deref()
-        == Some(std::ffi::OsStr::new(
-            agent_runtime::confine::SHARED_SQLITE_ARG,
-        ))
-    {
-        match shared_sqlite_step(std::env::args_os().skip(2).collect()) {
-            Ok(code) => std::process::exit(code),
-            Err(error) => {
-                let mut stderr = std::io::stderr().lock();
-                let _ = writeln!(stderr, "{}", protocol::diagnostic_line(&error));
-                let _ = writeln!(stderr, "{error}");
-                std::process::exit(1);
-            }
-        }
-    }
+    launcher_step();
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
     let cli = match Cli::try_parse() {

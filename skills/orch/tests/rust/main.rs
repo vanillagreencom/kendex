@@ -345,22 +345,44 @@ fn create_sqlite_database(path: &Path, mode: &str) {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn a_codex_shared_store_survives_host_reopen_without_writable_siblings() {
+    const ROW: &str = "a_codex_shared_store_survives_host_reopen_without_writable_siblings";
+    const CHILD: &str = "ORCH_TEST_SHARED_STORE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let mut child = support::program(std::env::current_exe().unwrap());
+        child.args([ROW, "--exact", "--test-threads=1"]);
+        child.env(CHILD, "1");
+        if let Some(required) = std::env::var_os("ORCH_REQUIRE_CLOSED_NETWORK") {
+            child.env("ORCH_REQUIRE_CLOSED_NETWORK", required);
+        }
+        let out = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{ROW} in its isolated child:\n{stdout}{}",
+            support::stderr(&out)
+        );
+        return;
+    }
+    codex_shared_store(None);
+    if let Some(network) = closed_network(None) {
+        codex_shared_store(Some(network));
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[allow(
     clippy::print_stderr,
     reason = "report an unavailable Linux namespace in the test log"
 )]
-fn a_codex_shared_store_survives_host_reopen_without_writable_siblings() {
+fn codex_shared_store(network: Option<agent_runtime::confine::ClosedNetwork>) {
     use agent_runtime::confine::{self, Confinement, Grants, Host, SharedSqlite, Word};
     use agent_runtime::launch;
     use std::io::{BufRead as _, BufReader};
     use std::os::unix::fs::symlink;
     use std::process::{Command, Stdio};
 
-    if !support::isolated_row("a_codex_shared_store_survives_host_reopen_without_writable_siblings")
-    {
-        return;
-    }
-    if let Err(error) = confine::probe(Host::Linux, std::env::var_os("PATH").as_deref()) {
+    if let Err(error) = confine::probe(Host::Linux, std::env::var_os("PATH").as_deref(), None) {
         eprintln!("SQLite namespace check unavailable: {error}");
         return;
     }
@@ -467,6 +489,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sync:
                 launcher: PathBuf::from(env!("CARGO_BIN_EXE_orch-runtime")),
                 databases: vec![db.clone()],
             }),
+            network: network.clone(),
             read_only: Vec::new(),
             runtime_dir: None,
             sockets: Vec::new(),
@@ -503,7 +526,15 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sync:
             pos..pos,
             ["--ro-bind".into(), root.clone().into(), root.clone().into()],
         );
-        let worker = Command::new(&wrapper.program)
+        let mut worker = Command::new(&wrapper.program);
+        if network.is_some() {
+            // The prepared pane line supplies this before it enters the wrapper.
+            worker.env(
+                "AGENT_RUNTIME_NETWORK_HOST_PATH",
+                std::env::var_os("PATH").unwrap(),
+            );
+        }
+        let worker = worker
             .args(args)
             .args(["python3", "-I", "-B", "-c", script, "worker"])
             .arg(&seat)
@@ -529,6 +560,764 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sync:
         fs::read_to_string(sessions.join("fixture")).unwrap(),
         "shared"
     );
+}
+
+/// The closed network's launcher on a computer that can make one. A
+/// computer that cannot skips the row and prints the cause, except where
+/// `ORCH_REQUIRE_CLOSED_NETWORK` is set, as in the CI job.
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::print_stderr,
+    reason = "report an unavailable closed network in the test log"
+)]
+fn closed_network(port: Option<u16>) -> Option<agent_runtime::confine::ClosedNetwork> {
+    use agent_runtime::confine::{ClosedNetwork, Host, probe};
+    let network = ClosedNetwork {
+        launcher: PathBuf::from(env!("CARGO_BIN_EXE_orch-runtime")),
+        port,
+    };
+    match probe(
+        Host::Linux,
+        std::env::var_os("PATH").as_deref(),
+        Some(&network),
+    ) {
+        Ok(_) => Some(network),
+        Err(error) => {
+            assert!(
+                std::env::var_os("ORCH_REQUIRE_CLOSED_NETWORK").is_none(),
+                "{error}"
+            );
+            eprintln!("closed network unavailable: {error}");
+            None
+        }
+    }
+}
+
+/// `program` as a worker whose grants name `network` and write `root`, which
+/// stands outside `/tmp` and every checkout.
+#[cfg(target_os = "linux")]
+fn closed_lane(
+    network: agent_runtime::confine::ClosedNetwork,
+    root: &Path,
+    readable: Vec<PathBuf>,
+    program: Vec<String>,
+) -> agent_runtime::launch::LaunchCommand {
+    use agent_runtime::confine::{Grants, Host, confinement};
+    let grants = Grants {
+        readable,
+        writable: vec![root.to_owned()],
+        seats: Vec::new(),
+        seat_mounts: Vec::new(),
+        shared_sqlite: None,
+        network: Some(network),
+        read_only: Vec::new(),
+        runtime_dir: None,
+        sockets: Vec::new(),
+        desktop: false,
+        kvm: false,
+        gh_token: None,
+        copilot_token: None,
+        unconfined: None,
+        file: root.join("grants.json"),
+    };
+    let mut words = program.into_iter();
+    agent_runtime::launch::LaunchCommand {
+        program: words.next().unwrap(),
+        args: words.collect(),
+        env: Default::default(),
+        env_remove: Vec::new(),
+        env_files: Default::default(),
+        cwd: root.to_owned(),
+        brief_arg: None,
+        brief_path: None,
+        confinement: Some(
+            confinement(Host::Linux, agent_runtime::Harness::Claude, &grants).unwrap(),
+        ),
+        copilot_model_list_unavailable: None,
+    }
+}
+
+/// A worker that answers each line of its stdin, run by the pane's line.
+/// Its shell becomes the launcher and then Bubblewrap, so `child` is the
+/// process `pasta` was given.
+#[cfg(target_os = "linux")]
+struct Answering {
+    child: std::process::Child,
+    said: std::io::BufReader<std::process::ChildStdout>,
+}
+
+#[cfg(target_os = "linux")]
+impl Answering {
+    fn start(line: &str) -> Answering {
+        use std::process::Stdio;
+        let mut child = support::program("/bin/sh")
+            .args(["-c", line])
+            .env("PATH", support::tool_path(&[]))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let said = std::io::BufReader::new(child.stdout.take().unwrap());
+        Answering { child, said }
+    }
+
+    /// The lines it prints up to `end`.
+    fn ask(&mut self) -> Vec<String> {
+        use std::io::{BufRead as _, Write as _};
+        let asked = writeln!(self.child.stdin.as_mut().unwrap(), "go");
+        let mut lines = Vec::new();
+        loop {
+            let mut line = String::new();
+            let read = self.said.read_line(&mut line).unwrap();
+            assert!(read > 0, "the worker ended: {asked:?} {lines:?}");
+            match line.trim() {
+                "end" => return lines,
+                line => lines.push(line.to_owned()),
+            }
+        }
+    }
+
+    /// The one `pasta` this worker's launcher was joined by.
+    fn pasta(&self) -> Vec<u32> {
+        let joined = self.child.id().to_string();
+        fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|pid| {
+                let words = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let mut words = words
+                    .split(|byte| *byte == 0)
+                    .filter(|word| !word.is_empty());
+                words.next().is_some_and(|name| name.ends_with(b"pasta"))
+                    && words.next_back() == Some(joined.as_bytes())
+            })
+            .collect()
+    }
+
+    /// Await the end of its `pasta`, which looks for its worker each second.
+    fn pasta_ends(&self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !self.pasta().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pasta outlives its worker"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Answering {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A folder of a row's own that a worker sees where it stands: outside the
+/// worker's private `/tmp`, and outside every checkout.
+#[cfg(target_os = "linux")]
+fn lane_root() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    (dir, root)
+}
+
+/// Programs that trust everybody on the computer: TCP and UDP on both
+/// loopback addresses and an abstract socket, each answering `planted`.
+/// The words name each for [`REACH`]. A computer without IPv6 has none on
+/// `::1`, and the log says so.
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::print_stderr,
+    reason = "report an absent IPv6 loopback in the test log"
+)]
+fn plant_services() -> Vec<String> {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, UdpSocket};
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr, UnixListener};
+
+    // A peer that closes before it was asked would read as a closed port.
+    fn answer(mut peer: impl Read + Write) {
+        let _ = peer.read(&mut [0; 8]);
+        let _ = peer.write_all(b"planted");
+    }
+    let mut words = Vec::new();
+    for (family, address) in [("4", "127.0.0.1:0"), ("6", "[::1]:0")] {
+        let (tcp, udp) = match (TcpListener::bind(address), UdpSocket::bind(address)) {
+            (Ok(tcp), Ok(udp)) => (tcp, udp),
+            (tcp, _) if family == "6" => {
+                eprintln!("::1 is not tested: this computer has no IPv6 loopback: {tcp:?}");
+                continue;
+            }
+            (tcp, udp) => panic!("{tcp:?} {udp:?}"),
+        };
+        words.push(format!("tcp{family}={}", tcp.local_addr().unwrap().port()));
+        words.push(format!("udp{family}={}", udp.local_addr().unwrap().port()));
+        std::thread::spawn(move || {
+            for peer in tcp.incoming() {
+                answer(peer.unwrap());
+            }
+        });
+        std::thread::spawn(move || {
+            loop {
+                let (_, peer) = udp.recv_from(&mut [0; 8]).unwrap();
+                let _ = udp.send_to(b"planted", peer);
+            }
+        });
+    }
+    let name = format!("kendex-closed-network-{}", std::process::id());
+    let address = SocketAddr::from_abstract_name(&name).unwrap();
+    let socket = UnixListener::bind_addr(&address).unwrap();
+    std::thread::spawn(move || {
+        for peer in socket.incoming() {
+            answer(peer.unwrap());
+        }
+    });
+    words.push(format!("abstract={name}"));
+    words
+}
+
+/// Tries each planted service, the loopback ones at the gateway address
+/// too, and then the network of the process it is given, also from a user
+/// namespace of its own.
+#[cfg(target_os = "linux")]
+const REACH: &str = r#"
+import ctypes, os, socket, struct, sys
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+def gateway():
+    for line in open("/proc/net/route").read().splitlines()[1:]:
+        fields = line.split()
+        if fields[1] == "00000000":
+            return socket.inet_ntoa(struct.pack("<L", int(fields[2], 16)))
+
+def answer(family, kind, address):
+    with socket.socket(family, kind) as tried:
+        tried.settimeout(1)
+        try:
+            tried.connect(address)
+            tried.send(b"ask")
+            return tried.recv(16).decode()
+        except OSError:
+            return "closed"
+
+def joined(kind, flag):
+    try:
+        target = os.open(f"/proc/{sys.argv[1]}/ns/{kind}", os.O_RDONLY)
+    except PermissionError:
+        return "refused"
+    return "joined" if libc.setns(target, flag) == 0 else "refused"
+
+def namespaces(where):
+    print(f"{where}-user={joined('user', 0x10000000)}")
+    print(f"{where}-net={joined('net', 0x40000000)}")
+
+for line in sys.stdin:
+    print("resolver=" + open("/etc/resolv.conf").read().strip())
+    for word in sys.argv[2:]:
+        name, value = word.split("=", 1)
+        if name == "abstract":
+            print("abstract=" + answer(socket.AF_UNIX, socket.SOCK_STREAM, "\0" + value))
+            continue
+        kind = socket.SOCK_STREAM if name[:3] == "tcp" else socket.SOCK_DGRAM
+        if name[3] == "6":
+            print(f"{name}=" + answer(socket.AF_INET6, kind, ("::1", int(value))))
+        else:
+            print(f"{name}=" + answer(socket.AF_INET, kind, ("127.0.0.1", int(value))))
+            address = gateway()
+            if address:
+                print(f"gateway-{name}=" + answer(socket.AF_INET, kind, (address, int(value))))
+    if sys.argv[1] != "0" and os.fork() == 0:
+        namespaces("setns")
+        assert libc.unshare(0x10000000) == 0, ctypes.get_errno()
+        namespaces("nested")
+        sys.stdout.flush()
+        os._exit(0)
+    if sys.argv[1] != "0":
+        assert os.wait()[1] == 0
+    print("end", flush=True)
+"#;
+
+/// The computer's own addresses and abstract sockets are closed to a worker
+/// in a closed network, over the tmux line's options file, and open to a
+/// process outside. No network of an outside process takes the worker in.
+/// The network stays closed where `pasta` ends first.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_closed_network_refuses_every_address_of_the_computer_s_own() {
+    let Some(network) = closed_network(None) else {
+        return;
+    };
+    let (_dir, root) = lane_root();
+    let services = plant_services();
+    let reach = |outside: u32| {
+        let words = ["python3", "-I", "-B", "-u", "-c", REACH];
+        let mut words = words.map(str::to_owned).to_vec();
+        words.push(outside.to_string());
+        words.extend(services.iter().cloned());
+        words
+    };
+    let quoted = |words: Vec<String>| {
+        let words = words
+            .iter()
+            .map(|word| agent_runtime::launch::shell_quote(word));
+        words.collect::<Vec<_>>().join(" ")
+    };
+    let planted: Vec<String> = services
+        .iter()
+        .map(|word| word.split_once('=').unwrap().0.to_owned())
+        .collect();
+    let mut outside = Answering::start(&format!("exec {}", quoted(reach(0))));
+    let answered = outside.ask();
+    for name in &planted {
+        assert!(
+            answered.contains(&format!("{name}=planted")),
+            "{answered:?}"
+        );
+    }
+
+    let command = closed_lane(network, &root, Vec::new(), reach(outside.child.id()));
+    let start = command.prepare_tmux().unwrap();
+    start.publish_inputs().unwrap();
+    let mut lane = Answering::start(&start.line);
+    let closed = lane.ask();
+    let pasta = lane.pasta();
+    assert_eq!(pasta.len(), 1, "{pasta:?}");
+    let killed = support::program("kill")
+        .args(["-KILL", &pasta[0].to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    lane.pasta_ends();
+    for (when, lines) in [("joined", closed), ("without pasta", lane.ask())] {
+        for name in &planted {
+            assert!(
+                lines.contains(&format!("{name}=closed")),
+                "{when}: {lines:?}"
+            );
+        }
+        for name in ["setns-user", "setns-net", "nested-user", "nested-net"] {
+            assert!(
+                lines.contains(&format!("{name}=refused")),
+                "{when}: {lines:?}"
+            );
+        }
+        assert!(
+            lines.contains(&"resolver=nameserver 169.254.1.1".to_owned()),
+            "{when}: {lines:?}"
+        );
+        let gateway = lines.iter().filter(|line| line.starts_with("gateway-"));
+        let gateway: Vec<_> = gateway.collect();
+        // The route goes with pasta's interface.
+        assert!(when != "joined" || gateway.len() == 2, "{when}: {lines:?}");
+        assert!(
+            gateway.iter().all(|line| line.ends_with("=closed")),
+            "{when}: {lines:?}"
+        );
+    }
+}
+
+/// A worker's resolver file keeps the search lines of the computer's, which
+/// a short name needs, and none of its other lines.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_closed_lane_looks_names_up_in_the_computer_s_search_domains() {
+    let Some(network) = closed_network(None) else {
+        return;
+    };
+    let (_dir, root) = lane_root();
+    let resolver = fs::canonicalize("/etc/resolv.conf").unwrap();
+    let planted = root.join("resolv.conf");
+    let read = vec!["cat".to_owned(), "/etc/resolv.conf".to_owned()];
+    let command = closed_lane(network, &root, Vec::new(), read);
+    let start = command.prepare_tmux().unwrap();
+    start.publish_inputs().unwrap();
+    // A new Linux pipe normally holds 16 pages. This search list exceeds
+    // that capacity even on Linux with 64 KiB pages.
+    let long_search = format!(
+        "search {}\n",
+        (0..65_536)
+            .map(|index| format!("domain{index}.example.test"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    for (case, computer, search) in [
+        (
+            "search",
+            "# search comment.test\nnameserver 192.0.2.1\nsearch a.test b.test\noptions edns0\n",
+            "search a.test b.test\n",
+        ),
+        (
+            "domain",
+            "domain\tc.test\nnameserver 192.0.2.1",
+            "domain\tc.test\n",
+        ),
+        ("empty", "", ""),
+        ("large", long_search.as_str(), long_search.as_str()),
+    ] {
+        fs::write(&planted, computer).unwrap();
+        let out = support::program("timeout")
+            .args(["--kill-after=1s", "30s", "bwrap", "--die-with-parent"])
+            .args(["--dev-bind", "/", "/", "--bind"])
+            .args([&planted, &resolver])
+            .args(["--", "/bin/sh", "-c", &start.line])
+            .env("PATH", support::tool_path(&[]))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{case}: {} {}",
+            out.status,
+            support::stderr(&out)
+        );
+        let contents = String::from_utf8(out.stdout).unwrap();
+        let actual = contents.strip_prefix("nameserver 169.254.1.1\n").unwrap();
+        assert_eq!(actual.len(), search.len(), "{case}");
+        assert!(
+            actual == search,
+            "{case}: resolver search directives differ"
+        );
+    }
+}
+
+/// The named port leads from the computer's `127.0.0.1` into the worker and
+/// no other port does. A taken port starts no worker, and the setup that
+/// runs just before the start leaves it free.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_closed_network_opens_its_named_port_alone_and_refuses_a_taken_one() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    // Below the range the kernel hands out, so no other row's service takes
+    // one between the listener's end and the worker's start.
+    let first = 20000 + (std::process::id() % 10000) as u16;
+    let mut free = (first..).filter_map(|port| TcpListener::bind(("127.0.0.1", port)).ok());
+    let taken = [free.next().unwrap(), free.next().unwrap()];
+    let [port, other] = [0, 1].map(|at: usize| taken[at].local_addr().unwrap().port());
+    let Some(mut network) = closed_network(None) else {
+        return;
+    };
+    network.port = Some(port);
+    let (_dir, root) = lane_root();
+    let script = r#"
+import os, socket, sys, threading
+assert os.path.basename(os.environ["PATH"].split(":")[0]) == "worker-bin"
+assert "AGENT_RUNTIME_NETWORK_HOST_PATH" not in os.environ
+def serve(port):
+    service = socket.create_server(("127.0.0.1", int(port)))
+    while True:
+        peer, _ = service.accept()
+        peer.recv(8)
+        peer.sendall(b"inside")
+        peer.close()
+for port in sys.argv[1:]:
+    threading.Thread(target=serve, args=(port,), daemon=True).start()
+for line in sys.stdin:
+    print("end", flush=True)
+"#;
+    let words = ["python3", "-I", "-B", "-u", "-c", script];
+    let mut words = words.map(str::to_owned).to_vec();
+    words.extend([port, other].map(|port| port.to_string()));
+    let mut command = closed_lane(network, &root, Vec::new(), words);
+    let worker_bin = root.join("worker-bin");
+    fs::create_dir(&worker_bin).unwrap();
+    for tool in ["bwrap", "pasta"] {
+        support::write_executable(&worker_bin.join(tool), "#!/bin/sh\nexit 86\n");
+    }
+    command
+        .env
+        .insert("PATH".to_owned(), support::tool_path(&[&worker_bin]));
+    let run = |line: &str| {
+        support::program("/bin/sh")
+            .args(["-c", line])
+            .env("PATH", support::tool_path(&[]))
+            .output()
+            .unwrap()
+    };
+    let start = command.prepare_tmux().unwrap();
+    start.publish_inputs().unwrap();
+    let refused = run(&start.line);
+    assert_eq!(refused.status.code(), Some(1));
+    let said = support::stderr(&refused);
+    assert!(
+        said.starts_with(
+            "orch-runtime: closed-network-unavailable cause=network-port-unavailable "
+        ),
+        "{said}"
+    );
+    drop(taken);
+
+    let setup = command
+        .prepare_setup("true".to_owned(), Vec::new())
+        .unwrap();
+    setup.publish_inputs().unwrap();
+    let setup_result = run(&setup.line);
+    assert!(
+        setup_result.status.success(),
+        "{}",
+        support::stderr(&setup_result)
+    );
+    start.publish_inputs().unwrap();
+    let mut lane = Answering::start(&start.line);
+    lane.ask();
+    let answer = |port: u16| {
+        let mut peer = TcpStream::connect(("127.0.0.1", port)).ok()?;
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut said = String::new();
+        let _ = peer.write_all(b"ask");
+        peer.read_to_string(&mut said).ok()?;
+        Some(said)
+    };
+    // The worker's own server can come up after its first answer.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while answer(port).as_deref() != Some("inside") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the port stays closed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(answer(other), None);
+}
+
+/// A worker's process number is the computer's own, so the worktree
+/// reservation it writes reads `live` while it runs, and ended after a
+/// normal end and after a kill, when the next worker takes it. The records
+/// orch follows a validation run by hold the same number and start.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_closed_lane_s_reservation_is_held_while_it_runs_and_released_after_any_end() {
+    use agent_runtime::process::{self, Identity};
+    use agent_runtime::reading::Reading;
+    let Some(network) = closed_network(None) else {
+        return;
+    };
+    let (_dir, root) = lane_root();
+    let (main, worktree) = (root.join("main"), root.join("tree"));
+    fs::create_dir(&main).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "gc.auto", "0"],
+        &["config", "maintenance.auto", "false"],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "lane",
+            worktree.to_str().unwrap(),
+        ],
+    ] {
+        let made = support::program("git")
+            .arg("-C")
+            .arg(&main)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", support::stderr(&made));
+    }
+    let package = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../worktree")
+        .canonicalize()
+        .unwrap();
+    let guard = package.join("scripts/worktree-session-guard");
+    // The guard records the nearest ancestor that is no shell.
+    let script = r#"
+import os, subprocess, sys
+for line in sys.stdin:
+    claimed = subprocess.run([sys.argv[1], "claim", sys.argv[2], "--adopt", "--owner", sys.argv[3]], stdout=subprocess.DEVNULL)
+    print(claimed.returncode)
+    print(os.getpid())
+    print("end", flush=True)
+"#;
+    let release = || {
+        let out = support::program(&guard)
+            .args(["release", worktree.to_str().unwrap(), "--ended"])
+            .output()
+            .unwrap();
+        out.status.code()
+    };
+    for (owner, kill) in [("first", false), ("second", true), ("third", false)] {
+        let words = ["python3", "-I", "-B", "-u", "-c", script];
+        let mut words = words.map(str::to_owned).to_vec();
+        words.extend([&guard, &worktree].map(|path| path.display().to_string()));
+        words.push(owner.to_owned());
+        let command = closed_lane(network.clone(), &root, vec![package.clone()], words);
+        let start = command.prepare_tmux().unwrap();
+        start.publish_inputs().unwrap();
+        let mut lane = Answering::start(&start.line);
+        let said = lane.ask();
+        assert_eq!(said[0], "0", "{owner} takes the reservation");
+        let pid: u32 = said[1].parse().unwrap();
+        let Reading::Live(worker) = process::identity(pid) else {
+            panic!("the worker's number names no process outside");
+        };
+        let inside = Identity { ..worker.clone() };
+        assert!(matches!(process::still_runs(&inside), Reading::Live(_)));
+        assert_eq!(release(), Some(7), "{owner} runs");
+        if kill {
+            lane.child.kill().unwrap();
+        } else {
+            drop(lane.child.stdin.take());
+        }
+        lane.child.wait().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !matches!(process::still_runs(&worker), Reading::Gone) {
+            assert!(std::time::Instant::now() < deadline, "{owner} still runs");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(release(), Some(0), "{owner} ended");
+        lane.pasta_ends();
+    }
+}
+
+/// Where the setting closes the network, `ready` and the launcher itself
+/// each refuse with one cause, and `ready` names the repair. A Copilot lane
+/// that would run outside the wrapper is named as refused, with the way to
+/// turn the setting off.
+#[test]
+#[cfg(target_os = "linux")]
+fn ready_and_the_start_name_what_a_closed_network_lacks_and_its_fix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let bin = root.join("bin");
+    let missing = support::path_without(&bin.join("missing"), &["pasta"]);
+    let stubbed = |name: &str, text: &str| {
+        let at = bin.join(name);
+        fs::create_dir_all(&at).unwrap();
+        support::write_executable(&at.join("pasta"), text);
+        support::tool_path(&[&at])
+    };
+    let failing = stubbed(
+        "failing",
+        "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\necho 'no route' >&2\nexit 1\n",
+    );
+    let mute = stubbed(
+        "mute",
+        "#!/bin/sh\n[ \"$1\" = --version ] || exit 0\necho 'no answer' >&2\nexit 1\n",
+    );
+    let standing = stubbed("standing", "#!/bin/sh\nexit 0\n");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    // The one kernel limit a test can set without privilege.
+    let limited = "echo 0 >/proc/sys/user/max_user_namespaces && exec \"$@\"";
+    let limit = ["unshare", "-Ur", "sh", "-c", limited, "sh"];
+    for (path, port, before, program, cause, fix) in [
+        (
+            &missing,
+            None,
+            &[][..],
+            "pasta",
+            "pasta-missing",
+            "install-passt",
+        ),
+        (
+            &failing,
+            None,
+            &[],
+            "pasta",
+            "pasta-failed",
+            "repair-pasta detail=no route",
+        ),
+        (
+            &mute,
+            None,
+            &[],
+            "pasta",
+            "pasta-failed",
+            "repair-pasta detail=no answer",
+        ),
+        (
+            &standing,
+            Some(&port),
+            &[],
+            "pasta",
+            "network-port-unavailable",
+            "free-the-port-or-name-another",
+        ),
+        (
+            &standing,
+            None,
+            &limit,
+            "orch-runtime",
+            "launcher-userns-off",
+            "allow-the-launcher-unprivileged-user-namespaces",
+        ),
+    ] {
+        let run = |program: &str, args: &[&str]| {
+            let mut words = before.to_vec();
+            words.push(program);
+            words.extend(args);
+            let mut command = support::program(words[0]);
+            command
+                .args(&words[1..])
+                .current_dir(&root)
+                .env("PATH", path)
+                .env("ORCH_LANE_NETWORK", "closed")
+                .env(
+                    "AGENT_RUNTIME_HARNESS_BINARIES",
+                    format!("copilot={}", copilot_cli(&root, false).display()),
+                );
+            if let Some(port) = port {
+                command.env("ORCH_LANE_NETWORK_PORT", port);
+            }
+            command.output().unwrap()
+        };
+        let ready = run(
+            env!("CARGO_BIN_EXE_orch-runtime"),
+            &["--no-private-env", "ready", "--duty", "launch"],
+        );
+        let said = String::from_utf8_lossy(&ready.stdout).into_owned();
+        assert_eq!(ready.status.code(), Some(1), "{cause}: {said}");
+        let lines: Vec<&str> = said.lines().collect();
+        let expected = format!("unready duty=launch program={program} cause={cause} fix={fix}");
+        assert!(
+            lines[0].starts_with(&expected),
+            "{cause}: {lines:?} {}",
+            support::stderr(&ready)
+        );
+        assert_eq!(
+            lines[1..],
+            [
+                "confinement=refused harness=copilot cause=token-on-session-bus setting=ORCH_LANE_NETWORK fix=unset-ORCH_LANE_NETWORK"
+            ],
+            "{cause}"
+        );
+        let network = agent_runtime::confine::ClosedNetwork {
+            launcher: PathBuf::from(env!("CARGO_BIN_EXE_orch-runtime")),
+            port: port.map(|value| value.parse().unwrap()),
+        };
+        let command = closed_lane(network, &root, Vec::new(), vec!["true".to_owned()]);
+        let start = command.prepare_tmux().unwrap();
+        start.publish_inputs().unwrap();
+        let started = run("/bin/sh", &["-c", &start.line]);
+        assert_eq!(started.status.code(), Some(1), "{cause}");
+        let said = support::stderr(&started);
+        assert!(
+            said.starts_with(&format!(
+                "orch-runtime: closed-network-unavailable cause={cause} "
+            )),
+            "{said}"
+        );
+    }
 }
 
 /// `orch-runtime ready` judges every duty's programs on this computer:

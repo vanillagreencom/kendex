@@ -944,8 +944,9 @@ fn a_relaunch_brief_says_the_session_ended_without_a_handoff_only_where_none_sta
 /// item with no lane, a hosted lane, whose server is its host's, a lane
 /// whose own account the launch's judge reads walled, a recorded path a
 /// live lane holds now, a launch its admission refuses, here on a setting
-/// only a launch reads, and a launch whose established tmux server is gone
-/// while the controller names another socket. The lane
+/// only a launch reads, a harness that would leave a closed network, and a
+/// launch whose established tmux server is gone while the controller names
+/// another socket. The lane
 /// stands running after each, with no close sent.
 #[test]
 fn lane_relaunch_refuses_by_key_with_nothing_closed() {
@@ -1023,6 +1024,7 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
     );
     let legacy = format!("copilot={}", legacy.display());
     let no_confinement = [("AGENT_RUNTIME_HARNESS_BINARIES", legacy.as_str())];
+    let closed = [no_confinement[0], ("ORCH_LANE_NETWORK", "closed")];
     let shut = dir.path().join("shut");
     std::fs::create_dir(&shut).unwrap();
     std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -1041,7 +1043,7 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
         &'a str,
         Option<Value>,
     );
-    let rows: [Row; 9] = [
+    let rows: [Row; 10] = [
         (
             "KEN-1",
             &unrecorded,
@@ -1085,6 +1087,13 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
             &no_confinement,
             "read-only-unconfined",
             Some(json!(["cause", "token-on-session-bus"])),
+        ),
+        (
+            "KEN-1",
+            &copilot,
+            &closed,
+            "lane-network-unconfined",
+            Some(json!(["fix", "unset-ORCH_LANE_NETWORK"])),
         ),
         ("KEN-1", &unserved, &[], "tmux-server-absent", None),
     ];
@@ -23496,6 +23505,197 @@ fn only_missing_bubblewrap_preserves_legacy_copilot_path_admission() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn a_closed_network_launch_refuses_before_opening_a_pane_without_pasta() {
+    let mut world = Confined::new();
+    let tools = world.runner.tools.clone().unwrap();
+    world.runner.env.extend([
+        ("PATH".to_owned(), path_without(&tools, &["pasta"])),
+        ("ORCH_LANE_NETWORK".to_owned(), "closed".to_owned()),
+    ]);
+    let original = world.runner.fleet();
+    let request = launch_request("KEN-6012", world.runner.state_dir());
+    let out = world.runner.op_fleet(&request);
+    assert_eq!(refused_by(&out), "unready");
+    let answer = reply(&out);
+    assert_eq!(
+        refusal_field(&answer, "cause").as_deref(),
+        Some("pasta-missing"),
+        "{answer}"
+    );
+    assert_eq!(
+        refusal_field(&answer, "fix").as_deref(),
+        Some("install-passt")
+    );
+    assert_eq!(world.runner.fleet(), original);
+    assert_eq!(world.server.panes().len(), 1);
+}
+
+/// Whether this computer can make a lane's closed network. A computer that
+/// cannot skips the row and prints the cause, except where
+/// `ORCH_REQUIRE_CLOSED_NETWORK` is set, as in the CI job.
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::print_stderr,
+    reason = "report an unavailable closed network in the test log"
+)]
+fn closed_network_stands() -> bool {
+    use agent_runtime::confine::{ClosedNetwork, Host, probe};
+    let network = ClosedNetwork {
+        launcher: binary(),
+        port: None,
+    };
+    let path = std::env::var_os("PATH");
+    match probe(Host::Linux, path.as_deref(), Some(&network)) {
+        Ok(_) => true,
+        Err(error) => {
+            assert!(
+                std::env::var_os("ORCH_REQUIRE_CLOSED_NETWORK").is_none(),
+                "{error}"
+            );
+            eprintln!("closed network unavailable: {error}");
+            false
+        }
+    }
+}
+
+/// The overseer's setting closes a lane's network, and the lane's own tree
+/// neither opens nor closes it. The launch confirms the
+/// harness from outside and a close stops it, the network closed or not.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_lane_s_network_follows_the_overseer_s_setting_and_never_its_own_tree() {
+    if !closed_network_stands() {
+        return;
+    }
+    let world = Confined::new();
+    let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = service.local_addr().unwrap().port();
+    world.probe_env(
+        "PROBE_RUN",
+        &format!("(exec 9<>/dev/tcp/127.0.0.1/{port}) 2>/dev/null && echo loopback=open || echo loopback=closed"),
+    );
+    for (item, setting, tree, reached, recorded) in [
+        (
+            "KEN-6013",
+            &[("ORCH_LANE_NETWORK", "closed")][..],
+            "open",
+            "loopback=closed",
+            json!({"state": "closed", "port": null}),
+        ),
+        ("KEN-6014", &[], "closed", "loopback=open", Value::Null),
+    ] {
+        let worktree = world.linked_worktree(&item.to_lowercase());
+        std::fs::write(
+            worktree.join("kendex.settings.toml"),
+            format!("[env]\nORCH_LANE_NETWORK = \"{tree}\"\n"),
+        )
+        .unwrap();
+        let request = launch_request(item, &worktree);
+        let report = effect_report(&world.runner.op_fleet_env(&request, setting));
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+        assert_eq!(
+            report["intent"]["observation"]["network"], recorded,
+            "{report}"
+        );
+        let probe = world.probe_in(&worktree, item, 1);
+        assert!(probe.lines().any(|line| line == reached), "{item}: {probe}");
+        let closed = effect_report(&world.runner.op_fleet(&terminal_close(item)));
+        assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+    }
+}
+
+/// A relaunch opens the port the ended lane opened, though that lane's
+/// `pasta` can still hold it when the relaunch starts. A lane that still
+/// runs keeps its port, and the relaunch refuses it as live.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_relaunched_lane_takes_over_the_port_its_ended_lane_opened() {
+    use std::io::Read as _;
+
+    if !closed_network_stands() {
+        return;
+    }
+    let world = Confined::new();
+    let usage = world.dir.path().join("usage-fixtures");
+    std::fs::create_dir_all(&usage).unwrap();
+    std::fs::write(
+        usage.join("planted.usage.json"),
+        json!({"five_hour": {"utilization": 5, "resets_at": "2027-01-01T00:00:00Z"},
+            "seven_day": {"utilization": 5, "resets_at": "2027-01-01T00:00:00Z"}})
+        .to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        account_fixtures().join("usage-curl/curl"),
+        world.runner.tools.as_ref().unwrap().join("curl"),
+    )
+    .unwrap();
+    // Below the range the kernel hands out, so no other row's service takes
+    // it between the two lanes.
+    let first = 10000 + (std::process::id() % 10000) as u16;
+    let port = (first..)
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .unwrap();
+    world.probe_env(
+        "PROBE_RUN",
+        &format!(
+            r#"python3 -I -c '
+import os, socket
+service = socket.create_server(("127.0.0.1", {port}))
+while True:
+    service.accept()[0].sendall(str(os.getpid()).encode())
+' &"#
+        ),
+    );
+    let port_setting = port.to_string();
+    let settings = [
+        ("ORCH_LANE_NETWORK", "closed"),
+        ("ORCH_LANE_NETWORK_PORT", port_setting.as_str()),
+        ("USAGE_FIXTURE_DIR", usage.to_str().unwrap()),
+    ];
+    // The process number of the lane's service, read through the port.
+    let answer = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut said = String::new();
+            if let Ok(mut peer) = std::net::TcpStream::connect(("127.0.0.1", port))
+                && peer.read_to_string(&mut said).is_ok()
+                && !said.is_empty()
+            {
+                return said;
+            }
+            assert!(Instant::now() < deadline, "the port stays closed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let item = "KEN-6015";
+    let request = launch_request(item, world.runner.state_dir());
+    let report = effect_report(&world.runner.op_fleet_env(&request, &settings));
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    let ended = answer();
+    let mut fleet = world.runner.fleet();
+    fleet["controller"] = json!({"server_socket": world.server.socket});
+    world.runner.write_fleet(&fleet);
+    let out = relaunch(&world.runner, world.dir.path(), item, &settings);
+    assert_eq!(refused_by(&out), "lane-live");
+    assert_eq!(answer(), ended);
+    let pid = harness_pid(&world.runner, item);
+    let pane = report["lane"]["launch"]["pane"].as_str().unwrap();
+    let killed = tmux(&world.server.socket, &["kill-pane", "-t", pane]);
+    assert!(killed.status.success(), "{}", stderr(&killed));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while live(pid) {
+        assert!(Instant::now() < deadline, "the lane's harness never ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let out = relaunch(&world.runner, world.dir.path(), item, &settings);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_ne!(answer(), ended);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn a_confined_launch_refuses_before_opening_a_pane_when_the_user_namespace_is_denied() {
     let world = Confined::new();
     let tools = world.runner.tools.as_deref().unwrap();
@@ -25488,6 +25688,22 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
     assert_eq!(
         (&observation["cause"], &observation["detail"]),
         (&json!("read-only-unconfined"), &json!("linked-seat")),
+        "{report}"
+    );
+    if !closed_network_stands() {
+        return;
+    }
+    // Outside the wrapper it would have the computer's network.
+    request = launch_request("KEN-2204", world.runner.state_dir());
+    request["harness"] = json!("codex");
+    request["account"] = json!(linked.display().to_string());
+    let closed = [("ORCH_LANE_NETWORK", "closed")];
+    let report = effect_report(&world.runner.op_fleet_env(&request, &closed));
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    let observation = &report["intent"]["observation"];
+    assert_eq!(
+        (&observation["cause"], &observation["detail"]),
+        (&json!("lane-network-unconfined"), &json!("linked-seat")),
         "{report}"
     );
 }
