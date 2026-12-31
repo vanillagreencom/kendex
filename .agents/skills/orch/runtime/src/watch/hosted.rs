@@ -281,7 +281,9 @@ impl Capabilities {
             let (key, value) = field.split_once('=').unwrap_or((field, ""));
             let allowed = match key {
                 "peer-mail" | "validate" | "session-rows" | "worktree-status"
-                | "preserve-branch" | "admission" | "status-activity" => value == "verb",
+                | "preserve-branch" | "preserve-file" | "admission" | "status-activity" => {
+                    value == "verb"
+                }
                 _ => CAPABILITY_SETS
                     .iter()
                     .find(|(k, _)| *k == key)
