@@ -25893,8 +25893,10 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
 
 /// Plain `gh` in a confined lane sends the token Fleet put in place of the
 /// one the launch read, through the github package the main checkout
-/// installs. A main checkout whose package has no such reader starts the
-/// lane with the `gh` its `PATH` already held.
+/// installs. A lane in a linked worktree can neither change that reader nor
+/// put a program beside it, where a later start line would look programs up
+/// outside the view. A main checkout whose package has no such reader starts
+/// the lane with the `gh` its `PATH` already held.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_confined_lane_s_plain_gh_sends_the_token_that_replaced_its_start_token() {
@@ -25918,6 +25920,7 @@ fn a_confined_lane_s_plain_gh_sends_the_token_that_replaced_its_start_token() {
         .unwrap();
     assert!(copied.status.success(), "{}", stderr(&copied));
     let reader = package.join("scripts/lane-gh");
+    world.file_env(&format!("{0}/gh {0}/bwrap", reader.display()));
     let fleet = world.dir.path().join("rt/fleet-worker").join(FIXTURE_REPO);
     world.probe_env(
         "PROBE_RUN",
@@ -25956,7 +25959,9 @@ fn a_confined_lane_s_plain_gh_sends_the_token_that_replaced_its_start_token() {
     };
     assert_eq!(readback, "sent=ghs_replacement\n");
     let first = format!("first={}", reader.join("gh").display());
-    assert!(probe.lines().any(|line| line == first), "{probe}");
+    for line in [&first, "file=gh refused", "file=bwrap refused"] {
+        assert!(probe.lines().any(|seen| seen == line), "{line}: {probe}");
+    }
 
     std::fs::remove_dir_all(&reader).unwrap();
     let lane = world.linked_worktree("ken-67604");

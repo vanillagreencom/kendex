@@ -909,12 +909,17 @@ pub fn shell_quote(word: &str) -> String {
 /// A `PATH` closing with `:$PATH` stands ahead of the pane's own, which that
 /// shell expands too: its login shell can add folders the launcher lacks.
 fn env_word(name: &str, value: &str) -> String {
-    if let Some(rest) = value.strip_prefix("$HOME/") {
-        return format!("{}=\"$HOME\"/{}", shell_quote(name), shell_quote(rest));
-    }
-    match value.strip_suffix(":$PATH").filter(|_| name == "PATH") {
-        Some(front) => format!("{}:\"$PATH\"", shell_quote(&format!("{name}={front}"))),
-        None => shell_quote(&format!("{name}={value}")),
+    let (value, behind) = match value.strip_suffix(":$PATH") {
+        Some(front) if name == "PATH" => (front, ":\"$PATH\""),
+        Some(_) | None => (value, ""),
+    };
+    match value.strip_prefix("$HOME/") {
+        Some(rest) => format!(
+            "{}=\"$HOME\"/{}{behind}",
+            shell_quote(name),
+            shell_quote(rest)
+        ),
+        None => format!("{}{behind}", shell_quote(&format!("{name}={value}"))),
     }
 }
 
@@ -1550,6 +1555,50 @@ mod tests {
         }
         let out = sh.output().unwrap();
         (line, out)
+    }
+
+    /// The pane's shell completes a closing `:$PATH` for the name `PATH`
+    /// alone; the folders before it, and any other name's value, reach the
+    /// harness as they were written.
+    #[test]
+    fn the_pane_completes_a_path_that_closes_with_its_own_and_no_other_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let pane = "/pane/bin:/usr/bin:/bin";
+        let home = dir.path().display();
+        for (name, value, reached) in [
+            ("PATH", "/reader:$PATH", format!("/reader:{pane}")),
+            (
+                "PATH",
+                "/it's a \"$HOME\" `id` $(id)/reader:$PATH",
+                format!("/it's a \"$HOME\" `id` $(id)/reader:{pane}"),
+            ),
+            (
+                "PATH",
+                "$HOME/a reader:$PATH",
+                format!("{home}/a reader:{pane}"),
+            ),
+            ("PATH", "$PATH:/reader", "$PATH:/reader".to_owned()),
+            ("FIXTURE_PATH", "/reader:$PATH", "/reader:$PATH".to_owned()),
+        ] {
+            let mut i = bare(Harness::Claude);
+            i.env.insert(name.into(), value.into());
+            let recorder = dir.path().join("show-env");
+            crate::host::write_executable(&recorder, "#!/bin/sh\nexec /usr/bin/env\n");
+            i.cwd = dir.path().to_path_buf();
+            i.program = Some(recorder);
+            let line = build(&i).unwrap().shell_line();
+            let out = Command::new("sh")
+                .args(["-c", &line])
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("PATH", pane)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{line}\n{out:?}");
+            let seen = String::from_utf8(out.stdout).unwrap();
+            let wanted = format!("{name}={reached}");
+            assert!(seen.lines().any(|l| l == wanted), "{line}\n{seen}");
+        }
     }
 
     /// A variable read from a file reaches the harness's environment with
