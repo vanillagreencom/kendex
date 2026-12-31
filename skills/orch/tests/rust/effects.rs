@@ -21841,6 +21841,61 @@ fn a_lane_on_a_claude_seat_is_refused_new_settings_and_writes_its_session() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn a_confined_lane_cannot_read_the_controllers_linear_sign_in_under_tmpdir() {
+    let world = Confined::new();
+    let checkout = world.runner.state_dir();
+    let session_tmp = world.dir.path().canonicalize().unwrap().join("session-tmp");
+    assert!(!session_tmp.starts_with(checkout));
+    let uid = program("id").arg("-ru").output().unwrap();
+    assert!(uid.status.success(), "{}", stderr(&uid));
+    let uid = String::from_utf8(uid.stdout).unwrap();
+    let sign_in = session_tmp.join(format!("kendex-linear-oauth-{}", uid.trim()));
+    std::fs::create_dir_all(&sign_in).unwrap();
+    let fixture = sign_in.join("fixture");
+    std::fs::write(&fixture, "controller-only control\n").unwrap();
+    world.probe_env(
+        "PROBE_RUN",
+        &format!(
+            "if cat -- {} >/dev/null 2>&1; then echo linear-sign-in=readable; else echo linear-sign-in=hidden; fi",
+            agent_runtime::launch::shell_quote(fixture.to_str().unwrap())
+        ),
+    );
+
+    let tmpdir = ("TMPDIR", session_tmp.to_str().unwrap());
+    let launch = effect_report(
+        &world
+            .runner
+            .op_fleet_env(&launch_request("KEN-67601", checkout), &[tmpdir]),
+    );
+    assert_eq!(launch["intent"]["outcome"], "confirmed", "{launch}");
+    assert_eq!(
+        launch["intent"]["observation"]["confinement"]["state"], "confined",
+        "{launch}"
+    );
+    let probe = world.probe("KEN-67601", 1);
+    assert!(
+        probe.lines().any(|line| line == "linear-sign-in=hidden"),
+        "{probe}"
+    );
+
+    let readable = std::env::join_paths([fixtures().as_path(), session_tmp.as_path()]).unwrap();
+    let launch = effect_report(&world.runner.op_fleet_env(
+        &launch_request("KEN-67602", checkout),
+        &[tmpdir, ("ORCH_LANE_READABLE", readable.to_str().unwrap())],
+    ));
+    assert_eq!(launch["intent"]["outcome"], "failed", "{launch}");
+    let observation = &launch["intent"]["observation"];
+    assert_eq!(observation["cause"], "lane-readable-seat", "{launch}");
+    assert_eq!(
+        observation["path"],
+        session_tmp.to_str().unwrap(),
+        "{launch}"
+    );
+    assert_eq!(observation["seat"], sign_in.to_str().unwrap(), "{launch}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn confined_startup_inputs_are_host_owned_and_cleaned_on_rollback_and_close() {
     let mut world = Confined::new();
     let (_outside, outside) = outside_tmp();
