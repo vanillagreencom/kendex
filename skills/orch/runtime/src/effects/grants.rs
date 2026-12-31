@@ -4262,6 +4262,30 @@ fn controller_sign_ins(app_cache: Option<&Path>) -> Vec<PathBuf> {
         .into_iter()
         .flat_map(|cache| ["pi-sign-in", "linear-oauth"].map(|name| cache.join(name)))
         .chain(confine::pi_sign_in_path())
+        .chain(std::iter::once({
+            let tmp = PathBuf::from(
+                std::env::var_os("TMPDIR")
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "/tmp".into()),
+            );
+            // Bash's UID in linear_private_paths is the real UID, the first field.
+            let uid = std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|status| {
+                    status
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Uid:"))?
+                        .split_whitespace()
+                        .next()?
+                        .parse::<u32>()
+                        .ok()
+                });
+            match uid {
+                Some(uid) => tmp.join(format!("kendex-linear-oauth-{uid}")),
+                // If the UID is unreadable, keep the containing directory private.
+                None => tmp,
+            }
+        }))
         .map(|path| crate::archive::resolve(&path))
         .collect()
 }
