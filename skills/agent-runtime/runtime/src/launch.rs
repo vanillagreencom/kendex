@@ -906,20 +906,10 @@ pub fn shell_quote(word: &str) -> String {
 /// One `NAME=VALUE` word for `env`. A value opening with `$HOME/` names a
 /// path under the pane's own home, which that shell expands: the one place
 /// the builder names a directory of the person rather than of the harness.
-/// A `PATH` closing with `:$PATH` stands ahead of the pane's own, which that
-/// shell expands too: its login shell can add folders the launcher lacks.
 fn env_word(name: &str, value: &str) -> String {
-    let (value, behind) = match value.strip_suffix(":$PATH") {
-        Some(front) if name == "PATH" => (front, ":\"$PATH\""),
-        Some(_) | None => (value, ""),
-    };
     match value.strip_prefix("$HOME/") {
-        Some(rest) => format!(
-            "{}=\"$HOME\"/{}{behind}",
-            shell_quote(name),
-            shell_quote(rest)
-        ),
-        None => format!("{}{behind}", shell_quote(&format!("{name}={value}"))),
+        Some(rest) => format!("{}=\"$HOME\"/{}", shell_quote(name), shell_quote(rest)),
+        None => shell_quote(&format!("{name}={value}")),
     }
 }
 
@@ -1270,8 +1260,13 @@ impl LaunchCommand {
             }
             line.push_str(&format!("export {name} && "));
         }
+        // Another worker may write a folder of this worker's `PATH`, so the
+        // folders lead it inside the view alone: the programs this line runs
+        // before the view opens are found through the pane's own `PATH`.
+        let view_path = wrapper.and_then(|_| self.env.get("PATH")?.strip_suffix(":$PATH"));
         let set = |name: &str| {
             terminal_var == Some(name)
+                || (view_path.is_some() && name == "PATH")
                 || (terminal_var.is_some() && name == "CLAUDE_CODE_CHILD_SESSION")
                 || wrapper.is_some_and(|w| w.env.iter().any(|(n, _)| n == name))
                 || self.env_files.contains_key(name)
@@ -1297,9 +1292,15 @@ impl LaunchCommand {
         if let Some(wrapper) = wrapper {
             line.push_str(&shell_quote(&wrapper.program));
             for (index, word) in wrapper.words.iter().enumerate() {
-                if terminal_var.is_some() && index + 1 == wrapper.words.len() {
-                    // The mask follows every grant that could expose the directory.
-                    line.push_str(crate::confine::Wrapper::HERDR_SOCKET_MASK);
+                if index + 1 == wrapper.words.len() {
+                    if terminal_var.is_some() {
+                        // The mask follows every grant that could expose the directory.
+                        line.push_str(crate::confine::Wrapper::HERDR_SOCKET_MASK);
+                    }
+                    if let Some(folders) = view_path {
+                        let folders = shell_quote(&format!("{folders}:"));
+                        line.push_str(&format!(" --setenv PATH {folders}\"$PATH\""));
+                    }
                 }
                 line.push(' ');
                 line.push_str(&word.shell());
@@ -1557,47 +1558,83 @@ mod tests {
         (line, out)
     }
 
-    /// The pane's shell completes a closing `:$PATH` for the name `PATH`
-    /// alone; the folders before it, and any other name's value, reach the
-    /// harness as they were written.
+    /// The folders before a closing `:$PATH` lead the view's `PATH` as they
+    /// were written, as Bubblewrap's last option in each form of the wrapper
+    /// and under each host. The wrapper itself keeps the pane's `PATH`. An
+    /// unconfined start and another name keep the value's own text.
     #[test]
-    fn the_pane_completes_a_path_that_closes_with_its_own_and_no_other_value() {
+    fn a_confined_path_that_closes_with_the_pane_s_own_leads_inside_the_view_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let pane = "/pane/bin:/usr/bin:/bin";
-        let home = dir.path().display();
-        for (name, value, reached) in [
-            ("PATH", "/reader:$PATH", format!("/reader:{pane}")),
-            (
-                "PATH",
-                "/it's a \"$HOME\" `id` $(id)/reader:$PATH",
-                format!("/it's a \"$HOME\" `id` $(id)/reader:{pane}"),
-            ),
-            (
-                "PATH",
-                "$HOME/a reader:$PATH",
-                format!("{home}/a reader:{pane}"),
-            ),
-            ("PATH", "$PATH:/reader", "$PATH:/reader".to_owned()),
-            ("FIXTURE_PATH", "/reader:$PATH", "/reader:$PATH".to_owned()),
-        ] {
-            let mut i = bare(Harness::Claude);
-            i.env.insert(name.into(), value.into());
-            let recorder = dir.path().join("show-env");
-            crate::host::write_executable(&recorder, "#!/bin/sh\nexec /usr/bin/env\n");
-            i.cwd = dir.path().to_path_buf();
-            i.program = Some(recorder);
-            let line = build(&i).unwrap().shell_line();
-            let out = Command::new("sh")
+        let dir = dir.path();
+        let pane = format!("{}:/usr/bin:/bin", dir.display());
+        let folders = "/it's a \"$HOME\" `id` $(id)/reader";
+        for program in ["bwrap", "launcher", "harness"] {
+            crate::host::write_executable(
+                &dir.join(program),
+                "#!/bin/sh\nprintf '%s\\n' \"PATH=$PATH\" \"OTHER_PATH=$OTHER_PATH\" \"$@\"\n",
+            );
+        }
+        let mut intent = bare(Harness::Claude);
+        intent.cwd = dir.to_path_buf();
+        intent.program = Some(dir.join("harness"));
+        for name in ["PATH", "OTHER_PATH"] {
+            intent.env.insert(name.into(), format!("{folders}:$PATH"));
+        }
+        let mut command = build(&intent).unwrap();
+        let run = |command: &LaunchCommand, terminal: Option<&str>| {
+            let line = command.shell_line_for(terminal, Some(Startup::default()));
+            let out = Command::new("/bin/sh")
                 .args(["-c", &line])
                 .env_clear()
-                .env("HOME", dir.path())
-                .env("PATH", pane)
+                .env("PATH", &pane)
+                .env("socket_dir", "/herdr")
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{line}\n{out:?}");
             let seen = String::from_utf8(out.stdout).unwrap();
-            let wanted = format!("{name}={reached}");
-            assert!(seen.lines().any(|l| l == wanted), "{line}\n{seen}");
+            seen.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        let other = format!("OTHER_PATH={folders}:$PATH");
+
+        let bare = run(&command, None);
+        assert_eq!(bare[..2], [format!("PATH={folders}:$PATH"), other.clone()]);
+
+        for (program, inputs) in [
+            ("bwrap", &[][..]),
+            (
+                "launcher",
+                &[crate::confine::SHARED_SQLITE_ARG, "/store", "--"][..],
+            ),
+            (
+                "launcher",
+                &[crate::confine::CLOSED_NETWORK_ARG, "none", "--"][..],
+            ),
+        ] {
+            command.confinement = Some(Confinement::Confined {
+                wrapper: crate::confine::Wrapper {
+                    program: program.into(),
+                    env: Vec::new(),
+                    words: inputs
+                        .iter()
+                        .chain(&["--die-with-parent", "--"])
+                        .map(|word| Word::Plain((*word).into()))
+                        .collect(),
+                    file: dir.join("grants.json"),
+                    text: "{}".into(),
+                },
+            });
+            for terminal in [None, Some(crate::host::HERDR_TERMINAL_VAR)] {
+                let seen = run(&command, terminal);
+                assert_eq!(seen[..2], [format!("PATH={pane}"), other.clone()]);
+                let set = seen.iter().position(|word| word == "--setenv").unwrap();
+                let end = seen.iter().rposition(|word| word == "--").unwrap();
+                assert!(set > 2 + inputs.len(), "{seen:?}");
+                assert_eq!(
+                    seen[end - 3..end],
+                    ["--setenv", "PATH", &format!("{folders}:{pane}")],
+                    "{seen:?}"
+                );
+            }
         }
     }
 

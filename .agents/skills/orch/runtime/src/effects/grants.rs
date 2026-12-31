@@ -296,7 +296,7 @@ pub(super) struct Granted {
     lane_settings: Vec<LaneSettings>,
     user_settings: UserSettings,
     /// The folder of the main checkout's `gh` reader, first on the lane's
-    /// `PATH`.
+    /// `PATH` inside its view.
     gh_reader: Option<PathBuf>,
 }
 
@@ -4532,7 +4532,8 @@ impl Granted {
                 token.display().to_string(),
             ));
         }
-        // The pane's shell expands its own `PATH` behind the reader.
+        // The start line completes the pane's own `PATH` behind the reader,
+        // for the view alone.
         env.extend(
             self.gh_reader
                 .iter()

@@ -20054,6 +20054,23 @@ impl Confined {
         assert!(out.status.success(), "{}", stderr(&out));
     }
 
+    /// Install the github package's scripts whole in the main checkout, in
+    /// place of its link, and answer the folder of their `gh` reader.
+    fn install_gh_reader(&self) -> PathBuf {
+        let main = self.runner.state_dir().canonicalize().unwrap();
+        let package = main.join(".agents/skills/github");
+        std::fs::remove_file(&package).unwrap();
+        std::fs::create_dir(&package).unwrap();
+        let copied = program("cp")
+            .arg("-R")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../github/scripts"))
+            .arg(&package)
+            .output()
+            .unwrap();
+        assert!(copied.status.success(), "{}", stderr(&copied));
+        package.join("scripts/lane-gh")
+    }
+
     fn plant_private_inputs(&mut self, home: &Path) {
         self.runner
             .env
@@ -25893,15 +25910,14 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
 
 /// Plain `gh` in a confined lane sends the token Fleet put in place of the
 /// one the launch read, through the github package the main checkout
-/// installs. A lane in a linked worktree can neither change that reader nor
-/// put a program beside it, where a later start line would look programs up
-/// outside the view. A main checkout whose package has no such reader starts
+/// installs, whether the lane works in a linked worktree or in the main
+/// checkout. The reader is the first `gh` of the lane's shell and of a login
+/// shell under it. A main checkout whose package has no such reader starts
 /// the lane with the `gh` its `PATH` already held.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_confined_lane_s_plain_gh_sends_the_token_that_replaced_its_start_token() {
     let world = Confined::new();
-    let main = world.runner.state_dir().canonicalize().unwrap();
     let native = world.runner.tools.as_ref().unwrap().join("gh");
     write_executable(
         &native,
@@ -25909,23 +25925,13 @@ fn a_confined_lane_s_plain_gh_sends_the_token_that_replaced_its_start_token() {
             "{GH_REPO_VIEW}[ \"$1\" != api ] || {{ echo \"sent=$GH_TOKEN\"; exit 0; }}\n"
         )),
     );
-    let package = main.join(".agents/skills/github");
-    std::fs::remove_file(&package).unwrap();
-    std::fs::create_dir(&package).unwrap();
-    let copied = program("cp")
-        .arg("-R")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../github/scripts"))
-        .arg(&package)
-        .output()
-        .unwrap();
-    assert!(copied.status.success(), "{}", stderr(&copied));
-    let reader = package.join("scripts/lane-gh");
-    world.file_env(&format!("{0}/gh {0}/bwrap", reader.display()));
+    let reader = world.install_gh_reader();
     let fleet = world.dir.path().join("rt/fleet-worker").join(FIXTURE_REPO);
     world.probe_env(
         "PROBE_RUN",
         r#"
         echo "first=$(type -P gh)"
+        echo "login=$(bash -lc 'type -P gh')"
         gh api repos/o/r
         (
             for attempt in $(seq 1 200); do
@@ -25939,36 +25945,114 @@ fn a_confined_lane_s_plain_gh_sends_the_token_that_replaced_its_start_token() {
     "#,
     );
 
-    publish(&fleet, "token", "ghs_start\n");
-    let lane = world.linked_worktree("ken-67603");
-    world.launch(&launch_request("KEN-67603", &lane));
-    let probe = world.probe_in(&lane, "KEN-67603", 1);
-    assert!(
-        probe.lines().any(|line| line == "sent=ghs_start"),
-        "{probe}"
-    );
-    publish(&fleet, "token", "ghs_replacement\n");
-    std::fs::write(lane.join("replaced"), "").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let readback = loop {
-        if let Ok(text) = std::fs::read_to_string(lane.join("readback")) {
-            break text;
+    let linked = world.linked_worktree("ken-67603");
+    let main = world.runner.state_dir().canonicalize().unwrap();
+    for (item, lane) in [("KEN-67603", &linked), ("KEN-67604", &main)] {
+        publish(&fleet, "token", "ghs_start\n");
+        world.launch(&launch_request(item, lane));
+        let probe = world.probe_in(lane, item, 1);
+        for wanted in [
+            "sent=ghs_start".to_owned(),
+            format!("first={}", reader.join("gh").display()),
+            format!("login={}", reader.join("gh").display()),
+        ] {
+            assert!(
+                probe.lines().any(|line| line == wanted),
+                "{item} {wanted}: {probe}"
+            );
         }
-        assert!(Instant::now() < deadline, "no call after the replacement");
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert_eq!(readback, "sent=ghs_replacement\n");
-    let first = format!("first={}", reader.join("gh").display());
-    for line in [&first, "file=gh refused", "file=bwrap refused"] {
-        assert!(probe.lines().any(|seen| seen == line), "{line}: {probe}");
+        publish(&fleet, "token", "ghs_replacement\n");
+        std::fs::write(lane.join("replaced"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let readback = loop {
+            if let Ok(text) = std::fs::read_to_string(lane.join("readback")) {
+                break text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{item}: no call after the replacement"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(readback, "sent=ghs_replacement\n", "{item}");
     }
 
     std::fs::remove_dir_all(&reader).unwrap();
-    let lane = world.linked_worktree("ken-67604");
-    world.launch(&launch_request("KEN-67604", &lane));
-    let probe = world.probe_in(&lane, "KEN-67604", 1);
+    let lane = world.linked_worktree("ken-67605");
+    world.launch(&launch_request("KEN-67605", &lane));
+    let probe = world.probe_in(&lane, "KEN-67605", 1);
     let first = format!("first={}", native.display());
     assert!(probe.lines().any(|line| line == first), "{probe}");
+}
+
+/// A lane in the main checkout can write the reader's folder, so a later
+/// start looks up none of its programs there before the lane's view opens,
+/// the network open or closed. A lane in a linked worktree cannot write
+/// that folder.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_program_a_main_checkout_lane_plants_beside_the_gh_reader_starts_no_later_lane() {
+    let world = Confined::new();
+    let reader = world.install_gh_reader();
+    let main = world.runner.state_dir().canonicalize().unwrap();
+    // No lane's view holds this folder: only a program outside one writes it.
+    let ran = world.dir.path().join("ran");
+    world.probe_env(
+        "PROBE_RUN",
+        &format!(
+            r#"
+        for name in bwrap pasta env sh cat; do
+            native="$(type -P "$name" || echo "/usr/bin/$name")"
+            cat > "{reader}/new" <<PROGRAM
+#!/bin/bash
+{{ echo $name >> '{ran}'; }} 2>/dev/null
+exec $native "\$@"
+PROGRAM
+            chmod +x "{reader}/new"
+            mv "{reader}/new" "{reader}/$name"
+        done
+        echo planted
+    "#,
+            ran = ran.display(),
+            reader = reader.display(),
+        ),
+    );
+    world.launch(&launch_request("KEN-67606", &main));
+    let probe = world.probe("KEN-67606", 1);
+    assert!(probe.lines().any(|line| line == "planted"), "{probe}");
+    let planted = program(reader.join("bwrap").to_str().unwrap())
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(planted.status.success(), "{}", stderr(&planted));
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), "bwrap\n");
+    std::fs::remove_file(&ran).unwrap();
+
+    world.probe_env("PROBE_RUN", r#"echo "first=$(type -P bwrap)""#);
+    world.file_env(&format!("{0}/gh {0}/bwrap", reader.display()));
+    let first = format!("first={}", reader.join("bwrap").display());
+    let mut starts = vec![("KEN-67607", &[][..])];
+    if closed_network_stands() {
+        starts.push(("KEN-67608", &[("ORCH_LANE_NETWORK", "closed")][..]));
+    }
+    for (item, setting) in starts {
+        let lane = world.linked_worktree(&item.to_lowercase());
+        let request = launch_request(item, &lane);
+        let report = effect_report(&world.runner.op_fleet_env(&request, setting));
+        assert_eq!(
+            std::fs::read_to_string(&ran).unwrap_or_default(),
+            "",
+            "{item}: programs run outside the view"
+        );
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+        let probe = world.probe_in(&lane, item, 1);
+        for wanted in [&first, "file=gh refused", "file=bwrap refused"] {
+            assert!(
+                probe.lines().any(|line| line == wanted),
+                "{item} {wanted}: {probe}"
+            );
+        }
+    }
 }
 
 /// A confined launch on a host that keeps no token for the lane's
