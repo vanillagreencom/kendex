@@ -26428,3 +26428,169 @@ fn a_local_pi_lane_refuses_a_model_from_its_user_policy() {
         "{report}"
     );
 }
+
+/// A fresh Codex account has no `rules/` directory before its first
+/// confined launch. Starting, stopping and starting the worker again
+/// resumes the bound session and keeps `rules/` read-only on both starts.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_codex_lane_without_an_account_rules_folder_starts_stops_and_resumes() {
+    use agent_runtime::{Harness, launch::shell_quote, reading::Reading, session};
+
+    let mut world = Confined::new();
+    let (_outside, outside) = outside_tmp();
+    let seat = outside.join("fresh-codex");
+    plant_codex_credential(&seat);
+    assert!(!seat.join("rules").exists());
+
+    let checkout = world.runner.state_dir().to_path_buf();
+    let stub = checkout.join("codex");
+    write_executable(
+        &stub,
+        r#"#!/bin/bash
+set -eu
+if [ "${1:-}" = --version ]; then echo 'codex-cli 0.169.0'; exit 0; fi
+resume= expected=
+for arg; do
+  if [ "$expected" = next ]; then resume=$arg; expected=done; fi
+  if [ "$arg" = resume ]; then expected=next; fi
+done
+id=67430000-0000-4000-8000-000000006743
+rollout=
+if [ -n "$resume" ]; then
+  [ "$resume" = "$id" ]
+  rollout=$(find -H "$CODEX_HOME/sessions" -name "*-$id.jsonl" -print -quit)
+  [ -f "$rollout" ]
+else
+  day="$CODEX_HOME/sessions/$(date -u +%Y/%m/%d)"
+  mkdir -p "$day"
+  rollout="$day/rollout-$(date -u +%Y-%m-%dT%H-%M-%S)-$id.jsonl"
+  printf '{"timestamp":"%s","type":"session_meta","payload":{"id":"%s","cwd":"%s","parent_thread_id":null,"source":"cli"}}\n' "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$id" "$PWD" > "$rollout"
+fi
+printf '\xe2\x80\xba Ask Codex to do anything\n'
+while IFS= read -r line; do
+  if [ "$line" = 'resumed-continuation' ]; then
+    printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"item_completed","thread_id":"%s","item":{"type":"UserMessage","id":"continued","content":[{"type":"text","text":"%s"}]}}}\n' "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$id" "$line" >> "$rollout"
+  fi
+done
+"#,
+    );
+    let program_dir = checkout.join("fixture-harness");
+    std::fs::create_dir(&program_dir).unwrap();
+    let program_path = program_dir.join("codex");
+    write_executable(&program_path, probe_script(&stub));
+    world.runner.env.push((
+        "AGENT_RUNTIME_HARNESS_BINARIES".into(),
+        format!("codex={}", program_path.display()),
+    ));
+    world.probe_env(
+        "PROBE_RUN",
+        &format!(
+            "if touch \"$CODEX_HOME/rules/default.rules\" 2>/dev/null; then echo rules-home=written; else echo rules-home=read-only; fi\nif touch {}/rules/default.rules 2>/dev/null; then echo rules-account=written; else echo rules-account=read-only; fi",
+            shell_quote(seat.to_str().unwrap()),
+        ),
+    );
+
+    let item = "KEN-67431";
+    let mut request = launch_request(item, &checkout);
+    request["harness"] = json!("codex");
+    request["account"] = json!(seat);
+    request["model"] = json!("gpt-5.4");
+
+    let first = world.launch(&request);
+    assert_eq!(
+        first["intent"]["observation"]["confinement"]["state"], "confined",
+        "{first}"
+    );
+    let private_home = agent_runtime::trust::home_path(&seat, &checkout);
+    assert!(
+        std::fs::symlink_metadata(seat.join("rules"))
+            .unwrap()
+            .is_dir(),
+        "first start creates the account rules folder"
+    );
+    assert_eq!(
+        std::fs::read_link(private_home.join("rules")).unwrap(),
+        seat.join("rules"),
+        "first start links the private home rules entry to the account folder"
+    );
+    let first_probe = world.probe(item, 1);
+    assert!(
+        first_probe
+            .lines()
+            .any(|line| line == "rules-home=read-only"),
+        "{first_probe}"
+    );
+    assert!(
+        first_probe
+            .lines()
+            .any(|line| line == "rules-account=read-only"),
+        "{first_probe}"
+    );
+    let id = first["lane"]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the first launch did not bind the Codex rollout: {first}"));
+    let Reading::Live(transcript) = session::fixed_id_file(Harness::Codex, &seat, &checkout, id)
+    else {
+        panic!("the first Codex session {id} has no transcript");
+    };
+    let first_prefix = std::fs::read(&transcript).unwrap();
+
+    let closed = effect_report(&world.runner.op_fleet(&terminal_close(item)));
+    assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+
+    let resumed_probe = checkout.join("tmp/resumed-probe");
+    std::fs::create_dir_all(&resumed_probe).unwrap();
+    world.probe_env("PROBE_OUT", resumed_probe.to_str().unwrap());
+
+    let resumed = world.launch(&request);
+    assert_eq!(
+        resumed["intent"]["observation"]["route"], "resume",
+        "{resumed}"
+    );
+    assert_eq!(
+        resumed["intent"]["observation"]["confinement"]["state"], "confined",
+        "{resumed}"
+    );
+    assert_eq!(resumed["lane"]["session_id"], id, "{resumed}");
+    assert_eq!(
+        std::fs::read_link(private_home.join("rules")).unwrap(),
+        seat.join("rules"),
+        "resumed start keeps the private home rules link to the account folder"
+    );
+    let pane = resumed["lane"]["launch"]["pane"].as_str().unwrap();
+    await_drawn(&world.server, pane, "Ask Codex to do anything");
+    let second_probe = world.probe_in(&resumed_probe, item, 1);
+    assert!(
+        second_probe
+            .lines()
+            .any(|line| line == "rules-home=read-only"),
+        "{second_probe}"
+    );
+    assert!(
+        second_probe
+            .lines()
+            .any(|line| line == "rules-account=read-only"),
+        "{second_probe}"
+    );
+    world.server.send_line(pane, "resumed-continuation");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = std::fs::read(&transcript).unwrap();
+        assert!(
+            text.starts_with(&first_prefix),
+            "the original session was replaced"
+        );
+        if String::from_utf8_lossy(&text).contains("resumed-continuation") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the resumed Codex session did not append"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let done = effect_report(&world.runner.op_fleet(&terminal_close(item)));
+    assert_eq!(done["intent"]["outcome"], "confirmed", "{done}");
+}
