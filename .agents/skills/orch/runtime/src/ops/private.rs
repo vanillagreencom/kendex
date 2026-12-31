@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use agent_runtime::intent::Intent;
 use agent_runtime::record::{self, Locking};
 use serde_json::{Value, json};
 
@@ -56,11 +57,29 @@ pub fn run(action: Action, item: &str, settings: &Settings, locking: Locking) ->
         return Err(refuse(item, "session-unsupported", ""));
     }
     let root = lane.mail_root.as_deref().map(Path::new);
-    let carried = root.map_or(Ok(false), |root| files.carry(root, set))?;
+    let carried = root.map_or(Ok(false), |root| files.carry(root, set));
+    let carried = match (carried, files.0) {
+        (Err(unread), Some(host)) if !set => gone(&lane, host, unread)?,
+        (carried, _) => carried?,
+    };
     if !set {
         self::lane(&fleet, item, Some(false), locking)?;
     }
     Ok(json!({"item": item, "private": set, "carried": carried}))
+}
+
+/// A clear whose file did not answer goes on only where the provider lists no
+/// sandbox, which leaves no file to empty.
+fn gone(lane: &Lane, host: &str, unread: Error) -> Result<bool> {
+    let rows = hosted::listing(Path::new(""), host);
+    match rows.and_then(|rows| hosted::lane_sandbox(&rows, lane)) {
+        Ok(None) => Ok(false),
+        Ok(Some(_)) => {
+            let detail = format!("start the sandbox or relaunch, then clear again: {unread}");
+            Err(refuse(&lane.item, "sandbox-unread", &detail))
+        }
+        Err(_) => Err(unread),
+    }
 }
 
 /// Whether the lane record marks the item. An unknown value marks it.
@@ -88,12 +107,8 @@ pub(crate) fn launch(fleet: &Path, locking: Locking, lane: &Lane, root: &Path) -
 /// record, else by its file, and a file that could not be read marks it.
 pub(crate) fn stands(lane: &Lane) -> bool {
     let files = Files(lane.mail_host(), &lane.item);
-    let unmarked = |root| matches!(files.marked(Path::new(root)), Ok(Some(false)));
-    recorded(lane)
-        || lane
-            .mail_root
-            .as_deref()
-            .is_some_and(|root| !unmarked(root))
+    let marked = |root| files.marked(Path::new(root)).ok().flatten() != Some(false);
+    recorded(lane) || lane.mail_root.as_deref().is_some_and(marked)
 }
 
 /// The checked copy of `head`, or the base's own hold on it. `Err` tells an
@@ -116,21 +131,20 @@ pub(crate) fn held(
 }
 
 /// Before a full close stops or removes anything of a private item: a hosted
-/// one stays, and a local checkout goes only once its head is held.
-pub(crate) fn closable(settings: &Settings, lane: &Lane) -> Result<()> {
+/// one stays, and a local checkout goes only once its head is held. A close
+/// that removed the item's files has made the test, and took the copy along.
+pub(crate) fn closable(settings: &Settings, lane: &Lane, intents: &[Intent]) -> Result<()> {
     if lane.mail_host().is_some() {
         // The file is not read here: where the record is behind it, the push
         // check on the host stops the preservation this close asks for.
-        return if recorded(lane) {
-            Err(refuse(&lane.item, "hosted-close-unsupported", HOSTED_CLOSE))
-        } else {
-            Ok(())
-        };
+        let refusal = || refuse(&lane.item, "hosted-close-unsupported", HOSTED_CLOSE);
+        return recorded(lane).then(refusal).map_or(Ok(()), Err);
     }
     let root = Path::new(lane.mail_root.as_deref().unwrap_or(""));
     // A close keeps a checkout it cannot read.
     let checkout = Files(None, &lane.item).checkout(root);
-    if !matches!(checkout, Ok(Some(_))) || !stands(lane) {
+    let judged = |i: &Intent| i.open() && json!(i.observation)["item_files"] == "removed";
+    if !matches!(checkout, Ok(Some(_))) || intents.iter().any(judged) || !stands(lane) {
         return Ok(());
     }
     let head = push::head(root)?;

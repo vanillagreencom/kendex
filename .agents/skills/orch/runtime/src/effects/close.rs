@@ -538,7 +538,7 @@ pub fn close_lane(
         }
     }
     if asked == CloseKind::Full {
-        private::closable(settings, &lane)?;
+        private::closable(settings, &lane, &intents)?;
     }
     let replace_preservation =
         ops::lane::preservation_keep_handoff(path, &doc, &intents, &lane, asked, env)?;
@@ -790,7 +790,7 @@ pub(crate) fn owned_landing_with_github(
         phase,
         ..
     } = read_lane(path, &r.item, None)?;
-    private::closable(settings, &lane)?;
+    private::closable(settings, &lane, &intents)?;
     if lane.status == LaneStatus::Done
         || intents
             .iter()

@@ -745,7 +745,9 @@ impl World {
     /// A hosted worker behind the whole provider a pause and a close ask:
     /// [`disk_provider`], and before it the sandbox's stop and a close that
     /// preserves the branch as a host does, with the checkout's own package.
-    /// `unread` in the fixture's root makes the mark's `cat` fail.
+    /// `unread` in the fixture's root makes the mark's `cat` fail, and
+    /// `sandbox` names a state in which no file of the host answers: `gone`
+    /// off the list, `unlisted` where the list fails too.
     fn closable(status: &str) -> World {
         let world = World::new("", true);
         // The package beside the built runtime, which its script starts.
@@ -770,6 +772,15 @@ impl World {
             format!(
                 r#"#!/bin/bash
 printf '%s\n' "$*" >> '{root}/host.log'
+sandbox="$(cat '{root}/sandbox' 2>/dev/null)"
+case "$sandbox:$1" in
+  :* | *:capabilities) ;;
+  gone:list) exit 0 ;;
+  gone:close) echo "closed=absent item=$3"; exit 0 ;;
+  gone:*) echo "item-unknown item=$3" >&2; exit 4 ;;
+  stopped:list) printf 'o/r/%s\tstopped\t-\tlane.example\n' {ITEM}; exit 0 ;;
+  *) echo "sandbox-unreachable item=$3" >&2; exit 4 ;;
+esac
 case "$1" in
   capabilities) printf 'kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tpane=local\tstop=verb\trelaunch=resume\tpark=verb\taccounts=none\tpool=plan\tland=lane\tpreserve-branch=verb\n' ;;
   stop-sandbox) if [ "$2" = --check ]; then echo "sandbox-stoppable item=$4"; else echo "sandbox-stopped item=$3"; fi ;;
@@ -953,6 +964,76 @@ fn a_close_of_a_private_hosted_item_keeps_its_sandbox() {
         assert!(stopped.contains("worktree-push-private: "), "{stopped}");
         assert_eq!(world.pushes(), "", "unread={unread}");
         assert!(world.wt.join(".git").exists(), "unread={unread}");
+    }
+}
+
+/// A mark comes off a hosted item whose sandbox is gone, and the item then
+/// closes. A sandbox that is listed, or that no list answers for, keeps it.
+#[test]
+fn a_private_hosted_item_without_a_sandbox_clears_and_then_closes() {
+    let world = World::closable("stopped");
+    world.set_lane("private", json!(true));
+    let clear = || world.overseer(&["private", "clear", "--item", ITEM]);
+    let marked = world.lane();
+    for (sandbox, cause) in [("unlisted", "file-unread"), ("stopped", "sandbox-unread")] {
+        fs::write(world.root.join("sandbox"), sandbox).unwrap();
+        let refused = ("private-refused".into(), cause.into());
+        assert_eq!(refusal(&clear()), refused, "{sandbox}");
+        assert_eq!(world.lane(), marked, "{sandbox}");
+    }
+    fs::write(world.root.join("sandbox"), "gone").unwrap();
+    let cleared = json!({"item": ITEM, "private": false, "carried": false});
+    assert_eq!(result(&clear()), cleared);
+    let closed = result(&world.fleet_op(closes()[0].clone()));
+    assert_eq!(closed["word"], "closed", "{closed}");
+    assert_eq!(
+        closed["observation"]["host_close"],
+        "closed=absent item=KEN-1"
+    );
+    assert_eq!(world.lane()["status"], "done");
+}
+
+/// A close whose checkout is held after the item's files left, the copy with
+/// them, ends on its repeat. A close that removed nothing yet still asks.
+#[test]
+fn a_repeated_close_of_a_private_item_asks_for_its_copy_once() {
+    let terminal = json!({"op": "close-owned-resources", "item": ITEM,
+        "terminal": {"verdict": "completed", "source": "test"}});
+    for repeat in [closes()[0].clone(), terminal.clone()] {
+        let world = World::new("", false);
+        world.set_lane("status", json!("stopped"));
+        world.set_lane("private", json!(true));
+        world.plant_mark();
+        world.copied();
+        // The merge check of the checkout's release has no answer at first.
+        let (cli, down) = (world.root.join("cli"), world.root.join("down"));
+        let real = skills().join("worktree/scripts/worktree");
+        write_executable(
+            &cli,
+            format!(
+                "#!/bin/sh\n[ \"$1\" != merged ] || [ ! -e '{}' ] || exit 2\nexec '{}' \"$@\"\n",
+                down.display(),
+                real.display()
+            ),
+        );
+        let settings = world.main.join("kendex.settings.toml");
+        let text = fs::read_to_string(&settings).unwrap();
+        fs::write(
+            &settings,
+            format!("{text}WORKTREE_CLI = \"{}\"\n", cli.display()),
+        )
+        .unwrap();
+        fs::write(&down, "").unwrap();
+        let held = result(&world.fleet_op(terminal.clone()));
+        let observed = &held["effect"]["report"]["intent"]["observation"];
+        assert_eq!(observed["item_files"], "removed", "{held}");
+        assert_eq!(observed["worktree"], "unreadable", "{held}");
+        assert_eq!(world.lane()["status"], "stopped", "{held}");
+        fs::remove_file(&down).unwrap();
+        let ended = result(&world.fleet_op(repeat.clone()));
+        assert_eq!(world.lane()["status"], "done", "{repeat}: {ended}");
+        assert!(world.wt.join(".git").exists(), "{repeat}");
+        assert_eq!(world.pushes(), "");
     }
 }
 

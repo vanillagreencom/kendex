@@ -164,6 +164,8 @@ A lane under [skill-rules.md § Private findings](skill-rules.md#private-finding
 1. On that notice, before any park or close of that lane, run `.agents/skills/orch/scripts/orch-runtime private set --item [ITEM]` at once. It puts the mark on the lane record, so that a relaunch writes it into a new checkout too. For an item that is private from the start, run it once the lane record stands.
 2. For each new save, run `.agents/skills/orch/scripts/orch-runtime private copy --item [ITEM]`. It takes the newest file the lane's push record names, checks its hash, base commit and head, and keeps it as `private-[HEAD].bundle` in the item's state folder. On `cause=base-missing`, fetch the base branch in that checkout and run it again. On `cause=file-missing` or `cause=hash-mismatch`, tell the lane to save again.
 3. Once the repair can be public, run `.agents/skills/orch/scripts/orch-runtime private clear --item [ITEM]`, then tell the lane to push its branch. The pull request, the review and the merge follow as for any item.
+   - On `cause=sandbox-unread`, the provider still lists the lane's sandbox, but the mark there cannot be emptied, as in a stopped sandbox. Start it with `.agents/skills/orch/scripts/orch-runtime host --host [HOST] start --item [ITEM]`, or relaunch the lane, then run the command again.
+   - Where the provider lists no sandbox for the item, the command takes the mark off the lane record alone.
 
 While the mark stands:
 
@@ -172,7 +174,7 @@ While the mark stands:
 - A relaunch that reports `private_unread` got no answer for the mark in the checkout. If the item is private, take step 1.
 - A Claude cloud session does not launch.
 
-A lane whose checkout has no `private` command sends the path, SHA-256 hash and head of a bundle by lane mail. Copy it by hand into the item's state folder, the parent of the `result.path` that `orch-runtime state path --item [ITEM]` prints: with `cp` for a local lane, and for a hosted lane with the `host ... cat --item` read of [oversee-reads.md § Bounded lane reads](oversee-reads.md#bounded-lane-reads), redirected to the file. Check the hash, then run `git bundle verify [FILE]` and `git bundle list-heads [FILE]` in a checkout that holds the base commit. Park or close no such lane before that copy of its newest head stands. Hold the close of a hosted one, and leave its item open in the tracker, until the repair can be public.
+A lane whose checkout has no `private` command sends the path, SHA-256 hash and head of a bundle by lane mail. Copy it by hand into the item's state folder, the parent of the `result.path` that `orch-runtime state path --item [ITEM]` prints: with `cp` for a local lane, and for a hosted lane with the `host ... cat --item` read of [oversee-reads.md § Bounded lane reads](oversee-reads.md#bounded-lane-reads), redirected to the file. Name the copy `private-[HEAD].bundle`, since a park and a close look for that name. Check the hash, then run `git bundle verify [FILE]` and `git bundle list-heads [FILE]` in a checkout that holds the base commit. Park or close no such lane before that copy of its newest head stands. Hold the close of a hosted one, and leave its item open in the tracker, until the repair can be public.
 
 ### Cloud session lanes
 
