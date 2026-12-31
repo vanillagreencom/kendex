@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -433,7 +434,15 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
     let confinement = intent
         .grants
         .as_ref()
-        .map(|grants| crate::confine::confinement(crate::confine::Host::this(), h, grants))
+        .map(|grants| {
+            let mut grants = grants.clone();
+            if let Some(program) = intent.program.as_ref().filter(|program| {
+                program.is_absolute() && program.is_file() && !grants.readable.contains(program)
+            }) {
+                grants.readable.push(program.clone());
+            }
+            crate::confine::confinement(crate::confine::Host::this(), h, &grants)
+        })
         .transpose()?;
     for &name in LAUNCH_SCRUB.iter().chain(desktop) {
         if !env_remove.iter().any(|n| n == name) {
@@ -623,7 +632,14 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
         match sign_in {
             ClaudeSignIn::StoredLogin => {}
             ClaudeSignIn::TokenFile(file) => {
-                env_files.insert(CLAUDE_TOKEN_VAR.to_owned(), file.clone());
+                let file = if let (Some(Confinement::Confined { .. }), Some(grants)) =
+                    (&confinement, &intent.grants)
+                {
+                    declared_launch_token(file, grants)?
+                } else {
+                    file.clone()
+                };
+                env_files.insert(CLAUDE_TOKEN_VAR.to_owned(), file);
             }
         }
     }
@@ -722,6 +738,36 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
         confinement,
         copilot_model_list_unavailable,
     })
+}
+
+/// The shell reads a declared login before entering the worker view.
+/// Pin the resolved file and deny paths under any worker's write input.
+fn declared_launch_token(file: &Path, grants: &crate::confine::Grants) -> Result<PathBuf> {
+    let physical = file
+        .canonicalize()
+        .map_err(|error| Error::io("resolve declared launch token", file, error))?;
+    let databases = grants.shared_sqlite.iter().flat_map(|shared| {
+        shared
+            .databases
+            .iter()
+            .flat_map(|path| crate::confine::sqlite_files(path))
+    });
+    for writable in grants.writable.iter().cloned().chain(databases).chain(
+        grants
+            .seat_mounts
+            .iter()
+            .filter(|mount| mount.writable)
+            .map(|mount| mount.source.clone()),
+    ) {
+        let writable = writable.canonicalize().unwrap_or(writable);
+        if file.starts_with(&writable) || physical.starts_with(&writable) {
+            return Err(Error::refused(
+                "grant-launch-token-overlap",
+                &[("path", &file.display().to_string())],
+            ));
+        }
+    }
+    Ok(physical)
 }
 
 /// The command that starts Copilot's SDK server for `intent`'s session, the
@@ -878,18 +924,66 @@ fn checked_export(name: &str, value: &str) -> String {
 }
 
 pub const COPILOT_TOKEN_UNREAD: &str = "copilot-token-unread";
+pub(crate) const BWRAP_OPTIONS_INVALID: &str = "bwrap-options-invalid";
+pub const HARNESS_BINARY_UNAVAILABLE_IN_VIEW: &str = "harness-binary-unavailable-in-view";
 
 #[derive(Default)]
 struct Startup<'a> {
     register: &'a str,
     token_unread: &'a str,
+    options_invalid: &'a str,
+}
+
+/// Publish the inputs only after the caller owns the launch or its setup.
+pub struct TmuxStart<'a> {
+    pub line: String,
+    grants: Option<&'a crate::confine::Wrapper>,
+    options: Option<Vec<u8>>,
+}
+
+impl TmuxStart<'_> {
+    pub fn publish_inputs(&self) -> Result<()> {
+        let Some(wrapper) = self.grants else {
+            return Ok(());
+        };
+        let input = crate::confine::launch_grants_path(&wrapper.file)
+            .ok_or_else(|| Error::refused("grant-home", &[]))?;
+        crate::confine::prepare_launch_input_dir(&wrapper.file)?;
+        publish_input(&input, format!("{}\n", wrapper.text).as_bytes())?;
+        if let Some(words) = &self.options {
+            publish_input(&input.with_added_extension("bwrap-args"), words)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn publish_input(path: &Path, bytes: &[u8]) -> Result<()> {
+    let staged = path.with_added_extension(format!("{}.tmp", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut output = options
+        .open(&staged)
+        .map_err(|error| Error::io("create launch input", &staged, error))?;
+    let saved = (|| {
+        output.write_all(bytes)?;
+        std::fs::rename(&staged, path)
+    })();
+    saved.map_err(|error| {
+        let _ = std::fs::remove_file(&staged);
+        Error::io("save launch input", path, error)
+    })
 }
 
 impl LaunchCommand {
     /// The launch preparation runs as argv inside the host's first-start
     /// guard. Herdr supplies the local terminal id only after spawning it.
     /// Keep the same grant, secret-file and brief handling as the tmux line.
-    pub(crate) fn herdr_argv(&self, core_id: &str) -> [String; 3] {
+    pub(crate) fn prepare_herdr(&self, core_id: &str) -> Result<TmuxStart<'_>> {
         let terminal = crate::host::HERDR_TERMINAL_VAR;
         let core_id = shell_quote(core_id);
         let mut script = format!(
@@ -902,14 +996,17 @@ impl LaunchCommand {
                 crate::host::HERDR_SOCKET_REFUSAL_EXIT
             ));
         }
-        script.push_str(&self.shell_line_for(
+        let mut start = self.prepare_start(
             Some(terminal),
             Some(Startup {
                 register: "herdr_launch_receipt opened",
                 token_unread: &format!("herdr_launch_receipt {COPILOT_TOKEN_UNREAD}; exit 1"),
+                options_invalid: &format!("herdr_launch_receipt {BWRAP_OPTIONS_INVALID}; exit 1"),
             }),
-        ));
-        ["/bin/sh".into(), "-c".into(), script]
+        )?;
+        script.push_str(&start.line);
+        start.line = script;
+        Ok(start)
     }
 
     /// The one-line shell form a pane runs: `cd DIR && exec env -u ...
@@ -917,7 +1014,7 @@ impl LaunchCommand {
     /// run time. The shell is replaced, so the pane lives exactly as long
     /// as the harness: a pane gone is a harness exited, which is the one
     /// positive reading of an exit a launcher can take from the host.
-    /// A confined command writes its grants file first, exports the
+    /// A confined command exports the
     /// wrapper's variables with the shell's own `export`, which starts no
     /// process, and runs the wrapper as the program, the harness its
     /// command: the wrapper's process holds the pane, the harness below it.
@@ -929,11 +1026,95 @@ impl LaunchCommand {
         self.shell_line_for(None, Some(Startup::default()))
     }
 
-    pub(crate) fn receipt_shell_line(&self, token_unread: &str) -> String {
-        self.shell_line_for(
+    /// Keep the protected tmux line below terminal input limits by passing
+    /// its static Bubblewrap options through a descriptor Bubblewrap closes.
+    pub fn prepare_tmux(&self) -> Result<TmuxStart<'_>> {
+        self.prepare_start(None, Some(Startup::default()))
+    }
+
+    fn prepare_start(
+        &self,
+        terminal_var: Option<&str>,
+        startup: Option<Startup<'_>>,
+    ) -> Result<TmuxStart<'_>> {
+        let Some(Confinement::Confined { wrapper: original }) = &self.confinement else {
+            return Ok(TmuxStart {
+                line: self.shell_line_for(terminal_var, startup),
+                grants: None,
+                options: None,
+            });
+        };
+        let options_invalid = startup
+            .as_ref()
+            .map_or("", |startup| startup.options_invalid);
+        let diagnostic = format!("echo 'agent-runtime: {BWRAP_OPTIONS_INVALID}' >&2");
+        let options_invalid = if options_invalid.is_empty() {
+            diagnostic
+        } else {
+            format!("{diagnostic}; {options_invalid}")
+        };
+        if original.words.is_empty() {
+            return Ok(TmuxStart {
+                line: self.shell_line_for(terminal_var, startup),
+                grants: None,
+                options: None,
+            });
+        }
+        let mut launch = self.clone();
+        let Some(Confinement::Confined { wrapper }) = &mut launch.confinement else {
+            unreachable!("cloned confined launch");
+        };
+        let start = if wrapper.program == crate::confine::WRAPPER {
+            0
+        } else {
+            wrapper
+                .words
+                .iter()
+                .position(|word| matches!(word, Word::Plain(word) if word == "--"))
+                .expect("shared SQLite options end with --")
+                + 1
+        };
+        let end = wrapper
+            .words
+            .iter()
+            .position(|word| matches!(word, Word::Display(_)))
+            .map_or(wrapper.words.len() - 1, |index| index - 1);
+        let mut words = Vec::new();
+        for word in &wrapper.words[start..end] {
+            let Word::Plain(word) = word else {
+                unreachable!("static Bubblewrap options")
+            };
+            words.extend_from_slice(word.as_bytes());
+            words.push(0);
+        }
+        wrapper.words.splice(
+            start..end,
+            [Word::Plain("--args".into()), Word::Plain("3".into())],
+        );
+        let path = crate::confine::launch_grants_path(&wrapper.file)
+            .ok_or_else(|| Error::refused("grant-home", &[]))?
+            .with_added_extension("bwrap-args");
+        let path = shell_quote(&path.display().to_string());
+        Ok(TmuxStart {
+            line: format!(
+                "{{ [ -f {path} ] && exec 3<{path}; }} || {{ {options_invalid}; exit 1; }}; {}",
+                launch.shell_line_for(terminal_var, startup),
+            ),
+            grants: Some(original),
+            options: Some(words),
+        })
+    }
+
+    pub(crate) fn prepare_receipt(
+        &self,
+        token_unread: &str,
+        options_invalid: &str,
+    ) -> Result<TmuxStart<'_>> {
+        self.prepare_start(
             None,
             Some(Startup {
                 token_unread,
+                options_invalid,
                 ..Startup::default()
             }),
         )
@@ -941,15 +1122,24 @@ impl LaunchCommand {
 
     /// Setup and the wrapper trial share the confinement grants. They
     /// must never read or inherit the Copilot seat's token.
-    pub fn setup_shell_line(&self, program: String, args: Vec<String>) -> String {
-        Self {
+    pub fn prepare_setup(&self, program: String, args: Vec<String>) -> Result<TmuxStart<'_>> {
+        let setup = Self {
             program,
             args,
             brief_arg: None,
             brief_path: None,
             ..self.clone()
-        }
-        .shell_line_for(None, None)
+        };
+        let TmuxStart { line, options, .. } = setup.prepare_start(None, None)?;
+        let grants = options.as_ref().and(match &self.confinement {
+            Some(Confinement::Confined { wrapper }) => Some(wrapper),
+            Some(Confinement::Unconfined { .. }) | None => None,
+        });
+        Ok(TmuxStart {
+            line,
+            grants,
+            options,
+        })
     }
 
     fn shell_line_for(&self, terminal_var: Option<&str>, startup: Option<Startup<'_>>) -> String {
@@ -979,11 +1169,6 @@ impl LaunchCommand {
         line.push_str(&shell_quote(&self.cwd.display().to_string()));
         line.push_str(" && ");
         if let Some(wrapper) = wrapper {
-            line.push_str(&format!(
-                "printf '%s\\n' {} > {} && ",
-                shell_quote(&wrapper.text),
-                shell_quote(&wrapper.file.display().to_string())
-            ));
             let mut exported = wrapper
                 .env
                 .iter()
@@ -1001,6 +1186,41 @@ impl LaunchCommand {
             line.push_str(&checked_export(
                 name,
                 &format!("\"$(cat {})\"", shell_quote(&file.display().to_string())),
+            ));
+        }
+        let git_config = |name: &str| {
+            wrapper.is_some()
+                && (name == "GIT_CONFIG_COUNT"
+                    || name
+                        .strip_prefix("GIT_CONFIG_KEY_")
+                        .or_else(|| name.strip_prefix("GIT_CONFIG_VALUE_"))
+                        .is_some_and(|index| {
+                            !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+                        }))
+        };
+        if wrapper.is_some() {
+            // Append to the effective pane environment, including pairs set by the launch.
+            for name in self.env_remove.iter().filter(|name| git_config(name)) {
+                if !self.env_files.contains_key(name) {
+                    line.push_str(&format!("unset {} && ", shell_quote(name)));
+                }
+            }
+            for (name, value) in self.env.iter().filter(|(name, _)| git_config(name)) {
+                if !self.env_files.contains_key(name) {
+                    line.push_str(&format!("export {} && ", env_word(name, value)));
+                }
+            }
+            line.push_str(concat!(
+                "{ agent_runtime_git_count=${GIT_CONFIG_COUNT:-0}; ",
+                "case \"$agent_runtime_git_count\" in *[!0-9]*) echo 'invalid GIT_CONFIG_COUNT' >&2; exit 1;; esac; ",
+                "while [ \"${agent_runtime_git_count#0}\" != \"$agent_runtime_git_count\" ]; do agent_runtime_git_count=${agent_runtime_git_count#0}; done; ",
+                "agent_runtime_git_count=${agent_runtime_git_count:-0}; ",
+                "{ [ \"${#agent_runtime_git_count}\" -le 10 ] && [ \"$agent_runtime_git_count\" -le 2147483645 ]; } || ",
+                "{ echo 'invalid GIT_CONFIG_COUNT' >&2; exit 1; }; ",
+                "export \"GIT_CONFIG_KEY_$agent_runtime_git_count=commit.gpgsign\" \"GIT_CONFIG_VALUE_$agent_runtime_git_count=false\" && ",
+                "agent_runtime_git_count=$((agent_runtime_git_count + 1)) && ",
+                "export \"GIT_CONFIG_KEY_$agent_runtime_git_count=tag.gpgsign\" \"GIT_CONFIG_VALUE_$agent_runtime_git_count=false\" ",
+                "\"GIT_CONFIG_COUNT=$((agent_runtime_git_count + 1))\" && unset agent_runtime_git_count; } && ",
             ));
         }
         let read_brief = self
@@ -1032,6 +1252,7 @@ impl LaunchCommand {
                 || (terminal_var.is_some() && name == "CLAUDE_CODE_CHILD_SESSION")
                 || wrapper.is_some_and(|w| w.env.iter().any(|(n, _)| n == name))
                 || self.env_files.contains_key(name)
+                || git_config(name)
         };
         let env_remove: Vec<&String> = self.env_remove.iter().filter(|n| !set(n)).collect();
         let env: Vec<(&String, &String)> = self.env.iter().filter(|(n, _)| !set(n)).collect();
@@ -1090,6 +1311,68 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    #[test]
+    fn the_confined_shell_appends_git_config_to_launch_and_pane_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = LaunchCommand {
+            program: "/usr/bin/env".into(),
+            args: Vec::new(),
+            env: BTreeMap::from([
+                ("GIT_CONFIG_KEY_1".into(), "fixture.launch".into()),
+                ("GIT_CONFIG_VALUE_1".into(), "launch-value".into()),
+            ]),
+            env_remove: Vec::new(),
+            env_files: Default::default(),
+            cwd: dir.path().to_path_buf(),
+            brief_arg: None,
+            brief_path: None,
+            confinement: Some(Confinement::Confined {
+                wrapper: crate::confine::Wrapper {
+                    program: "/usr/bin/env".into(),
+                    env: Vec::new(),
+                    words: Vec::new(),
+                    file: dir.path().join("grants.json"),
+                    text: "{}".into(),
+                },
+            }),
+            copilot_model_list_unavailable: None,
+        };
+        let show = |line: String| {
+            let output = Command::new("/bin/sh")
+                .args(["-c", &line])
+                .env_clear()
+                .env("GIT_CONFIG_COUNT", "2")
+                .env("GIT_CONFIG_KEY_0", "fixture.pane")
+                .env("GIT_CONFIG_VALUE_0", "pane-value")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let protected = show(command.shell_line());
+        for pair in [
+            "GIT_CONFIG_COUNT=4",
+            "GIT_CONFIG_KEY_0=fixture.pane",
+            "GIT_CONFIG_VALUE_0=pane-value",
+            "GIT_CONFIG_KEY_1=fixture.launch",
+            "GIT_CONFIG_VALUE_1=launch-value",
+            "GIT_CONFIG_KEY_2=commit.gpgsign",
+            "GIT_CONFIG_VALUE_2=false",
+            "GIT_CONFIG_KEY_3=tag.gpgsign",
+            "GIT_CONFIG_VALUE_3=false",
+        ] {
+            assert!(protected.lines().any(|line| line == pair), "{protected}");
+        }
+        command.confinement = None;
+        let bare = show(command.shell_line());
+        assert!(bare.lines().any(|line| line == "GIT_CONFIG_COUNT=2"));
+        assert!(!bare.contains("gpgsign"), "{bare}");
+    }
 
     fn intent(h: Harness) -> LaunchIntent {
         LaunchIntent {
@@ -1955,6 +2238,7 @@ cat > /dev/null
         i.program = Some(root.join("harness"));
         i.env.insert("TMPDIR".to_owned(), "/host".to_owned());
         i.grants = Some(Grants {
+            readable: Vec::new(),
             writable: vec![root.to_path_buf()],
             seats: Vec::new(),
             seat_mounts: Vec::new(),
@@ -1988,11 +2272,10 @@ cat > /dev/null
             .lines()
             .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
             .collect();
-        let grants = file.display().to_string();
         for (name, value) in [
             ("GH_TOKEN", TOKEN),
             ("AGENT_RUNTIME_CONFINED", "1"),
-            ("AGENT_RUNTIME_GRANTS", &grants),
+            ("AGENT_RUNTIME_GRANTS", "/tmp/agent-runtime-grants.json"),
             ("TMPDIR", "/tmp"),
             ("CLAUDE_CODE_TMPDIR", "/tmp"),
             ("CLAUDE_TMPDIR", "/tmp"),

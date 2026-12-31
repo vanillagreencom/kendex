@@ -3,11 +3,9 @@
 //! wrapper's words that hold the harness and everything it starts, and the
 //! probe that tells a host without the mechanism.
 //!
-//! The kernel holds the boundary, not the harness: on Linux `bwrap` mounts
-//! the whole tree read-only, a private `/tmp`, the user's runtime folder
-//! hidden, and binds back only what the grants name, so every child the
-//! harness starts is inside too. A refused write is the kernel's, and the
-//! grants file says why.
+//! On Linux `bwrap` starts with an empty root, mounts named system and
+//! launch inputs and keeps the home mount read-only. The same mount view
+//! applies to the harness and its children.
 
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
@@ -27,15 +25,14 @@ pub const CONFINED_VAR: &str = "AGENT_RUNTIME_CONFINED";
 /// First-start refusal whose receipt can release a Herdr launch reservation.
 pub const HERDR_SOCKET_DIRECTORY_UNSAFE: &str = "hc-socket-directory-unsafe";
 
-/// Whether this process runs inside the wrapper. There [`linux_words`]
-/// hide the user's runtime folder, and with it the user manager's socket:
-/// no `systemctl --user` call answers.
+/// The local wrapper leaves the user manager's socket outside its view.
 pub fn confined() -> bool {
     std::env::var_os(CONFINED_VAR).is_some_and(|value| value == "1")
 }
 
 /// Names the grants file inside the wrapper.
 pub const GRANTS_VAR: &str = "AGENT_RUNTIME_GRANTS";
+const GRANTS_IN_VIEW: &str = "/tmp/agent-runtime-grants.json";
 
 /// The variables a harness or its runtime takes its temporary folder from,
 /// each pointed at the wrapper's private `/tmp`: a value inherited from the
@@ -54,18 +51,11 @@ const TEMP_VARS: [&str; 5] = [
 /// The Linux wrapper, found on the pane's `PATH`.
 pub const WRAPPER: &str = "bwrap";
 
-/// The words every wrapped run opens with: the whole tree read-only, fresh
-/// `/dev` and `/proc`, a private `/tmp`; the wrapper's whole tree ends when
-/// its parent does. No new session (the harness keeps its terminal, so the
-/// observer finds it in the pane's foreground group) and no pid namespace
-/// (the observer reads it below the pane's process). A separate user
-/// namespace protects process views across the boundary. The network is shared.
-const BASE: [&str; 11] = [
+/// The pane observer needs the foreground group and its host PIDs. The
+/// worker gets a user namespace and can create its own nested namespaces.
+const BASE: [&str; 8] = [
     "--unshare-user",
     "--die-with-parent",
-    "--ro-bind",
-    "/",
-    "/",
     "--dev",
     "/dev",
     "--proc",
@@ -73,6 +63,35 @@ const BASE: [&str; 11] = [
     "--tmpfs",
     "/tmp",
 ];
+
+const SYSTEM_PATHS: &[&str] = &[
+    "/usr",
+    "/etc",
+    "/etc/resolv.conf",
+    "/opt",
+    "/nix",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/libx32",
+    "/libexec",
+    "/sys",
+    "/run/systemd/resolve/stub-resolv.conf",
+    "/run/systemd/resolve/resolv.conf",
+    "/run/NetworkManager/resolv.conf",
+    "/run/resolvconf/resolv.conf",
+];
+
+/// Paths that already have a system view or belong to the wrapper itself.
+pub fn reserved_local_path(path: &Path) -> bool {
+    path.parent().is_none_or(|parent| parent == Path::new("/"))
+        || SYSTEM_PATHS.iter().any(|system| path.starts_with(system))
+        || ["/dev", "/proc", "/run", "/tmp"]
+            .iter()
+            .any(|reserved| path.starts_with(reserved))
+}
 
 /// The X server's socket folder, under the private `/tmp` and bound back
 /// for a desktop grant.
@@ -1307,10 +1326,12 @@ pub fn worker_close_on_exec() -> Result<()> {
     Err(unavailable("worker-linux-required", None))
 }
 
-/// What a worker's launch may reach. Every path is absolute; outside the
-/// grants the tree is read-only, with private host directories masked.
+/// What a worker's launch may reach in addition to the system paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grants {
+    /// Named read inputs. A nested writable grant takes precedence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readable: Vec<PathBuf>,
     /// Folders the lane writes: its worktree, its mailbox, its own state.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writable: Vec<PathBuf>,
@@ -1362,7 +1383,7 @@ pub struct Grants {
     /// would confine it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconfined: Option<Cause>,
-    /// Where the launch writes these grants for the lane to read.
+    /// The launch identity's logical grants path, used to name its backing.
     pub file: PathBuf,
 }
 
@@ -1726,8 +1747,8 @@ impl Word {
     }
 }
 
-/// The wrapper a confined launch runs its harness under, and the grants
-/// file its line writes first.
+/// The wrapper a confined launch runs its harness under, with the identity
+/// and contents of the grants the launcher publishes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Wrapper {
     pub program: String,
@@ -1814,6 +1835,7 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
     let paths = grants
         .writable
         .iter()
+        .chain(&grants.readable)
         .chain(&grants.seats)
         .chain(&grants.read_only)
         .chain(
@@ -1872,7 +1894,8 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
         }
         (Answer::Confined, None) => {
             check_pi_sign_in_mounts(grants, harness)?;
-            let words = linux_words_with_masks(grants, checked_credential_masks()?);
+            let home = std::env::home_dir().ok_or_else(|| Error::refused("grant-home", &[]))?;
+            let words = linux_words(grants, &home)?;
             let (program, words) = if let Some(shared) = &grants.shared_sqlite {
                 let mut guarded = vec![plain(SHARED_SQLITE_ARG)];
                 guarded.extend(
@@ -1905,6 +1928,38 @@ fn check_pi_sign_in_mounts(grants: &Grants, harness: Harness) -> Result<()> {
         return Ok(());
     };
     let own = pi_sign_in_backing(&root, &grants.file).join("files");
+    let overlaps = |path: &Path| root.starts_with(path) || path.starts_with(&root);
+    let covered = grants.seat_mounts.iter().any(|mount| {
+        !mount.writable
+            && mount.source != mount.destination
+            && root.starts_with(&mount.destination)
+            && !overlaps(
+                &physical_grant(&mount.source, false).unwrap_or_else(|_| mount.source.clone()),
+            )
+    });
+    let shared = grants
+        .shared_sqlite
+        .iter()
+        .flat_map(|shared| shared.databases.iter().flat_map(|path| sqlite_files(path)));
+    for (source, covered) in grants
+        .writable
+        .iter()
+        .map(|path| (path.clone(), covered))
+        .chain(
+            shared.map(|path| (path, false)).chain(
+                grants
+                    .seat_mounts
+                    .iter()
+                    .filter(|mount| mount.writable)
+                    .map(|mount| (mount.source.clone(), false)),
+            ),
+        )
+    {
+        let source = physical_grant(&source, false).unwrap_or(source);
+        if overlaps(&source) && !(covered && root.starts_with(&source) && root != source) {
+            return Err(grant_error("grant-launch-input-overlap", &source));
+        }
+    }
     for mount in &grants.seat_mounts {
         if mount.source == mount.destination {
             continue;
@@ -1913,7 +1968,7 @@ fn check_pi_sign_in_mounts(grants: &Grants, harness: Harness) -> Result<()> {
             .source
             .canonicalize()
             .unwrap_or_else(|_| mount.source.clone());
-        if (root.starts_with(&source) || source.starts_with(&root))
+        if overlaps(&source)
             && !(harness == Harness::Pi && !mount.writable && source.starts_with(&own))
         {
             return Err(Error::refused(
@@ -1925,35 +1980,230 @@ fn check_pi_sign_in_mounts(grants: &Grants, harness: Harness) -> Result<()> {
     Ok(())
 }
 
-/// bwrap's words for `grants`. bwrap applies them in order, so the
-/// runtime folder's tmpfs comes before the binds that reach into it, and
-/// the read-only carve-outs after the writable binds they sit inside.
-pub fn linux_words(grants: &Grants) -> Vec<Word> {
-    // Callers that take the words directly still get a mask if inspection
-    // fails. The launch path reports the error before starting bwrap.
-    let masks = credential_masks().filter_map(|(path, mask)| {
-        mask.unwrap_or(Some(CredentialMask {
-            directory: path,
-            preserve_harness: false,
-        }))
-    });
-    linux_words_with_masks(grants, masks)
+/// Bubblewrap applies mounts in argument order. Read inputs go below the
+/// writable mounts, while protections belonging to a writable grant go above.
+pub fn linux_words(grants: &Grants, home: &Path) -> Result<Vec<Word>> {
+    local_words(
+        home,
+        grants.runtime_dir.as_deref(),
+        &grants.readable,
+        Some(grants),
+    )
 }
 
-fn linux_words_with_masks(
-    grants: &Grants,
-    masks: impl IntoIterator<Item = CredentialMask>,
-) -> Vec<Word> {
-    let mut words: Vec<Word> = BASE.iter().map(|w| plain(w)).collect();
-    if grants.kvm {
-        pair(&mut words, "--dev-bind-try", Path::new("/dev/kvm"));
+const PROBE_HOME: &str = "/tmp/agent-runtime-home";
+
+/// Read the worker's tool inputs and its explicit read grants. Its seats,
+/// token and writable mounts belong to the launch alone.
+#[cfg(target_os = "linux")]
+pub(crate) fn program_version(
+    home: &Path,
+    runtime: Option<&Path>,
+    path: &OsStr,
+    readable: &[PathBuf],
+    program: &Path,
+) -> Result<std::process::Output> {
+    let bwrap = find(Some(path), WRAPPER).ok_or_else(|| unavailable("bwrap-missing", None))?;
+    let bwrap = bwrap
+        .canonicalize()
+        .map_err(|error| Error::io("locate version wrapper", &bwrap, error))?;
+
+    // Draining both streams through tail bounds the launcher's memory even
+    // when a broken candidate never stops writing before its deadline.
+    const RUN: &str = r#"set -o pipefail
+{ "$@" 2>&1 >&3 | command -p tail -c 4096 >&2; } 3>&1 | command -p tail -c 4096"#;
+    let utf8 = |entry: &Path| {
+        entry
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| grant_error("grant-path-encoding", entry))
+    };
+    let mut args = vec![
+        "-c".to_owned(),
+        RUN.to_owned(),
+        "agent-runtime-version".to_owned(),
+        utf8(&bwrap)?,
+    ];
+    args.extend(
+        local_words(home, runtime, readable, None)?
+            .into_iter()
+            .map(|word| {
+                let Word::Plain(word) = word else {
+                    unreachable!("a probe has no dynamic mount words");
+                };
+                word
+            }),
+    );
+    args.extend(["--".to_owned(), utf8(program)?, "--version".to_owned()]);
+    let home = OsStr::new(PROBE_HOME);
+    crate::host::run_tagged_alone(
+        "launch",
+        "bwrap",
+        Path::new("/bin/bash"),
+        "confined program version",
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        crate::host::Place {
+            cwd: Some(Path::new("/")),
+            env: &[
+                ("PATH", path),
+                ("HOME", home),
+                (
+                    "XDG_CONFIG_HOME",
+                    OsStr::new("/tmp/agent-runtime-home/config"),
+                ),
+                ("XDG_DATA_HOME", OsStr::new("/tmp/agent-runtime-home/data")),
+                (
+                    "XDG_STATE_HOME",
+                    OsStr::new("/tmp/agent-runtime-home/state"),
+                ),
+                (
+                    "XDG_CACHE_HOME",
+                    OsStr::new("/tmp/agent-runtime-home/cache"),
+                ),
+                ("TMPDIR", OsStr::new("/tmp")),
+            ],
+        },
+        TRIAL,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn program_version(
+    _home: &Path,
+    _runtime: Option<&Path>,
+    _path: &OsStr,
+    _readable: &[PathBuf],
+    _program: &Path,
+) -> Result<std::process::Output> {
+    Err(unavailable("worker-linux-required", None))
+}
+
+pub(crate) fn command_detail(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stderr
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|line| !line.is_empty())
+        .map_or_else(
+            || output.status.to_string(),
+            |line| line.chars().filter(|c| !c.is_control()).take(512).collect(),
+        )
+}
+
+/// The resolver runs in the owner's home context. The caller has already
+/// checked that the manager's real executable is outside worker writes.
+pub(crate) fn mise_which(
+    manager: &Path,
+    home: &Path,
+    name: &str,
+) -> std::result::Result<PathBuf, String> {
+    let folders = [
+        "MISE_DATA_DIR",
+        "MISE_CONFIG_DIR",
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+    ]
+    .map(|name| (name, std::env::var_os(name)));
+    let mut env = vec![
+        ("HOME", home.as_os_str()),
+        ("PATH", OsStr::new("/usr/bin:/bin")),
+    ];
+    env.extend(
+        folders
+            .iter()
+            .filter_map(|(name, value)| Some((*name, value.as_deref()?))),
+    );
+    let output = crate::host::run_tagged_alone(
+        "launch",
+        "mise",
+        manager,
+        "resolve harness",
+        &["which", name],
+        crate::host::Place {
+            cwd: Some(home),
+            env: &env,
+        },
+        TRIAL,
+    )
+    .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(command_detail(&output));
     }
-    if let Some(dir) = &grants.runtime_dir {
-        words.push(plain("--tmpfs"));
-        words.push(plain(&dir.display().to_string()));
+    let text = std::str::from_utf8(&output.stdout)
+        .map_err(|_| "mise returned a non-UTF-8 path".to_owned())?;
+    let path = Path::new(text.trim_end_matches(['\r', '\n']));
+    if !path.is_absolute()
+        || path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|c| c.is_ascii_control())
+    {
+        return Err("mise returned no absolute program path".to_owned());
     }
-    for path in &grants.writable {
-        pair(&mut words, "--bind", path);
+    Ok(path.to_path_buf())
+}
+
+fn local_words(
+    home: &Path,
+    runtime: Option<&Path>,
+    readable: &[PathBuf],
+    worker: Option<&Grants>,
+) -> Result<Vec<Word>> {
+    let mut view = LocalView::new(home, runtime)?;
+    if worker.is_none() {
+        view.words.extend(
+            [
+                "--unshare-pid",
+                "--unshare-net",
+                "--unshare-ipc",
+                "--new-session",
+            ]
+            .map(plain),
+        );
+    }
+    view.system()?;
+    let home = view.home.clone();
+    // Mounting home and marking that exact mount read-only are separate
+    // operations. Recursively remounting it would close the writable children.
+    view.words.extend([plain("--tmpfs"), path_word(&home)?]);
+    view.links(home.as_path(), &view.home_name.clone())?;
+    if let Some((name, runtime)) = runtime.zip(view.runtime.clone()) {
+        view.check_destination(&runtime)?;
+        view.words.extend([plain("--tmpfs"), path_word(&runtime)?]);
+        view.links(&runtime, name)?;
+    }
+    let words = &mut view.words;
+    if worker.is_some_and(|grants| grants.kvm) {
+        pair(words, "--dev-bind-try", Path::new("/dev/kvm"));
+    }
+    let mut readable = readable.iter().collect::<Vec<_>>();
+    readable.sort_by_key(|path| path.components().count());
+    for path in readable {
+        view.direct("--ro-bind", path, true)?;
+    }
+    let Some(grants) = worker else {
+        view.words.extend(
+            [
+                "--dir",
+                PROBE_HOME,
+                "--chdir",
+                PROBE_HOME,
+                "--remount-ro",
+                home.to_str()
+                    .ok_or_else(|| grant_error("grant-path-encoding", &home))?,
+                "--remount-ro",
+                "/",
+            ]
+            .map(plain),
+        );
+        return Ok(view.words);
+    };
+    let mut writable = grants.writable.iter().collect::<Vec<_>>();
+    writable.sort_by_key(|path| path.components().count());
+    for path in writable {
+        view.direct("--bind", path, false)?;
     }
     if let Some(shared) = &grants.shared_sqlite {
         for path in shared
@@ -1961,11 +2211,11 @@ fn linux_words_with_masks(
             .iter()
             .flat_map(|database| sqlite_files(database))
         {
-            pair(&mut words, "--bind", &path);
+            view.direct("--bind", &path, false)?;
         }
     }
     for path in &grants.read_only {
-        pair(&mut words, "--ro-bind", path);
+        view.direct("--ro-bind", path, false)?;
     }
     for mount in &grants.seat_mounts {
         let verb = if mount.writable {
@@ -1973,10 +2223,25 @@ fn linux_words_with_masks(
         } else {
             "--ro-bind"
         };
-        bind(&mut words, verb, &mount.source, &mount.destination);
+        if mount.source == mount.destination {
+            view.direct(verb, &mount.source, false)?;
+        } else {
+            let source = view.source(&mount.source, false, false)?;
+            view.check_destination(&mount.destination)?;
+            bind(&mut view.words, verb, &source, &mount.destination);
+        }
     }
+    let input =
+        launch_grants_path(&grants.file).ok_or_else(|| Error::refused("grant-home", &[]))?;
+    bind(
+        &mut view.words,
+        "--ro-bind",
+        &input,
+        Path::new(GRANTS_IN_VIEW),
+    );
+    let words = &mut view.words;
     for path in &grants.sockets {
-        pair(&mut words, "--bind-try", path);
+        pair(words, "--bind-try", path);
     }
     if grants.desktop {
         if let Some(dir) = &grants.runtime_dir {
@@ -1984,25 +2249,315 @@ fn linux_words_with_masks(
             words.push(Word::Display(dir.clone()));
             words.push(Word::Display(dir.clone()));
         }
-        pair(&mut words, "--bind-try", Path::new(X11_SOCKETS));
-    }
-    // Mask host credentials after the grants so a bind of a parent folder
-    // cannot cover one of these mounts.
-    for mask in masks {
-        words.extend([
-            plain("--tmpfs"),
-            plain(&mask.directory.display().to_string()),
-        ]);
-        if mask.preserve_harness {
-            // Bubblewrap takes the bind source from the host even after the parent is masked.
-            pair(&mut words, "--ro-bind", &mask.directory.join("harness"));
-        }
+        pair(words, "--bind-try", Path::new(X11_SOCKETS));
     }
     for name in UNSET_VARS.iter().chain(&LINEAR_CREDENTIALS) {
         words.extend([plain("--unsetenv"), plain(name)]);
     }
-    words.push(plain("--"));
-    words
+    words.extend([
+        plain("--remount-ro"),
+        path_word(&home)?,
+        plain("--remount-ro"),
+        plain("/"),
+        plain("--"),
+    ]);
+    Ok(view.words)
+}
+
+struct LocalView {
+    words: Vec<Word>,
+    home_name: PathBuf,
+    home: PathBuf,
+    runtime: Option<PathBuf>,
+    mounts: Vec<HostMount>,
+    links: std::collections::BTreeSet<PathBuf>,
+}
+
+/// A mount's pathname and its root on the underlying filesystem. An
+/// ordinary path comparison cannot recognize a bind alias of the home.
+struct HostMount {
+    device: String,
+    root: PathBuf,
+    point: PathBuf,
+}
+
+impl LocalView {
+    fn new(home: &Path, runtime: Option<&Path>) -> Result<Self> {
+        let real = physical_grant(home, true)?;
+        if real == Path::new("/") || !real.is_dir() {
+            return Err(grant_error("grant-home", home));
+        }
+        Ok(Self {
+            words: BASE.iter().map(|word| plain(word)).collect(),
+            home_name: home.to_path_buf(),
+            home: real,
+            runtime: runtime
+                .map(|path| physical_grant(path, false))
+                .transpose()?,
+            mounts: host_mounts()?,
+            links: Default::default(),
+        })
+    }
+
+    fn system(&mut self) -> Result<()> {
+        for path in SYSTEM_PATHS.iter().map(Path::new) {
+            if path
+                .try_exists()
+                .map_err(|e| Error::io("inspect system input", path, e))?
+            {
+                let source = self.source(path, true, true)?;
+                pair(&mut self.words, "--ro-bind", &source);
+                self.links(&source, path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_destination(&self, path: &Path) -> Result<()> {
+        physical_name(path)?;
+        if self.home.starts_with(path)
+            || self.home_name.starts_with(path)
+            || ["/proc", "/sys", "/dev"]
+                .iter()
+                .any(|base| Path::new(base).starts_with(path) || path.starts_with(base))
+        {
+            return Err(grant_error("grant-destination-overlap", path));
+        }
+        Ok(())
+    }
+
+    fn source(&self, path: &Path, required: bool, system: bool) -> Result<PathBuf> {
+        let source = physical_grant(path, required)?;
+        if self.home.starts_with(&source)
+            || (system && source.starts_with(&self.home))
+            || Path::new("/run").starts_with(&source)
+            || self
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.starts_with(&source))
+            || (!system
+                && ["/proc", "/sys", "/dev"]
+                    .iter()
+                    .any(|base| source.starts_with(base) || path.starts_with(base)))
+        {
+            return Err(grant_error("grant-source-overlap", path));
+        }
+        self.check_aliases(&source, system)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt as _;
+            if source
+                .metadata()
+                .is_ok_and(|meta| meta.file_type().is_socket())
+            {
+                return Err(grant_error("grant-source-socket", path));
+            }
+        }
+        Ok(source)
+    }
+
+    fn check_aliases(&self, source: &Path, system: bool) -> Result<()> {
+        let locate = |path: &Path| {
+            self.mounts
+                .iter()
+                .rev()
+                .filter(|mount| path.starts_with(&mount.point))
+                .max_by_key(|mount| mount.point.components().count())
+                .map(|mount| {
+                    (
+                        &mount.device,
+                        mount.root.join(path.strip_prefix(&mount.point).unwrap()),
+                    )
+                })
+        };
+        let Some((device, home)) = locate(&self.home) else {
+            return Ok(());
+        };
+        let runtime = self.runtime.as_ref().and_then(|path| locate(path));
+        let home_mounts = self
+            .mounts
+            .iter()
+            .filter(|mount| mount.point != self.home && mount.point.starts_with(&self.home));
+        let overlaps = |disk: &str, physical: &Path, name: &Path| {
+            let alias = |host: &Path, dev: &str, filesystem: &Path| {
+                disk == dev
+                    && (filesystem.starts_with(physical) || physical.starts_with(filesystem))
+                    && !name
+                        .strip_prefix(host)
+                        .is_ok_and(|relative| filesystem.join(relative) == physical)
+            };
+            alias(&self.home, device, &home)
+                || home_mounts
+                    .clone()
+                    .any(|mount| alias(&mount.point, &mount.device, &mount.root))
+        };
+        let runtime_alias = |disk: &str, physical: &Path, name: &Path| {
+            runtime
+                .as_ref()
+                .is_some_and(|(runtime_disk, runtime_root)| {
+                    disk == *runtime_disk
+                        && (runtime_root.starts_with(physical)
+                            || physical.starts_with(runtime_root))
+                        && self
+                            .runtime
+                            .as_ref()
+                            .and_then(|dir| name.strip_prefix(dir).ok())
+                            .is_none_or(|relative| runtime_root.join(relative) != physical)
+                })
+        };
+        if locate(source).is_some_and(|(disk, physical)| overlaps(disk, &physical, source)) {
+            return Err(grant_error("grant-source-home-alias", source));
+        }
+        if locate(source).is_some_and(|(disk, physical)| runtime_alias(disk, &physical, source)) {
+            return Err(grant_error("grant-source-runtime-alias", source));
+        }
+        for mount in self
+            .mounts
+            .iter()
+            .filter(|mount| mount.point != source && mount.point.starts_with(source))
+        {
+            if overlaps(&mount.device, &mount.root, &mount.point)
+                || runtime_alias(&mount.device, &mount.root, &mount.point)
+            {
+                return Err(grant_error("grant-source-mount-alias", &mount.point));
+            }
+            // A named application path does not admit a separate disk
+            // attached below it. System mounts commonly have submounts,
+            // including their resolver files and kernel filesystems.
+            if !system {
+                return Err(grant_error("grant-source-submount", &mount.point));
+            }
+        }
+        Ok(())
+    }
+
+    fn direct(&mut self, verb: &str, path: &Path, required: bool) -> Result<()> {
+        let source = self.source(path, required, false)?;
+        self.check_destination(&source)?;
+        // Host work, scratch and temporary folders bind at their physical paths.
+        pair(&mut self.words, verb, &source);
+        self.links(&source, path)
+    }
+
+    fn links(&mut self, physical: &Path, name: &Path) -> Result<()> {
+        let mut spelled = std::borrow::Cow::Borrowed(name);
+        let mut followed = std::collections::BTreeSet::new();
+        // Normalizing a link target can revisit a spelling the host resolved.
+        while physical != spelled.as_ref() && followed.insert(spelled.to_path_buf()) {
+            // The same folder link can lead to a different executable alias
+            // for each name, even if the folder link was already emitted.
+            let Some((prefix, target)) = spelled
+                .ancestors()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .find_map(|prefix| {
+                    std::fs::read_link(prefix)
+                        .ok()
+                        .map(|target| (prefix, target))
+                })
+            else {
+                break;
+            };
+            if self.links.insert(prefix.to_path_buf()) {
+                self.words
+                    .extend([plain("--symlink"), path_word(&target)?, path_word(prefix)?]);
+            }
+            let expanded = prefix
+                .parent()
+                .unwrap()
+                .join(target)
+                .join(spelled.strip_prefix(prefix).unwrap());
+            let mut next = PathBuf::from("/");
+            for part in expanded.components() {
+                match part {
+                    std::path::Component::ParentDir => {
+                        next.pop();
+                    }
+                    std::path::Component::Normal(name) => next.push(name),
+                    _ => {}
+                }
+            }
+            spelled = std::borrow::Cow::Owned(next);
+        }
+        Ok(())
+    }
+}
+
+fn grant_error(key: &'static str, path: &Path) -> Error {
+    Error::refused(key, &[("path", &path.display().to_string())])
+}
+
+fn physical_name(path: &Path) -> Result<()> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(grant_error("grant-path", path));
+    }
+    path_word(path).map(drop)
+}
+
+fn path_word(path: &Path) -> Result<Word> {
+    path.to_str()
+        .map(plain)
+        .ok_or_else(|| grant_error("grant-path-encoding", path))
+}
+
+/// The controller creates some inputs after composing the command. Resolve
+/// their standing ancestor now, and let the required bind name a file still
+/// absent when Bubblewrap starts.
+fn physical_grant(path: &Path, required: bool) -> Result<PathBuf> {
+    physical_name(path)?;
+    match path.canonicalize() {
+        Ok(real) => Ok(real),
+        Err(error) if !required && error.kind() == ErrorKind::NotFound && !path.is_symlink() => {
+            let parent = path.parent().expect("an absent absolute path has a parent");
+            Ok(physical_grant(parent, false)?.join(path.file_name().unwrap()))
+        }
+        Err(error) => Err(Error::io("resolve launch input", path, error)),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn host_mounts() -> Result<Vec<HostMount>> {
+    let path = Path::new("/proc/self/mountinfo");
+    let table = std::fs::read_to_string(path)
+        .map_err(|error| Error::io("read mount table", path, error))?;
+    table
+        .lines()
+        .map(|line| {
+            let mut fields = line.split(' ').skip(2);
+            let mut next = || {
+                fields
+                    .next()
+                    .ok_or_else(|| grant_error("grant-mount-table", path))
+            };
+            let device = next()?.to_owned();
+            let decode = |value: &str| {
+                PathBuf::from(
+                    value
+                        .replace("\\040", " ")
+                        .replace("\\011", "\t")
+                        .replace("\\012", "\n")
+                        .replace("\\134", "\\"),
+                )
+            };
+            let root = decode(next()?);
+            let point = decode(next()?);
+            Ok(HostMount {
+                device,
+                root,
+                point,
+            })
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn host_mounts() -> Result<Vec<HostMount>> {
+    Ok(Vec::new())
 }
 
 /// The pane's variables the harness never inherits beside
@@ -2028,47 +2583,6 @@ pub const LINEAR_CREDENTIALS: [&str; 7] = [
     "LINEAR_CLIENT_SECRET",
     "LINEAR_WORKER_APP_TOKEN",
 ];
-
-struct CredentialMask {
-    directory: PathBuf,
-    preserve_harness: bool,
-}
-
-/// The masks a launch's wrapper takes. Each Linear token store is made
-/// where absent first: a mask needs its folder to stand, and one the
-/// operator's next Linear call made after the window opened would stand
-/// unmasked in it.
-fn checked_credential_masks() -> Result<Vec<CredentialMask>> {
-    for store in linear_token_stores() {
-        make_private_folder(&store)?;
-    }
-    pi_sign_in_root()?;
-    credential_masks()
-        .filter_map(|(_, mask)| mask.transpose())
-        .collect()
-}
-
-fn credential_masks() -> impl Iterator<Item = (PathBuf, Result<Option<CredentialMask>>)> {
-    let home = std::env::home_dir()
-        .filter(|path| path.is_absolute())
-        .into_iter()
-        .flat_map(|home| {
-            [".ssh", ".config/fleet", ".fleet"].map(move |relative| {
-                let path = home.join(relative);
-                let mask = credential_mask(&path, relative == ".fleet");
-                (path, mask)
-            })
-        });
-    home.chain(
-        linear_token_stores()
-            .into_iter()
-            .chain(pi_sign_in_path())
-            .map(|path| {
-                let mask = credential_mask(&path, false);
-                (path, mask)
-            }),
-    )
-}
 
 pub fn pi_sign_in_path() -> Option<PathBuf> {
     // Use the user's normal Kendex cache root consistently across launches.
@@ -2117,51 +2631,31 @@ pub fn pi_sign_in_backing(root: &Path, grants_file: &Path) -> PathBuf {
     root.join(name)
 }
 
-/// The folders the linear package keeps the operator's minted Linear
-/// sign-in in, as its `lib/auth.sh` `linear_private_paths` names them:
-/// `kendex/linear-oauth` under `XDG_CACHE_HOME`, else `~/.cache`, and
-/// `kendex-linear-oauth-<uid>` under `TMPDIR`, else `/tmp`. A token there
-/// signs in with the controller's full grant until it expires, so no lane
-/// reads it. Only absolute folders: a relative one names no folder this
-/// process and the operator's shell agree on.
-fn linear_token_stores() -> Vec<PathBuf> {
-    linear_token_stores_in(|name| std::env::var_os(name), std::env::home_dir())
+/// Launch inputs use the same protected backing and cleanup as seat sign-in.
+pub fn launch_grants_path(grants_file: &Path) -> Option<PathBuf> {
+    pi_sign_in_path().map(|root| pi_sign_in_backing(&root, grants_file).join("grants.json"))
 }
 
-/// [`linear_token_stores`] under the environment `var` reads and the
-/// user's `home`.
-#[allow(
-    unsafe_code,
-    reason = "read the real user id the linear package names its temporary store by"
-)]
-fn linear_token_stores_in(
-    var: impl Fn(&str) -> Option<OsString>,
-    home: Option<PathBuf>,
-) -> Vec<PathBuf> {
-    let set = |name: &str| {
-        var(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    let cache = match set("XDG_CACHE_HOME") {
-        Some(cache) => Some(cache),
-        None => home
-            .filter(|home| !home.as_os_str().is_empty())
-            .map(|home| home.join(".cache")),
-    };
-    let mut stores: Vec<PathBuf> = cache
-        .map(|cache| cache.join("kendex").join("linear-oauth"))
-        .into_iter()
-        .collect();
-    #[cfg(unix)]
+#[cfg(unix)]
+pub(crate) fn prepare_launch_input_dir(grants_file: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = pi_sign_in_root()?.ok_or_else(|| Error::refused("grant-home", &[]))?;
+    let path = pi_sign_in_backing(&root, grants_file);
+    make_private_folder(&path)?;
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|error| Error::io("inspect launch input folder", &path, error))?;
+    if !metadata.is_dir()
+        || metadata.mode() & 0o077 != 0
+        || path.canonicalize().as_ref().ok() != Some(&path)
     {
-        // SAFETY: getuid takes no arguments and touches no caller memory.
-        let uid = unsafe { libc::getuid() };
-        let tmp = set("TMPDIR").unwrap_or_else(|| PathBuf::from("/tmp"));
-        stores.push(tmp.join(format!("kendex-linear-oauth-{uid}")));
+        return Err(grant_error("grant-launch-input-folder", &path));
     }
-    stores.retain(|store| store.is_absolute());
-    stores
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn prepare_launch_input_dir(_: &Path) -> Result<()> {
+    Err(Error::refused("grant-home", &[]))
 }
 
 /// `path` and each absent folder above it made owner-only, as the linear
@@ -2174,51 +2668,19 @@ fn make_private_folder(path: &Path) -> Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(path)
-        .map_err(|error| Error::io("make confinement mask", path, error))
+        .map_err(|error| Error::io("make private Pi sign-in folder", path, error))
 }
 
 #[cfg(not(unix))]
 fn make_private_folder(path: &Path) -> Result<()> {
-    std::fs::create_dir_all(path).map_err(|error| Error::io("make confinement mask", path, error))
+    std::fs::create_dir_all(path)
+        .map_err(|error| Error::io("make private Pi sign-in folder", path, error))
 }
 
-fn credential_mask(path: &Path, is_fleet: bool) -> Result<Option<CredentialMask>> {
-    if !credential_directory(path, path.metadata())? {
-        return Ok(None);
-    }
-    // Bubblewrap needs the backing directory as its mount destination.
-    let directory = path
-        .canonicalize()
-        .map_err(|error| Error::io("resolve confinement mask", path, error))?;
-    let harness = directory.join("harness");
-    // Fleet provisions a real subtree. A link could name a private sibling.
-    let preserve_harness = is_fleet && credential_directory(&harness, harness.symlink_metadata())?;
-    Ok(Some(CredentialMask {
-        directory,
-        preserve_harness,
-    }))
-}
-
-fn credential_directory(path: &Path, metadata: std::io::Result<std::fs::Metadata>) -> Result<bool> {
-    match metadata {
-        Ok(metadata) => Ok(metadata.is_dir()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(Error::io("inspect confinement mask", path, error)),
-    }
-}
-
-/// The variables the wrapper hands the harness for `grants`, each a shell
-/// name. They go in the wrapper's environment, which bwrap passes on,
-/// never as `--setenv` words: every local user reads a process's words
-/// through `/proc` for as long as it runs, and the lane's token is among
-/// the values.
 pub fn linux_env(grants: &Grants) -> Vec<(String, Word)> {
     let mut env = vec![
         (CONFINED_VAR.to_owned(), plain("1")),
-        (
-            GRANTS_VAR.to_owned(),
-            plain(&grants.file.display().to_string()),
-        ),
+        (GRANTS_VAR.to_owned(), plain(GRANTS_IN_VIEW)),
     ];
     env.extend(TEMP_VARS.map(|name| (name.to_owned(), plain("/tmp"))));
     if let Some(file) = &grants.gh_token {
@@ -2274,7 +2736,17 @@ pub fn probe(host: Host, path_var: Option<&OsStr>) -> Result<Answer> {
     let Some(bwrap) = find(path_var, WRAPPER) else {
         return Err(unavailable("bwrap-missing", None));
     };
-    let mut args: Vec<&str> = BASE.to_vec();
+    let home = std::env::home_dir().ok_or_else(|| Error::refused("grant-home", &[]))?;
+    let mut view = LocalView::new(&home, None)?;
+    view.system()?;
+    let mut args = view
+        .words
+        .iter()
+        .map(|word| match word {
+            Word::Plain(word) => word.as_str(),
+            _ => unreachable!("the system view uses literal paths"),
+        })
+        .collect::<Vec<_>>();
     args.extend(["--", "/bin/sh", "-c", ":"]);
     match crate::host::run(WRAPPER, &bwrap, "confinement-trial", &args, TRIAL) {
         Ok(out) if out.status.success() => Ok(Answer::Confined),
@@ -2309,8 +2781,43 @@ fn executable(path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_home_disk_is_admitted_at_its_named_location_and_refused_at_aliases() {
+        let mount = |device, root, point| HostMount {
+            device: String::from(device),
+            root: PathBuf::from(root),
+            point: PathBuf::from(point),
+        };
+        let home = PathBuf::from("/home/fixture");
+        let view = LocalView {
+            words: Vec::new(),
+            home_name: home.clone(),
+            home,
+            runtime: None,
+            mounts: vec![
+                mount("8:1", "/", "/"),
+                mount("8:2", "/", "/home/fixture/disk"),
+                mount("8:2", "/named", "/opt/shared"),
+            ],
+            links: Default::default(),
+        };
+        assert!(
+            view.check_aliases(Path::new("/home/fixture/disk/named"), false)
+                .is_ok()
+        );
+        for (source, system, cause) in [
+            ("/opt/shared", false, "grant-source-home-alias"),
+            ("/opt", true, "grant-source-mount-alias"),
+        ] {
+            assert!(
+                matches!(view.check_aliases(Path::new(source), system), Err(Error::Refused { key, .. }) if key == cause)
+            );
+        }
+    }
+
     fn grants(writable: &str) -> Grants {
         Grants {
+            readable: Vec::new(),
             writable: vec![PathBuf::from(writable)],
             seats: Vec::new(),
             seat_mounts: Vec::new(),
@@ -2337,7 +2844,8 @@ mod tests {
                 input["kvm"] = value.into();
             }
             let grants = serde_json::from_value(input).unwrap();
-            let words = linux_words_with_masks(&grants, []);
+            let home = tempfile::tempdir().unwrap();
+            let words = linux_words(&grants, home.path()).unwrap();
             if requested == Some(true) {
                 let dev = words
                     .windows(2)
@@ -2450,7 +2958,7 @@ printf 'pushed and opened\n'
 "#,
         );
         let mut grant = grants(cwd.to_str().unwrap());
-        grant.writable.push(fixture("FIXTURE_ROOT").join("home"));
+        grant.readable.push(github.join("scripts"));
         grant.file = cwd.join("grants.json");
         grant.runtime_dir = Some(runtime);
         grant.gh_token = Some(token.clone());
@@ -2468,9 +2976,11 @@ printf 'pushed and opened\n'
             "grants": grant,
         }))
         .unwrap();
-        let line = crate::launch::build(&intent).unwrap().shell_line();
+        let command = crate::launch::build(&intent).unwrap();
+        let start = command.prepare_tmux().unwrap();
+        start.publish_inputs().unwrap();
         let mut child = Command::new("timeout")
-            .args(["--kill-after=1s", "30s", "/bin/sh", "-c", &line])
+            .args(["--kill-after=1s", "30s", "/bin/sh", "-c", &start.line])
             .env_remove("HTTPS_PROXY")
             .env_remove("https_proxy")
             .env_remove("ALL_PROXY")
@@ -2619,8 +3129,8 @@ printf 'pushed and opened\n'
     /// The probe row for a confined Copilot lane, run in a child under its
     /// own home ([`copilot_probe`]): the launch line reads the seat's token
     /// outside the wrapper, a stub Copilot takes one turn inside, which the
-    /// host reads from the session's folder; a sibling repository reads but
-    /// takes no write, and neither does the primary home. A token read that
+    /// host reads from the session's folder. The sibling repository stays
+    /// hidden, and the primary home refuses writes. A token read that
     /// fails stops the line before the harness starts.
     #[test]
     #[cfg(target_os = "linux")]
@@ -2741,8 +3251,10 @@ printf '%s\n' '{{"type":"user.message","data":{{"content":"go","delivery":"idle"
                 command.confinement.as_ref().map(Confinement::answer),
                 Some(Answer::Confined)
             );
+            let start = command.prepare_tmux().unwrap();
+            start.publish_inputs().unwrap();
             std::process::Command::new("/bin/sh")
-                .args(["-c", &command.shell_line()])
+                .args(["-c", &start.line])
                 .env_clear()
                 .env("HOME", &home)
                 .env("PATH", "/usr/bin:/bin")
@@ -2776,7 +3288,7 @@ printf '%s\n' '{{"type":"user.message","data":{{"content":"go","delivery":"idle"
             [
                 format!("token-length={}", TOKEN.len()).as_str(),
                 "secret-env=named",
-                "sibling=read",
+                "sibling=hidden",
                 "sibling-write=refused",
                 "home-write=refused",
                 "confined=1",
@@ -2790,134 +3302,6 @@ printf '%s\n' '{{"type":"user.message","data":{{"content":"go","delivery":"idle"
         assert_eq!(
             crate::session::user_turns(Harness::Copilot, &session.join("workspace.yaml")).unwrap(),
             1
-        );
-    }
-
-    #[test]
-    fn confined_words_mask_host_credentials_and_unset_the_ssh_agent() {
-        const SOCKET: &str = "/synthetic/ssh-agent.sock";
-        const SOCKET_VAR: &str = "SSH_AUTH_SOCK";
-        if std::env::var_os(SOCKET_VAR).as_deref() == Some(OsStr::new(SOCKET)) {
-            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-            let dirs = [".ssh", ".config/fleet", ".fleet"].map(|dir| home.join(dir));
-            let config = home.join(".config");
-            let fleet_harness = dirs[2].join("harness");
-            let fleet_private = dirs[2].join("private");
-            let mut grants = grants("/work/tree");
-            for (present, managed) in [(false, false), (true, false), (true, true)] {
-                if present {
-                    for path in &dirs {
-                        std::fs::create_dir_all(path).unwrap();
-                    }
-                    std::fs::write(&fleet_private, "synthetic private sibling").unwrap();
-                    grants.writable = vec![config.clone()];
-                }
-                if managed {
-                    std::fs::create_dir(&fleet_harness).unwrap();
-                    std::fs::write(fleet_harness.join("asset"), "synthetic harness asset").unwrap();
-                }
-                let Confinement::Confined { wrapper } =
-                    confinement(Host::Linux, Harness::Claude, &grants).unwrap()
-                else {
-                    panic!("expected Linux confinement");
-                };
-                let config_bind = present.then(|| {
-                    let path = plain(config.to_str().unwrap());
-                    let bind = [plain("--bind"), path.clone(), path];
-                    wrapper
-                        .words
-                        .windows(3)
-                        .position(|words| words == bind)
-                        .unwrap()
-                });
-                for path in &dirs {
-                    let mount = [plain("--tmpfs"), plain(path.to_str().unwrap())];
-                    let mask = wrapper.words.windows(2).position(|words| words == mount);
-                    assert_eq!(mask.is_some(), present, "{path:?}");
-                    if let (Some(bind), Some(mask)) = (config_bind, mask) {
-                        assert!(bind < mask, "{path:?}");
-                    }
-                }
-                let fleet_word = plain(dirs[2].to_str().unwrap());
-                let harness_word = plain(fleet_harness.to_str().unwrap());
-                let preserve = [
-                    plain("--tmpfs"),
-                    fleet_word,
-                    plain("--ro-bind"),
-                    harness_word.clone(),
-                    harness_word,
-                ];
-                assert_eq!(
-                    wrapper.words.windows(5).any(|words| words == preserve),
-                    managed
-                );
-                assert!(
-                    !wrapper
-                        .words
-                        .contains(&plain(fleet_private.to_str().unwrap()))
-                );
-                let unset = [plain("--unsetenv"), plain(SOCKET_VAR)];
-                assert!(wrapper.words.windows(2).any(|pair| pair == unset));
-            }
-            #[cfg(unix)]
-            {
-                let ssh = &dirs[0];
-                let target = home.join("ssh-storage");
-                std::fs::rename(ssh, &target).unwrap();
-                std::os::unix::fs::symlink(&target, ssh).unwrap();
-                let Confinement::Confined { wrapper } =
-                    confinement(Host::Linux, Harness::Claude, &grants).unwrap()
-                else {
-                    panic!("expected Linux confinement");
-                };
-                let mount = |path: &Path| {
-                    let pair = [plain("--tmpfs"), plain(path.to_str().unwrap())];
-                    wrapper.words.windows(2).any(|words| words == pair)
-                };
-                assert!(mount(&target));
-                assert!(!mount(ssh));
-
-                let path = config.join("fleet");
-                std::fs::remove_dir(&path).unwrap();
-                std::os::unix::fs::symlink("fleet", &path).unwrap();
-                let expected = path.metadata().unwrap_err();
-                let error = confinement(Host::Linux, Harness::Claude, &grants).unwrap_err();
-                assert!(matches!(error, Error::Io { path: failed, source, .. }
-                    if failed == path && source.raw_os_error() == expected.raw_os_error()));
-            }
-            return;
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().canonicalize().unwrap();
-        let xdg = home.join("xdg");
-        let output = crate::host::run_tagged_alone(
-            "confine-test",
-            "test",
-            &std::env::current_exe().unwrap(),
-            "confinement-words",
-            &[
-                "--exact",
-                "confine::tests::confined_words_mask_host_credentials_and_unset_the_ssh_agent",
-            ],
-            crate::host::Place {
-                cwd: None,
-                env: &[
-                    ("HOME", home.as_os_str()),
-                    ("XDG_CONFIG_HOME", xdg.as_os_str()),
-                    ("XDG_CACHE_HOME", xdg.as_os_str()),
-                    ("XDG_DATA_HOME", xdg.as_os_str()),
-                    ("XDG_STATE_HOME", xdg.as_os_str()),
-                    (SOCKET_VAR, OsStr::new(SOCKET)),
-                ],
-            },
-            TRIAL,
-        )
-        .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
         );
     }
 
@@ -2962,137 +3346,5 @@ printf '%s\n' '{{"type":"user.message","data":{{"content":"go","delivery":"idle"
                 ..
             })
         ));
-    }
-
-    /// The linear package declares the Linear credentials it reads
-    /// (`linear_credential_names`, its `lib/common.sh`) and the folders it
-    /// keeps a minted sign-in in (`linear_private_paths`, its `lib/auth.sh`).
-    /// The wrapper unsets each name and masks each folder, under each
-    /// environment the package picks its folders by.
-    #[test]
-    #[cfg(unix)]
-    fn confinement_hides_each_credential_and_token_store_the_linear_package_declares() {
-        const DECLARED: &str = r#"source "$1"
-printf 'name %s\n' "${linear_credential_names[@]}"
-linear_private_paths
-printf 'store %s\n' "${_LINEAR_PRIVATE_PATHS[@]}"
-"#;
-        // Each declaring file named whole: the suite reach selects this row
-        // by the paths its code names, and common.sh sources auth.sh.
-        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let common = manifest.join("../../linear/scripts/lib/common.sh");
-        let auth = manifest.join("../../linear/scripts/lib/auth.sh");
-        for file in [&common, &auth] {
-            assert!(
-                file.is_file(),
-                "the linear package beside this one: {}",
-                file.display()
-            );
-        }
-        let path = std::env::var_os("PATH").unwrap();
-        let bash = std::env::split_paths(&path)
-            .map(|dir| dir.join("bash"))
-            .find(|bash| bash.is_file())
-            .expect("bash on PATH");
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        // The package resolves its project from the git checkout it runs in.
-        for args in [
-            &["init", "-q"][..],
-            &["config", "gc.auto", "0"],
-            &["config", "maintenance.auto", "false"],
-        ] {
-            let git = std::process::Command::new("git")
-                .args(args)
-                .current_dir(&root)
-                .env_clear()
-                .env("PATH", &path)
-                .env("HOME", &root)
-                .output()
-                .unwrap();
-            assert!(
-                git.status.success(),
-                "{args:?}: {}",
-                String::from_utf8_lossy(&git.stderr)
-            );
-        }
-        let words = linux_words_with_masks(&grants("/w/tree"), []);
-        // XDG_CACHE_HOME, HOME and TMPDIR as the package reads them.
-        let rows = [
-            (
-                "cache folder named",
-                Some("/fixture/cache"),
-                Some("/fixture/home"),
-                Some("/fixture/tmp"),
-            ),
-            (
-                "empty cache folder, home's",
-                Some(""),
-                Some("/fixture/home"),
-                None,
-            ),
-            ("no cache folder, no home", None, None, Some("/fixture/tmp")),
-        ];
-        for (name, cache, home, tmp) in rows {
-            let mut read = std::process::Command::new(&bash);
-            read.args(["-c", DECLARED, "linear-declaration"])
-                .arg(&common)
-                .current_dir(&root)
-                .env_clear()
-                .env("PATH", &path)
-                .env("LINEAR_SKIP_API_KEY_RESOLUTION", "1");
-            let env = |key: &str| match key {
-                "XDG_CACHE_HOME" => cache,
-                "HOME" => home,
-                "TMPDIR" => tmp,
-                _ => None,
-            };
-            for key in ["XDG_CACHE_HOME", "HOME", "TMPDIR"] {
-                if let Some(value) = env(key) {
-                    read.env(key, value);
-                }
-            }
-            let out = read.output().unwrap();
-            assert!(
-                out.status.success(),
-                "{name}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let text = String::from_utf8(out.stdout).unwrap();
-            let names: Vec<&str> = text
-                .lines()
-                .filter_map(|line| line.strip_prefix("name "))
-                .collect();
-            let stores: Vec<PathBuf> = text
-                .lines()
-                .filter_map(|line| line.strip_prefix("store "))
-                .map(PathBuf::from)
-                .collect();
-            // A read that lost the lists: the personal key the package
-            // documents and its temporary store stand in every environment.
-            assert!(names.contains(&"LINEAR_API_KEY"), "{name}: {names:?}");
-            assert!(
-                stores
-                    .iter()
-                    .any(|store| store.starts_with(tmp.unwrap_or("/tmp"))),
-                "{name}: {stores:?}"
-            );
-            for credential in names {
-                let unset = [plain("--unsetenv"), plain(credential)];
-                assert!(
-                    words.windows(2).any(|pair| pair == unset),
-                    "{name}: {credential} reaches the lane"
-                );
-            }
-            let masked =
-                linear_token_stores_in(|key| env(key).map(OsString::from), home.map(PathBuf::from));
-            for store in stores {
-                assert!(
-                    masked.contains(&store),
-                    "{name}: {} unmasked in {masked:?}",
-                    store.display()
-                );
-            }
-        }
     }
 }

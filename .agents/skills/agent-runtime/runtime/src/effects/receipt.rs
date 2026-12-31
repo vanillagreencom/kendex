@@ -17,7 +17,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::launch::{COPILOT_TOKEN_UNREAD, LaunchCommand, shell_quote};
+use crate::launch::{
+    BWRAP_OPTIONS_INVALID, COPILOT_TOKEN_UNREAD, LaunchCommand, TmuxStart, publish_input,
+    shell_quote,
+};
 use serde::Deserialize;
 
 use crate::error::Result;
@@ -40,6 +43,7 @@ impl Receipt {
     pub(super) fn refusal(&self) -> Option<&'static str> {
         self.refusal.map(|refusal| match refusal {
             StartupRefusal::CopilotTokenUnread => COPILOT_TOKEN_UNREAD,
+            StartupRefusal::BwrapOptionsInvalid => BWRAP_OPTIONS_INVALID,
         })
     }
 }
@@ -72,6 +76,7 @@ struct Wire {
 #[serde(rename_all = "kebab-case")]
 enum StartupRefusal {
     CopilotTokenUnread,
+    BwrapOptionsInvalid,
 }
 
 /// Read and validate the receipt at `path` for `intent_id`.
@@ -174,6 +179,16 @@ fn launch_path(receipt: &Path) -> PathBuf {
     receipt.with_extension("launch")
 }
 
+/// The receipt identifies the protected input even during recovery, when
+/// the launch command and its grants may no longer be available.
+fn herdr_launch_path(receipt: &Path) -> Result<PathBuf> {
+    let receipt = std::path::absolute(receipt)
+        .map_err(|e| crate::Error::io("resolve-receipt", receipt, e))?;
+    let root = crate::confine::pi_sign_in_path()
+        .ok_or_else(|| crate::Error::refused("grant-home", &[]))?;
+    Ok(crate::confine::pi_sign_in_backing(&root, &receipt).join("herdr-launch"))
+}
+
 /// Write the launch for `intent_id` into its file beside the receipt at
 /// `path` and return the line typed into the fresh pane, which runs that
 /// file under `/bin/sh`. The file writes the receipt by temporary name and
@@ -195,11 +210,10 @@ pub(super) fn launch_line(path: &Path, intent_id: &str, command: &LaunchCommand)
         )
     };
     let token_unread = format!("{}; exit 1", registration(Some(COPILOT_TOKEN_UNREAD)));
-    let script = format!(
-        "{} && {}\n",
-        registration(None),
-        command.receipt_shell_line(&token_unread),
-    );
+    let options_invalid = format!("{}; exit 1", registration(Some(BWRAP_OPTIONS_INVALID)));
+    let start = command.prepare_receipt(&token_unread, &options_invalid)?;
+    start.publish_inputs()?;
+    let script = format!("{} && {}\n", registration(None), start.line);
     let file = launch_path(path);
     fs::write(&file, script).map_err(|e| crate::Error::io("write-launch", &file, e))?;
     Ok(format!(
@@ -241,6 +255,7 @@ enum HerdrOutcome {
     Opened,
     SocketDirectoryUnsafe,
     CopilotTokenUnread,
+    BwrapOptionsInvalid,
 }
 
 pub enum HerdrOpened {
@@ -280,23 +295,28 @@ impl HerdrReceipt {
         })
     }
 
-    pub fn argv(&self, [shell, flag, command]: [String; 3]) -> Result<Vec<String>> {
+    pub fn argv(&self) -> Result<Vec<String>> {
         let path = self
             .path
             .to_str()
             .ok_or_else(|| crate::Error::refused("receipt-path-invalid", &[]))?;
         let temp = shell_quote(&format!("{path}.tmp"));
         let receipt = shell_quote(path);
+        let launch = shell_quote(
+            herdr_launch_path(&self.path)?
+                .to_str()
+                .ok_or_else(|| crate::Error::refused("receipt-path-invalid", &[]))?,
+        );
         // The check and exec run in this shell. The socket mask uses the
         // directory checked before the shell marks the launch opened.
         let script = format!(
             "attempt=$1\nherdr_launch_receipt() {{ (umask 077 && \
              printf '{{\"intent\":\"%s\",\"pane\":\"%s\",\"pid\":%s,\"outcome\":\"%s\"}}\\n' \
-             \"$attempt\" \"${{HC_TERMINAL_ID:?}}\" \"$$\" \"$1\" > {temp} && mv {temp} {receipt}); }}\n{command}"
+             \"$attempt\" \"${{HC_TERMINAL_ID:?}}\" \"$$\" \"$1\" > {temp} && mv {temp} {receipt}); }}\n. {launch}"
         );
         Ok(vec![
-            shell,
-            flag,
+            "/bin/sh".into(),
+            "-c".into(),
             script,
             host::HERDR_RECEIPT_ARG0.into(),
             self.attempt.clone(),
@@ -305,6 +325,13 @@ impl HerdrReceipt {
 
     pub fn arm(&self) -> Result<()> {
         arm(&self.path)
+    }
+
+    pub fn publish_launch(&self, start: &TmuxStart<'_>) -> Result<()> {
+        start.publish_inputs()?;
+        let path = herdr_launch_path(&self.path)?;
+        crate::confine::prepare_launch_input_dir(&self.path)?;
+        publish_input(&path, start.line.as_bytes())
     }
 
     /// Resolve a receipt only to its exact terminal and original process on
@@ -330,17 +357,25 @@ impl HerdrReceipt {
             return Err(crate::Error::refused("receipt-terminal-mismatch", &[]));
         }
         match wire.outcome {
-            HerdrOutcome::Opened | HerdrOutcome::CopilotTokenUnread => {
+            HerdrOutcome::Opened
+            | HerdrOutcome::CopilotTokenUnread
+            | HerdrOutcome::BwrapOptionsInvalid => {
                 let disposition =
                     terminal.launch_disposition(&self.attempt, wire.pid, self.controller)?;
-                if matches!(wire.outcome, HerdrOutcome::CopilotTokenUnread) {
+                let refused = match wire.outcome {
+                    HerdrOutcome::Opened => None,
+                    HerdrOutcome::CopilotTokenUnread => Some(COPILOT_TOKEN_UNREAD),
+                    HerdrOutcome::BwrapOptionsInvalid => Some(BWRAP_OPTIONS_INVALID),
+                    HerdrOutcome::SocketDirectoryUnsafe => unreachable!("separate disposition"),
+                };
+                if let Some(cause) = refused {
                     // The receipt is written before exit. The existing
                     // attempt proof still owns the terminal until it ends.
                     return Ok(match disposition {
                         host::HerdrLaunchDisposition::Live(_) => None,
-                        host::HerdrLaunchDisposition::Ended(_) => Some(HerdrOpened::Ended {
-                            cause: COPILOT_TOKEN_UNREAD,
-                        }),
+                        host::HerdrLaunchDisposition::Ended(_) => {
+                            Some(HerdrOpened::Ended { cause })
+                        }
                     });
                 }
                 Ok(Some(match disposition {
@@ -383,12 +418,16 @@ fn check_attempt(attempt: &str) -> Result<()> {
     }
 }
 
-/// Remove the receipt and its launch file once its intent is closed. Best
-/// effort: a file nothing will read again is not a reason to refuse the
-/// recorded outcome, and a file already gone is the wanted state.
+/// Remove the receipt and its startup inputs once its intent is closed.
+/// The receipt-adjacent launch file can also belong to an older Herdr
+/// attempt. A cleanup failure cannot change the recorded outcome.
 pub(super) fn remove(path: &Path) {
     let _ = fs::remove_file(path);
     let _ = fs::remove_file(launch_path(path));
+    if let Ok(input) = herdr_launch_path(path) {
+        let _ = fs::remove_file(&input);
+        let _ = fs::remove_dir(input.parent().expect("the launch input has a directory"));
+    }
 }
 
 #[cfg(test)]
@@ -399,6 +438,35 @@ mod tests {
     use super::*;
 
     const ID: &str = "launch-session:KEN-1:1769600000123456789-1837";
+
+    #[test]
+    #[cfg(unix)]
+    fn herdr_launch_argv_does_not_source_the_worker_writable_receipt_directory() {
+        const ATTEMPT: &str = "1769600000123456789-1837";
+        let dir = tempfile::tempdir().unwrap();
+        let writable = dir.path().canonicalize().unwrap();
+        let receipts = [
+            HerdrReceipt::for_record(&writable.join("record.json"), ATTEMPT).unwrap(),
+            HerdrReceipt::for_operation(&record::receipt_path(&writable, ID), ATTEMPT).unwrap(),
+        ];
+        let protected = std::env::home_dir()
+            .unwrap()
+            .join(".cache/kendex/pi-sign-in");
+        let prefix = shell_quote(&format!("{}/", protected.display()));
+        let prefix = prefix.strip_suffix('\'').unwrap_or(&prefix);
+        for receipt in receipts {
+            receipt.arm().unwrap();
+            let adjacent = receipt.path.with_extension("launch");
+            fs::write(&adjacent, b"worker fixture data").unwrap();
+            let argv = receipt.argv().unwrap();
+            let (_, input) = argv[2].rsplit_once("\n. ").unwrap();
+            assert_ne!(input, shell_quote(adjacent.to_str().unwrap()));
+            assert!(
+                input.starts_with(prefix),
+                "unexpected Herdr startup input: {input}"
+            );
+        }
+    }
 
     fn write(dir: &Path, text: &str) -> std::path::PathBuf {
         let path = crate::record::receipt_path(dir, ID);

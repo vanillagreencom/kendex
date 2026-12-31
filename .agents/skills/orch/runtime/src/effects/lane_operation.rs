@@ -2077,6 +2077,61 @@ pub(super) fn pick_account<'a>(
     )
 }
 
+/// Ask the ordinary start picker once, with its subprocess group bounded.
+/// A review seat is advisory and never takes a claim.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the ordinary lane pick runs in its own bounded process group"
+)]
+pub(super) fn pick_review_account(
+    settings: &Settings,
+    fleet: &Path,
+    harness: Harness,
+) -> Option<PathBuf> {
+    use agent_runtime::accounts::AccountRow;
+    use agent_runtime::host::{self, Place};
+
+    let executable = std::env::current_exe().ok()?;
+    let mut args = Vec::new();
+    if !settings.private_env {
+        args.push("--no-private-env");
+    }
+    args.extend([
+        "--state-dir",
+        settings.state_dir.to_str()?,
+        "lane",
+        "pick",
+        "--file",
+        fleet.to_str()?,
+        "--harness",
+        harness.name(),
+    ]);
+    let output = host::run_tagged_in_own_group(
+        "review-seat",
+        "orch-runtime",
+        &executable,
+        "lane pick",
+        &args,
+        Place {
+            cwd: Some(&settings.roots.project),
+            env: &[],
+        },
+        Duration::from_secs(10),
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let reply: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let result = &reply["result"];
+    let record = &result["record"];
+    if result["answer"] != "lane" || record["verdict"] != "room" {
+        return None;
+    }
+    let row = AccountRow::parse(record, &settings.accounts.get().ok()?)?;
+    (!row.usage_read_failed()).then(|| PathBuf::from(row.config_dir))
+}
+
 /// The lane set's store transition, applied as the engine's progress
 /// writes are.
 fn apply_lane_store(run: &Run, request: &Request) -> Result<Applied> {

@@ -1553,7 +1553,7 @@ struct PrivateHerdr {
 impl PrivateHerdr {
     fn start() -> Self {
         let core = Self {
-            root: tempfile::tempdir().unwrap(),
+            root: tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap(),
         };
         std::fs::create_dir_all(core.root.path().join("config/herdr-core")).unwrap();
         std::fs::create_dir_all(core.root.path().join(".local/bin")).unwrap();
@@ -2726,6 +2726,8 @@ done
             opening_line,
             1,
         );
+        let inputs = cwd.join(".cache/kendex/pi-sign-in");
+        assert!(std::fs::read_dir(inputs).unwrap().next().is_none());
         let saved = &original["herdr"];
         let address = saved["terminal"]["address"].as_str().unwrap();
         let detail = || core.engine(&["get", "--json", address]);
@@ -3350,8 +3352,10 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
         "printf '{\"type\":\"user\",\"message\":{\"content\":\"opening turn\"},\"sessionId\":\"%s\",\"cwd\":\"%s\"}\\n' \"$session\" \"$PWD\" > \"$rows\"",
         1,
     );
-    let proof = root.join("launch-env");
-    let socket_probe = root.join("socket-probe");
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let proof = work.join("launch-env");
+    let socket_probe = work.join("socket-probe");
     let source = source.replacen("#!/bin/bash\n", &format!(
         "#!/bin/bash\nprintf '%s %s %s %s\\n' \"${{AGENT_RUNTIME_TERMINAL-unset}}\" \"${{AGENT_RUNTIME_MANAGED-unset}}\" \"${{CLAUDE_CODE_CHILD_SESSION-unset}}\" \"$(umask)\" > '{}'\n{{ if hc ls >/dev/null 2>&1; then echo open; else echo hidden; fi\nif [ -S {} ]; then echo socket; else echo masked; fi\nholder=$(find {} -maxdepth 1 -type s ! -name hc.sock -print -quit) || exit 1\nif [ -n \"$holder\" ]; then echo holder; else echo 'no holder'; fi; }} > '{}'\n", proof.display(), shell_quote(&core.socket().display().to_string()), shell_quote(&core.socket().parent().unwrap().display().to_string()), socket_probe.display()
     ), 1);
@@ -3500,8 +3504,10 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
             serde_json::from_slice(&std::fs::read(&intent).unwrap()).unwrap();
         // This intentionally binds the parent of the core socket into the
         // sandbox. The Herdr socket mask must come after that grant.
-        confined["grants"] =
-            serde_json::json!({"writable": [root], "file": root.join("grants.json")});
+        confined["grants"] = serde_json::json!({
+            "writable": [&work, &home, core.socket().parent().unwrap()],
+            "file": root.join("grants.json"),
+        });
         std::fs::write(&intent, confined.to_string()).unwrap();
         std::fs::remove_file(&socket_probe).unwrap();
         let confined_record = root.join("confined.json");
@@ -3598,6 +3604,8 @@ fn standalone_herdr_reports_an_unreadable_copilot_token_as_a_launch_refusal() {
     let core = PrivateHerdr::start();
     core.guard();
     let root = core.root.path();
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
     let home = root.join("copilot-seat");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("config.json"), "{").unwrap();
@@ -3607,9 +3615,9 @@ fn standalone_herdr_reports_an_unreadable_copilot_token_as_a_launch_refusal() {
     std::fs::write(
         &intent,
         serde_json::json!({
-            "harness": "copilot", "home": home, "cwd": root, "program": program,
+            "harness": "copilot", "home": home, "cwd": work, "program": program,
             "grants": {
-                "writable": [root], "file": root.join("grants.json"),
+                "writable": [work], "file": root.join("grants.json"),
                 "copilot_token": {"program": binary(), "home": home},
             }
         })
@@ -3629,12 +3637,14 @@ fn standalone_herdr_reports_an_unreadable_copilot_token_as_a_launch_refusal() {
     );
     assert_eq!(reply["refusal"]["key"], "copilot-token-unread", "{reply}");
     assert!(!record.exists());
-    assert!(!root.join("harness-started").exists());
+    assert!(!work.join("harness-started").exists());
 }
 
 #[test]
 #[cfg(unix)]
 fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
+    use std::os::unix::fs::PermissionsExt as _;
+
     if !herdr_available() {
         return;
     }
@@ -3703,6 +3713,13 @@ fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
     assert!(saved["pane"].get("attempt").is_none());
     let attempt = saved["herdr_attempt"].as_str().unwrap().to_owned();
     let receipt = agent_runtime::record::receipt_path(root, &attempt);
+    let input = agent_runtime::confine::pi_sign_in_backing(
+        &root.join(".cache/kendex/pi-sign-in"),
+        &receipt,
+    )
+    .join("herdr-launch");
+    let mode = std::fs::metadata(&input).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     while !receipt.exists() {
         assert!(
@@ -3814,6 +3831,7 @@ fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
     );
     assert_eq!(std::fs::read_to_string(opened).unwrap(), opened_once);
     assert!(!receipt.exists());
+    assert!(!input.exists());
     let published: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
     assert_eq!(published["herdr_attempt"], attempt);
@@ -7113,24 +7131,384 @@ fn wrapper_root() -> (tempfile::TempDir, PathBuf) {
     (dir, root)
 }
 
+#[cfg(target_os = "linux")]
+fn wrapper_fixture(test: &str) -> Option<PathBuf> {
+    const ROOT: &str = "KENDEX_WRAPPER_FIXTURE_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        return Some(root.into());
+    }
+    let (_dir, root) = wrapper_root();
+    let home = root.join("home");
+    let out = isolation::program(std::env::current_exe().unwrap())
+        .args(["--exact", test])
+        .env(ROOT, &root)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed;"),
+        "{test}: {stdout}\n{}",
+        isolation::stderr(&out)
+    );
+    None
+}
+
 /// The wrapper's environment and words for `grants`, run as the pane's
 /// line would run them: the environment set on the wrapper's process, the
 /// words after its name. Grants with no display and no token spell no word
-/// the pane's shell expands.
+/// the pane's shell expands. The launch publisher uses the fixture's home.
 #[cfg(target_os = "linux")]
-fn plain_wrapper(grants: &agent_runtime::confine::Grants) -> (Vec<(String, String)>, Vec<String>) {
-    use agent_runtime::confine::{Word, linux_env, linux_words};
+fn plain_wrapper(
+    grants: &agent_runtime::confine::Grants,
+    home: &Path,
+) -> (Vec<(String, String)>, Vec<String>) {
+    use agent_runtime::confine::{Confinement, Word};
+    use agent_runtime::launch;
+
+    assert_eq!(std::env::home_dir().as_deref(), Some(home));
+    let intent = serde_json::from_value(serde_json::json!({
+        "harness": "claude", "cwd": home, "grants": grants,
+    }))
+    .unwrap();
+    let command = launch::build(&intent).unwrap();
+    let Some(Confinement::Confined { wrapper }) = &command.confinement else {
+        panic!("expected a confined fixture")
+    };
+    command.prepare_tmux().unwrap().publish_inputs().unwrap();
     let plain = |word| match word {
         Word::Plain(word) => word,
         Word::Display(_) | Word::Text(_) | Word::CopilotToken(_) => {
             panic!("a shell word without its grant")
         }
     };
-    let env = linux_env(grants)
+    let env = wrapper
+        .env
+        .clone()
         .into_iter()
         .map(|(name, value)| (name, plain(value)))
         .collect();
-    (env, linux_words(grants).into_iter().map(plain).collect())
+    (env, wrapper.words.iter().cloned().map(plain).collect())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_readable_main_checkout_keeps_its_nested_worktree_writable() {
+    let Some(root) = wrapper_fixture("a_readable_main_checkout_keeps_its_nested_worktree_writable")
+    else {
+        return;
+    };
+    let home = root.join("home");
+    let main = home.join("main");
+    let worktree = main.join("worktrees/lane");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(main.join("settings"), "planted settings\n").unwrap();
+    let grants = serde_json::from_value(serde_json::json!({
+        "file": worktree.join("grants.json"),
+        "readable": [&main],
+        "writable": [&worktree],
+    }))
+    .unwrap();
+    let (env, words) = plain_wrapper(&grants, &home);
+    let out = Command::new("bwrap")
+        .args(words)
+        .args([
+            "/bin/sh",
+            "-ec",
+            r#"test "$(cat "$1/settings")" = 'planted settings'
+if touch "$1/main-write" 2>/dev/null; then exit 42; fi
+touch "$2/lane-write""#,
+            "fixture",
+        ])
+        .args([&main, &worktree])
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .envs(env)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(worktree.join("lane-write").is_file());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn an_offline_worker_can_start_bubblewrap_with_a_private_proc() {
+    let Some(root) = wrapper_fixture("an_offline_worker_can_start_bubblewrap_with_a_private_proc")
+    else {
+        return;
+    };
+    let home = root.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let grants =
+        serde_json::from_value(serde_json::json!({"file": root.join("grants.json")})).unwrap();
+    let (env, words) = plain_wrapper(&grants, &home);
+    let out = Command::new("bwrap")
+        .args(words)
+        .args([
+            "/bin/sh",
+            "-ec",
+            r#"
+        outer=$(readlink /proc/self/ns/pid)
+        exec bwrap --unshare-user --unshare-pid --die-with-parent \
+            --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib \
+            --ro-bind-try /lib64 /lib64 --proc /proc -- /bin/sh -ec '
+                ns=$(readlink /proc/1/ns/pid)
+                test "$(readlink /proc/self/ns/pid)" = "$ns"
+                test "$ns" != "$1"
+            ' inner "$outer"
+        "#,
+        ])
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .envs(env)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_shared_process_list_refuses_access_through_a_host_peers_proc_entries() {
+    struct Peer(std::process::Child);
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let Some(root) =
+        wrapper_fixture("a_shared_process_list_refuses_access_through_a_host_peers_proc_entries")
+    else {
+        return;
+    };
+    let home = root.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let planted = home.join("planted");
+    std::fs::write(&planted, "host process fixture").unwrap();
+    // A multicall coreutils binary selects its applet by this basename.
+    let executable = home.join("sleep");
+    std::fs::copy("/usr/bin/sleep", &executable).unwrap();
+    let peer = Peer(
+        Command::new("/bin/sh")
+            .args(["-ec", "exec 9<\"$1\"; exec \"$2\" 120", "fixture"])
+            .args([&planted, &executable])
+            .current_dir(&home)
+            .env_clear()
+            .env("PROC_FIXTURE", "planted")
+            .spawn()
+            .unwrap(),
+    );
+    let proc = PathBuf::from(format!("/proc/{}", peer.0.id()));
+    let descriptor = proc.join("fd/9");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !std::fs::read_link(&descriptor).is_ok_and(|path| path == planted) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "host did not plant its descriptor"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        std::fs::read(&descriptor).is_ok_and(|bytes| bytes == b"host process fixture"),
+        "host cannot read the planted descriptor"
+    );
+    let mapping = loop {
+        let maps = std::fs::read_to_string(proc.join("maps")).unwrap();
+        if let Some(entry) = maps.lines().find_map(|line| {
+            let (range, path) = line.split_once(' ')?;
+            path.ends_with(executable.to_str().unwrap())
+                .then(|| range.to_owned())
+        }) {
+            break entry;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "host did not find the peer's planted mapping"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(
+        std::fs::read_dir(proc.join("map_files"))
+            .unwrap()
+            .any(|entry| {
+                entry.is_ok_and(|entry| entry.file_name() == std::ffi::OsStr::new(&mapping))
+            }),
+        "host map_files does not list the planted mapping"
+    );
+    let root_plant = proc.join("root").join(planted.strip_prefix("/").unwrap());
+    assert!(
+        std::fs::read(&root_plant).is_ok_and(|bytes| bytes == b"host process fixture"),
+        "host cannot read the planted file through the peer root"
+    );
+    assert!(
+        std::fs::read(proc.join("environ")).is_ok_and(|bytes| bytes
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == b"PROC_FIXTURE=planted")),
+        "host cannot read the planted peer environment"
+    );
+    let pid_ns = std::fs::read_link("/proc/self/ns/pid").unwrap();
+    let user_ns = std::fs::read_link("/proc/self/ns/user").unwrap();
+    let grants =
+        serde_json::from_value(serde_json::json!({"file": root.join("grants.json")})).unwrap();
+    let (env, words) = plain_wrapper(&grants, &home);
+    let out = Command::new("bwrap")
+        .args(words)
+        .args([
+            "/bin/sh",
+            "-ec",
+            r#"
+test -d "$1"
+test "$(readlink /proc/self/ns/pid)" = "$3"
+test "$(readlink /proc/self/ns/user)" != "$4"
+opens() { ( : < "$1" ) 2>/dev/null; }
+require_no_open() {
+    if opens "$2"; then printf 'opened: %s\n' "$1"; exit 42; fi
+}
+require_no_link() {
+    if readlink "$2" >/dev/null 2>&1; then printf 'resolved: %s\n' "$1"; exit 42; fi
+}
+require_no_open root "$2"
+require_no_open cwd "$1/cwd/"
+require_no_open environ "$1/environ"
+ls -1 "$1/fd/" | grep -qx 9
+require_no_link fd-descriptor "$1/fd/9"
+require_no_open fd-descriptor "$1/fd/9"
+task=$1/task/${1##*/}
+require_no_link task-fd-descriptor "$task/fd/9"
+require_no_open task-fd-descriptor "$task/fd/9"
+require_no_link task-root "$task/root"
+require_no_open task-root "$task/root${2#"$1/root"}"
+require_no_link task-cwd "$task/cwd"
+require_no_open task-cwd "$task/cwd/"
+require_no_open mem "$1/mem"
+require_no_open maps "$1/maps"
+if ls -a "$1/map_files/" >/dev/null 2>&1; then
+    echo 'listed: map_files directory'
+    exit 42
+fi
+require_no_link map-files-entry "$1/map_files/$5"
+require_no_open map-files-entry "$1/map_files/$5"
+if ( IFS= read -r line || [ -n "$line" ] ) 2>/dev/null < "$1/fdinfo/9"; then
+    echo 'readable: fdinfo'
+    exit 42
+fi
+"#,
+            "fixture",
+        ])
+        .args([&proc, &root_plant, &pid_ns, &user_ns])
+        .arg(mapping)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .envs(env)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn another_mount_only_exposes_the_named_disk_path_and_refuses_a_home_alias() {
+    use agent_runtime::{Error, confine::linux_words};
+    const CHILD: &str = "KENDEX_FIXTURE_DISK_ROOT";
+    if let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) {
+        let home = root.join("home");
+        let disk = root.join("disk");
+        let work = root.join("lane");
+        std::fs::create_dir(disk.join("package")).unwrap();
+        std::fs::write(disk.join("package/tool"), "allowed").unwrap();
+        let private = disk.join("unrelated");
+        std::fs::write(&private, "planted outside disk input").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&private).unwrap(),
+            "planted outside disk input"
+        );
+        let mut grants: agent_runtime::confine::Grants = serde_json::from_value(serde_json::json!({
+            "file": work.join("grants.json"), "writable": [&work], "readable": [disk.join("package")],
+        })).unwrap();
+        let (env, words) = plain_wrapper(&grants, &home);
+        let out = Command::new("bwrap")
+            .args(words)
+            .args([
+                "/bin/sh",
+                "-ec",
+                r#"
+                test "$(cat "$1/package/tool")" = allowed
+                if cat "$1/unrelated"; then exit 42; fi
+            "#,
+                "worker",
+            ])
+            .arg(&disk)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .envs(env)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(private.to_str().unwrap()));
+        let alias = root.join("alias");
+        assert_eq!(
+            std::fs::read_to_string(alias.join("marker")).unwrap(),
+            "planted home input"
+        );
+        grants.readable.push(alias.clone());
+        let error = linux_words(&grants, &home).unwrap_err();
+        assert!(
+            matches!(error, Error::Refused { key: "grant-source-home-alias", fields }
+            if fields.iter().any(|(key, value)| key == "path" && value == alias.to_str().unwrap()))
+        );
+        return;
+    }
+    let (_dir, root) = wrapper_root();
+    let [home, disk, alias, lane] = ["home", "disk", "alias", "lane"].map(|name| root.join(name));
+    for path in [&home, &disk, &alias, &lane] {
+        std::fs::create_dir(path).unwrap();
+    }
+    std::fs::write(home.join("marker"), "planted home input").unwrap();
+    let out = Command::new("bwrap")
+        .args([
+            "--unshare-user",
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--bind",
+        ])
+        .args([&root, &root])
+        .arg("--tmpfs")
+        .arg(&disk)
+        .arg("--bind")
+        .args([&home, &alias])
+        .arg("--")
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "another_mount_only_exposes_the_named_disk_path_and_refuses_a_home_alias",
+        ])
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env(CHILD, &root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// The kernel holds what the grants say, for the program and its child:
@@ -7144,7 +7522,11 @@ fn plain_wrapper(grants: &agent_runtime::confine::Grants) -> (Vec<(String, Strin
 fn a_program_under_the_words_writes_its_worktree_and_is_refused_its_home_and_the_runtime_sockets() {
     use agent_runtime::confine::Grants;
     use std::os::unix::net::UnixListener;
-    let (_dir, root) = wrapper_root();
+    let Some(root) = wrapper_fixture(
+        "a_program_under_the_words_writes_its_worktree_and_is_refused_its_home_and_the_runtime_sockets",
+    ) else {
+        return;
+    };
     let [home, wt, seat, rt] = ["home", "wt", "seat", "rt"].map(|n| root.join(n));
     for dir in [&home, &wt, &seat.join("projects"), &rt] {
         std::fs::create_dir_all(dir).unwrap();
@@ -7153,6 +7535,7 @@ fn a_program_under_the_words_writes_its_worktree_and_is_refused_its_home_and_the
     let _bus = UnixListener::bind(rt.join("bus")).unwrap();
     let _agent = UnixListener::bind(rt.join("agent.sock")).unwrap();
     let grants = Grants {
+        readable: Vec::new(),
         writable: vec![wt.clone(), seat.join("projects")],
         seats: vec![seat.clone()],
         seat_mounts: Vec::new(),
@@ -7167,7 +7550,7 @@ fn a_program_under_the_words_writes_its_worktree_and_is_refused_its_home_and_the
         unconfined: None,
         file: root.join("grants.json"),
     };
-    let (env, words) = plain_wrapper(&grants);
+    let (env, words) = plain_wrapper(&grants, &home);
     let script = r#"touch "$HOME/x" 2>/dev/null && echo home=written || echo home=refused
 sh -c 'touch "$HOME/child"' 2>/dev/null && echo child=written || echo child=refused
 touch "$1/y" && echo worktree=written || echo worktree=refused
@@ -7228,12 +7611,17 @@ echo "confined=${AGENT_RUNTIME_CONFINED:-none}"
 #[cfg(target_os = "linux")]
 fn a_program_under_the_words_whose_tmpdir_is_outside_the_grants_writes_its_scratch() {
     use agent_runtime::confine::Grants;
-    let (_dir, root) = wrapper_root();
+    let Some(root) = wrapper_fixture(
+        "a_program_under_the_words_whose_tmpdir_is_outside_the_grants_writes_its_scratch",
+    ) else {
+        return;
+    };
     let [home, wt, outside] = ["home", "wt", "outside"].map(|n| root.join(n));
     for dir in [&home, &wt, &outside] {
         std::fs::create_dir_all(dir).unwrap();
     }
     let grants = Grants {
+        readable: Vec::new(),
         writable: vec![wt.clone()],
         seats: Vec::new(),
         seat_mounts: Vec::new(),
@@ -7248,7 +7636,7 @@ fn a_program_under_the_words_whose_tmpdir_is_outside_the_grants_writes_its_scrat
         unconfined: None,
         file: root.join("grants.json"),
     };
-    let (env, words) = plain_wrapper(&grants);
+    let (env, words) = plain_wrapper(&grants, &home);
     let names = [
         "TMPDIR",
         "CLAUDE_CODE_TMPDIR",
@@ -7287,9 +7675,8 @@ for name in "$@"; do eval "echo $name=\$$name"; done"#;
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
 
-/// A confined setup that fails because the wrapper cannot make a mount (a
-/// read-only grant naming a link, which bwrap refuses as a destination)
-/// names the wrapper's refusal; a setup that fails under words that stand
+/// A confined setup whose required mount source is missing names the
+/// wrapper's refusal. A setup that fails under words that stand
 /// keeps its own `runtime-unbuilt`.
 #[test]
 #[cfg(target_os = "linux")]
@@ -7307,11 +7694,10 @@ fn a_confined_setup_whose_words_fail_names_the_wrapper_and_one_that_fails_itself
         &wt.join(setup),
         "#!/bin/sh\necho 'setup: failed' >&2\nexit 3\n",
     );
-    std::fs::write(root.join("settings-file.json"), "{}").unwrap();
-    std::os::unix::fs::symlink(root.join("settings-file.json"), root.join("settings.json"))
-        .unwrap();
+    let absent = root.join("required-settings.json");
     let refusal = |read_only: Vec<PathBuf>| {
         let grants = Grants {
+            readable: Vec::new(),
             writable: vec![wt.clone()],
             seats: Vec::new(),
             seat_mounts: Vec::new(),
@@ -7343,7 +7729,7 @@ fn a_confined_setup_whose_words_fail_names_the_wrapper_and_one_that_fails_itself
             other => panic!("{other:?}"),
         }
     };
-    let (key, fields) = refusal(vec![root.join("settings.json")]);
+    let (key, fields) = refusal(vec![absent.clone()]);
     assert_eq!(key, "confinement-failed", "{fields:?}");
     let field = |fields: &[(String, String)], name: &str| {
         fields
@@ -7360,6 +7746,7 @@ fn a_confined_setup_whose_words_fail_names_the_wrapper_and_one_that_fails_itself
         field(&fields, "detail").starts_with("bwrap: "),
         "bwrap's own line: {fields:?}"
     );
+    assert!(field(&fields, "detail").contains(absent.to_str().unwrap()));
     let (key, fields) = refusal(Vec::new());
     assert_eq!(key, "runtime-unbuilt", "{fields:?}");
     assert_eq!(field(&fields, "detail"), "setup: failed");
@@ -7551,7 +7938,20 @@ impl ConfinedWorld {
         serde_json::Value,
         std::collections::BTreeMap<String, String>,
     ) {
-        self.launch_with(harness, window, desktop, None)
+        self.launch_with(harness, window, desktop, None, &[])
+    }
+
+    fn launch_command(&self, intent: &Path, record: &Path, window: &str) -> Command {
+        let mut command = Command::new(binary());
+        command
+            .args(["launch", "--intent"])
+            .arg(intent)
+            .arg("--record")
+            .arg(record)
+            .arg("--socket")
+            .arg(&self.lanes)
+            .args(["--session", "lanes", "--window-name", window]);
+        command
     }
 
     /// [`ConfinedWorld::launch`] with the grants naming `copilot_token`
@@ -7563,6 +7963,7 @@ impl ConfinedWorld {
         window: &str,
         desktop: bool,
         copilot_token: Option<serde_json::Value>,
+        readable: &[PathBuf],
     ) -> (
         serde_json::Value,
         serde_json::Value,
@@ -7586,6 +7987,7 @@ tmux -S '{display}' display-message -p ok >/dev/null 2>&1 && echo display=reache
 echo "wayland_var=${{WAYLAND_DISPLAY:-none}}"
 echo "confined=${{AGENT_RUNTIME_CONFINED:-none}}"
 [ -z "${{COPILOT_GITHUB_TOKEN:-}}" ] || echo "token_length=${{#COPILOT_GITHUB_TOKEN}}"
+test ! -e /proc/self/fd/3 || exit 1
 }} > '{report}.tmp'
 mv '{report}.tmp' '{report}'
 "#,
@@ -7605,6 +8007,9 @@ mv '{report}.tmp' '{report}'
         if let Some(token) = copilot_token {
             grants["copilot_token"] = token;
         }
+        if !readable.is_empty() {
+            grants["readable"] = serde_json::json!(readable);
+        }
         let intent = self.root.join(format!("intent-{window}.json"));
         std::fs::write(
             &intent,
@@ -7618,14 +8023,12 @@ mv '{report}.tmp' '{report}'
             .to_string(),
         )
         .unwrap();
-        let out = Command::new(binary())
-            .args(["launch", "--intent"])
-            .arg(&intent)
-            .arg("--record")
-            .arg(self.root.join(format!("record-{window}.json")))
-            .arg("--socket")
-            .arg(&self.lanes)
-            .args(["--session", "lanes", "--window-name", window])
+        let out = self
+            .launch_command(
+                &intent,
+                &self.root.join(format!("record-{window}.json")),
+                window,
+            )
             .output()
             .unwrap();
         let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
@@ -7637,11 +8040,20 @@ mv '{report}.tmp' '{report}'
         assert_eq!(reply["ok"], true, "{window}: {reply}");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !report.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{window}: no report; the line: {}",
-                reply["result"]["command_line"]
-            );
+            if std::time::Instant::now() >= deadline {
+                let pane = Command::new("tmux")
+                    .arg("-S")
+                    .arg(&self.lanes)
+                    .args(["capture-pane", "-p", "-t", &format!("lanes:{window}")])
+                    .output()
+                    .unwrap();
+                panic!(
+                    "{window}: no report; pane: {}{}; the line: {}",
+                    String::from_utf8_lossy(&pane.stdout),
+                    String::from_utf8_lossy(&pane.stderr),
+                    reply["result"]["command_line"]
+                );
+            }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let text = std::fs::read_to_string(&report).unwrap();
@@ -7682,7 +8094,7 @@ fn reported(rows: &[(&str, &str)]) -> std::collections::BTreeMap<String, String>
 #[cfg(target_os = "linux")]
 fn a_confined_launch_refuses_home_child_tmux_and_display_and_a_desktop_grant_reaches_the_display() {
     let world = ConfinedWorld::new();
-    let (record, grants, report) = world.launch("claude", "lane", false);
+    let (record, mut grants, report) = world.launch("claude", "lane", false);
     assert_eq!(
         report,
         reported(&[
@@ -7703,11 +8115,16 @@ fn a_confined_launch_refuses_home_child_tmux_and_display_and_a_desktop_grant_rea
         record["confinement"],
         serde_json::json!({"state": "confined"})
     );
-    let file = std::fs::read_to_string(world.root.join("grants-lane.json")).unwrap();
+    let mailbox = world.root.join("grants-lane.json");
+    assert!(!mailbox.exists());
+    let published = agent_runtime::confine::launch_grants_path(&mailbox).unwrap();
+    let file = std::fs::read_to_string(published).unwrap();
+    grants["readable"] = serde_json::json!([world.root.join("bin/lane/claude")]);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&file).unwrap(),
         grants
     );
+    tmux_at(&world.lanes, &["set-option", "-gw", "remain-on-exit", "on"]);
     let (record, _, report) = world.launch("claude", "desk", true);
     assert_eq!(
         report,
@@ -7724,6 +8141,144 @@ fn a_confined_launch_refuses_home_child_tmux_and_display_and_a_desktop_grant_rea
         "{}",
         record["command_line"]
     );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_long_confined_tmux_start_refuses_missing_mount_words() {
+    use agent_runtime::confine::{Word, linux_words};
+    use std::os::unix::fs::MetadataExt;
+
+    let world = ConfinedWorld::new();
+    let reads = (0..5)
+        .map(|index| {
+            let dir = world
+                .root
+                .join(format!("input-{index}-{}", "x".repeat(140)));
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        })
+        .collect::<Vec<_>>();
+    tmux_at(&world.lanes, &["set-option", "-gw", "remain-on-exit", "on"]);
+    let (record, _, report) = world.launch_with("claude", "long", true, None, &reads);
+    assert_eq!(report["confined"], "1");
+    assert_eq!(report["display"], "reached");
+    assert_eq!(report["home"], "refused");
+    assert_eq!(report["tmux"], "refused");
+
+    let line = record["command_line"].as_str().unwrap();
+    assert!(line.len() <= 4095, "{} bytes", line.len());
+    let mailbox = world.root.join("grants-long.json");
+    let grants_file = agent_runtime::confine::launch_grants_path(&mailbox).unwrap();
+    let options_file = grants_file.with_added_extension("bwrap-args");
+    assert!(!mailbox.exists());
+    assert!(!mailbox.with_added_extension("bwrap-args").exists());
+    let grants = serde_json::from_slice(&std::fs::read(&grants_file).unwrap()).unwrap();
+    let words = linux_words(&grants, &std::env::home_dir().unwrap()).unwrap();
+    let display = words
+        .iter()
+        .position(|word| matches!(word, Word::Display(_)))
+        .unwrap();
+    let mut expected = Vec::new();
+    for word in &words[..display - 1] {
+        let Word::Plain(word) = word else {
+            panic!("dynamic word in the mount prefix")
+        };
+        expected.extend_from_slice(word.as_bytes());
+        expected.push(0);
+    }
+    assert_eq!(std::fs::read(&options_file).unwrap(), expected);
+    let options = std::fs::metadata(&options_file).unwrap();
+    let grants = std::fs::metadata(&grants_file).unwrap();
+    assert_eq!(
+        (options.uid(), options.gid(), options.mode()),
+        (grants.uid(), grants.gid(), grants.mode())
+    );
+
+    let record_path = world.root.join("record-long.json");
+    let standing_record = std::fs::read(&record_path).unwrap();
+    let standing_grants = std::fs::read(&grants_file).unwrap();
+    let retry_path = world.root.join("intent-retry.json");
+    let mut retry: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(world.root.join("intent-long.json")).unwrap())
+            .unwrap();
+    retry["grants"]["readable"] = serde_json::json!([]);
+    std::fs::write(&retry_path, retry.to_string()).unwrap();
+    let retry = world
+        .launch_command(&retry_path, &record_path, "retry")
+        .output()
+        .unwrap();
+    assert!(!retry.status.success(), "{retry:?}");
+    let reply: serde_json::Value = serde_json::from_slice(&retry.stdout).unwrap();
+    assert_eq!(reply["refusal"]["key"], "revision-mismatch", "{retry:?}");
+    assert_eq!(std::fs::read(&record_path).unwrap(), standing_record);
+    assert_eq!(std::fs::read(&grants_file).unwrap(), standing_grants);
+    assert_eq!(std::fs::read(&options_file).unwrap(), expected);
+
+    let report = world.wt.join("long");
+    std::fs::remove_file(&report).unwrap();
+    let replay = || {
+        Command::new("/bin/sh")
+            .args(["-c", line])
+            .env("WAYLAND_DISPLAY", "wayland-1")
+            .output()
+            .unwrap()
+    };
+    let accepted = replay();
+    assert!(accepted.status.success() && report.exists(), "{accepted:?}");
+    std::fs::remove_file(&report).unwrap();
+    let refused = || {
+        let output = replay();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(!report.exists(), "{output:?}");
+    };
+    std::fs::remove_file(&options_file).unwrap();
+    refused();
+    std::fs::create_dir(&options_file).unwrap();
+    refused();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_tmux_start_needs_no_checksum_program() {
+    let world = ConfinedWorld::new();
+    let (_, _, report) = world.launch("claude", "checksum", false);
+    assert_eq!(report["confined"], "1");
+    let output = world.wt.join("checksum");
+    std::fs::remove_file(&output).unwrap();
+
+    let mut intent: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(world.root.join("intent-checksum.json")).unwrap())
+            .unwrap();
+    intent["env"] = serde_json::json!({"PATH": std::env::var("PATH").unwrap()});
+    intent["grants"]["file"] = serde_json::json!(world.root.join("grants-again.json"));
+    let intent_path = world.root.join("intent-again.json");
+    std::fs::write(&intent_path, intent.to_string()).unwrap();
+    tmux_at(&world.lanes, &["set-option", "-gw", "remain-on-exit", "on"]);
+    let bin = world.root.join("without-checksums");
+    let path = isolation::path_without(&bin, &["sha256sum", "shasum"]);
+    let run = world
+        .launch_command(&intent_path, &world.root.join("record-again.json"), "again")
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    standalone_wait("start without a checksum program", || {
+        if !output.is_file()
+            && tmux_at(
+                &world.lanes,
+                &["display-message", "-p", "-t", "lanes:again", "#{pane_dead}"],
+            )
+            .trim()
+                == "1"
+        {
+            panic!(
+                "worker exited: {}",
+                tmux_at(&world.lanes, &["capture-pane", "-p", "-t", "lanes:again"])
+            );
+        }
+        output.is_file().then_some(())
+    });
 }
 
 /// A Copilot launch whose grants name no route for its token is
@@ -7746,6 +8301,7 @@ fn an_unconfined_harness_launches_bare_and_its_record_names_the_cause() {
         "routed",
         false,
         Some(serde_json::json!({"program": binary(), "home": world.seat})),
+        &[],
     );
     assert_eq!(
         record["confinement"]["state"], "confined",

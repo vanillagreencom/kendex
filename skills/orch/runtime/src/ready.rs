@@ -502,7 +502,7 @@ fn confinement_lines(settings: &Settings) -> Vec<String> {
     let host = Host::this();
     for harness in Harness::ALL {
         let answer = if harness == Harness::Copilot && host == Host::Linux {
-            match copilot_launch(settings) {
+            match copilot_launch(settings, None) {
                 Ok(launch) => launch.confinement(),
                 Err(error) => {
                     let fields = error
@@ -546,11 +546,18 @@ fn confinement_lines(settings: &Settings) -> Vec<String> {
     clippy::disallowed_methods,
     reason = "one capability read shared by readiness, admission before its lock, and preparation of an earlier intent"
 )]
-pub(crate) fn copilot_launch(settings: &Settings) -> Result<CopilotLaunch> {
+pub(crate) fn copilot_launch(
+    settings: &Settings,
+    launch: Option<&crate::ops::LaunchLane>,
+) -> Result<CopilotLaunch> {
     let binaries = settings.engine.harness_binaries.get()?;
-    Ok(Operation::copilot_launch(
-        binaries.get(&Harness::Copilot).map(PathBuf::as_path),
-    )?)
+    let program = match (binaries.get(&Harness::Copilot), launch) {
+        (None, Some(launch)) if cfg!(target_os = "linux") && on_path(WRAPPER).is_some() => {
+            Some(crate::effects::copilot_program(settings, launch)?)
+        }
+        (program, _) => program.cloned(),
+    };
+    Ok(Operation::copilot_launch(program.as_deref())?)
 }
 
 /// The line naming a configured Codex seat whose lanes run unconfined,

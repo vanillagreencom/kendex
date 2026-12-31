@@ -41,6 +41,8 @@
 use agent_runtime::controller::successor::{self as choice, HeadroomReset, Leaving};
 use agent_runtime::controller::{Pending, TransferCause};
 use agent_runtime::effects::job::Launch as JobLaunch;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -4289,6 +4291,7 @@ fn body<'a>(ctx: Observation) -> ReadBody<'a> {
             Verdict::Live | Verdict::Unwatched { .. } | Verdict::Unreadable { .. } => true,
             Verdict::Exited { .. } | Verdict::Walled { .. } | Verdict::Transferring { .. } => false,
         });
+        let gone = RefCell::new(BTreeSet::new());
         if watched {
             let route = WallRoute {
                 relaunch: watch.wall_relaunch,
@@ -4331,11 +4334,35 @@ fn body<'a>(ctx: Observation) -> ReadBody<'a> {
                 reads: &ctx.settings.reads,
             };
             let copilot_home = super::lanes::copilot_home(&ctx.settings);
+            // Record the proof from the pane read the lanes pass already
+            // makes. Another server lifetime can reuse the pid and pane.
+            let read_pane = readers.pane;
+            let pane = |sockets: &[PathBuf], server, start, pane: &str| {
+                let reading = read_pane(sockets, server, start, pane);
+                if matches!(reading, Reading::Gone | Reading::Live(PaneState::Dead(_)))
+                    && start.is_some()
+                {
+                    gone.borrow_mut()
+                        .extend(fleet.lanes.iter().filter_map(|lane| {
+                            let launch = lane.launch.as_ref()?;
+                            (launch.server == Some(server)
+                                && launch.server_start == start
+                                && launch.pane.as_deref() == Some(pane))
+                            .then(|| lane.launch_attempt())
+                            .flatten()
+                        }));
+                }
+                reading
+            };
+            let lane_readers = LaneReaders {
+                pane: &pane,
+                ..readers
+            };
             let lanes = super::lanes::observe_with_runner(
                 &super::lanes::Pass {
                     fleet: &fleet,
                     fleet_path: &ctx.path,
-                    readers: &readers,
+                    readers: &lane_readers,
                     baseline: tick.baseline,
                     settings: &watch,
                     now: tick.wall,
@@ -4358,6 +4385,24 @@ fn body<'a>(ctx: Observation) -> ReadBody<'a> {
                 &ctx.settings,
             );
             absorb(&mut produced, lanes);
+        }
+        match crate::effects::refresh_claude_views(
+            &ctx.path,
+            ctx.locking,
+            &fleet,
+            &gone.into_inner(),
+        ) {
+            Ok(notes) => {
+                for line in notes {
+                    let _ = writeln!(std::io::stderr(), "{line}");
+                }
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "claude-credential-view-unread cause={error}"
+                );
+            }
         }
         Ok(produced)
     })

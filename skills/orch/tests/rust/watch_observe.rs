@@ -13645,6 +13645,10 @@ fn a_resumed_relaunch_whose_screen_redraws_its_wall_is_no_wall_on_the_new_accoun
     let server = Server::start(dir.path(), "fleet");
     let mut fleet = Fleet::new(&server);
     fleet.runner.stub = fixtures().join("stub-resume-banner/claude");
+    fleet.runner.env.push((
+        "ORCH_LANE_READABLE".into(),
+        fixtures().join("stub-resume/claude").display().to_string(),
+    ));
     let checkout = dir.path().join("checkout");
     init_checkout(&fleet, &checkout);
     let checkout = checkout.canonicalize().unwrap();

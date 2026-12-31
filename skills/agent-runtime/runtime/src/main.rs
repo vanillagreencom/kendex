@@ -2144,12 +2144,14 @@ fn start_herdr(
             &[("path", &path.display().to_string())],
         ));
     }
-    let (core, argv) = agent_runtime::effects::prepare::herdr_launch(command)?;
+    let (core, start) = agent_runtime::effects::prepare::herdr_launch(command)?;
     let attempt = Env::system()?.round_id();
     let receipt = HerdrReceipt::for_record(path, &attempt)?;
-    let argv = receipt.argv(argv)?;
+    let argv = receipt.argv()?;
     let mut revision = None;
+    let mut prepared = false;
     fields.herdr_attempt = Some(attempt.clone());
+    fields.command_line.clone_from(&argv[2]);
     let pending = LaunchRecord {
         pane: PendingTarget::HerdrOpening(HerdrOpening { core: core.clone() }),
         fields,
@@ -2164,13 +2166,15 @@ fn start_herdr(
             &Map::new(),
             Expect::Absent,
         )?);
+        receipt.publish_launch(&start)?;
+        prepared = true;
         Ok(())
     });
     match (run, revision) {
         (Ok(terminal), Some(revision)) => {
             Ok(finish_herdr_launch(path, &core, &attempt, revision, Some(&terminal))?.0)
         }
-        (Err(error), Some(revision)) if error.key() == "hc-launch-refused" => {
+        (Err(error), Some(revision)) if !prepared || error.key() == "hc-launch-refused" => {
             settle_herdr_launch(path, &core, &attempt, revision, None)?;
             receipt.remove();
             Err(error)
@@ -3355,7 +3359,6 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     &[("path", &brief.display().to_string())],
                 ));
             }
-            let line = command.shell_line();
             // The leads that stand before the window opens, so the one that
             // appears after it is the launch's own. A store that cannot be
             // read is no baseline: the launch is refused before any window
@@ -3380,10 +3383,10 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 Some(_) | None => None,
             };
             let launched_at = clock::now();
-            let fields = LaunchFields {
+            let mut fields = LaunchFields {
                 harness: intent.harness,
                 intent,
-                command_line: line,
+                command_line: String::new(),
                 launched_at,
                 herdr_attempt: None,
                 harness_process: None,
@@ -3415,6 +3418,8 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     ],
                 ));
             }
+            let start = command.prepare_tmux()?;
+            fields.command_line.clone_from(&start.line);
             let pane = match host::new_window(&server, &session, &window_name, &fields.intent.cwd) {
                 Ok(pane) => pane,
                 // A `new-window` that failed after its window opened named
@@ -3491,18 +3496,22 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     ),
                 });
             }
-            let loaded = match host::load_line(&pane, &rec.fields.command_line) {
+            let input = start.publish_inputs().map_err(|error| error.to_string());
+            let loaded = match input.and_then(|()| {
+                host::load_line(&pane, &rec.fields.command_line)
+                    .map_err(|error| error.key().to_owned())
+            }) {
                 Ok(loaded) => loaded,
-                Err(e) => {
+                Err(cause) => {
                     let record = record_path.display().to_string();
                     return Err(match host::kill_window(&pane) {
                         Close::Closed | Close::AlreadyGone => {
                             let _ = std::fs::remove_file(&record_path);
-                            Error::refused("launch-line-unsent", &[("cause", e.key())])
+                            Error::refused("launch-line-unsent", &[("cause", &cause)])
                         }
                         Close::Unreadable { .. } => Error::refused(
                             "launch-line-unsent",
-                            &[("cause", e.key()), ("record", &record)],
+                            &[("cause", &cause), ("record", &record)],
                         ),
                     });
                 }

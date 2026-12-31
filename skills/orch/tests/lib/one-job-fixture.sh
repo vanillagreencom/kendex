@@ -12,11 +12,10 @@ _ONE_JOB_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../../../github/tests/lib/gh-stub.sh
 . "$_ONE_JOB_LIB_DIR/../../../github/tests/lib/gh-stub.sh"
 
-# The skills the job executes, linked into the consumer's install. Nothing
-# optional is linked: no review-gate, project-management, linear, harness-ci,
-# second-opinion, commit-guards or preflight, so every optional read in the
-# job takes its absence route.
-ONE_JOB_SKILLS="orch agent-runtime change-scope dev reviewer worktree github mailbox decider"
+# The job's runtime packages and the rest of the consumer's linked install.
+# Optional packages are absent, so the job exercises their absence routes.
+ONE_JOB_RUNTIME_SKILLS="orch agent-runtime change-scope reviewer worktree github mailbox"
+ONE_JOB_SKILLS="$ONE_JOB_RUNTIME_SKILLS dev decider"
 
 # one_job_bin DIR — the sealed command directory: the gh fake, and the real
 # tmux reachable only through this link, which dies with the scratch tree.
@@ -64,7 +63,7 @@ one_job_server() { # DIR SESSION
 # AGENT_RUNTIME_HARNESS_BINARIES names as claude. Sets ONE_JOB_MAIN, ONE_JOB_ORIGIN
 # and ONE_JOB_BASE, the base commit every job starts from.
 one_job_consumer() { # ROOT STUB
-  local root="$1" stub="$2" main skill
+  local root="$1" stub="$2" main skill package lane_readable=""
   main="$root/main"
   mkdir -p -- "$main/tests" "$main/tools" "$main/.agents/skills"
   git init -q -b main "$main"
@@ -75,6 +74,11 @@ one_job_consumer() { # ROOT STUB
   git -C "$main" config maintenance.auto false
   for skill in $ONE_JOB_SKILLS; do
     ln -s -- "$REPO_ROOT/skills/$skill" "$main/.agents/skills/$skill"
+  done
+  # The overseer names the linked packages the job runs from inside its lane.
+  for skill in $ONE_JOB_RUNTIME_SKILLS; do
+    package="$(cd -- "$main/.agents/skills/$skill" && pwd -P)"
+    lane_readable="${lane_readable:+$lane_readable:}$package"
   done
   printf 'tmp/\n.agents/\n.env.local\n' > "$main/.gitignore"
   # The overseer's private file. A local item's key reads as Linear, and a
@@ -149,6 +153,7 @@ AGENT_RUNTIME_TMUX_VERIFY_SECS = "20"
 AGENT_RUNTIME_HARNESS_BINARIES = "claude=$stub"
 ORCH_ROUND_PRUNE_DISK_PCT = "100"
 ORCH_LANE_WRITABLE = "$root/origin.git:$(cd -- "$STUB_DIR" && pwd -P)"
+ORCH_LANE_READABLE = "$lane_readable"
 TOML
   git -C "$main" add .
   git -C "$main" commit -qm 'chore: consumer base'

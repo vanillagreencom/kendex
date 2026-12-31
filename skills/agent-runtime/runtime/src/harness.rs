@@ -876,17 +876,11 @@ fn release_number(word: &str) -> Option<(u32, u32, u32)> {
     ))
 }
 
-pub(crate) fn require_claude_project_version(binary: &Path) -> Result<()> {
-    let read = probe_executable(Harness::Claude, binary.as_os_str());
-    let version = read
-        .as_ref()
-        .ok()
-        .and_then(|(installed, _)| installed.version.as_deref())
-        .and_then(|line| line.split_ascii_whitespace().next());
-    if read.as_ref().is_ok_and(|(_, success)| *success)
-        && version
-            .and_then(release_number)
-            .is_some_and(|release| release >= CLAUDE_PROJECT_MINIMUM)
+pub(crate) fn check_claude_project_version(binary: &Path, output: &str) -> Result<()> {
+    let version = output.split_ascii_whitespace().next();
+    if version
+        .and_then(release_number)
+        .is_some_and(|release| release >= CLAUDE_PROJECT_MINIMUM)
     {
         return Ok(());
     }
@@ -897,10 +891,6 @@ pub(crate) fn require_claude_project_version(binary: &Path) -> Result<()> {
     let mut fields = vec![("minimum", minimum.as_str()), ("binary", binary.as_str())];
     if let Some(version) = version {
         fields.push(("version", version));
-    }
-    let detail = read.as_ref().err().map(ToString::to_string);
-    if let Some(detail) = detail.as_deref() {
-        fields.push(("detail", detail));
     }
     Err(Error::refused("claude-project-version", &fields))
 }

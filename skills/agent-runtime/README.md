@@ -2,6 +2,8 @@
 
 A command and Rust library that starts one AI coding-agent session, watches it, hands it work and stops it. It is for people and packages that run coding agents on one machine and must start, find and stop each session exactly.
 
+On Linux, a sandboxed worker and the helpers it starts can read only the system paths and work inputs named for the launch. They share the host network, including local services and abstract sockets. Workers can see the process IDs, command lines and open descriptor numbers of your programs, and can signal those programs to stop. The existing systemd slices, resource limits and process monitoring still apply.
+
 ## Features
 
 - Turns one launch request into the command line for Claude Code, Codex, Copilot CLI or Pi.
@@ -45,7 +47,7 @@ You write a small JSON file that names the harness, the folder, how far the harn
 |---|---|---|
 | Claude Code | on Linux | 2.1.310 |
 | Codex | on Linux | 0.164.0 |
-| Copilot CLI | never: the sandbox would hide its sign-in | 1.0.103 |
+| Copilot CLI | on Linux with the supported token route | 1.0.103 |
 | Pi | on Linux | 1.4.0 |
 
 Each version was tested on Linux on 2026-10-26. The runtime refuses a harness name it does not know.
@@ -58,9 +60,30 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 | macOS | Sessions run outside the sandbox. |
 | Windows | Sessions are unsupported. |
 
-- On Linux, a launch whose grants ask for the sandbox runs in it.
+- On Linux, the sandbox is automatic for eligible launches that name grants. Copilot CLI can run inside it when the launcher supplies `COPILOT_GITHUB_TOKEN` through the supported token route.
 - [SKILL.md § Confinement](SKILL.md#confinement) names the launches that run outside it.
 - On Windows, only the library's logic builds and is tested.
+
+### Files in a Linux worker
+
+By default, a confined worker can read system files, its checkout, its harness files and the home paths named for the launch. Orch also includes eligible programs on the launcher's `PATH` and separate program and library inputs from common tool managers. The worker's existing write limits still apply. Confinement is automatic for eligible launches and has no off switch.
+
+The worker can read its own sign-in. Orch also grants one configured account with room for each harness on the worker's review list, so a second opinion can use that harness. A start with no qualifying review account for a harness grants none for it.
+
+A worker can see the target path of a link in a tool folder, even when the target is outside the paths it can open. Keep sign-in files outside a tool's program and library folders because the worker can read those folders.
+
+Use `ORCH_LANE_READABLE` to name a needed input when its install layout mixes tools and settings or stores tools outside the usual paths. This example names a custom mise install in `~/.config/kendex/user-settings/env.toml` for every repository and worktree on this computer.
+
+```toml
+[env]
+ORCH_LANE_READABLE = "~/.local/opt/mise/installs/node/22/bin:~/.local/opt/mise/installs/node/22/lib"
+```
+
+A repository's own value replaces the computer-wide value. Use absolute paths or paths starting with `~/`. The setting refuses missing paths, the whole home folder and its parents, and account folders along with paths inside or above them. [Orch fleet lane settings](https://github.com/vanillagreencom/kendex/blob/main/skills/orch/references/settings.md#fleet-lanes)
+
+A confined worker's commits carry no signature of yours, and a repository that requires signed commits on its branch refuses its push.
+
+On Ubuntu systems with AppArmor's Bubblewrap restrictions, a program inside a confined worker cannot start another user namespace.
 
 ## Account roster
 
@@ -95,7 +118,7 @@ The host renews Claude access tokens with ten minutes left, so it updates the sh
 | `AGENT_RUNTIME_ACCOUNT_DIRS` | The account folders a launch may pick from, separated by `:`. |
 | `AGENT_RUNTIME_HOST` | The host for standalone launches and controller starts. Use `tmux` (default) or `hc`. |
 | `AGENT_RUNTIME_LAUNCH_PERMISSION` | Whether a launch runs unattended or keeps the harness's own prompts. |
-| `AGENT_RUNTIME_HARNESS_BINARIES` | Where a harness is installed when it is not on `PATH`, as `harness=/absolute/path` pairs. |
+| `AGENT_RUNTIME_HARNESS_BINARIES` | Explicit harness executables as `harness=/absolute/path` pairs. A confined lane otherwise takes the first program on the launcher's `PATH` that answers `--version` in a view with its tool and explicit read inputs and an empty temporary home. |
 | `AGENT_RUNTIME_ACCOUNT_STATE_DIR` | Where account usage and limit records live: an absolute or `~/` path. |
 | `AGENT_RUNTIME_ACCOUNT_TOKEN_FILES` | The token file each Claude account signs in with, as `<account dir>=<token file>` pairs. |
 

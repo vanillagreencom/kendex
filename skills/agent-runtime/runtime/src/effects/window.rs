@@ -561,7 +561,8 @@ impl Operation<'_> {
 
         let token = crate::journal::Env::system()?.round_id();
         let receipt = receipt::HerdrReceipt::for_operation(&self.receipt_path(), &token)?;
-        let argv = receipt.argv(command.herdr_argv(herdr.core.id()))?;
+        let start = command.prepare_herdr(herdr.core.id())?;
+        let argv = receipt.argv()?;
         let core = &herdr.core;
         let mut asked = HerdrAttempt {
             token,
@@ -585,6 +586,7 @@ impl Operation<'_> {
         let result = core.run_controller_guarded(&command.cwd, &argv, &asked.token, repo, || {
             self.write()?;
             receipt.arm()?;
+            receipt.publish_launch(&start)?;
             let role = self.principal_role();
             self.obligations
                 .add(Obligation::Receipt, role, self.harness);

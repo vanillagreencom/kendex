@@ -350,12 +350,16 @@ fn create_sqlite_database(path: &Path, mode: &str) {
     reason = "report an unavailable Linux namespace in the test log"
 )]
 fn a_codex_shared_store_survives_host_reopen_without_writable_siblings() {
-    use agent_runtime::Harness;
     use agent_runtime::confine::{self, Confinement, Grants, Host, SharedSqlite, Word};
+    use agent_runtime::launch;
     use std::io::{BufRead as _, BufReader};
     use std::os::unix::fs::symlink;
     use std::process::{Command, Stdio};
 
+    if !support::isolated_row("a_codex_shared_store_survives_host_reopen_without_writable_siblings")
+    {
+        return;
+    }
     if let Err(error) = confine::probe(Host::Linux, std::env::var_os("PATH").as_deref()) {
         eprintln!("SQLite namespace check unavailable: {error}");
         return;
@@ -455,6 +459,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sync:
         assert_eq!(ready.trim(), "ready");
 
         let grants = Grants {
+            readable: Vec::new(),
             writable: vec![seat.clone(), sessions.clone()],
             seats: vec![seat.clone()],
             seat_mounts: Vec::new(),
@@ -472,14 +477,19 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sync:
             unconfined: None,
             file: root.join("grants.json"),
         };
-        let Confinement::Confined { wrapper } =
-            confine::confinement(Host::Linux, Harness::Codex, &grants).unwrap()
-        else {
+        let intent = serde_json::from_value(serde_json::json!({
+            "harness": "codex", "cwd": seat, "grants": grants,
+        }))
+        .unwrap();
+        let command = launch::build(&intent).unwrap();
+        let Some(Confinement::Confined { wrapper }) = &command.confinement else {
             panic!("expected a confined launch");
         };
+        command.prepare_tmux().unwrap().publish_inputs().unwrap();
         let mut args: Vec<std::ffi::OsString> = wrapper
             .words
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|word| match word {
                 Word::Plain(word) => word.into(),
                 Word::Display(_) | Word::Text(_) | Word::CopilotToken(_) => {
@@ -493,7 +503,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sync:
             pos..pos,
             ["--ro-bind".into(), root.clone().into(), root.clone().into()],
         );
-        let worker = Command::new(wrapper.program)
+        let worker = Command::new(&wrapper.program)
             .args(args)
             .args(["python3", "-I", "-B", "-c", script, "worker"])
             .arg(&seat)

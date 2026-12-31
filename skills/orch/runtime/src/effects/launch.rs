@@ -29,6 +29,7 @@ use agent_runtime::settings::LaunchHost;
 use agent_runtime::trust;
 use serde_json::{Value, json};
 
+use super::grants::launch_input;
 use super::{Run, Target, fleet_tmux_session, lane_for_intent, pane_harness, refused};
 use crate::error::{Error, Result};
 use crate::marker;
@@ -531,15 +532,19 @@ fn reuse_claim(
     item: &str,
 ) -> std::result::Result<bool, String> {
     let run = |operation, args: &[&str]| {
-        let line = command.setup_shell_line(
-            cli.display().to_string(),
-            args.iter().map(|arg| (*arg).to_owned()).collect(),
-        );
+        let failed = |error: agent_runtime::Error| Package::Failed(error.to_string());
+        let start = command
+            .prepare_setup(
+                cli.display().to_string(),
+                args.iter().map(|arg| (*arg).to_owned()).collect(),
+            )
+            .map_err(failed)?;
+        start.publish_inputs().map_err(failed)?;
         package(
             Path::new("/bin/sh"),
             &command.cwd,
             operation,
-            &["-c", &line],
+            &["-c", &start.line],
             WORKTREE_BOUND,
         )
     };
@@ -656,6 +661,22 @@ struct LaunchPrep {
     trust: Option<trust::Prepared>,
     /// What the harness may reach inside its wrapper.
     granted: super::grants::Granted,
+    worktree_cli: Option<PathBuf>,
+}
+
+const LAUNCH_PROGRAM: &str = "program";
+const SKIPPED_PROGRAMS: &str = "program_skipped";
+
+#[allow(
+    clippy::print_stderr,
+    reason = "the launch reports which executable replaced the opener's PATH choice"
+)]
+fn note_program_choice(item: &str, program: &str, skipped: &[PathBuf]) {
+    if !skipped.is_empty() {
+        eprintln!(
+            "orch-runtime: harness-program-selected item={item} skipped={skipped:?} program={program:?}"
+        );
+    }
 }
 
 /// The sign-in of the named Claude account a local lane bills, a Pi
@@ -694,13 +715,14 @@ fn lane_sign_in(
 /// than fixing a fresh id.
 fn prepare_launch(
     operation: &Operation,
-    settings: &Settings,
+    run: &Run,
     r: &LaunchLane,
     lane: &Lane,
     local: &LocalLaunch,
     route: &Route,
     (copilot, setup_only): (Option<&CopilotLaunch>, bool),
 ) -> std::result::Result<LaunchPrep, Unready> {
+    let settings = run.settings;
     let harness = Harness::parse(&r.harness)
         .ok_or_else(|| refused("harness-unknown", &[("harness", &r.harness)]))?;
     let LocalLaunch {
@@ -880,15 +902,10 @@ fn prepare_launch(
             session_file: if pi_worker { file.clone() } else { None },
         });
     }
-    if pi_worker && intent.program.is_none() {
-        let binary = crate::ready::on_path(harness.binary())
-            .ok_or_else(|| refused("harness-binary-missing", &[("program", harness.binary())]))?;
-        intent.program = Some(
-            std::path::absolute(&binary)
-                .map_err(|e| agent_runtime::Error::io("resolve harness binary", &binary, e))?,
-        );
-    }
-    let mut granted = super::grants::of(
+    let worktree_cli = setup_only
+        .then(|| worktree_entry(&settings.worktree_cli))
+        .transpose()?;
+    let granted = super::grants::of(
         operation,
         settings,
         checkout,
@@ -900,35 +917,13 @@ fn prepare_launch(
             session_id: floor.session_id(),
             confinement,
             pi_session_dir: pi_session_dir.as_deref(),
-            pi_program: intent.program.as_deref(),
+            program: intent.program.as_deref(),
+            worktree_cli: worktree_cli.as_deref(),
             model: intent.model.as_deref(),
             setup_only,
+            review_fleet: (!setup_only).then_some(run.engine.path),
         },
     )?;
-    let (cli, grants) = (&settings.worktree_cli, &mut granted.grants);
-    // The private /tmp hides the controller's installed package and its siblings.
-    // An overlapping grant keeps its existing effect in the wrapper.
-    if setup_only
-        && granted.answer == confine::Answer::Confined
-        && grants.unconfined.is_none()
-        && cli.starts_with("/tmp")
-        && cli.ends_with("skills/worktree/scripts/worktree")
-        && let Some(skills) = cli.ancestors().nth(3)
-        && skills == crate::archive::resolve(skills)
-    {
-        let overlaps = |path: &Path| path.starts_with(skills) || skills.starts_with(path);
-        let mounts = &grants.seat_mounts;
-        let targets = mounts.iter().flat_map(|m| [&m.source, &m.destination]);
-        let databases = grants.shared_sqlite.iter().flat_map(|s| &s.databases);
-        let direct = [&grants.writable, &grants.read_only].into_iter().flatten();
-        let held = direct.chain(databases).chain(&grants.runtime_dir);
-        if !held
-            .chain(targets)
-            .any(|path| overlaps(path) || overlaps(&crate::archive::resolve(path)))
-        {
-            grants.read_only.push(skills.into());
-        }
-    }
     if let Some(dir) = &pi_session_dir {
         configure_pi_worker(&mut intent, dir, fresh_session_id, granted.pi_extension())?;
     }
@@ -940,27 +935,31 @@ fn prepare_launch(
         intent.env.insert(name, value);
     }
     intent.env.extend(granted.user_settings_env());
-    intent.grants = Some(granted.grants.clone());
     let needs_project_version =
         harness == Harness::Claude && intent.env.contains_key(CLAUDE_PROJECT_NAME_VAR);
-    if needs_project_version && intent.program.is_none() {
-        // Pin the probed executable so the pane's PATH cannot select a
-        // different Claude after the check.
-        let binary = crate::ready::on_path(harness.binary())
-            .ok_or_else(|| refused("harness-binary-missing", &[("program", harness.binary())]))?;
-        intent.program = Some(
-            std::path::absolute(&binary)
-                .map_err(|e| agent_runtime::Error::io("resolve harness binary", &binary, e))?,
-        );
+    let confined = granted.answer == confine::Answer::Confined;
+    if confined && checkout.common != checkout.git_dir {
+        // Git must cross the bind boundary between the main checkout's
+        // installed packages and its common Git directory.
+        intent
+            .env
+            .insert("GIT_DISCOVERY_ACROSS_FILESYSTEM".to_owned(), "1".to_owned());
     }
+    if let Some(selected) = &granted.selected_program {
+        if needs_project_version {
+            Operation::check_claude_project_version(&selected.program, &selected.version)?;
+        }
+        intent.program = Some(selected.program.clone());
+    }
+    intent.grants = Some(granted.grants.clone());
     // A local lane signs in on this machine, so its build decides its tier.
     let command = operation.build_local(&mut intent)?;
-    check_program(&command)?;
-    if needs_project_version {
-        operation.require_claude_project_version(Path::new(&command.program))?;
+    if !confined {
+        check_program(&command)?;
     }
     Ok(LaunchPrep {
         granted,
+        worktree_cli,
         target: Target::new(&settings.engine.harness_binaries, harness)?,
         home: homes.sessions,
         home_implicit: homes.cleared,
@@ -1142,12 +1141,14 @@ const CREATE_STDERR_ELIDED: &str = "create_stderr_elided";
 /// The launch observation's members only the launcher establishes: the
 /// confinement of the pane, the stderr of the provider's create and why a
 /// local Copilot lane's model list was not read.
-const LAUNCHER_READINGS: [&str; 5] = [
+const LAUNCHER_READINGS: [&str; 7] = [
     "confinement",
     PRIVATE_SETTINGS_BINDS,
     CREATE_STDERR,
     CREATE_STDERR_ELIDED,
     COPILOT_MODEL_LIST_UNAVAILABLE,
+    LAUNCH_PROGRAM,
+    SKIPPED_PROGRAMS,
 ];
 
 pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Result<EffectOutcome> {
@@ -1500,7 +1501,8 @@ fn local_launch(
     };
     let admitted = record::field(run.engine.path, &intent.extra, COPILOT_LAUNCH)?;
     let copilot = match (Harness::parse(&r.harness), admitted) {
-        (Some(Harness::Copilot), None) => match crate::ready::copilot_launch(run.settings) {
+        (Some(Harness::Copilot), None) => match crate::ready::copilot_launch(run.settings, Some(r))
+        {
             Ok(launch) => Some(launch),
             Err(error) => {
                 return Ok(operation.settle(Word::Failed, refusal_observation(&error)));
@@ -1511,7 +1513,7 @@ fn local_launch(
     let prepare = |operation: &Operation, setup_only| {
         prepare_launch(
             operation,
-            run.settings,
+            run,
             r,
             lane,
             local,
@@ -1543,7 +1545,11 @@ fn local_launch(
                 .and_then(|()| setup.granted.write().map(drop))
                 .map_err(|e| refusal_observation(&e))
                 .and_then(|()| {
-                    match reuse_claim(&setup.command, &run.settings.worktree_cli, &r.item) {
+                    let cli = setup
+                        .worktree_cli
+                        .as_deref()
+                        .expect("setup pins its worktree helper");
+                    match reuse_claim(&setup.command, cli, &r.item) {
                         Ok(false) => Ok(()),
                         Ok(true) => {
                             let head = git_line(cwd, "head", &["rev-parse", "--verify", "HEAD"]);
@@ -1629,8 +1635,12 @@ fn local_launch(
     if let Some(path) = &view {
         operation.record_seat_view(path.clone())?;
     }
-    let user_binds = match prep.granted.write() {
-        Ok(binds) => binds,
+    let grant_record = match prep
+        .granted
+        .write()
+        .and_then(|binds| prep.granted.record(&binds))
+    {
+        Ok(record) => record,
         Err(e) => {
             return Ok(rollback_local_views(
                 operation.settle(Word::Failed, refusal_observation(&e)),
@@ -1640,6 +1650,22 @@ fn local_launch(
             ));
         }
     };
+    let skipped = prep
+        .granted
+        .selected_program
+        .as_ref()
+        .map_or(&[][..], |choice| choice.skipped.as_slice());
+    note_program_choice(&r.item, &prep.command.program, skipped);
+    let selected_program = prep.command.program.clone();
+    let record_program = |mut outcome: EffectOutcome| {
+        if confined {
+            outcome.annotate(LAUNCH_PROGRAM, json!(selected_program));
+            if !skipped.is_empty() {
+                outcome.annotate(SKIPPED_PROGRAMS, json!(skipped));
+            }
+        }
+        outcome
+    };
     // The tree's setups run once what the grants bind stands: a confined
     // checkout's code runs under its own grants. An unconfined relaunch
     // leaves checkout-selected code to the session or the trusted owner.
@@ -1647,7 +1673,7 @@ fn local_launch(
         && let Err(e) = build_runtimes(run.settings.inherited().setups, &prep.command)
     {
         return Ok(rollback_local_views(
-            operation.settle(Word::Failed, refusal_observation(&Error::from(e))),
+            record_program(operation.settle(Word::Failed, refusal_observation(&Error::from(e)))),
             Some(cwd),
             &r.item,
             view.as_deref(),
@@ -1686,13 +1712,13 @@ fn local_launch(
     if let Some(cause) = &prep.command.copilot_model_list_unavailable {
         outcome.annotate(COPILOT_MODEL_LIST_UNAVAILABLE, json!(cause));
     }
-    if let Value::Object(granted) = prep.granted.record(&user_binds) {
+    if let Value::Object(granted) = grant_record {
         for (key, value) in granted {
             outcome.annotate(&key, value);
         }
     }
     Ok(rollback_local_views(
-        outcome,
+        record_program(outcome),
         Some(cwd),
         &r.item,
         view.as_deref(),
@@ -2959,6 +2985,477 @@ fn git_line(
     Ok(host::stdout_text(&out))
 }
 
+/// Git provides the active include origins. Use the controller's global
+/// configuration, because a worktree's writable config is no authority to
+/// admit arbitrary host files.
+pub(super) fn checkout_reads(
+    settings: &Settings,
+    checkout: &marker::Checkout,
+    (config_home, setup_only): (Option<&Path>, bool),
+    extra: &[PathBuf],
+    source_cache: Option<&Path>,
+    readable: &mut Vec<PathBuf>,
+    read_only: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let main = checkout.common.parent().unwrap_or(&checkout.root);
+    let named_extra = |target: &Path| {
+        extra
+            .iter()
+            .any(|path| target.starts_with(crate::archive::resolve(path)))
+    };
+    let private = [
+        main,
+        checkout.root.as_path(),
+        settings.roots.common.as_path(),
+    ]
+    .into_iter()
+    .map(|checkout| {
+        settings
+            .private_env_name(checkout)?
+            .at(checkout)
+            .map_err(Error::from)
+    })
+    .collect::<Result<Vec<_>>>()?;
+    let private_targets = private
+        .iter()
+        .chain(settings.private_env_file.iter())
+        .chain(settings.user_settings_file().iter())
+        .map(|path| crate::archive::resolve(path))
+        .collect::<Vec<_>>();
+    if main != checkout.root {
+        let installed = main.join(".agents/skills");
+        let cause = "grant-main-skills-outside";
+        if launch_input(&installed)?.is_some_and(|meta| meta.is_dir())
+            && crate::archive::resolve(&installed) == installed
+            && checkout_input(&installed, main, named_extra, &private_targets, cause)?
+        {
+            read_only.push(installed.clone());
+            for entry in std::fs::read_dir(&installed)
+                .map_err(|error| agent_runtime::Error::io("read main skills", &installed, error))?
+            {
+                let entry = entry.map_err(|error| {
+                    agent_runtime::Error::io("read main skill", &installed, error)
+                })?;
+                let path = entry.path();
+                let physical = crate::archive::resolve(&path);
+                if physical != path
+                    && !private_targets
+                        .iter()
+                        .chain([&checkout.common, &main.join("tmp")])
+                        .any(|target| physical.starts_with(target) || target.starts_with(&physical))
+                    && (physical.starts_with(main)
+                        || named_extra(&physical)
+                        || source_cache.is_some_and(|cache| physical.starts_with(cache)))
+                {
+                    read_only.push(path);
+                }
+            }
+        }
+        if let Some(helper) =
+            main_guard_scripts(checkout, main).filter(|dir| !dir.starts_with(&installed))
+        {
+            let package = helper
+                .parent()
+                .expect("helper scripts are in the main checkout");
+            let descriptor = ["SKILL.md", "SKILL.md.disabled"]
+                .into_iter()
+                .map(|name| package.join(name))
+                .find(|path| tracked_main_file(main, path));
+            for path in std::iter::once(helper).chain(descriptor) {
+                if checkout_input(&path, main, |_| false, &private_targets, cause)? {
+                    read_only.push(path);
+                }
+            }
+        }
+    }
+    let install = checkout.root.join(crate::settings::ORCH_SETUP);
+    if launch_input(&install)?.is_some_and(|meta| meta.is_file()) {
+        let orch = install
+            .ancestors()
+            .nth(2)
+            .expect("orch setup has a package");
+        let physical_orch = crate::archive::resolve(orch);
+        let agent_runtime = physical_orch.with_file_name("agent-runtime");
+        let cause = "grant-runtime-package-outside";
+        for (package, name) in [(orch, "orch"), (agent_runtime.as_path(), "agent-runtime")] {
+            let physical = crate::archive::resolve(package);
+            let named = |target: &Path| {
+                named_extra(target)
+                    || source_cache
+                        .is_some_and(|cache| target.starts_with(cache) && target.ends_with(name))
+            };
+            if checkout_input(package, &checkout.root, named, &private_targets, cause)?
+                && (physical != package || !physical.starts_with(&checkout.root))
+                && launch_input(package)?.is_some_and(|meta| meta.is_dir())
+            {
+                readable.push(package.to_path_buf());
+            }
+        }
+        // An entry linked out of an otherwise admitted package still needs its own grant.
+        checkout_input(
+            &install,
+            &physical_orch,
+            named_extra,
+            &private_targets,
+            cause,
+        )?;
+    }
+    let mut add_input = |path: PathBuf, cause| -> Result<()> {
+        if checkout_input(&path, main, named_extra, &private_targets, cause)? {
+            readable.push(path);
+        }
+        Ok(())
+    };
+    for file in ["kendex.settings.toml", ".kendex/settings.toml"] {
+        let path = main.join(file);
+        if launch_input(&path)?.is_some_and(|meta| meta.is_file()) {
+            add_input(path, "grant-checkout-settings-outside")?;
+        }
+    }
+    let copies = if setup_only {
+        &settings.worktree_copies[..]
+    } else {
+        &[]
+    };
+    for (key, names) in [
+        ("grant-worktree-link-outside", &settings.worktree_links[..]),
+        ("grant-worktree-copy-outside", copies),
+    ] {
+        for name in names {
+            let relative = Path::new(name);
+            if !relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+            {
+                return Err(refused("grant-worktree-link", &[("path", name)]));
+            }
+            let path = main.join(relative);
+            let Some(meta) = launch_input(&path)? else {
+                continue;
+            };
+            if key == "grant-worktree-copy-outside" && !meta.is_file() {
+                continue;
+            }
+            add_input(path, key)?;
+        }
+    }
+    let mut global = Vec::new();
+    let mut defaults = Vec::new();
+    if let Some(home) = &settings.home {
+        global.push(Path::new(home).join(".gitconfig"));
+    }
+    if let Some(config) = config_home {
+        global.push(config.join("git/config"));
+        // Git uses these files even when there is no global config.
+        for (key, name) in [
+            ("core.attributesfile", "git/attributes"),
+            ("core.excludesfile", "git/ignore"),
+        ] {
+            let path = config.join(name);
+            let regular = launch_input(&path).map(|meta| meta.is_some_and(|meta| meta.is_file()));
+            if !matches!(regular, Ok(false)) {
+                defaults.push((key, path, regular));
+            }
+        }
+    }
+    if let Some(path) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        global = vec![checkout.root.join(path)];
+    }
+    let mut global_files = Vec::new();
+    for path in global {
+        if launch_input(&path)?.is_some_and(|meta| meta.is_file()) {
+            global_files.push(path);
+        }
+    }
+    if !global_files.is_empty() || !defaults.is_empty() {
+        let config = git_line(
+            &checkout.root,
+            "global-config-origins",
+            &[
+                "config",
+                "--includes",
+                "--show-scope",
+                "--show-origin",
+                "--null",
+                "--list",
+            ],
+        )
+        .map_err(|_| {
+            refused(
+                "grant-git-config",
+                &[("path", &checkout.root.display().to_string())],
+            )
+        })?;
+        readable.extend(global_files);
+        let mut fields = config.split_terminator('\0');
+        while let (Some(scope), Some(origin), Some(entry)) =
+            (fields.next(), fields.next(), fields.next())
+        {
+            let (key, file) = entry.split_once('\n').unwrap_or((entry, ""));
+            // Any scope can replace a default, including with an empty value.
+            defaults.retain(|(default_key, _, _)| *default_key != key);
+            if scope != "global" {
+                continue;
+            }
+            if let Some(file) = origin.strip_prefix("file:") {
+                let input = checkout.root.join(file);
+                let target = crate::archive::resolve(&input);
+                if target.starts_with(&checkout.root) || target.starts_with(&checkout.common) {
+                    return Err(refused(
+                        "grant-git-config-checkout",
+                        &[("path", &input.display().to_string())],
+                    ));
+                }
+                readable.push(input);
+            }
+            if matches!(key, "core.attributesfile" | "core.excludesfile") && !file.is_empty() {
+                let file = file
+                    .strip_prefix("~/")
+                    .and_then(|path| {
+                        settings
+                            .home
+                            .as_ref()
+                            .map(|home| Path::new(home).join(path))
+                    })
+                    .unwrap_or_else(|| checkout.root.join(file));
+                if launch_input(&file)?.is_some_and(|meta| meta.is_file()) {
+                    readable.push(file);
+                }
+            }
+        }
+    }
+    for (_, path, regular) in defaults {
+        if regular? {
+            readable.push(path);
+        }
+    }
+    let objects = checkout.common.join("objects");
+    let alternates = objects.join("info/alternates");
+    if launch_input(&alternates)?.is_some_and(|meta| meta.is_file()) {
+        read_only.push(alternates);
+        let list = git_line(
+            &checkout.root,
+            "alternate-object-directories",
+            &["count-objects", "-v"],
+        )
+        .map_err(|_| {
+            refused(
+                "grant-git-alternates",
+                &[("path", &objects.display().to_string())],
+            )
+        })?;
+        for path in list
+            .lines()
+            .filter_map(|line| line.strip_prefix("alternate: "))
+        {
+            let path = git_alternate_path(path)?;
+            let target = path
+                .canonicalize()
+                .map_err(|error| agent_runtime::Error::io("resolve Git alternate", &path, error))?;
+            if !target.starts_with(&objects) && !named_extra(&target) {
+                return Err(refused(
+                    "grant-git-alternate-outside",
+                    &[
+                        ("path", &path.display().to_string()),
+                        ("setting", crate::settings::LANE_READABLE_KEY),
+                    ],
+                ));
+            }
+            readable.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// The directory the existing helper names, where the main checkout
+/// actually tracks its installer. Read assignments as data only.
+fn main_guard_scripts(checkout: &marker::Checkout, main: &Path) -> Option<PathBuf> {
+    let helper = checkout.common.join("hooks/kendex-guards");
+    if !std::fs::symlink_metadata(&helper).ok()?.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(helper).ok()?;
+    let setting = |name: &str| {
+        let literal = text.lines().find_map(|line| line.strip_prefix(name))?;
+        let quoted = literal.strip_prefix('\'')?.strip_suffix('\'')?;
+        if quoted.split("'\\''").any(|part| part.contains('\'')) {
+            return None;
+        }
+        Some(PathBuf::from(quoted.replace("'\\''", "'")))
+    };
+    let named = setting("installed_scripts=")?;
+    let relative = setting("installed_scripts_rel=")?;
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+        || main.join(&relative) != named
+        || named.starts_with(main.join("tmp"))
+        || named.canonicalize().ok()? != named
+        || !std::fs::metadata(&named).ok()?.is_dir()
+    {
+        return None;
+    }
+    tracked_main_file(main, &named.join("install-git-hooks")).then_some(named)
+}
+
+fn tracked_main_file(main: &Path, path: &Path) -> bool {
+    let Some(relative) = path.strip_prefix(main).ok().and_then(Path::to_str) else {
+        return false;
+    };
+    let file = format!("HEAD:{relative}");
+    git_line(main, "main-guard-input", &["cat-file", "-t", &file]).is_ok_and(|kind| kind == "blob")
+}
+
+fn checkout_input(
+    path: &Path,
+    checkout: &Path,
+    named_extra: impl Fn(&Path) -> bool,
+    private_targets: &[PathBuf],
+    cause: &'static str,
+) -> Result<bool> {
+    let physical = crate::archive::resolve(path);
+    if private_targets.contains(&physical) {
+        // The lane settings mounts supply the filtered contents at this target.
+        return Ok(false);
+    }
+    if (physical == checkout || !physical.starts_with(checkout)) && !named_extra(&physical) {
+        return Err(refused(
+            cause,
+            &[
+                ("path", &path.display().to_string()),
+                ("target", &physical.display().to_string()),
+                ("setting", crate::settings::LANE_READABLE_KEY),
+            ],
+        ));
+    }
+    Ok(true)
+}
+
+/// Git count-objects uses quote_c_style for alternate paths. Decode its
+/// byte escapes before judging the filesystem path.
+fn git_alternate_path(value: &str) -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let invalid = || refused("grant-git-alternate-encoding", &[("path", value)]);
+    let Some(body) = value.strip_prefix('"') else {
+        return Ok(PathBuf::from(value));
+    };
+    let mut rest = body.strip_suffix('"').ok_or_else(invalid)?.as_bytes();
+    let mut path = Vec::with_capacity(rest.len());
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
+        if byte != b'\\' {
+            if byte == b'"' {
+                return Err(invalid());
+            }
+            path.push(byte);
+            continue;
+        }
+        let (&escaped, tail) = rest.split_first().ok_or_else(invalid)?;
+        rest = tail;
+        path.push(match escaped {
+            b'a' => 7,
+            b'b' => 8,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => b'\r',
+            b'\\' | b'"' => escaped,
+            first @ b'0'..=b'3' => match rest {
+                [second @ b'0'..=b'7', third @ b'0'..=b'7', tail @ ..] => {
+                    rest = tail;
+                    (first - b'0') * 64 + (second - b'0') * 8 + (third - b'0')
+                }
+                _ => return Err(invalid()),
+            },
+            _ => return Err(invalid()),
+        });
+    }
+    Ok(std::ffi::OsString::from_vec(path).into())
+}
+
+pub(super) fn program_inputs(entry: &Path, readable: &mut Vec<PathBuf>) -> Result<()> {
+    let entry = std::path::absolute(entry)
+        .map_err(|error| agent_runtime::Error::io("locate launch program", entry, error))?;
+    let target = entry
+        .canonicalize()
+        .map_err(|error| agent_runtime::Error::io("resolve launch program", &entry, error))?;
+    for package in target.ancestors().skip(1) {
+        if package
+            .ancestors()
+            .skip(1)
+            .take(2)
+            .any(|parent| parent.ends_with("node_modules"))
+            && launch_input(&package.join("package.json"))?.is_some_and(|meta| meta.is_file())
+        {
+            readable.push(package.to_path_buf());
+            break;
+        }
+    }
+    readable.push(entry);
+    Ok(())
+}
+
+/// The configured helper is selected on the controller before either of
+/// the guarded reuse calls. Worktree also loads libraries next to its entry.
+fn worktree_entry(cli: &Path) -> Result<PathBuf> {
+    let entry = if cli.is_absolute() {
+        cli.to_path_buf()
+    } else {
+        crate::ready::on_path(&cli.to_string_lossy()).ok_or_else(|| {
+            refused(
+                "grant-worktree-cli",
+                &[("path", &cli.display().to_string())],
+            )
+        })?
+    };
+    let absolute = std::path::absolute(&entry)
+        .map_err(|error| agent_runtime::Error::io("locate worktree helper", &entry, error))?;
+    if absolute
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+        && let Some((parent, name)) = absolute.parent().zip(absolute.file_name())
+    {
+        return parent
+            .canonicalize()
+            .map(|path| path.join(name))
+            .map_err(|error| {
+                agent_runtime::Error::io("locate worktree helper", &absolute, error).into()
+            });
+    }
+    Ok(absolute)
+}
+
+pub(super) fn worktree_inputs(entry: &Path, readable: &mut Vec<PathBuf>) -> Result<()> {
+    program_inputs(entry, readable)?;
+    let target = entry
+        .canonicalize()
+        .map_err(|error| agent_runtime::Error::io("resolve worktree helper", entry, error))?;
+    for parent in [entry.parent(), target.parent()].into_iter().flatten() {
+        let lib = parent.join("lib");
+        if launch_input(&lib)?.is_some_and(|meta| meta.is_dir()) {
+            readable.push(lib);
+        }
+        if parent.ends_with("worktree/scripts") {
+            let skills = parent
+                .ancestors()
+                .nth(2)
+                .expect("worktree package has a parent");
+            for relative in [
+                "github/scripts/lib",
+                "commit-guards/scripts/lib/settings-names.sh",
+            ] {
+                let dependency = skills.join(relative);
+                if launch_input(&dependency)?.is_some() {
+                    readable.push(dependency);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// How the worktree package answered: the item is another session's (75),
 /// a `--keep-on-conflict` reuse that handed its tree back on its own head
 /// with the tree's path (76), a failure with its status and first stderr
@@ -3594,6 +4091,41 @@ mod tests {
 
     use super::*;
     use crate::state::{LaneStatus, ModelClass};
+
+    #[test]
+    fn checkout_settings_links_use_only_contained_named_or_projected_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let checkout = root.join("checkout");
+        fs::create_dir_all(checkout.join(".kendex")).unwrap();
+        let contained = checkout.join("owned.toml");
+        let elsewhere = root.join("fixture.toml");
+        fs::write(&contained, "# contained fixture").unwrap();
+        fs::write(&elsewhere, "# shared fixture").unwrap();
+        let cause = "grant-checkout-settings-outside";
+        for relative in ["kendex.settings.toml", ".kendex/settings.toml"] {
+            let name = checkout.join(relative);
+            std::os::unix::fs::symlink(&contained, &name).unwrap();
+            assert!(checkout_input(&name, &checkout, |_| false, &[], cause).unwrap());
+            fs::remove_file(&name).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &name).unwrap();
+            let refused = checkout_input(&name, &checkout, |_| false, &[], cause).unwrap_err();
+            assert_eq!(refused.key(), cause);
+            assert!(
+                checkout_input(&name, &checkout, |target| target == elsewhere, &[], cause).unwrap()
+            );
+            assert!(
+                !checkout_input(
+                    &name,
+                    &checkout,
+                    |_| false,
+                    std::slice::from_ref(&elsewhere),
+                    cause
+                )
+                .unwrap()
+            );
+        }
+    }
 
     /// A tmux server the row started on its own socket, ended when the row
     /// ends.

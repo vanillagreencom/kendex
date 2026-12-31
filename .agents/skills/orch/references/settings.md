@@ -62,7 +62,7 @@ Write a value both readers read alike: a bare word or a quoted string with no `$
 
 The keys' rules, in the table's order:
 
-- `ORCH_STATE_DIR`: `--state-dir` wins over it.
+- `ORCH_STATE_DIR`: `--state-dir` wins over it. Keep the state folder outside installed package directories.
 - `ORCH_ARCHIVE_ROOT`: a set value is an absolute path outside linked worktrees and state or mailbox folders.
 - `ORCH_ARCHIVE_ROOT`: any other value refuses each archive write; a verb that writes no archive still runs.
 - `ORCH_POST_MERGE_CMD`: `ORCH_POST_MERGE_BEFORE` and `ORCH_POST_MERGE_AFTER` name the range.
@@ -221,13 +221,14 @@ See [provider.rs](../runtime/src/provider.rs) for provider call limits and waits
 | `ORCH_LANE_CLOUD_REPOS` | `<name>=<owner>/<repo>` pairs: the repository each account can reach. |
 | `ORCH_LANE_CLOSE_SECS` | Seconds a lane stop waits after SIGTERM before SIGKILL. |
 | `ORCH_LANE_WRITABLE` | Further folders a confined local lane may write, `:`-separated, each absolute or `~/`. |
+| `ORCH_LANE_READABLE` | Further paths a confined local lane may read, `:`-separated, each absolute or `~/`. |
 | `SECOND_OPINION_MODELS` | The second-opinion roster a lane's review walks. |
 | `ORCH_MODEL_RECOVERY_LIMIT` | Model recoveries that may relaunch a lane since its last reset. |
 | `AGENT_RUNTIME_TMUX_VERIFY_SECS` | Seconds a launch waits for the harness to come up at its composer, the bound of each pane wait, and how long a started fleet server has to answer before `tmux-server-unstarted`. |
 | `AGENT_RUNTIME_JOB_CLAIM_SECS` | Seconds a transfer's or a stop's caller waits for its detached job to claim the intent. |
 | `AGENT_RUNTIME_TMUX_SESSION` | The tmux session every harness window opens in, where the caller names none. |
 | `AGENT_RUNTIME_LAUNCH_PERMISSION` | `bypass` runs every launch unattended. `native` keeps the harness's own prompts. |
-| `AGENT_RUNTIME_HARNESS_BINARIES` | `harness=/absolute/path` pairs, comma-separated, for a harness not on `PATH`. |
+| `AGENT_RUNTIME_HARNESS_BINARIES` | `harness=/absolute/path` pairs, comma-separated, to select a harness executable explicitly. |
 
 The keys' rules, in the table's order:
 
@@ -240,8 +241,15 @@ The keys' rules, in the table's order:
 - `ORCH_LANE_WRITABLE`: it is read from the overseer's settings alone, never the lane's tree.
 - `ORCH_LANE_WRITABLE`: a fleet whose `origin` is a local path or a `file://` remote names that repository here, or its lanes cannot push.
 - `ORCH_LANE_WRITABLE`: an entry that is relative, the home, a folder holding the home, or inside an account seat refuses the launch.
-- `SECOND_OPINION_MODELS`: a confined lane's grants bind each listed harness's accounts.
+- `ORCH_LANE_WRITABLE`: local runtime builds write to scratch in the worktree. The worker reads shared agent-runtime binaries from the host cache.
+- `ORCH_LANE_READABLE`: use the overseer's settings to name extra inputs. Eligible `PATH` programs and separate program and library inputs from common tool managers are already readable. Name the needed paths for mixed or custom tool installs, external Git alternate object directories and external targets of configured main-checkout links here.
+- `ORCH_LANE_READABLE`: for text in the main checkout's hidden `tmp`, put it in the brief or a tracked file, or grant the individual file by name here.
+- `ORCH_LANE_READABLE`: a tool manager's mixed `PATH` directory contributes individual native executables. Its established program directories can also contribute interpreter scripts. A worker that needs a script from a mixed directory or an additional library needs a grant for that input.
+- `ORCH_LANE_READABLE`: a missing entry stops that launch and names the path. Entries cannot grant the home, an account seat, or a parent of either.
+- When a worker reports a missing home path, the overseer adds the needed folder to `ORCH_LANE_READABLE` and relaunches the lane. The lane keeps its session and work, and the overseer can do this without the owner.
+- `SECOND_OPINION_MODELS`: a confined lane can read its own sign-in and one configured sign-in with room per harness on its review list, for second-opinion reviews. A fresh start or relaunch uses the existing account picker. With no qualifying account, the lane starts without a review seat for that harness.
 - `ORCH_MODEL_RECOVERY_LIMIT`: the recovery that would reach it is refused and logged.
+- `AGENT_RUNTIME_HARNESS_BINARIES`: a confined launch runs `--version` before opening a pane, with the worker's tool inputs, explicit read grants and an empty temporary home. Without an explicit program it tries the launcher's `PATH` in order. For a mise link it asks `mise which` from the user's home first. If every candidate fails, the refusal lists the paths and their errors. Set the installed program's absolute path if the launcher needs a different program or one that a login shell alone can find.
 
 A local lane on Linux runs confined, with two exceptions:
 

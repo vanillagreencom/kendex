@@ -4,6 +4,7 @@
 //! folder the launch hands it files through. The kernel holds them; the
 //! launch record names the answer, the seats and the token's handing.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -21,17 +22,21 @@ use agent_runtime::confine::{
 use agent_runtime::context::COPILOT_STATUS_DIR;
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
+use agent_runtime::intent::{EffectOp, Intent};
+use agent_runtime::protocol::Outcome;
+use agent_runtime::record::Locking;
 use agent_runtime::session::{
     CLAUDE_PROJECT_NAME_VAR, CLAUDE_PROJECTS, COPILOT_SESSION_STATE, claude_owned_key, claude_slug,
 };
 use agent_runtime::trust::CLAUDE_STATE_FILE;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::refused;
 use crate::error::Result;
 use crate::ops::lane::{PRIVATE_SETTINGS_BINDS, SettingsBind};
 use crate::settings::Settings;
-use crate::state::Lane;
+use crate::state::{FleetState, Lane, LaneStatus};
 
 /// The grants as JSON, the lane's to read.
 const GRANTS_FILE: &str = "grants.json";
@@ -69,6 +74,81 @@ const RUNTIME_DIR_VAR: &str = "XDG_RUNTIME_DIR";
 
 /// The user's cache folder.
 const CACHE_HOME_VAR: &str = "XDG_CACHE_HOME";
+const CONFIG_HOME_VAR: &str = "XDG_CONFIG_HOME";
+
+struct ToolLayout {
+    root: &'static str,
+    programs: &'static [&'static str],
+    prefixes: &'static [&'static str],
+}
+
+const TOOL_LAYOUTS: &[ToolLayout] = &[
+    ToolLayout {
+        root: ".local/share/mise",
+        programs: &["shims"],
+        prefixes: &["installs/*/*"],
+    },
+    ToolLayout {
+        root: ".config/mise",
+        programs: &[],
+        prefixes: &[],
+    },
+    ToolLayout {
+        root: ".nvm",
+        programs: &[],
+        prefixes: &["versions/node/*"],
+    },
+    ToolLayout {
+        root: ".asdf",
+        programs: &["bin", "shims"],
+        prefixes: &["installs/*/*"],
+    },
+    ToolLayout {
+        root: ".pyenv",
+        programs: &["bin", "libexec", "shims"],
+        prefixes: &["versions/*"],
+    },
+    ToolLayout {
+        root: ".volta",
+        programs: &["bin"],
+        prefixes: &[
+            "tools/image/node/*",
+            "tools/image/npm/*",
+            "tools/image/pnpm/*",
+            "tools/image/yarn/*",
+        ],
+    },
+    ToolLayout {
+        root: ".bun",
+        programs: &["bin"],
+        prefixes: &[],
+    },
+    ToolLayout {
+        root: ".deno",
+        programs: &["bin"],
+        prefixes: &[],
+    },
+    ToolLayout {
+        root: ".local/share/pnpm",
+        programs: &[],
+        prefixes: &[".tools/pnpm/*", "global/*"],
+    },
+    ToolLayout {
+        root: ".local/share/pipx",
+        programs: &[],
+        prefixes: &["venvs/*", "shared"],
+    },
+    ToolLayout {
+        root: ".local/share/uv",
+        programs: &[],
+        prefixes: &["tools/*", "python/*"],
+    },
+    ToolLayout {
+        root: "/home/linuxbrew/.linuxbrew",
+        programs: &["bin", "sbin"],
+        prefixes: &["Cellar/*/*"],
+    },
+];
 
 /// The caches a confined lane's tools write, each in the lane's own tree
 /// under its checkout's `tmp`, named by the variable its tool reads:
@@ -100,6 +180,7 @@ const RUNTIME_CACHE_DEFAULT: &str = "agent-runtime";
 /// cargo target folder per key.
 const OWN_RUNTIME_CACHE: &str = "runtime-cache";
 const SEAT_VIEWS: &str = "seat-views";
+const CLAUDE_CREDENTIAL_VIEWS: &str = "claude_credential_views";
 const PI_SIGN_IN: &str = ".kendex-pi-sign-in";
 
 /// The folder under the runtime folder holding the stand-ins for overseers'
@@ -193,10 +274,16 @@ pub(super) struct Granted {
     view_dirs: Vec<PathBuf>,
     view_links: Vec<(PathBuf, PathBuf)>,
     view_copies: Vec<(PathBuf, PathBuf)>,
+    credential_views: Vec<(PathBuf, PathBuf)>,
     claude_key: Option<String>,
     implicit_claude_home: Option<PathBuf>,
     /// The folders `ORCH_LANE_WRITABLE` granted.
     lane_writable: Vec<PathBuf>,
+    lane_readable: Vec<PathBuf>,
+    tool_reads_skipped: Vec<PathBuf>,
+    account_links_skipped: Vec<PathBuf>,
+    account_link_blocker: Option<PathBuf>,
+    pub(super) selected_program: Option<SelectedProgram>,
     /// A confined lane's own runtime cache, which its line names as
     /// `AGENT_RUNTIME_CACHE`: the pre-window build and the lane's own
     /// runtime calls build there what the shared cache, read-only inside,
@@ -1195,10 +1282,34 @@ fn review_harnesses(roster: Option<&str>, lane: Harness) -> Vec<Harness> {
     harnesses
 }
 
+/// A bad or cross-account link makes a Codex review home optional as a whole.
+fn codex_review_home(seat: &Path, known: &[(PathBuf, Harness)]) -> Option<Vec<PathBuf>> {
+    let links = CodexSeatLinks::read(seat, known, None).ok()?;
+    links
+        .links
+        .iter()
+        .all(|link| {
+            !known
+                .iter()
+                .any(|(other, _)| other != seat && paths_overlap(other, &link.target))
+        })
+        .then_some(links.skipped)
+}
+
 /// A path as the kernel resolves it, so a bind names the folder a link
 /// leads to; `None` for one that does not stand.
 fn resolved(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
+}
+
+/// An optional launch input may be absent. An unreadable input still names
+/// the path so a permission failure cannot remove part of the worker's view.
+pub(super) fn launch_input(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(agent_runtime::Error::io("inspect launch input", path, error).into()),
+    }
 }
 
 /// Where a read-only grant binds. A path that stands as a link binds the
@@ -1214,19 +1325,37 @@ fn resolved(path: &Path) -> Option<PathBuf> {
 /// absent target. Any other path binds where it stands, or where
 /// [`Granted::write`] makes it.
 fn read_only_bind(path: PathBuf) -> Result<PathBuf> {
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(&path)
-            .and_then(|target| std::fs::File::open(&target).map(|_| target))
-            .map_err(|e| {
-                refused(
-                    "grant-link-unreadable",
-                    &[
-                        ("path", &path.display().to_string()),
-                        ("cause", &e.to_string()),
-                    ],
-                )
-            }),
-        Ok(_) | Err(_) => Ok(path),
+    Ok(read_only_entry(&path, false)?.expect("a required link cannot be skipped"))
+}
+
+fn unreadable_account_link(path: &Path, error: std::io::Error) -> crate::error::Error {
+    refused(
+        "grant-link-unreadable",
+        &[
+            ("path", &path.display().to_string()),
+            ("cause", &error.to_string()),
+        ],
+    )
+}
+
+fn account_link_target(path: &Path, optional: bool) -> Result<Option<PathBuf>> {
+    match path.canonicalize() {
+        Ok(target) => Ok(Some(target)),
+        Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(unreadable_account_link(path, error)),
+    }
+}
+
+fn read_only_entry(path: &Path, optional: bool) -> Result<Option<PathBuf>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let Some(target) = account_link_target(path, optional)? else {
+                return Ok(None);
+            };
+            std::fs::File::open(&target).map_err(|error| unreadable_account_link(path, error))?;
+            Ok(Some(target))
+        }
+        Ok(_) | Err(_) => Ok(Some(path.to_path_buf())),
     }
 }
 
@@ -1319,9 +1448,11 @@ struct SeatViews {
     /// Files copied into a view's private home before the window, each from
     /// the seat's file to the copy; one the seat lacks is not copied.
     copies: Vec<(PathBuf, PathBuf)>,
+    credential_views: Vec<(PathBuf, PathBuf)>,
+    skipped_links: Vec<PathBuf>,
 }
 
-/// What a seat's view keeps of the launch's own: a cleared Claude home's
+/// What a seat's view keeps of the launch's own: a Claude home's
 /// state file, bound read-only in its place, or a Copilot lane's session,
 /// whose folder alone the view shares writable.
 #[derive(Clone, Copy)]
@@ -1341,6 +1472,188 @@ fn seat_backing(view_root: &Path, seat: &Path) -> PathBuf {
     let mut key = DefaultHasher::new();
     seat.hash(&mut key);
     view_root.join(format!("{:016x}", key.finish()))
+}
+
+#[derive(Deserialize, Serialize)]
+struct ClaudeCredentialView {
+    seat: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl ClaudeCredentialView {
+    fn open(seat: &Path, projection: &Path) -> Result<(Self, std::fs::File)> {
+        use std::os::fd::AsRawFd as _;
+        let open =
+            std::fs::File::open(projection).map_err(|error| seat_read_failed(projection, error))?;
+        let fd = format!("/proc/self/fd/{}", open.as_raw_fd());
+        let meta = open
+            .metadata()
+            .map_err(|error| seat_read_failed(projection, error))?;
+        if !meta.is_dir() || std::fs::read_link(fd).as_deref().ok() != Some(projection) {
+            return Err(refused(
+                "grant-claude-projection-path",
+                &[("path", &projection.display().to_string())],
+            ));
+        }
+        Ok((
+            Self {
+                seat: seat.to_path_buf(),
+                device: meta.dev(),
+                inode: meta.ino(),
+            },
+            open,
+        ))
+    }
+
+    fn publish(&self, dir: &std::fs::File) -> Result<()> {
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd as _;
+        let source = self.seat.join(CLAUDE_CREDENTIALS_FILE);
+        let failed = |error| seat_read_failed(&source, error);
+        if !source.metadata().map_err(failed)?.is_file() {
+            return Err(refused(
+                "grant-claude-credential-type",
+                &[("path", &source.display().to_string())],
+            ));
+        }
+        let bytes = std::fs::read(&source).map_err(failed)?;
+        // The fleet record pins the directory. Keep the descriptor through
+        // the atomic write so a pathname replacement cannot divert it.
+        let backing = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let destination = backing.join(CLAUDE_CREDENTIALS_FILE);
+        if destination
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+            && std::fs::read(&destination).is_ok_and(|present| present == bytes)
+        {
+            return Ok(());
+        }
+        let mut file = tempfile::NamedTempFile::new_in(&backing).map_err(failed)?;
+        file.write_all(&bytes).map_err(failed)?;
+        file.persist(destination)
+            .map_err(|error| failed(error.error))?;
+        Ok(())
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a proved exit retires only the recorded launch's credential copy"
+    )]
+    fn refresh(&self, dir: &std::fs::File, gone: bool) -> Result<()> {
+        use std::os::fd::AsRawFd as _;
+        let credential = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+            .join(CLAUDE_CREDENTIALS_FILE);
+        let result = if gone {
+            std::fs::remove_file(&credential)
+        } else {
+            // Only launch can create a copy. An unread pane on a later pass
+            // cannot restore the sign-in the watch already retired.
+            credential.symlink_metadata().map(drop)
+        };
+        match result {
+            Ok(()) if !gone => self.publish(dir),
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) if gone => Err(view_remove_failed(&self.seat, &error.to_string())),
+            Err(error) => Err(seat_read_failed(&self.seat, error)),
+        }
+    }
+}
+
+fn claude_view_launch<'a>(fleet: &'a FleetState, lane: &Lane) -> Option<&'a Intent> {
+    if lane.status != LaneStatus::Running || lane.mail_host().is_some() || lane.session_channel() {
+        return None;
+    }
+    let launch = fleet
+        .intents
+        .iter()
+        .rev()
+        .find(|intent| intent.op == EffectOp::LaunchSession && intent.target == lane.item)?;
+    (launch.outcome == Outcome::Confirmed
+        && launch.reconciled.is_none()
+        && lane.launch_attempt() == Some(&launch.id)
+        && launch.seat_view.is_some()
+        && launch
+            .observation
+            .as_ref()
+            .is_some_and(|record| record.get(CLAUDE_CREDENTIAL_VIEWS).is_some()))
+    .then_some(launch)
+}
+
+/// Hold off a replacement admission while updating the files: the next
+/// launch can reuse the same backing directory, including its inode.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the fleet lock binds each projected credential update to its confirmed launch"
+)]
+pub(crate) fn refresh_claude_views(
+    path: &Path,
+    locking: Locking,
+    observed: &FleetState,
+    gone: &BTreeSet<&str>,
+) -> Result<Vec<String>> {
+    let mut launches = observed
+        .lanes
+        .iter()
+        .filter_map(|lane| claude_view_launch(observed, lane))
+        .peekable();
+    if launches.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    agent_runtime::record::locked(path, locking, || {
+        let current = super::fleet(path)?;
+        let mut notes = Vec::new();
+        for launch in launches {
+            let Some(standing) = current
+                .lanes
+                .iter()
+                .find(|lane| lane.item == launch.target)
+                .and_then(|lane| claude_view_launch(&current, lane))
+                .filter(|standing| standing.id == launch.id)
+            else {
+                continue;
+            };
+            let result = refresh_claude_launch(standing, gone.contains(launch.id.as_str()));
+            for error in result {
+                notes.push(format!(
+                    "claude-credential-view-unread item={} cause={error}",
+                    launch.target
+                ));
+            }
+        }
+        Ok(notes)
+    })
+}
+
+fn refresh_claude_launch(launch: &Intent, gone: bool) -> Vec<crate::error::Error> {
+    let view = launch.seat_view.as_deref().expect("confirmed view");
+    let views = launch
+        .observation
+        .as_ref()
+        .and_then(|record| record.get(CLAUDE_CREDENTIAL_VIEWS))
+        .expect("confirmed credential views");
+    let views = match Vec::<ClaudeCredentialView>::deserialize(views) {
+        Ok(views) => views,
+        Err(error) => return vec![error.into()],
+    };
+    views
+        .into_iter()
+        .filter_map(|recorded| {
+            let backing = seat_backing(view, &recorded.seat).join("account");
+            ClaudeCredentialView::open(&recorded.seat, &backing)
+                .and_then(|(standing, dir)| {
+                    if (standing.device, standing.inode) != (recorded.device, recorded.inode) {
+                        return Err(refused(
+                            "grant-claude-projection-replaced",
+                            &[("path", &backing.display().to_string())],
+                        ));
+                    }
+                    recorded.refresh(&dir, gone)
+                })
+                .err()
+        })
+        .collect()
 }
 
 struct PiView {
@@ -1395,7 +1708,10 @@ impl PiView {
                     }
                     views.copies.push((path, local_home.join("trust.json")));
                 }
-                _ => views.bind(read_only_bind(path.clone())?, path, false),
+                name => {
+                    let optional = name != Some(settings_file(Harness::Pi).0);
+                    views.bind_account_entry(path, optional)?;
+                }
             }
         }
         let kendex = home.join("kendex");
@@ -1591,16 +1907,67 @@ impl SeatViews {
         });
     }
 
+    fn bind_account_entry(&mut self, path: PathBuf, optional: bool) -> Result<()> {
+        if let Some(source) = read_only_entry(&path, optional)? {
+            self.bind(source, path, false);
+        } else {
+            self.skipped_links.push(path);
+        }
+        Ok(())
+    }
+
     fn bind_claude_credentials(&mut self, backing: &Path, home: &Path, seat: &Path) {
-        // Host renewal renames a new file over the credential. A directory
-        // bind keeps the replacement visible without giving the lane a write.
+        // The host renews by replacement. The directory bind exposes the
+        // updated projection without exposing the rest of the seat.
         let account = backing.join("account");
         self.directories.push(account.clone());
-        self.bind(seat.to_path_buf(), account.clone(), false);
+        self.credential_views
+            .push((seat.to_path_buf(), account.clone()));
         self.links.push((
             home.join(CLAUDE_CREDENTIALS_FILE),
             account.join(CLAUDE_CREDENTIALS_FILE),
         ));
+    }
+
+    fn extend(&mut self, view: SeatViews) {
+        self.mounts.extend(view.mounts);
+        self.directories.extend(view.directories);
+        self.links.extend(view.links);
+        self.shared_dirs.extend(view.shared_dirs);
+        self.private_targets.extend(view.private_targets);
+        self.copies.extend(view.copies);
+        self.credential_views.extend(view.credential_views);
+        self.skipped_links.extend(view.skipped_links);
+    }
+
+    /// Cover an unpicked seat wherever a parent directory bind exposes it.
+    fn hide_unpicked(
+        &mut self,
+        view_root: &Path,
+        seat: &Path,
+        mut direct: impl Iterator<Item = PathBuf>,
+    ) {
+        let hidden = view_root.join("unpicked-seat");
+        let mut targets = self
+            .mounts
+            .iter()
+            .filter_map(|mount| {
+                let physical = crate::archive::resolve(&mount.source);
+                let relative = seat.strip_prefix(&physical).ok()?;
+                Some(mount.destination.join(relative))
+            })
+            .collect::<Vec<_>>();
+        if direct.any(|path| seat.starts_with(crate::archive::resolve(&path))) {
+            targets.push(seat.to_path_buf());
+        }
+        if !targets.is_empty() && !self.directories.contains(&hidden) {
+            self.directories.push(hidden.clone());
+        }
+        targets.sort();
+        targets.dedup();
+        for destination in targets {
+            self.bind(hidden.clone(), destination, false);
+        }
     }
 
     fn add(
@@ -1626,12 +1993,7 @@ impl SeatViews {
             if matches!(own, SeatOwn::ClaudeState(_)) && name == Some(CLAUDE_STATE_FILE) {
                 continue;
             }
-            if kind == Harness::Claude
-                && name == Some(CLAUDE_CREDENTIALS_FILE)
-                && std::fs::symlink_metadata(&path)
-                    .map_err(|e| seat_read_failed(&path, e))?
-                    .is_file()
-            {
+            if kind == Harness::Claude && name == Some(CLAUDE_CREDENTIALS_FILE) {
                 self.bind_claude_credentials(&backing, &home, seat);
                 continue;
             }
@@ -1642,10 +2004,53 @@ impl SeatViews {
                 }
                 continue;
             }
-            if own_copilot && name.is_some_and(|name| COPILOT_OWN_ENTRIES.contains(&name)) {
+            if kind == Harness::Copilot
+                && name.is_some_and(|name| COPILOT_OWN_ENTRIES.contains(&name))
+            {
                 continue;
             }
-            self.bind(read_only_bind(path.clone())?, path, false);
+            if kind == Harness::Claude
+                && !name.is_some_and(|name| {
+                    matches!(
+                        name,
+                        "settings.json"
+                            | "settings.local.json"
+                            | "CLAUDE.md"
+                            | "CLAUDE.local.md"
+                            | "hooks"
+                            | "commands"
+                            | "agents"
+                            | "skills"
+                            | "plugins"
+                            | "rules"
+                            | "keybindings.json"
+                            | "mcp.json"
+                            | ".mcp.json"
+                            | "managed-settings.json"
+                    )
+                })
+            {
+                continue;
+            }
+            let required = name == Some(settings_file(kind).0)
+                || match kind {
+                    Harness::Claude => matches!(
+                        name,
+                        Some(
+                            "settings.local.json"
+                                | "managed-settings.json"
+                                | "hooks"
+                                | "mcp.json"
+                                | ".mcp.json"
+                        )
+                    ),
+                    Harness::Copilot => matches!(
+                        name,
+                        Some("config.json" | COPILOT_SESSION_STATE | COPILOT_STATUS_DIR)
+                    ),
+                    Harness::Codex | Harness::Pi => false,
+                };
+            self.bind_account_entry(path, !required)?;
         }
         match own {
             SeatOwn::CopilotSession(id) => self.copilot_own(seat, &home, id)?,
@@ -1660,7 +2065,12 @@ impl SeatViews {
             }
             SeatOwn::Nothing => {}
         }
-        if kind == Harness::Claude {
+        if kind == Harness::Copilot && !own_copilot {
+            let store = backing.join(COPILOT_SESSION_STATE);
+            self.directories.push(store.clone());
+            self.bind(store, seat.join(COPILOT_SESSION_STATE), false);
+        }
+        if matches!(own, SeatOwn::ClaudeState(_)) {
             self.claude_projects(operation, seat, &backing, project)?;
         }
         Ok(())
@@ -1677,9 +2087,12 @@ impl SeatViews {
         self.directories.push(home.join(COPILOT_LOGS));
         let store_at = seat.join(COPILOT_SESSION_STATE);
         let store = seat_folder(store_at.clone(), &mut self.shared_dirs)?;
-        self.bind(store.clone(), store_at.clone(), false);
         let session = store.join(id);
         let status = session.join(COPILOT_STATUS_DIR);
+        let view_store = home.parent().expect("seat backing").join("session-state");
+        self.directories
+            .extend([view_store.clone(), view_store.join(id)]);
+        self.bind(view_store, store_at.clone(), false);
         // Neither folder may be a link to state outside this session.
         self.directories.extend([session.clone(), status.clone()]);
         self.bind(session, store_at.join(id), true);
@@ -1702,7 +2115,10 @@ impl SeatViews {
         // path remains private for review processes using Claude defaults.
         let projects = seat.join(CLAUDE_PROJECTS);
         let source = seat_folder(projects.clone(), &mut self.shared_dirs)?;
-        self.bind(source.clone(), projects.clone(), false);
+        let view_projects = backing.join(CLAUDE_PROJECTS);
+        self.directories
+            .extend([view_projects.clone(), view_projects.join(key)]);
+        self.bind(view_projects.clone(), projects.clone(), false);
         let destination = projects.join(key);
         let project_path = source.join(key);
         operation.check_claude_project(&project_path, cwd)?;
@@ -1717,6 +2133,10 @@ impl SeatViews {
         let memory_slug = claude_slug(repository);
         if memory_slug != key {
             let memory = seat_folder(source.join(&memory_slug), &mut self.shared_dirs)?;
+            self.directories.extend([
+                view_projects.join(&memory_slug),
+                view_projects.join(&memory_slug).join("memory"),
+            ]);
             self.claude_memory(
                 seat,
                 cwd,
@@ -1739,12 +2159,10 @@ impl SeatViews {
         shared_project: bool,
     ) -> Result<()> {
         let memory = project.join("memory");
-        let mut memory_at = destination.join("memory");
         match std::fs::symlink_metadata(&memory) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 let link = std::fs::read_link(&memory).map_err(|e| seat_read_failed(&memory, e))?;
-                // Masking a target leaves its link renameable in a shared
-                // transcript directory. A read-only project holds its links.
+                // A shared transcript directory exposes the original link.
                 if shared_project {
                     return Err(refused(
                         "grant-memory-link",
@@ -1756,13 +2174,11 @@ impl SeatViews {
                     ));
                 }
                 if link.is_absolute() {
-                    // An absolute target needs its own name before bwrap
-                    // switches its root.
-                    memory_at = read_only_bind(memory)?;
-                    if seat.starts_with(&memory_at) || cwd.starts_with(&memory_at) {
+                    let target = read_only_bind(memory)?;
+                    if seat.starts_with(&target) || cwd.starts_with(&target) {
                         return Err(refused(
                             "grant-memory-link",
-                            &[("path", &memory_at.display().to_string())],
+                            &[("path", &target.display().to_string())],
                         ));
                     }
                 }
@@ -1771,7 +2187,7 @@ impl SeatViews {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.shared_dirs.push(memory),
             Err(e) => return Err(seat_read_failed(&memory, e)),
         }
-        self.bind(local.to_path_buf(), memory_at, true);
+        self.bind(local.to_path_buf(), destination.join("memory"), true);
         Ok(())
     }
 }
@@ -1806,6 +2222,7 @@ fn check_copilot_stores(
     views: &SeatViews,
     view_root: &Path,
     databases: &[PathBuf],
+    claude_transcript: Option<&PathBuf>,
     own: Option<(&Path, &str)>,
 ) -> Result<()> {
     for seat in seats {
@@ -1841,6 +2258,7 @@ fn check_copilot_stores(
             let target = crate::archive::resolve(&source);
             for grant in writable
                 .iter()
+                .chain(claude_transcript)
                 .chain(mounts.clone().map(|mount| &mount.source))
                 .chain(destinations.clone())
                 .cloned()
@@ -1883,9 +2301,11 @@ pub(super) struct LaneLaunch<'a> {
     pub session_id: Option<&'a str>,
     pub confinement: Answer,
     pub pi_session_dir: Option<&'a Path>,
-    pub pi_program: Option<&'a Path>,
+    pub program: Option<&'a Path>,
+    pub worktree_cli: Option<&'a Path>,
     pub model: Option<&'a str>,
     pub setup_only: bool,
+    pub review_fleet: Option<&'a Path>,
 }
 
 /// Confined launches give the lane its checkout, item records, caches and
@@ -1912,9 +2332,11 @@ pub(super) fn of(
         session_id,
         confinement,
         pi_session_dir,
-        pi_program,
+        program,
+        worktree_cli,
         model,
         setup_only,
+        review_fleet,
     }: &LaneLaunch,
 ) -> Result<Granted> {
     let item = crate::marker::item_name(&lane.item)?;
@@ -1943,9 +2365,7 @@ pub(super) fn of(
         (Harness::Copilot, Some(seat), Some(id)) => Some((seat, copilot_session_id(id)?)),
         _ => None,
     };
-    let own_pi = pi_session_dir
-        .zip(pi_program)
-        .zip(homes.sessions.as_deref());
+    let own_pi = pi_session_dir.zip(homes.sessions.as_deref());
     let answer = match confinement {
         Answer::Confined if harness == Harness::Copilot && own_copilot.is_none() => {
             Answer::Unconfined {
@@ -1986,6 +2406,7 @@ pub(super) fn of(
         root.clone()
     }];
     let mut read_only = Vec::new();
+    let mut readable = Vec::new();
     let mut kept = Vec::new();
     let mut missing = Vec::new();
     if let Some(common) = resolved(&checkout.common) {
@@ -2046,6 +2467,10 @@ pub(super) fn of(
         &mut notes,
     )
     .map_err(|cause| refused("grant-seats-unread", &[("cause", &cause)]))?;
+    let account_names = configured
+        .iter()
+        .map(|(_, dir)| PathBuf::from(dir))
+        .collect::<Vec<_>>();
     let configured: Vec<_> = configured
         .into_iter()
         .filter_map(|(kind, dir)| Some((resolved(Path::new(&dir))?, kind)))
@@ -2061,9 +2486,33 @@ pub(super) fn of(
         codex_links = CodexSeatLinks::read(&seat, &known, account.as_deref())?;
     }
     let review = review_harnesses(settings.review_targets.as_deref(), harness);
-    for (dir, kind) in configured {
-        if review.contains(&kind) {
-            seats.push((dir, kind));
+    let mut review_seats = Vec::new();
+    let mut account_links_skipped = Vec::new();
+    if let (Answer::Confined, Some(fleet)) = (answer, review_fleet) {
+        for kind in &review {
+            let Some(seat) = super::lane_operation::pick_review_account(settings, fleet, *kind)
+                .as_deref()
+                .and_then(resolved)
+            else {
+                continue;
+            };
+            if configured.contains(&(seat.clone(), *kind))
+                && !root.starts_with(&seat)
+                && !seats.iter().any(|(own, _)| own == &seat)
+                && !configured
+                    .iter()
+                    .chain(&seats)
+                    .any(|(other, _)| other != &seat && paths_overlap(other, &seat))
+            {
+                if *kind == Harness::Codex {
+                    let Some(skipped) = codex_review_home(&seat, &configured) else {
+                        continue;
+                    };
+                    account_links_skipped.extend(skipped);
+                }
+                review_seats.push(seat.clone());
+                seats.push((seat, *kind));
+            }
         }
     }
     let view_root = private.join(SEAT_VIEWS);
@@ -2090,9 +2539,12 @@ pub(super) fn of(
     if seat_views {
         seats.sort_by_key(|(seat, _)| seat.components().count());
     }
-    let uses_view = |kind| {
+    let uses_view = |seat: &Path, kind| {
         seat_views
-            && (kind == Harness::Copilot || (kind == Harness::Claude && harness != Harness::Pi))
+            && (kind == Harness::Copilot
+                || (kind == Harness::Claude
+                    && (harness != Harness::Pi
+                        || review_seats.iter().any(|review| review == seat))))
     };
     seats.retain(|(seat, _)| {
         if seat_paths.contains(seat) {
@@ -2103,7 +2555,7 @@ pub(super) fn of(
     });
     for (seat, kind) in &seats {
         let kind = *kind;
-        if uses_view(kind) || (kind == Harness::Pi && own_pi.is_some()) {
+        if uses_view(seat, kind) || (kind == Harness::Pi && own_pi.is_some()) {
             continue;
         }
         let (name, empty) = settings_file(kind);
@@ -2128,7 +2580,8 @@ pub(super) fn of(
                 };
                 for folder in folders {
                     let dir = seat_folder(seat.join(folder), &mut kept)?;
-                    if pi_claude_transcript.is_some()
+                    if seat_views
+                        && harness == Harness::Pi
                         && kind == Harness::Claude
                         && *folder == CLAUDE_PROJECTS
                     {
@@ -2182,12 +2635,25 @@ pub(super) fn of(
         .as_deref()
         .map(PathBuf::from)
         .filter(|h| h.is_absolute());
+    let protected_seats = seat_paths
+        .iter()
+        .chain(configured.iter().map(|(seat, _)| seat))
+        .cloned()
+        .collect::<Vec<_>>();
     let lane_writable = lane_writable(
         settings.lane_writable.as_deref(),
         home.as_deref(),
-        &seat_paths,
+        &protected_seats,
     )?;
-    writable.extend(lane_writable.iter().cloned());
+    let app_cache = kendex_cache(home.as_deref());
+    let mut cache_parent = None;
+    let mut cache_reads = Vec::new();
+    writable.extend(
+        lane_writable
+            .iter()
+            .filter(|path| Some(*path) != app_cache.as_ref())
+            .cloned(),
+    );
     codex_links.grant_shared_folders(&mut writable);
     // kendex's folder under the cache folder holds what kendex installs
     // from (`crates/core/src/env.rs` `source_cache_dir`,
@@ -2199,21 +2665,21 @@ pub(super) fn of(
     // or the shared cache's `bin`), since the carve-outs follow the
     // writable binds, and made where absent so a lane cannot plant it.
     let shared_cache = shared_runtime_cache(home.as_deref());
-    for protected in kendex_cache(home.as_deref()).iter().chain(&shared_cache) {
-        if writable
+    if let Some(protected) = &shared_cache
+        && writable
             .iter()
             .chain(&seat_paths)
             .any(|grant| protected.starts_with(grant) || grant.starts_with(protected))
-        {
-            read_only.push(protected.clone());
-            kept.push(protected.clone());
-        }
+    {
+        read_only.push(protected.clone());
+        kept.push(protected.clone());
     }
     let runtime_dir = env_dir(RUNTIME_DIR_VAR);
-    let linked = codex_links
+    let account_link_blocker = codex_links
         .blocked(&writable, &read_only, &seat_paths, runtime_dir.as_deref())
         .next()
-        .is_some();
+        .map(|link| link.path.clone());
+    let linked = account_link_blocker.is_some();
     let answer = if linked {
         Answer::Unconfined {
             cause: Cause::LinkedSeat,
@@ -2221,9 +2687,183 @@ pub(super) fn of(
     } else {
         answer
     };
+    let mut lane_readable = Vec::new();
+    let mut tool_reads_skipped = Vec::new();
+    let mut tool_accounts = Vec::new();
+    if answer == Answer::Confined {
+        let controller_sign_ins = controller_sign_ins(app_cache.as_deref());
+        if let Some(cache) = &shared_cache
+            && controller_sign_ins
+                .iter()
+                .any(|store| paths_overlap(cache, store))
+        {
+            return Err(refused(
+                "grant-controller-sign-in-overlap",
+                &[("path", &cache.display().to_string())],
+            ));
+        }
+        cache_parent = app_cache
+            .as_ref()
+            .filter(|cache| writable.iter().any(|grant| cache.starts_with(grant)));
+        if let Some(path) = writable.iter().find(|path| {
+            controller_sign_ins.iter().any(|store| {
+                paths_overlap(path, store)
+                    && cache_parent
+                        .is_none_or(|cache| !store.starts_with(cache) || !cache.starts_with(path))
+            })
+        }) {
+            return Err(refused(
+                "grant-controller-sign-in-overlap",
+                &[("path", &path.display().to_string())],
+            ));
+        }
+        if let Some(cache) = &app_cache {
+            writable.retain(|path| {
+                if path.starts_with(cache) {
+                    if path != cache {
+                        cache_reads.push(path.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            if cache_parent.is_none() {
+                read_only.extend(cache_reads.iter().cloned());
+            }
+        }
+        if cache_parent.is_some()
+            && let Some(spelling) = cache_folder(home.as_deref())
+            && let Some(physical) = resolved(&spelling)
+            && spelling != physical
+            && writable.iter().any(|grant| physical.starts_with(grant))
+        {
+            // Keep the link to a cache parent already granted writable.
+            // The app-cache projection below covers its controller state.
+            readable.push(spelling);
+        }
+        let mut accounts = configured
+            .iter()
+            .map(|(seat, _)| seat.clone())
+            .collect::<Vec<_>>();
+        accounts.extend(controller_sign_ins);
+        accounts.extend(seat_paths.iter().cloned());
+        accounts.extend(home.iter().flat_map(|home| {
+            [".claude", ".codex", ".copilot", ".pi"]
+                .map(|name| crate::archive::resolve(&home.join(name)))
+        }));
+        lane_readable = readable_paths(
+            settings.lane_readable.as_deref(),
+            home.as_deref(),
+            &accounts,
+        )?;
+        accounts.extend(account_names);
+        accounts.extend(
+            home.iter().flat_map(|home| {
+                [".claude", ".codex", ".copilot", ".pi"].map(|name| home.join(name))
+            }),
+        );
+        tool_accounts = accounts;
+        if lane.read_only {
+            readable.extend([root.clone(), checkout.common.clone()]);
+        }
+        if let Some(cache) = &shared_cache
+            && launch_input(cache)?.is_some_and(|meta| meta.is_dir())
+        {
+            readable.push(cache.clone());
+        }
+        if let Some(home) = home.as_deref() {
+            let rustup = env_dir("RUSTUP_HOME").unwrap_or_else(|| home.join(".rustup"));
+            if rustup
+                .try_exists()
+                .map_err(|e| seat_read_failed(&rustup, e))?
+            {
+                readable.push(rustup);
+            }
+            let fleet_harness = home.join(".fleet/harness");
+            if launch_input(&fleet_harness)?.is_some_and(|meta| meta.is_dir()) {
+                readable.push(fleet_harness);
+            }
+        }
+        let config =
+            env_dir(CONFIG_HOME_VAR).or_else(|| home.as_ref().map(|home| home.join(".config")));
+        if harness == Harness::Copilot || review.contains(&Harness::Copilot) {
+            if let Some(skills) = std::env::var_os("COPILOT_SKILLS_DIRS") {
+                for path in std::env::split_paths(&skills) {
+                    if launch_input(&path)?.is_some_and(|meta| meta.is_dir()) {
+                        readable.push(path);
+                    }
+                }
+            } else if let Some(skills) = home.as_ref().map(|home| home.join(".agents/skills"))
+                && launch_input(&skills)?.is_some_and(|meta| meta.is_dir())
+            {
+                readable.push(skills);
+            }
+        }
+        super::launch::checkout_reads(
+            settings,
+            checkout,
+            (config.as_deref(), setup_only),
+            &lane_readable,
+            app_cache
+                .as_ref()
+                .and_then(|cache| {
+                    resolved(&cache.join("sources")).filter(|path| path.starts_with(cache))
+                })
+                .as_deref(),
+            &mut readable,
+            &mut read_only,
+        )?;
+    }
     let mut views = SeatViews::default();
+    if let Some(cache) = cache_parent {
+        let sources = cache.join("sources");
+        if launch_input(&sources)?.is_some_and(|meta| meta.is_dir())
+            && resolved(&sources).as_ref() == Some(&sources)
+        {
+            cache_reads.push(sources);
+        }
+        cache_reads.extend(
+            shared_cache
+                .iter()
+                .filter(|path| path.starts_with(cache))
+                .cloned(),
+        );
+        cache_reads.extend(
+            lane_readable
+                .iter()
+                .map(|path| crate::archive::resolve(path))
+                .filter(|path| path.starts_with(cache) && path != cache),
+        );
+        let backing = view_root.join("application-cache");
+        views.directories.push(backing.clone());
+        views.bind(backing.clone(), cache.clone(), false);
+        cache_reads.sort_unstable();
+        cache_reads.dedup();
+        for path in cache_reads {
+            let relative = path.strip_prefix(cache).expect("projected cache child");
+            let is_file = launch_input(&path)?.is_some_and(|meta| meta.is_file());
+            let point = backing.join(relative);
+            let directories = point
+                .ancestors()
+                .take(relative.components().count())
+                .skip(usize::from(is_file));
+            views.directories.extend(
+                directories
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(Path::to_path_buf),
+            );
+            if is_file {
+                missing.push((point, ""));
+            }
+            views.bind(path.clone(), path, false);
+        }
+    }
     let mut claude_key = None;
     let mut implicit_claude_home = None;
+    let mut omitted_reviews = Vec::new();
     if answer == Answer::Confined && seat_views {
         let repository = if checkout.common != checkout.git_dir {
             checkout.common.parent().unwrap_or(&root)
@@ -2236,45 +2876,144 @@ pub(super) fn of(
             repository,
             key: &native_slug,
         };
-        let implicit = if harness == Harness::Claude && homes.cleared {
-            homes.sessions.as_deref()
+        let own_claude = if harness == Harness::Claude {
+            homes.sessions.as_deref().and_then(resolved)
         } else {
             None
         };
-        let implicit_seat = implicit.and_then(resolved);
         for (seat, kind) in &seats {
-            if uses_view(*kind) {
+            if uses_view(seat, *kind) {
                 if root.starts_with(seat) {
                     return Err(refused(
                         "grant-seat-contains-checkout",
                         &[("path", &seat.display().to_string())],
                     ));
                 }
-                let implicit_state = implicit
-                    .filter(|_| implicit_seat.as_ref() == Some(seat))
-                    .and_then(Path::parent)
-                    .map(|root| root.join(CLAUDE_STATE_FILE));
+                let claude_state = own_claude.as_ref().filter(|own| *own == seat).map(|own| {
+                    let root = if homes.cleared {
+                        homes
+                            .sessions
+                            .as_deref()
+                            .and_then(Path::parent)
+                            .unwrap_or(own)
+                    } else {
+                        own
+                    };
+                    root.join(CLAUDE_STATE_FILE)
+                });
                 let own_session = own_copilot
                     .as_ref()
                     .filter(|(own, _)| own == seat && *kind == Harness::Copilot)
                     .map(|(_, id)| *id);
-                let own = match (implicit_state.as_deref(), own_session) {
+                let own = match (claude_state.as_deref(), own_session) {
                     (Some(path), _) => SeatOwn::ClaudeState(path),
                     (None, Some(id)) => SeatOwn::CopilotSession(id),
                     (None, None) => SeatOwn::Nothing,
                 };
-                views.add(operation, &view_root, seat, *kind, &project, own)?;
-                if *kind == Harness::Claude {
+                if review_seats.contains(seat) {
+                    let mut view = SeatViews::default();
+                    let other_seat = |source: &Path| {
+                        configured
+                            .iter()
+                            .any(|(other, _)| other != seat && paths_overlap(other, source))
+                    };
+                    if view
+                        .add(operation, &view_root, seat, *kind, &project, own)
+                        .is_err()
+                        || (*kind == Harness::Claude
+                            && resolved(&seat.join(CLAUDE_CREDENTIALS_FILE))
+                                .is_some_and(|source| other_seat(&source)))
+                        || view.mounts.iter().any(|mount| {
+                            let source = crate::archive::resolve(&mount.source);
+                            other_seat(&source)
+                        })
+                    {
+                        omitted_reviews.push(seat.clone());
+                        continue;
+                    }
+                    views.extend(view);
+                } else {
+                    views.add(operation, &view_root, seat, *kind, &project, own)?;
+                }
+                if *kind == Harness::Claude && harness != Harness::Pi {
                     claude_key = Some(native_slug.clone());
-                    if implicit_state.is_some() {
-                        implicit_claude_home = implicit.map(Path::to_path_buf);
+                    if claude_state.is_some() && homes.cleared {
+                        implicit_claude_home.clone_from(&homes.sessions);
                     }
                 }
             }
         }
     }
+    let mut selected_program = None;
+    if answer == Answer::Confined {
+        let home = home.as_deref().ok_or_else(|| refused("grant-home", &[]))?;
+        let path = std::env::var("PATH").map_err(|_| refused("harness-path-unread", &[]))?;
+        let source = match program {
+            Some(path)
+                if settings
+                    .engine
+                    .harness_binaries
+                    .get()?
+                    .contains_key(&harness) =>
+            {
+                ProgramSource::Configured(path)
+            }
+            Some(path) => ProgramSource::Selected(path),
+            None => ProgramSource::Path,
+        };
+        tool_accounts.extend(views.private_targets.iter().cloned());
+        let mut tool_inputs = lane_readable.clone();
+        tool_reads_skipped = tool_reads(
+            home,
+            runtime_dir.as_deref(),
+            &tool_accounts,
+            (!matches!(source, ProgramSource::Configured(_))).then_some(harness),
+            &path,
+            &mut tool_inputs,
+        );
+        launch_tools(settings, worktree_cli, &mut tool_inputs)?;
+        if !setup_only || own_pi.is_some() {
+            let transcript = match &pi_claude_transcript {
+                Some(PiClaudeTranscript::Writable(path)) => Some(path.as_path()),
+                Some(PiClaudeTranscript::NoProject | PiClaudeTranscript::Skipped { .. }) | None => {
+                    None
+                }
+            };
+            let protected = writable
+                .iter()
+                .chain(&tool_accounts)
+                .chain([&root, &checkout.common, &settings.roots.project])
+                .map(PathBuf::as_path)
+                .chain(
+                    views
+                        .mounts
+                        .iter()
+                        .filter(|mount| mount.writable)
+                        .map(|mount| mount.source.as_path()),
+                )
+                .chain(pi_session_dir)
+                .chain(transcript)
+                .map(crate::archive::resolve)
+                .collect::<Vec<_>>();
+            selected_program = Some(
+                ProgramSearch {
+                    home,
+                    path: &path,
+                    runtime: runtime_dir.as_deref(),
+                    accounts: &tool_accounts,
+                    protected: &protected,
+                }
+                .select(harness, source, &mut tool_inputs)?,
+            );
+        }
+        readable.extend(tool_inputs);
+    }
     let pi_view = match (answer, own_pi) {
-        (Answer::Confined, Some(((session_dir, program), home))) => {
+        (Answer::Confined, Some((session_dir, home))) => {
+            let program = &selected_program
+                .as_ref()
+                .expect("a confined Pi seat uses the version-checked program")
+                .program;
             if paths_overlap(&checkout.common, session_dir)
                 || paths_overlap(&checkout.git_dir, session_dir)
                 || (lane.read_only
@@ -2365,6 +3104,7 @@ pub(super) fn of(
         Some(PiClaudeTranscript::Writable(path)) => Some(path),
         Some(PiClaudeTranscript::NoProject | PiClaudeTranscript::Skipped { .. }) | None => None,
     };
+    let mut project_views = Vec::new();
     for (dir, billed) in &pi_claude_projects {
         // Ordinary read-only binds cover ordinary writable ancestors. A
         // later seat mount would replace that protection or alias the store.
@@ -2387,21 +3127,40 @@ pub(super) fn of(
                 ],
             ));
         }
-    }
-    if let Some(transcript) = transcript {
-        views.bind(transcript.clone(), transcript.clone(), true);
+        let backing = seat_backing(&view_root, dir);
+        let projects = backing.join(CLAUDE_PROJECTS);
+        views.directories.extend([backing, projects.clone()]);
+        if *billed && let Some(transcript) = transcript {
+            let member = transcript
+                .file_name()
+                .expect("the transcript has a project name");
+            views.directories.push(projects.join(member));
+        }
+        project_views.push(SeatMount {
+            source: projects,
+            destination: dir.clone(),
+            writable: false,
+        });
     }
     if answer == Answer::Confined {
-        let copilot_seats = seats
+        let mut copilot_seats = seats
             .iter()
+            .chain(
+                configured
+                    .iter()
+                    .filter(|_| review.contains(&Harness::Copilot)),
+            )
             .filter_map(|(seat, kind)| (*kind == Harness::Copilot).then_some(seat.clone()))
             .collect::<Vec<_>>();
+        copilot_seats.sort_unstable();
+        copilot_seats.dedup();
         check_copilot_stores(
             &copilot_seats,
             &writable,
             &views,
             &view_root,
             &databases,
+            transcript,
             own_copilot.as_ref().map(|(seat, id)| (seat.as_path(), *id)),
         )?;
     }
@@ -2427,6 +3186,18 @@ pub(super) fn of(
         }),
         (Answer::Confined, None) | (Answer::Unconfined { .. }, _) => None,
     };
+    if answer == Answer::Confined {
+        seat_paths.retain(|seat| !omitted_reviews.contains(seat));
+        for (seat, _) in &configured {
+            if !seat_paths.contains(seat) && !root.starts_with(seat) {
+                views.hide_unpicked(
+                    &view_root,
+                    seat,
+                    writable.iter().chain(&readable).chain(&read_only).cloned(),
+                );
+            }
+        }
+    }
     let shared_sqlite = if databases.is_empty() {
         None
     } else {
@@ -2482,9 +3253,14 @@ pub(super) fn of(
             ));
         }
     }
-    // Only the billed parent admits a writable child. Review parents were
-    // checked above and no existing read-only grant can be replaced.
-    read_only.extend(pi_claude_projects.into_iter().map(|(dir, _)| dir));
+    seat_mounts.extend(project_views);
+    if let Some(transcript) = transcript {
+        seat_mounts.push(SeatMount {
+            source: transcript.clone(),
+            destination: transcript.clone(),
+            writable: true,
+        });
+    }
     let read_only = match answer {
         Answer::Confined => read_only
             .into_iter()
@@ -2509,8 +3285,13 @@ pub(super) fn of(
     } else {
         None
     };
+    account_links_skipped.extend(codex_links.skipped);
+    account_links_skipped.extend(views.skipped_links);
+    account_links_skipped.sort_unstable();
+    account_links_skipped.dedup();
     kept.extend(views.shared_dirs);
     let grants = Grants {
+        readable,
         writable,
         seats: seat_paths,
         seat_mounts,
@@ -2535,10 +3316,16 @@ pub(super) fn of(
         view_dirs: views.directories,
         view_links: views.links,
         view_copies: views.copies,
+        credential_views: views.credential_views,
         claude_key,
         implicit_claude_home,
         kept,
         lane_writable,
+        lane_readable,
+        tool_reads_skipped,
+        account_links_skipped,
+        account_link_blocker,
+        selected_program,
         own_cache,
         own_caches,
         shared_cache,
@@ -2747,7 +3534,10 @@ enum CodexLinkAccess {
 }
 
 #[derive(Debug, Default)]
-struct CodexSeatLinks(Vec<CodexSeatLink>);
+struct CodexSeatLinks {
+    links: Vec<CodexSeatLink>,
+    skipped: Vec<PathBuf>,
+}
 
 impl CodexSeatLinks {
     /// Inspect top-level links as Codex uses them. The read-only entry names
@@ -2768,7 +3558,7 @@ impl CodexSeatLinks {
             )
         };
         let entries = std::fs::read_dir(seat).map_err(|e| failed("grant-seats-unread", seat, e))?;
-        let mut links = Vec::new();
+        let mut found = Self::default();
         for entry in entries {
             let entry = entry.map_err(|e| failed("grant-seats-unread", seat, e))?;
             let path = entry.path();
@@ -2778,13 +3568,25 @@ impl CodexSeatLinks {
             if !kind.is_symlink() {
                 continue;
             }
-            let target = path
-                .canonicalize()
-                .map_err(|e| failed("grant-link-unreadable", &path, e))?;
+            let name = entry.file_name();
+            let required = codex_read_only_name(&name)
+                || [
+                    "skills",
+                    "auth.json",
+                    agent_runtime::session::CODEX_SESSIONS,
+                ]
+                .iter()
+                .any(|entry| name == *entry);
+            let Some(target) = account_link_target(&path, !required)? else {
+                found.skipped.push(path);
+                continue;
+            };
             let metadata = target
                 .metadata()
-                .map_err(|e| failed("grant-link-unreadable", &path, e))?;
-            let name = entry.file_name();
+                .map_err(|e| unreadable_account_link(&path, e))?;
+            if metadata.is_file() || metadata.is_dir() {
+                std::fs::File::open(&target).map_err(|e| unreadable_account_link(&path, e))?;
+            }
             // A private launch home mirrors the billed account's entries.
             // Its alias of an ordinary skills directory preserves its writes.
             let linked_skills = name == "skills"
@@ -2793,24 +3595,22 @@ impl CodexSeatLinks {
             let access = if (codex_read_only_name(&name) || linked_skills)
                 && (metadata.is_file() || metadata.is_dir())
             {
-                std::fs::File::open(&target)
-                    .map_err(|e| failed("grant-link-unreadable", &path, e))?;
                 CodexLinkAccess::ReadOnly
             } else {
                 codex_write_access(&target, &metadata, known, seat, account)
             };
-            links.push(CodexSeatLink {
+            found.links.push(CodexSeatLink {
                 path,
                 target,
                 access,
             });
         }
-        links.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        Ok(Self(links))
+        found.links.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Ok(found)
     }
 
     fn shared_folders(&self) -> impl Iterator<Item = &Path> {
-        self.0
+        self.links
             .iter()
             .filter(|link| matches!(link.access, CodexLinkAccess::SharedFolder))
             .map(|link| link.target.as_path())
@@ -2818,7 +3618,7 @@ impl CodexSeatLinks {
 
     fn grant_shared_folders(&self, writable: &mut Vec<PathBuf>) {
         if self
-            .0
+            .links
             .iter()
             .any(|link| link.outside_writable_scope(writable))
         {
@@ -2837,7 +3637,7 @@ impl CodexSeatLinks {
         &'a self,
         writable: &'a [PathBuf],
     ) -> impl Iterator<Item = &'a CodexSeatLink> {
-        self.0.iter().filter(move |link| {
+        self.links.iter().filter(move |link| {
             matches!(link.access, CodexLinkAccess::SharedFile)
                 && !writable.iter().any(|path| link.target.starts_with(path))
         })
@@ -2895,7 +3695,7 @@ impl CodexSeatLinks {
         preserve: &'a [PathBuf],
         runtime_dir: Option<&'a Path>,
     ) -> impl Iterator<Item = &'a CodexSeatLink> {
-        self.0.iter().filter(move |link| match &link.access {
+        self.links.iter().filter(move |link| match &link.access {
             CodexLinkAccess::ReadOnly => {
                 writable
                     .iter()
@@ -2918,7 +3718,7 @@ impl CodexSeatLinks {
                     read_only.iter().any(|path| {
                         target.starts_with(path)
                             || resolved(path).is_some_and(|path| target.starts_with(path))
-                    }) || self.0.iter().any(|other| {
+                    }) || self.links.iter().any(|other| {
                         matches!(other.access, CodexLinkAccess::ReadOnly)
                             && target.starts_with(&other.target)
                     })
@@ -2933,7 +3733,7 @@ impl CodexSeatLinks {
     }
 
     fn mount_read_only(&self, read_only: &mut Vec<PathBuf>, mounts: &mut Vec<SeatMount>) {
-        for link in &self.0 {
+        for link in &self.links {
             if !matches!(link.access, CodexLinkAccess::ReadOnly) {
                 continue;
             }
@@ -3103,6 +3903,618 @@ fn lane_writable(
     Ok(granted)
 }
 
+fn readable_paths(
+    setting: Option<&str>,
+    home: Option<&Path>,
+    seats: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let home = home.map(crate::archive::resolve);
+    let mut paths = Vec::new();
+    for entry in setting
+        .unwrap_or("")
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+    {
+        let path = match (entry.strip_prefix("~/"), &home) {
+            (Some(relative), Some(home)) => home.join(relative),
+            (None, _) if Path::new(entry).is_absolute() => PathBuf::from(entry),
+            _ => return Err(refused("lane-readable-relative", &[("entry", entry)])),
+        };
+        let real = path.canonicalize().map_err(|error| {
+            agent_runtime::Error::io("resolve ORCH_LANE_READABLE input", &path, error)
+        })?;
+        if home.as_ref().is_some_and(|home| home.starts_with(&real)) {
+            return Err(refused(
+                "lane-readable-home",
+                &[("path", &path.display().to_string())],
+            ));
+        }
+        if let Some(seat) = seats.iter().find(|seat| paths_overlap(seat, &real)) {
+            return Err(refused(
+                "lane-readable-seat",
+                &[
+                    ("path", &path.display().to_string()),
+                    ("seat", &seat.display().to_string()),
+                ],
+            ));
+        }
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+/// A spelling the launch may need and the real directory it can inspect.
+struct ToolDir {
+    name: PathBuf,
+    real: PathBuf,
+}
+
+impl ToolDir {
+    fn open(name: PathBuf) -> Option<Self> {
+        let real = resolved(&name)?;
+        real.metadata()
+            .ok()?
+            .is_dir()
+            .then_some(Self { name, real })
+    }
+
+    /// Manager interior directories must stand in the installation. A link
+    /// at an install root is fine, but a link at lib or a version cannot
+    /// name another part of the manager (or a folder elsewhere) as its payload.
+    fn subdir(&self, relative: impl AsRef<Path>) -> Option<Self> {
+        let relative = relative.as_ref();
+        let dir = Self::open(self.name.join(relative))?;
+        (dir.real == self.real.join(relative)).then_some(dir)
+    }
+
+    fn entries(&self) -> impl Iterator<Item = std::ffi::OsString> {
+        std::fs::read_dir(&self.real)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+    }
+
+    /// '*' visits one level of the manager's version or tool-name directory.
+    fn prefixes(&self, layout: &str) -> Vec<Self> {
+        let mut dirs = vec![Self {
+            name: self.name.clone(),
+            real: self.real.clone(),
+        }];
+        for part in layout.split('/') {
+            dirs = dirs
+                .iter()
+                .flat_map(|dir| {
+                    if part == "*" {
+                        dir.entries()
+                            .filter(|name| name.to_str().is_some_and(|name| !name.starts_with('.')))
+                            .filter_map(|name| dir.subdir(name))
+                            .collect::<Vec<_>>()
+                    } else {
+                        dir.subdir(part).into_iter().collect()
+                    }
+                })
+                .collect();
+        }
+        dirs
+    }
+}
+
+fn system_program(path: &Path) -> bool {
+    ["/usr", "/opt", "/nix", "/bin", "/sbin"]
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
+pub(super) struct SelectedProgram {
+    pub program: PathBuf,
+    pub version: String,
+    pub skipped: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy)]
+enum ProgramSource<'a> {
+    Path,
+    Selected(&'a Path),
+    Configured(&'a Path),
+}
+
+struct ProgramSearch<'a> {
+    home: &'a Path,
+    path: &'a str,
+    runtime: Option<&'a Path>,
+    accounts: &'a [PathBuf],
+    /// Physical checkout and write paths, where a worker can replace a
+    /// program before the controller would run it outside confinement.
+    protected: &'a [PathBuf],
+}
+
+impl ProgramSearch<'_> {
+    fn select(
+        &self,
+        harness: Harness,
+        source: ProgramSource<'_>,
+        readable: &mut Vec<PathBuf>,
+    ) -> Result<SelectedProgram> {
+        let candidates = match source {
+            ProgramSource::Path => std::env::split_paths(self.path)
+                .map(|dir| dir.join(harness.binary()))
+                .filter(|path| {
+                    !std::fs::symlink_metadata(path)
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                })
+                .collect::<Vec<_>>(),
+            ProgramSource::Selected(path) | ProgramSource::Configured(path) => {
+                vec![path.to_path_buf()]
+            }
+        };
+        let mut skipped = Vec::new();
+        let mut details = Vec::new();
+        for entry in candidates {
+            let count = readable.len();
+            match self.version(harness, &entry, source, readable) {
+                Ok((program, version)) => {
+                    return Ok(SelectedProgram {
+                        program,
+                        version,
+                        skipped,
+                    });
+                }
+                Err(detail) => {
+                    readable.truncate(count);
+                    details.push(format!("{}: {detail}", entry.display()));
+                    skipped.push(entry);
+                }
+            }
+        }
+        let binary = harness.binary();
+        let detail = if details.is_empty() {
+            "no executable on PATH".to_owned()
+        } else {
+            details.join("\n")
+        };
+        let program = skipped
+            .first()
+            .and_then(|path| path.to_str())
+            .unwrap_or(binary);
+        Err(refused(
+            agent_runtime::launch::HARNESS_BINARY_UNAVAILABLE_IN_VIEW,
+            &[
+                ("program", program),
+                ("detail", &detail),
+                ("setting", agent_runtime::settings::HARNESS_BINARIES_KEY),
+                ("value", &format!("{binary}=/absolute/path/to/{binary}")),
+            ],
+        ))
+    }
+
+    fn version(
+        &self,
+        harness: Harness,
+        entry: &Path,
+        source: ProgramSource<'_>,
+        readable: &mut Vec<PathBuf>,
+    ) -> std::result::Result<(PathBuf, String), String> {
+        if !entry.is_absolute() {
+            return Err("the PATH entry is relative".to_owned());
+        }
+        let real = entry.canonicalize().map_err(|error| error.to_string())?;
+        if let Some(cause) = crate::ready::executable(&real) {
+            return Err(cause.to_owned());
+        }
+        if self
+            .accounts
+            .iter()
+            .any(|root| paths_overlap(root, &real) || paths_overlap(root, entry))
+        {
+            return Err("program overlaps an account seat".to_owned());
+        }
+        let program = if matches!(source, ProgramSource::Configured(_)) {
+            super::launch::program_inputs(entry, readable).map_err(|error| error.to_string())?;
+            entry.to_path_buf()
+        } else if matches!(source, ProgramSource::Selected(_)) {
+            // A resolved mise payload may sit outside PATH. The ordinary
+            // tool scan already supplied the known package inputs.
+            readable.push(entry.to_path_buf());
+            entry.to_path_buf()
+        } else if real.file_name().is_some_and(|name| name == "mise") {
+            let trusted = |path: &Path| self.protected.iter().all(|root| !path.starts_with(root));
+            if !trusted(&real) || !trusted(&crate::archive::resolve(self.home)) {
+                return Err("mise executable overlaps a worker write path".to_owned());
+            }
+            let program = Operation::resolve_mise_program(&real, self.home, harness)?
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
+            if !trusted(&program)
+                || !tool_path(self.home, self.runtime, self.accounts, &program)
+                || crate::ready::executable(&program).is_some()
+            {
+                return Err(format!(
+                    "mise returned an unavailable program {}",
+                    program.display()
+                ));
+            }
+            readable.push(program.clone());
+            program
+        } else {
+            entry.to_path_buf()
+        };
+        let version = Operation::confined_program_version(
+            self.home,
+            self.runtime,
+            self.path.as_ref(),
+            readable,
+            &program,
+        )?;
+        Ok((program, version))
+    }
+}
+
+fn launch_tools(
+    settings: &Settings,
+    worktree_cli: Option<&Path>,
+    readable: &mut Vec<PathBuf>,
+) -> Result<()> {
+    use super::launch::{program_inputs, worktree_inputs};
+
+    for helper in [&settings.agent_runtime, &settings.lane_mail_cli] {
+        if launch_input(helper)?.is_some_and(|meta| meta.is_file()) {
+            program_inputs(helper, readable)?;
+        }
+    }
+    for name in [
+        "cargo", "rustc", "rustup", "node", "npm", "npx", "corepack", "gh", "kendex",
+    ] {
+        if let Some(tool) = crate::ready::on_path(name) {
+            program_inputs(&tool, readable)?;
+        }
+    }
+    if let Some(cli) = worktree_cli {
+        worktree_inputs(cli, readable)?;
+        for (_, runtime) in crate::settings::worktree_env() {
+            // Guarded reuse asks this exact runtime about live work.
+            program_inputs(Path::new(runtime), readable)?;
+        }
+    }
+    Ok(())
+}
+
+/// Linux Copilot needs the capability reading before the launch intent.
+/// Use the same tool projection, then read help only on the selected file.
+pub(crate) fn copilot_program(
+    settings: &Settings,
+    request: &crate::ops::LaunchLane,
+) -> Result<PathBuf> {
+    let home = settings
+        .home
+        .as_deref()
+        .map(Path::new)
+        .ok_or_else(|| refused("grant-home", &[]))?;
+    let path = std::env::var("PATH").map_err(|_| refused("harness-path-unread", &[]))?;
+    let runtime = env_dir(RUNTIME_DIR_VAR);
+    let mut accounts = writable_beside_checkout(settings, false)?;
+    accounts.extend(request.account.as_deref().map(PathBuf::from));
+    accounts.extend([".claude", ".codex", ".copilot", ".pi"].map(|name| home.join(name)));
+    let inherited = settings.inherited();
+    accounts.extend(
+        [inherited.copilot_home, inherited.pi_root]
+            .into_iter()
+            .flatten()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
+    );
+    accounts.extend(controller_sign_ins(kendex_cache(Some(home)).as_deref()));
+    accounts = accounts
+        .iter()
+        .map(|path| crate::archive::resolve(path))
+        .collect();
+    let mut protected = writable_beside_checkout(settings, true)?;
+    protected.extend(accounts.iter().cloned());
+    protected.extend(accounts.iter().flat_map(|seat| {
+        [COPILOT_SESSION_STATE, CLAUDE_PROJECTS]
+            .map(|name| seat.join(name))
+            .iter()
+            .filter_map(|path| resolved(path))
+            .collect::<Vec<_>>()
+    }));
+    protected.extend([
+        crate::archive::resolve(Path::new(&request.mail_root)),
+        crate::archive::resolve(&settings.roots.project),
+    ]);
+    if let Ok(checkout) = crate::marker::registered(Path::new(&request.mail_root), None) {
+        protected.push(checkout.common);
+    }
+    let mut readable = readable_paths(settings.lane_readable.as_deref(), Some(home), &accounts)?;
+    tool_reads(
+        home,
+        runtime.as_deref(),
+        &accounts,
+        Some(Harness::Copilot),
+        &path,
+        &mut readable,
+    );
+    launch_tools(settings, None, &mut readable)?;
+    let program = ProgramSearch {
+        home,
+        path: &path,
+        runtime: runtime.as_deref(),
+        accounts: &accounts,
+        protected: &protected,
+    }
+    .select(Harness::Copilot, ProgramSource::Path, &mut readable)?
+    .program;
+    let real = crate::archive::resolve(&program);
+    if protected.iter().any(|root| real.starts_with(root)) {
+        return Err(refused(
+            "copilot-capability-unread",
+            &[
+                ("program", &program.display().to_string()),
+                ("cause", "program-is-worker-writable"),
+            ],
+        ));
+    }
+    Ok(program)
+}
+
+fn controller_sign_ins(app_cache: Option<&Path>) -> Vec<PathBuf> {
+    app_cache
+        .into_iter()
+        .flat_map(|cache| ["pi-sign-in", "linear-oauth"].map(|name| cache.join(name)))
+        .chain(confine::pi_sign_in_path())
+        .map(|path| crate::archive::resolve(&path))
+        .collect()
+}
+
+fn tool_path(home: &Path, runtime: Option<&Path>, accounts: &[PathBuf], name: &Path) -> bool {
+    name.is_absolute()
+        && name
+            .to_str()
+            .is_some_and(|name| !name.contains(['\r', '\n']))
+        && !name.components().any(|part| part == Component::ParentDir)
+        && (!confine::reserved_local_path(name) || system_program(name))
+        && !home.starts_with(name)
+        && !runtime
+            .into_iter()
+            .chain(accounts.iter().map(PathBuf::as_path))
+            .any(|protected| paths_overlap(protected, name))
+}
+
+// Executable mode alone does not distinguish a program on filesystems
+// that synthesize permissions. Accept native executables and interpreter
+// scripts without loading any file's text as configuration.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read just the format marker of a checked executable candidate before granting it"
+)]
+fn tool_program(path: &Path, scripts: bool) -> bool {
+    use std::io::Read as _;
+
+    let mut magic = [0; 4];
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+        && std::fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut magic))
+            .is_ok()
+        && (&magic == b"\x7fELF" || (scripts && magic.starts_with(b"#!")))
+}
+
+/// PATH names individual programs. Managers add only recognized parts of
+/// their installed payloads, independently of whether the launcher uses them.
+fn tool_reads(
+    home: &Path,
+    runtime: Option<&Path>,
+    accounts: &[PathBuf],
+    path_harness: Option<Harness>,
+    path: &str,
+    readable: &mut Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let Some(physical_home) = resolved(home) else {
+        return Vec::new();
+    };
+    let physical_runtime = runtime.and_then(resolved);
+    let permitted = |name: &Path| {
+        tool_path(home, runtime, accounts, name)
+            && tool_path(&physical_home, physical_runtime.as_deref(), accounts, name)
+    };
+    let checked = |dir: &ToolDir| permitted(&dir.name) && permitted(&dir.real);
+    let mut managers = Vec::new();
+    let mut bins = BTreeMap::new();
+    let mut libraries = BTreeSet::new();
+    let mut installs = BTreeSet::new();
+    let mut inputs = BTreeSet::new();
+    let mut programs = BTreeMap::new();
+    for layout in TOOL_LAYOUTS {
+        let name = if layout.root.starts_with('/') {
+            // Linuxbrew names a non-default prefix through its shellenv.
+            env_dir("HOMEBREW_PREFIX").unwrap_or_else(|| PathBuf::from(layout.root))
+        } else {
+            home.join(layout.root)
+        };
+        let Some(root) = ToolDir::open(name).filter(&checked) else {
+            continue;
+        };
+        if layout.root == ".local/share/pnpm" {
+            for program in ["pnpm", "pnpx"] {
+                programs.insert(root.name.join(program), root.real.clone());
+            }
+        }
+        for bin in layout.programs.iter().filter_map(|name| root.subdir(name)) {
+            if checked(&bin) {
+                bins.insert(bin.name, bin.real);
+            }
+        }
+        for prefix in layout
+            .prefixes
+            .iter()
+            .flat_map(|layout| root.prefixes(layout))
+        {
+            installs.insert(prefix.real.clone());
+            for bin in ["bin", "sbin", "libexec"]
+                .into_iter()
+                .filter_map(|name| prefix.subdir(name))
+                .filter(&checked)
+            {
+                bins.insert(bin.name, bin.real);
+            }
+            for lib in ["lib", "lib64", "node_modules"]
+                .into_iter()
+                .filter_map(|name| ToolDir::open(prefix.name.join(name)))
+                .filter(&checked)
+            {
+                if lib.real == prefix.real.join(lib.name.file_name().unwrap())
+                    || (lib.name.ends_with("lib64")
+                        && lib.real == prefix.real.join("lib")
+                        && libraries.contains(&lib.real))
+                {
+                    libraries.insert(lib.real);
+                    inputs.insert(lib.name);
+                }
+            }
+            // A virtualenv's interpreter locates its libraries through this
+            // descriptor. The file must stand in the projected prefix itself.
+            let name = prefix.name.join("pyvenv.cfg");
+            let real = prefix.real.join("pyvenv.cfg");
+            if permitted(&name)
+                && permitted(&real)
+                && resolved(&name).as_ref() == Some(&real)
+                && real.metadata().is_ok_and(|meta| meta.is_file())
+            {
+                inputs.insert(name);
+            }
+        }
+        managers.push(root);
+    }
+    let mut skipped = Vec::new();
+    let mut native_path = Vec::new();
+    for name in std::env::split_paths(path)
+        .filter(|path| permitted(path) && !confine::reserved_local_path(path))
+    {
+        let Some(dir) = ToolDir::open(name).filter(&checked) else {
+            continue;
+        };
+        if system_program(&dir.real)
+            && matches!(
+                dir.real.file_name().and_then(|name| name.to_str()),
+                Some("bin" | "sbin")
+            )
+        {
+            // The contents are already in the system view. Keep the alias.
+            inputs.insert(dir.name);
+        } else if bins.values().any(|real| *real == dir.real)
+            || !managers
+                .iter()
+                .any(|root| dir.name.starts_with(&root.name) || dir.real.starts_with(&root.real))
+        {
+            bins.insert(dir.name, dir.real);
+        } else {
+            native_path.push(dir);
+        }
+    }
+    let program_dirs = bins.values().map(PathBuf::as_path).collect::<BTreeSet<_>>();
+    for (name, real) in &bins {
+        let dir = ToolDir {
+            name: name.clone(),
+            real: real.clone(),
+        };
+        for file in dir
+            .entries()
+            .filter(|name| name.to_str().is_some_and(|name| !name.starts_with('.')))
+        {
+            programs.insert(dir.name.join(file), dir.real.clone());
+        }
+    }
+    let claude_versions = physical_home.join(".local/share/claude/versions");
+    let npm = match path_harness {
+        Some(Harness::Codex) => Some(("codex", "@openai/codex", "bin/codex.js")),
+        Some(Harness::Copilot) => Some(("copilot", "@github/copilot", "npm-loader.js")),
+        Some(Harness::Claude | Harness::Pi) | None => None,
+    }
+    .map(|(binary, package, entry)| {
+        (
+            binary,
+            physical_home.join(".local/lib/node_modules").join(package),
+            entry,
+        )
+    });
+    for (name, dir) in programs {
+        let Some(real) = resolved(&name).filter(|real| permitted(&name) && permitted(real)) else {
+            continue;
+        };
+        // Native Claude and global npm Codex install their launcher outside
+        // the directory that holds its payload.
+        if path_harness == Some(Harness::Claude)
+            && name.ends_with("claude")
+            && real.parent() == Some(claude_versions.as_path())
+            && tool_program(&real, false)
+        {
+            inputs.insert(name);
+            continue;
+        }
+        if let Some((binary, package, entry)) = &npm
+            && name.ends_with(binary)
+            && real == package.join(entry)
+            && permitted(package)
+            && package
+                .join("package.json")
+                .metadata()
+                .is_ok_and(|entry| entry.is_file())
+            && tool_program(&real, true)
+        {
+            inputs.insert(package.clone());
+            inputs.insert(name);
+            continue;
+        }
+        if (system_program(&real)
+            || real
+                .parent()
+                .is_some_and(|parent| parent == dir || program_dirs.contains(parent))
+            || libraries.iter().any(|lib| real.starts_with(lib)))
+            && tool_program(&real, true)
+        {
+            inputs.insert(name);
+        }
+    }
+    for dir in native_path {
+        // A mixed manager directory may hold an executable sign-in script.
+        // Outside its established program layouts, admit native files in
+        // installed payloads only.
+        let Some(install) = dir.real.ancestors().find(|path| installs.contains(*path)) else {
+            skipped.push(dir.name);
+            continue;
+        };
+        let mut admitted = false;
+        for file in dir
+            .entries()
+            .filter(|name| name.to_str().is_some_and(|name| !name.starts_with('.')))
+        {
+            let name = dir.name.join(file);
+            let Some(real) = resolved(&name).filter(|real| permitted(&name) && permitted(real))
+            else {
+                continue;
+            };
+            if (system_program(&real)
+                || real.parent() == Some(dir.real.as_path())
+                || real.starts_with(install)
+                || program_dirs.iter().any(|path| real.parent() == Some(*path))
+                || libraries.iter().any(|lib| real.starts_with(lib)))
+                && tool_program(&real, false)
+            {
+                inputs.insert(name);
+                admitted = true;
+            }
+        }
+        if !admitted {
+            skipped.push(dir.name);
+        }
+    }
+    // Keep the names with links as well as their targets. LocalView binds
+    // the physical input and recreates a link only for the named path.
+    inputs.retain(|path| !readable.contains(path));
+    readable.extend(inputs);
+    skipped
+}
+
 /// The directory holding the one-repository token Fleet's renewer keeps for the
 /// lane's repository ([`crate::repo::of_lane`]) under the runtime folder.
 /// The repository is never read from the lane's checkout `checkout`, whose
@@ -3215,8 +4627,7 @@ fn fleet_token_directory(
 
 impl Granted {
     pub fn view_path(&self) -> Option<PathBuf> {
-        (!self.view_dirs.is_empty() || matches!(self.user_settings, UserSettings::View(_)))
-            .then(|| self.grants.file.with_file_name(SEAT_VIEWS))
+        (self.answer == Answer::Confined).then(|| self.grants.file.with_file_name(SEAT_VIEWS))
     }
 
     pub fn user_settings_env(&self) -> Option<(String, String)> {
@@ -3264,7 +4675,7 @@ impl Granted {
     /// What the launch record says of the grants: the answer, the seats it
     /// runs on, the display, whether a token was handed, and the Pi
     /// bridge's folder.
-    pub fn record(&self, user_binds: &[SettingsBind]) -> Value {
+    pub fn record(&self, user_binds: &[SettingsBind]) -> Result<Value> {
         let mut record = json!({
             "confinement": self.answer,
             "seats": self.grants.seats,
@@ -3286,10 +4697,32 @@ impl Granted {
         if !self.lane_writable.is_empty() {
             record["lane_writable"] = json!(self.lane_writable);
         }
+        if !self.lane_readable.is_empty() {
+            record["lane_readable"] = json!(self.lane_readable);
+        }
+        if !self.tool_reads_skipped.is_empty() {
+            record["tool_reads_skipped"] = json!(self.tool_reads_skipped);
+        }
+        if !self.account_links_skipped.is_empty() {
+            record["account_links_skipped"] = json!(self.account_links_skipped);
+        }
+        if let Some(link) = &self.account_link_blocker {
+            record["account_link_blocker"] = json!(link);
+        }
         if !self.lane_settings.is_empty() || !user_binds.is_empty() {
             record[PRIVATE_SETTINGS_BINDS] = settings_binds(&self.lane_settings, user_binds);
         }
-        record
+        if !self.credential_views.is_empty() {
+            let views = self
+                .credential_views
+                .iter()
+                .map(|(seat, backing)| {
+                    ClaudeCredentialView::open(seat, backing).map(|(view, _)| view)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            record[CLAUDE_CREDENTIAL_VIEWS] = serde_json::to_value(views)?;
+        }
+        Ok(record)
     }
 
     /// Write what the grants stand on before the window: the usage folder,
@@ -3330,6 +4763,10 @@ impl Granted {
         }
         for (source, copy) in &self.view_copies {
             copy_into_view(source, copy)?;
+        }
+        for (seat, backing) in &self.credential_views {
+            let (view, dir) = ClaudeCredentialView::open(seat, backing)?;
+            view.publish(&dir)?;
         }
         for (link, target) in &self.view_links {
             match std::os::unix::fs::symlink(target, link) {
@@ -3734,12 +5171,12 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let mut views = SeatViews::default();
         views.bind_claude_credentials(&backing, &home, &seat);
-        let [mount] = views.mounts.as_slice() else {
-            panic!("expected one credential bind");
+        let [(source, projection)] = views.credential_views.as_slice() else {
+            panic!("expected one credential projection");
         };
-        assert_eq!(mount.source, seat);
-        assert!(!mount.writable);
-        std::fs::create_dir(&mount.destination).unwrap();
+        assert_eq!(source, &seat);
+        assert!(views.mounts.is_empty());
+        std::fs::create_dir(projection).unwrap();
         let (link, target) = &views.links[0];
 
         let since = "2026-12-08T00:00:00Z";
@@ -3815,6 +5252,80 @@ mod tests {
                 && note.contains("read Claude seat credential metadata")
                 && note.contains(link.to_str().unwrap())
         }));
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "plant two attempts reusing one backing, then run the watch's locked update"
+    )]
+    fn a_gone_pane_cannot_retire_a_successors_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = agent_runtime::record::fleet_path(&root);
+        let item = "KEN-6728";
+        let seat = root.join("seat");
+        let view = seat_view_path(&root, item);
+        let backing = seat_backing(&view, &seat).join("account");
+        std::fs::create_dir(&seat).unwrap();
+        std::fs::create_dir_all(&backing).unwrap();
+        let source = seat.join(CLAUDE_CREDENTIALS_FILE);
+        std::fs::write(&source, "synthetic sign-in").unwrap();
+        let credential = backing.join(CLAUDE_CREDENTIALS_FILE);
+        let (projection, dir) = ClaudeCredentialView::open(&seat, &backing).unwrap();
+        projection.publish(&dir).unwrap();
+
+        let old = "launch-session:KEN-6728:old";
+        let new = "launch-session:KEN-6728:new";
+        let record = |attempt, status, outcome| {
+            let recorded = json!({
+                "id": attempt, "op": "launch-session", "target": item,
+                "created_at": "2026-12-30T15:00:00Z", "outcome": outcome,
+                "seat_view": view, "observation": {CLAUDE_CREDENTIAL_VIEWS: [projection]},
+            });
+            std::fs::write(
+                &path,
+                json!({
+                    "lanes": [{"item": item, "status": status, "launch_attempt": attempt}],
+                    "intents": [recorded],
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        record(old, "running", "confirmed");
+        let observed = super::super::fleet(&path).unwrap();
+        let gone = BTreeSet::from([old]);
+        let unread = BTreeSet::new();
+        let refresh = |gone| {
+            assert!(
+                refresh_claude_views(&path, Locking::FLOCK, &observed, gone)
+                    .unwrap()
+                    .is_empty()
+            );
+        };
+
+        refresh(&gone);
+        assert_eq!(
+            std::fs::symlink_metadata(&credential).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        refresh(&unread);
+        assert_eq!(
+            std::fs::symlink_metadata(&credential).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        for (status, outcome) in [("preparing", "not-started"), ("running", "confirmed")] {
+            record(new, status, outcome);
+            // The replacement writes to the very same inode after admission.
+            projection.publish(&dir).unwrap();
+            refresh(&gone);
+            assert_eq!(
+                std::fs::read_to_string(&credential).unwrap(),
+                "synthetic sign-in"
+            );
+        }
     }
 
     /// The key and `cause` of a refusal, failing on any other error.
@@ -4911,6 +6422,7 @@ mod tests {
         // The overseer's own Linear sign-in store, which its linear.sh
         // fills when it signs in with the client pair.
         let store = xdg.join("kendex").join("linear-oauth");
+        std::fs::create_dir_all(&store).unwrap();
         for args in [
             &["init", "-q"][..],
             &["config", "gc.auto", "0"],
@@ -5375,6 +6887,7 @@ exec bash {} auth-check 2>&1
                     "{row} from {cwd:?}"
                 );
                 let grants = Grants {
+                    readable: Vec::new(),
                     writable: writable.clone(),
                     seats: Vec::new(),
                     seat_mounts: mounts,
@@ -5383,7 +6896,8 @@ exec bash {} auth-check 2>&1
                     read_only: vec![
                         package.clone(),
                         test_exe.clone(),
-                        home.clone(),
+                        app.clone(),
+                        account_policy.clone(),
                         bin.clone(),
                         overseer.clone(),
                         linked_dir.clone(),
@@ -5449,6 +6963,8 @@ exec bash {} auth-check 2>&1
                     confinement: Some(confinement),
                     copilot_model_list_unavailable: None,
                 };
+                let start = command.prepare_tmux().unwrap();
+                start.publish_inputs().unwrap();
                 tmux(&[
                     "new-window",
                     "-d",
@@ -5458,7 +6974,7 @@ exec bash {} auth-check 2>&1
                     lane.to_str().unwrap(),
                     &format!(
                         "({}) >{} 2>&1; printf '%s\\n' \"$?\" >{}",
-                        command.shell_line(),
+                        start.line,
                         shell_quote(output.to_str().unwrap()),
                         shell_quote(status_file.to_str().unwrap()),
                     ),

@@ -8006,10 +8006,32 @@ fn a_launched_job_runs_as_its_recorded_group_and_stop_job_ends_it_by_that_record
 #[test]
 #[cfg(target_os = "linux")]
 fn a_job_launched_inside_the_wrapper_stays_inside_and_says_confined() {
-    use agent_runtime::confine::{Grants, Word, linux_env, linux_words};
-    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    assert!(!root.starts_with("/tmp"), "{}", root.display());
+    use agent_runtime::Harness;
+    use agent_runtime::confine::{self, Confinement, Grants, Host};
+    use agent_runtime::launch::LaunchCommand;
+    use std::path::PathBuf;
+
+    const ROOT: &str = "ORCH_TEST_CONFINED_JOB_ROOT";
+    let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+        let (_dir, root) = outside_tmp();
+        let out = program(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_job_launched_inside_the_wrapper_stays_inside_and_says_confined",
+                "--nocapture",
+            ])
+            .env(ROOT, &root)
+            .env("HOME", root.join("home"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{stdout}{}",
+            stderr(&out)
+        );
+        return;
+    };
     let [home, wt, bin] = ["home", "wt", "bin"].map(|n| root.join(n));
     for dir in [&home, &wt, &bin] {
         std::fs::create_dir_all(dir).unwrap();
@@ -8031,6 +8053,7 @@ exec '{orch}' --no-private-env launch-job --name confined-row --run '{wt}/job' -
         ),
     );
     let grants = Grants {
+        readable: vec![bin.clone(), binary()],
         writable: vec![wt.clone()],
         seats: Vec::new(),
         seat_mounts: Vec::new(),
@@ -8045,23 +8068,27 @@ exec '{orch}' --no-private-env launch-job --name confined-row --run '{wt}/job' -
         unconfined: None,
         file: root.join("grants.json"),
     };
-    let plain = |word| match word {
-        Word::Plain(word) => word,
-        Word::Display(_) => panic!("a display word without a desktop grant"),
-        Word::Text(_) | Word::CopilotToken(_) => panic!("a token word without a token grant"),
+    let confinement = confine::confinement(Host::Linux, Harness::Claude, &grants).unwrap();
+    assert!(matches!(confinement, Confinement::Confined { .. }));
+    let command = LaunchCommand {
+        program: harness.to_str().unwrap().into(),
+        args: Vec::new(),
+        env: Default::default(),
+        env_remove: Vec::new(),
+        env_files: Default::default(),
+        cwd: wt.clone(),
+        brief_arg: None,
+        brief_path: None,
+        confinement: Some(confinement),
+        copilot_model_list_unavailable: None,
     };
-    let env: Vec<(String, String)> = linux_env(&grants)
-        .into_iter()
-        .map(|(name, value)| (name, plain(value)))
-        .collect();
-    let words: Vec<String> = linux_words(&grants).into_iter().map(plain).collect();
-    let out = program("bwrap")
-        .args(&words)
-        .arg(&harness)
+    let start = command.prepare_tmux().unwrap();
+    start.publish_inputs().unwrap();
+    let out = program("bash")
+        .arg("-c")
+        .arg(&start.line)
         .env("HOME", &home)
         .env("PATH", tool_path(&[&bin]))
-        .envs(env)
-        .current_dir(&wt)
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
