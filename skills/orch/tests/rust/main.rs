@@ -2018,6 +2018,9 @@ fn host_verb_answers_as_the_dispatcher() {
     let peer_mail = format!("{SSH_LINE}\tpeer-mail=verb");
     let invalid_peer_mail = format!("{SSH_LINE}\tpeer-mail=none");
     let repeated_peer_mail = format!("{peer_mail}\tpeer-mail=verb");
+    let preserve_file = format!("{SSH_LINE}\tpreserve-file=verb");
+    let invalid_preserve_file = format!("{SSH_LINE}\tpreserve-file=none");
+    let repeated_preserve_file = format!("{preserve_file}\tpreserve-file=verb");
     let cases: Vec<HostCase> = vec![
         (
             "resolve unset",
@@ -2135,6 +2138,33 @@ fn host_verb_answers_as_the_dispatcher() {
             1,
             String::new(),
             "orch-runtime: capability-invalid key=peer-mail value=verb\n".into(),
+        ),
+        (
+            "provider declares preserve file",
+            Some(&provider),
+            vec!["capabilities"],
+            vec![("PROVIDER_LINE", &preserve_file)],
+            0,
+            format!("{preserve_file}\n"),
+            String::new(),
+        ),
+        (
+            "invalid preserve-file value",
+            Some(&provider),
+            vec!["capabilities"],
+            vec![("PROVIDER_LINE", &invalid_preserve_file)],
+            1,
+            String::new(),
+            "orch-runtime: capability-invalid key=preserve-file value=none\n".into(),
+        ),
+        (
+            "repeated preserve-file declaration",
+            Some(&provider),
+            vec!["capabilities"],
+            vec![("PROVIDER_LINE", &repeated_preserve_file)],
+            1,
+            String::new(),
+            "orch-runtime: capability-invalid key=preserve-file value=verb\n".into(),
         ),
         (
             "line without pane",

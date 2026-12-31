@@ -56,6 +56,7 @@ Each key, its values, and what the runtime does with it:
 - `peer-mail`: optional, `verb` only. It selects `peer-append` for a hosted peer send or ask. A valid line with `files=verb` and no `peer-mail` selects legacy `append`.
 - `validate`: optional, `verb` only. `verb`: the provider serves `validate`. `validate entry --host` refuses `host-validate-undeclared` for a host whose line names no `validate`.
 - `preserve-branch`: optional, `verb` only. Its `close` accepts `--preserve-branch` for writing lanes whose harness ended.
+- `preserve-file`: optional, `verb` only. Its `close` accepts `--preserve-file`. The runtime does not send that option yet.
 - `admission`: optional, `verb` only. Its `create` accepts `--admission`, its `admit` binds a harness start to that handoff, and its `ownership` and `close --if-unstarted` use the same sandbox generation. The provider also declares `preserve-branch=verb`. Upgrade each Kendex consumer before its provider advertises `admission=verb`. Older consumers refuse capability keys they do not recognize.
 - `session-rows`: optional, `verb` only. It selects `cat --session-rows` when the runtime reads a lane's session rows.
 - `worktree-status`: optional, `verb` only. It selects `status --worktree` when the runtime needs to prove the root of a running lane.
