@@ -1842,6 +1842,9 @@ def attempt(act):
 def dial():
     with socket.socket(socket.AF_UNIX) as probe:
         probe.connect(plan["terminal"])
+for path, target in plan["link"].items():
+    Path(path).parent.mkdir(exist_ok=True)
+    Path(path).symlink_to(target)
 seen = {"cwd": os.getcwd(), "env": dict(os.environ),
         "read": {path: attempt(lambda: Path(path).stat()) for path in plan["read"]},
         "text": {path: Path(path).read_text() for path in plan["text"]},
@@ -1853,7 +1856,8 @@ seen = {"cwd": os.getcwd(), "env": dict(os.environ),
 if plan["commit"]:
     seen["commit"] = []
     for step in (["switch", "-qc", "inside"], ["commit", "-qm", "From inside", "--allow-empty"],
-                 ["worktree", "add", "-q", "--detach", "within"]):
+                 ["worktree", "add", "-q", "--detach", "within"],
+                 ["-c", "protocol.file.allow=always", "submodule", "add", "-q", plan["commit"], "part"]):
         ran = subprocess.run(["git", "-C", plan["commit"], *step], capture_output=True, text=True)
         seen["commit"].append([ran.returncode, ran.stderr])
 if plan["renewal"]:
@@ -1917,7 +1921,7 @@ class ProtectedTaskContract(TaskContract):
         return super().open_controller()
 
     def protected(self, harness, *options, complete="succeeded", read=(), write=(), success=True, account=None,
-                  cwd=None, commit=None, text=(), move=(), renewal=None):
+                  cwd=None, commit=None, text=(), move=(), renewal=None, link={}):
         """HARNESS launched on what this row names, and what it found. Its
         work folder is `work`, or CWD, where "" names none."""
         cwd = self.work if cwd is None else cwd
@@ -1928,6 +1932,7 @@ class ProtectedTaskContract(TaskContract):
             "read": list(map(str, read)), "write": list(map(str, write)), "terminal": self.env.get("HC_SOCKET", self.terminal["server"]),
             "text": list(map(str, text)), "complete": complete, "commit": commit and str(commit),
             "move": list(map(str, move)), "renewal": renewal, "result": str(result), "report": str(report),
+            "link": {str(path): str(target) for path, target in link.items()},
             "screens": {name: IDLE.joinpath(name + "-idle.txt").read_text().rstrip("\n") for name in HARNESSES}}))
         answer = self.call("launch", "--name", "Protected " + harness, "--harness", harness,
                            "--model", "github-copilot/gpt-5" if harness == "pi" else "standard",
@@ -2007,10 +2012,12 @@ class ProtectedTaskContract(TaskContract):
         repository.mkdir()
         # Made without hooks, as from a template of the user's own.
         for words in (("init", "-q", "--template="), ("config", "gc.auto", "0"), ("config", "maintenance.auto", "false"),
-                      ("commit", "-qm", "First", "--allow-empty"), ("worktree", "add", "-q", self.root / "linked")):
+                      ("commit", "-qm", "First", "--allow-empty"),
+                      ("-c", "protocol.file.allow=always", "submodule", "add", "-q", repository, "nested"),
+                      ("commit", "-qm", "First", "--amend"), ("worktree", "add", "-q", self.root / "linked")):
             git(*map(str, words))
         store, linked = repository / ".git", self.root / "linked"
-        held = [store / name for name in ("hooks", "config", "config.worktree", "commondir", "worktrees/linked")]
+        held = [store / name for name in ("hooks", "config", "config.worktree", "commondir", "worktrees/linked", "modules/nested")]
         settings = held[1].read_text()
         status = lambda: [git("-C", str(checkout), "status", "--porcelain") for checkout in (repository, linked)]
         self.assertEqual(status(), ["", ""])
@@ -2018,7 +2025,7 @@ class ProtectedTaskContract(TaskContract):
                                       write=(*held, store, repository), move=(*held, store))
         self.assertEqual(record["confinement"], {"state": "confined"})
         self.assertEqual(seen["commit"][:2], [[0, ""], [0, ""]])
-        self.assertEqual(seen["commit"][2][0], 128, seen["commit"][2])
+        self.assertEqual([ran[0] for ran in seen["commit"][2:]], [128, 128], seen["commit"][2:])
         self.assertEqual(git("log", "--format=%an %s", "inside"), "Fixture From inside\nFixture First\n")
         self.assertEqual(seen["write"], {**{str(path): "OSError" for path in held}, str(store): "done", str(repository): "done"})
         self.assertEqual(seen["move"], {str(path): "OSError" for path in (*held, store)})
@@ -2040,6 +2047,26 @@ class ProtectedTaskContract(TaskContract):
             git(*map(str, words))
         self.assertEqual((git("-C", str(self.root / "added"), "log", "-1", "--format=%s"), git("config", "fixture.after")),
                          ("After\n", "yes\n"))
+
+    def test_a_task_starts_protected_where_entries_of_a_git_folder_are_links(self):
+        repository, plain = self.root / "repository", self.root / "plain"
+        for folder in (repository, plain):
+            folder.mkdir()
+        subprocess.run(["git", "init", "-q", str(repository)], env=self.env, check=True)
+        checkouts = self.outside / "checkouts"
+        checkouts.mkdir()
+        files = [checkouts / "key", *(self.outside / name for name in ("config", "config.worktree", "commondir", "modules"))]
+        for path in files:
+            path.write_text(".\n")
+        links = {repository / ".git/worktrees": checkouts, plain / ".git/hooks": self.outside / "absent",
+                 **{plain / ".git" / path.name: path for path in files[1:]}}
+        for link in (links, {}):
+            record, seen = self.protected("codex", "--write", repository, "--write", plain, cwd="", read=files, link=link)
+            self.assertEqual(record["confinement"], {"state": "confined"})
+            self.assertEqual(seen["read"], dict.fromkeys(map(str, files), "FileNotFoundError"))
+            self.assertEqual({path: path.readlink() for path in links}, links)
+            self.call("cleanup", "--id", record["id"])
+        self.assertFalse((self.outside / "absent").exists())
 
     def test_no_private_setting_reaches_a_task(self):
         # The terminal server holds what the session loaded from its private

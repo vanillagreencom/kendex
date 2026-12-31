@@ -3601,18 +3601,23 @@ fn task_plan(
             // Git reads its settings in the folder this file names. An absent
             // one is written to name its own folder, so it binds.
             let commondir = git.join("commondir");
-            if !same_common_file(&commondir)? {
+            if !commondir.is_symlink() && !same_common_file(&commondir)? {
                 missing.push((commondir.clone(), ".\n"));
             }
             read_only.push(commondir);
-            let worktrees = git.join("worktrees");
-            if launch_input(&worktrees)?.is_some() {
-                read_only.push(worktrees);
+            for store in [git.join("worktrees"), git.join("modules")] {
+                if !store.is_symlink() && launch_input(&store)?.is_some() {
+                    read_only.push(store);
+                }
             }
             // A mount of its own, which the kernel does not move.
             writable.push(git);
         }
     }
+    // An entry binds only where it stands as itself: a link is left out, as a
+    // linked `.git` is.
+    read_only.retain(|path| !path.is_symlink());
+    kept.retain(|path| !path.is_symlink());
     let mut databases = Vec::new();
     let mut claude_key = None;
     let mut copilot_token = None;
