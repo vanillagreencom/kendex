@@ -1206,7 +1206,14 @@ fn ready_and_the_start_name_what_a_closed_network_lacks_and_its_fix() {
         support::write_executable(&at.join("pasta"), text);
         support::tool_path(&[&at])
     };
-    let failing = stubbed("failing", "#!/bin/sh\necho 'no route' >&2\nexit 1\n");
+    let failing = stubbed(
+        "failing",
+        "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\necho 'no route' >&2\nexit 1\n",
+    );
+    let mute = stubbed(
+        "mute",
+        "#!/bin/sh\n[ \"$1\" = --version ] || exit 0\necho 'no answer' >&2\nexit 1\n",
+    );
     let standing = stubbed("standing", "#!/bin/sh\nexit 0\n");
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port().to_string();
@@ -1229,6 +1236,14 @@ fn ready_and_the_start_name_what_a_closed_network_lacks_and_its_fix() {
             "pasta",
             "pasta-failed",
             "repair-pasta detail=no route",
+        ),
+        (
+            &mute,
+            None,
+            &[],
+            "pasta",
+            "pasta-failed",
+            "repair-pasta detail=no answer",
         ),
         (
             &standing,

@@ -1686,10 +1686,21 @@ mod closed_network {
     /// How long `pasta` may take before the network reads as unavailable.
     const NETWORK_WAIT: Duration = Duration::from_secs(10);
 
+    /// Delivers a connection to the named port to the lane's `127.0.0.1`,
+    /// where its service listens. A `pasta` without the option refuses it
+    /// and delivers there anyway; one with it delivers to the lane's public
+    /// address unless told so: pasta(1), "Handling of local traffic in
+    /// pasta". Pass it unasked once every supported `pasta` has it.
+    const TO_LOOPBACK: &str = "--host-lo-to-ns-lo";
+
     /// Waits outside the new network until the launcher stands in it. End
     /// of file, which a failed launcher leaves, ends it without a network.
-    /// `$0` is pasta.
+    /// `$0` is pasta and `$1` the option to pass where pasta has it, empty
+    /// for none. The exit status answers, since some versions cut the text
+    /// of `--help` short on a pipe.
     const HELPER: &str = r#"read -r family || exit 0
+"$0" --version 3<&- || exit 1
+[ -n "$1" ] && "$0" "$1" --version 2>/dev/null 3<&- || shift
 [ "$family" = both ] || set -- -4 "$@"
 exec "$0" "$@" 3<&-"#;
 
@@ -1711,6 +1722,7 @@ exec "$0" "$@" 3<&-"#;
         let mut helper = Command::new("/bin/sh")
             .args(["-c", HELPER])
             .arg(pasta)
+            .arg(port.map_or("", |_| TO_LOOPBACK))
             .args(["--config-net", "--no-map-gw", "--dns-forward", RESOLVER])
             .args(["-t", &inbound, "-u", NO_PORT, "-T", NO_PORT, "-U", NO_PORT])
             .arg(std::process::id().to_string())
