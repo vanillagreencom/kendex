@@ -157,7 +157,7 @@ Create the record unless it stands, by [start-worktree.md § 1](start-worktree.m
    - Before step 5, commit elsewhere, or remove, any path the edit did not make.
    - If a path is in condition 3's class, record escape condition 3 and continue through step 5. The commit then escapes, and the wider tier continues from that local commit.
 
-5. **Commit the paths by name**, never with `-A`, so that the committed set is the one step 4 read. Write `[COMMIT_MESSAGE]` using the commit guidance in the repository instructions and contribution guide from step 2, including any separate commit guide they name. If they give no commit guidance, follow the repository's existing commit convention. Keep the item reference in the form the repository uses.
+5. Read [skill-rules.md § Private findings](../references/skill-rules.md#private-findings) before the commit. **Commit the paths by name**, never with `-A`, so that the committed set is the one step 4 read. Write `[COMMIT_MESSAGE]` using the commit guidance in the repository instructions and contribution guide from step 2, including any separate commit guide they name. If they give no commit guidance, follow the repository's existing commit convention. Keep the item reference in the form the repository uses.
 
    ```bash
    git -C [WT_PATH] add [PATH]...

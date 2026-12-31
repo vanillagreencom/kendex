@@ -650,7 +650,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Run the build, install and verification work the project's own instructions require after a merge. This workflow defines no generic command and infers none.
    - The route the project's own instructions name records its install record (`.kendex-lock.json`). The lane never records it after a merge or a restack.
    - Report the command and its diagnostic on a verification failure.
-   - In a hosted lane, run `git stash list` in the lane worktree before close-out. Clear a nonempty list using the recovery pushes and drops in [The lane's steps before a park](../references/oversee-lanes.md#the-lanes-steps-before-a-park). Continue once the read succeeds with an empty list. If the read or cleanup fails, take § 7's unfinished close-out route.
+   - In a hosted lane, run `git stash list` in the lane worktree before close-out. Clear a nonempty list using the recovery pushes and drops in [The lane's steps before a park](../references/oversee-lanes.md#the-lanes-steps-before-a-park). Exception: [skill-rules.md § Private findings](../references/skill-rules.md#private-findings). Continue once the read succeeds with an empty list. If the read or cleanup fails, take § 7's unfinished close-out route.
 
    **The close-out in a confined lane.** Skip the copy below. Where the verification passed, run the close-out with no `--archive` pair:
 
@@ -793,7 +793,7 @@ Read when a merge call or a queue wait finds this PR closed without a merge. [me
    - From [start-worktree.md § 5.5](start-worktree.md#55-merge), take the caller's `[ISSUE_ID]` and `[WORKTREE_PATH]`.
    - On a direct invocation, take the item from the lane status file name in the lane brief ([Lane Output](../references/skill-rules.md#lane-output)). Take the worktree from `.agents/skills/orch/scripts/git-context repo-root .`, run from the lane's starting checkout, even where § 4 bound no `[WORKTREE_PATH]`.
    - Where `[LANE_ITEM]` is not `[STATE_KEY]`, take step 2.
-4. Push the branch before retirement, and only then record the stop. The first command is [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement):
+4. Push the branch before retirement, and only then record the stop. Exception: [skill-rules.md § Private findings](../references/skill-rules.md#private-findings). The first command is [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement):
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request-json '{"op":"record-push","mode":"branch","preserve":true,"worktree":"[LANE_WORKTREE]","pr_number":[PR_NUMBER]}' && .agents/skills/orch/scripts/orch-runtime state post-pr-stop record --item [STATE_KEY] --name pr-closed-unmerged --gate merge --remaining "[REMAINING]" --comment-file [ITEM_DIR]/post-pr-stop-[STATE_KEY].md
