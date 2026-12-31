@@ -67,7 +67,7 @@ For Linear, activate the issue, or activate the parent alone for a bundle. § 4 
 
 - Read the comment thread, `linear.sh comments list [ISSUE_ID]`, only when the description has no `## Done when` section or `.blocked_by` names an item. A blocker posts its `Handoff from` comment to that thread (§ 9.2).
 - Every read is live.
-- A failed read or activation stops the round with its exact diagnostic, an auth, API or configuration failure.
+- A failed read or activation stops the round with its exact diagnostic, an auth, API or configuration failure, except a refusal that [Controller tracker writes](../../orch/workflows/start-worktree.md#controller-tracker-writes) takes.
 - A rate-limited activation is held under the linear skill's `patterns/workflow-actions.md` § Quota Holds.
 - Never run this Linear preflight for GitHub-tracked or ad-hoc work.
 
@@ -334,7 +334,7 @@ Always required. The summary carries the outcome only: what changed, each check 
 - On Linear, attach it once its commit stands. A static SSH or confined local lane asks for the attach-only operation through [Controller tracker writes](../../orch/workflows/start-worktree.md#controller-tracker-writes) with the evidence path and commit. An unconfined local lane runs `linear.sh issues update [ISSUE_ID] --attach tmp/evidence-[ISSUE_ID]-[DEV_ROUND_ID].md`. A bundled round uses the sub-issue's ID and file.
 - Each round attaches its own file. Earlier rounds' files stay on the item.
 - Put the URL of the returned `attachments[0]` in the summary's `**Evidence file**` line. On a GitHub or ad-hoc round, that line names the path with no link.
-- If the attach fails, stop the round with its diagnostic.
+- If the attach fails, stop the round with its diagnostic, except on a refusal that [Controller tracker writes](../../orch/workflows/start-worktree.md#controller-tracker-writes) takes.
 
 **Where the records live.** [references/validation.md § Where the records live](../references/validation.md#where-the-records-live) states where each round's Validation Routes rows live.
 
