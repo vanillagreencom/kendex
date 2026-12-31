@@ -297,10 +297,10 @@ The lane's notice to the overseer says "confirmed in the dev agent's transcript 
 On such a fault in a public repository, take these steps in place of each push or public save a workflow orders:
 
 1. Publish nothing. Open no pull request before the repair is finished and the overseer says to publish it.
-2. Tell the overseer by [§ Lane mail](#lane-mail). The write-up goes to the private item, never to an item that a public issue mirrors. A delegated agent sends no lane mail. It writes the finding to a file under the worktree's `tmp/` and names only the path in its return, and its lane sends the finding.
+2. Tell the overseer by [§ Lane mail](#lane-mail). The write-up goes to the private item, never to an item that mirrors a public issue. A delegated agent sends no lane mail. It writes the finding to a file under the worktree's `tmp/` and names only the path in its return, and its lane sends the finding.
 3. Commit the repair locally, with text that says what the change does. Save each new head with `git bundle create tmp/save.bundle origin/[BASE_BRANCH]..HEAD`. Send the file's path, its SHA-256 hash and the head by lane mail. The overseer copies the file ([oversee-lanes.md § Copying a private save](oversee-lanes.md#copying-a-private-save)).
 4. Stop and ask the overseer where the program needs the push:
-   - A changed fix round does not close without its review checkpoint on `origin`.
+   - A changed fix round does not close successfully without its review checkpoint on `origin`.
    - A park refuses a head that `origin` does not hold, and any stash.
    - The close of a hosted lane that has not merged can publish its branch.
 
