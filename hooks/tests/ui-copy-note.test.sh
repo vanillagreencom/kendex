@@ -81,14 +81,32 @@ check() { # ROW HARNESS PAYLOAD FIRST-LINE [DIAGNOSTIC CAUSE]
 }
 
 session_rows() {
-  local XDG_STATE_HOME="$TMP_ROOT/state-${HOOK##*/}"
-  export XDG_STATE_HOME
+  local XDG_CACHE_HOME="$TMP_ROOT/cache-${HOOK##*/}"
+  export XDG_CACHE_HOME
   check 'configured globs replace the fallback' claude "$(edit Edit "$REPO" Other.tsx ui-session)" ''
   check 'first match' claude "$(edit Edit "$REPO/shell" './Panel.qml' ui-session)" 'ui-copy-note: path=shell/Panel.qml'
   check 'same session' claude "$(edit MultiEdit "$REPO" "$REPO/shell/New Panel.qml" ui-session)" ''
   check 'Claude subagent' claude "$(edit MultiEdit "$REPO" "$REPO/shell/New Panel.qml" ui-session child)" 'ui-copy-note: path=shell/New Panel.qml'
 }
 
+confined_session_row() {
+  local HOME="$TMP_ROOT/confined-home"
+  local XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data" XDG_CACHE_HOME="$HOME/cache"
+  local XDG_STATE_HOME='' USERPROFILE="$HOME" payload
+  export HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME USERPROFILE
+  mkdir -p "$XDG_CACHE_HOME"
+  printf 'not a directory' >"$HOME/.local"
+  payload=$(edit Edit "$REPO" shell/Panel.qml confined)
+  check 'confined session, first match' claude "$payload" 'ui-copy-note: path=shell/Panel.qml'
+  assert_eq "$(jq -r '.hookSpecificOutput.additionalContext | contains("ui-copy-note: marker=unwritable")' "$TMP_ROOT/stdout")" false \
+    'confined session: no marker warning'
+  check 'confined session, second match' claude "$payload" ''
+}
+
+confined_session_row
+printf 'not a directory' >"$TMP_ROOT/cache-file"
+XDG_CACHE_HOME="$TMP_ROOT/cache-file" check 'unwritable cache' claude \
+  "$(edit Edit "$REPO" shell/Panel.qml unwritable-cache)" 'ui-copy-note: path=shell/Panel.qml' 'ui-copy-note: marker=unwritable'
 session_rows
 check 'Codex directory glob' codex "$(edit Write "$REPO" ui/nested/View.txt codex-dir)" 'ui-copy-note: path=ui/nested/View.txt'
 install_skills "$FALLBACK/.agents/skills"
@@ -102,8 +120,8 @@ patch_payload() { # SESSION PATCH-BODY
     '{tool_name:"apply_patch",cwd:$c,session_id:$s,tool_input:{command:("*** Begin Patch\n"+$p+"\n*** End Patch")}}'
 }
 move_rows() {
-  local XDG_STATE_HOME="$TMP_ROOT/move-state-${HOOK##*/}"
-  export XDG_STATE_HOME
+  local XDG_CACHE_HOME="$TMP_ROOT/move-cache-${HOOK##*/}"
+  export XDG_CACHE_HOME
   check 'Codex matching destination' codex "$(
     patch_payload codex-move $'*** Update File: outside/Old.qml\n*** Move to: shell/nested/New Panel.qml'
   )" 'ui-copy-note: path=shell/nested/New Panel.qml'
@@ -112,8 +130,8 @@ check 'Codex ordinary update' codex "$(
   patch_payload codex-update '*** Update File: shell/Panel.qml'
 )" 'ui-copy-note: path=shell/Panel.qml'
 add_rows() {
-  local XDG_STATE_HOME="$TMP_ROOT/add-state-${HOOK##*/}"
-  export XDG_STATE_HOME
+  local XDG_CACHE_HOME="$TMP_ROOT/add-cache-${HOOK##*/}"
+  export XDG_CACHE_HOME
   check 'Codex ordinary addition' codex "$(patch_payload codex-add '*** Add File: shell/Added.qml')" \
     'ui-copy-note: path=shell/Added.qml'
 }
@@ -214,8 +232,8 @@ NO_GIT_BIN="$TMP_ROOT/no-git-bin"
 mkdir -p "$NO_GIT_BIN"
 for tool in jq cat cp mkdir find; do ln -s -- "$(command -v "$tool")" "$NO_GIT_BIN/$tool"; done
 no_git_rows() {
-  local XDG_STATE_HOME="$TMP_ROOT/no-git-state-${HOOK##*/}" PATH="$NO_GIT_BIN"
-  export XDG_STATE_HOME PATH
+  local XDG_CACHE_HOME="$TMP_ROOT/no-git-cache-${HOOK##*/}" PATH="$NO_GIT_BIN"
+  export XDG_CACHE_HOME PATH
   check 'Claude Bash without git' claude "$(edit Bash "$REPO" '' no-git)" 'ui-copy-note: missing-tool=git'
   check 'Claude edit after Bash without git, same session' claude \
     "$(edit Edit "$REPO" shell/Panel.qml no-git)" 'ui-copy-note: path=shell/Panel.qml'
@@ -234,8 +252,8 @@ CODEX_HOME="$RELOCATED" EXPECTED_GUIDE="$RELOCATED/skills/ui-copy/SKILL.md" \
 # Git Bash and Cygwin pass a native Windows CODEX_HOME on with its
 # backslashes; the hook runs as on that host, its OSTYPE included.
 codex_backslash_rows() {
-  local XDG_STATE_HOME="$TMP_ROOT/backslash-state-${HOOK##*/}" home="$TMP_ROOT/relocated/kendex" command
-  export XDG_STATE_HOME
+  local XDG_CACHE_HOME="$TMP_ROOT/backslash-cache-${HOOK##*/}" home="$TMP_ROOT/relocated/kendex" command
+  export XDG_CACHE_HOME
   printf -v command 'OSTYPE=msys CODEX_HOME=%q bash %q' "${home//\//\\}" "$home/hooks/ui-copy-note.sh"
   CODEX_HOME="$home" FIXTURE_INSTALL="$home" FIXTURE_COMMAND="$command" \
     EXPECTED_GUIDE="$home/skills/ui-copy/SKILL.md" \
@@ -264,8 +282,8 @@ pi_edit() { # PATH SESSION
 # A Pi global root moved into a checkout is spelled like that checkout's
 # project install, and its shared tree holds the planted reader.
 pi_rows() {
-  local XDG_STATE_HOME="$TMP_ROOT/pi-state-${HOOK##*/}"
-  export XDG_STATE_HOME
+  local XDG_CACHE_HOME="$TMP_ROOT/pi-cache-${HOOK##*/}"
+  export XDG_CACHE_HOME
   KENDEX_HOOK_SCOPE=global KENDEX_HOOK_ROOT="$SIBLING/.pi" \
     EXPECTED_GUIDE="$HOME/.agents/skills/ui-copy/SKILL.md" \
     check 'relocated global Pi skips adjacent project reader' pi-global \
@@ -330,8 +348,8 @@ done
 # A Pi copy run by a carrier that sets no KENDEX_HOOK_SCOPE is unbound for its
 # whole session, on every tool call.
 unbound_rows() {
-  local XDG_STATE_HOME="$TMP_ROOT/unbound-state-${HOOK##*/}"
-  export XDG_STATE_HOME
+  local XDG_CACHE_HOME="$TMP_ROOT/unbound-cache-${HOOK##*/}"
+  export XDG_CACHE_HOME
   check 'unbound hook path' unbound "$(edit Edit "$REPO" shell/Panel.qml unbound)" 'ui-copy-note: reader=install-layout'
   check 'unbound hook path, same session' unbound "$(edit Bash "$REPO" '' unbound)" ''
 }

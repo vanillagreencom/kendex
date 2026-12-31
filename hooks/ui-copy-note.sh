@@ -5,7 +5,7 @@
 # matcher: Edit|MultiEdit|Write|Bash
 # description: Gives the session the installed ui-copy skill path after the first matching edit attempt. Successful Claude Code Bash calls check tracked changes across the checkout, including changes already present. Matches each path relative to its project against QA_UI_PATHS. When the setting is unset or empty, the fallback is *.qml *.tsx *.jsx *.vue *.svelte. Codex apply_patch renames use the destination and deletions are skipped. A Pi copy reads its skills under the registration scope and root the pi-hooks carrier passes as KENDEX_HOOK_SCOPE and KENDEX_HOOK_ROOT. Not run on copilot: postToolUse has no measured additionalContext delivery to the model. Not run on gemini: the AfterTool edit payload and context delivery are unmeasured. Not run on opencode: it executes no hook commands. Not run on cursor: it executes no edit event. Not run on antigravity: its toolCall.args payload has no reader here.
 # summary: Points the assistant at the UI copy rules on the first matching edit attempt or Claude Code Bash result with matching tracked changes.
-# safety: Advisory reader. The standard installed settings loader resolves the effective QA_UI_PATHS value from the process environment and the edited project's settings and private env data. Claude Code Bash calls also read tracked Git status. Writes a session marker under the XDG state directory and prunes markers older than 30 days. Reader or marker failures produce keyed context at exit 0.
+# safety: Advisory reader. The standard installed settings loader resolves the effective QA_UI_PATHS value from the process environment and the edited project's settings and private env data. Claude Code Bash calls also read tracked Git status. Writes a session marker under the XDG cache directory and prunes markers older than 30 days. Reader or marker failures produce keyed context at exit 0.
 # timeout: 10
 # harnesses: [claude, codex, pi]
 # requires-skills: [decider, ui-copy]
@@ -78,7 +78,7 @@ TOOL=${PAYLOAD%%$'\n'*}
 PAYLOAD=${PAYLOAD#*$'\n'}
 KEY=${PAYLOAD%%$'\n'*}
 case "$KEY" in '' | .* | *[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-]*) KEY='' ;; esac
-STATE_DIR="${XDG_STATE_HOME:-${HOME:-}/.local/state}/kendex/ui-copy-note"
+STATE_DIR="${XDG_CACHE_HOME:-${HOME:-}/.cache}/kendex/ui-copy-note"
 [ -z "$KEY" ] || [ ! -e "$STATE_DIR/$KEY" ] || exit 0
 
 case "$TOOL" in Edit | MultiEdit | Write | apply_patch | Bash) ;; *) exit 0 ;; esac
