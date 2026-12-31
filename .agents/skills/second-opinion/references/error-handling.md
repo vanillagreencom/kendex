@@ -5,6 +5,7 @@
 
 Fix each reason a refused candidate names as follows:
 
+- `not available in a protected worker`: change nothing in the session. The worker holds only its own sign-in. Report that the review did not run and that the overseer can run it outside the worker.
 - An ineligible target: install its CLI, or adjust `SECOND_OPINION_<NAME>_CMD`, `SECOND_OPINION_MODELS` or `SECOND_OPINION_CURRENT_MODEL`. Never force the same model.
 - `model undeclared`: set that target's `SECOND_OPINION_<NAME>_MODEL` to the model id it runs.
 - `room check refused`: the candidate names the check's setting and its exit. For a built-in check it quotes the default command. The check's own stderr, passed through above it, holds the cause.

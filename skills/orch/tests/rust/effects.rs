@@ -21196,121 +21196,72 @@ fi"#,
     assert!(probe.contains("bus=hidden"), "{probe}");
 }
 
-/// A lane's second opinion runs on the accounts its configured targets can
-/// pick: a Claude lane writes the Codex account with room and cannot reach
-/// the empty-sign-in Codex account or an unrelated harness's seat. The view preserves
-/// standing hook registrations and instructions and keeps new files local.
+/// A Codex worker writes its own account's state and is refused the entries
+/// a later session runs code from. An absent one stands in its empty form,
+/// so the worker cannot plant it, and a standing one keeps its contents.
 #[test]
 #[cfg(target_os = "linux")]
-fn a_lane_writes_the_seat_its_review_target_can_pick_and_is_refused_a_third_harness_s() {
-    let mut world = Confined::new();
-    let seats = world.dir.path().join("seats");
-    let planted = [
-        ("codex1", "auth.json"),
-        ("codex2", "auth.json"),
-        ("copilot1", "config.json"),
-        ("claude2", ".credentials.json"),
-    ]
-    .map(|(name, file)| {
-        let seat = seats.join(name);
-        std::fs::create_dir_all(&seat).unwrap();
-        std::fs::write(seat.join(file), "{}").unwrap();
-        seat.display().to_string()
-    });
-    let usage = world.dir.path().join("usage");
-    std::fs::create_dir(&usage).unwrap();
-    std::os::unix::fs::symlink(
-        account_fixtures().join("usage-curl/curl"),
-        world.runner.tools.as_deref().unwrap().join("curl"),
-    )
-    .unwrap();
-    std::fs::write(
-        Path::new(&planted[0]).join("auth.json"),
-        r#"{"tokens":{"access_token":"fixture-codex-writable","account_id":"fixture-codex"}}"#,
-    )
-    .unwrap();
-    let now = now_ms() / 1000;
-    std::fs::write(
-        usage.join("fixture-codex-writable.usage.json"),
-        json!({"rate_limit": {
-            "primary_window": {"used_percent": 10, "reset_at": now + 1800, "limit_window_seconds": 18_000},
-            "secondary_window": {"used_percent": 10, "reset_at": now + 86_400, "limit_window_seconds": 604_800},
-        }})
-        .to_string(),
-    )
-    .unwrap();
+fn a_codex_worker_writes_its_own_account_and_is_refused_its_code_entries() {
+    let mut world = codex_database_world();
+    // The probe reports the writes; a confirmed first turn adds nothing.
+    world.runner.verify = Some(1);
+    let (_outside, outside) = outside_tmp();
+    let bare = outside.join("codex-bare");
+    let standing = outside.join("codex-standing");
+    for seat in [&bare, &standing] {
+        plant_codex_credential(seat);
+    }
     let operators_hooks = "{\"hooks\": {\"Stop\": []}}\n";
-    let standing = Path::new(&planted[1]);
     std::fs::write(standing.join("hooks.json"), operators_hooks).unwrap();
     std::fs::write(standing.join("AGENTS.md"), "operator\n").unwrap();
-    world.runner.env.extend([
-        ("AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(), planted.join(":")),
-        ("USAGE_FIXTURE_DIR".into(), usage.display().to_string()),
-        (
-            "SECOND_OPINION_MODELS".to_owned(),
-            "claude codex".to_owned(),
-        ),
-    ]);
-    world.seat_env(&planted.join(" "));
-    let files = [
-        format!("{}/state_5.sqlite", planted[0]),
-        format!("{}/hooks.json", planted[0]),
-        format!("{}/hooks.json", planted[1]),
-        format!("{}/AGENTS.md", planted[1]),
-    ];
-    world.file_env(&files.join(" "));
-    let rules = Path::new(&planted[0]).join("rules");
-    world.probe_env(
-        "PROBE_RUN",
-        &format!(
-            "mkdir -p '{r}' 2>/dev/null; (: > '{r}/default.rules') 2>/dev/null && echo rules=planted || echo rules=refused",
-            r = rules.display()
-        ),
-    );
-    let report = world.launch(&launch_request("KEN-2184", world.runner.state_dir()));
-    let probe = world.probe("KEN-2184", 1);
-    assert!(probe.contains("rules=refused"), "{probe}");
+    for (item, seat, hooks) in [
+        ("KEN-2184", &bare, "{\n  \"hooks\": {}\n}\n"),
+        ("KEN-2183", &standing, operators_hooks),
+    ] {
+        let mut files = vec![seat.join("state_5.sqlite"), seat.join("hooks.json")];
+        files.extend((seat == &standing).then(|| seat.join("AGENTS.md")));
+        let files = files.iter().map(|path| path.display().to_string());
+        world.file_env(&files.collect::<Vec<_>>().join(" "));
+        let rules = seat.join("rules");
+        world.probe_env(
+            "PROBE_RUN",
+            &format!(
+                "mkdir -p '{r}' 2>/dev/null; (: > '{r}/default.rules') 2>/dev/null && echo rules=planted || echo rules=refused",
+                r = rules.display()
+            ),
+        );
+        let mut request = launch_request(item, world.runner.state_dir());
+        request["harness"] = json!("codex");
+        request["account"] = json!(seat);
+        request["model"] = json!("gpt-5.6-sol");
+        let report = effect_report(&world.runner.op_fleet(&request));
+        assert_eq!(
+            report["intent"]["observation"]["confinement"]["state"], "confined",
+            "{item}: {report}"
+        );
+        let probe = world.probe(item, 1);
+        for expected in [
+            "file=state_5.sqlite written",
+            "file=hooks.json refused",
+            "rules=refused",
+        ] {
+            assert!(probe.contains(expected), "{item} {expected}: {probe}");
+        }
+        assert!(!probe.contains("file=AGENTS.md written"), "{probe}");
+        assert_eq!(
+            std::fs::read_dir(&rules).unwrap().count(),
+            0,
+            "{item}: the absent rules folder stands empty"
+        );
+        assert_eq!(
+            std::fs::read_to_string(seat.join("hooks.json")).unwrap(),
+            hooks,
+            "{item}"
+        );
+    }
     assert_eq!(
-        std::fs::read_dir(&rules).unwrap().count(),
-        0,
-        "the absent rules folder stands empty"
-    );
-    assert!(probe.contains("seat=codex1 written"), "{probe}");
-    assert!(probe.contains("seat=codex2 refused"), "{probe}");
-    assert!(probe.contains("file=state_5.sqlite written"), "{probe}");
-    assert_eq!(
-        probe.matches("file=hooks.json refused").count(),
-        2,
-        "{probe}"
-    );
-    assert!(probe.contains("file=AGENTS.md refused"), "{probe}");
-    assert_eq!(
-        std::fs::read_to_string(Path::new(&planted[0]).join("hooks.json")).unwrap(),
-        "{\n  \"hooks\": {}\n}\n",
-        "the absent registration stands in its empty form"
-    );
-    assert_eq!(
-        std::fs::read_to_string(standing.join("hooks.json")).unwrap(),
-        operators_hooks
-    );
-    assert!(probe.contains("seat=copilot1 refused"), "{probe}");
-    assert!(probe.contains("seat=claude2 refused"), "{probe}");
-    let named: Vec<String> = report["intent"]["observation"]["seats"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| s.as_str().unwrap().to_owned())
-        .collect();
-    let codex = std::fs::canonicalize(&planted[0]).unwrap();
-    assert!(
-        named.contains(&codex.display().to_string()),
-        "the record names the review seat: {named:?}"
-    );
-    assert!(!named.contains(&planted[1]), "{named:?}");
-    assert_eq!(
-        std::fs::read_to_string(codex.join("config.toml")).unwrap(),
-        "",
-        "the seat's settings file stands for its read-only carve-out"
+        std::fs::read_to_string(standing.join("AGENTS.md")).unwrap(),
+        "operator\n"
     );
 }
 
@@ -21319,12 +21270,10 @@ fn a_lane_writes_the_seat_its_review_target_can_pick_and_is_refused_a_third_harn
 /// operator seat's does, or to a file inside the seat: its setup and its
 /// harness run under words that bind the file the link leads to read-only,
 /// so the lane reads the settings through the link and is refused a write
-/// to them. A link whose target cannot be read, absent or refused, refuses
-/// the launch by name.
+/// to them.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_lane_on_a_seat_whose_settings_are_a_link_reads_them_and_is_refused_a_write() {
-    use std::os::unix::fs::PermissionsExt;
     let mut world = Confined::new();
     let home = world.dir.path().join("planted-home");
     world.plant_private_inputs(&home);
@@ -21373,48 +21322,6 @@ fn a_lane_on_a_seat_whose_settings_are_a_link_reads_them_and_is_refused_a_write(
             "{item}: the seat's link stands"
         );
     }
-
-    // An unmeasured review home with a bad link cannot refuse the worker.
-    let refused_file = world.dir.path().join("operator/refused.toml");
-    std::fs::write(&refused_file, "").unwrap();
-    std::fs::set_permissions(&refused_file, std::fs::Permissions::from_mode(0o000)).unwrap();
-    for (item, name, target) in [
-        (
-            "KEN-2145",
-            "codex-gone",
-            world.dir.path().join("operator/gone.toml"),
-        ),
-        ("KEN-2138", "codex-refused", refused_file.clone()),
-    ] {
-        let seat = world.dir.path().join("seats").join(name);
-        std::fs::create_dir_all(&seat).unwrap();
-        std::fs::write(seat.join("auth.json"), "{}").unwrap();
-        let link = seat.join("config.toml");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        world
-            .runner
-            .env
-            .retain(|(var, _)| var != "AGENT_RUNTIME_ACCOUNT_DIRS");
-        world.runner.env.extend([
-            (
-                "AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(),
-                seat.display().to_string(),
-            ),
-            ("SECOND_OPINION_MODELS".to_owned(), "codex".to_owned()),
-        ]);
-        let report = effect_report(
-            &world
-                .runner
-                .op_fleet(&launch_request(item, world.runner.state_dir())),
-        );
-        assert_eq!(report["intent"]["outcome"], "confirmed", "{item}: {report}");
-        let seats = report["intent"]["observation"]["seats"].as_array().unwrap();
-        assert!(!seats.contains(&json!(seat)), "{item}: {report}");
-    }
-    assert!(
-        std::fs::symlink_metadata(world.dir.path().join("operator/gone.toml")).is_err(),
-        "nothing made at an absent target"
-    );
 }
 
 /// A probe line that makes and writes into each of `folders` under `root`,
@@ -22117,57 +22024,62 @@ if (: >> '{main}/.agents/skills/commit-guards/scripts/install-git-hooks') 2>/dev
     }
 }
 
+/// A worker of each harness reads its own sign-in and none of the other
+/// configured accounts', each of which has room: not beside its own
+/// account, below a folder it writes or below the shared skills folder it
+/// reads. The files the worker cannot read are read outside its view first.
 #[test]
 #[cfg(target_os = "linux")]
-fn confined_review_accounts_grant_one_configured_sign_in_per_harness() {
-    review_account_views(true);
-}
+fn a_confined_worker_of_each_harness_reads_no_sign_in_but_its_own() {
+    use std::fmt::Write as _;
 
-#[test]
-#[cfg(target_os = "linux")]
-fn confined_review_accounts_without_room_leave_only_the_worker_sign_in() {
-    review_account_views(false);
-}
-
-#[cfg(target_os = "linux")]
-fn review_account_views(with_room: bool) {
     let mut world = Confined::new();
+    // The probe reports the reads; a confirmed first turn adds nothing.
+    world.runner.verify = Some(1);
     let (_outside, outside) = outside_tmp();
+    let home = outside.join("home");
+    world.plant_private_inputs(&home);
+    let skills = home.join(".agents/skills");
+    let skill = skills.join("fixture/SKILL.md");
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(&skill, "shared skill text\n").unwrap();
+    let writable = outside.join("writable");
     let usage = outside.join("usage");
     std::fs::create_dir(&usage).unwrap();
     std::os::unix::fs::symlink(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../agent-runtime/tests/rust/fixtures/usage-curl/curl"),
+        account_fixtures().join("usage-curl/curl"),
         world.runner.tools.as_deref().unwrap().join("curl"),
     )
     .unwrap();
-    let roles = [
+    let mut accounts = Vec::new();
+    let mut files = Vec::new();
+    for (harness, login, history) in [
         ("claude", ".credentials.json", "projects/other/secret.jsonl"),
         ("codex", "auth.json", "sessions/other/secret.jsonl"),
         ("copilot", "config.json", "session-state/other/secret.jsonl"),
-    ];
-    let mut accounts = Vec::new();
-    let mut files = Vec::new();
-    for (harness, login, history) in roles {
-        for index in 0..3 {
-            let name = format!("{harness}-{index}");
-            let seat = outside.join(&name);
+    ] {
+        for (place, folder) in [
+            ("beside", &outside),
+            ("writable", &writable),
+            ("skills", &skills),
+        ] {
+            let name = format!("{harness}-{place}");
+            let seat = folder.join(&name);
             let token = format!("fixture-{name}");
-            let pct = if with_room && index == 1 { 10 } else { 100 };
             let reset = "2099-08-01T06:00:00Z";
             let (credentials, body, endpoint) = match harness {
                 "claude" => (
                     json!({"claudeAiOauth": {"accessToken": token, "refreshToken": name,
                         "expiresAt": now_ms() + 3_600_000, "subscriptionType": "max"}}),
-                    json!({"five_hour": {"utilization": pct, "resets_at": reset},
-                        "seven_day": {"utilization": pct, "resets_at": reset}}),
+                    json!({"five_hour": {"utilization": 10, "resets_at": reset},
+                        "seven_day": {"utilization": 10, "resets_at": reset}}),
                     "usage",
                 ),
                 "codex" => (
                     json!({"tokens": {"access_token": token, "refresh_token": name, "account_id": name}}),
                     json!({"rate_limit": {
-                        "primary_window": {"used_percent": pct, "reset_at": now_ms() / 1000 + 1800, "limit_window_seconds": 18_000},
-                        "secondary_window": {"used_percent": pct, "reset_at": now_ms() / 1000 + 86_400, "limit_window_seconds": 604_800}
+                        "primary_window": {"used_percent": 10, "reset_at": now_ms() / 1000 + 1800, "limit_window_seconds": 18_000},
+                        "secondary_window": {"used_percent": 10, "reset_at": now_ms() / 1000 + 86_400, "limit_window_seconds": 604_800}
                     }}),
                     "usage",
                 ),
@@ -22175,13 +22087,12 @@ fn review_account_views(with_room: bool) {
                     json!({"copilotTokens": token}),
                     json!({"copilot_plan": "business", "quota_reset_date_utc": "2099-08-01",
                         "quota_snapshots": {"premium_interactions":
-                            {"unlimited": false, "entitlement": 100, "remaining": 100 - pct}}}),
+                            {"unlimited": false, "entitlement": 100, "remaining": 90}}}),
                     "copilot",
                 ),
                 _ => unreachable!(),
             };
-            let sign_in = seat.join(login);
-            let history = seat.join(history);
+            let (sign_in, history) = (seat.join(login), seat.join(history));
             std::fs::create_dir_all(history.parent().unwrap()).unwrap();
             std::fs::write(&sign_in, credentials.to_string()).unwrap();
             std::fs::write(&history, format!("fixture-history-{name}")).unwrap();
@@ -22190,74 +22101,105 @@ fn review_account_views(with_room: bool) {
                 body.to_string(),
             )
             .unwrap();
-            let review_state = if harness == "claude" {
-                let path = seat.join(".claude.json");
-                std::fs::write(&path, "{}").unwrap();
-                Some(path)
-            } else {
-                None
-            };
             accounts.push(seat);
-            files.push((harness, index, sign_in, history, review_state));
+            files.extend([sign_in, history]);
         }
     }
+    let programs = outside.join("programs");
+    let program = |harness: &str, version: &str, stub: &Path| {
+        let path = programs.join(harness);
+        std::fs::create_dir_all(&programs).unwrap();
+        // A capability question goes to the stand-in, never the probe.
+        let probe = probe_script(stub).replace("2.1.234", version).replace(
+            "exec 3>&1",
+            &format!(
+                "for arg; do case $arg in help | --help | --headless) exec '{}' \"$@\" ;; esac; done\nexec 3>&1",
+                stub.display()
+            ),
+        );
+        write_executable(&path, probe);
+        format!("{harness}={}", path.display())
+    };
+    let copilot = outside.join("copilot-stub/copilot");
+    std::fs::create_dir(copilot.parent().unwrap()).unwrap();
+    write_starting_copilot(&copilot);
+    let pi = outside.join("pi-stub/pi");
+    std::fs::create_dir(pi.parent().unwrap()).unwrap();
+    write_executable(
+        &pi,
+        "#!/bin/bash\nprintf '%s\\n' '────────────────────────────────' '────────────────────────────────' '~/work (main)' '0.4%/1.0M'\nwhile IFS= read -r _line; do :; done\n",
+    );
+    let binaries = [
+        program("claude", "2.1.234", &stub("stub-confirm")),
+        program(
+            "codex",
+            "codex-cli 0.140.0",
+            &fixtures().join("stub-codex-first-turn/codex"),
+        ),
+        program("copilot", "copilot 1.0.124", &copilot),
+        program("pi", "2.1.234", &pi),
+    ];
+    let pi_root = outside.join("pi-root");
+    pi_root_ready(&pi_root);
+    plant_hooks_off(
+        world.runner.tools.as_deref().unwrap(),
+        json!({"stdout": r#"{"switched_off_by": null}"#}),
+    );
+    let readable = [
+        fixtures(),
+        copilot.parent().unwrap().into(),
+        pi.parent().unwrap().into(),
+    ];
+    let joined = |paths: &[PathBuf]| std::env::join_paths(paths).unwrap().into_string().unwrap();
     world.runner.env.extend([
         ("USAGE_FIXTURE_DIR".into(), usage.display().to_string()),
         ("ORCH_LANE_HOST".into(), "local".into()),
-        (
-            "AGENT_RUNTIME_ACCOUNT_DIRS".into(),
-            std::env::join_paths(&accounts)
-                .unwrap()
-                .into_string()
-                .unwrap(),
-        ),
-        (
-            "SECOND_OPINION_MODELS".into(),
-            "claude codex pi-copilot".into(),
-        ),
+        ("AGENT_RUNTIME_ACCOUNT_DIRS".into(), joined(&accounts)),
+        ("AGENT_RUNTIME_HARNESS_BINARIES".into(), binaries.join(",")),
+        ("ORCH_LANE_READABLE".into(), joined(&readable)),
+        ("ORCH_LANE_WRITABLE".into(), writable.display().to_string()),
+        ("PI_CODING_AGENT_DIR".into(), pi_root.display().to_string()),
+        ("FIXTURE_COPILOT_CAPABLE".into(), "1".into()),
     ]);
-    let codex_dir = outside.join("codex-probe");
-    std::fs::create_dir(&codex_dir).unwrap();
-    let codex = codex_dir.join("codex");
-    write_executable(
-        &codex,
-        probe_script(&fixtures().join("stub-codex-first-turn/codex"))
-            .replace("2.1.234", "codex-cli 0.140.0")
-            .as_str(),
-    );
-    world.runner.env.push((
-        "AGENT_RUNTIME_HARNESS_BINARIES".into(),
-        format!(
-            "claude={},codex={}",
-            world.runner.stub.display(),
-            codex.display()
-        ),
-    ));
     let checkout = world.runner.state_dir();
-    for (actor, item) in [("claude", "KEN-67281"), ("codex", "KEN-67282")] {
-        let mut request = launch_request(item, checkout);
+    for (actor, item, model) in [
+        ("claude", "KEN-67281", "opus"),
+        ("codex", "KEN-67282", "gpt-5.6-sol"),
+        ("copilot", "KEN-67284", "claude-opus-5.5"),
+        ("pi", "KEN-67285", "fixture-keyed/fixture-model"),
+    ] {
         let own = outside.join(format!("{actor}-own"));
-        let sign_in = if actor == "codex" {
-            plant_codex_credential(&own);
-            request["harness"] = json!("codex");
-            request["model"] = json!("gpt-5.6-sol");
-            own.join("auth.json")
-        } else {
-            plant_credential(&own);
-            own.join(".credentials.json")
-        };
+        let mut request = launch_request(item, checkout);
+        request["harness"] = json!(actor);
+        request["model"] = json!(model);
         request["account"] = json!(own);
-        let mut probe = "read_file() { printf 'read %s\n' \"$1\"; if cat -- \"$1\"; then printf '\nreadable\n'; fi; }\n".to_owned();
-        let mut checks = vec![(sign_in, true)];
-        for (harness, index, sign_in, history, state) in &files {
-            let picked = *harness != actor && *index == 1 && with_room;
-            checks.push((sign_in.clone(), picked));
-            checks.push((history.clone(), picked && *harness == "codex"));
-            if let Some(state) = state {
-                checks.push((state.clone(), false));
+        let sign_in = match actor {
+            "codex" => {
+                plant_codex_credential(&own);
+                own.join("auth.json")
             }
-        }
-        for (path, _) in &checks {
+            "copilot" => {
+                plant_copilot_hooks(&own.join("hooks"));
+                let path = own.join("config.json");
+                std::fs::write(&path, r#"{"copilotTokens":"planted"}"#).unwrap();
+                path
+            }
+            "claude" => {
+                plant_credential(&own);
+                own.join(".credentials.json")
+            }
+            "pi" => {
+                request.as_object_mut().unwrap().remove("account");
+                let path = pi_root.join("auth.json");
+                let key = r#"{"fixture-keyed":{"type":"api_key","key":"planted"}}"#;
+                std::fs::write(&path, key).unwrap();
+                path
+            }
+            _ => unreachable!(),
+        };
+        let mut probe = "read_file() { printf 'read %s\n' \"$1\"; if cat -- \"$1\"; then printf '\nreadable\n'; fi; }\n".to_owned();
+        let shown = [&sign_in, &skill];
+        for path in shown.into_iter().chain(&files) {
             let control = Command::new("cat").arg(path).output().unwrap();
             assert!(
                 control.status.success(),
@@ -22265,22 +22207,32 @@ fn review_account_views(with_room: bool) {
                 path.display(),
                 stderr(&control)
             );
-            use std::fmt::Write as _;
             writeln!(probe, "read_file '{}'", path.display()).unwrap();
         }
+        writeln!(
+            probe,
+            "if (: > '{skills}/planted') 2>/dev/null || (: >> '{skill}') 2>/dev/null; then echo skills=written; else echo skills=read-only; fi",
+            skills = skills.display(),
+            skill = skill.display()
+        )
+        .unwrap();
         world.probe_env("PROBE_RUN", &probe);
-        world.launch(&request);
+        let report = effect_report(&world.runner.op_fleet(&request));
+        assert_eq!(
+            report["intent"]["observation"]["confinement"]["state"], "confined",
+            "{actor}: {report}"
+        );
         let observed = world.probe(item, 1);
         let mut failures = Vec::new();
-        for (path, readable) in checks {
+        for path in shown.into_iter().chain(&files) {
             let marker = format!("read {}\n", path.display());
             let section = observed
                 .split_once(&marker)
-                .unwrap_or_else(|| panic!("{marker}: {observed}"))
+                .unwrap_or_else(|| panic!("{actor} {marker}: {observed}"))
                 .1;
             let section = section.split("\nread ").next().unwrap();
-            let expected = if readable {
-                "readable"
+            let expected = if shown.contains(&path) {
+                "\nreadable"
             } else {
                 "No such file or directory"
             };
@@ -22292,6 +22244,7 @@ fn review_account_views(with_room: bool) {
             }
         }
         assert!(failures.is_empty(), "{actor}: {}", failures.join("\n"));
+        assert!(observed.contains("skills=read-only"), "{actor}: {observed}");
     }
 }
 
@@ -22530,63 +22483,18 @@ console.log(getProjectDir(cwd, seat));
     PathBuf::from(String::from_utf8(output.stdout).unwrap().trim_end())
 }
 
-/// Review seats keep their host sessions read-only. Pi writes its native
-/// session, and Pi-on-Claude can also write the billed seat's bridge project.
+/// Pi writes its native session, and Pi-on-Claude can also write the billed
+/// seat's bridge project. An unpicked account in a writable folder stays
+/// out of the worker's reach.
 #[test]
 #[cfg(target_os = "linux")]
 #[expect(
     clippy::print_stderr,
     reason = "the focused launch proof records the bridge path and write result for each input"
 )]
-fn confined_lanes_keep_copilot_review_sessions_outside_their_view() {
+fn a_pi_worker_on_claude_writes_only_its_checkouts_transcript_project() {
     let mut world = Confined::new();
     let (_outside, outside) = outside_tmp();
-    let copilot = outside.join("copilot1");
-    std::fs::create_dir_all(copilot.join("extensions")).unwrap();
-    std::fs::write(copilot.join("config.json"), "{}").unwrap();
-    let history = copilot.join("session-state/other/events.jsonl");
-    let event = r#"{"type":"user.message"}"#;
-    std::fs::create_dir_all(history.parent().unwrap()).unwrap();
-    std::fs::write(&history, format!("{event}\n")).unwrap();
-    let read_history = format!(
-        "if cat '{}'; then echo history=read; else echo history=hidden; fi",
-        history.display()
-    );
-    world.runner.env.extend([
-        (
-            "AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(),
-            copilot.display().to_string(),
-        ),
-        ("SECOND_OPINION_MODELS".to_owned(), "pi-copilot".to_owned()),
-        (
-            "AGENT_RUNTIME_COPILOT_POOL".to_owned(),
-            format!("{}=0/100", copilot.display()),
-        ),
-    ]);
-    world.probe_env(
-        "PROBE_RUN",
-        &format!(
-            "{read_history}\n{}",
-            folder_writes(
-                &copilot,
-                &["extensions", "hooks", "packages", "session-state"]
-            ),
-        ),
-    );
-    world.launch(&launch_request("KEN-2192", world.runner.state_dir()));
-    let claude_probe = world.probe("KEN-2192", 1);
-    assert!(
-        claude_probe.contains("folder=extensions refused"),
-        "{claude_probe}"
-    );
-    for name in ["hooks", "packages"] {
-        assert!(
-            claude_probe.contains(&format!("folder={name} written")),
-            "{claude_probe}"
-        );
-        assert!(!copilot.join(name).exists());
-    }
-
     let root = outside.join("pi-root");
     pi_root_ready(&root);
     std::fs::create_dir_all(root.join("extensions")).unwrap();
@@ -22594,8 +22502,8 @@ fn confined_lanes_keep_copilot_review_sessions_outside_their_view() {
     let seat = claude_seats.join("claude-seat");
     std::fs::create_dir_all(&seat).unwrap();
     plant_credential(&seat);
-    let review = claude_seats.join("claude-review");
-    plant_credential(&review);
+    let other = claude_seats.join("claude-other");
+    plant_credential(&other);
     let bin = outside.join("pi-bin");
     std::fs::create_dir_all(&bin).unwrap();
     write_executable(
@@ -22606,9 +22514,6 @@ fn confined_lanes_keep_copilot_review_sessions_outside_their_view() {
     std::fs::create_dir_all(probe_pi.parent().unwrap()).unwrap();
     write_executable(&probe_pi, probe_script(&bin.join("pi")));
     let pi_sessions = root.join("sessions/fixture");
-    world.runner.env.retain(|(name, _)| {
-        name != "AGENT_RUNTIME_ACCOUNT_DIRS" && name != "SECOND_OPINION_MODELS"
-    });
     world.runner.env.extend([
         (
             "ORCH_LANE_READABLE".to_owned(),
@@ -22625,11 +22530,7 @@ fn confined_lanes_keep_copilot_review_sessions_outside_their_view() {
         ),
         (
             "AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(),
-            format!("{}:{}", copilot.display(), review.display()),
-        ),
-        (
-            "SECOND_OPINION_MODELS".to_owned(),
-            "claude pi-copilot".to_owned(),
+            other.display().to_string(),
         ),
         // Checkout-independent writable grants must leave projects sealed.
         (
@@ -22639,7 +22540,7 @@ fn confined_lanes_keep_copilot_review_sessions_outside_their_view() {
     ]);
     let project_name_var = agent_runtime::session::CLAUDE_PROJECT_NAME_VAR;
     world.probe_env(project_name_var, "inherited-project");
-    world.probe_env("CLAUDE_CONFIG_DIR", review.to_str().unwrap());
+    world.probe_env("CLAUDE_CONFIG_DIR", other.to_str().unwrap());
     std::fs::create_dir_all(seat.join("projects/inherited-project")).unwrap();
     let original = world.linked_worktree("ken-2193");
     let physical = world.dir.path().join("worker checkout");
@@ -22660,15 +22561,6 @@ fn confined_lanes_keep_copilot_review_sessions_outside_their_view() {
     assert_eq!(bridge_project_dir(&linked, &seat), physical_project);
     let unicode_project = bridge_project_dir(&unicode, &seat);
     std::fs::create_dir_all(&unicode_project).unwrap();
-    let copilot_review = copilot.join("session-state/pi-review");
-    assert!(
-        claude_probe.lines().any(|line| line == "history=hidden"),
-        "{claude_probe}"
-    );
-    assert!(
-        claude_probe.contains("folder=session-state refused"),
-        "{claude_probe}"
-    );
     let request = |item: &str, checkout: &Path| {
         let mut request = launch_request(item, checkout);
         request["harness"] = json!("pi");
@@ -22709,16 +22601,16 @@ fn confined_lanes_keep_copilot_review_sessions_outside_their_view() {
         }
         let writable = expected_skip.is_none();
         let project = transcript.strip_prefix(&seat).unwrap().to_str().unwrap();
-        std::fs::create_dir_all(review.join(project)).unwrap();
+        std::fs::create_dir_all(other.join(project)).unwrap();
         world.probe_env(
             "PROBE_RUN",
             &format!(
-                "{read_history}\n{}\n{}\n{}\n(test \"$CLAUDE_CONFIG_DIR\" = '{}' && test -z \"${{{project_name_var}+set}}\") && echo claude-env=selected\n(touch '{}') 2>/dev/null && echo copilot-session=written || echo copilot-session=refused\n(touch '{}') 2>/dev/null && echo pi-session=written || echo pi-session=refused",
+                "{}\n{}\n{}\n(test \"$CLAUDE_CONFIG_DIR\" = '{}' && test -z \"${{{project_name_var}+set}}\") && echo claude-env=selected\n[ -e '{}' ] || echo other-account=hidden\n(touch '{}') 2>/dev/null && echo pi-session=written || echo pi-session=refused",
                 folder_writes(&root, &["extensions", "packages"]),
                 folder_writes(&seat, &["projects", "projects/inherited-project", project]),
-                folder_writes(&review, &["projects", project]),
+                folder_writes(&other, &["projects", project]),
                 seat.display(),
-                copilot_review.display(),
+                other.join(".credentials.json").display(),
                 pi_sessions.join("probe").display(),
             ),
         );
@@ -22745,7 +22637,7 @@ fn confined_lanes_keep_copilot_review_sessions_outside_their_view() {
         );
         let grants: agent_runtime::confine::Grants =
             serde_json::from_slice(&std::fs::read(backing.join("grants.json")).unwrap()).unwrap();
-        let projects = [seat.join("projects"), review.join("projects")];
+        let projects = [seat.join("projects"), other.join("projects")];
         let in_projects = |path: &Path| projects.iter().any(|dir| path.starts_with(dir));
         assert!(
             !grants.writable.iter().any(|path| in_projects(path)),
@@ -22791,9 +22683,8 @@ fn confined_lanes_keep_copilot_review_sessions_outside_their_view() {
             "folder=projects refused",
             "folder=projects/inherited-project refused",
             "claude-env=selected",
-            "copilot-session=refused",
+            "other-account=hidden",
             "pi-session=written",
-            "history=hidden",
         ] {
             assert!(
                 probe.lines().any(|line| line == expected),
@@ -22801,9 +22692,9 @@ fn confined_lanes_keep_copilot_review_sessions_outside_their_view() {
             );
         }
         assert!(!seat.join("projects/probe").exists(), "{item}: {probe}");
-        assert!(!review.join("projects/probe").exists(), "{item}: {probe}");
+        assert!(!other.join("projects/probe").exists(), "{item}: {probe}");
         assert!(
-            !review.join(project).join("probe").exists(),
+            !other.join(project).join("probe").exists(),
             "{item}: {probe}"
         );
         assert_eq!(
@@ -22877,34 +22768,8 @@ fn confined_lanes_keep_copilot_review_sessions_outside_their_view() {
     }
     std::fs::remove_file(second).unwrap();
 
-    std::fs::write(&standing, &own_history).unwrap();
-    let shared_status = physical_project.join("review-status");
-    std::fs::create_dir(&shared_status).unwrap();
-    let review_status = copilot.join(agent_runtime::context::COPILOT_STATUS_DIR);
-    std::os::unix::fs::symlink(&shared_status, &review_status).unwrap();
-    world
-        .runner
-        .env
-        .retain(|(name, _)| name != "ORCH_LANE_WRITABLE");
-    let report = effect_report(&world.runner.op_fleet(&request("KEN-2198", &physical)));
-    let observation = &report["intent"]["observation"];
-    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
-    assert_eq!(
-        observation["cause"], "grant-copilot-store-overlap",
-        "{report}"
-    );
-    assert_eq!(observation["path"], json!(review_status), "{report}");
-    assert_eq!(observation["target"], json!(shared_status), "{report}");
-    assert_eq!(observation["grant"], json!(physical_project), "{report}");
-    assert_eq!(world.server.panes(), panes, "{report}");
     assert!(!root.join("extensions/probe").exists());
     assert!(pi_sessions.join("probe").is_file());
-    assert!(!copilot.join("session-state/probe").exists());
-    assert!(!copilot_review.exists());
-    assert_eq!(
-        std::fs::read_to_string(history).unwrap(),
-        format!("{event}\n")
-    );
 }
 
 #[test]
@@ -23804,22 +23669,6 @@ fn confined_pi_projects_only_the_selected_account_and_keeps_its_transcript() {
     world.plant_private_inputs(&home);
     let seat = host.join("pi-root");
     pi_root_ready(&seat);
-    let review = host.join("claude-review");
-    plant_credential(&review);
-    let review_transcript = review.join("projects/other/fixture.jsonl");
-    std::fs::create_dir_all(review_transcript.parent().unwrap()).unwrap();
-    std::fs::write(&review_transcript, "planted transcript").unwrap();
-    world.runner.env.extend([
-        (
-            "AGENT_RUNTIME_ACCOUNT_DIRS".into(),
-            review.display().to_string(),
-        ),
-        ("SECOND_OPINION_MODELS".into(), "claude".into()),
-    ]);
-    world.probe_env(
-        "PROBE_REVIEW_TRANSCRIPT",
-        review_transcript.to_str().unwrap(),
-    );
     let auth = json!({
         "openai-codex": {"type":"oauth","access":"fixture-codex","refresh":"discard-codex","expires":0},
         "github-copilot": {"type":"oauth","access":"fixture-copilot","refresh":"discard-copilot","expires":0},
@@ -23907,7 +23756,6 @@ if [ -f "$projected/access" ] && grep -qx 'fixture-codex' "$projected/access"; t
 if [ -f "$projected/provider.json" ] && grep -q 'fixture-model' "$projected/provider.json"; then echo model=present; fi
 if ! (: >> "$root/auth.json") 2>/dev/null; then echo sign-in=read-only; fi
 if ! (: >> "$projected/access") 2>/dev/null; then echo projection=read-only; fi
-if [ ! -e "$PROBE_REVIEW_TRANSCRIPT" ]; then echo review-transcript=hidden; fi
 "#);
     let request = |item: &str, model: &str| {
         let mut request = launch_request(item, &worktree);
@@ -23963,7 +23811,6 @@ if [ ! -e "$PROBE_REVIEW_TRANSCRIPT" ]; then echo review-transcript=hidden; fi
         "model=present",
         "sign-in=read-only",
         "projection=read-only",
-        "review-transcript=hidden",
     ] {
         assert!(probe.contains(fact), "missing {fact}: {probe}");
     }
@@ -24073,9 +23920,11 @@ done
     );
 }
 
+/// A writable grant that holds a Copilot worker's own session store, or the
+/// folder its store links to, refuses the launch before a window opens.
 #[test]
 #[cfg(target_os = "linux")]
-fn confined_launch_refuses_writable_grants_overlapping_a_copilot_review_store() {
+fn a_confined_copilot_launch_refuses_writable_grants_overlapping_its_own_store() {
     let mut world = Confined::new();
     let (_outside, outside) = outside_tmp();
     let checkout = world.runner.state_dir().canonicalize().unwrap();
@@ -24084,60 +23933,47 @@ fn confined_launch_refuses_writable_grants_overlapping_a_copilot_review_store() 
     let nested = checkout.join("copilot");
     let linked = outside.join("linked-copilot");
     let target = checkout.join("linked-session-store");
-    let mounted = outside.join("mounted-copilot");
-    let claude = mounted.join("session-state/claude");
-    let claude_projects = outside.join("claude-projects");
-    for seat in [&configured, &nested, &linked, &mounted] {
-        std::fs::create_dir_all(seat).unwrap();
-        std::fs::write(seat.join("config.json"), "{}").unwrap();
+    for seat in [&configured, &nested, &linked] {
+        plant_copilot_hooks(&seat.join("hooks"));
+        std::fs::write(seat.join("config.json"), r#"{"copilotTokens":"planted"}"#).unwrap();
     }
     for dir in [
         configured.join("session-state"),
         nested.join("session-state"),
         target.clone(),
-        claude_projects.clone(),
     ] {
         std::fs::create_dir(&dir).unwrap();
     }
     std::os::unix::fs::symlink(&target, linked.join("session-state")).unwrap();
-    plant_credential(&claude);
-    std::os::unix::fs::symlink(&claude_projects, claude.join("projects")).unwrap();
-
-    for (item, seat, grant, resolved_store, lane_writable, account) in [
+    let copilot = outside.join("copilot-bin/copilot");
+    std::fs::create_dir(copilot.parent().unwrap()).unwrap();
+    write_starting_copilot(&copilot);
+    plant_hooks_off(
+        world.runner.tools.as_deref().unwrap(),
+        json!({"stdout": r#"{"switched_off_by": null}"#}),
+    );
+    world.runner.env.extend([
         (
-            "KEN-2149",
-            configured,
-            &ancestor,
-            None,
-            Some(&ancestor),
-            None,
+            "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+            format!("copilot={}", copilot.display()),
         ),
-        ("KEN-2150", nested, &checkout, None, None, None),
-        ("KEN-2151", linked, &checkout, Some(&target), None, None),
-        ("KEN-2152", mounted, &claude, None, None, Some(&claude)),
+        ("FIXTURE_COPILOT_CAPABLE".to_owned(), "1".to_owned()),
+    ]);
+
+    for (item, seat, grant, resolved_store, lane_writable) in [
+        ("KEN-2149", configured, &ancestor, None, Some(&ancestor)),
+        ("KEN-2150", nested, &checkout, None, None),
+        ("KEN-2151", linked, &checkout, Some(&target), None),
     ] {
-        world.runner.env.retain(|(key, _)| {
-            !matches!(
-                key.as_str(),
-                "AGENT_RUNTIME_ACCOUNT_DIRS" | "SECOND_OPINION_MODELS" | "ORCH_LANE_WRITABLE"
-            )
-        });
-        world.runner.env.extend([
-            (
-                "AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(),
-                seat.display().to_string(),
-            ),
-            ("SECOND_OPINION_MODELS".to_owned(), "pi-copilot".to_owned()),
-            (
-                "ORCH_LANE_WRITABLE".to_owned(),
-                lane_writable.map_or(String::new(), |path| path.display().to_string()),
-            ),
-        ]);
+        let lane_writable = lane_writable.map_or(String::new(), |path| path.display().to_string());
         let mut request = launch_request(item, &checkout);
-        if let Some(account) = account {
-            request["account"] = json!(account);
-        }
-        let report = effect_report(&world.runner.op_fleet(&request));
+        request["harness"] = json!("copilot");
+        request["account"] = json!(seat);
+        let report = effect_report(
+            &world
+                .runner
+                .op_fleet_env(&request, &[("ORCH_LANE_WRITABLE", &lane_writable)]),
+        );
         assert_eq!(report["intent"]["outcome"], "failed", "{report}");
         let observation = &report["intent"]["observation"];
         let store = seat.join("session-state");
@@ -24158,8 +23994,8 @@ fn confined_launch_refuses_writable_grants_overlapping_a_copilot_review_store() 
 }
 
 /// A Copilot lane whose CLI names a token route runs confined on a view of
-/// its own seat, which is also a review seat: the line hands it the seat's
-/// token and the one-word secret option, and it fixes its session id. Its
+/// its own seat: the line hands it the seat's token and the one-word
+/// secret option, and it fixes its session id. Its
 /// settings, a copy of the seat's, and its logs are the view's own; its
 /// session's folder carries its status and hook records on the host.
 /// Another session's records and `config.json` take no write.
@@ -24277,7 +24113,6 @@ while IFS= read -r _line; do :; done
             "AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(),
             seat.display().to_string(),
         ),
-        ("SECOND_OPINION_MODELS".to_owned(), "pi-copilot".to_owned()),
     ]);
     let worktree = world.runner.state_dir();
     let mut request = launch_request("KEN-2195", worktree);
@@ -25602,16 +25437,6 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
     {
         symlink(shared.join(name), linked.join(name)).unwrap();
     }
-    let claude = outside.join("claude-review");
-    plant_credential(&claude);
-    let project = claude
-        .join("projects")
-        .join(agent_runtime::session::claude_owned_key(
-            world.runner.state_dir(),
-        ));
-    std::fs::create_dir_all(&project).unwrap();
-    symlink(&shared, project.join("memory")).unwrap();
-    let configured = claude.display().to_string();
     for (item, seat, confinement) in [
         (
             "KEN-2201",
@@ -25625,13 +25450,7 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
         let mut request = launch_request(item, world.runner.state_dir());
         request["harness"] = json!("codex");
         request["account"] = json!(seat.display().to_string());
-        let extra = [("AGENT_RUNTIME_ACCOUNT_DIRS", configured.as_str())];
-        let env = if seat == &linked {
-            extra.as_slice()
-        } else {
-            &[]
-        };
-        let report = effect_report(&world.runner.op_fleet_env(&request, env));
+        let report = effect_report(&world.runner.op_fleet(&request));
         assert_ne!(report["intent"]["outcome"], "failed", "{item}: {report}");
         assert_eq!(
             report["intent"]["observation"]["confinement"], confinement,

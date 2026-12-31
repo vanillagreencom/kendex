@@ -1891,7 +1891,11 @@ else
     SESSION_DECLARED_IN="outside this session's environment (no project settings file was found to declare it)"
   fi
 fi
-if [[ -n "$CURRENT_MODEL_CONFLICT" ]]; then
+if [[ "${AGENT_RUNTIME_CONFINED:-}" == 1 && -n "${AGENT_RUNTIME_GRANTS:-}" ]]; then
+  # A protected local worker holds no other account's sign-in, so no reviewer
+  # can start here. A cloud worker sets the first variable alone.
+  SESSION_SKIP_REASON="the review is not available in a protected worker; the overseer can run it"
+elif [[ -n "$CURRENT_MODEL_CONFLICT" ]]; then
   # A declaration that contradicts a positively detected single-model harness.
   # Source is irrelevant here: an exported value is inherited by every nested
   # session, so "the caller set it" is not evidence about THIS process, while

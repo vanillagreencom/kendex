@@ -129,7 +129,7 @@ An account seat:
 - For Codex, the whole home goes in `writable`. `Harness::home_writes` names the code entries that orch lists in `read_only` with the seat's settings file.
 - For a local confined Pi worker, see [Pi confinement](#pi-confinement) for sign-in and session requirements.
 - A Pi worker also takes the ordinary grants for the account it bills.
-- A confined worker can read its own sign-in and one configured sign-in with room per harness on its review list. A review uses that sign-in for its second opinion. If no account qualifies, the worker starts without a review account for that harness.
+- A confined local worker can read its own sign-in and no other account's. It cannot run a `second-opinion` review. The overseer can run one outside the worker.
 
 Inside the boundary:
 

@@ -921,7 +921,6 @@ fn prepare_launch(
             worktree_cli: worktree_cli.as_deref(),
             model: intent.model.as_deref(),
             setup_only,
-            review_fleet: (!setup_only).then_some(run.engine.path),
         },
     )?;
     if let Some(dir) = &pi_session_dir {
