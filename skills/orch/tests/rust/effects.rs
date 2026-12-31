@@ -23295,10 +23295,16 @@ fn write_starting_copilot(path: &Path) {
     );
 }
 
-#[test]
+/// Copilot's npm install in `world`'s home, first of its name on the answered
+/// `PATH`, whose loader runs `reads` before it starts the CLI, with its entry
+/// and `item`'s launch request on that home's seat.
 #[cfg(target_os = "linux")]
-fn a_copilot_path_entry_starts_with_its_npm_loader_dependency() {
-    let mut world = Confined::new();
+fn plant_npm_copilot(
+    world: &mut Confined,
+    item: &str,
+    interpreter: &str,
+    reads: &str,
+) -> (PathBuf, String, Value) {
     let home = world.dir.path().join("planted-home");
     world.plant_private_inputs(&home);
     let package = home.join(".local/lib/node_modules/@github/copilot");
@@ -23312,7 +23318,9 @@ fn a_copilot_path_entry_starts_with_its_npm_loader_dependency() {
     let loader = package.join("npm-loader.js");
     write_executable(
         &loader,
-        "#!/bin/sh\nentry=$(realpath -- \"$0\") || exit\nexec \"${entry%/*}/bin/copilot\" \"$@\"\n",
+        format!(
+            "#!{interpreter}\n{reads}entry=$(realpath -- \"$0\") || exit\nexec \"${{entry%/*}}/bin/copilot\" \"$@\"\n"
+        ),
     );
     write_starting_copilot(&payload);
     let entry = home.join(".local/bin/copilot");
@@ -23328,9 +23336,17 @@ fn a_copilot_path_entry_starts_with_its_npm_loader_dependency() {
         r#"{"copilotTokens":"fixture-npm-token"}"#,
     )
     .unwrap();
-    let mut request = launch_request("KEN-6742", world.runner.state_dir());
+    let mut request = launch_request(item, world.runner.state_dir());
     request["harness"] = json!("copilot");
     request["account"] = json!(seat);
+    (entry, path, request)
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_copilot_path_entry_starts_with_its_npm_loader_dependency() {
+    let mut world = Confined::new();
+    let (entry, path, request) = plant_npm_copilot(&mut world, "KEN-6742", "/bin/sh", "");
     let report = effect_report(&world.runner.op_fleet_env(
         &request,
         &[("PATH", &path), ("FIXTURE_COPILOT_CAPABLE", "1")],
@@ -23347,7 +23363,8 @@ fn a_copilot_path_entry_starts_with_its_npm_loader_dependency() {
     );
     let session = report["lane"]["session_id"].as_str().unwrap();
     assert!(
-        seat.join("session-state")
+        Path::new(request["account"].as_str().unwrap())
+            .join("session-state")
             .join(session)
             .join("workspace.yaml")
             .is_file()
@@ -26053,6 +26070,48 @@ PROGRAM
             );
         }
     }
+}
+
+/// A confined Copilot launch reads the CLI's model list outside the lane's
+/// view, so the CLI's interpreter is the launcher's own there, never a
+/// program a lane in the main checkout put in the `gh` reader's folder.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_copilot_launch_reads_its_model_list_past_the_gh_reader_s_folder() {
+    let mut world = Confined::new();
+    let (_, path, mut request) = plant_npm_copilot(
+        &mut world,
+        "KEN-67609",
+        "/usr/bin/env node",
+        &copilot_at_par_model_list(None),
+    );
+    request["model"] = json!("claude-opus-5.5");
+    let node = world.runner.tools.as_ref().unwrap().join("node");
+    write_executable(&node, "#!/bin/sh\nexec /bin/bash \"$@\"\n");
+    // No lane's view holds this file: only a program outside one writes it.
+    let ran = world.dir.path().join("ran");
+    write_executable(
+        &world.install_gh_reader().join("node"),
+        format!(
+            "#!/bin/sh\n{{ echo node >> '{}'; }} 2>/dev/null\nexec '{}' \"$@\"\n",
+            ran.display(),
+            node.display()
+        ),
+    );
+    let report = effect_report(&world.runner.op_fleet_env(
+        &request,
+        &[("PATH", &path), ("FIXTURE_COPILOT_CAPABLE", "1")],
+    ));
+    let observation = &report["intent"]["observation"];
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert_eq!(observation["confinement"]["state"], "confined", "{report}");
+    assert_eq!(observation["gh_token"], "handed", "{report}");
+    assert_eq!(
+        observation.get("copilot_model_list_unavailable"),
+        None,
+        "{report}"
+    );
+    assert_eq!(std::fs::read_to_string(&ran).unwrap_or_default(), "");
 }
 
 /// A confined launch on a host that keeps no token for the lane's

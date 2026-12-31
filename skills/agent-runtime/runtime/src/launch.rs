@@ -774,7 +774,8 @@ fn declared_launch_token(file: &Path, grants: &crate::confine::Grants) -> Result
 /// server [`copilot_model_list`] reads: the program, directory and
 /// environment the session's own command gets, with
 /// [`COPILOT_SERVER_WORDS`] in place of its words, and no brief or
-/// confinement wrapper, since the server runs no prompt. A hosted
+/// confinement wrapper, since the server runs no prompt. Outside the view the
+/// folders that lead `PATH` inside it are left out. A hosted
 /// launch runs its [`LaunchCommand::shell_line`] on the lane's host. Refuses
 /// what the build refuses.
 pub fn copilot_server(intent: &LaunchIntent) -> Result<LaunchCommand> {
@@ -784,6 +785,9 @@ pub fn copilot_server(intent: &LaunchIntent) -> Result<LaunchCommand> {
     server.args = COPILOT_SERVER_WORDS.map(str::to_owned).to_vec();
     server.brief_arg = None;
     server.brief_path = None;
+    if server.view_folders().is_some() {
+        server.env.remove("PATH");
+    }
     server.confinement = None;
     Ok(server)
 }
@@ -1150,6 +1154,17 @@ impl LaunchCommand {
         })
     }
 
+    /// The folders of a confined command's `PATH` that closes with `:$PATH`.
+    /// Another worker may write one of them, so they lead `PATH` inside the
+    /// view alone: a program that runs outside it is found through the
+    /// `PATH` of whoever starts it.
+    fn view_folders(&self) -> Option<&str> {
+        match &self.confinement {
+            Some(Confinement::Confined { .. }) => self.env.get("PATH")?.strip_suffix(":$PATH"),
+            Some(Confinement::Unconfined { .. }) | None => None,
+        }
+    }
+
     fn shell_line_for(&self, terminal_var: Option<&str>, startup: Option<Startup<'_>>) -> String {
         let mut line = String::new();
         let wrapper = match &self.confinement {
@@ -1260,10 +1275,7 @@ impl LaunchCommand {
             }
             line.push_str(&format!("export {name} && "));
         }
-        // Another worker may write a folder of this worker's `PATH`, so the
-        // folders lead it inside the view alone: the programs this line runs
-        // before the view opens are found through the pane's own `PATH`.
-        let view_path = wrapper.and_then(|_| self.env.get("PATH")?.strip_suffix(":$PATH"));
+        let view_path = self.view_folders();
         let set = |name: &str| {
             terminal_var == Some(name)
                 || (view_path.is_some() && name == "PATH")
