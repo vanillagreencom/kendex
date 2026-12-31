@@ -1845,13 +1845,16 @@ def dial():
 seen = {"cwd": os.getcwd(), "env": dict(os.environ),
         "read": {path: attempt(lambda: Path(path).stat()) for path in plan["read"]},
         "text": {path: Path(path).read_text() for path in plan["text"]},
-        "write": {path: attempt(lambda: Path(path, "planted").write_text("planted")) for path in plan["write"]},
+        "write": {path: attempt(lambda: open(Path(path, "planted") if Path(path).is_dir() else path, "a").write("planted"))
+                  for path in plan["write"]},
+        "move": {path: attempt(lambda: Path(path).rename(path + ".moved")) for path in plan["move"]},
         "scratch": attempt(lambda: Path(os.environ["JARVIS_TASK_SCRATCH"], "planted").write_text("planted")),
         "terminal": attempt(dial)}
 if plan["commit"]:
-    committed = subprocess.run(["git", "-C", plan["commit"], "commit", "-qm", "From inside", "--allow-empty"],
-                               capture_output=True, text=True)
-    seen["commit"] = [committed.returncode, committed.stderr]
+    seen["commit"] = []
+    for step in (["switch", "-qc", "inside"], ["commit", "-qm", "From inside", "--allow-empty"]):
+        ran = subprocess.run(["git", "-C", plan["commit"], *step], capture_output=True, text=True)
+        seen["commit"].append([ran.returncode, ran.stderr])
 if plan["complete"]:
     Path(plan["result"]).write_text("Output: from inside\n")
     command = words[-1].split("record completion with ", 1)[1].split(" --outcome ", 1)[0]
@@ -1902,7 +1905,7 @@ class ProtectedTaskContract(TaskContract):
         return super().open_controller()
 
     def protected(self, harness, *options, complete="succeeded", read=(), write=(), success=True, account=None,
-                  cwd=None, commit=None, text=()):
+                  cwd=None, commit=None, text=(), move=()):
         """HARNESS launched on what this row names, and what it found. Its
         work folder is `work`, or CWD, where "" names none."""
         cwd = self.work if cwd is None else cwd
@@ -1911,7 +1914,8 @@ class ProtectedTaskContract(TaskContract):
         plan = self.work / "plan.json"
         plan.write_text(json.dumps({
             "read": list(map(str, read)), "write": list(map(str, write)), "terminal": self.env.get("HC_SOCKET", self.terminal["server"]),
-            "text": list(map(str, text)), "complete": complete, "commit": commit and str(commit), "result": str(result), "report": str(report),
+            "text": list(map(str, text)), "complete": complete, "commit": commit and str(commit),
+            "move": list(map(str, move)), "result": str(result), "report": str(report),
             "screens": {name: IDLE.joinpath(name + "-idle.txt").read_text().rstrip("\n") for name in HARNESSES}}))
         answer = self.call("launch", "--name", "Protected " + harness, "--harness", harness,
                            "--model", "github-copilot/gpt-5" if harness == "pi" else "standard",
@@ -1989,12 +1993,28 @@ class ProtectedTaskContract(TaskContract):
         git = lambda *words: subprocess.run(["git", "-C", str(repository), *words], env=self.env, check=True,
                                             capture_output=True, text=True).stdout
         repository.mkdir()
-        for words in (("init", "-q"), ("config", "gc.auto", "0"), ("config", "maintenance.auto", "false")):
-            git(*words)
-        record, seen = self.protected("codex", "--write", repository, cwd="", commit=repository)
+        # Made without hooks, as from a template of the user's own.
+        for words in (("init", "-q", "--template="), ("config", "gc.auto", "0"), ("config", "maintenance.auto", "false"),
+                      ("commit", "-qm", "First", "--allow-empty"), ("worktree", "add", "-q", self.root / "linked")):
+            git(*map(str, words))
+        store, linked = repository / ".git", self.root / "linked"
+        held = [store / name for name in ("hooks", "config", "config.worktree")]
+        settings = held[1].read_text()
+        record, seen = self.protected("codex", "--write", repository, cwd="", commit=repository,
+                                      write=(*held, store, repository), move=(*held, store))
         self.assertEqual(record["confinement"], {"state": "confined"})
-        self.assertEqual(seen["commit"], [0, ""])
-        self.assertEqual(git("log", "--format=%an %s"), "Fixture From inside\n")
+        self.assertEqual(seen["commit"], [[0, ""], [0, ""]])
+        self.assertEqual(git("log", "--format=%an %s", "inside"), "Fixture From inside\nFixture First\n")
+        self.assertEqual(seen["write"], {**{str(path): "OSError" for path in held}, str(store): "done", str(repository): "done"})
+        self.assertEqual(seen["move"], {str(path): "OSError" for path in (*held, store)})
+        # A linked checkout's settings stand in the main repository, and a
+        # file names the place.
+        self.call("cleanup", "--id", record["id"])
+        record, seen = self.protected("codex", cwd=linked, write=(*held, linked / ".git", linked), move=(linked / ".git",))
+        self.assertEqual(record["confinement"], {"state": "confined"})
+        self.assertEqual(seen["write"], {**{str(path): "OSError" for path in (*held, linked / ".git")}, str(linked): "done"})
+        self.assertEqual(seen["move"], {str(linked / ".git"): "OSError"})
+        self.assertEqual((held[1].read_text(), held[2].read_text(), list(held[0].iterdir())), (settings, "", []))
 
     def test_no_private_setting_reaches_a_task(self):
         # The terminal server holds what the session loaded from its private

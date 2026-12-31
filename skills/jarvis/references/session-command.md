@@ -226,6 +226,7 @@ On Linux a desktop task runs protected. The harness and each program it starts s
   ```
 
 - Add a repository with `--write` to let the task commit there. A linked worktree or a submodule keeps its history in another folder, so commits in one fail.
+- `git config`, `git remote add` and `git push -u` fail inside a task, because it reads a repository's Git settings and hooks and cannot change them. A repository deeper inside a named folder does not have this protection.
 - Set `--cwd` to the narrowest folder that holds the work. With an explicit `--cwd` on `HOME`, or a result file directly in it, the task can change files there.
 - Add `--desktop` when the task uses the owner's screen. `--browser` includes it. Either one opens the Wayland and X11 displays alone, so `human-input move` and `human-input click` fail inside the task. When a page shows a robot check, the task leaves the page open, says so in its Output and ends, and the Jarvis session does the clicks.
 - The private settings file is hidden: `.env.local` and the file that `KENDEX_ENV_FILE` names read as empty in each folder the task sees. A variable that such a file sets is not in the task's environment.

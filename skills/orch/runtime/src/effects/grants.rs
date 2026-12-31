@@ -1403,6 +1403,32 @@ fn whole_home(
     Ok(())
 }
 
+/// Keep what Git reads its programs from read-only: the settings and hooks
+/// of the store `git`, or the file a linked checkout has in its place.
+fn hold_git(
+    git: &Path,
+    read_only: &mut Vec<PathBuf>,
+    missing: &mut Vec<(PathBuf, &'static str)>,
+) -> Result<()> {
+    if launch_input(git)?.is_some_and(|meta| meta.is_file()) {
+        read_only.push(git.to_path_buf());
+        return Ok(());
+    }
+    for name in ["hooks", "config"] {
+        if std::fs::symlink_metadata(git.join(name)).is_ok() {
+            read_only.push(git.join(name));
+        }
+    }
+    // Git reads this one under `extensions.worktreeConfig`, which the
+    // worktree package sets. An absent one is written empty, so it binds.
+    let worktree_config = git.join("config.worktree");
+    if std::fs::symlink_metadata(&worktree_config).is_err() {
+        missing.push((worktree_config.clone(), ""));
+    }
+    read_only.push(worktree_config);
+    Ok(())
+}
+
 /// Where a session folder binds: a link binds the folder it leads to at
 /// that folder's own path, since bwrap mounts on no link. One absent is
 /// made before the window. A link whose target does not stand refuses
@@ -2481,21 +2507,7 @@ pub(super) fn of(
         if !lane.read_only && !common.starts_with(&root) {
             writable.push(common.clone());
         }
-        for name in ["hooks", "config"] {
-            if std::fs::symlink_metadata(common.join(name)).is_ok() {
-                read_only.push(common.join(name));
-            }
-        }
-        // The main checkout's per-worktree configuration, which git reads
-        // there under `extensions.worktreeConfig` (the worktree package
-        // sets it): a `core.fsmonitor` planted in it runs at the operator's
-        // next `git status` in that checkout. An empty one is written where
-        // none stands, so the lane cannot make one.
-        let worktree_config = common.join("config.worktree");
-        if std::fs::symlink_metadata(&worktree_config).is_err() {
-            missing.push((worktree_config.clone(), ""));
-        }
-        read_only.push(worktree_config);
+        hold_git(&common, &mut read_only, &mut missing)?;
         // The launcher alone writes these: a marker names the root another
         // lane's hook resolves.
         for name in ["lane-mail", "lane-launch"] {
@@ -3577,6 +3589,19 @@ fn task_plan(
     let mut views = SeatViews::default();
     let mut read_only = Vec::new();
     let (mut missing, mut kept) = (Vec::new(), Vec::new());
+    for folder in writable.clone() {
+        let git = folder.join(".git");
+        let Some(meta) = launch_input(&git)?.filter(|_| !git.is_symlink()) else {
+            continue;
+        };
+        hold_git(&git, &mut read_only, &mut missing)?;
+        if meta.is_dir() {
+            kept.push(git.join("hooks"));
+            read_only.push(git.join("hooks"));
+            // A mount of its own, which the kernel does not move.
+            writable.push(git);
+        }
+    }
     let mut databases = Vec::new();
     let mut claude_key = None;
     let mut copilot_token = None;
@@ -3727,7 +3752,7 @@ fn task_plan(
     let folders: Vec<_> = readable
         .iter()
         .chain(&writable)
-        .filter(|path| path.is_dir())
+        .filter(|path| path.is_dir() && !path.ends_with(".git"))
         .collect();
     let (private_settings, mut hidden) = hide_private_settings(settings, &folders, &view_root)?;
     // A login profile can export these to the terminal the task starts in.
