@@ -37,7 +37,7 @@ use crate::ops::lane::{
     COPILOT_LAUNCH, HOST_START_REFUSED, PI_SESSION_DIR, PRIVATE_SETTINGS_BINDS, TMUX_LAUNCH_ROUTE,
     TmuxLaunchRoute,
 };
-use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch};
+use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch, private};
 use crate::policy::{Stage, Stages};
 use crate::settings::{LaneOutput, Settings};
 use crate::state::{
@@ -1626,6 +1626,9 @@ fn local_launch(
         }),
         Route::Fresh { .. } | Route::Refuse { .. } => None,
     };
+    if let Err(e) = private::launch(run.engine.path, run.engine.locking, lane, cwd) {
+        return Ok(operation.settle(Word::Failed, refusal_observation(&e)));
+    }
     let context = match marker::write_checked(checkout, &r.item, r.refresh, resumed) {
         Ok(context) => context,
         Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&e))),
@@ -2119,6 +2122,13 @@ fn hosted_launch(
         lane.read_only || r.read_only == Some(true),
     ) {
         return failed(operation, &cause);
+    }
+    let root = Path::new(&created.path);
+    // A first launch's new worktree holds no mark of its own to read.
+    if (relaunch || private::recorded(lane))
+        && let Err(e) = private::launch(run.engine.path, run.engine.locking, lane, root)
+    {
+        return Ok(operation.settle(Word::Failed, refusal_observation(&e)));
     }
     let client = match caps.pane {
         PaneKind::Local => Client::Window,
@@ -2732,6 +2742,10 @@ fn cloud_launch(
     };
     if r.refresh {
         return failed(operation, "cloud-refresh-unsupported");
+    }
+    // A marked item runs only where its pushes read the mark.
+    if private::recorded(lane) {
+        return failed(operation, "cloud-session-invalid cause=private");
     }
     if Harness::parse(&r.harness) != Some(Harness::Claude) {
         return failed(operation, "cloud-session-invalid cause=harness");

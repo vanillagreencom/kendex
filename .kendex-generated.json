@@ -824,6 +824,7 @@
   ".agents/skills/orch/runtime/src/ops/mail.rs",
   ".agents/skills/orch/runtime/src/ops/mod.rs",
   ".agents/skills/orch/runtime/src/ops/occupancy.rs",
+  ".agents/skills/orch/runtime/src/ops/private.rs",
   ".agents/skills/orch/runtime/src/ops/progress.rs",
   ".agents/skills/orch/runtime/src/ops/proof.rs",
   ".agents/skills/orch/runtime/src/ops/prune.rs",

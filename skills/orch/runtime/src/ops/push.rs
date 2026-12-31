@@ -29,6 +29,7 @@ use agent_runtime::host::{self, Place};
 use agent_runtime::reading::Reading;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use super::admission::{self, ScopeRange};
 use super::proof::{self, Hop};
@@ -643,6 +644,8 @@ enum AttemptOutcome {
     NotLanded,
     Unresolved,
     Held,
+    /// A private item's stopped save, held by its file or by the base.
+    Filed,
 }
 
 impl AttemptOutcome {
@@ -652,6 +655,7 @@ impl AttemptOutcome {
             Self::NotLanded => "not-landed",
             Self::Unresolved => "unresolved",
             Self::Held => "held",
+            Self::Filed => "filed",
         }
     }
 }
@@ -677,6 +681,53 @@ struct AttemptResult {
     cause: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     overseer: Option<AttemptOverseer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<SavedFile>,
+}
+
+/// The Git bundle of a private item's stopped save. Origin never held it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct SavedFile {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub head: String,
+}
+
+impl SavedFile {
+    /// The file a `filed` attempt names, `None` where the base held its head.
+    pub(super) fn of(attempt: &Value) -> Result<Option<SavedFile>> {
+        Ok(serde_json::from_value(attempt["file"].clone())?)
+    }
+
+    /// Write the commits `base` lacks. `None` where it holds every one.
+    fn write(worktree: &Path, id: &str, head: &str, base: &str) -> Result<Option<SavedFile>> {
+        let path = worktree.join(format!("tmp/private-{id}.bundle"));
+        let (file, base) = (path.display().to_string(), format!("^{base}"));
+        let failed = |e: String| refuse("private-save", &[("path", &file), ("cause", &e)]);
+        let run = |args: &[&str]| git(worktree, "private-save", args).map_err(failed);
+        if run(&["rev-list", "--count", "HEAD", &base])? == "0" {
+            return Ok(None);
+        }
+        run(&["bundle", "create", "--quiet", &file, "HEAD", &base])?;
+        if !bundled(worktree, &path, head).map_err(failed)? {
+            return Err(failed("head-moved".into()));
+        }
+        let sha256 = sha256(&fs::read(&path).map_err(|e| failed(e.to_string()))?);
+        let head = head.to_owned();
+        Ok(Some(SavedFile { path, sha256, head }))
+    }
+}
+
+/// Whether the bundle at `path` holds `head`, once Git verifies it in `repo`.
+pub(super) fn bundled(repo: &Path, path: &Path, head: &str) -> std::result::Result<bool, String> {
+    let path = path.display().to_string();
+    let refs = git(repo, "bundle-verify", &["bundle", "verify", &path])?;
+    Ok(refs.lines().any(|line| line == format!("{head} HEAD")))
+}
+
+pub(super) fn sha256(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The reply: what each step did, and the exit the command answers with.
@@ -1609,6 +1660,18 @@ pub(super) fn confirm_checkpoint(
     bind(doc, item, &worktree)?;
     let round = RoundSend::Review(current_checkpoint(settings, &worktree, item, id)?);
     if round.head() == base {
+        return Ok(());
+    }
+    let filed = |attempt: &Value| {
+        attempt["state"] == "filed"
+            && matches!(RoundSend::of(attempt), Some(Ok(saved)) if saved == round)
+            && SavedFile::of(attempt).is_ok_and(|file| {
+                file.is_none_or(|file| {
+                    fs::read(&file.path).is_ok_and(|bytes| sha256(&bytes) == file.sha256)
+                })
+            })
+    };
+    if attempts(doc).any(filed) {
         return Ok(());
     }
     let send = attempts(doc)
@@ -3224,6 +3287,12 @@ fn attempt_id(value: &Value) -> Option<&str> {
         .or_else(|| (value["state"] == "attempted").then_some("legacy"))
 }
 
+pub(super) fn newest_filed(doc: &Document) -> Option<&Value> {
+    attempts(doc)
+        .filter(|attempt| attempt["state"] == "filed")
+        .max_by_key(|attempt| (attempt["at"].as_u64(), attempt_id(attempt)))
+}
+
 fn find_attempt<'a>(doc: Option<&'a Document>, id: &str) -> Option<(&'a Value, bool)> {
     let doc = doc?;
     let current = doc
@@ -3448,6 +3517,7 @@ impl AttemptResult {
             repositories: Vec::new(),
             cause: None,
             overseer: None,
+            file: None,
         }
     }
 
@@ -4854,7 +4924,7 @@ fn run_resolved(
                 reply.exit = 1;
                 Some("not-landed")
             }
-            AttemptOutcome::Unresolved | AttemptOutcome::Held => {
+            AttemptOutcome::Unresolved | AttemptOutcome::Held | AttemptOutcome::Filed => {
                 reply.exit = UNKNOWN_EXIT;
                 None
             }
@@ -5429,6 +5499,7 @@ fn run_resolved(
             required,
         )
     })();
+    let mut filed = None;
     let mut push = match shared_check.and_then(|seeded| {
         let pushed = if seeded {
             require_shared_check(cli, cwd, &item, pr_number.is_some())
@@ -5440,7 +5511,16 @@ fn run_resolved(
             fs::remove_file(&attempt_path)
                 .map_err(|e| agent_runtime::Error::io("push-attempt-remove", &attempt_path, e))?;
         }
-        pushed
+        let pushed = pushed?;
+        // A save the mark stopped goes into a file. For any other push the
+        // stop is the answer.
+        let private = |line: &str| line.starts_with("worktree-push-private: ");
+        if (preserve || checkpoint.is_some()) && pushed.stderr.lines().any(private) {
+            let base = publication_base(&settings.roots.project, &worktree)
+                .map_err(|cause| refuse("private-save", &[("cause", &cause)]))?;
+            filed = Some(SavedFile::write(&worktree, &name, &current, &base)?);
+        }
+        Ok(pushed)
     }) {
         Ok(push) => push,
         Err(e) => {
@@ -5503,6 +5583,20 @@ fn run_resolved(
             PushStatus::Failed => answer.outcome = AttemptOutcome::NotLanded,
             PushStatus::Unknown => answer.hold("retry-required", path, common),
         }
+        // A preserved head must outlive the checkout, which its file does not.
+        let owed = preserve && matches!(filed, Some(Some(_)));
+        if let Some(file) = filed.clone() {
+            attempt["state"] = json!("filed");
+            attempt["head"] = json!(current);
+            attempt["file"] = json!(file);
+            answer.outcome = AttemptOutcome::Filed;
+            answer.commit = Some(current.clone());
+            answer.file = file;
+            reply.head = (preserve && !owed).then(|| current.clone());
+        }
+        if owed {
+            answer.hold("overseer-copy-required", path, common);
+        }
         // Keep the durable sidecar until the push's hop has moved its landing
         // to the exact head the attempt can clear.
         if checkpoint.is_none() {
@@ -5539,6 +5633,7 @@ fn run_resolved(
         }
         reply.exit = match push.status {
             PushStatus::Confirmed => 0,
+            PushStatus::Failed if filed.is_some() && !owed => 0,
             PushStatus::Failed => push.exit.unwrap_or(1),
             PushStatus::Unknown => UNKNOWN_EXIT,
         };

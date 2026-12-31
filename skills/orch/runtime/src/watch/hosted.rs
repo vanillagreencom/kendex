@@ -823,6 +823,11 @@ fn fetch_bounded(
     }
 }
 
+/// [`fetch`] without its lossy text, for a file whose bytes are checked.
+pub(crate) fn fetch_file(host: &str, item: &str, path: &str) -> Answer<Vec<u8>> {
+    fetch_bytes(Path::new(""), host, item, path, false, || Some(READ_BOUND))
+}
+
 fn fetch_bytes(
     _scripts: &Path,
     host: &str,

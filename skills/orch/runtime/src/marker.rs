@@ -61,6 +61,11 @@ pub fn read_only_path(git_dir: &Path) -> PathBuf {
     git_dir.join("lane-read-only")
 }
 
+/// The private mark, which `worktree push` reads as [`read_only_record`] does.
+pub(crate) fn private_path(git_dir: &Path) -> PathBuf {
+    git_dir.join("lane-private")
+}
+
 #[derive(PartialEq, Eq)]
 pub(crate) enum ReadOnlyRecord {
     Clear,
@@ -577,7 +582,7 @@ fn context_kept(
     clippy::disallowed_methods,
     reason = "the launch record's atomic write, beside the record it replaces"
 )]
-fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
     let failed = |e: std::io::Error| {
         refused(
             "marker-write-failed",

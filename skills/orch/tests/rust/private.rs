@@ -1,0 +1,742 @@
+//! A private item through the built binary: its mark, set and cleared, the
+//! pushes the mark stops, the file each stopped save writes, and the copy
+//! the overseer keeps. Each push row runs the real `worktree push` against a
+//! bare origin whose hook records every push it takes.
+
+// Inputs: skills/worktree/scripts/,
+// .agents/skills/worktree/scripts/
+#![allow(
+    clippy::disallowed_methods,
+    reason = "the process rows build fixture repositories and run the binary and its programs"
+)]
+
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+use serde_json::{Value, json};
+use support::{Runner, Server, isolated, program, stderr, tool_path, write_executable};
+
+const ITEM: &str = "KEN-1";
+
+fn skills() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = program("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+    String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
+}
+
+fn commit(dir: &Path, text: &str) -> String {
+    fs::write(dir.join("work"), text).unwrap();
+    git(dir, &["add", "work"]);
+    git(dir, &["commit", "-qm", text]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+fn link(at: &Path, name: &str) {
+    let install = at.join(".agents/skills");
+    fs::create_dir_all(&install).unwrap();
+    std::os::unix::fs::symlink(skills().join(name), install.join(name)).unwrap();
+}
+
+/// A provider whose host is this disk: `cat` and `put` read and write the
+/// path they name, relative ones under `HOME-DIR`, and `create` answers the
+/// worktree. Every call is logged.
+fn disk_provider(at: &Path, home: &Path, worktree: &Path) {
+    write_executable(
+        at,
+        format!(
+            r#"#!/bin/bash
+printf '%s\n' "$*" >> '{log}'
+path="${{4:-}}"
+case "$path" in /*) ;; *) path='{home}'/"$path" ;; esac
+case "$1" in
+  capabilities) printf 'kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tpane=local\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\n' ;;
+  ownership) exit 2 ;;
+  create) printf 'ssh-target=lane.example\tpath={wt}\tremote-prefix=exec bash -c\n' ;;
+  cat) [ "$4" != --session-rows ] || exit 2; [ -f "$path" ] || exit 2; exec cat "$path" ;;
+  put) exec cat > "$path" ;;
+  touch) ;;
+  *) exit 64 ;;
+esac
+"#,
+            log = at.with_extension("log").display(),
+            home = home.display(),
+            wt = worktree.display(),
+        ),
+    );
+}
+
+struct World {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    main: PathBuf,
+    wt: PathBuf,
+    /// The overseer's state directory, which a local worker shares.
+    state: PathBuf,
+    /// The worker's: the overseer's, or its own on a host.
+    worker_state: PathBuf,
+}
+
+impl World {
+    /// `settings` are lines of the checkouts' settings file. `hosted` puts
+    /// the worker behind [`disk_provider`].
+    fn new(settings: &str, hosted: bool) -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        write_executable(
+            &bin.join("gh"),
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1 $2\" = 'pr list' ]; then exit 0; fi\nexit 4\n",
+                root.join("gh.log").display()
+            ),
+        );
+        let (origin, main) = (root.join("origin.git"), root.join("main"));
+        fs::create_dir_all(&main).unwrap();
+        git(&root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        git(&main, &["init", "-q", "-b", "main"]);
+        for (key, value) in [
+            ("gc.auto", "0"),
+            ("maintenance.auto", "false"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&main, &["config", key, value]);
+        }
+        fs::write(
+            main.join("kendex.settings.toml"),
+            format!("[env]\nWORKTREE_DEFAULT_BRANCH = \"main\"\nWORKTREE_BASE_DIR = \"../trees\"\n{settings}"),
+        )
+        .unwrap();
+        fs::write(main.join(".gitignore"), "tmp/\n.agents\n").unwrap();
+        fs::write(main.join(".kendex-generated.json"), "[]\n").unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-qm", "base"]);
+        git(
+            &main,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&main, &["push", "-qu", "origin", "main"]);
+        // From here on, origin records what it is sent.
+        write_executable(
+            &origin.join("hooks/pre-receive"),
+            format!("#!/bin/sh\ncat >> '{}'\n", root.join("pushes").display()),
+        );
+        let out = program(skills().join("worktree/scripts/worktree"))
+            .args(["create", ITEM])
+            .env("PATH", tool_path(&[&bin]))
+            .current_dir(&main)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "worktree create: {}", stderr(&out));
+        let wt = PathBuf::from(
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .lines()
+                .last()
+                .unwrap(),
+        );
+        for name in ["github", "worktree", "orch", "agent-runtime"] {
+            link(&main, name);
+            link(&wt, name);
+        }
+        fs::create_dir_all(wt.join("tmp")).unwrap();
+        commit(&wt, "feature");
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let worker_state = if hosted {
+            wt.join("tmp")
+        } else {
+            state.clone()
+        };
+        let world = World {
+            _dir: dir,
+            root,
+            main,
+            wt,
+            state,
+            worker_state,
+        };
+        let init = world.overseer(&["state", "init", "--fleet"]);
+        assert!(init.status.success(), "{}", stderr(&init));
+        let mut lane = json!({"item": ITEM, "harness": "claude", "status": "running",
+            "session_since": "2026-01-29T15:20:00Z", "mail_root": world.wt, "launch": null});
+        if hosted {
+            let provider = world.root.join("provider");
+            disk_provider(&provider, &world.root, &world.wt);
+            lane["host"] = json!(provider);
+            lane["kind"] = json!("ssh");
+            lane["mail_root_confirmed"] = json!(true);
+        }
+        world.write_lane(lane);
+        let doc = json!({"issue_id": ITEM, "worktree": world.wt, "branch": "ken-1"});
+        fs::write(
+            support::item_record(&world.worker_state, ITEM),
+            doc.to_string(),
+        )
+        .unwrap();
+        world
+    }
+
+    fn fleet_path(&self) -> PathBuf {
+        self.state.join("workflow-state-oversee.json")
+    }
+
+    fn write_lane(&self, lane: Value) {
+        let mut fleet: Value =
+            serde_json::from_str(&fs::read_to_string(self.fleet_path()).unwrap()).unwrap();
+        fleet["lanes"] = json!([lane]);
+        fs::write(self.fleet_path(), fleet.to_string()).unwrap();
+    }
+
+    fn lane(&self) -> Value {
+        let fleet: Value =
+            serde_json::from_str(&fs::read_to_string(self.fleet_path()).unwrap()).unwrap();
+        fleet["lanes"][0].clone()
+    }
+
+    fn command(&self, cwd: &Path, state: &Path, args: &[&str]) -> std::process::Command {
+        let mut command = isolated();
+        command
+            .args(["--state-dir", state.to_str().unwrap()])
+            .args(args)
+            .env("PATH", tool_path(&[&self.root.join("bin")]))
+            .env("LANE_MAIL_CLI", support::lane_mail())
+            .envs(self.declared())
+            .current_dir(cwd);
+        command
+    }
+
+    /// The settings file's own pairs: the binary runs without private files.
+    fn declared(&self) -> Vec<(String, String)> {
+        fs::read_to_string(self.main.join("kendex.settings.toml"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split_once(" = "))
+            .map(|(key, value)| (key.to_owned(), value.trim_matches('"').to_owned()))
+            .collect()
+    }
+
+    fn overseer(&self, args: &[&str]) -> Output {
+        self.command(&self.main, &self.state, args)
+            .output()
+            .unwrap()
+    }
+
+    fn worker(&self, args: &[&str]) -> Output {
+        self.command(&self.wt, &self.worker_state, args)
+            .env("KENDEX_LANE_ORIGIN", &self.wt)
+            .output()
+            .unwrap()
+    }
+
+    fn op(&self, request: Value) -> Output {
+        self.worker(&["op", "--item", ITEM, "--request-json", &request.to_string()])
+    }
+
+    fn push(&self, mut request: Value) -> Output {
+        request["op"] = json!("record-push");
+        request["worktree"] = json!(self.wt);
+        self.op(request)
+    }
+
+    fn save(&self, id: &str, head: &str) -> Output {
+        self.push(json!({"mode": "checkpoint", "round": {"id": id, "head": head}}))
+    }
+
+    fn preserve(&self) -> Output {
+        self.push(json!({"mode": "branch", "preserve": true}))
+    }
+
+    fn round(&self, checkpoint_base: Option<&str>) -> String {
+        let begun = self.op(json!({"op": "begin-round", "kind": "dev",
+            "checkpoint_base": checkpoint_base}));
+        let report = result(&begun);
+        report["report"]["round_id"].as_str().unwrap().to_owned()
+    }
+
+    /// The dev return that opens the round's review checkpoint.
+    fn returned(&self, id: &str, head: &str) {
+        let receipt = json!({
+            "schema_version": 1, "kind": "fix", "issue": ITEM, "round_id": id,
+            "commit": head, "branch": "ken-1", "validate": "pass", "validate_mode": "full",
+            "validate_time": {"started_at": "2026-01-01T00:00:00Z",
+                "ended_at": "2026-01-01T00:00:02Z", "seconds": 2},
+        });
+        fs::write(
+            self.wt.join(format!("tmp/dev-return-KEN-1-{id}.json")),
+            receipt.to_string(),
+        )
+        .unwrap();
+    }
+
+    fn record(&self) -> Value {
+        let path = support::item_record(&self.worker_state, ITEM);
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn mark(&self) -> PathBuf {
+        PathBuf::from(git(&self.wt, &["rev-parse", "--absolute-git-dir"])).join("lane-private")
+    }
+
+    fn plant_mark(&self) {
+        fs::write(self.mark(), "private\n").unwrap();
+    }
+
+    fn head(&self) -> String {
+        git(&self.wt, &["rev-parse", "HEAD"])
+    }
+
+    /// Every push origin took since the fixture was built.
+    fn pushes(&self) -> String {
+        fs::read_to_string(self.root.join("pushes")).unwrap_or_default()
+    }
+}
+
+fn result(out: &Output) -> Value {
+    let reply = support::reply(out);
+    assert!(reply["ok"].as_bool().unwrap(), "refused: {}", stderr(out));
+    reply["result"].clone()
+}
+
+/// The refusal's key and its cause.
+fn refusal(out: &Output) -> (String, String) {
+    let reply = support::reply(out);
+    assert_eq!(reply["ok"], false, "answered: {reply}");
+    let fields: Value = serde_json::to_value(&reply["refusal"]["fields"]).unwrap();
+    let cause = fields
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|pair| pair[0] == "cause")
+        .map(|pair| pair[1].as_str().unwrap().to_owned())
+        .or_else(|| fields["cause"].as_str().map(str::to_owned));
+    (
+        reply["refusal"]["key"].as_str().unwrap().to_owned(),
+        cause.unwrap_or_default(),
+    )
+}
+
+fn sha256(path: &Path) -> String {
+    let out = program("sha256sum").arg(path).output().unwrap();
+    String::from_utf8_lossy(&out.stdout)[..64].to_owned()
+}
+
+/// Each route ends without one push at origin, with the head unchanged and
+/// no send in the record.
+#[test]
+fn no_push_route_of_a_marked_item_reaches_origin() {
+    let delivery = "ORCH_DELIVERY = \"push-base\"\n";
+    type Route = fn(&World) -> Output;
+    let rows: [(&str, &str, Route); 6] = [
+        ("review checkpoint", "", |world| {
+            let base = git(&world.wt, &["rev-parse", "HEAD~1"]);
+            let id = world.round(Some(&base));
+            let head = world.head();
+            world.returned(&id, &head);
+            let out = world.save(&id, &head);
+            assert_eq!(world.record()["push_attempt"]["mode"], "checkpoint");
+            out
+        }),
+        ("open-round save", "", |world| {
+            let id = world.round(None);
+            let out = world.save(&id, &world.head());
+            assert_eq!(world.record()["push_attempt"]["mode"], "save");
+            out
+        }),
+        ("branch", "", |world| world.push(json!({"mode": "branch"}))),
+        ("before a retirement", "", World::preserve),
+        ("delivery to the base", delivery, |world| {
+            world.push(json!({"mode": "prepare"}))
+        }),
+        ("preservation at a close", "", |world| {
+            // The package beside the built runtime, which its script starts.
+            let pkg = world.root.join("pkg");
+            fs::create_dir_all(pkg.join("orch/scripts")).unwrap();
+            let copied = program("cp")
+                .arg("-R")
+                .arg(skills().join("worktree"))
+                .arg(&pkg)
+                .output()
+                .unwrap();
+            assert!(copied.status.success(), "{}", stderr(&copied));
+            for (at, target) in [
+                ("github", skills().join("github")),
+                ("orch/scripts/orch-runtime", support::binary()),
+            ] {
+                std::os::unix::fs::symlink(target, pkg.join(at)).unwrap();
+            }
+            program(pkg.join("worktree/scripts/worktree"))
+                .args(["preserve-branch", "--checkout"])
+                .arg(&world.wt)
+                .args(["--item", ITEM])
+                .env("PATH", tool_path(&[&world.root.join("bin")]))
+                .current_dir(&world.main)
+                .output()
+                .unwrap()
+        }),
+    ];
+    for (name, settings, route) in rows {
+        let world = World::new(settings, name == "preservation at a close");
+        world.plant_mark();
+        let head = world.head();
+        let out = route(&world);
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+        assert!(said.contains("worktree-push-private: "), "{name}: {said}");
+        assert!(!said.contains("preserved="), "{name}: {said}");
+        assert_eq!(world.pushes(), "", "{name}");
+        assert_eq!(world.head(), head, "{name}");
+        assert!(
+            world.record()["push_attempt"].get("send").is_none(),
+            "{name}"
+        );
+    }
+}
+
+/// Saves of an open round go into one file each. Once the mark is off, the
+/// round's next save publishes: nothing took a filed head for one on origin.
+#[test]
+fn a_stopped_save_is_filed_and_the_next_save_still_works() {
+    let world = World::new("", false);
+    world.plant_mark();
+    let id = world.round(None);
+    let mut files = Vec::new();
+    for text in ["first", "second"] {
+        let head = commit(&world.wt, text);
+        let out = world.save(&id, &head);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let answer = result(&out);
+        assert_eq!(answer["attempt"]["outcome"], "filed", "{answer}");
+        assert_eq!(answer["attempt"]["commit"], head);
+        let row = &world.record()["push_attempt"];
+        assert_eq!(row["state"], "filed", "{row}");
+        assert_eq!(row["file"], answer["attempt"]["file"]);
+        let file = PathBuf::from(row["file"]["path"].as_str().unwrap());
+        assert!(file.starts_with(world.wt.join("tmp")), "{row}");
+        assert_eq!(row["file"]["sha256"], sha256(&file));
+        assert_eq!(row["file"]["head"], head);
+        let refs = git(
+            &world.main,
+            &["bundle", "list-heads", file.to_str().unwrap()],
+        );
+        assert_eq!(refs, format!("{head} HEAD"));
+        files.push(file);
+    }
+    assert_ne!(files[0], files[1]);
+    assert_eq!(world.pushes(), "");
+    fs::write(world.mark(), "").unwrap();
+    let third = commit(&world.wt, "third");
+    let saved = result(&world.save(&id, &third));
+    assert_eq!(saved["attempt"]["outcome"], "confirmed", "{saved}");
+    assert!(world.pushes().contains(&third));
+}
+
+#[test]
+fn a_repair_round_closes_on_its_file_and_refuses_another_hash() {
+    let world = World::new("", false);
+    world.plant_mark();
+    let base = world.head();
+    let id = world.round(Some(&base));
+    let head = commit(&world.wt, "repair");
+    world.returned(&id, &head);
+    let filed = result(&world.save(&id, &head));
+    let file = PathBuf::from(filed["attempt"]["file"]["path"].as_str().unwrap());
+    let close = || world.op(json!({"op": "accept-result", "round_id": id, "outcome": "pass"}));
+    let bytes = fs::read(&file).unwrap();
+    fs::write(&file, [&bytes[..], b"x"].concat()).unwrap();
+    assert_eq!(refusal(&close()).0, "checkpoint-unconfirmed");
+    fs::write(&file, bytes).unwrap();
+    assert_eq!(result(&close())["report"]["outcome"], "pass");
+    assert_eq!(world.pushes(), "");
+}
+
+/// The save outside a round: a file, and an exit no close takes for a push.
+#[test]
+fn a_preserved_head_is_filed_and_the_push_still_refuses() {
+    let world = World::new("", false);
+    world.plant_mark();
+    let out = world.preserve();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let answer = result(&out);
+    assert!(answer.get("head").is_none(), "{answer}");
+    let attempt = &answer["attempt"];
+    assert_eq!(attempt["outcome"], "filed", "{answer}");
+    assert_eq!(attempt["cause"], "overseer-copy-required");
+    assert_eq!(attempt["overseer"]["item"], ITEM);
+    assert!(Path::new(attempt["file"]["path"].as_str().unwrap()).is_file());
+
+    // The base holds every commit of this head, so there is nothing to file.
+    git(&world.wt, &["reset", "-q", "--hard", "origin/main"]);
+    let held = world.preserve();
+    assert_eq!(held.status.code(), Some(0), "{}", stderr(&held));
+    let held = result(&held);
+    assert_eq!(held["head"], world.head());
+    assert!(held["attempt"].get("file").is_none(), "{held}");
+    assert_eq!(
+        result(&world.overseer(&["private", "copy", "--item", ITEM]))["held"],
+        "base"
+    );
+}
+
+#[test]
+fn the_overseer_sets_and_clears_the_mark_for_a_local_and_a_hosted_worker() {
+    for hosted in [false, true] {
+        let world = World::new("", hosted);
+        let set = result(&world.overseer(&["private", "set", "--item", ITEM]));
+        assert_eq!(set, json!({"item": ITEM, "private": true, "carried": true}));
+        assert_eq!(world.lane()["private"], true, "hosted={hosted}");
+        assert_eq!(fs::read_to_string(world.mark()).unwrap(), "private\n");
+        let stopped = world.push(json!({"mode": "branch"}));
+        assert_eq!(stopped.status.code(), Some(1), "{}", stderr(&stopped));
+        assert_eq!(world.pushes(), "");
+
+        let clear = result(&world.overseer(&["private", "clear", "--item", ITEM]));
+        assert_eq!(clear["private"], false, "{clear}");
+        assert_eq!(world.lane()["private"], false, "hosted={hosted}");
+        assert_eq!(fs::read_to_string(world.mark()).unwrap(), "");
+        let published = result(&world.push(json!({"mode": "branch"})));
+        assert_eq!(published["attempt"]["outcome"], "confirmed", "{published}");
+        assert!(world.pushes().contains(&world.head()));
+    }
+}
+
+/// A worker marks its checkout and tells its overseer once. Neither a
+/// lane's session nor a linked worktree takes the mark off or copies.
+#[test]
+fn a_worker_sets_the_mark_and_cannot_clear_it() {
+    let world = World::new("", false);
+    let set = result(&world.worker(&["private", "set", "--item", ITEM]));
+    assert_eq!(set, json!({"item": ITEM, "private": true, "carried": true}));
+    assert_eq!(fs::read_to_string(world.mark()).unwrap(), "private\n");
+    assert!(world.lane().get("private").is_none());
+    let mail = fs::read_to_string(world.wt.join("tmp/lane-mail/KEN-1/to-overseer.jsonl")).unwrap();
+    let notices: Vec<Value> = mail
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(notices.len(), 1, "{mail}");
+    assert_eq!(notices[0]["kind"], "notice");
+    for verb in ["clear", "copy"] {
+        let args = ["private", verb, "--item", ITEM];
+        let linked = world
+            .command(&world.wt, &world.state, &args)
+            .output()
+            .unwrap();
+        let session = world
+            .command(&world.main, &world.state, &args)
+            .env("KENDEX_LANE_ORIGIN", &world.wt)
+            .output()
+            .unwrap();
+        for out in [linked, session] {
+            let refused = refusal(&out);
+            assert_eq!(refused, ("private-refused".into(), "overseer-only".into()));
+        }
+    }
+    assert_eq!(fs::read_to_string(world.mark()).unwrap(), "private\n");
+}
+
+/// A checkout or a clone whose `worktree` script does not state the check
+/// takes no mark file. The record keeps the mark.
+#[test]
+fn setting_the_mark_refuses_a_push_script_without_the_check() {
+    for old in ["checkout", "clone"] {
+        let world = World::new("", false);
+        let at = if old == "clone" {
+            &world.main
+        } else {
+            &world.wt
+        };
+        let package = at.join(".agents/skills/worktree");
+        fs::remove_file(&package).unwrap();
+        fs::create_dir_all(package.join("scripts/lib")).unwrap();
+        fs::write(package.join("scripts/lib/help.sh"), "older\n").unwrap();
+        let refused = refusal(&world.overseer(&["private", "set", "--item", ITEM]));
+        assert_eq!(refused.1, "push-check-missing", "{old}");
+        assert!(!world.mark().exists(), "{old}");
+        assert_eq!(world.lane()["private"], true, "{old}");
+    }
+}
+
+/// The copy takes the newest filed head, from the record or its history.
+#[test]
+fn the_overseer_copies_the_newest_file_of_a_local_and_a_hosted_worker() {
+    for hosted in [false, true] {
+        let world = World::new("", hosted);
+        world.plant_mark();
+        let copy = || world.overseer(&["private", "copy", "--item", ITEM]);
+        assert_eq!(refusal(&copy()).1, "no-saved-file", "hosted={hosted}");
+        let id = world.round(None);
+        for text in ["older", "newest"] {
+            let head = commit(&world.wt, text);
+            assert_eq!(world.save(&id, &head).status.code(), Some(0));
+        }
+        let head = world.head();
+        result(&world.op(json!({"op": "accept-result", "round_id": id, "outcome": "fail"})));
+        world.push(json!({"mode": "branch"}));
+        assert_eq!(world.record()["push_attempt"]["state"], "failed");
+
+        let copied = result(&copy());
+        assert_eq!(copied["head"], head, "hosted={hosted}");
+        let path = PathBuf::from(copied["copy"].as_str().unwrap());
+        assert_eq!(path.parent(), Some(&*world.state.join("items/KEN-1")));
+        assert_eq!(copied["sha256"], sha256(&path));
+        fs::remove_dir_all(world.wt.join("tmp")).unwrap();
+        let refs = git(&world.main, &["bundle", "verify", path.to_str().unwrap()]);
+        assert!(refs.contains(&format!("{head} HEAD")), "{refs}");
+    }
+}
+
+/// A damaged file and a clone without the base commit give their own cause,
+/// and neither leaves a copy.
+#[test]
+fn a_copy_names_a_damaged_file_and_a_missing_base_apart() {
+    let world = World::new("", false);
+    world.plant_mark();
+    let filed = result(&world.preserve());
+    let file = PathBuf::from(filed["attempt"]["file"]["path"].as_str().unwrap());
+    let kept = world
+        .state
+        .join(format!("items/KEN-1/private-{}.bundle", world.head()));
+    let args = ["private", "copy", "--item", ITEM];
+
+    let bare = world.root.join("without-base");
+    fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "-q"]);
+    let out = world.command(&bare, &world.state, &args).output().unwrap();
+    assert_eq!(refusal(&out).1, "base-missing");
+    assert!(!kept.exists());
+
+    let bytes = fs::read(&file).unwrap();
+    fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
+    assert_eq!(refusal(&world.overseer(&args)).1, "hash-mismatch");
+    fs::remove_file(&file).unwrap();
+    assert_eq!(refusal(&world.overseer(&args)).1, "file-missing");
+    assert!(!kept.exists());
+}
+
+fn stopped_lane(runner: &Runner, private: bool) -> Value {
+    let mut lane = support::lane(ITEM, "stopped", runner, Value::Null);
+    lane["repo"] = json!("o/r");
+    if private {
+        lane["private"] = json!(true);
+    }
+    lane
+}
+
+/// A relaunch takes a worker's mark into the record and writes the file
+/// again for a marked record, here and on a host. It empties neither.
+#[test]
+fn a_relaunch_keeps_the_mark_of_the_file_and_of_the_record() {
+    for (hosted, marked) in [
+        (false, "file"),
+        (false, "unread file"),
+        (false, "record"),
+        (true, "file"),
+        (true, "record"),
+    ] {
+        let row = format!("hosted={hosted} marked={marked}");
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let mut runner = Runner::new(&server, "stub-confirm");
+        runner.init_fleet();
+        link(runner.state_dir(), "worktree");
+        let mut request = support::launch_request(ITEM, runner.state_dir());
+        let mut lane = stopped_lane(&runner, marked == "record");
+        let mut mark = runner.state_dir().join(".git/lane-private");
+        if hosted {
+            let (wt, clone, tools) = (root.join("host-wt"), root.join("clone"), root.join("tools"));
+            let git_dir = clone.join(".git/worktrees/lane");
+            for made in [
+                &wt,
+                &git_dir,
+                &tools,
+                &clone.join(".git/lane-mail"),
+                &clone.join(".git/lane-launch"),
+                &root.join(".claude"),
+            ] {
+                fs::create_dir_all(made).unwrap();
+            }
+            link(&wt, "worktree");
+            link(&clone, "worktree");
+            fs::write(wt.join(".git"), format!("gitdir: {}\n", git_dir.display())).unwrap();
+            let launch = json!({"identity_file": "/pid", "runtime": "/cache/bin/orch-runtime-k"});
+            let launch_file = clone.join(".git/lane-launch/ken-1.json");
+            fs::write(launch_file, launch.to_string()).unwrap();
+            let consent = "{\"skipDangerousModePermissionPrompt\": true}\n";
+            fs::write(root.join(".claude/settings.json"), consent).unwrap();
+            let provider = root.join("provider");
+            disk_provider(&provider, &root, &wt);
+            let ssh = support::fixtures().join("ssh/ssh");
+            std::os::unix::fs::symlink(ssh, tools.join("ssh")).unwrap();
+            std::os::unix::fs::symlink(support::stub("stub-confirm"), tools.join("claude"))
+                .unwrap();
+            runner.tools = Some(tools);
+            request["host"] = json!(provider);
+            request["repo"] = json!("o/r");
+            lane["host"] = json!(provider);
+            lane["kind"] = json!("ssh");
+            lane["mail_root"] = json!(wt);
+            lane["checkout"] = json!(runner.state_dir());
+            mark = git_dir.join("lane-private");
+        }
+        match marked {
+            "file" => fs::write(&mark, "worker\n").unwrap(),
+            "unread file" => std::os::unix::fs::symlink("gone", &mark).unwrap(),
+            _ => {}
+        }
+        let mut fleet = runner.fleet();
+        fleet["lanes"] = json!([lane]);
+        runner.write_fleet(&fleet);
+        let report = support::effect_report(&runner.op_fleet(&request));
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{row}: {report}");
+        assert_eq!(runner.fleet()["lanes"][0]["private"], true, "{row}");
+        assert_eq!(fs::read_to_string(&mark).unwrap(), "private\n", "{row}");
+    }
+}
+
+/// The launch of a marked item as a cloud session ends before it makes a
+/// worktree or a branch.
+#[test]
+fn a_marked_item_launches_no_cloud_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = Runner::new(&server, "stub-confirm");
+    runner.init_fleet();
+    let brief = dir.path().join("brief.md");
+    fs::write(&brief, "Do the thing.\n").unwrap();
+    let log = dir.path().join("worktree.log");
+    let cli = dir.path().join("worktree");
+    write_executable(
+        &cli,
+        format!("#!/bin/sh\necho \"$*\" >> '{}'\nexit 1\n", log.display()),
+    );
+    let mut fleet = runner.fleet();
+    fleet["lanes"] = json!([stopped_lane(&runner, true)]);
+    runner.write_fleet(&fleet);
+    let mut request = support::launch_request(ITEM, runner.state_dir());
+    request["host"] = json!("claude-cloud");
+    request["brief_file"] = json!(brief);
+    let out = runner.op_fleet_env(&request, &[("WORKTREE_CLI", cli.to_str().unwrap())]);
+    let report = support::effect_report(&out);
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(
+        report["intent"]["observation"]["cause"], "cloud-session-invalid cause=private",
+        "{report}"
+    );
+    assert!(!log.exists(), "the launch ran the worktree package");
+}

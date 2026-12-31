@@ -35,6 +35,7 @@ pub(crate) mod lane;
 pub mod lane_model;
 pub mod mail;
 mod occupancy;
+pub mod private;
 pub mod proof;
 pub mod prune;
 pub mod push;
