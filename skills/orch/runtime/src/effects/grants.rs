@@ -2747,15 +2747,10 @@ pub(super) fn of(
     let mut claude_key = None;
     let mut implicit_claude_home = None;
     if answer == Answer::Confined && seat_views {
-        let repository = if checkout.common != checkout.git_dir {
-            checkout.common.parent().unwrap_or(&root)
-        } else {
-            &root
-        };
         let native_slug = claude_owned_key(mail_root);
         let project = ClaudeProject {
             cwd: mail_root,
-            repository,
+            repository: main_checkout(checkout),
             key: &native_slug,
         };
         for (seat, kind) in &seats {
@@ -3007,7 +3002,7 @@ pub(super) fn of(
         Answer::Unconfined { .. } => None,
     };
     let gh_reader = match &gh_token {
-        Some(_) => lane_gh_folder(checkout.common.parent().unwrap_or(&root))?,
+        Some(_) => lane_gh_folder(main_checkout(checkout))?,
         None => None,
     };
     let copilot_token = match (answer, &own_copilot) {
@@ -3167,6 +3162,17 @@ pub(super) fn of(
         user_settings,
         gh_reader,
     })
+}
+
+/// The main checkout of the lane's `checkout`. A submodule or a separate Git
+/// directory keeps the common folder outside the checkout, so its parent is
+/// the main checkout for a linked worktree alone.
+fn main_checkout(checkout: &crate::marker::Checkout) -> &Path {
+    if checkout.common != checkout.git_dir {
+        checkout.common.parent().unwrap_or(&checkout.root)
+    } else {
+        &checkout.root
+    }
 }
 
 /// The folder of the `gh` reader the main checkout `main` installs; `None`

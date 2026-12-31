@@ -20054,10 +20054,10 @@ impl Confined {
         assert!(out.status.success(), "{}", stderr(&out));
     }
 
-    /// Install the github package's scripts whole in the main checkout, in
+    /// Install the github package's scripts whole in the checkout `main`, in
     /// place of its link, and answer the folder of their `gh` reader.
-    fn install_gh_reader(&self) -> PathBuf {
-        let main = self.runner.state_dir().canonicalize().unwrap();
+    fn install_gh_reader(main: &Path) -> PathBuf {
+        let main = main.canonicalize().unwrap();
         let package = main.join(".agents/skills/github");
         std::fs::remove_file(&package).unwrap();
         std::fs::create_dir(&package).unwrap();
@@ -25001,12 +25001,13 @@ fn launch_native_checkout(
     let admin = PathBuf::from(git(checkout, &["rev-parse", "--absolute-git-dir"]));
     let pointer = common.join("commondir");
     let linked = common != admin;
+    let reader = (!linked).then(|| Confined::install_gh_reader(checkout));
     let old_head = git(checkout, &["rev-parse", "HEAD"]);
     let scratch = checkout.join("tmp");
     std::fs::create_dir_all(&scratch).unwrap();
     let script = scratch.join("check-native-git.sh");
     let mut probe = String::from(
-        "#!/bin/bash\nset -euo pipefail\ntest \"$AGENT_RUNTIME_CONFINED\" = 1\ngit worktree list --porcelain\n",
+        "#!/bin/bash\nset -euo pipefail\ntest \"$AGENT_RUNTIME_CONFINED\" = 1\ngit worktree list --porcelain\necho \"first=$(type -P gh)\"\n",
     );
     let sibling_config = linked.then(|| {
         let sibling = world.dir.path().join("native-sibling");
@@ -25056,6 +25057,10 @@ fn launch_native_checkout(
         assert_eq!(std::fs::read_to_string(&pointer).unwrap(), ".\n");
     } else {
         assert!(!pointer.exists());
+    }
+    if let Some(reader) = reader {
+        let first = format!("first={}", reader.join("gh").display());
+        assert!(probe.lines().any(|line| line == first), "{first}: {probe}");
     }
 
     use std::os::unix::fs::MetadataExt;
@@ -25942,7 +25947,7 @@ fn a_confined_lane_s_plain_gh_sends_the_token_that_replaced_its_start_token() {
             "{GH_REPO_VIEW}[ \"$1\" != api ] || {{ echo \"sent=$GH_TOKEN\"; exit 0; }}\n"
         )),
     );
-    let reader = world.install_gh_reader();
+    let reader = Confined::install_gh_reader(world.runner.state_dir());
     let fleet = world.dir.path().join("rt/fleet-worker").join(FIXTURE_REPO);
     world.probe_env(
         "PROBE_RUN",
@@ -26010,7 +26015,7 @@ fn a_confined_lane_s_plain_gh_sends_the_token_that_replaced_its_start_token() {
 #[cfg(target_os = "linux")]
 fn a_program_a_main_checkout_lane_plants_beside_the_gh_reader_starts_no_later_lane() {
     let world = Confined::new();
-    let reader = world.install_gh_reader();
+    let reader = Confined::install_gh_reader(world.runner.state_dir());
     let main = world.runner.state_dir().canonicalize().unwrap();
     // No lane's view holds this folder: only a program outside one writes it.
     let ran = world.dir.path().join("ran");
@@ -26091,7 +26096,7 @@ fn a_confined_copilot_launch_reads_its_model_list_past_the_gh_reader_s_folder() 
     // No lane's view holds this file: only a program outside one writes it.
     let ran = world.dir.path().join("ran");
     write_executable(
-        &world.install_gh_reader().join("node"),
+        &Confined::install_gh_reader(world.runner.state_dir()).join("node"),
         format!(
             "#!/bin/sh\n{{ echo node >> '{}'; }} 2>/dev/null\nexec '{}' \"$@\"\n",
             ran.display(),
