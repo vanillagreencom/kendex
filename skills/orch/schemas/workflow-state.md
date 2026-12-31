@@ -202,7 +202,7 @@ A `stages[]` entry is `{kind, round_id, start, end}` in epoch seconds, with `out
 - `validate stop --item [ISSUE_ID] --run-dir [RUN_DIR]` writes `stop: {at}` before it ends the job.
 - `accept-result {round_id, outcome, run_dir?, end?, authorization?, summary_file?, attachments?}` closes the round's own entry, or with `run_dir` the run's `validate` entry.
 - `accept-result`'s `outcome` is required: `pass`, `fail`, `no-verdict`, `lost`, `stopped`, `no-change`, `handed-over` or `pass-excused`.
-- On a stage with `checkpoint_base`, a successful close at a different HEAD requires a confirmed `record-push` checkpoint for that HEAD at the round's recovery ref on `origin`. Acceptance reads the ref live. A successful close at the baseline needs no push.
+- On a stage with `checkpoint_base`, a successful close at a different HEAD requires a confirmed `record-push` checkpoint for that HEAD at the round's recovery ref on `origin`, or a private item's `filed` one. Acceptance reads the ref live, or the file's hash. A successful close at the baseline needs no push.
 - `accept-result`'s `end: {from_artifact: PATH}` takes the file's modification time, bounded to `[start, now]`; without it, the entry ends now.
 - A repeat `accept-result` reports the recorded close and can update the tracker comment when the request names a summary file.
 - A superseded entry cannot be accepted.
@@ -482,8 +482,11 @@ The members' rules, in the table's order:
 - `private`: absent or `false`, the lane record does not mark the item. Any other value marks it.
 - `private`: the file `lane-private` in the checkout's git directory carries the mark to `worktree push`, which stops every push of a marked checkout. The item is marked where the record or the file says so.
 - `private`: `orch-runtime private set --item ITEM` writes the record and the file from the overseer's checkout. In a worker it writes the file and sends the overseer one notice. `orch-runtime private clear --item ITEM` empties the file, then sets the record to `false`. It refuses in a worker.
-- `private`: a launch brings the file's mark into the record and writes the file again for a marked record. It never clears either. On a host it reads the file at a relaunch, and a read the provider does not answer leaves the record unchanged.
+- `private`: a launch brings the file's mark into the record and writes the file again for a marked record. It never clears either. On a host it reads the file at a relaunch, and a read the provider does not answer leaves the record unchanged and the launch goes on. Its observation then carries `private_unread: ITEM`.
 - `private`: `orch-runtime private copy --item ITEM` copies the newest `filed` attempt's file to `items/ITEM/private-HEAD.bundle` in the overseer's state directory, after it checks the hash, the base and the head.
+- `private`: a park judges a head that `origin` does not hold by the item's mark, and an unread file counts as marked. A marked head parks where that copy of exactly this head stands or the base holds it. Else it refuses `park-refused reason=unpushed head=SHA copy=missing`, or `copy=old` where only another head has a copy.
+- `private`: a full close of a marked local lane makes the same test before it stops or removes anything. It refuses `private-refused cause=copy-missing` or `cause=copy-old` with the head as `detail`. An unread file counts as marked. A checkout that is gone or unreadable is not tested.
+- `private`: a full close of a hosted lane whose record is marked refuses `private-refused cause=hosted-close-unsupported` before any provider call, in every status, and the sandbox stands. `detail` names the two ways out: clear the mark once the repair may be public, or keep the sandbox for a version that closes one. The close does not read the file. Where only the file is marked, the push check on the host stops the preservation.
 - `park_owed` and `sandbox: "standing"` mark a stopped lane whose park's sandbox stop has not confirmed.
 - `pending_pr`: a relaunch moves `parked`'s pull request into `pending_pr`, and its span into `pauses` as `{from, to, cause: "parked"}`.
 - `capacity_wait`: it stands from a relaunch's first capacity refusal, then closes into `pauses` with `cause: "capacity"`.

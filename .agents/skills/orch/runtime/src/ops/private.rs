@@ -17,6 +17,9 @@ use crate::state::{self, Lane};
 use crate::watch::hosted::{self, Answer};
 
 const WORKTREE_HELP: &str = ".agents/skills/worktree/scripts/lib/help.sh";
+const HOSTED_CLOSE: &str = "this version closes no private hosted item: \
+    run orch-runtime private clear once the repair may be public, \
+    or keep the sandbox for a version that closes one";
 const CAPABILITY: &str = "\nManaged attempt capability: lane-private-v1.\n";
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -66,16 +69,77 @@ pub(crate) fn recorded(lane: &Lane) -> bool {
 }
 
 /// Before a launch starts its harness: bring the file's mark into the record
-/// and the record's mark into the file. It takes neither off.
-pub(crate) fn launch(fleet: &Path, locking: Locking, lane: &Lane, root: &Path) -> Result<()> {
+/// and the record's mark into the file. It takes neither off. `true` where
+/// the provider gave no answer for the file, which leaves both as they are:
+/// the push check on the host still stops on a file it cannot read.
+pub(crate) fn launch(fleet: &Path, locking: Locking, lane: &Lane, root: &Path) -> Result<bool> {
     let files = Files(lane.mail_host(), &lane.item);
     if !recorded(lane) {
-        if !files.marked(root)? {
-            return Ok(());
+        let marked = files.marked(root)?;
+        if marked != Some(true) {
+            return Ok(marked.is_none());
         }
         self::lane(fleet, &lane.item, Some(true), locking)?;
     }
-    files.carry(root, true).map(drop)
+    files.carry(root, true).map(|_| false)
+}
+
+/// Whether the item counts as marked at a pause and a local close: by its
+/// record, else by its file, and a file that could not be read marks it.
+pub(crate) fn stands(lane: &Lane) -> bool {
+    let files = Files(lane.mail_host(), &lane.item);
+    let unmarked = |root| matches!(files.marked(Path::new(root)), Ok(Some(false)));
+    recorded(lane)
+        || lane
+            .mail_root
+            .as_deref()
+            .is_some_and(|root| !unmarked(root))
+}
+
+/// The checked copy of `head`, or the base's own hold on it. `Err` tells an
+/// old copy from none.
+pub(crate) fn held(
+    settings: &Settings,
+    item: &str,
+    head: &str,
+) -> std::result::Result<(), &'static str> {
+    let files = std::fs::read_dir(state::item_dir(&settings.state_dir, item));
+    let names = files.into_iter().flatten().flatten();
+    let copies: Vec<String> = names
+        .filter_map(|file| file.file_name().into_string().ok())
+        .filter(|name| name.starts_with("private-"))
+        .collect();
+    if copies.contains(&copy_name(head)) || push::based(&settings.roots.project, head) {
+        return Ok(());
+    }
+    Err(if copies.is_empty() { "missing" } else { "old" })
+}
+
+/// Before a full close stops or removes anything of a private item: a hosted
+/// one stays, and a local checkout goes only once its head is held.
+pub(crate) fn closable(settings: &Settings, lane: &Lane) -> Result<()> {
+    if lane.mail_host().is_some() {
+        // The file is not read here: where the record is behind it, the push
+        // check on the host stops the preservation this close asks for.
+        return if recorded(lane) {
+            Err(refuse(&lane.item, "hosted-close-unsupported", HOSTED_CLOSE))
+        } else {
+            Ok(())
+        };
+    }
+    let root = Path::new(lane.mail_root.as_deref().unwrap_or(""));
+    // A close keeps a checkout it cannot read.
+    let checkout = Files(None, &lane.item).checkout(root);
+    if !matches!(checkout, Ok(Some(_))) || !stands(lane) {
+        return Ok(());
+    }
+    let head = push::head(root)?;
+    held(settings, &lane.item, &head)
+        .map_err(|copy| refuse(&lane.item, &format!("copy-{copy}"), &head))
+}
+
+fn copy_name(head: &str) -> String {
+    format!("private-{head}.bundle")
 }
 
 fn refuse(item: &str, cause: &str, detail: &str) -> Error {
@@ -151,17 +215,18 @@ impl Files<'_> {
             .ok_or_else(|| self.failed("file-unread", &entry, "gitdir"))
     }
 
-    fn marked(&self, root: &Path) -> Result<bool> {
+    /// `None` where the provider gave no answer for the file.
+    fn marked(&self, root: &Path) -> Result<Option<bool>> {
         let Some((git_dir, _)) = self.checkout(root)? else {
-            return Ok(false);
+            return Ok(Some(false));
         };
         let path = marker::private_path(&git_dir);
         if self.0.is_none() {
-            return Ok(marker::read_only_record(&path).ok() != Some(ReadOnlyRecord::Clear));
+            let clear = marker::read_only_record(&path).ok() == Some(ReadOnlyRecord::Clear);
+            return Ok(Some(!clear));
         }
-        // A provider that gives no answer marks nothing here: the push check
-        // on the host still stops on a file it cannot read.
-        Ok(matches!(self.read(&path), Ok(Some(mark)) if !mark.is_empty()))
+        let read = self.read(&path).ok();
+        Ok(read.map(|mark| mark.is_some_and(|mark| !mark.is_empty())))
     }
 
     /// Write the mark, or empty it. `false` where no checkout stands. The
@@ -232,7 +297,7 @@ fn keep(settings: &Settings, files: &Files, saved: &SavedFile) -> Result<PathBuf
     if !holds.map_err(|cause| refused("base-missing", &cause))? {
         return Err(refused("head-mismatch", &saved.head));
     }
-    let path = dir.join(format!("private-{}.bundle", saved.head));
+    let path = dir.join(copy_name(&saved.head));
     staged.persist(&path).map_err(|e| failed(e.error))?;
     Ok(path)
 }

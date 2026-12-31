@@ -1214,6 +1214,9 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
             if sandbox.stands {
                 outcome.annotate(SANDBOX, json!(STANDING));
             }
+            if sandbox.private_unread {
+                outcome.annotate("private_unread", json!(r.item));
+            }
             if sandbox.created && !sandbox.harness_asked && outcome.failed() {
                 outcome.annotate(HARNESS_UNSTARTED, json!(true));
             }
@@ -1758,6 +1761,9 @@ struct HostSandbox {
     /// The stderr of the create that answered, which the record keeps
     /// whatever later step fails.
     notices: crate::provider::Notices,
+    /// The provider gave no answer for the checkout's private mark, so the
+    /// lane record can be behind it.
+    private_unread: bool,
     /// The provider's start answered `sandbox-started` or its create was
     /// accepted, the answers that take the sandbox up for this lane: it
     /// stands from then, whatever later step fails. A list row is no such
@@ -2125,10 +2131,11 @@ fn hosted_launch(
     }
     let root = Path::new(&created.path);
     // A first launch's new worktree holds no mark of its own to read.
-    if (relaunch || private::recorded(lane))
-        && let Err(e) = private::launch(run.engine.path, run.engine.locking, lane, root)
-    {
-        return Ok(operation.settle(Word::Failed, refusal_observation(&e)));
+    if relaunch || private::recorded(lane) {
+        match private::launch(run.engine.path, run.engine.locking, lane, root) {
+            Ok(unread) => sandbox.private_unread = unread,
+            Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&e))),
+        }
     }
     let client = match caps.pane {
         PaneKind::Local => Client::Window,

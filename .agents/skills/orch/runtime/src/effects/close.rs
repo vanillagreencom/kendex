@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::error::{Error, Result};
 use crate::ops::{
     self, CloseIdentity, CloseLane, CloseMode, CloseOwnedResources, Ended, NoLanding, OwedPark,
-    ParkLane, ParkWait, Report, Request, Terminal, boxes,
+    ParkLane, ParkWait, Report, Request, Terminal, boxes, private,
 };
 use crate::settings::Settings;
 use crate::state::{self, CloseKind, CloseMail, FleetState, Lane, LaneStatus};
@@ -537,6 +537,9 @@ pub fn close_lane(
             }
         }
     }
+    if asked == CloseKind::Full {
+        private::closable(settings, &lane)?;
+    }
     let replace_preservation =
         ops::lane::preservation_keep_handoff(path, &doc, &intents, &lane, asked, env)?;
     let scripts = crate::watch::overseer::scripts_dir(&settings.roots.project);
@@ -787,6 +790,7 @@ pub(crate) fn owned_landing_with_github(
         phase,
         ..
     } = read_lane(path, &r.item, None)?;
+    private::closable(settings, &lane)?;
     if lane.status == LaneStatus::Done
         || intents
             .iter()
@@ -3221,7 +3225,11 @@ impl Close<'_> {
                     branch,
                     remote,
                 } = read;
-                if !pushed {
+                if !pushed && private::stands(self.lane) {
+                    private::held(self.settings, self.item(), &head).map_err(|copy| {
+                        self.park_refused("unpushed", &[("head", &head), ("copy", copy)])
+                    })?;
+                } else if !pushed {
                     return Err(self.park_refused(
                         "unpushed",
                         &[

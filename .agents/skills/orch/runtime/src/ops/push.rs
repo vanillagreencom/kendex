@@ -718,6 +718,18 @@ impl SavedFile {
     }
 }
 
+/// Whether the base published from `project` holds `head`.
+pub(super) fn based(project: &Path, head: &str) -> bool {
+    let holds = |base: String| {
+        git(
+            project,
+            "private-base",
+            &["merge-base", "--is-ancestor", head, &base],
+        )
+    };
+    publication_base(project, project).and_then(holds).is_ok()
+}
+
 /// Whether the bundle at `path` holds `head`, once Git verifies it in `repo`.
 pub(super) fn bundled(repo: &Path, path: &Path, head: &str) -> std::result::Result<bool, String> {
     let path = path.display().to_string();
@@ -833,7 +845,7 @@ fn git(dir: &Path, operation: &'static str, args: &[&str]) -> std::result::Resul
     Ok(host::stdout_text(&out))
 }
 
-fn head(worktree: &Path) -> Result<String> {
+pub(super) fn head(worktree: &Path) -> Result<String> {
     git(worktree, "rev-parse", &["rev-parse", "HEAD"]).map_err(|cause| {
         refuse(
             "not-worktree",

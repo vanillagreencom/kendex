@@ -740,3 +740,303 @@ fn a_marked_item_launches_no_cloud_session() {
     );
     assert!(!log.exists(), "the launch ran the worktree package");
 }
+
+impl World {
+    /// A hosted worker behind the whole provider a pause and a close ask:
+    /// [`disk_provider`], and before it the sandbox's stop and a close that
+    /// preserves the branch as a host does, with the checkout's own package.
+    /// `unread` in the fixture's root makes the mark's `cat` fail.
+    fn closable(status: &str) -> World {
+        let world = World::new("", true);
+        // The package beside the built runtime, which its script starts.
+        let pkg = world.root.join("pkg");
+        fs::create_dir_all(pkg.join("orch/scripts")).unwrap();
+        let copied = program("cp")
+            .arg("-R")
+            .arg(skills().join("worktree"))
+            .arg(&pkg)
+            .output()
+            .unwrap();
+        assert!(copied.status.success(), "{}", stderr(&copied));
+        for (at, target) in [
+            ("github", skills().join("github")),
+            ("orch/scripts/orch-runtime", support::binary()),
+        ] {
+            std::os::unix::fs::symlink(target, pkg.join(at)).unwrap();
+        }
+        let host = world.root.join("host");
+        write_executable(
+            &host,
+            format!(
+                r#"#!/bin/bash
+printf '%s\n' "$*" >> '{root}/host.log'
+case "$1" in
+  capabilities) printf 'kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tpane=local\tstop=verb\trelaunch=resume\tpark=verb\taccounts=none\tpool=plan\tland=lane\tpreserve-branch=verb\n' ;;
+  stop-sandbox) if [ "$2" = --check ]; then echo "sandbox-stoppable item=$4"; else echo "sandbox-stopped item=$3"; fi ;;
+  status) echo exited ;;
+  stop) echo "stopped item=$3 processes=0" ;;
+  list) printf 'o/r/%s\thosted\t-\tlane.example\n' {ITEM} ;;
+  close)
+    cd '{main}' || exit 1
+    said="$('{pkg}/worktree/scripts/worktree' preserve-branch --checkout '{wt}' --item "$3" 2>&1)" \
+      || {{ printf '%s\n' "$said" >> '{root}/close.log'; echo "close-preserve-failed item=$3 cause=push-stopped fix=none" >&2; exit 75; }}
+    rm -rf '{wt}'
+    echo 'preserved=absent' ;;
+  cat) case "$4" in */lane-private) [ ! -e '{root}/unread' ] || exit 1 ;; esac
+    exec '{root}/provider' "$@" ;;
+  *) exec '{root}/provider' "$@" ;;
+esac
+"#,
+                root = world.root.display(),
+                main = world.main.display(),
+                pkg = pkg.display(),
+                wt = world.wt.display(),
+            ),
+        );
+        let mut lane = world.lane();
+        lane["host"] = json!(host);
+        lane["repo"] = json!("o/r");
+        lane["status"] = json!(status);
+        world.write_lane(lane);
+        world
+    }
+
+    fn fleet_op(&self, request: Value) -> Output {
+        self.overseer(&["op", "--fleet", "--request-json", &request.to_string()])
+    }
+
+    fn park(&self) -> Output {
+        let clean = json!({"head": self.head(), "branch": "ken-1", "porcelain": "",
+            "at": "2026-01-29T16:00:00Z"});
+        fs::write(self.wt.join("tmp/park-status.json"), clean.to_string()).unwrap();
+        self.fleet_op(json!({"op": "close-lane", "item": ITEM, "mode": {"park": {"hold": true}}}))
+    }
+
+    fn set_lane(&self, field: &str, value: Value) {
+        let mut lane = self.lane();
+        lane[field] = value;
+        self.write_lane(lane);
+    }
+
+    /// The worker files its head and the overseer copies it.
+    fn copied(&self) {
+        assert_eq!(self.preserve().status.code(), Some(1));
+        result(&self.overseer(&["private", "copy", "--item", ITEM]));
+    }
+
+    fn host_log(&self) -> String {
+        fs::read_to_string(self.root.join("host.log")).unwrap_or_default()
+    }
+}
+
+/// Both requests that close a lane in full.
+fn closes() -> [Value; 2] {
+    [
+        json!({"op": "close-lane", "item": ITEM}),
+        json!({"op": "close-owned-resources", "item": ITEM, "ended": {"source": "test"}}),
+    ]
+}
+
+fn field(out: &Output, name: &str) -> Option<String> {
+    let reply = support::reply(out);
+    let fields = reply["refusal"]["fields"].as_array().cloned();
+    let pairs = fields.unwrap_or_default();
+    let named = pairs.iter().find(|pair| pair[0] == name)?;
+    named[1].as_str().map(str::to_owned)
+}
+
+#[track_caller]
+fn unpushed(out: &Output, copy: Option<&str>) {
+    assert_eq!(refusal(out).0, "park-refused");
+    assert_eq!(field(out, "reason").as_deref(), Some("unpushed"));
+    assert_eq!(field(out, "copy").as_deref(), copy, "{}", stderr(out));
+}
+
+/// A pause leaves no head behind that only the stopped sandbox holds: a
+/// marked one is on the base or in the overseer's checked copy.
+#[test]
+fn a_pause_of_a_private_item_needs_a_copy_of_exactly_its_head() {
+    let world = World::closable("stopped");
+    world.plant_mark();
+    unpushed(&world.park(), Some("missing"));
+    world.copied();
+    commit(&world.wt, "newer");
+    unpushed(&world.park(), Some("old"));
+    world.copied();
+    // Off the mark, the copy says nothing of a head origin lacks.
+    fs::write(world.mark(), "").unwrap();
+    unpushed(&world.park(), None);
+    world.plant_mark();
+    let parked = result(&world.park());
+    assert_eq!(parked["word"], "parked", "{parked}");
+    assert_eq!(world.lane()["parked"]["head"], world.head());
+    assert_eq!(world.pushes(), "");
+}
+
+#[test]
+fn a_pause_of_a_private_item_takes_a_head_the_base_or_origin_holds() {
+    for held in ["base", "origin"] {
+        let world = World::closable("stopped");
+        if held == "base" {
+            git(&world.wt, &["reset", "-q", "--hard", "origin/main"]);
+        } else {
+            git(
+                &world.wt,
+                &["push", "-q", "origin", "HEAD:refs/heads/ken-1"],
+            );
+            git(&world.wt, &["fetch", "-q", "origin"]);
+        }
+        world.plant_mark();
+        let parked = result(&world.park());
+        assert_eq!(parked["word"], "parked", "{held}: {parked}");
+        // A head on origin parks as before: nothing asks for its mark.
+        let asked = world.host_log().contains("lane-private");
+        assert_eq!(asked, held == "base", "{held}");
+    }
+}
+
+/// Neither request that can remove a local worker's checkout does so, or
+/// stops anything, while no copy holds its head.
+#[test]
+fn a_local_close_of_a_private_item_needs_a_copy_of_its_head() {
+    for request in closes() {
+        let world = World::new("", false);
+        world.set_lane("status", json!("stopped"));
+        world.set_lane("private", json!(true));
+        world.plant_mark();
+        let before = world.lane();
+        let refused = |copy: &str| {
+            let out = world.fleet_op(request.clone());
+            assert_eq!(refusal(&out), ("private-refused".into(), copy.into()));
+            assert_eq!(world.lane(), before, "{request}");
+            assert!(world.wt.join(".git").exists());
+        };
+        refused("copy-missing");
+        world.copied();
+        commit(&world.wt, "newer");
+        refused("copy-old");
+        world.copied();
+        result(&world.fleet_op(request.clone()));
+        assert_eq!(world.lane()["status"], "done", "{request}");
+        assert_eq!(world.pushes(), "");
+    }
+}
+
+/// Whatever the lane's status, no call reaches the provider, and the sandbox
+/// stands. Where only the file is marked, its host's push check stops the
+/// preservation, and an unread file with it: origin takes no push.
+#[test]
+fn a_close_of_a_private_hosted_item_keeps_its_sandbox() {
+    for request in closes() {
+        for status in ["running", "stopped", "parked", "done"] {
+            let row = format!("{status}: {request}");
+            let world = World::closable(status);
+            world.set_lane("private", json!(true));
+            let before = world.lane();
+            let out = world.fleet_op(request.clone());
+            let refused = ("private-refused".into(), "hosted-close-unsupported".into());
+            assert_eq!(refusal(&out), refused, "{row}");
+            assert_eq!(world.host_log(), "", "{row}");
+            assert_eq!(world.lane(), before, "{row}");
+            assert!(world.wt.join(".git").exists(), "{row}");
+        }
+    }
+    for unread in [false, true] {
+        let world = World::closable("stopped");
+        world.plant_mark();
+        if unread {
+            fs::write(world.root.join("unread"), "").unwrap();
+        }
+        let answer = result(&world.fleet_op(closes()[0].clone()));
+        assert_eq!(answer["word"], "unconfirmed", "unread={unread}: {answer}");
+        let stopped = fs::read_to_string(world.root.join("close.log")).unwrap();
+        assert!(stopped.contains("worktree-push-private: "), "{stopped}");
+        assert_eq!(world.pushes(), "", "unread={unread}");
+        assert!(world.wt.join(".git").exists(), "unread={unread}");
+    }
+}
+
+/// An unread mark counts as set where the head could be lost.
+#[test]
+fn an_unread_mark_counts_at_a_pause_and_a_local_close() {
+    let world = World::closable("stopped");
+    fs::write(world.root.join("unread"), "").unwrap();
+    unpushed(&world.park(), Some("missing"));
+
+    let world = World::new("", false);
+    world.set_lane("status", json!("stopped"));
+    std::os::unix::fs::symlink("gone", world.mark()).unwrap();
+    let out = world.fleet_op(closes()[0].clone());
+    assert_eq!(
+        refusal(&out),
+        ("private-refused".into(), "copy-missing".into())
+    );
+    assert_eq!(world.lane()["status"], "stopped");
+}
+
+/// A hosted restart goes on where its provider does not answer for the mark,
+/// and its reply names the item whose record can be behind.
+#[test]
+fn a_hosted_relaunch_names_a_mark_its_host_did_not_read() {
+    for unread in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let mut runner = Runner::new(&server, "stub-confirm");
+        runner.init_fleet();
+        link(runner.state_dir(), "worktree");
+        let (wt, clone, tools) = (root.join("host-wt"), root.join("clone"), root.join("tools"));
+        let git_dir = clone.join(".git/worktrees/lane");
+        for made in [
+            &wt,
+            &git_dir,
+            &tools,
+            &clone.join(".git/lane-mail"),
+            &clone.join(".git/lane-launch"),
+            &root.join(".claude"),
+        ] {
+            fs::create_dir_all(made).unwrap();
+        }
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", git_dir.display())).unwrap();
+        let launch = json!({"identity_file": "/pid", "runtime": "/cache/bin/orch-runtime-k"});
+        fs::write(
+            clone.join(".git/lane-launch/ken-1.json"),
+            launch.to_string(),
+        )
+        .unwrap();
+        let consent = "{\"skipDangerousModePermissionPrompt\": true}\n";
+        fs::write(root.join(".claude/settings.json"), consent).unwrap();
+        disk_provider(&root.join("provider"), &root, &wt);
+        let host = root.join("host");
+        write_executable(
+            &host,
+            format!(
+                "#!/bin/bash\ncase \"$1 $4\" in 'cat '*/lane-private) [ {unread} = false ] || exit 1 ;; esac\nexec '{}' \"$@\"\n",
+                root.join("provider").display()
+            ),
+        );
+        let ssh = support::fixtures().join("ssh/ssh");
+        std::os::unix::fs::symlink(ssh, tools.join("ssh")).unwrap();
+        std::os::unix::fs::symlink(support::stub("stub-confirm"), tools.join("claude")).unwrap();
+        runner.tools = Some(tools);
+        let mut request = support::launch_request(ITEM, runner.state_dir());
+        request["host"] = json!(host);
+        request["repo"] = json!("o/r");
+        let mut lane = stopped_lane(&runner, false);
+        lane["host"] = json!(host);
+        lane["kind"] = json!("ssh");
+        lane["mail_root"] = json!(wt);
+        lane["checkout"] = json!(runner.state_dir());
+        let mut fleet = runner.fleet();
+        fleet["lanes"] = json!([lane]);
+        runner.write_fleet(&fleet);
+        let report = support::effect_report(&runner.op_fleet(&request));
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+        let named = if unread { json!(ITEM) } else { Value::Null };
+        assert_eq!(
+            report["intent"]["observation"]["private_unread"], named,
+            "{report}"
+        );
+        assert!(runner.fleet()["lanes"][0].get("private").is_none());
+    }
+}
