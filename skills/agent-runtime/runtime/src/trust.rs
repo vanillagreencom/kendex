@@ -419,6 +419,37 @@ fn codex(home_given: &Path, dir: &Path) -> Result<Prepared> {
         "account-store",
         h,
     )?;
+    // Command rules belong to the account too: a confined launch keeps
+    // `rules` read-only over the writable account home by binding an absent
+    // folder in each Codex seat. Making the folder in the account first lets
+    // the loop below link the private home's entry to it, so the first start
+    // makes no real directory at `home/rules` and a resumed start accepts
+    // the account's folder while still refusing any real directory placed in
+    // the private home.
+    let rules = account.join("rules");
+    match fs::symlink_metadata(&rules) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let private_rules = home.join("rules");
+            match fs::symlink_metadata(&private_rules) {
+                Ok(m) if m.is_dir() => {
+                    return Err(refused("home-entry", h, &private_rules, None));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(refused(
+                        "home-link",
+                        h,
+                        &private_rules,
+                        Some(&e.to_string()),
+                    ));
+                }
+            }
+            private_dir(&rules, "account-store", h)?;
+        }
+        Ok(_) => {}
+        Err(e) => return Err(refused("account-store", h, &rules, Some(&e.to_string()))),
+    }
     // The account's own files by link, never by copy: a token the harness
     // renews under this lane is renewed in the account's auth.json. The
     // config is written below and `lane-launch` holds this home, so linking
@@ -1272,6 +1303,11 @@ mod tests {
             fs::read_to_string(lane.join("sessions").join("one.jsonl")).unwrap(),
             "rollout\n"
         );
+        assert!(fs::symlink_metadata(lane.join("rules")).unwrap().is_dir());
+        assert_eq!(
+            fs::read_link(home.join("rules")).unwrap(),
+            lane.join("rules")
+        );
         // A second preparation, from the private home as a relaunch gives
         // it, links a private file at a name the account has since gained.
         fs::write(home.join("models_cache.json"), "private\n").unwrap();
@@ -1390,15 +1426,32 @@ mod tests {
     #[test]
     fn a_private_plugins_directory_is_kept_and_another_real_directory_refuses() {
         let root = tempfile::tempdir().unwrap();
-        for (name, kept) in [("plugins", true), ("unknown", false)] {
-            let dir = root.path().join(name).join("wt");
+        for (name, kept, remove_account) in [
+            ("plugins", true, false),
+            ("rules", false, false),
+            ("rules", false, true),
+            ("unknown", false, false),
+        ] {
+            let case = if remove_account {
+                format!("{name}-absent-account")
+            } else {
+                name.to_owned()
+            };
+            let dir = root.path().join(&case).join("wt");
             fs::create_dir_all(&dir).unwrap();
-            let lane = account(root.path(), name, None, false);
+            let lane = account(root.path(), &case, None, false);
             let home = prepare(Harness::Codex, &lane, &dir, false).unwrap().home;
+            if fs::symlink_metadata(home.join(name)).is_ok() {
+                fs::remove_file(home.join(name)).unwrap();
+            }
             fs::create_dir_all(home.join(name).join("cache")).unwrap();
             fs::write(home.join(name).join("private"), "unproved private data\n").unwrap();
-            fs::create_dir_all(lane.join(name)).unwrap();
-            fs::write(lane.join(name).join("account"), "shipped\n").unwrap();
+            if remove_account {
+                fs::remove_dir_all(lane.join(name)).unwrap();
+            } else {
+                fs::create_dir_all(lane.join(name)).unwrap();
+                fs::write(lane.join(name).join("account"), "shipped\n").unwrap();
+            }
             let result = prepare(Harness::Codex, &home, &dir, false);
             if kept {
                 let again = result.unwrap();
@@ -1412,11 +1465,17 @@ mod tests {
                     "unproved private data\n"
                 );
             } else {
-                assert_eq!(key(&result.unwrap_err()), "home-entry");
+                assert_eq!(key(&result.unwrap_err()), "home-entry", "{case}");
+                if remove_account {
+                    assert!(
+                        fs::symlink_metadata(lane.join(name)).is_err(),
+                        "{case}: refused start creates no account directory"
+                    );
+                }
             }
             assert!(
                 !home.join(name).join(name).exists(),
-                "{name}: no nested link"
+                "{case}: no nested link"
             );
             assert!(fs::symlink_metadata(home.join(name)).unwrap().is_dir());
         }
