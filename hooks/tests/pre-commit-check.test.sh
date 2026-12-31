@@ -272,8 +272,10 @@ context_rows() {
         *) form=$(jq -nc --arg c "$form" '{tool_input:{command:$c}}') ;;
       esac
       if [ "$world" = broken-jq ]; then
-        # The CI reader can exit without reading. Exceed a pipe buffer so the
-        # old writer must hit EPIPE, even if it writes before the reader exits.
+        # Larger than the default 64 KiB pipe, so a shell builtin writing the
+        # payload into jq gets EPIPE even if it writes before jq exits, and a hook
+        # that lets that message come first fails. This does not hold for every
+        # cat: the uutils one enlarges the pipe to 1 MiB.
         form=$(jq -c '.padding = (" " * 131072)' <<<"$form")
       fi
       # A directory opens as stdin and refuses every read.
@@ -314,41 +316,6 @@ ROWS
 context_rows
 
 if [ -z "${HOOK_UNDER_TEST:-}" ]; then
-  # The shared control helper inserts code. This control must replace the
-  # reader's own stdin with a writer that jq can leave behind.
-  [ ! -L "$HOOK" ] || { echo 'pipe-reader-control: source=symlink' >&2; exit 2; }
-  perl -e '
-    use strict;
-    use warnings;
-    my ($source, $target) = @ARGV;
-    open my $input, "<", $source or die "pipe-reader-control: source=unreadable\n$!\n";
-    local $/;
-    $! = 0;
-    my $text = <$input>;
-    die "pipe-reader-control: source=unreadable\n$!\n" if $!;
-    close $input or die "pipe-reader-control: source=unreadable\n$!\n";
-    my $changed = $text;
-    my $before = q{COMMAND=$(jq -r};
-    my $after = q{COMMAND=$(cat | jq -r};
-    ($changed =~ s/\Q$before\E/$after/g) == 1 or die "pipe-reader-control: command=ambiguous-or-missing\n";
-    die "pipe-reader-control: mutation=unchanged\n" if $changed eq $text;
-    open my $output, ">", $target or die "pipe-reader-control: mutation=unwritable\n$!\n";
-    print {$output} $changed or die "pipe-reader-control: mutation=unwritable\n$!\n";
-    close $output or die "pipe-reader-control: mutation=unwritable\n$!\n";
-  ' -- "$HOOK" "$TMP_ROOT/pipe-reader.sh"
-  control_status=0
-  (
-    HOOK_UNDER_TEST="$TMP_ROOT/pipe-reader.sh"
-    HOOK="$HOOK_UNDER_TEST"
-    PASS=0; FAIL=0
-    context_rows
-    [ "$FAIL" -eq 0 ]
-  ) >"$TMP_ROOT/pipe-reader.log" 2>&1 || control_status=$?
-  assert_eq "$control_status" 1 'control pipe-reader: the mutated hook turns the suite red'
-  for control_assertion in 'notice status' 'context equals the keyed diagnostic'; do
-    control_matches=$(grep -Fxc -e "  FAIL  registered claude broken-jq payload=invalid-json $control_assertion" -- "$TMP_ROOT/pipe-reader.log") || [ "$?" -eq 1 ]
-    assert_eq "$control_matches" 1 "control pipe-reader: registered claude broken-jq $control_assertion"
-  done
   skill_load_control no-short-flag "$HOOK" 'letter=${rest:0:1}; rest=${rest:1}' 'letter=x' HOOK command_rows \
     'git commit -n -m test'
   skill_load_control lose-quoted-option "$HOOK" '  [ -n "$closed" ] || return 1' 'return 1' HOOK quoted_message_rows \
