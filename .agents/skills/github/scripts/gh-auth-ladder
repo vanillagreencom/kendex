@@ -133,7 +133,14 @@ if ! auth_status; then
     })"; then
     refuse "$loaded"
   fi
-  export GH_TOKEN="$loaded"
+  if [[ -n "${ORCH_LANE_GH_TOKEN_FILE:-}" ]]; then
+    # A confined lane's plain gh replaces an installation token in GH_TOKEN
+    # with the lane's own (lane-gh/gh). gh reads GITHUB_TOKEN where GH_TOKEN
+    # is empty (`gh help environment`), so the token chosen here stands.
+    export GITHUB_TOKEN="$loaded"
+  else
+    export GH_TOKEN="$loaded"
+  fi
   auth_status || refuse "$(failure_class "${KENDEX_GITHUB_TOKEN_AUTH_FAILURE:-unknown}")"
 fi
 assignments

@@ -151,11 +151,32 @@ validate_stages() { # STATE ROUND_ID
   jq -c --arg r "$2" '[.stages[] | select(.kind == "validate" and .round_id == $r)] | map({run_dir, closed: (.end != null), outcome: (.outcome // null)})' "$1"
 }
 
+# The folder of the gh reader a confined lane finds first, in the main checkout.
+LANE_GH=.agents/skills/github/scripts/lane-gh
+
+# lane_gh LOG — one line per launch in LOG: the gh the lane found and, where
+# its PATH holds the reader's folder, the gh the reader starts, which is the
+# first after that folder's last place.
+lane_gh() { # LOG
+  local line path
+  while IFS= read -r line; do
+    path="${line% gh=*}:"
+    printf '%s' "${line##* gh=}"
+    if [[ ":$path" == *":$main/$LANE_GH:"* ]]; then
+      path="${path##*"$main/$LANE_GH:"}"
+      printf ' starts %s' "$(PATH="$path"; type -P gh || echo none)"
+    fi
+    printf '\n'
+  done <<<"$(sed -n 's/^lane-env: PATH=//p' "$1")"
+}
+
 # launch_lane NAME ROOT REQUEST — one launch-lane op (skills/orch/workflows/oversee.md § 3):
-# confirmed, running, the recorded pid the stub. Sets PID and PANE. Returns 1
-# on a refused or failed launch, after failing the row.
+# confirmed, running, the recorded pid the stub. Sets PID and PANE, and adds
+# to WANT_GH the line lane_gh owes for this launch, chosen by the confinement
+# its reply reports. Returns 1 on a refused or failed launch, after failing
+# the row.
 launch_lane() { # NAME ROOT REQUEST
-  local launched cmdline outcome
+  local launched cmdline outcome confinement
   launched="$(cd "$main" && "$orch/orch-runtime" op --fleet --request "$3" 2>"$2/launch.err")" \
     || { fail "$1: launch-lane" "$(cat "$2/launch.err")"; return 1; }
   outcome="$(jq -r '.result.effect.report.intent.outcome + " " + .result.effect.report.lane.status' <<<"$launched")"
@@ -168,6 +189,15 @@ launch_lane() { # NAME ROOT REQUEST
   fi
   PID="$(jq -r '.result.effect.report.lane.launch.pid' <<<"$launched")"
   PANE="$(jq -r '.result.effect.report.lane.launch.pane' <<<"$launched")"
+  confinement="$(jq -r '.result.effect.report.intent.observation.confinement.state // "missing"' <<<"$launched")"
+  case "$confinement" in
+    confined) WANT_GH="$WANT_GH$main/$LANE_GH/gh starts $TMP_ROOT/bin/gh"$'\n' ;;
+    unconfined) WANT_GH="$WANT_GH$TMP_ROOT/bin/gh"$'\n' ;;
+    *)
+      fail "$1: the launch reports the lane confined or unconfined" "confinement=[$confinement]"
+      WANT_GH="${WANT_GH}unreported"$'\n'
+      ;;
+  esac
   cmdline="$(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null || echo unreadable)"
   assert_eq "$(case "$cmdline" in (*"$STUB"*) echo stub ;; (*) echo "$cmdline" ;; esac)" stub "$1: the recorded pid is the stub harness"
 }
@@ -196,7 +226,7 @@ close_lane() { # NAME ROOT GROUND
 run_job() { # NAME KEY_KIND TIER SCENARIO
   local name="$1" key_kind="$2" tier="$3" scenario="$4" root main orch key number tracker body tier_line delta after
   local wt brief request fleet state lane_status run_dir dev_rid review_rid pushed artifact
-  local calls first_run first_id retry_run ground
+  local calls first_run first_id retry_run ground WANT_GH=""
   root="$TMP_ROOT/$name"
   mkdir -p -- "$root"
   gh_stub_reset
@@ -358,7 +388,11 @@ run_job() { # NAME KEY_KIND TIER SCENARIO
       ;;
   esac
   assert_eq "$(tail -n 1 "$lane_status")" lane-done "$name: every lane step ran" "$wt/tmp/lane.log"
-  assert_eq "$(sed -n 's/^lane-env: .* gh=//p' "$wt/tmp/lane.log" | head -n 1)" "$TMP_ROOT/bin/gh" "$name: the lane resolves gh to the fake"
+  # The lane's own report proves which gh it found, and its PATH which gh the
+  # reader would start. The fake's call log, read below, proves the publishing
+  # lane reached the fake: only that lane reads the published head.
+  assert_eq "$(lane_gh "$wt/tmp/lane.log")" "${WANT_GH%$'\n'}" \
+    "$name: each launch's lane finds the gh its confinement gives it, the reader before the fake or the fake itself"
   pushed="$(git --git-dir="$ONE_JOB_ORIGIN" rev-parse refs/heads/main)"
 
   # --- state keys ---------------------------------------------------------

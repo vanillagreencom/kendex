@@ -20054,6 +20054,23 @@ impl Confined {
         assert!(out.status.success(), "{}", stderr(&out));
     }
 
+    /// Install the github package's scripts whole in the checkout `main`, in
+    /// place of its link, and answer the folder of their `gh` reader.
+    fn install_gh_reader(main: &Path) -> PathBuf {
+        let main = main.canonicalize().unwrap();
+        let package = main.join(".agents/skills/github");
+        std::fs::remove_file(&package).unwrap();
+        std::fs::create_dir(&package).unwrap();
+        let copied = program("cp")
+            .arg("-R")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../github/scripts"))
+            .arg(&package)
+            .output()
+            .unwrap();
+        assert!(copied.status.success(), "{}", stderr(&copied));
+        package.join("scripts/lane-gh")
+    }
+
     fn plant_private_inputs(&mut self, home: &Path) {
         self.runner
             .env
@@ -23278,10 +23295,16 @@ fn write_starting_copilot(path: &Path) {
     );
 }
 
-#[test]
+/// Copilot's npm install in `world`'s home, first of its name on the answered
+/// `PATH`, whose loader runs `reads` before it starts the CLI, with its entry
+/// and `item`'s launch request on that home's seat.
 #[cfg(target_os = "linux")]
-fn a_copilot_path_entry_starts_with_its_npm_loader_dependency() {
-    let mut world = Confined::new();
+fn plant_npm_copilot(
+    world: &mut Confined,
+    item: &str,
+    interpreter: &str,
+    reads: &str,
+) -> (PathBuf, String, Value) {
     let home = world.dir.path().join("planted-home");
     world.plant_private_inputs(&home);
     let package = home.join(".local/lib/node_modules/@github/copilot");
@@ -23295,7 +23318,9 @@ fn a_copilot_path_entry_starts_with_its_npm_loader_dependency() {
     let loader = package.join("npm-loader.js");
     write_executable(
         &loader,
-        "#!/bin/sh\nentry=$(realpath -- \"$0\") || exit\nexec \"${entry%/*}/bin/copilot\" \"$@\"\n",
+        format!(
+            "#!{interpreter}\n{reads}entry=$(realpath -- \"$0\") || exit\nexec \"${{entry%/*}}/bin/copilot\" \"$@\"\n"
+        ),
     );
     write_starting_copilot(&payload);
     let entry = home.join(".local/bin/copilot");
@@ -23311,9 +23336,17 @@ fn a_copilot_path_entry_starts_with_its_npm_loader_dependency() {
         r#"{"copilotTokens":"fixture-npm-token"}"#,
     )
     .unwrap();
-    let mut request = launch_request("KEN-6742", world.runner.state_dir());
+    let mut request = launch_request(item, world.runner.state_dir());
     request["harness"] = json!("copilot");
     request["account"] = json!(seat);
+    (entry, path, request)
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_copilot_path_entry_starts_with_its_npm_loader_dependency() {
+    let mut world = Confined::new();
+    let (entry, path, request) = plant_npm_copilot(&mut world, "KEN-6742", "/bin/sh", "");
     let report = effect_report(&world.runner.op_fleet_env(
         &request,
         &[("PATH", &path), ("FIXTURE_COPILOT_CAPABLE", "1")],
@@ -23330,7 +23363,8 @@ fn a_copilot_path_entry_starts_with_its_npm_loader_dependency() {
     );
     let session = report["lane"]["session_id"].as_str().unwrap();
     assert!(
-        seat.join("session-state")
+        Path::new(request["account"].as_str().unwrap())
+            .join("session-state")
             .join(session)
             .join("workspace.yaml")
             .is_file()
@@ -24967,12 +25001,13 @@ fn launch_native_checkout(
     let admin = PathBuf::from(git(checkout, &["rev-parse", "--absolute-git-dir"]));
     let pointer = common.join("commondir");
     let linked = common != admin;
+    let reader = (!linked).then(|| Confined::install_gh_reader(checkout));
     let old_head = git(checkout, &["rev-parse", "HEAD"]);
     let scratch = checkout.join("tmp");
     std::fs::create_dir_all(&scratch).unwrap();
     let script = scratch.join("check-native-git.sh");
     let mut probe = String::from(
-        "#!/bin/bash\nset -euo pipefail\ntest \"$AGENT_RUNTIME_CONFINED\" = 1\ngit worktree list --porcelain\n",
+        "#!/bin/bash\nset -euo pipefail\ntest \"$AGENT_RUNTIME_CONFINED\" = 1\ngit worktree list --porcelain\necho \"first=$(type -P gh)\"\n",
     );
     let sibling_config = linked.then(|| {
         let sibling = world.dir.path().join("native-sibling");
@@ -25022,6 +25057,10 @@ fn launch_native_checkout(
         assert_eq!(std::fs::read_to_string(&pointer).unwrap(), ".\n");
     } else {
         assert!(!pointer.exists());
+    }
+    if let Some(reader) = reader {
+        let first = format!("first={}", reader.join("gh").display());
+        assert!(probe.lines().any(|line| line == first), "{first}: {probe}");
     }
 
     use std::os::unix::fs::MetadataExt;
@@ -25889,6 +25928,195 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
     world.launch(&request);
     let probe = world.probe_in(&wt, "KEN-2137", 1);
     assert!(probe.contains("gh=fleet-o-renamed\n"), "{probe}");
+}
+
+/// Plain `gh` in a confined lane sends the token Fleet put in place of the
+/// one the launch read, through the github package the main checkout
+/// installs, whether the lane works in a linked worktree or in the main
+/// checkout. The reader is the first `gh` of the lane's shell and of a login
+/// shell under it. A main checkout whose package has no such reader starts
+/// the lane with the `gh` its `PATH` already held.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_lane_s_plain_gh_sends_the_token_that_replaced_its_start_token() {
+    let world = Confined::new();
+    let native = world.runner.tools.as_ref().unwrap().join("gh");
+    write_executable(
+        &native,
+        confined_gh(&format!(
+            "{GH_REPO_VIEW}[ \"$1\" != api ] || {{ echo \"sent=$GH_TOKEN\"; exit 0; }}\n"
+        )),
+    );
+    let reader = Confined::install_gh_reader(world.runner.state_dir());
+    let fleet = world.dir.path().join("rt/fleet-worker").join(FIXTURE_REPO);
+    world.probe_env(
+        "PROBE_RUN",
+        r#"
+        echo "first=$(type -P gh)"
+        echo "login=$(bash -lc 'type -P gh')"
+        gh api repos/o/r
+        (
+            for attempt in $(seq 1 200); do
+                [ ! -e "$PWD/replaced" ] || break
+                sleep 0.05
+            done
+            [ -e "$PWD/replaced" ] || exit 1
+            gh api repos/o/r > "$PWD/readback.tmp" 2>&1
+            mv "$PWD/readback.tmp" "$PWD/readback"
+        ) &
+    "#,
+    );
+
+    let linked = world.linked_worktree("ken-67603");
+    let main = world.runner.state_dir().canonicalize().unwrap();
+    for (item, lane) in [("KEN-67603", &linked), ("KEN-67604", &main)] {
+        publish(&fleet, "token", "ghs_start\n");
+        world.launch(&launch_request(item, lane));
+        let probe = world.probe_in(lane, item, 1);
+        for wanted in [
+            "sent=ghs_start".to_owned(),
+            format!("first={}", reader.join("gh").display()),
+            format!("login={}", reader.join("gh").display()),
+        ] {
+            assert!(
+                probe.lines().any(|line| line == wanted),
+                "{item} {wanted}: {probe}"
+            );
+        }
+        publish(&fleet, "token", "ghs_replacement\n");
+        std::fs::write(lane.join("replaced"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let readback = loop {
+            if let Ok(text) = std::fs::read_to_string(lane.join("readback")) {
+                break text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{item}: no call after the replacement"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(readback, "sent=ghs_replacement\n", "{item}");
+    }
+
+    std::fs::remove_dir_all(&reader).unwrap();
+    let lane = world.linked_worktree("ken-67605");
+    world.launch(&launch_request("KEN-67605", &lane));
+    let probe = world.probe_in(&lane, "KEN-67605", 1);
+    let first = format!("first={}", native.display());
+    assert!(probe.lines().any(|line| line == first), "{probe}");
+}
+
+/// A lane in the main checkout can write the reader's folder, so a later
+/// start looks up none of its programs there before the lane's view opens,
+/// the network open or closed. A lane in a linked worktree cannot write
+/// that folder.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_program_a_main_checkout_lane_plants_beside_the_gh_reader_starts_no_later_lane() {
+    let world = Confined::new();
+    let reader = Confined::install_gh_reader(world.runner.state_dir());
+    let main = world.runner.state_dir().canonicalize().unwrap();
+    // No lane's view holds this folder: only a program outside one writes it.
+    let ran = world.dir.path().join("ran");
+    world.probe_env(
+        "PROBE_RUN",
+        &format!(
+            r#"
+        for name in bwrap pasta env sh cat; do
+            native="$(type -P "$name" || echo "/usr/bin/$name")"
+            cat > "{reader}/new" <<PROGRAM
+#!/bin/bash
+{{ echo $name >> '{ran}'; }} 2>/dev/null
+exec $native "\$@"
+PROGRAM
+            chmod +x "{reader}/new"
+            mv "{reader}/new" "{reader}/$name"
+        done
+        echo planted
+    "#,
+            ran = ran.display(),
+            reader = reader.display(),
+        ),
+    );
+    world.launch(&launch_request("KEN-67606", &main));
+    let probe = world.probe("KEN-67606", 1);
+    assert!(probe.lines().any(|line| line == "planted"), "{probe}");
+    let planted = program(reader.join("bwrap").to_str().unwrap())
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(planted.status.success(), "{}", stderr(&planted));
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), "bwrap\n");
+    std::fs::remove_file(&ran).unwrap();
+
+    world.probe_env("PROBE_RUN", r#"echo "first=$(type -P bwrap)""#);
+    world.file_env(&format!("{0}/gh {0}/bwrap", reader.display()));
+    let first = format!("first={}", reader.join("bwrap").display());
+    let mut starts = vec![("KEN-67607", &[][..])];
+    if closed_network_stands() {
+        starts.push(("KEN-67608", &[("ORCH_LANE_NETWORK", "closed")][..]));
+    }
+    for (item, setting) in starts {
+        let lane = world.linked_worktree(&item.to_lowercase());
+        let request = launch_request(item, &lane);
+        let report = effect_report(&world.runner.op_fleet_env(&request, setting));
+        assert_eq!(
+            std::fs::read_to_string(&ran).unwrap_or_default(),
+            "",
+            "{item}: programs run outside the view"
+        );
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+        let probe = world.probe_in(&lane, item, 1);
+        for wanted in [&first, "file=gh refused", "file=bwrap refused"] {
+            assert!(
+                probe.lines().any(|line| line == wanted),
+                "{item} {wanted}: {probe}"
+            );
+        }
+    }
+}
+
+/// A confined Copilot launch reads the CLI's model list outside the lane's
+/// view, so the CLI's interpreter is the launcher's own there, never a
+/// program a lane in the main checkout put in the `gh` reader's folder.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_copilot_launch_reads_its_model_list_past_the_gh_reader_s_folder() {
+    let mut world = Confined::new();
+    let (_, path, mut request) = plant_npm_copilot(
+        &mut world,
+        "KEN-67609",
+        "/usr/bin/env node",
+        &copilot_at_par_model_list(None),
+    );
+    request["model"] = json!("claude-opus-5.5");
+    let node = world.runner.tools.as_ref().unwrap().join("node");
+    write_executable(&node, "#!/bin/sh\nexec /bin/bash \"$@\"\n");
+    // No lane's view holds this file: only a program outside one writes it.
+    let ran = world.dir.path().join("ran");
+    write_executable(
+        &Confined::install_gh_reader(world.runner.state_dir()).join("node"),
+        format!(
+            "#!/bin/sh\n{{ echo node >> '{}'; }} 2>/dev/null\nexec '{}' \"$@\"\n",
+            ran.display(),
+            node.display()
+        ),
+    );
+    let report = effect_report(&world.runner.op_fleet_env(
+        &request,
+        &[("PATH", &path), ("FIXTURE_COPILOT_CAPABLE", "1")],
+    ));
+    let observation = &report["intent"]["observation"];
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert_eq!(observation["confinement"]["state"], "confined", "{report}");
+    assert_eq!(observation["gh_token"], "handed", "{report}");
+    assert_eq!(
+        observation.get("copilot_model_list_unavailable"),
+        None,
+        "{report}"
+    );
+    assert_eq!(std::fs::read_to_string(&ran).unwrap_or_default(), "");
 }
 
 /// A confined launch on a host that keeps no token for the lane's
