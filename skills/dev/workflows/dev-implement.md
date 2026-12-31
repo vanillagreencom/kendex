@@ -67,7 +67,7 @@ For Linear, activate the issue, or activate the parent alone for a bundle. § 4 
 
 - Read the comment thread, `linear.sh comments list [ISSUE_ID]`, only when the description has no `## Done when` section or `.blocked_by` names an item. A blocker posts its `Handoff from` comment to that thread (§ 9.2).
 - Every read is live.
-- A failed read or activation stops the round with its exact diagnostic, an auth, API or configuration failure.
+- A failed read or activation stops the round with its exact diagnostic, an auth, API or configuration failure, except a refusal that [Controller tracker writes](../../orch/workflows/start-worktree.md#controller-tracker-writes) takes.
 - A rate-limited activation is held under the linear skill's `patterns/workflow-actions.md` § Quota Holds.
 - Never run this Linear preflight for GitHub-tracked or ad-hoc work.
 
