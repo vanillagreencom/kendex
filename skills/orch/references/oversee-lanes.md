@@ -166,7 +166,7 @@ A lane under [skill-rules.md § Private findings](skill-rules.md#private-finding
 3. Check that the copy's SHA-256 hash is the one the lane sent.
 4. In a checkout that holds the lane's base commit, run `git bundle verify [FILE]` and `git bundle list-heads [FILE]`. Continue once the first succeeds and the second names the head the lane sent.
 
-Park or close no such lane before the copy of its newest head stands. The close of a hosted lane that has not merged can still publish its branch after that ([lane-reach.md § What the close does](lane-reach.md#what-the-close-does)). Hold that close until the repair can be public.
+Park or close no such lane before the copy of its newest head stands. The close of a hosted lane that has not merged can still publish its branch after that ([lane-reach.md § What the close does](lane-reach.md#what-the-close-does)). Hold that close until the repair can be public. Do not cancel or complete the lane's item before then, because the watch closes a stopped lane of such an item by itself, and that close can publish the branch.
 
 ### Cloud session lanes
 
