@@ -2053,6 +2053,11 @@ class ProtectedTaskContract(TaskContract):
                 self.assertEqual(seen["complete"][0], 0, seen["complete"])
                 self.call("complete", "--id", record["id"], "--outcome", "succeeded")
         self.assertEqual([path.read_text().count(value) for path in hidden], [2, 2, 2, 1])
+        # A task signs in on its account's token under a name that file sets.
+        private[0].write_text("COPILOT_GITHUB_TOKEN='%s'\n" % value)
+        record, seen = self.protected("copilot")
+        self.assertEqual((record["confinement"], seen["env"].get("COPILOT_GITHUB_TOKEN")),
+                         ({"state": "confined"}, "fixture-token"))
 
     def test_a_pi_task_on_the_gateway_browses_on_its_own_profile(self):
         sign_in = self.accounts["pi"] / "auth.json"

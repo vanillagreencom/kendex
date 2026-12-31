@@ -4045,7 +4045,8 @@ fn prepare_home(intent: &mut LaunchIntent) -> Result<()> {
 /// Have a protected launch's wrapper unset the opener's NAMES. Its options
 /// travel in a file, while the start line is typed into a terminal that
 /// takes 4096 bytes, however many names the opener lists. A name the launch
-/// sets, and Git's numbered settings, which the line extends, stay on it.
+/// or its wrapper sets, and Git's numbered settings, which the line extends,
+/// stay on it.
 fn unset_in_wrapper(command: &mut launch::LaunchCommand, names: &[String]) {
     use agent_runtime::confine::{Confinement, Word};
     let Some(Confinement::Confined { wrapper }) = &mut command.confinement else {
@@ -4054,6 +4055,7 @@ fn unset_in_wrapper(command: &mut launch::LaunchCommand, names: &[String]) {
     for name in names {
         if command.env.contains_key(name)
             || command.env_files.contains_key(name)
+            || wrapper.env.iter().any(|(set, _)| set == name)
             || name.starts_with("GIT_CONFIG_")
         {
             continue;
