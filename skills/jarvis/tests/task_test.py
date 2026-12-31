@@ -2101,6 +2101,24 @@ class ProtectedTaskContract(TaskContract):
                                  ("fixture-wayland", ":fixture"))
                 self.call("cleanup", "--id", record["id"])
 
+    def test_a_task_reads_its_own_account_alone_in_the_folders_it_reads(self):
+        folders = {"claude": self.root / "login/.agents/skills", "codex": self.root / "given"}
+        signed_in, notes = [], []
+        for harness, folder in folders.items():
+            folder.mkdir(parents=True)
+            notes.append(folder / "note.md")
+            notes[-1].write_text("")
+            self.accounts[harness] = self.plant(harness, 5, folder / "account")
+            signed_in.append(self.accounts[harness] / {"claude": ".credentials.json", "codex": "auth.json"}[harness])
+        self.configure()
+        for harness, own in (("copilot", None), *zip(folders, signed_in)):
+            with self.subTest(harness=harness):
+                record, seen = self.protected(harness, "--input", folders["codex"], read=(*notes, *signed_in))
+                self.assertEqual(record["confinement"], {"state": "confined"})
+                self.assertEqual({path for path, found in seen["read"].items() if found == "done"},
+                                 {str(path) for path in (*notes, own) if path})
+                self.assertEqual(seen["complete"][0], 0, seen["complete"])
+
     def test_a_folder_that_cannot_be_added_refuses_before_a_window_opens(self):
         rows = ((self.root / "absent", "path-missing"), (self.task_file, "path-missing"),
                 (self.root / "login", "lane-writable-home"), (self.accounts["codex"], "lane-writable-seat"),

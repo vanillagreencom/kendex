@@ -229,6 +229,7 @@ On Linux a desktop task runs protected. The harness and each program it starts s
 - Set `--cwd` to the narrowest folder that holds the work. With an explicit `--cwd` on `HOME`, or a result file directly in it, the task can change files there.
 - Add `--desktop` when the task uses the owner's screen. `--browser` includes it. Either one opens the Wayland and X11 displays alone, so `human-input move` and `human-input click` fail inside the task. When a page shows a robot check, the task leaves the page open, says so in its Output and ends, and the Jarvis session does the clicks.
 - The private settings file is hidden: `.env.local` and the file that `KENDEX_ENV_FILE` names read as empty in each folder the task sees. A variable that such a file sets is not in the task's environment.
+- Each configured account other than the task's own reads as an empty folder where it stands below a folder the task sees.
 - The terminal server, the session bus, the SSH agent and the password broker's folder are out of reach. A program that signs in through one of them is signed out inside the task.
 - Linear, Slack and GitHub are signed out inside a task: the session reads what the task needs from them first and hands the text over with `--input`.
 - A `second-opinion` review is not available inside a protected task, because the task holds only its own account's sign-in. The session runs the review outside.

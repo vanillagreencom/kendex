@@ -3664,7 +3664,7 @@ fn task_plan(
         }
     }
     if harness == Harness::Codex {
-        let mut known = configured;
+        let mut known = configured.clone();
         known.extend(seats.iter().map(|seat| (seat.clone(), harness)));
         let links = CodexSeatLinks::read(&seat, &known, Some(&account))?;
         links.grant_shared_folders(&mut writable);
@@ -3686,6 +3686,17 @@ fn task_plan(
         databases = links.mount_shared_files(&writable, &mut views.mounts);
     }
     read_only.extend(views.read_only_sources(&writable));
+    // As in a worker's view, the cover holds each configured account that
+    // stands below a folder in the view, except the task's own.
+    for (other, _) in &configured {
+        if !seats.contains(other) {
+            views.hide_unpicked(
+                &view_root,
+                other,
+                writable.iter().chain(&readable).chain(&read_only).cloned(),
+            );
+        }
+    }
     if !views.directories.is_empty() {
         read_only.push(view_root.clone());
     }
