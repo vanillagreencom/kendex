@@ -263,12 +263,12 @@ class TaskContract(unittest.TestCase):
         self.assertEqual(result.returncode, 0 if success else 1, result.stderr)
         return json.loads(result.stdout) if success else result
 
-    def launch(self, harness, suffix="", success=True, model=None):
+    def launch(self, harness, suffix="", success=True, model=None, options=("--browser",)):
         model = model or ("github-copilot/gpt-5" if harness == "pi" else "standard")
         return self.call("launch", "--name", "Inspect " + harness + suffix, "--harness", harness,
                          "--model", model, "--task-file", self.task_file,
                          "--result-file", self.home / ("result-" + harness + suffix + ".md"),
-                         "--input", self.task_file, "--account", self.accounts[harness], "--browser", success=success)
+                         "--input", self.task_file, "--account", self.accounts[harness], *options, success=success)
 
     def saved_tasks(self):
         return [json.loads(path.read_text()) for path in self.record_path.parent.joinpath("tasks").glob("*.json")]
@@ -1756,6 +1756,36 @@ sys.exit(task.main())
         windows = self.task_windows()
         self.assert_unprotected_refused(self.launch("codex", suffix="refused", success=False), "grants-unread")
         self.assertEqual(self.task_windows(), windows)
+
+    @unittest.skipUnless(sys.platform == "linux", "only Linux has the wrapper")
+    def test_a_task_with_a_closed_network_starts_only_with_an_answer_from_orch(self):
+        runtime = self.skills / "orch/scripts/orch-runtime"
+        real = runtime.with_name("orch-runtime-real")
+        runtime.rename(real)
+        runtime.write_text("#!/bin/sh\n[ \"$1\" != task-launch ] || { echo fixture-cause >&2; exit 69; }\nexec "
+                           + shlex.quote(str(real)) + ' "$@"\n')
+        runtime.chmod(0o755)
+        settings = self.home / "kendex.settings.toml"
+        unset = settings.read_text()
+        closed = unset + 'ORCH_LANE_NETWORK = "closed"\n'
+        # A retired key makes orch's settings read refuse, whatever it holds.
+        unread = unset + 'ORCH_CONSUMER_REPOS = "owner/repo"\n'
+        for name, text, options, causes in (
+                ("closed", closed, (), ("ORCH_LANE_NETWORK", "fixture-cause")),
+                ("unread", unread, (), ("ORCH_LANE_NETWORK", "ORCH_CONSUMER_REPOS")),
+                ("unset", unset, (), None), ("browser", closed, ("--browser",), None)):
+            with self.subTest(setting=name):
+                settings.write_text(text)
+                windows = self.task_windows()
+                answer = self.launch("codex", suffix=name, options=options, success=causes is None)
+                if causes:
+                    self.assertIn("refused=grants-unread", answer.stderr)
+                    for cause in causes:
+                        self.assertIn(cause, answer.stderr)
+                    self.assertEqual(self.task_windows(), windows)
+                else:
+                    self.assertEqual((answer["state"], answer["confinement"]["state"], answer["confinement"]["cause"]),
+                                     ("running", "unconfined", "grants-unread"))
 
     @unittest.skipUnless(sys.platform == "linux", "only Linux has the wrapper")
     def test_a_task_never_starts_unprotected_while_orch_is_being_built(self):

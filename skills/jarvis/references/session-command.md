@@ -232,7 +232,7 @@ On Linux a desktop task runs protected. The harness and each program it starts s
 - The terminal server, the session bus, the SSH agent and the password broker's folder are out of reach. A program that signs in through one of them is signed out inside the task.
 - Linear, Slack and GitHub are signed out inside a task: the session reads what the task needs from them first and hands the text over with `--input`.
 - A `second-opinion` review is not available inside a protected task, because the task holds only its own account's sign-in. The session runs the review outside.
-- Orch's [closed network](../../orch/references/settings.md#closed-network) setting also holds a task. If that network cannot be made, the launch refuses.
+- Orch's [closed network](../../orch/references/settings.md#closed-network) setting also holds a task. If that network cannot be made, the launch refuses. With the setting on, a task without `--browser` starts only with an answer from orch.
 - A task with `--browser` can reach local programs of this computer even with that setting, so add it only for a browser task.
 - A named path that is missing refuses the launch with `path-missing` and names the path. The launch makes an absent result folder.
 - `--write` refuses the user's home, a folder that holds it, an account folder, a protected sign-in folder and a folder that holds the terminal server's socket. The refusal names the folder.
@@ -246,7 +246,7 @@ A task that cannot be protected starts without protection. On a computer that [r
 |---|---|
 | `confinement-unavailable` | Run `orch-runtime ready --duty launch` and apply its `fix=`. |
 | `harness-binary-unavailable-in-view` | Install the harness outside `/tmp`, or name it in `AGENT_RUNTIME_HARNESS_BINARIES`. |
-| `grants-unread` | Orch gave no answer for this start. Repair what the detail names, then launch the task again. |
+| `grants-unread` | Orch gave no answer for this start. The launch also refuses with this name when the closed network is set or its setting cannot be read. Repair what the detail names, then launch the task again. |
 | `grant-home` | Launch a Pi task on Pi's own account. |
 | `linked-seat` | Replace the named link in the Codex home with the real file. |
 | `token-on-session-bus` | Update Copilot CLI. |

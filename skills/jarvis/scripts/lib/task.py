@@ -543,8 +543,19 @@ class Task(Session):
             if b"setup-building" in (getattr(unread, "stderr", None) or b""):
                 # The build outlives this call, and the next launch finds it.
                 raise Refusal("orch-building", "fix=launch the task again once orch is built") from unread
-            view = {"confinement": {"state": "unconfined", "cause": "grants-unread",
-                                    "detail": detail or type(unread).__name__}}
+            detail = detail or type(unread).__name__
+            if not args.browser:
+                # Orch alone makes the closed network, so only its answer
+                # starts a task where that network is set.
+                setting = self.run([BASH, str(ORCH_RUNTIME.with_name("orch-env")), "ORCH_LANE_NETWORK", ""],
+                                   check=False, env=dict(os.environ))
+                if setting.returncode:
+                    raise Refusal("grants-unread", "ORCH_LANE_NETWORK could not be read and orch gave no answer"
+                                  " for this start: " + setting.stderr.strip()) from unread
+                if setting.stdout != "\n":
+                    raise Refusal("grants-unread", "ORCH_LANE_NETWORK is set and orch gave no answer"
+                                  " for this start: " + detail) from unread
+            view = {"confinement": {"state": "unconfined", "cause": "grants-unread", "detail": detail}}
         record.update(confinement=view["confinement"], launch_inputs=view.get("inputs"))
         self.write(record)
         return view
