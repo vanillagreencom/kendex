@@ -61,6 +61,7 @@ pub mod job;
 mod obligations;
 pub mod prepare;
 mod receipt;
+pub use receipt::write_tmux_launch;
 pub use receipt::{HerdrOpened as HerdrOpenedReceipt, HerdrReceipt, tmux_receipt_pane};
 #[cfg(test)]
 mod testing;

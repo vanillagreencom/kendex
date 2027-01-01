@@ -4943,6 +4943,8 @@ fn a_launch_whose_line_never_reached_its_window_closes_it_and_one_whose_paste_we
             "{verb}: the window: {windows}"
         );
         assert_eq!(record.exists(), stands, "{verb}: the record");
+        let script = record.with_added_extension("launch");
+        assert_eq!(script.exists(), stands, "{verb}: the script");
         if stands {
             let recorded: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
@@ -4951,6 +4953,13 @@ fn a_launch_whose_line_never_reached_its_window_closes_it_and_one_whose_paste_we
                 inspected["pane"]["reading"], "live",
                 "{verb}: the record names the window it opened: {inspected}"
             );
+            pane.tmux(&["kill-window", "-t", &format!("{}:launched", pane.session)]);
+            let stopped = standalone_reply(&mut Command::new(binary()), &["stop"], &record);
+            assert_eq!(
+                stopped["result"]["window"]["close"], "already-gone",
+                "{stopped}"
+            );
+            assert!(!script.exists(), "{verb}: stop retires the script");
         }
     }
 }
@@ -8087,6 +8096,75 @@ impl Drop for ConfinedWorld {
                 .output();
         }
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn tmux_launches_use_a_private_script_outside_posix_shells() {
+    let world = ConfinedWorld::new();
+    let shell = world.root.join("restricted-shell");
+    write_executable(
+        &shell,
+        r#"#!/usr/bin/env python3
+import os, shlex, stat
+words = shlex.split(input())
+if len(words) != 3 or words[:2] != ["exec", "/bin/sh"]:
+    raise SystemExit("only exec /bin/sh FILE is supported")
+if stat.S_IMODE(os.stat(words[2]).st_mode) != 0o600:
+    raise SystemExit("launch file is not private")
+os.execv(words[1], words[1:])
+"#,
+    );
+    tmux_at(
+        &world.lanes,
+        &["set-option", "-g", "default-shell", shell.to_str().unwrap()],
+    );
+    let mut failed = Vec::new();
+    let payload = "after-unlink".repeat(1024);
+    for (window, protected) in [("protected", true), ("plain", false)] {
+        let program = world.root.join("claude");
+        let report = world.wt.join(window);
+        write_executable(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s:%s' \"${{AGENT_RUNTIME_CONFINED:-plain}}\" \"$LAUNCH_PAYLOAD\" > {}\n",
+                agent_runtime::launch::shell_quote(report.to_str().unwrap())
+            ),
+        );
+        let intent = world.root.join("intent.json");
+        let record = world.root.join(format!("record {window}.json"));
+        let mut body = serde_json::json!({
+            "harness": "claude", "home": world.seat, "cwd": world.wt, "program": program,
+            "env": {"LAUNCH_PAYLOAD": payload},
+        });
+        if protected {
+            body["grants"] = serde_json::json!({
+                "writable": [world.wt], "seats": [world.seat], "runtime_dir": world.rt,
+                "file": world.root.join("grants.json"),
+            });
+        }
+        std::fs::write(&intent, body.to_string()).unwrap();
+        let launched = world
+            .launch_command(&intent, Path::new(record.file_name().unwrap()), window)
+            .current_dir(&world.root)
+            .output()
+            .unwrap();
+        assert!(launched.status.success(), "{window}: {:?}", launched);
+        let launched: serde_json::Value = serde_json::from_slice(&launched.stdout).unwrap();
+        assert!(launched["result"]["command_line"].as_str().unwrap().len() > 8192);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let confinement = if protected { "1" } else { "plain" };
+        let expected = format!("{confinement}:{payload}");
+        while std::fs::read_to_string(&report).as_deref().ok() != Some(expected.as_str()) {
+            if std::time::Instant::now() >= deadline {
+                failed.push(window);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        assert!(!record.with_added_extension("launch").exists(), "{window}");
+    }
+    assert!(failed.is_empty(), "harness did not start: {failed:?}");
 }
 
 fn reported(rows: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {

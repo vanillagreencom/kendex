@@ -160,6 +160,7 @@ class Task(Session):
 
     def retire_launch(self):
         """Remove what the closed task's launch left beside its record."""
+        self.launched.with_name(self.launched.name + ".launch").unlink(missing_ok=True)
         self.launched.unlink(missing_ok=True)
         # Match agent-runtime's launch_grants_path for this task's grants.
         key = sha256(os.fsencode(self.private / "grants.json")).hexdigest()

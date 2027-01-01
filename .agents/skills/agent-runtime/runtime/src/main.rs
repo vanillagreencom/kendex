@@ -25,7 +25,7 @@ use serde_json::{Map, Value};
 use agent_runtime::accounts::{self, walk};
 use agent_runtime::clock;
 use agent_runtime::controller::{self, views::MarkKind};
-use agent_runtime::effects::{HerdrOpenedReceipt, HerdrReceipt};
+use agent_runtime::effects::{HerdrOpenedReceipt, HerdrReceipt, write_tmux_launch};
 use agent_runtime::error::{Error, Result};
 use agent_runtime::harness::{self, Harness};
 use agent_runtime::host::{self, Close, PaneFields};
@@ -3503,10 +3503,15 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     ),
                 });
             }
+            let script = record_path.with_added_extension("launch");
             let input = start.publish_inputs().map_err(|error| error.to_string());
             let loaded = match input.and_then(|()| {
-                host::load_line(&pane, &rec.fields.command_line)
-                    .map_err(|error| error.key().to_owned())
+                let line = write_tmux_launch(&script, &start.line, true)
+                    .map_err(|error| error.to_string())?;
+                host::load_line(&pane, &line).map_err(|error| {
+                    let _ = std::fs::remove_file(&script);
+                    error.key().to_owned()
+                })
             }) {
                 Ok(loaded) => loaded,
                 Err(cause) => {
@@ -3524,6 +3529,9 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 }
             };
             if let Err(e) = loaded.paste() {
+                if host::paste_was_unsent(&e) {
+                    let _ = std::fs::remove_file(&script);
+                }
                 return Err(Error::refused(
                     "launch-line-unanswered",
                     &[
@@ -3758,6 +3766,9 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     cause: "stop-unconfirmed".to_owned(),
                 },
             };
+            if matches!(window, Close::Closed | Close::AlreadyGone) {
+                let _ = std::fs::remove_file(record_path.with_added_extension("launch"));
+            }
             rec.fields.stopped = Some(StopRecord {
                 at: clock::now(),
                 outcome: outcome.clone(),
@@ -4042,9 +4053,7 @@ fn prepare_home(intent: &mut LaunchIntent) -> Result<()> {
     Ok(())
 }
 
-/// Have a protected launch's wrapper unset the opener's NAMES. Its options
-/// travel in a file, while the start line is typed into a terminal that
-/// takes 4096 bytes, however many names the opener lists. A name the launch
+/// Have a protected launch's wrapper unset the opener's NAMES. A name the launch
 /// or its wrapper sets, and Git's numbered settings, which the line extends,
 /// stay on it.
 fn unset_in_wrapper(command: &mut launch::LaunchCommand, names: &[String]) {
