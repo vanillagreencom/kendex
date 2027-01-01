@@ -2145,7 +2145,7 @@ impl Operation<'_> {
 
     /// Close the standing pane alone by exact id, as `close_window` closes
     /// its window.
-    pub(crate) fn close_pane(&mut self, pane: Standing<Pane>) -> Result<Close> {
+    pub fn close_pane(&mut self, pane: Standing<Pane>) -> Result<Close> {
         self.check_pane_token(&pane)?;
         self.write_signal()?;
         let close = host::kill_pane(pane.key());
@@ -2156,12 +2156,52 @@ impl Operation<'_> {
     /// Keep the standing pane on its server once its harness exits. A
     /// controller's pane is kept so the session it holds outlives the
     /// harness: the dead-overseer recovery opens the successor in that
-    /// session, and the retirement closes the dead pane's window. Only a
-    /// pane nothing of the effect polls again is kept, since the polls read
-    /// a kept pane as unreadable, never gone.
+    /// session, and the retirement closes the dead pane's window. Worker
+    /// starts poll with retention and then call [`Self::end_pane_retention`].
     pub fn keep_pane(&self, pane: &Standing<Pane>) -> std::result::Result<(), crate::Error> {
         self.check_pane_token(pane)?;
         host::keep_on_exit(pane.key())
+    }
+
+    /// End a startup's override and read an exited pane before its caller closes it.
+    pub fn end_pane_retention(
+        &self,
+        pane: &Standing<Pane>,
+        capture: bool,
+    ) -> Result<Option<Result<Vec<String>>>> {
+        self.check_pane_token(pane)?;
+        let pane = pane.key();
+        let dead = || {
+            capture
+                && matches!(
+                    host::pane_state(&pane.server, &pane.id),
+                    Reading::Live(host::PaneState::Dead(_))
+                )
+        };
+        if !dead() {
+            host::set_exit_retention(pane, false)?;
+            if !dead() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(host::capture(pane).map(|screen| {
+            let mut lines = observe::screen_tail(&screen);
+            lines.reverse();
+            lines.truncate(6);
+            let mut remaining = 512;
+            for line in &mut lines {
+                *line = line
+                    .trim_end()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(remaining)
+                    .collect();
+                remaining -= line.chars().count();
+            }
+            lines.retain(|line| !line.is_empty());
+            lines.reverse();
+            lines
+        })))
     }
 
     /// Close the window of the set's standing pane on the server

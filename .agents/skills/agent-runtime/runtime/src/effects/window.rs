@@ -65,6 +65,7 @@ pub enum Polled {
 struct ScreenCheck<'a> {
     accept: &'a dyn Fn(&State) -> bool,
     stop_at_migration: bool,
+    retain: bool,
 }
 
 impl<'a> ScreenCheck<'a> {
@@ -72,6 +73,7 @@ impl<'a> ScreenCheck<'a> {
         Self {
             accept,
             stop_at_migration: false,
+            retain: false,
         }
     }
 }
@@ -451,7 +453,7 @@ impl Operation<'_> {
         command: &LaunchCommand,
         opening: &Opening,
     ) -> Result<std::result::Result<Pane, OpenRefusal>> {
-        self.open_window_with(server, session, name, command, opening, |_| Ok(()))
+        self.open_window_with(server, session, name, command, opening, |_, _| Ok(()))
     }
 
     /// Open a window as in [`Self::open_window`], running `before_line` after
@@ -466,7 +468,7 @@ impl Operation<'_> {
         name: &str,
         command: &LaunchCommand,
         opening: &Opening,
-        before_line: impl FnOnce(&Pane) -> std::result::Result<(), E>,
+        before_line: impl FnOnce(&Self, &Pane) -> std::result::Result<(), E>,
     ) -> Result<std::result::Result<Pane, OpenRefusal<E>>> {
         let Some(tmux) = opening.tmux() else {
             return Ok(Err(OpenRefusal::Refused(crate::Error::refused(
@@ -514,7 +516,7 @@ impl Operation<'_> {
         };
         let refusal = match failed {
             Some(refusal) => OpenRefusal::LineUnsent { refusal },
-            None => match before_line(&pane) {
+            None => match before_line(self, &pane) {
                 Err(refusal) => OpenRefusal::BeforeLine { refusal },
                 Ok(()) => match host::send_line(&pane, &line) {
                     Ok(()) => return Ok(Ok(pane)),
@@ -964,26 +966,19 @@ impl Operation<'_> {
         owns: &dyn Fn(&str) -> bool,
         recorded: Option<&Identity>,
         accept: &dyn Fn(&State) -> bool,
-    ) -> Result<Polled> {
-        self.await_runner_state(&Runner::Tmux(pane.clone()), harness, owns, recorded, accept)
-    }
-
-    pub(crate) fn await_runner_state(
-        &mut self,
-        terminal: &Runner,
-        harness: Harness,
-        owns: &dyn Fn(&str) -> bool,
-        recorded: Option<&Identity>,
-        accept: &dyn Fn(&State) -> bool,
+        retain: bool,
     ) -> Result<Polled> {
         let deadline = self.verify_deadline()?;
         Ok(self
             .await_state_until(
-                terminal,
+                &Runner::Tmux(pane.clone()),
                 harness,
                 owns,
                 recorded,
-                ScreenCheck::accepting(accept),
+                ScreenCheck {
+                    retain,
+                    ..ScreenCheck::accepting(accept)
+                },
                 deadline,
             )?
             .continue_value()
@@ -1007,6 +1002,7 @@ impl Operation<'_> {
             ScreenCheck {
                 accept: &crate::effects::prepare::idle,
                 stop_at_migration,
+                retain: false,
             },
             deadline,
         )
@@ -1085,6 +1081,9 @@ impl Operation<'_> {
                         state,
                         screen_tail: observe::screen_tail(&screen),
                     }
+                }
+                Reading::Unreadable { cause } if check.retain && cause == host::PANE_DEAD => {
+                    return Ok(ControlFlow::Continue(Polled::Unobservable { cause }));
                 }
                 Reading::Unreadable { cause } => Polled::Unobservable { cause },
             };
@@ -1813,6 +1812,98 @@ impl Operation<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_controller_waits_to_its_bound_on_a_kept_dead_pane() {
+        use crate::effects::{Bootstrap, testing};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct PollClock {
+            start: Instant,
+            waited: AtomicBool,
+        }
+
+        impl crate::clock::Clock for PollClock {
+            fn now(&self) -> Instant {
+                if self.waited.load(Ordering::Relaxed) {
+                    self.start + POLL
+                } else {
+                    self.start
+                }
+            }
+
+            fn wall(&self) -> SystemTime {
+                UNIX_EPOCH
+            }
+
+            fn sleep(&self, _: Duration) {
+                assert!(!self.waited.swap(true, Ordering::Relaxed));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let private = host::Private::start(&root);
+        private.ask(&["set-option", "-p", "-t", "%0", "remain-on-exit", "on"]);
+        private.ask(&["respawn-pane", "-k", "-t", "%0", "exit 1"]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pane = loop {
+            if let Reading::Live(host::PaneState::Dead(pane)) = host::pane_state(&private.0, "%0") {
+                break pane;
+            }
+            assert!(Instant::now() < deadline, "the pane never read dead");
+            std::thread::sleep(POLL);
+        };
+
+        let settings = testing::settings(&root);
+        let env = crate::journal::Env::system().unwrap();
+        let path = root.join(crate::record::FLEET_FILE_NAME);
+        let intent: crate::intent::Intent = serde_json::from_value(json!({
+            "id": "start-controller:overseer:3:1-1", "op": "start-controller",
+            "target": "overseer:3", "revision": 0, "created_at": "2026-01-29T15:20:00Z",
+            "outcome": "unconfirmed", "obligations": {"standing": [], "discharged": []}
+        }))
+        .unwrap();
+        let mut fleet: Value = serde_json::from_str(testing::FLEET).unwrap();
+        fleet["intents"] = json!([intent]);
+        std::fs::write(&path, serde_json::to_vec(&fleet).unwrap()).unwrap();
+        let clock = PollClock {
+            start: Instant::now(),
+            waited: AtomicBool::new(false),
+        };
+        let run = testing::run(&path, &settings, &env, &root, root.join("mail"), &clock);
+        let mut operation = Operation::open(
+            &run,
+            &intent,
+            Bootstrap::Launch {
+                launch: None,
+                harness: Some(Harness::Claude),
+                auxiliary: None,
+            },
+        )
+        .unwrap();
+        let polled = operation
+            .await_state_until(
+                &Runner::Tmux(pane),
+                Harness::Claude,
+                &|_| false,
+                None,
+                ScreenCheck::accepting(&|_| false),
+                clock.start + POLL,
+            )
+            .unwrap();
+        assert!(matches!(
+            polled,
+            ControlFlow::Continue(Polled::Unobservable {
+                cause: host::PANE_DEAD
+            })
+        ));
+        assert!(clock.waited.load(Ordering::Relaxed));
+        assert!(matches!(
+            host::pane_state(&private.0, "%0"),
+            Reading::Live(host::PaneState::Dead(_))
+        ));
+    }
 
     /// The held wait reads who holds the pane and judges the screen only to
     /// refuse what the judge recognises: the harness holding its pane on a
