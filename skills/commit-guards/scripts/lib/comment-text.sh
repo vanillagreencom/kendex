@@ -76,7 +76,7 @@ gg_comment_family() { # PATH BLOBFILE — family token on stdout, empty when non
 
 # What a lane prints under its extraction refusal: the reader's own cause,
 # `comment-reader:KIND line=N` for a construct left open (a quote, a block
-# comment, a heredoc, a quoted substitution, a JavaScript regex body),
+# comment, a heredoc or a quoted substitution),
 # `comment-reader:unknown-family:FAM` or `comment-reader:awk-exit status=N`
 # otherwise, then which construct it could not follow, so an author edits
 # the quote or the opener and not the comment. The first line is pinned in
@@ -95,8 +95,6 @@ leaves that string open, or the quoting is a shape the reader does not model:
 CHECKS.md § comments lists both." ;;
     unclosed-block) GG_COMMENT_ERROR_DETAIL="comment-reader:$kind line=$line
 The block comment opened on line $line never closes." ;;
-    unclosed-regex) GG_COMMENT_ERROR_DETAIL="comment-reader:$kind line=$line
-The regex body opened on line $line has no closing slash on that line." ;;
     unclosed-heredoc) GG_COMMENT_ERROR_DETAIL="comment-reader:$kind line=$line
 The heredoc opened on line $line never reaches its terminator line: $word" ;;
     unclosed-substitution) GG_COMMENT_ERROR_DETAIL="comment-reader:$kind line=$line
@@ -144,6 +142,10 @@ gg_comment_text() { # FAMILY FILE PATH [WANT] — records on stdout
     -v esc_single="$esc_single" -v triple="$triple" -v str_multi="$str_multi" \
     -v want_str="$want_str" -v sq="'" '
   function word(ch) { return ch ~ /[A-Za-z0-9_]/ }
+  function js_opens_operand(token) {
+    return token == "" || token ~ /^[([{;,=:?~!%^&|*+-]$/ ||
+      token ~ /^(=>|!==?|return|throw|case|delete|void|typeof|new|in|instanceof|yield|await|else|do|default)$/
+  }
   # Whether S ends inside an arithmetic `((`: more openers than closers.
   function in_arith(s,   n, k) {
     n = 0
@@ -162,7 +164,6 @@ gg_comment_text() { # FAMILY FILE PATH [WANT] — records on stdout
   }
   {
     line = $0; n = length(line); i = 1
-    if (st == "regex") next
     if (NR == 1 && fam == "hash" && substr(line, 1, 2) == "#!") next
     if (st == "heredoc") {
       probe = line
@@ -202,8 +203,12 @@ gg_comment_text() { # FAMILY FILE PATH [WANT] — records on stdout
         i++; continue
       }
       rest = substr(line, i)
-      if (!match(rest, cls)) break
-      i += RSTART - 1
+      if (js) {
+        if (match(rest, /^[[:space:]]+/)) { i += RLENGTH; continue }
+      } else {
+        if (!match(rest, cls)) break
+        i += RSTART - 1
+      }
       c = substr(line, i, 1)
       if (bo != "" && substr(line, i, length(bo)) == bo) {
         j = index(substr(line, i + length(bo)), bc)
@@ -221,9 +226,9 @@ gg_comment_text() { # FAMILY FILE PATH [WANT] — records on stdout
         print NR "\t" t
         i = n + 1; break
       }
-      # Only the leading if condition opener distinguishes this regex from
-      # division without tracking the surrounding expression grammar.
-      if (js && c == "/" && substr(line, 1, i - 1) ~ /^[[:space:]]*if[[:space:]]*\([[:space:]]*$/) {
+      # Use the previous significant token, not the line prefix: an operand
+      # can start on the next line, even after intervening comments.
+      if (js && c == "/" && js_opens_operand(prev)) {
         in_class = 0
         for (j = i + 1; j <= n; j++) {
           rc = substr(line, j, 1)
@@ -232,8 +237,21 @@ gg_comment_text() { # FAMILY FILE PATH [WANT] — records on stdout
           else if (rc == "]") in_class = 0
           else if (rc == "/" && !in_class) break
         }
-        if (j > n) { st = "regex"; opened = NR; i = n + 1; break }
-        i = j + 1; continue
+        # A comment leader is stronger evidence than an ambiguous regex closer.
+        if (j <= n && substr(line, j, 2) !~ /^\/[\/*]$/) {
+          prev = "operand"; i = j + 1; continue
+        }
+      }
+      if (js) {
+        if (match(rest, /^(=>|!==?|>+=?)/)) {
+          prev = substr(rest, 1, RLENGTH); i += RLENGTH; continue
+        }
+        if (match(rest, /^[[:alnum:]_$#\200-\377]+|^\+\+|^--/)) {
+          # A keyword-shaped property after a dot still ends an operand.
+          prev = (prev == ".") ? "operand" : substr(rest, 1, RLENGTH)
+          i += RLENGTH; continue
+        }
+        prev = (c == "\"" || c == sq || c == "`" || (c == "!" && !js_opens_operand(prev))) ? "operand" : c
       }
       if (shell && subn > 0 && c == "(") { subdepth[subn]++; i++; continue }
       # Outside a string a shell backslash quotes the next character, so an
@@ -326,7 +344,6 @@ gg_comment_text() { # FAMILY FILE PATH [WANT] — records on stdout
     if (st == "bad") exit 3
     if (st == "code" && subn == 0) exit 0
     if (st == "block") what = "unclosed-block"
-    else if (st == "regex") what = "unclosed-regex"
     else if (st == "heredoc") what = "unclosed-heredoc"
     else if (st == "code" && subn > 0) { what = "unclosed-substitution"; opened = substart[subn] }
     else what = "unclosed-string"

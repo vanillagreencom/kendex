@@ -43,7 +43,7 @@ assert_eq() { # LABEL EXPECT ACTUAL
 # assignments; ARGS are passed through.
 R=""
 run() { # ENVS ARGS [default-sources] [UNAVAILABLE_OID]
-  local envs=() rc=0 out="" sources=('COMMIT_GUARDS_MD_REFS_SOURCE_PATHS=*.rs *.ts *.sh *.toml *.svg *.h *.c')
+  local envs=() rc=0 out="" sources=('COMMIT_GUARDS_MD_REFS_SOURCE_PATHS=*.rs *.js *.jsx *.ts *.sh *.toml *.svg *.h *.c')
   [ -z "$1" ] || IFS=',' read -ra envs <<<"$1"
   [ "${3:-}" != default-sources ] || sources=()
   # These grammar fixtures select their source extensions explicitly. Real
@@ -412,9 +412,12 @@ fx_rs_string() { world_src rs-string; put src/lib.rs 'fn f() -> &'"'"'static str
 fx_rs_comment() { world_src rs-comment; put src/lib.rs '// AGENTS.md \302\247 Gone\nfn f() {}\n'; }
 fx_js_regex() { # NAME HEADING
   world_src "$1"
-  put src/reader.ts "  if (/^[\`\`\`\"'//*]/.test(s)) {}\n// \`value\` doesn't change the rule.\n// AGENTS.md \302\247 $2\n"
+  put src/reader.js "const found = hasWord(s)\n  || /[\`]/.test(s);\n// AGENTS.md \302\247 $2\n"
 }
-fx_js_regex_open() { world_src "$1"; put src/reader.ts 'if (/[x/\n// AGENTS.md \302\247 Rules\n'; }
+fx_jsx_tags() {
+  world_src "$1"
+  put src/reader.jsx 'const icon = <Icon active={ready} /> / 2; // AGENTS.md \302\247 Gone\nconst view = <Panel></Panel> / 2; // AGENTS.md \302\247 Gone\nconst item = <Box return/>; // AGENTS.md \302\247 Gone\nconst n = <span>/{/* AGENTS.md \302\247 Gone */}</span>;\n'
+}
 fx_dec_ok() { world_src_dec dec-ok; put scripts/smoke.sh "$SH"'# What this covers is D008 \302\247 Scope.\ntrue\n'; }
 fx_dec_dead() { world_src_dec dec-dead; put scripts/smoke.sh "$SH"'# What this covers is D008 \302\247 Reach.\ntrue\n'; }
 # The bare ID sits beside a live citation: a file holding no section sign is
@@ -453,10 +456,9 @@ run_rows \
   "a TOML string citing a heading the target does not have is dead|fx_toml_dead||--all|rc=1 $(dead kendex.toml 1 "$(noprefix 'AGENTS.md § Gone' AGENTS.md Gone)");$(failed 1 1 2 1)" \
   "a string literal outside a manifest is not judged|fx_rs_string||--all|rc=0 $(clean 0 2 1)" \
   "control: the same citation in that file's comment is judged|fx_rs_comment||--all|rc=1 $(dead src/lib.rs 1 "$(noprefix 'AGENTS.md § Gone' AGENTS.md Gone)");$(failed 1 1 2 1)" \
-  "a citation after a leading if regex and backtick apostrophe prose is counted and resolves|fx_js_regex js-regex-ok Rules||--all|rc=0 $(clean 1 2 1)" \
-  "the missing-heading twin after that regex is a citation violation|fx_js_regex js-regex-dead Gone||--all|rc=1 $(dead src/reader.ts 3 "$(noprefix 'AGENTS.md § Gone' AGENTS.md Gone)");$(failed 1 1 2 1)" \
-  "an incomplete leading if regex leaves citations unjudged in advisory mode|fx_js_regex_open js-regex-open||--all|rc=0 md-refs: extraction=src/reader.ts:unclosed-regex:1;$(clean 0 2 0 "$DEC_NO" "$(unmeasured 1 extraction=1)")" \
-  "strict mode refuses the same incomplete regex|fx_js_regex_open js-regex-open-strict||--all --strict|rc=2 md-refs: extraction=src/reader.ts:unclosed-regex:1;md-refs: incomplete=files=1 skipped=$(unmeasured 1 extraction=1)" \
+  "a citation after a line-leading logical OR regex is counted and resolves|fx_js_regex js-regex-ok Rules||--all|rc=0 $(clean 1 2 1)" \
+  "the missing-heading twin after that regex is a citation violation|fx_js_regex js-regex-dead Gone||--all|rc=1 $(dead src/reader.js 3 "$(noprefix 'AGENTS.md § Gone' AGENTS.md Gone)");$(failed 1 1 2 1)" \
+  "JSX tag boundaries and text slashes do not hide dead citations|fx_jsx_tags jsx-tags||--all --strict|rc=1 $(dead src/reader.jsx 1 "$(noprefix 'AGENTS.md § Gone' AGENTS.md Gone)");$(dead src/reader.jsx 2 "$(noprefix 'AGENTS.md § Gone' AGENTS.md Gone)");$(dead src/reader.jsx 3 "$(noprefix 'AGENTS.md § Gone' AGENTS.md Gone)");$(dead src/reader.jsx 4 "$(noprefix 'AGENTS.md § Gone' AGENTS.md Gone)");$(failed 4 4 2 1)" \
   "a decision citation in comment text checks the heading|fx_dec_ok||--all|rc=0 $(clean 1 2 1 "$DEC_YES")" \
   "a decision citing a heading it does not have is dead|fx_dec_dead||--all|rc=1 $(dead scripts/smoke.sh 2 "$(noprefix 'D008 § Reach.' docs/decisions/D008-scope.md 'Reach.')");$(failed 1 1 2 1 "$DEC_YES")" \
   "a bare decision ID in a comment is prose, not a citation, beside the § one it is|fx_dec_bare||--all|rc=0 $(clean 1 2 1 "$DEC_YES")" \
@@ -507,10 +509,10 @@ bare|Read plugins.md § Invariants.|rc=1 $(dead .codex/agents/runtime.toml 2 "$(
 CASES
 
 fx_js_regex js-regex-control Rules
-gg_mutant MUTANT_READER lib/comment-text.sh '      if (js && c == "/"' '      if (0 && js && c == "/"'
+gg_mutant MUTANT_READER lib/comment-text.sh '      if (js && c == "/" && js_opens_operand(prev)) {' '      if (0 && js && c == "/" && js_opens_operand(prev)) {'
 MDR="${MUTANT_READER%/lib/comment-text.sh}/md-refs"
-assert_eq "control: former regex handling leaves the resolving citation unjudged" \
-  "rc=0 md-refs: extraction=src/reader.ts:unclosed-string:2;$(clean 0 2 0 "$DEC_NO" "$(unmeasured 1 extraction=1)")" "$(run "" --all)"
+assert_eq "control: without the token-based regex rule the resolving citation is unjudged" \
+  "rc=0 md-refs: extraction=src/reader.js:unclosed-string:2;$(clean 0 2 0 "$DEC_NO" "$(unmeasured 1 extraction=1)")" "$(run "" --all)"
 MDR="$SKILL_DIR/scripts/md-refs"
 # The notice's explanation opens with the reader's cause at the opener's
 # line and says no citation in the file was judged, so the citation is not
