@@ -101,13 +101,30 @@ run_files \
   "an opening bracket admits a regex|a.ts|const choices = [/[\`]/]; // $W\n|hits=1: $W" \
   "a comma admits a regex|a.js|check(s, /[\`]/); // $W\n|hits=1: $W" \
   "a semicolon admits a regex on the next line|a.js|check(s);\n/[\`]/.test(s); // $W\n|hits=2: $W" \
-  "return admits a regex|a.ts|function pattern() { return /[\`]/; } // $W\n|hits=1: $W" \
-  "division after an identifier survives a line break and comment|a.js|const n = notreturn /* = */\n / a / b; // $W\n|hits=2: $W" \
-  "division after a number leaves the later comment|a.js|const n = 42 / a / b; // $W\n|hits=1: $W" \
-  "division after closing brackets leaves the later comment|a.ts|const n = (xs[0] / a) / b; // $W\n|hits=1: $W" \
-  "division after a closing brace leaves the later comment|a.js|const n = { valueOf() { return 4; } } / a; // $W\n|hits=1: $W" \
-  "division after postfix operators leaves both comments|a.js|n++ / a; // $W\nm-- / a; // $W\n|hits=1: $W;2: $W" \
-  "division after a keyword-shaped property leaves the later comment|a.js|const n = obj.return / a / b; // $W\n|hits=1: $W" \
+  "bare return admits a backtick regex before a spaced comment|a.ts|function pattern() { return /[\`]/ // $W\n}\n|hits=1: $W" \
+  "a regex containing > ends before a spaced comment|a.js|const re = />/ // $W\n|hits=1: $W" \
+  "a regex starting with > can contain a backtick|a.js|const re = />[\`]/ // $W\n|hits=1: $W" \
+  "an arrow admits a regex|a.js|const pattern = () => /[\`]/; // $W\n|hits=1: $W" \
+  "a unary bang admits a regex|a.js|const noMatch = !/[\`]/.test(s); // $W\n|hits=1: $W" \
+  "inequality admits a regex|a.js|const other = re != /[\`]/; // $W\n|hits=1: $W" \
+  "strict inequality admits a regex|a.js|const other = re !== /[\`]/; // $W\n|hits=1: $W" \
+  "division after an identifier survives a line break and comment|a.js|const n = notreturn /* = */\n / \"2/3\".length; // $W\n|hits=2: $W" \
+  "division after a number leaves the later comment|a.js|const n = 42 / \"2/3\".length; // $W\n|hits=1: $W" \
+  "division after a literal leaves the later comment|a.ts|const n = \"42\" / \"2/3\".length; // $W\n|hits=1: $W" \
+  "division after a closing parenthesis leaves the later comment|a.ts|const n = (xs[0]) / \"2/3\".length; // $W\n|hits=1: $W" \
+  "division after a closing bracket leaves the later comment|a.ts|const n = xs[0] / \"2/3\".length; // $W\n|hits=1: $W" \
+  "division after a closing brace leaves the later comment|a.js|const n = { valueOf() { return 4; } } / \"2/3\".length; // $W\n|hits=1: $W" \
+  "division after postfix operators leaves both comments|a.js|n++ / \"2/3\".length; // $W\nm-- / \"2/3\".length; // $W\n|hits=1: $W;2: $W" \
+  "division after a keyword-shaped property leaves the later comment|a.js|const n = obj.return / \"2/3\".length; // $W\n|hits=1: $W" \
+  "division after postfix non-null assertion leaves the later comment|a.ts|const n = total! / count; // $W\n|hits=1: $W" \
+  "postfix bang does not hide a quoted divisor or the comment after it|a.ts|const n = total! / \"2/3\".length; // $W\n|hits=1: $W" \
+  "division after a generic type assertion leaves the later comment|a.ts|const n = seconds as Count<number> / 60; // $W\n|hits=1: $W" \
+  "division after a JSX closing tag leaves the later comment|a.jsx|const n = <Box></Box> / \"2/3\".length; // $W\n|hits=1: $W" \
+  "division after a JSX self-closing tag leaves the later comment|a.jsx|const n = <Box /> / \"2/3\".length; // $W\n|hits=1: $W" \
+  "a slash in JSX text does not hide a block comment in braces|a.jsx|const n = <span>/{/* $W */}</span>;\n|hits=1: $W " \
+  "a keyword-shaped JSX attribute does not hide the following line comment|a.jsx|const n = <Box return/>; // $W\n|hits=1: $W" \
+  "a default JSX attribute does not hide the following line comment|a.jsx|const el = <track default/>; // $W\n|hits=1: $W" \
+  "a TSX tag with a type argument does not hide the following line comment|a.tsx|const el = <List<number> />; // $W\n|hits=1: $W" \
   "a candidate with no same-line closer stays a slash|a.jsx|const n = <Box /> /\n  2; // $W\n|hits=2: $W"
 
 echo "=== hash family: word-start hashes, strings, shebang, heredocs ==="
@@ -216,6 +233,11 @@ run_files \
   "control: a string that does close is a string, and the comment after it is judged|a.rs|let s = \"spans\nlines\";\n// $W\n|hits=3: $W" \
   "a regex directly after a control condition is not tracked (stated limit)|a.ts|if (ready) /[\`]/.test(s);\n// $W\n|error=unclosed-string:1" \
   "a regex directly after a block is not tracked (stated limit)|a.js|if (ready) {} /[\`]/.test(s);\n// $W\n|error=unclosed-string:1" \
+  "a line break alone does not open a regex (stated limit)|a.js|debugger\n/[\`]/.test(s); // $W\n|error=unclosed-string:2" \
+  "a regex with a glued comment loses to the comment leader (stated limit)|a.js|const re = /[\`]/// $W\n|error=unclosed-string:1" \
+  "a regex directly after a division slash is read as code (stated limit)|a.js|const n = 4 / /[\`]/.test(s); // $W\n|error=unclosed-string:1" \
+  "a regex directly after a right shift assignment is read as code (stated limit)|a.js|n >>= /[\`]/.test(s); // $W\n|error=unclosed-string:1" \
+  "a keyword-shaped JSX attribute can still admit a false closer (stated limit)|a.jsx|const nodes = [<Box return/>, \"a/b\"]; // $W\n|hits=" \
   "an extensionless file is read under the grammar its shebang picks|run|#!/usr/bin/env bash\n# $W\n|hits=2: $W" \
   "a python shebang picks the python grammar, where a backslash escapes inside single quotes|run|#!/usr/bin/env python3\ns = 'don\\\\'t' # $W\n|hits=2: $W" \
   "a node shebang picks the C family with template literals|run|#!/usr/bin/env node\n// $W\n|hits=2: $W" \

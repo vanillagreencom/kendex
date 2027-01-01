@@ -142,6 +142,10 @@ gg_comment_text() { # FAMILY FILE PATH [WANT] — records on stdout
     -v esc_single="$esc_single" -v triple="$triple" -v str_multi="$str_multi" \
     -v want_str="$want_str" -v sq="'" '
   function word(ch) { return ch ~ /[A-Za-z0-9_]/ }
+  function js_opens_operand(token) {
+    return token == "" || token ~ /^[([{;,=:?~!%^&|*+-]$/ ||
+      token ~ /^(=>|!==?|return|throw|case|delete|void|typeof|new|in|instanceof|yield|await|else|do|default)$/
+  }
   # Whether S ends inside an arithmetic `((`: more openers than closers.
   function in_arith(s,   n, k) {
     n = 0
@@ -224,8 +228,7 @@ gg_comment_text() { # FAMILY FILE PATH [WANT] — records on stdout
       }
       # Use the previous significant token, not the line prefix: an operand
       # can start on the next line, even after intervening comments.
-      if (js && c == "/" && (prev == "" || prev ~ /^[([{;,=:?~!%^&|*+\/>-]$/ ||
-          prev ~ /^(return|throw|case|delete|void|typeof|new|in|instanceof|yield|await|else|do|default)$/)) {
+      if (js && c == "/" && js_opens_operand(prev)) {
         in_class = 0
         for (j = i + 1; j <= n; j++) {
           rc = substr(line, j, 1)
@@ -234,15 +237,21 @@ gg_comment_text() { # FAMILY FILE PATH [WANT] — records on stdout
           else if (rc == "]") in_class = 0
           else if (rc == "/" && !in_class) break
         }
-        if (j <= n) { prev = "operand"; i = j + 1; continue }
+        # A comment leader is stronger evidence than an ambiguous regex closer.
+        if (j <= n && substr(line, j, 2) !~ /^\/[\/*]$/) {
+          prev = "operand"; i = j + 1; continue
+        }
       }
       if (js) {
+        if (match(rest, /^(=>|!==?|>+=?)/)) {
+          prev = substr(rest, 1, RLENGTH); i += RLENGTH; continue
+        }
         if (match(rest, /^[[:alnum:]_$#\200-\377]+|^\+\+|^--/)) {
           # A keyword-shaped property after a dot still ends an operand.
           prev = (prev == ".") ? "operand" : substr(rest, 1, RLENGTH)
           i += RLENGTH; continue
         }
-        prev = (c == "\"" || c == sq || c == "`") ? "operand" : c
+        prev = (c == "\"" || c == sq || c == "`" || (c == "!" && !js_opens_operand(prev))) ? "operand" : c
       }
       if (shell && subn > 0 && c == "(") { subdepth[subn]++; i++; continue }
       # Outside a string a shell backslash quotes the next character, so an
