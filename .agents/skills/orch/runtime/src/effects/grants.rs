@@ -4015,7 +4015,7 @@ fn hold_programs(
 ) -> Result<()> {
     let refuse = |place: &Path| {
         let place = place.display().to_string();
-        let fix = "run the change in the home's own session";
+        let fix = "run the change in the home's own session, or replace a link with its file";
         refused("grant-program-unheld", &[("path", &place), ("fix", fix)])
     };
     let roots = writable.clone();
