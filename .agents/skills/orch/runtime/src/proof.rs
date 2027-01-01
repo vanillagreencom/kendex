@@ -9,6 +9,7 @@
 //! supplies no coverage.
 use agent_runtime::record;
 use std::cell::{OnceCell, RefCell};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -102,8 +103,12 @@ fn read(
         .find(|skip| request.head.as_ref() == Some(&skip.head) && skip.serves(request.need));
     let declaration = Declaration::of(&settings.validate);
     let comparison_error = RefCell::new(None);
-    let tree_of =
-        |commit: &str| observe(named_object(worktree?, commit, "tree"), &comparison_error)?;
+    let tree_of = |commit: &str| {
+        observe(
+            named_object(git_at(worktree?), commit, "tree"),
+            &comparison_error,
+        )?
+    };
     let base = request.base.as_deref();
     let mut docs_only = |head: &str| {
         observe(
@@ -148,16 +153,17 @@ fn read(
             let named = named_commits.get_or_init(|| {
                 observe(
                     (|| -> Result<bool> {
-                        Ok(named_object(worktree, &skip.head, "tree")?.as_deref()
+                        let place = git_at(worktree);
+                        Ok(named_object(place, &skip.head, "tree")?.as_deref()
                             == Some(&request.tree)
-                            && named_object(worktree, &skip.validated_head, "commit")?.is_some()
-                            && named_object(worktree, base, "commit")?.is_some())
+                            && named_object(place, &skip.validated_head, "commit")?.is_some()
+                            && named_object(place, base, "commit")?.is_some())
                     })(),
                     &diagnostic,
                 )
                 .unwrap_or(false)
             });
-            if !named || named_object(worktree, tree, "tree")?.as_deref() != Some(tree) {
+            if !named || named_object(git_at(worktree), tree, "tree")?.as_deref() != Some(tree) {
                 return Ok(false);
             }
             let trees = RestackTrees {
@@ -242,7 +248,7 @@ enum PriorBase {
 /// ancestor with the landing base supplies a boundary independent of its run.
 fn previous_base(worktree: &Path, validated_head: &str, landing_base: &str) -> Result<PriorBase> {
     let Some(bases) = git_proof(
-        worktree,
+        git_at(worktree),
         "restack prior merge base",
         &["merge-base", "--all", "--", validated_head, landing_base],
     )?
@@ -256,10 +262,17 @@ fn previous_base(worktree: &Path, validated_head: &str, landing_base: &str) -> R
     }
 }
 
-fn named_object(worktree: &Path, name: &str, kind: &str) -> Result<Option<String>> {
+fn git_at(worktree: &Path) -> Place<'_> {
+    Place {
+        cwd: Some(worktree),
+        env: &[],
+    }
+}
+
+fn named_object(place: Place<'_>, name: &str, kind: &str) -> Result<Option<String>> {
     let spec = format!("{name}^{{{kind}}}");
     git_proof(
-        worktree,
+        place,
         "restack object",
         &["rev-parse", "--verify", "-q", "--end-of-options", &spec],
     )
@@ -282,7 +295,7 @@ pub(crate) fn queue_deferral_run(
     }
     let delta = |base: &str, head: &str| {
         git_proof_bytes(
-            worktree,
+            git_at(worktree),
             "queue-deferred branch delta",
             &[
                 "diff-tree",
@@ -300,13 +313,22 @@ pub(crate) fn queue_deferral_run(
             ],
         )
     };
+    // Skipping a historical run after a quiet miss never supplies proof for the new head.
+    // Do not ask a promisor remote; older Git can ignore GIT_NO_LAZY_FETCH.
+    let local = Place {
+        env: &[
+            ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
+            ("GIT_ALLOW_PROTOCOL", OsStr::new("")),
+        ],
+        ..git_at(worktree)
+    };
     let current = OnceCell::new();
     proof::queue_deferral_run(stages, tree, |old, old_base| {
         if !crate::mailbox::publication_oid(old_base)
             || !crate::mailbox::publication_oid(&old.head)
             || !crate::mailbox::publication_oid(&old.tree)
-            || named_object(worktree, &old.head, "commit")?.as_deref() != Some(&old.head)
-            || named_object(worktree, &old.tree, "tree")?.as_deref() != Some(&old.tree)
+            || named_object(local, &old.head, "commit")?.as_deref() != Some(&old.head)
+            || named_object(local, &old.tree, "tree")?.as_deref() != Some(&old.tree)
             || !matches!(previous_base(worktree, old_base, &old.head)?, PriorBase::Unique(merge_base) if merge_base == old_base)
         {
             return Ok(false);
@@ -324,8 +346,8 @@ pub(crate) fn queue_deferral_run(
     })
 }
 
-fn git_proof(worktree: &Path, read: &'static str, args: &[&str]) -> Result<Option<String>> {
-    Ok(git_proof_bytes(worktree, read, args)?.and_then(|bytes| {
+fn git_proof(place: Place<'_>, read: &'static str, args: &[&str]) -> Result<Option<String>> {
+    Ok(git_proof_bytes(place, read, args)?.and_then(|bytes| {
         let value = String::from_utf8_lossy(&bytes);
         let value = value.trim();
         (!value.is_empty()).then(|| value.to_owned())
@@ -336,7 +358,7 @@ fn git_proof(worktree: &Path, read: &'static str, args: &[&str]) -> Result<Optio
     clippy::disallowed_methods,
     reason = "proof reads immutable objects in the item's worktree"
 )]
-fn git_proof_bytes(worktree: &Path, read: &'static str, args: &[&str]) -> Result<Option<Vec<u8>>> {
+fn git_proof_bytes(place: Place<'_>, read: &'static str, args: &[&str]) -> Result<Option<Vec<u8>>> {
     let unreadable = |cause| Error::ValidateUnreadable {
         read,
         cause: format!("git {}: {cause}", args.join(" ")),
@@ -347,10 +369,7 @@ fn git_proof_bytes(worktree: &Path, read: &'static str, args: &[&str]) -> Result
         Path::new("git"),
         read,
         args,
-        Place {
-            cwd: Some(worktree),
-            env: &[],
-        },
+        place,
         READ_TIMEOUT,
     )
     .map_err(|error| unreadable(error.to_string()))?;
