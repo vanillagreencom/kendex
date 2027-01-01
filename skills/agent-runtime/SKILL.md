@@ -112,7 +112,7 @@ When a launch runs unconfined:
 - A launch whose grants name an `unconfined` cause runs unconfined under it.
 - Every harness runs unconfined on a host other than Linux.
 - The launch record names the answer and its cause.
-- No setting changes it.
+- On Linux, `AGENT_RUNTIME_UNCONFINED_START` in the user's own settings makes `launch` and orch's local start refuse with `launch-unconfined` instead: [README § Refuse unprotected starts](README.md#refuse-unprotected-starts).
 - A launch whose grants name `network` never runs unconfined. It refuses with `closed-network-unconfined` and the cause.
 
 Check the answer after a launch that must run confined:

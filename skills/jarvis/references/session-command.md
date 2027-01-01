@@ -149,6 +149,7 @@ On a satellite take the key and question from `status --main --agent`. On the ma
     - The key counts only where the root holds it: a key exported in the caller's environment never reaches the task window.
     - The launch starts where `pi auth check` reads the key ready, and the task record's `reading` is `unmeasured`; on a measured account it is `measured`.
     - Launch from the managed Jarvis session when a Pi `!command` key depends on a variable that `environment()` keeps and the task window inherits from tmux, such as `SSH_AUTH_SOCK`. From elsewhere, that inherited value can differ from the caller's value used for the check. A task terminal on Herdr inherits the Herdr core's environment instead, so a `!command` key that needs such a variable takes it from the core.
+    - On Linux, Pi runs a `!command` key again inside the task, where the command fails if it needs a path or a socket that the task cannot reach. The key check before the start does not find this.
     - Without the key it refuses `account-unmeasured`, and the printed record's `refusal` carries `cause` `provider-key` with Pi's `status` and `reason`.
 - Add `--short` for a task of a few minutes when every account of the harness is past the launch limit.
   - The selector then accepts an account with room left up to its wall (`agent-runtime accounts pick --max-pct 100`).
@@ -160,18 +161,22 @@ On a satellite take the key and question from `status --main --agent`. On the ma
 - For an agent that reads mail, pages or files, put a reference to [Authority](decisions.md#authority) in its brief.
   - Require it to read that section before acting.
 - Add `--cwd PATH` to start the harness in an existing directory and use its native instruction loading there.
-  - Without it, the task starts in `HOME`.
+  - Without it, the task starts in `HOME`, which a protected task reads and cannot write.
   - Relative task, input, result and working-directory paths resolve from the caller's directory.
   - Task records and scratch stay owned by the Jarvis home; the selected directory does not move them or the result destination.
   - An invalid or unavailable directory refuses before task allocation.
 - Add `--browser` for browser work.
   - Each launch creates its own absolute scratch directory and browser profile beneath it.
   - The child receives `JARVIS_TASK_SCRATCH`, `JARVIS_BROWSER_PROFILE` and `JARVIS_BROWSER_PORT=0`, so Chromium allocates the profile's debugging endpoint; `jarvis-browser --port` reports the live port.
+  - Downloads go to `downloads` in the task's scratch, so copy anything you need to the result folder before `task complete` removes the scratch.
   - Use that profile with the [browser guide](browser.md#profile-and-tabs).
+- Name every path the task needs under [What a task can reach](#what-a-task-can-reach).
 - Retain the returned task id.
   1. Read its record with `task status --home HOME --id ID`.
   2. Record the outcome with `task complete --home HOME --id ID --outcome succeeded|failed`. A succeeded task requires its result file.
-     - Complete stops the browser running on the task's profile and closes the task's window last.
+     - A protected task runs this command itself. Inside, the command checks the result and records the outcome, and `task status` then reads the completion set and cleanup `null`.
+     - The session that launched the task runs the command again to close the task. The first recorded outcome stands. `task cleanup` and `task cleanup --expired` close such a task too.
+     - Run outside the task, complete stops the browser running on the task's profile and closes the task's window.
      - A succeeded task's scratch is removed, and its cleanup reads `done`.
      - A failed task's scratch stays for inspection, and its cleanup reads `kept`.
      - If complete refuses after it records the outcome, `task status` reads the completion set and cleanup `null`.
@@ -200,10 +205,67 @@ On a satellite take the key and question from `status --main --agent`. On the ma
   - A session of that name that holds any other window stays, and Start then answers `name-conflict`.
   - An unfinished task whose window is gone reads `failed` with reason `controller-ended` and follows the same scratch retention.
 
+### What a task can reach
+
+On Linux a desktop task runs protected. The harness and each program it starts see the system's programs, the user's installed tools, the task's account and the paths below. Every other path in the user's home reads as missing. A task on macOS and a harness started by hand run without this protection.
+
+| Path | Named by | Access |
+|---|---|---|
+| Work folder | `--cwd` | write |
+| Work folder without `--cwd` | `HOME` | read |
+| Folder of the result file | `--result-file` | write |
+| Scratch, with the task's tool caches | the launch | write |
+| One more folder | `--write PATH`, once per folder | write |
+| Task file and inputs | `--task-file`, `--input` | read |
+| Installed skills and the user's Git settings | the launch | read |
+| Git folder of the main checkout, when the work folder is a linked worktree | the launch | read |
+
+- Add the folders the work needs at launch. This task reads one repository and commits in another:
+
+  ```bash
+  .agents/skills/jarvis/scripts/task launch --home ~/jarvis --name "Update the notes" --harness claude --model standard --task-file brief.md --result-file ~/jarvis/results/notes.md --cwd ~/dev/notes --input ~/dev/app --write ~/dev/shared
+  ```
+
+- Add a repository with `--write` to let the task commit there. Give `--write` no bare repository. A linked worktree or a submodule keeps its history in another folder, so commits in one fail.
+- `git config`, `git remote add` and `git push -u` fail inside a task. So do `git worktree add` in a repository that has linked checkouts and `git submodule add` in one that has submodules. The task reads a repository's Git settings, hooks, submodule folders and list of linked checkouts and cannot change them. A repository deeper inside a named folder does not have this protection.
+- A small file `commondir` stays in the Git folder of each repository a task can write. Git commands outside the task work as before. `git rev-parse --git-common-dir` prints a full path there.
+- Run one task at a time on a project. Two tasks that run at once on one project are not protected from each other.
+- Set `--cwd` to the narrowest folder that holds the work. With an explicit `--cwd` on `HOME`, or a result file directly in it, the task can change files there.
+- Add `--desktop` when the task uses the owner's screen. `--browser` includes it. Either one opens the Wayland and X11 displays alone, so `human-input move` and `human-input click` fail inside the task. When a page shows a robot check, the task leaves the page open, says so in its Output and ends, and the Jarvis session does the clicks.
+- The private settings file is hidden: `.env.local` and the file that `KENDEX_ENV_FILE` names read as empty at the top of each folder the launch names. Name the narrowest folder that holds the work. A variable that such a file sets is not in the task's environment.
+- Each configured account other than the task's own reads as an empty folder where it stands below a folder the task sees.
+- The terminal server, the session bus, the SSH agent and the password broker's folder are out of reach. A program that signs in through one of them is signed out inside the task.
+- Linear, Slack and GitHub are signed out inside a task: the session reads what the task needs from them first and hands the text over with `--input`.
+- A `second-opinion` review is not available inside a protected task, because the task holds only its own account's sign-in. The session runs the review outside.
+- A Claude task keeps the sign-in it started with. Start the task again if it loses that sign-in.
+- Orch's [closed network](../../orch/references/settings.md#closed-network) setting also holds a task. If that network cannot be made, the launch refuses. With the setting on, a task without `--browser` starts only with an answer from orch.
+- A task with `--browser` can reach local programs of this computer even with that setting, so add it only for a browser task.
+- A named path that is missing refuses the launch with `path-missing` and names the path. The launch makes an absent result folder.
+- `--write` refuses the user's home, a folder that holds it, an account folder, a protected sign-in folder and a folder that holds the terminal server's socket. The refusal names the folder.
+- Work, result and `--write` folders must stay separate from the controller's task records. An overlap refuses the launch and names the requested folder.
+- When the Output names a path the task could not see, launch the task again with that path added.
+
+After a package update, orch builds itself once. A launch waits for that build, and refuses with `orch-building` if the build takes longer. Launch the task again when it is done.
+
+A task that cannot be protected starts without protection. On a computer that [refuses unprotected starts](../../agent-runtime/README.md#refuse-unprotected-starts), its launch refuses with `launch-refused` instead and names the cause. The task record's `confinement` reads `unconfined` with a `cause` and, for most causes, a `detail` line that names the path or program. A protected task reads `confined`.
+
+| Cause | Repair |
+|---|---|
+| `confinement-unavailable` | Run `orch-runtime ready --duty launch` and apply its `fix=`. |
+| `harness-binary-unavailable-in-view` | Install the harness outside `/tmp`, or name it in `AGENT_RUNTIME_HARNESS_BINARIES`. |
+| `grants-unread` | Orch gave no answer for this start. The launch also refuses with this name when the closed network is set or its setting cannot be read. Repair what the detail names, then launch the task again. |
+| `grant-home` | Launch a Pi task on Pi's own account. |
+| `linked-seat` | Replace the named link in the Codex home with the real file. |
+| `token-on-session-bus` | Update Copilot CLI. |
+| `lane-writable-home`, `lane-writable-seat`, `grant-terminal-server`, `grant-controller-sign-in-overlap` | Choose a work or result folder that does not hold the path the detail names. |
+| `grant-task-records-overlap` | Choose a folder separate from the controller's task records. |
+
+Any other cause is the refusal that its `detail` spells out.
+
 ### Worker task route
 
 - On a worker-enabled host, pass `--worker ROW` to select that provider inventory row. The shipped SSH provider currently refuses worker task requests before connecting.
 - A worker launch can report `starting` while its group is live and workload entry remains unconfirmed. Status returns the recorded startup refusal or the workload's verified outcome when the provider has it. If status refuses `task-exit-unconfirmed`, the group has ended. Retry status or cancel the same task. Verify native harness readiness separately.
-- The managed controller keeps the task record and result destination. The worker receives the task file, each named input file, and the requested harness, model and effort. The provider gives it an assignment-owned working directory. `--cwd`, `--browser`, `--account` and `--short` require the desktop route.
+- The managed controller keeps the task record and result destination. The worker receives the task file, each named input file, and the requested harness, model and effort. The provider gives it an assignment-owned working directory. `--cwd`, `--browser`, `--desktop`, `--write`, `--account` and `--short` require the desktop route.
 - The result destination requires an existing controller directory. The task command writes the result returned for its recorded assignment to that destination. A result needs a successful worker exit. An unread or mismatched provider reply leaves the task unresolved.
 - Use `task status` and `task complete` with the task id. Use `task cancel` to stop and release a worker assignment. Status reports `cancelling` until the bound provider acknowledges close. It reports the provider's current reading in `worker_observation`. Retry cancellation with the same id after an unconfirmed close. Status and cleanup use the worker route recorded at launch.

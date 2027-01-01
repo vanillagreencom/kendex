@@ -214,12 +214,19 @@ pub(super) fn launch_line(path: &Path, intent_id: &str, command: &LaunchCommand)
     let start = command.prepare_receipt(&token_unread, &options_invalid)?;
     start.publish_inputs()?;
     let script = format!("{} && {}\n", registration(None), start.line);
-    let file = launch_path(path);
-    fs::write(&file, script).map_err(|e| crate::Error::io("write-launch", &file, e))?;
-    Ok(format!(
-        "exec /bin/sh {}",
-        shell_quote(&file.display().to_string())
-    ))
+    write_tmux_launch(&launch_path(path), &script, false)
+}
+
+pub fn write_tmux_launch(file: &Path, script: &str, once: bool) -> Result<String> {
+    let file =
+        std::path::absolute(file).map_err(|e| crate::Error::io("resolve-launch", file, e))?;
+    let path = file
+        .to_str()
+        .ok_or_else(|| crate::Error::refused("launch-path-invalid", &[]))?;
+    let word = shell_quote(path);
+    let once = once.then(|| format!("/bin/rm -f {word} || exit 1\n{script}\n"));
+    publish_input(&file, once.as_deref().unwrap_or(script).as_bytes())?;
+    Ok(format!("exec /bin/sh {word}"))
 }
 
 fn receipt_line(path: &str, intent: &str, pane: &str, refusal: Option<&str>) -> String {

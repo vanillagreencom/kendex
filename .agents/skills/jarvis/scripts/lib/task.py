@@ -1,6 +1,8 @@
 """Task-owned records and windows within the managed Jarvis session."""
 import argparse
 import base64
+from contextlib import contextmanager
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -14,7 +16,7 @@ import tempfile
 import time
 import uuid
 
-from session import BASH, SESSION_NAME, SKILLS, Refusal, Session, environment, setup_problem
+from session import BASH, ORCH_RUNTIME, SESSION_NAME, SKILLS, Refusal, Session, environment, setup_problem
 
 
 # A pane agent-runtime reads under this cause stands on no server the task's
@@ -34,6 +36,10 @@ FAILED_SCRATCH_SECS = 72 * 60 * 60
 # to 1.4 s, and the rollback's inspect and stop each write the record, so a
 # rollback still running at about ten times both is hung, never slow.
 ROLLBACK_SECONDS = 30
+# Set by agent-runtime inside its wrapper, where a task's own commands run:
+# the terminal server and every task's records are out of reach there.
+INSIDE = os.environ.get("AGENT_RUNTIME_CONFINED") == "1"
+OUTCOMES = ("succeeded", "failed")
 TASK_ERRORS = (Refusal, OSError, ValueError, KeyError, subprocess.TimeoutExpired)
 
 
@@ -42,6 +48,17 @@ def report_failure(error, identifier=None):
           + (" id=" + identifier if identifier else ""), file=sys.stderr)
     if isinstance(error, Refusal) and error.detail:
         print(error.detail, file=sys.stderr)
+
+
+def named_path(path, *, folder=False):
+    """PATH as the caller named it, resolved; one that is missing is named."""
+    try:
+        found = Path(path).resolve(strict=True)
+    except OSError as error:
+        raise Refusal("path-missing", "path=" + str(path) + " cause=" + type(error).__name__) from error
+    if folder and not found.is_dir():
+        raise Refusal("path-missing", "path=" + str(path) + " cause=not-a-folder")
+    return str(found)
 
 
 def worker_refusal(answer, action):
@@ -94,6 +111,63 @@ class Task(Session):
         self.path = self.path.parent / "tasks" / (str(uuid.UUID(identifier)) + ".json")
         # agent-runtime's record of the task's window and harness.
         self.launched = self.path.parent / "launches" / self.path.name
+        # A protected task's folder, and the part of it the task can write:
+        # the outcome its own `task complete` records.
+        self.private = self.path.with_suffix("")
+        self.own = self.private / "own"
+        self.outcome = self.own / "outcome"
+
+    @contextmanager
+    def locked(self):
+        # The lock stands beside the records, which the wrapper keeps from
+        # the task. Inside, one command writes one file whole.
+        if INSIDE:
+            yield
+            return
+        with super().locked():
+            yield
+
+    def fold_outcome(self, record):
+        """Take the outcome RECORD's protected task wrote into RECORD. The
+        task writes that folder, so what stands there is read as data of
+        its own making: a plain file holding one of two words."""
+        try:
+            fd = os.open(self.outcome, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            print("jarvis-task: outcome=unread cause=" + type(error).__name__, file=sys.stderr)
+            return
+        with os.fdopen(fd, "rb") as stream:
+            found = os.fstat(stream.fileno())
+            word = stream.read(64).decode("ascii", "replace") if stat.S_ISREG(found.st_mode) else ""
+        if word not in OUTCOMES:
+            print("jarvis-task: outcome=unread cause=unknown-word", file=sys.stderr)
+            return
+        # `reported` marks a completion whose teardown is still owed.
+        record.update(state="completed", completion={"at": min(found.st_mtime, time.time()), "outcome": word,
+                                                     "reported": True})
+        if not INSIDE:
+            self.write(record)
+
+    def report_outcome(self, outcome):
+        fd, staged = tempfile.mkstemp(dir=self.own, prefix=".outcome-")
+        with os.fdopen(fd, "w") as stream:
+            stream.write(outcome)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(staged, self.outcome)
+
+    def retire_launch(self):
+        """Remove what the closed task's launch left beside its record."""
+        self.launched.with_name(self.launched.name + ".launch").unlink(missing_ok=True)
+        self.launched.unlink(missing_ok=True)
+        # Match agent-runtime's launch_grants_path for this task's grants.
+        key = sha256(os.fsencode(self.private / "grants.json")).hexdigest()
+        inputs = Path.home() / ".cache/kendex/pi-sign-in" / ("lane-" + key)
+        for folder in (self.private, inputs):
+            if folder.exists():
+                shutil.rmtree(folder)
 
     def inspected(self):
         """agent-runtime's reading of the task's pane and harness."""
@@ -135,7 +209,9 @@ class Task(Session):
             return record
         if record["v"] != 1 or "worker" in record:
             raise Refusal("record-unreadable", cause="task-record-version-unknown")
-        if record["completion"] is None and record["terminal"]:
+        if record["completion"] is None:
+            self.fold_outcome(record)
+        if record["completion"] is None and record["terminal"] and not INSIDE:
             seen = None
             try:
                 seen = self.inspected()
@@ -214,7 +290,7 @@ class Task(Session):
         raise Refusal("worker-identity-unread")
 
     def launch_worker(self, args):
-        if args.browser or args.account is not None or args.cwd is not None or args.short:
+        if args.browser or args.desktop or args.write or args.account is not None or args.cwd is not None or args.short:
             raise Refusal("worker-desktop-options")
         parent = Session(self.home)
         with parent.locked(), self.locked():
@@ -261,9 +337,10 @@ class Task(Session):
             if not controller:
                 raise Refusal("session-not-running")
             terminal = controller["terminal"]
-            task_file = str(Path(args.task_file).resolve(strict=True))
+            task_file = named_path(args.task_file)
             result = Path(args.result_file).resolve()
-            inputs = [str(Path(path).resolve(strict=True)) for path in args.input]
+            inputs = [named_path(path) for path in args.input]
+            added = [named_path(path, folder=True) for path in args.write]
             try:
                 cwd = str(Path(args.cwd).resolve(strict=True)) if args.cwd else self.home
             except OSError as error:
@@ -295,14 +372,17 @@ class Task(Session):
                     json.dump(record, stream)
                 if profile:
                     profile.mkdir(mode=0o700)
+                    (scratch / "downloads").mkdir(mode=0o700)
                 with self.locked():
+                    scripts = Path(__file__).resolve().parents[1]
                     brief = ("Read the task file " + json.dumps(task_file) + ". Write the requested Output to "
                              + json.dumps(str(result)) + ". Your absolute scratch directory is "
                              + json.dumps(str(scratch)) + ". "
                              + "Additional inputs: " + json.dumps(inputs) + ". "
-                             + ("Use JARVIS_BROWSER_PROFILE and JARVIS_BROWSER_PORT with jarvis-browser for this task's browser. " if profile else "")
+                             + (f"Use {shlex.quote(str(scripts / 'jarvis-browser'))} with JARVIS_BROWSER_PROFILE "
+                                "and JARVIS_BROWSER_PORT for this task's browser. " if profile else "")
                              + "After writing the result, record completion with "
-                             + shlex.join([str(Path(__file__).resolve().parents[1] / "task"), "complete",
+                             + shlex.join([str(scripts / "task"), "complete",
                                            "--home", self.home, "--id", self.path.stem,
                                            "--outcome", "succeeded"]) + ".")
                     chosen = json.loads(self.backend("task-model", args.harness, args.model, args.effort,
@@ -319,7 +399,20 @@ class Task(Session):
                            "JARVIS_BROWSER_PROFILE": str(profile) if profile else ""}
                     if profile:
                         env["JARVIS_BROWSER_PORT"] = "0"
-                    env.update({name: os.environ[name] for name in DESKTOP_DISPLAY if name in os.environ})
+                        env["JARVIS_BROWSER_DOWNLOADS"] = str(scratch / "downloads")
+                        if "JARVIS_BROWSER_CLASS" in os.environ:
+                            env["JARVIS_BROWSER_CLASS"] = os.environ["JARVIS_BROWSER_CLASS"]
+                    # Only Linux has the wrapper.
+                    view = (self.protection(record, chosen, args, added, terminal)
+                            if sys.platform == "linux" else {})
+                    protected = view.get("confinement", {}).get("state") == "confined"
+                    if protected:
+                        env.update(view["env"])
+                        brief += (" You run protected: you see the system's programs, your account and the folders named here"
+                                  " and nothing else of this user's. If you need a path that is missing, name it in the"
+                                  " Output and record the outcome failed.")
+                    if not protected or args.desktop or args.browser:
+                        env.update({name: os.environ[name] for name in DESKTOP_DISPLAY if name in os.environ})
                     brief_file = scratch / "brief.txt"
                     brief_file.write_text(brief)
                     # Nobody is at the pane: the task runs at the full bypass
@@ -329,6 +422,16 @@ class Task(Session):
                               "model": chosen["model"] or None, "effort": chosen["effort"] or None,
                               "permission": "bypass", "question_tool": "off",
                               "brief": {"kind": "file", "path": str(brief_file)}, "env": env}
+                    if view.get("grants"):
+                        intent["grants"] = view["grants"]
+                    if protected:
+                        # The grants name the prepared home, whichever
+                        # folder the harness keeps it in.
+                        del intent["account"]
+                        intent["env_remove"] = view["env_remove"]
+                        intent.update(home=view["home"], program=view["program"])
+                        if chosen["harness"] == "copilot":
+                            intent["session_id"] = record["id"]
                     intent_file = scratch / "intent.json"
                     intent_file.write_text(json.dumps(intent))
                     self.launched.parent.mkdir(mode=0o700, exist_ok=True)
@@ -341,6 +444,11 @@ class Task(Session):
                         # A Herdr launch reads the harness that ended before
                         # it drew as its own refusal; a tmux one reads it below.
                         raise Refusal("native-exited", errors.strip())
+                    if refusal == "launch-unconfined":
+                        # That line names the grants the intent lacks, the
+                        # record why this task has none.
+                        why = view["confinement"]
+                        errors += "cause=" + why["cause"] + " " + (why.get("detail") or "")
                     if code:
                         raise Refusal("launch-refused", errors.strip())
                     record["terminal"] = controller["seat"].task_terminal(terminal, opened["pane"])
@@ -393,7 +501,7 @@ class Task(Session):
                         self.write(record)
                     if self.launched.exists():
                         self.close_window(record)
-                        self.launched.unlink()
+                    self.retire_launch()
                     self.stop_browser(record)
                     shutil.rmtree(scratch)
                     record["cleanup"] = {"at": time.time(), "state": "done"}
@@ -408,6 +516,60 @@ class Task(Session):
                         print("jarvis-task: record=write-failed id=" + self.path.stem
                               + " cause=" + type(write_error).__name__, file=sys.stderr)
                 raise
+
+    def protection(self, record, chosen, args, added, terminal):
+        """What the wrapper lets the task reach, as orch answers for the
+        paths the launch names, recorded with the cause where this computer
+        cannot protect the task."""
+        # Each folder a mount needs stands before the window opens.
+        self.own.mkdir(mode=0o700, parents=True)
+        result = Path(record["result_path"])
+        result.parent.mkdir(parents=True, exist_ok=True)
+        # A task whose launch names no folder only reads the home it starts in.
+        work = [record["cwd"]]
+        request = self.private / "request.json"
+        request.write_text(json.dumps({
+            "harness": chosen["harness"], "account": record["account"], "model": chosen["model"] or None,
+            "cwd": record["cwd"], "private": str(self.private), "own": str(self.own),
+            "records": str(self.path.parents[2]),
+            "scratch": record["scratch"], "session_id": record["id"],
+            "writable": [str(result.parent), *(work if args.cwd else [])], "added": added,
+            # The brief names this package's own command, and its record.
+            "readable": [*work, record["task_file"], *record["inputs"], str(SKILLS), str(self.path)],
+            "terminal": terminal["server"] if terminal["host"] == "tmux" else None,
+            "desktop": args.desktop or args.browser, "browser": args.browser}))
+        detail = ""
+        try:
+            # Half of what remains, so a question that hangs leaves the
+            # launch the time to start without its answer.
+            answer = self.run([str(ORCH_RUNTIME), "task-launch", str(request)], check=False, env=dict(os.environ),
+                              timeout=(self.deadline - time.monotonic()) / 2)
+            detail = answer.stderr.strip()
+            view = json.loads(answer.stdout.splitlines()[-1])["result"]
+            if "refused" in view:
+                # A person named that folder, or closed the network.
+                raise Refusal(view["refused"]["key"], view["refused"]["detail"])
+            view["confinement"]["state"]
+        except (OSError, subprocess.TimeoutExpired, LookupError, TypeError, ValueError) as unread:
+            if b"setup-building" in (getattr(unread, "stderr", None) or b""):
+                # The build outlives this call, and the next launch finds it.
+                raise Refusal("orch-building", "fix=launch the task again once orch is built") from unread
+            detail = detail or type(unread).__name__
+            if not args.browser:
+                # Orch alone makes the closed network, so only its answer
+                # starts a task where that network is set.
+                setting = self.run([BASH, str(ORCH_RUNTIME.with_name("orch-env")), "ORCH_LANE_NETWORK", ""],
+                                   check=False, env=dict(os.environ))
+                if setting.returncode:
+                    raise Refusal("grants-unread", "ORCH_LANE_NETWORK could not be read and orch gave no answer"
+                                  " for this start: " + setting.stderr.strip()) from unread
+                if setting.stdout != "\n":
+                    raise Refusal("grants-unread", "ORCH_LANE_NETWORK is set and orch gave no answer"
+                                  " for this start: " + detail) from unread
+            view = {"confinement": {"state": "unconfined", "cause": "grants-unread", "detail": detail}}
+        record["confinement"] = view["confinement"]
+        self.write(record)
+        return view
 
     def briefed(self, brief_file):
         """Whether the harness wrote BRIEF_FILE's text as a user turn in the
@@ -449,6 +611,9 @@ class Task(Session):
         if args.short:
             pick += ["--max-pct", "100"] + (["--projected"] if args.account else [])
         result, code, refusal, errors = self.runtime(*pick)
+        if "--admit-unbilled" in pick:
+            # The task reads its scratch, and never the caller's environment.
+            window.unlink()
         sys.stderr.write(errors)
         if code or (result or {}).get("answer") != "lane":
             answer = (result or {}).get("answer") or refusal or "unjudged"
@@ -519,33 +684,47 @@ class Task(Session):
             if record["completion"] is None:
                 if outcome == "succeeded" and not Path(record["result_path"]).is_file():
                     raise Refusal("result-missing")
-                record.update(state="completed", completion={"at": time.time(), "outcome": outcome})
-                self.write(record)
-            if not record["cleanup"]:
-                # A refused teardown leaves the cleanup unset, so a retry runs
-                # it on the recorded outcome. A failed task's scratch stays
-                # for inspection; `cleanup` removes it. The record is written
-                # before the window closes: a task completing from its own
-                # window ends with it.
-                outcome = record["completion"]["outcome"]
-                self.stop_browser(record)
-                if outcome == "succeeded" and Path(record["scratch"]).exists():
-                    shutil.rmtree(record["scratch"])
-                record["cleanup"] = {"at": time.time(), "state": "done" if outcome == "succeeded" else "kept"}
-                self.write(record)
-            if self.launched.exists() and record["cleanup"]["state"] in ("done", "kept"):
-                if record.get("terminal_closed_at") is None:
-                    try:
-                        self.close_window(record)
-                    except BaseException:
-                        record["cleanup"] = None
-                        self.write(record)
-                        raise
-                    # A retry can retire the launch once the closure is durable.
-                    record["terminal_closed_at"] = time.time()
+                if INSIDE:
+                    self.report_outcome(outcome)
+                    self.fold_outcome(record)
+                else:
+                    record.update(state="completed", completion={"at": time.time(), "outcome": outcome})
                     self.write(record)
-                self.launched.unlink()
-            return record
+            return record if INSIDE else self.tear_down(record)
+
+    def tear_down(self, record):
+        """End the completed task's browser, scratch and window."""
+        if not record["cleanup"]:
+            # A refused teardown leaves the cleanup unset, so a retry runs
+            # it on the recorded outcome. A failed task's scratch stays
+            # for inspection; `cleanup` removes it. The record is written
+            # before the window closes: a task completing from its own
+            # window ends with it.
+            outcome = record["completion"]["outcome"]
+            self.stop_browser(record)
+            if (record.get("confinement") or {}).get("state") == "confined" and record.get("terminal_closed_at") is None:
+                # A protected harness keeps its caches in the scratch and
+                # writes them until it ends.
+                self.close_window(record)
+                record["terminal_closed_at"] = time.time()
+                self.write(record)
+            if outcome == "succeeded" and Path(record["scratch"]).exists():
+                shutil.rmtree(record["scratch"])
+            record["cleanup"] = {"at": time.time(), "state": "done" if outcome == "succeeded" else "kept"}
+            self.write(record)
+        if self.launched.exists() and record["cleanup"]["state"] in ("done", "kept"):
+            if record.get("terminal_closed_at") is None:
+                try:
+                    self.close_window(record)
+                except BaseException:
+                    record["cleanup"] = None
+                    self.write(record)
+                    raise
+                # A retry can retire the launch once the closure is durable.
+                record["terminal_closed_at"] = time.time()
+                self.write(record)
+            self.retire_launch()
+        return record
 
     def finish_worker(self, record, outcome):
         if record["completion"] is None:
@@ -621,6 +800,11 @@ class Task(Session):
             record = self.read(require_terminal=automatic)
             completion = record["completion"]
             done = record["cleanup"] and record["cleanup"]["state"] == "done"
+            if automatic and completion and completion.get("reported") and not record["cleanup"]:
+                # The task recorded its outcome and could not end its own
+                # window. A failed one's scratch keeps its time to be read.
+                self.tear_down(record)
+                return record if record["cleanup"]["state"] == "done" else None
             if automatic and (record["v"] != 1 or not completion or done or completion["outcome"] != "failed"):
                 return None
             if completion is None:
@@ -663,8 +847,7 @@ class Task(Session):
                 self.stop_browser(record)
                 if scratch.exists():
                     shutil.rmtree(scratch)
-                if has_launch:
-                    self.launched.unlink()
+                self.retire_launch()
                 record["cleanup"] = {"at": time.time(), "state": "done"}
                 self.write(record)
             return record
@@ -708,12 +891,16 @@ def main():
     launch.add_argument("--effort", default="high")
     launch.add_argument("--account")
     launch.add_argument("--browser", action="store_true")
+    launch.add_argument("--desktop", action="store_true",
+                        help="Let a protected task use the owner's screen; --browser includes it")
+    launch.add_argument("--write", action="append", default=[], metavar="PATH",
+                        help="One more folder a protected task may write; repeatable")
     launch.add_argument("--worker", metavar="ROW", help="Explicit worker-host inventory row")
     launch.add_argument("--short", action="store_true",
                         help="A task of a few minutes: the account pick admits room up to the wall"
                              " (accounts pick --max-pct 100). The seat reserve and the projected wall still apply.")
     complete = verbs.add_parser("complete")
-    complete.add_argument("--outcome", choices=("succeeded", "failed"), required=True)
+    complete.add_argument("--outcome", choices=OUTCOMES, required=True)
     cleanup = verbs.add_parser("cleanup")
     target = cleanup.add_mutually_exclusive_group(required=True)
     target.add_argument("--id")

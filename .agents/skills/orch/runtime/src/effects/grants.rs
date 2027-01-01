@@ -17,7 +17,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
-use agent_runtime::confine::{self, Answer, Cause, CopilotToken, Grants, SeatMount, SharedSqlite};
+use agent_runtime::confine::{
+    self, Answer, Cause, CopilotToken, Grants, Host, SeatMount, SharedSqlite,
+};
 use agent_runtime::context::COPILOT_STATUS_DIR;
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
@@ -1359,6 +1361,74 @@ fn hold_folder(
     Ok(())
 }
 
+/// The grants of a seat its harness must write whole: the seat writable and
+/// each entry it runs code from read-only over it, with the empty forms the
+/// launch makes so those binds stand.
+fn whole_home(
+    seat: &Path,
+    kind: Harness,
+    code: &[&str],
+    (writable, read_only): (&mut Vec<PathBuf>, &mut Vec<PathBuf>),
+    (missing, kept): (&mut Vec<(PathBuf, &'static str)>, &mut Vec<PathBuf>),
+) -> Result<()> {
+    let (name, empty) = settings_file(kind);
+    let file = seat.join(name);
+    writable.push(seat.to_path_buf());
+    if std::fs::symlink_metadata(&file).is_err() {
+        missing.push((file.clone(), empty));
+    }
+    read_only.push(file);
+    // A code entry binds read-only only where it stands, or where the
+    // launch writes its empty form: every bwrap mount over an absent one
+    // makes its mount point in the home on the host, and Pi stops at start
+    // over an empty `hooks/`. The lane can make any other that is absent.
+    for entry in code {
+        if let Some(folder) = Path::new(entry)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            hold_folder(seat.join(folder), writable, kept)?;
+        }
+        let path = seat.join(entry);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            read_only.push(path);
+        } else if let Some(form) = absent_form(kind, entry) {
+            match form {
+                AbsentForm::File(empty) => missing.push((path.clone(), empty)),
+                AbsentForm::Folder => kept.push(path.clone()),
+            }
+            read_only.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Keep what Git reads its programs from read-only: the settings and hooks
+/// of the store `git`, or the file a linked checkout has in its place.
+fn hold_git(
+    git: &Path,
+    read_only: &mut Vec<PathBuf>,
+    missing: &mut Vec<(PathBuf, &'static str)>,
+) -> Result<()> {
+    if launch_input(git)?.is_some_and(|meta| meta.is_file()) {
+        read_only.push(git.to_path_buf());
+        return Ok(());
+    }
+    for name in ["hooks", "config"] {
+        if std::fs::symlink_metadata(git.join(name)).is_ok() {
+            read_only.push(git.join(name));
+        }
+    }
+    // Git reads this one under `extensions.worktreeConfig`, which the
+    // worktree package sets. An absent one is written empty, so it binds.
+    let worktree_config = git.join("config.worktree");
+    if std::fs::symlink_metadata(&worktree_config).is_err() {
+        missing.push((worktree_config.clone(), ""));
+    }
+    read_only.push(worktree_config);
+    Ok(())
+}
+
 /// Where a session folder binds: a link binds the folder it leads to at
 /// that folder's own path, since bwrap mounts on no link. One absent is
 /// made before the window. A link whose target does not stand refuses
@@ -1852,17 +1922,12 @@ enum PiClaudeTranscript {
 }
 
 impl PiClaudeTranscript {
-    fn plan(
-        operation: &Operation,
-        dir: &Path,
-        cwd: &Path,
-        kept: &mut Vec<PathBuf>,
-    ) -> Result<Self> {
+    fn plan(dir: &Path, cwd: &Path, kept: &mut Vec<PathBuf>) -> Result<Self> {
         // The bridge's cc-session-io normalizes the physical path to NFC.
         // On ASCII paths its slug agrees with Claude's.
         let transcript = dir.join(claude_slug(cwd));
         check_pi_directory(dir)?;
-        match operation.check_claude_project(&transcript, cwd) {
+        match Operation::check_claude_project(&transcript, cwd) {
             Ok(()) => Ok(Self::Writable(seat_folder(transcript, kept)?)),
             Err(error) => {
                 if let agent_runtime::Error::Refused {
@@ -1941,6 +2006,21 @@ impl SeatViews {
         });
     }
 
+    /// The view's read-only sources that also stand inside `writable`.
+    fn read_only_sources(&self, writable: &[PathBuf]) -> Vec<PathBuf> {
+        self.private_targets
+            .iter()
+            .chain(
+                self.mounts
+                    .iter()
+                    .filter(|mount| !mount.writable)
+                    .map(|mount| &mount.source),
+            )
+            .filter(|path| writable.iter().any(|grant| path.starts_with(grant)))
+            .cloned()
+            .collect()
+    }
+
     fn bind_account_entry(&mut self, path: PathBuf, optional: bool) -> Result<()> {
         if let Some(source) = read_only_entry(&path, optional)? {
             self.bind(source, path, false);
@@ -1995,7 +2075,6 @@ impl SeatViews {
 
     fn add(
         &mut self,
-        operation: &Operation,
         view_root: &Path,
         seat: &Path,
         kind: Harness,
@@ -2087,7 +2166,7 @@ impl SeatViews {
                         false,
                     );
                 }
-                self.claude_projects(operation, seat, &backing, project)?;
+                self.claude_projects(seat, &backing, project)?;
                 Ok(0..0)
             }
         }
@@ -2145,7 +2224,6 @@ impl SeatViews {
 
     fn claude_projects(
         &mut self,
-        operation: &Operation,
         seat: &Path,
         backing: &Path,
         &ClaudeProject {
@@ -2164,7 +2242,7 @@ impl SeatViews {
         self.bind(view_projects.clone(), projects.clone(), false);
         let destination = projects.join(key);
         let project_path = source.join(key);
-        operation.check_claude_project(&project_path, cwd)?;
+        Operation::check_claude_project(&project_path, cwd)?;
         let project = seat_folder(project_path, &mut self.shared_dirs)?;
         self.bind(project.clone(), destination.clone(), true);
         let local = backing.join("memory");
@@ -2429,21 +2507,7 @@ pub(super) fn of(
         if !lane.read_only && !common.starts_with(&root) {
             writable.push(common.clone());
         }
-        for name in ["hooks", "config"] {
-            if std::fs::symlink_metadata(common.join(name)).is_ok() {
-                read_only.push(common.join(name));
-            }
-        }
-        // The main checkout's per-worktree configuration, which git reads
-        // there under `extensions.worktreeConfig` (the worktree package
-        // sets it): a `core.fsmonitor` planted in it runs at the operator's
-        // next `git status` in that checkout. An empty one is written where
-        // none stands, so the lane cannot make one.
-        let worktree_config = common.join("config.worktree");
-        if std::fs::symlink_metadata(&worktree_config).is_err() {
-            missing.push((worktree_config.clone(), ""));
-        }
-        read_only.push(worktree_config);
+        hold_git(&common, &mut read_only, &mut missing)?;
         // The launcher alone writes these: a marker names the root another
         // lane's hook resolves.
         for name in ["lane-mail", "lane-launch"] {
@@ -2537,14 +2601,12 @@ pub(super) fn of(
         if uses_view(kind) || (kind == Harness::Pi && own_pi.is_some()) {
             continue;
         }
-        let (name, empty) = settings_file(kind);
-        let file = seat.join(name);
-        let stands = std::fs::symlink_metadata(&file).is_ok();
         match kind.home_writes() {
             // The settings stay read-only where they stand: a link's target
             // can lie inside a writable grant.
             HomeWrites::Folders(folders) => {
-                if stands {
+                let file = seat.join(settings_file(kind).0);
+                if std::fs::symlink_metadata(&file).is_ok() {
                     read_only.push(file);
                 }
                 for folder in folders {
@@ -2556,7 +2618,7 @@ pub(super) fn of(
                     {
                         if matches!(pi_claude_transcript, Some(PiClaudeTranscript::NoProject)) {
                             pi_claude_transcript =
-                                Some(PiClaudeTranscript::plan(operation, &dir, &root, &mut kept)?);
+                                Some(PiClaudeTranscript::plan(&dir, &root, &mut kept)?);
                         }
                         pi_claude_projects.push(dir);
                     } else {
@@ -2565,34 +2627,13 @@ pub(super) fn of(
                 }
             }
             HomeWrites::Whole(code) => {
-                writable.push(seat.clone());
-                if !stands {
-                    missing.push((file.clone(), empty));
-                }
-                read_only.push(file);
-                // A code entry binds read-only only where it stands, or
-                // where the launch writes its empty form: every bwrap mount
-                // over an absent one makes its mount point in the home on
-                // the host, and Pi stops at start over an empty `hooks/`.
-                // The lane can make any other that is absent.
-                for entry in code {
-                    if let Some(folder) = Path::new(entry)
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                    {
-                        hold_folder(seat.join(folder), &mut writable, &mut kept)?;
-                    }
-                    let path = seat.join(entry);
-                    if std::fs::symlink_metadata(&path).is_ok() {
-                        read_only.push(path);
-                    } else if let Some(form) = absent_form(kind, entry) {
-                        match form {
-                            AbsentForm::File(empty) => missing.push((path.clone(), empty)),
-                            AbsentForm::Folder => kept.push(path.clone()),
-                        }
-                        read_only.push(path);
-                    }
-                }
+                whole_home(
+                    seat,
+                    kind,
+                    code,
+                    (&mut writable, &mut read_only),
+                    (&mut missing, &mut kept),
+                )?;
             }
         }
     }
@@ -2738,44 +2779,9 @@ pub(super) fn of(
         if lane.read_only {
             readable.extend([root.clone(), checkout.common.clone()]);
         }
-        if let Some(cache) = &shared_cache
-            && launch_input(cache)?.is_some_and(|meta| meta.is_dir())
-        {
-            readable.push(cache.clone());
-        }
-        if let Some(home) = home.as_deref() {
-            let rustup = env_dir("RUSTUP_HOME").unwrap_or_else(|| home.join(".rustup"));
-            if rustup
-                .try_exists()
-                .map_err(|e| seat_read_failed(&rustup, e))?
-            {
-                readable.push(rustup);
-            }
-            let fleet_harness = home.join(".fleet/harness");
-            if launch_input(&fleet_harness)?.is_some_and(|meta| meta.is_dir()) {
-                readable.push(fleet_harness);
-            }
-        }
         let config =
             env_dir(CONFIG_HOME_VAR).or_else(|| home.as_ref().map(|home| home.join(".config")));
-        // Codex, Copilot and Pi load the user's shared skills themselves,
-        // and a user's instructions can name one in any harness. Copilot
-        // splits its variable at commas and reads a leading `~` as the home
-        // folder (`copilot help environment`, 1.0.129).
-        let named = std::env::var_os("COPILOT_SKILLS_DIRS").unwrap_or_default();
-        let named = named.to_string_lossy();
-        let named = named.split(',').map(str::trim).map(|entry| {
-            match (entry.strip_prefix("~/"), home.as_ref()) {
-                (Some(relative), Some(home)) => home.join(relative),
-                _ => PathBuf::from(entry),
-            }
-        });
-        let shared = home.as_ref().map(|home| home.join(".agents/skills"));
-        for path in shared.into_iter().chain(named) {
-            if launch_input(&path)?.is_some_and(|meta| meta.is_dir()) {
-                readable.push(path);
-            }
-        }
+        home_reads(home.as_deref(), shared_cache.as_deref(), &mut readable)?;
         super::launch::checkout_reads(
             settings,
             checkout,
@@ -2868,7 +2874,7 @@ pub(super) fn of(
                     Some((_, id)) => SeatOwn::CopilotSession { id, setup_only },
                     None => SeatOwn::ClaudeState(&claude_state),
                 };
-                let own_mounts = views.add(operation, &view_root, seat, *kind, &project, own)?;
+                let own_mounts = views.add(&view_root, seat, *kind, &project, own)?;
                 if own_copilot
                     .as_ref()
                     .is_some_and(|(selected, _)| selected == seat)
@@ -2987,20 +2993,7 @@ pub(super) fn of(
     };
     // A seat's link may point into a writable checkout. Protect the same
     // contents at their original path as well as at the view's entry name.
-    read_only.extend(
-        views
-            .private_targets
-            .iter()
-            .chain(
-                views
-                    .mounts
-                    .iter()
-                    .filter(|mount| !mount.writable)
-                    .map(|mount| &mount.source),
-            )
-            .filter(|path| writable.iter().any(|grant| path.starts_with(grant)))
-            .cloned(),
-    );
+    read_only.extend(views.read_only_sources(&writable));
     if lane.read_only
         && let Answer::Unconfined { cause } = answer
     {
@@ -3088,13 +3081,8 @@ pub(super) fn of(
     }
     let gh_token = match answer {
         Answer::Confined => {
-            let directory = fleet_token_directory(
-                item,
-                lane,
-                settings,
-                &checkout.root,
-                runtime_dir.as_deref(),
-            )?;
+            let repo = lane_repository(item, lane, settings, &checkout.root)?;
+            let directory = fleet_token_directory(&repo, runtime_dir.as_deref())?;
             let token = directory.join(FLEET_TOKEN_FILE);
             read_only.push(directory);
             Some(token)
@@ -3146,7 +3134,7 @@ pub(super) fn of(
         views.mounts,
     )?;
     if !views.directories.is_empty() || matches!(user_settings, UserSettings::View(_)) {
-        read_only.push(view_root);
+        read_only.push(view_root.clone());
     }
     if let Some((_, home)) = own_pi {
         let standing = home.join(PI_AUTH);
@@ -3332,6 +3320,584 @@ fn lane_gh_folder(main: &Path) -> Result<Option<PathBuf>> {
     Ok(stands.then_some(folder))
 }
 
+/// A session a controller starts beside itself for one task of its person,
+/// outside any lane: what it runs and the paths its caller names.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskLaunch {
+    harness: Harness,
+    account: PathBuf,
+    model: Option<String>,
+    /// Where the harness starts; `writable` or `readable` grants it.
+    cwd: PathBuf,
+    /// The caller's folder for this task alone, which holds its seat view.
+    private: PathBuf,
+    /// The controller-owned root for records across Jarvis homes.
+    records: PathBuf,
+    /// The folder of `private` the task records its outcome in.
+    own: PathBuf,
+    /// The task's scratch, which holds its caches: the launch line names
+    /// each one and is typed into a terminal that takes 4096 bytes.
+    scratch: PathBuf,
+    /// The session id of a harness whose confinement needs a fixed one.
+    session_id: String,
+    /// Folders the task's own arguments let it write.
+    writable: Vec<PathBuf>,
+    /// Folders a person adds for this task: one that cannot be granted
+    /// refuses the launch.
+    added: Vec<PathBuf>,
+    readable: Vec<PathBuf>,
+    /// The terminal server's socket.
+    terminal: Option<PathBuf>,
+    desktop: bool,
+    /// It drives a browser, so it keeps the computer's network.
+    browser: bool,
+}
+
+enum TaskPlan {
+    /// The grants, the harness's home and the names its environment drops.
+    Confined(Box<Granted>, PathBuf, BTreeSet<String>),
+    /// The grants stand and the harness cannot run under them.
+    Unconfined(Cause, Option<String>),
+    /// A folder a person added cannot be granted, or the closed network the
+    /// person set cannot hold the task.
+    Refused(crate::error::Error),
+}
+
+/// The folders no task may reach by naming one.
+struct TaskReserved<'a> {
+    home: &'a Path,
+    records: PathBuf,
+    seats: Vec<PathBuf>,
+    stores: Vec<PathBuf>,
+    terminal: Option<PathBuf>,
+}
+
+impl TaskReserved<'_> {
+    fn hidden(&self, path: &Path) -> Result<()> {
+        let refuse = |key| Err(refused(key, &[("path", &path.display().to_string())]));
+        let real = crate::archive::resolve(path);
+        if self.stores.iter().any(|store| paths_overlap(store, &real)) {
+            return refuse("grant-controller-sign-in-overlap");
+        }
+        // The temporary folder holds every terminal server's socket by
+        // default, so binding it whole undoes the wrapper's private one.
+        if Path::new("/tmp").starts_with(&real)
+            || self.terminal.iter().any(|socket| socket.starts_with(&real))
+        {
+            return refuse("grant-terminal-server");
+        }
+        Ok(())
+    }
+
+    fn writable(&self, path: &Path) -> Result<PathBuf> {
+        let entry = path.display().to_string();
+        let real = writable_folder(&entry, Some(self.home), &self.seats)?;
+        self.hidden(&real)?;
+        if let Some(seat) = self.seats.iter().find(|seat| seat.starts_with(&real)) {
+            return Err(refused(
+                "lane-writable-seat",
+                &[("entry", &entry), ("seat", &seat.display().to_string())],
+            ));
+        }
+        Ok(real)
+    }
+}
+
+/// The launch a task's caller gives its harness: the grants, the program,
+/// the home and the environment of a protected one, or the cause it cannot
+/// be protected by. A folder in `added` that cannot be granted answers
+/// `refused`, and so does a closed network that cannot be made for the task.
+pub fn task_launch(settings: &Settings, task: &TaskLaunch) -> Value {
+    let file = task.private.join(GRANTS_FILE);
+    let closed = if task.browser {
+        Ok(None)
+    } else {
+        settings.lane_network.get().map_err(Into::into)
+    };
+    let plan = match closed {
+        Ok(None) => task_grants(settings, task, None),
+        // Outside the wrapper the task would have the computer's network.
+        Ok(Some(closed)) => closed
+            .grant()
+            .and_then(|network| task_grants(settings, task, Some(network)))
+            .and_then(|plan| match plan {
+                TaskPlan::Unconfined(cause, _) => Err(closed.unconfined(
+                    task.harness.name(),
+                    json!(cause).as_str().unwrap_or_default(),
+                )),
+                plan @ (TaskPlan::Confined(..) | TaskPlan::Refused(_)) => Ok(plan),
+            })
+            .or_else(|error| Ok(TaskPlan::Refused(error))),
+        Err(error) => Ok(TaskPlan::Refused(error)),
+    };
+    match plan {
+        Ok(TaskPlan::Confined(granted, session_home, hidden)) => {
+            let program = granted.selected_program.as_ref().map(|s| &s.program);
+            json!({
+                "confinement": granted.answer,
+                "home": session_home,
+                "program": program,
+                "env": granted.env().into_iter().collect::<BTreeMap<_, _>>(),
+                "env_remove": hidden,
+                "grants": granted.grants,
+            })
+        }
+        Ok(TaskPlan::Unconfined(cause, detail)) => {
+            let mut confinement = json!(Answer::Unconfined { cause });
+            confinement["detail"] = json!(detail);
+            json!({
+                "confinement": confinement,
+                "grants": { "unconfined": cause, "file": file },
+            })
+        }
+        Ok(TaskPlan::Refused(error)) => json!({
+            "refused": {
+                "key": error.key(),
+                "detail": crate::protocol::diagnostic_line(&error),
+            },
+        }),
+        Err(error) => json!({
+            "confinement": {
+                "state": "unconfined",
+                "cause": error.key(),
+                "detail": crate::protocol::diagnostic_line(&error),
+            },
+        }),
+    }
+}
+
+/// The task's grants where this computer has the wrapper, once every folder
+/// a person added is known to be one a task may write.
+fn task_grants(
+    settings: &Settings,
+    task: &TaskLaunch,
+    network: Option<confine::ClosedNetwork>,
+) -> Result<TaskPlan> {
+    let home = settings
+        .home
+        .as_deref()
+        .map(Path::new)
+        .filter(|home| home.is_absolute())
+        .ok_or_else(|| refused("grant-home", &[]))?;
+    let configured: Vec<_> = agent_runtime::accounts::listing::configured(
+        &settings.accounts.get()?.account_dirs,
+        settings.home.as_deref(),
+        &mut Vec::new(),
+    )
+    .map_err(|cause| refused("grant-seats-unread", &[("cause", &cause)]))?
+    .into_iter()
+    .filter_map(|(kind, dir)| Some((resolved(Path::new(&dir))?, kind)))
+    .collect();
+    let mut stores = controller_sign_ins(kendex_cache(Some(home)).as_deref());
+    stores.extend(shared_runtime_cache(Some(home)));
+    let reserved = TaskReserved {
+        home,
+        records: crate::archive::resolve(&task.records),
+        seats: configured
+            .iter()
+            .map(|(seat, _)| seat.clone())
+            .chain(resolved(&task.account))
+            .collect(),
+        stores,
+        terminal: task.terminal.as_deref().map(crate::archive::resolve),
+    };
+    let added = task
+        .added
+        .iter()
+        .map(|path| reserved.writable(path))
+        .collect::<Result<Vec<_>>>();
+    let added = match added {
+        Ok(added) => added,
+        Err(error) => return Ok(TaskPlan::Refused(error)),
+    };
+    let writable = task.writable.iter().chain([&task.scratch]);
+    for path in task.added.iter().chain(writable) {
+        if paths_overlap(&reserved.records, &crate::archive::resolve(path)) {
+            return Ok(TaskPlan::Refused(refused(
+                "grant-task-records-overlap",
+                &[("path", &path.display().to_string())],
+            )));
+        }
+    }
+    let path = std::env::var_os("PATH");
+    match confine::probe(Host::this(), path.as_deref(), network.as_ref())? {
+        Answer::Confined => task_plan(settings, task, &reserved, configured, added, network),
+        Answer::Unconfined { cause } => Ok(TaskPlan::Unconfined(cause, None)),
+    }
+}
+
+/// The grants of a task on a computer that has the wrapper. Everything a
+/// named path or a seat refuses here is a cause the task runs unprotected
+/// by, since its caller named those paths before any wrapper stood.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the task's launch reads the paths it grants, prepares its home and reads the installed Copilot CLI's help, before its window"
+)]
+fn task_plan(
+    settings: &Settings,
+    task: &TaskLaunch,
+    reserved: &TaskReserved<'_>,
+    configured: Vec<(PathBuf, Harness)>,
+    added: Vec<PathBuf>,
+    network: Option<confine::ClosedNetwork>,
+) -> Result<TaskPlan> {
+    let harness = task.harness;
+    let model = task.model.as_deref();
+    let account = crate::archive::resolve(&task.account);
+    let named = agent_runtime::effects::prepare::opener_home(
+        harness,
+        &task.account,
+        model,
+        &task.cwd,
+        true,
+    )?
+    // A Pi model that bills another harness's seat names no home.
+    .ok_or_else(|| refused("grant-home", &[("harness", harness.name())]))?;
+    let seat = crate::archive::resolve(&named);
+    let mut writable = added;
+    for path in task.writable.iter().chain([&task.scratch]) {
+        writable.push(reserved.writable(path)?);
+    }
+    writable.push(task.own.clone());
+    for path in &task.readable {
+        reserved.hidden(path)?;
+    }
+
+    let ToolView {
+        mut readable,
+        selected,
+    } = tool_view(settings, harness, Some(&account), writable.clone())?;
+    let shared_cache = shared_runtime_cache(Some(reserved.home));
+    home_reads(Some(reserved.home), shared_cache.as_deref(), &mut readable)?;
+    // The user's Git identity and defaults, file by file: Git's own store of
+    // sign-ins can stand beside them.
+    let config = env_dir(CONFIG_HOME_VAR).unwrap_or_else(|| reserved.home.join(".config"));
+    for file in [
+        reserved.home.join(".gitconfig"),
+        config.join("git/config"),
+        config.join("git/attributes"),
+        config.join("git/ignore"),
+    ] {
+        if launch_input(&file)?.is_some_and(|meta| meta.is_file()) {
+            readable.push(file);
+        }
+    }
+    readable.extend(task.readable.iter().cloned());
+    if named != seat {
+        readable.push(named.clone());
+    }
+    let checkout = crate::marker::registered(&task.cwd, None)
+        .ok()
+        .filter(|checkout| checkout.common != checkout.git_dir);
+    if let Some(checkout) = &checkout {
+        readable.push(checkout.common.clone());
+    }
+
+    let runtime_dir = env_dir(RUNTIME_DIR_VAR);
+    let view_root = task.private.join(SEAT_VIEWS);
+    let mut views = SeatViews::default();
+    let mut read_only = Vec::new();
+    let (mut missing, mut kept) = (Vec::new(), Vec::new());
+    for folder in writable.clone() {
+        let git = folder.join(".git");
+        let Some(meta) = launch_input(&git)?.filter(|_| !git.is_symlink()) else {
+            continue;
+        };
+        hold_git(&git, &mut read_only, &mut missing)?;
+        if meta.is_dir() {
+            kept.push(git.join("hooks"));
+            read_only.push(git.join("hooks"));
+            // Git reads its settings in the folder this file names. An absent
+            // one is written to name its own folder, so it binds.
+            let commondir = git.join("commondir");
+            if !commondir.is_symlink() && !same_common_file(&commondir)? {
+                missing.push((commondir.clone(), ".\n"));
+            }
+            read_only.push(commondir);
+            for store in [git.join("worktrees"), git.join("modules")] {
+                if !store.is_symlink() && launch_input(&store)?.is_some() {
+                    read_only.push(store);
+                }
+            }
+            // A mount of its own, which the kernel does not move.
+            writable.push(git);
+        }
+    }
+    // An entry binds only where it stands as itself: a link is left out, as a
+    // linked `.git` is.
+    read_only.retain(|path| !path.is_symlink());
+    kept.retain(|path| !path.is_symlink());
+    let mut databases = Vec::new();
+    let mut claude_key = None;
+    let mut copilot_token = None;
+    let mut seats = vec![seat.clone()];
+    if account != seat {
+        seats.push(account.clone());
+    }
+    match harness {
+        Harness::Claude => {
+            Operation::check_claude_project_version(&selected.program, &selected.version)?;
+            let key = claude_owned_key(&task.cwd);
+            let project = ClaudeProject {
+                cwd: &task.cwd,
+                repository: checkout.as_ref().map_or(task.cwd.as_path(), main_checkout),
+                key: &key,
+            };
+            let state = seat.join(CLAUDE_STATE_FILE);
+            views.add(
+                &view_root,
+                &seat,
+                harness,
+                &project,
+                SeatOwn::ClaudeState(&state),
+            )?;
+            claude_key = Some(key);
+        }
+        Harness::Copilot => {
+            let launch = Operation::copilot_launch(Some(&selected.program))?;
+            if let Answer::Unconfined { cause } = launch.confinement() {
+                return Ok(TaskPlan::Unconfined(cause, None));
+            }
+            let id = copilot_session_id(&task.session_id)?;
+            let project = ClaudeProject {
+                cwd: &task.cwd,
+                repository: &task.cwd,
+                key: "",
+            };
+            views.add(
+                &view_root,
+                &seat,
+                harness,
+                &project,
+                SeatOwn::CopilotSession {
+                    id,
+                    setup_only: false,
+                },
+            )?;
+            copilot_token = Some(CopilotToken {
+                program: settings.agent_runtime.clone(),
+                home: seat.clone(),
+            });
+        }
+        Harness::Codex | Harness::Pi => {
+            let HomeWrites::Whole(code) = harness.home_writes() else {
+                unreachable!("Codex and Pi write their whole home");
+            };
+            for seat in &seats {
+                whole_home(
+                    seat,
+                    harness,
+                    code,
+                    (&mut writable, &mut read_only),
+                    (&mut missing, &mut kept),
+                )?;
+            }
+        }
+    }
+    if harness == Harness::Codex {
+        let mut known = configured.clone();
+        known.extend(seats.iter().map(|seat| (seat.clone(), harness)));
+        let links = CodexSeatLinks::read(&seat, &known, Some(&account))?;
+        links.grant_shared_folders(&mut writable);
+        if let Some(link) = links
+            .blocked(&writable, &read_only, &seats, runtime_dir.as_deref())
+            .next()
+        {
+            let detail = format!(
+                "link={} target={}",
+                link.path.display(),
+                link.target.display()
+            );
+            return Ok(TaskPlan::Unconfined(Cause::LinkedSeat, Some(detail)));
+        }
+        if let Some((_, error)) = links.sqlite_refusals(&writable).next() {
+            return Err(error.into());
+        }
+        links.mount_read_only(&mut read_only, &mut views.mounts);
+        databases = links.mount_shared_files(&writable, &mut views.mounts);
+    }
+    read_only.extend(views.read_only_sources(&writable));
+    // As in a worker's view, the cover holds each configured account that
+    // stands below a folder in the view, except the task's own.
+    for (other, _) in &configured {
+        if !seats.contains(other) {
+            views.hide_unpicked(
+                &view_root,
+                other,
+                writable.iter().chain(&readable).chain(&read_only).cloned(),
+            );
+        }
+    }
+    if !views.directories.is_empty() {
+        read_only.push(view_root.clone());
+    }
+    let read_only = read_only
+        .into_iter()
+        .map(read_only_bind)
+        .collect::<Result<Vec<_>>>()?;
+    // The caller's screen by its sockets, not the grants' `desktop`: that
+    // binds the display the terminal server started with, which can be an
+    // earlier one, and its words would take the typed line past its limit.
+    let sockets = runtime_dir
+        .iter()
+        .zip(std::env::var_os("WAYLAND_DISPLAY"))
+        .map(|(dir, display)| dir.join(display))
+        .chain([PathBuf::from(X11_SOCKETS)])
+        .filter(|_| task.desktop)
+        .collect();
+    let shared_sqlite = if databases.is_empty() {
+        None
+    } else {
+        let launcher = std::env::current_exe()
+            .map_err(|error| refused("grant-sqlite-launcher", &[("cause", &error.to_string())]))?;
+        Some(SharedSqlite {
+            launcher,
+            databases,
+        })
+    };
+    let folders: Vec<_> = readable
+        .iter()
+        .chain(&writable)
+        .filter(|path| path.is_dir() && !path.ends_with(".git"))
+        .collect();
+    let (private_settings, mut hidden) = hide_private_settings(settings, &folders, &view_root)?;
+    // A login profile can export these to the terminal the task starts in.
+    hidden.extend(
+        [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_BOT_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+        ]
+        .map(str::to_owned),
+    );
+    views.mounts.extend(private_settings.mounts());
+    if let Some(broker) = env_dir(PASSWORD_BROKER_VAR).and_then(|dir| resolved(&dir))
+        && folders.iter().any(|folder| paths_overlap(&broker, folder))
+    {
+        let cover = view_root.join("password-broker");
+        views.directories.push(cover.clone());
+        views.bind(cover, broker, false);
+    }
+    kept.extend(views.shared_dirs);
+    let granted = Granted {
+        grants: Grants {
+            readable,
+            writable,
+            seats,
+            seat_mounts: views.mounts,
+            shared_sqlite,
+            read_only,
+            runtime_dir,
+            sockets,
+            desktop: false,
+            kvm: false,
+            gh_token: None,
+            copilot_token,
+            network,
+            unconfined: None,
+            file: task.private.join(GRANTS_FILE),
+        },
+        answer: Answer::Confined,
+        missing,
+        git_commondir: None,
+        usage: None,
+        item_dir: task.own.clone(),
+        kept,
+        view_dirs: views.directories,
+        copilot_locks: views.copilot_locks,
+        view_links: views.links,
+        view_copies: views.copies,
+        credential_views: views.credential_views,
+        claude_key,
+        implicit_claude_home: None,
+        lane_writable: Vec::new(),
+        lane_readable: Vec::new(),
+        tool_reads_skipped: Vec::new(),
+        codex_project_hooks_skipped: None,
+        account_links_skipped: Vec::new(),
+        account_link_blocker: None,
+        selected_program: Some(selected),
+        own_cache: Some(task.scratch.join(OWN_RUNTIME_CACHE)),
+        own_caches: OWN_CACHES
+            .iter()
+            .map(|(var, name)| (*var, task.scratch.join(name)))
+            .collect(),
+        shared_cache,
+        pi_bridge: (harness == Harness::Pi).then(|| task.scratch.join(PI_BRIDGE_FOLDER)),
+        pi_claude_transcript: None,
+        pi_view: None,
+        lane_settings: vec![private_settings],
+        user_settings: UserSettings::Inherit,
+        gh_reader: None,
+    };
+    granted.write()?;
+    // The wrapper's own reading of the grants, which the launch command
+    // refuses by: a task it would refuse runs unprotected with that cause.
+    confine::confinement(Host::this(), harness, &granted.grants)?;
+    Ok(TaskPlan::Confined(Box::new(granted), named, hidden))
+}
+
+/// The private settings files a task could read in `folders`, or in the
+/// project it is started from, each covered by one empty file, and the
+/// names they assign: the task's terminal can hold the same values.
+fn hide_private_settings(
+    settings: &Settings,
+    folders: &[&PathBuf],
+    view_root: &Path,
+) -> Result<(LaneSettings, BTreeSet<String>)> {
+    use agent_runtime::settings::DEFAULT_ENV_FILE;
+    let project = &settings.roots.project;
+    let own = settings.private_env_name(project)?;
+    let mut destinations: Vec<SettingsBind> = Vec::new();
+    let mut names = BTreeSet::new();
+    for folder in folders.iter().copied().chain([project]) {
+        let selected = settings.private_env_name(folder)?;
+        for name in [
+            Path::new(DEFAULT_ENV_FILE),
+            own.relative(),
+            selected.relative(),
+        ] {
+            let path = folder.join(name);
+            let Some(target) = private_file_target(&path)? else {
+                continue;
+            };
+            if destinations.iter().any(|(known, _)| *known == target.0) {
+                continue;
+            }
+            let data = private_file_bytes(&path, &target.0)?;
+            names.extend(
+                assigned_names()
+                    .captures_iter(&data)
+                    .map(|found| String::from_utf8_lossy(&found[1]).into_owned()),
+            );
+            destinations.push(target);
+        }
+    }
+    // No harness starts without these two.
+    names.retain(|name| !["PATH", "HOME"].contains(&name.as_str()));
+    let hidden = LaneSettings {
+        destinations,
+        stand_in: view_root.join("private-settings.env"),
+        text: Vec::new(),
+        linear_file: None,
+    };
+    Ok((hidden, names))
+}
+
+/// Every name a private file could assign when a shell sources it, a second
+/// assignment on one line included. One it only quotes counts too: a name
+/// too many costs the task a variable, one too few hands it a secret.
+fn assigned_names() -> &'static regex::bytes::Regex {
+    static NAMES: OnceLock<regex::bytes::Regex> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        regex::bytes::Regex::new(r"(?m-u)(?:^|[\s;&])([A-Za-z_][A-Za-z0-9_]*)\+?=")
+            .expect("the assignment form is a pattern")
+    })
+}
+
 /// The common store's `commondir` may name itself, including in a bare
 /// repository. A linked checkout's private `commondir` stays writable.
 #[allow(
@@ -3447,10 +4013,16 @@ fn configured_writable(settings: &Settings) -> Result<Vec<PathBuf>> {
     lane_writable(settings.lane_writable.as_deref(), home, &[])
 }
 
-/// Configured Codex seats and the links that keep them from confinement.
-pub(crate) fn linked_seats(settings: &Settings) -> Result<Vec<CodexSeatStatus>> {
+/// Configured Codex seats and the links that keep them from confinement, or
+/// those of the seat `launch` names, judged with the checkout it writes. A
+/// launch that names none is judged on the user's own home; the home its
+/// terminal server serves instead is its build's to read.
+pub(crate) fn linked_seats(
+    settings: &Settings,
+    launch: Option<&crate::ops::LaunchLane>,
+) -> Result<Vec<CodexSeatStatus>> {
     let preserve = writable_beside_checkout(settings, true)?;
-    let configured_writable = configured_writable(settings)?;
+    let mut configured_writable = configured_writable(settings)?;
     let home = settings
         .home
         .as_deref()
@@ -3466,16 +4038,30 @@ pub(crate) fn linked_seats(settings: &Settings) -> Result<Vec<CodexSeatStatus>> 
         &mut Vec::new(),
     )
     .map_err(|cause| refused("grant-seats-unread", &[("cause", &cause)]))?;
-    let known: Vec<_> = configured
+    let mut known: Vec<_> = configured
         .into_iter()
         .filter_map(|(kind, dir)| Some((resolved(Path::new(&dir))?, kind)))
         .collect();
+    let mut seats: Vec<_> = known
+        .iter()
+        .filter(|(_, kind)| *kind == Harness::Codex)
+        .map(|(seat, _)| seat.clone())
+        .collect();
+    if let Some(launch) = launch {
+        configured_writable.extend(checkout_writes(launch));
+        seats = launch
+            .account
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| agent_runtime::effects::default_home(Harness::Codex))
+            .and_then(|seat| resolved(&seat))
+            .into_iter()
+            .collect();
+        known.extend(seats.iter().map(|seat| (seat.clone(), Harness::Codex)));
+    }
     let runtime_dir = env_dir(RUNTIME_DIR_VAR);
     let mut linked = Vec::new();
-    for (seat, kind) in &known {
-        if *kind != Harness::Codex {
-            continue;
-        }
+    for seat in &seats {
         let links = CodexSeatLinks::read(seat, &known, None)?;
         let blocked: Vec<_> = links
             .blocked(
@@ -3835,6 +4421,13 @@ fn env_dir(name: &str) -> Option<PathBuf> {
         .filter(|dir| dir.is_absolute())
 }
 
+/// The variable the jarvis package names its password broker's folder by.
+const PASSWORD_BROKER_VAR: &str = "JARVIS_OP_DIRECTORY";
+
+/// Where an X server puts its sockets, as agent-runtime's desktop grant
+/// binds them.
+const X11_SOCKETS: &str = "/tmp/.X11-unix";
+
 /// The user's cache folder: `XDG_CACHE_HOME`, else `~/.cache`.
 fn cache_folder(home: Option<&Path>) -> Option<PathBuf> {
     env_dir(CACHE_HOME_VAR).or_else(|| home.map(|h| h.join(".cache")))
@@ -3872,30 +4465,38 @@ fn lane_writable(
     home: Option<&Path>,
     seats: &[PathBuf],
 ) -> Result<Vec<PathBuf>> {
-    let home = home.map(|h| resolved(h).unwrap_or_else(|| h.to_path_buf()));
     let mut granted = Vec::new();
     for entry in setting.unwrap_or("").split(':').filter(|e| !e.is_empty()) {
-        let refuse = |key: &'static str| refused(key, &[("entry", entry)]);
-        let path = match (entry.strip_prefix("~/"), &home) {
-            (Some(rest), Some(home)) => home.join(rest),
-            (None, _) if Path::new(entry).is_absolute() => PathBuf::from(entry),
-            (Some(_), None) | (None, _) => return Err(refuse("lane-writable-relative")),
-        };
-        let path = resolved(&path).unwrap_or(path);
-        if home.as_deref().is_some_and(|home| home.starts_with(&path)) {
-            return Err(refuse("lane-writable-home"));
-        }
-        if let Some(seat) = seats.iter().find(|seat| path.starts_with(seat)) {
-            return Err(refused(
-                "lane-writable-seat",
-                &[("entry", entry), ("seat", &seat.display().to_string())],
-            ));
-        }
+        let path = writable_folder(entry, home, seats)?;
         if std::fs::symlink_metadata(&path).is_ok() && !granted.contains(&path) {
             granted.push(path);
         }
     }
     Ok(granted)
+}
+
+/// One further folder a launch may write, where it stands: an absolute or
+/// `~/` path that is neither the home, a folder holding it, nor inside a
+/// seat.
+fn writable_folder(entry: &str, home: Option<&Path>, seats: &[PathBuf]) -> Result<PathBuf> {
+    let home = home.map(|h| resolved(h).unwrap_or_else(|| h.to_path_buf()));
+    let refuse = |key: &'static str| refused(key, &[("entry", entry)]);
+    let path = match (entry.strip_prefix("~/"), &home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        (None, _) if Path::new(entry).is_absolute() => PathBuf::from(entry),
+        (Some(_), None) | (None, _) => return Err(refuse("lane-writable-relative")),
+    };
+    let path = resolved(&path).unwrap_or(path);
+    if home.as_deref().is_some_and(|home| home.starts_with(&path)) {
+        return Err(refuse("lane-writable-home"));
+    }
+    if let Some(seat) = seats.iter().find(|seat| path.starts_with(seat)) {
+        return Err(refused(
+            "lane-writable-seat",
+            &[("entry", entry), ("seat", &seat.display().to_string())],
+        ));
+    }
+    Ok(path)
 }
 
 fn readable_paths(
@@ -4146,6 +4747,55 @@ impl ProgramSearch<'_> {
     }
 }
 
+/// What a worker reads of the user's folders beside its tools and seats: the
+/// shared runtime cache, the Rust toolchains, Fleet's harness folder and the
+/// shared skills.
+fn home_reads(
+    home: Option<&Path>,
+    shared_cache: Option<&Path>,
+    readable: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if let Some(cache) = shared_cache
+        && launch_input(cache)?.is_some_and(|meta| meta.is_dir())
+    {
+        readable.push(cache.to_path_buf());
+    }
+    if let Some(home) = home {
+        let rustup = env_dir("RUSTUP_HOME").unwrap_or_else(|| home.join(".rustup"));
+        if rustup
+            .try_exists()
+            .map_err(|e| seat_read_failed(&rustup, e))?
+        {
+            readable.push(rustup);
+        }
+        let fleet_harness = home.join(".fleet/harness");
+        if launch_input(&fleet_harness)?.is_some_and(|meta| meta.is_dir()) {
+            readable.push(fleet_harness);
+        }
+    }
+    // Codex, Copilot and Pi load the user's shared skills themselves, and a
+    // user's instructions can name one in any harness. Copilot splits its
+    // variable at commas and reads a leading `~` as the home folder
+    // (`copilot help environment`, 1.0.129).
+    let named = std::env::var_os("COPILOT_SKILLS_DIRS").unwrap_or_default();
+    let named = named.to_string_lossy();
+    let named =
+        named
+            .split(',')
+            .map(str::trim)
+            .map(|entry| match (entry.strip_prefix("~/"), home) {
+                (Some(relative), Some(home)) => home.join(relative),
+                _ => PathBuf::from(entry),
+            });
+    let shared = home.map(|home| home.join(".agents/skills"));
+    for path in shared.into_iter().chain(named) {
+        if launch_input(&path)?.is_some_and(|meta| meta.is_dir()) {
+            readable.push(path);
+        }
+    }
+    Ok(())
+}
+
 fn launch_tools(
     settings: &Settings,
     worktree_cli: Option<&Path>,
@@ -4181,6 +4831,39 @@ pub(crate) fn copilot_program(
     settings: &Settings,
     request: &crate::ops::LaunchLane,
 ) -> Result<PathBuf> {
+    let mut writes = checkout_writes(request);
+    writes.push(crate::archive::resolve(&settings.roots.project));
+    let account = request.account.as_deref().map(Path::new);
+    let view = tool_view(settings, Harness::Copilot, account, writes)?;
+    Ok(view.selected.program)
+}
+
+/// The checkout a launch's lane writes, and that checkout's shared Git store.
+fn checkout_writes(request: &crate::ops::LaunchLane) -> Vec<PathBuf> {
+    let mail_root = Path::new(&request.mail_root);
+    let mut writes = vec![crate::archive::resolve(mail_root)];
+    if let Ok(checkout) = crate::marker::registered(mail_root, None) {
+        writes.push(checkout.common);
+    }
+    writes
+}
+
+/// What a launch knows of its tools before its grants: the paths its
+/// programs need and the harness program that starts among them.
+struct ToolView {
+    readable: Vec<PathBuf>,
+    selected: SelectedProgram,
+}
+
+/// The tools of a `harness` worker on `account` that can write the folders
+/// `writes`. A Copilot program there is refused: the controller runs its
+/// help outside the wrapper.
+fn tool_view(
+    settings: &Settings,
+    harness: Harness,
+    account: Option<&Path>,
+    writes: Vec<PathBuf>,
+) -> Result<ToolView> {
     let home = settings
         .home
         .as_deref()
@@ -4189,7 +4872,7 @@ pub(crate) fn copilot_program(
     let path = std::env::var("PATH").map_err(|_| refused("harness-path-unread", &[]))?;
     let runtime = env_dir(RUNTIME_DIR_VAR);
     let mut accounts = writable_beside_checkout(settings, false)?;
-    accounts.extend(request.account.as_deref().map(PathBuf::from));
+    accounts.extend(account.map(Path::to_path_buf));
     accounts.extend([".claude", ".codex", ".copilot", ".pi"].map(|name| home.join(name)));
     let inherited = settings.inherited();
     accounts.extend(
@@ -4213,43 +4896,45 @@ pub(crate) fn copilot_program(
             .filter_map(|path| resolved(path))
             .collect::<Vec<_>>()
     }));
-    protected.extend([
-        crate::archive::resolve(Path::new(&request.mail_root)),
-        crate::archive::resolve(&settings.roots.project),
-    ]);
-    if let Ok(checkout) = crate::marker::registered(Path::new(&request.mail_root), None) {
-        protected.push(checkout.common);
-    }
+    protected.extend(writes);
+    let configured = settings
+        .engine
+        .harness_binaries
+        .get()?
+        .get(&harness)
+        .cloned();
     let mut readable = readable_paths(settings.lane_readable.as_deref(), Some(home), &accounts)?;
     tool_reads(
         home,
         runtime.as_deref(),
         &accounts,
-        Some(Harness::Copilot),
+        configured.is_none().then_some(harness),
         &path,
         &mut readable,
     );
     launch_tools(settings, None, &mut readable)?;
-    let program = ProgramSearch {
+    let source = configured
+        .as_deref()
+        .map_or(ProgramSource::Path, ProgramSource::Configured);
+    let selected = ProgramSearch {
         home,
         path: &path,
         runtime: runtime.as_deref(),
         accounts: &accounts,
         protected: &protected,
     }
-    .select(Harness::Copilot, ProgramSource::Path, &mut readable)?
-    .program;
-    let real = crate::archive::resolve(&program);
-    if protected.iter().any(|root| real.starts_with(root)) {
+    .select(harness, source, &mut readable)?;
+    let real = crate::archive::resolve(&selected.program);
+    if harness == Harness::Copilot && protected.iter().any(|root| real.starts_with(root)) {
         return Err(refused(
             "copilot-capability-unread",
             &[
-                ("program", &program.display().to_string()),
+                ("program", &selected.program.display().to_string()),
                 ("cause", "program-is-worker-writable"),
             ],
         ));
     }
-    Ok(program)
+    Ok(ToolView { readable, selected })
 }
 
 fn controller_sign_ins(app_cache: Option<&Path>) -> Vec<PathBuf> {
@@ -4534,33 +5219,29 @@ fn tool_reads(
     skipped
 }
 
-/// The directory holding the one-repository token Fleet's renewer keeps for the
-/// lane's repository ([`crate::repo::of_lane`]) under the runtime folder.
-/// The repository is never read from the lane's checkout `checkout`, whose
+/// Whether Fleet's renewer keeps a token for the checkout this command runs
+/// in, as a start of a lane whose record names no repository reads it.
+pub(crate) fn check_worker_token(settings: &Settings) -> Result<()> {
+    let repo = crate::repo::of_lane(None, &settings.roots.project)
+        .map_err(|unread| refused("repo-unresolved", &[("cause", &unread.to_string())]))?;
+    fleet_token_directory(&repo, env_dir(RUNTIME_DIR_VAR).as_deref()).map(drop)
+}
+
+/// The repository ([`crate::repo::of_lane`]) whose token a lane is handed.
+/// It is never read from the lane's checkout `checkout`, whose
 /// git configuration the lane can write. Where the record names none and
 /// that checkout's origin names another GitHub repository than the fleet's
 /// checkout's origin, the launch refuses `repo-unresolved` naming both, so
 /// the lane's own configuration can make its launch refuse but never pick a
 /// token. A recorded repository picks the token alone, compared with no
 /// origin: the record holds GitHub's name for it, which a clone's origin
-/// differs from after a rename or in a fork's clone. The line reads the
-/// file's text as `GH_TOKEN` when it runs, outside the wrapper; inside, the
-/// runtime folder is hidden. The read-only directory bind lets GitHub
-/// commands see Fleet's atomic replacement of the token file.
-/// Where none stands the launch refuses `lane-gh-token-missing` with its
-/// `cause`, and the lane is never handed the operator's own login in its
-/// place.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the launch opens the lane's repository token file to prove it stands before the window; it reads none of its text"
-)]
-fn fleet_token_directory(
+/// differs from after a rename or in a fork's clone.
+fn lane_repository(
     item: &str,
     lane: &Lane,
     settings: &Settings,
     checkout: &Path,
-    runtime_dir: Option<&Path>,
-) -> Result<PathBuf> {
+) -> Result<String> {
     let project = &settings.roots.project;
     let unresolved = |fields: &[(&str, &str)]| refused("repo-unresolved", fields);
     let recorded = lane.repo.as_deref().filter(|r| !r.is_empty());
@@ -4602,17 +5283,33 @@ fn fleet_token_directory(
             Err(unread) => return Err(unread_at(checkout, unread)),
         }
     }
+    Ok(repo)
+}
+
+/// The directory holding the one-repository token Fleet's renewer keeps for
+/// `repo` under the runtime folder. The line reads the file's text as
+/// `GH_TOKEN` when it runs, outside the wrapper; inside, the runtime folder
+/// is hidden. The read-only directory bind lets GitHub commands see Fleet's
+/// atomic replacement of the token file.
+/// Where none stands the launch refuses `lane-gh-token-missing` with its
+/// `cause`, and the lane is never handed the operator's own login in its
+/// place.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the launch opens the lane's repository token file to prove it stands before the window; it reads none of its text"
+)]
+fn fleet_token_directory(repo: &str, runtime_dir: Option<&Path>) -> Result<PathBuf> {
     let missing = |fields: &[(&str, &str)]| refused("lane-gh-token-missing", fields);
     let Some(dir) = runtime_dir else {
-        return Err(missing(&[("repo", &repo), ("cause", "no-runtime-dir")]));
+        return Err(missing(&[("repo", repo), ("cause", "no-runtime-dir")]));
     };
-    let directory = dir.join(FLEET_TOKENS).join(&repo);
+    let directory = dir.join(FLEET_TOKENS).join(repo);
     let path = directory.join(FLEET_TOKEN_FILE);
     let shown = path.display().to_string();
-    let at = |cause: &str| missing(&[("repo", &repo), ("path", &shown), ("cause", cause)]);
+    let at = |cause: &str| missing(&[("repo", repo), ("path", &shown), ("cause", cause)]);
     let unreadable = |e: std::io::Error| {
         missing(&[
-            ("repo", &repo),
+            ("repo", repo),
             ("path", &shown),
             ("cause", "unreadable"),
             ("error", &e.to_string()),
@@ -4635,7 +5332,7 @@ fn fleet_token_directory(
     }
     // Following a directory link could project a different Fleet export.
     let fleet = dir.canonicalize().map_err(unreadable)?.join(FLEET_TOKENS);
-    let expected = fleet.join(&repo);
+    let expected = fleet.join(repo);
     if expected.parent().and_then(Path::parent) != Some(fleet.as_path())
         || directory.canonicalize().map_err(unreadable)? != expected
     {
@@ -7611,8 +8308,7 @@ exec bash {} auth-check 2>&1
                     unconfined: None,
                     file: root.join("grants.json"),
                 };
-                let confinement =
-                    confinement(confine::Host::Linux, Harness::Claude, &grants).unwrap();
+                let confinement = confinement(Host::Linux, Harness::Claude, &grants).unwrap();
                 let waits = !matches!(file, LaneFile::Copied) && cwd == &lane;
                 let ready = ipc.join(format!("{row}-ready"));
                 let go = ipc.join(format!("{row}-go"));

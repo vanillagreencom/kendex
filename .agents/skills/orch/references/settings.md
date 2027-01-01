@@ -264,9 +264,9 @@ A local lane on Linux runs confined, with two exceptions:
 
 A confined Codex lane in a linked worktree receives read-only access to `.codex/hooks.json` only when Git confirms that the main checkout owns the common directory. The grant covers only that file. An absent file is normal. If `.codex` is not a directory or `hooks.json` is not a regular file, including symlinks, the launch observation names the skipped path in `codex_project_hooks_skipped`.
 
-With `ORCH_LANE_NETWORK=closed`, both exceptions refuse the launch.
+With `ORCH_LANE_NETWORK=closed`, both exceptions refuse the launch. So does `AGENT_RUNTIME_UNCONFINED_START = "refuse"` in the user's own settings: [agent-runtime README § Refuse unprotected starts](../../agent-runtime/README.md#refuse-unprotected-starts). Where both are set, the closed network refuses first.
 
-The launch record and `orch-runtime ready` name each exception. If the Copilot capability check fails, `orch-runtime ready --duty launch` reports `confinement=refused harness=copilot cause=copilot-capability-unread` with details of the failed check. Every lane on macOS runs unconfined.
+The launch record and `orch-runtime ready` name each exception. `confinement=off` means the launch goes on without the wrapper. `confinement=refused` means it is refused, and the line gives the setting and the repair. If the Copilot capability check fails, `orch-runtime ready --duty launch` reports `confinement=refused harness=copilot cause=copilot-capability-unread` with details of the failed check. Every lane on macOS runs unconfined.
 
 ### Closed network
 
@@ -277,7 +277,7 @@ Many programs on a computer listen on its own address, `127.0.0.1`, and ask for 
 ORCH_LANE_NETWORK = "closed"
 ```
 
-A lane started after that cannot reach this computer's `127.0.0.1`, its `::1` or its abstract sockets. Name lookup, the internet, GitHub and the model provider still work.
+A lane started after that cannot reach this computer's `127.0.0.1`, its `::1` or its abstract sockets. Name lookup, the internet, GitHub and the model provider still work. A Jarvis task on this computer starts in the same network, unless it drives a browser.
 
 These stay reachable:
 

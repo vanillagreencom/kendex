@@ -61,6 +61,7 @@ pub mod job;
 mod obligations;
 pub mod prepare;
 mod receipt;
+pub use receipt::write_tmux_launch;
 pub use receipt::{HerdrOpened as HerdrOpenedReceipt, HerdrReceipt, tmux_receipt_pane};
 #[cfg(test)]
 mod testing;
@@ -70,6 +71,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::confine::{Answer, Cause, Confinement, Host};
 use crate::harness::Harness;
 use crate::intent::Owner;
 use crate::protocol::Outcome;
@@ -119,6 +121,62 @@ use crate::intent::{
 use crate::journal::{Env, OutcomeArm, OutcomeWritten, Progress, RecordOutcome, RecordProgress};
 use crate::record::Locking;
 use crate::settings::{EngineSettings, Judged};
+
+/// What this computer does with a local start outside the wrapper: `refuse`,
+/// or unset to let it go on.
+pub const UNCONFINED_START_KEY: &str = "AGENT_RUNTIME_UNCONFINED_START";
+
+/// Refuse a local start of `harness` outside the wrapper where the Linux
+/// computer's own settings ask for that. `answer` is the start's confinement,
+/// `None` where its intent names no grants.
+///
+/// The two routes that start a worker or a task ask this. A controller and a
+/// hosted start build elsewhere, so the call site exempts them and no name in
+/// an intent does. The setting is the user's file alone, never a repository's
+/// or a variable of the caller's; one that cannot be read may say `refuse`.
+pub fn admit_unconfined(
+    harness: Harness,
+    answer: Option<Answer>,
+    environment: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Result<()> {
+    let cause = match (Host::this(), answer) {
+        (Host::Other, _) | (Host::Linux, Some(Answer::Confined)) => return Ok(()),
+        (Host::Linux, Some(Answer::Unconfined { cause })) => Some(cause),
+        (Host::Linux, None) => None,
+    };
+    let (mut fix, mut unread) = (
+        match cause {
+            None => "name-the-grants-of-the-start",
+            Some(Cause::TokenOnSessionBus) => "update-copilot-cli",
+            Some(Cause::LinkedSeat) => "move-the-linked-files-into-the-codex-home",
+            Some(Cause::MacosProfileUnbuilt) => "start-under-the-wrapper",
+        },
+        Vec::new(),
+    );
+    match crate::settings::user_settings(environment) {
+        Ok(values) => match values.get(UNCONFINED_START_KEY).map(String::as_str) {
+            None | Some("") => return Ok(()),
+            Some("refuse") => {}
+            Some(word) => {
+                fix = "set-refuse-or-unset-it";
+                unread.push(("value".to_owned(), word.to_owned()));
+            }
+        },
+        Err(error) => {
+            fix = "repair-the-settings-file";
+            unread = crate::protocol::Refusal::from(&error).fields;
+        }
+    }
+    let word = cause.map_or(json!("grants-missing"), |cause| json!(cause));
+    let mut fields = vec![
+        ("harness", harness.name()),
+        ("cause", word.as_str().unwrap_or_default()),
+        ("setting", UNCONFINED_START_KEY),
+        ("fix", fix),
+    ];
+    fields.extend(unread.iter().map(|(name, value)| (&**name, &**value)));
+    Err(Error::refused("launch-unconfined", &fields))
+}
 
 /// How often a poll re-reads the record, a process or a pane within its
 /// bound.
@@ -704,19 +762,26 @@ impl<'a> Operation<'a> {
     }
 
     /// Check the project the grant planner is about to share with Claude.
-    pub fn check_claude_project(&self, project: &Path, cwd: &Path) -> Result<()> {
+    pub fn check_claude_project(project: &Path, cwd: &Path) -> Result<()> {
         crate::session::check_claude_project(project, cwd)
     }
 
     /// The command a local launch of `intent` runs, its context tier decided
     /// on this final intent ([`crate::launch::build_local`]): the decision
     /// starts the Copilot CLI to read its model list, so a caller of the
-    /// engine reaches it through the operation, before any window opens.
+    /// engine reaches it through the operation, before any window opens. A
+    /// start outside the wrapper asks [`admit_unconfined`].
     pub fn build_local(
         &self,
         intent: &mut crate::launch::LaunchIntent,
     ) -> Result<crate::launch::LaunchCommand> {
-        crate::launch::build_local(intent)
+        let command = crate::launch::build_local(intent)?;
+        admit_unconfined(
+            intent.harness,
+            command.confinement.as_ref().map(Confinement::answer),
+            &std::env::vars_os().collect::<Vec<_>>(),
+        )?;
+        Ok(command)
     }
 
     /// The pre-admission probe cannot borrow a launch operation or its seats.

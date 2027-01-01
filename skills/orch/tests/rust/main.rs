@@ -66,6 +66,7 @@ fn version_prints_the_protocol_reply() {
 /// The Copilot CLI a launch runs is [`copilot_cli`] naming no token route,
 /// unless `env` names another, so no row reads this host's install.
 fn ready_in(root: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> (Vec<String>, i32) {
+    enrolled_checkout(root);
     let mut command = support::isolated();
     command.arg("ready").args(args).current_dir(root);
     command.env(
@@ -81,6 +82,17 @@ fn ready_in(root: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> (Ve
         .map(str::to_owned)
         .collect();
     (lines, out.status.code().unwrap_or(-1))
+}
+
+/// `root` as a checkout of the repository the fixture host is enrolled for,
+/// unless it is one already.
+fn enrolled_checkout(root: &Path) {
+    if !root.join(".git").exists() {
+        support::git_checkout(root);
+        let url = format!("https://github.com/{}.git", support::FIXTURE_REPO);
+        support::git(root, &["remote", "add", "origin", &url]);
+        support::github_skill_under(root);
+    }
 }
 
 /// A stub Copilot CLI under `root` whose environment help names
@@ -322,6 +334,124 @@ fn ready_names_a_codex_seat_linked_outside_its_grants() {
             "{lines:?}"
         );
     }
+}
+
+/// Each harness whose start this computer's own setting would refuse reads
+/// `refused` with the refusal's fields, before any start; an unknown word
+/// refuses too and leaves the report whole. The closed network speaks first
+/// where both stand.
+#[test]
+#[cfg(target_os = "linux")]
+fn ready_names_each_start_the_user_s_setting_refuses() {
+    const KEY: &str = "AGENT_RUNTIME_UNCONFINED_START";
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let seat = root.join("codex-linked");
+    let shared = root.join("shared");
+    fs::create_dir_all(&seat).unwrap();
+    fs::create_dir_all(&shared).unwrap();
+    write(&seat, "auth.json", "{}");
+    std::os::unix::fs::symlink(&shared, seat.join("sessions")).unwrap();
+    let config = root.join("config");
+    let settings = config.join("kendex/user-settings");
+    fs::create_dir_all(&settings).unwrap();
+    let link = format!(
+        " seat={} link={} target={}",
+        seat.display(),
+        seat.join("sessions").display(),
+        shared.display()
+    );
+    let path = {
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        support::write_executable(&bin.join("bwrap"), "#!/bin/sh\nexit 0\n");
+        support::write_executable(&bin.join("pasta"), "#!/bin/sh\nexit 0\n");
+        support::tool_path(&[&bin])
+    };
+    let set = |fix: &str| Some((KEY, fix.to_owned()));
+    let word = "set-refuse-or-unset-it value=on";
+    for (value, network, copilot, codex) in [
+        ("", "", None, None),
+        (
+            "refuse",
+            "",
+            set("update-copilot-cli"),
+            set("move-the-linked-files-into-the-codex-home"),
+        ),
+        ("on", "", set(word), set(word)),
+        (
+            "refuse",
+            "closed",
+            Some(("ORCH_LANE_NETWORK", "unset-ORCH_LANE_NETWORK".to_owned())),
+            Some(("ORCH_LANE_NETWORK", "unset-ORCH_LANE_NETWORK".to_owned())),
+        ),
+    ] {
+        write(
+            &settings,
+            "env.toml",
+            &format!("[env]\n{KEY} = \"{value}\"\n"),
+        );
+        let (lines, _) = ready_in(
+            &root,
+            &["--duty", "launch"],
+            &[
+                ("PATH", path.as_ref()),
+                ("XDG_CONFIG_HOME", config.as_ref()),
+                ("AGENT_RUNTIME_ACCOUNT_DIRS", seat.as_ref()),
+                ("ORCH_LANE_NETWORK", network.as_ref()),
+            ],
+        );
+        let line = |harness: &str, cause: &str, refused: &Option<(&str, String)>, more: &str| {
+            let (state, off) = match refused {
+                Some((setting, fix)) => ("refused", format!(" setting={setting} fix={fix}")),
+                None => ("off", String::new()),
+            };
+            format!("confinement={state} harness={harness} cause={cause}{off}{more}")
+        };
+        assert_eq!(
+            lines[1..],
+            [
+                line("copilot", "token-on-session-bus", &copilot, ""),
+                line("codex", "linked-seat", &codex, &link),
+            ],
+            "{value} {network}: {lines:?}"
+        );
+    }
+}
+
+/// A checkout for whose repository this computer holds no worker token is
+/// named by the refusal its start would get, never ready, and so is one
+/// whose repository cannot be read.
+#[test]
+#[cfg(target_os = "linux")]
+fn ready_names_a_checkout_without_a_worker_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let runtime = root.join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    let env = [("XDG_RUNTIME_DIR", runtime.as_os_str())];
+    let launch = |env: &[(&str, &std::ffi::OsStr)]| {
+        let (lines, code) = ready_in(&root, &["--duty", "launch"], env);
+        (lines[0].clone(), code)
+    };
+    let missing = format!(
+        "unready duty=launch refused=lane-gh-token-missing repo=o/r path={} cause=absent \
+         fix=enroll-the-repository-in-the-fleet-token-renewer",
+        runtime.join("fleet-worker/o/r/token").display()
+    );
+    assert_eq!(launch(&env), (missing, 1));
+    support::plant_fleet_token(&runtime, support::FIXTURE_REPO);
+    assert_eq!(launch(&env), ("ready duty=launch".to_owned(), 0));
+    support::git(&root, &["remote", "remove", "origin"]);
+    assert_eq!(
+        launch(&env),
+        (
+            "unready duty=launch refused=repo-unresolved cause=unresolved \
+             fix=name-the-repository-in-the-origin-remote"
+                .to_owned(),
+            1
+        )
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -842,6 +972,117 @@ for line in sys.stdin:
     print("end", flush=True)
 "#;
 
+/// A Jarvis task takes the closed network the user's settings ask for, and
+/// one that drives a browser keeps the computer's network. Where the network
+/// cannot be made, or the task could not have it, the request is refused as
+/// a worker's is.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_task_takes_the_closed_network_unless_it_drives_a_browser() {
+    use std::io::Write as _;
+    let (_dir, root) = lane_root();
+    // A made-up local service.
+    let service = std::net::TcpListener::bind("127.0.0.1:9223")
+        .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let port = service.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for peer in service.incoming() {
+            let _ = peer.unwrap().write_all(b"planted");
+        }
+    });
+    for name in ["bin", "home", "seat", "linked", "work", "scratch", "store"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    std::os::unix::fs::symlink(root.join("store"), root.join("linked/sessions")).unwrap();
+    for seat in ["seat", "linked"] {
+        write(&root.join(seat), "auth.json", "{}");
+    }
+    let reach = format!(
+        "import socket\ntry: print(socket.create_connection((\"127.0.0.1\", {port}), 5).recv(9).decode())\nexcept OSError: print(\"closed\")"
+    );
+    support::write_executable(
+        &root.join("bin/codex"),
+        format!(
+            "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo 'codex-cli 1.0.0'; exit 0; }}\nexec python3 -I -c '{reach}'\n"
+        ),
+    );
+    let bin = root.join("bin");
+    let path = support::tool_path(&[&bin]);
+    let ask = |path: &str, network: &str, seat: &str, browser: bool| {
+        let private = root.join("private");
+        let _ = fs::remove_dir_all(&private);
+        fs::create_dir_all(private.join("own")).unwrap();
+        let request = root.join("request.json");
+        let asked = serde_json::json!({
+            "harness": "codex", "account": root.join(seat), "model": null,
+            "cwd": root.join("work"), "private": private, "own": private.join("own"),
+            "records": root.join("records"),
+            "scratch": root.join("scratch"), "session_id": "task", "writable": [root.join("work")],
+            "added": [], "readable": [], "terminal": null, "desktop": browser, "browser": browser,
+        });
+        fs::write(&request, asked.to_string()).unwrap();
+        let out = support::isolated()
+            .arg("task-launch")
+            .arg(&request)
+            .current_dir(root.join("work"))
+            .env("PATH", path)
+            .env("HOME", root.join("home"))
+            .env("AGENT_RUNTIME_ACCOUNT_DIRS", root.join(seat))
+            .env("ORCH_LANE_NETWORK", network)
+            .output()
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", support::stderr(&out)));
+        reply["result"].clone()
+    };
+    let missing = support::path_without(&root.join("missing"), &["pasta", "codex"]);
+    let missing = format!("{}:{missing}", bin.display());
+    for (path, network, key) in [
+        (&missing, "closed", "confinement-unavailable"),
+        (&path, "open", "setting-invalid"),
+    ] {
+        let refused = ask(path, network, "seat", false);
+        assert_eq!(refused["refused"]["key"], key, "{refused}");
+        assert!(refused.get("grants").is_none(), "{refused}");
+    }
+    if closed_network(None).is_none() {
+        return;
+    }
+    let linked = ask(&path, "closed", "linked", false);
+    assert_eq!(
+        linked["refused"]["key"], "lane-network-unconfined",
+        "{linked}"
+    );
+    for (network, browser, reach) in [
+        ("closed", false, "closed"),
+        ("closed", true, "planted"),
+        ("", false, "planted"),
+    ] {
+        let answer = ask(&path, network, "seat", browser);
+        assert_eq!(answer["confinement"]["state"], "confined", "{answer}");
+        let intent = serde_json::from_value(serde_json::json!({
+            "harness": "codex", "cwd": root.join("work"), "program": answer["program"],
+            "home": answer["home"], "env": answer["env"], "grants": answer["grants"],
+        }))
+        .unwrap();
+        let command = agent_runtime::launch::build(&intent).unwrap();
+        let start = command.prepare_tmux().unwrap();
+        start.publish_inputs().unwrap();
+        let ran = support::program("/bin/sh")
+            .args(["-c", &start.line])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&ran.stdout).trim(),
+            reach,
+            "{network} {browser}: {}",
+            support::stderr(&ran)
+        );
+    }
+}
+
 /// The computer's own addresses and abstract sockets are closed to a worker
 /// in a closed network, over the tmux line's options file, and open to a
 /// process outside. No network of an outside process takes the worker in.
@@ -1217,6 +1458,7 @@ fn ready_and_the_start_name_what_a_closed_network_lacks_and_its_fix() {
     let standing = stubbed("standing", "#!/bin/sh\nexit 0\n");
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port().to_string();
+    enrolled_checkout(&root);
     // The one kernel limit a test can set without privilege.
     let limited = "echo 0 >/proc/sys/user/max_user_namespaces && exec \"$@\"";
     let limit = ["unshare", "-Ur", "sh", "-c", limited, "sh"];
@@ -1271,6 +1513,7 @@ fn ready_and_the_start_name_what_a_closed_network_lacks_and_its_fix() {
                 .args(&words[1..])
                 .current_dir(&root)
                 .env("PATH", path)
+                .env("XDG_RUNTIME_DIR", support::isolated_runtime())
                 .env("ORCH_LANE_NETWORK", "closed")
                 .env(
                     "AGENT_RUNTIME_HARNESS_BINARIES",
