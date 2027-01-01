@@ -401,9 +401,9 @@ pub(crate) fn admit_launch(
             admit_unconfined(settings, harness, cause)?;
         } else {
             confined = true;
-            // Strict admission checks the account before relaunch closes the existing lane.
+            // A relaunch closes the old lane before its build judges the
+            // account, so a link the build would refuse refuses here.
             if harness == Harness::Codex
-                && admit_unconfined(settings, harness, Cause::LinkedSeat).is_err()
                 && let Some(link) = crate::effects::linked_seats(settings, Some(request))?
                     .iter()
                     .find_map(|seat| seat.blocked.first())

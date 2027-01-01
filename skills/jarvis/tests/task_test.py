@@ -2490,6 +2490,68 @@ class ProtectedTaskContract(TaskContract):
                     self.assertIn("fix=", line)
                     self.assertEqual(self.task_windows(), windows)
 
+    def assert_second_start_refused(self, place, path, cause, account=None, harness="codex"):
+        """A protected start ends, PLACE changes PATH, and the next start on
+        the same folders is refused in one line with no window opened."""
+        record, seen = self.protected(harness, account=account)
+        self.assertEqual(record["confinement"], {"state": "confined"})
+        self.assertEqual(seen["env"]["AGENT_RUNTIME_CONFINED"], "1")
+        self.call("complete", "--id", record["id"], "--outcome", "succeeded")
+        place()
+        windows = self.task_windows()
+        # A start that goes on stays running, so the exit alone tells it apart.
+        reply = self.protected(harness, account=account, complete=None, success=None)
+        self.assertEqual(reply.returncode, 1, "the second start went on: " + reply.stdout)
+        [line] = reply.stderr.splitlines()
+        self.assertIn("refused=grant-project-input ", line)
+        self.assertIn("grant-cause=" + cause, line)
+        self.assertIn("path=" + str(path) + " ", line)
+        self.assertRegex(line, r"fix=\S")
+        self.assertEqual(self.task_windows(), windows)
+        self.assertFalse((self.work / "report.json").exists())
+
+    def test_a_second_start_is_refused_over_the_private_settings_file(self):
+        path = self.work / ".env.local"
+        self.assert_second_start_refused(lambda: path.symlink_to(self.root / "absent"), path, "lane-settings-unread")
+
+    def test_a_second_start_is_refused_over_the_git_entry(self):
+        path = self.work / ".git"
+        self.assert_second_start_refused(lambda: path.symlink_to(path), path, "io-failed")
+
+    def test_a_second_start_is_refused_over_the_common_git_folder_file(self):
+        path = self.work / ".git/commondir"
+
+        def place():
+            path.parent.mkdir()
+            path.write_text("other\n")
+        self.assert_second_start_refused(place, path, "grant-git-commondir")
+
+    def test_a_second_start_is_refused_over_an_account_entry(self):
+        stored = self.outside / "state.sqlite"
+        stored.write_text("")
+        account = self.plant("codex", 5, self.root / "second-codex")
+        path = account / "state_5.sqlite"
+        self.assert_second_start_refused(lambda: path.symlink_to(stored), path, "linked-seat", account)
+
+    def test_a_second_start_is_refused_over_a_program_in_a_task_folder(self):
+        path = self.work / "tools/claude"
+        path.parent.mkdir()
+        path.write_text(PROTECTED)
+        path.chmod(0o755)
+        self.env["PATH"] = str(path.parent) + os.pathsep + self.env["PATH"]
+        old = PROTECTED.replace("2.1.358 (Claude Code)", "1.0.0 (Claude Code)")
+        self.assertNotEqual(old, PROTECTED)
+        self.assert_second_start_refused(lambda: path.write_text(old), path, "claude-project-version", harness="claude")
+
+    def test_an_old_program_of_the_computer_keeps_its_fallback(self):
+        old = PROTECTED.replace("2.1.358 (Claude Code)", "1.0.0 (Claude Code)")
+        self.assertNotEqual(old, PROTECTED)
+        self.bin.joinpath("claude").write_text(old)
+        record, seen = self.protected("claude", complete=None)
+        self.assertEqual((record["state"], record["confinement"]["state"], record["confinement"]["cause"]),
+                         ("running", "unconfined", "claude-project-version"))
+        self.assertNotIn("AGENT_RUNTIME_CONFINED", seen["env"])
+
     def test_a_pi_account_pair_without_a_protected_home_keeps_its_fallback(self):
         account = self.accounts["claude"]
         record, seen = self.protected("pi", "--model", "pi-claude/standard", account=account, complete=None)

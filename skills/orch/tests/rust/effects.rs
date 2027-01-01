@@ -1075,6 +1075,7 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
     std::os::unix::fs::symlink(&shared, home.join(".codex/sessions")).unwrap();
     let home = home.display().to_string();
     let linked = [("HOME", home.as_str()), ("XDG_CONFIG_HOME", &config)];
+    let linked_allowed = [linked[0]];
     let mut codex = accountless.clone();
     codex["lanes"][0]["harness"] = json!("codex");
     let shut = dir.path().join("shut");
@@ -1095,7 +1096,7 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
         &'a str,
         Option<Value>,
     );
-    let rows: [Row; 12] = [
+    let rows: [Row; 13] = [
         (
             "KEN-1",
             &unrecorded,
@@ -1158,6 +1159,13 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
             "KEN-1",
             &codex,
             &linked,
+            "linked-seat",
+            Some(json!(["path", Path::new(&home).join(".codex/sessions")])),
+        ),
+        (
+            "KEN-1",
+            &codex,
+            &linked_allowed,
             "linked-seat",
             Some(json!(["path", Path::new(&home).join(".codex/sessions")])),
         ),
@@ -25740,19 +25748,8 @@ fn a_codex_lane_checks_its_account_links_before_starting() {
     let strict = ("XDG_CONFIG_HOME", refuse.as_str());
     let invalid = ("XDG_CONFIG_HOME", word.as_str());
     let closed = ("ORCH_LANE_NETWORK", "closed");
-    let out = world.runner.op_fleet(&request);
-    let report = effect_report(&out);
-    let observation = &report["intent"]["observation"];
-    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
-    assert_eq!(observation["cause"], "linked-seat", "{report}");
-    assert_eq!(
-        observation["path"],
-        json!(linked.join("logs_2.sqlite")),
-        "{report}"
-    );
-    assert!(observation["fix"].is_string(), "{report}");
-    assert_eq!(world.server.panes(), panes, "no window");
     for (item, env) in [
+        ("KEN-2201", vec![]),
         ("KEN-2205", vec![strict]),
         ("KEN-2206", vec![strict, closed]),
         ("KEN-2207", vec![invalid]),
@@ -25800,12 +25797,7 @@ fn a_codex_lane_checks_its_account_links_before_starting() {
     request["read_only"] = json!(true);
     let panes = world.server.panes();
     let out = world.runner.op_fleet(&request);
-    let report = effect_report(&out);
-    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
-    assert_eq!(
-        report["intent"]["observation"]["cause"], "linked-seat",
-        "{report}"
-    );
+    assert_eq!(refused_by(&out), "linked-seat", "{}", stderr(&out));
     assert_eq!(world.server.panes(), panes, "no window");
 
     request["item"] = json!("KEN-2204");
@@ -25828,6 +25820,59 @@ fn a_codex_lane_checks_its_account_links_before_starting() {
     assert!(observation["fix"].is_string(), "{report}");
     assert_eq!(world.server.panes(), panes, "no window");
     assert!(!shared.join("sessions/probe").exists());
+}
+
+/// Two lanes start one after the other on the same account. The first is
+/// confined. The second is refused over an entry of the account, in one
+/// line that names the entry and its repair, and no window opens.
+#[test]
+#[ignore = "needs the real wrapper: run with --ignored"]
+#[cfg(target_os = "linux")]
+fn a_second_codex_lane_start_is_refused_over_an_account_entry() {
+    let mut world = Confined::new();
+    world.runner.verify = Some(1);
+    let (_outside, outside) = outside_tmp();
+    let codex = world.runner.state_dir().join("probe-codex").join("codex");
+    std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    write_executable(&codex, probe_script(&fixtures().join("stub-record/codex")));
+    world.runner.env.push((
+        "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+        format!("codex={}", codex.display()),
+    ));
+    let seat = outside.join("codex");
+    std::fs::create_dir_all(&seat).unwrap();
+    std::fs::write(seat.join("auth.json"), "{}").unwrap();
+    let mut request = launch_request("KEN-2208", world.runner.state_dir());
+    request["harness"] = json!("codex");
+    request["account"] = json!(seat.display().to_string());
+    let report = effect_report(&world.runner.op_fleet(&request));
+    assert_ne!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(
+        report["intent"]["observation"]["confinement"],
+        json!({"state": "confined"}),
+        "{report}"
+    );
+    world.probe("KEN-2208", 1);
+
+    let stored = outside.join("state.sqlite");
+    std::fs::write(&stored, "").unwrap();
+    let entry = seat.join("state_5.sqlite");
+    std::os::unix::fs::symlink(&stored, &entry).unwrap();
+    let panes = world.server.panes();
+    request["item"] = json!("KEN-2209");
+    let out = world.runner.op_fleet(&request);
+    assert_eq!(refused_by(&out), "linked-seat", "{}", stderr(&out));
+    let text = stderr(&out);
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("orch-runtime: linked-seat "))
+        .unwrap_or_else(|| panic!("no refusal line: {text}"));
+    assert!(
+        line.contains(&format!("path={} ", entry.display())),
+        "{line}"
+    );
+    assert!(line.contains("fix="), "{line}");
+    assert_eq!(world.server.panes(), panes, "no window");
 }
 
 #[test]
@@ -26151,12 +26196,20 @@ fn a_codex_launch_refuses_a_link_to_a_present_unreadable_account_file() {
         std::io::ErrorKind::PermissionDenied
     );
     let panes = world.server.panes();
-    let refused = effect_report(&world.runner.op_fleet(&request));
+    let out = world.runner.op_fleet(&request);
     assert_eq!(
-        refused["intent"]["observation"]["cause"], "grant-link-unreadable",
-        "{refused}"
+        refused_by(&out),
+        "grant-link-unreadable",
+        "{}",
+        stderr(&out)
     );
-    assert_eq!(refused["intent"]["observation"]["path"], json!(link));
+    let fields = reply(&out)["refusal"]["fields"].clone();
+    assert!(
+        fields
+            .as_array()
+            .is_some_and(|fields| fields.contains(&json!(["path", link]))),
+        "{fields}"
+    );
     assert_eq!(world.server.panes(), panes);
 }
 

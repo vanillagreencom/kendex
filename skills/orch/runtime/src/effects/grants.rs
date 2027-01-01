@@ -3395,10 +3395,7 @@ fn computer_failure(settings: &Settings, task: &TaskLaunch, error: &crate::error
     let within = |root: &Path| field("path").is_some_and(|path| Path::new(path).starts_with(root));
     match error.key() {
         "grant-home" => fields.is_empty() || field("harness") == Some("pi"),
-        "harness-path-unread"
-        | "claude-project-version"
-        | "grant-sqlite-launcher"
-        | "grant-claude-projection-path" => true,
+        "harness-path-unread" | "grant-sqlite-launcher" | "grant-claude-projection-path" => true,
         agent_runtime::launch::HARNESS_BINARY_UNAVAILABLE_IN_VIEW => {
             field("host-program") == Some("true")
         }
@@ -3700,7 +3697,19 @@ fn task_plan(
     }
     match harness {
         Harness::Claude => {
-            Operation::check_claude_project_version(&selected.program, &selected.version)?;
+            if let Err(error) =
+                Operation::check_claude_project_version(&selected.program, &selected.version)
+            {
+                // Its version tells of this computer only where no task can
+                // write the program.
+                let Some(program) = &selected.task_writable else {
+                    return Ok(TaskPlan::Computer(error.into()));
+                };
+                let path = program.display().to_string();
+                let fix = "use a Claude program outside the folders a task can write";
+                let fields = [("path", path.as_str()), ("fix", fix)];
+                return Err(refused("claude-project-version", &fields));
+            }
             let key = claude_owned_key(&task.cwd);
             let project = ClaudeProject {
                 cwd: &task.cwd,
@@ -4684,6 +4693,8 @@ pub(super) struct SelectedProgram {
     pub program: PathBuf,
     pub version: String,
     pub skipped: Vec<PathBuf>,
+    /// The first program tried, this one included, that a worker can replace.
+    task_writable: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -4704,6 +4715,14 @@ struct ProgramSearch<'a> {
 }
 
 impl ProgramSearch<'_> {
+    /// Whether a worker can write `entry` or the program it leads to.
+    fn replaceable(&self, entry: &Path) -> bool {
+        !entry.is_absolute()
+            || self.protected.iter().any(|root| {
+                entry.starts_with(root) || crate::archive::resolve(entry).starts_with(root)
+            })
+    }
+
     fn select(
         &self,
         harness: Harness,
@@ -4728,10 +4747,16 @@ impl ProgramSearch<'_> {
             let count = readable.len();
             match self.version(harness, &entry, source, readable) {
                 Ok((program, version)) => {
+                    let task_writable = skipped
+                        .iter()
+                        .chain([&entry, &program])
+                        .find(|path| self.replaceable(path))
+                        .cloned();
                     return Ok(SelectedProgram {
                         program,
                         version,
                         skipped,
+                        task_writable,
                     });
                 }
                 Err(detail) => {
@@ -4751,12 +4776,7 @@ impl ProgramSearch<'_> {
             .first()
             .and_then(|path| path.to_str())
             .unwrap_or(binary);
-        let host_program = skipped.iter().all(|entry| {
-            entry.is_absolute()
-                && !self.protected.iter().any(|root| {
-                    entry.starts_with(root) || crate::archive::resolve(entry).starts_with(root)
-                })
-        });
+        let host_program = !skipped.iter().any(|entry| self.replaceable(entry));
         Err(refused(
             agent_runtime::launch::HARNESS_BINARY_UNAVAILABLE_IN_VIEW,
             &[
