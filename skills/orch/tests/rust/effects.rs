@@ -21407,7 +21407,29 @@ fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() 
     let mut world = Confined::new();
     let (_outside, outside) = outside_tmp();
     let seat = outside.join("seat");
-    plant_credential(&seat);
+    let projected_sign_in = |access| {
+        json!({
+            "claudeAiOauth": {"accessToken": access, "subscriptionType": "max", "expiresAt": 4102444800000_i64},
+            "mcpOAuth": {"fixture-server": {"refreshToken": "fixture-mcp"}},
+            "mcpOAuthClientConfig": {"fixture-server": {"clientSecret": "fixture-client"}}
+        })
+    };
+    let account_sign_in = |mut sign_in: Value| {
+        sign_in["claudeAiOauth"]["refreshToken"] = json!("fixture-secondary");
+        sign_in.to_string()
+    };
+    let read_sign_in = |probe: &str| {
+        probe
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|value| value.get("claudeAiOauth").is_some())
+            .expect("confined probe sign-in")
+    };
+    std::fs::create_dir(&seat).unwrap();
+    let file = seat.join(".credentials.json");
+    let initial = projected_sign_in("planted");
+    let initial_source = account_sign_in(initial.clone());
+    std::fs::write(&file, &initial_source).unwrap();
     std::fs::write(seat.join("unrelated"), "planted unrelated seat file").unwrap();
     world.runner.env.push((
         "AGENT_RUNTIME_ACCOUNT_DIRS".into(),
@@ -21441,12 +21463,13 @@ fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() 
     request["account"] = json!(seat);
     let launched = world.launch(&request);
     let before = world.probe("KEN-2187", 1);
-    assert!(before.contains("planted"), "{before}");
+    assert_eq!(read_sign_in(&before), initial);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), initial_source);
     assert!(before.contains("unrelated=hidden"), "{before}");
-    let updated = r#"{"claudeAiOauth":{"accessToken":"rotated-fixture","subscriptionType":"max","expiresAt":4102444800000}}"#;
-    let file = seat.join(".credentials.json");
+    let updated = projected_sign_in("rotated-fixture");
+    let updated_source = account_sign_in(updated.clone());
     let next = seat.join(".next-credential");
-    std::fs::write(&next, updated).unwrap();
+    std::fs::write(&next, &updated_source).unwrap();
     std::fs::rename(next, &file).unwrap();
     let mut watch = isolated();
     world.runner.apply_env(&mut watch);
@@ -21497,7 +21520,9 @@ fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() 
         .map(|entry| entry.path().join("account/.credentials.json"))
         .find(|candidate| candidate.is_file())
         .unwrap();
-    while std::fs::read_to_string(&projected).unwrap() != updated {
+    let read_copy =
+        || serde_json::from_slice::<Value>(&std::fs::read(&projected).unwrap()).unwrap();
+    while read_copy() != updated {
         assert!(
             watcher.0.try_wait().unwrap().is_none(),
             "the renewal duty exited: {}",
@@ -21521,7 +21546,7 @@ fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() 
         );
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert_eq!(readback, updated);
+    assert_eq!(serde_json::from_str::<Value>(&readback).unwrap(), updated);
 
     let fleet = world.runner.fleet();
     let lane_position = fleet["lanes"]
@@ -21561,7 +21586,7 @@ fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() 
     await_watch(&format!(
         "EVENT lane-unreadable {window} cause=server-unreachable"
     ));
-    assert_eq!(std::fs::read_to_string(&projected).unwrap(), updated);
+    assert_eq!(read_copy(), updated);
 
     store(&fleet);
     let killed = tmux(&world.server.socket, &["kill-pane", "-t", pane]);
@@ -21572,7 +21597,7 @@ fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() 
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
         "the gone pane kept its credential copy"
     );
-    assert_eq!(std::fs::read_to_string(file).unwrap(), updated);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), updated_source);
     let stopped = world
         .runner
         .run(&["watch", "stop", "--file", fleet_path.to_str().unwrap()]);
@@ -21586,9 +21611,13 @@ fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() 
     let relaunched = world.launch(&request);
     assert_ne!(relaunched["intent"]["id"], launched["intent"]["id"]);
     assert_eq!(relaunched["intent"]["selection"]["relaunch"], true);
-    assert_eq!(std::fs::read_to_string(projected).unwrap(), updated);
     let probes = world.probe("KEN-2187", 2);
-    assert!(probes.contains("rotated-fixture"), "{probes}");
+    assert_eq!(read_copy(), updated);
+    assert!(
+        probes
+            .lines()
+            .any(|line| serde_json::from_str::<Value>(line).is_ok_and(|value| value == updated))
+    );
 }
 
 /// The projected settings file and projects root stay read-only while
