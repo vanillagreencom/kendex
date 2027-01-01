@@ -1034,11 +1034,9 @@ fn ask_task(
 #[cfg(target_os = "linux")]
 fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
     let (_dir, root) = lane_root();
-    for name in ["home", "seat", "legacy", "work", "scratch", "view"] {
+    for name in ["home", "work", "scratch", "view"] {
         fs::create_dir(root.join(name)).unwrap();
     }
-    write(&root.join("seat"), "auth.json", "{}");
-    write(&root.join("legacy"), "config.json", "{}");
     // An interpreter that no start shows.
     std::os::unix::fs::symlink("/bin/sh", root.join("view/sh")).unwrap();
     let codex = "#!/bin/sh\necho 'codex-cli 1.0.0'\n";
@@ -1059,7 +1057,7 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
     let wrapper = "confinement-unavailable";
     let program = "harness-binary-unavailable-in-view";
     let help = "copilot-capability-unread";
-    let rows: [(&str, String, &str, Option<&str>); 24] = [
+    let rows: [(&str, String, &str, Option<&str>); 31] = [
         ("bwrap", bwrap("bwrap: No permissions to creating new namespace, likely because the kernel does not allow non-privileged user namespaces."), wrapper, None),
         ("bwrap", bwrap(kernel), wrapper, None),
         ("bwrap", bwrap("bwrap: Unknown option --fixture"), wrapper, None),
@@ -1088,6 +1086,15 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
         ("claude", "#!/bin/sh\necho fixture\n".to_owned(), "claude-project-version", Some("version=fixture")),
         ("copilot", "#!/bin/sh\n[ \"$1\" = --version ] || exit 4\n".to_owned(), help, Some("exit-4")),
         ("copilot", "#!/bin/sh\n[ \"$1\" = --version ] || exec sleep 60\n".to_owned(), help, Some("program=")),
+        // A first program that failed, and a second one behind it on PATH.
+        ("claude+", "#!/bin/sh\nexit 3\n".to_owned(), "claude-project-version", Some("version=1.0.0")),
+        ("copilot+", "#!/bin/sh\nexit 3\n".to_owned(), help, Some("path=")),
+        ("codex+", "#!/bin/sh\nexit 3\n".to_owned(), "", None),
+        // No wrapper on PATH, and the place where the task could have had it.
+        ("none", codex.to_owned(), wrapper, None),
+        ("standing", codex.to_owned(), wrapper, Some("/bwrap ")),
+        ("gone", codex.to_owned(), wrapper, Some("/bwrap ")),
+        ("link", codex.to_owned(), wrapper, Some("/absent ")),
     ];
     std::thread::scope(|scope| {
         for (n, (name, text, cause, refused)) in rows.iter().enumerate() {
@@ -1096,22 +1103,52 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
                 let bin = root.join(format!("bin-{n}"));
                 fs::create_dir(&bin).unwrap();
                 support::write_executable(&bin.join("codex"), codex);
-                let (harness, seat) = match *name {
-                    "claude" => ("claude", "seat"),
-                    "copilot" => ("copilot", "legacy"),
-                    _ => ("codex", "seat"),
+                let first = name.trim_end_matches('+');
+                let harness = match first {
+                    "claude" | "copilot" => first,
+                    _ => "codex",
                 };
+                // Starts that share an account prepare it one after another.
+                let seat = format!("seat-{n}");
+                fs::create_dir(root.join(&seat)).unwrap();
+                let sign_in = match harness {
+                    "copilot" => "config.json",
+                    _ => "auth.json",
+                };
+                write(&root.join(&seat), sign_in, "{}");
                 if *name == "mise" {
                     fs::remove_file(bin.join("codex")).unwrap();
                     fs::create_dir(bin.join("manager")).unwrap();
                     support::write_executable(&bin.join("manager/mise"), text);
                     std::os::unix::fs::symlink("manager/mise", bin.join("codex")).unwrap();
                 } else {
-                    support::write_executable(&bin.join(name), text);
+                    support::write_executable(&bin.join(first), text);
                 }
-                let without = ["codex", "claude", "copilot"];
-                let rest = support::path_without(&root.join(format!("rest-{n}")), &without);
-                let path = format!("{}:{rest}", bin.display());
+                let absent = ["none", "standing", "gone", "link"].contains(name);
+                let without = ["codex", "claude", "copilot", "bwrap"];
+                let without = &without[..if absent { 4 } else { 3 }];
+                let rest = support::path_without(&root.join(format!("rest-{n}")), without);
+                let mut behind = root.join(format!("behind-{n}"));
+                match *name {
+                    "standing" | "gone" => behind = root.join(format!("work/tools-{n}")),
+                    "link" => {
+                        let target = root.join("work/absent");
+                        std::os::unix::fs::symlink(target, bin.join("bwrap")).unwrap();
+                    }
+                    _ => {}
+                }
+                if *name != "gone" {
+                    fs::create_dir(&behind).unwrap();
+                }
+                if name.ends_with('+') {
+                    let second = match first {
+                        "claude" => "#!/bin/sh\necho '1.0.0 (Claude Code)'\n",
+                        "copilot" => "#!/bin/sh\necho 'copilot 1.0.124'\n",
+                        _ => codex,
+                    };
+                    support::write_executable(&behind.join(first), second);
+                }
+                let path = format!("{}:{}:{rest}", bin.display(), behind.display());
                 let run = match *name {
                     "user" | "net" => without_namespaces(name),
                     _ => support::isolated(),
@@ -1122,9 +1159,14 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
                     &format!("private-{n}"),
                     &path,
                     "",
-                    (harness, seat),
+                    (harness, &seat),
                     false,
                 );
+                if *name == "codex+" {
+                    assert_eq!(answer["confinement"]["state"], "confined", "{answer}");
+                    assert_eq!(answer["program"], serde_json::json!(behind.join("codex")));
+                    return;
+                }
                 let Some(kept) = refused else {
                     assert_eq!(
                         answer["confinement"]["state"], "unconfined",
@@ -1138,12 +1180,22 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
                     "{text}: {answer}"
                 );
                 let detail = answer["refused"]["detail"].as_str().unwrap();
-                for field in [&format!("grant-cause={cause} "), *kept, "fix=launch again"] {
+                let fix = if absent {
+                    "fix=keep it outside"
+                } else {
+                    "fix=launch again"
+                };
+                for field in [&format!("grant-cause={cause} "), *kept, fix] {
                     assert!(detail.contains(field), "{field}: {answer}");
                 }
                 if *name != "bwrap" && *name != "claude" {
-                    let place = if *name == "mise" { "codex" } else { name };
-                    let place = format!("path={} ", bin.join(place).display());
+                    let place = match *name {
+                        "mise" => bin.join("codex"),
+                        "standing" | "gone" => behind.join("bwrap"),
+                        "link" => root.join("work/absent"),
+                        _ => bin.join(first),
+                    };
+                    let place = format!("path={} ", place.display());
                     assert!(detail.contains(&place), "{place}: {answer}");
                 }
             });

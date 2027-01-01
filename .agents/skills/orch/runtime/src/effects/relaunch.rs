@@ -198,7 +198,10 @@ pub(crate) fn check_local_registration(settings: &Settings, lane: &Lane) -> Resu
 /// lane can write, and a link of its Codex home outside its grants.
 pub(crate) fn check_launch(settings: &Settings, launch: &ops::LaunchLane) -> Result<()> {
     let closed = settings.lane_network.get()?.is_some();
-    check_wrapper(closed, &worker_writes(settings, launch)?)?;
+    // Without one, only a Copilot lane starts, and its own search judges that.
+    if crate::ready::on_path(agent_runtime::confine::WRAPPER).is_some() {
+        check_wrapper(closed, &worker_writes(settings, launch)?)?;
+    }
     if Harness::parse(&launch.harness) != Some(Harness::Codex) {
         return Ok(());
     }

@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
 use agent_runtime::confine::{
-    self, Answer, Cause, CopilotToken, Grants, Host, SeatMount, SharedSqlite,
+    self, Answer, COPILOT_CAPABILITY_UNREAD as COPILOT_UNREAD, Cause, CopilotToken, Grants, Host,
+    SeatMount, SharedSqlite,
 };
 use agent_runtime::context::COPILOT_STATUS_DIR;
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
@@ -2953,7 +2954,7 @@ pub(super) fn of(
                     accounts: &tool_accounts,
                     protected: &protected,
                 }
-                .select(harness, source, &mut (vec![], false), &mut tool_inputs)?,
+                .select(harness, source, &mut (vec![], None), &mut tool_inputs)?,
             );
         }
         readable.extend(tool_inputs);
@@ -3408,11 +3409,10 @@ fn project_input(error: crate::error::Error) -> crate::error::Error {
     };
     let path = named(&["path", "program", "entry"]);
     let fix = named(&["fix"]).unwrap_or_else(|| match named(&["setting", "key"]) {
-        // A program's failed run can pass with the next start.
-        Some(key) if named(&["detail"]).is_none() => format!(
+        Some(key) => format!(
             "correct {key} in the Jarvis home's settings, the user settings or the environment"
         ),
-        _ => "launch again, and repair what this line names if it fails again".to_owned(),
+        None => "launch again, and repair what this line names if it fails again".to_owned(),
     });
     fields.retain(|(name, _)| !["value", "path", "fix"].contains(&name.as_str()));
     fields.splice(0..0, path.map(|path| ("path".to_owned(), path)));
@@ -3422,17 +3422,22 @@ fn project_input(error: crate::error::Error) -> crate::error::Error {
     agent_runtime::Error::Refused { key, fields }.into()
 }
 
-/// A cause that tells of this computer only where nothing the start can write
-/// took part in it: `error` itself, or its refusal naming that `place`.
-fn of_computer(error: crate::error::Error, place: Option<&Path>) -> Result<crate::error::Error> {
-    let Some(place) = place else {
+/// Why a failed check tells nothing of this computer, and the repair: a place
+/// that the start can write took part, or this program's run can pass.
+type Doubt = (PathBuf, &'static str);
+
+const KEEP_OUT: &str = "keep it outside every folder this start can write";
+
+/// The one judgement of a start that cannot be protected: `error` itself where
+/// it tells of this computer, or its refusal naming the `doubt`.
+fn of_computer(error: crate::error::Error, doubt: Option<&Doubt>) -> Result<crate::error::Error> {
+    let Some((place, fix)) = doubt else {
         return Ok(error);
     };
     let mut fields = error.fields();
     fields.retain(|(name, _)| !["path", "fix", "setting"].contains(&name.as_str()));
     fields.insert(0, ("path".to_owned(), place.display().to_string()));
-    let fix = "keep it outside every folder this start can write";
-    fields.push(("fix".to_owned(), fix.to_owned()));
+    fields.push(("fix".to_owned(), (*fix).to_owned()));
     let key = error.key();
     Err(agent_runtime::Error::Refused { key, fields }.into())
 }
@@ -3470,23 +3475,25 @@ fn lookup(path: &Path) -> Vec<PathBuf> {
 
 /// The first place in the lookup of `path` that stands in one of `roots`,
 /// each a resolved folder.
-fn writable_place(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+fn writable_place(path: &Path, roots: &[PathBuf]) -> Option<Doubt> {
     let inside = |place: &PathBuf| roots.iter().any(|root| place.starts_with(root));
-    lookup(path).into_iter().find(inside)
+    let place = lookup(path).into_iter().find(inside)?;
+    Some((place, KEEP_OUT))
 }
 
 /// The wrapper's own programs run outside it, so one that a start can write
-/// refuses before it runs.
+/// refuses before it runs. Where no wrapper stands, each place of `PATH` that
+/// could have held it counts.
 pub(super) fn check_wrapper(closed: bool, writes: &[PathBuf]) -> Result<()> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     for name in std::iter::once(confine::WRAPPER).chain(closed.then_some(confine::NETWORK)) {
+        let none = name == confine::WRAPPER && crate::ready::on_path(name).is_none();
         let programs = std::env::split_paths(&path).map(|dir| dir.join(name));
-        for program in programs.filter(|path| crate::ready::executable(path).is_none()) {
-            if let Some(place) = writable_place(&program, writes) {
-                of_computer(refused("confinement-unavailable", &[]), Some(&place))?;
-            }
+        for program in programs.filter(|path| none || crate::ready::executable(path).is_none()) {
+            let place = writable_place(&program, writes);
+            of_computer(refused("confinement-unavailable", &[]), place.as_ref())?;
             // A closed network passes a relative entry over.
-            if program.is_absolute() {
+            if program.is_absolute() && !none {
                 break;
             }
         }
@@ -3732,9 +3739,9 @@ fn task_plan(
     let ToolView {
         mut readable,
         selected,
-        writable: input,
+        doubt,
     } = tool_view(settings, harness, Some(&account), &writes, Some(reserved))?;
-    let tells = |error| Ok(TaskPlan::Computer(of_computer(error, input.as_deref())?));
+    let tells = |error| Ok(TaskPlan::Computer(of_computer(error, doubt.as_ref())?));
     let selected = match selected {
         Ok(selected) => selected,
         Err(error) => return tells(error),
@@ -3813,7 +3820,7 @@ fn task_plan(
             {
                 // An answer without a version tells of no old program.
                 if !selected.version.starts_with(|c: char| c.is_ascii_digit()) {
-                    return Err(of_computer(error.into(), input.as_deref())?);
+                    return Err(of_computer(error.into(), doubt.as_ref())?);
                 }
                 return tells(error.into());
             }
@@ -3834,12 +3841,9 @@ fn task_plan(
             claude_key = Some(key);
         }
         Harness::Copilot => {
-            let launch = match Operation::copilot_launch(Some(&selected.program)) {
-                Ok(launch) => launch,
-                Err(error) => return Err(of_computer(error.into(), input.as_deref())?),
-            };
+            let launch = Operation::copilot_launch(Some(&selected.program))?;
             if let Answer::Unconfined { cause } = launch.confinement() {
-                of_computer(refused(COPILOT_UNREAD, &[]), input.as_deref())?;
+                of_computer(refused(COPILOT_UNREAD, &[]), doubt.as_ref())?;
                 return Ok(TaskPlan::Unconfined(cause));
             }
             let id = copilot_session_id(&task.session_id)?;
@@ -4913,13 +4917,13 @@ struct ProgramSearch<'a> {
 
 impl ProgramSearch<'_> {
     /// The program that starts, with each one tried in `tried`, the one a
-    /// manager names for its link included, and whether a run failed that
-    /// proves nothing of this computer.
+    /// manager names for its link included, and the last one whose run failed
+    /// and proves nothing of this computer.
     fn select(
         &self,
         harness: Harness,
         source: ProgramSource<'_>,
-        tried: &mut (Vec<PathBuf>, bool),
+        tried: &mut (Vec<PathBuf>, Option<PathBuf>),
         readable: &mut Vec<PathBuf>,
     ) -> Result<SelectedProgram> {
         let candidates = match source {
@@ -4980,7 +4984,7 @@ impl ProgramSearch<'_> {
         harness: Harness,
         entry: &Path,
         source: ProgramSource<'_>,
-        (tried, unproved): &mut (Vec<PathBuf>, bool),
+        (tried, unproved): &mut (Vec<PathBuf>, Option<PathBuf>),
         readable: &mut Vec<PathBuf>,
     ) -> std::result::Result<(PathBuf, String), String> {
         if !entry.is_absolute() {
@@ -5011,6 +5015,7 @@ impl ProgramSearch<'_> {
                 return Err("mise executable overlaps a worker write path".to_owned());
             }
             // Its data and settings folders decide which program it names.
+            tried.extend(["mise", ".mise"].map(|name| self.home.join(name)));
             for (own, base, default) in [
                 ("MISE_DATA_DIR", "XDG_DATA_HOME", ".local/share"),
                 ("MISE_CONFIG_DIR", CONFIG_HOME_VAR, ".config"),
@@ -5019,7 +5024,7 @@ impl ProgramSearch<'_> {
                 tried.push(env_dir(own).unwrap_or_else(|| base().join("mise")));
             }
             let named = Operation::resolve_mise_program(&real, self.home, harness)
-                .inspect_err(|_| *unproved = true)?;
+                .inspect_err(|_| *unproved = Some(entry.to_path_buf()))?;
             tried.push(named.clone());
             let program = named.canonicalize().map_err(|error| error.to_string())?;
             if !trusted(&program)
@@ -5047,7 +5052,9 @@ impl ProgramSearch<'_> {
             // The program, or what starts it, is missing in the view.
             let hidden = said.ends_with(": No such file or directory")
                 && (said.starts_with("bwrap: execvp ") || !said.starts_with("bwrap"));
-            *unproved |= !hidden && !no_namespaces(said, Path::new(NAMESPACE_LIMITS));
+            if !hidden && !no_namespaces(said, Path::new(NAMESPACE_LIMITS)) {
+                *unproved = Some(entry.to_path_buf());
+            }
         })?;
         Ok((program, version))
     }
@@ -5131,21 +5138,28 @@ fn launch_tools(
     Ok(())
 }
 
-const COPILOT_UNREAD: &str = "copilot-capability-unread";
-
 /// Linux Copilot needs the capability reading before the launch intent.
 /// Use the same tool projection, then read help only on the selected file.
-/// The refusal beside the program stands where something the lane can write
-/// took part: a reading without the needed options then refuses by it.
+/// The refusal beside the program stands where the program chosen tells
+/// nothing of this computer: a reading without the needed options then refuses
+/// by it. A folder of another account or of the controller is not this lane's.
 pub(crate) fn copilot_program(
     settings: &Settings,
     request: &crate::ops::LaunchLane,
 ) -> Result<(PathBuf, Option<crate::error::Error>)> {
     super::relaunch::check_launch(settings, request)?;
-    let account = request.account.as_deref().map(Path::new);
-    let writes = worker_writes(settings, request)?;
+    let named = request.account.as_deref().map(PathBuf::from);
+    let seat = named.or_else(|| crate::watch::lanes::copilot_home(settings));
+    let account = seat.as_deref();
+    let mut writes = configured_writable(settings)?;
+    writes.extend(checkout_writes(request));
+    writes.extend(account.map(crate::archive::resolve));
+    let items = crate::state::items_dir(&settings.state_dir);
+    let usage = settings.account_state.get()?.join("usage");
+    writes.extend([items, usage].map(|path| crate::archive::resolve(&path)));
     let view = tool_view(settings, Harness::Copilot, account, &writes, None)?;
-    let unconfined = of_computer(refused(COPILOT_UNREAD, &[]), view.writable.as_deref()).err();
+    check_wrapper(false, &writes)?;
+    let unconfined = of_computer(refused(COPILOT_UNREAD, &[]), view.doubt.as_ref()).err();
     Ok((view.selected?.program, unconfined))
 }
 
@@ -5176,9 +5190,8 @@ fn checkout_writes(request: &crate::ops::LaunchLane) -> Vec<PathBuf> {
 struct ToolView {
     readable: Vec<PathBuf>,
     selected: Result<SelectedProgram>,
-    /// The first thing the start can write that took part in which program
-    /// starts and how it answers.
-    writable: Option<PathBuf>,
+    /// Why the choice of the program, and its answer, prove nothing.
+    doubt: Option<Doubt>,
 }
 
 /// The tools of a `harness` worker on `account` that can write the folders
@@ -5224,6 +5237,9 @@ fn tool_view(
             .collect::<Vec<_>>()
     }));
     protected.extend_from_slice(writes);
+    if task.is_none() {
+        protected.push(crate::archive::resolve(&settings.roots.project));
+    }
     let configured = settings
         .engine
         .harness_binaries
@@ -5245,7 +5261,7 @@ fn tool_view(
         &mut readable,
     );
     launch_tools(settings, None, &mut readable)?;
-    let mut tried = (Vec::new(), false);
+    let mut tried = (Vec::new(), None);
     // A worker's configured Copilot, and one on a computer without the
     // wrapper, is read by its help alone.
     let wrapper = crate::ready::on_path(confine::WRAPPER).is_some();
@@ -5272,7 +5288,6 @@ fn tool_view(
             ..SelectedProgram::default()
         })
     };
-    let writes = task.map_or(protected.as_slice(), |_| writes);
     let in_writes = |path: &PathBuf| writable_place(path, writes);
     let folders: Vec<_> = std::env::split_paths(&path).collect();
     let stands = |dir: &&PathBuf| !matches!(launch_input(dir), Ok(None));
@@ -5280,27 +5295,22 @@ fn tool_view(
     let (tried, unproved) = tried;
     let ran = tried
         .iter()
-        .find_map(|path| lookup(path).into_iter().find(over))
+        .find_map(|path| Some((lookup(path).into_iter().find(over)?, KEEP_OUT)))
         .or_else(|| folders.iter().filter(stands).find_map(in_writes));
     // The controller runs Copilot's help outside the wrapper.
     if harness == Harness::Copilot {
-        of_computer(refused(COPILOT_UNREAD, &[]), ran.as_deref())?;
+        of_computer(refused(COPILOT_UNREAD, &[]), ran.as_ref())?;
     }
     // A folder of `PATH` that no longer stands can have held what started. The
     // controller's helpers stand in its checkout and take no part.
     let helpers = [&settings.agent_runtime, &settings.lane_mail_cli];
     let inputs = readable.iter().filter(|path| !helpers.contains(path));
     let writable = ran.or_else(|| folders.iter().chain(inputs).find_map(in_writes));
-    if task.is_some()
-        && unproved
-        && let Err(error) = selected
-    {
-        return Err(of_computer(error, writable.as_deref())?);
-    }
+    let again = |program| (program, "launch again, and repair it if it fails again");
     Ok(ToolView {
         readable,
         selected,
-        writable,
+        doubt: writable.or(unproved.map(again)),
     })
 }
 

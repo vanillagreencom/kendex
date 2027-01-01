@@ -259,9 +259,9 @@ The keys' rules, in the table's order:
 
 A local lane on Linux runs confined, with one exception:
 
-- To run confined, a Copilot CLI lane needs `COPILOT_GITHUB_TOKEN` in `copilot help environment` and both `--session-id` and `--secret-env-vars` in `copilot --help`. The check uses the same executable that starts the lane. If a successful check shows that support is missing, the lane runs unconfined with cause `token-on-session-bus`. If a required check fails, launch refuses with `copilot-capability-unread`. It refuses with that name and a `path` where the lane can write the program, a link that leads to it or a folder on `PATH`.
+- To run confined, a Copilot CLI lane needs `COPILOT_GITHUB_TOKEN` in `copilot help environment` and both `--session-id` and `--secret-env-vars` in `copilot --help`. The check uses the same executable that starts the lane. If a successful check shows that support is missing, the lane runs unconfined with cause `token-on-session-bus`. If a required check fails, launch refuses with `copilot-capability-unread`. If support is missing and an earlier Copilot program on `PATH` failed its own check, launch refuses with that name and the `path` of the earlier program. It also refuses with that name and a `path` where the lane can write the program, a link that leads to it or a folder on `PATH`.
 
-A launch refuses with `confinement-unavailable` and a `path` where the lane can write the `bwrap` or `pasta` program it would run.
+A launch refuses with `confinement-unavailable` and a `path` where the lane can write the `bwrap` or `pasta` program it would run. Without `bwrap`, a Copilot launch also refuses so where the lane can write a place on `PATH` that could have held it.
 
 A Codex launch on Linux refuses with `linked-seat` where its home holds a link leading outside the launch's grants:
 

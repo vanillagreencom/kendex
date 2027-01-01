@@ -572,21 +572,23 @@ class Task(Session):
                          else detail.rsplit("\n", 1)[-1] or str(unread) or type(unread).__name__)
                 raise Refusal("grant-project-input", f"grant-cause=grants-unread cause={cause} "
                               "fix=repair what the cause names and launch the task again") from unread
-            # An unbuilt orch tells of this computer only where no task can
-            # write the packages it builds from.
-            packages = [SKILLS, *(entry.resolve() for entry in SKILLS.iterdir())]
-            for folder in map(Path, (*writable, *added, record["scratch"], self.own, record["account"])):
-                folder = folder.resolve()
-                if any(folder in (place, *place.parents) or place in folder.parents for place in packages):
-                    raise Refusal("grant-project-input", f"path={SKILLS} grant-cause=grants-unread "
-                                  "fix=run orch's setup in the home's own session") from unread
             # Each other end of the download can pass with the next launch.
-            fetch = re.search(r"^orch-runtime-fetch: fetch-unavailable cause=(\S+)", detail, re.M)
+            fetch = re.search(r"^orch-runtime-fetch: fetch-unavailable cause=(\S+)(?: tool=(\S+))?", detail, re.M)
             if not fetch or fetch[1] not in ("tool-missing", "platform-unsupported", "no-published-artifact"):
                 raise Refusal("grant-project-input", f"grant-cause=grants-unread cause={fetch[1] if fetch else 'unread'} "
                               "fix=orch's program is not there yet: launch the task again, "
                               "and run orch's setup if it fails again") from unread
-            detail = detail or type(unread).__name__
+            # An unbuilt orch tells of this computer only where no task can
+            # write the packages it builds from or a place for its tools.
+            tools = [Path(entry, fetch[2] or "") for entry in os.get_exec_path()]
+            packages = [SKILLS, *(entry.resolve() for entry in SKILLS.iterdir()),
+                        *(path for tool in tools for path in (tool.absolute(), tool.resolve()))]
+            for folder in map(Path, (*writable, *added, record["scratch"], self.own, record["account"])):
+                folder = folder.resolve()
+                if place := next((place for place in packages
+                                  if folder in (place, *place.parents) or place in folder.parents), None):
+                    raise Refusal("grant-project-input", f"path={place} grant-cause=grants-unread "
+                                  "fix=run orch's setup in the home's own session") from unread
             if not args.browser:
                 # Orch alone makes the closed network, so only its answer
                 # starts a task where that network is set.

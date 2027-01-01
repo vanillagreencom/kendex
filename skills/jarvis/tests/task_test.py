@@ -1848,6 +1848,13 @@ sys.exit(task.main())
         self.assertIn("grant-cause=grants-unread cause=listing ", line)
         self.assertRegex(line, r"fix=\S")
         self.assertEqual(self.task_windows(), windows)
+        # Nor does a tool that the task could have had in a folder of PATH.
+        unbuilt("tool-missing tool=fixture-tool")
+        self.env["PATH"] += os.pathsep + str(self.home / "tools")
+        [line] = self.launch("codex", suffix="tool", success=False).stderr.splitlines()
+        self.assertIn("refused=grant-project-input", line)
+        self.assertIn("path=" + str(self.home / "tools/fixture-tool") + " ", line)
+        self.assertEqual(self.task_windows(), windows)
 
     @unittest.skipUnless(sys.platform == "linux", "only Linux has the wrapper")
     def test_a_task_never_starts_unprotected_while_orch_is_being_built(self):
@@ -2628,23 +2635,26 @@ class ProtectedTaskContract(TaskContract):
 
     def test_a_second_start_is_refused_over_a_manager_s_settings_in_a_task_folder(self):
         # A harness installed through mise is a link of mise, whose settings name the program.
-        settings = Path(self.env["XDG_CONFIG_HOME"]) / "mise"
-        settings.mkdir(parents=True)
+        places = [Path(self.env["XDG_CONFIG_HOME"]) / "mise", *(Path(self.env["HOME"], name) for name in ("mise", ".mise"))]
         mise = self.root / "manager/mise"
         for name, text in (("current", PROTECTED), ("older", self.old_claude())):
             program = self.root / name / "claude"
             program.parent.mkdir()
             program.write_text(text)
             program.chmod(0o755)
-        settings.joinpath("claude").write_text(str(self.root / "current/claude"))
         mise.parent.mkdir()
-        mise.write_text('#!/bin/sh\nexec cat "$XDG_CONFIG_HOME/mise/$2"\n')
+        mise.write_text('#!/bin/sh\ncat "$XDG_CONFIG_HOME/mise/$2" "$HOME/mise/$2" "$HOME/.mise/$2" 2>/dev/null || true\n')
         mise.chmod(0o755)
         self.bin.joinpath("claude").unlink()
         self.bin.joinpath("claude").symlink_to(mise)
-        self.assert_second_start_refused(
-            lambda: settings.joinpath("claude").write_text(str(self.root / "older/claude")), settings,
-            "claude-project-version", harness="claude", options=("--write", settings))
+        for settings in places:
+            with self.subTest(settings=settings.name):
+                settings.mkdir(parents=True)
+                settings.joinpath("claude").write_text(str(self.root / "current/claude"))
+                self.assert_second_start_refused(
+                    lambda: settings.joinpath("claude").write_text(str(self.root / "older/claude")), settings,
+                    "claude-project-version", harness="claude", options=("--write", settings))
+                settings.joinpath("claude").unlink()
 
     def test_a_failed_program_of_the_computer_keeps_its_fallback(self):
         # An interpreter the protected view does not show.

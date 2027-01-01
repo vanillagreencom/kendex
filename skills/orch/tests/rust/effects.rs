@@ -23598,6 +23598,75 @@ fn a_copilot_lane_is_refused_over_a_program_in_its_checkout() {
     }
 }
 
+/// A Copilot lane is judged on what it can write itself: a folder of `PATH`
+/// in another account or in the controller's checkout starts it protected,
+/// and one in its own account or its own checkout refuses. A first program
+/// whose run failed leaves one without the needed options refused.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_copilot_lane_is_judged_on_the_folders_it_can_write_itself() {
+    let mut world = Confined::new();
+    let (entry, path, mut request) = plant_npm_copilot(&mut world, "KEN-67501", "/bin/sh", "");
+    let root = world.dir.path().to_path_buf();
+    let home = root.join("planted-home");
+    let controller = world.runner.state_dir().to_path_buf();
+    let failing = root.join("failing");
+    std::fs::create_dir(&failing).unwrap();
+    write_executable(&failing.join("copilot"), "#!/bin/sh\nexit 3\n");
+    for (n, folder, capable, linked, place) in [
+        (1, home.join(".claude/guard"), "1", true, None),
+        (2, home.join(".codex/tmp/arg0"), "1", true, None),
+        (3, controller.join("node_modules/.bin"), "1", true, None),
+        (
+            4,
+            home.join(".copilot/tools"),
+            "1",
+            true,
+            Some(home.join(".copilot/tools")),
+        ),
+        (
+            5,
+            controller.join("node_modules/.bin"),
+            "1",
+            false,
+            Some(controller.join("node_modules/.bin")),
+        ),
+        (6, failing.clone(), "0", true, Some(failing.join("copilot"))),
+    ] {
+        std::fs::create_dir_all(&folder).unwrap();
+        let item = format!("KEN-6750{n}");
+        let checkout = if linked {
+            world.linked_worktree(&item.to_lowercase())
+        } else {
+            controller.clone()
+        };
+        let asked = launch_request(&item, &checkout);
+        for (name, value) in asked.as_object().unwrap() {
+            if !["harness", "account"].contains(&name.as_str()) {
+                request[name] = value.clone();
+            }
+        }
+        let panes = world.server.panes();
+        let path = format!("{}:{path}", folder.display());
+        let env = [
+            ("PATH", path.as_str()),
+            ("FIXTURE_COPILOT_CAPABLE", capable),
+        ];
+        let out = world.runner.op_fleet_env(&request, &env);
+        let Some(place) = place else {
+            let report = effect_report(&out);
+            let seen = &report["intent"]["observation"];
+            assert_eq!(seen["confinement"]["state"], "confined", "{report}");
+            assert_eq!(seen["program"], json!(entry), "{report}");
+            continue;
+        };
+        assert_eq!(refused_by(&out), "copilot-capability-unread", "{n}");
+        let path = refusal_field(&reply(&out), "path");
+        assert_eq!(path.as_deref(), place.to_str(), "{n}");
+        assert_eq!(world.server.panes(), panes, "{n}: no window");
+    }
+}
+
 /// A lane in the controller's own checkout reads the skills the controller
 /// runs there and changes neither them nor the folder above.
 #[test]

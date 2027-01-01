@@ -262,11 +262,12 @@ When a check proves that the computer cannot provide protection, the task starts
 | `grants-unread` | Orch is not built, and no built program exists for this computer or a tool for the download is missing. Run `.agents/skills/orch/scripts/setup`. |
 | `grant-home` | Launch a Pi task on Pi's own account. |
 
-Any other failure refuses the launch. The line reads `refused=grant-project-input`, gives the cause as `grant-cause=` and gives the repair as `fix=`. It gives `path=` where a file or folder is the cause.
+Any other failure refuses the launch. The line reads `refused=grant-project-input`, gives the cause as `grant-cause=` and gives the repair as `fix=`. It gives `path=` where a file or folder is the cause. A folder of `PATH` that the task can write counts as the cause where `bwrap`, the harness or a tool of orch's download is missing.
 
 | `grant-cause` | Repair |
 |---|---|
 | A cause from the table above, or `copilot-capability-unread`, where `fix` says to keep it outside | The task can write the path that `path` names, and that path took part in the failure. Move it outside the folders the task can write, or take it off `PATH`. |
+| `grants-unread` with `path=` | Orch is not built, and the task can write the path that `path` names. Run orch's setup in the home's own session. |
 | `grants-unread` with `cause=` | Orch gave no answer for this start. Follow `fix`. |
 | `grant-program-unheld` | The path starts tasks and the task could change it. Run the change in the home's own session. |
 | `linked-seat` | Replace the named link in the Codex home with the real file. |
