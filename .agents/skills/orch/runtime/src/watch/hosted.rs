@@ -2522,6 +2522,8 @@ fn closed_of(reply: &Value) -> Closed {
             } else {
                 "kept=none".to_owned()
             };
+            let item = reply["result"]["item"].as_str().unwrap_or_default();
+            let line = close_detail(item, &reply["result"]["observation"]["preserve_copy"], line);
             let box_notes = result
                 .and_then(|r| r.get("notes"))
                 .and_then(Value::as_array)
@@ -2561,6 +2563,14 @@ fn closed_of(reply: &Value) -> Closed {
             }
         }
     }
+}
+
+pub(super) fn close_detail(item: &str, copy: &Value, line: String) -> String {
+    if copy["cause"].is_string() {
+        let space = if line.is_empty() { "" } else { " " };
+        return format!("{line}{space}preserve-copy-failed item={item} {copy}");
+    }
+    line
 }
 
 /// Where the close's request is written for the verb to read: beside the
@@ -5405,6 +5415,27 @@ mod tests {
     /// failure before it acted (1) closed nothing and is failed with the
     /// status and its first line; a panic's 101 or a signal may follow its
     /// act and is unanswered, so its marker stands.
+    #[test]
+    fn a_confirmed_close_reports_a_copy_failure_in_its_detail() {
+        let copy = serde_json::json!({"cause": "archive-read exit=1", "retry": "orch-runtime private copy --item KEN-1"});
+        let closed = closed_of(&serde_json::json!({
+            "ok": true, "result": {"item": "KEN-1", "word": "closed", "observation": {
+                "host_close": "kept=none", "preserve_copy": copy
+            }}
+        }));
+        let mut out = Produced::default();
+        say_closed("KEN-1", &closed, &mut out);
+        assert_eq!(
+            out.events,
+            [
+                Event::LaneClosed {
+                    item: "KEN-1".into()
+                },
+                Event::Tail(format!("kept=none preserve-copy-failed item=KEN-1 {copy}")),
+            ]
+        );
+    }
+
     #[test]
     fn a_close_that_printed_no_reply_is_failed_on_one_or_two_and_unanswered_otherwise() {
         use std::os::unix::process::ExitStatusExt;

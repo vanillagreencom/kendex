@@ -1618,41 +1618,28 @@ impl<'a> LaneOperation<'a> {
         // proof. A still-running fleet row can be the exit it just judged.
         // A landed close-out for this attempt takes ordinary removal.
         // Other closes check this checkout's tip under provider ownership.
-        let branch = !landed
+        let preserve = if ops::private::recorded(lane) {
+            if !self
+                .host_capabilities(lane)
+                .is_ok_and(|caps| caps.preserve_file)
+            {
+                return Ok(HostCloseDispatch::PreserveBlocked(
+                    "hosted-close-unsupported requires=preserve-file=verb".to_owned(),
+                ));
+            }
+            Some("--preserve-file")
+        } else if !landed
             && !lane.read_only
             && matches!(
                 lane.status,
                 crate::state::LaneStatus::Running
                     | crate::state::LaneStatus::Stopped
                     | crate::state::LaneStatus::Done
-            );
-        let caps = self.host_capabilities(lane);
-        let file = caps.as_ref().is_ok_and(|caps| caps.preserve_file);
-        let recorded = ops::private::recorded(lane);
-        let mark = if !recorded && (file || !branch && !lane.park_unresumed()) {
-            ops::private::park_mark(lane)
-        } else {
-            Ok(recorded)
-        };
-        let preserve = if !matches!(mark, Ok(false)) {
-            if !file {
-                return Ok(HostCloseDispatch::PreserveBlocked(format!(
-                    "hosted-close-unsupported item={} requires=preserve-file=verb",
-                    lane.item
-                )));
-            }
-            if !recorded && matches!(mark, Ok(true)) {
-                ops::private::record_mark(
-                    self.run.engine.path,
-                    &lane.item,
-                    self.run.engine.locking,
-                )?;
-            }
-            Some("--preserve-file")
-        } else if branch {
+            )
+        {
             match proof {
                 Some(_) => Some("--preserve-branch"),
-                None => match caps {
+                None => match self.host_capabilities(lane) {
                     Ok(caps) if caps.preserve_branch => Some("--preserve-branch"),
                     Ok(_) => match self.observe_sandbox(lane) {
                         Ok(None) => None,
