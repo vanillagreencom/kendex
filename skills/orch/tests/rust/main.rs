@@ -965,11 +965,34 @@ for line in sys.stdin:
     print("end", flush=True)
 "#;
 
-/// What `task-launch` answers under `path` for a task of `harness` on the
+/// The binary where the kernel limit of `kind` namespaces reads 0: a user
+/// namespace has limits of its own. The wrapper the rows need makes it.
+#[cfg(target_os = "linux")]
+fn without_namespaces(kind: &str) -> std::process::Command {
+    let inner = support::isolated();
+    let mut outer = support::program("bwrap");
+    outer
+        .args(
+            "--unshare-user --uid 0 --gid 0 --cap-add ALL --dev-bind / / -- /bin/sh -c".split(' '),
+        )
+        .arg("echo 0 > /proc/sys/user/max_$0_namespaces && exec \"$@\"")
+        .arg(kind)
+        .arg(inner.get_program())
+        .args(inner.get_args());
+    for (name, value) in inner.get_envs() {
+        if let Some(value) = value {
+            outer.env(name, value);
+        }
+    }
+    outer
+}
+
+/// What `task-launch`, started by `run`, answers under `path` for a task of `harness` on the
 /// account `root/seat`, working in `root/work`, with its own folders in
 /// `root/private`.
 #[cfg(target_os = "linux")]
 fn ask_task(
+    mut run: std::process::Command,
     root: &Path,
     private: &str,
     path: &str,
@@ -989,7 +1012,7 @@ fn ask_task(
         "added": [], "readable": [], "terminal": null, "desktop": browser, "browser": browser,
     });
     fs::write(&request, asked.to_string()).unwrap();
-    let out = support::isolated()
+    let out = run
         .arg("task-launch")
         .arg(&request)
         .current_dir(root.join("work"))
@@ -1020,6 +1043,11 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
     std::os::unix::fs::symlink("/bin/sh", root.join("view/sh")).unwrap();
     let codex = "#!/bin/sh\necho 'codex-cli 1.0.0'\n";
     let bwrap = |said: &str| format!("#!/bin/sh\necho '{said}' >&2\nexit 1\n");
+    let late = |said: &str| {
+        format!(
+            "#!/bin/sh\nfor word; do\n  [ \"$word\" != --unshare-net ] || {{ echo '{said}' >&2; exit 1; }}\ndone\n"
+        )
+    };
     let full = "bwrap: Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)";
     let kernel = "bwrap: Creating new namespace failed, likely because the kernel does not support user namespaces.  bwrap must be installed setuid on such systems.";
     let hidden = format!(
@@ -1031,13 +1059,16 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
     let wrapper = "confinement-unavailable";
     let program = "harness-binary-unavailable-in-view";
     let help = "copilot-capability-unread";
-    let rows: [(&str, String, &str, Option<&str>); 20] = [
+    let rows: [(&str, String, &str, Option<&str>); 24] = [
         ("bwrap", bwrap("bwrap: No permissions to creating new namespace, likely because the kernel does not allow non-privileged user namespaces."), wrapper, None),
         ("bwrap", bwrap(kernel), wrapper, None),
         ("bwrap", bwrap("bwrap: Unknown option --fixture"), wrapper, None),
         ("bwrap", bwrap("bwrap: setting up uid map: Operation not permitted"), wrapper, None),
         ("bwrap", bwrap("bwrap: setting up uid map: Permission denied"), wrapper, None),
         ("bwrap", bwrap("bwrap: Creating new namespace failed: Function not implemented"), wrapper, None),
+        // A limit at 0: the wrapper's trial needs the first, the program's the second.
+        ("user", codex.to_owned(), wrapper, None),
+        ("net", codex.to_owned(), program, None),
         // The limits of this computer are not 0, so these pass with the load.
         ("bwrap", bwrap(full), wrapper, Some("(ENOSPC)")),
         ("bwrap", bwrap("bwrap: unshare user ns: No space left on device"), wrapper, Some("No space left on device")),
@@ -1047,6 +1078,9 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
         ("bwrap", "#!/absent\n".to_owned(), wrapper, Some("confinement-trial")),
         ("bwrap", "#!/bin/sh\nexec sleep 60\n".to_owned(), wrapper, Some("no answer within")),
         ("codex", hidden, program, None),
+        // The wrapper stands and fails in the program's trial alone.
+        ("bwrap", late(full), program, Some("(ENOSPC)")),
+        ("bwrap", late("bwrap: fixture: Permission denied"), program, Some("fixture: Permission denied")),
         ("codex", "#!/bin/sh\nexit 3\n".to_owned(), program, Some("exit status: 3")),
         // Its own last words are no answer.
         ("codex", "#!/bin/sh\necho 'fixture: No such file or directory' >&2\nexec sleep 60 >/dev/null 2>&1\n".to_owned(), program, Some("no answer within")),
@@ -1078,7 +1112,12 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
                 let without = ["codex", "claude", "copilot"];
                 let rest = support::path_without(&root.join(format!("rest-{n}")), &without);
                 let path = format!("{}:{rest}", bin.display());
+                let run = match *name {
+                    "user" | "net" => without_namespaces(name),
+                    _ => support::isolated(),
+                };
                 let answer = ask_task(
+                    run,
                     root,
                     &format!("private-{n}"),
                     &path,
@@ -1157,7 +1196,15 @@ fn a_task_takes_the_closed_network_unless_it_drives_a_browser() {
     let bin = root.join("bin");
     let path = support::tool_path(&[&bin]);
     let ask_harness = |path: &str, network: &str, harness: &str, seat: &str, browser: bool| {
-        ask_task(&root, "private", path, network, (harness, seat), browser)
+        ask_task(
+            support::isolated(),
+            &root,
+            "private",
+            path,
+            network,
+            (harness, seat),
+            browser,
+        )
     };
     let ask = |path, network, seat, browser| ask_harness(path, network, "codex", seat, browser);
     let missing = support::path_without(&root.join("missing"), &["pasta", "codex"]);

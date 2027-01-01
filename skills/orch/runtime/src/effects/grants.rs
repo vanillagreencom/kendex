@@ -3496,13 +3496,8 @@ pub(super) fn check_wrapper(closed: bool, writes: &[PathBuf]) -> Result<()> {
 
 /// Each end of the wrapper's trial that proves a fact of this computer; any
 /// other, a time limit among them, proves nothing. Bubblewrap never sets a
-/// locale, so its texts are the fixed ones of its source (0.9.0). A used-up
-/// namespace limit is a fact only where `limits` holds it at 0.
-fn trial_proves(error: &crate::error::Error, limits: &Path) -> bool {
-    let none = |kind| {
-        let limit = limits.join(format!("max_{kind}_namespaces"));
-        std::fs::read_to_string(limit).is_ok_and(|text| text.trim() == "0")
-    };
+/// locale, so its texts are the fixed ones of its source (0.9.0).
+fn trial_proves(error: &crate::error::Error) -> bool {
     error.fields().iter().any(|(name, text)| {
         let said = text.strip_prefix("bwrap: ").unwrap_or_default();
         (name == "cause" && text == "bwrap-missing")
@@ -3512,9 +3507,22 @@ fn trial_proves(error: &crate::error::Error, limits: &Path) -> bool {
             || said.ends_with(": Operation not permitted")
             || said.ends_with(": Permission denied")
             || said.ends_with(": Function not implemented")
-            || ((said.ends_with("(ENOSPC)") || said.ends_with(": No space left on device"))
-                && (none("mnt") || none("user")))
+            || no_namespaces(text, Path::new(NAMESPACE_LIMITS))
     })
+}
+
+const NAMESPACE_LIMITS: &str = "/proc/sys/user";
+
+/// Whether Bubblewrap `said` that a namespace limit is used up, and one that a
+/// protected start needs reads 0 in `limits`. Another one passes with the load.
+fn no_namespaces(said: &str, limits: &Path) -> bool {
+    let none = |kind| {
+        let limit = limits.join(format!("max_{kind}_namespaces"));
+        std::fs::read_to_string(limit).is_ok_and(|text| text.trim() == "0")
+    };
+    said.starts_with("bwrap: ")
+        && (said.ends_with("(ENOSPC)") || said.ends_with(": No space left on device"))
+        && ["user", "mnt", "pid", "net", "ipc"].into_iter().any(none)
 }
 
 /// The folders no task may reach by naming one.
@@ -3677,9 +3685,7 @@ fn task_grants(
     match trial.map_err(Into::into) {
         Ok(Answer::Confined) => task_plan(settings, task, &reserved, configured, added, network),
         Ok(Answer::Unconfined { cause }) => Ok(TaskPlan::Unconfined(cause)),
-        Err(error) if network.is_some() || trial_proves(&error, Path::new("/proc/sys/user")) => {
-            Ok(TaskPlan::Computer(error))
-        }
+        Err(error) if network.is_some() || trial_proves(&error) => Ok(TaskPlan::Computer(error)),
         Err(error) => Err(error),
     }
 }
@@ -5038,10 +5044,10 @@ impl ProgramSearch<'_> {
             &program,
         )
         .inspect_err(|said| {
-            // Only a file missing in the view is a fact: the program, or what
-            // starts it. Other lines of the wrapper tell of this run.
-            *unproved |= !said.ends_with(": No such file or directory")
-                || (said.starts_with("bwrap") && !said.starts_with("bwrap: execvp "));
+            // The program, or what starts it, is missing in the view.
+            let hidden = said.ends_with(": No such file or directory")
+                && (said.starts_with("bwrap: execvp ") || !said.starts_with("bwrap"));
+            *unproved |= !hidden && !no_namespaces(said, Path::new(NAMESPACE_LIMITS));
         })?;
         Ok((program, version))
     }
@@ -7115,11 +7121,11 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as con
         let space = "bwrap: unshare user ns: No space left on device";
         for (limits, proved) in [
             (&[("user", "0\n"), ("mnt", "31828\n")][..], true),
-            (&[("user", "31828\n"), ("mnt", "0\n")], true),
-            (
-                &[("user", "31828\n"), ("mnt", "31828\n"), ("net", "0\n")],
-                false,
-            ),
+            (&[("mnt", "0\n")], true),
+            (&[("pid", "0\n")], true),
+            (&[("net", "0\n")], true),
+            (&[("ipc", "0\n")], true),
+            (&[("user", "31828\n"), ("uts", "0\n")], false),
             (&[], false),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -7127,10 +7133,13 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as con
                 let limit = dir.path().join(format!("max_{kind}_namespaces"));
                 std::fs::write(limit, text).unwrap();
             }
+            assert!(!no_namespaces(
+                "fixture: No space left on device",
+                dir.path()
+            ));
             for said in [full, space] {
-                let error = refused("confinement-unavailable", &[("detail", said)]);
                 assert_eq!(
-                    trial_proves(&error, dir.path()),
+                    no_namespaces(said, dir.path()),
                     proved,
                     "{said}: {limits:?}"
                 );

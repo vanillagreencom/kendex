@@ -256,7 +256,7 @@ When a check proves that the computer cannot provide protection, the task starts
 | Cause in `confinement` | Repair |
 |---|---|
 | `confinement-unavailable` | Run `orch-runtime ready --duty launch` and apply its `fix=`. |
-| `harness-binary-unavailable-in-view` | No usable harness is on `PATH`, or a protected start cannot see it or the interpreter it needs. Install the harness outside `/tmp`, or name it in `AGENT_RUNTIME_HARNESS_BINARIES`. |
+| `harness-binary-unavailable-in-view` | No usable harness is on `PATH`, or a protected start cannot see it or the interpreter it needs. Install the harness outside `/tmp`, or name it in `AGENT_RUNTIME_HARNESS_BINARIES`. If `detail` ends with `exceeded (ENOSPC)`, raise the `/proc/sys/user/max_*_namespaces` limit that reads 0. |
 | `claude-project-version` | Update Claude Code. |
 | `token-on-session-bus` | Update Copilot CLI. |
 | `grants-unread` | Orch is not built, and no built program exists for this computer or a tool for the download is missing. Run `.agents/skills/orch/scripts/setup`. |
@@ -281,7 +281,6 @@ A failed check that proves nothing of the computer also refuses, a time limit in
 |---|---|---|---|
 | `bwrap` cannot start | `confinement-unavailable` | `detail=bwrap confinement-trial:` and the error | Install the `bwrap` package for this computer. |
 | The launch runs inside another sandbox that used its user namespaces | `confinement-unavailable` | `detail=` with `exceeded (ENOSPC)` or `No space left on device` | Launch from outside that sandbox. |
-| Another namespace limit in `/proc/sys/user` reads 0 | `harness-binary-unavailable-in-view` | `detail=` with `exceeded (ENOSPC)` | Raise that limit. |
 | The harness fails its `--version` check | `harness-binary-unavailable-in-view` | `detail=` with its exit status or last error line | Repair the harness that `path` names. |
 | Copilot CLI refuses the help options | `copilot-capability-unread` | `cause=exit-` and its exit code | Update Copilot CLI. |
 | A mise link whose tool is not installed | `harness-binary-unavailable-in-view` | `detail=` with mise's last error line | Install that tool with mise. |
