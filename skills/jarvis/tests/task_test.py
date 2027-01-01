@@ -1853,6 +1853,9 @@ seen = {"cwd": os.getcwd(), "env": dict(os.environ),
         "move": {path: attempt(lambda: Path(path).rename(path + ".moved")) for path in plan["move"]},
         "scratch": attempt(lambda: Path(os.environ["JARVIS_TASK_SCRATCH"], "planted").write_text("planted")),
         "terminal": attempt(dial)}
+if plan["browser"]:
+    ran = subprocess.run(plan["browser"], capture_output=True, text=True, timeout=15)
+    seen["browser"] = [ran.returncode, ran.stderr]
 if plan.get("copilot_lock"):
     session_id = words[words.index("--session-id") + 1]
     store = Path(os.environ["COPILOT_HOME"], "session-state")
@@ -1886,6 +1889,29 @@ sys.stdout.write(plan["screens"][name])
 sys.stdout.flush()
 while True:
     signal.pause()
+"""
+
+
+BROWSER_XDG_PROBE = "#!" + sys.executable + r"""
+import http.server, json, os, socketserver, sys
+from pathlib import Path
+
+for key in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
+    folder = Path(os.environ[key]) / "chromium"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "started").write_text(key)
+if sys.argv[-1] == "about:blank":
+    sys.exit(0)
+
+port = int(next(arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--remote-debugging-port=")))
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/browser/fixture"}).encode()
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body)
+with socketserver.TCPServer(("127.0.0.1", port), Handler) as server:
+    server.serve_forever()
 """
 
 
@@ -1927,7 +1953,7 @@ class ProtectedTaskContract(TaskContract):
 
     def protected(self, harness, *options, complete="succeeded", read=(), write=(), success=True, account=None,
                   cwd=None, commit=None, text=(), move=(), link={}, copilot_lock=False,
-                  claude_view=False, exit_on_start=False):
+                  claude_view=False, exit_on_start=False, browser=()):
         """HARNESS launched on what this row names, and what it found. Its
         work folder is `work`, or CWD, where "" names none."""
         cwd = self.work if cwd is None else cwd
@@ -1939,7 +1965,7 @@ class ProtectedTaskContract(TaskContract):
             "text": list(map(str, text)), "complete": complete, "commit": commit and str(commit),
             "move": list(map(str, move)), "result": str(result), "report": str(report),
             "claude_view": claude_view, "exit_on_start": exit_on_start,
-            "copilot_lock": copilot_lock,
+            "copilot_lock": copilot_lock, "browser": list(map(str, browser)),
             "link": {str(path): str(target) for path, target in link.items()},
             "screens": {name: IDLE.joinpath(name + "-idle.txt").read_text().rstrip("\n") for name in HARNESSES}}))
         answer = self.call("launch", "--name", "Protected " + harness, "--harness", harness,
@@ -1948,6 +1974,53 @@ class ProtectedTaskContract(TaskContract):
                            *(("--cwd", cwd) if cwd else ()), *(() if cwd == self.work else ("--write", self.work)),
                            "--account", account or self.accounts[harness], *options, success=success)
         return (answer, json.loads(report.read_text())) if success else answer
+
+    def test_browser_writes_its_settings_and_cache_in_the_task_profile(self):
+        browser = self.bin / "chromium"
+        browser.write_text(BROWSER_XDG_PROBE)
+        browser.chmod(0o755)
+        launcher = self.skills / "jarvis/scripts/jarvis-browser"
+        homes = {"XDG_CONFIG_HOME": "config", "XDG_CACHE_HOME": "cache"}
+        for args in (("about:blank",), ("--detach", "about:blank#detached")):
+            with self.subTest(args=args):
+                record, seen = self.protected("codex", "--browser", browser=(launcher, *args))
+                try:
+                    self.assertEqual(record["confinement"], {"state": "confined"})
+                    self.assertEqual(seen["browser"][0], 0, seen["browser"][1])
+                    profile = Path(record["browser_profile"])
+                    self.assertEqual(seen["env"]["XDG_CONFIG_HOME"], self.env["XDG_CONFIG_HOME"])
+                    self.assertEqual(seen["env"]["XDG_CACHE_HOME"], str(profile.parent / "cache-home"))
+                    for key, folder in homes.items():
+                        self.assertEqual((profile / folder / "chromium/started").read_text(), key)
+                        self.assertFalse(Path(seen["env"][key], "chromium").exists())
+                finally:
+                    self.call("complete", "--id", record["id"], "--outcome", "succeeded")
+                self.assertFalse(profile.parent.exists())
+
+    def test_browser_task_brief_names_the_full_launcher(self):
+        record, _ = self.protected("codex", "--browser")
+        self.assertEqual(record["confinement"], {"state": "confined"})
+        brief = Path(record["scratch"], "brief.txt").read_text()
+        launcher = self.skills / "jarvis/scripts/jarvis-browser"
+        self.assertIn(shlex.quote(str(launcher)), brief)
+
+    def test_browser_task_settings_override_private_settings(self):
+        settings = {
+            "JARVIS_BROWSER_DOWNLOADS": str(self.outside / "downloads"),
+            "JARVIS_BROWSER_CLASS": "fixture-window",
+            "JARVIS_BROWSER_COMMAND": str(self.outside / "browser"),
+        }
+        self.home.joinpath(".env.local").write_text("".join(f"export {key}={shlex.quote(value)}\n"
+                                                         for key, value in settings.items()))
+        self.env.update(settings)
+        for key, value in settings.items():
+            self.tmux("set-environment", "-g", key, value)
+        record, seen = self.protected("codex", "--browser")
+        self.assertEqual(record["confinement"], {"state": "confined"})
+        self.assertEqual({key: seen["env"].get(key) for key in settings},
+                         {"JARVIS_BROWSER_DOWNLOADS": str(Path(record["scratch"], "downloads")),
+                          "JARVIS_BROWSER_CLASS": settings["JARVIS_BROWSER_CLASS"],
+                          "JARVIS_BROWSER_COMMAND": None})
 
     def test_a_protected_task_reaches_what_its_launch_names_and_records_its_outcome(self):
         self.outside.joinpath("key").write_text("private")

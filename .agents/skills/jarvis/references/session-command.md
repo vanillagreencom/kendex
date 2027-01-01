@@ -168,6 +168,7 @@ On a satellite take the key and question from `status --main --agent`. On the ma
 - Add `--browser` for browser work.
   - Each launch creates its own absolute scratch directory and browser profile beneath it.
   - The child receives `JARVIS_TASK_SCRATCH`, `JARVIS_BROWSER_PROFILE` and `JARVIS_BROWSER_PORT=0`, so Chromium allocates the profile's debugging endpoint; `jarvis-browser --port` reports the live port.
+  - Downloads go to `downloads` in the task's scratch, so copy anything you need to the result folder before `task complete` removes the scratch.
   - Use that profile with the [browser guide](browser.md#profile-and-tabs).
 - Name every path the task needs under [What a task can reach](#what-a-task-can-reach).
 - Retain the returned task id.

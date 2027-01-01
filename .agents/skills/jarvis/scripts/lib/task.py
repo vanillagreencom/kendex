@@ -372,14 +372,17 @@ class Task(Session):
                     json.dump(record, stream)
                 if profile:
                     profile.mkdir(mode=0o700)
+                    (scratch / "downloads").mkdir(mode=0o700)
                 with self.locked():
+                    scripts = Path(__file__).resolve().parents[1]
                     brief = ("Read the task file " + json.dumps(task_file) + ". Write the requested Output to "
                              + json.dumps(str(result)) + ". Your absolute scratch directory is "
                              + json.dumps(str(scratch)) + ". "
                              + "Additional inputs: " + json.dumps(inputs) + ". "
-                             + ("Use JARVIS_BROWSER_PROFILE and JARVIS_BROWSER_PORT with jarvis-browser for this task's browser. " if profile else "")
+                             + (f"Use {shlex.quote(str(scripts / 'jarvis-browser'))} with JARVIS_BROWSER_PROFILE "
+                                "and JARVIS_BROWSER_PORT for this task's browser. " if profile else "")
                              + "After writing the result, record completion with "
-                             + shlex.join([str(Path(__file__).resolve().parents[1] / "task"), "complete",
+                             + shlex.join([str(scripts / "task"), "complete",
                                            "--home", self.home, "--id", self.path.stem,
                                            "--outcome", "succeeded"]) + ".")
                     chosen = json.loads(self.backend("task-model", args.harness, args.model, args.effort,
@@ -396,6 +399,9 @@ class Task(Session):
                            "JARVIS_BROWSER_PROFILE": str(profile) if profile else ""}
                     if profile:
                         env["JARVIS_BROWSER_PORT"] = "0"
+                        env["JARVIS_BROWSER_DOWNLOADS"] = str(scratch / "downloads")
+                        if "JARVIS_BROWSER_CLASS" in os.environ:
+                            env["JARVIS_BROWSER_CLASS"] = os.environ["JARVIS_BROWSER_CLASS"]
                     # Only Linux has the wrapper.
                     view = (self.protection(record, chosen, args, added, terminal)
                             if sys.platform == "linux" else {})

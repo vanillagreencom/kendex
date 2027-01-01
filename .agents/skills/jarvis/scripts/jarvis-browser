@@ -227,11 +227,16 @@ def main():
     window = os.environ.get("JARVIS_BROWSER_CLASS")
     argv = [browser, "--user-data-dir=" + str(profile), "--remote-debugging-address=127.0.0.1",
             "--remote-debugging-port=" + port, "--no-first-run", *(["--class=" + window] if window else []), args.url]
-    # This launcher passes the caller's desktop environment unchanged.
+    env = os.environ.copy()
+    if sys.platform == "linux" and env.get("JARVIS_TASK_SCRATCH"):
+        # Chromium needs writable XDG folders even with --user-data-dir.
+        for key, folder in (("XDG_CONFIG_HOME", "config"), ("XDG_CACHE_HOME", "cache")):
+            (profile / folder).mkdir(mode=0o700, exist_ok=True)
+            env[key] = str(profile / folder)
     if args.detach:
         # A caller reading this process's output reaches its end when this process exits.
         child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                                 stderr=subprocess.DEVNULL, start_new_session=True, env=env)
         if allocated:
             try:
                 if record["pid"] is None:
@@ -253,7 +258,7 @@ def main():
     if allocated and record["pid"] is None:
         record["pid"] = os.getpid()
         write_json(profile / "JarvisDebuggingPort", record)
-    os.execv(browser, argv)
+    os.execve(browser, argv, env)
 
 
 if __name__ == "__main__":

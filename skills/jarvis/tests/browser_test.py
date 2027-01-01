@@ -36,6 +36,15 @@ class Browser(World):
                     "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=9333", "--no-first-run", url])
                 browser.unlink()
 
+    def test_browser_keeps_settings_and_cache_outside_a_task(self):
+        homes = {"XDG_CONFIG_HOME": str(self.root / "settings"), "XDG_CACHE_HOME": str(self.root / "cache")}
+        self.env.update(homes, JARVIS_BROWSER_PROFILE=str(self.root / "profile"))
+        self.executable("chromium", "import json, os\n"
+                        "print(json.dumps({key: os.environ[key] for key in ('XDG_CONFIG_HOME', 'XDG_CACHE_HOME')}))\n")
+        result = self.run_tool("jarvis-browser", "about:blank")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), homes)
+
     def test_refused_inputs(self):
         self.executable("google-chrome")
         base = dict(self.env, JARVIS_BROWSER_PROFILE=str(self.root / "profile"))
@@ -150,7 +159,7 @@ class Browser(World):
                  patch.object(sys, "argv", ["jarvis-browser", "https://example.org"]), \
                  patch.dict(os.environ, JARVIS_BROWSER_PROFILE=str(self.root / "profile"), JARVIS_BROWSER_COMMAND=browser), \
                  patch.object(module.shutil, "which", return_value=available) as lookup, \
-                 patch.object(module.os, "execv", side_effect=AssertionError("unsupported platform launched browser")):
+                 patch.object(module.os, "execve", side_effect=AssertionError("unsupported platform launched browser")):
                 with self.assertRaises(SystemExit) as refused:
                     module.main()
                 self.assertEqual(refused.exception.code, 2)
@@ -351,7 +360,7 @@ server.serve_forever()
                          patch.object(sys, "argv", ["jarvis-browser", *arguments]), \
                          patch.object(module.subprocess, "run", **kwargs), \
                          patch.object(module.subprocess, "Popen") as launch, \
-                         patch.object(module.os, "execv") as execute, redirect_stderr(io.StringIO()):
+                         patch.object(module.os, "execve") as execute, redirect_stderr(io.StringIO()):
                         if arguments == ("--stop",):
                             with self.assertRaises(SystemExit) as refused:
                                 module.main()
