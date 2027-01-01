@@ -781,6 +781,17 @@ sys.exit(task.main())
                          [self.terminal["window"]])
 
     def test_setup_screen_refuses(self):
+        # The screen rows use a short window. Give them a known computer
+        # cause without spending that window on the host capability probe.
+        runtime = self.skills / "orch/scripts/orch-runtime"
+        real = runtime.with_name("orch-runtime-real")
+        runtime.rename(real)
+        view = json.dumps({"result": {"confinement": {
+            "state": "unconfined", "cause": "confinement-unavailable", "detail": "cause=bwrap-missing",
+        }}})
+        runtime.write_text("#!/bin/sh\n[ \"$1\" != task-launch ] || { printf '%s\\n' "
+                           + shlex.quote(view) + "; exit; }\nexec " + shlex.quote(str(real)) + ' "$@"\n')
+        runtime.chmod(0o755)
         # Claude Code's first-run theme picker, whose numbered row takes the
         # plain space rather than the composer's U+00A0.
         theme = self.root / "claude-theme.txt"

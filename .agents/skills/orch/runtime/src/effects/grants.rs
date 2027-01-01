@@ -29,6 +29,7 @@ use agent_runtime::record::Locking;
 use agent_runtime::session::{
     CLAUDE_PROJECT_NAME_VAR, CLAUDE_PROJECTS, COPILOT_SESSION_STATE, claude_owned_key, claude_slug,
 };
+use agent_runtime::trust;
 use agent_runtime::trust::CLAUDE_STATE_FILE;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -2463,13 +2464,8 @@ pub(super) fn of(
     let own_pi = pi_session_dir.zip(homes.sessions.as_deref());
     let answer = match confinement {
         Answer::Confined if harness == Harness::Copilot && own_copilot.is_none() => {
-            let account = homes.sessions.as_ref().unwrap_or(&root);
-            let path = account.display().to_string();
-            let fix = "restore the Copilot account and its session registration";
-            return Err(refused(
-                "grant-seats-unread",
-                &[("path", &path), ("fix", fix)],
-            ));
+            let seat = homes.sessions.as_deref().unwrap_or(&root);
+            return Err(project_input(refused("grant-seats-unread", &[]), seat));
         }
         answer @ (Answer::Confined | Answer::Unconfined { .. }) => answer,
     };
@@ -2561,14 +2557,21 @@ pub(super) fn of(
         .filter_map(|(kind, dir)| Some((resolved(Path::new(&dir))?, kind)))
         .collect();
     let mut codex_links = CodexSeatLinks::default();
+    let trusted_account = match homes.trust.as_ref() {
+        Some(home) if home.route == trust::Route::LaunchHome => Some(trust::account_of(&home.home)),
+        _ => homes.account.as_deref().or(account),
+    };
+    let codex_account = trusted_account.and_then(resolved);
     if answer == Answer::Confined
         && harness == Harness::Codex
         && let Some(seat) = homes.named.as_deref().and_then(resolved)
     {
         let mut known = configured.clone();
         known.extend(seats.iter().cloned());
-        let account = homes.account.as_deref().or(account).and_then(resolved);
-        codex_links = CodexSeatLinks::read(&seat, &known, account.as_deref())?;
+        if let Some(account) = &codex_account {
+            known.push((account.clone(), Harness::Codex));
+        }
+        codex_links = CodexSeatLinks::read(&seat, &known, codex_account.as_deref())?;
     }
     let view_root = private.join(SEAT_VIEWS);
     let mut seat_paths = Vec::new();
@@ -2691,7 +2694,7 @@ pub(super) fn of(
         .blocked(&writable, &read_only, &seat_paths, runtime_dir.as_deref())
         .next()
     {
-        return Err(link.refusal(homes.account.as_deref().or(account)));
+        return Err(link.refusal(codex_account.as_deref()));
     }
     let network = settings.lane_network.get()?;
     if let (Some(network), Answer::Unconfined { cause }) = (network, answer) {

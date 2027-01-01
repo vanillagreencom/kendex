@@ -25740,7 +25740,24 @@ fn a_codex_lane_checks_its_account_links_before_starting() {
     let strict = ("XDG_CONFIG_HOME", refuse.as_str());
     let invalid = ("XDG_CONFIG_HOME", word.as_str());
     let closed = ("ORCH_LANE_NETWORK", "closed");
-    for env in [vec![], vec![strict], vec![strict, closed], vec![invalid]] {
+    let out = world.runner.op_fleet(&request);
+    let report = effect_report(&out);
+    let observation = &report["intent"]["observation"];
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(observation["cause"], "linked-seat", "{report}");
+    assert_eq!(
+        observation["path"],
+        json!(linked.join("logs_2.sqlite")),
+        "{report}"
+    );
+    assert!(observation["fix"].is_string(), "{report}");
+    assert_eq!(world.server.panes(), panes, "no window");
+    for (item, env) in [
+        ("KEN-2205", vec![strict]),
+        ("KEN-2206", vec![strict, closed]),
+        ("KEN-2207", vec![invalid]),
+    ] {
+        request["item"] = json!(item);
         let out = world.runner.op_fleet_env(&request, &env);
         assert_eq!(refused_by(&out), "linked-seat", "{}", stderr(&out));
         let fields = &reply(&out)["refusal"]["fields"];
@@ -25783,7 +25800,12 @@ fn a_codex_lane_checks_its_account_links_before_starting() {
     request["read_only"] = json!(true);
     let panes = world.server.panes();
     let out = world.runner.op_fleet(&request);
-    assert_eq!(refused_by(&out), "linked-seat", "{}", stderr(&out));
+    let report = effect_report(&out);
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(
+        report["intent"]["observation"]["cause"], "linked-seat",
+        "{report}"
+    );
     assert_eq!(world.server.panes(), panes, "no window");
 
     request["item"] = json!("KEN-2204");
