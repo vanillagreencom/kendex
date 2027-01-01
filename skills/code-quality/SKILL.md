@@ -159,7 +159,7 @@ A must-fail control ([§ Tests](#tests)) proves that an instrument detects the d
 
 - A test is kept for the protection it gives, judged against its cost: its run on every CI pass and its upkeep. A test's protection is the failure it catches and why that failure matters to a user or to the work.
 - Once a check passes on a revision, later stages reuse that pass for the same inputs.
-- Before merging, run the check once on the combined result, whose inputs differ.
+- The one exception is the run on the combined result before the merge, because its inputs differ. Where a merge queue makes that run, a worker does not.
 - A test whose failure would matter to nobody gives no protection and is removed, however cheap it is.
 - A slow test that is the only one to catch a failure that matters is kept.
 - Make such a slow test cheaper only in a form that still catches that failure.
