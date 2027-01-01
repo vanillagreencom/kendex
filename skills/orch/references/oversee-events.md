@@ -1043,6 +1043,7 @@ Before routing the attention lines, reconcile any open [independent approval tas
 - A line on a pull request that a parked record's `parked.pr` names is a resume, whatever its kind.
   - Relaunch through [lane-directive.md § Recovery relaunch](lane-directive.md#recovery-relaunch), which starts the harness fresh on the kept disk.
   - A dequeue also reads as a `disarmed` line on a parked pull request. Under `ORCH_MERGE_AUTONOMY=ask` it is still a resume.
+- While a merge-group run is active, read a failed job as soon as you see it. Read the job list again after all jobs have ended, before writing a repair brief.
 
 Per kind:
 

@@ -75,6 +75,7 @@ Under `on`, use the session's technical vocabulary for the same outcomes and cos
 
 ## Evidence and costs
 
+- Say whether you measured the cause where it happened or read it in the code.
 - Use a number only when you saw it in this session's output, or as a time estimate under the estimate rule below.
 - When you have no such number, name the thing without a number.
 - Never guess a missing number or run an extra command only to find it.

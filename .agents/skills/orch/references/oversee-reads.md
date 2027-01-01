@@ -7,6 +7,7 @@ Read when [oversee.md § 4](../workflows/oversee.md#4-watch-and-advance) handles
 - Take the pane payload the watch prints as the lane's state.
 - Never read the log's tail to handle an event: the follow delivers each line once.
 - Each event carries only the lines its handling reads, from below the lane's last user turn, capped by `ORCH_WATCH_TAIL_LINES` ([settings.md § Fleet watch](settings.md#fleet-watch)); [oversee-events.md § Event kinds](oversee-events.md#event-kinds) says which.
+- If a lane cannot read a private repository, the overseer reads the required records and copies them to the lane through the provider's file route. Verify the copy's checksum before the lane uses it.
 - Do not capture the pane again when that payload answers the event.
 
 When it does not, read the lane's state.

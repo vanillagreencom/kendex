@@ -20,6 +20,7 @@ Every selected item takes a tier before it launches:
    - Read the fleet's `/triage_decisions/[ID]` for a Linear item. For a verified mirror take-over, match its UUID and repository and use the approved work brief as `[ITEM_BODY_FILE]`. Use the synced issue only for live identity, tracker state and blockers. An unresolved or unread decision stops launch.
    - For an ordinary sync mirror with a verified Location contract, take the recorded exact Location line when the description lacks one. For legacy items without a decision, the existing `Triage contract:` comment fallback still supplies a missing Location.
    - `orch-runtime tier --help` owns the rule.
+   - Check the `paths=` count against the intended files. Folders and paths you name only to leave alone can count.
 2. With no verified Location, `tier` exits 1 with `orch-runtime: tier cause=no-location route=per-subsystem-split`. If the ordinary mirror's Triage row supplied a verified Location, recover its recorded contract through [oversee-events.md § triage](oversee-events.md#triage). Otherwise return it to filing for scope repair before retrying.
 3. Copy the complete output line into the launch brief once, alone on its line. The line's `brief=` word sets the brief § Lane directive builds:
    - `micro`: `/orch micro [ISSUE_ID]`, which runs [micro.md](../workflows/micro.md): no dev subagent, no review cycle, no QA cycle.
@@ -58,6 +59,7 @@ File a stopped directed run through [directed-change.md § Escape](directed-chan
 - After the transport resolves the commit for delivery, `record-push` reads the pushed tips of live co-holders in the same repository. The publishing checkout trial-merges each tip in that snapshot that changes a path both lanes hold and either lane names in `in_scope`. `push-shared-conflict` names the conflicting path and co-holder. `push-shared-evidence-unread` holds the send when a required read or trial fails.
 - Regular delivery with shared-path scope needs each effective push destination to match the repository that supplied the pushed tips. [Branch preservation before retirement](skill-rules.md#preserve-the-branch-before-retirement) uses `preserve: true` and can update origin without a shared-path trial.
 - A hosted publisher asks the live watch's mail duty for the evidence it needs before sending. The duty reads the fleet's scope and holds, resolves hosted branches through their provider and reads pushed tips from GitHub. When neither lane names applicable scope, the duty answers without reading checkout heads or pushed tips. The publishing checkout runs the trial. A custom `ORCH_WATCH_MAIL_INTERVAL` must have the same effective value on the publisher and the controller so the publisher waits through a scheduled mail turn.
+- On `cause=root-pending`, retry the push after the co-holder's checkout is confirmed.
 - Publish from the hosted lane's recorded worktree. To publish a second branch for the item, check it out in that worktree first.
 - A `read_only` launch touches nothing, and its lane holds nothing ([lane-directive.md § A read-only launch](lane-directive.md#a-read-only-launch)).
 - The launch judges a holder by its lane's liveness:
