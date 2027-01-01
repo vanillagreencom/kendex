@@ -221,6 +221,8 @@ On Linux a desktop task runs protected. The harness and each program it starts s
 | Installed skills and the user's Git settings | the launch | read |
 | Git folder of the main checkout, when the work folder is a linked worktree | the launch | read |
 
+Settings files in the task's work folder do not count for `ORCH_LANE_READABLE`.
+
 - Add the folders the work needs at launch. This task reads one repository and commits in another:
 
   ```bash
@@ -232,6 +234,7 @@ On Linux a desktop task runs protected. The harness and each program it starts s
 - A small file `commondir` stays in the Git folder of each repository a task can write. Git commands outside the task work as before. `git rev-parse --git-common-dir` prints a full path there.
 - Run one task at a time on a project. Two tasks that run at once on one project are not protected from each other.
 - Set `--cwd` to the narrowest folder that holds the work. With an explicit `--cwd` on `HOME`, or a result file directly in it, the task can change files there.
+- A task cannot change the programs that start tasks. In the home that starts it, the task reads the skills folder, `kendex.settings.toml`, `.kendex` and the private settings file and cannot change them. Where the task can write that home, the launch makes an absent one empty. To change one of them, run the change in the home's own session. A task in another repository can change the skills there.
 - Add `--desktop` when the task uses the owner's screen. `--browser` includes it. Either one opens the Wayland and X11 displays alone, so `human-input move` and `human-input click` fail inside the task. When a page shows a robot check, the task leaves the page open, says so in its Output and ends, and the Jarvis session does the clicks.
 - The private settings file is hidden: `.env.local` and the file that `KENDEX_ENV_FILE` names read as empty at the top of each folder the launch names. Name the narrowest folder that holds the work. A variable that such a file sets is not in the task's environment.
 - Each configured account other than the task's own reads as an empty folder where it stands below a folder the task sees.
@@ -248,20 +251,36 @@ On Linux a desktop task runs protected. The harness and each program it starts s
 
 After a package update, orch builds itself once. A launch waits for that build, and refuses with `orch-building` if the build takes longer. Launch the task again when it is done.
 
-A launch refuses when it cannot prepare protection from its inputs. The refusal names the file and the repair. When the launch confirms that the computer cannot provide protection, the task starts without it unless the computer [refuses unprotected starts](../../agent-runtime/README.md#refuse-unprotected-starts). The task record's `confinement` reads `unconfined` with a `cause` and, for most causes, a `detail` line that names the path or program. A protected task reads `confined`.
+When the computer cannot provide protection, the task starts without it unless the computer [refuses unprotected starts](../../agent-runtime/README.md#refuse-unprotected-starts). The task record's `confinement` reads `unconfined` with a `cause` and, for most causes, a `detail` line that names the path or program. A protected task reads `confined`.
 
-| Cause | Repair |
+| Cause in `confinement` | Repair |
 |---|---|
 | `confinement-unavailable` | Run `orch-runtime ready --duty launch` and apply its `fix=`. |
 | `harness-binary-unavailable-in-view` | Install the harness outside `/tmp`, or name it in `AGENT_RUNTIME_HARNESS_BINARIES`. |
-| `grants-unread` | Orch gave no answer for this start. The launch also refuses with this name when the closed network is set or its setting cannot be read. Repair what the detail names, then launch the task again. |
-| `grant-home` | Launch a Pi task on Pi's own account. |
-| `linked-seat` | Replace the named link in the Codex home with the real file. |
+| `claude-project-version` | Update Claude Code. |
 | `token-on-session-bus` | Update Copilot CLI. |
-| `lane-writable-home`, `lane-writable-seat`, `grant-terminal-server`, `grant-controller-sign-in-overlap` | Choose a work or result folder that does not hold the path the detail names. |
-| `grant-task-records-overlap` | Choose a folder separate from the controller's task records. |
+| `copilot-capability-unread` | Repair the Copilot CLI that `program` names. |
+| `grants-unread` | Orch is not built. Run `.agents/skills/orch/scripts/setup`. |
+| `grant-home` | Launch a Pi task on Pi's own account. |
 
-Any other cause is the refusal that its `detail` spells out.
+Any other failure refuses the launch. The line reads `refused=grant-project-input`, gives the cause as `grant-cause=` and gives the repair as `fix=`. It gives `path=` where a file or folder is the cause.
+
+| `grant-cause` | Repair |
+|---|---|
+| A cause from the table above | The task can write the path that `path` names, and that path took part in the failure. Move it outside the folders the task can write, or take it off `PATH`. |
+| `grants-unread` with `cause=` | Orch gave no answer for this start. Repair what `cause` names, then launch the task again. |
+| `grant-program-unheld` | The path starts tasks and the task could change it. Run the change in the home's own session. |
+| `linked-seat` | Replace the named link in the Codex home with the real file. |
+| `lane-settings-unread` | Restore the private settings file or its link. |
+| `setting-invalid` | Correct the setting that `key` names. |
+| `lane-writable-home`, `lane-writable-seat` | Choose a work or result folder that does not hold the path the line names. |
+| `grant-terminal-server`, `grant-controller-sign-in-overlap` | Choose a work, result or input folder that does not hold the path the line names, or take that entry out of `ORCH_LANE_READABLE`. |
+
+Three refusals have a name of their own:
+
+- A refused `--write` folder refuses with the name of its cause, such as `refused=lane-writable-home`.
+- `grant-task-records-overlap` names a folder that overlaps the controller's task records. Choose a separate folder.
+- With the closed network set, a cause from the first table refuses. `grants-unread` also refuses there when orch is not built or that setting cannot be read.
 
 ### Worker task route
 

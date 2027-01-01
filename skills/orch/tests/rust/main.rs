@@ -293,16 +293,9 @@ fn ready_names_a_codex_seat_linked_outside_its_grants() {
             .any(|line| line.contains(&format!("seat={}", plain.display()))),
         "stow-style seat gave cause=linked-seat: {lines:?}"
     );
-    assert_eq!(
-        named,
-        [&format!(
-            "confinement=refused harness=codex cause=linked-seat fix=move-the-linked-files-into-the-codex-home seat={} link={} target={}",
-            linked.display(),
-            linked.join("sessions").display(),
-            shared.join("sessions").display()
-        )],
-        "{lines:?}"
-    );
+    assert_eq!(named.len(), 1, "{lines:?}");
+    let (sessions, target) = (linked.join("sessions"), shared.join("sessions"));
+    assert_linked_seat(named[0], &linked, &sessions, &target);
     assert!(
         lines.contains(&format!(
             "confinement=on harness=codex seat={}",
@@ -336,6 +329,22 @@ fn ready_names_a_codex_seat_linked_outside_its_grants() {
     }
 }
 
+/// The line of a Codex seat whose start refuses over `link`, with the
+/// refusal's own path and repair.
+#[cfg(target_os = "linux")]
+fn assert_linked_seat(line: &str, seat: &Path, link: &Path, target: &Path) {
+    let fields = format!(
+        "confinement=refused harness=codex cause=linked-seat seat={} target={} path={} fix=",
+        seat.display(),
+        target.display(),
+        link.display()
+    );
+    assert!(
+        line.len() > fields.len() && line.starts_with(&fields),
+        "{line}"
+    );
+}
+
 /// Each harness whose start this computer's own setting would refuse reads
 /// `refused` with the refusal's fields, before any start; an unknown word
 /// refuses too and leaves the report whole. The closed network speaks first
@@ -355,12 +364,6 @@ fn ready_names_each_start_the_user_s_setting_refuses() {
     let config = root.join("config");
     let settings = config.join("kendex/user-settings");
     fs::create_dir_all(&settings).unwrap();
-    let linked = format!(
-        "confinement=refused harness=codex cause=linked-seat fix=move-the-linked-files-into-the-codex-home seat={} link={} target={}",
-        seat.display(),
-        seat.join("sessions").display(),
-        shared.display()
-    );
     let path = {
         let bin = root.join("bin");
         fs::create_dir_all(&bin).unwrap();
@@ -399,14 +402,13 @@ fn ready_names_each_start_the_user_s_setting_refuses() {
             Some((setting, fix)) => ("refused", format!(" setting={setting} fix={fix}")),
             None => ("off", String::new()),
         };
+        assert_eq!(lines.len(), 3, "{value} {network}: {lines:?}");
         assert_eq!(
-            lines[1..],
-            [
-                format!("confinement={state} harness=copilot cause=token-on-session-bus{off}"),
-                linked.clone(),
-            ],
-            "{value} {network}: {lines:?}"
+            lines[1],
+            format!("confinement={state} harness=copilot cause=token-on-session-bus{off}"),
+            "{value} {network}"
         );
+        assert_linked_seat(&lines[2], &seat, &seat.join("sessions"), &shared);
     }
 }
 
@@ -1015,7 +1017,7 @@ fn a_task_takes_the_closed_network_unless_it_drives_a_browser() {
         let asked = serde_json::json!({
             "harness": harness, "account": root.join(seat), "model": null,
             "cwd": root.join("work"), "private": private, "own": private.join("own"),
-            "records": root.join("records"),
+            "records": root.join("records"), "skills": root.join("skills"),
             "scratch": root.join("scratch"), "session_id": "task", "writable": [root.join("work")],
             "added": [], "readable": [], "terminal": null, "desktop": browser, "browser": browser,
         });
@@ -1039,7 +1041,7 @@ fn a_task_takes_the_closed_network_unless_it_drives_a_browser() {
     let missing = format!("{}:{missing}", bin.display());
     for (path, network, key) in [
         (&missing, "closed", "confinement-unavailable"),
-        (&path, "open", "setting-invalid"),
+        (&path, "open", "grant-project-input"),
     ] {
         let refused = ask(path, network, "seat", false);
         assert_eq!(refused["refused"]["key"], key, "{refused}");

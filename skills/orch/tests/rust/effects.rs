@@ -1076,6 +1076,17 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
     let home = home.display().to_string();
     let linked = [("HOME", home.as_str()), ("XDG_CONFIG_HOME", &config)];
     let linked_allowed = [linked[0]];
+    // The user's own Codex home is clean here, and the server gives its
+    // lane another one.
+    let clean = dir.path().join("clean-home");
+    let served = dir.path().join("served-codex");
+    std::fs::create_dir_all(clean.join(".codex")).unwrap();
+    std::fs::create_dir(&served).unwrap();
+    std::os::unix::fs::symlink(&shared, served.join("sessions")).unwrap();
+    let served_home = [
+        ("HOME", clean.to_str().unwrap()),
+        ("CODEX_HOME", served.to_str().unwrap()),
+    ];
     let mut codex = accountless.clone();
     codex["lanes"][0]["harness"] = json!("codex");
     let shut = dir.path().join("shut");
@@ -1096,7 +1107,7 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
         &'a str,
         Option<Value>,
     );
-    let rows: [Row; 13] = [
+    let rows: [Row; 14] = [
         (
             "KEN-1",
             &unrecorded,
@@ -1170,12 +1181,23 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
             Some(json!(["path", Path::new(&home).join(".codex/sessions")])),
         ),
         ("KEN-1", &unserved, &[], "tmux-server-absent", None),
+        (
+            "KEN-1",
+            &codex,
+            &served_home,
+            "linked-seat",
+            Some(json!(["path", served.join("sessions")])),
+        ),
     ];
     for (item, record, extra, key, field) in rows {
         if matches!(key, "launch-unconfined" | "linked-seat") && !cfg!(target_os = "linux") {
             continue;
         }
         runner.write_fleet(record);
+        for (name, value) in extra.iter().filter(|(name, _)| *name == "CODEX_HOME") {
+            let set = tmux(&server.socket, &["set-environment", "-g", name, value]);
+            assert!(set.status.success(), "{}", stderr(&set));
+        }
         let out = relaunch(&runner, dir.path(), item, extra);
         assert_eq!(refused_by(&out), key, "{item}");
         if let Some(field) = field {
@@ -20042,7 +20064,9 @@ impl Confined {
         plant_fleet_token(&runtime, FIXTURE_REPO);
         let bus = std::os::unix::net::UnixListener::bind(runtime.join("bus")).unwrap();
         let display = Server::start_on_socket(runtime.join("wayland-1"), "display");
-        let tools = root.join("tools");
+        // Outside the lane's checkout, as an installed tool stands: a lane
+        // that can write a folder of `PATH` is refused a Copilot start.
+        let tools = dir.path().join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         write_executable(&tools.join("gh"), confined_gh(GH_REPO_VIEW));
         let probe = root.join("probe").join("claude");
@@ -23540,6 +23564,60 @@ fn only_missing_bubblewrap_preserves_legacy_copilot_path_admission() {
     }
 }
 
+/// The controller reads a Copilot program's help outside the wrapper, so a
+/// lane starts on none it can write, wherever the launch finds its name.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_copilot_lane_is_refused_over_a_program_in_its_checkout() {
+    let world = Confined::new();
+    let checkout = world.linked_worktree("ken-6775");
+    let program = checkout.join("tools/copilot");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    write_starting_copilot(&program);
+    let seat = world.dir.path().join("copilot-seat");
+    plant_copilot_hooks(&seat.join("hooks"));
+    let mut request = launch_request("KEN-6746", &checkout);
+    request["harness"] = json!("copilot");
+    request["account"] = json!(seat);
+    let first = tool_path(&[program.parent().unwrap()]);
+    let without = path_without(&world.dir.path().join("no-bwrap"), &["bwrap"]);
+    let without = format!("{}:{without}", program.parent().unwrap().display());
+    let named = format!("copilot={}", program.display());
+    let named = ("AGENT_RUNTIME_HARNESS_BINARIES", named.as_str());
+    let panes = world.server.panes();
+    for (name, env) in [
+        ("first on PATH", vec![("PATH", first.as_str())]),
+        ("no wrapper", vec![("PATH", without.as_str())]),
+        ("named by the setting", vec![named]),
+    ] {
+        let out = world.runner.op_fleet_env(&request, &env);
+        assert_eq!(refused_by(&out), "copilot-capability-unread", "{name}");
+        let path = refusal_field(&reply(&out), "path");
+        assert_eq!(path.as_deref(), program.to_str(), "{name}");
+        assert_eq!(world.server.panes(), panes, "{name}: no window");
+    }
+}
+
+/// A lane in the controller's own checkout reads the skills the controller
+/// runs there and changes neither them nor the folder above.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_lane_in_the_controller_s_checkout_cannot_change_its_skills() {
+    let world = Confined::new();
+    let root = world.runner.state_dir();
+    let skills = root.join(".agents/skills");
+    std::fs::create_dir_all(skills.join("fixture")).unwrap();
+    world.probe_env(
+        "PROBE_RUN",
+        "touch .agents/skills/fixture/planted 2>/dev/null && echo skill=written || echo skill=held\nmv .agents .moved 2>/dev/null && echo folder=moved || echo folder=held\ntouch .agents/beside && echo beside=written",
+    );
+    world.launch(&launch_request("KEN-6747", root));
+    let probe = world.probe("KEN-6747", 1);
+    for line in ["skill=held", "folder=held", "beside=written"] {
+        assert!(probe.lines().any(|read| read == line), "{line}: {probe}");
+    }
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn a_closed_network_launch_refuses_before_opening_a_pane_without_pasta() {
@@ -26428,21 +26506,20 @@ fn a_confined_lane_s_plain_gh_sends_the_token_that_replaced_its_start_token() {
     assert!(probe.lines().any(|line| line == first), "{probe}");
 }
 
-/// A lane in the main checkout can write the reader's folder, so a later
-/// start looks up none of its programs there before the lane's view opens,
-/// the network open or closed. A lane in a linked worktree cannot write
-/// that folder.
+/// A process outside the wrapper can write the reader's folder, so a start
+/// looks up none of its programs there before the lane's view opens, the
+/// network open or closed. A lane in a linked worktree cannot write that
+/// folder.
 #[test]
 #[cfg(target_os = "linux")]
-fn a_program_a_main_checkout_lane_plants_beside_the_gh_reader_starts_no_later_lane() {
+fn a_program_beside_the_gh_reader_starts_no_lane() {
     let world = Confined::new();
     let reader = Confined::install_gh_reader(world.runner.state_dir());
-    let main = world.runner.state_dir().canonicalize().unwrap();
     // No lane's view holds this folder: only a program outside one writes it.
     let ran = world.dir.path().join("ran");
-    world.probe_env(
-        "PROBE_RUN",
-        &format!(
+    let wrote = program("/bin/bash")
+        .arg("-c")
+        .arg(format!(
             r#"
         for name in bwrap pasta env sh cat; do
             native="$(type -P "$name" || echo "/usr/bin/$name")"
@@ -26454,15 +26531,13 @@ PROGRAM
             chmod +x "{reader}/new"
             mv "{reader}/new" "{reader}/$name"
         done
-        echo planted
     "#,
             ran = ran.display(),
             reader = reader.display(),
-        ),
-    );
-    world.launch(&launch_request("KEN-67606", &main));
-    let probe = world.probe("KEN-67606", 1);
-    assert!(probe.lines().any(|line| line == "planted"), "{probe}");
+        ))
+        .output()
+        .unwrap();
+    assert!(wrote.status.success(), "{}", stderr(&wrote));
     let planted = program(reader.join("bwrap").to_str().unwrap())
         .arg("--version")
         .output()
@@ -26645,16 +26720,9 @@ fn the_home_named_in_the_lane_writable_setting_refuses_the_launch() {
         ("HOME".to_owned(), home.display().to_string()),
         ("ORCH_LANE_WRITABLE".to_owned(), home.display().to_string()),
     ]);
-    let report = effect_report(
-        &world
-            .runner
-            .op_fleet(&launch_request("KEN-2134", world.runner.state_dir())),
-    );
-    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
-    assert_eq!(
-        report["intent"]["observation"]["cause"], "lane-writable-home",
-        "{report}"
-    );
+    let request = launch_request("KEN-2134", world.runner.state_dir());
+    let out = world.runner.op_fleet(&request);
+    assert_eq!(refused_by(&out), "lane-writable-home", "{}", stderr(&out));
     assert_eq!(world.server.panes().len(), 1, "no window opened");
 }
 

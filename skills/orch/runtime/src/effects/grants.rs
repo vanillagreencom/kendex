@@ -2465,7 +2465,8 @@ pub(super) fn of(
     let answer = match confinement {
         Answer::Confined if harness == Harness::Copilot && own_copilot.is_none() => {
             let seat = homes.sessions.as_deref().unwrap_or(&root);
-            return Err(project_input(refused("grant-seats-unread", &[]), seat));
+            let fields = [("path", &*seat.display().to_string())];
+            return Err(project_input(refused("grant-seats-unread", &fields)));
         }
         answer @ (Answer::Confined | Answer::Unconfined { .. }) => answer,
     };
@@ -2943,6 +2944,7 @@ pub(super) fn of(
                 .chain(transcript)
                 .map(crate::archive::resolve)
                 .collect::<Vec<_>>();
+            check_wrapper(network.is_some(), &protected)?;
             selected_program = Some(
                 ProgramSearch {
                     home,
@@ -2951,7 +2953,7 @@ pub(super) fn of(
                     accounts: &tool_accounts,
                     protected: &protected,
                 }
-                .select(harness, source, &mut tool_inputs)?,
+                .select(harness, source, &mut Vec::new(), &mut tool_inputs)?,
             );
         }
         readable.extend(tool_inputs);
@@ -3183,6 +3185,19 @@ pub(super) fn of(
             .collect::<Result<Vec<_>>>()?,
         Answer::Unconfined { .. } => read_only,
     };
+    // The controller runs its own checkout's skills, which no linked worktree
+    // holds.
+    let skills = root.join(INSTALLED_SKILLS);
+    if answer == Answer::Confined
+        && resolved(&settings.roots.project).as_ref() == Some(&root)
+        && std::fs::symlink_metadata(&skills).is_ok()
+    {
+        hold_programs(
+            [(skills, None)],
+            (&mut writable, &mut read_only),
+            (&mut missing, &mut kept),
+        )?;
+    }
     let mut codex_project_hooks_skipped = None;
     let git_commondir = if answer == Answer::Confined && checkout.common != checkout.git_dir {
         crate::marker::verify_linked_registration(checkout)?;
@@ -3337,6 +3352,8 @@ pub struct TaskLaunch {
     records: PathBuf,
     /// The folder of `private` the task records its outcome in.
     own: PathBuf,
+    /// The real skills folder of the installation that starts the task.
+    skills: PathBuf,
     /// The task's scratch, which holds its caches: the launch line names
     /// each one and is typed into a terminal that takes 4096 bytes.
     scratch: PathBuf,
@@ -3355,12 +3372,24 @@ pub struct TaskLaunch {
     browser: bool,
 }
 
+impl TaskLaunch {
+    /// Every folder the task can write, known before any wrapper stands.
+    fn writes(&self) -> Vec<PathBuf> {
+        let named = self.added.iter().chain(&self.writable);
+        named
+            .chain([&self.scratch, &self.own, &self.account])
+            .map(|path| crate::archive::resolve(path))
+            .collect()
+    }
+}
+
 enum TaskPlan {
     /// The grants, the harness's home and the names its environment drops.
     Confined(Box<Granted>, PathBuf, BTreeSet<String>),
     /// The grants stand and the harness cannot run under them.
     Unconfined(Cause),
-    /// A confirmed failure of the computer before a protected start.
+    /// The computer cannot protect the start, and nothing the start can write
+    /// took part in that.
     Computer(crate::error::Error),
     /// A folder a person added cannot be granted, or the closed network the
     /// person set cannot hold the task.
@@ -3369,48 +3398,99 @@ enum TaskPlan {
 
 const PROJECT_INPUT: &str = "grant-project-input";
 
-fn project_input(error: crate::error::Error, request: &Path) -> crate::error::Error {
+/// A start refused over its inputs: the path and the repair in one line, with
+/// no setting's value in it.
+fn project_input(error: crate::error::Error) -> crate::error::Error {
     let mut fields = error.fields();
-    if !fields.iter().any(|(name, _)| name == "path") {
-        fields.push(("path".into(), request.display().to_string()));
-    }
-    fields.retain(|(name, _)| name != "value");
-    fields.push(("grant-cause".into(), error.key().into()));
-    if !fields.iter().any(|(name, _)| name == "fix") {
-        let fix = "restore the input or correct its setting";
-        fields.push(("fix".into(), fix.into()));
-    }
-    agent_runtime::Error::Refused {
-        key: PROJECT_INPUT,
-        fields,
-    }
-    .into()
+    let named = |names: &[&str]| {
+        let of = |name: &&str| fields.iter().find(|(field, _)| field == name);
+        names.iter().find_map(of).map(|(_, value)| value.clone())
+    };
+    let path = named(&["path", "program", "entry"]);
+    let fix = named(&["fix"]).unwrap_or_else(|| match named(&["setting", "key"]) {
+        Some(key) => format!(
+            "correct {key} in the Jarvis home's settings, the user settings or the environment"
+        ),
+        None => "restore the input and retry".to_owned(),
+    });
+    fields.retain(|(name, _)| !["value", "path", "fix"].contains(&name.as_str()));
+    fields.splice(0..0, path.map(|path| ("path".to_owned(), path)));
+    fields.push(("grant-cause".to_owned(), error.key().to_owned()));
+    fields.push(("fix".to_owned(), fix));
+    let key = PROJECT_INPUT;
+    agent_runtime::Error::Refused { key, fields }.into()
 }
 
-/// Beyond the system-only wrapper probe, only a host capability or a
-/// controller-owned path can establish why a start lacks protection.
-fn computer_failure(settings: &Settings, task: &TaskLaunch, error: &crate::error::Error) -> bool {
-    let fields: BTreeMap<_, _> = error.fields().into_iter().collect();
-    let field = |name| fields.get(name).map(String::as_str);
-    let within = |root: &Path| field("path").is_some_and(|path| Path::new(path).starts_with(root));
-    match error.key() {
-        "grant-home" => fields.is_empty() || field("harness") == Some("pi"),
-        "harness-path-unread" | "grant-sqlite-launcher" | "grant-claude-projection-path" => true,
-        agent_runtime::launch::HARNESS_BINARY_UNAVAILABLE_IN_VIEW => {
-            field("host-program") == Some("true")
+/// A cause that tells of this computer only where nothing the start can write
+/// took part in it: `error` itself, or its refusal naming that `place`.
+fn of_computer(error: crate::error::Error, place: Option<&Path>) -> Result<crate::error::Error> {
+    let Some(place) = place else {
+        return Ok(error);
+    };
+    let mut fields = error.fields();
+    fields.retain(|(name, _)| !["path", "fix", "setting"].contains(&name.as_str()));
+    fields.insert(0, ("path".to_owned(), place.display().to_string()));
+    let fix = "keep it outside every folder this start can write";
+    fields.push(("fix".to_owned(), fix.to_owned()));
+    let key = error.key();
+    Err(agent_runtime::Error::Refused { key, fields }.into())
+}
+
+/// Each place that decides where `path` leads: every link on the way, those
+/// of its folders included, and the file or folder it ends at.
+fn lookup(path: &Path) -> Vec<PathBuf> {
+    /// The kernel follows no more links than this in one lookup.
+    const LINKS: usize = 40;
+    let words = |path: &Path| {
+        path.components()
+            .map(|part| part.as_os_str().to_owned())
+            .rev()
+            .collect::<Vec<_>>()
+    };
+    let mut rest = words(&std::env::current_dir().unwrap_or_default().join(path));
+    let (mut places, mut at) = (Vec::new(), PathBuf::new());
+    while let Some(part) = rest.pop() {
+        if part == ".." {
+            at.pop();
+        } else if part != "." {
+            at.push(part);
+            if let Ok(target) = at.read_link()
+                && places.len() < LINKS
+            {
+                places.push(at.clone());
+                at.pop();
+                rest.extend(words(&target));
+            }
         }
-        "copilot-capability-unread" => {
-            field("cause").is_some_and(|cause| cause != "program-is-worker-writable")
-        }
-        "grant-write-failed" => {
-            within(&task.private)
-                || within(&task.scratch)
-                || shared_runtime_cache(settings.home.as_deref().map(Path::new))
-                    .as_deref()
-                    .is_some_and(within)
-        }
-        _ => false,
     }
+    places.push(at);
+    places
+}
+
+/// The first place in the lookup of `path` that stands in one of `roots`,
+/// each a resolved folder.
+fn writable_place(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let inside = |place: &PathBuf| roots.iter().any(|root| place.starts_with(root));
+    lookup(path).into_iter().find(inside)
+}
+
+/// The wrapper's own programs run outside it, so one that a start can write
+/// refuses before it runs.
+pub(super) fn check_wrapper(closed: bool, writes: &[PathBuf]) -> Result<()> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for name in std::iter::once(confine::WRAPPER).chain(closed.then_some(confine::NETWORK)) {
+        let programs = std::env::split_paths(&path).map(|dir| dir.join(name));
+        for program in programs.filter(|path| crate::ready::executable(path).is_none()) {
+            if let Some(place) = writable_place(&program, writes) {
+                of_computer(refused("confinement-unavailable", &[]), Some(&place))?;
+            }
+            // A closed network passes a relative entry over.
+            if program.is_absolute() {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The folders no task may reach by naming one.
@@ -3424,7 +3504,9 @@ struct TaskReserved<'a> {
 
 impl TaskReserved<'_> {
     fn hidden(&self, path: &Path) -> Result<()> {
-        let refuse = |key| Err(refused(key, &[("path", &path.display().to_string())]));
+        let fix = "name a narrower folder in the launch or in ORCH_LANE_READABLE";
+        let entry = path.display().to_string();
+        let refuse = |key| Err(refused(key, &[("path", &entry), ("fix", fix)]));
         let real = crate::archive::resolve(path);
         if self.stores.iter().any(|store| paths_overlap(store, &real)) {
             return refuse("grant-controller-sign-in-overlap");
@@ -3444,10 +3526,10 @@ impl TaskReserved<'_> {
         let real = writable_folder(&entry, Some(self.home), &self.seats)?;
         self.hidden(&real)?;
         if let Some(seat) = self.seats.iter().find(|seat| seat.starts_with(&real)) {
-            return Err(refused(
-                "lane-writable-seat",
-                &[("entry", &entry), ("seat", &seat.display().to_string())],
-            ));
+            let seat = seat.display().to_string();
+            let fix = "name a narrower folder in the launch";
+            let fields = [("entry", entry.as_str()), ("seat", &seat), ("fix", fix)];
+            return Err(refused("lane-writable-seat", &fields));
         }
         Ok(real)
     }
@@ -3459,40 +3541,25 @@ impl TaskReserved<'_> {
 /// `refused`, and so does a closed network that cannot be made for the task.
 pub fn task_launch(settings: &Settings, task: &TaskLaunch) -> Value {
     let file = task.private.join(GRANTS_FILE);
-    let request = task.private.join("request.json");
     let closed = if task.browser {
         Ok(None)
     } else {
         settings.lane_network.get().map_err(Into::into)
     };
-    let plan = match closed {
-        Ok(None) => task_grants(settings, task, None),
+    let plan = closed.and_then(|closed| {
+        let network = closed.map(LaneNetwork::grant).transpose()?;
         // Outside the wrapper the task would have the computer's network.
-        Ok(Some(closed)) => closed
-            .grant()
-            .and_then(|network| {
-                task_grants(settings, task, Some(network))
-                    .map_err(|error| project_input(error, &request))
-            })
-            .and_then(|plan| match plan {
-                TaskPlan::Unconfined(cause) => Err(closed.unconfined(
-                    task.harness.name(),
-                    json!(cause).as_str().unwrap_or_default(),
-                )),
-                TaskPlan::Computer(error) => Err(error),
-                plan @ (TaskPlan::Confined(..) | TaskPlan::Refused(_)) => Ok(plan),
-            })
-            .or_else(|error| Ok(TaskPlan::Refused(error))),
-        Err(error) => Ok(TaskPlan::Refused(error)),
-    };
-    let plan = match plan {
-        Err(error) if !computer_failure(settings, task, &error) => {
-            Ok(TaskPlan::Refused(project_input(error, &request)))
-        }
-        plan => plan,
-    };
-    match plan {
-        Ok(TaskPlan::Confined(granted, session_home, hidden)) => {
+        Ok(match (closed, task_grants(settings, task, network)?) {
+            (Some(closed), TaskPlan::Unconfined(cause)) => TaskPlan::Refused(closed.unconfined(
+                task.harness.name(),
+                json!(cause).as_str().unwrap_or_default(),
+            )),
+            (Some(_), TaskPlan::Computer(error)) => TaskPlan::Refused(error),
+            (_, plan) => plan,
+        })
+    });
+    match plan.unwrap_or_else(|error| TaskPlan::Refused(project_input(error))) {
+        TaskPlan::Confined(granted, session_home, hidden) => {
             let program = granted.selected_program.as_ref().map(|s| &s.program);
             json!({
                 "confinement": granted.answer,
@@ -3503,7 +3570,7 @@ pub fn task_launch(settings: &Settings, task: &TaskLaunch) -> Value {
                 "grants": granted.grants,
             })
         }
-        Ok(TaskPlan::Unconfined(cause)) => {
+        TaskPlan::Unconfined(cause) => {
             let mut confinement = json!(Answer::Unconfined { cause });
             confinement["detail"] = Value::Null;
             json!({
@@ -3511,13 +3578,13 @@ pub fn task_launch(settings: &Settings, task: &TaskLaunch) -> Value {
                 "grants": { "unconfined": cause, "file": file },
             })
         }
-        Ok(TaskPlan::Refused(error)) => json!({
+        TaskPlan::Refused(error) => json!({
             "refused": {
                 "key": error.key(),
                 "detail": crate::protocol::diagnostic_line(&error),
             },
         }),
-        Ok(TaskPlan::Computer(error)) | Err(error) => json!({
+        TaskPlan::Computer(error) => json!({
             "confinement": {
                 "state": "unconfined",
                 "cause": error.key(),
@@ -3580,11 +3647,11 @@ fn task_grants(
             )));
         }
     }
+    check_wrapper(network.is_some(), &task.writes())?;
     let path = std::env::var_os("PATH");
     match confine::probe(Host::this(), path.as_deref(), network.as_ref()) {
         Ok(Answer::Confined) => task_plan(settings, task, &reserved, configured, added, network),
         Ok(Answer::Unconfined { cause }) => Ok(TaskPlan::Unconfined(cause)),
-        Err(error) if network.is_some() => Ok(TaskPlan::Refused(error.into())),
         Err(error) => Ok(TaskPlan::Computer(error.into())),
     }
 }
@@ -3605,15 +3672,18 @@ fn task_plan(
     let harness = task.harness;
     let model = task.model.as_deref();
     let account = crate::archive::resolve(&task.account);
-    let named = agent_runtime::effects::prepare::opener_home(
+    let Some(named) = agent_runtime::effects::prepare::opener_home(
         harness,
         &task.account,
         model,
         &task.cwd,
         true,
     )?
-    // A Pi model that bills another harness's seat names no home.
-    .ok_or_else(|| refused("grant-home", &[("harness", harness.name())]))?;
+    else {
+        // A Pi model that bills another harness's seat names no home.
+        let error = refused("grant-home", &[("harness", harness.name())]);
+        return Ok(TaskPlan::Computer(error));
+    };
     let seat = crate::archive::resolve(&named);
     let mut writable = added;
     for path in task.writable.iter().chain([&task.scratch]) {
@@ -3624,10 +3694,17 @@ fn task_plan(
         reserved.hidden(path)?;
     }
 
+    let writes = task.writes();
     let ToolView {
         mut readable,
         selected,
-    } = tool_view(settings, harness, Some(&account), &writable, Some(reserved))?;
+        writable: input,
+    } = tool_view(settings, harness, Some(&account), &writes, Some(reserved))?;
+    let tells = |error| Ok(TaskPlan::Computer(of_computer(error, input.as_deref())?));
+    let selected = match selected {
+        Ok(selected) => selected,
+        Err(error) => return tells(error),
+    };
     let shared_cache = shared_runtime_cache(Some(reserved.home));
     home_reads(Some(reserved.home), shared_cache.as_deref(), &mut readable)?;
     // The user's Git identity and defaults, file by file: Git's own store of
@@ -3700,15 +3777,7 @@ fn task_plan(
             if let Err(error) =
                 Operation::check_claude_project_version(&selected.program, &selected.version)
             {
-                // Its version tells of this computer only where no task can
-                // write the program.
-                let Some(program) = &selected.task_writable else {
-                    return Ok(TaskPlan::Computer(error.into()));
-                };
-                let path = program.display().to_string();
-                let fix = "use a Claude program outside the folders a task can write";
-                let fields = [("path", path.as_str()), ("fix", fix)];
-                return Err(refused("claude-project-version", &fields));
+                return tells(error.into());
             }
             let key = claude_owned_key(&task.cwd);
             let project = ClaudeProject {
@@ -3727,8 +3796,12 @@ fn task_plan(
             claude_key = Some(key);
         }
         Harness::Copilot => {
-            let launch = Operation::copilot_launch(Some(&selected.program))?;
+            let launch = match Operation::copilot_launch(Some(&selected.program)) {
+                Ok(launch) => launch,
+                Err(error) => return tells(error.into()),
+            };
             if let Answer::Unconfined { cause } = launch.confinement() {
+                of_computer(refused(COPILOT_UNREAD, &[]), input.as_deref())?;
                 return Ok(TaskPlan::Unconfined(cause));
             }
             let id = copilot_session_id(&task.session_id)?;
@@ -3799,7 +3872,7 @@ fn task_plan(
     if !views.directories.is_empty() {
         read_only.push(view_root.clone());
     }
-    let read_only = read_only
+    let mut read_only = read_only
         .into_iter()
         .map(read_only_bind)
         .collect::<Result<Vec<_>>>()?;
@@ -3854,6 +3927,22 @@ fn task_plan(
         views.bind(cover, broker, false);
     }
     kept.extend(views.shared_dirs);
+    // What starts the next task: the installation that starts this one, and
+    // the settings its home reads, which name programs.
+    let project = &settings.roots.project;
+    let private = settings.private_env_name(project)?;
+    let home = [
+        (Path::new(INSTALLED_SKILLS), AbsentForm::Folder),
+        (Path::new("kendex.settings.toml"), AbsentForm::File("")),
+        (Path::new(".kendex"), AbsentForm::Folder),
+        (private.relative(), AbsentForm::File("")),
+    ]
+    .map(|(name, form)| (project.join(name), Some(form)));
+    hold_programs(
+        std::iter::once((task.skills.clone(), None)).chain(home),
+        (&mut writable, &mut read_only),
+        (&mut missing, &mut kept),
+    )?;
     let granted = Granted {
         grants: Grants {
             readable,
@@ -3906,9 +3995,72 @@ fn task_plan(
     };
     granted.write()?;
     // The wrapper's own reading of the grants, which the launch command
-    // refuses by: a task it would refuse runs unprotected with that cause.
+    // refuses by.
     confine::confinement(Host::this(), harness, &granted.grants)?;
     Ok(TaskPlan::Confined(Box::new(granted), named, hidden))
+}
+
+/// Where a checkout keeps its installed skills.
+const INSTALLED_SKILLS: &str = ".agents/skills";
+
+/// Keep what a later start runs from read-only below the folders a start can
+/// write. Each folder on the way down gets a mount of its own, which the
+/// kernel does not move. A link there, and one inside that leads into such a
+/// folder, refuses: the start could change what it leads to. An absent entry
+/// takes the form `held` gives it, and refuses without one.
+fn hold_programs(
+    held: impl IntoIterator<Item = (PathBuf, Option<AbsentForm>)>,
+    (writable, read_only): (&mut Vec<PathBuf>, &mut Vec<PathBuf>),
+    (missing, kept): (&mut Vec<(PathBuf, &'static str)>, &mut Vec<PathBuf>),
+) -> Result<()> {
+    let refuse = |place: &Path| {
+        let place = place.display().to_string();
+        let fix = "run the change in the home's own session";
+        refused("grant-program-unheld", &[("path", &place), ("fix", fix)])
+    };
+    let roots = writable.clone();
+    let within = |place: &Path| roots.iter().any(|root| place.starts_with(root));
+    for (path, form) in held {
+        let mut places = lookup(&path);
+        let real = places.pop().expect("a lookup ends at a place");
+        let inside = roots.iter().find(|root| root.starts_with(&real));
+        if let Some(place) = places.iter().find(|link| within(link)).or(inside) {
+            return Err(refuse(place));
+        }
+        let stands = launch_input(&real)?.is_some();
+        let out = |place: &PathBuf| within(place) && !place.starts_with(&real);
+        let mut rest = vec![real.clone()];
+        while let Some(entry) = rest.pop() {
+            if entry.is_symlink() {
+                if lookup(&entry).iter().any(out) {
+                    return Err(refuse(&entry));
+                }
+            } else if launch_input(&entry)?.is_some_and(|meta| meta.is_dir()) {
+                rest.extend(crate::archive::read_dir(&entry)?);
+            }
+        }
+        let holding = roots.iter().filter(|root| real.starts_with(root));
+        let Some(outer) = holding.min_by_key(|root| root.components().count()) else {
+            continue;
+        };
+        match form {
+            _ if stands => {}
+            Some(AbsentForm::File(empty)) => {
+                kept.extend(real.parent().map(Path::to_path_buf));
+                missing.push((real.clone(), empty));
+            }
+            Some(AbsentForm::Folder) => kept.push(real.clone()),
+            None => return Err(refuse(&real)),
+        }
+        let above = real.ancestors().skip(1);
+        for folder in above.take_while(|folder| folder != outer) {
+            if !writable.iter().any(|path| path == folder) {
+                writable.push(folder.to_path_buf());
+            }
+        }
+        read_only.push(real);
+    }
+    Ok(())
 }
 
 /// The private settings files a task could read in `folders`, or in the
@@ -4566,7 +4718,8 @@ fn lane_writable(
 /// seat.
 fn writable_folder(entry: &str, home: Option<&Path>, seats: &[PathBuf]) -> Result<PathBuf> {
     let home = home.map(|h| resolved(h).unwrap_or_else(|| h.to_path_buf()));
-    let refuse = |key: &'static str| refused(key, &[("entry", entry)]);
+    let fix = "name another folder in the launch or in ORCH_LANE_WRITABLE";
+    let refuse = |key: &'static str| refused(key, &[("entry", entry), ("fix", fix)]);
     let path = match (entry.strip_prefix("~/"), &home) {
         (Some(rest), Some(home)) => home.join(rest),
         (None, _) if Path::new(entry).is_absolute() => PathBuf::from(entry),
@@ -4577,10 +4730,9 @@ fn writable_folder(entry: &str, home: Option<&Path>, seats: &[PathBuf]) -> Resul
         return Err(refuse("lane-writable-home"));
     }
     if let Some(seat) = seats.iter().find(|seat| path.starts_with(seat)) {
-        return Err(refused(
-            "lane-writable-seat",
-            &[("entry", entry), ("seat", &seat.display().to_string())],
-        ));
+        let seat = seat.display().to_string();
+        let fields = [("entry", entry), ("seat", &seat), ("fix", fix)];
+        return Err(refused("lane-writable-seat", &fields));
     }
     Ok(path)
 }
@@ -4592,6 +4744,7 @@ fn readable_paths(
 ) -> Result<Vec<PathBuf>> {
     let home = home.map(crate::archive::resolve);
     let mut paths = Vec::new();
+    let key = ("key", crate::settings::LANE_READABLE_KEY);
     for entry in setting
         .unwrap_or("")
         .split(':')
@@ -4600,7 +4753,7 @@ fn readable_paths(
         let path = match (entry.strip_prefix("~/"), &home) {
             (Some(relative), Some(home)) => home.join(relative),
             (None, _) if Path::new(entry).is_absolute() => PathBuf::from(entry),
-            _ => return Err(refused("lane-readable-relative", &[("entry", entry)])),
+            _ => return Err(refused("lane-readable-relative", &[("entry", entry), key])),
         };
         let real = path.canonicalize().map_err(|error| {
             agent_runtime::Error::io("resolve ORCH_LANE_READABLE input", &path, error)
@@ -4608,7 +4761,7 @@ fn readable_paths(
         if home.as_ref().is_some_and(|home| home.starts_with(&real)) {
             return Err(refused(
                 "lane-readable-home",
-                &[("path", &path.display().to_string())],
+                &[("path", &path.display().to_string()), key],
             ));
         }
         if let Some(seat) = seats.iter().find(|seat| paths_overlap(seat, &real)) {
@@ -4617,6 +4770,7 @@ fn readable_paths(
                 &[
                     ("path", &path.display().to_string()),
                     ("seat", &seat.display().to_string()),
+                    key,
                 ],
             ));
         }
@@ -4689,12 +4843,11 @@ fn system_program(path: &Path) -> bool {
         .any(|root| path.starts_with(root))
 }
 
+#[derive(Default)]
 pub(super) struct SelectedProgram {
     pub program: PathBuf,
     pub version: String,
     pub skipped: Vec<PathBuf>,
-    /// The first program tried, this one included, that a worker can replace.
-    task_writable: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -4715,18 +4868,13 @@ struct ProgramSearch<'a> {
 }
 
 impl ProgramSearch<'_> {
-    /// Whether a worker can write `entry` or the program it leads to.
-    fn replaceable(&self, entry: &Path) -> bool {
-        !entry.is_absolute()
-            || self.protected.iter().any(|root| {
-                entry.starts_with(root) || crate::archive::resolve(entry).starts_with(root)
-            })
-    }
-
+    /// The program that starts, with each one tried in `tried`, the one a
+    /// manager names for its link included.
     fn select(
         &self,
         harness: Harness,
         source: ProgramSource<'_>,
+        tried: &mut Vec<PathBuf>,
         readable: &mut Vec<PathBuf>,
     ) -> Result<SelectedProgram> {
         let candidates = match source {
@@ -4745,18 +4893,13 @@ impl ProgramSearch<'_> {
         let mut details = Vec::new();
         for entry in candidates {
             let count = readable.len();
-            match self.version(harness, &entry, source, readable) {
+            tried.push(entry.clone());
+            match self.version(harness, &entry, source, tried, readable) {
                 Ok((program, version)) => {
-                    let task_writable = skipped
-                        .iter()
-                        .chain([&entry, &program])
-                        .find(|path| self.replaceable(path))
-                        .cloned();
                     return Ok(SelectedProgram {
                         program,
                         version,
                         skipped,
-                        task_writable,
                     });
                 }
                 Err(detail) => {
@@ -4776,12 +4919,10 @@ impl ProgramSearch<'_> {
             .first()
             .and_then(|path| path.to_str())
             .unwrap_or(binary);
-        let host_program = !skipped.iter().any(|entry| self.replaceable(entry));
         Err(refused(
             agent_runtime::launch::HARNESS_BINARY_UNAVAILABLE_IN_VIEW,
             &[
                 ("program", program),
-                ("host-program", if host_program { "true" } else { "false" }),
                 ("detail", &detail),
                 ("setting", agent_runtime::settings::HARNESS_BINARIES_KEY),
                 ("value", &format!("{binary}=/absolute/path/to/{binary}")),
@@ -4794,6 +4935,7 @@ impl ProgramSearch<'_> {
         harness: Harness,
         entry: &Path,
         source: ProgramSource<'_>,
+        tried: &mut Vec<PathBuf>,
         readable: &mut Vec<PathBuf>,
     ) -> std::result::Result<(PathBuf, String), String> {
         if !entry.is_absolute() {
@@ -4823,9 +4965,17 @@ impl ProgramSearch<'_> {
             if !trusted(&real) || !trusted(&crate::archive::resolve(self.home)) {
                 return Err("mise executable overlaps a worker write path".to_owned());
             }
-            let program = Operation::resolve_mise_program(&real, self.home, harness)?
-                .canonicalize()
-                .map_err(|error| error.to_string())?;
+            // Its data and settings folders decide which program it names.
+            for (own, base, default) in [
+                ("MISE_DATA_DIR", "XDG_DATA_HOME", ".local/share"),
+                ("MISE_CONFIG_DIR", CONFIG_HOME_VAR, ".config"),
+            ] {
+                let base = || env_dir(base).unwrap_or_else(|| self.home.join(default));
+                tried.push(env_dir(own).unwrap_or_else(|| base().join("mise")));
+            }
+            let named = Operation::resolve_mise_program(&real, self.home, harness)?;
+            tried.push(named.clone());
+            let program = named.canonicalize().map_err(|error| error.to_string())?;
             if !trusted(&program)
                 || !tool_path(self.home, self.runtime, self.accounts, &program)
                 || crate::ready::executable(&program).is_some()
@@ -4929,17 +5079,34 @@ fn launch_tools(
     Ok(())
 }
 
+const COPILOT_UNREAD: &str = "copilot-capability-unread";
+
 /// Linux Copilot needs the capability reading before the launch intent.
 /// Use the same tool projection, then read help only on the selected file.
+/// The refusal beside the program stands where something the lane can write
+/// took part: a reading without the needed options then refuses by it.
 pub(crate) fn copilot_program(
     settings: &Settings,
     request: &crate::ops::LaunchLane,
-) -> Result<PathBuf> {
-    let mut writes = checkout_writes(request);
-    writes.push(crate::archive::resolve(&settings.roots.project));
+) -> Result<(PathBuf, Option<crate::error::Error>)> {
+    super::relaunch::check_launch(settings, request)?;
     let account = request.account.as_deref().map(Path::new);
+    let writes = worker_writes(settings, request)?;
     let view = tool_view(settings, Harness::Copilot, account, &writes, None)?;
-    Ok(view.selected.program)
+    let unconfined = of_computer(refused(COPILOT_UNREAD, &[]), view.writable.as_deref()).err();
+    Ok((view.selected?.program, unconfined))
+}
+
+/// What some lane of `request`'s launch writes, the controller's own checkout
+/// included.
+pub(super) fn worker_writes(
+    settings: &Settings,
+    request: &crate::ops::LaunchLane,
+) -> Result<Vec<PathBuf>> {
+    let mut writes = writable_beside_checkout(settings, true)?;
+    writes.extend(checkout_writes(request));
+    writes.push(crate::archive::resolve(&settings.roots.project));
+    Ok(writes)
 }
 
 /// The checkout a launch's lane writes, and that checkout's shared Git store.
@@ -4956,7 +5123,10 @@ fn checkout_writes(request: &crate::ops::LaunchLane) -> Vec<PathBuf> {
 /// programs need and the harness program that starts among them.
 struct ToolView {
     readable: Vec<PathBuf>,
-    selected: SelectedProgram,
+    selected: Result<SelectedProgram>,
+    /// The first thing the start can write that took part in which program
+    /// starts and how it answers.
+    writable: Option<PathBuf>,
 }
 
 /// The tools of a `harness` worker on `account` that can write the folders
@@ -5023,28 +5193,56 @@ fn tool_view(
         &mut readable,
     );
     launch_tools(settings, None, &mut readable)?;
-    let source = configured
-        .as_deref()
-        .map_or(ProgramSource::Path, ProgramSource::Configured);
-    let selected = ProgramSearch {
-        home,
-        path: &path,
-        runtime: runtime.as_deref(),
-        accounts: &accounts,
-        protected: &protected,
+    let mut tried = Vec::new();
+    // A worker's configured Copilot, and one on a computer without the
+    // wrapper, is read by its help alone.
+    let wrapper = crate::ready::on_path(confine::WRAPPER).is_some();
+    let selected = if task.is_some() || (configured.is_none() && wrapper) {
+        let source = configured
+            .as_deref()
+            .map_or(ProgramSource::Path, ProgramSource::Configured);
+        ProgramSearch {
+            home,
+            path: &path,
+            runtime: runtime.as_deref(),
+            accounts: &accounts,
+            protected: &protected,
+        }
+        .select(harness, source, &mut tried, &mut readable)
+    } else {
+        let binary = harness.binary();
+        let absent = [("program", binary), ("cause", "executable-missing")];
+        let program = configured.or_else(|| crate::ready::on_path(binary));
+        tried.extend(program.clone());
+        let found = program.ok_or_else(|| refused(COPILOT_UNREAD, &absent));
+        found.map(|program| SelectedProgram {
+            program,
+            ..SelectedProgram::default()
+        })
+    };
+    let writes = task.map_or(protected.as_slice(), |_| writes);
+    let in_writes = |path: &PathBuf| writable_place(path, writes);
+    let folders: Vec<_> = std::env::split_paths(&path).collect();
+    let stands = |dir: &&PathBuf| !matches!(launch_input(dir), Ok(None));
+    let over = |place: &PathBuf| protected.iter().any(|root| paths_overlap(root, place));
+    let ran = tried
+        .iter()
+        .find_map(|path| lookup(path).into_iter().find(over))
+        .or_else(|| folders.iter().filter(stands).find_map(in_writes));
+    // The controller runs Copilot's help outside the wrapper.
+    if harness == Harness::Copilot {
+        of_computer(refused(COPILOT_UNREAD, &[]), ran.as_deref())?;
     }
-    .select(harness, source, &mut readable)?;
-    let real = crate::archive::resolve(&selected.program);
-    if harness == Harness::Copilot && protected.iter().any(|root| real.starts_with(root)) {
-        return Err(refused(
-            "copilot-capability-unread",
-            &[
-                ("program", &selected.program.display().to_string()),
-                ("cause", "program-is-worker-writable"),
-            ],
-        ));
-    }
-    Ok(ToolView { readable, selected })
+    // A folder of `PATH` that no longer stands can have held what started. The
+    // controller's helpers stand in its checkout and take no part.
+    let helpers = [&settings.agent_runtime, &settings.lane_mail_cli];
+    let inputs = readable.iter().filter(|path| !helpers.contains(path));
+    let writable = ran.or_else(|| folders.iter().chain(inputs).find_map(in_writes));
+    Ok(ToolView {
+        readable,
+        selected,
+        writable,
+    })
 }
 
 fn controller_sign_ins(app_cache: Option<&Path>) -> Vec<PathBuf> {
@@ -6843,64 +7041,16 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as con
     }
 
     #[test]
-    fn project_input_refusals_keep_the_file_and_repair() {
-        let error = refused("fixture-unreadable", &[("path", "/fixture/settings")]);
-        let error = project_input(error, Path::new("/fixture/request.json"));
+    fn a_refused_setting_is_named_without_its_value() {
+        let fields = [("key", "FIXTURE_KEY"), ("value", "fixture-value")];
+        let error = project_input(refused("setting-invalid", &fields));
         assert_eq!(error.key(), PROJECT_INPUT);
-        assert_eq!(
-            error.fields(),
-            [
-                ("path".to_owned(), "/fixture/settings".to_owned()),
-                ("grant-cause".to_owned(), "fixture-unreadable".to_owned()),
-                (
-                    "fix".to_owned(),
-                    "restore the input or correct its setting".to_owned()
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_write_error_uses_the_ownership_of_its_path() {
-        use crate::settings::{Flags, load};
-        use agent_runtime::settings::Roots;
-
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let settings = load(
-            &Roots {
-                project: root.to_owned(),
-                common: root.to_owned(),
-            },
-            &[("HOME".into(), root.as_os_str().to_owned())],
-            &Flags {
-                state_dir: Some(root.join("state")),
-                private_env: false,
-            },
-        )
-        .unwrap();
-        let task = serde_json::from_value(json!({
-            "harness": "codex", "account": root.join("account"), "cwd": root.join("project"),
-            "private": root.join("private"), "records": root.join("records"),
-            "own": root.join("private/own"), "scratch": root.join("scratch"),
-            "session_id": "fixture", "writable": [root.join("project")],
-            "added": [], "readable": [], "desktop": false, "browser": false
-        }))
-        .unwrap();
-        for (path, computer) in [
-            (root.join("private/view"), true),
-            (root.join("project/input"), false),
-        ] {
-            let error = refused(
-                "grant-write-failed",
-                &[("path", &path.display().to_string())],
-            );
-            assert_eq!(
-                computer_failure(&settings, &task, &error),
-                computer,
-                "{path:?}"
-            );
-        }
+        let fields: BTreeMap<_, _> = error.fields().into_iter().collect();
+        assert_eq!(fields["key"], "FIXTURE_KEY");
+        assert_eq!(fields["grant-cause"], "setting-invalid");
+        assert!(fields["fix"].contains("FIXTURE_KEY"));
+        assert!(!fields.contains_key("path"));
+        assert!(!fields.values().any(|text| text.contains("fixture-value")));
     }
 
     /// One private file gets one verdict on either lane route: the static SSH

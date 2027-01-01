@@ -532,12 +532,13 @@ class Task(Session):
         # A task whose launch names no folder only reads the home it starts in.
         work = [record["cwd"]]
         request = self.private / "request.json"
+        writable = [str(result.parent), *(work if args.cwd else [])]
         request.write_text(json.dumps({
             "harness": chosen["harness"], "account": record["account"], "model": chosen["model"] or None,
             "cwd": record["cwd"], "private": str(self.private), "own": str(self.own),
             "records": str(self.path.parents[2]),
             "scratch": record["scratch"], "session_id": record["id"],
-            "writable": [str(result.parent), *(work if args.cwd else [])], "added": added,
+            "writable": writable, "added": added, "skills": str(SKILLS),
             # The brief names this package's own command, and its record.
             "readable": [*work, record["task_file"], *record["inputs"], str(SKILLS), str(self.path)],
             "terminal": terminal["server"] if terminal["host"] == "tmux" else None,
@@ -549,10 +550,12 @@ class Task(Session):
             detail = answer.stderr.strip()
             packet = json.loads(answer.stdout.splitlines()[-1])
             if isinstance(packet, dict) and isinstance(refused := packet.get("refusal"), dict):
-                fields = dict(refused.get("fields", []))
-                raise Refusal("grant-project-input", f"path={fields.get('path', request)} "
-                              f"grant-cause={refused.get('key', 'grants-unread')} "
-                              "fix=restore the launch input and retry")
+                # Orch's own fields and repair, without a setting's value.
+                fields = {name: value for name, value in refused.get("fields", []) if name != "value"}
+                fix = fields.pop("fix", "correct " + fields.get("key", "the input") + " and launch the task again")
+                raise Refusal("grant-project-input", " ".join(
+                    name + "=" + str(value) for name, value in
+                    {**fields, "grant-cause": refused.get("key", "grants-unread"), "fix": fix}.items()))
             view = packet["result"]
             if "refused" in view:
                 # A person named that folder, or closed the network.
@@ -564,10 +567,19 @@ class Task(Session):
             if b"setup-building" in (getattr(unread, "stderr", None) or b""):
                 # The build outlives this call, and the next launch finds it.
                 raise Refusal("orch-building", "fix=launch the task again once orch is built") from unread
-            program_missing = isinstance(unread, FileNotFoundError) and unread.filename == str(ORCH_RUNTIME)
-            if not (program_missing or detail.rsplit("\n", 1)[-1].startswith("orch-runtime: setup-required ")):
-                raise Refusal("grant-project-input", f"path={request} grant-cause=grants-unread "
-                              "fix=restore the orch launch helper and retry") from unread
+            if not any(line.startswith("orch-runtime: setup-required ") for line in detail.splitlines()):
+                cause = ("no answer in %d seconds" % unread.timeout if isinstance(unread, subprocess.TimeoutExpired)
+                         else detail.rsplit("\n", 1)[-1] or str(unread) or type(unread).__name__)
+                raise Refusal("grant-project-input", f"grant-cause=grants-unread cause={cause} "
+                              "fix=repair what the cause names and launch the task again") from unread
+            # An unbuilt orch tells of this computer only where no task can
+            # write the packages it builds from.
+            packages = [SKILLS, *(entry.resolve() for entry in SKILLS.iterdir())]
+            for folder in map(Path, (*writable, *added, record["scratch"], self.own, record["account"])):
+                folder = folder.resolve()
+                if any(folder in (place, *place.parents) or place in folder.parents for place in packages):
+                    raise Refusal("grant-project-input", f"path={SKILLS} grant-cause=grants-unread "
+                                  "fix=run orch's setup in the home's own session") from unread
             detail = detail or type(unread).__name__
             if not args.browser:
                 # Orch alone makes the closed network, so only its answer

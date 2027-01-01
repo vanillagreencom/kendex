@@ -4493,7 +4493,8 @@ fn relaunch_lane(
     let (close_id, preflight) = match close {
         Retire::Send(close) => {
             let preflight = ops::preflight_local_copilot(path, &launch.request, &settings)?;
-            let server = effects::relaunch::launch_server(&settings, path, item, locking)?;
+            let server =
+                effects::relaunch::launch_server(&settings, path, item, &launch.request, locking)?;
             let mut close_settings = settings.clone();
             close_settings.reach = Some(agent_runtime::effects::Reach {
                 socket: Some(server.socket.clone()),

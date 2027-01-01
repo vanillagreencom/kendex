@@ -1779,7 +1779,8 @@ sys.exit(task.main())
         runtime.rename(real)
         windows = self.task_windows()
         for name, answer in (
-            ("refusal", "echo '{\"refusal\":{\"key\":\"settings-unread\"}}'; echo fixture-cause >&2; exit 1"),
+            ("refusal", "echo '{\"refusal\":{\"key\":\"settings-unread\",\"fields\":[[\"path\",\"/fixture-cause\"],"
+                        "[\"value\",\"fixture-value\"]]}}'; exit 1"),
             ("no answer", "echo fixture-cause >&2; exit 69"),
             ("other shape", "echo '{\"result\":null}'; echo fixture-cause >&2"),
             ("unknown confinement", "echo '{\"result\":{\"confinement\":{\"state\":\"unknown\"}}}'"),
@@ -1792,8 +1793,13 @@ sys.exit(task.main())
                 reply = self.launch("codex", suffix=name.replace(" ", "-"), success=False)
                 [line] = reply.stderr.splitlines()
                 self.assertIn("refused=grant-project-input", line)
-                self.assertIn("request.json", line)
-                self.assertIn("fix=", line)
+                self.assertIn("cause=", line)
+                if "fixture-cause" in answer:
+                    self.assertIn("fixture-cause", line)
+                # The launch deletes its own request, and a setting's value is private.
+                self.assertNotIn("request.json", line)
+                self.assertNotIn("fixture-value", line)
+                self.assertRegex(line, r"fix=\S")
                 self.assertEqual(self.task_windows(), windows)
 
     @unittest.skipUnless(sys.platform == "linux", "only Linux has the wrapper")
@@ -1801,7 +1807,8 @@ sys.exit(task.main())
         runtime = self.skills / "orch/scripts/orch-runtime"
         real = runtime.with_name("orch-runtime-real")
         runtime.rename(real)
-        runtime.write_text("#!/bin/sh\n[ \"$1\" != task-launch ] || { echo 'orch-runtime: setup-required fixture-cause' >&2; exit 69; }\nexec "
+        runtime.write_text("#!/bin/sh\n[ \"$1\" != task-launch ] || { echo 'orch-runtime: setup-required fixture-cause' >&2; "
+                           "echo 'orch-runtime-fetch: fetch-unavailable fixture-fetch' >&2; exit 69; }\nexec "
                            + shlex.quote(str(real)) + ' "$@"\n')
         runtime.chmod(0o755)
         settings = self.home / "kendex.settings.toml"
@@ -1825,6 +1832,13 @@ sys.exit(task.main())
                 else:
                     self.assertEqual((answer["state"], answer["confinement"]["state"], answer["confinement"]["cause"]),
                                      ("running", "unconfined", "grants-unread"))
+        # A start that can write the packages orch is built from tells nothing of this computer.
+        windows = self.task_windows()
+        refused = self.launch("codex", suffix="held", options=("--browser", "--write", self.skills / "mailbox"), success=False)
+        [line] = refused.stderr.splitlines()
+        self.assertIn("refused=grant-project-input", line)
+        self.assertIn("path=" + str(self.skills) + " ", line)
+        self.assertEqual(self.task_windows(), windows)
 
     @unittest.skipUnless(sys.platform == "linux", "only Linux has the wrapper")
     def test_a_task_never_starts_unprotected_while_orch_is_being_built(self):
@@ -2036,6 +2050,12 @@ class ProtectedTaskContract(TaskContract):
         self.assertEqual(record["confinement"], {"state": "confined"})
         self.assertEqual(seen["text"], {str(note): "Example tool input.\n"})
         self.call("complete", "--id", record["id"], "--outcome", "succeeded")
+        windows, server = self.task_windows(), Path(self.terminal["server"]).parent
+        self.env["ORCH_LANE_READABLE"] = str(server)
+        [line] = self.protected("codex", success=False).stderr.splitlines()
+        self.assertIn("grant-cause=grant-terminal-server", line)
+        self.assertIn("path=" + str(server) + " ", line)
+        self.assertEqual(self.task_windows(), windows)
 
     def test_a_protected_task_mounts_an_empty_owner_settings_view(self):
         for linked in ("none", "file", "folder"):
@@ -2056,14 +2076,9 @@ class ProtectedTaskContract(TaskContract):
                 target = settings.resolve()
                 original = '[env]\nFIXTURE_SETTING = "example"\n'
                 target.write_text(original)
-                record, _ = self.protected("codex", "--input", config)
+                record, seen = self.protected("codex", "--input", config, text=(settings,))
                 self.assertEqual(record["confinement"], {"state": "confined"})
-                inputs = Path(self.env["HOME"]) / ".cache/kendex/pi-sign-in"
-                [grants_file] = inputs.glob("*/grants.json")
-                grants = json.loads(grants_file.read_text())
-                [cover] = [entry for entry in grants["seat_mounts"] if entry["destination"] == str(target)]
-                self.assertFalse(cover["writable"])
-                self.assertEqual(Path(cover["source"]).read_bytes(), b"")
+                self.assertEqual(seen["text"], {str(settings): ""})
                 self.assertEqual(target.read_text(), original)
                 self.call("complete", "--id", record["id"], "--outcome", "succeeded")
 
@@ -2490,17 +2505,17 @@ class ProtectedTaskContract(TaskContract):
                     self.assertIn("fix=", line)
                     self.assertEqual(self.task_windows(), windows)
 
-    def assert_second_start_refused(self, place, path, cause, account=None, harness="codex"):
+    def assert_second_start_refused(self, place, path, cause, account=None, harness="codex", options=()):
         """A protected start ends, PLACE changes PATH, and the next start on
         the same folders is refused in one line with no window opened."""
-        record, seen = self.protected(harness, account=account)
+        record, seen = self.protected(harness, *options, account=account)
         self.assertEqual(record["confinement"], {"state": "confined"})
         self.assertEqual(seen["env"]["AGENT_RUNTIME_CONFINED"], "1")
         self.call("complete", "--id", record["id"], "--outcome", "succeeded")
         place()
         windows = self.task_windows()
         # A start that goes on stays running, so the exit alone tells it apart.
-        reply = self.protected(harness, account=account, complete=None, success=None)
+        reply = self.protected(harness, *options, account=account, complete=None, success=None)
         self.assertEqual(reply.returncode, 1, "the second start went on: " + reply.stdout)
         [line] = reply.stderr.splitlines()
         self.assertIn("refused=grant-project-input ", line)
@@ -2533,24 +2548,140 @@ class ProtectedTaskContract(TaskContract):
         path = account / "state_5.sqlite"
         self.assert_second_start_refused(lambda: path.symlink_to(stored), path, "linked-seat", account)
 
-    def test_a_second_start_is_refused_over_a_program_in_a_task_folder(self):
-        path = self.work / "tools/claude"
-        path.parent.mkdir()
-        path.write_text(PROTECTED)
+    def task_program(self, name, text=PROTECTED):
+        """NAME in a folder the task can write, first on PATH."""
+        path = self.work / "tools" / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text)
         path.chmod(0o755)
-        self.env["PATH"] = str(path.parent) + os.pathsep + self.env["PATH"]
-        old = PROTECTED.replace("2.1.358 (Claude Code)", "1.0.0 (Claude Code)")
-        self.assertNotEqual(old, PROTECTED)
-        self.assert_second_start_refused(lambda: path.write_text(old), path, "claude-project-version", harness="claude")
+        if str(path.parent) not in self.env["PATH"].split(os.pathsep):
+            self.env["PATH"] = str(path.parent) + os.pathsep + self.env["PATH"]
+        return path
 
-    def test_an_old_program_of_the_computer_keeps_its_fallback(self):
-        old = PROTECTED.replace("2.1.358 (Claude Code)", "1.0.0 (Claude Code)")
-        self.assertNotEqual(old, PROTECTED)
-        self.bin.joinpath("claude").write_text(old)
-        record, seen = self.protected("claude", complete=None)
-        self.assertEqual((record["state"], record["confinement"]["state"], record["confinement"]["cause"]),
-                         ("running", "unconfined", "claude-project-version"))
-        self.assertNotIn("AGENT_RUNTIME_CONFINED", seen["env"])
+    def program(self, old, new):
+        """The harness program with OLD replaced."""
+        self.assertEqual(PROTECTED.count(old), 1)
+        return PROTECTED.replace(old, new)
+
+    def old_claude(self):
+        return self.program("2.1.358 (Claude Code)", "1.0.0 (Claude Code)")
+
+    def failing(self):
+        return self.program('if "--version" in words:\n', 'if "--version" in words:\n    sys.exit(3)\n')
+
+    def test_a_second_start_is_refused_over_an_old_program_in_a_task_folder(self):
+        path = self.task_program("claude")
+        self.assert_second_start_refused(lambda: path.write_text(self.old_claude()), path, "claude-project-version",
+                                         harness="claude")
+
+    def test_a_second_start_is_refused_over_a_failed_program_in_a_task_folder(self):
+        path = self.task_program("codex")
+        # A launch passes a failed program over for the next one on PATH.
+        self.bin.joinpath("codex").unlink()
+        self.assert_second_start_refused(lambda: path.write_text(self.failing()), path,
+                                         "harness-binary-unavailable-in-view")
+
+    def test_a_second_start_is_refused_over_a_program_s_helper_in_a_task_folder(self):
+        helper = self.task_program("fixture-helper", "#!/bin/sh\nexit 0\n")
+        self.bin.joinpath("codex").write_text(self.program(
+            'if "--version" in words:\n', 'if "--version" in words:\n    subprocess.run(["fixture-helper"], check=True)\n'))
+        self.assert_second_start_refused(lambda: helper.write_text("#!/bin/sh\nexit 3\n"), helper.parent,
+                                         "harness-binary-unavailable-in-view")
+
+    def test_a_second_start_is_refused_over_a_gone_program_folder(self):
+        path = self.task_program("claude")
+        self.bin.joinpath("claude").write_text(self.old_claude())
+        self.assert_second_start_refused(lambda: shutil.rmtree(path.parent), path.parent, "claude-project-version",
+                                         harness="claude")
+
+    def test_a_second_start_is_refused_over_a_copilot_program_in_a_task_folder(self):
+        # The computer's own Copilot starts first: its help runs outside the wrapper.
+        folder = self.work / "tools"
+        self.env["PATH"] = str(folder) + os.pathsep + self.env["PATH"]
+        self.assert_second_start_refused(lambda: self.task_program("copilot"), folder / "copilot",
+                                         "copilot-capability-unread", harness="copilot")
+
+    def test_a_second_start_is_refused_over_a_wrapper_in_a_task_folder(self):
+        path = self.task_program("fixture-tool", "#!/bin/sh\n").with_name("bwrap")
+        self.assert_second_start_refused(lambda: self.task_program("bwrap", "#!/bin/sh\nexit 1\n"), path,
+                                         "confinement-unavailable")
+
+    def test_a_second_start_is_refused_over_a_manager_s_settings_in_a_task_folder(self):
+        # A harness installed through mise is a link of mise, whose settings name the program.
+        settings = Path(self.env["XDG_CONFIG_HOME"]) / "mise"
+        settings.mkdir(parents=True)
+        mise = self.root / "manager/mise"
+        for name, text in (("current", PROTECTED), ("older", self.old_claude())):
+            program = self.root / name / "claude"
+            program.parent.mkdir()
+            program.write_text(text)
+            program.chmod(0o755)
+        settings.joinpath("claude").write_text(str(self.root / "current/claude"))
+        mise.parent.mkdir()
+        mise.write_text('#!/bin/sh\nexec cat "$XDG_CONFIG_HOME/mise/$2"\n')
+        mise.chmod(0o755)
+        self.bin.joinpath("claude").unlink()
+        self.bin.joinpath("claude").symlink_to(mise)
+        self.assert_second_start_refused(
+            lambda: settings.joinpath("claude").write_text(str(self.root / "older/claude")), settings,
+            "claude-project-version", harness="claude", options=("--write", settings))
+
+    def test_a_failed_program_of_the_computer_keeps_its_fallback(self):
+        for harness, text, cause in (("claude", self.old_claude(), "claude-project-version"),
+                                     ("codex", self.failing(), "harness-binary-unavailable-in-view")):
+            with self.subTest(harness=harness):
+                self.bin.joinpath(harness).write_text(text)
+                record, seen = self.protected(harness, complete=None)
+                self.assertEqual((record["state"], record["confinement"]["state"], record["confinement"]["cause"]),
+                                 ("running", "unconfined", cause))
+                self.assertNotIn("AGENT_RUNTIME_CONFINED", seen["env"])
+
+    def installed_home(self):
+        """The home's own installation, which starts its tasks."""
+        skills = self.home / ".agents/skills"
+        install(skills)
+        self.script = skills / "jarvis/scripts/task"
+        return skills
+
+    def test_a_task_in_the_home_cannot_change_what_starts_the_next_one(self):
+        skills = self.installed_home()
+        settings = [self.home / name for name in ("kendex.settings.toml", ".kendex", ".env.local")]
+        text = settings[0].read_text()
+        for start in range(2):
+            with self.subTest(start=start):
+                record, seen = self.protected("codex", cwd=self.home, move=(skills, skills.parent, *settings),
+                                              write=(skills / "jarvis/scripts/task", skills, *settings, skills.parent))
+                self.assertEqual(record["confinement"], {"state": "confined"})
+                self.assertEqual(seen["write"], {**dict.fromkeys(map(str, (skills / "jarvis/scripts/task", skills, *settings)), "OSError"),
+                                                 str(skills.parent): "done"})
+                self.assertEqual(seen["move"], dict.fromkeys(map(str, (skills, skills.parent, *settings)), "OSError"))
+                self.call("complete", "--id", record["id"], "--outcome", "succeeded")
+        self.assertEqual((settings[0].read_text(), list(settings[1].iterdir()), settings[2].read_text()), (text, [], ""))
+
+    def test_a_task_changes_the_skills_of_another_repository(self):
+        self.installed_home()
+        skills = self.work / ".agents/skills"
+        skills.mkdir(parents=True)
+        record, seen = self.protected("codex", write=(skills,))
+        self.assertEqual((record["confinement"], seen["write"]), ({"state": "confined"}, {str(skills): "done"}))
+
+    def test_a_task_refuses_a_held_program_it_could_still_change(self):
+        skills = self.installed_home()
+        link, settings = skills / "fixture-skill", self.home / ".kendex"
+        for name, place, options, path in (
+            ("folder inside", lambda: None, ("--write", skills / "orch"), skills / "orch"),
+            ("linked skill", lambda: link.symlink_to(self.work), (), link),
+            ("linked settings", lambda: (link.unlink(), settings.symlink_to(self.outside)), (), settings),
+        ):
+            with self.subTest(held=name):
+                place()
+                windows = self.task_windows()
+                [line] = self.protected("codex", *options, cwd=self.home, success=False).stderr.splitlines()
+                self.assertIn("refused=grant-project-input ", line)
+                self.assertIn("grant-cause=grant-program-unheld", line)
+                self.assertIn("path=" + str(path) + " ", line)
+                self.assertRegex(line, r"fix=\S")
+                self.assertEqual(self.task_windows(), windows)
 
     def test_a_pi_account_pair_without_a_protected_home_keeps_its_fallback(self):
         account = self.accounts["claude"]
