@@ -14,7 +14,7 @@
 #[path = "support.rs"]
 mod support;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -42,6 +42,25 @@ fn suite_runner(server: &Server, stub: &str) -> Runner {
     runner
 }
 
+fn worker_checkouts(controller: &Path, first: &Path, others: &[PathBuf]) {
+    registered_worktree(controller, first, None);
+    link_private_file(controller, first);
+    for checkout in others {
+        git(
+            controller,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                checkout.to_str().unwrap(),
+            ],
+        );
+        github_skill_under(checkout);
+        link_private_file(controller, checkout);
+    }
+}
+
 /// A caller on a different tmux server can open a new lane beside the
 /// adopted controller.
 #[test]
@@ -52,6 +71,8 @@ fn a_fresh_local_lane_opens_on_the_recorded_controller_server() {
     let runner = suite_runner(&caller, "stub-confirm");
     runner.init_fleet();
     let home = runner.state_dir();
+    let worker = dir.path().join("worker");
+    worker_checkouts(home, &worker, &[]);
     let pane = harness_held(&controller, &runner);
     let adopted = reply(&adopt(
         &runner,
@@ -66,7 +87,7 @@ fn a_fresh_local_lane_opens_on_the_recorded_controller_server() {
     );
     let caller_panes = caller.panes();
 
-    let launched = effect_report(&runner.op_fleet(&launch_request("KEN-1", home)));
+    let launched = effect_report(&runner.op_fleet(&launch_request("KEN-1", &worker)));
     assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
     let launch = &launched["lane"]["launch"];
     assert_eq!(
@@ -89,6 +110,8 @@ fn an_absent_controller_server_first_launch_retries_on_the_restored_server() {
     let runner = suite_runner(&caller, "stub-confirm");
     runner.init_fleet();
     let home = runner.state_dir();
+    let worker = dir.path().join("worker");
+    worker_checkouts(home, &worker, &[]);
     let pane = harness_held(&original, &runner);
     let socket = original.socket.clone();
     let adopted = reply(&adopt(
@@ -112,7 +135,7 @@ fn an_absent_controller_server_first_launch_retries_on_the_restored_server() {
         std::fs::remove_file(&socket).unwrap();
     }
 
-    let request = launch_request("KEN-1", home);
+    let request = launch_request("KEN-1", &worker);
     let caller_panes = caller.panes();
     let failed = effect_report(&runner.op_fleet(&request));
     assert_eq!(failed["intent"]["outcome"], "failed", "{failed}");
@@ -159,6 +182,8 @@ fn a_live_redirected_server_gets_one_fleet_session() {
     let runner = suite_runner(&caller, "stub-confirm");
     runner.init_fleet();
     let home = runner.state_dir();
+    let worker = dir.path().join("worker");
+    worker_checkouts(home, &worker, &[]);
     let pane = harness_held(&controller, &runner);
     let adopted = reply(&adopt(
         &runner,
@@ -172,7 +197,7 @@ fn a_live_redirected_server_gets_one_fleet_session() {
     let exit_empty = tmux(&controller.socket, &["show-option", "-sv", "exit-empty"]);
     assert!(exit_empty.status.success(), "{}", stderr(&exit_empty));
 
-    let launched = effect_report(&runner.op_fleet(&launch_request("KEN-1", home)));
+    let launched = effect_report(&runner.op_fleet(&launch_request("KEN-1", &worker)));
     assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
     assert_eq!(launched["intent"]["phase"]["server"], controller.pid);
     assert_eq!(
@@ -210,7 +235,9 @@ fn a_manual_local_lane_relaunch_keeps_its_recorded_server() {
     let runner = suite_runner(&caller, "stub-confirm");
     runner.init_fleet();
     let home = runner.state_dir();
-    let request = launch_request("KEN-1", home);
+    let worker = dir.path().join("worker");
+    worker_checkouts(home, &worker, &[]);
+    let request = launch_request("KEN-1", &worker);
     let first = effect_report(&runner.op_fleet(&request));
     assert_eq!(first["intent"]["outcome"], "confirmed", "{first}");
     assert_eq!(first["lane"]["launch"]["server"], caller.pid, "{first}");
@@ -12175,6 +12202,9 @@ fn lanes_keep_exact_reach_across_two_tmux_departures() {
     let mut runner = suite_runner(&a, "stub-confirm");
     runner.init_fleet();
     let home = runner.state_dir().canonicalize().unwrap();
+    let [first, others @ ..] =
+        ["KEN-1", "KEN-2", "KEN-3", "KEN-4"].map(|item| dir.path().join(item));
+    worker_checkouts(&home, &first, &others);
 
     // A confined lane sees a fresh /tmp, so its harness must sit under a
     // root the launch binds, not beside the tempdir's servers.
@@ -12207,9 +12237,11 @@ fn lanes_keep_exact_reach_across_two_tmux_departures() {
     ));
     assert_eq!(controller["intent"]["outcome"], "confirmed", "{controller}");
     let launch = |item: &str, caller: &Server| {
-        let launched = effect_report(
-            &runner.op_fleet_env(&launch_request(item, &home), &[("TMUX", &ambient(caller))]),
-        );
+        let worker = dir.path().join(item);
+        let launched = effect_report(&runner.op_fleet_env(
+            &launch_request(item, &worker),
+            &[("TMUX", &ambient(caller))],
+        ));
         assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
         launched["lane"].clone()
     };
@@ -12498,8 +12530,10 @@ fn a_real_stray_pass_keeps_equal_pane_ids_on_separate_servers() {
     let stop = runner.wait_intent_settled("stop-controller:", SETTLE);
     assert_eq!(stop["outcome"], "confirmed", "{stop}");
     start(&b);
+    let worker = dir.path().join("worker");
+    worker_checkouts(&home, &worker, &[]);
     let launch = effect_report(&runner.op_fleet_env(
-        &launch_request("KEN-1", &home),
+        &launch_request("KEN-1", &worker),
         &[("TMUX", &format!("{},0,0", decoy.socket.display()))],
     ));
     assert_eq!(launch["intent"]["outcome"], "confirmed", "{launch}");
@@ -12699,7 +12733,9 @@ fn a_mixed_host_transfer_recovers_on_both_sides_of_exact_retirement() {
             .filter(|_| predecessor_host == "tmux" && signal_before_loss)
             .map(|pane| split_sleep_sibling(&server, pane));
         let lane = if sibling.is_some() && replay == Replay::Publish {
-            let launch = effect_report(&runner.op_fleet(&launch_request("KEN-1", &home)));
+            let worker = dir.path().join("worker");
+            worker_checkouts(&home, &worker, &[]);
+            let launch = effect_report(&runner.op_fleet(&launch_request("KEN-1", &worker)));
             assert_eq!(launch["intent"]["outcome"], "confirmed", "{launch}");
             Some(runner.fleet()["lanes"][0].clone())
         } else {
@@ -13083,7 +13119,12 @@ fn close_and_relaunch_saved_lane(runner: &Runner, server: &Server, decoy: &Serve
     assert!(live(pid));
     let decoy_panes = decoy.panes();
     let ambient = format!("{},0,0", decoy.socket.display());
-    let env = [("TMUX", ambient.as_str()), ("AGENT_RUNTIME_HOST", "tmux")];
+    let worktree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worktree/scripts/worktree");
+    let env = [
+        ("TMUX", ambient.as_str()),
+        ("AGENT_RUNTIME_HOST", "tmux"),
+        ("WORKTREE_CLI", worktree.to_str().unwrap()),
+    ];
     let kept = tmux(
         &server.socket,
         &["set-option", "-p", "-t", pane, "remain-on-exit", "on"],

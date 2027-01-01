@@ -24833,6 +24833,111 @@ printf 'published=%s\n' "$import"
 
 #[test]
 #[cfg(target_os = "linux")]
+fn a_local_launch_refuses_the_recorded_controller_checkout_without_effects() {
+    use orch_runtime::marker::{mailbox_path, marker_path, refresh_path};
+
+    let mut failures = Vec::new();
+    for (row, retained, linked_path) in [
+        ("first", false, false),
+        ("retained", true, false),
+        ("linked-path", false, true),
+    ] {
+        let world = Confined::new();
+        let runner = &world.runner;
+        let root = runner.state_dir();
+        let alias = world.dir.path().join("checkout-link");
+        let checkout = if linked_path {
+            std::os::unix::fs::symlink(root, &alias).unwrap();
+            &alias
+        } else {
+            root
+        };
+        let item = "KEN-2198";
+        let common = root.join(".git");
+        let marker = marker_path(&common, item);
+        let read_marker = || std::fs::read(&marker).map_err(|error| error.kind());
+        let mut fleet = runner.fleet();
+        fleet["controller"] = json!({"cwd": root, "server_socket": world.server.socket});
+        if retained {
+            std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+            std::fs::write(&marker, b"previous marker\n").unwrap();
+            fleet["lanes"] = json!([lane(item, "stopped", runner, Value::Null)]);
+        }
+        runner.write_fleet(&fleet);
+        let panes = world.server.panes();
+        let before = read_marker();
+        let mut request = launch_request(item, checkout);
+        request["refresh"] = json!(true);
+
+        let out = runner.op_fleet(&request);
+        let answer = reply(&out);
+        let cause = refusal_field(&answer, "cause");
+        let path = refusal_field(&answer, "path");
+        let effects = [
+            ("marker", read_marker() != before),
+            ("refresh", refresh_path(&common).try_exists().unwrap()),
+            ("mailbox", mailbox_path(root, item).try_exists().unwrap()),
+            ("panes", world.server.panes() != panes),
+            ("fleet", runner.fleet() != fleet),
+        ];
+        if out.status.code() != Some(1)
+            || answer["refusal"]["key"] != "checkout-registration"
+            || cause.as_deref() != Some("controller-checkout")
+            || path.as_deref() != root.to_str()
+            || effects.iter().any(|(_, changed)| *changed)
+        {
+            failures.push(format!(
+                "{row}: exit={:?} refusal={} effects={effects:?} stderr={}",
+                out.status.code(),
+                answer["refusal"],
+                stderr(&out),
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_local_launch_accepts_a_checkout_distinct_from_the_recorded_controllers() {
+    let world = Confined::new();
+    let runner = &world.runner;
+    let root = runner.state_dir();
+    let linked = world.linked_worktree("linked");
+    let other = world.dir.path().join("other-repository");
+    git_checkout(&other);
+    git(&other, &["config", "gc.auto", "0"]);
+    git(&other, &["config", "maintenance.auto", "false"]);
+    git(
+        &other,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/o/connected.git",
+        ],
+    );
+    link_private_file(root, &other);
+    plant_fleet_token(&world.dir.path().join("rt"), "o/connected");
+    let mut fleet = runner.fleet();
+    fleet["controller"] = json!({"cwd": root, "server_socket": world.server.socket});
+    runner.write_fleet(&fleet);
+
+    for (item, checkout, repo) in [
+        ("KEN-2198", &linked, FIXTURE_REPO),
+        ("KEN-2199", &other, "o/connected"),
+    ] {
+        let mut request = launch_request(item, checkout);
+        request["repo"] = json!(repo);
+        let out = runner.op_fleet_env(&request, &[("ORCH_CONNECTED_REPOS", "o/connected")]);
+        let report = effect_report(&out);
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+        assert_eq!(report["lane"]["mail_root"], json!(checkout), "{report}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn a_registered_retained_local_launch_accepts_legacy_relative_git_paths() {
     let world = Confined::new();
     let repo = world.runner.state_dir();
