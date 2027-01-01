@@ -2404,14 +2404,13 @@ class ProtectedTaskContract(TaskContract):
         self.assertEqual(record["confinement"], {"state": "confined"})
 
     def test_a_task_without_a_browser_takes_the_closed_network(self):
-        # Where that network cannot be made, the two starts tell which one
-        # asked for it.
+        # The launcher may be denied a user namespace before it reaches pasta.
         self.bin.joinpath("pasta").write_text("#!/bin/sh\nexit 1\n")
         self.bin.joinpath("pasta").chmod(0o755)
         self.env["ORCH_LANE_NETWORK"] = "closed"
         refused = self.protected("codex", "--desktop", success=False)
         self.assertIn("refused=confinement-unavailable", refused.stderr)
-        self.assertIn("cause=pasta-failed", refused.stderr)
+        self.assertRegex(refused.stderr, r"confinement-unavailable cause=(?:pasta-failed|launcher-userns-off)(?:\s|$)")
         self.assertEqual(self.task_windows(), [self.terminal["window"]])
         record, _ = self.protected("codex", "--browser")
         self.assertEqual(record["confinement"], {"state": "confined"})
