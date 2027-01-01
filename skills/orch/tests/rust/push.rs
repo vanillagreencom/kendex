@@ -3538,7 +3538,10 @@ exec '{}' "$@"
         assert_eq!(repo.remote("ken-1"), head);
     }
 
-    fn push_with_unreadable_snapshot(keep_older_proof: bool, corrupt: bool) -> (Repo, Output) {
+    fn push_with_unreadable_snapshot(
+        keep_older_proof: bool,
+        corrupt: bool,
+    ) -> (Repo, Output, bool) {
         let repo = Repo::with_clone("KEN-1", "ORCH_DELIVERY = \"pr\"\n", true);
         admit_queue_deferral(&repo, false, false);
         let mut state = repo.read();
@@ -3562,9 +3565,21 @@ exec '{}' "$@"
         let (prefix, suffix) = tree.split_at(2);
         let object = repo.main.join(".git/objects").join(prefix).join(suffix);
         fs::remove_file(&object).unwrap();
-        if corrupt {
+        let quiet_miss = if corrupt {
             fs::write(object, b"invalid loose object").unwrap();
-        }
+            false
+        } else {
+            // Older Git still tries to fetch and reports the transport refusal.
+            let probe = program("git")
+                .current_dir(&repo.wt)
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .env("GIT_ALLOW_PROTOCOL", "")
+                .args(["cat-file", "-e", &tree])
+                .output()
+                .unwrap();
+            assert!(!probe.status.success(), "the snapshot must be missing");
+            probe.status.code() == Some(1) && probe.stderr.is_empty()
+        };
         let start = newer["end"].as_u64().unwrap() + 1;
         newer["start"] = json!(start);
         newer["end"] = json!(start + 1);
@@ -3581,12 +3596,25 @@ exec '{}' "$@"
             &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt, "intermediate": true}),
             &queue_env(&path, &replies, &log),
         );
-        (repo, out)
+        (repo, out, quiet_miss)
+    }
+
+    fn assert_unreadable_snapshot(repo: &Repo, out: &Output) {
+        let reason = refusal(out);
+        assert!(
+            reason.starts_with("orch-runtime: validate-unreadable read=restack object"),
+            "{reason}"
+        );
+        assert_eq!(repo.remote("ken-1"), "");
     }
 
     #[test]
     fn a_missing_snapshot_leaves_older_queue_proof_available() {
-        let (repo, out) = push_with_unreadable_snapshot(true, false);
+        let (repo, out, quiet_miss) = push_with_unreadable_snapshot(true, false);
+        if !quiet_miss {
+            assert_unreadable_snapshot(&repo, &out);
+            return;
+        }
         let sent = result(&out);
         assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
         assert_eq!(repo.remote("ken-1"), repo.head());
@@ -3594,7 +3622,11 @@ exec '{}' "$@"
 
     #[test]
     fn a_missing_snapshot_without_older_queue_proof_leaves_the_head_unproved() {
-        let (repo, out) = push_with_unreadable_snapshot(false, false);
+        let (repo, out, quiet_miss) = push_with_unreadable_snapshot(false, false);
+        if !quiet_miss {
+            assert_unreadable_snapshot(&repo, &out);
+            return;
+        }
         let reason = refusal(&out);
         assert!(
             reason.starts_with("orch-runtime: selector-worker-unproved "),
@@ -3606,13 +3638,8 @@ exec '{}' "$@"
 
     #[test]
     fn a_corrupt_snapshot_refuses_publication_as_unreadable() {
-        let (repo, out) = push_with_unreadable_snapshot(true, true);
-        let reason = refusal(&out);
-        assert!(
-            reason.starts_with("orch-runtime: validate-unreadable read=restack object"),
-            "{reason}"
-        );
-        assert_eq!(repo.remote("ken-1"), "");
+        let (repo, out, _) = push_with_unreadable_snapshot(true, true);
+        assert_unreadable_snapshot(&repo, &out);
     }
 
     #[test]

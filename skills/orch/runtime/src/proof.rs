@@ -313,7 +313,7 @@ pub(crate) fn queue_deferral_run(
             ],
         )
     };
-    // A historical run with no local commit or snapshot supplies no proof.
+    // Skipping a historical run after a quiet miss never supplies proof for the new head.
     // Do not ask a promisor remote; older Git can ignore GIT_NO_LAZY_FETCH.
     let local = Place {
         env: &[
