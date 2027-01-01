@@ -544,13 +544,11 @@ class Task(Session):
             "desktop": args.desktop or args.browser, "browser": args.browser}))
         detail = ""
         try:
-            # Keep part of the launch budget for recording a failure.
             answer = self.run([str(ORCH_RUNTIME), "task-launch", str(request)], check=False, env=dict(os.environ),
                               timeout=(self.deadline - time.monotonic()) / 2)
             detail = answer.stderr.strip()
             packet = json.loads(answer.stdout.splitlines()[-1])
-            if isinstance(packet, dict) and isinstance(packet.get("refusal"), dict):
-                refused = packet["refusal"]
+            if isinstance(packet, dict) and isinstance(refused := packet.get("refusal"), dict):
                 fields = dict(refused.get("fields", []))
                 raise Refusal("grant-project-input", f"path={fields.get('path', request)} "
                               f"grant-cause={refused.get('key', 'grants-unread')} "
@@ -559,14 +557,15 @@ class Task(Session):
             if "refused" in view:
                 # A person named that folder, or closed the network.
                 raise Refusal(view["refused"]["key"], view["refused"]["detail"])
-            view["confinement"]["state"]
+            state = view["confinement"]["state"]
+            if state != "confined" and (state != "unconfined" or not view["confinement"].get("cause")):
+                raise ValueError("unreadable task confinement")
         except (OSError, subprocess.TimeoutExpired, LookupError, TypeError, ValueError) as unread:
             if b"setup-building" in (getattr(unread, "stderr", None) or b""):
                 # The build outlives this call, and the next launch finds it.
                 raise Refusal("orch-building", "fix=launch the task again once orch is built") from unread
-            program_missing = (isinstance(unread, FileNotFoundError) and unread.filename == str(ORCH_RUNTIME)
-                               or detail.rsplit("\n", 1)[-1].startswith("orch-runtime: setup-required "))
-            if not program_missing:
+            program_missing = isinstance(unread, FileNotFoundError) and unread.filename == str(ORCH_RUNTIME)
+            if not (program_missing or detail.rsplit("\n", 1)[-1].startswith("orch-runtime: setup-required ")):
                 raise Refusal("grant-project-input", f"path={request} grant-cause=grants-unread "
                               "fix=restore the orch launch helper and retry") from unread
             detail = detail or type(unread).__name__

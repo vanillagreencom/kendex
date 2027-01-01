@@ -1778,9 +1778,13 @@ sys.exit(task.main())
         real = runtime.with_name("orch-runtime-real")
         runtime.rename(real)
         windows = self.task_windows()
-        for name, answer in (("refusal", "echo '{\"refusal\":{\"key\":\"settings-unread\"}}'; echo fixture-cause >&2; exit 1"),
-                             ("no answer", "echo fixture-cause >&2; exit 69"),
-                             ("other shape", "echo '{\"result\":null}'; echo fixture-cause >&2")):
+        for name, answer in (
+            ("refusal", "echo '{\"refusal\":{\"key\":\"settings-unread\"}}'; echo fixture-cause >&2; exit 1"),
+            ("no answer", "echo fixture-cause >&2; exit 69"),
+            ("other shape", "echo '{\"result\":null}'; echo fixture-cause >&2"),
+            ("unknown confinement", "echo '{\"result\":{\"confinement\":{\"state\":\"unknown\"}}}'"),
+            ("missing cause", "echo '{\"result\":{\"confinement\":{\"state\":\"unconfined\"}}}'"),
+        ):
             with self.subTest(answer=name):
                 runtime.write_text("#!/bin/sh\n[ \"$1\" != task-launch ] || { " + answer + "; exit; }\nexec "
                                    + shlex.quote(str(real)) + ' "$@"\n')
