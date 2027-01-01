@@ -29,6 +29,7 @@ This checkout's refresh record belongs to the lock-record Actions workflow, whic
 
 - Fix rounds keep their delegated round base. Every kendex change is queue-only, per D027: CI holds the full validation record, and the merge waits on the merge-group run. kendex follows [§ Re-queue rule](references/merge-contracts.md#re-queue-rule) as written, per D041.
 - Point overseer worker briefs to [dev § Last local check](../dev/SKILL.md#last-local-check). Apply the rule before publishing a micro change. Follow its failed-job instruction before re-arming the same head after a red merge-group run.
+- Tell the lane to run the publication gate's full scoped check once on the final head. Have the lane run each test group as its CI step does, with the machine's own `HOME` and `TMPDIR` outside the checkout. Have the lane remove test folders and stop test servers before parking.
 
 ### Owner messages
 
@@ -42,6 +43,7 @@ This checkout's refresh record belongs to the lock-record Actions workflow, whic
 ### Consumer refresh review
 
 - This organization's consumers route their kendex refresh pull request to the overseer, never to Copilot, since kendex already reviewed its packages.
+- When a merge moves a runtime program key, send Fleet the merge commit by peer mail. For a consumer without a locally registered overseer, send one owner notice through Jarvis. Use its notice ID for the `recipient=jarvis` receipt.
 
 ### Cargo round cleanup
 

@@ -807,6 +807,8 @@ pub fn write_handoff(
         "path": written.path,
         "generation": written.generation,
         "written_at": written.written_at,
+        "bytes": written.bytes,
+        "replaced_bytes": written.replaced_bytes,
         "asks": asks.into_inner(),
     }))
 }
@@ -887,5 +889,65 @@ fn with_asks_line(text: &str, line: &str) -> String {
         out
     } else {
         format!("## State\n{line}\n\n{out}")
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::write_handoff;
+    use agent_runtime::journal::Env;
+    use agent_runtime::record::{FLEET_FILE_NAME, Locking};
+    use agent_runtime::settings::Roots;
+    use serde_json::json;
+    use std::fs;
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "plants the fleet and handoff inputs"
+    )]
+    fn the_handoff_reply_counts_installed_and_replaced_snapshot_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let fleet = root.join(FLEET_FILE_NAME);
+        let body = root.join("body.md");
+        let handoff = root.join("handoff.md");
+        fs::write(&fleet, r#"{"controller":{"generation":1}}"#).unwrap();
+        let settings = crate::settings::load(
+            &Roots {
+                project: root.clone(),
+                common: root.clone(),
+            },
+            &[],
+            &crate::settings::Flags {
+                state_dir: Some(root),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let env = Env {
+            now_secs: 1,
+            now_nanos: 1_000_000_000,
+            nonce: 0,
+            owner: None,
+        };
+        let mut previous_bytes = None;
+        for text in ["## State\nRésumé ☀\n", "## State\nCafé ☕ is ready\n"] {
+            fs::write(&body, text).unwrap();
+            let reply = write_handoff(
+                &settings,
+                &fleet,
+                &body,
+                &handoff,
+                false,
+                &env,
+                Locking::FLOCK,
+            )
+            .unwrap();
+            let bytes = fs::metadata(&handoff).unwrap().len();
+            assert_eq!(reply["bytes"], json!(bytes));
+            assert_eq!(reply.get("replaced_bytes"), Some(&json!(previous_bytes)));
+            previous_bytes = Some(bytes);
+        }
     }
 }

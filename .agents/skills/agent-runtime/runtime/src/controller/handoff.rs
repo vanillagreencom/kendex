@@ -23,12 +23,14 @@ pub struct Opener<'a> {
     pub amend: &'a dyn Fn(&str) -> Result<String>,
 }
 
-/// The snapshot as written: where, at which generation, when.
+/// The installed snapshot and the size of the file it replaced, if any.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Written {
     pub path: String,
     pub generation: u64,
     pub written_at: String,
+    pub bytes: usize,
+    pub replaced_bytes: Option<u64>,
 }
 
 fn refused(key: &'static str, fields: &[(&str, &str)]) -> Error {
@@ -251,10 +253,12 @@ fn prepare(
     }
     let mut text = String::new();
     let at = env.iso();
-    let written = Written {
+    let written = |bytes, replaced_bytes| Written {
         path: destination.display().to_string(),
         generation,
         written_at: at.clone(),
+        bytes,
+        replaced_bytes,
     };
     if !matches!(prior, Prior::Replace) && expected.is_some() {
         let standing = std::fs::read_to_string(&destination).map_err(|_| failed("prior-read"))?;
@@ -269,9 +273,9 @@ fn prepare(
         {
             return Ok(Prepared {
                 stage: None,
+                written: written(standing.len(), None),
                 destination,
                 expected,
-                written,
             });
         } else if !first.starts_with("Start here:") {
             text.push_str(first);
@@ -305,8 +309,8 @@ fn prepare(
         .map_err(|_| failed("mktemp"))?;
     let prepared = Prepared {
         stage: Some(stage),
+        written: written(complete.len(), expected.as_ref().map(|stamp| stamp.len)),
         expected,
-        written,
         destination,
     };
     file.write_all(complete.as_bytes())
