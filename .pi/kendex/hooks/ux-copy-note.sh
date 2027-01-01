@@ -3,12 +3,12 @@
 # name: ux-copy-note
 # event: PostToolUse
 # matcher: Edit|MultiEdit|Write|Bash
-# description: Gives the session the installed ux-copy skill path after the first matching edit attempt. Successful Claude Code Bash calls check tracked changes across the checkout, including changes already present. Matches each path relative to its project against QA_UI_PATHS. When the setting is unset or empty, the fallback is *.qml *.tsx *.jsx *.vue *.svelte. Codex apply_patch renames use the destination and deletions are skipped. A Pi copy reads its skills under the registration scope and root the pi-hooks carrier passes as KENDEX_HOOK_SCOPE and KENDEX_HOOK_ROOT. Not run on copilot: postToolUse has no measured additionalContext delivery to the model. Not run on gemini: the AfterTool edit payload and context delivery are unmeasured. Not run on opencode: it executes no hook commands. Not run on cursor: it executes no edit event. Not run on antigravity: its toolCall.args payload has no reader here.
-# summary: Points the assistant at the UX copy rules on the first matching edit attempt or Claude Code Bash result with matching tracked changes.
-# safety: Advisory reader. The standard installed settings loader resolves the effective QA_UI_PATHS value from the process environment and the edited project's settings and private env data. Claude Code Bash calls also read tracked Git status. Writes a session marker under the XDG cache directory and prunes markers older than 30 days. Reader or marker failures produce keyed context at exit 0.
+# description: Gives the session the installed ux-copy skill path on the first eligible project edit. Skips test paths. Skips documentation paths unless they are in a legal folder or their file name starts with terms or privacy. Codex apply_patch uses rename destinations and skips deletions. Claude Code Bash calls check tracked changes across the checkout, including changes already present. A Pi copy reads its skills under the registration scope and root the pi-hooks carrier passes as KENDEX_HOOK_SCOPE and KENDEX_HOOK_ROOT. Not run on copilot: postToolUse has no measured additionalContext delivery to the model. Not run on gemini: the AfterTool edit payload and context delivery are unmeasured. Not run on opencode: it executes no hook commands. Not run on cursor: it executes no edit event. Not run on antigravity: its toolCall.args payload has no reader here.
+# summary: Reminds the assistant of the UX copy guide on the first project edit, skipping tests and most documentation while including legal files such as terms and privacy policies. In Claude Code, a shell command can also trigger the reminder if the checkout already has a tracked edit.
+# safety: Advisory reader. Reads edit paths and, for Claude Code Bash, tracked Git status. Writes a session marker under the XDG cache directory and prunes markers older than 30 days. Reader or marker failures produce keyed context at exit 0.
 # timeout: 10
 # harnesses: [claude, codex, pi]
-# requires-skills: [decider, ux-copy]
+# requires-skills: [ux-copy]
 # reads-registration: true
 # ---
 # kendex: a pi-hooks carrier before 0.19.3 names no registration, so this
@@ -266,8 +266,8 @@ case "${KENDEX_HOOK_SCOPE-}" in
   *) session_notice reader install-layout "KENDEX_HOOK_SCOPE=$KENDEX_HOOK_SCOPE names no scope" ;;
 esac
 
-installed() { # SKILL FILE — only this hook's native and shared skill roots
-  local relative="$1/$2"
+installed_guide() {
+  local relative=ux-copy/SKILL.md
   if [ -f "$NATIVE_ROOT/skills/$relative" ]; then
     printf '%s\n' "$NATIVE_ROOT/skills/$relative"
   elif [ -n "$SHARED_ROOT" ] && [ -f "$SHARED_ROOT/.agents/skills/$relative" ]; then
@@ -277,9 +277,8 @@ installed() { # SKILL FILE — only this hook's native and shared skill roots
   fi
 }
 
-# A Git worktree, explicit kendex project, or the scope of this project
-# registration can own settings. Walk from the edited file, including when
-# a session edits a sibling checkout admitted by Claude Code's add-dir.
+# Walk from the edited file, including when Claude Code's add-dir allows
+# a sibling checkout. Kendex settings paths can mark a project boundary.
 project_root() { # PHYSICAL-DIRECTORY
   local dir=$1
   while [ -n "$dir" ] && [ "$dir" != "$HOME_DIR" ]; do
@@ -377,13 +376,8 @@ edited_file() { # PATH — resolve the parent, including parents yet to be made
   printf '%s' "${parent%/}$suffix"
 }
 
-# QA_UI_PATHS follows the orch runtime's record-qa-decision matcher
-# (skills/orch/runtime/src/ops/qa.rs); this hook keeps its own copy until a
-# runtime verb answers the match.
-shopt -s extglob
-ANY_DIRS='@(*/|)'
 MATCH=''
-ISSUES='' LOADED_ROOT=''
+ISSUES=''
 reader_issue() { # KEY VALUE [CAUSE]
   local cause=${3:-}
   ISSUES="${ISSUES:+$ISSUES$'\n'}ux-copy-note: $1=$2${cause:+$'\n'$cause}"
@@ -394,37 +388,25 @@ while IFS= read -r candidate; do
     continue
   fi
   root=$(project_root "${file%/*}") || continue
-  if [ "$root" != "$LOADED_ROOT" ]; then
-    LOADED_ROOT=$root
-    GLOBS=()
-    READER=$(installed decider scripts/lib/kendex-env.sh) ||
-      { reader_issue settings reader-missing; continue; }
-    SETTING=$( (
-      # shellcheck source=../skills/decider/scripts/lib/kendex-env.sh
-      source "$READER" && kendex_load_project_env "$root" -- QA_UI_PATHS &&
-        printf '%s\n' "${QA_UI_PATHS:-*.qml *.tsx *.jsx *.vue *.svelte}"
-    ) 2>&1) || {
-      reader_issue settings unreadable "$SETTING"
-      continue
-    }
-    read -r -a GLOBS <<<"$SETTING"
-  fi
   [ -z "$MATCH" ] || continue
   path=${file#"$root"/}
-  for glob in ${GLOBS[@]+"${GLOBS[@]}"}; do
-    pattern=${glob%/}
-    pattern=${pattern//\*\*\//$ANY_DIRS}
-    # shellcheck disable=SC2053 # Unquoted by design: QA_UI_PATHS is a pattern.
-    if [[ "$path" == $pattern || "$path" == $pattern/* ]]; then MATCH=$path; break; fi
-  done
+  # Check tests first. A legal file can hold product copy even under docs/.
+  case "${path##*/}"$'\n'"/$path" in
+    */test/* | */tests/* | */__tests__/* | */spec/* | */specs/*) continue ;;
+    tests.rs$'\n'* | *_test.*$'\n'* | *_tests.*$'\n'* | *.test.*$'\n'* | *.spec.*$'\n'* | test_*) continue ;;
+    */legal/* | terms* | privacy*) ;;
+    */doc/* | */docs/* | */documentation/* | *.md | *.markdown | *.mdx | *.rst | *.adoc | *.asciidoc) continue ;;
+    README$'\n'* | README.*$'\n'* | CHANGELOG$'\n'* | CHANGELOG.*$'\n'* | CONTRIBUTING$'\n'* | CONTRIBUTING.*$'\n'* | LICENSE$'\n'* | LICENSE.*$'\n'*) continue ;;
+  esac
+  MATCH=$path
 done <<<"$TARGETS"
 if [ -z "$MATCH" ]; then
   [ -z "$ISSUES" ] || context "$ISSUES"
   exit 0
 fi
 
-REFERENCE=$(installed ux-copy SKILL.md) || { notice reference missing "$ISSUES"; exit 0; }
-DETAIL="Read $REFERENCE and apply its required rules to this edit."
+REFERENCE=$(installed_guide) || { notice reference missing "$ISSUES"; exit 0; }
+DETAIL="Read $REFERENCE. Apply its rules when you write or change text users see."
 MARK=$(mark_session) || { [ -z "$ISSUES" ] || context "$ISSUES"; exit 0; }
 DETAIL="$DETAIL${MARK:+$'\n'$MARK}"
 notice path "$MATCH" "$DETAIL${ISSUES:+$'\n'$ISSUES}"

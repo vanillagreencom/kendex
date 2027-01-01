@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Surface: ux-copy-note.sh. Inputs: that hook, tests/lib/assert.sh, the
-# decider settings reader, skills/ux-copy/SKILL.md, and the tracked Claude
-# Code and Codex registrations. A Pi row runs the hook the way the
+# Surface: hooks/ux-copy-note.sh.
+# Inputs: hooks/ux-copy-note.sh, hooks/tests/lib/assert.sh,
+# skills/ux-copy/SKILL.md, .claude/settings.json, .codex/hooks.json.
+# A Pi row runs the hook the way the
 # pi-hooks carrier spawns it, with the KENDEX_HOOK_SCOPE and KENDEX_HOOK_ROOT
 # its registry suite holds the carrier to.
 set -euo pipefail
@@ -15,7 +16,7 @@ TMP_ROOT=$(cd -- "$TMP_ROOT" && pwd -P) || { echo 'ux-copy-note: scratch=resolve
 trap 'rm -rf -- "${TMP_ROOT:?}"' EXIT
 . "$TEST_DIR/lib/assert.sh"
 
-unset QA_UI_PATHS QA_PERF_PATHS KENDEX_ENV_FILE ORCH_STATE_DIR CODEX_HOME KENDEX_HOOK_SCOPE KENDEX_HOOK_ROOT
+unset QA_UI_PATHS CODEX_HOME KENDEX_HOOK_SCOPE KENDEX_HOOK_ROOT
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OPTIONAL_LOCKS COPILOT_PROJECT_DIR
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 case "$OSTYPE" in msys* | cygwin*) export MSYS=winsymlinks:nativestrict ;; esac
@@ -28,14 +29,15 @@ INSTALL="$TMP_ROOT/install"
 GUIDE="$INSTALL/.agents/skills/ux-copy/SKILL.md"
 install_skills() { # SKILLS-DIRECTORY
   mkdir -p "$1"
-  cp -R -- "$CATALOG/skills/decider" "$CATALOG/skills/ux-copy" "$1/"
+  cp -R -- "$CATALOG/skills/ux-copy" "$1/"
 }
 mkdir -p "$HOME" "$REPO/shell" "$FALLBACK"
 install_skills "$INSTALL/.agents/skills"
 git -C "$REPO" init -q
 git -C "$REPO" config user.email ux-copy@example.com
 git -C "$REPO" config user.name 'UX copy suite'
-printf '[env]\nQA_UI_PATHS = "shell/**/*.qml ui/"\n' >"$REPO/kendex.settings.toml"
+git -C "$REPO" config gc.auto 0
+git -C "$REPO" config maintenance.auto false
 
 edit() { # TOOL CWD PATH SESSION [AGENT]
   jq -cn --arg t "$1" --arg c "$2" --arg p "$3" --arg s "$4" --arg a "${5:-}" \
@@ -82,11 +84,27 @@ check() { # ROW HARNESS PAYLOAD FIRST-LINE [DIAGNOSTIC CAUSE]
 
 session_rows() {
   local XDG_CACHE_HOME="$TMP_ROOT/cache-${HOOK##*/}"
+  local row target
   export XDG_CACHE_HOME
-  check 'configured globs replace the fallback' claude "$(edit Edit "$REPO" Other.tsx ui-session)" ''
-  check 'first match' claude "$(edit Edit "$REPO/shell" './Panel.qml' ui-session)" 'ux-copy-note: path=shell/Panel.qml'
-  check 'same session' claude "$(edit MultiEdit "$REPO" "$REPO/shell/New Panel.qml" ui-session)" ''
-  check 'Claude subagent' claude "$(edit MultiEdit "$REPO" "$REPO/shell/New Panel.qml" ui-session child)" 'ux-copy-note: path=shell/New Panel.qml'
+  while IFS='|' read -r row target; do
+    check "$row leaves the reminder available" claude "$(edit Edit "$REPO" "$target" js)" ''
+  done <<'EXCLUDED'
+Markdown|guide.md
+Documentation directory|docs/index.html
+Architecture documentation|docs/architecture/engine.md
+Test directory|tests/example.js
+Test file|src/example.test.js
+EXCLUDED
+  while IFS='|' read -r row target; do
+    check "First edit of $row" claude "$(edit Edit "$REPO" "$target" "$row")" "ux-copy-note: path=$target"
+  done <<'SOURCE'
+js|src/labels.js
+cli|src/commands.rs
+shell|shell/report.sh
+legal-terms|docs/legal/terms.md
+SOURCE
+  check 'same session' claude "$(edit MultiEdit "$REPO" "$REPO/shell/New Panel.qml" js)" ''
+  check 'Claude subagent' claude "$(edit MultiEdit "$REPO" "$REPO/shell/New Panel.qml" js child)" 'ux-copy-note: path=shell/New Panel.qml'
 }
 
 confined_session_row() {
@@ -108,11 +126,16 @@ printf 'not a directory' >"$TMP_ROOT/cache-file"
 XDG_CACHE_HOME="$TMP_ROOT/cache-file" check 'unwritable cache' claude \
   "$(edit Edit "$REPO" shell/Panel.qml unwritable-cache)" 'ux-copy-note: path=shell/Panel.qml' 'ux-copy-note: marker=unwritable'
 session_rows
-check 'Codex directory glob' codex "$(edit Write "$REPO" ui/nested/View.txt codex-dir)" 'ux-copy-note: path=ui/nested/View.txt'
+printf '[env]\nQA_UI_PATHS = "ui/"\n' >"$REPO/kendex.settings.toml"
+check 'project screenshot setting does not suppress the reminder' claude \
+  "$(edit Edit "$REPO" src/output.js configured-qa-paths)" 'ux-copy-note: path=src/output.js'
+QA_UI_PATHS='ui/' check 'environment screenshot setting does not suppress the reminder' claude \
+  "$(edit Edit "$REPO" src/output.js environment-qa-paths)" 'ux-copy-note: path=src/output.js'
+check 'Codex direct Write to a text resource' codex "$(edit Write "$REPO" ui/nested/View.txt codex-text)" 'ux-copy-note: path=ui/nested/View.txt'
 install_skills "$FALLBACK/.agents/skills"
 FIXTURE_INSTALL="$FALLBACK" EXPECTED_GUIDE="$FALLBACK/.agents/skills/ux-copy/SKILL.md" \
   check 'project install with no Git or settings' claude "$(edit Write "$FALLBACK" ui/View.tsx fallback)" 'ux-copy-note: path=ui/View.tsx'
-QA_UI_PATHS='*.qml' check 'otherwise matching path outside any project' claude \
+check 'path outside any project' claude \
   "$(edit Edit "$REPO/shell" '../../home/Other.qml' outside)" ''
 
 patch_payload() { # SESSION PATCH-BODY
@@ -122,8 +145,8 @@ patch_payload() { # SESSION PATCH-BODY
 move_rows() {
   local XDG_CACHE_HOME="$TMP_ROOT/move-cache-${HOOK##*/}"
   export XDG_CACHE_HOME
-  check 'Codex matching destination' codex "$(
-    patch_payload codex-move $'*** Update File: outside/Old.qml\n*** Move to: shell/nested/New Panel.qml'
+  check 'Codex move from a test to an eligible destination' codex "$(
+    patch_payload codex-move $'*** Update File: tests/Old.qml\n*** Move to: shell/nested/New Panel.qml'
   )" 'ux-copy-note: path=shell/nested/New Panel.qml'
 }
 check 'Codex ordinary update' codex "$(
@@ -137,44 +160,46 @@ add_rows() {
 }
 add_rows
 move_rows
-check 'Codex delete and nonmatching destination' codex "$(
-  patch_payload codex-delete $'*** Delete File: shell/Removed.qml\n*** Update File: shell/Old.qml\n*** Move to: outside/Old.qml'
+check 'Codex skips deletions and a move to a test path' codex "$(
+  patch_payload codex-delete $'*** Delete File: shell/Removed.qml\n*** Update File: shell/Old.qml\n*** Move to: tests/Old.qml'
 )" ''
 
 check 'malformed payload' claude '{' 'ux-copy-note: reader=payload'
 mkdir -p "$FALLBACK/.kendex/settings.toml"
-check 'unreadable setting' claude "$(edit Edit "$FALLBACK" ui/View.tsx bad-setting)" \
-  'ux-copy-note: settings=unreadable' "kendex-env: not-file arg1=$FALLBACK/.kendex/settings.toml"
-bad_candidate="*** Add File: $FALLBACK/ui/View.tsx"
+FIXTURE_INSTALL="$FALLBACK" EXPECTED_GUIDE="$FALLBACK/.agents/skills/ux-copy/SKILL.md" \
+  check 'unreadable settings do not suppress the reminder' claude \
+    "$(edit Edit "$FALLBACK" src/notice.sh bad-setting)" 'ux-copy-note: path=src/notice.sh'
+bad_candidate='*** Add File: missing/../Bad.qml'
 valid_candidate='*** Add File: shell/Valid.qml'
-combined_cause=$'ux-copy-note: settings=unreadable\n'"kendex-env: not-file arg1=$FALLBACK/.kendex/settings.toml"
-check 'Codex unreadable candidate before matching candidate' codex \
+check 'Codex unreadable path before eligible path' codex \
   "$(patch_payload bad-first "$bad_candidate"$'\n'"$valid_candidate")" \
-  'ux-copy-note: path=shell/Valid.qml' "$combined_cause"
-check 'Codex unreadable candidate after matching candidate' codex \
+  'ux-copy-note: path=shell/Valid.qml' 'ux-copy-note: reader=path'
+check 'Codex unreadable path after eligible path' codex \
   "$(patch_payload bad-last "$valid_candidate"$'\n'"$bad_candidate")" \
-  'ux-copy-note: path=shell/Valid.qml' "$combined_cause"
+  'ux-copy-note: path=shell/Valid.qml' 'ux-copy-note: reader=path'
 
 NESTED="$REPO/nested"
 SIBLING="$TMP_ROOT/sibling"
 mkdir -p "$NESTED" "$SIBLING"
 git -C "$SIBLING" init -q
-printf '[env]\nQA_UI_PATHS = "views/"\n' >"$NESTED/kendex.settings.toml"
-printf '[env]\nQA_UI_PATHS = "layouts/**/*.txt"\n' >"$SIBLING/kendex.settings.toml"
-check 'nested project setting beats enclosing Git setting' claude \
+touch "$NESTED/kendex.toml"
+check 'nested project supplies the path root' claude \
   "$(edit Edit "$REPO" "$NESTED/views/Panel.txt" nested)" 'ux-copy-note: path=views/Panel.txt'
-check 'sibling checkout uses its own setting' claude \
+check 'sibling checkout supplies the path root' claude \
   "$(edit Edit "$REPO" "$SIBLING/layouts/Panel.txt" sibling)" 'ux-copy-note: path=layouts/Panel.txt'
 
-printf 'old\n' >"$REPO/shell/Tracked.qml"
+mkdir -p "$REPO/docs"
+printf 'old\n' >"$REPO/docs/update.md"
+printf 'old\n' >"$REPO/shell/tracked.sh"
 printf 'unchanged\n' >"$REPO/shell/Unchanged.qml"
-git -C "$REPO" add shell/Tracked.qml shell/Unchanged.qml
+git -C "$REPO" add docs/update.md shell/tracked.sh shell/Unchanged.qml
 git -C "$REPO" commit -q -m tracked
-printf 'new\n' >"$REPO/shell/Tracked.qml"
+printf 'new\n' >"$REPO/docs/update.md"
+printf 'new\n' >"$REPO/shell/tracked.sh"
 touch -t 201001010000 "$REPO/shell/Unchanged.qml"
 index_before=$(git -C "$REPO" hash-object .git/index)
 BASH_EVENT=$(jq -cn --arg c "$NESTED" '{tool_name:"Bash",cwd:$c,session_id:"bash-edit",tool_input:{command:"true"}}')
-check 'Claude Bash from nested project sees outer tracked edit' claude "$BASH_EVENT" 'ux-copy-note: path=shell/Tracked.qml'
+check 'Claude Bash skips tracked docs and sees the outer tracked shell edit' claude "$BASH_EVENT" 'ux-copy-note: path=shell/tracked.sh'
 assert_eq "$(git -C "$REPO" hash-object .git/index)" "$index_before" 'Claude Bash leaves the Git index unchanged'
 cp -- "$REPO/.git/index" "$TMP_ROOT/refreshable-index"
 GIT_INDEX_FILE="$TMP_ROOT/refreshable-index" git -C "$REPO" status --porcelain=v1 -z --untracked-files=no --no-renames >/dev/null
@@ -222,7 +247,7 @@ printf '#!%s\ncase " $* " in *" status "*) echo "warning: planted" >&2 ;; esac\n
   >"$TMP_ROOT/warning-git-bin/git"
 chmod +x "$TMP_ROOT/warning-git-bin/git"
 PATH="$TMP_ROOT/warning-git-bin:$PATH" check 'Claude Bash with a git warning' claude \
-  "$(jq -c '.session_id = "warning-git"' <<<"$BASH_EVENT")" 'ux-copy-note: path=shell/Tracked.qml'
+  "$(jq -c '.session_id = "warning-git"' <<<"$BASH_EVENT")" 'ux-copy-note: path=shell/tracked.sh'
 BASH_EVENT=$(jq -c '.session_id = "shell-other"' <<<"$BASH_EVENT")
 check 'Codex Bash stays silent' codex "$BASH_EVENT" ''
 
@@ -262,11 +287,10 @@ codex_backslash_rows() {
 }
 codex_backslash_rows
 RELOCATED="$SIBLING/codex-global"
-mkdir -p "$SIBLING/.agents/skills/decider/scripts/lib"
-printf 'printf "fixture reader crossed scope\\n" >&2\nreturn 17\n' >"$SIBLING/.agents/skills/decider/scripts/lib/kendex-env.sh"
+install_skills "$SIBLING/.agents/skills"
 install_skills "$HOME/.agents/skills"
 CODEX_HOME="$RELOCATED" EXPECTED_GUIDE="$HOME/.agents/skills/ux-copy/SKILL.md" \
-  check 'relocated global Codex skips adjacent project reader' codex-global \
+  check 'relocated global Codex uses its global guide' codex-global \
     "$(edit Edit "$REPO" shell/Panel.qml global-shared)" 'ux-copy-note: path=shell/Panel.qml'
 mkdir -p "$TMP_ROOT/dotfiles/claude-home"
 ln -s "$TMP_ROOT/dotfiles/claude-home" "$HOME/.claude"
@@ -280,13 +304,13 @@ pi_edit() { # PATH SESSION
   jq -cn --arg p "$1" --arg s "$2" '{tool_name:"Edit",session_id:$s,tool_input:{file_path:$p}}'
 }
 # A Pi global root moved into a checkout is spelled like that checkout's
-# project install, and its shared tree holds the planted reader.
+# project install, and its shared tree holds a different guide.
 pi_rows() {
   local XDG_CACHE_HOME="$TMP_ROOT/pi-cache-${HOOK##*/}"
   export XDG_CACHE_HOME
   KENDEX_HOOK_SCOPE=global KENDEX_HOOK_ROOT="$SIBLING/.pi" \
     EXPECTED_GUIDE="$HOME/.agents/skills/ux-copy/SKILL.md" \
-    check 'relocated global Pi skips adjacent project reader' pi-global \
+    check 'relocated global Pi uses its global guide' pi-global \
       "$(pi_edit "$REPO/shell/Panel.qml" pi-relocated)" 'ux-copy-note: path=shell/Panel.qml'
 }
 pi_rows
@@ -354,15 +378,6 @@ unbound_rows() {
   check 'unbound hook path, same session' unbound "$(edit Bash "$REPO" '' unbound)" ''
 }
 unbound_rows
-
-while IFS='|' read -r row setting changed expected; do
-  QA_UI_PATHS="$setting" check "QA_UI_PATHS $setting / $changed" claude \
-    "$(edit Edit "$REPO" "$changed" "$row")" "$expected"
-done <<'GLOBS'
-suffix|shell/**/*.qml|shell/views/Panel.txt|
-nested-glob|docs/* ui/src/*|ui/src/deep/Panel.tsx|ux-copy-note: path=ui/src/deep/Panel.tsx
-prefix|ui/src|ui/srcx/Panel.tsx|
-GLOBS
 
 printf 'pass: %s   fail: %s\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
