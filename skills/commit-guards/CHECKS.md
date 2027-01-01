@@ -268,18 +268,19 @@ The strings each family tracks:
 - Dash: `"…"` and `'…'` with escapes.
 - Markup: none.
 
-In JavaScript and TypeScript code state, a slash that does not begin `//` or `/*`, preceded on its line only by whitespace, `if`, optional whitespace, `(` and optional whitespace, opens a same-line regex body. Escapes skip the next byte; bracket classes keep their slashes inside the body. Quotes, backticks and comment leaders in that body are data. Only an unescaped slash outside a class closes it. A missing same-line closer leaves the file unmeasured with `comment-reader:unclosed-regex line=N`.
+In JavaScript and TypeScript code, `//` and `/*` take precedence over a regex opener. Otherwise, the previous significant token decides whether a slash can open a regex. The scanner carries that token across lines and ignores whitespace and comments. At the start of a file or after an operand-opening token such as `=`, `|`, `(`, `[`, `,`, `;` or `return`, it looks for an unescaped slash outside bracket classes on the same line. If it finds one, it treats the whole body as data, including quotes, backticks and comment leaders. Without that closer, it reads a plain slash. Identifiers, numbers, literals, closing brackets, `++`, `--` and `<` do not open a regex. In JSX this keeps the slash in a closing or self-closing tag from opening one.
 
 The scanner is a character walk, not a parser. Its limits, each pinned by a control in [`tests/comments.test.sh`](https://github.com/vanillagreencom/kendex/blob/main/skills/commit-guards/tests/comments.test.sh):
 
-- Outside the leading `if (` form above, a `//` inside a JavaScript regex literal, a `#` glued to a Python or TOML value (`x = 1#c`), and a `--` inside a Lua long string `[[…]]` are read by the rules above, not the language's.
+- The JavaScript slash rule does not distinguish `)` ending a control condition from `)` ending an expression, or `}` ending a block from `}` ending an object. A regex immediately after either closing token is read as code. It also does not resolve keyword context or infer statement boundaries from line breaks.
+- A `#` glued to a Python or TOML value (`x = 1#c`) is read as code. A `--` inside a Lua long string `[[…]]` is read as a comment.
 - A JavaScript template literal is one string to its closing backtick; a nested template inside `${…}` is not tracked.
 - A Rust nested block comment closes at the first `*/`; a Lua `--[==[` level is not tracked.
 - A `)` ending an unparenthesised `case` pattern inside a double-quoted `$(…)` closes the substitution, so a comment after that pattern is read as string text; a `(a)` pattern is tracked.
 - A shell line opening two heredocs honours the first; a Ruby heredoc, a YAML block scalar (`key: |`) and a Makefile recipe's shell are read as code, so a `#` inside them is a comment.
 - A Vue or Svelte file is judged for `<!-- -->` only; the `//` inside its script block is not read.
 - A C or JavaScript string ends at its line (a trailing backslash continuation is not tracked); a Rust string does not.
-- A file that ends inside a block comment, a heredoc body or a string spanning lines is unmeasured, and the refusal names the reader as the cause, `comment-reader:unclosed-string line=N` for a quote, with the opener's line. Outside the leading `if (` form above, a JavaScript regex literal holding an odd number of backticks can leave the file in that state.
+- A file that ends inside a block comment, a heredoc body or a string spanning lines is unmeasured, and the refusal names the reader as the cause, `comment-reader:unclosed-string line=N` for a quote, with the opener's line.
 
 ## commit-msg
 
