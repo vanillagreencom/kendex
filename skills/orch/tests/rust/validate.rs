@@ -8963,8 +8963,7 @@ fn a_foreground_run_whose_executor_dies_is_held_while_its_command_runs_and_close
     assert!(!Path::new(&dir).join("exit").exists());
 }
 
-/// A foreground run of the round whose executor and command a unit stop
-/// ended together, so it left no sentinel: its run directory.
+/// A foreground run that lost its executor and command before writing a sentinel.
 fn gone_foreground_run(w: &World) -> String {
     let fifo = w.root.join("hold");
     assert!(program("mkfifo").arg(&fifo).status().unwrap().success());
@@ -8991,11 +8990,16 @@ fn gone_foreground_run(w: &World) -> String {
         .stderr(std::process::Stdio::null());
     let mut child = Owned(child.spawn().unwrap());
     until(|| recorded_run(&w.worktree).is_some());
-    let dir = recorded_run(&w.worktree).unwrap().display().to_string();
-    kill_group(&Path::new(&dir).join("pid"));
+    let dir = recorded_run(&w.worktree).unwrap();
+    // Reap the executor before ending the command so it cannot write the sentinel.
     child.0.kill().unwrap();
     child.0.wait().unwrap();
-    dir
+    kill_group(&dir.join("pid"));
+    assert!(
+        !dir.join("exit").try_exists().unwrap(),
+        "foreground fixture left an exit sentinel"
+    );
+    dir.display().to_string()
 }
 
 /// A run with no sentinel whose work is gone reads lost in `--record` as
