@@ -3763,7 +3763,16 @@ fn task_plan(
         .collect();
     let (private_settings, mut hidden) = hide_private_settings(settings, &folders, &view_root)?;
     // A login profile can export these to the terminal the task starts in.
-    hidden.extend(["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"].map(str::to_owned));
+    hidden.extend(
+        [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_BOT_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+        ]
+        .map(str::to_owned),
+    );
     views.mounts.extend(private_settings.mounts());
     if let Some(broker) = env_dir(PASSWORD_BROKER_VAR).and_then(|dir| resolved(&dir))
         && folders.iter().any(|folder| paths_overlap(&broker, folder))

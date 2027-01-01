@@ -2106,7 +2106,7 @@ class ProtectedTaskContract(TaskContract):
         for name in (*names, "PLAIN_KEY"):
             self.tmux("set-environment", "-g", name, value)
         # A login profile exports these to the terminal itself.
-        tokens = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
+        tokens = ("GH_TOKEN", "GITHUB_TOKEN", "GH_BOT_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
         self.root.joinpath("login/.bash_profile").write_text("".join("export %s=made-up\n" % name for name in (*tokens, "PROFILE_KEY")))
         broker = self.home / "broker"
         broker.mkdir()
