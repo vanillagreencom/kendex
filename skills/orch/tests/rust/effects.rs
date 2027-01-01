@@ -24197,7 +24197,9 @@ while IFS= read -r _line; do :; done
     let probe = world.probe("KEN-2195", 1);
     assert_private_inputs(&probe);
     let lock = locks.join(format!("{session}.lock"));
-    let meta = lock.metadata().unwrap();
+    let meta = lock
+        .metadata()
+        .expect("the confined launch provisions its canonical operation lock");
     let lock_inode = format!("lock-inode={}:{}", meta.dev(), meta.ino());
     assert_eq!(std::fs::read_to_string(lock).unwrap(), "own lock");
     assert_eq!(

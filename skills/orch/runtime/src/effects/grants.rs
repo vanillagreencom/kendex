@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -1442,7 +1443,7 @@ struct SeatViews {
 #[derive(Clone, Copy)]
 enum SeatOwn<'a> {
     ClaudeState(&'a Path),
-    CopilotSession(&'a str),
+    CopilotSession { id: &'a str, setup_only: bool },
 }
 
 struct ClaudeProject<'a> {
@@ -1950,7 +1951,7 @@ impl SeatViews {
         kind: Harness,
         project: &ClaudeProject,
         own: SeatOwn,
-    ) -> Result<()> {
+    ) -> Result<Range<usize>> {
         let backing = seat_backing(view_root, seat);
         let home = backing.join("home");
         self.directories.extend([backing.clone(), home.clone()]);
@@ -1959,7 +1960,7 @@ impl SeatViews {
             HomeWrites::Folders(folders) if kind == Harness::Claude => folders,
             HomeWrites::Folders(_) | HomeWrites::Whole(_) => &[],
         };
-        let own_copilot = matches!(own, SeatOwn::CopilotSession(_));
+        let own_copilot = matches!(own, SeatOwn::CopilotSession { .. });
         for path in seat_entries(seat)? {
             let name = path.file_name().and_then(|name| name.to_str());
             if matches!(own, SeatOwn::ClaudeState(_)) && name == Some(CLAUDE_STATE_FILE) {
@@ -2025,7 +2026,9 @@ impl SeatViews {
             self.bind_account_entry(path, !required)?;
         }
         match own {
-            SeatOwn::CopilotSession(id) => self.copilot_own(seat, &home, id)?,
+            SeatOwn::CopilotSession { id, setup_only } => {
+                self.copilot_own(seat, &home, id, setup_only)
+            }
             SeatOwn::ClaudeState(path) => {
                 if path.try_exists().map_err(|e| seat_read_failed(path, e))? {
                     self.bind(
@@ -2034,19 +2037,23 @@ impl SeatViews {
                         false,
                     );
                 }
+                self.claude_projects(operation, seat, &backing, project)?;
+                Ok(0..0)
             }
         }
-        if matches!(own, SeatOwn::ClaudeState(_)) {
-            self.claude_projects(operation, seat, &backing, project)?;
-        }
-        Ok(())
     }
 
     /// A Copilot lane's own seat: the settings copied into the view's home
     /// and its own `logs/` there, the store read-only but for the session's
     /// folder and operation lock. The status-line command can replace its
     /// record atomically in the session without reaching the seat's status records.
-    fn copilot_own(&mut self, seat: &Path, home: &Path, id: &str) -> Result<()> {
+    fn copilot_own(
+        &mut self,
+        seat: &Path,
+        home: &Path,
+        id: &str,
+        setup_only: bool,
+    ) -> Result<Range<usize>> {
         self.copies
             .push((seat.join(COPILOT_SETTINGS), home.join(COPILOT_SETTINGS)));
         self.directories.push(home.join(COPILOT_LOGS));
@@ -2059,30 +2066,31 @@ impl SeatViews {
             .expect("seat backing")
             .join(COPILOT_SESSION_STATE);
         let view_store = stores.join(id);
-        self.directories.extend([
-            stores,
-            view_store.clone(),
-            view_store.join(id),
-            view_store.join(COPILOT_OPERATION_LOCKS),
-        ]);
+        self.directories
+            .extend([stores, view_store.clone(), view_store.join(id)]);
         self.bind(view_store.clone(), store_at.clone(), false);
+        let first_write = self.mounts.len();
         // Neither folder may be a link to state outside this session.
         self.directories.extend([session.clone(), status.clone()]);
         self.bind(session, store_at.join(id), true);
         self.bind(status, seat.join(COPILOT_STATUS_DIR), true);
-        // Copilot coordinates with native clients on the canonical inode,
-        // including across clean exits. Do not expose the other lock entries.
-        let canonical = copilot_operation_lock(&store, id);
-        self.bind(
-            canonical.clone(),
-            copilot_operation_lock(&store_at, id),
-            true,
-        );
-        self.copilot_locks.push(CopilotOperationLock {
-            canonical,
-            mountpoint: copilot_operation_lock(&view_store, id),
-        });
-        Ok(())
+        if !setup_only {
+            // Copilot coordinates with native clients on the canonical inode,
+            // including across clean exits. Do not expose the other lock entries.
+            self.directories
+                .push(view_store.join(COPILOT_OPERATION_LOCKS));
+            let canonical = copilot_operation_lock(&store, id);
+            self.bind(
+                canonical.clone(),
+                copilot_operation_lock(&store_at, id),
+                true,
+            );
+            self.copilot_locks.push(CopilotOperationLock {
+                canonical,
+                mountpoint: copilot_operation_lock(&view_store, id),
+            });
+        }
+        Ok(first_write..self.mounts.len())
     }
 
     fn claude_projects(
@@ -2202,31 +2210,19 @@ fn seat_read_failed(path: &Path, e: std::io::Error) -> crate::error::Error {
 /// its scoped status directory. Other grants must leave the store and the
 /// legacy status directory read-only.
 fn check_copilot_store(
-    (seat, id): (&Path, &str),
+    seat: &Path,
     writable: &[PathBuf],
     views: &SeatViews,
+    own_mounts: Range<usize>,
     view_root: &Path,
 ) -> Result<()> {
     let store = seat.join(COPILOT_SESSION_STATE);
     let store_source = read_only_bind(store.clone())?;
     let status = seat.join(COPILOT_STATUS_DIR);
-    let own_mounts = [
-        (store_source.join(id), store.join(id)),
-        (
-            copilot_operation_lock(&store_source, id),
-            copilot_operation_lock(&store, id),
-        ),
-        (
-            store_source.join(id).join(COPILOT_STATUS_DIR),
-            status.clone(),
-        ),
-    ];
-    let mounts = views.mounts.iter().filter(|mount| {
-        mount.writable
-            && !own_mounts.iter().any(|(source, destination)| {
-                mount.source == *source && mount.destination == *destination
-            })
-    });
+    let mounts = views.mounts[..own_mounts.start]
+        .iter()
+        .chain(&views.mounts[own_mounts.end..])
+        .filter(|mount| mount.writable);
     let destinations = mounts
         .clone()
         .filter(|mount| mount.destination != *seat || !mount.source.starts_with(view_root))
@@ -2793,6 +2789,7 @@ pub(super) fn of(
     }
     let mut claude_key = None;
     let mut implicit_claude_home = None;
+    let mut own_copilot_mounts = 0..0;
     if answer == Answer::Confined && seat_views {
         let native_slug = claude_owned_key(mail_root);
         let project = ClaudeProject {
@@ -2818,10 +2815,16 @@ pub(super) fn of(
                     .unwrap_or(seat)
                     .join(CLAUDE_STATE_FILE);
                 let own = match &own_copilot {
-                    Some((_, id)) => SeatOwn::CopilotSession(id),
+                    Some((_, id)) => SeatOwn::CopilotSession { id, setup_only },
                     None => SeatOwn::ClaudeState(&claude_state),
                 };
-                views.add(operation, &view_root, seat, *kind, &project, own)?;
+                let own_mounts = views.add(operation, &view_root, seat, *kind, &project, own)?;
+                if own_copilot
+                    .as_ref()
+                    .is_some_and(|(selected, _)| selected == seat)
+                {
+                    own_copilot_mounts = own_mounts;
+                }
                 if *kind == Harness::Claude {
                     claude_key = Some(native_slug.clone());
                     if homes.cleared {
@@ -3029,9 +3032,9 @@ pub(super) fn of(
         });
     }
     if answer == Answer::Confined
-        && let Some((seat, id)) = &own_copilot
+        && let Some((seat, _)) = &own_copilot
     {
-        check_copilot_store((seat, id), &writable, &views, &view_root)?;
+        check_copilot_store(seat, &writable, &views, own_copilot_mounts, &view_root)?;
     }
     let gh_token = match answer {
         Answer::Confined => {
@@ -4994,6 +4997,49 @@ pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "prepare and inspect a disposable Copilot seat and its projections"
+    )]
+    fn a_copilot_worktree_helper_needs_no_lock_and_launch_preparation_preserves_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let seat = root.join("seat");
+        let store = seat.join(COPILOT_SESSION_STATE);
+        std::fs::create_dir_all(&store).unwrap();
+        let id = "fixture-session";
+        let lock = copilot_operation_lock(&store, id);
+
+        let mut setup = SeatViews::default();
+        setup
+            .copilot_own(&seat, &root.join("setup/home"), id, true)
+            .unwrap();
+        assert!(setup.copilot_locks.is_empty());
+        assert!(!setup.mounts.iter().any(|mount| mount.destination == lock));
+
+        std::fs::create_dir(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "existing lock").unwrap();
+        let before = lock.metadata().unwrap();
+        for run in ["launch", "resume"] {
+            let mut views = SeatViews::default();
+            views
+                .copilot_own(&seat, &root.join(run).join("home"), id, false)
+                .unwrap();
+            for directory in &views.directories {
+                std::fs::create_dir_all(directory).unwrap();
+            }
+            let [preparation] = views.copilot_locks.as_slice() else {
+                panic!("expected one operation lock in the {run} projection");
+            };
+            assert_eq!(preparation.canonical, lock);
+            preparation.write().unwrap();
+            let after = lock.metadata().unwrap();
+            assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+            assert_eq!(std::fs::read_to_string(&lock).unwrap(), "existing lock");
+        }
+    }
 
     #[cfg(unix)]
     #[allow(
