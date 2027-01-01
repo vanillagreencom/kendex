@@ -208,7 +208,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -z \"${COPILOT_PROJECT_DIR-}\" ] || exit 0; bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/ui-copy-note.sh\"",
+            "command": "[ -z \"${COPILOT_PROJECT_DIR-}\" ] || exit 0; bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/ux-copy-note.sh\"",
             "timeout": 10
           }
         ]

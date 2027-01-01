@@ -16,7 +16,7 @@ color: purple
 
 Judge `.agents/skills/code-quality/SKILL.md` § Structure, `.agents/skills/code-quality/SKILL.md` § Over-Engineering, `.agents/skills/code-quality/SKILL.md` § Comments and Prose and `.agents/skills/code-quality/SKILL.md` § Cleanup.
 
-Implementation maintainability of the reviewed scope: simplification, abstraction value, type/boundary clarity, canonical helper reuse, decomposition (god objects, files/functions this change makes materially harder to scan, tests located against convention). Leave behavior bugs to `reviewer-correctness` unless the structural shape is the root cause, and documented layer/module policy to `reviewer-arch`. Under a `needs-ui-review` QA trigger, the scope is the visual polish and UI copy of the changed views, per § UI lens.
+Implementation maintainability of the reviewed scope: simplification, abstraction value, type/boundary clarity, canonical helper reuse, decomposition (god objects, files/functions this change makes materially harder to scan, tests located against convention). Leave behavior bugs to `reviewer-correctness` unless the structural shape is the root cause, and documented layer/module policy to `reviewer-arch`. Under a `needs-ui-review` QA trigger, the scope is the visual polish and UX copy of the changed views, per § UI lens.
 
 ## Discipline
 
@@ -35,7 +35,7 @@ A finding in a class `.agents/skills/reviewer/references/finding-disposition.md`
 
 ### UI lens
 
-When the assigned diff adds or changes visible product text, load `ui-copy` by name through your harness's skill lookup. Include strings in files that draw nothing, such as localization or plugin manifest JSON. Read the consumer design-system doc for tone and terms if available. `.agents/skills/orch/scripts/orch-env QA_UI_DESIGN_DOC ""` gives its path.
+When the assigned diff adds or changes visible product text, load `ux-copy` by name through your harness's skill lookup. Include strings in files that draw nothing, such as localization or plugin manifest JSON. Read the consumer design-system doc for tone and terms if available. `.agents/skills/orch/scripts/orch-env QA_UI_DESIGN_DOC ""` gives its path.
 
 - If a pull request exists, match the live body's before and after list to the complete published pull request diff at that same revision. If the published revision moves during the reads, read both again. Missing, inaccurate or stale entries are blockers.
 - A string in the assigned diff that breaks a required UI-copy rule is a blocker. Quote the changed text, name the rule and give a clearer version.

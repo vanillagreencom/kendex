@@ -1,6 +1,6 @@
-# UI copy reviewer fixture
+# UX copy reviewer fixture
 
-The changed JSON supplies visible labels in a transcript list. Use cases A, B and D in separate reviews with the catalog `reviewer-quality` agent and the `ui-copy` skill. Use case C with the final body check in [orch's publication workflow](../../orch/references/publication.md#pr-body). Compare the findings and body with the expected results.
+The changed JSON supplies visible labels in a transcript list. Use cases A, B and D in separate reviews with the catalog `reviewer-quality` agent and the `ux-copy` skill. Use case C with the final body check in [orch's publication workflow](../../orch/references/publication.md#pr-body). Compare the findings and body with the expected results.
 
 ## Case A input
 

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # ---
-# name: ui-copy-note
+# name: ux-copy-note
 # event: PostToolUse
 # matcher: Edit|MultiEdit|Write|Bash
-# description: Gives the session the installed ui-copy skill path after the first matching edit attempt. Successful Claude Code Bash calls check tracked changes across the checkout, including changes already present. Matches each path relative to its project against QA_UI_PATHS. When the setting is unset or empty, the fallback is *.qml *.tsx *.jsx *.vue *.svelte. Codex apply_patch renames use the destination and deletions are skipped. A Pi copy reads its skills under the registration scope and root the pi-hooks carrier passes as KENDEX_HOOK_SCOPE and KENDEX_HOOK_ROOT. Not run on copilot: postToolUse has no measured additionalContext delivery to the model. Not run on gemini: the AfterTool edit payload and context delivery are unmeasured. Not run on opencode: it executes no hook commands. Not run on cursor: it executes no edit event. Not run on antigravity: its toolCall.args payload has no reader here.
-# summary: Points the assistant at the UI copy rules on the first matching edit attempt or Claude Code Bash result with matching tracked changes.
+# description: Gives the session the installed ux-copy skill path after the first matching edit attempt. Successful Claude Code Bash calls check tracked changes across the checkout, including changes already present. Matches each path relative to its project against QA_UI_PATHS. When the setting is unset or empty, the fallback is *.qml *.tsx *.jsx *.vue *.svelte. Codex apply_patch renames use the destination and deletions are skipped. A Pi copy reads its skills under the registration scope and root the pi-hooks carrier passes as KENDEX_HOOK_SCOPE and KENDEX_HOOK_ROOT. Not run on copilot: postToolUse has no measured additionalContext delivery to the model. Not run on gemini: the AfterTool edit payload and context delivery are unmeasured. Not run on opencode: it executes no hook commands. Not run on cursor: it executes no edit event. Not run on antigravity: its toolCall.args payload has no reader here.
+# summary: Points the assistant at the UX copy rules on the first matching edit attempt or Claude Code Bash result with matching tracked changes.
 # safety: Advisory reader. The standard installed settings loader resolves the effective QA_UI_PATHS value from the process environment and the edited project's settings and private env data. Claude Code Bash calls also read tracked Git status. Writes a session marker under the XDG cache directory and prunes markers older than 30 days. Reader or marker failures produce keyed context at exit 0.
 # timeout: 10
 # harnesses: [claude, codex, pi]
-# requires-skills: [decider, ui-copy]
+# requires-skills: [decider, ux-copy]
 # reads-registration: true
 # ---
 
@@ -30,20 +30,20 @@ context() { # TEXT
 
 notice() { # KEY VALUE [DETAIL]
   local detail=${3:-}
-  context "ui-copy-note: $1=$2${detail:+$'\n'$detail}"
+  context "ux-copy-note: $1=$2${detail:+$'\n'$detail}"
 }
 
 # The exclusive create lets just one competing call speak. Prints the marker
 # diagnostic the message carries, and fails once the session is marked.
 mark_session() {
   if [ -z "$KEY" ]; then
-    printf '%s' 'ui-copy-note: marker=no-session-id'
+    printf '%s' 'ux-copy-note: marker=no-session-id'
   elif (umask 077 && mkdir -p -- "$STATE_DIR" && set -C && : >"$STATE_DIR/$KEY") 2>/dev/null; then
-    find "$STATE_DIR" -type f -mtime +30 -delete 2>/dev/null || printf '%s' 'ui-copy-note: marker=prune-failed'
+    find "$STATE_DIR" -type f -mtime +30 -delete 2>/dev/null || printf '%s' 'ux-copy-note: marker=prune-failed'
   elif [ -e "$STATE_DIR/$KEY" ]; then
     return 1
   else
-    printf '%s' 'ui-copy-note: marker=unwritable'
+    printf '%s' 'ux-copy-note: marker=unwritable'
   fi
 }
 
@@ -78,7 +78,7 @@ TOOL=${PAYLOAD%%$'\n'*}
 PAYLOAD=${PAYLOAD#*$'\n'}
 KEY=${PAYLOAD%%$'\n'*}
 case "$KEY" in '' | .* | *[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-]*) KEY='' ;; esac
-STATE_DIR="${XDG_CACHE_HOME:-${HOME:-}/.cache}/kendex/ui-copy-note"
+STATE_DIR="${XDG_CACHE_HOME:-${HOME:-}/.cache}/kendex/ux-copy-note"
 [ -z "$KEY" ] || [ ! -e "$STATE_DIR/$KEY" ] || exit 0
 
 case "$TOOL" in Edit | MultiEdit | Write | apply_patch | Bash) ;; *) exit 0 ;; esac
@@ -135,10 +135,10 @@ case "${KENDEX_HOOK_SCOPE-}" in
     # spelling.
     # A global Codex install must resolve independently of the edited checkout.
     if [[ "$CODEX_ROOT" == /* || "$CODEX_ROOT" =~ $absolute_root ]] &&
-        [ "$HOOK_PATH" -ef "$CODEX_ROOT/hooks/ui-copy-note.sh" ]; then
+        [ "$HOOK_PATH" -ef "$CODEX_ROOT/hooks/ux-copy-note.sh" ]; then
       NATIVE_ROOT=$CODEX_ROOT
       HARNESS=codex
-    elif [ "$HOOK_PATH" -ef "$CLAUDE_ROOT/hooks/ui-copy-note.sh" ]; then
+    elif [ "$HOOK_PATH" -ef "$CLAUDE_ROOT/hooks/ux-copy-note.sh" ]; then
       NATIVE_ROOT=$CLAUDE_ROOT
       HARNESS=claude
     else
@@ -146,12 +146,12 @@ case "${KENDEX_HOOK_SCOPE-}" in
       HARNESS=''
       if [[ "$HOOK_PATH" == /* || "$HOOK_PATH" =~ $absolute_root ]]; then
         case "$HOOK_PATH" in
-          */.claude/hooks/ui-copy-note.sh)
-            PROJECT_INSTALL=${HOOK_PATH%/.claude/hooks/ui-copy-note.sh}
+          */.claude/hooks/ux-copy-note.sh)
+            PROJECT_INSTALL=${HOOK_PATH%/.claude/hooks/ux-copy-note.sh}
             HARNESS=claude
             ;;
-          */.codex/hooks/ui-copy-note.sh)
-            PROJECT_INSTALL=${HOOK_PATH%/.codex/hooks/ui-copy-note.sh}
+          */.codex/hooks/ux-copy-note.sh)
+            PROJECT_INSTALL=${HOOK_PATH%/.codex/hooks/ux-copy-note.sh}
             HARNESS=codex
             ;;
         esac
@@ -288,7 +288,7 @@ MATCH=''
 ISSUES='' LOADED_ROOT=''
 reader_issue() { # KEY VALUE [CAUSE]
   local cause=${3:-}
-  ISSUES="${ISSUES:+$ISSUES$'\n'}ui-copy-note: $1=$2${cause:+$'\n'$cause}"
+  ISSUES="${ISSUES:+$ISSUES$'\n'}ux-copy-note: $1=$2${cause:+$'\n'$cause}"
 }
 while IFS= read -r candidate; do
   if ! file=$(edited_file "$candidate" 2>&1); then
@@ -325,7 +325,7 @@ if [ -z "$MATCH" ]; then
   exit 0
 fi
 
-REFERENCE=$(installed ui-copy SKILL.md) || { notice reference missing "$ISSUES"; exit 0; }
+REFERENCE=$(installed ux-copy SKILL.md) || { notice reference missing "$ISSUES"; exit 0; }
 DETAIL="Read $REFERENCE and apply its required rules to this edit."
 MARK=$(mark_session) || { [ -z "$ISSUES" ] || context "$ISSUES"; exit 0; }
 DETAIL="$DETAIL${MARK:+$'\n'$MARK}"

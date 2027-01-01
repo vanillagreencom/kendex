@@ -1,6 +1,6 @@
 ---
-name: ui-copy
-description: "Load when writing or reviewing text a person sees in a product, including strings stored outside view files."
+name: ux-copy
+description: "Load when writing or reviewing any text a person sees in a product, including screens, command output, notifications, emails, and store pages."
 summary: "Required plain-language rules for product text, with examples and a pull request check."
 license: MIT
 user-invocable: true
@@ -11,7 +11,7 @@ metadata:
   bugs: "https://github.com/vanillagreencom/kendex/issues"
 ---
 
-# UI copy
+# UX copy
 
 Apply these rules to all new and changed text a person sees in a product, including refusals, notices, explainers, first-run text and terminal prompts. Include strings stored outside view files. Use `docs-writing` for documentation and `communication` for messages to the owner. A project's design system may set tone and terms within these rules.
 
