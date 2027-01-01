@@ -6719,6 +6719,14 @@ case "${1:-}" in
     if ! require_registered_project_worktree "$WT_PATH" "push it"; then
       exit 1
     fi
+    # A private item's commits go to no remote. Stop before the first network
+    # read, rewrite or send record, so the attempt stays unsent and the head
+    # unchanged. A mark that is no readable plain file counts as set.
+    PUSH_PRIVATE="$(git -C "$WT_PATH" rev-parse --absolute-git-dir)/lane-private" || exit 1
+    if [[ -L "$PUSH_PRIVATE" || -s "$PUSH_PRIVATE" || ( -e "$PUSH_PRIVATE" && ! ( -f "$PUSH_PRIVATE" && -r "$PUSH_PRIVATE" ) ) ]]; then
+      worktree_message push-private "$PUSH_PRIVATE" "Error: this item is private until its overseer clears the mark; nothing was pushed. Save it through orch, which writes a file for the overseer." >&2
+      exit 1
+    fi
     PUSH_CHECKOUT_MODE="$(worktree_checkout_mode "$WT_PATH")" || exit 1
     if [[ -n "$PUSH_CANDIDATE_HEAD" && "$PUSH_CHECKOUT_MODE" == claim ]]; then
       worktree_message push-candidate-checkout "$WT_PATH" "Materialize the item checkout before candidate publication." >&2

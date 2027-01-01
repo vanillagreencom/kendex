@@ -151,6 +151,10 @@ The members' rules, in the table's order:
 - `restacks`: a hop the map already holds adds none. Absent reads 0.
 - `push_attempt`: records the attempt ID, mode and preparation receipt name. Before transport the receipt records the publisher, effective repositories, destination ref, post-rebase commit and lease or observed prior tips. An ambiguous latest attempt holds a fresh push.
 - An explicit retry takes `attempt_id` and returns `result.attempt` with its original `id`, live `outcome` and saved `commit` when available. It reads the recorded refs on every retry of a recorded send, including after an earlier confirmation. A stopped publisher that never reached transport or a definitive single-destination rejection can return `not-landed`. For a send with no definitive answer, a moved, absent, partially published or unreadable ref leaves the outcome unresolved. A held result names the attempt ID and its `overseer` route. The route names the `item-overseer`, the item and its common checkout.
+- `push_attempt` state `filed`: `worktree push` stopped on the item's private mark, so origin holds nothing of this attempt. The attempt has no `send`. A review checkpoint and a save answer `outcome: filed` at exit 0.
+- `push_attempt.file`: `{path, sha256, head}` names the Git bundle a `filed` attempt wrote under the worktree's `tmp/`, with the commits the base lacks. It is null where the base already holds the head.
+- A preserved head with a `file` answers `outcome: filed` and `cause: overseer-copy-required` at exit 1, with no `result.head`. The overseer copies the file before the checkout goes.
+- A round closes on a `filed` review checkpoint of its own round and head while the file keeps its recorded hash.
 - A fresh push addresses the current checkout and uses its own attempt ID. Workflow callers advance only on a confirmed result matching their commit, destination ref and repositories.
 - Outside the bound lane, branch retry uses the common checkout's known destination and the workflow's full `ref`. Omit `ref` only for a branch whose name is the lowercased item key. Where no workflow item record exists, the worktree Git directory holds the same attempt fields, keyed by item.
 - A prepared base retry also takes the original prepared `base` and `head`. It reads the trusted origin base and stays held when a matching commit has no proven publication time. A legacy attempt with incomplete send evidence requires manual verification by the item's overseer.
@@ -198,7 +202,7 @@ A `stages[]` entry is `{kind, round_id, start, end}` in epoch seconds, with `out
 - `validate stop --item [ISSUE_ID] --run-dir [RUN_DIR]` writes `stop: {at}` before it ends the job.
 - `accept-result {round_id, outcome, run_dir?, end?, authorization?, summary_file?, attachments?}` closes the round's own entry, or with `run_dir` the run's `validate` entry.
 - `accept-result`'s `outcome` is required: `pass`, `fail`, `no-verdict`, `lost`, `stopped`, `no-change`, `handed-over` or `pass-excused`.
-- On a stage with `checkpoint_base`, a successful close at a different HEAD requires a confirmed `record-push` checkpoint for that HEAD at the round's recovery ref on `origin`. Acceptance reads the ref live. A successful close at the baseline needs no push.
+- On a stage with `checkpoint_base`, a successful close at a different HEAD requires a confirmed `record-push` checkpoint for that HEAD at the round's recovery ref on `origin`, or a private item's `filed` one. Acceptance reads the ref live, or the file's hash. A successful close at the baseline needs no push.
 - `accept-result`'s `end: {from_artifact: PATH}` takes the file's modification time, bounded to `[start, now]`; without it, the entry ends now.
 - A repeat `accept-result` reports the recorded close and can update the tracker comment when the request names a summary file.
 - A superseded entry cannot be accepted.
@@ -422,6 +426,7 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 | `obligation` | `{repo, item, parent_repo, parent_item}`, the item's original lineage. |
 | `tier`, `tier_inputs` | The tier the first launch's brief states, and `{estimate, delta, paths}`. |
 | `refresh`, `desktop`, `read_only` | `refresh` is `true` on a refresh lane. `desktop` is `true` where the overseer granted the owner's live display. `read_only` is `true` on a lane that changes no repository file. |
+| `private` | `true` on an item whose commits go to no remote. |
 | `kvm` | An absent field means no grant, and `true` records a grant requested only for a task that runs a VM, kept on restart and giving only that worker access to the host kernel's KVM interface at `/dev/kvm` on local confined Linux launches when the host has the device. |
 | `parked`, `park_owed`, `sandbox` | `parked`, `{head, repo, at, pr?, until_pr?, until_repo?}`, is a hosted lane's park after its sandbox stop. |
 | `pending_pr`, `pauses`, `capacity_wait`, `walled` | `pending_pr`, `{pr, repo, head, until_pr?, until_repo?}`; the paused spans; `capacity_wait`, `{at}`; `walled`, `{at}`. |
@@ -474,6 +479,15 @@ The members' rules, in the table's order:
 - `tier`: the brief states it by its workflow verb (`start` is `standard`) or by its one whole `item-tier` line.
 - `desktop`: every later launch keeps it.
 - `read_only`: [lane-directive.md § A read-only launch](../references/lane-directive.md#a-read-only-launch) states what it grants and which launches keep it.
+- `private`: absent or `false`, the lane record does not mark the item. Any other value marks it.
+- `private`: the file `lane-private` in the checkout's git directory carries the mark to `worktree push`, which stops every push of a marked checkout. The item is marked where the record or the file says so.
+- `private`: `orch-runtime private set --item ITEM` writes the record and the file from the overseer's checkout. In a worker it writes the file and sends the overseer one notice. `orch-runtime private clear --item ITEM` empties the file, then sets the record to `false`. It refuses in a worker.
+- `private`: where a hosted lane's file cannot be emptied, `private clear` reads the provider's list. With no sandbox for the item it sets the record to `false` and answers `carried: false`. With one listed it refuses `private-refused cause=sandbox-unread`, whose `detail` names the next step. Where the list cannot be read, or its row does not prove the lane's own sandbox, it refuses with the file's own cause. A refusal leaves the record marked.
+- `private`: a launch brings the file's mark into the record and writes the file again for a marked record. It never clears either. On a host it reads the file at a relaunch, and a read the provider does not answer leaves the record unchanged and the launch goes on. Its observation then carries `private_unread: ITEM`.
+- `private`: `orch-runtime private copy --item ITEM` copies the newest `filed` attempt's file to `items/ITEM/private-HEAD.bundle` in the overseer's state directory, after it checks the hash, the base and the head.
+- `private`: a park judges a head that `origin` does not hold by the item's mark, and an unread file counts as marked. A marked head parks where that copy of exactly this head stands or the base holds it. Else it refuses `park-refused reason=unpushed head=SHA copy=missing`, or `copy=old` where only another head has a copy.
+- `private`: a full close of a marked local lane makes the same test before it stops or removes anything. It refuses `private-refused cause=copy-missing` or `cause=copy-old` with the head as `detail`. An unread file counts as marked. A checkout that is gone or unreadable is not tested, nor is a repeat whose open close intent already records `item_files: removed`: that close made the test before it removed the files.
+- `private`: a full close of a hosted lane whose record is marked refuses `private-refused cause=hosted-close-unsupported` before any provider call, in every status, and the sandbox stands. `detail` names the two ways out: clear the mark once the repair may be public, or keep the sandbox for a version that closes one. The close does not read the file. Where only the file is marked, the push check on the host stops the preservation.
 - `park_owed` and `sandbox: "standing"` mark a stopped lane whose park's sandbox stop has not confirmed.
 - `pending_pr`: a relaunch moves `parked`'s pull request into `pending_pr`, and its span into `pauses` as `{from, to, cause: "parked"}`.
 - `capacity_wait`: it stands from a relaunch's first capacity refusal, then closes into `pauses` with `cause: "capacity"`.

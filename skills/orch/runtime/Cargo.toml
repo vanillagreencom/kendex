@@ -36,6 +36,8 @@ clap = { version = "4.6", features = ["derive"] }
 jiff = "0.2"
 # Watch process claims and turn-end transcript parsing.
 regex = "1"
+# The hash of a private item's saved file.
+sha2 = "0.11"
 tempfile = "3"
 
 [[test]]
@@ -133,6 +135,10 @@ path = "../tests/rust/state.rs"
 [[test]]
 name = "push"
 path = "../tests/rust/push.rs"
+
+[[test]]
+name = "private"
+path = "../tests/rust/private.rs"
 
 [[test]]
 name = "turnend"

@@ -459,6 +459,12 @@ enum Verb {
         #[arg(long, requires = "predecessor", conflicts_with = "mark")]
         recover: bool,
     },
+    /// An item's private mark, which keeps its commits off every remote.
+    Private {
+        action: ops::private::Action,
+        #[arg(long)]
+        item: String,
+    },
     /// Recheck the original Claude account of a saved headroom reset wait.
     HeadroomReset {
         #[command(flatten)]
@@ -2519,6 +2525,9 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 account.as_deref(),
                 now,
             )?
+        }
+        Verb::Private { action, item } => {
+            ops::private::run(action, &item, &resolve_settings(&flags)?, locking)?
         }
         Verb::Successor {
             target,

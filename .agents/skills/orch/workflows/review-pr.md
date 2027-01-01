@@ -550,7 +550,7 @@ Complete [Record verified findings](../schemas/workflow-state.md#record-verified
 
 ### Fix Round Checkpoint
 
-Checkpoint every changed round before its close, including a QA fix or a group handing off to the next group. Exception: [skill-rules.md § Private findings](../references/skill-rules.md#private-findings). Use a separate recovery branch on `origin` so the pull request keeps its current head and review order. Keep the lane's pending Review line through these checkpoints. Submit-pr publishes the final head to the pull request branch. The checkpoint requests no Copilot review or approval.
+Checkpoint every changed round before its close, including a QA fix or a group handing off to the next group. For a private item ([skill-rules.md § Private findings](../references/skill-rules.md#private-findings)), the request below writes a file in place of the push. Use a separate recovery branch on `origin` so the pull request keeps its current head and review order. Keep the lane's pending Review line through these checkpoints. Submit-pr publishes the final head to the pull request branch. The checkpoint requests no Copilot review or approval.
 
 The same request sent before the round's dev return saves the head to the round's save ref, `refs/heads/recovery/[LOWERCASE_ISSUE_ID]-save-[DEV_ROUND_ID]` ([oversee-lanes.md § Saving an open round](../references/oversee-lanes.md#saving-an-open-round)). The save ref is separate from the review checkpoint ref. A save never closes the round: the close below accepts only the review checkpoint.
 
@@ -565,7 +565,7 @@ The same request sent before the round's dev return saves the head to the round'
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/review-checkpoint-[ISSUE_ID].json
    ```
 
-3. Require `result.attempt.outcome: confirmed` for `[HEAD]` on the exact round ref at the effective push destinations of `origin`. For a lost or ambiguous result, keep the attempt ID and take the retry route in [merge-pr-restack.md](merge-pr-restack.md) step 3. Pass the round's full recovery ref as `ref` and use `origin` as the destination. A retry observes the recorded attempt. It sends nothing.
+3. Require `result.attempt.outcome: confirmed` for `[HEAD]` on the exact round ref at the effective push destinations of `origin`. For a private item, require `outcome: filed` with `result.attempt.commit` equal to `[HEAD]`. For a lost or ambiguous result, keep the attempt ID and take the retry route in [merge-pr-restack.md](merge-pr-restack.md) step 3. Pass the round's full recovery ref as `ref` and use `origin` as the destination. A retry observes the recorded attempt. It sends nothing.
 4. Close the round only after that proof. A failed or unread checkpoint or a refused close holds the round before the next group, re-review or submission.
 
 ### Bounded Re-Review

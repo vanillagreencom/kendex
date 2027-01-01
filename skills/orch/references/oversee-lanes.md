@@ -38,7 +38,7 @@ Once the proof is ready, write a notice to `tmp/park-request.md`. Name the repos
 
 ### Proof for a dependency, ask or hold park
 
-1. Commit the work and push the branch to `origin`. Exception: [skill-rules.md § Private findings](skill-rules.md#private-findings).
+1. Commit the work and push the branch to `origin`. Exception: for a private item, commit or drop each stash entry, save as [skill-rules.md § Private findings](skill-rules.md#private-findings) states, and ask for the overseer's copy.
 2. In the worktree, read `git status --porcelain` and `git stash list`. Continue once both commands succeed and both outputs are empty.
    - Clear a nonempty stash list from oldest to newest. Drop an entry directly if its work is already merged. For each other entry, resolve its commit with `git rev-parse --verify 'stash@{N}^{commit}'`. Use that SHA as `[STASH_SHA]`.
    - Create a fresh scratch directory under the lane worktree's `tmp/` and use its absolute path as `[SCRATCH_WORKTREE]`. Run `git worktree add --detach "[SCRATCH_WORKTREE]" [STASH_SHA]` from the lane worktree so the push hook can check the stash commit and its index.
@@ -55,7 +55,7 @@ The close judges a park before it signals anything, and refuses one that fails a
 - the provider can stop and start the disk again (`stop-sandbox --check`); a local lane never parks;
 - an ask park's ask is the lane's oldest open one;
 - a named pull request is OPEN; a dependency park needs only the blocking pull request open;
-- the lane's head stands on the sandbox's `origin` and its common Git directory holds no stash. On `reason=unpushed`, tell the lane to push, then park again;
+- the lane's head stands on the sandbox's `origin`, or for a private item the overseer holds a copy of exactly that head, and its common Git directory holds no stash. On `reason=unpushed`, tell the lane to push, then park again. Where that refusal carries `copy=`, take [§ Copying a private save](#copying-a-private-save) instead;
 - `tmp/park-status.json` under the lane's `mail_root` names that branch and head with an empty status and a time.
   - File reads cannot prove current cleanliness: the lane owns the status reading and its quiet wait after the notice.
   - A hold park needs this pushed-head and clean-status proof too.
@@ -137,7 +137,7 @@ After a directive, wait for the watch's `directive-read` for its id, on every ha
 
 ### Saving an open round
 
-Direct a lane to save its round when its commits must reach `origin` before the round returns, such as before a long step or on a seat near its limit. In a fix round a branch push still refuses `live-round`, and the save leaves the pull request and the item branch unchanged. Exception: [skill-rules.md § Private findings](skill-rules.md#private-findings).
+Direct a lane to save its round when its commits must reach `origin` before the round returns, such as before a long step or on a seat near its limit. In a fix round a branch push still refuses `live-round`, and the save leaves the pull request and the item branch unchanged. For a private item, the same request writes a file in place of the push and answers `outcome: filed` ([§ Copying a private save](#copying-a-private-save)).
 
 1. The lane binds `[HEAD]` to `git -C [WORKTREE_PATH] rev-parse HEAD` and `[DEV_ROUND_ID]` to its delegation's `Round ID:`.
 2. The lane writes `[WORKTREE_PATH]/tmp/round-save-[ISSUE_ID].json` with the harness file tool and runs it:
@@ -150,7 +150,7 @@ Direct a lane to save its round when its commits must reach `origin` before the 
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/round-save-[ISSUE_ID].json
    ```
 
-3. The lane requires `result.attempt.outcome: confirmed` with `commit` equal to `[HEAD]` and `ref` equal to `refs/heads/recovery/[LOWERCASE_ISSUE_ID]-save-[DEV_ROUND_ID]`.
+3. The lane requires `result.attempt.outcome: confirmed` with `commit` equal to `[HEAD]` and `ref` equal to `refs/heads/recovery/[LOWERCASE_ISSUE_ID]-save-[DEV_ROUND_ID]`. For a private item, accept `result.attempt.outcome: filed` with `result.attempt.commit` equal to `[HEAD]`.
 
 - The request saves in any open dev round, build or fix, until the dev return of a fix round begun with `checkpoint_base`. After that return, the same request is the round's review checkpoint ([review-pr.md § Fix Round Checkpoint](../workflows/review-pr.md#fix-round-checkpoint)).
 - A later save moves the save ref only from the commit the item's record last confirmed there. A `worktree-push-rejected` line means the save ref does not hold the commit the record last confirmed there, and the save leaves it as it is. Check whether the ref exists on `origin`; when it does, read its commit before deciding what to keep.
@@ -159,14 +159,22 @@ Direct a lane to save its round when its commits must reach `origin` before the 
 
 ### Copying a private save
 
-A lane under [skill-rules.md § Private findings](skill-rules.md#private-findings) sends the path, SHA-256 hash and head of a bundle in place of a push. For each one:
+A lane under [skill-rules.md § Private findings](skill-rules.md#private-findings) marks its item, and its notice opens `private-set item=[ITEM]`. The `private` commands run in the overseer's checkout, for a local and a hosted lane alike:
 
-1. Bind `[ITEM_DIR]` to the parent of the `result.path` that `orch-runtime state path --item [ITEM]` prints on the overseer's own computer.
-2. Copy the bundle into `[ITEM_DIR]`. For a local lane use `cp`. For a hosted lane use the `host ... cat --item` read of [oversee-reads.md § Bounded lane reads](oversee-reads.md#bounded-lane-reads), redirected to the file.
-3. Check that the copy's SHA-256 hash is the one the lane sent.
-4. In a checkout that holds the lane's base commit, run `git bundle verify [FILE]` and `git bundle list-heads [FILE]`. Continue once the first succeeds and the second names the head the lane sent.
+1. On that notice, before any park or close of that lane, run `.agents/skills/orch/scripts/orch-runtime private set --item [ITEM]` at once. It puts the mark on the lane record, so that a relaunch writes it into a new checkout too. For an item that is private from the start, run it once the lane record stands.
+2. For each new save, run `.agents/skills/orch/scripts/orch-runtime private copy --item [ITEM]`. It takes the newest file the lane's push record names, checks its hash, base commit and head, and keeps it as `private-[HEAD].bundle` in the item's state folder. On `cause=base-missing`, fetch the base branch in that checkout and run it again. On `cause=file-missing` or `cause=hash-mismatch`, tell the lane to save again.
+3. Once the repair can be public, run `.agents/skills/orch/scripts/orch-runtime private clear --item [ITEM]`, then tell the lane to push its branch. The pull request, the review and the merge follow as for any item.
+   - On `cause=sandbox-unread`, the provider still lists the lane's sandbox, but the mark there cannot be emptied, as in a stopped sandbox. Start it with `.agents/skills/orch/scripts/orch-runtime host --host [HOST] start --item [ITEM]`, or relaunch the lane, then run the command again.
+   - Where the provider lists no sandbox for the item, the command takes the mark off the lane record alone.
 
-Park or close no such lane before the copy of its newest head stands. The close of a hosted lane that has not merged can still publish its branch after that ([lane-reach.md § What the close does](lane-reach.md#what-the-close-does)). Hold that close until the repair can be public. Do not cancel or complete the lane's item before then, because the watch closes a stopped lane of such an item by itself, and that close can publish the branch.
+While the mark stands:
+
+- A park needs the copy of exactly the lane's head, unless `origin` holds that head. The full close of a local lane needs the same copy, unless the base branch holds the head. On `copy=missing`, `copy=old`, `cause=copy-missing` or `cause=copy-old`, take step 2 for the newest head.
+- The full close of a hosted lane refuses `cause=hosted-close-unsupported`, and its sandbox stands. Take step 3 once the repair can be public, or keep the sandbox.
+- A relaunch that reports `private_unread` got no answer for the mark in the checkout. If the item is private, take step 1.
+- A Claude cloud session does not launch.
+
+A lane whose checkout has no `private` command sends the path, SHA-256 hash and head of a bundle by lane mail. Copy it by hand into the item's state folder, the parent of the `result.path` that `orch-runtime state path --item [ITEM]` prints: with `cp` for a local lane, and for a hosted lane with the `host ... cat --item` read of [oversee-reads.md § Bounded lane reads](oversee-reads.md#bounded-lane-reads), redirected to the file. Name the copy `private-[HEAD].bundle`, since a park and a close look for that name. Check the hash, then run `git bundle verify [FILE]` and `git bundle list-heads [FILE]` in a checkout that holds the base commit. Park or close no such lane before that copy of its newest head stands. Hold the close of a hosted one, and leave its item open in the tracker, until the repair can be public.
 
 ### Cloud session lanes
 

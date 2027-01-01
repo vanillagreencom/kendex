@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::error::{Error, Result};
 use crate::ops::{
     self, CloseIdentity, CloseLane, CloseMode, CloseOwnedResources, Ended, NoLanding, OwedPark,
-    ParkLane, ParkWait, Report, Request, Terminal, boxes,
+    ParkLane, ParkWait, Report, Request, Terminal, boxes, private,
 };
 use crate::settings::Settings;
 use crate::state::{self, CloseKind, CloseMail, FleetState, Lane, LaneStatus};
@@ -537,6 +537,9 @@ pub fn close_lane(
             }
         }
     }
+    if asked == CloseKind::Full {
+        private::closable(settings, &lane, &intents)?;
+    }
     let replace_preservation =
         ops::lane::preservation_keep_handoff(path, &doc, &intents, &lane, asked, env)?;
     let scripts = crate::watch::overseer::scripts_dir(&settings.roots.project);
@@ -787,6 +790,7 @@ pub(crate) fn owned_landing_with_github(
         phase,
         ..
     } = read_lane(path, &r.item, None)?;
+    private::closable(settings, &lane, &intents)?;
     if lane.status == LaneStatus::Done
         || intents
             .iter()
@@ -3210,6 +3214,13 @@ impl Close<'_> {
         let root = self.lane.mail_root.as_deref().unwrap_or("");
         let evidence = hosted::park_worktree(self.scripts, self.host, self.item(), root)
             .map_err(|cause| self.park_refused("worktree-unread", &[("cause", &cause)]))?;
+        let marked = private::recorded(self.lane)
+            || private::park_mark(self.lane).map_err(|cause| {
+                self.park_refused("worktree-unread", &[("cause", &cause.to_string())])
+            })?;
+        if marked && !private::recorded(self.lane) {
+            private::record_mark(self.path, self.item(), self.locking)?;
+        }
         match (evidence, queue) {
             (ParkWorktree::Stash(stash), _) => {
                 Err(self.park_refused("unpushed", &[("stash", &stash)]))
@@ -3221,7 +3232,11 @@ impl Close<'_> {
                     branch,
                     remote,
                 } = read;
-                if !pushed {
+                if !pushed && marked {
+                    private::held(self.settings, self.item(), &head).map_err(|copy| {
+                        self.park_refused("unpushed", &[("head", &head), ("copy", copy)])
+                    })?;
+                } else if !pushed {
                     return Err(self.park_refused(
                         "unpushed",
                         &[
