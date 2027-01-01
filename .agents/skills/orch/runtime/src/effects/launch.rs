@@ -1140,7 +1140,7 @@ const CREATE_STDERR_ELIDED: &str = "create_stderr_elided";
 /// The launch observation's members only the launcher establishes: the
 /// confinement of the pane, the stderr of the provider's create and why a
 /// local Copilot lane's model list was not read.
-const LAUNCHER_READINGS: [&str; 7] = [
+const LAUNCHER_READINGS: [&str; 9] = [
     "confinement",
     PRIVATE_SETTINGS_BINDS,
     CREATE_STDERR,
@@ -1148,6 +1148,8 @@ const LAUNCHER_READINGS: [&str; 7] = [
     COPILOT_MODEL_LIST_UNAVAILABLE,
     LAUNCH_PROGRAM,
     SKIPPED_PROGRAMS,
+    "startup_output",
+    "startup_output_unread",
 ];
 
 pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Result<EffectOutcome> {
@@ -1341,13 +1343,21 @@ fn open_and_confirm(
     operation.record_phase(Phase::Opening {
         opening: opening.clone(),
     })?;
+    let retain = matches!(&sessions, Sessions::Store { .. });
+    let mut retained = false;
     let pane = match operation.open_window_with(
         server,
         session,
         &r.item,
         command,
         &opening,
-        before_line,
+        |operation, pane| {
+            before_line(pane)?;
+            if retain && let Ok(token) = operation.standing_pane(pane.clone()) {
+                retained = operation.keep_pane(&token).is_ok();
+            }
+            Ok::<(), agent_runtime::Error>(())
+        },
     )? {
         Ok(pane) => pane,
         // Refused before the launcher was asked: `arm` failed before the
@@ -1408,7 +1418,7 @@ fn open_and_confirm(
     operation.record_phase(Phase::WindowOpened {
         opened: opened.clone(),
     })?;
-    let polled = operation.await_state(&pane, harness, owns, None, &up)?;
+    let polled = operation.await_state(&pane, harness, owns, None, &up, retained)?;
     // The identity the judge read is the attempt's from here: written into
     // the phase with the receipt read, so a reconcile of an intent left open
     // confirms that process and no other.
@@ -1420,9 +1430,39 @@ fn open_and_confirm(
     {
         operation.record_identity(&mut opened, identity)?;
     }
-    launch_outcome(
-        operation, harness, sessions, session, &r.item, &opened, polled,
-    )
+    finish_retention(operation, &opened, &pane, retained, |operation| {
+        launch_outcome(
+            operation, harness, sessions, session, &r.item, &opened, polled,
+        )
+    })
+}
+
+fn finish_retention(
+    mut operation: Operation,
+    opened: &OpenedPane,
+    pane: &Pane,
+    retain: bool,
+    judge: impl FnOnce(Operation) -> Result<EffectOutcome>,
+) -> Result<EffectOutcome> {
+    if retain && let Ok(token) = operation.standing_pane(pane.clone()) {
+        match operation.end_pane_retention(&token) {
+            Ok(Some(capture)) => {
+                let mut observation = match capture {
+                    Ok(lines) => json!({"startup_output": lines}),
+                    Err(error) => json!({"startup_output_unread": error.key()}),
+                };
+                observation["startup_pane_close"] = json!(operation.close_pane(token)?);
+                return launch_pane_gone(operation, opened, "pane-gone", observation);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let mut outcome = judge(operation)?;
+                outcome.annotate("retention_reset", json!(error.key()));
+                return Ok(outcome);
+            }
+        }
+    }
+    judge(operation)
 }
 
 /// The fleet server a local lane's window opens on, and the home it hands
@@ -3945,6 +3985,11 @@ fn reconcile_window(
             Recovered::Failed { note, cause } => {
                 let mut outcome =
                     operation.settle(Word::Failed, opening_observation("launch", note, cause));
+                if note == "harness-exited"
+                    && matches!(surface_of(lane.host.as_deref()), Surface::Local(()))
+                {
+                    outcome.annotate("startup_output", Value::Null);
+                }
                 if let Some(checkout) = checkout {
                     outcome.annotate("marker", marker_reading(checkout, &lane.item));
                 }
@@ -3996,6 +4041,21 @@ fn judge_opened(
         }
         Observed::Present(pane) => pane,
     };
+    let retain = matches!(surface_of(lane.host.as_deref()), Surface::Local(()));
+    finish_retention(operation, opened, &pane, retain, |operation| {
+        judge_present(operation, run, intent, lane, item, opened, &pane)
+    })
+}
+
+fn judge_present(
+    mut operation: Operation,
+    run: &Run,
+    intent: &Intent,
+    lane: &Lane,
+    item: &str,
+    opened: &OpenedPane,
+    pane: &Pane,
+) -> Result<EffectOutcome> {
     let Some(harness) = pane_harness(run.engine.path, lane, Some(intent))? else {
         return Ok(launch_pane_unconfirmed(
             operation,
@@ -4007,7 +4067,7 @@ fn judge_opened(
     let hosted = matches!(surface_of(lane.host.as_deref()), Surface::Hosted(_));
     let owns = |name: &str| (hosted && name == "ssh") || target.owns(name);
     let (foreground, mut state, screen) =
-        match operation.read_pane_screen(&pane, harness, &owns, opened.identity.as_ref())? {
+        match operation.read_pane_screen(pane, harness, &owns, opened.identity.as_ref())? {
             Reading::Live(read) => read,
             Reading::Gone => {
                 return launch_pane_gone(

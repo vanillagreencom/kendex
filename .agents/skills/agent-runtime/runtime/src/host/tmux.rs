@@ -1561,13 +1561,17 @@ pub(crate) fn follow_window(successor: &Pane, predecessor: &str) {
 /// reads [`PaneState::Dead`] and its window and session stand until a caller
 /// closes the window.
 pub fn keep_on_exit(pane: &Pane) -> Result<()> {
+    set_exit_retention(pane, true)
+}
+
+pub(crate) fn set_exit_retention(pane: &Pane, keep: bool) -> Result<()> {
     let client = confirm(&pane.server)?;
-    tmux(
-        &client,
-        &pane.server.socket,
-        "set-option",
-        &["set-option", "-p", "-t", &pane.id, "remain-on-exit", "on"],
-    )?;
+    let args = if keep {
+        &["set-option", "-p", "-t", &pane.id, "remain-on-exit", "on"][..]
+    } else {
+        &["set-option", "-pu", "-t", &pane.id, "remain-on-exit"][..]
+    };
+    tmux(&client, &pane.server.socket, "set-option", args)?;
     Ok(())
 }
 

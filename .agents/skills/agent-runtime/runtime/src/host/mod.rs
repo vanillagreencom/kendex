@@ -1926,6 +1926,7 @@ pub use herdr::{
 
 #[cfg(test)]
 pub(crate) use tmux::Private;
+pub(crate) use tmux::set_exit_retention;
 pub use tmux::{
     Close, KEYS, Loaded, PANE_DEAD, Pane, PaneFields, PaneState, Server, Started, VERSION_MISMATCH,
     WindowFailed, ambient_socket, capture, default_socket, inherited, keep_on_exit, kill_pane,

@@ -2129,6 +2129,183 @@ fn a_recorded_pane_the_host_does_not_answer_for_never_confirms_a_stale_close() {
     assert!(live(reused.pid()), "the reused pid is never signalled");
 }
 
+#[test]
+fn a_worker_that_exits_at_start_leaves_bounded_output_and_no_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = Runner::new(&server, "stub-confirm");
+    runner.stub = dir.path().join("claude");
+    std::fs::write(
+        &runner.stub,
+        r#"#!/bin/bash
+if [ "${1:-}" = --version ]; then
+    printf '%s\n' '2.1.234 (Claude Code)'
+    exit 0
+fi
+for row in {1..12}; do
+    printf '\033[31m%0160d\033[0m\n' "$row"
+done
+printf '\033[31mfixture worker could not write\033[0m\n'
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&runner.stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    runner.init_fleet();
+    let before = server.panes();
+    let out = runner.op_fleet(&launch_request("KEN-1", runner.state_dir()));
+    let report = effect_report(&out);
+    let intent = &report["intent"];
+    assert_eq!(intent["outcome"], "failed", "{report}");
+    let output = &intent["observation"]["startup_output"];
+    let lines = output.as_array().expect("the failed start's output");
+    assert!(lines.len() <= 6, "{lines:?}");
+    let lines: Vec<&str> = lines.iter().map(|line| line.as_str().unwrap()).collect();
+    assert_eq!(
+        lines.iter().map(|line| line.chars().count()).sum::<usize>(),
+        512
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("fixture worker could not write"))
+    );
+    assert!(
+        !lines
+            .iter()
+            .flat_map(|line| line.chars())
+            .any(char::is_control)
+    );
+    assert_eq!(
+        runner.fleet()["intents"][0]["observation"]["startup_output"],
+        *output
+    );
+    assert_eq!(
+        intent["observation"]["startup_pane_close"]["close"],
+        "closed"
+    );
+    assert_eq!(server.panes(), before, "the failed worker's window is gone");
+}
+
+fn exit_retention(server: &Server, pane: &str) -> String {
+    let result = tmux(
+        &server.socket,
+        &["display-message", "-pt", pane, "#{remain-on-exit}"],
+    );
+    assert!(result.status.success(), "{}", stderr(&result));
+    String::from_utf8(result.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn a_live_worker_releases_retention_for_each_start_verdict() {
+    for (stub, verdict, tmux_refusal, kept) in [
+        ("stub-confirm", "confirmed", "", "off"),
+        ("stub-unconfirmed", "unconfirmed", "", "off"),
+        ("stub-confirm", "confirmed", "remain-on-exit", "off"),
+        ("stub-confirm", "confirmed", "-pu", "on"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let mut runner = Runner::new(&server, stub);
+        if verdict == "unconfirmed" {
+            runner.verify = Some(1);
+        }
+        if !tmux_refusal.is_empty() {
+            runner.tools = Some(fixtures().join("tmux-fail"));
+            runner.env = vec![
+                ("TMUX_REAL".to_owned(), which_tmux()),
+                ("TMUX_FAIL_VERB".to_owned(), tmux_refusal.to_owned()),
+            ];
+        }
+        runner.init_fleet();
+        let out = runner.op_fleet(&launch_request("KEN-1", runner.state_dir()));
+        let report = effect_report(&out);
+        assert_eq!(report["intent"]["outcome"], verdict, "{report}");
+        assert_eq!(
+            report["intent"]["observation"]["retention_reset"].as_str(),
+            (kept == "on").then_some("tmux-refused"),
+        );
+        let pane = report["intent"]["observation"]["pane"].as_str().unwrap();
+        assert!(server.panes().iter().any(|id| id == pane));
+        assert_eq!(exit_retention(&server, pane), kept);
+    }
+}
+
+#[test]
+fn a_failed_capture_leaves_its_cause_and_closes_the_dead_pane() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = Runner::new(&server, "stub-fail");
+    runner.tools = Some(fixtures().join("tmux-fail"));
+    runner.env = vec![
+        ("TMUX_REAL".to_owned(), which_tmux()),
+        ("TMUX_FAIL_VERB".to_owned(), "capture-pane".to_owned()),
+    ];
+    runner.init_fleet();
+    let before = server.panes();
+    let report = effect_report(&runner.op_fleet(&launch_request("KEN-1", runner.state_dir())));
+    let intent = &report["intent"];
+    assert_eq!(intent["outcome"], "failed", "{report}");
+    assert_eq!(
+        intent["observation"]["startup_output_unread"],
+        "tmux-refused"
+    );
+    assert!(intent["observation"].get("startup_output").is_none());
+    assert_eq!(server.panes(), before);
+}
+
+#[test]
+fn an_interrupted_start_releases_retention_when_reconciled() {
+    for exits in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let mut runner = Runner::new(&server, "stub-unconfirmed");
+        runner.verify = Some(60);
+        runner.init_fleet();
+        let request = launch_request("KEN-1", runner.state_dir());
+        let mut owner = Owned(runner.spawn_op_fleet(&request, &[], dir.path()));
+        wait_for_phase(&runner, "launch-session:KEN-1", "window-opened");
+        let fleet = runner.fleet();
+        let pane = fleet["intents"][0]["phase"]["pane"].as_str().unwrap();
+        await_drawn(&server, pane, "starting up, no composer yet");
+        assert_eq!(exit_retention(&server, pane), "on");
+        owner.0.kill().unwrap();
+        owner.0.wait().unwrap();
+        if exits {
+            let sent = tmux(&server.socket, &["send-keys", "-t", pane, "C-d"]);
+            assert!(sent.status.success(), "{}", stderr(&sent));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while String::from_utf8_lossy(
+                &tmux(
+                    &server.socket,
+                    &["display-message", "-pt", pane, "#{pane_dead}"],
+                )
+                .stdout,
+            )
+            .trim()
+                != "1"
+            {
+                assert!(Instant::now() < deadline, "the worker did not exit");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let report = runner.reconcile_one();
+        let intent = &report["intent"];
+        if exits {
+            assert_eq!(intent["outcome"], "failed", "{report}");
+            assert!(
+                intent["observation"]["startup_output"].is_array(),
+                "{report}"
+            );
+            assert!(!server.panes().iter().any(|id| id == pane));
+        } else {
+            assert_eq!(intent["outcome"], "unconfirmed", "{report}");
+            assert!(server.panes().iter().any(|id| id == pane));
+            assert_eq!(exit_retention(&server, pane), "off");
+        }
+    }
+}
+
 /// A launch whose window opened but whose line could not
 /// be typed closes its one pane by exact id; when that close does not
 /// confirm either, the launch stays `unconfirmed` at `opening` with the pane
