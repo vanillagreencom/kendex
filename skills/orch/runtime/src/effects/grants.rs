@@ -1510,13 +1510,15 @@ impl ClaudeCredentialView {
         };
         let mut document: Value =
             serde_json::from_slice(&std::fs::read(&source).map_err(failed)?).map_err(invalid)?;
-        if let Some(oauth) = document
-            .get_mut("claudeAiOauth")
-            .and_then(Value::as_object_mut)
+        let mut projection = serde_json::Map::new();
+        if let Some(Value::Object(mut oauth)) = document
+            .as_object_mut()
+            .and_then(|document| document.shift_remove("claudeAiOauth"))
         {
             oauth.shift_remove("refreshToken");
+            projection.insert("claudeAiOauth".into(), Value::Object(oauth));
         }
-        let bytes = serde_json::to_vec(&document).map_err(invalid)?;
+        let bytes = serde_json::to_vec(&projection).map_err(invalid)?;
         // The fleet record pins the directory. Keep the descriptor through
         // the atomic write so a pathname replacement cannot divert it.
         let backing = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
@@ -5373,18 +5375,21 @@ mod tests {
         std::fs::create_dir(&backing).unwrap();
         let source = seat.join(CLAUDE_CREDENTIALS_FILE);
         let copy = backing.join(CLAUDE_CREDENTIALS_FILE);
-        let account = br#"{"claudeAiOauth":{"accessToken":"fixture","refreshToken":"fixture-secondary"},"other":42}"#;
-        let expected = json!({"claudeAiOauth": {"accessToken": "fixture"}, "other": 42});
+        let account = br#"{"claudeAiOauth":{"accessToken":"fixture","refreshToken":"fixture-secondary","subscriptionType":"max"},"other":42}"#;
+        let expected =
+            json!({"claudeAiOauth": {"accessToken": "fixture", "subscriptionType": "max"}});
         let (projection, dir) = ClaudeCredentialView::open(&seat, &backing).unwrap();
 
         std::fs::write(&source, account).unwrap();
         std::fs::write(&copy, account).unwrap();
+        let prior_inode = std::fs::metadata(&copy).unwrap().ino();
         projection.refresh(&dir, false).unwrap();
         let reduced = std::fs::read(&copy).unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&reduced).unwrap(), expected);
         assert_eq!(std::fs::read(&source).unwrap(), account);
 
         let inode = std::fs::metadata(&copy).unwrap().ino();
+        assert_ne!(inode, prior_inode);
         projection.refresh(&dir, false).unwrap();
         assert_eq!(std::fs::metadata(&copy).unwrap().ino(), inode);
 
@@ -5396,6 +5401,17 @@ mod tests {
         assert_eq!(std::fs::read(&copy).unwrap(), reduced);
         assert_eq!(std::fs::metadata(&copy).unwrap().ino(), inode);
         assert_eq!(std::fs::read_dir(&backing).unwrap().count(), 1);
+
+        for account in [
+            br#"{"other":42}"#.as_slice(),
+            br#"{"claudeAiOauth":"invalid","other":42}"#,
+        ] {
+            std::fs::write(&source, account).unwrap();
+            projection.refresh(&dir, false).unwrap();
+            let empty = std::fs::read(&copy).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&empty).unwrap(), json!({}));
+            assert_eq!(std::fs::read(&source).unwrap(), account);
+        }
     }
 
     #[test]

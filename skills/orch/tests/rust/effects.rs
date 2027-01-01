@@ -21409,13 +21409,15 @@ fn a_claude_seat_view_keeps_host_credential_replacement_visible_and_read_only() 
     let seat = outside.join("seat");
     let projected_sign_in = |access| {
         json!({
-            "claudeAiOauth": {"accessToken": access, "subscriptionType": "max", "expiresAt": 4102444800000_i64},
-            "mcpOAuth": {"fixture-server": {"refreshToken": "fixture-mcp"}},
-            "mcpOAuthClientConfig": {"fixture-server": {"clientSecret": "fixture-client"}}
+            "claudeAiOauth": {"accessToken": access, "subscriptionType": "max", "expiresAt": 4102444800000_i64}
         })
     };
     let account_sign_in = |mut sign_in: Value| {
         sign_in["claudeAiOauth"]["refreshToken"] = json!("fixture-secondary");
+        sign_in["mcpOAuth"] = json!({"fixture-chat": {"refreshToken": "fixture-chat-token"}});
+        sign_in["mcpOAuthClientConfig"] =
+            json!({"fixture-documents": {"clientSecret": "fixture-documents-secret"}});
+        sign_in["other"] = json!({"value": 42});
         sign_in.to_string()
     };
     let read_sign_in = |probe: &str| {
