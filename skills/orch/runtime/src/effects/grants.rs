@@ -277,6 +277,7 @@ pub(super) struct Granted {
     lane_writable: Vec<PathBuf>,
     lane_readable: Vec<PathBuf>,
     tool_reads_skipped: Vec<PathBuf>,
+    codex_project_hooks_skipped: Option<PathBuf>,
     account_links_skipped: Vec<PathBuf>,
     account_link_blocker: Option<PathBuf>,
     pub(super) selected_program: Option<SelectedProgram>,
@@ -3086,15 +3087,21 @@ pub(super) fn of(
             writable: true,
         });
     }
-    let read_only = match answer {
+    let mut read_only = match answer {
         Answer::Confined => read_only
             .into_iter()
             .map(read_only_bind)
             .collect::<Result<Vec<_>>>()?,
         Answer::Unconfined { .. } => read_only,
     };
+    let mut codex_project_hooks_skipped = None;
     let git_commondir = if answer == Answer::Confined && checkout.common != checkout.git_dir {
         crate::marker::verify_linked_registration(checkout)?;
+        if harness == Harness::Codex
+            && let Some(main) = codex_main_checkout(checkout)
+        {
+            codex_project_hooks_skipped = grant_codex_project_hooks(main, &mut read_only)?;
+        }
         let commondir = checkout.common.join("commondir");
         if !same_common_file(&commondir)? {
             missing.push((commondir.clone(), ".\n"));
@@ -3149,6 +3156,7 @@ pub(super) fn of(
         lane_writable,
         lane_readable,
         tool_reads_skipped,
+        codex_project_hooks_skipped,
         account_links_skipped,
         account_link_blocker,
         selected_program,
@@ -3173,6 +3181,47 @@ fn main_checkout(checkout: &crate::marker::Checkout) -> &Path {
     } else {
         &checkout.root
     }
+}
+
+// Codex looks beside the common directory. That location alone does not
+// establish a checkout: Git can also link worktrees to a bare store.
+fn codex_main_checkout(checkout: &crate::marker::Checkout) -> Option<&Path> {
+    let main = checkout.common.parent()?;
+    let entry = main.join(".git").symlink_metadata().ok()?;
+    if !entry.is_dir() && !entry.is_file() {
+        return None;
+    }
+    let base = crate::marker::checkout(main).ok()?;
+    (base.root == main && base.git_dir == checkout.common && base.common == checkout.common)
+        .then_some(main)
+}
+
+// Codex's linked-worktree hook discovery uses the main checkout, while
+// the worktree's own project configuration stays in the worktree. Grant
+// only the JSON registration and never resolve a link to supply it.
+fn grant_codex_project_hooks(main: &Path, read_only: &mut Vec<PathBuf>) -> Result<Option<PathBuf>> {
+    let inspect = |path: &Path| match path.symlink_metadata() {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(agent_runtime::Error::io(
+            "inspect Codex project hooks",
+            path,
+            error,
+        )),
+    };
+    let folder = main.join(".codex");
+    match inspect(&folder)? {
+        None => return Ok(None),
+        Some(meta) if !meta.is_dir() => return Ok(Some(folder)),
+        Some(_) => {}
+    }
+    let hooks = folder.join("hooks.json");
+    match inspect(&hooks)? {
+        None => {}
+        Some(meta) if meta.is_file() => read_only.push(hooks),
+        Some(_) => return Ok(Some(hooks)),
+    }
+    Ok(None)
 }
 
 /// The folder of the `gh` reader the main checkout `main` installs; `None`
@@ -4582,6 +4631,9 @@ impl Granted {
         }
         if !self.tool_reads_skipped.is_empty() {
             record["tool_reads_skipped"] = json!(self.tool_reads_skipped);
+        }
+        if let Some(path) = &self.codex_project_hooks_skipped {
+            record["codex_project_hooks_skipped"] = json!(path);
         }
         if !self.account_links_skipped.is_empty() {
             record["account_links_skipped"] = json!(self.account_links_skipped);

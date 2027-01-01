@@ -262,6 +262,8 @@ A local lane on Linux runs confined, with two exceptions:
 - To run confined, a Copilot CLI lane needs `COPILOT_GITHUB_TOKEN` in `copilot help environment` and both `--session-id` and `--secret-env-vars` in `copilot --help`. The check uses the same executable that starts the lane. If a successful check shows that support is missing, the lane runs unconfined with cause `token-on-session-bus`. If a required check fails, launch refuses with `copilot-capability-unread`.
 - A Codex lane runs unconfined, named `linked-seat`, where its home holds a link leading outside its grants.
 
+A confined Codex lane in a linked worktree receives read-only access to `.codex/hooks.json` only when Git confirms that the main checkout owns the common directory. The grant covers only that file. An absent file is normal. If `.codex` is not a directory or `hooks.json` is not a regular file, including symlinks, the launch observation names the skipped path in `codex_project_hooks_skipped`.
+
 With `ORCH_LANE_NETWORK=closed`, both exceptions refuse the launch.
 
 The launch record and `orch-runtime ready` name each exception. If the Copilot capability check fails, `orch-runtime ready --duty launch` reports `confinement=refused harness=copilot cause=copilot-capability-unread` with details of the failed check. Every lane on macOS runs unconfined.
