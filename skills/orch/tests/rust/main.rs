@@ -1057,7 +1057,7 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
     let wrapper = "confinement-unavailable";
     let program = "harness-binary-unavailable-in-view";
     let help = "copilot-capability-unread";
-    let rows: [(&str, String, &str, Option<&str>); 31] = [
+    let rows: [(&str, String, &str, Option<&str>); 33] = [
         ("bwrap", bwrap("bwrap: No permissions to creating new namespace, likely because the kernel does not allow non-privileged user namespaces."), wrapper, None),
         ("bwrap", bwrap(kernel), wrapper, None),
         ("bwrap", bwrap("bwrap: Unknown option --fixture"), wrapper, None),
@@ -1095,6 +1095,9 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
         ("standing", codex.to_owned(), wrapper, Some("/bwrap ")),
         ("gone", codex.to_owned(), wrapper, Some("/bwrap ")),
         ("link", codex.to_owned(), wrapper, Some("/absent ")),
+        // A folder of PATH in the account, which Codex writes and Claude does not.
+        ("account", codex.to_owned(), wrapper, Some("/bwrap ")),
+        ("claude-account", codex.to_owned(), wrapper, None),
     ];
     std::thread::scope(|scope| {
         for (n, (name, text, cause, refused)) in rows.iter().enumerate() {
@@ -1103,7 +1106,7 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
                 let bin = root.join(format!("bin-{n}"));
                 fs::create_dir(&bin).unwrap();
                 support::write_executable(&bin.join("codex"), codex);
-                let first = name.trim_end_matches('+');
+                let first = name.trim_end_matches(['+']).trim_end_matches("-account");
                 let harness = match first {
                     "claude" | "copilot" => first,
                     _ => "codex",
@@ -1124,13 +1127,22 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
                 } else {
                     support::write_executable(&bin.join(first), text);
                 }
-                let absent = ["none", "standing", "gone", "link"].contains(name);
+                let absent = [
+                    "none",
+                    "standing",
+                    "gone",
+                    "link",
+                    "account",
+                    "claude-account",
+                ]
+                .contains(name);
                 let without = ["codex", "claude", "copilot", "bwrap"];
                 let without = &without[..if absent { 4 } else { 3 }];
                 let rest = support::path_without(&root.join(format!("rest-{n}")), without);
                 let mut behind = root.join(format!("behind-{n}"));
                 match *name {
                     "standing" | "gone" => behind = root.join(format!("work/tools-{n}")),
+                    "account" | "claude-account" => behind = root.join(&seat).join("guard"),
                     "link" => {
                         let target = root.join("work/absent");
                         std::os::unix::fs::symlink(target, bin.join("bwrap")).unwrap();
@@ -1191,7 +1203,7 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
                 if *name != "bwrap" && *name != "claude" {
                     let place = match *name {
                         "mise" => bin.join("codex"),
-                        "standing" | "gone" => behind.join("bwrap"),
+                        "standing" | "gone" | "account" => behind.join("bwrap"),
                         "link" => root.join("work/absent"),
                         _ => bin.join(first),
                     };

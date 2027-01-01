@@ -579,11 +579,12 @@ class Task(Session):
                               "fix=orch's program is not there yet: launch the task again, "
                               "and run orch's setup if it fails again") from unread
             # An unbuilt orch tells of this computer only where no task can
-            # write the packages it builds from or a place for its tools.
-            tools = [Path(entry, fetch[2] or "") for entry in os.get_exec_path()]
+            # write the packages it builds from or a place for its tools. Claude and Copilot write none in their account.
+            tools = [Path(entry, fetch[2] or "gh") for entry in os.get_exec_path()]
             packages = [SKILLS, *(entry.resolve() for entry in SKILLS.iterdir()),
                         *(path for tool in tools for path in (tool.absolute(), tool.resolve()))]
-            for folder in map(Path, (*writable, *added, record["scratch"], self.own, record["account"])):
+            account = [record["account"]] if chosen["harness"] in ("codex", "pi") else []
+            for folder in map(Path, (*writable, *added, record["scratch"], self.own, *account)):
                 folder = folder.resolve()
                 if place := next((place for place in packages
                                   if folder in (place, *place.parents) or place in folder.parents), None):

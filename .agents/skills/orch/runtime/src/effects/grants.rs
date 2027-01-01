@@ -3376,11 +3376,15 @@ pub struct TaskLaunch {
 impl TaskLaunch {
     /// Every folder the task can write, known before any wrapper stands.
     fn writes(&self) -> Vec<PathBuf> {
+        let names = match self.harness.home_writes() {
+            HomeWrites::Folders(names) => names,
+            HomeWrites::Whole(_) => &[""],
+        };
+        let account = names.iter().map(|name| self.account.join(name));
         let named = self.added.iter().chain(&self.writable);
-        named
-            .chain([&self.scratch, &self.own, &self.account])
-            .map(|path| crate::archive::resolve(path))
-            .collect()
+        let named = named.chain([&self.scratch, &self.own]).cloned();
+        let paths = named.chain(account);
+        paths.map(|path| crate::archive::resolve(&path)).collect()
     }
 }
 

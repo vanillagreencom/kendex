@@ -1834,6 +1834,13 @@ sys.exit(task.main())
                 else:
                     self.assertEqual((answer["state"], answer["confinement"]["state"], answer["confinement"]["cause"]),
                                      ("running", "unconfined", "grants-unread"))
+        # An empty entry of PATH is the current folder. The task writes below it, and not in it.
+        path = self.env["PATH"]
+        self.env["PATH"] += os.pathsep
+        answer = self.call("launch", "--name", "Above", "--harness", "codex", "--model", "standard", "--task-file", self.task_file,
+                           "--result-file", self.root / "above/result.md", "--account", self.accounts["codex"], "--browser", cwd=self.root)
+        self.assertEqual((answer["confinement"]["state"], answer["confinement"]["cause"]), ("unconfined", "grants-unread"))
+        self.env["PATH"] = path
         # A start that can write the packages orch is built from tells nothing of this computer.
         windows = self.task_windows()
         refused = self.launch("codex", suffix="held", options=("--browser", "--write", self.skills / "mailbox"), success=False)
