@@ -285,18 +285,18 @@ fn ready_names_a_codex_seat_linked_outside_its_grants() {
     );
     let named: Vec<&String> = lines
         .iter()
-        .filter(|line| line.starts_with("confinement=off harness=codex"))
+        .filter(|line| line.contains(" harness=codex cause=linked-seat "))
         .collect();
     assert!(
         !named
             .iter()
             .any(|line| line.contains(&format!("seat={}", plain.display()))),
-        "stow-style seat gave confinement=off cause=linked-seat: {lines:?}"
+        "stow-style seat gave cause=linked-seat: {lines:?}"
     );
     assert_eq!(
         named,
         [&format!(
-            "confinement=off harness=codex cause=linked-seat seat={} link={} target={}",
+            "confinement=refused harness=codex cause=linked-seat fix=move-the-linked-files-into-the-codex-home seat={} link={} target={}",
             linked.display(),
             linked.join("sessions").display(),
             shared.join("sessions").display()
@@ -339,7 +339,7 @@ fn ready_names_a_codex_seat_linked_outside_its_grants() {
 /// Each harness whose start this computer's own setting would refuse reads
 /// `refused` with the refusal's fields, before any start; an unknown word
 /// refuses too and leaves the report whole. The closed network speaks first
-/// where both stand.
+/// where both stand. A linked Codex seat reads `refused` under every value.
 #[test]
 #[cfg(target_os = "linux")]
 fn ready_names_each_start_the_user_s_setting_refuses() {
@@ -355,8 +355,8 @@ fn ready_names_each_start_the_user_s_setting_refuses() {
     let config = root.join("config");
     let settings = config.join("kendex/user-settings");
     fs::create_dir_all(&settings).unwrap();
-    let link = format!(
-        " seat={} link={} target={}",
+    let linked = format!(
+        "confinement=refused harness=codex cause=linked-seat fix=move-the-linked-files-into-the-codex-home seat={} link={} target={}",
         seat.display(),
         seat.join("sessions").display(),
         shared.display()
@@ -370,19 +370,13 @@ fn ready_names_each_start_the_user_s_setting_refuses() {
     };
     let set = |fix: &str| Some((KEY, fix.to_owned()));
     let word = "set-refuse-or-unset-it value=on";
-    for (value, network, copilot, codex) in [
-        ("", "", None, None),
-        (
-            "refuse",
-            "",
-            set("update-copilot-cli"),
-            set("move-the-linked-files-into-the-codex-home"),
-        ),
-        ("on", "", set(word), set(word)),
+    for (value, network, copilot) in [
+        ("", "", None),
+        ("refuse", "", set("update-copilot-cli")),
+        ("on", "", set(word)),
         (
             "refuse",
             "closed",
-            Some(("ORCH_LANE_NETWORK", "unset-ORCH_LANE_NETWORK".to_owned())),
             Some(("ORCH_LANE_NETWORK", "unset-ORCH_LANE_NETWORK".to_owned())),
         ),
     ] {
@@ -401,18 +395,15 @@ fn ready_names_each_start_the_user_s_setting_refuses() {
                 ("ORCH_LANE_NETWORK", network.as_ref()),
             ],
         );
-        let line = |harness: &str, cause: &str, refused: &Option<(&str, String)>, more: &str| {
-            let (state, off) = match refused {
-                Some((setting, fix)) => ("refused", format!(" setting={setting} fix={fix}")),
-                None => ("off", String::new()),
-            };
-            format!("confinement={state} harness={harness} cause={cause}{off}{more}")
+        let (state, off) = match &copilot {
+            Some((setting, fix)) => ("refused", format!(" setting={setting} fix={fix}")),
+            None => ("off", String::new()),
         };
         assert_eq!(
             lines[1..],
             [
-                line("copilot", "token-on-session-bus", &copilot, ""),
-                line("codex", "linked-seat", &codex, &link),
+                format!("confinement={state} harness=copilot cause=token-on-session-bus{off}"),
+                linked.clone(),
             ],
             "{value} {network}: {lines:?}"
         );

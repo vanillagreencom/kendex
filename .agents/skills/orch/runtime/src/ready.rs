@@ -496,7 +496,6 @@ pub fn report(
         if duty == Duty::Launch {
             lines.extend(confinement_lines(settings)?);
             if Host::this() == Host::Linux {
-                let refused = unconfined_line(settings, Harness::Codex, Cause::LinkedSeat)?;
                 // Seat lines describe the configured grants. The launch duty
                 // reports whether the host can run the wrapper.
                 for status in crate::effects::linked_seats(settings, None)? {
@@ -509,7 +508,8 @@ pub fn report(
                     } else {
                         lines.extend(status.blocked.iter().map(|link| {
                             format!(
-                                "{refused} seat={} link={} target={}",
+                                "confinement=refused harness={} cause=linked-seat fix=move-the-linked-files-into-the-codex-home seat={} link={} target={}",
+                                Harness::Codex.name(),
                                 status.seat.display(),
                                 link.path.display(),
                                 link.target.display()
