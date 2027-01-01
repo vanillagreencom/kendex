@@ -6800,6 +6800,21 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as con
         (key, cause)
     }
 
+    #[test]
+    fn project_input_refusals_keep_the_file_and_repair() {
+        let error = refused("fixture-unreadable", &[("path", "/fixture/settings")]);
+        let error = project_input(error, "restore fixture settings");
+        assert_eq!(error.key(), PROJECT_INPUT);
+        assert_eq!(
+            error.fields(),
+            [
+                ("path".to_owned(), "/fixture/settings".to_owned()),
+                ("reason".to_owned(), "fixture-unreadable".to_owned()),
+                ("fix".to_owned(), "restore fixture settings".to_owned()),
+            ]
+        );
+    }
+
     /// One private file gets one verdict on either lane route: the static SSH
     /// provider's read (`hosted_worker_token`) admits the file as the confined
     /// launch (`lane_settings`) does, before it reads a token from it.
@@ -6899,6 +6914,11 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as con
                 (Err(expected), Err(hosted), Err(local)) => {
                     assert_eq!(refusal(&hosted), expected, "{name}: hosted");
                     assert_eq!(refusal(&local), expected, "{name}: local");
+                    if expected.0 == "lane-settings-unread" {
+                        let fields: BTreeMap<_, _> = local.fields().into_iter().collect();
+                        assert_eq!(fields["path"], private.display().to_string());
+                        assert!(!fields["fix"].is_empty());
+                    }
                 }
                 (_, hosted, local) => panic!(
                     "{name}: hosted {:?}, local {:?}",

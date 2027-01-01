@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shlex
 import select
@@ -1734,6 +1735,31 @@ sys.exit(task.main())
         launched = self.record_path.parent / "tasks/launches" / (record["id"] + ".json")
         self.assertIsNone(json.loads(launched.read_text()).get("confinement"))
 
+    @unittest.skipUnless(sys.platform == "linux", "only Linux asks orch for grants")
+    def test_a_launch_refusal_reports_the_path_and_repair_before_opening_a_window(self):
+        runtime = self.skills / "orch/scripts/orch-runtime"
+        real = runtime.with_name("orch-runtime-real")
+        runtime.rename(real)
+        key = "grant-project-input"
+        path = self.root / "fixture-settings"
+        detail = f"path={path} fix=restore the settings file"
+        refusal = json.dumps({"result": {"refused": {"key": key, "detail": detail}}})
+        runtime.write_text("#!/bin/sh\n[ \"$1\" != task-launch ] || { printf '%s\\n' "
+                           + shlex.quote(refusal) + "; exit; }\nexec " + shlex.quote(str(real)) + ' "$@"\n')
+        runtime.chmod(0o755)
+        windows = self.task_windows()
+        for strict in (False, True):
+            with self.subTest(refuse_unprotected=strict):
+                if strict:
+                    self.refuse_unprotected()
+                response = self.launch("codex", suffix=str(strict), success=False)
+                task_id = re.search(r"\bid=(\S+)", response.stderr).group(1)
+                record = self.call("status", "--id", task_id)
+                self.assertEqual(record["state"], "failed")
+                self.assertEqual(record["failure"], {"reason": key, "detail": detail})
+                self.assertEqual(response.stderr.splitlines(), [f"jarvis-task: refused={key} id={task_id} {detail}"])
+                self.assertEqual(self.task_windows(), windows)
+
 
     @unittest.skipUnless(sys.platform == "linux", "only Linux has the wrapper")
     def test_a_task_starts_without_grants_when_its_question_gets_no_answer(self):
@@ -1974,6 +2000,59 @@ class ProtectedTaskContract(TaskContract):
                            *(("--cwd", cwd) if cwd else ()), *(() if cwd == self.work else ("--write", self.work)),
                            "--account", account or self.accounts[harness], *options, success=success)
         return (answer, json.loads(report.read_text())) if success else answer
+
+    def test_a_protected_task_starts_with_absent_or_linked_project_settings(self):
+        settings = self.outside / "owner-settings"
+        settings.write_text("FIXTURE_VALUE=example\n")
+        link = self.work / ".env.local"
+        for linked in (False, True):
+            with self.subTest(linked=linked):
+                if linked:
+                    link.symlink_to(settings)
+                record, _ = self.protected("codex")
+                self.assertEqual(record["confinement"], {"state": "confined"})
+                self.call("complete", "--id", record["id"], "--outcome", "succeeded")
+
+    def test_a_protected_task_reads_a_configured_extra_input_folder(self):
+        extra = self.root / "tool-notes"
+        extra.mkdir()
+        note = extra / "sample.txt"
+        note.write_text("Example tool input.\n")
+        self.env["ORCH_LANE_READABLE"] = str(extra)
+        record, seen = self.protected("codex", text=(note,))
+        self.assertEqual(record["confinement"], {"state": "confined"})
+        self.assertEqual(seen["text"], {str(note): "Example tool input.\n"})
+        self.call("complete", "--id", record["id"], "--outcome", "succeeded")
+
+    def test_a_protected_task_mounts_an_empty_owner_settings_view(self):
+        for linked in ("none", "file", "folder"):
+            with self.subTest(linked=linked):
+                config = self.root / ("config-" + linked)
+                directory = config / "kendex/user-settings"
+                directory.parent.mkdir(parents=True)
+                self.env["XDG_CONFIG_HOME"] = str(config)
+                if linked == "folder":
+                    stored = self.outside / "owner-config"
+                    stored.mkdir()
+                    directory.symlink_to(stored, target_is_directory=True)
+                else:
+                    directory.mkdir()
+                settings = directory / "env.toml"
+                if linked == "file":
+                    settings.symlink_to(self.outside / "owner.toml")
+                target = settings.resolve()
+                original = '[env]\nFIXTURE_SETTING = "example"\n'
+                target.write_text(original)
+                record, _ = self.protected("codex", "--input", config)
+                self.assertEqual(record["confinement"], {"state": "confined"})
+                inputs = Path(self.env["HOME"]) / ".cache/kendex/pi-sign-in"
+                [grants_file] = inputs.glob("*/grants.json")
+                grants = json.loads(grants_file.read_text())
+                [cover] = [entry for entry in grants["seat_mounts"] if entry["destination"] == str(target)]
+                self.assertFalse(cover["writable"])
+                self.assertEqual(Path(cover["source"]).read_bytes(), b"")
+                self.assertEqual(target.read_text(), original)
+                self.call("complete", "--id", record["id"], "--outcome", "succeeded")
 
     def test_browser_writes_its_settings_and_cache_in_the_task_profile(self):
         browser = self.bin / "chromium"
