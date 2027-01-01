@@ -1807,10 +1807,12 @@ sys.exit(task.main())
         runtime = self.skills / "orch/scripts/orch-runtime"
         real = runtime.with_name("orch-runtime-real")
         runtime.rename(real)
-        runtime.write_text("#!/bin/sh\n[ \"$1\" != task-launch ] || { echo 'orch-runtime: setup-required fixture-cause' >&2; "
-                           "echo 'orch-runtime-fetch: fetch-unavailable fixture-fetch' >&2; exit 69; }\nexec "
-                           + shlex.quote(str(real)) + ' "$@"\n')
-        runtime.chmod(0o755)
+        def unbuilt(cause):
+            runtime.write_text("#!/bin/sh\n[ \"$1\" != task-launch ] || { echo 'orch-runtime: setup-required fixture-cause' >&2; "
+                               "echo 'orch-runtime-fetch: fetch-unavailable cause=" + cause + " artifact=fixture' >&2; exit 69; }\nexec "
+                               + shlex.quote(str(real)) + ' "$@"\n')
+            runtime.chmod(0o755)
+        unbuilt("no-published-artifact")
         settings = self.home / "kendex.settings.toml"
         unset = settings.read_text()
         closed = unset + 'ORCH_LANE_NETWORK = "closed"\n'
@@ -1838,6 +1840,13 @@ sys.exit(task.main())
         [line] = refused.stderr.splitlines()
         self.assertIn("refused=grant-project-input", line)
         self.assertIn("path=" + str(self.skills) + " ", line)
+        self.assertEqual(self.task_windows(), windows)
+        # A download that failed this time tells nothing of it either.
+        unbuilt("listing")
+        [line] = self.launch("codex", suffix="listing", success=False).stderr.splitlines()
+        self.assertIn("refused=grant-project-input", line)
+        self.assertIn("grant-cause=grants-unread cause=listing ", line)
+        self.assertRegex(line, r"fix=\S")
         self.assertEqual(self.task_windows(), windows)
 
     @unittest.skipUnless(sys.platform == "linux", "only Linux has the wrapper")
@@ -2638,14 +2647,31 @@ class ProtectedTaskContract(TaskContract):
             "claude-project-version", harness="claude", options=("--write", settings))
 
     def test_a_failed_program_of_the_computer_keeps_its_fallback(self):
+        # An interpreter the protected view does not show.
+        hidden = self.outside / "python"
+        hidden.symlink_to(sys.executable)
         for harness, text, cause in (("claude", self.old_claude(), "claude-project-version"),
-                                     ("codex", self.failing(), "harness-binary-unavailable-in-view")):
+                                     ("codex", self.program("#!" + sys.executable, "#!" + str(hidden)),
+                                      "harness-binary-unavailable-in-view")):
             with self.subTest(harness=harness):
                 self.bin.joinpath(harness).write_text(text)
                 record, seen = self.protected(harness, complete=None)
                 self.assertEqual((record["state"], record["confinement"]["state"], record["confinement"]["cause"]),
                                  ("running", "unconfined", cause))
                 self.assertNotIn("AGENT_RUNTIME_CONFINED", seen["env"])
+
+    def test_a_program_that_fails_on_its_own_refuses_the_start(self):
+        # Its exit tells nothing of the computer: the next start can pass.
+        program = self.bin / "codex"
+        program.write_text(self.failing())
+        windows = self.task_windows()
+        [line] = self.protected("codex", success=False).stderr.splitlines()
+        self.assertIn("refused=grant-project-input ", line)
+        self.assertIn("grant-cause=harness-binary-unavailable-in-view", line)
+        self.assertIn("path=" + str(program) + " ", line)
+        self.assertIn("exit status: 3", line)
+        self.assertRegex(line, r"fix=\S")
+        self.assertEqual(self.task_windows(), windows)
 
     def installed_home(self):
         """The home's own installation, which starts its tasks."""
@@ -2656,6 +2682,12 @@ class ProtectedTaskContract(TaskContract):
 
     def test_a_task_in_the_home_cannot_change_what_starts_the_next_one(self):
         skills = self.installed_home()
+        # A linked package, and links that lead back to where they stand.
+        package = self.root / "package"
+        package.mkdir()
+        package.joinpath("again").symlink_to(package)
+        skills.joinpath("linked").symlink_to(package)
+        skills.joinpath("itself").symlink_to(skills)
         settings = [self.home / name for name in ("kendex.settings.toml", ".kendex", ".env.local")]
         text = settings[0].read_text()
         for start in range(2):
@@ -2681,9 +2713,18 @@ class ProtectedTaskContract(TaskContract):
     def test_a_task_refuses_a_held_program_it_could_still_change(self):
         skills = self.installed_home()
         link, settings = skills / "fixture-skill", self.home / ".kendex"
+        package = self.root / "package"
+        package.mkdir()
+        package.joinpath("inner").symlink_to(self.work)
+
+        def relink(target):
+            link.unlink()
+            link.symlink_to(target)
         for name, place, options, path in (
             ("folder inside", lambda: None, ("--write", skills / "orch"), skills / "orch"),
             ("linked skill", lambda: link.symlink_to(self.work), (), link),
+            ("linked skill around a folder", lambda: relink(self.root), (), link),
+            ("link in a linked skill", lambda: relink(package), (), package / "inner"),
             ("linked settings", lambda: (link.unlink(), settings.symlink_to(self.outside)), (), settings),
         ):
             with self.subTest(held=name):

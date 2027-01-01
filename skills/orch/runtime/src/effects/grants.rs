@@ -2953,7 +2953,7 @@ pub(super) fn of(
                     accounts: &tool_accounts,
                     protected: &protected,
                 }
-                .select(harness, source, &mut Vec::new(), &mut tool_inputs)?,
+                .select(harness, source, &mut (vec![], false), &mut tool_inputs)?,
             );
         }
         readable.extend(tool_inputs);
@@ -3408,10 +3408,11 @@ fn project_input(error: crate::error::Error) -> crate::error::Error {
     };
     let path = named(&["path", "program", "entry"]);
     let fix = named(&["fix"]).unwrap_or_else(|| match named(&["setting", "key"]) {
-        Some(key) => format!(
+        // A program's failed run can pass with the next start.
+        Some(key) if named(&["detail"]).is_none() => format!(
             "correct {key} in the Jarvis home's settings, the user settings or the environment"
         ),
-        None => "restore the input and retry".to_owned(),
+        _ => "launch again, and repair what this line names if it fails again".to_owned(),
     });
     fields.retain(|(name, _)| !["value", "path", "fix"].contains(&name.as_str()));
     fields.splice(0..0, path.map(|path| ("path".to_owned(), path)));
@@ -3491,6 +3492,29 @@ pub(super) fn check_wrapper(closed: bool, writes: &[PathBuf]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Each end of the wrapper's trial that proves a fact of this computer; any
+/// other, a time limit among them, proves nothing. Bubblewrap never sets a
+/// locale, so its texts are the fixed ones of its source (0.9.0). A used-up
+/// namespace limit is a fact only where `limits` holds it at 0.
+fn trial_proves(error: &crate::error::Error, limits: &Path) -> bool {
+    let none = |kind| {
+        let limit = limits.join(format!("max_{kind}_namespaces"));
+        std::fs::read_to_string(limit).is_ok_and(|text| text.trim() == "0")
+    };
+    error.fields().iter().any(|(name, text)| {
+        let said = text.strip_prefix("bwrap: ").unwrap_or_default();
+        (name == "cause" && text == "bwrap-missing")
+            || said.starts_with("No permissions to creat")
+            || said.starts_with("Creating new namespace failed, likely because the kernel ")
+            || said.starts_with("Unknown option ")
+            || said.ends_with(": Operation not permitted")
+            || said.ends_with(": Permission denied")
+            || said.ends_with(": Function not implemented")
+            || ((said.ends_with("(ENOSPC)") || said.ends_with(": No space left on device"))
+                && (none("mnt") || none("user")))
+    })
 }
 
 /// The folders no task may reach by naming one.
@@ -3649,10 +3673,14 @@ fn task_grants(
     }
     check_wrapper(network.is_some(), &task.writes())?;
     let path = std::env::var_os("PATH");
-    match confine::probe(Host::this(), path.as_deref(), network.as_ref()) {
+    let trial = confine::probe(Host::this(), path.as_deref(), network.as_ref());
+    match trial.map_err(Into::into) {
         Ok(Answer::Confined) => task_plan(settings, task, &reserved, configured, added, network),
         Ok(Answer::Unconfined { cause }) => Ok(TaskPlan::Unconfined(cause)),
-        Err(error) => Ok(TaskPlan::Computer(error.into())),
+        Err(error) if network.is_some() || trial_proves(&error, Path::new("/proc/sys/user")) => {
+            Ok(TaskPlan::Computer(error))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -3777,6 +3805,10 @@ fn task_plan(
             if let Err(error) =
                 Operation::check_claude_project_version(&selected.program, &selected.version)
             {
+                // An answer without a version tells of no old program.
+                if !selected.version.starts_with(|c: char| c.is_ascii_digit()) {
+                    return Err(of_computer(error.into(), input.as_deref())?);
+                }
                 return tells(error.into());
             }
             let key = claude_owned_key(&task.cwd);
@@ -3798,7 +3830,7 @@ fn task_plan(
         Harness::Copilot => {
             let launch = match Operation::copilot_launch(Some(&selected.program)) {
                 Ok(launch) => launch,
-                Err(error) => return tells(error.into()),
+                Err(error) => return Err(of_computer(error.into(), input.as_deref())?),
             };
             if let Answer::Unconfined { cause } = launch.confinement() {
                 of_computer(refused(COPILOT_UNREAD, &[]), input.as_deref())?;
@@ -4006,8 +4038,9 @@ const INSTALLED_SKILLS: &str = ".agents/skills";
 /// Keep what a later start runs from read-only below the folders a start can
 /// write. Each folder on the way down gets a mount of its own, which the
 /// kernel does not move. A link there, and one inside that leads into such a
-/// folder, refuses: the start could change what it leads to. An absent entry
-/// takes the form `held` gives it, and refuses without one.
+/// folder or around it, refuses: the start could change what it leads to. So
+/// does one in a package that is a link itself. An absent entry takes the form
+/// `held` gives it, and refuses without one.
 fn hold_programs(
     held: impl IntoIterator<Item = (PathBuf, Option<AbsentForm>)>,
     (writable, read_only): (&mut Vec<PathBuf>, &mut Vec<PathBuf>),
@@ -4028,12 +4061,17 @@ fn hold_programs(
             return Err(refuse(place));
         }
         let stands = launch_input(&real)?.is_some();
-        let out = |place: &PathBuf| within(place) && !place.starts_with(&real);
-        let mut rest = vec![real.clone()];
+        let meets = |place: &PathBuf| roots.iter().any(|root| paths_overlap(root, place));
+        let out = |place: &PathBuf| meets(place) && !place.starts_with(&real);
+        let (mut rest, mut packages) = (vec![real.clone()], BTreeSet::new());
         while let Some(entry) = rest.pop() {
             if entry.is_symlink() {
-                if lookup(&entry).iter().any(out) {
+                let mut places = lookup(&entry);
+                if places.iter().any(out) {
                     return Err(refuse(&entry));
+                }
+                if entry.parent() == Some(&real) && packages.insert(entry) {
+                    rest.extend(places.pop());
                 }
             } else if launch_input(&entry)?.is_some_and(|meta| meta.is_dir()) {
                 rest.extend(crate::archive::read_dir(&entry)?);
@@ -4869,12 +4907,13 @@ struct ProgramSearch<'a> {
 
 impl ProgramSearch<'_> {
     /// The program that starts, with each one tried in `tried`, the one a
-    /// manager names for its link included.
+    /// manager names for its link included, and whether a run failed that
+    /// proves nothing of this computer.
     fn select(
         &self,
         harness: Harness,
         source: ProgramSource<'_>,
-        tried: &mut Vec<PathBuf>,
+        tried: &mut (Vec<PathBuf>, bool),
         readable: &mut Vec<PathBuf>,
     ) -> Result<SelectedProgram> {
         let candidates = match source {
@@ -4893,7 +4932,7 @@ impl ProgramSearch<'_> {
         let mut details = Vec::new();
         for entry in candidates {
             let count = readable.len();
-            tried.push(entry.clone());
+            tried.0.push(entry.clone());
             match self.version(harness, &entry, source, tried, readable) {
                 Ok((program, version)) => {
                     return Ok(SelectedProgram {
@@ -4935,7 +4974,7 @@ impl ProgramSearch<'_> {
         harness: Harness,
         entry: &Path,
         source: ProgramSource<'_>,
-        tried: &mut Vec<PathBuf>,
+        (tried, unproved): &mut (Vec<PathBuf>, bool),
         readable: &mut Vec<PathBuf>,
     ) -> std::result::Result<(PathBuf, String), String> {
         if !entry.is_absolute() {
@@ -4973,7 +5012,8 @@ impl ProgramSearch<'_> {
                 let base = || env_dir(base).unwrap_or_else(|| self.home.join(default));
                 tried.push(env_dir(own).unwrap_or_else(|| base().join("mise")));
             }
-            let named = Operation::resolve_mise_program(&real, self.home, harness)?;
+            let named = Operation::resolve_mise_program(&real, self.home, harness)
+                .inspect_err(|_| *unproved = true)?;
             tried.push(named.clone());
             let program = named.canonicalize().map_err(|error| error.to_string())?;
             if !trusted(&program)
@@ -4996,7 +5036,13 @@ impl ProgramSearch<'_> {
             self.path.as_ref(),
             readable,
             &program,
-        )?;
+        )
+        .inspect_err(|said| {
+            // Only a file missing in the view is a fact: the program, or what
+            // starts it. Other lines of the wrapper tell of this run.
+            *unproved |= !said.ends_with(": No such file or directory")
+                || (said.starts_with("bwrap") && !said.starts_with("bwrap: execvp "));
+        })?;
         Ok((program, version))
     }
 }
@@ -5193,7 +5239,7 @@ fn tool_view(
         &mut readable,
     );
     launch_tools(settings, None, &mut readable)?;
-    let mut tried = Vec::new();
+    let mut tried = (Vec::new(), false);
     // A worker's configured Copilot, and one on a computer without the
     // wrapper, is read by its help alone.
     let wrapper = crate::ready::on_path(confine::WRAPPER).is_some();
@@ -5213,7 +5259,7 @@ fn tool_view(
         let binary = harness.binary();
         let absent = [("program", binary), ("cause", "executable-missing")];
         let program = configured.or_else(|| crate::ready::on_path(binary));
-        tried.extend(program.clone());
+        tried.0.extend(program.clone());
         let found = program.ok_or_else(|| refused(COPILOT_UNREAD, &absent));
         found.map(|program| SelectedProgram {
             program,
@@ -5225,6 +5271,7 @@ fn tool_view(
     let folders: Vec<_> = std::env::split_paths(&path).collect();
     let stands = |dir: &&PathBuf| !matches!(launch_input(dir), Ok(None));
     let over = |place: &PathBuf| protected.iter().any(|root| paths_overlap(root, place));
+    let (tried, unproved) = tried;
     let ran = tried
         .iter()
         .find_map(|path| lookup(path).into_iter().find(over))
@@ -5238,6 +5285,12 @@ fn tool_view(
     let helpers = [&settings.agent_runtime, &settings.lane_mail_cli];
     let inputs = readable.iter().filter(|path| !helpers.contains(path));
     let writable = ran.or_else(|| folders.iter().chain(inputs).find_map(in_writes));
+    if task.is_some()
+        && unproved
+        && let Err(error) = selected
+    {
+        return Err(of_computer(error, writable.as_deref())?);
+    }
     Ok(ToolView {
         readable,
         selected,
@@ -7051,6 +7104,38 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as con
         assert!(fields["fix"].contains("FIXTURE_KEY"));
         assert!(!fields.contains_key("path"));
         assert!(!fields.values().any(|text| text.contains("fixture-value")));
+    }
+
+    /// A used-up namespace limit tells of the computer only where it reads 0.
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "plant each row's kernel limits")]
+    fn a_used_up_namespace_limit_is_a_fact_only_at_0() {
+        let full = "bwrap: Creating new namespace failed: nesting depth or \
+                    /proc/sys/user/max_*_namespaces exceeded (ENOSPC)";
+        let space = "bwrap: unshare user ns: No space left on device";
+        for (limits, proved) in [
+            (&[("user", "0\n"), ("mnt", "31828\n")][..], true),
+            (&[("user", "31828\n"), ("mnt", "0\n")], true),
+            (
+                &[("user", "31828\n"), ("mnt", "31828\n"), ("net", "0\n")],
+                false,
+            ),
+            (&[], false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            for (kind, text) in limits {
+                let limit = dir.path().join(format!("max_{kind}_namespaces"));
+                std::fs::write(limit, text).unwrap();
+            }
+            for said in [full, space] {
+                let error = refused("confinement-unavailable", &[("detail", said)]);
+                assert_eq!(
+                    trial_proves(&error, dir.path()),
+                    proved,
+                    "{said}: {limits:?}"
+                );
+            }
+        }
     }
 
     /// One private file gets one verdict on either lane route: the static SSH

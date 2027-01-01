@@ -965,6 +965,153 @@ for line in sys.stdin:
     print("end", flush=True)
 "#;
 
+/// What `task-launch` answers under `path` for a task of `harness` on the
+/// account `root/seat`, working in `root/work`, with its own folders in
+/// `root/private`.
+#[cfg(target_os = "linux")]
+fn ask_task(
+    root: &Path,
+    private: &str,
+    path: &str,
+    network: &str,
+    (harness, seat): (&str, &str),
+    browser: bool,
+) -> serde_json::Value {
+    let private = root.join(private);
+    let _ = fs::remove_dir_all(&private);
+    fs::create_dir_all(private.join("own")).unwrap();
+    let request = private.join("request.json");
+    let asked = serde_json::json!({
+        "harness": harness, "account": root.join(seat), "model": null,
+        "cwd": root.join("work"), "private": private, "own": private.join("own"),
+        "records": root.join("records"), "skills": root.join("skills"),
+        "scratch": root.join("scratch"), "session_id": "task", "writable": [root.join("work")],
+        "added": [], "readable": [], "terminal": null, "desktop": browser, "browser": browser,
+    });
+    fs::write(&request, asked.to_string()).unwrap();
+    let out = support::isolated()
+        .arg("task-launch")
+        .arg(&request)
+        .current_dir(root.join("work"))
+        .env("PATH", path)
+        .env("HOME", root.join("home"))
+        .env("AGENT_RUNTIME_ACCOUNT_DIRS", root.join(seat))
+        .env("ORCH_LANE_NETWORK", network)
+        .output()
+        .unwrap();
+    let reply: serde_json::Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", support::stderr(&out)));
+    reply["result"].clone()
+}
+
+/// A task starts unprotected only where the end of a trial proves a fact of
+/// this computer. Every other end refuses in one line that says to start
+/// again, the trial's own time limit among them.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
+    let (_dir, root) = lane_root();
+    for name in ["home", "seat", "legacy", "work", "scratch", "view"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    write(&root.join("seat"), "auth.json", "{}");
+    write(&root.join("legacy"), "config.json", "{}");
+    // An interpreter that no start shows.
+    std::os::unix::fs::symlink("/bin/sh", root.join("view/sh")).unwrap();
+    let codex = "#!/bin/sh\necho 'codex-cli 1.0.0'\n";
+    let bwrap = |said: &str| format!("#!/bin/sh\necho '{said}' >&2\nexit 1\n");
+    let full = "bwrap: Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)";
+    let kernel = "bwrap: Creating new namespace failed, likely because the kernel does not support user namespaces.  bwrap must be installed setuid on such systems.";
+    let hidden = format!(
+        "#!{}\necho 'codex-cli 1.0.0'\n",
+        root.join("view/sh").display()
+    );
+    // Each trial: the program, its text, what the refusal keeps of it, or the
+    // cause an unprotected start carries.
+    let wrapper = "confinement-unavailable";
+    let program = "harness-binary-unavailable-in-view";
+    let help = "copilot-capability-unread";
+    let rows: [(&str, String, &str, Option<&str>); 20] = [
+        ("bwrap", bwrap("bwrap: No permissions to creating new namespace, likely because the kernel does not allow non-privileged user namespaces."), wrapper, None),
+        ("bwrap", bwrap(kernel), wrapper, None),
+        ("bwrap", bwrap("bwrap: Unknown option --fixture"), wrapper, None),
+        ("bwrap", bwrap("bwrap: setting up uid map: Operation not permitted"), wrapper, None),
+        ("bwrap", bwrap("bwrap: setting up uid map: Permission denied"), wrapper, None),
+        ("bwrap", bwrap("bwrap: Creating new namespace failed: Function not implemented"), wrapper, None),
+        // The limits of this computer are not 0, so these pass with the load.
+        ("bwrap", bwrap(full), wrapper, Some("(ENOSPC)")),
+        ("bwrap", bwrap("bwrap: unshare user ns: No space left on device"), wrapper, Some("No space left on device")),
+        ("bwrap", bwrap("bwrap: Creating new namespace failed: Resource temporarily unavailable"), wrapper, Some("Resource temporarily unavailable")),
+        ("bwrap", bwrap("fixture: Permission denied"), wrapper, Some("fixture: Permission denied")),
+        ("bwrap", "#!/bin/sh\nkill -9 $$\n".to_owned(), wrapper, Some("cause=userns-off")),
+        ("bwrap", "#!/absent\n".to_owned(), wrapper, Some("confinement-trial")),
+        ("bwrap", "#!/bin/sh\nexec sleep 60\n".to_owned(), wrapper, Some("no answer within")),
+        ("codex", hidden, program, None),
+        ("codex", "#!/bin/sh\nexit 3\n".to_owned(), program, Some("exit status: 3")),
+        // Its own last words are no answer.
+        ("codex", "#!/bin/sh\necho 'fixture: No such file or directory' >&2\nexec sleep 60 >/dev/null 2>&1\n".to_owned(), program, Some("no answer within")),
+        ("mise", "#!/bin/sh\necho 'fixture: No such file or directory' >&2\nexit 1\n".to_owned(), program, Some("fixture: No such file")),
+        ("claude", "#!/bin/sh\necho fixture\n".to_owned(), "claude-project-version", Some("version=fixture")),
+        ("copilot", "#!/bin/sh\n[ \"$1\" = --version ] || exit 4\n".to_owned(), help, Some("exit-4")),
+        ("copilot", "#!/bin/sh\n[ \"$1\" = --version ] || exec sleep 60\n".to_owned(), help, Some("program=")),
+    ];
+    std::thread::scope(|scope| {
+        for (n, (name, text, cause, refused)) in rows.iter().enumerate() {
+            let (root, codex) = (&root, &codex);
+            scope.spawn(move || {
+                let bin = root.join(format!("bin-{n}"));
+                fs::create_dir(&bin).unwrap();
+                support::write_executable(&bin.join("codex"), codex);
+                let (harness, seat) = match *name {
+                    "claude" => ("claude", "seat"),
+                    "copilot" => ("copilot", "legacy"),
+                    _ => ("codex", "seat"),
+                };
+                if *name == "mise" {
+                    fs::remove_file(bin.join("codex")).unwrap();
+                    fs::create_dir(bin.join("manager")).unwrap();
+                    support::write_executable(&bin.join("manager/mise"), text);
+                    std::os::unix::fs::symlink("manager/mise", bin.join("codex")).unwrap();
+                } else {
+                    support::write_executable(&bin.join(name), text);
+                }
+                let without = ["codex", "claude", "copilot"];
+                let rest = support::path_without(&root.join(format!("rest-{n}")), &without);
+                let path = format!("{}:{rest}", bin.display());
+                let answer = ask_task(
+                    root,
+                    &format!("private-{n}"),
+                    &path,
+                    "",
+                    (harness, seat),
+                    false,
+                );
+                let Some(kept) = refused else {
+                    assert_eq!(
+                        answer["confinement"]["state"], "unconfined",
+                        "{text}: {answer}"
+                    );
+                    assert_eq!(answer["confinement"]["cause"], *cause, "{text}: {answer}");
+                    return;
+                };
+                assert_eq!(
+                    answer["refused"]["key"], "grant-project-input",
+                    "{text}: {answer}"
+                );
+                let detail = answer["refused"]["detail"].as_str().unwrap();
+                for field in [&format!("grant-cause={cause} "), *kept, "fix=launch again"] {
+                    assert!(detail.contains(field), "{field}: {answer}");
+                }
+                if *name != "bwrap" && *name != "claude" {
+                    let place = if *name == "mise" { "codex" } else { name };
+                    let place = format!("path={} ", bin.join(place).display());
+                    assert!(detail.contains(&place), "{place}: {answer}");
+                }
+            });
+        }
+    });
+}
+
 /// A Jarvis task takes the closed network the user's settings ask for, and
 /// one that drives a browser keeps the computer's network. Where the network
 /// cannot be made, or the task could not have it, the request is refused as
@@ -1010,31 +1157,7 @@ fn a_task_takes_the_closed_network_unless_it_drives_a_browser() {
     let bin = root.join("bin");
     let path = support::tool_path(&[&bin]);
     let ask_harness = |path: &str, network: &str, harness: &str, seat: &str, browser: bool| {
-        let private = root.join("private");
-        let _ = fs::remove_dir_all(&private);
-        fs::create_dir_all(private.join("own")).unwrap();
-        let request = root.join("request.json");
-        let asked = serde_json::json!({
-            "harness": harness, "account": root.join(seat), "model": null,
-            "cwd": root.join("work"), "private": private, "own": private.join("own"),
-            "records": root.join("records"), "skills": root.join("skills"),
-            "scratch": root.join("scratch"), "session_id": "task", "writable": [root.join("work")],
-            "added": [], "readable": [], "terminal": null, "desktop": browser, "browser": browser,
-        });
-        fs::write(&request, asked.to_string()).unwrap();
-        let out = support::isolated()
-            .arg("task-launch")
-            .arg(&request)
-            .current_dir(root.join("work"))
-            .env("PATH", path)
-            .env("HOME", root.join("home"))
-            .env("AGENT_RUNTIME_ACCOUNT_DIRS", root.join(seat))
-            .env("ORCH_LANE_NETWORK", network)
-            .output()
-            .unwrap();
-        let reply: serde_json::Value = serde_json::from_slice(&out.stdout)
-            .unwrap_or_else(|_| panic!("{}", support::stderr(&out)));
-        reply["result"].clone()
+        ask_task(&root, "private", path, network, (harness, seat), browser)
     };
     let ask = |path, network, seat, browser| ask_harness(path, network, "codex", seat, browser);
     let missing = support::path_without(&root.join("missing"), &["pasta", "codex"]);

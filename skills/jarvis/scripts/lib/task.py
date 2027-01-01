@@ -580,6 +580,12 @@ class Task(Session):
                 if any(folder in (place, *place.parents) or place in folder.parents for place in packages):
                     raise Refusal("grant-project-input", f"path={SKILLS} grant-cause=grants-unread "
                                   "fix=run orch's setup in the home's own session") from unread
+            # Each other end of the download can pass with the next launch.
+            fetch = re.search(r"^orch-runtime-fetch: fetch-unavailable cause=(\S+)", detail, re.M)
+            if not fetch or fetch[1] not in ("tool-missing", "platform-unsupported", "no-published-artifact"):
+                raise Refusal("grant-project-input", f"grant-cause=grants-unread cause={fetch[1] if fetch else 'unread'} "
+                              "fix=orch's program is not there yet: launch the task again, "
+                              "and run orch's setup if it fails again") from unread
             detail = detail or type(unread).__name__
             if not args.browser:
                 # Orch alone makes the closed network, so only its answer

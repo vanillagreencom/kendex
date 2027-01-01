@@ -251,30 +251,41 @@ Settings files in the task's work folder do not count for `ORCH_LANE_READABLE`.
 
 After a package update, orch builds itself once. A launch waits for that build, and refuses with `orch-building` if the build takes longer. Launch the task again when it is done.
 
-When the computer cannot provide protection, the task starts without it unless the computer [refuses unprotected starts](../../agent-runtime/README.md#refuse-unprotected-starts). The task record's `confinement` reads `unconfined` with a `cause` and, for most causes, a `detail` line that names the path or program. A protected task reads `confined`.
+When a check proves that the computer cannot provide protection, the task starts without it unless the computer [refuses unprotected starts](../../agent-runtime/README.md#refuse-unprotected-starts). The task record's `confinement` reads `unconfined` with a `cause` and, for most causes, a `detail` line that names the path or program. A protected task reads `confined`.
 
 | Cause in `confinement` | Repair |
 |---|---|
 | `confinement-unavailable` | Run `orch-runtime ready --duty launch` and apply its `fix=`. |
-| `harness-binary-unavailable-in-view` | Install the harness outside `/tmp`, or name it in `AGENT_RUNTIME_HARNESS_BINARIES`. |
+| `harness-binary-unavailable-in-view` | No usable harness is on `PATH`, or a protected start cannot see it or the interpreter it needs. Install the harness outside `/tmp`, or name it in `AGENT_RUNTIME_HARNESS_BINARIES`. |
 | `claude-project-version` | Update Claude Code. |
 | `token-on-session-bus` | Update Copilot CLI. |
-| `copilot-capability-unread` | Repair the Copilot CLI that `program` names. |
-| `grants-unread` | Orch is not built. Run `.agents/skills/orch/scripts/setup`. |
+| `grants-unread` | Orch is not built, and no built program exists for this computer or a tool for the download is missing. Run `.agents/skills/orch/scripts/setup`. |
 | `grant-home` | Launch a Pi task on Pi's own account. |
 
 Any other failure refuses the launch. The line reads `refused=grant-project-input`, gives the cause as `grant-cause=` and gives the repair as `fix=`. It gives `path=` where a file or folder is the cause.
 
 | `grant-cause` | Repair |
 |---|---|
-| A cause from the table above | The task can write the path that `path` names, and that path took part in the failure. Move it outside the folders the task can write, or take it off `PATH`. |
-| `grants-unread` with `cause=` | Orch gave no answer for this start. Repair what `cause` names, then launch the task again. |
+| A cause from the table above, or `copilot-capability-unread`, where `fix` says to keep it outside | The task can write the path that `path` names, and that path took part in the failure. Move it outside the folders the task can write, or take it off `PATH`. |
+| `grants-unread` with `cause=` | Orch gave no answer for this start. Follow `fix`. |
 | `grant-program-unheld` | The path starts tasks and the task could change it. Run the change in the home's own session. |
 | `linked-seat` | Replace the named link in the Codex home with the real file. |
 | `lane-settings-unread` | Restore the private settings file or its link. |
 | `setting-invalid` | Correct the setting that `key` names. |
 | `lane-writable-home`, `lane-writable-seat` | Choose a work or result folder that does not hold the path the line names. |
 | `grant-terminal-server`, `grant-controller-sign-in-overlap` | Choose a work, result or input folder that does not hold the path the line names, or take that entry out of `ORCH_LANE_READABLE`. |
+
+A failed check that proves nothing of the computer also refuses, a time limit included. Launch the task again first. These states refuse each time until they are repaired:
+
+| State | `grant-cause` | The line also has | Repair |
+|---|---|---|---|
+| `bwrap` cannot start | `confinement-unavailable` | `detail=bwrap confinement-trial:` and the error | Install the `bwrap` package for this computer. |
+| The launch runs inside another sandbox that used its user namespaces | `confinement-unavailable` | `detail=` with `exceeded (ENOSPC)` or `No space left on device` | Launch from outside that sandbox. |
+| Another namespace limit in `/proc/sys/user` reads 0 | `harness-binary-unavailable-in-view` | `detail=` with `exceeded (ENOSPC)` | Raise that limit. |
+| The harness fails its `--version` check | `harness-binary-unavailable-in-view` | `detail=` with its exit status or last error line | Repair the harness that `path` names. |
+| Copilot CLI refuses the help options | `copilot-capability-unread` | `cause=exit-` and its exit code | Update Copilot CLI. |
+| A mise link whose tool is not installed | `harness-binary-unavailable-in-view` | `detail=` with mise's last error line | Install that tool with mise. |
+| Orch's program is not downloaded yet | `grants-unread` | `cause=` with the reason the download failed | Launch again when the network works, or install cargo and run `.agents/skills/orch/scripts/setup`. |
 
 Three refusals have a name of their own:
 
