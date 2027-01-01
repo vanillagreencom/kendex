@@ -401,16 +401,17 @@ pub(crate) fn admit_launch(
             admit_unconfined(settings, harness, cause)?;
         } else {
             confined = true;
-            // A relaunch closes the old lane before its build judges the
-            // seat, so a seat that would be refused refuses here. Its links
-            // are read only where that refusal stands.
+            // Refuse a known blocked seat before a relaunch closes the
+            // existing lane. With no named seat, keep the strict admission
+            // check and let the build read the terminal's inherited seat.
             if harness == Harness::Codex
-                && let Err(refusal) = admit_unconfined(settings, harness, Cause::LinkedSeat)
-                && crate::effects::linked_seats(settings, Some(request))?
+                && (request.account.is_some()
+                    || admit_unconfined(settings, harness, Cause::LinkedSeat).is_err())
+                && let Some(link) = crate::effects::linked_seats(settings, Some(request))?
                     .iter()
-                    .any(|seat| !seat.blocked.is_empty())
+                    .find_map(|seat| seat.blocked.first())
             {
-                return Err(refusal);
+                return Err(link.refusal(None));
             }
         }
     }

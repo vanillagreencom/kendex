@@ -1762,11 +1762,11 @@ sys.exit(task.main())
 
 
     @unittest.skipUnless(sys.platform == "linux", "only Linux has the wrapper")
-    def test_a_task_starts_without_grants_when_its_question_gets_no_answer(self):
-        # Each answer is one that names no refused folder: the helper goes on.
+    def test_a_task_refuses_an_unreadable_grant_answer(self):
         runtime = self.skills / "orch/scripts/orch-runtime"
         real = runtime.with_name("orch-runtime-real")
         runtime.rename(real)
+        windows = self.task_windows()
         for name, answer in (("refusal", "echo '{\"refusal\":{\"key\":\"settings-unread\"}}'; echo fixture-cause >&2; exit 1"),
                              ("no answer", "echo fixture-cause >&2; exit 69"),
                              ("other shape", "echo '{\"result\":null}'; echo fixture-cause >&2")):
@@ -1774,21 +1774,19 @@ sys.exit(task.main())
                 runtime.write_text("#!/bin/sh\n[ \"$1\" != task-launch ] || { " + answer + "; exit; }\nexec "
                                    + shlex.quote(str(real)) + ' "$@"\n')
                 runtime.chmod(0o755)
-                record = self.launch("codex", suffix=name.replace(" ", "-"))
-                self.assertEqual((record["state"], record["confinement"]),
-                                 ("running", {"state": "unconfined", "cause": "grants-unread", "detail": "fixture-cause"}))
-                self.assertNotIn("AGENT_RUNTIME_CONFINED", self.acknowledgement(record)["env_keys"])
-        self.refuse_unprotected()
-        windows = self.task_windows()
-        self.assert_unprotected_refused(self.launch("codex", suffix="refused", success=False), "grants-unread")
-        self.assertEqual(self.task_windows(), windows)
+                reply = self.launch("codex", suffix=name.replace(" ", "-"), success=False)
+                [line] = reply.stderr.splitlines()
+                self.assertIn("refused=grant-project-input", line)
+                self.assertIn("request.json", line)
+                self.assertIn("fix=", line)
+                self.assertEqual(self.task_windows(), windows)
 
     @unittest.skipUnless(sys.platform == "linux", "only Linux has the wrapper")
     def test_a_task_with_a_closed_network_starts_only_with_an_answer_from_orch(self):
         runtime = self.skills / "orch/scripts/orch-runtime"
         real = runtime.with_name("orch-runtime-real")
         runtime.rename(real)
-        runtime.write_text("#!/bin/sh\n[ \"$1\" != task-launch ] || { echo fixture-cause >&2; exit 69; }\nexec "
+        runtime.write_text("#!/bin/sh\n[ \"$1\" != task-launch ] || { echo 'orch-runtime: setup-required fixture-cause' >&2; exit 69; }\nexec "
                            + shlex.quote(str(real)) + ' "$@"\n')
         runtime.chmod(0o755)
         settings = self.home / "kendex.settings.toml"
@@ -2455,32 +2453,40 @@ class ProtectedTaskContract(TaskContract):
         record, _ = self.protected("claude", cwd="")
         self.assertEqual(record["confinement"], {"state": "confined"})
 
-    def test_a_task_the_wrapper_cannot_hold_starts_with_its_cause_named(self):
-        # Each of these ran before the wrapper stood, and still does.
+    def test_a_task_refuses_paths_it_cannot_protect(self):
         stray = self.outside / "state.sqlite"
         stray.write_text("")
         linked = self.plant("codex", 5, self.root / "linked-codex")
         linked.joinpath("state_5.sqlite").symlink_to(stray)
-        rows = (("codex", linked, (), "linked-seat", {"state": "unconfined", "cause": "linked-seat"}),
-                ("pi", self.accounts["claude"], ("--model", "pi-claude/standard"), "grant-home", None),
-                ("claude", None, ("--cwd", self.root / "login"), "lane-writable-home", None))
-        for harness, account, options, cause, launched in rows:
-            with self.subTest(cause=cause):
-                record, seen = self.protected(harness, *options, account=account, complete=None)
-                self.assertEqual((record["state"], record["confinement"]["state"], record["confinement"]["cause"]),
-                                 ("running", "unconfined", cause))
-                self.assertNotIn("AGENT_RUNTIME_CONFINED", seen["env"])
-                self.assertEqual(seen["env"]["DISPLAY"], ":fixture")
-                self.assertEqual(json.loads((self.tasks / "launches" / (record["id"] + ".json")).read_text())
-                                 .get("confinement"), launched)
+        for strict in (False, True):
+            if strict:
+                self.refuse_unprotected()
+            for harness, account, options, cause, path in (
+                ("codex", linked, (), "linked-seat", linked / "state_5.sqlite"),
+                ("claude", None, ("--cwd", self.root / "login"), "lane-writable-home", self.root / "login"),
+            ):
+                with self.subTest(cause=cause, strict=strict):
+                    windows = self.task_windows()
+                    reply = self.protected(harness, *options, account=account, success=False)
+                    [line] = reply.stderr.splitlines()
+                    self.assertIn("refused=grant-project-input", line)
+                    self.assertIn("grant-cause=" + cause, line)
+                    self.assertIn(str(path), line)
+                    self.assertIn("fix=", line)
+                    self.assertEqual(self.task_windows(), windows)
+
+    def test_a_pi_account_pair_without_a_protected_home_keeps_its_fallback(self):
+        account = self.accounts["claude"]
+        record, seen = self.protected("pi", "--model", "pi-claude/standard", account=account, complete=None)
+        self.assertEqual((record["state"], record["confinement"]["state"], record["confinement"]["cause"]),
+                         ("running", "unconfined", "grant-home"))
+        self.assertNotIn("AGENT_RUNTIME_CONFINED", seen["env"])
+        self.assertEqual(seen["env"]["DISPLAY"], ":fixture")
         self.refuse_unprotected()
         windows = self.task_windows()
-        for harness, account, options, cause, _ in rows:
-            with self.subTest(refused=cause):
-                self.assert_unprotected_refused(self.protected(harness, *options, account=account, success=False), cause)
-                self.assertEqual(self.task_windows(), windows)
-        record, _ = self.protected("claude")
-        self.assertEqual(record["confinement"], {"state": "confined"})
+        refused = self.protected("pi", "--model", "pi-claude/standard", account=account, success=False)
+        self.assert_unprotected_refused(refused, "grant-home")
+        self.assertEqual(self.task_windows(), windows)
 
     def test_a_task_without_a_browser_takes_the_closed_network(self):
         # The launcher may be denied a user namespace before it reaches pasta.

@@ -248,7 +248,7 @@ On Linux a desktop task runs protected. The harness and each program it starts s
 
 After a package update, orch builds itself once. A launch waits for that build, and refuses with `orch-building` if the build takes longer. Launch the task again when it is done.
 
-A task that cannot be protected starts without protection. On a computer that [refuses unprotected starts](../../agent-runtime/README.md#refuse-unprotected-starts), its launch refuses with `launch-refused` instead and names the cause. The task record's `confinement` reads `unconfined` with a `cause` and, for most causes, a `detail` line that names the path or program. A protected task reads `confined`.
+A launch refuses when it cannot prepare protection from its inputs. The refusal names the file and the repair. When the launch confirms that the computer cannot provide protection, the task starts without it unless the computer [refuses unprotected starts](../../agent-runtime/README.md#refuse-unprotected-starts). The task record's `confinement` reads `unconfined` with a `cause` and, for most causes, a `detail` line that names the path or program. A protected task reads `confined`.
 
 | Cause | Repair |
 |---|---|

@@ -544,12 +544,18 @@ class Task(Session):
             "desktop": args.desktop or args.browser, "browser": args.browser}))
         detail = ""
         try:
-            # Half of what remains, so a question that hangs leaves the
-            # launch the time to start without its answer.
+            # Keep part of the launch budget for recording a failure.
             answer = self.run([str(ORCH_RUNTIME), "task-launch", str(request)], check=False, env=dict(os.environ),
                               timeout=(self.deadline - time.monotonic()) / 2)
             detail = answer.stderr.strip()
-            view = json.loads(answer.stdout.splitlines()[-1])["result"]
+            packet = json.loads(answer.stdout.splitlines()[-1])
+            if isinstance(packet, dict) and isinstance(packet.get("refusal"), dict):
+                refused = packet["refusal"]
+                fields = dict(refused.get("fields", []))
+                raise Refusal("grant-project-input", f"path={fields.get('path', request)} "
+                              f"grant-cause={refused.get('key', 'grants-unread')} "
+                              "fix=restore the launch input and retry")
+            view = packet["result"]
             if "refused" in view:
                 # A person named that folder, or closed the network.
                 raise Refusal(view["refused"]["key"], view["refused"]["detail"])
@@ -558,6 +564,11 @@ class Task(Session):
             if b"setup-building" in (getattr(unread, "stderr", None) or b""):
                 # The build outlives this call, and the next launch finds it.
                 raise Refusal("orch-building", "fix=launch the task again once orch is built") from unread
+            program_missing = (isinstance(unread, FileNotFoundError) and unread.filename == str(ORCH_RUNTIME)
+                               or detail.rsplit("\n", 1)[-1].startswith("orch-runtime: setup-required "))
+            if not program_missing:
+                raise Refusal("grant-project-input", f"path={request} grant-cause=grants-unread "
+                              "fix=restore the orch launch helper and retry") from unread
             detail = detail or type(unread).__name__
             if not args.browser:
                 # Orch alone makes the closed network, so only its answer

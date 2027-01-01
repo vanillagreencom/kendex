@@ -1158,13 +1158,13 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
             "KEN-1",
             &codex,
             &linked,
-            "launch-unconfined",
-            Some(json!(["cause", "linked-seat"])),
+            "linked-seat",
+            Some(json!(["path", Path::new(&home).join(".codex/sessions")])),
         ),
         ("KEN-1", &unserved, &[], "tmux-server-absent", None),
     ];
     for (item, record, extra, key, field) in rows {
-        if key == "launch-unconfined" && !cfg!(target_os = "linux") {
+        if matches!(key, "launch-unconfined" | "linked-seat") && !cfg!(target_os = "linux") {
             continue;
         }
         runner.write_fleet(record);
@@ -25696,15 +25696,9 @@ fn a_lane_on_a_seat_whose_projects_is_a_link_writes_its_transcript_where_it_lead
     assert!(std::fs::symlink_metadata(outside.join("shared/absent")).is_err());
 }
 
-/// A Codex seat whose state stores and session folder link into a folder
-/// no grant names cannot hold a confined lane.
-/// The lane on it launches unconfined under the cause `linked-seat`, which
-/// its record names even after reconciliation, and writes through the links.
-/// A seat whose one link is its settings file, read-only by design, keeps its
-/// lane confined.
 #[test]
 #[cfg(target_os = "linux")]
-fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
+fn a_codex_lane_checks_its_account_links_before_starting() {
     use std::os::unix::fs::symlink;
     let mut world = Confined::new();
     let home = world.dir.path().join("planted-home");
@@ -25737,150 +25731,81 @@ fn a_codex_lane_on_a_seat_linked_outside_its_grants_runs_unconfined_by_name() {
     {
         symlink(shared.join(name), linked.join(name)).unwrap();
     }
-    for (item, seat, confinement) in [
-        (
-            "KEN-2201",
-            &linked,
-            json!({"state": "unconfined", "cause": "linked-seat"}),
-        ),
-        ("KEN-2202", &plain, json!({"state": "confined"})),
-    ] {
-        world.file_env(&seat.join("state_5.sqlite").display().to_string());
-        world.probe_env("PROBE_RUN", &folder_writes(seat, &["sessions"]));
-        let mut request = launch_request(item, world.runner.state_dir());
-        request["harness"] = json!("codex");
-        request["account"] = json!(seat.display().to_string());
-        let report = effect_report(&world.runner.op_fleet(&request));
-        assert_ne!(report["intent"]["outcome"], "failed", "{item}: {report}");
-        assert_eq!(
-            report["intent"]["observation"]["confinement"], confinement,
-            "{item}: {report}"
-        );
-        if seat == &linked {
-            assert_eq!(report["intent"]["outcome"], "unconfirmed", "{report}");
-            let observation = &report["intent"]["observation"];
-            let home = agent_runtime::trust::home_path(seat, world.runner.state_dir());
-            assert_eq!(
-                observation["account_link_blocker"],
-                json!(home.join("logs_2.sqlite")),
-                "{report}"
-            );
-            assert_eq!(
-                observation["account_links_skipped"],
-                json!(dangling.map(|name| home.join(name))),
-                "{report}"
-            );
-            let replay = world.runner.reconcile_one();
-            assert_eq!(replay["intent"]["id"], report["intent"]["id"], "{replay}");
-            assert_eq!(
-                world.runner.fleet()["intents"][0]["observation"]["confinement"],
-                confinement,
-                "{replay}"
-            );
-        }
-        let probe = world.probe(item, 1);
-        if seat == &plain {
-            assert_private_inputs(&probe);
-        }
-        assert!(
-            probe.contains("file=state_5.sqlite written"),
-            "{item}: {probe}"
-        );
-        assert!(probe.contains("folder=sessions written"), "{item}: {probe}");
-    }
-    assert!(shared.join("sessions/probe").is_file());
-    for name in dangling {
-        assert_eq!(
-            std::fs::read_link(linked.join(name)).unwrap(),
-            shared.join(name)
-        );
-        assert!(!shared.join(name).exists());
-    }
-    // A read-only lane holds no path only while its grants hold it.
-    let mut request = launch_request("KEN-2203", world.runner.state_dir());
+    let mut request = launch_request("KEN-2201", world.runner.state_dir());
     request["harness"] = json!("codex");
     request["account"] = json!(linked.display().to_string());
-    request["read_only"] = json!(true);
-    let report = effect_report(&world.runner.op_fleet(&request));
-    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
-    let observation = &report["intent"]["observation"];
-    assert_eq!(
-        (&observation["cause"], &observation["detail"]),
-        (&json!("read-only-unconfined"), &json!("linked-seat")),
-        "{report}"
-    );
-    // Outside the wrapper it would have the computer's network, or would
-    // break this computer's own setting: each refuses at the admission, and
-    // the closed network first.
+    let panes = world.server.panes();
     let refuse = unconfined_starts(world.dir.path(), "refuse");
     let word = unconfined_starts(world.dir.path(), "on");
-    let unread = world.dir.path().join("config-unread");
-    std::fs::create_dir_all(unread.join("kendex/user-settings/env.toml")).unwrap();
-    let unread = unread.display().to_string();
-    let network = ("ORCH_LANE_NETWORK", "closed");
-    request["read_only"] = json!(false);
-    request["item"] = json!("KEN-2204");
-    let panes = world.server.panes();
-    let own = |fix: &str, more: Value| {
-        let mut fields = json!([
-            ["harness", "codex"],
-            ["cause", "linked-seat"],
-            ["setting", "AGENT_RUNTIME_UNCONFINED_START"],
-            ["fix", fix]
-        ]);
-        let more = more.as_array().unwrap().iter().cloned();
-        fields.as_array_mut().unwrap().extend(more);
-        fields
-    };
-    let closed = json!([
-        ["harness", "codex"],
-        ["cause", "linked-seat"],
-        ["setting", "ORCH_LANE_NETWORK"],
-        ["fix", "unset-ORCH_LANE_NETWORK"]
-    ]);
-    let file = format!("{unread}/kendex/user-settings/env.toml");
-    for (env, key, fields) in [
-        (
-            vec![network, ("XDG_CONFIG_HOME", refuse.as_str())],
-            "lane-network-unconfined",
-            closed,
-        ),
-        (
-            vec![("XDG_CONFIG_HOME", &refuse)],
-            "launch-unconfined",
-            own("move-the-linked-files-into-the-codex-home", json!([])),
-        ),
-        (
-            vec![("XDG_CONFIG_HOME", &word)],
-            "launch-unconfined",
-            own("set-refuse-or-unset-it", json!([["value", "on"]])),
-        ),
-        // orch reads the same file for its own settings, and stops there.
-        (
-            vec![("XDG_CONFIG_HOME", &unread)],
-            "settings-invalid",
-            json!([["path", file], ["key", ""], ["reason", "not-file"]]),
-        ),
-    ] {
+    let strict = ("XDG_CONFIG_HOME", refuse.as_str());
+    let invalid = ("XDG_CONFIG_HOME", word.as_str());
+    let closed = ("ORCH_LANE_NETWORK", "closed");
+    for env in [vec![], vec![strict], vec![strict, closed], vec![invalid]] {
         let out = world.runner.op_fleet_env(&request, &env);
-        assert_eq!(refused_by(&out), key, "{}", stderr(&out));
-        assert_eq!(reply(&out)["refusal"]["fields"], fields, "{key}");
-        assert_eq!(world.server.panes(), panes, "{key}: no window");
+        assert_eq!(refused_by(&out), "linked-seat", "{}", stderr(&out));
+        let fields = &reply(&out)["refusal"]["fields"];
+        assert!(
+            fields
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| { field == &json!(["path", linked.join("logs_2.sqlite")]) }),
+            "{fields}"
+        );
+        assert!(
+            fields
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field[0] == "fix"),
+            "{fields}"
+        );
+        assert_eq!(world.server.panes(), panes, "no window");
     }
-    // A home the terminal server serves is the build's to judge, which
-    // refuses before its window too.
-    world.probe_env("CODEX_HOME", &linked.display().to_string());
-    request.as_object_mut().unwrap().remove("account");
-    let env = [("XDG_CONFIG_HOME", refuse.as_str())];
-    let report = effect_report(&world.runner.op_fleet_env(&request, &env));
-    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
-    let observation = &report["intent"]["observation"];
+
+    request["item"] = json!("KEN-2202");
+    request["account"] = json!(plain.display().to_string());
+    world.file_env(&plain.join("state_5.sqlite").display().to_string());
+    world.probe_env("PROBE_RUN", &folder_writes(&plain, &["sessions"]));
+    let report = effect_report(&world.runner.op_fleet(&request));
     assert_eq!(
-        (&observation["cause"], &observation["detail"]),
-        (&json!("launch-unconfined"), &json!("linked-seat")),
+        report["intent"]["observation"]["confinement"],
+        json!({"state": "confined"}),
         "{report}"
     );
+    let probe = world.probe("KEN-2202", 1);
+    assert_private_inputs(&probe);
+    assert!(probe.contains("file=state_5.sqlite written"), "{probe}");
+    assert!(probe.contains("folder=sessions written"), "{probe}");
+
+    request["item"] = json!("KEN-2203");
+    request["account"] = json!(linked.display().to_string());
+    request["read_only"] = json!(true);
+    let panes = world.server.panes();
+    let out = world.runner.op_fleet(&request);
+    assert_eq!(refused_by(&out), "linked-seat", "{}", stderr(&out));
     assert_eq!(world.server.panes(), panes, "no window");
+
+    request["item"] = json!("KEN-2204");
+    request["read_only"] = json!(false);
+    let unread = world.dir.path().join("config-unread");
+    let file = unread.join("kendex/user-settings/env.toml");
+    std::fs::create_dir_all(&file).unwrap();
+    let out = world
+        .runner
+        .op_fleet_env(&request, &[("XDG_CONFIG_HOME", unread.to_str().unwrap())]);
+    assert_eq!(refused_by(&out), "settings-invalid", "{}", stderr(&out));
+
+    world.probe_env("CODEX_HOME", &linked.display().to_string());
+    request.as_object_mut().unwrap().remove("account");
+    let report = effect_report(&world.runner.op_fleet_env(&request, &[strict]));
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    let observation = &report["intent"]["observation"];
+    assert_eq!(observation["cause"], "linked-seat", "{report}");
+    assert!(observation["path"].is_string(), "{report}");
+    assert!(observation["fix"].is_string(), "{report}");
+    assert_eq!(world.server.panes(), panes, "no window");
+    assert!(!shared.join("sessions/probe").exists());
 }
 
 #[test]
