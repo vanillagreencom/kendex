@@ -36,10 +36,8 @@ pub enum Unbound {
     },
 }
 
-/// The record of the session bound to the caller's own pane:
-/// the record must name a session and the pane key the caller sits on, a
-/// caller and a record that both name none (a lane with no pane) being told
-/// apart by the session id alone, which the caller's own tool call wrote.
+/// Bind the recorded session to the caller's pane. A protected Claude shell
+/// with no tmux selectors can use the native session ID that Claude supplies.
 fn bound_session(
     turn: &mut Turn,
     vars: &Vars,
@@ -58,9 +56,9 @@ fn bound_session(
     }
     let mut caller = role::pane_key(vars);
     let tmux_scrubbed = vars.tmux_socket.is_none() && vars.tmux_pane.is_none();
-    if bound.harness.as_deref() == Some(NativeHarness::Claude.name())
-        && (bound.pane_key.is_none() || tmux_scrubbed)
-    {
+    let claude = bound.harness.as_deref() == Some(NativeHarness::Claude.name());
+    let confined_claude = claude && tmux_scrubbed && agent_runtime::confine::confined();
+    if claude && !confined_claude && (bound.pane_key.is_none() || tmux_scrubbed) {
         let settings =
             marks::marks_settings(turn, &lane.root, vars.private_env).map_err(&unrecorded)?;
         let launch_for = |item| {
@@ -69,8 +67,8 @@ fn bound_session(
         let caller_item = lane.item.as_deref();
         let caller_launch = caller_item.map(launch_for).transpose()?.flatten();
         if bound.pane_key.is_none() {
-            // Claude's hooks can write context without a pane key after Linux
-            // confinement strips the tmux selectors. The launch still has a pane.
+            // A caller outside the wrapper can recover the launch's pane
+            // when the hook that wrote the context could not see it.
             bound.pane_key = if caller_item == Some(item) {
                 caller_launch.as_ref().and_then(local_claude_pane)
             } else {
@@ -93,6 +91,15 @@ fn bound_session(
             recorded: bound.pane_key,
             caller,
         });
+    }
+    if confined_claude
+        && let Some(session) = std::env::var_os("CLAUDE_CODE_SESSION_ID")
+        && !session.is_empty()
+        && session.to_str() != bound.session_id.as_deref()
+    {
+        return Err(unrecorded(
+            "the record names another Claude session".to_owned(),
+        ));
     }
     Ok(bound)
 }

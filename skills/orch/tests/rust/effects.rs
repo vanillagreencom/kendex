@@ -763,10 +763,14 @@ fn lane_relaunch_brings_a_recorded_local_lane_back_from_its_record_alone() {
     assert_eq!(lane.get("class_missed"), None, "{lane}");
     assert_eq!(lane["launch"]["server"], started, "{lane}");
     assert_eq!(lane["session_id"], original_lane["session_id"]);
-    reading["pane_key"] = json!(format!(
-        "{started} {}",
-        lane["launch"]["pane"].as_str().unwrap()
-    ));
+    reading["pane_key"] = if launch["observation"]["confinement"]["state"] == "confined" {
+        Value::Null
+    } else {
+        json!(format!(
+            "{started} {}",
+            lane["launch"]["pane"].as_str().unwrap()
+        ))
+    };
     let kept: Value = serde_json::from_slice(&std::fs::read(context).unwrap()).unwrap();
     assert_eq!(kept, reading);
     let request: Value = serde_json::from_str(
@@ -4745,7 +4749,12 @@ fn a_relaunch_resumes_where_its_account_holds_the_session_and_starts_fresh_elsew
     assert_eq!(resumed["intent"]["observation"]["registered"]["pane"], pane);
     assert_eq!(resumed["lane"]["session_id"], rebound);
     assert_ne!(pane, old_pane);
-    reading["pane_key"] = json!(format!("{} {pane}", server.pid));
+    reading["pane_key"] = if switched["intent"]["observation"]["confinement"]["state"] == "confined"
+    {
+        Value::Null
+    } else {
+        json!(format!("{} {pane}", server.pid))
+    };
     let kept: Value = serde_json::from_slice(&std::fs::read(&context).unwrap()).unwrap();
     assert_eq!(kept, reading);
     effect_report(&runner.op_fleet(&terminal_close("KEN-2137")));

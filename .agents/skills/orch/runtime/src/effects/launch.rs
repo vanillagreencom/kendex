@@ -1760,7 +1760,7 @@ fn local_launch(
             pi_session_dir: prep.pi_session_dir.as_deref(),
         },
         |pane| match context {
-            Some(context) => context.bind_pane(pane),
+            Some(context) => context.bind_pane(pane, confined),
             None => Ok(()),
         },
     )?;

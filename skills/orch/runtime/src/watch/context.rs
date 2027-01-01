@@ -192,14 +192,14 @@ impl ContextRecord {
         Self::replace(path, &value).map_err(|e| e.to_string())
     }
 
-    /// Rebind the launch's retained record to the new pane without
+    /// Update the launch's retained pane without
     /// reserializing it through this version's set of known fields.
     pub(crate) fn rebind_pane(
         path: &Path,
         mut fields: Map<String, Value>,
-        pane_key: String,
+        pane_key: Option<String>,
     ) -> agent_runtime::Result<()> {
-        fields.insert(PANE_KEY_FIELD.to_owned(), Value::String(pane_key));
+        fields.insert(PANE_KEY_FIELD.to_owned(), pane_key.into());
         Self::replace(path, &Value::Object(fields))
     }
 

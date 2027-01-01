@@ -13,6 +13,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use agent_runtime::harness::Harness;
 use agent_runtime::host::{self, Place};
 use agent_runtime::reading::Reading;
 use serde_json::{Map, Value};
@@ -443,9 +444,12 @@ impl KeptContext<'_> {
     pub(crate) fn bind_pane(
         &self,
         pane: &agent_runtime::effects::Pane,
+        confined: bool,
     ) -> agent_runtime::Result<()> {
         if let Some(reading) = context_kept(&self.path, &self.resumed)? {
-            ContextRecord::rebind_pane(&self.path, reading, pane_key(pane.server.pid, &pane.id))?;
+            let bind = self.resumed.harness != Harness::Claude.name() || !confined;
+            let key = bind.then(|| pane_key(pane.server.pid, &pane.id));
+            ContextRecord::rebind_pane(&self.path, reading, key)?;
         }
         Ok(())
     }
@@ -808,6 +812,50 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         git(&root, &["init", "-q", "-b", "main"]);
         root
+    }
+
+    #[test]
+    fn a_resumed_claude_keeps_its_new_pane_only_when_unconfined() {
+        use agent_runtime::effects::{Pane, Server};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = checkout_in(dir.path());
+        write(&root, "KEN-7", false, None).unwrap();
+        let context = mailbox_path(&root, "KEN-7").join(CONTEXT_RECORD);
+        let pane = Pane {
+            server: Server {
+                socket: root.join("fleet.sock"),
+                pid: 22,
+                start: 1,
+            },
+            id: "%7".to_owned(),
+            window: "@7".to_owned(),
+            session: "fleet".to_owned(),
+        };
+        let stale = json!({
+            "harness": "claude", "session_id": "s-1", "pane_key": "11 %3",
+            "tokens": 42, "extra_reading": {"value": 7},
+        });
+        for (confined, expected_pane) in [(false, json!("22 %7")), (true, Value::Null)] {
+            fs::write(&context, stale.to_string()).unwrap();
+            let kept = write(
+                &root,
+                "KEN-7",
+                false,
+                Some(Resumed {
+                    harness: "claude",
+                    session_id: "s-1",
+                }),
+            )
+            .unwrap()
+            .unwrap();
+            kept.bind_pane(&pane, confined).unwrap();
+            let record: Value = serde_json::from_slice(&fs::read(&context).unwrap()).unwrap();
+            let mut expected = stale.clone();
+            expected["pane_key"] = expected_pane;
+            assert_eq!(record, expected, "confined={confined}");
+        }
     }
 
     /// A linked `tmp` is a worktree setup's own and is admitted; every other
