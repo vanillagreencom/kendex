@@ -1906,10 +1906,39 @@ pub(crate) fn local_checkout(
     lane: Option<&Lane>,
     retained: bool,
 ) -> Result<Checkout> {
+    let root = crate::archive::resolve(worktree);
+    let path = record::fleet_path(&settings.state_dir);
+    let controller_cwd = match agent_runtime::effects::read_overseer(&path) {
+        Ok(overseer) => record::field::<PathBuf>(&path, &overseer.extra, "cwd")?,
+        Err(
+            agent_runtime::Error::RecordMissing { .. }
+            | agent_runtime::Error::OverseerMissing { .. },
+        ) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let controller_root = match controller_cwd {
+        Some(cwd) => match cwd.canonicalize() {
+            Ok(canonical) => Some(agent_runtime::settings::roots(&canonical)?.project),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(agent_runtime::Error::io("resolve", cwd, error).into()),
+        },
+        None => None,
+    };
+    if controller_root.as_ref() == Some(&root) {
+        return Err(binding_refused(
+            "checkout-registration",
+            &[
+                ("cause", "controller-checkout"),
+                ("path", &root.display().to_string()),
+                ("recovery", "Create a worktree or use another checkout."),
+            ],
+            None,
+        ));
+    }
     let controller = settings.roots.common.join(".git");
     if !retained {
         let checkout = marker::checkout(worktree)?;
-        if checkout.root != crate::archive::resolve(worktree) {
+        if checkout.root != root {
             return Err(binding_refused(
                 "checkout-registration",
                 &[

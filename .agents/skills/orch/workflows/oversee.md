@@ -286,7 +286,7 @@ Launch each item in this order.
 
 4. **Launch.** Send one request per item.
    - Choose the host under [Placement](../references/lane-launch.md#placement).
-   - For a lane on this host, first run the worktree creation and ownership check in [§ 2](#2-select-work) step 5. The command prints the path to use as the request's `mail_root`.
+   - For a lane on this host, first run the worktree creation and ownership check in [§ 2](#2-select-work) step 5. The command prints the path to use as the request's `mail_root`. Use a different checkout from the one the recorded controller works in.
 
      ```bash
      .agents/skills/worktree/scripts/worktree create [ITEM_KEY]
