@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -268,6 +269,7 @@ pub(super) struct Granted {
     /// folders that need their own mounts.
     kept: Vec<PathBuf>,
     view_dirs: Vec<PathBuf>,
+    copilot_locks: Vec<CopilotOperationLock>,
     view_links: Vec<(PathBuf, PathBuf)>,
     view_copies: Vec<(PathBuf, PathBuf)>,
     credential_views: Vec<(PathBuf, PathBuf)>,
@@ -1398,6 +1400,28 @@ const COPILOT_OWN_ENTRIES: [&str; 4] = [
 ];
 const COPILOT_SETTINGS: &str = "settings.json";
 const COPILOT_LOGS: &str = "logs";
+const COPILOT_OPERATION_LOCKS: &str = ".session-operation-locks";
+
+fn copilot_operation_lock(store: &Path, id: &str) -> PathBuf {
+    store
+        .join(COPILOT_OPERATION_LOCKS)
+        .join(format!("{id}.lock"))
+}
+
+struct CopilotOperationLock {
+    canonical: PathBuf,
+    mountpoint: PathBuf,
+}
+
+impl CopilotOperationLock {
+    fn write(&self) -> Result<()> {
+        own_folder(self.canonical.parent().expect("operation lock folder"))?;
+        for path in [&self.canonical, &self.mountpoint] {
+            keep_lock_file(path)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 struct SeatViews {
@@ -1405,6 +1429,7 @@ struct SeatViews {
     directories: Vec<PathBuf>,
     links: Vec<(PathBuf, PathBuf)>,
     shared_dirs: Vec<PathBuf>,
+    copilot_locks: Vec<CopilotOperationLock>,
     private_targets: Vec<PathBuf>,
     /// Files copied into a view's private home before the window, each from
     /// the seat's file to the copy; one the seat lacks is not copied.
@@ -1415,11 +1440,11 @@ struct SeatViews {
 
 /// What a seat's view keeps of the launch's own: a Claude home's
 /// state file, bound read-only in its place, or a Copilot lane's session,
-/// whose folder alone the view shares writable.
+/// whose folder and operation lock alone the view shares writable.
 #[derive(Clone, Copy)]
 enum SeatOwn<'a> {
     ClaudeState(&'a Path),
-    CopilotSession(&'a str),
+    CopilotSession { id: &'a str, setup_only: bool },
 }
 
 struct ClaudeProject<'a> {
@@ -1927,7 +1952,7 @@ impl SeatViews {
         kind: Harness,
         project: &ClaudeProject,
         own: SeatOwn,
-    ) -> Result<()> {
+    ) -> Result<Range<usize>> {
         let backing = seat_backing(view_root, seat);
         let home = backing.join("home");
         self.directories.extend([backing.clone(), home.clone()]);
@@ -1936,7 +1961,7 @@ impl SeatViews {
             HomeWrites::Folders(folders) if kind == Harness::Claude => folders,
             HomeWrites::Folders(_) | HomeWrites::Whole(_) => &[],
         };
-        let own_copilot = matches!(own, SeatOwn::CopilotSession(_));
+        let own_copilot = matches!(own, SeatOwn::CopilotSession { .. });
         for path in seat_entries(seat)? {
             let name = path.file_name().and_then(|name| name.to_str());
             if matches!(own, SeatOwn::ClaudeState(_)) && name == Some(CLAUDE_STATE_FILE) {
@@ -2002,7 +2027,9 @@ impl SeatViews {
             self.bind_account_entry(path, !required)?;
         }
         match own {
-            SeatOwn::CopilotSession(id) => self.copilot_own(seat, &home, id)?,
+            SeatOwn::CopilotSession { id, setup_only } => {
+                self.copilot_own(seat, &home, id, setup_only)
+            }
             SeatOwn::ClaudeState(path) => {
                 if path.try_exists().map_err(|e| seat_read_failed(path, e))? {
                     self.bind(
@@ -2011,20 +2038,23 @@ impl SeatViews {
                         false,
                     );
                 }
+                self.claude_projects(operation, seat, &backing, project)?;
+                Ok(0..0)
             }
         }
-        if matches!(own, SeatOwn::ClaudeState(_)) {
-            self.claude_projects(operation, seat, &backing, project)?;
-        }
-        Ok(())
     }
 
     /// A Copilot lane's own seat: the settings copied into the view's home
     /// and its own `logs/` there, the store read-only but for the session's
-    /// folder. The status-line command sees its usual path, backed by a
-    /// directory inside that session's folder so it can replace its
-    /// record atomically without reaching the seat's status records.
-    fn copilot_own(&mut self, seat: &Path, home: &Path, id: &str) -> Result<()> {
+    /// folder and operation lock. The status-line command can replace its
+    /// record atomically in the session without reaching the seat's status records.
+    fn copilot_own(
+        &mut self,
+        seat: &Path,
+        home: &Path,
+        id: &str,
+        setup_only: bool,
+    ) -> Result<Range<usize>> {
         self.copies
             .push((seat.join(COPILOT_SETTINGS), home.join(COPILOT_SETTINGS)));
         self.directories.push(home.join(COPILOT_LOGS));
@@ -2032,15 +2062,36 @@ impl SeatViews {
         let store = seat_folder(store_at.clone(), &mut self.shared_dirs)?;
         let session = store.join(id);
         let status = session.join(COPILOT_STATUS_DIR);
-        let view_store = home.parent().expect("seat backing").join("session-state");
+        let stores = home
+            .parent()
+            .expect("seat backing")
+            .join(COPILOT_SESSION_STATE);
+        let view_store = stores.join(id);
         self.directories
-            .extend([view_store.clone(), view_store.join(id)]);
-        self.bind(view_store, store_at.clone(), false);
+            .extend([stores, view_store.clone(), view_store.join(id)]);
+        self.bind(view_store.clone(), store_at.clone(), false);
+        let first_write = self.mounts.len();
         // Neither folder may be a link to state outside this session.
         self.directories.extend([session.clone(), status.clone()]);
         self.bind(session, store_at.join(id), true);
         self.bind(status, seat.join(COPILOT_STATUS_DIR), true);
-        Ok(())
+        if !setup_only {
+            // Copilot coordinates with native clients on the canonical inode,
+            // including across clean exits. Do not expose the other lock entries.
+            self.directories
+                .push(view_store.join(COPILOT_OPERATION_LOCKS));
+            let canonical = copilot_operation_lock(&store, id);
+            self.bind(
+                canonical.clone(),
+                copilot_operation_lock(&store_at, id),
+                true,
+            );
+            self.copilot_locks.push(CopilotOperationLock {
+                canonical,
+                mountpoint: copilot_operation_lock(&view_store, id),
+            });
+        }
+        Ok(first_write..self.mounts.len())
     }
 
     fn claude_projects(
@@ -2156,31 +2207,23 @@ fn seat_read_failed(path: &Path, e: std::io::Error) -> crate::error::Error {
     )
 }
 
-/// A Copilot lane may bind its own session and remap its scoped status
-/// directory. Other grants must leave both the store and the legacy
-/// status directory read-only.
+/// A Copilot lane may bind its own session and operation lock, and remap
+/// its scoped status directory. Other grants must leave the store and the
+/// legacy status directory read-only.
 fn check_copilot_store(
-    (seat, id): (&Path, &str),
+    seat: &Path,
     writable: &[PathBuf],
     views: &SeatViews,
+    own_mounts: Range<usize>,
     view_root: &Path,
 ) -> Result<()> {
     let store = seat.join(COPILOT_SESSION_STATE);
     let store_source = read_only_bind(store.clone())?;
     let status = seat.join(COPILOT_STATUS_DIR);
-    let own_mounts = [
-        (store_source.join(id), store.join(id)),
-        (
-            store_source.join(id).join(COPILOT_STATUS_DIR),
-            status.clone(),
-        ),
-    ];
-    let mounts = views.mounts.iter().filter(|mount| {
-        mount.writable
-            && !own_mounts.iter().any(|(source, destination)| {
-                mount.source == *source && mount.destination == *destination
-            })
-    });
+    let mounts = views.mounts[..own_mounts.start]
+        .iter()
+        .chain(&views.mounts[own_mounts.end..])
+        .filter(|mount| mount.writable);
     let destinations = mounts
         .clone()
         .filter(|mount| mount.destination != *seat || !mount.source.starts_with(view_root))
@@ -2224,7 +2267,7 @@ pub(super) struct LaneLaunch<'a> {
     pub lane: &'a Lane,
     /// The id the lane's session records under: the floor's for a fresh
     /// launch, the route's for a resume. A confined Copilot lane shares
-    /// only that session's folder of its own seat's store with the host.
+    /// only that session and its operation lock with the host.
     pub session_id: Option<&'a str>,
     pub confinement: Answer,
     pub pi_session_dir: Option<&'a Path>,
@@ -2280,7 +2323,7 @@ pub(super) fn of(
     let mail_root = &checkout.root;
     let root = checkout.root.clone();
     // A Copilot lane confines only with its own seat, whose login the line
-    // reads, and its session's id, whose folder alone its view shares.
+    // reads, and the id of the session and lock its view shares.
     let own_copilot = match (
         harness,
         homes.sessions.as_deref().and_then(resolved),
@@ -2747,6 +2790,7 @@ pub(super) fn of(
     }
     let mut claude_key = None;
     let mut implicit_claude_home = None;
+    let mut own_copilot_mounts = 0..0;
     if answer == Answer::Confined && seat_views {
         let native_slug = claude_owned_key(mail_root);
         let project = ClaudeProject {
@@ -2772,10 +2816,16 @@ pub(super) fn of(
                     .unwrap_or(seat)
                     .join(CLAUDE_STATE_FILE);
                 let own = match &own_copilot {
-                    Some((_, id)) => SeatOwn::CopilotSession(id),
+                    Some((_, id)) => SeatOwn::CopilotSession { id, setup_only },
                     None => SeatOwn::ClaudeState(&claude_state),
                 };
-                views.add(operation, &view_root, seat, *kind, &project, own)?;
+                let own_mounts = views.add(operation, &view_root, seat, *kind, &project, own)?;
+                if own_copilot
+                    .as_ref()
+                    .is_some_and(|(selected, _)| selected == seat)
+                {
+                    own_copilot_mounts = own_mounts;
+                }
                 if *kind == Harness::Claude {
                     claude_key = Some(native_slug.clone());
                     if homes.cleared {
@@ -2983,9 +3033,9 @@ pub(super) fn of(
         });
     }
     if answer == Answer::Confined
-        && let Some((seat, id)) = &own_copilot
+        && let Some((seat, _)) = &own_copilot
     {
-        check_copilot_store((seat, id), &writable, &views, &view_root)?;
+        check_copilot_store(seat, &writable, &views, own_copilot_mounts, &view_root)?;
     }
     let gh_token = match answer {
         Answer::Confined => {
@@ -3147,6 +3197,7 @@ pub(super) fn of(
         usage: Some(usage),
         item_dir,
         view_dirs: views.directories,
+        copilot_locks: views.copilot_locks,
         view_links: views.links,
         view_copies: views.copies,
         credential_views: views.credential_views,
@@ -4693,6 +4744,9 @@ impl Granted {
                 own_folder(dir)?;
             }
         }
+        for lock in &self.copilot_locks {
+            lock.write()?;
+        }
         for (source, copy) in &self.view_copies {
             copy_into_view(source, copy)?;
         }
@@ -4796,9 +4850,45 @@ fn copy_into_view(source: &Path, copy: &Path) -> Result<()> {
 fn copilot_session_id(id: &str) -> Result<&str> {
     let mut parts = Path::new(id).components();
     match (parts.next(), parts.next()) {
-        (Some(std::path::Component::Normal(name)), None) if name == id => Ok(id),
+        (Some(std::path::Component::Normal(name)), None)
+            if name == id && id != COPILOT_OPERATION_LOCKS =>
+        {
+            Ok(id)
+        }
         _ => Err(refused("grant-copilot-session-id", &[("session", id)])),
     }
+}
+
+/// Keep an existing lock's inode and refuse links before binding it writable.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the launcher prepares the file bind before opening the pane"
+)]
+fn keep_lock_file(path: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let failed = |cause: &str| {
+        refused(
+            "grant-write-failed",
+            &[("path", &path.display().to_string()), ("cause", cause)],
+        )
+    };
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(failed(&e.to_string())),
+    }
+    let meta = path
+        .symlink_metadata()
+        .map_err(|e| failed(&e.to_string()))?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(failed("not-a-regular-single-link-file"));
+    }
+    Ok(())
 }
 
 /// A folder the launch writes in, made before the window where absent: one
@@ -4959,6 +5049,49 @@ pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "prepare and inspect a disposable Copilot seat and its projections"
+    )]
+    fn a_copilot_worktree_helper_needs_no_lock_and_launch_preparation_preserves_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let seat = root.join("seat");
+        let store = seat.join(COPILOT_SESSION_STATE);
+        std::fs::create_dir_all(&store).unwrap();
+        let id = "fixture-session";
+        let lock = copilot_operation_lock(&store, id);
+
+        let mut setup = SeatViews::default();
+        setup
+            .copilot_own(&seat, &root.join("setup/home"), id, true)
+            .unwrap();
+        assert!(setup.copilot_locks.is_empty());
+        assert!(!setup.mounts.iter().any(|mount| mount.destination == lock));
+
+        std::fs::create_dir(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "existing lock").unwrap();
+        let before = lock.metadata().unwrap();
+        for run in ["launch", "resume"] {
+            let mut views = SeatViews::default();
+            views
+                .copilot_own(&seat, &root.join(run).join("home"), id, false)
+                .unwrap();
+            for directory in &views.directories {
+                std::fs::create_dir_all(directory).unwrap();
+            }
+            let [preparation] = views.copilot_locks.as_slice() else {
+                panic!("expected one operation lock in the {run} projection");
+            };
+            assert_eq!(preparation.canonical, lock);
+            preparation.write().unwrap();
+            let after = lock.metadata().unwrap();
+            assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+            assert_eq!(std::fs::read_to_string(&lock).unwrap(), "existing lock");
+        }
+    }
 
     #[cfg(unix)]
     #[allow(
