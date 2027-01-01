@@ -6,7 +6,6 @@ license: MIT
 user-invocable: true
 dependencies:
   required: [docs-writing, ux-copy]
-  hooks: [ux-copy-note]
 metadata:
   author: vanillagreen
   source: kendex
