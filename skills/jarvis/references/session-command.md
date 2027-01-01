@@ -236,6 +236,7 @@ On Linux a desktop task runs protected. The harness and each program it starts s
 - The terminal server, the session bus, the SSH agent and the password broker's folder are out of reach. A program that signs in through one of them is signed out inside the task.
 - Linear, Slack and GitHub are signed out inside a task: the session reads what the task needs from them first and hands the text over with `--input`.
 - A `second-opinion` review is not available inside a protected task, because the task holds only its own account's sign-in. The session runs the review outside.
+- A Claude task keeps the sign-in it started with. Start the task again if it loses that sign-in.
 - Orch's [closed network](../../orch/references/settings.md#closed-network) setting also holds a task. If that network cannot be made, the launch refuses. With the setting on, a task without `--browser` starts only with an answer from orch.
 - A task with `--browser` can reach local programs of this computer even with that setting, so add it only for a browser task.
 - A named path that is missing refuses the launch with `path-missing` and names the path. The launch makes an absent result folder.

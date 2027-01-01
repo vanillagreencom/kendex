@@ -3652,26 +3652,6 @@ fn task_plan(
                 &project,
                 SeatOwn::ClaudeState(&state),
             )?;
-            // No watch renews a task's copy, so the view shows the folder
-            // the host renews the sign-in in.
-            for (seat, projection) in std::mem::take(&mut views.credential_views) {
-                let file = seat.join(CLAUDE_CREDENTIALS_FILE);
-                let source = resolved(&file)
-                    .filter(|file| file.ends_with(CLAUDE_CREDENTIALS_FILE))
-                    .and_then(|file| file.parent().map(Path::to_path_buf))
-                    .ok_or_else(|| {
-                        refused(
-                            "grant-seats-unread",
-                            &[("path", &file.display().to_string())],
-                        )
-                    })?;
-                views.bind(source.clone(), projection, false);
-                // The task's own session stands at the account's usual path.
-                let (HomeWrites::Folders(saved) | HomeWrites::Whole(saved)) = harness.home_writes();
-                for folder in saved.iter().filter_map(|name| resolved(&source.join(name))) {
-                    views.hide_unpicked(&view_root, &folder, std::iter::empty());
-                }
-            }
             claude_key = Some(key);
         }
         Harness::Copilot => {
@@ -3821,7 +3801,7 @@ fn task_plan(
         copilot_locks: views.copilot_locks,
         view_links: views.links,
         view_copies: views.copies,
-        credential_views: Vec::new(),
+        credential_views: views.credential_views,
         claude_key,
         implicit_claude_home: None,
         lane_writable: Vec::new(),
