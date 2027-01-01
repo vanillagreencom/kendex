@@ -991,7 +991,9 @@ fn a_task_takes_the_closed_network_unless_it_drives_a_browser() {
             let _ = peer.unwrap().write_all(b"planted");
         }
     });
-    for name in ["bin", "home", "seat", "linked", "work", "scratch", "store"] {
+    for name in [
+        "bin", "home", "seat", "linked", "legacy", "work", "scratch", "store",
+    ] {
         fs::create_dir(root.join(name)).unwrap();
     }
     std::os::unix::fs::symlink(root.join("store"), root.join("linked/sessions")).unwrap();
@@ -1007,15 +1009,20 @@ fn a_task_takes_the_closed_network_unless_it_drives_a_browser() {
             "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo 'codex-cli 1.0.0'; exit 0; }}\nexec python3 -I -c '{reach}'\n"
         ),
     );
+    write(&root.join("legacy"), "config.json", "{}");
+    support::write_executable(
+        &root.join("bin/copilot"),
+        "#!/bin/sh\nprintf 'copilot 1.0.124\\n'\n",
+    );
     let bin = root.join("bin");
     let path = support::tool_path(&[&bin]);
-    let ask = |path: &str, network: &str, seat: &str, browser: bool| {
+    let ask_harness = |path: &str, network: &str, harness: &str, seat: &str, browser: bool| {
         let private = root.join("private");
         let _ = fs::remove_dir_all(&private);
         fs::create_dir_all(private.join("own")).unwrap();
         let request = root.join("request.json");
         let asked = serde_json::json!({
-            "harness": "codex", "account": root.join(seat), "model": null,
+            "harness": harness, "account": root.join(seat), "model": null,
             "cwd": root.join("work"), "private": private, "own": private.join("own"),
             "records": root.join("records"),
             "scratch": root.join("scratch"), "session_id": "task", "writable": [root.join("work")],
@@ -1036,6 +1043,7 @@ fn a_task_takes_the_closed_network_unless_it_drives_a_browser() {
             .unwrap_or_else(|_| panic!("{}", support::stderr(&out)));
         reply["result"].clone()
     };
+    let ask = |path, network, seat, browser| ask_harness(path, network, "codex", seat, browser);
     let missing = support::path_without(&root.join("missing"), &["pasta", "codex"]);
     let missing = format!("{}:{missing}", bin.display());
     for (path, network, key) in [
@@ -1050,10 +1058,27 @@ fn a_task_takes_the_closed_network_unless_it_drives_a_browser() {
         return;
     }
     let linked = ask(&path, "closed", "linked", false);
-    assert_eq!(
-        linked["refused"]["key"], "lane-network-unconfined",
+    assert_eq!(linked["refused"]["key"], "grant-project-input", "{linked}");
+    let detail = linked["refused"]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains(root.join("linked/sessions").to_str().unwrap()),
         "{linked}"
     );
+    assert!(detail.contains("fix="), "{linked}");
+    assert!(linked.get("grants").is_none(), "{linked}");
+    let legacy = ask_harness(&path, "closed", "copilot", "legacy", false);
+    assert_eq!(
+        legacy["refused"]["key"], "lane-network-unconfined",
+        "{legacy}"
+    );
+    assert!(
+        legacy["refused"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("token-on-session-bus"),
+        "{legacy}"
+    );
+    assert!(legacy.get("grants").is_none(), "{legacy}");
     for (network, browser, reach) in [
         ("closed", false, "closed"),
         ("closed", true, "planted"),
