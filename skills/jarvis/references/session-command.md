@@ -217,6 +217,7 @@ On Linux a desktop task runs protected. The harness and each program it starts s
 | Scratch, with the task's tool caches | the launch | write |
 | One more folder | `--write PATH`, once per folder | write |
 | Task file and inputs | `--task-file`, `--input` | read |
+| Extra input folders | `ORCH_LANE_READABLE` in the caller's environment, the Jarvis home's settings or user settings | read |
 | Installed skills and the user's Git settings | the launch | read |
 | Git folder of the main checkout, when the work folder is a linked worktree | the launch | read |
 
