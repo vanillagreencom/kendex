@@ -26291,6 +26291,78 @@ fn a_codex_launch_refuses_a_link_to_a_present_unreadable_account_file() {
     assert_eq!(world.server.panes(), panes);
 }
 
+/// A lane starts on no account whose needed entry is a broken link, or whose
+/// link leads to a place no start shows.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_lane_refuses_an_account_link_it_cannot_read_or_show() {
+    use std::os::unix::fs::symlink;
+    let mut world = confined_codex_world();
+    let codex = world.runner.state_dir().join("codex");
+    let claude = world.runner.stub.clone();
+    world.runner.env.push((
+        "AGENT_RUNTIME_HARNESS_BINARIES".into(),
+        format!("codex={},claude={}", codex.display(), claude.display()),
+    ));
+    let (_outside, outside) = outside_tmp();
+    let absent = outside.join("absent");
+    let panes = world.server.panes();
+    for (item, harness, entry, target, key) in [
+        (
+            "KEN-67291",
+            "codex",
+            "auth.json",
+            &absent,
+            "grant-link-unreadable",
+        ),
+        (
+            "KEN-67292",
+            "codex",
+            "skills",
+            &PathBuf::from("/dev/shm"),
+            "linked-seat",
+        ),
+        (
+            "KEN-67293",
+            "claude",
+            "hooks",
+            &absent,
+            "grant-link-unreadable",
+        ),
+        (
+            "KEN-67294",
+            "claude",
+            "skills",
+            &PathBuf::from("/dev/shm"),
+            "grant-source-overlap",
+        ),
+    ] {
+        let seat = outside.join(item);
+        std::fs::create_dir(&seat).unwrap();
+        if harness == "claude" {
+            plant_credential(&seat);
+        } else if entry != "auth.json" {
+            std::fs::write(seat.join("auth.json"), "{}").unwrap();
+        }
+        symlink(target, seat.join(entry)).unwrap();
+        let mut request = launch_request(item, world.runner.state_dir());
+        request["harness"] = json!(harness);
+        request["account"] = json!(seat);
+        let out = world.runner.op_fleet(&request);
+        // Admission refuses a Codex link, and the build a Claude one.
+        let refused = if out.status.code() == Some(1) {
+            refused_by(&out)
+        } else {
+            let report = effect_report(&out);
+            assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+            let cause = &report["intent"]["observation"]["cause"];
+            cause.as_str().unwrap_or_default().to_owned()
+        };
+        assert_eq!(refused, key, "{harness} {entry}: {}", stderr(&out));
+        assert_eq!(world.server.panes(), panes, "{harness} {entry}: no window");
+    }
+}
+
 /// The pane hands the lane a temporary-folder variable naming a host folder,
 /// as a user service manager publishes `CLAUDE_CODE_TMPDIR`: inside the
 /// wrapper it names the wrapper's own `/tmp`, which the lane writes, and the

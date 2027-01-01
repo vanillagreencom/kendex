@@ -2488,14 +2488,25 @@ class ProtectedTaskContract(TaskContract):
         stray.write_text("")
         linked = self.plant("codex", 5, self.root / "linked-codex")
         linked.joinpath("state_5.sqlite").symlink_to(stray)
+        accounts = {}
+        for harness, entry, target in (("codex", "config.toml", self.outside / "absent"), ("codex", "skills", "/dev/shm"),
+                                       ("claude", "hooks", self.outside / "absent"), ("claude", "skills", "/dev/shm")):
+            account = self.plant(harness, 5, self.root / (harness + "-" + entry))
+            account.joinpath(entry).symlink_to(target)
+            accounts[harness, entry] = account
         for strict in (False, True):
             if strict:
                 self.refuse_unprotected()
             for harness, account, options, cause, path in (
                 ("codex", linked, (), "linked-seat", linked / "state_5.sqlite"),
+                # A broken link at an entry the harness needs, and a link to a place no start shows.
+                ("codex", accounts["codex", "config.toml"], (), "config-unreadable", accounts["codex", "config.toml"] / "config.toml"),
+                ("codex", accounts["codex", "skills"], (), "linked-seat", accounts["codex", "skills"] / "skills"),
+                ("claude", accounts["claude", "hooks"], (), "grant-link-unreadable", accounts["claude", "hooks"] / "hooks"),
+                ("claude", accounts["claude", "skills"], (), "grant-source-overlap", "/dev/shm"),
                 ("claude", None, ("--cwd", self.root / "login"), "lane-writable-home", self.root / "login"),
             ):
-                with self.subTest(cause=cause, strict=strict):
+                with self.subTest(cause=cause, path=path, strict=strict):
                     windows = self.task_windows()
                     reply = self.protected(harness, *options, account=account, success=False)
                     [line] = reply.stderr.splitlines()
@@ -2658,12 +2669,14 @@ class ProtectedTaskContract(TaskContract):
                 self.call("complete", "--id", record["id"], "--outcome", "succeeded")
         self.assertEqual((settings[0].read_text(), list(settings[1].iterdir()), settings[2].read_text()), (text, [], ""))
 
-    def test_a_task_changes_the_skills_of_another_repository(self):
+    def test_a_task_changes_the_skills_and_settings_of_another_repository(self):
         self.installed_home()
-        skills = self.work / ".agents/skills"
+        skills, settings = self.work / ".agents/skills", self.work / "kendex.settings.toml"
         skills.mkdir(parents=True)
-        record, seen = self.protected("codex", write=(skills,))
-        self.assertEqual((record["confinement"], seen["write"]), ({"state": "confined"}, {str(skills): "done"}))
+        settings.write_text("[env]\n")
+        record, seen = self.protected("codex", write=(skills, settings))
+        self.assertEqual((record["confinement"], seen["write"]),
+                         ({"state": "confined"}, {str(skills): "done", str(settings): "done"}))
 
     def test_a_task_refuses_a_held_program_it_could_still_change(self):
         skills = self.installed_home()
