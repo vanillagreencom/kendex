@@ -296,7 +296,7 @@ The lane's notice to the overseer says "confirmed in the dev agent's transcript 
 
 On such a fault in a public repository, take these steps in place of each push or public save a workflow orders:
 
-1. Publish nothing. Open no pull request before the repair is finished and the overseer says to publish it.
+1. Publish nothing before the finished repair passes a security review on the private copy and the overseer says to publish it.
 2. Tell the overseer by [§ Lane mail](#lane-mail). The write-up goes to the private item, never to an item that mirrors a public issue. A delegated agent sends no lane mail. It writes the finding to a file under the worktree's `tmp/` and names only the path in its return, and its lane sends the finding.
 3. Mark the item from the lane's worktree with `.agents/skills/orch/scripts/orch-runtime private set --item [ITEM_KEY]`. The lane runs it, and a delegated agent leaves it to its lane. The request tells the overseer, and from then on `worktree push` stops every push of this checkout. Commit the repair locally, with text that says what the change does. Then send each save as the workflow orders it. In place of the push, the program writes the commits to a file under the worktree's `tmp/` and records its path, SHA-256 hash and head.
    - A review checkpoint and a round save answer `outcome: filed`, and the round closes on that checkpoint.
@@ -306,6 +306,7 @@ On such a fault in a public repository, take these steps in place of each push o
    - A park needs the overseer's copy of the newest head, and an empty stash list. Commit or drop each stash entry first.
    - The close of the lane is refused as [oversee-lanes.md § Copying a private save](oversee-lanes.md#copying-a-private-save) states.
    - Only the overseer takes the mark off, when the repair can be public. The next branch push then publishes it.
+   - If a post-publication review finds a wider fault, hold all further pushes until the full repair passes a second security review on the private copy, then publish it in one push.
 
 A `session` lane has no lane mail. It pushes nothing about the fault. Where its cloud session words ask for the blocker, it says only that it stopped, then ends its turn. A report those words tell it to commit is the one write-up a commit can hold, and it names no such fault.
 
