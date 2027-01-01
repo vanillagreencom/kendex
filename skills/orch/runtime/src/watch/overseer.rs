@@ -4047,6 +4047,10 @@ pub fn register(
     locking: agent_runtime::record::Locking,
     slot: Slot,
 ) {
+    #[cfg(target_os = "linux")]
+    {
+        runner.claude_poll = Some(locking);
+    }
     let ctx = Observation {
         path: path.to_path_buf(),
         settings: settings.clone(),
@@ -4057,6 +4061,108 @@ pub fn register(
         own_pane: registered_watch_pane(),
     };
     runner.register_with_reads(crate::schedule::Duty::NativeObservation, body(ctx));
+}
+
+#[cfg(target_os = "linux")]
+type FileStamp = (u64, u64, i64, i64);
+
+#[cfg(target_os = "linux")]
+fn file_stamp(path: &Path) -> std::io::Result<Option<FileStamp>> {
+    use std::os::unix::fs::MetadataExt;
+    match path.metadata() {
+        Ok(m) => Ok(Some((m.dev(), m.ino(), m.mtime(), m.mtime_nsec()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct CredentialPoll {
+    fleet: Option<FileStamp>,
+    sources: crate::effects::ClaudeCredentialSources,
+    seen: Vec<Option<FileStamp>>,
+    retry_until: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "linux")]
+impl CredentialPoll {
+    fn tick(
+        &mut self,
+        path: &Path,
+        locking: agent_runtime::record::Locking,
+        now: std::time::Instant,
+        stopped: &impl Fn() -> bool,
+    ) -> Option<()> {
+        use crate::effects::{claude_credential_sources, refresh_claude_views};
+        let stamp = file_stamp(path).ok()?;
+        let mut changed = false;
+        if self.fleet != stamp {
+            let fleet = read_fleet_if_present(path).ok()?;
+            let sources = fleet
+                .as_ref()
+                .map(claude_credential_sources)
+                .unwrap_or_default();
+            if self.sources != sources {
+                self.sources = sources;
+                // A new launch may have copied the old file before its confirmation.
+                self.seen.resize(self.sources.len(), None);
+                changed = true;
+            }
+            self.fleet = stamp;
+        }
+        for ((source, launches), seen) in self.sources.iter().zip(&mut self.seen) {
+            // Retirement can remove a copy before the fleet record moves on.
+            let active = launches.iter().any(|(_, copy)| {
+                !matches!(copy.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            });
+            let stamp = if active {
+                file_stamp(source).ok().flatten()
+            } else {
+                None
+            };
+            changed |= stamp != std::mem::replace(seen, stamp);
+        }
+        if changed {
+            self.retry_until = Some(now + Duration::from_secs(2));
+        }
+        self.retry_until = self.retry_until.filter(|&until| now < until);
+        self.retry_until?;
+        let fleet = read_fleet_if_present(path).ok()??;
+        // The native observation pass owns failure reporting after this short window.
+        if !stopped()
+            && refresh_claude_views(path, locking, &fleet, &BTreeSet::new())
+                .ok()?
+                .is_empty()
+        {
+            self.retry_until = None;
+        }
+        Some(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the scoped sender cancels the wait"
+)]
+pub(super) fn poll_claude_credentials(
+    path: &Path,
+    locking: agent_runtime::record::Locking,
+    lifetime: std::sync::mpsc::Receiver<()>,
+    clock: &dyn agent_runtime::clock::Clock,
+    stopped: impl Fn() -> bool,
+) {
+    let mut poll = CredentialPoll::default();
+    while !stopped() {
+        let _ = poll.tick(path, locking, clock.now(), &stopped);
+
+        if lifetime.recv_timeout(Duration::from_millis(250))
+            != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            break;
+        }
+    }
 }
 
 /// What the native observation duty runs with: the fleet state it reads,
@@ -4422,6 +4528,67 @@ fn absorb(into: &mut Produced, from: Produced) {
 mod tests {
     use super::*;
     use crate::state::Record;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a disposable fleet and its replaced credential file exercise the actual copy failure"
+    )]
+    fn a_failed_copy_retries_only_until_its_observed_stamp_expires() {
+        use agent_runtime::clock::{Clock, SystemClock};
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let seat = root.join("seat");
+        fs::create_dir(&seat).unwrap();
+        let fleet = root.join("fleet.json");
+        let item = "KEN-1";
+        let launch = "launch-session:KEN-1:fixture";
+        // A replacement backing no longer matches the launch's recorded directory.
+        fs::write(
+            &fleet,
+            json!({
+                "lanes": [{"item": item, "status": "running", "launch_attempt": launch}],
+                "intents": [{"id": launch, "op": "launch-session", "target": item,
+                    "created_at": "2026-01-01T00:00:00Z", "outcome": "confirmed",
+                    "seat_view": root.join("view"), "observation": {
+                        "claude_credential_views": [{"seat": seat, "device": 0, "inode": 0}]
+                    }}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sources = crate::effects::claude_credential_sources(
+            &read_fleet_if_present(&fleet).unwrap().unwrap(),
+        );
+        let (source, copies) = sources.first_key_value().unwrap();
+        let (_, copy) = copies.first().unwrap();
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::write(copy, "old").unwrap();
+        fs::write(source, "new").unwrap();
+
+        let mut poll = CredentialPoll::default();
+        let locking = agent_runtime::record::Locking::FLOCK;
+        let tick = |poll: &mut CredentialPoll, now| poll.tick(&fleet, locking, now, &|| false);
+        let now = SystemClock.now();
+        let deadline = now + Duration::from_secs(2);
+        assert_eq!(tick(&mut poll, now), Some(()));
+        assert_eq!(fs::read_to_string(copy).unwrap(), "old");
+        assert_eq!(poll.retry_until, Some(deadline));
+        assert_eq!(tick(&mut poll, now + Duration::from_secs(1)), Some(()));
+        assert_eq!(poll.retry_until, Some(deadline));
+        for time in [deadline, deadline + Duration::from_secs(1)] {
+            assert_eq!(tick(&mut poll, time), None);
+            assert_eq!(poll.retry_until, None);
+        }
+        let next = seat.join("replacement");
+        fs::write(&next, "newer").unwrap();
+        fs::rename(next, source).unwrap();
+        assert_eq!(tick(&mut poll, deadline + Duration::from_secs(2)), Some(()));
+        assert!(poll.retry_until.is_some());
+    }
 
     #[test]
     fn a_relayed_usage_banner_needs_a_measured_wall_even_at_retirement() {

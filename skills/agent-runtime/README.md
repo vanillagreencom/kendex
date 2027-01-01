@@ -93,6 +93,7 @@ The host renews Claude access tokens with ten minutes left, so it updates the sh
 
 - The orch fleet watch owns the renewal schedule. Each observation pass, every 240 seconds by default, renews the account of each confined Claude worker of the same user on the machine, whatever fleet started it.
 - The schedule serves workers whose seat view binds the account's credentials read-only, which cannot refresh their own sign-in. A confined worker that refreshes a writable seat of its own, such as a lane-host worker's `/run/kendex-seat`, names no configured account folder, and the schedule skips it as unconfigured.
+- On Linux, the fleet watch checks for sign-in changes every 250 ms while it has a protected Claude worker. It updates the worker's read-only copy whoever renewed the sign-in. A machine stall or a fleet lock held for more than about a second during renewal can still fail a prompt. The next prompt can use the new sign-in in the same session.
 - A worker is found by the command name `claude` or that of the Claude binary `AGENT_RUNTIME_HARNESS_BINARIES` names. The schedule renews only a worker's Claude home that is one of the configured account folders.
 - A machine with no fleet watch has no schedule. There, something must read accounts at least once every four minutes, since an account read also renews a token inside the window.
 - Each renewal attempt writes one line to `renewal.log` under `AGENT_RUNTIME_ACCOUNT_STATE_DIR`. At 1 MiB the log moves to `renewal.log.1`.
