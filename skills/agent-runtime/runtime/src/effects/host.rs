@@ -2164,14 +2164,19 @@ impl Operation<'_> {
     }
 
     /// End a startup's override and read an exited pane before its caller closes it.
-    pub fn end_pane_retention(&self, pane: &Standing<Pane>) -> Result<Option<Result<Vec<String>>>> {
+    pub fn end_pane_retention(
+        &self,
+        pane: &Standing<Pane>,
+        capture: bool,
+    ) -> Result<Option<Result<Vec<String>>>> {
         self.check_pane_token(pane)?;
         let pane = pane.key();
         let dead = || {
-            matches!(
-                host::pane_state(&pane.server, &pane.id),
-                Reading::Live(host::PaneState::Dead(_))
-            )
+            capture
+                && matches!(
+                    host::pane_state(&pane.server, &pane.id),
+                    Reading::Live(host::PaneState::Dead(_))
+                )
         };
         if !dead() {
             host::set_exit_retention(pane, false)?;

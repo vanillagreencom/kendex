@@ -2180,10 +2180,6 @@ exit 1
         runner.fleet()["intents"][0]["observation"]["startup_output"],
         *output
     );
-    assert_eq!(
-        intent["observation"]["startup_pane_close"]["close"],
-        "closed"
-    );
     assert_eq!(server.panes(), before, "the failed worker's window is gone");
 }
 
@@ -2201,7 +2197,8 @@ fn a_live_worker_releases_retention_for_each_start_verdict() {
     for (stub, verdict, tmux_refusal, kept) in [
         ("stub-confirm", "confirmed", "", "off"),
         ("stub-unconfirmed", "unconfirmed", "", "off"),
-        ("stub-confirm", "confirmed", "remain-on-exit", "off"),
+        ("stub-confirm", "confirmed", "on", "off"),
+        ("stub-unconfirmed", "unconfirmed", "on", "off"),
         ("stub-confirm", "confirmed", "-pu", "on"),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -2225,9 +2222,28 @@ fn a_live_worker_releases_retention_for_each_start_verdict() {
             report["intent"]["observation"]["retention_reset"].as_str(),
             (kept == "on").then_some("tmux-refused"),
         );
+        assert_eq!(
+            report["intent"]["observation"]["retention_set"].as_str(),
+            (tmux_refusal == "on").then_some("tmux-refused"),
+        );
         let pane = report["intent"]["observation"]["pane"].as_str().unwrap();
         assert!(server.panes().iter().any(|id| id == pane));
         assert_eq!(exit_retention(&server, pane), kept);
+        if verdict == "unconfirmed" && tmux_refusal == "on" {
+            let sent = tmux(&server.socket, &["send-keys", "-t", pane, "C-d"]);
+            assert!(sent.status.success(), "{}", stderr(&sent));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while server.panes().iter().any(|id| id == pane) {
+                assert!(Instant::now() < deadline, "the worker did not exit");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let reconciled = runner.reconcile_one();
+            assert_eq!(reconciled["intent"]["outcome"], "failed", "{reconciled}");
+            assert_eq!(
+                reconciled["intent"]["observation"]["retention_set"],
+                "tmux-refused",
+            );
+        }
     }
 }
 
@@ -2251,6 +2267,36 @@ fn a_failed_capture_leaves_its_cause_and_closes_the_dead_pane() {
         "tmux-refused"
     );
     assert!(intent["observation"].get("startup_output").is_none());
+    assert_eq!(server.panes(), before);
+}
+
+#[test]
+fn a_refused_close_keeps_the_failed_workers_output_for_reconcile() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = Runner::new(&server, "stub-fail");
+    runner.tools = Some(fixtures().join("tmux-fail"));
+    runner.env = vec![
+        ("TMUX_REAL".to_owned(), which_tmux()),
+        ("TMUX_FAIL_VERB".to_owned(), "kill-pane".to_owned()),
+    ];
+    runner.init_fleet();
+    let before = server.panes();
+    let report = effect_report(&runner.op_fleet(&launch_request("KEN-1", runner.state_dir())));
+    let intent = &report["intent"];
+    assert_eq!(intent["outcome"], "unconfirmed", "{report}");
+    assert_eq!(
+        intent["observation"]["cause"],
+        "startup-pane-close-unconfirmed"
+    );
+    let output = &intent["observation"]["startup_output"];
+    assert!(output.is_array(), "{report}");
+    assert_eq!(server.panes().len(), before.len() + 1);
+    runner.tools = None;
+    runner.env.clear();
+    let report = runner.reconcile_one();
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(report["intent"]["observation"]["startup_output"], *output);
     assert_eq!(server.panes(), before);
 }
 
@@ -2361,6 +2407,7 @@ fn a_launch_whose_line_and_cleanup_both_fail_keeps_its_intent_and_pane() {
     assert_eq!(fleet["lanes"][0]["status"], "preparing");
     assert_eq!(server.panes().len(), panes_before + 1, "the pane stands");
     assert!(server.panes().contains(&pane));
+    assert_eq!(exit_retention(&server, &pane), "off");
     // The host answers again: past the bound the reconcile closes exactly
     // the recorded pane and the launch fails, nothing registered.
     runner.tools = None;

@@ -1140,7 +1140,7 @@ const CREATE_STDERR_ELIDED: &str = "create_stderr_elided";
 /// The launch observation's members only the launcher establishes: the
 /// confinement of the pane, the stderr of the provider's create and why a
 /// local Copilot lane's model list was not read.
-const LAUNCHER_READINGS: [&str; 9] = [
+const LAUNCHER_READINGS: [&str; 10] = [
     "confinement",
     PRIVATE_SETTINGS_BINDS,
     CREATE_STDERR,
@@ -1150,6 +1150,7 @@ const LAUNCHER_READINGS: [&str; 9] = [
     SKIPPED_PROGRAMS,
     "startup_output",
     "startup_output_unread",
+    "retention_set",
 ];
 
 pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Result<EffectOutcome> {
@@ -1344,7 +1345,7 @@ fn open_and_confirm(
         opening: opening.clone(),
     })?;
     let retain = matches!(&sessions, Sessions::Store { .. });
-    let mut retained = false;
+    let mut retention = None;
     let pane = match operation.open_window_with(
         server,
         session,
@@ -1354,7 +1355,7 @@ fn open_and_confirm(
         |operation, pane| {
             before_line(pane)?;
             if retain && let Ok(token) = operation.standing_pane(pane.clone()) {
-                retained = operation.keep_pane(&token).is_ok();
+                retention = Some((pane.clone(), operation.keep_pane(&token).err()));
             }
             Ok::<(), agent_runtime::Error>(())
         },
@@ -1398,14 +1399,22 @@ fn open_and_confirm(
         // standing; a close the host did not answer for leaves the recorded
         // pane for the reconcile at `opening`, the intent open.
         Err(OpenRefusal::LineUnsent { refusal }) => {
+            let reset = retention
+                .as_ref()
+                .and_then(|(pane, _)| operation.standing_pane(pane.clone()).ok())
+                .and_then(|token| operation.end_pane_retention(&token, false).err());
             let mut outcome = operation.settle(
                 Word::Failed,
                 json!({
                     "phase": "opening",
                     "note": "launch-line-unsent",
                     "refusal": refusal.key(),
+                    "retention_set": retention.and_then(|(_, error)| error.map(|e| e.key())),
                 }),
             );
+            if let Some(error) = reset {
+                outcome.annotate("retention_reset", json!(error.key()));
+            }
             if !outcome.notes("cause") {
                 outcome.annotate("cause", json!("launch-line-unsent"));
             }
@@ -1418,6 +1427,7 @@ fn open_and_confirm(
     operation.record_phase(Phase::WindowOpened {
         opened: opened.clone(),
     })?;
+    let retained = matches!(retention, Some((_, None)));
     let polled = operation.await_state(&pane, harness, owns, None, &up, retained)?;
     // The identity the judge read is the attempt's from here: written into
     // the phase with the receipt read, so a reconcile of an intent left open
@@ -1430,11 +1440,15 @@ fn open_and_confirm(
     {
         operation.record_identity(&mut opened, identity)?;
     }
-    finish_retention(operation, &opened, &pane, retained, |operation| {
+    let mut outcome = finish_retention(operation, &opened, &pane, retain, |operation| {
         launch_outcome(
             operation, harness, sessions, session, &r.item, &opened, polled,
         )
-    })
+    })?;
+    if let Some((_, Some(error))) = retention {
+        outcome.annotate("retention_set", json!(error.key()));
+    }
+    Ok(outcome)
 }
 
 fn finish_retention(
@@ -1445,13 +1459,16 @@ fn finish_retention(
     judge: impl FnOnce(Operation) -> Result<EffectOutcome>,
 ) -> Result<EffectOutcome> {
     if retain && let Ok(token) = operation.standing_pane(pane.clone()) {
-        match operation.end_pane_retention(&token) {
+        match operation.end_pane_retention(&token, true) {
             Ok(Some(capture)) => {
                 let mut observation = match capture {
                     Ok(lines) => json!({"startup_output": lines}),
                     Err(error) => json!({"startup_output_unread": error.key()}),
                 };
-                observation["startup_pane_close"] = json!(operation.close_pane(token)?);
+                if let host::Close::Unreadable { .. } = operation.close_pane(token)? {
+                    observation["cause"] = json!("startup-pane-close-unconfirmed");
+                    return Ok(launch_pane_unconfirmed(operation, opened, observation));
+                }
                 return launch_pane_gone(operation, opened, "pane-gone", observation);
             }
             Ok(None) => {}
@@ -3985,9 +4002,7 @@ fn reconcile_window(
             Recovered::Failed { note, cause } => {
                 let mut outcome =
                     operation.settle(Word::Failed, opening_observation("launch", note, cause));
-                if note == "harness-exited"
-                    && matches!(surface_of(lane.host.as_deref()), Surface::Local(()))
-                {
+                if matches!(surface_of(lane.host.as_deref()), Surface::Local(())) {
                     outcome.annotate("startup_output", Value::Null);
                 }
                 if let Some(checkout) = checkout {

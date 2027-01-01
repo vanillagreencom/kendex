@@ -1566,12 +1566,10 @@ pub fn keep_on_exit(pane: &Pane) -> Result<()> {
 
 pub(crate) fn set_exit_retention(pane: &Pane, keep: bool) -> Result<()> {
     let client = confirm(&pane.server)?;
-    let args = if keep {
-        &["set-option", "-p", "-t", &pane.id, "remain-on-exit", "on"][..]
-    } else {
-        &["set-option", "-pu", "-t", &pane.id, "remain-on-exit"][..]
-    };
-    tmux(&client, &pane.server.socket, "set-option", args)?;
+    let mode = if keep { "-p" } else { "-pu" };
+    let mut args = vec!["set-option", mode, "-t", &pane.id, "remain-on-exit"];
+    args.extend(keep.then_some("on"));
+    tmux(&client, &pane.server.socket, "set-option", &args)?;
     Ok(())
 }
 

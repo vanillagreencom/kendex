@@ -457,8 +457,8 @@ impl Operation<'_> {
     }
 
     /// Open a window as in [`Self::open_window`], running `before_line` after
-    /// the pane is recorded, with its operation handle, and before typing
-    /// the line that starts the harness. A callback refusal uses the unsent
+    /// the pane is recorded and before typing the line that registers the
+    /// receipt and starts the harness. A callback refusal uses the unsent
     /// line's cleanup. Recovery of a registered harness therefore follows
     /// a completed callback.
     pub fn open_window_with<E>(
@@ -1082,17 +1082,12 @@ impl Operation<'_> {
                         screen_tail: observe::screen_tail(&screen),
                     }
                 }
+                Reading::Unreadable { cause } if check.retain && cause == host::PANE_DEAD => {
+                    return Ok(ControlFlow::Continue(Polled::Unobservable { cause }));
+                }
                 Reading::Unreadable { cause } => Polled::Unobservable { cause },
             };
-            if self.now() >= deadline
-                || (check.retain
-                    && matches!(
-                        polled,
-                        Polled::Unobservable {
-                            cause: host::PANE_DEAD
-                        }
-                    ))
-            {
+            if self.now() >= deadline {
                 return Ok(ControlFlow::Continue(polled));
             }
             self.sleep(POLL);
