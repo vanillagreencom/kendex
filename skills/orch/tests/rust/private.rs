@@ -518,7 +518,10 @@ fn a_filed_attempt_replays_its_verified_result() {
     let world = World::new("", false);
     world.plant_mark();
     let id = world.round(None);
-    let first = result(&world.save(&id, &world.head()));
+    let head = world.head();
+    let first = result(&world.save(&id, &head));
+    assert_eq!(first["attempt"]["outcome"], "filed");
+    assert_eq!(first["attempt"]["commit"], head);
     let newer = commit(&world.wt, "newer save");
     let second = result(&world.save(&id, &newer));
     assert_ne!(first["attempt"]["file"], second["attempt"]["file"]);
@@ -551,6 +554,11 @@ fn a_filed_attempt_replays_its_verified_result() {
     let based = result(&replay);
     assert_eq!(based["attempt"], first["attempt"]);
     assert_eq!(based["head"], world.head());
+    let head = world.head();
+    let saved = result(&world.save(&world.round(None), &head));
+    assert_eq!(saved["attempt"]["outcome"], "filed");
+    assert_eq!(saved["attempt"]["commit"], head);
+    assert!(saved["attempt"].get("file").is_none());
     assert_eq!(world.pushes(), "");
 }
 
@@ -906,7 +914,7 @@ case "$1" in
       || {{ printf '%s\n' "$said" >> '{root}/close.log'; echo "close-preserve-failed item=$3 cause=push-stopped fix=none" >&2; exit 75; }}
     rm -rf '{wt}'
     echo 'preserved=absent' ;;
-  cat) case "$4" in */lane-private) [ ! -e '{root}/unread' ] || exit 1 ;; esac
+  cat) case "$4" in */lane-private) [ ! -e '{root}/unread' ] || {{ echo 'fixture-file-read-failed' >&2; exit 1; }} ;; esac
     exec '{root}/provider' "$@" ;;
   *) exec '{root}/provider' "$@" ;;
 esac
@@ -1167,13 +1175,31 @@ fn a_repeated_close_of_a_private_item_asks_for_its_copy_once() {
     }
 }
 
-/// An unread mark counts as set where the head could be lost.
 #[test]
-fn an_unread_mark_counts_at_a_pause_and_a_local_close() {
+fn a_hosted_park_waits_for_a_readable_checkout() {
     let world = World::closable("stopped");
-    fs::write(world.root.join("unread"), "").unwrap();
-    unpushed(&world.park(), Some("missing"));
+    git(
+        &world.wt,
+        &["push", "-q", "origin", "HEAD:refs/heads/ken-1"],
+    );
+    git(&world.wt, &["fetch", "-q", "origin"]);
+    let unread = world.root.join("unread");
+    fs::write(&unread, "").unwrap();
+    let park = world.park();
+    assert_eq!(refusal(&park).0, "park-refused");
+    let cause = field(&park, "cause").unwrap();
+    assert!(cause.contains("fixture-file-read-failed"), "{cause}");
+    assert!(world.lane().get("private").is_none());
+    assert!(!world.host_log().contains("stop-sandbox --item"));
 
+    fs::remove_file(unread).unwrap();
+    assert_eq!(result(&world.park())["word"], "parked");
+    assert!(world.lane().get("private").is_none());
+}
+
+/// An unread mark counts as set where a local close could lose the head.
+#[test]
+fn an_unread_mark_counts_at_a_local_close() {
     let world = World::new("", false);
     world.set_lane("status", json!("stopped"));
     std::os::unix::fs::symlink("gone", world.mark()).unwrap();

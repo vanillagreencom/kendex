@@ -111,6 +111,14 @@ pub(crate) fn stands(lane: &Lane) -> bool {
     recorded(lane) || lane.mail_root.as_deref().is_some_and(marked)
 }
 
+pub(crate) fn park_mark(lane: &Lane) -> Result<bool> {
+    lane.mail_root.as_deref().map_or(Ok(false), |root| {
+        Files(lane.mail_host(), &lane.item)
+            .read_mark(Path::new(root), true)
+            .map(|marked| marked == Some(true))
+    })
+}
+
 pub(crate) fn record_mark(fleet: &Path, item: &str, locking: Locking) -> Result<()> {
     lane(fleet, item, Some(true), locking).map(|_| ())
 }
@@ -235,6 +243,10 @@ impl Files<'_> {
 
     /// `None` where the provider gave no answer for the file.
     fn marked(&self, root: &Path) -> Result<Option<bool>> {
+        self.read_mark(root, false)
+    }
+
+    fn read_mark(&self, root: &Path, strict: bool) -> Result<Option<bool>> {
         let Some((git_dir, _)) = self.checkout(root)? else {
             return Ok(Some(false));
         };
@@ -243,8 +255,10 @@ impl Files<'_> {
             let clear = marker::read_only_record(&path).ok() == Some(ReadOnlyRecord::Clear);
             return Ok(Some(!clear));
         }
-        let read = self.read(&path).ok();
-        Ok(read.map(|mark| mark.is_some_and(|mark| !mark.is_empty())))
+        match self.read(&path) {
+            Err(_) if !strict => Ok(None),
+            read => read.map(|mark| Some(mark.is_some_and(|mark| !mark.is_empty()))),
+        }
     }
 
     /// Write the mark, or empty it. `false` where no checkout stands. The

@@ -3214,8 +3214,10 @@ impl Close<'_> {
         let root = self.lane.mail_root.as_deref().unwrap_or("");
         let evidence = hosted::park_worktree(self.scripts, self.host, self.item(), root)
             .map_err(|cause| self.park_refused("worktree-unread", &[("cause", &cause)]))?;
-        let marked = private::stands(self.lane);
-        // A later close cannot read the mark in the stopped sandbox.
+        let marked = private::recorded(self.lane)
+            || private::park_mark(self.lane).map_err(|cause| {
+                self.park_refused("worktree-unread", &[("cause", &cause.to_string())])
+            })?;
         if marked && !private::recorded(self.lane) {
             private::record_mark(self.path, self.item(), self.locking)?;
         }

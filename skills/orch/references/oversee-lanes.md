@@ -150,7 +150,7 @@ Direct a lane to save its round when its commits must reach `origin` before the 
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/round-save-[ISSUE_ID].json
    ```
 
-3. The lane requires `result.attempt.outcome: confirmed` with `commit` equal to `[HEAD]` and `ref` equal to `refs/heads/recovery/[LOWERCASE_ISSUE_ID]-save-[DEV_ROUND_ID]`. For a private item, accept `result.attempt.outcome: filed` with `file.head` equal to `[HEAD]`.
+3. The lane requires `result.attempt.outcome: confirmed` with `commit` equal to `[HEAD]` and `ref` equal to `refs/heads/recovery/[LOWERCASE_ISSUE_ID]-save-[DEV_ROUND_ID]`. For a private item, accept `result.attempt.outcome: filed` with `result.attempt.commit` equal to `[HEAD]`.
 
 - The request saves in any open dev round, build or fix, until the dev return of a fix round begun with `checkpoint_base`. After that return, the same request is the round's review checkpoint ([review-pr.md § Fix Round Checkpoint](../workflows/review-pr.md#fix-round-checkpoint)).
 - A later save moves the save ref only from the commit the item's record last confirmed there. A `worktree-push-rejected` line means the save ref does not hold the commit the record last confirmed there, and the save leaves it as it is. Check whether the ref exists on `origin`; when it does, read its commit before deciding what to keep.
