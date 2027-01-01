@@ -21,7 +21,7 @@ const WORKTREE_HELP: &str = ".agents/skills/worktree/scripts/lib/help.sh";
 const HOSTED_CLOSE: &str = "this version closes no private hosted item: \
     run orch-runtime private clear once the repair may be public, \
     or keep the sandbox for a version that closes one";
-const CAPABILITY: &str = "\nManaged attempt capability: lane-private-v1.\n";
+pub(super) const CAPABILITY: &str = "\nManaged attempt capability: lane-private-v1.\n";
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Action {
@@ -109,6 +109,10 @@ pub(crate) fn stands(lane: &Lane) -> bool {
     let files = Files(lane.mail_host(), &lane.item);
     let marked = |root| files.marked(Path::new(root)).ok().flatten() != Some(false);
     recorded(lane) || lane.mail_root.as_deref().is_some_and(marked)
+}
+
+pub(crate) fn record_mark(fleet: &Path, item: &str, locking: Locking) -> Result<()> {
+    lane(fleet, item, Some(true), locking).map(|_| ())
 }
 
 /// The checked copy of `head`, or the base's own hold on it. `Err` tells an

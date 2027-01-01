@@ -410,6 +410,68 @@ fn no_push_route_of_a_marked_item_reaches_origin() {
     }
 }
 
+#[test]
+fn a_managed_save_checks_its_transport() {
+    for route in [
+        "branch",
+        "preserve",
+        "save",
+        "checkpoint",
+        "prepare",
+        "publish",
+    ] {
+        let delivery = if matches!(route, "prepare" | "publish") {
+            "ORCH_DELIVERY = \"push-base\"\nDEV_VALIDATE_RANGE_CMD = \"true\"\nDEV_VALIDATE_CMD = \"true\"\n"
+        } else {
+            ""
+        };
+        let world = World::new(
+            &format!("WORKTREE_CLI = \"fixture-worktree\"\n{delivery}"),
+            false,
+        );
+        let called = world.root.join("transport-called");
+        write_executable(
+            &world.root.join("bin/fixture-worktree"),
+            format!(
+                "#!/bin/sh\ncase \"$1:$2\" in\n  push:--help) echo 'Managed attempt capability: shared-check-v1.' ;;\n  push:*) touch '{}' ; exit 1 ;;\n  *) exit 64 ;;\nesac\n",
+                called.display(),
+            ),
+        );
+        let base = git(&world.wt, &["rev-parse", "origin/main"]);
+        let head = world.head();
+        let branch = || world.push(json!({"mode": "branch"}));
+        if route == "branch" {
+            assert_eq!(result(&branch())["attempt"]["outcome"], "not-landed");
+            fs::remove_file(&called).unwrap();
+        }
+        world.plant_mark();
+        let out = match route {
+            "branch" => branch(),
+            "preserve" => world.preserve(),
+            "save" => world.save(&world.round(None), &head),
+            "checkpoint" => {
+                let id = world.round(Some(&base));
+                world.returned(&id, &head);
+                world.save(&id, &head)
+            }
+            "prepare" => world.push(json!({"mode": "prepare"})),
+            "publish" => world.push(json!({"mode": "publish", "base": base, "head": head})),
+            _ => unreachable!(),
+        };
+        assert!(
+            !called.exists(),
+            "{route}: fixture transport received a send request: {}",
+            support::reply(&out)
+        );
+        assert_eq!(
+            refusal(&out).1,
+            "worktree-private-check-unsupported",
+            "{route}"
+        );
+        assert_eq!(world.pushes(), "", "{route}");
+    }
+}
+
 /// Saves of an open round go into one file each. Once the mark is off, the
 /// round's next save publishes: nothing took a filed head for one on origin.
 #[test]
@@ -446,6 +508,50 @@ fn a_stopped_save_is_filed_and_the_next_save_still_works() {
     let saved = result(&world.save(&id, &third));
     assert_eq!(saved["attempt"]["outcome"], "confirmed", "{saved}");
     assert!(world.pushes().contains(&third));
+}
+
+#[test]
+fn a_filed_attempt_replays_its_verified_result() {
+    let retry = |world: &World, first: &Value| {
+        world.push(json!({"mode": "retry", "attempt_id": first["attempt"]["id"]}))
+    };
+    let world = World::new("", false);
+    world.plant_mark();
+    let id = world.round(None);
+    let first = result(&world.save(&id, &world.head()));
+    let newer = commit(&world.wt, "newer save");
+    let second = result(&world.save(&id, &newer));
+    assert_ne!(first["attempt"]["file"], second["attempt"]["file"]);
+    let replay = retry(&world, &first);
+    assert_eq!(replay.status.code(), Some(0), "{}", stderr(&replay));
+    assert_eq!(result(&replay)["attempt"], first["attempt"]);
+    let path = first["attempt"]["file"]["path"].as_str().unwrap();
+    fs::write(path, "changed").unwrap();
+    let changed = retry(&world, &first);
+    assert!(!changed.status.success());
+    let attempt = &result(&changed)["attempt"];
+    assert_eq!(attempt["cause"], "hash-mismatch");
+    assert!(attempt.get("file").is_none());
+    assert_eq!(world.pushes(), "");
+
+    let world = World::new("", false);
+    world.plant_mark();
+    let first = result(&world.preserve());
+    let replay = retry(&world, &first);
+    assert!(!replay.status.success());
+    let held = result(&replay);
+    assert_eq!(held["attempt"], first["attempt"]);
+    assert_eq!(held["attempt"]["cause"], "overseer-copy-required");
+    assert!(held.get("head").is_none());
+
+    git(&world.wt, &["reset", "-q", "--hard", "origin/main"]);
+    let first = result(&world.preserve());
+    let replay = retry(&world, &first);
+    assert!(replay.status.success());
+    let based = result(&replay);
+    assert_eq!(based["attempt"], first["attempt"]);
+    assert_eq!(based["head"], world.head());
+    assert_eq!(world.pushes(), "");
 }
 
 #[test]
@@ -786,7 +892,11 @@ case "$sandbox:$1" in
 esac
 case "$1" in
   capabilities) printf 'kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tpane=local\tstop=verb\trelaunch=resume\tpark=verb\taccounts=none\tpool=plan\tland=lane\tpreserve-branch=verb\n' ;;
-  stop-sandbox) if [ "$2" = --check ]; then echo "sandbox-stoppable item=$4"; else echo "sandbox-stopped item=$3"; fi ;;
+  stop-sandbox)
+    if [ "$2" = --check ]; then echo "sandbox-stoppable item=$4"; else
+      cp '{root}/state/workflow-state-oversee.json' '{root}/fleet-at-stop.json' || exit 1
+      echo "sandbox-stopped item=$3"
+    fi ;;
   status) echo exited ;;
   stop) echo "stopped item=$3 processes=0" ;;
   list) printf 'o/r/%s\thosted\t-\tlane.example\n' {ITEM} ;;
@@ -885,6 +995,18 @@ fn a_pause_of_a_private_item_needs_a_copy_of_exactly_its_head() {
     assert_eq!(parked["word"], "parked", "{parked}");
     assert_eq!(world.lane()["parked"]["head"], world.head());
     assert_eq!(world.pushes(), "");
+    let before = world.host_log();
+    assert!(before.contains("stop-sandbox --item"), "{before}");
+    assert_eq!(world.lane()["private"], true, "parked fleet record");
+    let at_stop: Value =
+        serde_json::from_slice(&fs::read(world.root.join("fleet-at-stop.json")).unwrap()).unwrap();
+    assert_eq!(at_stop["lanes"][0]["private"], true, "fleet record at stop");
+    assert_eq!(
+        refusal(&world.fleet_op(closes()[0].clone())),
+        ("private-refused".into(), "hosted-close-unsupported".into())
+    );
+    assert_eq!(world.host_log(), before);
+    assert!(world.wt.join(".git").exists());
 }
 
 #[test]

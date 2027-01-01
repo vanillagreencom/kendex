@@ -3058,7 +3058,21 @@ fn finish_restack_stage(
     clippy::disallowed_methods,
     reason = "read-only help from the exact configured transport in its publication environment"
 )]
-fn require_shared_check(cli: &Path, cwd: &Path, item: &str, numbered: bool) -> Result<()> {
+fn require_push_checks(
+    cli: &Path,
+    cwd: &Path,
+    item: &str,
+    git_dir: &Path,
+    shared: Option<bool>,
+) -> Result<()> {
+    let mark = crate::marker::private_path(git_dir);
+    let private = match fs::symlink_metadata(&mark) {
+        Ok(info) => !info.is_file() || info.len() != 0 || fs::File::open(&mark).is_err(),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    };
+    if !private && shared.is_none() {
+        return Ok(());
+    }
     let help = host::run_tagged_in(
         TAG,
         "worktree",
@@ -3086,18 +3100,20 @@ fn require_shared_check(cli: &Path, cwd: &Path, item: &str, numbered: bool) -> R
             format!("worktree-shared-check-unread: {} {repair}", help.status).trim_end(),
         ));
     }
-    let capability = if numbered {
-        "Managed attempt capability: numbered-pr-v1."
-    } else {
-        "Managed attempt capability: shared-check-v1."
-    };
-    if host::stdout_text(&help)
-        .lines()
-        .any(|line| line == capability)
-    {
-        return Ok(());
+    let help = host::stdout_text(&help);
+    let supports = |capability| help.lines().any(|line| line == capability);
+    if private && !supports(super::private::CAPABILITY.trim()) {
+        return Err(shared_unread(item, "worktree-private-check-unsupported"));
     }
-    Err(shared_unread(item, "worktree-shared-check-unsupported"))
+    let capability = match shared {
+        Some(true) => "Managed attempt capability: numbered-pr-v1.",
+        Some(false) => "Managed attempt capability: shared-check-v1.",
+        None => return Ok(()),
+    };
+    if !supports(capability) {
+        return Err(shared_unread(item, "worktree-shared-check-unsupported"));
+    }
+    Ok(())
 }
 
 /// `worktree push` in the worktree through the one runner, in its own
@@ -3611,6 +3627,20 @@ fn retry_attempt(
         let base_attempt = attempt["mode"] == "publish";
         if base_attempt != prepared.is_some() {
             return Err(unsettled("prepared-identity-required"));
+        }
+        if attempt["state"] == "filed" {
+            let file = SavedFile::of(attempt)?;
+            if let Some(saved) = &file {
+                let bytes = fs::read(&saved.path).map_err(|_| unsettled("file-unread"))?;
+                if sha256(&bytes) != saved.sha256 {
+                    return Err(unsettled("hash-mismatch"));
+                }
+            }
+            if attempt["preserve"] == true && file.is_some() {
+                result.hold("overseer-copy-required", path, &settings.roots.common);
+            }
+            result.file = file;
+            return Ok(AttemptOutcome::Filed);
         }
         if attempt.get("send").is_none()
             && matches!(attempt["state"].as_str(), Some("failed" | "not-landed"))
@@ -4936,7 +4966,15 @@ fn run_resolved(
                 reply.exit = 1;
                 Some("not-landed")
             }
-            AttemptOutcome::Unresolved | AttemptOutcome::Held | AttemptOutcome::Filed => {
+            AttemptOutcome::Filed => {
+                if result.cause.is_some() {
+                    reply.exit = 1;
+                } else if attempt["preserve"] == true {
+                    reply.head.clone_from(&result.commit);
+                }
+                None
+            }
+            AttemptOutcome::Unresolved | AttemptOutcome::Held => {
                 reply.exit = UNKNOWN_EXIT;
                 None
             }
@@ -5324,6 +5362,7 @@ fn run_resolved(
     let common = &settings.roots.common;
     let cli = &settings.worktree_cli;
     if let RecordPush::Prepare { .. } = r {
+        require_push_checks(cli, &worktree, &item, &git_dir, None)?;
         let push = prepare_once(
             settings,
             &worktree,
@@ -5513,12 +5552,14 @@ fn run_resolved(
     })();
     let mut filed = None;
     let mut push = match shared_check.and_then(|seeded| {
-        let pushed = if seeded {
-            require_shared_check(cli, cwd, &item, pr_number.is_some())
-                .and_then(|()| push_once(cli, cwd, &worktree, &args, (preserve, target)))
-        } else {
-            push_once(cli, cwd, &worktree, &args, (preserve, target))
-        };
+        let pushed = require_push_checks(
+            cli,
+            cwd,
+            &item,
+            &git_dir,
+            seeded.then_some(pr_number.is_some()),
+        )
+        .and_then(|()| push_once(cli, cwd, &worktree, &args, (preserve, target)));
         if seeded && pushed.is_err() {
             fs::remove_file(&attempt_path)
                 .map_err(|e| agent_runtime::Error::io("push-attempt-remove", &attempt_path, e))?;

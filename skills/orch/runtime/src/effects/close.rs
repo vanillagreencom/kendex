@@ -3229,6 +3229,10 @@ impl Close<'_> {
                     private::held(self.settings, self.item(), &head).map_err(|copy| {
                         self.park_refused("unpushed", &[("head", &head), ("copy", copy)])
                     })?;
+                    // A later close cannot read the mark in the stopped sandbox.
+                    if !private::recorded(self.lane) {
+                        private::record_mark(self.path, self.item(), self.locking)?;
+                    }
                 } else if !pushed {
                     return Err(self.park_refused(
                         "unpushed",
