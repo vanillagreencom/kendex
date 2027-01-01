@@ -21219,7 +21219,7 @@ fi"#,
 #[test]
 #[cfg(target_os = "linux")]
 fn a_codex_worker_writes_its_own_account_and_is_refused_its_code_entries() {
-    let mut world = codex_database_world();
+    let mut world = confined_codex_world();
     // The probe reports the writes; a confirmed first turn adds nothing.
     world.runner.verify = Some(1);
     let (_outside, outside) = outside_tmp();
@@ -25599,7 +25599,7 @@ fn a_codex_launch_keeps_the_host_sqlite_failure_with_a_local_database_and_dangli
 }
 
 #[cfg(target_os = "linux")]
-fn codex_database_world() -> Confined {
+fn confined_codex_world() -> Confined {
     let mut world = Confined::new();
     let codex = world.runner.state_dir().join("codex");
     write_executable(
@@ -25634,11 +25634,76 @@ fn preapproved_codex_request(item: &str, cwd: &Path, seat: &Path) -> Value {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn a_confined_codex_worktree_reads_only_the_main_checkouts_regular_hook_registration() {
+    use agent_runtime::launch::shell_quote;
+    use std::os::unix::fs::symlink;
+
+    let mut world = confined_codex_world();
+    world
+        .runner
+        .env
+        .push(("ORCH_OVERSEER_LANES".into(), "5".into()));
+    let main = world.runner.state_dir();
+    git(main, &["config", "maintenance.auto", "false"]);
+    git(main, &["config", "gc.auto", "0"]);
+    let config = main.join(".codex");
+    let registration = config.join("hooks.json");
+    let neighbour = config.join("config.toml");
+    let redirected = main.join("redirected");
+    let target = redirected.join("hooks.json");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::create_dir(&redirected).unwrap();
+    std::fs::write(&neighbour, "private project configuration").unwrap();
+    std::fs::write(&target, "linked registration").unwrap();
+    let body = r#"{"hooks":{}}"#;
+    world.probe_env(
+        "PROBE_RUN",
+        &format!(
+            "if [ -f {registration} ] && [ \"$(cat {registration})\" = {body} ]; then echo registration=read; fi\n\
+             if [ ! -e {registration} ]; then echo registration=absent; fi\n\
+             if [ ! -e {neighbour} ] && [ ! -e {target} ]; then echo neighbours=hidden; fi",
+            registration = shell_quote(registration.to_str().unwrap()),
+            neighbour = shell_quote(neighbour.to_str().unwrap()),
+            target = shell_quote(target.to_str().unwrap()),
+            body = shell_quote(body),
+        ),
+    );
+    world.file_env(registration.to_str().unwrap());
+    let launch = |item: &str, expected: &str, skipped: Option<&Path>| {
+        let wt = world.linked_worktree(&item.to_ascii_lowercase());
+        let request = preapproved_codex_request(item, &wt, &world.dir.path().join(item));
+        let report = world.launch(&request);
+        let observation = &report["intent"]["observation"];
+        assert_eq!(observation["confinement"]["state"], "confined", "{report}");
+        assert_eq!(observation["codex_project_hooks_skipped"], json!(skipped));
+        let probe = world.probe_in(&wt, item, 1);
+        for wanted in [expected, "file=hooks.json refused", "neighbours=hidden"] {
+            assert!(probe.lines().any(|line| line == wanted), "{probe}");
+        }
+    };
+
+    std::fs::write(&registration, body).unwrap();
+    launch("KEN-67781", "registration=read", None);
+    assert_eq!(std::fs::read_to_string(&registration).unwrap(), body);
+    std::fs::remove_file(&registration).unwrap();
+    launch("KEN-67782", "registration=absent", None);
+    symlink(&target, &registration).unwrap();
+    launch("KEN-67783", "registration=absent", Some(&registration));
+    std::fs::remove_file(&registration).unwrap();
+    std::fs::create_dir(&registration).unwrap();
+    launch("KEN-67784", "registration=absent", Some(&registration));
+    std::fs::remove_dir_all(&config).unwrap();
+    symlink(&redirected, &config).unwrap();
+    launch("KEN-67785", "registration=absent", Some(&config));
+}
+
+#[cfg(target_os = "linux")]
 fn probe_codex_sqlite_launch(item: &str, linked: bool) {
     use agent_runtime::launch::shell_quote;
     use std::os::unix::fs::symlink;
 
-    let mut world = codex_database_world();
+    let mut world = confined_codex_world();
     let (_outside, outside) = outside_tmp();
     let shared = outside.join("codex-dotfiles");
     std::fs::create_dir(&shared).unwrap();
@@ -25769,7 +25834,7 @@ with closing(sqlite3.connect(path)) as db:
 fn a_codex_launch_refuses_a_link_to_a_present_unreadable_account_file() {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
-    let world = codex_database_world();
+    let world = confined_codex_world();
     let (_outside, outside) = outside_tmp();
     let seat = outside.join("unreadable-seat");
     let request = preapproved_codex_request("KEN-67289", world.runner.state_dir(), &seat);
