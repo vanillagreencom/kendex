@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::support::*;
 
 #[test]
-fn confined_claude_reviews_from_its_own_pane_only() {
+fn a_claude_review_with_fleet_visibility_requires_its_own_pane() {
     const ITEM: &str = "KEN-1";
     const SESSION: &str = "claude-session";
     let world = TurnWorld::new();
@@ -52,8 +52,17 @@ fn confined_claude_reviews_from_its_own_pane_only() {
             stderr(&out)
         );
     };
-    let other_pane = || admission().envs(world.on_pane("%4")).output().unwrap();
+    let from_pane = |pane| {
+        admission()
+            .envs(world.on_pane(pane))
+            .env("CLAUDE_CODE_SESSION_ID", "unrelated-session")
+            .output()
+            .unwrap()
+    };
+    let other_pane = || from_pane("%4");
     refused(other_pane(), &foreign);
+    let own_pane = from_pane("%3");
+    assert!(own_pane.status.success(), "{}", stderr(&own_pane));
 
     let run_owned = |stale_start: Option<&str>| {
         let ready = mailbox.join("tool-ready");

@@ -442,10 +442,11 @@ impl KeptContext<'_> {
     /// Bind the retained reading before the resumed harness can run a hook.
     pub(crate) fn bind_pane(
         &self,
-        pane: &agent_runtime::effects::Pane,
+        pane: Option<&agent_runtime::effects::Pane>,
     ) -> agent_runtime::Result<()> {
         if let Some(reading) = context_kept(&self.path, &self.resumed)? {
-            ContextRecord::rebind_pane(&self.path, reading, pane_key(pane.server.pid, &pane.id))?;
+            let key = pane.map(|pane| pane_key(pane.server.pid, &pane.id));
+            ContextRecord::rebind_pane(&self.path, reading, key)?;
         }
         Ok(())
     }

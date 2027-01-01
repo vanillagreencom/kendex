@@ -1744,6 +1744,7 @@ fn local_launch(
         ));
     }
     let target = prep.target.clone();
+    let bind_pane = !confined || prep.target.harness() != Harness::Claude;
     let mut outcome = open_and_confirm(
         operation,
         r,
@@ -1760,7 +1761,7 @@ fn local_launch(
             pi_session_dir: prep.pi_session_dir.as_deref(),
         },
         |pane| match context {
-            Some(context) => context.bind_pane(pane),
+            Some(context) => context.bind_pane(bind_pane.then_some(pane)),
             None => Ok(()),
         },
     )?;
