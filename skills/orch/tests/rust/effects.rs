@@ -24055,7 +24055,9 @@ fn a_confined_copilot_launch_refuses_writable_grants_overlapping_its_own_store()
 /// Another session's records and `config.json` take no write.
 #[test]
 #[cfg(target_os = "linux")]
-fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() {
+fn a_confined_copilot_lane_writes_only_its_own_session_lock_and_status_on_its_seat() {
+    use std::os::unix::fs::MetadataExt as _;
+
     const TOKEN: &str = "fixture-copilot-token";
     let mut world = Confined::new();
     let home = world.dir.path().join("planted-home");
@@ -24080,6 +24082,9 @@ fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() 
     std::fs::write(&linked_settings, "{\"model\": \"seat\"}\n").unwrap();
     std::os::unix::fs::symlink(&linked_settings, seat.join("settings.json")).unwrap();
     let other = seat.join("session-state/other");
+    let locks = seat.join("session-state/.session-operation-locks");
+    std::fs::create_dir_all(&locks).unwrap();
+    std::fs::write(locks.join("other.lock"), "other lock").unwrap();
     std::fs::create_dir_all(other.join("lane-status")).unwrap();
     std::fs::write(other.join("events.jsonl"), "{}\n").unwrap();
     let sibling_status = other.join("lane-status/other.json");
@@ -24138,6 +24143,12 @@ w() { if eval "$1" 2>/dev/null; then echo "$2=written"; else echo "$2=refused"; 
   w 'printf "id: %s\ncwd: %s\n" "$id" "$PWD" > "$COPILOT_HOME/session-state/$id/workspace.yaml"' session
   w ': > "$COPILOT_HOME/session-state/other/probe"' other-session
   w ': > "$COPILOT_HOME/session-state/probe"' store
+  locks="$COPILOT_HOME/session-state/.session-operation-locks"
+  lock="$locks/$id.lock"
+  [ ! -e "$locks/other.lock" ] && [ ! -e "$COPILOT_HOME/session-state/other" ] && echo neighbours=hidden
+  lock_inode=$(stat -c '%d:%i' "$lock") && echo "lock-inode=$lock_inode"
+  w 'printf "own lock" >> "$lock"' lock
+  w 'touch "$locks/probe.lock"' other-lock
   w 'printf "{\"session_id\":\"%s\",\"allow_all_enabled\":false}\n" "$id" | "$PROBE_STATUSLINE" >/dev/null' status
   w ': > "$COPILOT_HOME/session-state/other/lane-status/other.json"' other-status
   # The statusLine path can only create files in this session's mount.
@@ -24185,6 +24196,15 @@ while IFS= read -r _line; do :; done
     let session = report["lane"]["session_id"].as_str().unwrap().to_owned();
     let probe = world.probe("KEN-2195", 1);
     assert_private_inputs(&probe);
+    let lock = locks.join(format!("{session}.lock"));
+    let meta = lock.metadata().unwrap();
+    let lock_inode = format!("lock-inode={}:{}", meta.dev(), meta.ino());
+    assert_eq!(std::fs::read_to_string(lock).unwrap(), "own lock");
+    assert_eq!(
+        std::fs::read_to_string(locks.join("other.lock")).unwrap(),
+        "other lock"
+    );
+    assert!(!locks.join("probe.lock").exists());
     assert_eq!(
         probe
             .lines()
@@ -24198,6 +24218,10 @@ while IFS= read -r _line; do :; done
             "session=written",
             "other-session=refused",
             "store=refused",
+            "neighbours=hidden",
+            &lock_inode,
+            "lock=written",
+            "other-lock=refused",
             "status=written",
             "other-status=refused",
             "lead=written",
