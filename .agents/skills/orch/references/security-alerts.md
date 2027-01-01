@@ -54,6 +54,7 @@ The overseer runs every dismissal and resolution itself, from its own host, with
 - **A plain heartbeat line** on a Dependabot pull request, a `dependabot/` head branch, is one no alert links: a version update, or one opened since the last long pass.
   - At that first heartbeat, the overseer either files one fix item naming the pull request, unless one already names it, or closes the pull request with a comment giving the reason.
   - The lane that works the item takes the pull request over as above.
+  - A version update has no alert, so its pull request (`#N`) holds its files against the take-over item. Do not wait on that pull request. After a `launch-overlap` refusal, send the request again with `in_scope` naming each file whose only `holder` in `overlaps` is `#N`. See [Shared files](lane-launch.md#shared-files).
   - An alert that links it later joins that item, per § Triage.
 
 ## Unread alerts
