@@ -1,10 +1,12 @@
 # Send refresh requests for urgent repairs or missed consumer nights.
+import html
 import http.client
 import json
 import os
 import pathlib
 import re
 import subprocess
+import sys
 import time
 import tomllib
 import urllib.parse
@@ -42,7 +44,9 @@ unreadable = (ApiError, KeyError, TypeError, ValueError, OSError)
 def gh(endpoint, *options, timeout=45):
     # Private response bodies and credentials stay out of this public log.
     env = dict(os.environ)
-    env["GH_TOKEN"] = env.pop("FLEET_TOKEN")
+    if not local_audit:
+        env["GH_TOKEN"] = env["FLEET_TOKEN"]
+    env.pop("FLEET_TOKEN", None)
     try:
         result = subprocess.run(
             ["gh", "api", "--hostname", "github.com", *options, endpoint],
@@ -428,19 +432,17 @@ def lock_entries(base, path, ref):
             raise ApiError("malformed-response")
         # Both lock formats store sourceCommit on each entry, not the
         # version-12 shared installation identity.
-        if not fixed_revision(row.get("selector")):
-            key = kind, name, harness
-            if github_catalog(source_repo) == source.removeprefix("repos/").casefold():
-                key = official_package(key)
-            entries.append((key, source_repo, row.get("sourceCommit")))
+        key = kind, name, harness
+        if github_catalog(source_repo) == source.removeprefix("repos/").casefold():
+            key = official_package(key)
+        entries.append((key, source_repo, row.get("sourceCommit"), fixed_revision(row.get("selector"))))
     # crates/core/src/lock.rs::BundleRev records the set's own commit,
     # including a newly added member absent from all package entries.
     for name, row in lock.get("bundles", {}).items():
         source_repo = row["sourceRepo"]
         if not all(isinstance(value, str) and value for value in (name, source_repo)):
             raise ApiError("malformed-response")
-        if not fixed_revision(row.get("selector")):
-            entries.append((("bundle", name, None), source_repo, row.get("commit")))
+        entries.append((("bundle", name, None), source_repo, row.get("commit"), fixed_revision(row.get("selector"))))
     return entries
 
 def scope_locks(base, ref):
@@ -462,37 +464,39 @@ def scope_locks(base, ref):
         raise ApiError("scope-missing")
     return locks
 
-def consumer_installs(repo, urgent):
-    base = "repos/" + repo["full_name"]
-    branch = urllib.parse.quote(repo["default_branch"], safe="")
+@cache
+def consumer_installs(name, default_branch):
+    base = "repos/" + name
     try:
+        branch = urllib.parse.quote(default_branch, safe="")
         ref = get(f"{base}/git/ref/heads/{branch}")["object"]["sha"]
         if not re.fullmatch(r"[0-9a-f]{40}", ref):
             raise ApiError("head-unreadable")
         locks = scope_locks(base, ref)
     except unreadable + (AttributeError,) as error:
-        yield Need(urgent, f"lock-{failure_code(error)}")
-        return
+        return [f"lock-{failure_code(error)}"]
+    installs = []
     for path, readable in locks.items():
         if not readable:
-            yield Need(urgent, "lock-scope-unreadable")
+            installs.append("lock-scope-unreadable")
             continue
         try:
-            yield from lock_entries(base, path, ref)
+            installs.extend(lock_entries(base, path, ref))
         except unreadable + (AttributeError,) as error:
-            yield Need(urgent, f"lock-{failure_code(error)}")
+            installs.append(f"lock-{failure_code(error)}")
+    return installs
 
 def failure_code(error):
     return error.code if isinstance(error, ApiError) else "malformed-response"
 
-def collect(endpoint, key, *, timeout=45):
+def collect(endpoint, key=None, *, timeout=45):
     rows = {}
     totals = set()
     duplicate = False
     try:
         for page in pages(endpoint, timeout=timeout):
-            total, items = page["total_count"], page[key]
-            if type(total) is not int or not isinstance(items, list):
+            total, items = (None, page) if key is None else (page["total_count"], page[key])
+            if (key is not None and type(total) is not int) or not isinstance(items, list):
                 return rows, "malformed-response"
             totals.add(total)
             for row in items:
@@ -500,7 +504,7 @@ def collect(endpoint, key, *, timeout=45):
                 rows[row["id"]] = row
     except unreadable as error:
         return rows, failure_code(error)
-    return rows, "incomplete" if duplicate or totals != {len(rows)} else None
+    return rows, "incomplete" if duplicate or (key is not None and totals != {len(rows)}) else None
 
 def receives(repo):
     base = "repos/" + repo["full_name"]
@@ -539,7 +543,7 @@ def destinations(failures):
                 targets.append(repo)
         except unreadable as error:
             failures[f"caller-{failure_code(error)}"] += 1
-    return len(repos), targets
+    return repos, targets
 
 def has_refresh_run(base, status, *, timeout=45):
     # GitHub's workflow-runs status filter reads each nonterminal phase,
@@ -610,17 +614,21 @@ def recovery_hold(repo, base):
 def target_need(repo, push):
     recovery = None
     later = []
-    for install in consumer_installs(repo, bool(push.immediate)):
-        if isinstance(install, Need):
-            if install.immediate:
-                return install
-            recovery = recovery or install
-        elif package_matches(install[0], push.immediate):
-            need = package_need(*install, push)
+    for install in consumer_installs(repo["full_name"], repo["default_branch"]):
+        if isinstance(install, str):
+            if push.immediate:
+                return Need(True, install)
+            recovery = recovery or Need(False, install)
+            continue
+        key, provenance, revision, pinned = install
+        if pinned:
+            continue
+        if package_matches(key, push.immediate):
+            need = package_need(key, provenance, revision, push)
             if need is not None:
                 return need
         else:
-            later.append(install)
+            later.append((key, provenance, revision))
     if recovery:
         return recovery
     for install in later:
@@ -849,6 +857,62 @@ def immediate_changes(before, after, changed):
         parent = commit
     return immediate
 
+@cache
+def catalog_packages(ref):
+    manifest = read_manifest(catalog_tree(ref).get(catalog_manifest))
+    packages = {official_package((*key, None))[:2] for _, keys in catalog_files(ref).values() for key in keys}
+    return packages | {("bundle", name) for name in bundle_memberships(manifest)}
+
+@cache
+def published_packages(revision, ref):
+    # A private lock can claim official provenance for an arbitrary name.
+    try:
+        if includes(revision, ref):
+            return catalog_packages(revision)
+    except unreadable:
+        pass
+    return set()
+
+def report_old_packages(repos, ref, incomplete, summary=None):
+    current = catalog_packages(ref)
+    groups, counts = {}, Counter()
+    for repo in repos.values():
+        if repo["archived"]:
+            continue
+        name = repo["full_name"]
+        records = consumer_installs(name, repo["default_branch"])
+        unread = any(isinstance(row, str) and row != "lock-scope-missing" for row in records)
+        installed = [(row[0][:2], row[2]) for row in records if not isinstance(row, str)
+                     and github_catalog(row[1]) == source.removeprefix("repos/").casefold()]
+        old = [(key, revision) for key, revision in installed if key not in current]
+        if summary is None:
+            names = sorted({"/".join(key) for key, _ in old})
+            if unread:
+                names.append("unread install record")
+            print(f"{name}: {', '.join(names) or ('no old packages' if installed else 'no official packages')}")
+            continue
+        proven = {key for key, rev in old if isinstance(rev, str) and key in published_packages(rev, ref)}
+        for key in proven:
+            groups.setdefault(key, []).append(repo)
+        counts["unread"] += unread or any(key not in proven for key, _ in old)
+        counts["missing"] += records == ["lock-scope-missing"]
+        counts["empty"] += not unread and not installed and records != ["lock-scope-missing"]
+    status = "incomplete" if incomplete else "complete"
+    if summary is None:
+        print(f"Visible repository inventory {status}.")
+        return int(incomplete)
+    lines = ["\n## Old catalog packages\n", f"App installation inventory {status}. Repositories outside it are excluded.\n",
+             f"- Repositories with no install record · {counts['missing']}",
+             f"- Repositories with no official packages · {counts['empty']}",
+             f"- Repositories with unread or unverified install records · {counts['unread']}", ""]
+    for key, holders in sorted(groups.items()):
+        public = sorted(html.escape(repo["full_name"]) for repo in holders
+                        if repo.get("private") is False and repo.get("visibility", "public") == "public")
+        owners = ", ".join(f"<code>{name}</code>" for name in public) or "none"
+        lines.append(f"- <code>{html.escape('/'.join(key))}</code> · Public repositories {owners} · Private repositories {len(holders) - len(public)}")
+    with pathlib.Path(summary).open("a", encoding="utf-8") as output:
+        output.write("\n".join(lines) + ("\n" if groups else "No confirmed old packages in the records read.\n"))
+
 def send():
     try:
         event = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
@@ -879,14 +943,25 @@ def send():
     repos, targets = destinations(failures)
     push = PushRange(trigger, night, changed, immediate)
     attempted, accepted = attempt(targets, failures, push)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        report_old_packages(repos, trigger, any(code.startswith("inventory-") for code in failures), summary)
     if not targets:
         failures["no-eligible-callers"] += 1
     causes = ",".join(f"{code}:{count}" for code, count in sorted(failures.items()))
-    print(f"consumer-dispatch: installation={repos} eligible={len(targets)} "
+    print(f"consumer-dispatch: installation={len(repos)} eligible={len(targets)} "
           f"attempted={attempted} accepted={accepted} failures={causes or 'none'}")
     return int(bool(failures))
 
 if __name__ == "__main__":
+    local_audit = sys.argv[1:] == ["--old-packages"]
+    if sys.argv[1:] and (not local_audit or os.environ.get("GITHUB_ACTIONS") == "true"):
+        raise SystemExit(2)
+    if local_audit:
+        source = "repos/vanillagreencom/kendex"
+        ref = git("rev-parse", "--verify", "refs/remotes/origin/main").decode().strip()
+        print(f"Catalog from local origin/main at {ref}")
+        repos, failure = collect("orgs/vanillagreencom/repos?type=all&per_page=100")
+        raise SystemExit(report_old_packages(repos, ref, bool(failure)))
     source = "repos/" + os.environ["GITHUB_REPOSITORY"]
     trigger = os.environ["GITHUB_SHA"]
     repo_id = int(os.environ["GITHUB_REPOSITORY_ID"])

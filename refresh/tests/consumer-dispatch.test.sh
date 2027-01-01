@@ -67,6 +67,8 @@ for event, repo, branch, expected in (
 ok("workflow route and settings")
 
 private_repo, public_repo = "private-first", "public-last"
+outside_repo = "private-outside-installation"
+unread_repo = "private-unread"
 private, public = "43", f"{owner}/{public_repo}"
 both = [private_repo, public_repo]
 root_lock, nested_lock = ".kendex-lock.json", "nested/.kendex-lock.json"
@@ -130,7 +132,8 @@ def labeled(*names, more=False):
 
 def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=None, priorities=None,
         labels=labeled("bug"), errors=None, key="fictional", inventory="full", post_faults=None, activity=None,
-        starts=None, history=None, unread_tree=False, denied=False, trees=None, script=sender):
+        starts=None, history=None, unread_tree=False, denied=False, trees=None, script=sender,
+        summary=None, local=False, actions=False):
     git("checkout", "--detach", "-q", after)
     git("update-ref", "refs/remotes/origin/main", main or after)
     activity = activity or {}
@@ -168,7 +171,7 @@ def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=Non
         assert args[:4] == ["gh", "api", "--hostname", "github.com"]
         endpoint = args[-1]
         log.append(endpoint)
-        assert "FLEET_TOKEN" not in env and env["GH_TOKEN"] == "fleet-fixture"
+        assert "FLEET_TOKEN" not in env and env["GH_TOKEN"] == ("caller-fixture" if local else "fleet-fixture")
         assert capture_output and timeout > 0
 
         def answer(value=b"", code=0):
@@ -180,10 +183,16 @@ def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=Non
             return json.dumps(value).encode() + b"\n"
 
         if endpoint == "installation/repositories":
+            assert not local
             first_page = page({"total_count": len(repos), "repositories": repos[:3]})
             if inventory == "partial":
                 return answer(first_page + b'{"total_count":', code=1)
             return answer(first_page + page({"total_count": len(repos), "repositories": repos[3:]}))
+        if endpoint == f"orgs/{owner}/repos?type=all&per_page=100":
+            assert local
+            outside = repo(outside_repo, 48, archived=False, disabled=False, private=True)
+            unread = repo(unread_repo, 49, archived=False, disabled=False, private=True)
+            return answer(page(repos) + page([outside, unread]))
         if endpoint.startswith(source_repo + "/activity?"):
             query = urllib.parse.parse_qs(endpoint.partition("?")[2])
             assert query == dict(ref=["refs/heads/main"], direction=["desc"], time_period=["week"], per_page=["100"])
@@ -199,7 +208,9 @@ def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=Non
                 revision = row["before"]
             return answer(page(rows))
         _, org, name, tail = endpoint.split("/", 3)
-        assert org == owner and name in {private_repo, public_repo, "absent"}
+        assert org == owner and name in {private_repo, public_repo, "absent", "disabled", "kendex", outside_repo, unread_repo}
+        if name in {"disabled", "kendex", outside_repo} or local:
+            assert tail.startswith(("git/", "contents/.kendex-lock.json?", "contents/nested/.kendex-lock.json?"))
         if tail == "actions/workflows":
             workflows = [] if name == "absent" else [dict(id=8, path=caller, state="active")]
             return answer(page(dict(total_count=len(workflows), workflows=workflows)))
@@ -306,8 +317,13 @@ def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=Non
         payload = Path(temp) / "event.json"
         payload.write_text(json.dumps(dict(before=before, after=after, repository=dict(pushed_at=pushed_at))))
         env = dict(os.environ, GITHUB_REPOSITORY=repository, GITHUB_REPOSITORY_ID=str(repo_id), GITHUB_SHA=after,
-                   GITHUB_EVENT_PATH=str(payload), FLEET_TOKEN="fleet-fixture", KENDEX_DISPATCH_LINEAR_READ_KEY=key)
+                   GITHUB_EVENT_PATH=str(payload), FLEET_TOKEN="fleet-fixture", KENDEX_DISPATCH_LINEAR_READ_KEY=key,
+                   GH_TOKEN="caller-fixture", GITHUB_ACTIONS="true" if actions else "false")
+        env.pop("GITHUB_STEP_SUMMARY", None)
+        if summary is not None:
+            env["GITHUB_STEP_SUMMARY"] = str(summary)
         with unittest.mock.patch.dict(os.environ, env, clear=True), \
+             unittest.mock.patch.object(sys, "argv", [str(script)] + (["--old-packages"] if local else [])), \
              unittest.mock.patch.object(subprocess, "run", side_effect=command), \
              unittest.mock.patch.object(urllib.request, "urlopen", side_effect=linear), \
              unittest.mock.patch.object(time, "monotonic", side_effect=lambda: clock), \
@@ -319,7 +335,7 @@ def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=Non
                 result = exit.code
             else:
                 raise AssertionError("sender exited without a verdict")
-    assert "private-" not in printed.getvalue()
+    assert local or "private-" not in printed.getvalue()
     return result, posts, log, lookups, printed.getvalue().splitlines()
 
 def check_sender():
@@ -607,6 +623,69 @@ def check_sender():
         mutant.write_text(original.replace(old, ""))
         check(a, b, [private_repo], starts={private_repo: "release-only"}, script=mutant, **urgent_skill)
     ok("must-fail mutants")
+
+    retired_skill = "skills/old-fixture/SKILL.md"
+    retirement_base = revision(a, {retired_skill: "name: old-fixture", "hooks/old-fixture.sh": "same name"},
+                               "10T06", "published fixtures")
+    unpublished = revision(retirement_base, {"skills/private-unpublished/SKILL.md": "name: private-unpublished"},
+                           "10T07", "unpublished fixture")
+    retired = revision(retirement_base, {retired_skill: None, hook: None}, "10T09", "fix(KEN-1001): retire fixtures")
+    pin = dict(rev=retirement_base)
+    old_skill = ("skill", "old-fixture", retirement_base, f"git@github.com:{repository.upper()}.git", "claude", pin)
+    old_hook = hk(retirement_base, selector=pin)
+    audit_locks = {
+        (private_repo, root_lock): lock(old_skill, old_hook, sk(retirement_base), ag("engineer", retirement_base),
+                                       ("skill", "private-forged", retirement_base, repository),
+                                       ("skill", "private-unpublished", unpublished, repository, "claude",
+                                        dict(rev=unpublished)), version=12),
+        (private_repo, nested_lock): lock(old_skill),
+        (public_repo, root_lock): lock(old_skill),
+        ("absent", root_lock): lock(old_hook),
+        ("disabled", root_lock): lock(("skill", "foreign-only", retirement_base, f"{owner}/another")),
+        (outside_repo, root_lock): lock(old_hook),
+    }
+    audit_trees = {private_repo: [root_lock, nested_lock], public_repo: [root_lock, "nested/kendex.toml"], "kendex": []}
+    summary = fixture / ".git" / "step-summary"
+    audit_options = dict(locks=audit_locks, trees=audit_trees, summary=summary, **urgent_skill)
+    log, _, _ = check(retirement_base, retired, [public_repo], **audit_options)
+    public_report = summary.read_text()
+    assert (f"<code>skill/old-fixture</code> · Public repositories <code>{public}"
+            "</code> · Private repositories 1") in public_report
+    assert "<code>hook/cloud-git-hooks</code> · Public repositories none · Private repositories 2" in public_report
+    assert "no install record · 1" in public_report and "no official packages · 1" in public_report
+    assert "unread or unverified install records · 2" in public_report and "App installation inventory complete" in public_report
+    assert "Repositories outside it are excluded" in public_report
+    assert not any(value in public_report for value in (
+        "private-", "nested/", "sourceCommit", "foreign-only", "agent/engineer", "skill/review-gate", outside_repo,
+    )), public_report
+    assert log.count(f"repos/{public}/contents/{root_lock}?ref={consumer_sha}") == 1
+    assert not any(f"/{outside_repo}/" in endpoint for endpoint in log)
+    print(public_report.strip())
+    ok("workflow summary groups proved names, hides private data, and shares dispatch reads")
+
+    summary.unlink()
+    check(retirement_base, retired, [], inventory="partial", status=1, **audit_options)
+    assert "App installation inventory incomplete" in summary.read_text()
+    summary.unlink()
+    result, posts, log, lookups, lines = run(retirement_base, retired, local=True, **audit_options)
+    by_repo = dict(line.split(": ", 1) for line in lines if line.startswith(owner + "/"))
+    assert not result and not posts and not lookups and not summary.exists()
+    assert set(by_repo) == {row["full_name"] for row in repos if not row["archived"]} | {
+        f"{owner}/{outside_repo}", f"{owner}/{unread_repo}",
+    }
+    assert by_repo[f"{owner}/{private_repo}"].split(", ") == [
+        "hook/cloud-git-hooks", "skill/old-fixture", "skill/private-forged", "skill/private-unpublished",
+    ]
+    assert by_repo[public].split(", ") == ["skill/old-fixture", "unread install record"]
+    assert by_repo[f"{owner}/{outside_repo}"] == by_repo[f"{owner}/absent"] == "hook/cloud-git-hooks"
+    assert by_repo[repository] == by_repo[f"{owner}/disabled"] == "no official packages"
+    assert by_repo[f"{owner}/{unread_repo}"] == "unread install record"
+    assert log[0] == f"orgs/{owner}/repos?type=all&per_page=100"
+    ok("local audit names every visible active repository and reports old, missing, and unread installs")
+
+    result, posts, log, lookups, lines = run(retirement_base, retired, local=True, actions=True, **audit_options)
+    assert result == 2 and not any((posts, log, lookups, lines)) and not summary.exists()
+    ok("Actions refuses the named audit before reading or producing output")
 
 with tempfile.TemporaryDirectory() as temp:
     fixture = Path(temp).resolve()
