@@ -43,6 +43,7 @@ relay = Relay([root], settings, Slack(settings.token, settings.api_url), lambda:
 bound = relay.roots[0]
 box = root / "tmp/lane-mail/overseer"
 script = root / ".agents/skills/mailbox/scripts/lane-mail"
+answer_text = "The owner request is answered."
 
 
 def command(*args, env=None):
@@ -61,7 +62,7 @@ def posts():
         rows = json.load(response)["messages"].get(bound.channel, [])
     if mode == "hold-answer":
         # The owner's reply is also posted to Slack. Count only unread pages.
-        rows = [row for row in rows if "remains unread" in row.get("text", "")]
+        rows = [row for row in rows if row.get("text") != answer_text]
     return [row for row in rows if row.get("user") == "UBOT"]
 
 
@@ -141,7 +142,7 @@ try:
             command("inbox", "--item", "overseer")
         if mode == "hold-answer":
             reply = root / "tmp/page-reply"
-            reply.write_text("The owner request is answered.")
+            reply.write_text(answer_text)
             command("notice", "--item", "overseer", "--to", "owner",
                     "--ref", original["id"], "--file", str(reply))
         presence.unlink()
@@ -219,6 +220,9 @@ try:
             assert not bound.state.held
     expected = 1 if mode in ("accepted", "hold-release", "linked-home", "missed", "invalid", "capability", "refusal-accepted", "unknown") else 0
     if expected:
+        [posted] = posts()
+        assert posted["body_arg"] == "markdown_text", posted["body_arg"]
+        assert posted["text"] == "<@U001> <@U002> Jarvis has not read your message. It may be stuck.", posted["text"]
         page = "owner-unread:" + original["id"]
         assert page in bound.state.carried
         lines = [json.loads(raw) for raw in (root / "tmp/slack/journal.jsonl").read_text().splitlines()]
