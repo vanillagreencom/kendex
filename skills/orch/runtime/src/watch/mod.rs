@@ -566,14 +566,13 @@ impl<'a> Runner<'a> {
             std::thread::scope(|s| {
                 #[cfg(target_os = "linux")]
                 let _poll_lifetime = self.claude_poll.map(|locking| {
+                    use overseer::poll_claude_credentials;
                     let (lifetime, ended) = std::sync::mpsc::channel();
-                    let (stop, paths, identity) = (&stop, &self.paths, &self.identity);
+                    let (stop, path, clock) = (&stop, &self.paths.state, self.clock);
                     s.spawn(move || {
-                        overseer::poll_claude_credentials(&paths.state, locking, ended, || {
-                            // Pair with Thread::ended: do not start another copy after a duty stops.
+                        // Pair with Thread::ended: do not start another copy after a duty stops.
+                        poll_claude_credentials(path, locking, ended, clock, || {
                             stop.load(Ordering::SeqCst)
-                                || claim::stop_requested(paths, identity).unwrap_or(true)
-                                || !claim::names_runner(paths, identity).unwrap_or(false)
                         });
                     });
                     lifetime
