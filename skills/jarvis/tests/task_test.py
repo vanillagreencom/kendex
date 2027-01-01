@@ -1853,6 +1853,14 @@ seen = {"cwd": os.getcwd(), "env": dict(os.environ),
         "move": {path: attempt(lambda: Path(path).rename(path + ".moved")) for path in plan["move"]},
         "scratch": attempt(lambda: Path(os.environ["JARVIS_TASK_SCRATCH"], "planted").write_text("planted")),
         "terminal": attempt(dial)}
+if plan.get("copilot_lock"):
+    session_id = words[words.index("--session-id") + 1]
+    store = Path(os.environ["COPILOT_HOME"], "session-state")
+    lock = store / ".session-operation-locks" / (session_id + ".lock")
+    seen["copilot_store"] = {
+        "lock": attempt(lambda: lock.write_text("task lock")),
+        "store": attempt(lambda: (store / "probe").write_text("probe")),
+    }
 if plan["commit"]:
     seen["commit"] = []
     for step in (["switch", "-qc", "inside"], ["commit", "-qm", "From inside", "--allow-empty"],
@@ -1921,7 +1929,7 @@ class ProtectedTaskContract(TaskContract):
         return super().open_controller()
 
     def protected(self, harness, *options, complete="succeeded", read=(), write=(), success=True, account=None,
-                  cwd=None, commit=None, text=(), move=(), renewal=None, link={}):
+                  cwd=None, commit=None, text=(), move=(), renewal=None, link={}, copilot_lock=False):
         """HARNESS launched on what this row names, and what it found. Its
         work folder is `work`, or CWD, where "" names none."""
         cwd = self.work if cwd is None else cwd
@@ -1932,6 +1940,7 @@ class ProtectedTaskContract(TaskContract):
             "read": list(map(str, read)), "write": list(map(str, write)), "terminal": self.env.get("HC_SOCKET", self.terminal["server"]),
             "text": list(map(str, text)), "complete": complete, "commit": commit and str(commit),
             "move": list(map(str, move)), "renewal": renewal, "result": str(result), "report": str(report),
+            "copilot_lock": copilot_lock,
             "link": {str(path): str(target) for path, target in link.items()},
             "screens": {name: IDLE.joinpath(name + "-idle.txt").read_text().rstrip("\n") for name in HARNESSES}}))
         answer = self.call("launch", "--name", "Protected " + harness, "--harness", harness,
@@ -1988,6 +1997,16 @@ class ProtectedTaskContract(TaskContract):
                 for folder in (record["scratch"], inputs, task.with_suffix("")):
                     self.assertFalse(Path(folder).exists(), folder)
                 self.assertEqual(Path(record["result_path"]).read_text(), "Output: from inside\n")
+
+    def test_a_protected_copilot_task_writes_its_operation_lock(self):
+        record, seen = self.protected("copilot", copilot_lock=True)
+        self.assertEqual(record["confinement"], {"state": "confined"})
+        self.assertEqual(seen["copilot_store"], {"lock": "done", "store": "OSError"})
+        locks = self.accounts["copilot"] / "session-state/.session-operation-locks"
+        self.assertEqual((locks / (record["id"] + ".lock")).read_text(), "task lock")
+        self.assertEqual(seen["complete"][0], 0, seen["complete"])
+        closed = self.call("complete", "--id", record["id"], "--outcome", "succeeded")
+        self.assertEqual(closed["cleanup"]["state"], "done")
 
     def test_a_task_without_a_work_folder_only_reads_the_home(self):
         self.results = self.home / "results"

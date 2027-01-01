@@ -3692,7 +3692,7 @@ fn task_plan(
                 &project,
                 SeatOwn::CopilotSession {
                     id,
-                    setup_only: true,
+                    setup_only: false,
                 },
             )?;
             copilot_token = Some(CopilotToken {
@@ -3818,7 +3818,7 @@ fn task_plan(
         item_dir: task.own.clone(),
         kept,
         view_dirs: views.directories,
-        copilot_locks: Vec::new(),
+        copilot_locks: views.copilot_locks,
         view_links: views.links,
         view_copies: views.copies,
         credential_views: Vec::new(),
