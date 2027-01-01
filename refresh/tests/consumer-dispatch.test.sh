@@ -629,24 +629,28 @@ def check_sender():
 
     retired_skill = "skills/old-fixture/SKILL.md"
     retired_style = "output-styles/old-fixture.md"
-    retirement_base = revision(a, {retired_skill: "name: old-fixture", "hooks/old-fixture.sh": "same name",
-                                   retired_style: "old style", "output-styles/current-fixture.md": "current style"},
-                               "10T06", "published fixtures")
+    retirement_base = revision(a, {
+        retired_skill: "name: old-fixture", "hooks/old-fixture.sh": "same name",
+        retired_style: "old style", "output-styles/current-fixture.md": "current style",
+        "agents/runtime.md": None, "agents/engineer.md": runtime.replace("name: runtime", "name: engineer"),
+    }, "10T06", "published fixtures")
     unpublished = revision(retirement_base, {"skills/private-unpublished/SKILL.md": "name: private-unpublished"},
                            "10T07", "unpublished fixture")
-    retired = revision(retirement_base, {retired_skill: None, hook: None, retired_style: None},
-                       "10T09", "fix(KEN-1001): retire fixtures")
+    retired = revision(retirement_base, {
+        retired_skill: None, hook: None, retired_style: None, "agents/engineer.md": None, "agents/runtime.md": runtime,
+    }, "10T09", "fix(KEN-1001): retire fixtures")
     pin = dict(rev=retirement_base)
     old_skill = ("skill", "old-fixture", retirement_base, f"git@github.com:{repository.upper()}.git", "claude", pin)
     old_hook = hk(retirement_base, selector=pin)
+    old_agent = ag("engineer", retirement_base)
     audit_locks = {
-        (private_repo, root_lock): lock(old_skill, hk(retirement_base), sk(retirement_base), ag("engineer", retirement_base),
+        (private_repo, root_lock): lock(old_skill, hk(retirement_base), sk(retirement_base),
                                        ("output-style", "old-fixture", retirement_base, repository),
                                        ("output-style", "current-fixture", retirement_base, repository),
                                        ("skill", "private-forged", retirement_base, repository),
                                        ("skill", "private-unpublished", unpublished, repository, "claude",
                                         dict(rev=unpublished)), version=12),
-        (private_repo, nested_lock): lock(old_skill),
+        (private_repo, nested_lock): lock(old_skill, old_agent, version=11),
         (public_repo, root_lock): lock(old_skill),
         ("absent", root_lock): lock(old_hook),
         ("disabled", root_lock): lock(("skill", "foreign-only", retirement_base, f"{owner}/another")),
@@ -657,6 +661,7 @@ def check_sender():
     audit_options = dict(locks=audit_locks, trees=audit_trees, summary=summary, **urgent_skill)
     log, _, _ = check(retirement_base, retired, both, **audit_options)
     public_report = summary.read_text()
+    assert "<code>agent/engineer</code> · Public repositories none · Private repositories 1" in public_report
     assert (f"<code>skill/old-fixture</code> · Public repositories <code>{public}"
             "</code> · Private repositories 1") in public_report
     assert "<code>hook/cloud-git-hooks</code> · Public repositories none · Private repositories 2" in public_report
@@ -665,7 +670,7 @@ def check_sender():
     assert "unread or unverified install records · 2" in public_report and "App installation inventory complete" in public_report
     assert "Repositories outside it are excluded" in public_report
     assert not any(value in public_report for value in (
-        "private-", "nested/", "sourceCommit", "foreign-only", "agent/engineer", "skill/review-gate",
+        "private-", "nested/", "sourceCommit", "foreign-only", "agent/runtime", "skill/review-gate",
         "output-style/current-fixture", outside_repo,
     )), public_report
     assert log.count(f"repos/{public}/contents/{root_lock}?ref={consumer_sha}") == 1
@@ -690,7 +695,7 @@ def check_sender():
         f"{owner}/{outside_repo}", f"{owner}/{unread_repo}",
     }
     assert by_repo[f"{owner}/{private_repo}"].split(", ") == [
-        "hook/cloud-git-hooks", "output-style/old-fixture", "skill/old-fixture", "skill/private-forged",
+        "agent/engineer", "hook/cloud-git-hooks", "output-style/old-fixture", "skill/old-fixture", "skill/private-forged",
         "skill/private-unpublished",
     ]
     assert by_repo[public].split(", ") == ["skill/old-fixture", "unread install record"]
@@ -710,6 +715,12 @@ def check_sender():
     result, posts, log, lookups, lines = run(retirement_base, retired, local=True, actions=True, **audit_options)
     assert result == 2 and not any((posts, log, lookups, lines)) and not summary.exists()
     ok("Actions refuses the named audit before reading or producing output")
+
+    agent_changed = revision(retired, {"agents/runtime.md": runtime + "new content"},
+                             "10T09", "fix(KEN-1001): update the current agent")
+    check(retired, agent_changed, [private_repo], locks=installs(lock(old_agent), lock(ag("runtime", agent_changed))),
+          message=f"consumer={private} outcome=sent reason=urgent-package-behind", **urgent_skill)
+    ok("an urgent update to the current agent reaches a consumer with the old name")
 
 with tempfile.TemporaryDirectory() as temp:
     fixture = Path(temp).resolve()

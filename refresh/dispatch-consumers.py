@@ -436,10 +436,7 @@ def lock_entries(base, path, ref):
             raise ApiError("malformed-response")
         # Both lock formats store sourceCommit on each entry, not the
         # version-12 shared installation identity.
-        key = kind, name, harness
-        if github_catalog(source_repo) == source.removeprefix("repos/").casefold():
-            key = official_package(key)
-        entries.append((key, source_repo, row.get("sourceCommit"), fixed_revision(row.get("selector"))))
+        entries.append(((kind, name, harness), source_repo, row.get("sourceCommit"), fixed_revision(row.get("selector"))))
     # crates/core/src/lock.rs::BundleRev records the set's own commit,
     # including a newly added member absent from all package entries.
     for name, row in lock.get("bundles", {}).items():
@@ -631,6 +628,8 @@ def target_need(repo, push):
         key, provenance, revision, pinned = install
         if pinned:
             continue
+        if github_catalog(provenance) == source.removeprefix("repos/").casefold():
+            key = official_package(key)
         if package_matches(key, push.immediate):
             need = package_need(key, provenance, revision, push)
             if need is not None:
@@ -868,7 +867,7 @@ def immediate_changes(before, after, changed):
 @cache
 def catalog_packages(ref):
     manifest = read_manifest(catalog_tree(ref).get(catalog_manifest))
-    packages = {official_package((*key, None))[:2] for _, keys in catalog_files(ref).values() for key in keys}
+    packages = {key for _, keys in catalog_files(ref).values() for key in keys}
     return packages | {("bundle", name) for name in bundle_memberships(manifest)}
 
 @cache
