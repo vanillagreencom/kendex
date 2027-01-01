@@ -186,6 +186,8 @@ pub struct Runner<'a> {
     account_reset: Option<ReadBody<'a>>,
     account_host: Option<String>,
     owner_mail: Option<ReadBody<'a>>,
+    #[cfg(target_os = "linux")]
+    claude_poll: Option<agent_runtime::record::Locking>,
     /// The placed program this runner runs as, followed against its
     /// install's sources; `None` follows nothing.
     program: Option<Program>,
@@ -283,6 +285,8 @@ impl<'a> Runner<'a> {
                 .ok()
                 .and_then(|provider| provider.host),
             owner_mail: None,
+            #[cfg(target_os = "linux")]
+            claude_poll: None,
             program: None,
         };
         // The heartbeat's line with the fields the runner holds; its pass
@@ -560,6 +564,20 @@ impl<'a> Runner<'a> {
                 account_host: self.account_host.as_deref(),
             });
             std::thread::scope(|s| {
+                #[cfg(target_os = "linux")]
+                let _poll_lifetime = self.claude_poll.map(|locking| {
+                    let (lifetime, ended) = std::sync::mpsc::channel();
+                    let (stop, paths, identity) = (&stop, &self.paths, &self.identity);
+                    s.spawn(move || {
+                        overseer::poll_claude_credentials(&paths.state, locking, ended, || {
+                            // Pair with Thread::ended: do not start another copy after a duty stops.
+                            stop.load(Ordering::SeqCst)
+                                || claim::stop_requested(paths, identity).unwrap_or(true)
+                                || !claim::names_runner(paths, identity).unwrap_or(false)
+                        });
+                    });
+                    lifetime
+                });
                 if let Some((schedule, bodies)) = &mut owner_mail {
                     let failure = &failure;
                     s.spawn(move || {

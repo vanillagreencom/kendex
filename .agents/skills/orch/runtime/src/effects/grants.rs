@@ -1540,6 +1540,31 @@ fn claude_view_launch<'a>(fleet: &'a FleetState, lane: &Lane) -> Option<&'a Inte
     .then_some(launch)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) type ClaudeCredentialSources = BTreeMap<PathBuf, BTreeSet<(String, PathBuf)>>;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn claude_credential_sources(fleet: &FleetState) -> ClaudeCredentialSources {
+    let mut sources = ClaudeCredentialSources::new();
+    for launch in fleet
+        .lanes
+        .iter()
+        .filter_map(|lane| claude_view_launch(fleet, lane))
+    {
+        let root = launch.seat_view.as_deref().expect("confirmed view");
+        for view in claude_launch_views(launch).into_iter().flatten() {
+            let copy = seat_backing(root, &view.seat)
+                .join("account")
+                .join(CLAUDE_CREDENTIALS_FILE);
+            sources
+                .entry(view.seat.join(CLAUDE_CREDENTIALS_FILE))
+                .or_default()
+                .insert((launch.id.clone(), copy));
+        }
+    }
+    sources
+}
+
 /// Hold off a replacement admission while updating the files: the next
 /// launch can reuse the same backing directory, including its inode.
 #[allow(
@@ -1571,6 +1596,10 @@ pub(crate) fn refresh_claude_views(
                 .and_then(|lane| claude_view_launch(&current, lane))
                 .filter(|standing| standing.id == launch.id)
             else {
+                notes.push(format!(
+                    "claude-credential-view-unread item={} cause=launch-changed",
+                    launch.target
+                ));
                 continue;
             };
             let result = refresh_claude_launch(standing, gone.contains(launch.id.as_str()));
@@ -1585,14 +1614,18 @@ pub(crate) fn refresh_claude_views(
     })
 }
 
-fn refresh_claude_launch(launch: &Intent, gone: bool) -> Vec<crate::error::Error> {
-    let view = launch.seat_view.as_deref().expect("confirmed view");
+fn claude_launch_views(launch: &Intent) -> serde_json::Result<Vec<ClaudeCredentialView>> {
     let views = launch
         .observation
         .as_ref()
         .and_then(|record| record.get(CLAUDE_CREDENTIAL_VIEWS))
         .expect("confirmed credential views");
-    let views = match Vec::<ClaudeCredentialView>::deserialize(views) {
+    Vec::deserialize(views)
+}
+
+fn refresh_claude_launch(launch: &Intent, gone: bool) -> Vec<crate::error::Error> {
+    let view = launch.seat_view.as_deref().expect("confirmed view");
+    let views = match claude_launch_views(launch) {
         Ok(views) => views,
         Err(error) => return vec![error.into()],
     };
@@ -5170,20 +5203,14 @@ mod tests {
         let observed = super::super::fleet(&path).unwrap();
         let gone = BTreeSet::from([old]);
         let unread = BTreeSet::new();
-        let refresh = |gone| {
-            assert!(
-                refresh_claude_views(&path, Locking::FLOCK, &observed, gone)
-                    .unwrap()
-                    .is_empty()
-            );
-        };
+        let refresh = |gone| refresh_claude_views(&path, Locking::FLOCK, &observed, gone).unwrap();
 
-        refresh(&gone);
+        assert!(refresh(&gone).is_empty());
         assert_eq!(
             std::fs::symlink_metadata(&credential).unwrap_err().kind(),
             std::io::ErrorKind::NotFound
         );
-        refresh(&unread);
+        assert!(refresh(&unread).is_empty());
         assert_eq!(
             std::fs::symlink_metadata(&credential).unwrap_err().kind(),
             std::io::ErrorKind::NotFound
@@ -5193,12 +5220,292 @@ mod tests {
             record(new, status, outcome);
             // The replacement writes to the very same inode after admission.
             projection.publish(&dir).unwrap();
-            refresh(&gone);
+            assert_eq!(
+                refresh(&gone),
+                [format!(
+                    "claude-credential-view-unread item={item} cause=launch-changed"
+                )]
+            );
             assert_eq!(
                 std::fs::read_to_string(&credential).unwrap(),
                 "synthetic sign-in"
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a bounded fixture runs Bubblewrap, a loopback service and a separate fleet lock holder"
+    )]
+    fn a_busy_protected_claude_worker_reads_a_replacement_during_a_blocked_watch_duty() {
+        use crate::schedule::Duty;
+        use crate::watch::{Flags, Paths, Produced, Recorded, Runner, claim, overseer};
+        use agent_runtime::clock::SystemClock;
+        use agent_runtime::journal::Env;
+        use agent_runtime::reading::Reading;
+        use agent_runtime::record;
+        use agent_runtime::settings::Roots;
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::mpsc::channel;
+        use std::time::Instant;
+
+        const CHILD: &str = "ORCH_CLAUDE_REFRESH_FIXTURE";
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tmp");
+            std::fs::create_dir_all(&scratch).unwrap();
+            let dir = tempfile::tempdir_in(&scratch).unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let out = Command::new("timeout")
+                .args(["--kill-after=2", "20"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "effects::grants::tests::a_busy_protected_claude_worker_reads_a_replacement_during_a_blocked_watch_duty",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env(CHILD, &root)
+                .env("HOME", root.join("home"))
+                .envs(["CONFIG", "DATA", "STATE", "CACHE"].map(|key| (
+                    format!("XDG_{key}_HOME"), root.join("xdg").join(key),
+                )))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            std::io::stderr().write_all(&out.stderr).unwrap();
+            return;
+        };
+
+        struct OwnedChild(Child);
+        impl Drop for OwnedChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let home = root.join("home");
+        let seat = home.join("seat");
+        let item = "KEN-1";
+        let view = seat_view_path(&root, item);
+        let backing = seat_backing(&view, &seat);
+        let seat_home = backing.join("home");
+        let mut views = SeatViews::default();
+        views.bind(seat_home.clone(), seat.clone(), true);
+        views.bind_claude_credentials(&backing, &seat_home, &seat);
+        for path in [&seat, &seat_home].into_iter().chain(&views.directories) {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let source = seat.join(CLAUDE_CREDENTIALS_FILE);
+        std::fs::write(&source, "previous").unwrap();
+        std::fs::write(seat.join("unrelated"), "private note").unwrap();
+        let [(seat, projection)] = views.credential_views.as_slice() else {
+            panic!("expected one credential view");
+        };
+        let (recorded, dir) = ClaudeCredentialView::open(seat, projection).unwrap();
+        recorded.publish(&dir).unwrap();
+        for (link, target) in views.links {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        let grants: Grants = serde_json::from_value(json!({
+            "file": root.join("grants.json"), "read_only": [view], "seat_mounts": views.mounts,
+        }))
+        .unwrap();
+        let input = confine::launch_grants_path(&grants.file).unwrap();
+        std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+        std::fs::write(input, serde_json::to_vec(&grants).unwrap()).unwrap();
+        let words = confine::linux_words(&grants, &home)
+            .unwrap()
+            .into_iter()
+            .map(|word| match word {
+                confine::Word::Plain(word) => word,
+                other @ (confine::Word::Display(_)
+                | confine::Word::Text(_)
+                | confine::Word::CopilotToken(_)) => {
+                    panic!("unexpected wrapper word: {other:?}")
+                }
+            });
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut worker = OwnedChild(
+            Command::new(confine::WRAPPER)
+                .args(words)
+                .current_dir("/")
+                .args([
+                    "/usr/bin/python3",
+                    "-c",
+                    r#"
+import errno, pathlib, socket, sys, time
+file = pathlib.Path(sys.argv[2])
+assert not (file.parent / 'unrelated').exists()
+assert not (file.resolve().parent / 'unrelated').exists()
+try:
+    file.write_text('worker write')
+except OSError as e:
+    assert e.errno in (errno.EROFS, errno.EACCES), e
+else:
+    raise AssertionError('credential copy is writable')
+with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as conn:
+    with conn.makefile('rwb', buffering=0) as pipe:
+        def prompt():
+            pipe.write(file.read_bytes() + b'\n')
+            return pipe.readline()
+        assert prompt() == b'200\n'
+        assert prompt() == b'401\n'
+        while prompt() == b'401\n':
+            time.sleep(.01)
+"#,
+                ])
+                .arg(server.local_addr().unwrap().port().to_string())
+                .arg(&source)
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let (stream, _) = server.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut request = String::new();
+        stream.read_line(&mut request).unwrap();
+        assert_eq!(request, "previous\n");
+        stream.get_mut().write_all(b"200\n").unwrap();
+        request.clear();
+        stream.read_line(&mut request).unwrap();
+        assert_eq!(request, "previous\n");
+
+        let fleet = record::fleet_path(&root);
+        std::fs::write(&fleet, "{}").unwrap();
+        let paths = Paths::of(&fleet).unwrap();
+        let settings = crate::settings::load(
+            &Roots {
+                project: root.clone(),
+                common: root.clone(),
+            },
+            &std::env::vars_os().collect::<Vec<_>>(),
+            &crate::settings::Flags {
+                state_dir: Some(root.clone()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let Reading::Live(identity) = agent_runtime::process::identity(std::process::id()) else {
+            panic!("test process identity is unreadable");
+        };
+        let mut runner = Runner::new(
+            paths.clone(),
+            &SystemClock,
+            &settings,
+            Flags {
+                interval: Duration::from_secs(1),
+                max_loops: 0,
+                since: None,
+                repos: Vec::new(),
+                fresh: false,
+            },
+            identity.clone(),
+            Recorded {
+                pane: "none".into(),
+                script: "orch-runtime".into(),
+                cwd: ".".into(),
+            },
+        )
+        .unwrap();
+        overseer::register(
+            &mut runner,
+            &fleet,
+            &settings,
+            &Env::system().unwrap(),
+            Locking::FLOCK,
+            overseer::Slot::new(),
+        );
+        // Keep the shared thread inside a duty, so native observation cannot publish a copy.
+        let (entered, busy) = channel();
+        let (release, finish) = channel::<()>();
+        let (watch_paths, watch_identity) = (paths.clone(), identity);
+        runner.register(
+            Duty::Tracker,
+            Box::new(move |_| {
+                entered.send(()).unwrap();
+                let _ = finish.recv_timeout(Duration::from_secs(5));
+                claim::request_stop(&watch_paths, &watch_identity)?;
+                Ok(Produced::default())
+            }),
+        );
+        std::thread::scope(|scope| {
+            let watch = scope.spawn(move || runner.run());
+            let release = release;
+            busy.recv_timeout(Duration::from_secs(2)).unwrap();
+            let attempt = "launch-session:KEN-1:fixture";
+            let next_fleet = fleet.with_extension("next");
+            std::fs::write(&next_fleet, json!({
+                "lanes": [{"item": item, "status": "running", "launch_attempt": attempt}],
+                "intents": [{"id": attempt, "op": "launch-session", "target": item,
+                    "created_at": "2026-01-01T00:00:00Z", "outcome": "confirmed", "seat_view": view,
+                    "observation": {CLAUDE_CREDENTIAL_VIEWS: [recorded]}}],
+            }).to_string()).unwrap();
+            let mut holder = OwnedChild(
+                Command::new("flock")
+                    .arg("--no-fork")
+                    .arg(record::lock_path(&fleet))
+                    .args(["/bin/sh", "-c", "printf L; read -r line; exec sleep 0.30"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let mut locked = [0];
+            holder
+                .0
+                .stdout
+                .take()
+                .unwrap()
+                .read_exact(&mut locked)
+                .unwrap();
+            assert_eq!(locked, *b"L");
+            std::fs::rename(next_fleet, &fleet).unwrap();
+            let next_sign_in = source.with_extension("next");
+            std::fs::write(&next_sign_in, "current").unwrap();
+            let renewal = Instant::now();
+            std::fs::rename(next_sign_in, &source).unwrap();
+            writeln!(holder.0.stdin.take().unwrap()).unwrap();
+            stream.get_mut().write_all(b"401\n").unwrap();
+            loop {
+                request.clear();
+                stream.read_line(&mut request).unwrap();
+                let elapsed = renewal.elapsed();
+                assert!(
+                    elapsed < Duration::from_secs(1),
+                    "the running worker did not read the new sign-in within one second"
+                );
+                if request == "current\n" {
+                    assert!(holder.0.wait().unwrap().success());
+                    writeln!(
+                        std::io::stderr(),
+                        "protected worker used the new sign-in after {} ms",
+                        elapsed.as_millis()
+                    )
+                    .unwrap();
+                    stream.get_mut().write_all(b"200\n").unwrap();
+                    break;
+                }
+                assert_eq!(request, "previous\n");
+                stream.get_mut().write_all(b"401\n").unwrap();
+            }
+            assert!(worker.0.wait().unwrap().success());
+            release.send(()).unwrap();
+            assert!(watch.join().unwrap().is_ok());
+            assert!(claim::read(&paths).unwrap().is_none());
+        });
     }
 
     /// The key and `cause` of a refusal, failing on any other error.

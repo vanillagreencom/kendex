@@ -4047,6 +4047,10 @@ pub fn register(
     locking: agent_runtime::record::Locking,
     slot: Slot,
 ) {
+    #[cfg(target_os = "linux")]
+    {
+        runner.claude_poll = Some(locking);
+    }
     let ctx = Observation {
         path: path.to_path_buf(),
         settings: settings.clone(),
@@ -4057,6 +4061,110 @@ pub fn register(
         own_pane: registered_watch_pane(),
     };
     runner.register_with_reads(crate::schedule::Duty::NativeObservation, body(ctx));
+}
+
+#[cfg(target_os = "linux")]
+type FileStamp = (u64, u64, i64, i64);
+
+#[cfg(target_os = "linux")]
+fn file_stamp(path: &Path) -> std::io::Result<Option<FileStamp>> {
+    use std::os::unix::fs::MetadataExt;
+    match path.metadata() {
+        Ok(m) => Ok(Some((m.dev(), m.ino(), m.mtime(), m.mtime_nsec()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct CredentialPoll {
+    fleet: Option<FileStamp>,
+    sources: crate::effects::ClaudeCredentialSources,
+    published: Vec<Option<FileStamp>>,
+    seen: Vec<Option<FileStamp>>,
+}
+
+#[cfg(target_os = "linux")]
+impl CredentialPoll {
+    fn tick(
+        &mut self,
+        path: &Path,
+        locking: agent_runtime::record::Locking,
+        stopped: &impl Fn() -> bool,
+    ) -> Result<Vec<String>, String> {
+        use crate::effects::{claude_credential_sources, refresh_claude_views};
+        let stamp = file_stamp(path).map_err(|e| format!("stat fleet {}: {e}", path.display()))?;
+        if self.fleet != stamp {
+            let fleet = read_fleet_if_present(path).map_err(|e| e.to_string())?;
+            let sources = fleet
+                .as_ref()
+                .map(claude_credential_sources)
+                .unwrap_or_default();
+            if self.sources != sources {
+                self.sources = sources;
+                // A new launch may have copied the old file before its confirmation.
+                self.published.clear();
+            }
+            self.fleet = stamp;
+        }
+        self.seen.clear();
+        self.seen.extend(self.sources.iter().map(|(source, launches)| {
+            // Retirement can remove a copy before the fleet record moves on.
+            let active = launches.iter().any(|(_, copy)| {
+                !matches!(copy.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            });
+            if active { file_stamp(source).ok().flatten() } else { None }
+        }));
+        if self.seen == self.published {
+            return Ok(Vec::new());
+        }
+        let Some(fleet) = read_fleet_if_present(path).map_err(|e| e.to_string())? else {
+            return Ok(Vec::new());
+        };
+        let same_sources = self.sources == claude_credential_sources(&fleet);
+        if stopped() {
+            return Ok(Vec::new());
+        }
+        let notes = refresh_claude_views(path, locking, &fleet, &BTreeSet::new())
+            .map_err(|e| e.to_string())?;
+        // Never acknowledge a failed copy or a stamp read for a different launch set.
+        if notes.is_empty() && same_sources {
+            std::mem::swap(&mut self.seen, &mut self.published);
+        }
+        Ok(notes)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the scoped sender cancels the wait"
+)]
+pub(super) fn poll_claude_credentials(
+    path: &Path,
+    locking: agent_runtime::record::Locking,
+    lifetime: std::sync::mpsc::Receiver<()>,
+    stopped: impl Fn() -> bool,
+) {
+    let mut poll = CredentialPoll::default();
+    let mut previous = Vec::new();
+    while !stopped() {
+        let notes = poll
+            .tick(path, locking, &stopped)
+            .unwrap_or_else(|error| vec![format!("claude-credential-view-unread cause={error}")]);
+        if notes != previous {
+            for line in &notes {
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }
+            previous = notes;
+        }
+        if lifetime.recv_timeout(Duration::from_millis(250))
+            != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            break;
+        }
+    }
 }
 
 /// What the native observation duty runs with: the fleet state it reads,

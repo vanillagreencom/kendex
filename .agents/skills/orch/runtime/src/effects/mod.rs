@@ -79,6 +79,9 @@ pub(crate) use lane_operation::{
 };
 pub(crate) use launch::start_brief;
 
+#[cfg(target_os = "linux")]
+pub(crate) use grants::{ClaudeCredentialSources, claude_credential_sources};
+
 pub(crate) fn legacy_mailbox_root<'a>(
     checkout: &'a crate::state::LaunchCheckout,
     view: &Path,
