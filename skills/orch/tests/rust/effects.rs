@@ -25643,7 +25643,7 @@ fn a_confined_codex_worktree_reads_only_the_main_checkouts_regular_hook_registra
     world
         .runner
         .env
-        .push(("ORCH_OVERSEER_LANES".into(), "5".into()));
+        .push(("ORCH_OVERSEER_LANES".into(), "7".into()));
     let main = world.runner.state_dir();
     git(main, &["config", "maintenance.auto", "false"]);
     git(main, &["config", "gc.auto", "0"]);
@@ -25657,45 +25657,104 @@ fn a_confined_codex_worktree_reads_only_the_main_checkouts_regular_hook_registra
     std::fs::write(&neighbour, "private project configuration").unwrap();
     std::fs::write(&target, "linked registration").unwrap();
     let body = r#"{"hooks":{}}"#;
-    world.probe_env(
-        "PROBE_RUN",
-        &format!(
-            "if [ -f {registration} ] && [ \"$(cat {registration})\" = {body} ]; then echo registration=read; fi\n\
-             if [ ! -e {registration} ]; then echo registration=absent; fi\n\
-             if [ ! -e {neighbour} ] && [ ! -e {target} ]; then echo neighbours=hidden; fi",
-            registration = shell_quote(registration.to_str().unwrap()),
-            neighbour = shell_quote(neighbour.to_str().unwrap()),
-            target = shell_quote(target.to_str().unwrap()),
-            body = shell_quote(body),
-        ),
-    );
-    world.file_env(registration.to_str().unwrap());
-    let launch = |item: &str, expected: &str, skipped: Option<&Path>| {
-        let wt = world.linked_worktree(&item.to_ascii_lowercase());
-        let request = preapproved_codex_request(item, &wt, &world.dir.path().join(item));
+    let launch = |item: &str, wt: &Path, main: &Path, expected: &str, skipped: Option<&Path>| {
+        let registration = main.join(".codex/hooks.json");
+        let quoted = |name: &str| shell_quote(main.join(name).to_str().unwrap());
+        world.probe_env(
+            "PROBE_RUN",
+            &format!(
+                "if [ -f {registration} ] && [ \"$(cat {registration})\" = {body} ]; then echo registration=read; fi\n\
+                 if [ ! -e {registration} ]; then echo registration=absent; fi\n\
+                 if [ ! -e {neighbour} ] && [ ! -e {target} ]; then echo neighbours=hidden; fi\n\
+                 if [ ! -f {dot_git} ]; then echo pointer=hidden; fi",
+                registration = quoted(".codex/hooks.json"),
+                neighbour = quoted(".codex/config.toml"),
+                target = quoted("redirected/hooks.json"),
+                dot_git = quoted(".git"),
+                body = shell_quote(body),
+            ),
+        );
+        world.file_env(registration.to_str().unwrap());
+        let request = preapproved_codex_request(item, wt, &world.dir.path().join(item));
         let report = world.launch(&request);
         let observation = &report["intent"]["observation"];
         assert_eq!(observation["confinement"]["state"], "confined", "{report}");
         assert_eq!(observation["codex_project_hooks_skipped"], json!(skipped));
-        let probe = world.probe_in(&wt, item, 1);
-        for wanted in [expected, "file=hooks.json refused", "neighbours=hidden"] {
-            assert!(probe.lines().any(|line| line == wanted), "{probe}");
+        let probe = world.probe_in(wt, item, 1);
+        for wanted in [
+            expected,
+            "file=hooks.json refused",
+            "neighbours=hidden",
+            "pointer=hidden",
+        ] {
+            assert!(probe.lines().any(|line| line == wanted), "{item}: {probe}");
         }
+    };
+    let standard = |item: &str, expected, skipped: Option<&Path>| {
+        let wt = world.linked_worktree(&item.to_ascii_lowercase());
+        launch(item, &wt, main, expected, skipped);
     };
 
     std::fs::write(&registration, body).unwrap();
-    launch("KEN-67781", "registration=read", None);
+    standard("KEN-67781", "registration=read", None);
     assert_eq!(std::fs::read_to_string(&registration).unwrap(), body);
+
+    let root = world.dir.path();
+    for (item, layout, expected) in [
+        ("KEN-67786", "bare", "registration=absent"),
+        ("KEN-67787", "separate", "registration=read"),
+    ] {
+        let project = root.join(layout);
+        std::fs::create_dir(&project).unwrap();
+        let source = main.to_str().unwrap();
+        let git_cwd = if layout == "bare" {
+            git(&project, &["clone", "-q", "--bare", source, ".git"]);
+            project.join(".git")
+        } else {
+            git(
+                &project,
+                &["clone", "-q", "--separate-git-dir=git-data", source, "."],
+            );
+            assert!(project.join(".git").is_file());
+            project.clone()
+        };
+        git(&git_cwd, &["config", "maintenance.auto", "false"]);
+        git(&git_cwd, &["config", "gc.auto", "0"]);
+        git(
+            &git_cwd,
+            &[
+                "config",
+                "remote.origin.url",
+                &format!("https://github.com/{FIXTURE_REPO}.git"),
+            ],
+        );
+        let wt = root.join(item.to_ascii_lowercase());
+        git(
+            &git_cwd,
+            &["worktree", "add", "-qb", layout, wt.to_str().unwrap()],
+        );
+        link_private_file(main, &wt);
+        let folder = project.join(".codex");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("hooks.json"), body).unwrap();
+        std::fs::write(folder.join("config.toml"), "private project configuration").unwrap();
+        launch(item, &wt, &project, expected, None);
+        assert_eq!(
+            std::fs::read_to_string(folder.join("hooks.json")).unwrap(),
+            body
+        );
+    }
+
     std::fs::remove_file(&registration).unwrap();
-    launch("KEN-67782", "registration=absent", None);
+    standard("KEN-67782", "registration=absent", None);
     symlink(&target, &registration).unwrap();
-    launch("KEN-67783", "registration=absent", Some(&registration));
+    standard("KEN-67783", "registration=absent", Some(&registration));
     std::fs::remove_file(&registration).unwrap();
     std::fs::create_dir(&registration).unwrap();
-    launch("KEN-67784", "registration=absent", Some(&registration));
+    standard("KEN-67784", "registration=absent", Some(&registration));
     std::fs::remove_dir_all(&config).unwrap();
     symlink(&redirected, &config).unwrap();
-    launch("KEN-67785", "registration=absent", Some(&config));
+    standard("KEN-67785", "registration=absent", Some(&config));
 }
 
 #[cfg(target_os = "linux")]

@@ -3097,9 +3097,10 @@ pub(super) fn of(
     let mut codex_project_hooks_skipped = None;
     let git_commondir = if answer == Answer::Confined && checkout.common != checkout.git_dir {
         crate::marker::verify_linked_registration(checkout)?;
-        if harness == Harness::Codex && checkout.common.file_name().is_some_and(|n| n == ".git") {
-            codex_project_hooks_skipped =
-                grant_codex_project_hooks(main_checkout(checkout), &mut read_only)?;
+        if harness == Harness::Codex
+            && let Some(main) = codex_main_checkout(checkout)
+        {
+            codex_project_hooks_skipped = grant_codex_project_hooks(main, &mut read_only)?;
         }
         let commondir = checkout.common.join("commondir");
         if !same_common_file(&commondir)? {
@@ -3180,6 +3181,19 @@ fn main_checkout(checkout: &crate::marker::Checkout) -> &Path {
     } else {
         &checkout.root
     }
+}
+
+// Codex looks beside the common directory. That location alone does not
+// establish a checkout: Git can also link worktrees to a bare store.
+fn codex_main_checkout(checkout: &crate::marker::Checkout) -> Option<&Path> {
+    let main = checkout.common.parent()?;
+    let entry = main.join(".git").symlink_metadata().ok()?;
+    if !entry.is_dir() && !entry.is_file() {
+        return None;
+    }
+    let base = crate::marker::checkout(main).ok()?;
+    (base.root == main && base.git_dir == checkout.common && base.common == checkout.common)
+        .then_some(main)
 }
 
 // Codex's linked-worktree hook discovery uses the main checkout, while
