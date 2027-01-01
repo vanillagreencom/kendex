@@ -3,8 +3,8 @@
 # name: ux-copy-note
 # event: PostToolUse
 # matcher: Edit|MultiEdit|Write|Bash
-# description: Gives the session the installed ux-copy skill path on the first eligible project edit. Skips paths named like documentation or tests. Codex apply_patch uses rename destinations and skips deletions. Claude Code Bash calls check tracked changes across the checkout, including changes already present. A Pi copy reads its skills under the registration scope and root the pi-hooks carrier passes as KENDEX_HOOK_SCOPE and KENDEX_HOOK_ROOT. Not run on copilot: postToolUse has no measured additionalContext delivery to the model. Not run on gemini: the AfterTool edit payload and context delivery are unmeasured. Not run on opencode: it executes no hook commands. Not run on cursor: it executes no edit event. Not run on antigravity: its toolCall.args payload has no reader here.
-# summary: Reminds the assistant of the UX copy guide on the first project edit outside documentation and test paths. In Claude Code, a shell command can also trigger the reminder if the checkout already has a tracked edit.
+# description: Gives the session the installed ux-copy skill path on the first eligible project edit. Skips test paths. Skips documentation paths unless they are in a legal folder or their file name starts with terms or privacy. Codex apply_patch uses rename destinations and skips deletions. Claude Code Bash calls check tracked changes across the checkout, including changes already present. A Pi copy reads its skills under the registration scope and root the pi-hooks carrier passes as KENDEX_HOOK_SCOPE and KENDEX_HOOK_ROOT. Not run on copilot: postToolUse has no measured additionalContext delivery to the model. Not run on gemini: the AfterTool edit payload and context delivery are unmeasured. Not run on opencode: it executes no hook commands. Not run on cursor: it executes no edit event. Not run on antigravity: its toolCall.args payload has no reader here.
+# summary: Reminds the assistant of the UX copy guide on the first project edit, skipping tests and most documentation while including legal files such as terms and privacy policies. In Claude Code, a shell command can also trigger the reminder if the checkout already has a tracked edit.
 # safety: Advisory reader. Reads edit paths and, for Claude Code Bash, tracked Git status. Writes a session marker under the XDG cache directory and prunes markers older than 30 days. Reader or marker failures produce keyed context at exit 0.
 # timeout: 10
 # harnesses: [claude, codex, pi]
@@ -390,15 +390,13 @@ while IFS= read -r candidate; do
   root=$(project_root "${file%/*}") || continue
   [ -z "$MATCH" ] || continue
   path=${file#"$root"/}
-  # Plain text files can hold product strings. Skip conventional
-  # documentation paths and test paths without excluding source types.
-  case "/$path" in
-    */doc/* | */docs/* | */documentation/* | *.md | *.markdown | *.mdx | *.rst | *.adoc | *.asciidoc) continue ;;
+  # Check tests first. A legal file can hold product copy even under docs/.
+  case "${path##*/}"$'\n'"/$path" in
     */test/* | */tests/* | */__tests__/* | */spec/* | */specs/*) continue ;;
-  esac
-  case "${path##*/}" in
-    README | README.* | CHANGELOG | CHANGELOG.* | CONTRIBUTING | CONTRIBUTING.* | LICENSE | LICENSE.*) continue ;;
-    tests.rs | *_test.* | *_tests.* | *.test.* | *.spec.* | test_*) continue ;;
+    tests.rs$'\n'* | *_test.*$'\n'* | *_tests.*$'\n'* | *.test.*$'\n'* | *.spec.*$'\n'* | test_*) continue ;;
+    */legal/* | terms* | privacy*) ;;
+    */doc/* | */docs/* | */documentation/* | *.md | *.markdown | *.mdx | *.rst | *.adoc | *.asciidoc) continue ;;
+    README$'\n'* | README.*$'\n'* | CHANGELOG$'\n'* | CHANGELOG.*$'\n'* | CONTRIBUTING$'\n'* | CONTRIBUTING.*$'\n'* | LICENSE$'\n'* | LICENSE.*$'\n'*) continue ;;
   esac
   MATCH=$path
 done <<<"$TARGETS"

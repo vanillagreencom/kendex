@@ -91,6 +91,7 @@ session_rows() {
   done <<'EXCLUDED'
 Markdown|guide.md
 Documentation directory|docs/index.html
+Architecture documentation|docs/architecture/engine.md
 Test directory|tests/example.js
 Test file|src/example.test.js
 EXCLUDED
@@ -100,6 +101,7 @@ EXCLUDED
 js|src/labels.js
 cli|src/commands.rs
 shell|shell/report.sh
+legal-terms|docs/legal/terms.md
 SOURCE
   check 'same session' claude "$(edit MultiEdit "$REPO" "$REPO/shell/New Panel.qml" js)" ''
   check 'Claude subagent' claude "$(edit MultiEdit "$REPO" "$REPO/shell/New Panel.qml" js child)" 'ux-copy-note: path=shell/New Panel.qml'
