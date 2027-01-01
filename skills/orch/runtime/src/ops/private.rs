@@ -288,12 +288,7 @@ impl Files<'_> {
 /// Copy the newest saved file the item's push record names.
 fn copy(settings: &Settings, lane: &Lane, files: &Files) -> Result<Value> {
     let item = files.1;
-    if let Some(host) = files.0.filter(|host| {
-        lane.status == state::LaneStatus::Done
-            && hosted::listing(Path::new(""), host)
-                .and_then(|rows| hosted::lane_sandbox(&rows, lane))
-                .is_ok_and(|sandbox| sandbox.is_none())
-    }) {
+    if let Some(host) = files.0.filter(|_| lane.status == state::LaneStatus::Done) {
         let fleet = record::fleet_path(&settings.state_dir);
         let doc = super::loaded(&fleet)?.doc;
         let intents = agent_runtime::journal::intents_matching(&fleet, &doc, |intent| {

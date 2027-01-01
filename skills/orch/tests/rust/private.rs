@@ -1286,10 +1286,11 @@ fn a_landed_item_still_closes_when_the_mark_file_cannot_be_read() {
 
 #[test]
 fn private_copy_retries_the_bundle_from_a_confirmed_close() {
-    for (failure, archives, request) in [
-        ("short", "bundles", closes()[0].clone()),
-        ("hash", "both", closes()[1].clone()),
-        ("refused", "both", closes()[0].clone()),
+    for (failure, archives, request, stale_listing) in [
+        ("short", "bundles", closes()[0].clone(), false),
+        ("hash", "both", closes()[1].clone(), false),
+        ("refused", "both", closes()[0].clone(), false),
+        ("short", "bundles", closes()[0].clone(), true),
     ] {
         let world = World::closable("stopped");
         let head = world.head();
@@ -1321,7 +1322,14 @@ fn private_copy_retries_the_bundle_from_a_confirmed_close() {
         assert!(reply.contains("private copy --item"), "{failure}: {reply}");
 
         fs::remove_file(failed).unwrap();
+        if stale_listing {
+            fs::write(world.root.join("sandbox"), "stopped").unwrap();
+        }
+        let listings = world.host_calls("list").len();
         let repeated = result(&world.overseer(&["private", "copy", "--item", ITEM]));
+        if stale_listing {
+            assert_eq!(world.host_calls("list").len(), listings);
+        }
         assert_eq!(world.lane()["status"], "done", "{failure}: {repeated}");
         assert_eq!(world.lane()["private"], true, "{failure}: {repeated}");
         assert_eq!(sha256(&copy), hash, "{failure}: {repeated}");
