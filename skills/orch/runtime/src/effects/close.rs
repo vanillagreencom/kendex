@@ -3214,6 +3214,11 @@ impl Close<'_> {
         let root = self.lane.mail_root.as_deref().unwrap_or("");
         let evidence = hosted::park_worktree(self.scripts, self.host, self.item(), root)
             .map_err(|cause| self.park_refused("worktree-unread", &[("cause", &cause)]))?;
+        let marked = private::stands(self.lane);
+        // A later close cannot read the mark in the stopped sandbox.
+        if marked && !private::recorded(self.lane) {
+            private::record_mark(self.path, self.item(), self.locking)?;
+        }
         match (evidence, queue) {
             (ParkWorktree::Stash(stash), _) => {
                 Err(self.park_refused("unpushed", &[("stash", &stash)]))
@@ -3225,14 +3230,10 @@ impl Close<'_> {
                     branch,
                     remote,
                 } = read;
-                if !pushed && private::stands(self.lane) {
+                if !pushed && marked {
                     private::held(self.settings, self.item(), &head).map_err(|copy| {
                         self.park_refused("unpushed", &[("head", &head), ("copy", copy)])
                     })?;
-                    // A later close cannot read the mark in the stopped sandbox.
-                    if !private::recorded(self.lane) {
-                        private::record_mark(self.path, self.item(), self.locking)?;
-                    }
                 } else if !pushed {
                     return Err(self.park_refused(
                         "unpushed",

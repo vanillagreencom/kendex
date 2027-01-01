@@ -988,7 +988,7 @@ fn a_pause_of_a_private_item_needs_a_copy_of_exactly_its_head() {
     unpushed(&world.park(), Some("old"));
     world.copied();
     // Off the mark, the copy says nothing of a head origin lacks.
-    fs::write(world.mark(), "").unwrap();
+    result(&world.overseer(&["private", "clear", "--item", ITEM]));
     unpushed(&world.park(), None);
     world.plant_mark();
     let parked = result(&world.park());
@@ -1025,9 +1025,14 @@ fn a_pause_of_a_private_item_takes_a_head_the_base_or_origin_holds() {
         world.plant_mark();
         let parked = result(&world.park());
         assert_eq!(parked["word"], "parked", "{held}: {parked}");
-        // A head on origin parks as before: nothing asks for its mark.
-        let asked = world.host_log().contains("lane-private");
-        assert_eq!(asked, held == "base", "{held}");
+        assert_eq!(world.lane()["private"], true, "{held}: parked fleet record");
+        let at_stop: Value =
+            serde_json::from_slice(&fs::read(world.root.join("fleet-at-stop.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            at_stop["lanes"][0]["private"], true,
+            "{held}: fleet record at stop"
+        );
     }
 }
 
