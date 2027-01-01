@@ -5,8 +5,8 @@ summary: "Code-authoring standards: failure semantics, resource ownership, share
 license: MIT
 user-invocable: true
 dependencies:
-  required: [docs-writing, ui-copy]
-  hooks: [ui-copy-note]
+  required: [docs-writing, ux-copy]
+  hooks: [ux-copy-note]
 metadata:
   author: vanillagreen
   source: kendex
@@ -227,7 +227,7 @@ Before changing code, load only the references for the code being changed:
 - Bash or shell suites: [references/bash.md](references/bash.md).
 - TypeScript or JavaScript: [references/typescript.md](references/typescript.md).
 - A view, layout or styling in any stack: [references/ui.md](references/ui.md).
-- Visible product text in any file: [ui-copy](../ui-copy/SKILL.md).
+- Visible product text in any file: [ux-copy](../ux-copy/SKILL.md).
 
 ## Comments and Prose
 

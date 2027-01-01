@@ -1,6 +1,6 @@
 ---
-name: ui-copy
-description: "Load when writing or reviewing text a person sees in a product, including strings stored outside view files."
+name: ux-copy
+description: "Load when writing or reviewing any text a person sees in a product, including screens, command output, notifications, emails, and store pages."
 license: MIT
 user-invocable: true
 metadata:
@@ -18,7 +18,7 @@ Problems with a kendex-owned skill go through `kendex report`; check ownership i
 <!-- kendex:shared-instructions:end -->
 <!-- kendex:project-instructions:end -->
 
-# UI copy
+# UX copy
 
 Apply these rules to all new and changed text a person sees in a product, including refusals, notices, explainers, first-run text and terminal prompts. Include strings stored outside view files. Use `docs-writing` for documentation and `communication` for messages to the owner. A project's design system may set tone and terms within these rules.
 
