@@ -998,7 +998,14 @@ fn check_private_file_bytes(path: &Path, data: &[u8]) -> Result<()> {
 fn settings_unread(path: &Path, cause: &str) -> crate::error::Error {
     refused(
         "lane-settings-unread",
-        &[("path", &path.display().to_string()), ("cause", cause)],
+        &[
+            ("path", &path.display().to_string()),
+            ("cause", cause),
+            (
+                "fix",
+                "restore the private settings file or correct its link",
+            ),
+        ],
     )
 }
 
@@ -2504,6 +2511,9 @@ pub(super) fn of(
     let mut kept = Vec::new();
     let mut missing = Vec::new();
     if let Some(common) = resolved(&checkout.common) {
+        if answer == Answer::Confined && checkout.common == checkout.git_dir {
+            same_common_file(&common.join("commondir"))?;
+        }
         if !lane.read_only && !common.starts_with(&root) {
             writable.push(common.clone());
         }
@@ -3364,6 +3374,21 @@ enum TaskPlan {
     Refused(crate::error::Error),
 }
 
+const PROJECT_INPUT: &str = "grant-project-input";
+
+fn project_input(error: crate::error::Error, fix: &str) -> crate::error::Error {
+    let mut fields = error.fields();
+    fields.push(("reason".into(), error.key().into()));
+    if !fields.iter().any(|(name, _)| name == "fix") {
+        fields.push(("fix".into(), fix.into()));
+    }
+    agent_runtime::Error::Refused {
+        key: PROJECT_INPUT,
+        fields,
+    }
+    .into()
+}
+
 /// The folders no task may reach by naming one.
 struct TaskReserved<'a> {
     home: &'a Path,
@@ -3451,7 +3476,13 @@ pub fn task_launch(settings: &Settings, task: &TaskLaunch) -> Value {
                 "grants": { "unconfined": cause, "file": file },
             })
         }
-        Ok(TaskPlan::Refused(error)) => json!({
+        Ok(TaskPlan::Refused(error))
+        | Err(
+            error @ crate::error::Error::Runtime(agent_runtime::Error::Refused {
+                key: PROJECT_INPUT,
+                ..
+            }),
+        ) => json!({
             "refused": {
                 "key": error.key(),
                 "detail": crate::protocol::diagnostic_line(&error),
@@ -3527,9 +3558,8 @@ fn task_grants(
     }
 }
 
-/// The grants of a task on a computer that has the wrapper. Everything a
-/// named path or a seat refuses here is a cause the task runs unprotected
-/// by, since its caller named those paths before any wrapper stood.
+/// The grants of a task on a computer that has the wrapper. A project input
+/// that prevents preparing the grants refuses the launch.
 #[allow(
     clippy::disallowed_methods,
     reason = "the task's launch reads the paths it grants, prepares its home and reads the installed Copilot CLI's help, before its window"
@@ -3561,13 +3591,21 @@ fn task_plan(
     }
     writable.push(task.own.clone());
     for path in &task.readable {
-        reserved.hidden(path)?;
+        reserved
+            .hidden(path)
+            .map_err(|error| project_input(error, "remove the blocked input path"))?;
     }
 
     let ToolView {
         mut readable,
         selected,
-    } = tool_view(settings, harness, Some(&account), writable.clone())?;
+    } = tool_view(
+        settings,
+        harness,
+        Some(&account),
+        writable.clone(),
+        Some(reserved),
+    )?;
     let shared_cache = shared_runtime_cache(Some(reserved.home));
     home_reads(Some(reserved.home), shared_cache.as_deref(), &mut readable)?;
     // The user's Git identity and defaults, file by file: Git's own store of
@@ -3599,24 +3637,28 @@ fn task_plan(
     let mut views = SeatViews::default();
     let mut read_only = Vec::new();
     let (mut missing, mut kept) = (Vec::new(), Vec::new());
+    let git_error = |error| project_input(error, "restore the project's Git metadata");
     for folder in writable.clone() {
         let git = folder.join(".git");
-        let Some(meta) = launch_input(&git)?.filter(|_| !git.is_symlink()) else {
+        let Some(meta) = launch_input(&git)
+            .map_err(git_error)?
+            .filter(|_| !git.is_symlink())
+        else {
             continue;
         };
-        hold_git(&git, &mut read_only, &mut missing)?;
+        hold_git(&git, &mut read_only, &mut missing).map_err(git_error)?;
         if meta.is_dir() {
             kept.push(git.join("hooks"));
             read_only.push(git.join("hooks"));
             // Git reads its settings in the folder this file names. An absent
             // one is written to name its own folder, so it binds.
             let commondir = git.join("commondir");
-            if !commondir.is_symlink() && !same_common_file(&commondir)? {
+            if !commondir.is_symlink() && !same_common_file(&commondir).map_err(git_error)? {
                 missing.push((commondir.clone(), ".\n"));
             }
             read_only.push(commondir);
             for store in [git.join("worktrees"), git.join("modules")] {
-                if !store.is_symlink() && launch_input(&store)?.is_some() {
+                if !store.is_symlink() && launch_input(&store).map_err(git_error)?.is_some() {
                     read_only.push(store);
                 }
             }
@@ -3761,7 +3803,18 @@ fn task_plan(
         .chain(&writable)
         .filter(|path| path.is_dir() && !path.ends_with(".git"))
         .collect();
-    let (private_settings, mut hidden) = hide_private_settings(settings, &folders, &view_root)?;
+    let (mut private_settings, mut hidden) = hide_private_settings(settings, &folders, &view_root)
+        .map_err(|error| {
+            project_input(
+                error,
+                "restore the project's private settings or remove the invalid entry",
+            )
+        })?;
+    if let Some(file) = settings.user_settings_file() {
+        private_settings
+            .destinations
+            .extend(private_file_target(&file)?);
+    }
     // A login profile can export these to the terminal the task starts in.
     hidden.extend(
         [
@@ -3908,7 +3961,11 @@ fn same_common_file(path: &Path) -> Result<bool> {
     let invalid = |cause: &str| {
         refused(
             "grant-git-commondir",
-            &[("path", &path.display().to_string()), ("cause", cause)],
+            &[
+                ("path", &path.display().to_string()),
+                ("cause", cause),
+                ("fix", "restore the repository's common Git directory file"),
+            ],
         )
     };
     match path.symlink_metadata() {
@@ -4834,7 +4891,7 @@ pub(crate) fn copilot_program(
     let mut writes = checkout_writes(request);
     writes.push(crate::archive::resolve(&settings.roots.project));
     let account = request.account.as_deref().map(Path::new);
-    let view = tool_view(settings, Harness::Copilot, account, writes)?;
+    let view = tool_view(settings, Harness::Copilot, account, writes, None)?;
     Ok(view.selected.program)
 }
 
@@ -4863,6 +4920,7 @@ fn tool_view(
     harness: Harness,
     account: Option<&Path>,
     writes: Vec<PathBuf>,
+    task: Option<&TaskReserved<'_>>,
 ) -> Result<ToolView> {
     let home = settings
         .home
@@ -4904,6 +4962,13 @@ fn tool_view(
         .get(&harness)
         .cloned();
     let mut readable = readable_paths(settings.lane_readable.as_deref(), Some(home), &accounts)?;
+    if let Some(task) = task {
+        for entry in &readable {
+            task.hidden(entry).map_err(|error| {
+                project_input(error, "remove the blocked path from ORCH_LANE_READABLE")
+            })?;
+        }
+    }
     tool_reads(
         home,
         runtime.as_deref(),

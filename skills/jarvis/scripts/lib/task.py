@@ -44,8 +44,12 @@ TASK_ERRORS = (Refusal, OSError, ValueError, KeyError, subprocess.TimeoutExpired
 
 
 def report_failure(error, identifier=None):
-    print("jarvis-task: refused=" + (error.reason if isinstance(error, Refusal) else type(error).__name__)
-          + (" id=" + identifier if identifier else ""), file=sys.stderr)
+    reason = error.reason if isinstance(error, Refusal) else type(error).__name__
+    line = "jarvis-task: refused=" + reason + (" id=" + identifier if identifier else "")
+    if reason == "grant-project-input":
+        print(line + " " + " ".join(error.detail.splitlines()), file=sys.stderr)
+        return
+    print(line, file=sys.stderr)
     if isinstance(error, Refusal) and error.detail:
         print(error.detail, file=sys.stderr)
 
