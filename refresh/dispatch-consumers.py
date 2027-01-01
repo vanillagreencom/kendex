@@ -15,10 +15,11 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import cache
+from itertools import tee
 from typing import NamedTuple
 
 caller = ".github/workflows/kendex-refresh.yml"
-catalog_dirs = ("agents", "commands", "hooks", "pi-extensions", "skills")
+catalog_dirs = ("agents", "commands", "hooks", "output-styles", "pi-extensions", "skills")
 catalog_manifest = "kendex.toml"
 # crates/core/src/source_read.rs owns this skill walk in rendered_item:
 # NOT_RENDERED applies at the skill root and TOOL_STATE at every depth.
@@ -328,6 +329,9 @@ def changed_packages(previous, snapshot):
     new = catalog_files(snapshot)
     changed = set()
     for path in old.keys() | new.keys():
+        # Output styles are in the audit inventory only.
+        if path.startswith("output-styles/"):
+            continue
         before, after = old.get(path), new.get(path)
         if before != after:
             for entry in (before, after):
@@ -464,8 +468,7 @@ def scope_locks(base, ref):
         raise ApiError("scope-missing")
     return locks
 
-@cache
-def consumer_installs(name, default_branch):
+def read_installs(name, default_branch):
     base = "repos/" + name
     try:
         branch = urllib.parse.quote(default_branch, safe="")
@@ -474,17 +477,21 @@ def consumer_installs(name, default_branch):
             raise ApiError("head-unreadable")
         locks = scope_locks(base, ref)
     except unreadable + (AttributeError,) as error:
-        return [f"lock-{failure_code(error)}"]
-    installs = []
+        yield f"lock-{failure_code(error)}"
+        return
     for path, readable in locks.items():
         if not readable:
-            installs.append("lock-scope-unreadable")
+            yield "lock-scope-unreadable"
             continue
         try:
-            installs.extend(lock_entries(base, path, ref))
+            yield from lock_entries(base, path, ref)
         except unreadable + (AttributeError,) as error:
-            installs.append(f"lock-{failure_code(error)}")
-    return installs
+            yield f"lock-{failure_code(error)}"
+
+@cache
+def consumer_installs(name, default_branch):
+    # Dispatch can stop at an urgent match, while the audit later drains the rest.
+    return tee(read_installs(name, default_branch))
 
 def failure_code(error):
     return error.code if isinstance(error, ApiError) else "malformed-response"
@@ -614,7 +621,8 @@ def recovery_hold(repo, base):
 def target_need(repo, push):
     recovery = None
     later = []
-    for install in consumer_installs(repo["full_name"], repo["default_branch"]):
+    installs, _ = consumer_installs(repo["full_name"], repo["default_branch"])
+    for install in installs:
         if isinstance(install, str):
             if push.immediate:
                 return Need(True, install)
@@ -880,7 +888,8 @@ def report_old_packages(repos, ref, incomplete, summary=None):
         if repo["archived"]:
             continue
         name = repo["full_name"]
-        records = consumer_installs(name, repo["default_branch"])
+        _, audit_records = consumer_installs(name, repo["default_branch"])
+        records = list(audit_records)
         unread = any(isinstance(row, str) and row != "lock-scope-missing" for row in records)
         installed = [(row[0][:2], row[2]) for row in records if not isinstance(row, str)
                      and github_catalog(row[1]) == source.removeprefix("repos/").casefold()]
@@ -961,6 +970,8 @@ if __name__ == "__main__":
         ref = git("rev-parse", "--verify", "refs/remotes/origin/main").decode().strip()
         print(f"Catalog from local origin/main at {ref}")
         repos, failure = collect("orgs/vanillagreencom/repos?type=all&per_page=100")
+        if failure:
+            print(f"old-packages: inventory-unreadable cause={failure}")
         raise SystemExit(report_old_packages(repos, ref, bool(failure)))
     source = "repos/" + os.environ["GITHUB_REPOSITORY"]
     trigger = os.environ["GITHUB_SHA"]

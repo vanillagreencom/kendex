@@ -190,6 +190,8 @@ def run(before, after, *, main=None, pushed_at="2026-11-10T09:30:00Z", locks=Non
             return answer(first_page + page({"total_count": len(repos), "repositories": repos[3:]}))
         if endpoint == f"orgs/{owner}/repos?type=all&per_page=100":
             assert local
+            if inventory == "partial":
+                raise subprocess.TimeoutExpired(args, timeout, output=page(repos) + b'{"private-page":')
             outside = repo(outside_repo, 48, archived=False, disabled=False, private=True)
             unread = repo(unread_repo, 49, archived=False, disabled=False, private=True)
             return answer(page(repos) + page([outside, unread]))
@@ -353,6 +355,7 @@ def check_sender():
     d = revision(c, {skill + "tests/row.sh": "test", skill + "evals/demo.md": "eval", skill + "DEVELOPMENT.md": "notes",
                      skill + "build/CACHEDIR.TAG": "Signature: 8a477f597d28d172789f06886806bc55",
                      skill + "build/cached": "artifact", skill + "scripts/__pycache__/module.pyc": "cache",
+                     "output-styles/fixture.md": "catalog output style",
                      ".agents/skills/review-gate/SKILL.md": "render", ".kendex-lock.json": "record",
                      "docs/notes.md": "docs", "kendex.toml": '[marketplace]\nname = "metadata"\n'}, "10T09", "irrelevant")
     files = {skill + f"references/file-{index:03}.md": "content" for index in range(301)}
@@ -625,16 +628,21 @@ def check_sender():
     ok("must-fail mutants")
 
     retired_skill = "skills/old-fixture/SKILL.md"
-    retirement_base = revision(a, {retired_skill: "name: old-fixture", "hooks/old-fixture.sh": "same name"},
+    retired_style = "output-styles/old-fixture.md"
+    retirement_base = revision(a, {retired_skill: "name: old-fixture", "hooks/old-fixture.sh": "same name",
+                                   retired_style: "old style", "output-styles/current-fixture.md": "current style"},
                                "10T06", "published fixtures")
     unpublished = revision(retirement_base, {"skills/private-unpublished/SKILL.md": "name: private-unpublished"},
                            "10T07", "unpublished fixture")
-    retired = revision(retirement_base, {retired_skill: None, hook: None}, "10T09", "fix(KEN-1001): retire fixtures")
+    retired = revision(retirement_base, {retired_skill: None, hook: None, retired_style: None},
+                       "10T09", "fix(KEN-1001): retire fixtures")
     pin = dict(rev=retirement_base)
     old_skill = ("skill", "old-fixture", retirement_base, f"git@github.com:{repository.upper()}.git", "claude", pin)
     old_hook = hk(retirement_base, selector=pin)
     audit_locks = {
-        (private_repo, root_lock): lock(old_skill, old_hook, sk(retirement_base), ag("engineer", retirement_base),
+        (private_repo, root_lock): lock(old_skill, hk(retirement_base), sk(retirement_base), ag("engineer", retirement_base),
+                                       ("output-style", "old-fixture", retirement_base, repository),
+                                       ("output-style", "current-fixture", retirement_base, repository),
                                        ("skill", "private-forged", retirement_base, repository),
                                        ("skill", "private-unpublished", unpublished, repository, "claude",
                                         dict(rev=unpublished)), version=12),
@@ -647,24 +655,32 @@ def check_sender():
     audit_trees = {private_repo: [root_lock, nested_lock], public_repo: [root_lock, "nested/kendex.toml"], "kendex": []}
     summary = fixture / ".git" / "step-summary"
     audit_options = dict(locks=audit_locks, trees=audit_trees, summary=summary, **urgent_skill)
-    log, _, _ = check(retirement_base, retired, [public_repo], **audit_options)
+    log, _, _ = check(retirement_base, retired, both, **audit_options)
     public_report = summary.read_text()
     assert (f"<code>skill/old-fixture</code> · Public repositories <code>{public}"
             "</code> · Private repositories 1") in public_report
     assert "<code>hook/cloud-git-hooks</code> · Public repositories none · Private repositories 2" in public_report
+    assert "<code>output-style/old-fixture</code> · Public repositories none · Private repositories 1" in public_report
     assert "no install record · 1" in public_report and "no official packages · 1" in public_report
     assert "unread or unverified install records · 2" in public_report and "App installation inventory complete" in public_report
     assert "Repositories outside it are excluded" in public_report
     assert not any(value in public_report for value in (
-        "private-", "nested/", "sourceCommit", "foreign-only", "agent/engineer", "skill/review-gate", outside_repo,
+        "private-", "nested/", "sourceCommit", "foreign-only", "agent/engineer", "skill/review-gate",
+        "output-style/current-fixture", outside_repo,
     )), public_report
     assert log.count(f"repos/{public}/contents/{root_lock}?ref={consumer_sha}") == 1
+    private_base = f"repos/{owner}/{private_repo}"
+    urgent_then_audit = [f"{private_base}/{tail}" for tail in (
+        f"contents/{root_lock}?ref={consumer_sha}", "dispatches", "actions/runs/20/attempts/1/jobs?per_page=100",
+        f"contents/{nested_lock}?ref={consumer_sha}",
+    )]
+    assert [endpoint for endpoint in log if endpoint in urgent_then_audit] == urgent_then_audit
     assert not any(f"/{outside_repo}/" in endpoint for endpoint in log)
     print(public_report.strip())
     ok("workflow summary groups proved names, hides private data, and shares dispatch reads")
 
     summary.unlink()
-    check(retirement_base, retired, [], inventory="partial", status=1, **audit_options)
+    check(retirement_base, retired, [private_repo], inventory="partial", status=1, **audit_options)
     assert "App installation inventory incomplete" in summary.read_text()
     summary.unlink()
     result, posts, log, lookups, lines = run(retirement_base, retired, local=True, **audit_options)
@@ -674,7 +690,8 @@ def check_sender():
         f"{owner}/{outside_repo}", f"{owner}/{unread_repo}",
     }
     assert by_repo[f"{owner}/{private_repo}"].split(", ") == [
-        "hook/cloud-git-hooks", "skill/old-fixture", "skill/private-forged", "skill/private-unpublished",
+        "hook/cloud-git-hooks", "output-style/old-fixture", "skill/old-fixture", "skill/private-forged",
+        "skill/private-unpublished",
     ]
     assert by_repo[public].split(", ") == ["skill/old-fixture", "unread install record"]
     assert by_repo[f"{owner}/{outside_repo}"] == by_repo[f"{owner}/absent"] == "hook/cloud-git-hooks"
@@ -682,6 +699,13 @@ def check_sender():
     assert by_repo[f"{owner}/{unread_repo}"] == "unread install record"
     assert log[0] == f"orgs/{owner}/repos?type=all&per_page=100"
     ok("local audit names every visible active repository and reports old, missing, and unread installs")
+
+    result, posts, _, lookups, lines = run(retirement_base, retired, local=True, inventory="partial", **audit_options)
+    assert result == 1 and not posts and not lookups and not summary.exists()
+    assert "old-packages: inventory-unreadable cause=timeout" in lines
+    assert not any("private-page" in line for line in lines)
+    assert any(line.startswith(f"{public}: ") for line in lines)
+    ok("partial local inventory keeps read rows and reports a sanitized timeout")
 
     result, posts, log, lookups, lines = run(retirement_base, retired, local=True, actions=True, **audit_options)
     assert result == 2 and not any((posts, log, lookups, lines)) and not summary.exists()
