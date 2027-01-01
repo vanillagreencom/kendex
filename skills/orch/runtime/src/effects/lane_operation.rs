@@ -1619,15 +1619,14 @@ impl<'a> LaneOperation<'a> {
         // A landed close-out for this attempt takes ordinary removal.
         // Other closes check this checkout's tip under provider ownership.
         let preserve = if ops::private::recorded(lane) {
-            if !self
-                .host_capabilities(lane)
-                .is_ok_and(|caps| caps.preserve_file)
-            {
-                return Ok(HostCloseDispatch::PreserveBlocked(
-                    "hosted-close-unsupported requires=preserve-file=verb".to_owned(),
-                ));
+            match self.host_capabilities(lane) {
+                Ok(caps) if caps.preserve_file => Some("--preserve-file"),
+                _ => {
+                    return Ok(HostCloseDispatch::PreserveBlocked(
+                        "hosted-close-unsupported".into(),
+                    ));
+                }
             }
-            Some("--preserve-file")
         } else if !landed
             && !lane.read_only
             && matches!(
@@ -1869,7 +1868,7 @@ impl<'a> LaneOperation<'a> {
         close: impl FnOnce(Operation<'a>, Value) -> EffectOutcome,
     ) -> EffectOutcome {
         if let Some(prior) = &self.prior {
-            for key in ["archive", "mail"] {
+            for key in ["archive", "mail", "preserve_file"] {
                 if let Some(value) = prior
                     .get(key)
                     .filter(|value| key == "archive" || value.is_object())

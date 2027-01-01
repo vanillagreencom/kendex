@@ -1339,6 +1339,74 @@ fn private_copy_retries_the_bundle_from_a_confirmed_close() {
 }
 
 #[test]
+fn a_window_close_retry_keeps_the_bundle_available_for_private_copy() {
+    let world = World::closable("stopped");
+    let server = Server::start(&world.root, "fleet");
+    let pane = server.open_idle(ITEM, &world.main);
+    let mut lane = world.lane();
+    lane["private"] = json!(true);
+    lane["viewer"] = json!(true);
+    lane["launch"] = json!({"pane": pane, "server": server.pid, "server_start": server.start});
+    world.write_lane(lane);
+    let head = world.head();
+    fs::write(world.root.join("file-close"), "bundles").unwrap();
+    let failed = world.root.join("copy-failure");
+    let tools = [
+        support::fixtures().join("tmux-fail"),
+        world.root.join("bin"),
+    ];
+    let request = closes()[1].to_string();
+    let close = |failure: &str| {
+        world
+            .command(
+                &world.main,
+                &world.state,
+                &["op", "--fleet", "--request-json", &request],
+            )
+            .env("PATH", tool_path(&[&tools[0], &tools[1]]))
+            .env("TMUX", format!("{},0,0", server.socket.display()))
+            .env("AGENT_RUNTIME_TMUX_SESSION", &server.session)
+            .env("TMUX_REAL", support::which_tmux())
+            .env("TMUX_FAIL_VERB", failure)
+            .output()
+            .unwrap()
+    };
+    let held = support::effect_report(&close("kill-window"));
+    assert_eq!(held["intent"]["outcome"], "unconfirmed", "{held}");
+    assert!(server.panes().contains(&pane), "{held}");
+    assert!(!world.wt.exists(), "{held}");
+    assert!(world.host_calls("archive-read").is_empty(), "{held}");
+    let receipt = &held["intent"]["observation"]["preserve_file"];
+    assert_eq!(receipt["head"], head, "{held}");
+    assert_eq!(
+        bundle_close_at(&world.fleet_path(), &head)["observation"]["preserve_file"],
+        *receipt
+    );
+
+    fs::write(&failed, "refused").unwrap();
+    let done = support::effect_report(&close(""));
+    assert_eq!(done["intent"]["outcome"], "confirmed", "{done}");
+    let observation = &done["intent"]["observation"];
+    assert_eq!(observation["preserve_file"], *receipt);
+    assert_eq!(
+        observation["preserve_copy"]["retry"],
+        format!("orch-runtime private copy --item {ITEM}")
+    );
+    assert_eq!(
+        bundle_close_at(&world.fleet_path(), &head)["observation"]["preserve_file"],
+        *receipt
+    );
+    assert!(!server.panes().contains(&pane), "{done}");
+    assert_eq!(world.host_calls("close").len(), 1);
+
+    fs::remove_file(failed).unwrap();
+    result(&world.overseer(&["private", "copy", "--item", ITEM]));
+    let copy =
+        support::item_record(&world.state, ITEM).with_file_name(format!("private-{head}.bundle"));
+    assert_eq!(sha256(&copy), sha256(&world.root.join("archive.bundle")));
+}
+
+#[test]
 fn a_parked_marked_item_closes_without_copying_a_head_the_remote_holds() {
     let world = World::closable("stopped");
     git(&world.wt, &["reset", "-q", "--hard", "origin/main"]);

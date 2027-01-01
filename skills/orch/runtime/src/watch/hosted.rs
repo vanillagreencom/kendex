@@ -1434,20 +1434,19 @@ pub(crate) fn close(
     )?;
     if preserve == Some("--preserve-file")
         && let HostClosed::Closed { line } = &mut answer
+        && !line.starts_with("closed=absent ")
     {
-        let files = close_files(item, &text)?;
+        let files = close_files(&text)?;
         line.clone_from(&files.line);
         return Ok((answer, Some(files)));
     }
     Ok((answer, None))
 }
 
-fn close_files(item: &str, text: &str) -> Result<CloseFiles, Asked> {
-    let absent = format!("closed=absent item={item}");
-    let mut heads = text.lines().filter_map(|line| match line {
-        _ if line == absent => Some("absent"),
-        _ => line.strip_prefix("preserved="),
-    });
+fn close_files(text: &str) -> Result<CloseFiles, Asked> {
+    let mut heads = text
+        .lines()
+        .filter_map(|row| row.strip_prefix("preserved="));
     let head = heads
         .next()
         .filter(|_| heads.next().is_none())
@@ -1472,7 +1471,7 @@ fn close_files(item: &str, text: &str) -> Result<CloseFiles, Asked> {
     }
     let archive = text.lines().find(|line| match line.strip_prefix("kept=") {
         Some(path) => !bundles.iter().any(|bundle| bundle.path == path),
-        None => *line == absent,
+        None => false,
     });
     Ok(CloseFiles {
         line: archive.unwrap_or("kept=none").to_owned(),
@@ -5276,7 +5275,7 @@ mod tests {
             (archive.to_owned(), archive, 0),
         ] {
             let text = format!("preserved={head}\n{kept}");
-            let files = close_files("KEN-H", &text).unwrap();
+            let files = close_files(&text).unwrap();
             assert_eq!(files.line, line);
             assert_eq!(files.head, head);
             assert_eq!(files.bundles.len(), count);
@@ -5286,10 +5285,7 @@ mod tests {
             }
         }
         let malformed = format!("preserved={head}\nkept-sha256=short path=/items/one.bundle");
-        assert!(matches!(
-            close_files("KEN-H", &malformed),
-            Err(Asked::Unknown(_))
-        ));
+        assert!(matches!(close_files(&malformed), Err(Asked::Unknown(_))));
     }
 
     #[test]

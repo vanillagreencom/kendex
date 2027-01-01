@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use agent_runtime::intent::{EffectOp, Intent};
+use agent_runtime::intent::Intent;
 use agent_runtime::record::{self, Locking};
 use serde_json::{Value, json};
 
@@ -143,16 +143,11 @@ pub(crate) fn held(
 /// that removed the item's files has made the test, and took the copy along.
 pub(crate) fn closable(settings: &Settings, lane: &Lane, intents: &[Intent]) -> Result<()> {
     if let Some(host) = lane.mail_host() {
-        if recorded(lane)
-            && !hosted::capabilities(Path::new(""), host).is_ok_and(|caps| caps.preserve_file)
-        {
-            return Err(refuse(
-                &lane.item,
-                "hosted-close-unsupported",
-                "preserve-file=verb",
-            ));
-        }
-        return Ok(());
+        let supported = !recorded(lane)
+            || hosted::capabilities(Path::new(""), host).is_ok_and(|caps| caps.preserve_file);
+        return supported
+            .then_some(())
+            .ok_or_else(|| refuse(&lane.item, "hosted-close-unsupported", "preserve-file=verb"));
     }
     let root = Path::new(lane.mail_root.as_deref().unwrap_or(""));
     // A close keeps a checkout it cannot read.
@@ -303,7 +298,7 @@ fn copy(settings: &Settings, lane: &Lane, files: &Files) -> Result<Value> {
         let doc = super::loaded(&fleet)?.doc;
         let intents = agent_runtime::journal::intents_matching(&fleet, &doc, |intent| {
             intent.target == item
-                && intent.op == EffectOp::CloseResources
+                && intent.op == agent_runtime::intent::EffectOp::CloseResources
                 && intent.outcome == agent_runtime::protocol::Outcome::Confirmed
         })?;
         if let Some((_, receipt)) = intents
