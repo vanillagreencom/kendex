@@ -3,8 +3,11 @@
 //! the overseer keeps. Each push row runs the real `worktree push` against a
 //! bare origin whose hook records every push it takes.
 
-// Inputs: skills/worktree/scripts/,
-// .agents/skills/worktree/scripts/
+// Inputs: skills/worktree/scripts/worktree, skills/worktree/scripts/worktree-session-guard,
+// skills/worktree/scripts/lib/!(output-prune.sh),
+// .agents/skills/worktree/scripts/worktree, .agents/skills/worktree/scripts/worktree-session-guard,
+// .agents/skills/worktree/scripts/lib/!(output-prune.sh)
+// Worktree sources the prune library at startup, but no row runs cleanup --targets-only.
 #![allow(
     clippy::disallowed_methods,
     reason = "the process rows build fixture repositories and run the binary and its programs"
