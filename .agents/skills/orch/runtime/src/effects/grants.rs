@@ -5380,7 +5380,7 @@ with HTTPServer(('127.0.0.1', 0), Service) as server:
                 (
                     "curl",
                     format!(
-                        "#!/bin/sh\ncase \" $* \" in *\" {endpoint}/token \"*|*\" {endpoint}/usage \"*) exec /usr/bin/curl \"$@\";; *) exit 73;; esac\n"
+                        "#!/bin/sh\ncase \" $* \" in *\" {endpoint}/token \"*|*\" {endpoint}/usage \"*) exec /usr/bin/curl --disable \"$@\";; *) exit 73;; esac\n"
                     ),
                 ),
             ] {
