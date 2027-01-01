@@ -709,7 +709,7 @@ impl SavedFile {
             return Ok(None);
         }
         run(&["bundle", "create", "--quiet", &file, "HEAD", &base])?;
-        if !bundled(worktree, &path, head).map_err(failed)? {
+        if !bundled(worktree, &path, &format!("{head} HEAD")).map_err(failed)? {
             return Err(failed("head-moved".into()));
         }
         let sha256 = sha256(&fs::read(&path).map_err(|e| failed(e.to_string()))?);
@@ -731,10 +731,10 @@ pub(super) fn based(project: &Path, head: &str) -> bool {
 }
 
 /// Whether the bundle at `path` holds `head`, once Git verifies it in `repo`.
-pub(super) fn bundled(repo: &Path, path: &Path, head: &str) -> std::result::Result<bool, String> {
+pub(super) fn bundled(repo: &Path, path: &Path, tip: &str) -> std::result::Result<bool, String> {
     let path = path.display().to_string();
     let refs = git(repo, "bundle-verify", &["bundle", "verify", &path])?;
-    Ok(refs.lines().any(|line| line == format!("{head} HEAD")))
+    Ok(refs.lines().any(|line| line == tip))
 }
 
 pub(super) fn sha256(bytes: &[u8]) -> String {

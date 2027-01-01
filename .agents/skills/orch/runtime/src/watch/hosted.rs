@@ -185,6 +185,7 @@ pub struct Capabilities {
     pub status_activity: bool,
     /// The provider can preserve the item branch in a full close.
     pub preserve_branch: bool,
+    pub preserve_file: bool,
     /// The provider binds a harness start and guarded close to a sandbox generation.
     pub admission: bool,
 }
@@ -346,6 +347,7 @@ impl Capabilities {
             worktree_status: of("worktree-status") == "verb",
             status_activity: of("status-activity") == "verb",
             preserve_branch: of("preserve-branch") == "verb",
+            preserve_file: of("preserve-file") == "verb",
             admission: of("admission") == "verb",
         })
     }
@@ -1376,6 +1378,19 @@ pub enum HostClosed {
     Refused { path: String, cause: String },
 }
 
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct CloseFiles {
+    pub line: String,
+    pub head: String,
+    pub bundles: Vec<ArchiveBundle>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct ArchiveBundle {
+    pub path: String,
+    pub sha256: String,
+}
+
 fn close_refusal_cause(stderr: &str) -> String {
     const MAX_BYTES: usize = 2048;
     const ELISION: &str = " … ";
@@ -1402,19 +1417,76 @@ pub(crate) fn close(
     host: &str,
     item: &str,
     merged: bool,
-    preserve_branch: bool,
+    preserve: Option<&str>,
     proof: Option<&SandboxProof>,
-) -> Result<HostClosed, Asked> {
-    let args = close_args(item, merged, preserve_branch, proof);
+) -> Result<(HostClosed, Option<CloseFiles>), Asked> {
+    let mut args = close_args(item, merged, preserve == Some("--preserve-branch"), proof);
+    args.extend(preserve.filter(|flag| *flag == "--preserve-file"));
     let out = call(scripts, host, "close", &args, CLOSE_BOUND, "host-close")?;
-    close_answer(
+    let text = host::stdout_text(&out);
+    let mut answer = close_answer(
         item,
-        preserve_branch,
+        preserve.is_some(),
         proof.is_some(),
         exit_code(&out),
-        &host::stdout_text(&out),
+        &text,
         &host::stderr_text(&out),
-    )
+    )?;
+    if preserve == Some("--preserve-file")
+        && let HostClosed::Closed { line } = &mut answer
+    {
+        let files = close_files(item, &text)?;
+        line.clone_from(&files.line);
+        return Ok((answer, Some(files)));
+    }
+    Ok((answer, None))
+}
+
+fn close_files(item: &str, text: &str) -> Result<CloseFiles, Asked> {
+    let absent = format!("closed=absent item={item}");
+    let mut heads = text.lines().filter_map(|line| match line {
+        _ if line == absent => Some("absent"),
+        _ => line.strip_prefix("preserved="),
+    });
+    let head = heads
+        .next()
+        .filter(|_| heads.next().is_none())
+        .ok_or_else(|| Asked::Unknown("host-close-preservation-unanswered".to_owned()))?;
+    let mut bundles = Vec::new();
+    for row in text
+        .lines()
+        .filter_map(|line| line.strip_prefix("kept-sha256="))
+    {
+        let (sha256, path) = row
+            .split_once(" path=")
+            .filter(|(hash, path)| {
+                hash.len() == 64
+                    && hash.bytes().all(|b| b"0123456789abcdef".contains(&b))
+                    && Path::new(path).is_absolute()
+            })
+            .ok_or_else(|| Asked::Unknown("host-close-archive-unanswered".to_owned()))?;
+        bundles.push(ArchiveBundle {
+            path: path.to_owned(),
+            sha256: sha256.to_owned(),
+        });
+    }
+    let archive = text.lines().find(|line| match line.strip_prefix("kept=") {
+        Some(path) => !bundles.iter().any(|bundle| bundle.path == path),
+        None => *line == absent,
+    });
+    Ok(CloseFiles {
+        line: archive.unwrap_or("kept=none").to_owned(),
+        head: head.to_owned(),
+        bundles,
+    })
+}
+
+pub(crate) fn archive_read(host: &str, path: &str) -> Result<Vec<u8>, String> {
+    let out = lane_host(Path::new(""), host, &["archive-read", path])?;
+    if !out.status.success() {
+        return Err(cause_of("archive-read", &out));
+    }
+    Ok(out.stdout)
 }
 
 fn close_args<'a>(
@@ -5178,6 +5250,39 @@ mod tests {
     }
 
     #[test]
+    fn a_file_close_distinguishes_the_records_archive_from_bundles() {
+        let head = "a".repeat(40);
+        let sha256 = "b".repeat(64);
+        let sum = format!("kept-sha256={sha256} path=/items/one.bundle");
+        let archive = "kept=/items/records.tar";
+        for (kept, line, count) in [
+            (
+                format!("kept=/items/one.bundle\n{archive}\n{sum}"),
+                archive,
+                1,
+            ),
+            (format!("kept=/items/one.bundle\n{sum}"), "kept=none", 1),
+            (sum, "kept=none", 1),
+            (archive.to_owned(), archive, 0),
+        ] {
+            let text = format!("preserved={head}\n{kept}");
+            let files = close_files("KEN-H", &text).unwrap();
+            assert_eq!(files.line, line);
+            assert_eq!(files.head, head);
+            assert_eq!(files.bundles.len(), count);
+            if let Some(saved) = files.bundles.first() {
+                assert_eq!(saved.path, "/items/one.bundle");
+                assert_eq!(saved.sha256, sha256);
+            }
+        }
+        let malformed = format!("preserved={head}\nkept-sha256=short path=/items/one.bundle");
+        assert!(matches!(
+            close_files("KEN-H", &malformed),
+            Err(Asked::Unknown(_))
+        ));
+    }
+
+    #[test]
     fn a_provider_row_window_preserves_absolute_floor_and_cursor() {
         let tail = concat!(
             "{\"event\":\"UserPromptSubmit\",\"digest\":123}\n",
@@ -5396,12 +5501,18 @@ mod tests {
                 worktree_status: false,
                 status_activity: false,
                 preserve_branch: false,
+                preserve_file: false,
                 admission: false,
             })
         );
         assert_eq!(
             Capabilities::parse(&format!("{SSH}\tvalidate=verb")).map(|c| c.validate),
             Ok(UnitKind::Verb)
+        );
+        assert!(
+            Capabilities::parse(&format!("{SSH}\tpreserve-file=verb"))
+                .unwrap()
+                .preserve_file
         );
         let refused = |line: String| Capabilities::parse(&line).unwrap_err();
         for (line, key) in [

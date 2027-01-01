@@ -56,7 +56,7 @@ Each key, its values, and what the runtime does with it:
 - `peer-mail`: optional, `verb` only. It selects `peer-append` for a hosted peer send or ask. A valid line with `files=verb` and no `peer-mail` selects legacy `append`.
 - `validate`: optional, `verb` only. `verb`: the provider serves `validate`. `validate entry --host` refuses `host-validate-undeclared` for a host whose line names no `validate`.
 - `preserve-branch`: optional, `verb` only. Its `close` accepts `--preserve-branch` for writing lanes whose harness ended.
-- `preserve-file`: optional, `verb` only. Its `close` accepts `--preserve-file`. The runtime does not send that option yet.
+- `preserve-file`: optional, `verb` only. Its `close` accepts `--preserve-file` and it serves `archive-read`.
 - `admission`: optional, `verb` only. Its `create` accepts `--admission`, its `admit` binds a harness start to that handoff, and its `ownership` and `close --if-unstarted` use the same sandbox generation. The provider also declares `preserve-branch=verb`. Upgrade each Kendex consumer before its provider advertises `admission=verb`. Older consumers refuse capability keys they do not recognize.
 - `session-rows`: optional, `verb` only. It selects `cat --session-rows` when the runtime reads a lane's session rows.
 - `worktree-status`: optional, `verb` only. It selects `status --worktree` when the runtime needs to prove the root of a running lane.
@@ -166,11 +166,11 @@ Each verb, its arguments, and its answer:
   - Exit `4` with `stop-worktree-removed item=ID` on stderr is an item whose own close-out removed its worktree.
   - Exit `75` with `stop-unowned item=ID` is an item whose sandbox the host does not hold for the lane.
   - Never type a shell command into the lane's session.
-- `close --item ID [--merged] [--preserve-branch] [--if-unstarted PROOF]`.
+- `close --item ID [--merged] [--preserve-branch|--preserve-file] [--if-unstarted PROOF]`.
   - Ends the item's sandbox and removes its worktree.
   - Ends the item worktree's validation runs before removing the worktree.
   - Exit `0` is the provider's word that the sandbox ends, even where its teardown has yet to show in `list`. The close asks no `list` after it.
-  - Exit `0` with `kept=PATH` on stdout names the archive of the lane's records the provider kept; no `kept=` line reads as `kept=none`.
+  - Exit `0` with `kept=PATH` on stdout names the archive of the lane's records. The file-preservation reply also names bundles as described below. With no records archive the runtime reads `kept=none`.
   - An item the host holds no sandbox for answers exit `0` with `closed=absent item=ID`.
   - Exit `3` with `close-refused path=PATH` on stderr or stdout refuses and keeps the checkout at `PATH`.
   - On exit `3`, the close record and reply carry `host_close: refused`, the `path` from the first `close-refused path=` line (stderr before stdout, `unknown` without one), and the bounded stderr `cause` described above. The close stays unconfirmed.
@@ -178,8 +178,14 @@ Each verb, its arguments, and its answer:
   - A provider that offers `--preserve-branch` runs `.agents/skills/worktree/scripts/worktree preserve-branch --checkout /path --item ID` from the repository that owns the checkout. It holds the same ownership lock through the proof and teardown. The command checks ancestry on the origin default branch first. A same-repository pull request for the checkout's branch that merged into the default branch with the exact tip as its head also proves the merge. `worktree preserve-branch --help` defines the merge-check exits and when the command must publish the tip to origin. A provider that needs the removal disposition can pass `--report-disposition` and read `worktree-preserve-disposition: merged|pushed|absent` on stderr.
   - SSH uses legacy preservation only when the new verb's help probe exits `1` with empty stdout and exactly one `worktree-command-unknown: preserve-branch` line on stderr. The legacy route requires one matching origin destination that resolves independently of the checkout and equivalent Git transport settings before it can send. An unproved origin gives `worktree-preserve-host-upgrade` and keeps the checkout. After a legacy push, SSH also reads back the exact tip from the owning checkout's trusted origin before teardown.
   - On a preservation request, exit `0` confirms closure only with one of these stdout lines: `preserved=SHA` with a 40- or 64-digit hexadecimal object ID, `preserved=absent` if the worktree was already absent, or `closed=absent item=ID` if the provider held no sandbox for the item. An exit `0` without that receipt leaves the close unconfirmed.
+  - With `--preserve-file` the provider holds the item's teardown lock from the head read through sandbox deletion. It refuses while a harness runs, while a checkout holds uncommitted changes, or when it cannot read a branch, checkout or remote. It writes and verifies bundles on the overseer's control machine before deleting the sandbox. Each bundle contains commits that no remote holds. The provider keeps the sandbox if writing, downloading or verifying a bundle fails.
+  - A file-preservation success names the item branch's head as `preserved=SHA`. Each `kept-sha256=HEX path=PATH` line identifies a bundle by path and 64-digit lowercase hexadecimal SHA-256. The first `kept=` line that names a path outside the bundle list names the records archive. With `preserved=SHA` and no bundles, a remote holds every commit. With `preserved=absent` the item has no worktree.
+  - A failed bundle archive can give exit `1` with `archive-bundle-failed` on stderr. An unread head can give the exit-`75` refusal `close-preserve-failed` with `cause=head-unread`. Both keep the sandbox.
   - A preservation refusal keeps the worktree and disk. The SSH provider answers exit `3`. If mailbox settlement fails after Git removes the worktree, the SSH provider keeps its item marker, reports the held mailbox, and retries settlement on the next close before reporting success.
   - `--if-unstarted` requires the instance and generation from `ownership` and no admitted start. Under the same teardown lock the provider checks the proof, runs any requested preservation check, and releases the sandbox. On a changed proof it exits `75` with `close-proof-changed item=ID expected=P found=P2|none started=yes|no|unknown fix=lane-host-daytona ownership --item ID`. On a Fleet preservation refusal it exits `75` with `close-preserve-failed item=ID cause=C fix=REPAIR`. Either refusal keeps the sandbox.
+- `archive-read BUNDLE`.
+  - Takes the bundle path from the file-preservation reply. Exit `0` writes the bundle's bytes alone to stdout. Exit `1` reports the failure on stderr and may leave partial bytes on stdout. The caller checks the exit status and SHA-256 before it accepts a copy.
+  - Fleet retains bundles for five days by default and removes them only after a snapshot holds them.
 - `stop-sandbox --item ID` or `stop-sandbox --check --item ID`.
   - Stops the sandbox's compute and keeps its disk whole: worktree, harness session store, mailbox and `tmp`.
   - Print exactly `sandbox-stopped item=ID`, including when the sandbox is already down.
@@ -275,6 +281,7 @@ A provider that judges a Pi lane's session rows on the host runs `agent-runtime 
   - Report a selected verb's failure on its own route, including exit `2`. Never retry it through the other verb.
 - The close (`close-lane` and `close-owned-resources` requests), whose procedure is [lane-reach.md § Lane close](../references/lane-reach.md#lane-close):
   - It asks `stop`, `cat`, `list` and `close`. A park asks `stop-sandbox --check`, then `stop-sandbox`.
+  - After `close --preserve-file` it uses `archive-read` to find and copy the bundle that holds the item branch at the preserved head.
   - A full close can ask `start` when a mailbox read fails and a `park=verb` provider lists its sandbox as stopped. If teardown does not complete, the close tries to restore stopped compute with `stop-sandbox`.
   - The reply when restoration fails and the `ownership` reads for failed launches and hosted `done` records are covered in [Lane reach § The answer](../references/lane-reach.md#the-answer).
   - A Copilot lane on a `pane=verb` host is first sent `C-c` and `/exit` through `send`.

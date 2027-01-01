@@ -484,7 +484,7 @@ fn hosted_teardown(
             None
         }
     };
-    match operation.host_close(lane, merged, landed, proof)? {
+    match operation.host_close(lane, merged, landed, proof, observation)? {
         HostCloseDispatch::PreserveBlocked(cause) => {
             operation.close_step_failed(
                 CloseStep::Preserve,
