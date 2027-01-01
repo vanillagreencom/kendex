@@ -2292,11 +2292,16 @@ fn a_refused_close_keeps_the_failed_workers_output_for_reconcile() {
     let output = &intent["observation"]["startup_output"];
     assert!(output.is_array(), "{report}");
     assert_eq!(server.panes().len(), before.len() + 1);
+    let refused = runner.reconcile_one();
     runner.tools = None;
     runner.env.clear();
     let report = runner.reconcile_one();
+    assert_eq!(refused["intent"]["outcome"], "unconfirmed", "{refused}");
+    assert_eq!(refused["intent"]["observation"]["observed"], "present");
     assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(report["intent"]["observation"]["observed"], "gone");
     assert_eq!(report["intent"]["observation"]["startup_output"], *output);
+    assert!(runner.fleet()["lanes"][0]["launch"].is_null(), "{report}");
     assert_eq!(server.panes(), before);
 }
 

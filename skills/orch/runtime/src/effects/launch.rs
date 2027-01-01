@@ -1466,9 +1466,11 @@ fn finish_retention(
                     Err(error) => json!({"startup_output_unread": error.key()}),
                 };
                 if let host::Close::Unreadable { .. } = operation.close_pane(token)? {
+                    observation["observed"] = json!("present");
                     observation["cause"] = json!("startup-pane-close-unconfirmed");
                     return Ok(launch_pane_unconfirmed(operation, opened, observation));
                 }
+                observation["observed"] = json!("gone");
                 return launch_pane_gone(operation, opened, "pane-gone", observation);
             }
             Ok(None) => {}
