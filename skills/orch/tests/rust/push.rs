@@ -81,6 +81,10 @@ struct Repo {
 
 impl Repo {
     fn new(item: &str, settings: &str) -> Repo {
+        Self::with_clone(item, settings, false)
+    }
+
+    fn with_clone(item: &str, settings: &str, partial: bool) -> Repo {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let bin = root.join("bin");
@@ -125,6 +129,22 @@ impl Repo {
             &["remote", "add", "origin", origin.to_str().unwrap()],
         );
         git(&main, &["push", "-qu", "origin", "main"]);
+        if partial {
+            git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+            fs::rename(&main, root.join("seed")).unwrap();
+            git(
+                &root,
+                &[
+                    "clone",
+                    "-q",
+                    "--filter=blob:none",
+                    "--branch",
+                    "main",
+                    &format!("file://{}", origin.display()),
+                    "main",
+                ],
+            );
+        }
         let out = program(worktree_cli())
             .args(["create", item])
             .env("PATH", tool_path(&[&bin]))
@@ -3516,6 +3536,83 @@ exec '{}' "$@"
         assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
         assert_eq!(sent["attempt"]["commit"], head);
         assert_eq!(repo.remote("ken-1"), head);
+    }
+
+    fn push_with_unreadable_snapshot(keep_older_proof: bool, corrupt: bool) -> (Repo, Output) {
+        let repo = Repo::with_clone("KEN-1", "ORCH_DELIVERY = \"pr\"\n", true);
+        admit_queue_deferral(&repo, false, false);
+        let mut state = repo.read();
+        let stages = state["stages"].as_array_mut().unwrap();
+        let position = stages
+            .iter()
+            .rposition(|stage| stage["kind"] == "validate")
+            .unwrap();
+        let mut newer = stages[position].clone();
+        if !keep_older_proof {
+            stages.remove(position);
+        }
+
+        fs::write(repo.wt.join("source.rs"), "fn superseded() {}\n").unwrap();
+        git(&repo.wt, &["add", "source.rs"]);
+        let tree = git(&repo.wt, &["write-tree"]);
+        git(
+            &repo.wt,
+            &["restore", "--staged", "--worktree", "source.rs"],
+        );
+        let (prefix, suffix) = tree.split_at(2);
+        let object = repo.main.join(".git/objects").join(prefix).join(suffix);
+        fs::remove_file(&object).unwrap();
+        if corrupt {
+            fs::write(object, b"invalid loose object").unwrap();
+        }
+        let start = newer["end"].as_u64().unwrap() + 1;
+        newer["start"] = json!(start);
+        newer["end"] = json!(start + 1);
+        newer["run_dir"] = json!(repo.wt.join("tmp/dev-validate-newer"));
+        newer["proof"]["tree"] = json!(tree);
+        stages.push(newer);
+        repo.record(state);
+
+        let path = queue_tool_path(&repo);
+        let replies = repo.root.join("gh.json");
+        let log = repo.root.join("gh.log");
+        let out = repo.op_env(
+            &repo.item,
+            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt, "intermediate": true}),
+            &queue_env(&path, &replies, &log),
+        );
+        (repo, out)
+    }
+
+    #[test]
+    fn a_missing_snapshot_leaves_older_queue_proof_available() {
+        let (repo, out) = push_with_unreadable_snapshot(true, false);
+        let sent = result(&out);
+        assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
+        assert_eq!(repo.remote("ken-1"), repo.head());
+    }
+
+    #[test]
+    fn a_missing_snapshot_without_older_queue_proof_leaves_the_head_unproved() {
+        let (repo, out) = push_with_unreadable_snapshot(false, false);
+        let reason = refusal(&out);
+        assert!(
+            reason.starts_with("orch-runtime: selector-worker-unproved "),
+            "{reason}"
+        );
+        assert!(reason.contains("cause=unproved"), "{reason}");
+        assert_eq!(repo.remote("ken-1"), "");
+    }
+
+    #[test]
+    fn a_corrupt_snapshot_refuses_publication_as_unreadable() {
+        let (repo, out) = push_with_unreadable_snapshot(true, true);
+        let reason = refusal(&out);
+        assert!(
+            reason.starts_with("orch-runtime: validate-unreadable read=restack object"),
+            "{reason}"
+        );
+        assert_eq!(repo.remote("ken-1"), "");
     }
 
     #[test]
