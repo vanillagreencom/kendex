@@ -1337,7 +1337,7 @@ class RootRelay:
                             and at_epoch(original["at"]) >= self.settings.horizon(self.clock())
                             and not presence_fresh(touched, self.presence, self.clock()))
 
-                text = f"{mention(self.binding)} Owner message `{original['id']}` at `{original['at']}` remains unread."
+                text = f"{mention(self.binding)} Jarvis has not read your message. It may be stuck."
                 try:
                     landed = self._send(page, "notice", text, None, admission=admit)
                 except Refusal as err:
