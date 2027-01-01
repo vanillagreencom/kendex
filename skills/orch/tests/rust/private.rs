@@ -862,6 +862,7 @@ impl World {
     /// A hosted worker behind the whole provider a pause and a close ask:
     /// [`disk_provider`], and before it the sandbox's stop and a close that
     /// preserves the branch as a host does, with the checkout's own package.
+    /// `file-close` enables the bundle contract and sets which archives exist.
     /// `unread` in the fixture's root makes the mark's `cat` fail, and
     /// `sandbox` names a state in which no file of the host answers: `gone`
     /// off the list, `unlisted` where the list fails too.
@@ -891,15 +892,20 @@ impl World {
 printf '%s\n' "$*" >> '{root}/host.log'
 sandbox="$(cat '{root}/sandbox' 2>/dev/null)"
 case "$sandbox:$1" in
-  :* | *:capabilities) ;;
+  :* | *:capabilities | *:archive-read) ;;
   gone:list) exit 0 ;;
   gone:close) echo "closed=absent item=$3"; exit 0 ;;
   gone:*) echo "item-unknown item=$3" >&2; exit 4 ;;
   stopped:list) printf 'o/r/%s\tstopped\t-\tlane.example\n' {ITEM}; exit 0 ;;
   *) echo "sandbox-unreachable item=$3" >&2; exit 4 ;;
 esac
+file_close="$(cat '{root}/file-close' 2>/dev/null)"
 case "$1" in
-  capabilities) printf 'kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tpane=local\tstop=verb\trelaunch=resume\tpark=verb\taccounts=none\tpool=plan\tland=lane\tpreserve-branch=verb\n' ;;
+  capabilities)
+    [ "$file_close" != unread ] || exit 1
+    printf 'kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tpane=local\tstop=verb\trelaunch=resume\tpark=verb\taccounts=none\tpool=plan\tland=lane\tpreserve-branch=verb'
+    [ -z "$file_close" ] || printf '\tpreserve-file=verb'
+    printf '\n' ;;
   stop-sandbox)
     if [ "$2" = --check ]; then echo "sandbox-stoppable item=$4"; else
       cp '{root}/state/workflow-state-oversee.json' '{root}/fleet-at-stop.json' || exit 1
@@ -909,11 +915,59 @@ case "$1" in
   stop) echo "stopped item=$3 processes=0" ;;
   list) printf 'o/r/%s\thosted\t-\tlane.example\n' {ITEM} ;;
   close)
-    cd '{main}' || exit 1
-    said="$('{pkg}/worktree/scripts/worktree' preserve-branch --checkout '{wt}' --item "$3" 2>&1)" \
-      || {{ printf '%s\n' "$said" >> '{root}/close.log'; echo "close-preserve-failed item=$3 cause=push-stopped fix=none" >&2; exit 75; }}
+    case " $* " in
+      *' --preserve-file '*)
+        [ -n "$file_close" ] || exit 2
+        head="$(git -C '{wt}' rev-parse refs/heads/ken-1)" || exit 1
+        bundle='{root}/archive.bundle'
+        other='{root}/recovery.bundle'
+        if [ "$file_close" != records ]; then
+          git -C '{wt}' bundle create --quiet "$bundle" ken-1 ^origin/main || exit 1
+          [ ! -f '{root}/bad-bundle' ] || printf 'invalid bundle\n' > "$bundle"
+          if ! git -C '{main}' bundle verify "$bundle" >/dev/null 2>&1; then
+            echo 'lane-host-daytona: archive-bundle-failed step=verify' >&2
+            echo 'lane-host-daytona: close-stopped fix=none' >&2
+            exit 1
+          fi
+          hash="$(sha256sum "$bundle")" || exit 1
+        fi
+        if [ "$file_close" = two ]; then
+          git -C '{wt}' bundle create --quiet "$other" HEAD recovery ^origin/main || exit 1
+          git -C '{main}' bundle verify "$other" >/dev/null 2>&1 || exit 1
+          other_hash="$(sha256sum "$other")" || exit 1
+        fi
+        rm -rf '{wt}'
+        printf 'gone\n' > '{root}/sandbox'
+        printf 'preserved=%s\n' "$head"
+        [ "$file_close" = bundles ] || printf 'kept=%s\n' '{root}/records.tar'
+        if [ "$file_close" = two ]; then
+          printf 'kept=%s\nkept-sha256=%s path=%s\n' "$other" "${{other_hash%% *}}" "$other"
+        fi
+        if [ "$file_close" != records ]; then
+          printf 'kept=%s\nkept-sha256=%s path=%s\n' "$bundle" "${{hash%% *}}" "$bundle"
+        fi
+        exit 0 ;;
+    esac
+    case " $* " in
+      *' --preserve-branch '*)
+        cd '{main}' || exit 1
+        said="$('{pkg}/worktree/scripts/worktree' preserve-branch --checkout '{wt}' --item "$3" 2>&1)" \
+          || {{ printf '%s\n' "$said" >> '{root}/close.log'; echo "close-preserve-failed item=$3 cause=push-stopped fix=none" >&2; exit 75; }}
+        head="$(git -C '{wt}' rev-parse HEAD)" || exit 1
+        printf 'preserved=%s\n' "$head" ;;
+    esac
     rm -rf '{wt}'
-    echo 'preserved=absent' ;;
+    echo 'kept=none' ;;
+  archive-read)
+    [ "$#" -eq 2 ] || exit 2
+    case "$2" in '{root}/archive.bundle' | '{root}/recovery.bundle') ;; *) exit 2 ;; esac
+    cp '{root}/state/workflow-state-oversee.json' '{root}/fleet-at-copy.json' || exit 1
+    case "$(cat '{root}/copy-failure' 2>/dev/null)" in
+      short) head -c 12 "$2"; exit 1 ;;
+      hash) printf 'wrong bytes\n'; exit 0 ;;
+      refused) echo 'lane-host-daytona: archive-read-failed cause=fixture' >&2; exit 1 ;;
+    esac
+    exec cat "$2" ;;
   cat) case "$4" in */lane-private) [ ! -e '{root}/unread' ] || {{ echo 'fixture-file-read-failed' >&2; exit 1; }} ;; esac
     exec '{root}/provider' "$@" ;;
   *) exec '{root}/provider' "$@" ;;
@@ -959,6 +1013,14 @@ esac
     fn host_log(&self) -> String {
         fs::read_to_string(self.root.join("host.log")).unwrap_or_default()
     }
+
+    fn host_calls(&self, verb: &str) -> Vec<String> {
+        self.host_log()
+            .lines()
+            .filter(|line| line.split_whitespace().next() == Some(verb))
+            .map(str::to_owned)
+            .collect()
+    }
 }
 
 /// Both requests that close a lane in full.
@@ -984,6 +1046,35 @@ fn unpushed(out: &Output, copy: Option<&str>) {
     assert_eq!(field(out, "copy").as_deref(), copy, "{}", stderr(out));
 }
 
+#[track_caller]
+fn unsupported_close(out: &Output) {
+    let reply = support::reply(out);
+    let refused = "hosted-close-unsupported";
+    let cause = reply
+        .pointer("/result/observation/cause")
+        .or_else(|| reply.pointer("/result/effect/report/intent/observation/cause"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        cause.contains(refused)
+            || reply["refusal"]["fields"]
+                .as_array()
+                .is_some_and(|fields| fields.contains(&json!(["cause", refused]))),
+        "{reply}"
+    );
+}
+
+fn bundle_close_at(path: &Path, head: &str) -> Value {
+    let fleet: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    fleet["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|intent| intent["observation"]["preserve_file"]["head"] == head)
+        .unwrap_or_else(|| panic!("no recorded bundle for {head}: {fleet}"))
+        .clone()
+}
+
 /// A pause leaves no head behind that only the stopped sandbox holds: a
 /// marked one is on the base or in the overseer's checked copy.
 #[test]
@@ -1003,17 +1094,14 @@ fn a_pause_of_a_private_item_needs_a_copy_of_exactly_its_head() {
     assert_eq!(parked["word"], "parked", "{parked}");
     assert_eq!(world.lane()["parked"]["head"], world.head());
     assert_eq!(world.pushes(), "");
-    let before = world.host_log();
-    assert!(before.contains("stop-sandbox --item"), "{before}");
+    let called = world.host_log();
+    assert!(called.contains("stop-sandbox --item"), "{called}");
     assert_eq!(world.lane()["private"], true, "parked fleet record");
     let at_stop: Value =
         serde_json::from_slice(&fs::read(world.root.join("fleet-at-stop.json")).unwrap()).unwrap();
     assert_eq!(at_stop["lanes"][0]["private"], true, "fleet record at stop");
-    assert_eq!(
-        refusal(&world.fleet_op(closes()[0].clone())),
-        ("private-refused".into(), "hosted-close-unsupported".into())
-    );
-    assert_eq!(world.host_log(), before);
+    unsupported_close(&world.fleet_op(closes()[0].clone()));
+    assert!(world.host_calls("close").is_empty());
     assert!(world.wt.join(".git").exists());
 }
 
@@ -1071,9 +1159,9 @@ fn a_local_close_of_a_private_item_needs_a_copy_of_its_head() {
     }
 }
 
-/// Whatever the lane's status, no call reaches the provider, and the sandbox
-/// stands. Where only the file is marked, its host's push check stops the
-/// preservation, and an unread file with it: origin takes no push.
+/// An older provider never receives a stop or close for a recorded mark. Where
+/// only the file is marked, its host's push check stops branch preservation,
+/// and an unread file with it: origin takes no push.
 #[test]
 fn a_close_of_a_private_hosted_item_keeps_its_sandbox() {
     for request in closes() {
@@ -1081,17 +1169,17 @@ fn a_close_of_a_private_hosted_item_keeps_its_sandbox() {
             let row = format!("{status}: {request}");
             let world = World::closable(status);
             world.set_lane("private", json!(true));
-            let before = world.lane();
             let out = world.fleet_op(request.clone());
-            let refused = ("private-refused".into(), "hosted-close-unsupported".into());
-            assert_eq!(refusal(&out), refused, "{row}");
-            assert_eq!(world.host_log(), "", "{row}");
-            assert_eq!(world.lane(), before, "{row}");
+            unsupported_close(&out);
+            assert!(world.host_calls("stop").is_empty(), "{row}");
+            assert!(world.host_calls("close").is_empty(), "{row}");
+            assert_eq!(world.lane()["private"], true, "{row}");
             assert!(world.wt.join(".git").exists(), "{row}");
         }
     }
     for unread in [false, true] {
         let world = World::closable("stopped");
+        fs::write(world.root.join("file-close"), "bundles").unwrap();
         world.plant_mark();
         if unread {
             fs::write(world.root.join("unread"), "").unwrap();
@@ -1100,9 +1188,273 @@ fn a_close_of_a_private_hosted_item_keeps_its_sandbox() {
         assert_eq!(answer["word"], "unconfirmed", "unread={unread}: {answer}");
         let stopped = fs::read_to_string(world.root.join("close.log")).unwrap();
         assert!(stopped.contains("worktree-push-private: "), "{stopped}");
+        assert_eq!(
+            world.host_calls("close"),
+            [format!("close --item {ITEM} --preserve-branch")]
+        );
         assert_eq!(world.pushes(), "", "unread={unread}");
         assert!(world.wt.join(".git").exists(), "unread={unread}");
     }
+}
+
+#[test]
+fn a_close_waits_for_the_provider_to_verify_the_bundle() {
+    for request in closes() {
+        let world = World::closable("stopped");
+        world.set_lane("private", json!(true));
+        let caps = world.root.join("file-close");
+        fs::write(&caps, "unread").unwrap();
+        let out = world.fleet_op(request.clone());
+        assert_ne!(support::reply(&out)["result"]["word"], "closed");
+        assert!(world.host_calls("close").is_empty());
+        assert!(world.wt.join(".git").exists());
+
+        fs::write(&caps, "bundles").unwrap();
+        fs::write(world.root.join("bad-bundle"), "").unwrap();
+        let observed = result(&world.fleet_op(request));
+        let observation = observed
+            .pointer("/effect/report/intent/observation")
+            .unwrap_or(&observed["observation"]);
+        assert_eq!(observation["host_close"], "failed", "{observed}");
+        assert!(
+            observation["cause"]
+                .as_str()
+                .unwrap()
+                .contains("close exit=1"),
+            "{observed}"
+        );
+        assert!(world.wt.join(".git").exists());
+        assert!(world.host_calls("archive-read").is_empty());
+        assert_eq!(world.lane()["status"], "stopped");
+        assert_eq!(world.lane()["private"], true);
+    }
+}
+
+#[test]
+fn a_stopped_item_still_preserves_its_branch_when_the_mark_file_cannot_be_read() {
+    for request in closes() {
+        let world = World::closable("stopped");
+        fs::write(world.root.join("unread"), "").unwrap();
+        fs::write(world.root.join("file-close"), "bundles").unwrap();
+        let head = world.head();
+        result(&world.fleet_op(request));
+        assert_eq!(world.lane()["status"], "done");
+        assert!(world.lane().get("private").is_none(), "{}", world.lane());
+        let log = world.host_log();
+        assert!(!log.contains("/lane-private"), "{log}");
+        assert_eq!(
+            world.host_calls("close"),
+            [format!("close --item {ITEM} --preserve-branch")]
+        );
+        let origin = world.root.join("origin.git");
+        assert_eq!(git(&origin, &["rev-parse", "refs/heads/ken-1"]), head);
+        assert!(!world.wt.exists());
+    }
+}
+
+#[test]
+fn a_landed_item_still_closes_when_the_mark_file_cannot_be_read() {
+    let world = World::closable("stopped");
+    fs::write(world.root.join("unread"), "").unwrap();
+    fs::write(world.root.join("file-close"), "bundles").unwrap();
+    let head = world.head();
+    git(&world.wt, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    git(&world.main, &["fetch", "-q", "origin"]);
+    let landed_at = "2026-01-29T16:00:00Z";
+    world.set_lane("launched_at", world.lane()["session_since"].clone());
+    world.set_lane(
+        "cycle",
+        json!({"commit": head, "stamps": {"merged": landed_at}}),
+    );
+    fs::write(
+        support::item_record(&world.worker_state, ITEM),
+        json!({"closed_out_at": landed_at}).to_string(),
+    )
+    .unwrap();
+    let pushed = world.pushes();
+    let closed = result(&world.fleet_op(json!({
+        "op": "close-lane", "item": ITEM, "require_merge": true,
+    })));
+    assert_eq!(closed["word"], "closed", "{closed}");
+    assert_eq!(world.lane()["status"], "done");
+    let log = world.host_log();
+    assert!(!log.contains("/lane-private"), "{log}");
+    assert_eq!(world.host_calls("close"), [format!("close --item {ITEM}")]);
+    assert_eq!(world.pushes(), pushed);
+    assert!(!world.wt.exists());
+}
+
+#[test]
+fn private_copy_retries_the_bundle_from_a_confirmed_close() {
+    for (failure, archives, request, stale_listing) in [
+        ("short", "bundles", closes()[0].clone(), false),
+        ("hash", "both", closes()[1].clone(), false),
+        ("refused", "both", closes()[0].clone(), false),
+        ("short", "bundles", closes()[0].clone(), true),
+    ] {
+        let world = World::closable("stopped");
+        let head = world.head();
+        let archive = world.root.join("archive.bundle");
+        let copy = support::item_record(&world.state, ITEM)
+            .with_file_name(format!("private-{head}.bundle"));
+        let failed = world.root.join("copy-failure");
+        fs::write(&failed, failure).unwrap();
+        fs::write(world.root.join("file-close"), archives).unwrap();
+        world.set_lane("private", json!(true));
+        let attempt = result(&world.fleet_op(request));
+        assert!(!world.wt.exists(), "{failure}: {attempt}");
+        assert!(!copy.exists(), "{failure}: {attempt}");
+        assert_eq!(world.lane()["status"], "done", "{failure}: {attempt}");
+        assert_eq!(world.lane()["private"], true, "{failure}: {attempt}");
+        let hash = sha256(&archive);
+        let recorded = bundle_close_at(&world.root.join("fleet-at-copy.json"), &head);
+        let found = &recorded["observation"]["preserve_file"];
+        assert_eq!(found["bundles"], json!([{"path": archive, "sha256": hash}]));
+        let kept = if archives == "bundles" {
+            "kept=none".to_owned()
+        } else {
+            format!("kept={}", world.root.join("records.tar").display())
+        };
+        assert_eq!(found["line"], kept);
+        let confirmed = bundle_close_at(&world.fleet_path(), &head);
+        assert_eq!(confirmed["outcome"], "confirmed", "{failure}: {confirmed}");
+        let reply = attempt.to_string();
+        assert!(reply.contains("private copy --item"), "{failure}: {reply}");
+
+        fs::remove_file(failed).unwrap();
+        if stale_listing {
+            fs::write(world.root.join("sandbox"), "stopped").unwrap();
+        }
+        let listings = world.host_calls("list").len();
+        let repeated = result(&world.overseer(&["private", "copy", "--item", ITEM]));
+        if stale_listing {
+            assert_eq!(world.host_calls("list").len(), listings);
+        }
+        assert_eq!(world.lane()["status"], "done", "{failure}: {repeated}");
+        assert_eq!(world.lane()["private"], true, "{failure}: {repeated}");
+        assert_eq!(sha256(&copy), hash, "{failure}: {repeated}");
+        let close_calls = world.host_calls("close");
+        assert_eq!(close_calls.len(), 1, "{failure}: {close_calls:?}");
+        assert!(
+            close_calls[0]
+                .split_whitespace()
+                .any(|arg| arg == "--preserve-file"),
+            "{close_calls:?}"
+        );
+        assert_eq!(world.host_calls("archive-read").len(), 2, "{failure}");
+        assert_eq!(world.pushes(), "", "{failure}");
+    }
+}
+
+#[test]
+fn a_window_close_retry_keeps_the_bundle_available_for_private_copy() {
+    let world = World::closable("stopped");
+    let server = Server::start(&world.root, "fleet");
+    let pane = server.open_idle(ITEM, &world.main);
+    let mut lane = world.lane();
+    lane["private"] = json!(true);
+    lane["viewer"] = json!(true);
+    lane["launch"] = json!({"pane": pane, "server": server.pid, "server_start": server.start});
+    world.write_lane(lane);
+    let head = world.head();
+    fs::write(world.root.join("file-close"), "bundles").unwrap();
+    let failed = world.root.join("copy-failure");
+    let tools = [
+        support::fixtures().join("tmux-fail"),
+        world.root.join("bin"),
+    ];
+    let request = closes()[1].to_string();
+    let close = |failure: &str| {
+        world
+            .command(
+                &world.main,
+                &world.state,
+                &["op", "--fleet", "--request-json", &request],
+            )
+            .env("PATH", tool_path(&[&tools[0], &tools[1]]))
+            .env("TMUX", format!("{},0,0", server.socket.display()))
+            .env("AGENT_RUNTIME_TMUX_SESSION", &server.session)
+            .env("TMUX_REAL", support::which_tmux())
+            .env("TMUX_FAIL_VERB", failure)
+            .output()
+            .unwrap()
+    };
+    let held = support::effect_report(&close("kill-window"));
+    assert_eq!(held["intent"]["outcome"], "unconfirmed", "{held}");
+    assert!(server.panes().contains(&pane), "{held}");
+    assert!(!world.wt.exists(), "{held}");
+    assert!(world.host_calls("archive-read").is_empty(), "{held}");
+    let receipt = &held["intent"]["observation"]["preserve_file"];
+    assert_eq!(receipt["head"], head, "{held}");
+    assert_eq!(
+        bundle_close_at(&world.fleet_path(), &head)["observation"]["preserve_file"],
+        *receipt
+    );
+
+    fs::write(&failed, "refused").unwrap();
+    let done = support::effect_report(&close(""));
+    assert_eq!(done["intent"]["outcome"], "confirmed", "{done}");
+    let observation = &done["intent"]["observation"];
+    assert_eq!(observation["preserve_file"], *receipt);
+    assert_eq!(
+        observation["preserve_copy"]["retry"],
+        format!("orch-runtime private copy --item {ITEM}")
+    );
+    assert_eq!(
+        bundle_close_at(&world.fleet_path(), &head)["observation"]["preserve_file"],
+        *receipt
+    );
+    assert!(!server.panes().contains(&pane), "{done}");
+    assert_eq!(world.host_calls("close").len(), 1);
+
+    fs::remove_file(failed).unwrap();
+    result(&world.overseer(&["private", "copy", "--item", ITEM]));
+    let copy =
+        support::item_record(&world.state, ITEM).with_file_name(format!("private-{head}.bundle"));
+    assert_eq!(sha256(&copy), sha256(&world.root.join("archive.bundle")));
+}
+
+#[test]
+fn a_parked_marked_item_closes_without_copying_a_head_the_remote_holds() {
+    let world = World::closable("stopped");
+    git(&world.wt, &["reset", "-q", "--hard", "origin/main"]);
+    world.plant_mark();
+    assert_eq!(result(&world.park())["word"], "parked");
+    fs::write(world.root.join("file-close"), "records").unwrap();
+    let closed = result(&world.fleet_op(closes()[0].clone()));
+    assert_eq!(closed["word"], "closed", "{closed}");
+    assert_eq!(world.lane()["private"], true);
+    assert!(!world.wt.exists());
+    assert!(world.host_calls("archive-read").is_empty());
+    let archive = format!("kept={}", world.root.join("records.tar").display());
+    assert_eq!(closed["observation"]["host_close"], archive);
+}
+
+#[test]
+fn a_close_keeps_the_bundle_with_the_item_branch() {
+    let world = World::closable("stopped");
+    world.set_lane("private", json!(true));
+    fs::write(world.root.join("file-close"), "two").unwrap();
+    let head = world.head();
+    git(&world.wt, &["branch", "recovery", &head]);
+    let closed = result(&world.fleet_op(closes()[0].clone()));
+    assert_eq!(closed["word"], "closed", "{closed}");
+    let item_file = support::item_record(&world.state, ITEM);
+    let copy = item_file.with_file_name(format!("private-{head}.bundle"));
+    assert_eq!(sha256(&copy), sha256(&world.root.join("archive.bundle")));
+    let other = world.root.join("recovery.bundle");
+    let close = bundle_close_at(&world.fleet_path(), &head);
+    let bundles = close["observation"]["preserve_file"]["bundles"]
+        .as_array()
+        .unwrap();
+    assert!(bundles.contains(&json!({"path": other, "sha256": sha256(&other)})));
+    let local_bundles: Vec<_> = fs::read_dir(item_file.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "bundle"))
+        .collect();
+    assert_eq!(local_bundles, [copy]);
+    assert_eq!(world.pushes(), "");
 }
 
 /// A mark comes off a hosted item whose sandbox is gone, and the item then

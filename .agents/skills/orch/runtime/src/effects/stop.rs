@@ -484,7 +484,7 @@ fn hosted_teardown(
             None
         }
     };
-    match operation.host_close(lane, merged, landed, proof)? {
+    match operation.host_close(lane, merged, landed, proof, observation)? {
         HostCloseDispatch::PreserveBlocked(cause) => {
             operation.close_step_failed(
                 CloseStep::Preserve,
@@ -774,7 +774,9 @@ impl CloseProgress<'_> {
 
 fn close_progress<'a>(members: &LaneMembers, intent: &'a Intent) -> CloseProgress<'a> {
     let Some(prior) = intent.observation.as_ref().filter(|observation| {
-        members.close_attempt.is_some() || observation["close_out"] == super::CLOSE_PROVIDER_ABSENT
+        members.close_attempt.is_some()
+            || observation["close_out"] == super::CLOSE_PROVIDER_ABSENT
+            || observation["preserve_file"].is_object()
     }) else {
         return CloseProgress::default();
     };

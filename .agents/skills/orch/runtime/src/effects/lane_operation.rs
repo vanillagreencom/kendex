@@ -1609,6 +1609,7 @@ impl<'a> LaneOperation<'a> {
         merged: bool,
         landed: bool,
         proof: Option<&crate::watch::hosted::SandboxProof>,
+        observation: &mut Value,
     ) -> Result<HostCloseDispatch> {
         use crate::watch::hosted;
         let scripts = crate::watch::overseer::scripts_dir(&self.run.settings.roots.project);
@@ -1617,20 +1618,30 @@ impl<'a> LaneOperation<'a> {
         // proof. A still-running fleet row can be the exit it just judged.
         // A landed close-out for this attempt takes ordinary removal.
         // Other closes check this checkout's tip under provider ownership.
-        let preserve = if !landed
+        let preserve = if ops::private::recorded(lane) {
+            match self.host_capabilities(lane) {
+                Ok(caps) if caps.preserve_file => Some("--preserve-file"),
+                _ => {
+                    return Ok(HostCloseDispatch::PreserveBlocked(
+                        "hosted-close-unsupported".into(),
+                    ));
+                }
+            }
+        } else if !landed
             && !lane.read_only
             && matches!(
                 lane.status,
                 crate::state::LaneStatus::Running
                     | crate::state::LaneStatus::Stopped
                     | crate::state::LaneStatus::Done
-            ) {
+            )
+        {
             match proof {
-                Some(_) => true,
+                Some(_) => Some("--preserve-branch"),
                 None => match self.host_capabilities(lane) {
-                    Ok(caps) if caps.preserve_branch => true,
+                    Ok(caps) if caps.preserve_branch => Some("--preserve-branch"),
                     Ok(_) => match self.observe_sandbox(lane) {
-                        Ok(None) => false,
+                        Ok(None) => None,
                         Ok(Some(sandbox)) => {
                             return Ok(HostCloseDispatch::PreserveBlocked(format!(
                                 "host-preserve-branch-unsupported item={} sandbox={}",
@@ -1648,14 +1659,21 @@ impl<'a> LaneOperation<'a> {
                 },
             }
         } else {
-            false
+            None
         };
         self.close_step_answered(CloseStep::Preserve);
         let _signalled = self.engine.signal()?;
         let pending = self.failures.provider_close_pending();
         self.record_provider_close_dispatch()?;
         self.reads.invalidate_sandbox();
-        let answer = hosted::close(&scripts, host, &lane.item, merged, preserve, proof);
+        let answer = hosted::close(&scripts, host, &lane.item, merged, preserve, proof).map(
+            |(answer, files)| {
+                if let Some(files) = files {
+                    observation["preserve_file"] = json!(files);
+                }
+                answer
+            },
+        );
         match &answer {
             Ok(hosted::HostClosed::Closed { .. }) => {
                 self.close_step_answered(CloseStep::ProviderClose)
@@ -1850,7 +1868,7 @@ impl<'a> LaneOperation<'a> {
         close: impl FnOnce(Operation<'a>, Value) -> EffectOutcome,
     ) -> EffectOutcome {
         if let Some(prior) = &self.prior {
-            for key in ["archive", "mail"] {
+            for key in ["archive", "mail", "preserve_file"] {
                 if let Some(value) = prior
                     .get(key)
                     .filter(|value| key == "archive" || value.is_object())
@@ -1993,7 +2011,23 @@ pub(super) fn apply_outcome(run: &Run, outcome: EffectOutcome) -> Result<Outcome
         since: LaneMembers::of(run.engine.path, &intent)?.lane_since,
         keys: outcome.principal_keys().to_vec(),
     };
-    Ok(agent_runtime::effects::apply_outcome_with(
+    let copy = |mut written: OutcomeWritten| {
+        let host = written
+            .target
+            .get("lane")
+            .and_then(|lane| lane["host"].as_str());
+        if written.recorded_now
+            && written.intent.outcome == Outcome::Confirmed
+            && let Some(host) = host
+            && let Some(observation) = written.intent.observation.as_mut()
+            && let Some(receipt) = observation.get("preserve_file")
+        {
+            observation["preserve_copy"] = ops::private::copy_close(run.settings, host, &intent.target, receipt)
+                .unwrap_or_else(|cause| json!({"cause": cause.to_string(), "retry": format!("orch-runtime private copy --item {}", intent.target)}));
+        }
+        written
+    };
+    Ok(copy(agent_runtime::effects::apply_outcome_with(
         &run.engine,
         outcome,
         |wire| {
@@ -2012,7 +2046,7 @@ pub(super) fn apply_outcome(run: &Run, outcome: EffectOutcome) -> Result<Outcome
                 }
             }
         },
-    )?)
+    )?))
 }
 
 /// One standing lane obligation as a reconcile's `remaining` carries it.

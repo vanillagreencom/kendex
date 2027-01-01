@@ -18,9 +18,6 @@ use crate::state::{self, Lane};
 use crate::watch::hosted::{self, Answer};
 
 const WORKTREE_HELP: &str = ".agents/skills/worktree/scripts/lib/help.sh";
-const HOSTED_CLOSE: &str = "this version closes no private hosted item: \
-    run orch-runtime private clear once the repair may be public, \
-    or keep the sandbox for a version that closes one";
 pub(super) const CAPABILITY: &str = "\nManaged attempt capability: lane-private-v1.\n";
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -142,15 +139,15 @@ pub(crate) fn held(
     Err(if copies.is_empty() { "missing" } else { "old" })
 }
 
-/// Before a full close stops or removes anything of a private item: a hosted
-/// one stays, and a local checkout goes only once its head is held. A close
+/// Before a full local close, the checkout goes only once its head is held. A close
 /// that removed the item's files has made the test, and took the copy along.
 pub(crate) fn closable(settings: &Settings, lane: &Lane, intents: &[Intent]) -> Result<()> {
-    if lane.mail_host().is_some() {
-        // The file is not read here: where the record is behind it, the push
-        // check on the host stops the preservation this close asks for.
-        let refusal = || refuse(&lane.item, "hosted-close-unsupported", HOSTED_CLOSE);
-        return recorded(lane).then(refusal).map_or(Ok(()), Err);
+    if let Some(host) = lane.mail_host() {
+        let supported = !recorded(lane)
+            || hosted::capabilities(Path::new(""), host).is_ok_and(|caps| caps.preserve_file);
+        return supported
+            .then_some(())
+            .ok_or_else(|| refuse(&lane.item, "hosted-close-unsupported", "preserve-file=verb"));
     }
     let root = Path::new(lane.mail_root.as_deref().unwrap_or(""));
     // A close keeps a checkout it cannot read.
@@ -291,6 +288,22 @@ impl Files<'_> {
 /// Copy the newest saved file the item's push record names.
 fn copy(settings: &Settings, lane: &Lane, files: &Files) -> Result<Value> {
     let item = files.1;
+    if let Some(host) = files.0.filter(|_| lane.status == state::LaneStatus::Done) {
+        let fleet = record::fleet_path(&settings.state_dir);
+        let doc = super::loaded(&fleet)?.doc;
+        let intents = agent_runtime::journal::intents_matching(&fleet, &doc, |intent| {
+            intent.target == item
+                && intent.op == agent_runtime::intent::EffectOp::CloseResources
+                && intent.outcome == agent_runtime::protocol::Outcome::Confirmed
+        })?;
+        if let Some((_, receipt)) = intents
+            .iter()
+            .filter_map(|intent| Some((intent, intent.observation.as_ref()?.get("preserve_file")?)))
+            .max_by_key(|(intent, _)| (&intent.completed_at, &intent.id))
+        {
+            return copy_close(settings, host, item, receipt);
+        }
+    }
     let doc = match files.0 {
         None => super::loaded(&state::item_path(&settings.state_dir, item))?.doc,
         Some(_) => match hosted::item_document(Path::new(""), lane) {
@@ -303,18 +316,55 @@ fn copy(settings: &Settings, lane: &Lane, files: &Files) -> Result<Value> {
     let Some(saved) = SavedFile::of(attempt)? else {
         return Ok(json!({"item": item, "head": attempt["head"], "held": "base"}));
     };
-    let copy = keep(settings, files, &saved)?;
+    let copy = keep(settings, files, &saved, None)?;
     Ok(json!({"item": item, "head": saved.head, "sha256": saved.sha256, "copy": copy}))
+}
+
+pub(crate) fn copy_close(
+    settings: &Settings,
+    host: &str,
+    item: &str,
+    row: &Value,
+) -> Result<Value> {
+    let hosted::CloseFiles { head, bundles, .. } = serde_json::from_value(row.clone())?;
+    if head == "absent" || bundles.is_empty() {
+        return Ok(json!({"item": item, "head": head}));
+    }
+    let files = Files(Some(host), item);
+    let reference = format!("refs/heads/{}", item.to_ascii_lowercase());
+    let mut failure = refuse(item, "archive-head-unproved", &head);
+    for hosted::ArchiveBundle { path, sha256 } in bundles {
+        let saved = SavedFile {
+            path: path.into(),
+            sha256,
+            head: head.clone(),
+        };
+        match keep(settings, &files, &saved, Some(&reference)) {
+            Ok(copy) => return Ok(json!({"item": item, "head": head, "copy": copy})),
+            Err(error) => failure = error,
+        }
+    }
+    Err(failure)
 }
 
 /// Keep the file in the item's state folder under its head's name, which
 /// appears only once the hash, the base and the head are checked.
 #[allow(clippy::disallowed_methods, reason = "the checked copy's own write")]
-fn keep(settings: &Settings, files: &Files, saved: &SavedFile) -> Result<PathBuf> {
+fn keep(
+    settings: &Settings,
+    files: &Files,
+    saved: &SavedFile,
+    reference: Option<&str>,
+) -> Result<PathBuf> {
     let refused = |cause, detail: &str| files.failed(cause, &saved.path, detail);
-    let bytes = files
-        .read(&saved.path)?
-        .ok_or_else(|| refused("file-missing", ""))?;
+    let bytes = if let Some(host) = files.0.filter(|_| reference.is_some()) {
+        hosted::archive_read(host, &saved.path.to_string_lossy())
+            .map_err(|cause| refused("archive-read", &cause))?
+    } else {
+        files
+            .read(&saved.path)?
+            .ok_or_else(|| refused("file-missing", ""))?
+    };
     if push::sha256(&bytes) != saved.sha256 {
         return Err(refused("hash-mismatch", &saved.sha256));
     }
@@ -325,7 +375,8 @@ fn keep(settings: &Settings, files: &Files, saved: &SavedFile) -> Result<PathBuf
     std::fs::write(staged.path(), &bytes).map_err(failed)?;
     // The writer verified these bytes, so Git refuses them here only for a
     // base commit this clone lacks.
-    let holds = push::bundled(&settings.roots.common, staged.path(), &saved.head);
+    let tip = format!("{} {}", saved.head, reference.unwrap_or("HEAD"));
+    let holds = push::bundled(&settings.roots.common, staged.path(), &tip);
     if !holds.map_err(|cause| refused("base-missing", &cause))? {
         return Err(refused("head-mismatch", &saved.head));
     }

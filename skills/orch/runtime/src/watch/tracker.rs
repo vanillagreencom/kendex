@@ -2448,7 +2448,9 @@ fn close_terminal_lanes(
                 match closed {
                     Closed::Confirmed { kept } => {
                         produced.events.extend(notes.into_iter().map(Event::Tail));
-                        Ok(Some(kept))
+                        let line = kept.map_or_else(String::new, |kept| format!("kept={kept}"));
+                        let copy = &observation.as_ref().unwrap_or(&serde_json::Value::Null)["preserve_copy"];
+                        Ok(Some(super::hosted::close_detail(&lane.item, copy, line)))
                     }
                     Closed::Open => Ok(None),
                     Closed::Failed(cause) => Err(Error::Runtime(agent_runtime::Error::refused(
@@ -2459,13 +2461,13 @@ fn close_terminal_lanes(
             },
         );
         match closed {
-            Ok(Some(kept)) => {
+            Ok(Some(detail)) => {
                 produced.events.extend(lines.into_iter().map(Event::Tail));
                 produced.events.push(Event::LaneClosed {
                     item: lane.item.clone(),
                 });
-                if let Some(kept) = kept {
-                    produced.events.push(Event::Tail(format!("kept={kept}")));
+                if !detail.is_empty() {
+                    produced.events.push(Event::Tail(detail));
                 }
                 produced.changes.push(Change::Clear {
                     kind: TERMINAL_CLOSE_ROW.to_owned(),
