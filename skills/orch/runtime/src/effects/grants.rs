@@ -3502,15 +3502,6 @@ fn task_grants(
         stores,
         terminal: task.terminal.as_deref().map(crate::archive::resolve),
     };
-    let writable = task.writable.iter().chain([&task.scratch]);
-    for path in task.added.iter().chain(writable) {
-        if paths_overlap(&reserved.records, &crate::archive::resolve(path)) {
-            return Ok(TaskPlan::Refused(refused(
-                "grant-task-records-overlap",
-                &[("path", &path.display().to_string())],
-            )));
-        }
-    }
     let added = task
         .added
         .iter()
@@ -3520,6 +3511,15 @@ fn task_grants(
         Ok(added) => added,
         Err(error) => return Ok(TaskPlan::Refused(error)),
     };
+    let writable = task.writable.iter().chain([&task.scratch]);
+    for path in task.added.iter().chain(writable) {
+        if paths_overlap(&reserved.records, &crate::archive::resolve(path)) {
+            return Ok(TaskPlan::Refused(refused(
+                "grant-task-records-overlap",
+                &[("path", &path.display().to_string())],
+            )));
+        }
+    }
     let path = std::env::var_os("PATH");
     match confine::probe(Host::this(), path.as_deref(), network.as_ref())? {
         Answer::Confined => task_plan(settings, task, &reserved, configured, added, network),
