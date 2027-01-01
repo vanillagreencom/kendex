@@ -1502,7 +1502,21 @@ impl ClaudeCredentialView {
                 &[("path", &source.display().to_string())],
             ));
         }
-        let bytes = std::fs::read(&source).map_err(failed)?;
+        let invalid = |_| {
+            refused(
+                "grant-claude-credential-json",
+                &[("path", &source.display().to_string())],
+            )
+        };
+        let mut document: Value =
+            serde_json::from_slice(&std::fs::read(&source).map_err(failed)?).map_err(invalid)?;
+        if let Some(oauth) = document
+            .get_mut("claudeAiOauth")
+            .and_then(Value::as_object_mut)
+        {
+            oauth.shift_remove("refreshToken");
+        }
+        let bytes = serde_json::to_vec(&document).map_err(invalid)?;
         // The fleet record pins the directory. Keep the descriptor through
         // the atomic write so a pathname replacement cannot divert it.
         let backing = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
@@ -5348,6 +5362,45 @@ mod tests {
     #[test]
     #[allow(
         clippy::disallowed_methods,
+        reason = "plant synthetic files for the credential projection writer"
+    )]
+    fn credential_projection_updates_only_when_needed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let seat = root.join("seat");
+        let backing = root.join("account");
+        std::fs::create_dir(&seat).unwrap();
+        std::fs::create_dir(&backing).unwrap();
+        let source = seat.join(CLAUDE_CREDENTIALS_FILE);
+        let copy = backing.join(CLAUDE_CREDENTIALS_FILE);
+        let account = br#"{"claudeAiOauth":{"accessToken":"fixture","refreshToken":"fixture-secondary"},"other":42}"#;
+        let expected = json!({"claudeAiOauth": {"accessToken": "fixture"}, "other": 42});
+        let (projection, dir) = ClaudeCredentialView::open(&seat, &backing).unwrap();
+
+        std::fs::write(&source, account).unwrap();
+        std::fs::write(&copy, account).unwrap();
+        projection.refresh(&dir, false).unwrap();
+        let reduced = std::fs::read(&copy).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&reduced).unwrap(), expected);
+        assert_eq!(std::fs::read(&source).unwrap(), account);
+
+        let inode = std::fs::metadata(&copy).unwrap().ino();
+        projection.refresh(&dir, false).unwrap();
+        assert_eq!(std::fs::metadata(&copy).unwrap().ino(), inode);
+
+        std::fs::write(&source, br#"{"invalid": "fixture-private""#).unwrap();
+        let error = projection.refresh(&dir, false).unwrap_err().to_string();
+        assert!(error.contains("grant-claude-credential-json"));
+        assert!(error.contains(source.to_str().unwrap()));
+        assert!(!error.contains("fixture-private"));
+        assert_eq!(std::fs::read(&copy).unwrap(), reduced);
+        assert_eq!(std::fs::metadata(&copy).unwrap().ino(), inode);
+        assert_eq!(std::fs::read_dir(&backing).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
         reason = "plant two attempts reusing one backing, then run the watch's locked update"
     )]
     fn a_gone_pane_cannot_retire_a_successors_credentials() {
@@ -5361,7 +5414,8 @@ mod tests {
         std::fs::create_dir(&seat).unwrap();
         std::fs::create_dir_all(&backing).unwrap();
         let source = seat.join(CLAUDE_CREDENTIALS_FILE);
-        std::fs::write(&source, "synthetic sign-in").unwrap();
+        let sign_in = r#"{"claudeAiOauth":{"accessToken":"fixture"}}"#;
+        std::fs::write(&source, sign_in).unwrap();
         let credential = backing.join(CLAUDE_CREDENTIALS_FILE);
         let (projection, dir) = ClaudeCredentialView::open(&seat, &backing).unwrap();
         projection.publish(&dir).unwrap();
@@ -5411,10 +5465,7 @@ mod tests {
                     "claude-credential-view-unread item={item} cause=launch-changed"
                 )]
             );
-            assert_eq!(
-                std::fs::read_to_string(&credential).unwrap(),
-                "synthetic sign-in"
-            );
+            assert_eq!(std::fs::read_to_string(&credential).unwrap(), sign_in);
         }
     }
 
@@ -5690,12 +5741,17 @@ with HTTPServer(('127.0.0.1', 0), Service) as server:
             .as_secs();
         let sign_in = |token: &str| {
             json!({"claudeAiOauth": {
-                "accessToken": token, "refreshToken": "previous-refresh", "subscriptionType": "max",
+                "accessToken": token, "subscriptionType": "max",
                 "expiresAt": (now + 60) * 1000,
             }})
-            .to_string()
         };
-        let previous = sign_in("previous");
+        let account_sign_in = |token: &str| {
+            let mut document = sign_in(token);
+            document["claudeAiOauth"]["refreshToken"] = json!("previous-refresh");
+            document.to_string()
+        };
+        let previous = account_sign_in("previous");
+        let previous_copy = sign_in("previous").to_string();
         let item = "KEN-1";
         let view = seat_view_path(&root, item);
         let backing = seat_backing(&view, &seat);
@@ -5757,7 +5813,9 @@ else:
 with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as conn:
     with conn.makefile('rwb', buffering=0) as pipe:
         def prompt():
-            token = json.loads(file.read_bytes())['claudeAiOauth']['accessToken']
+            oauth = json.loads(file.read_bytes())['claudeAiOauth']
+            assert 'refreshToken' not in oauth
+            token = oauth['accessToken']
             pipe.write(token.encode() + b'\n')
             return pipe.readline()
         assert prompt() == b'200\n'
@@ -5857,7 +5915,7 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as con
             let watch = scope.spawn(move || runner.run());
             let release = release;
             busy.recv_timeout(Duration::from_secs(2)).unwrap();
-            assert_eq!(std::fs::read_to_string(&copy).unwrap(), previous);
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), previous_copy);
             let mut old = File::open(&source).unwrap();
             let mut holder = (writer == "claude").then(|| {
                 OwnedChild(
@@ -5882,7 +5940,7 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as con
                     .unwrap();
                 assert_eq!(locked, *b"L");
                 let next_sign_in = source.with_extension("next");
-                std::fs::write(&next_sign_in, sign_in("current")).unwrap();
+                std::fs::write(&next_sign_in, account_sign_in("current")).unwrap();
                 let renewal = Instant::now();
                 std::fs::rename(next_sign_in, &source).unwrap();
                 renewal
@@ -5912,7 +5970,7 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as con
                     .is_some_and(|holder| holder.0.stdin.is_some())
                 {
                     assert_eq!(request, "previous\n", "credential changed under fleet lock");
-                    assert_eq!(std::fs::read_to_string(&copy).unwrap(), previous);
+                    assert_eq!(std::fs::read_to_string(&copy).unwrap(), previous_copy);
                     if elapsed >= Duration::from_millis(300) {
                         let holder = holder.as_mut().unwrap();
                         writeln!(holder.0.stdin.take().unwrap()).unwrap();
@@ -5933,10 +5991,17 @@ with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=4) as con
                 stream.get_mut().write_all(b"401\n").unwrap();
             }
             assert!(worker.0.wait().unwrap().success());
-            assert_eq!(
-                std::fs::read(&copy).unwrap(),
-                std::fs::read(&source).unwrap()
+            let read =
+                |path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap();
+            let mut renewed = read(&source);
+            assert!(
+                renewed["claudeAiOauth"]
+                    .as_object_mut()
+                    .unwrap()
+                    .shift_remove("refreshToken")
+                    .is_some()
             );
+            assert_eq!(read(&copy), renewed);
             assert_eq!(std::fs::read_to_string(&fleet).unwrap(), fleet_bytes);
             assert_eq!(std::fs::metadata(&fleet).unwrap().ino(), fleet_inode);
             release.send(()).unwrap();
