@@ -1017,6 +1017,7 @@ fn a_task_takes_the_closed_network_unless_it_drives_a_browser() {
         let asked = serde_json::json!({
             "harness": "codex", "account": root.join(seat), "model": null,
             "cwd": root.join("work"), "private": private, "own": private.join("own"),
+            "records": root.join("records"),
             "scratch": root.join("scratch"), "session_id": "task", "writable": [root.join("work")],
             "added": [], "readable": [], "terminal": null, "desktop": browser, "browser": browser,
         });

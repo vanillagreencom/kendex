@@ -3332,6 +3332,8 @@ pub struct TaskLaunch {
     cwd: PathBuf,
     /// The caller's folder for this task alone, which holds its seat view.
     private: PathBuf,
+    /// The controller-owned root for records across Jarvis homes.
+    records: PathBuf,
     /// The folder of `private` the task records its outcome in.
     own: PathBuf,
     /// The task's scratch, which holds its caches: the launch line names
@@ -3365,6 +3367,7 @@ enum TaskPlan {
 /// The folders no task may reach by naming one.
 struct TaskReserved<'a> {
     home: &'a Path,
+    records: PathBuf,
     seats: Vec<PathBuf>,
     stores: Vec<PathBuf>,
     terminal: Option<PathBuf>,
@@ -3437,9 +3440,6 @@ pub fn task_launch(settings: &Settings, task: &TaskLaunch) -> Value {
                 "program": program,
                 "env": granted.env().into_iter().collect::<BTreeMap<_, _>>(),
                 "env_remove": hidden,
-                "inputs": confine::launch_grants_path(&file)
-                    .as_deref()
-                    .and_then(Path::parent),
                 "grants": granted.grants,
             })
         }
@@ -3493,6 +3493,7 @@ fn task_grants(
     stores.extend(shared_runtime_cache(Some(home)));
     let reserved = TaskReserved {
         home,
+        records: crate::archive::resolve(&task.records),
         seats: configured
             .iter()
             .map(|(seat, _)| seat.clone())
@@ -3501,6 +3502,15 @@ fn task_grants(
         stores,
         terminal: task.terminal.as_deref().map(crate::archive::resolve),
     };
+    let writable = task.writable.iter().chain([&task.scratch]);
+    for path in task.added.iter().chain(writable) {
+        if paths_overlap(&reserved.records, &crate::archive::resolve(path)) {
+            return Ok(TaskPlan::Refused(refused(
+                "grant-task-records-overlap",
+                &[("path", &path.display().to_string())],
+            )));
+        }
+    }
     let added = task
         .added
         .iter()

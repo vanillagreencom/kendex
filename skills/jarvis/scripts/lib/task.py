@@ -2,6 +2,7 @@
 import argparse
 import base64
 from contextlib import contextmanager
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -157,11 +158,13 @@ class Task(Session):
             os.fsync(stream.fileno())
         os.replace(staged, self.outcome)
 
-    def retire_launch(self, record):
+    def retire_launch(self):
         """Remove what the closed task's launch left beside its record."""
         self.launched.unlink(missing_ok=True)
-        inputs = record.get("launch_inputs")
-        for folder in (self.private, *([Path(inputs)] if inputs else [])):
+        # Match agent-runtime's launch_grants_path for this task's grants.
+        key = sha256(os.fsencode(self.private / "grants.json")).hexdigest()
+        inputs = Path.home() / ".cache/kendex/pi-sign-in" / ("lane-" + key)
+        for folder in (self.private, inputs):
             if folder.exists():
                 shutil.rmtree(folder)
 
@@ -491,7 +494,7 @@ class Task(Session):
                         self.write(record)
                     if self.launched.exists():
                         self.close_window(record)
-                    self.retire_launch(record)
+                    self.retire_launch()
                     self.stop_browser(record)
                     shutil.rmtree(scratch)
                     record["cleanup"] = {"at": time.time(), "state": "done"}
@@ -521,6 +524,7 @@ class Task(Session):
         request.write_text(json.dumps({
             "harness": chosen["harness"], "account": record["account"], "model": chosen["model"] or None,
             "cwd": record["cwd"], "private": str(self.private), "own": str(self.own),
+            "records": str(self.path.parents[2]),
             "scratch": record["scratch"], "session_id": record["id"],
             "writable": [str(result.parent), *(work if args.cwd else [])], "added": added,
             # The brief names this package's own command, and its record.
@@ -556,7 +560,7 @@ class Task(Session):
                     raise Refusal("grants-unread", "ORCH_LANE_NETWORK is set and orch gave no answer"
                                   " for this start: " + detail) from unread
             view = {"confinement": {"state": "unconfined", "cause": "grants-unread", "detail": detail}}
-        record.update(confinement=view["confinement"], launch_inputs=view.get("inputs"))
+        record["confinement"] = view["confinement"]
         self.write(record)
         return view
 
@@ -712,7 +716,7 @@ class Task(Session):
                 # A retry can retire the launch once the closure is durable.
                 record["terminal_closed_at"] = time.time()
                 self.write(record)
-            self.retire_launch(record)
+            self.retire_launch()
         return record
 
     def finish_worker(self, record, outcome):
@@ -836,7 +840,7 @@ class Task(Session):
                 self.stop_browser(record)
                 if scratch.exists():
                     shutil.rmtree(scratch)
-                self.retire_launch(record)
+                self.retire_launch()
                 record["cleanup"] = {"at": time.time(), "state": "done"}
                 self.write(record)
             return record

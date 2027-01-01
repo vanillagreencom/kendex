@@ -240,6 +240,7 @@ On Linux a desktop task runs protected. The harness and each program it starts s
 - A task with `--browser` can reach local programs of this computer even with that setting, so add it only for a browser task.
 - A named path that is missing refuses the launch with `path-missing` and names the path. The launch makes an absent result folder.
 - `--write` refuses the user's home, a folder that holds it, an account folder, a protected sign-in folder and a folder that holds the terminal server's socket. The refusal names the folder.
+- Work, result and `--write` folders must stay separate from the controller's task records. An overlap refuses the launch and names the requested folder.
 - When the Output names a path the task could not see, launch the task again with that path added.
 
 After a package update, orch builds itself once. A launch waits for that build, and refuses with `orch-building` if the build takes longer. Launch the task again when it is done.
@@ -255,6 +256,7 @@ A task that cannot be protected starts without protection. On a computer that [r
 | `linked-seat` | Replace the named link in the Codex home with the real file. |
 | `token-on-session-bus` | Update Copilot CLI. |
 | `lane-writable-home`, `lane-writable-seat`, `grant-terminal-server`, `grant-controller-sign-in-overlap` | Choose a work or result folder that does not hold the path the detail names. |
+| `grant-task-records-overlap` | Choose a folder separate from the controller's task records. |
 
 Any other cause is the refusal that its `detail` spells out.
 

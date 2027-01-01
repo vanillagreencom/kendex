@@ -1980,10 +1980,12 @@ class ProtectedTaskContract(TaskContract):
                                  ("completed", "succeeded", None))
                 self.assertIn(record["terminal"]["window"], self.task_windows())
                 self.assertEqual(json.loads(task.read_text()), status)
+                inputs = next((Path(self.env["HOME"]) / ".cache/kendex/pi-sign-in").iterdir())
+                self.assertTrue((inputs / "grants.json").is_file())
                 closed = self.call("complete", "--id", record["id"], "--outcome", "failed")
                 self.assertEqual((closed["completion"]["outcome"], closed["cleanup"]["state"]), ("succeeded", "done"))
                 self.assertEqual(self.task_windows(), [self.terminal["window"]])
-                for folder in (record["scratch"], record["launch_inputs"], task.with_suffix("")):
+                for folder in (record["scratch"], inputs, task.with_suffix("")):
                     self.assertFalse(Path(folder).exists(), folder)
                 self.assertEqual(Path(record["result_path"]).read_text(), "Output: from inside\n")
 
@@ -2228,6 +2230,26 @@ class ProtectedTaskContract(TaskContract):
                 self.assertIn("refused=" + reason, refused.stderr)
                 self.assertIn(str(path), refused.stderr)
                 self.assertEqual(self.task_windows(), [self.terminal["window"]])
+
+    def test_a_tasks_writable_folders_stay_outside_the_controller_records(self):
+        state = Path(self.env["XDG_STATE_HOME"])
+        results = self.results
+        for option, added, cwd, destination, blocked in (
+            ("--write", ("--write", state), self.work, results, state),
+            ("--cwd", (), state, results, state),
+            ("--result-file", (), self.work, self.tasks, self.tasks),
+        ):
+            with self.subTest(option=option):
+                self.results = destination
+                windows = self.task_windows()
+                refused = self.protected("claude", *added, cwd=cwd, success=None)
+                self.assertEqual(self.task_windows(), windows, refused.stderr)
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertIn("refused=grant-task-records-overlap", refused.stderr)
+                self.assertIn(str(blocked), refused.stderr)
+        self.results = results
+        record, _ = self.protected("claude", cwd="")
+        self.assertEqual(record["confinement"], {"state": "confined"})
 
     def test_a_task_the_wrapper_cannot_hold_starts_with_its_cause_named(self):
         # Each of these ran before the wrapper stood, and still does.
