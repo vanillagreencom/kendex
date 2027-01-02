@@ -1039,6 +1039,17 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
     }
     // An interpreter that no start shows.
     std::os::unix::fs::symlink("/bin/sh", root.join("view/sh")).unwrap();
+    // The computer's programs that the start and the rows run, and no others:
+    // each link in a folder of PATH adds arguments to the wrapper's command.
+    let (rest, wrapper_bin) = (root.join("rest"), root.join("wrapper"));
+    for (bin, name) in [(&rest, "git"), (&rest, "sleep"), (&wrapper_bin, "bwrap")] {
+        fs::create_dir_all(bin).unwrap();
+        let program = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join(name))
+            .find(|program| program.is_file())
+            .unwrap_or_else(|| panic!("no {name} on PATH"));
+        std::os::unix::fs::symlink(program, bin.join(name)).unwrap();
+    }
     let codex = "#!/bin/sh\necho 'codex-cli 1.0.0'\n";
     let bwrap = |said: &str| format!("#!/bin/sh\necho '{said}' >&2\nexit 1\n");
     let late = |said: &str| {
@@ -1101,7 +1112,7 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
     ];
     std::thread::scope(|scope| {
         for (n, (name, text, cause, refused)) in rows.iter().enumerate() {
-            let (root, codex) = (&root, &codex);
+            let (root, codex, rest, wrapper_bin) = (&root, &codex, &rest, &wrapper_bin);
             scope.spawn(move || {
                 let bin = root.join(format!("bin-{n}"));
                 fs::create_dir(&bin).unwrap();
@@ -1136,9 +1147,6 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
                     "claude-account",
                 ]
                 .contains(name);
-                let without = ["codex", "claude", "copilot", "bwrap"];
-                let without = &without[..if absent { 4 } else { 3 }];
-                let rest = support::path_without(&root.join(format!("rest-{n}")), without);
                 let mut behind = root.join(format!("behind-{n}"));
                 match *name {
                     "standing" | "gone" => behind = root.join(format!("work/tools-{n}")),
@@ -1160,7 +1168,12 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
                     };
                     support::write_executable(&behind.join(first), second);
                 }
-                let path = format!("{}:{}:{rest}", bin.display(), behind.display());
+                let mut folders = vec![&bin, &behind, rest];
+                if !absent {
+                    folders.push(wrapper_bin);
+                }
+                let path = std::env::join_paths(folders).unwrap();
+                let path = path.to_str().unwrap();
                 let run = match *name {
                     "user" | "net" => without_namespaces(name),
                     _ => support::isolated(),
@@ -1169,7 +1182,7 @@ fn a_task_goes_on_unprotected_only_over_a_proved_fact_of_the_computer() {
                     run,
                     root,
                     &format!("private-{n}"),
-                    &path,
+                    path,
                     "",
                     (harness, &seat),
                     false,
