@@ -5037,6 +5037,7 @@ exec {script} "$@"
     def test_inventory_refusals(self):
         cases = [
             ("inventory-fields", [{**self.row, "target": "bad\nvalue"}]),
+            ("inventory-fields", [{**self.row, "mode": "worker"}]),
             ("inventory-duplicate", [self.row, self.row]),
             ("inventory-path", [{**self.row, "clone": "relative"}]),
             ("inventory-repo", [self.row, {**self.row, "item": "TEST-2", "repo": "owner/other", "clone": "/other"}]),

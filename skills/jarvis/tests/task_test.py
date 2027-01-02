@@ -1163,8 +1163,8 @@ sys.exit(task.main())
                 '        if not record["cleanup"]:\n            # A refused teardown', "        if False:\n            # A refused teardown"),),
              "test_complete_closes_the_task_s_window_and_browser"),
             ("complete-retry", "task.py", (
-                ('                return self.finish_worker(record, outcome)\n            if record["completion"] is None:',
-                 '                return self.finish_worker(record, outcome)\n'
+                ('            record = self.read()\n            if record["completion"] is None:',
+                 '            record = self.read()\n'
                  '            first_completion = record["completion"] is None\n'
                  '            if record["completion"] is None:'),
                 ('            return record if INSIDE else self.tear_down(record)\n',

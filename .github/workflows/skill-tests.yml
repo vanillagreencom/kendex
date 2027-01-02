@@ -1124,7 +1124,8 @@ jobs:
            (github.event_name == 'workflow_dispatch' && matrix.shard == 'orch-state'))
         run: |
           wire_suite=skills/github/tests/git-https-auth.test.sh
-          [ "$(tools/ci-job-set --suite-list "$wire_suite")" = "$wire_suite" ] || exit 0
+          selected_wire="$(tools/ci-job-set --suite-list "$wire_suite")" || exit $?
+          [ "$selected_wire" = "$wire_suite" ] || exit 0
           [ "$RUN_ALL_SHARD" != rest ] || printf 'WORKER_NAMESPACE_EVIDENCE_SUITE=%s\n' "$wire_suite" >>"$GITHUB_ENV"
           printf 'worker-namespace-context: run=%s attempt=%s head=%s shard=%s suite=%s\n' \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$RUN_ALL_SHARD" "$wire_suite"
