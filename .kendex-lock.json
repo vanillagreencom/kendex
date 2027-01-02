@@ -328,6 +328,7 @@
     "1d99ad54bdd6c9c2": {"reason":"required-by","by":"bbf7f6f368d5bbcc"},
     "1da2ae07871ccfc1": {"reason":"required-by","by":"3dd99aa8e70d405f"},
     "1df00501c2aebff5": {"reason":"required-by","by":"4c057a2116f95bb5"},
+    "1dfdc5c8975426df": {"reason":"required-by","by":"483eb747d02c01f7"},
     "20b1ecc667a53e1a": {"reason":"required-by","by":"560afcf2f946ad96"},
     "27f051b160a4acf9": {"reason":"required-by","by":"5a39c2ca554bdc2f"},
     "27f515ab0c61d825": {"reason":"required-by","by":"8adf03786b31a91d"},
@@ -406,6 +407,7 @@
     "cde51957e110284c": {"reason":"required-by","by":"d06842f57c910d32"},
     "cf7aa00b261c2a58": {"reason":"required-by","by":"96237ee0f699fc68"},
     "d2486845548e70ac": {"reason":"required-by","by":"0e34daa816075af4"},
+    "d3b6d40abf504c06": {"reason":"required-by","by":"970b803e48e2686e"},
     "d49fcc78117c118e": {"reason":"required-by","by":"aebdb8fbd160e2f2"},
     "d69e2aca43056c46": {"reason":"required-by","by":"d29ad1d70bd4ea5a"},
     "d8285306ac33e25d": {"reason":"required-by","by":"89bf7656c8250245"},
@@ -418,6 +420,7 @@
     "df13212d3fb17d7d": {"reason":"required-by","by":"69a7e560e5e1b7bf"},
     "df139924f4c9ed6d": {"reason":"required-by","by":"026a6118a7cf6c13"},
     "e637e6619ea8ff32": {"reason":"required-by","by":"8ca252b299f83036"},
+    "eb3e945b2cf0d340": {"reason":"required-by","by":"3dff68bf03d5e94a"},
     "ed462ef002ebb019": {"reason":"required-by","by":"a36fb9204bcc104b"},
     "eea16ccf41a42125": {"reason":"required-by","by":"a0310f233d297015"},
     "efb9a0772c2f09e9": {"reason":"required-by","by":"12bb1b001a2177d5"},
@@ -439,8 +442,10 @@
     "02e27c5fb9d5d6e8": {"installation":"638a9309ffe5f1ca","sourceRepo":".","reasons":["92a6ea4530746687","193843aa51bac613"]},
     "051fa2161264103b": {"installation":"40564b9676148d8f","sourceRepo":".","reasons":["92a6ea4530746687","72b85cac8935cfd3"]},
     "0687aa31a1809a28": {"installation":"84a30dd80a293588","sourceRepo":".","reasons":["92a6ea4530746687","811c3d7e00a17a7f"]},
+    "09b8c583b957f3c4": {"installation":"a00be2fffdf5df86","sourceRepo":".","reasons":["92a6ea4530746687","1dfdc5c8975426df"]},
     "0a4f9aff491a3f28": {"installation":"ffefd0dc0817d92d","sourceRepo":".","reasons":["92a6ea4530746687","0cbc375ebe09eaa6","ac81c43bf82fb160","95244fafe7f4ba5e","a5e72ae76db94f8a","07fbec7ccc450aa5","c079936fc9cdeedc"]},
     "0b1ac8749b8f153a": {"installation":"48fb0cb8d4e03c48","sourceRepo":".","reasons":["92a6ea4530746687","1da2ae07871ccfc1","72b85cac8935cfd3"]},
+    "0cb9ec5faf869d23": {"installation":"3dff68bf03d5e94a","sourceRepo":".","reasons":["5d95b65d431d9ca8","c3f10897ab6b9b9b"]},
     "0f695e3eb4c095d0": {"installation":"06cd8d02284ae668","sourceRepo":".","reasons":["92a6ea4530746687","72b85cac8935cfd3"]},
     "106b6222997f4ee7": {"installation":"d812251fc54cdefb","sourceRepo":".","reasons":["92a6ea4530746687","b865feb4044bc88d"]},
     "148004cc04164dc2": {"installation":"29dde05e1cf75c94","sourceRepo":".","reasons":["92a6ea4530746687"]},
@@ -462,9 +467,9 @@
     "303cb00042dc30d8": {"installation":"5a39c2ca554bdc2f","sourceRepo":".","reasons":["92a6ea4530746687","5db6ae11d854a502"]},
     "342074cda7f04e5c": {"installation":"8adf03786b31a91d","sourceRepo":".","reasons":["92a6ea4530746687","5db6ae11d854a502"]},
     "3437dadedfe0d490": {"installation":"3380d74653acffa3","sourceRepo":".","reasons":["92a6ea4530746687","1d0e834ed78448de"]},
-    "3a763e66cdc47172": {"installation":"60973ebff7a674ed","sourceRepo":".","reasons":["92a6ea4530746687","1b104c7a89bd216e"]},
     "43f95f174059e989": {"installation":"9ef4741d55185008","sourceRepo":".","reasons":["92a6ea4530746687","093f5483cc894db9","811c3d7e00a17a7f","95bfec63c3516851","b865feb4044bc88d","ca2eacc2f311026e","4fb97c6674679f0b","548bab6504023efb"]},
     "4610e7c96218058e": {"installation":"f3c7c519a4b0e0f1","sourceRepo":".","reasons":["9fdaa5ee7d5df365","b45c95102bc19e1e"]},
+    "491d8e0d6a1bc5a6": {"installation":"60973ebff7a674ed","sourceRepo":".","reasons":["92a6ea4530746687","d3b6d40abf504c06"]},
     "49315a5d17f4583e": {"installation":"bf2a36085d814278","sourceRepo":".","reasons":["92a6ea4530746687"]},
     "4b59987e22c9df30": {"installation":"b6606c1b751f4e94","sourceRepo":".","reasons":["92a6ea4530746687"]},
     "4cab937dd98acb11": {"installation":"a0310f233d297015","sourceRepo":".","reasons":["92a6ea4530746687"]},
@@ -475,6 +480,7 @@
     "59580c851ea48be2": {"installation":"eefecec58d408e58","sourceRepo":".","reasons":["92a6ea4530746687","72b85cac8935cfd3"]},
     "5b02020b3e171cb9": {"installation":"026a6118a7cf6c13","sourceRepo":".","reasons":["92a6ea4530746687"]},
     "5c1a501bf700ebb3": {"installation":"430bff699be2ec9d","sourceRepo":".","reasons":["92a6ea4530746687","5d95b65d431d9ca8","ac81c43bf82fb160","a5e72ae76db94f8a","d49fcc78117c118e","72b85cac8935cfd3"]},
+    "5ce69faa23dc71b4": {"installation":"483eb747d02c01f7","sourceRepo":".","reasons":["06b051dc132acce7","2e7534131b191908"]},
     "5e0906d2ad1497d5": {"installation":"48deaa9c23c8f3c3","sourceRepo":".","reasons":["92a6ea4530746687","64e69df3e76e4f58","9cb781869b98d2e0","7e24077e70fee99c","0ac0d0d71e6fc94f","fdead212b44c39e3","d8285306ac33e25d","0b6d43220a6d3156"]},
     "5e492cf941f6b294": {"installation":"9f179a345a0094f8","sourceRepo":".","reasons":["92a6ea4530746687","fea9de1afec27baf"]},
     "5ee45bd64b59a15a": {"installation":"cd9c6a573947b45c","sourceRepo":".","reasons":["92a6ea4530746687","193843aa51bac613"]},
@@ -525,7 +531,9 @@
     "bd517e83c215fc39": {"installation":"158cb4173f128fbd","sourceRepo":".","reasons":["92a6ea4530746687"]},
     "bf882484ec8be53a": {"installation":"5b019b96a7aff7e4","sourceRepo":".","reasons":["92a6ea4530746687","548bab6504023efb"]},
     "c10da23e19f2dd4c": {"installation":"48e0810cc2d4de75","sourceRepo":".","reasons":["92a6ea4530746687","5b3665eca34edf6c","20b1ecc667a53e1a","c31f2b0f336da64e","0412eb4ea5218de1","027e264c82d4ee1f","ed462ef002ebb019","433fc2c02eaae3ec","70722bb2533c47f2"]},
+    "c16eb3b78dbb6639": {"installation":"970b803e48e2686e","sourceRepo":".","reasons":["1b104c7a89bd216e","bbbc0ef8fcbecf13"]},
     "c4d573c1a051517c": {"installation":"0e34daa816075af4","sourceRepo":".","reasons":["92a6ea4530746687"]},
+    "c7047e5c2c3370bc": {"installation":"566a0819966d7d07","sourceRepo":".","reasons":["92a6ea4530746687","eb3e945b2cf0d340"]},
     "cdb6b27c289627f8": {"installation":"109c53b8b8f7a2cc","sourceRepo":".","reasons":["92a6ea4530746687","27f515ab0c61d825","27f051b160a4acf9","d69e2aca43056c46","5ef4d8a5def19048","571fe614b1aae8b7"]},
     "d215f8824251b1f3": {"installation":"31fc7c0ba08c9139","sourceRepo":".","reasons":["efc827f8a0cbee2f","7a626689a34bde31"]},
     "d415b0704f4eaf96": {"installation":"358d6a6ac8dd672d","sourceRepo":".","reasons":["92a6ea4530746687","c079936fc9cdeedc"]},
@@ -536,7 +544,6 @@
     "d695f8d668c4b3c6": {"installation":"a898dae4fec4dc00","sourceRepo":".","reasons":["92a6ea4530746687","72b85cac8935cfd3"]},
     "d8e16cdd19792bcf": {"installation":"4c057a2116f95bb5","sourceRepo":".","reasons":["92a6ea4530746687","2d12859685f70689"]},
     "de33c010b0566236": {"installation":"6b824720a126b538","sourceRepo":".","reasons":["92a6ea4530746687"]},
-    "de7f42454da8a09a": {"installation":"a00be2fffdf5df86","sourceRepo":".","reasons":["92a6ea4530746687","06b051dc132acce7"]},
     "dffaddf1cc680f25": {"installation":"8c04bf94683e0e8c","sourceRepo":".","reasons":["6e7bcbe34312482e","fadd61e4405e1211"]},
     "e057b6372501d92d": {"installation":"d323fa4a2668051d","sourceRepo":".","reasons":["92a6ea4530746687"]},
     "e227e970d2879b70": {"installation":"066f2e30ec0b75b4","sourceRepo":".","reasons":["92a6ea4530746687","2d4645d5f430eda7"]},
@@ -546,7 +553,6 @@
     "e9e4fd8fcc6b3928": {"installation":"a50c206f5b45d4b8","sourceRepo":".","reasons":["92a6ea4530746687","06b051dc132acce7","811c3d7e00a17a7f","b865feb4044bc88d","1da2ae07871ccfc1","72b85cac8935cfd3"]},
     "f004936b61b11a72": {"installation":"c78262a393694d5d","sourceRepo":".","reasons":["92a6ea4530746687","7510353fe28fb04a"]},
     "f294b7bea2fdb200": {"installation":"fbc7ba106ab1b7e7","sourceRepo":".","reasons":["2aaa3328e7e9799e"]},
-    "f50bdf9403f68c28": {"installation":"566a0819966d7d07","sourceRepo":".","reasons":["92a6ea4530746687","5d95b65d431d9ca8"]},
     "f574624b3da0df8c": {"installation":"d06842f57c910d32","sourceRepo":".","reasons":["92a6ea4530746687","80324e1b79a286e8","7190cd7eeace5cd9","f23308d52180bc1f","f57a075902c66420"]},
     "f8bc80fad792e757": {"installation":"b78b84b06c72022f","sourceRepo":".","reasons":["92a6ea4530746687","80324e1b79a286e8","0249809811f5c2a6","f57a075902c66420","cde51957e110284c","97af40daa4b08219","e637e6619ea8ff32","5db6ae11d854a502"]},
     "fbb99b634e4d8658": {"installation":"96237ee0f699fc68","sourceRepo":".","reasons":["92a6ea4530746687"]},
@@ -4626,12 +4632,12 @@
     "hook:ux-copy-note:claude": {
       "installation": "a00be2fffdf5df86",
       "sourceRepo": ".",
-      "sourceHash": "9333397f72fb9f2cb9969e707530428844b8f67dd2ec21ffdeea58d309e2c3c6",
+      "sourceHash": "108cad5c217dcfc1ecc26b30de823c291bdf20e67f1f5acc736ab48220836895",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "2854edb7c242b7473b73aea7466eb522a6a0301831e9439e9c02bf23993190c1",
+      "renderedHash": "ea8bced32d98f82359f7ebb40aebb1570a0a90004a8d7db9f7f1e2efa9b7246b",
       "enabled": true,
       "emitted": {
         "kind": "hook",
@@ -4645,18 +4651,18 @@
         "command": "[ -z \"${COPILOT_PROJECT_DIR-}\" ] || exit 0; bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/ux-copy-note.sh\"",
         "matcher": "Edit|MultiEdit|Write|Bash"
       },
-      "reasons": ["92a6ea4530746687","06b051dc132acce7"],
-      "requirerProvenance": {"rows":["798c694ff87f872c","d4964a0a94e43fae","00c3705a2a91d4da","73abcb4f261833bb","f294b7bea2fdb200","f004936b61b11a72","43f95f174059e989","106b6222997f4ee7","dffaddf1cc680f25","705cefa9afbc7209","0687aa31a1809a28","a9c5e53db5db995a","99479d9ada34b903","de33c010b0566236","c10da23e19f2dd4c","1d4910a8cee0b628","64ca2d52d0b595b4","20ec2b42559beb3d","667df2367324f39b","96f38862a3345d05","bf882484ec8be53a","b2433a036e7f88d0"]}
+      "reasons": ["92a6ea4530746687","1dfdc5c8975426df"],
+      "requirerProvenance": {"rows":["798c694ff87f872c","d4964a0a94e43fae","00c3705a2a91d4da","73abcb4f261833bb","f294b7bea2fdb200","f004936b61b11a72","43f95f174059e989","106b6222997f4ee7","dffaddf1cc680f25","705cefa9afbc7209","0687aa31a1809a28","5ce69faa23dc71b4","a9c5e53db5db995a","99479d9ada34b903","de33c010b0566236","c10da23e19f2dd4c","1d4910a8cee0b628","64ca2d52d0b595b4","20ec2b42559beb3d","667df2367324f39b","96f38862a3345d05","bf882484ec8be53a","b2433a036e7f88d0","09b8c583b957f3c4"]}
     },
     "hook:ux-copy-note:codex": {
       "installation": "60973ebff7a674ed",
       "sourceRepo": ".",
-      "sourceHash": "9333397f72fb9f2cb9969e707530428844b8f67dd2ec21ffdeea58d309e2c3c6",
+      "sourceHash": "108cad5c217dcfc1ecc26b30de823c291bdf20e67f1f5acc736ab48220836895",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "2854edb7c242b7473b73aea7466eb522a6a0301831e9439e9c02bf23993190c1",
+      "renderedHash": "ea8bced32d98f82359f7ebb40aebb1570a0a90004a8d7db9f7f1e2efa9b7246b",
       "enabled": true,
       "emitted": {
         "kind": "hook",
@@ -4670,18 +4676,18 @@
         "command": "p='.codex/hooks/ux-copy-note.sh'; r=$({ cd -P . && pwd; } 2>/dev/null); case $r in /*) ;; *) r=;; esac; while [ -n \"$r\" ] && ! [ -f \"$r/$p\" ]; do [ \"$r\" = / ] && r= || { r=${r%/*}; [ -n \"$r\" ] || r=/; }; done; [ -n \"$r\" ] || { printf 'kendex-hook-missing: %s\\nNo directory above %s holds this script. Run kendex refresh in the project.\\n' \"$p\" \"$PWD\" >&2; exit 1; }; bash \"$r/$p\"",
         "matcher": "Edit|MultiEdit|Write|Bash"
       },
-      "reasons": ["92a6ea4530746687","1b104c7a89bd216e"],
-      "requirerProvenance": {"rows":["a1279d3d03fc1150","5b02020b3e171cb9","84339b20c950972c","a5f046671292a79a","7c80396b9a4d1dbe","148004cc04164dc2","f8bc80fad792e757","a3a8128bd5734e27","23c9b5d33dd25e94","f574624b3da0df8c","a3e65cf4459d81ac","52a46c8dbc26939e","cdb6b27c289627f8","342074cda7f04e5c","303cb00042dc30d8","e5e1ba84818a1e43","2fe7679aa67264fd","9a2296991d39f916"]}
+      "reasons": ["92a6ea4530746687","d3b6d40abf504c06"],
+      "requirerProvenance": {"rows":["a1279d3d03fc1150","5b02020b3e171cb9","84339b20c950972c","a5f046671292a79a","7c80396b9a4d1dbe","148004cc04164dc2","f8bc80fad792e757","a3a8128bd5734e27","23c9b5d33dd25e94","f574624b3da0df8c","a3e65cf4459d81ac","c16eb3b78dbb6639","52a46c8dbc26939e","cdb6b27c289627f8","342074cda7f04e5c","303cb00042dc30d8","e5e1ba84818a1e43","2fe7679aa67264fd","9a2296991d39f916","491d8e0d6a1bc5a6"]}
     },
     "hook:ux-copy-note:pi": {
       "installation": "566a0819966d7d07",
       "sourceRepo": ".",
-      "sourceHash": "9333397f72fb9f2cb9969e707530428844b8f67dd2ec21ffdeea58d309e2c3c6",
+      "sourceHash": "108cad5c217dcfc1ecc26b30de823c291bdf20e67f1f5acc736ab48220836895",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "5c760a1021a6c2257bc0737c133c583c0400932545aef5d33cf3bd78639ee07a",
+      "renderedHash": "c2673da0b036f1b36b7912702bce78173a7356effb1e7c22d1ab91eb5234a1b4",
       "enabled": true,
       "emitted": {
         "kind": "hook",
@@ -4695,8 +4701,8 @@
         "command": "p='.pi/kendex/hooks/ux-copy-note.sh'; r=$({ cd -P . && pwd; } 2>/dev/null); case $r in /*) ;; *) r=;; esac; while [ -n \"$r\" ] && ! [ -f \"$r/$p\" ]; do [ \"$r\" = / ] && r= || { r=${r%/*}; [ -n \"$r\" ] || r=/; }; done; [ -n \"$r\" ] || { printf 'kendex-hook-missing: %s\\nNo directory above %s holds this script. Run kendex refresh in the project.\\n' \"$p\" \"$PWD\" >&2; exit 1; }; bash \"$r/$p\"",
         "matcher": "Edit|MultiEdit|Write|Bash"
       },
-      "reasons": ["92a6ea4530746687","5d95b65d431d9ca8"],
-      "requirerProvenance": {"rows":["a7862289acde24a2","1fd8a95efb8b7e05","e227e970d2879b70","58abe2076be618c2","8001312e0ef8286a","8a2b090679ee52ce","0a4f9aff491a3f28","a6a969e52ed08119","4610e7c96218058e","850dbcf11b725084","d4b17abd4a449102","e057b6372501d92d","ab6e5f68b56ea42f","01ec2acd335fac5a","d415b0704f4eaf96","aca4ed6813b5058f","b41a52dc1851702c","52e31112a9cd29e2"]}
+      "reasons": ["92a6ea4530746687","eb3e945b2cf0d340"],
+      "requirerProvenance": {"rows":["a7862289acde24a2","1fd8a95efb8b7e05","e227e970d2879b70","58abe2076be618c2","8001312e0ef8286a","8a2b090679ee52ce","0a4f9aff491a3f28","a6a969e52ed08119","4610e7c96218058e","850dbcf11b725084","d4b17abd4a449102","0cb9ec5faf869d23","e057b6372501d92d","ab6e5f68b56ea42f","01ec2acd335fac5a","d415b0704f4eaf96","aca4ed6813b5058f","b41a52dc1851702c","52e31112a9cd29e2","c7047e5c2c3370bc"]}
     },
     "hook:worktree-prompt-claim:claude": {
       "installation": "8901959b4209b6b1",
@@ -5051,7 +5057,7 @@
     "skill:code-quality:claude": {
       "installation": "82a034d8dae3ef41",
       "sourceRepo": ".",
-      "sourceHash": "87c830d2ec2b3e30935eb0ddea229bdc6d1eba6203cc3b22e4159d35d319b6be",
+      "sourceHash": "fc8d21d340d0235d81b6a4ed4e340cda8f9d63c0c83ba8716a9783941e491dad",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -5072,7 +5078,7 @@
     "skill:code-quality:codex": {
       "installation": "de1aa3ca845d77f8",
       "sourceRepo": ".",
-      "sourceHash": "87c830d2ec2b3e30935eb0ddea229bdc6d1eba6203cc3b22e4159d35d319b6be",
+      "sourceHash": "fc8d21d340d0235d81b6a4ed4e340cda8f9d63c0c83ba8716a9783941e491dad",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -5092,7 +5098,7 @@
     "skill:code-quality:copilot": {
       "installation": "76d69d3d854b81b7",
       "sourceRepo": ".",
-      "sourceHash": "87c830d2ec2b3e30935eb0ddea229bdc6d1eba6203cc3b22e4159d35d319b6be",
+      "sourceHash": "fc8d21d340d0235d81b6a4ed4e340cda8f9d63c0c83ba8716a9783941e491dad",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -5112,7 +5118,7 @@
     "skill:code-quality:pi": {
       "installation": "3d494a7d150719a0",
       "sourceRepo": ".",
-      "sourceHash": "87c830d2ec2b3e30935eb0ddea229bdc6d1eba6203cc3b22e4159d35d319b6be",
+      "sourceHash": "fc8d21d340d0235d81b6a4ed4e340cda8f9d63c0c83ba8716a9783941e491dad",
       "selector": {
         "sourceRev": null,
         "rev": null
@@ -5309,8 +5315,8 @@
           ".claude/skills/decider"
         ]
       },
-      "reasons": ["92a6ea4530746687","093f5483cc894db9","641ab48e065f0230","5c0c000309104214","2e7534131b191908"],
-      "requirerProvenance": {"rows":["798c694ff87f872c","d4964a0a94e43fae","00c3705a2a91d4da","e9e4fd8fcc6b3928","73abcb4f261833bb","f294b7bea2fdb200","f004936b61b11a72","43f95f174059e989","106b6222997f4ee7","dffaddf1cc680f25","705cefa9afbc7209","0687aa31a1809a28","a9c5e53db5db995a","99479d9ada34b903","0b1ac8749b8f153a","1b9aa98a9921f427","de33c010b0566236","c10da23e19f2dd4c","1d4910a8cee0b628","64ca2d52d0b595b4","20ec2b42559beb3d","667df2367324f39b","96f38862a3345d05","bf882484ec8be53a","b2433a036e7f88d0","de7f42454da8a09a"]}
+      "reasons": ["92a6ea4530746687","093f5483cc894db9","641ab48e065f0230","5c0c000309104214"],
+      "requirerProvenance": {"rows":["798c694ff87f872c","d4964a0a94e43fae","00c3705a2a91d4da","e9e4fd8fcc6b3928","73abcb4f261833bb","f294b7bea2fdb200","f004936b61b11a72","43f95f174059e989","106b6222997f4ee7","dffaddf1cc680f25","705cefa9afbc7209","0687aa31a1809a28","a9c5e53db5db995a","99479d9ada34b903","0b1ac8749b8f153a","1b9aa98a9921f427","de33c010b0566236","c10da23e19f2dd4c","1d4910a8cee0b628","64ca2d52d0b595b4","20ec2b42559beb3d","667df2367324f39b","96f38862a3345d05","bf882484ec8be53a","b2433a036e7f88d0"]}
     },
     "skill:decider:codex": {
       "installation": "b42919d5076d82d9",
@@ -5329,8 +5335,8 @@
           ".agents/skills/decider"
         ]
       },
-      "reasons": ["92a6ea4530746687","80324e1b79a286e8","6f7d33d677d1ab1b","f23308d52180bc1f","bbbc0ef8fcbecf13"],
-      "requirerProvenance": {"rows":["a1279d3d03fc1150","5b02020b3e171cb9","84339b20c950972c","a0186256a03bdf93","a5f046671292a79a","7c80396b9a4d1dbe","148004cc04164dc2","f8bc80fad792e757","a3a8128bd5734e27","23c9b5d33dd25e94","f574624b3da0df8c","a3e65cf4459d81ac","52a46c8dbc26939e","d523191b827696a8","cdb6b27c289627f8","342074cda7f04e5c","303cb00042dc30d8","e5e1ba84818a1e43","2fe7679aa67264fd","9a2296991d39f916","3a763e66cdc47172"]}
+      "reasons": ["92a6ea4530746687","80324e1b79a286e8","6f7d33d677d1ab1b","f23308d52180bc1f"],
+      "requirerProvenance": {"rows":["a1279d3d03fc1150","5b02020b3e171cb9","84339b20c950972c","a0186256a03bdf93","a5f046671292a79a","7c80396b9a4d1dbe","148004cc04164dc2","f8bc80fad792e757","a3a8128bd5734e27","23c9b5d33dd25e94","f574624b3da0df8c","a3e65cf4459d81ac","52a46c8dbc26939e","d523191b827696a8","cdb6b27c289627f8","342074cda7f04e5c","303cb00042dc30d8","e5e1ba84818a1e43","2fe7679aa67264fd","9a2296991d39f916"]}
     },
     "skill:decider:copilot": {
       "installation": "2549c4337b65258e",
@@ -5369,8 +5375,8 @@
           ".agents/skills/decider"
         ]
       },
-      "reasons": ["92a6ea4530746687","0cbc375ebe09eaa6","4fcd72e6dff61d03","2d4645d5f430eda7","c3f10897ab6b9b9b"],
-      "requirerProvenance": {"rows":["a7862289acde24a2","1fd8a95efb8b7e05","e227e970d2879b70","5c1a501bf700ebb3","58abe2076be618c2","8001312e0ef8286a","8a2b090679ee52ce","0a4f9aff491a3f28","a6a969e52ed08119","4610e7c96218058e","850dbcf11b725084","d4b17abd4a449102","758afb52d774a4b4","e057b6372501d92d","ab6e5f68b56ea42f","01ec2acd335fac5a","d415b0704f4eaf96","aca4ed6813b5058f","b41a52dc1851702c","52e31112a9cd29e2","f50bdf9403f68c28"]}
+      "reasons": ["92a6ea4530746687","0cbc375ebe09eaa6","4fcd72e6dff61d03","2d4645d5f430eda7"],
+      "requirerProvenance": {"rows":["a7862289acde24a2","1fd8a95efb8b7e05","e227e970d2879b70","5c1a501bf700ebb3","58abe2076be618c2","8001312e0ef8286a","8a2b090679ee52ce","0a4f9aff491a3f28","a6a969e52ed08119","4610e7c96218058e","850dbcf11b725084","d4b17abd4a449102","758afb52d774a4b4","e057b6372501d92d","ab6e5f68b56ea42f","01ec2acd335fac5a","d415b0704f4eaf96","aca4ed6813b5058f","b41a52dc1851702c","52e31112a9cd29e2"]}
     },
     "skill:deep-research:claude": {
       "installation": "bbf7f6f368d5bbcc",
@@ -7097,12 +7103,12 @@
     "skill:ux-copy:claude": {
       "installation": "483eb747d02c01f7",
       "sourceRepo": ".",
-      "sourceHash": "d290edda1b51deda2a19eda47d6c8bf119d12c02474180e39eed1f6ebfecb9c7",
+      "sourceHash": "5c5d998003cf2d33b3d397ce7d6e5f80bdfac5a8a386980c13197fd284d71c9c",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "6da2584c641a0a9dcdeb993b9fe89a88e45e6c05d5d90274c3fe5e111698a1f1",
+      "renderedHash": "30346cb5221fc49ebedaf530c04df52177836a0db312eca13754133d38688c1e",
       "enabled": true,
       "emitted": {
         "kind": "skill",
@@ -7113,17 +7119,17 @@
         ]
       },
       "reasons": ["06b051dc132acce7","2e7534131b191908"],
-      "requirerProvenance": {"rows":["798c694ff87f872c","d4964a0a94e43fae","00c3705a2a91d4da","73abcb4f261833bb","f294b7bea2fdb200","f004936b61b11a72","43f95f174059e989","106b6222997f4ee7","dffaddf1cc680f25","705cefa9afbc7209","0687aa31a1809a28","a9c5e53db5db995a","99479d9ada34b903","de33c010b0566236","c10da23e19f2dd4c","1d4910a8cee0b628","64ca2d52d0b595b4","20ec2b42559beb3d","667df2367324f39b","96f38862a3345d05","bf882484ec8be53a","b2433a036e7f88d0","de7f42454da8a09a"]}
+      "requirerProvenance": {"rows":["798c694ff87f872c","d4964a0a94e43fae","00c3705a2a91d4da","73abcb4f261833bb","f294b7bea2fdb200","f004936b61b11a72","43f95f174059e989","106b6222997f4ee7","dffaddf1cc680f25","705cefa9afbc7209","0687aa31a1809a28","5ce69faa23dc71b4","a9c5e53db5db995a","99479d9ada34b903","de33c010b0566236","c10da23e19f2dd4c","1d4910a8cee0b628","64ca2d52d0b595b4","20ec2b42559beb3d","667df2367324f39b","96f38862a3345d05","bf882484ec8be53a","b2433a036e7f88d0","09b8c583b957f3c4"]}
     },
     "skill:ux-copy:codex": {
       "installation": "970b803e48e2686e",
       "sourceRepo": ".",
-      "sourceHash": "d290edda1b51deda2a19eda47d6c8bf119d12c02474180e39eed1f6ebfecb9c7",
+      "sourceHash": "5c5d998003cf2d33b3d397ce7d6e5f80bdfac5a8a386980c13197fd284d71c9c",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "6da2584c641a0a9dcdeb993b9fe89a88e45e6c05d5d90274c3fe5e111698a1f1",
+      "renderedHash": "30346cb5221fc49ebedaf530c04df52177836a0db312eca13754133d38688c1e",
       "enabled": true,
       "emitted": {
         "kind": "skill",
@@ -7133,17 +7139,17 @@
         ]
       },
       "reasons": ["1b104c7a89bd216e","bbbc0ef8fcbecf13"],
-      "requirerProvenance": {"rows":["a1279d3d03fc1150","5b02020b3e171cb9","84339b20c950972c","a5f046671292a79a","7c80396b9a4d1dbe","148004cc04164dc2","f8bc80fad792e757","a3a8128bd5734e27","23c9b5d33dd25e94","f574624b3da0df8c","a3e65cf4459d81ac","52a46c8dbc26939e","cdb6b27c289627f8","342074cda7f04e5c","303cb00042dc30d8","e5e1ba84818a1e43","2fe7679aa67264fd","9a2296991d39f916","3a763e66cdc47172"]}
+      "requirerProvenance": {"rows":["a1279d3d03fc1150","5b02020b3e171cb9","84339b20c950972c","a5f046671292a79a","7c80396b9a4d1dbe","148004cc04164dc2","f8bc80fad792e757","a3a8128bd5734e27","23c9b5d33dd25e94","f574624b3da0df8c","a3e65cf4459d81ac","c16eb3b78dbb6639","52a46c8dbc26939e","cdb6b27c289627f8","342074cda7f04e5c","303cb00042dc30d8","e5e1ba84818a1e43","2fe7679aa67264fd","9a2296991d39f916","491d8e0d6a1bc5a6"]}
     },
     "skill:ux-copy:copilot": {
       "installation": "d02e2acdd3aa0679",
       "sourceRepo": ".",
-      "sourceHash": "d290edda1b51deda2a19eda47d6c8bf119d12c02474180e39eed1f6ebfecb9c7",
+      "sourceHash": "5c5d998003cf2d33b3d397ce7d6e5f80bdfac5a8a386980c13197fd284d71c9c",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "6da2584c641a0a9dcdeb993b9fe89a88e45e6c05d5d90274c3fe5e111698a1f1",
+      "renderedHash": "30346cb5221fc49ebedaf530c04df52177836a0db312eca13754133d38688c1e",
       "enabled": true,
       "emitted": {
         "kind": "skill",
@@ -7158,12 +7164,12 @@
     "skill:ux-copy:pi": {
       "installation": "3dff68bf03d5e94a",
       "sourceRepo": ".",
-      "sourceHash": "d290edda1b51deda2a19eda47d6c8bf119d12c02474180e39eed1f6ebfecb9c7",
+      "sourceHash": "5c5d998003cf2d33b3d397ce7d6e5f80bdfac5a8a386980c13197fd284d71c9c",
       "selector": {
         "sourceRev": null,
         "rev": null
       },
-      "renderedHash": "6da2584c641a0a9dcdeb993b9fe89a88e45e6c05d5d90274c3fe5e111698a1f1",
+      "renderedHash": "30346cb5221fc49ebedaf530c04df52177836a0db312eca13754133d38688c1e",
       "enabled": true,
       "emitted": {
         "kind": "skill",
@@ -7173,7 +7179,7 @@
         ]
       },
       "reasons": ["5d95b65d431d9ca8","c3f10897ab6b9b9b"],
-      "requirerProvenance": {"rows":["a7862289acde24a2","1fd8a95efb8b7e05","e227e970d2879b70","58abe2076be618c2","8001312e0ef8286a","8a2b090679ee52ce","0a4f9aff491a3f28","a6a969e52ed08119","4610e7c96218058e","850dbcf11b725084","d4b17abd4a449102","e057b6372501d92d","ab6e5f68b56ea42f","01ec2acd335fac5a","d415b0704f4eaf96","aca4ed6813b5058f","b41a52dc1851702c","52e31112a9cd29e2","f50bdf9403f68c28"]}
+      "requirerProvenance": {"rows":["a7862289acde24a2","1fd8a95efb8b7e05","e227e970d2879b70","58abe2076be618c2","8001312e0ef8286a","8a2b090679ee52ce","0a4f9aff491a3f28","a6a969e52ed08119","4610e7c96218058e","850dbcf11b725084","d4b17abd4a449102","0cb9ec5faf869d23","e057b6372501d92d","ab6e5f68b56ea42f","01ec2acd335fac5a","d415b0704f4eaf96","aca4ed6813b5058f","b41a52dc1851702c","52e31112a9cd29e2","c7047e5c2c3370bc"]}
     },
     "skill:worktree:claude": {
       "installation": "e5a5e90bf95d8df9",
@@ -7414,7 +7420,7 @@
   "sources": {
     "kendex": {
       "repo": "vanillagreencom/kendex",
-      "commit": "f991bc0c11c10084d7cee7bdece8f16c71f20b5c"
+      "commit": "49fbc68e950196a91650a638bc545ef7bc79f5ea"
     }
   },
   "claudeProjectDefault": "released"
