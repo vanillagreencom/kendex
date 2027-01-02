@@ -408,9 +408,16 @@ pub fn judge_lane(row: &Row) -> Reading<LaneVerdict> {
     judge_lane_with(row, true)
 }
 
-/// A Pi turn can end while its helpers still work.
-pub fn judge_lane_turn(row: &Row) -> Reading<LaneVerdict> {
-    judge_lane_with(row, false)
+/// The turn verdict of a Pi Stop that records helpers still at work.
+pub fn pi_turn_with_working_helpers(row: &Row) -> Option<Reading<LaneVerdict>> {
+    (row.harness.as_deref() == Some("pi")
+        && row.event.as_deref() == Some("Stop")
+        && row
+            .working_agents
+            .as_ref()
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0))
+    .then(|| judge_lane_with(row, false))
 }
 
 fn judge_lane_with(row: &Row, count_helpers_as_work: bool) -> Reading<LaneVerdict> {
@@ -425,7 +432,8 @@ fn judge_lane_with(row: &Row, count_helpers_as_work: bool) -> Reading<LaneVerdic
             },
         );
     }
-    if event == "Stop"
+    if count_helpers_as_work
+        && event == "Stop"
         && let Some(count) = &row.working_agents
     {
         // Null is the carrier's failed task read, never evidence of an
@@ -435,7 +443,7 @@ fn judge_lane_with(row: &Row, count_helpers_as_work: bool) -> Reading<LaneVerdic
                 cause: "working-agents-unread",
             };
         };
-        if n > 0 && (count_helpers_as_work || row.harness.as_deref() != Some("pi")) {
+        if n > 0 {
             return Reading::Live(LaneVerdict::Working);
         }
     }

@@ -474,12 +474,11 @@ pub struct Inputs<'a> {
 /// the rows. A failed-turn pane can end a Working row. A Pi lane with no rows is unjudged,
 /// never idle off its pane.
 pub fn classify(inputs: &Inputs) -> LaneState {
-    classify_with(inputs, false, |_| None)
+    classify_with(inputs, |_| None)
 }
 
 fn classify_with(
     inputs: &Inputs,
-    overdue_mail: bool,
     read_pane: impl FnOnce(&LaneState) -> Option<LaneState>,
 ) -> LaneState {
     match inputs.pane {
@@ -566,7 +565,6 @@ fn classify_with(
     }
     if let Some(reading) = inputs.rows {
         let verdict = match reading {
-            Reading::Live(row) if overdue_mail => rows::judge_lane_turn(row),
             Reading::Live(row) => rows::judge_lane(row),
             Reading::Gone => Reading::Gone,
             Reading::Unreadable { cause } => Reading::Unreadable { cause },
@@ -919,7 +917,7 @@ fn read_lane<'a>(
     sockets: &FleetSockets<'_>,
     host: HostRead,
     account_room: Option<bool>,
-    overdue_mail: bool,
+    overdue_wake_limit: Option<&mut Option<String>>,
     scripts: &Path,
 ) -> Observed<'a> {
     let name = lane_name(lane);
@@ -1011,6 +1009,30 @@ fn read_lane<'a>(
         (state, _) => state,
     };
     if let Some(screen) = host.screen {
+        let helper_turn = match current_rows {
+            Some(Reading::Live(row)) if overdue_wake_limit.is_some() => {
+                rows::pi_turn_with_working_helpers(row)
+            }
+            Some(_) | None => None,
+        };
+        let helper_idle = overdue_wake_limit
+            .zip(helper_turn)
+            .and_then(|(limit, turn)| {
+                if let Reading::Live(LaneVerdict::Idle { cause }) = turn {
+                    if screen.is_err() {
+                        *limit = Some("capture-unread".to_owned());
+                    }
+                    Some((
+                        limit,
+                        LaneState::Idle {
+                            capacity: false,
+                            cause,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            });
         let inputs = Inputs {
             pane: None,
             process: Some(&ProcessReading::HarnessUp),
@@ -1019,7 +1041,24 @@ fn read_lane<'a>(
             harness,
             account_room,
         };
-        let state = judge_rows(classify_with(&inputs, overdue_mail, check_host_exit));
+        let state = judge_rows(classify_with(&inputs, |pane| {
+            let host_state = check_host_exit(pane);
+            if let Some((limit, turn)) = helper_idle {
+                // A helper can start a follow-up before Pi writes its next row.
+                if matches!(pane, LaneState::Idle { .. }) {
+                    return Some(turn);
+                }
+                let cause = if let LaneState::Unjudged { cause } = pane {
+                    cause
+                } else if *pane == LaneState::Working {
+                    "pane-working"
+                } else {
+                    "pane-not-idle"
+                };
+                *limit = Some(cause.to_owned());
+            }
+            host_state
+        }));
         if status_overrode_pane {
             return unread(state);
         }
@@ -1111,7 +1150,7 @@ fn read_lane<'a>(
         Some(Reading::Unreadable { cause }) => LaneState::Unreadable {
             cause: cause.to_owned(),
         },
-        None | Some(Reading::Live(_)) => judge_rows(classify_with(&inputs, overdue_mail, |pane| {
+        None | Some(Reading::Live(_)) => judge_rows(classify_with(&inputs, |pane| {
             pane_idle = matches!(
                 pane,
                 LaneState::Idle {
@@ -1287,7 +1326,7 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
     let readers = Readers::kernel();
     let sockets = fleet.tmux_sockets(path, crate::effects::fleet_reach(settings)?.socket)?;
     let last_activity = host.last_activity;
-    let observed = read_lane(lane, &readers, &sockets, host, None, false, &scripts);
+    let observed = read_lane(lane, &readers, &sockets, host, None, None, &scripts);
     let mut said = Produced::default();
     let (counters, doc, _) = lane_state(
         lane,
@@ -1354,6 +1393,7 @@ pub(crate) fn judge(
         false,
         |scripts| Hosts::read(scripts, [lane]).of(lane),
     )
+    .0
 }
 
 pub(super) fn judge_with_capabilities(
@@ -1364,13 +1404,16 @@ pub(super) fn judge_with_capabilities(
     account_room: Option<bool>,
     overdue_mail: bool,
     capabilities: impl FnOnce(&Path) -> Result<Capabilities, String>,
-) -> LaneState {
+) -> (LaneState, Option<String>) {
     let saved = match crate::ops::lane::saved_tmux_reach(fleet_path, lane) {
         Ok(saved) => saved,
         Err(error) => {
-            return LaneState::Unreadable {
-                cause: error.to_string(),
-            };
+            return (
+                LaneState::Unreadable {
+                    cause: error.to_string(),
+                },
+                None,
+            );
         }
     };
     let scripts = super::overseer::scripts_dir(&settings.roots.project);
@@ -1387,16 +1430,17 @@ pub(super) fn judge_with_capabilities(
             .and_then(|reach| reach.socket),
     )
     .with_saved(saved);
-    read_lane(
+    let mut limit = None;
+    let observed = read_lane(
         lane,
         &readers,
         &sockets,
         host,
         account_room,
-        overdue_mail,
+        overdue_mail.then_some(&mut limit),
         &scripts,
-    )
-    .state
+    );
+    (observed.state, limit)
 }
 
 /// The non-blank lines of `block`, the last `cap` of them.
@@ -1741,15 +1785,7 @@ fn observe_pass(
                 ));
             }
             let failed_status = matches!(host.status, Some(Err(_)));
-            let mut obs = read_lane(
-                lane,
-                pass.readers,
-                &sockets,
-                host,
-                None,
-                false,
-                pass.scripts,
-            );
+            let mut obs = read_lane(lane, pass.readers, &sockets, host, None, None, pass.scripts);
             obs.continuation_lane = continuation_lane;
             // The lane status verb carries this cause as unjudged. The
             // watch reports that failed provider read as lane-unreadable.

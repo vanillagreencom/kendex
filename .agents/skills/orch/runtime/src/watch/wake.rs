@@ -877,8 +877,12 @@ fn overseer_target(
 enum Read {
     /// Positively idle, with the bound file's user-turn count.
     Idle { turns: u64 },
-    /// Idle, and no confirmable route: nothing to type into.
-    Limit { harness: String, cause: String },
+    /// An obstacle worth reporting before typing. An idle target also reports idle mail.
+    Limit {
+        harness: String,
+        cause: String,
+        idle: bool,
+    },
     /// Not idle, or the pane gone or unreadable.
     Refused,
 }
@@ -1828,7 +1832,7 @@ impl Wake {
             }
             match self.read(target, false)? {
                 Read::Idle { .. } => self.confirm(target, &mark)?,
-                Read::Limit { harness, cause } => Confirmation::Limit { harness, cause },
+                Read::Limit { harness, cause, .. } => Confirmation::Limit { harness, cause },
                 Read::Refused => Confirmation::Refused,
             }
         } else {
@@ -2058,7 +2062,7 @@ impl Wake {
         };
         let events = match self.read(target, false)? {
             Read::Refused => return Ok(()),
-            Read::Limit { harness, cause } => {
+            Read::Limit { harness, cause, .. } => {
                 mark.outcome = Some(WakeOutcome::Limit {
                     harness: harness.clone(),
                     cause: cause.clone(),
@@ -2182,17 +2186,18 @@ impl Wake {
             Some(_) => vec![event],
             None => vec![Event::IdleUnread { lane: name.clone() }, event],
         };
-        let limit = |mark: &mut WakeMark, harness: String, cause: String| {
+        let limit = |mark: &mut WakeMark, harness: String, cause: String, idle: bool| {
             mark.outcome = Some(WakeOutcome::Limit {
                 harness: harness.clone(),
                 cause: cause.clone(),
             });
-            lines(Event::WakeLimit {
+            let event = Event::WakeLimit {
                 target: name.clone(),
                 harness,
                 cause,
                 resume: said.clone(),
-            })
+            };
+            if idle { lines(event) } else { vec![event] }
         };
         let room = resume.is_some_and(|r| r.wall);
         let provider_stop = resume.filter(|_| target.rows_root == RowsRoot::Confirmed);
@@ -2252,25 +2257,29 @@ impl Wake {
                         &name,
                         self.settings.watch.get()?.mail_interval,
                     );
-                match (
-                    super::lanes::judge_with_capabilities(
-                        &self.settings,
-                        &self.fleet,
-                        lane,
-                        target
-                            .socket
-                            .as_ref()
-                            .and_then(|socket| socket.as_deref().ok()),
-                        None,
-                        overdue_mail,
-                        |_| Ok(*caps),
-                    ),
-                    provider_stop,
-                ) {
-                    (LaneState::Idle { .. }, _) => Read::Idle { turns: 0 },
+                let (state, wake_limit) = super::lanes::judge_with_capabilities(
+                    &self.settings,
+                    &self.fleet,
+                    lane,
+                    target
+                        .socket
+                        .as_ref()
+                        .and_then(|socket| socket.as_deref().ok()),
+                    None,
+                    overdue_mail,
+                    |_| Ok(*caps),
+                );
+                match (state, provider_stop, wake_limit) {
+                    (_, _, Some(cause)) => Read::Limit {
+                        harness: target.harness.name().to_owned(),
+                        cause,
+                        idle: false,
+                    },
+                    (LaneState::Idle { .. }, _, None) => Read::Idle { turns: 0 },
                     (
                         LaneState::Unreadable { cause } | LaneState::Unjudged { cause },
                         Some(resume),
+                        None,
                     ) => {
                         report_refusal(produced, resume, &cause);
                         return Ok(());
@@ -2285,6 +2294,7 @@ impl Wake {
                         | LaneState::Working
                         | LaneState::Unjudged { .. },
                         _,
+                        None,
                     ) => Read::Refused,
                 }
             }
@@ -2296,12 +2306,16 @@ impl Wake {
                 self.untyped(target, standing.as_ref(), resume, &mark, record, produced)?;
                 return Ok(());
             }
-            Read::Limit { harness, cause } => {
+            Read::Limit {
+                harness,
+                cause,
+                idle,
+            } => {
                 if let Some(resume) = resume.filter(|r| r.cause == RESTACK_CAUSE) {
                     report_refusal(produced, resume, &cause);
                     return Ok(());
                 }
-                limit(&mut mark, harness, cause)
+                limit(&mut mark, harness, cause, idle)
             }
             Read::Idle { turns } => {
                 mark.turns_before = if matches!(target.route, Route::Pane) {
@@ -2434,6 +2448,7 @@ impl Wake {
                 Some("limit") => Ok(Read::Limit {
                     harness: word(&result, "harness")?,
                     cause: word(&result, "cause")?,
+                    idle: true,
                 }),
                 Some(_) | None => Err(protocol_error("not a read", &result)),
             },

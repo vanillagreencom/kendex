@@ -3671,35 +3671,53 @@ fn a_pi_turn_ended_with_helpers_wakes_when_its_first_directive_is_overdue() {
     // HT-2950 on 2027-01-02: Stop at 07:41, mail at 08:08, due at 08:13.
     const STOP: u64 = 1_798_875_660;
     const DUE: u64 = 1_798_877_580;
+    const IDLE: &str =
+        "fleet (🌳 verify-flt-2104-box-3) Vercel AI Gateway / Gemini 4 Neon / medium  95%\nπ\n";
+    const WORKING: &str = "── ⠙ Working ──────────────────────────────────────────\n\n──────────────────────────────────────────────────────\n";
     let stop = json!({"at": STOP, "event": "Stop", "harness": "pi", "stop_reason": "stop", "working_agents": 2});
-    for (extra_row, mail_at, now, should_send) in [
-        (None, None, DUE, false),
-        (None, Some("2027-01-02T08:08:00Z"), DUE - 1, false),
+    let mail = Some("2027-01-02T08:08:00Z");
+    for (extra_row, mail_at, now, capture, should_send, blocked) in [
+        (None, None, DUE, Some(IDLE), false, None),
+        (None, mail, DUE - 1, Some(IDLE), false, None),
+        (None, mail, DUE, Some(IDLE), true, None),
+        // Pi can start a helper follow-up before its next tool or Stop row.
+        (None, mail, DUE, Some(WORKING), false, Some("pane-working")),
+        (None, mail, DUE, Some(""), false, Some("composer-undrawn")),
+        (None, mail, DUE, None, false, Some("capture-unread")),
         (
-            Some(json!({"at": DUE - 1, "event": "UserPromptSubmit", "harness": "pi"})),
-            Some("2027-01-02T08:08:00Z"),
+            Some(json!({"at": DUE - 1, "event": "PreToolUse", "harness": "pi"})),
+            mail,
             DUE,
+            Some(WORKING),
             false,
+            None,
         ),
         (
             Some(
                 json!({"at": STOP + 1, "event": "Stop", "harness": "pi", "stop_reason": "error", "message": "429 Usage limit reached for this model", "working_agents": 2}),
             ),
-            Some("2027-01-02T08:08:00Z"),
+            mail,
             DUE,
+            Some(IDLE),
             false,
+            None,
         ),
         (
             Some(json!({"at": STOP + 1, "event": "Stop", "harness": "pi", "working_agents": null})),
-            Some("2027-01-02T08:08:00Z"),
+            mail,
             DUE,
+            Some(IDLE),
             false,
+            None,
         ),
-        (None, Some("2027-01-02T08:08:00Z"), DUE, true),
     ] {
         let fleet = Fleet::new();
         let mut answers = receipt_answers(&fleet);
         answers["status --item KEN-1 --harness pi"] = json!({"stdout": "running\n"});
+        answers["capture --item KEN-1"] = capture.map_or_else(
+            || json!({"exit": 1, "stderr": "provider could not capture the pane\n"}),
+            |screen| json!({"stdout": screen}),
+        );
         let rows = extra_row
             .as_ref()
             .map_or_else(|| format!("{stop}\n"), |row| format!("{stop}\n{row}\n"));
@@ -3781,9 +3799,23 @@ fn a_pi_turn_ended_with_helpers_wakes_when_its_first_directive_is_overdue() {
         } else {
             assert!(
                 sent(&fleet).is_empty(),
-                "{extra_row:?} mail={mail_at:?} now={now}"
+                "{extra_row:?} mail={mail_at:?} now={now} capture={capture:?}"
             );
-            assert!(pass.events.is_empty(), "{pass:?}");
+            if let Some(expected) = blocked {
+                assert!(
+                    matches!(
+                        pass.events.as_slice(),
+                        [watch::Event::WakeLimit { target, harness, cause, resume: None }]
+                            if target == "KEN-1" && harness == "pi" && cause == expected
+                    ),
+                    "{pass:?}"
+                );
+                let later = run_once(&mut body, &baseline, &clock).unwrap();
+                assert!(later.events.is_empty(), "{later:?}");
+                assert!(sent(&fleet).is_empty());
+            } else {
+                assert!(pass.events.is_empty(), "{pass:?}");
+            }
         }
     }
 }
