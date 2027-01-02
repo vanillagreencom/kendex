@@ -3407,6 +3407,38 @@ mod tests {
         assert_eq!(counts().of("u5b2-bounded", Some("row-f")), 1);
     }
 
+    /// The limit of the last attempt. A fixture's sleep outlasts it and the
+    /// waits of `running_after_cleanup`, so a process left running is found.
+    const LARGEST_LIMIT: Duration = Duration::from_secs(4);
+
+    /// On a busy machine the limit can end a program before it has done what
+    /// its test judges. Such an `attempt` answers `None` and is repeated with
+    /// the double limit, in a new directory so that no earlier file counts.
+    fn past_limit_once_ready<T>(
+        first_limit: Duration,
+        attempt: impl Fn(&Path, Duration) -> Option<T>,
+    ) -> T {
+        let mut limit = first_limit;
+        loop {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(ready) = attempt(dir.path(), limit) {
+                return ready;
+            }
+            assert!(
+                limit < LARGEST_LIMIT,
+                "the program had not reported all its test needs when its limit of {limit:?} ended it"
+            );
+            limit = (limit * 2).min(LARGEST_LIMIT);
+        }
+    }
+
+    /// The `count` lines a fixture reports, or `None` until all are complete.
+    fn reported(path: &Path, count: usize) -> Option<Vec<String>> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let lines: Vec<_> = text.lines().map(str::to_owned).collect();
+        (text.ends_with('\n') && lines.len() == count).then_some(lines)
+    }
+
     /// A run past its bound names the first line its stderr held by then,
     /// as a wrapper's `setup-building` line names the build it waited on;
     /// one that wrote nothing there reads as no answer alone.
@@ -3414,17 +3446,25 @@ mod tests {
     fn a_run_past_its_bound_names_its_first_stderr_line() {
         let dir = tempfile::tempdir().unwrap();
         let bound = Duration::from_millis(500);
+        // The bytes after the first line are more than a pipe holds, so the
+        // report follows only once the runner has read that line.
         let speaking = stub(
             dir.path(),
             "u5396-bound-speaking",
-            "echo 'wrapper: setup-building key=k run=/s' >&2\necho second >&2\nexec sleep 30\n",
+            "echo 'wrapper: setup-building key=k run=/s' >&2\nyes | head -c 200000 >&2\necho spoken > \"$1\"\nexec sleep 30\n",
         );
-        let err = run("u5396-bound-speaking", &speaking, "bounded", &[], bound).unwrap_err();
+        let (err, limit) = past_limit_once_ready(bound, |dir, limit| {
+            let spoken = dir.join("spoken");
+            let args = [spoken.to_str().unwrap()];
+            let err = run("u5396-bound-speaking", &speaking, "bounded", &args, limit).unwrap_err();
+            reported(&spoken, 1).map(|_| (err, limit))
+        });
         assert!(reached_deadline(&err));
         assert!(
-            err.to_string().contains(
-                "no answer within 0s; its stderr began: wrapper: setup-building key=k run=/s"
-            ),
+            err.to_string().contains(&format!(
+                "no answer within {}s; its stderr began: wrapper: setup-building key=k run=/s",
+                limit.as_secs()
+            )),
             "{err}"
         );
         let silent = stub(dir.path(), "u5396-bound-silent", "exec sleep 30\n");
@@ -3595,7 +3635,8 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let deadline = std::time::Instant::now() + BOUND;
+        // Longer than the nested runtime's own bound below.
+        let deadline = std::time::Instant::now() + BOUND * 4;
         while runtime.try_wait().unwrap().is_none() {
             if std::time::Instant::now() >= deadline {
                 runtime.kill().unwrap();
@@ -3633,7 +3674,8 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
                     "--exact",
                     "host::tests::a_default_timeout_ends_the_child_and_grandchild",
                 ],
-                BOUND,
+                // Three states, each with room for every attempt.
+                BOUND * 3,
             )
             .unwrap()
         } else {
@@ -3732,9 +3774,8 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
             assert_eq!(status.signal(), Some(libc::SIGKILL), "{role}");
             for mut helper in ready.expect("host descendants did not connect before the deadline") {
                 helper.set_nonblocking(false).unwrap();
-                helper
-                    .set_read_timeout(Some(Duration::from_secs(1)))
-                    .unwrap();
+                // A helper left alive holds its socket for three times as long.
+                helper.set_read_timeout(Some(BOUND)).unwrap();
                 let read = helper.read(&mut [0]);
                 assert!(
                     matches!(read, Ok(0)),
@@ -3752,7 +3793,7 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
             "u8ac-default-bound",
             r#"
 if [ "$2" = closed ]; then exec >/dev/null 2>&1; fi
-sleep 5 &
+sleep 30 &
 printf '%s\n' "$$" "$!" > "$1"
 case "$2" in
     waiting|closed) wait ;;
@@ -3762,26 +3803,22 @@ esac
         );
         let mut survivors = Vec::new();
         for state in ["waiting", "exited", "closed"] {
-            let pids = dir.path().join(state);
-            let err = run(
-                "u8ac-default-bound",
-                &exe,
-                "bounded",
-                &[pids.to_str().unwrap(), state],
-                Duration::from_millis(500),
-            )
-            .unwrap_err();
-            assert!(matches!(err, Error::External { .. }), "{state}: {err:?}");
-            let pids = std::fs::read_to_string(pids).unwrap();
-            let pids: Vec<_> = pids.lines().collect();
-            assert_eq!(
-                pids.len(),
-                2,
-                "{state}: fixture did not start both processes"
-            );
+            let pids = past_limit_once_ready(Duration::from_millis(500), |dir, limit| {
+                let pids = dir.join(state);
+                let err = run(
+                    "u8ac-default-bound",
+                    &exe,
+                    "bounded",
+                    &[pids.to_str().unwrap(), state],
+                    limit,
+                )
+                .unwrap_err();
+                assert!(matches!(err, Error::External { .. }), "{state}: {err:?}");
+                reported(&pids, 2)
+            });
             for (role, pid) in ["child", "grandchild"].into_iter().zip(pids) {
-                if running_after_cleanup(pid) {
-                    survivors.push((state, role, pid.to_owned()));
+                if running_after_cleanup(&pid) {
+                    survivors.push((state, role, pid));
                 }
             }
         }
@@ -3794,15 +3831,13 @@ esac
     #[test]
     fn an_outer_deadline_stops_nested_default_calls() {
         const FIXTURE: &str = "KENDEX_TEST_NESTED_HOST_DEADLINE";
+        const INNER_LIMIT_MS: &str = "KENDEX_TEST_NESTED_HOST_INNER_LIMIT_MS";
         if let Some(root) = std::env::var_os(FIXTURE) {
             let root = Path::new(&root);
-            let limit = if root.ends_with("outer") {
-                Duration::from_secs(3)
-            } else {
-                Duration::from_millis(200)
-            };
-            std::fs::write(root.join("runner"), std::process::id().to_string()).unwrap();
-            let stub = root.parent().unwrap().join("nested-provider");
+            let limit = std::env::var(INNER_LIMIT_MS).unwrap().parse().unwrap();
+            let limit = Duration::from_millis(limit);
+            std::fs::write(root.join("runner"), format!("{}\n", std::process::id())).unwrap();
+            let stub = root.join("nested-provider");
             let pidfile = root.join("provider");
             let error = run(
                 "nested-provider",
@@ -3816,46 +3851,60 @@ esac
             return;
         }
 
-        let dir = tempfile::tempdir().unwrap();
-        stub(
-            dir.path(),
-            "nested-provider",
-            "printf '%s\\n' \"$$\" > \"$1\"\nexec sleep 5\n",
-        );
         let exe = std::env::current_exe().unwrap();
-        for (first, outer_limit) in [
+        for (first, first_limit) in [
             ("outer", Duration::from_millis(750)),
-            ("inner", Duration::from_secs(4)),
+            ("inner", Duration::from_millis(200)),
         ] {
-            let root = dir.path().join(first);
-            std::fs::create_dir(&root).unwrap();
-            let answer = run_tagged_in_own_group(
-                "nested-runtime",
-                "nested-runtime",
-                &exe,
-                "lane-pick",
-                &[
-                    "--exact",
-                    "host::tests::an_outer_deadline_stops_nested_default_calls",
-                ],
-                Place {
-                    cwd: None,
-                    env: &[(FIXTURE, root.as_os_str())],
-                },
-                outer_limit,
-            );
-            if first == "outer" {
-                assert!(matches!(answer, Err(Error::External { .. })), "{answer:?}");
-            } else {
-                // The inner bound only owns its child. The enclosing runtime
-                // must be able to report that timeout and exit normally.
-                let output = answer.unwrap();
-                assert!(output.status.success(), "{output:?}");
-            }
-            for role in ["runner", "provider"] {
-                let pid = std::fs::read_to_string(root.join(role)).unwrap();
+            let pids = past_limit_once_ready(first_limit, |root, limit| {
+                stub(
+                    root,
+                    "nested-provider",
+                    "printf '%s\\n' \"$$\" > \"$1\"\nexec sleep 30\n",
+                );
+                // The other deadline stays above the largest limit, so the
+                // one under test always comes first.
+                let (outer_limit, inner_limit) = if first == "outer" {
+                    (limit, BOUND)
+                } else {
+                    (BOUND, limit)
+                };
+                let answer = run_tagged_in_own_group(
+                    "nested-runtime",
+                    "nested-runtime",
+                    &exe,
+                    "lane-pick",
+                    &[
+                        "--exact",
+                        "host::tests::an_outer_deadline_stops_nested_default_calls",
+                    ],
+                    Place {
+                        cwd: None,
+                        env: &[
+                            (FIXTURE, root.as_os_str()),
+                            (
+                                INNER_LIMIT_MS,
+                                OsStr::new(&inner_limit.as_millis().to_string()),
+                            ),
+                        ],
+                    },
+                    outer_limit,
+                );
+                if first == "outer" {
+                    assert!(matches!(answer, Err(Error::External { .. })), "{answer:?}");
+                } else {
+                    // The inner bound only owns its child. The enclosing runtime
+                    // must be able to report that timeout and exit normally.
+                    let output = answer.unwrap();
+                    assert!(output.status.success(), "{output:?}");
+                }
+                let runner = reported(&root.join("runner"), 1)?;
+                let provider = reported(&root.join("provider"), 1)?;
+                Some([runner, provider].concat())
+            });
+            for (role, pid) in ["runner", "provider"].into_iter().zip(pids) {
                 assert!(
-                    !running_after_cleanup(pid.trim()),
+                    !running_after_cleanup(&pid),
                     "{role} still runs after the {first} deadline"
                 );
             }
@@ -3865,7 +3914,7 @@ esac
     // The child is reaped by the runner. An orphaned grandchild is reaped
     // elsewhere, so read its state: a zombie has already stopped running.
     fn running_after_cleanup(pid: &str) -> bool {
-        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        let deadline = std::time::Instant::now() + BOUND;
         loop {
             let output = Command::new("ps")
                 .args(["-o", "stat=", "-p", pid])
@@ -3887,32 +3936,37 @@ esac
     #[test]
     fn a_group_leader_past_its_bound_is_ended_with_what_it_started() {
         let dir = tempfile::tempdir().unwrap();
-        let pidfile = dir.path().join("grandchild");
         let exe = stub(
             dir.path(),
             "u8ac-group-bound",
             r#"
 trap 'printf "%s\n" TERM > "$1.term"; exit' TERM
-(trap '' TERM; exec sleep 5) &
+(trap '' TERM; echo ignoring > "$1.ready"; exec sleep 30) &
 printf '%s\n' "$!" > "$1"
 wait
 "#,
         );
-        let err = run_tagged_in_own_group(
-            "u8ac-group-bound",
-            "u8ac-group-bound",
-            &exe,
-            "bounded",
-            &[pidfile.to_str().unwrap()],
-            Place::default(),
-            Duration::from_millis(500),
-        )
-        .unwrap_err();
-        assert!(matches!(err, Error::External { .. }), "{err:?}");
-        assert!(dir.path().join("grandchild.term").is_file());
-        let grandchild = std::fs::read_to_string(&pidfile).unwrap();
+        let grandchild = past_limit_once_ready(Duration::from_millis(500), |dir, limit| {
+            let pidfile = dir.join("grandchild");
+            let err = run_tagged_in_own_group(
+                "u8ac-group-bound",
+                "u8ac-group-bound",
+                &exe,
+                "bounded",
+                &[pidfile.to_str().unwrap()],
+                Place::default(),
+                limit,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::External { .. }), "{err:?}");
+            reported(&dir.join("grandchild.ready"), 1)?;
+            // KILL follows TERM by 100 ms, which a busy machine can use up
+            // before the leader's trap has run.
+            reported(&dir.join("grandchild.term"), 1)?;
+            Some(reported(&pidfile, 1)?.concat())
+        });
         assert!(
-            !running_after_cleanup(grandchild.trim()),
+            !running_after_cleanup(&grandchild),
             "the grandchild outlived its group's bound"
         );
     }
