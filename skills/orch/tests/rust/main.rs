@@ -905,9 +905,11 @@ fn plant_services() -> Vec<String> {
     words
 }
 
-/// Tries each planted service, the loopback ones at the gateway address
-/// too, and then the network of the process it is given, also from a user
-/// namespace of its own.
+/// Tries each planted service. Given a process outside, it also tries the
+/// loopback ones at the gateway address and then the network of that process,
+/// also from a user namespace of its own. Given 0, it is the process outside:
+/// the gateway there is the real one, where nothing is planted and which can
+/// stay silent.
 #[cfg(target_os = "linux")]
 const REACH: &str = r#"
 import ctypes, os, socket, struct, sys
@@ -922,9 +924,10 @@ def gateway():
 
 def answer(family, kind, address):
     with socket.socket(family, kind) as tried:
-        # A service answers the process outside however late; the limit ends
-        # a closed network's wait for an answer that never comes.
-        tried.settimeout(None if sys.argv[1] == "0" else 1)
+        # Outside, each address tried holds a planted service, so the 60
+        # seconds only end a hang: a slow computer must not reach them. In a
+        # closed network no answer comes, and the 1 second ends each wait.
+        tried.settimeout(60 if sys.argv[1] == "0" else 1)
         try:
             tried.connect(address)
             tried.send(b"ask")
@@ -956,7 +959,7 @@ for line in sys.stdin:
         else:
             print(f"{name}=" + answer(socket.AF_INET, kind, ("127.0.0.1", int(value))))
             address = gateway()
-            if address:
+            if sys.argv[1] != "0" and address:
                 print(f"gateway-{name}=" + answer(socket.AF_INET, kind, (address, int(value))))
     if sys.argv[1] != "0" and os.fork() == 0:
         namespaces("setns")

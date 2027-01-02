@@ -2023,7 +2023,10 @@ fn a_succession_that_cannot_retire_the_predecessor_holds_it_and_signals_nothing(
 /// A neighbouring lead session in the same home and directory takes turns
 /// throughout; they never confirm the runner's delivery, which is read in
 /// the runner's own file alone. The runner is read ready through the gate,
-/// so the short bound measures the turn that never comes.
+/// so the short bound measures the turn that never comes. Each submit returns
+/// once the neighbour has taken a turn after it, so one stands for the whole
+/// wait however slow the computer. Where the neighbour goes silent, the
+/// runtime's limit on a tmux call ends the submit, and the row fails.
 #[test]
 fn a_neighbour_session_s_turns_never_confirm_the_runner_s_delivery() {
     let dir = tempfile::tempdir().unwrap();
@@ -2040,6 +2043,19 @@ fn a_neighbour_session_s_turns_never_confirm_the_runner_s_delivery() {
     wait_until("the neighbour takes turns", SETTLE, || {
         neighbour.user_turns() >= 2
     });
+    let submit = dir.path().join("submit-then-neighbour");
+    write_executable(
+        &submit,
+        format!(
+            "#!/bin/bash\n'{}' \"$@\" || exit\ncase \" $* \" in\n  *' send-keys '*' Enter ')\n    taken=$(wc -l < '{file}')\n    until [ \"$(wc -l < '{file}')\" -gt \"$taken\" ]; do sleep 0.02; done ;;\nesac\n",
+            which_tmux(),
+            file = neighbour.file.display(),
+        ),
+    );
+    runner
+        .env
+        .push(("TMUX_REAL".to_owned(), submit.display().to_string()));
+    let before = neighbour.user_turns();
     let mut request = transfer_request(&server, runner.state_dir());
     request["brief_file"] = json!(brief.display().to_string());
     runner.transfer_started(&request);
@@ -2047,7 +2063,7 @@ fn a_neighbour_session_s_turns_never_confirm_the_runner_s_delivery() {
     assert_eq!(intent["outcome"], "failed", "{intent}");
     assert_eq!(intent["observation"]["note"], "brief-unconfirmed");
     assert!(
-        neighbour.user_turns() >= 2,
+        neighbour.user_turns() > before,
         "the neighbour took user rows while the succession waited"
     );
     // The bound file is the runner's own, named by the id the launch fixed,
@@ -13558,9 +13574,11 @@ fn a_model_switch_whose_transfer_job_never_claims_is_handed_over_unconfirmed() {
     // The sleeper ends before any assertion, so a red row leaves none.
     let job = remaining(&intent["observation"], "job")["pid"].as_u64();
     if let Some(pid) = job {
-        wait_until("the sleeper logged its launch", SETTLE, || {
-            launches(&log) > 0
-        });
+        // The sleeper logs as it starts; the count below judges the log.
+        let deadline = Instant::now() + SETTLE;
+        while launches(&log) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         end_sleeper(pid as u32);
     }
     let context: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
