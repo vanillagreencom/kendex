@@ -28438,7 +28438,7 @@ mod seat_folder {
         symlink(&outside, &link).unwrap();
         let records = world.runner.state_dir().join("tmp/oversee-watch");
         let records = agent_runtime::confine::LinkRecords::of(&records);
-        records.record(&root).unwrap();
+        records.record([&root]).unwrap();
         std::fs::remove_file(&link).unwrap();
         let report = effect_report(&world.runner.op_fleet(&request("KEN-2198")));
         let observation = &report["intent"]["observation"];
@@ -29576,6 +29576,120 @@ mod seat_folder {
         }
     }
 
+    /// A task leaves a link out of its folder in a subfolder. A later start
+    /// that gets the subfolder to write does not make the link the owner's:
+    /// the next start refuses it as an input and as a folder to write, and its
+    /// repair runs no command, since none would accept the link.
+    #[test]
+    fn a_link_a_task_left_in_a_subfolder_is_refused_after_a_start_writes_it() {
+        if !own_home("a_link_a_task_left_in_a_subfolder_is_refused_after_a_start_writes_it") {
+            return;
+        }
+        let seats = Seats::new();
+        let (seat, sub) = (seats.seat("codex"), seats.root.join("work/sub"));
+        let secret = seats.root.join("home/secret");
+        std::fs::create_dir(&secret).unwrap();
+        std::fs::write(secret.join("private"), "outside\n").unwrap();
+        let links = [
+            (sub.join("input"), secret.join("private")),
+            (sub.join("write"), secret),
+        ];
+        let plant: String = links
+            .iter()
+            .map(|(at, to)| format!("ln -s '{}' '{}' && ", to.display(), at.display()))
+            .collect();
+        let plant = format!("mkdir '{}' && {plant}echo planted", sub.display());
+        assert_eq!(seats.start("codex", &seat, &plant), "planted\n");
+        let later = seats.ask("codex", &seat, std::slice::from_ref(&sub));
+        let probe = format!("(: > '{}') && echo wrote", sub.join("own").display());
+        let out = seats.command("codex", &later, &probe).output().unwrap();
+        assert_eq!(out.stdout, b"wrote\n", "{}", stderr(&out));
+        for (at, _) in &links {
+            let one = std::slice::from_ref(at);
+            let answer = if at.ends_with("write") {
+                seats.ask("codex", &seat, one)
+            } else {
+                seats.reply("codex", &seat, &[], Some(one))["result"].clone()
+            };
+            let line = refusal(&answer, "grant-link-changed");
+            assert!(line.contains(&format!("path={} ", at.display())), "{line}");
+            assert!(!line.contains("run: rm"), "{line}");
+        }
+    }
+
+    /// One start gets two new folders, one inside the other, each with the
+    /// owner's link out of it. Both links stay his: a start that names one as
+    /// an input or as a folder to write runs, each time.
+    #[test]
+    fn an_owner_s_links_in_two_new_folders_of_one_start_stay_his() {
+        if !own_home("an_owner_s_links_in_two_new_folders_of_one_start_stay_his") {
+            return;
+        }
+        let seats = Seats::new();
+        let (seat, outer) = (seats.seat("codex"), seats.root.join("outer"));
+        let (inner, docs) = (outer.join("inner"), seats.root.join("home/docs"));
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::create_dir(&docs).unwrap();
+        std::fs::write(docs.join("note"), "owner\n").unwrap();
+        for folder in [&outer, &inner] {
+            symlink(docs.join("note"), folder.join("note")).unwrap();
+            symlink(&docs, folder.join("docs")).unwrap();
+        }
+        let first = [outer.clone(), inner.clone()];
+        let inputs = first.each_ref().map(|folder| folder.join("note"));
+        let writes = first.each_ref().map(|folder| folder.join("docs"));
+        let answer = seats.ask("codex", &seat, &first);
+        assert_eq!(answer["confinement"]["state"], "confined", "{answer}");
+        let probe = format!("cat '{}'", docs.join("note").display());
+        for start in ["second", "third"] {
+            for (added, named) in [(&[][..], &inputs[..]), (&writes[..], &inputs[..])] {
+                let answer = seats.reply("codex", &seat, added, Some(named))["result"].clone();
+                let out = seats.command("codex", &answer, &probe).output().unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert_eq!(said, "owner\n", "{start}: {}", stderr(&out));
+            }
+        }
+    }
+
+    /// The owner's recorded link at an entry of a Codex account leads through a
+    /// link deeper in the checkout that a worker wrote, and ends in a folder
+    /// that each worker reads: a worker on that account starts each time, also
+    /// where a worker on another account wrote the checkout before.
+    #[test]
+    fn an_account_s_link_that_ends_in_a_readable_folder_starts_each_time() {
+        if !own_home("an_account_s_link_that_ends_in_a_readable_folder_starts_each_time") {
+            return;
+        }
+        let mut homes = Homes::new();
+        let main = homes.world.runner.state_dir().to_path_buf();
+        let (docs, sub) = (homes.other.join("docs"), main.join("sub"));
+        std::fs::create_dir(&docs).unwrap();
+        std::fs::write(docs.join("rules"), "the owner's rules\n").unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        symlink(&docs, sub.join("docs")).unwrap();
+        symlink(sub.join("docs/rules"), homes.account.join("AGENTS.md")).unwrap();
+        let trust = format!("[projects.{main:?}]\ntrust_level = \"trusted\"\n");
+        std::fs::write(homes.account.join("config.toml"), trust).unwrap();
+        homes.world.runner.env.push((
+            "ORCH_LANE_READABLE".into(),
+            format!("{}:{}", fixtures().display(), docs.display()),
+        ));
+        let probe = "cat \"$CODEX_HOME/AGENTS.md\"\n";
+        homes.world.probe_env("PROBE_RUN", probe);
+        let other = homes.account.with_file_name("other-codex");
+        plant_codex_credential(&other);
+        let account = std::mem::replace(&mut homes.account, other);
+        let seen = homes.start("KEN-2340", &main);
+        assert_eq!(seen["confinement"]["state"], "confined", "{seen}");
+        homes.account = account;
+        for item in ["KEN-2341", "KEN-2342", "KEN-2343"] {
+            let seen = homes.start(item, &main);
+            assert_eq!(seen["confinement"]["state"], "confined", "{item}: {seen}");
+            let said = homes.world.probe(item, 1);
+            assert!(said.contains("the owner's rules\n"), "{item}: {said}");
+        }
+    }
+
     /// A request without the paths a task names is refused by that field.
     #[test]
     fn a_task_request_without_its_named_paths_is_refused() {
@@ -29631,7 +29745,7 @@ mod seat_folder {
             let launch = |item: &str| {
                 let request = main.join("request.json");
                 std::fs::write(&request, homes.request(item, &main).to_string()).unwrap();
-                let mut command = Command::new(isolated().get_program());
+                let mut command = program(isolated().get_program());
                 command
                     .args(["--state-dir", main.to_str().unwrap(), "op", "--fleet"])
                     .args(["--request", request.to_str().unwrap()])

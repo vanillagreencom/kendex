@@ -1318,6 +1318,26 @@ fn link_records(settings: &Settings) -> Result<LinkRecords> {
     Ok(LinkRecords::of(&state))
 }
 
+/// `rule` for what a worker reads: a link may also lead into a folder that
+/// each worker reads, one of `readable` or kendex's sources. `rule` itself
+/// follows those, so no link admits itself.
+fn reading_links(
+    rule: &LinkRecords,
+    readable: &[PathBuf],
+    app_cache: Option<&Path>,
+) -> Result<LinkRecords> {
+    let sources = app_cache.map(|cache| cache.join("sources"));
+    let readable = readable
+        .iter()
+        .chain(&sources)
+        .map(|path| Ok(rule.follow(path)?.place))
+        .collect::<Result<_>>()?;
+    Ok(LinkRecords {
+        dir: rule.dir.clone(),
+        readable,
+    })
+}
+
 /// What each confined start runs under, which checks its mounts.
 fn launcher(links: LinkRecords) -> Result<Option<Launcher>> {
     let program = std::env::current_exe()
@@ -2725,6 +2745,35 @@ pub(super) fn of(
         .into_iter()
         .filter_map(|(kind, dir)| Some((resolved(Path::new(&dir))?, kind)))
         .collect();
+    let home = settings
+        .home
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute());
+    let app_cache = kendex_cache(home.as_deref());
+    let controller_sign_ins = controller_sign_ins(app_cache.as_deref());
+    let (mut lane_readable, mut tool_accounts) = (Vec::new(), Vec::new());
+    // `rule` judges the folders a start writes, so it gets this list after them.
+    let mut reading = rule.clone();
+    if answer == Answer::Confined {
+        tool_accounts.extend(
+            configured
+                .iter()
+                .chain(&seats)
+                .map(|(seat, _)| seat.clone()),
+        );
+        tool_accounts.extend(controller_sign_ins.iter().cloned());
+        tool_accounts.extend(home.iter().flat_map(|home| {
+            [".claude", ".codex", ".copilot", ".pi"]
+                .map(|name| crate::archive::resolve(&home.join(name)))
+        }));
+        lane_readable = readable_paths(
+            settings.lane_readable.as_deref(),
+            home.as_deref(),
+            &tool_accounts,
+        )?;
+        reading = reading_links(&rule, &lane_readable, app_cache.as_deref())?;
+    }
     let mut codex_links = CodexSeatLinks::default();
     let trusted_account = match homes.trust.as_ref() {
         Some(home) if home.route == trust::Route::LaunchHome => Some(trust::account_of(&home.home)),
@@ -2741,7 +2790,7 @@ pub(super) fn of(
         if let Some(account) = &codex_account {
             known.push((account.clone(), Harness::Codex));
         }
-        codex_links = CodexSeatLinks::read(&rule, &seat, &known, codex_account.as_deref())?;
+        codex_links = CodexSeatLinks::read(&reading, &seat, &known, codex_account.as_deref())?;
     }
     let view_root = private.join(SEAT_VIEWS);
     let mut seat_paths = Vec::new();
@@ -2815,11 +2864,6 @@ pub(super) fn of(
             }
         }
     }
-    let home = settings
-        .home
-        .as_deref()
-        .map(PathBuf::from)
-        .filter(|h| h.is_absolute());
     let protected_seats = seat_paths
         .iter()
         .chain(configured.iter().map(|(seat, _)| seat))
@@ -2831,7 +2875,6 @@ pub(super) fn of(
         home.as_deref(),
         &protected_seats,
     )?;
-    let app_cache = kendex_cache(home.as_deref());
     let mut cache_parent = None;
     let mut cache_reads = Vec::new();
     writable.extend(
@@ -2873,12 +2916,9 @@ pub(super) fn of(
         let cause = serde_json::to_value(cause)?;
         return Err(network.unconfined(harness.name(), cause.as_str().unwrap_or_default()));
     }
-    let mut lane_readable = Vec::new();
     let mut tool_reads_skipped = Vec::new();
     let mut npm_package = None;
-    let mut tool_accounts = Vec::new();
     if answer == Answer::Confined {
-        let controller_sign_ins = controller_sign_ins(app_cache.as_deref());
         if let Some(cache) = &shared_cache
             && controller_sign_ins
                 .iter()
@@ -2929,37 +2969,14 @@ pub(super) fn of(
             // The app-cache projection below covers its controller state.
             readable.push(spelling);
         }
-        let mut accounts = configured
-            .iter()
-            .map(|(seat, _)| seat.clone())
-            .collect::<Vec<_>>();
-        accounts.extend(controller_sign_ins);
-        accounts.extend(seat_paths.iter().cloned());
-        accounts.extend(home.iter().flat_map(|home| {
-            [".claude", ".codex", ".copilot", ".pi"]
-                .map(|name| crate::archive::resolve(&home.join(name)))
-        }));
-        lane_readable = readable_paths(
-            settings.lane_readable.as_deref(),
-            home.as_deref(),
-            &accounts,
-        )?;
-        // Followed while the list is empty, so no link admits itself.
-        let sources = app_cache.iter().map(|cache| cache.join("sources"));
-        rule.readable = lane_readable
-            .iter()
-            .cloned()
-            .chain(sources)
-            .map(|path| Ok(rule.follow(&path)?.place))
-            .collect::<Result<_>>()?;
+        rule = reading;
         check_held(&rule, &seats, [checkout.common.clone()])?;
-        accounts.extend(account_names);
-        accounts.extend(
+        tool_accounts.extend(account_names);
+        tool_accounts.extend(
             home.iter().flat_map(|home| {
                 [".claude", ".codex", ".copilot", ".pi"].map(|name| home.join(name))
             }),
         );
-        tool_accounts = accounts;
         if lane.read_only {
             readable.extend([root.clone(), checkout.common.clone()]);
         }
@@ -4582,7 +4599,7 @@ pub(crate) fn linked_seats(
         .map(|(seat, _)| seat.clone())
         .collect();
     // A launch is judged by what its build follows; the report names no record.
-    let rule = launch.map_or_else(|| Ok(LinkRecords::default()), |_| link_records(settings))?;
+    let mut rule = launch.map_or_else(|| Ok(LinkRecords::default()), |_| link_records(settings))?;
     if let Some(launch) = launch {
         configured_writable.extend(checkout_writes(launch));
         seats = launch
@@ -4596,6 +4613,11 @@ pub(crate) fn linked_seats(
             .into_iter()
             .collect();
         known.extend(seats.iter().map(|seat| (seat.clone(), Harness::Codex)));
+        // The build refuses a setting it cannot read. An unprotected start does
+        // not read it, so here the links are judged without it.
+        rule = readable_paths(settings.lane_readable.as_deref(), home, &[])
+            .and_then(|readable| reading_links(&rule, &readable, kendex_cache(home).as_deref()))
+            .unwrap_or(rule);
     }
     let runtime_dir = env_dir(RUNTIME_DIR_VAR);
     let mut linked = Vec::new();
@@ -6175,21 +6197,20 @@ impl Granted {
             .iter()
             .filter(|folder| !closed(folder))
             .chain(mounts.map(|mount| &mount.source));
-        let mut trusted = Vec::new();
+        let mut written = Vec::new();
         for folder in folders.chain(&self.git_store) {
-            if launch_input(folder)?.is_some_and(|meta| !meta.is_dir())
-                || folder.starts_with(own)
-                || agent_runtime::trust::account_of(folder) != folder
+            if launch_input(folder)?.is_none_or(|meta| meta.is_dir())
+                && !folder.starts_with(own)
+                && agent_runtime::trust::account_of(folder) == folder
             {
-                continue;
+                written.push(folder);
             }
-            let links = launcher.links.record(folder)?;
-            trusted.extend(
-                links.into_iter().filter(|(link, _)| {
-                    resolved(link).is_none_or(|place| !place.starts_with(folder))
-                }),
-            );
         }
+        let mut trusted = launcher.links.record(written)?;
+        trusted.retain(|(link, _)| {
+            let folder = link.parent().expect("a link stands in a folder");
+            resolved(link).is_none_or(|place| !place.starts_with(folder))
+        });
         if !trusted.is_empty() {
             let _ = self
                 .trusted
