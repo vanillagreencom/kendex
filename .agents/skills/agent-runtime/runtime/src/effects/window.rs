@@ -2025,11 +2025,17 @@ mod tests {
         let keys = config::Keys { read, load: &[] };
         let binaries = [(HARNESS_BINARIES_KEY.into(), "claude=/bin/sleep".into())];
         let values = config::layered(&root, &binaries, false, &keys).unwrap();
+        let engine = config::EngineSettings::read(&values);
         let settings = effect::Settings {
-            engine: &config::EngineSettings::read(&values),
+            engine: &engine,
             launch: &config::LaunchSettings::read(&values),
             controller: &config::ControllerSettings::read(&values),
-            inherited: Default::default(),
+            inherited: crate::effects::prepare::Inherited {
+                copilot_home: None,
+                pi_root: None,
+                setups: &[],
+                account_state: &engine.account_state,
+            },
             opener: |_, _| Default::default(),
             opener_session: |_| Ok(None),
         };

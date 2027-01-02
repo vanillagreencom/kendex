@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::harness::Harness;
+use crate::trust::LANE_HOMES;
 
 /// Set to `1` inside the wrapper, so a program the harness runs knows its
 /// writes outside the grants are refused and takes no route that leaves
@@ -1400,6 +1401,10 @@ pub struct Grants {
     /// would confine it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unconfined: Option<Cause>,
+    /// What runs each start of these grants and what it follows links by. A
+    /// closed network or a shared database names its own program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<Launcher>,
     /// The launch identity's logical grants path, used to name its backing.
     pub file: PathBuf,
 }
@@ -1439,12 +1444,325 @@ pub struct ClosedNetwork {
     pub port: Option<u16>,
 }
 
-/// The launcher's entry words, followed by the shared database paths, or by
-/// the closed network's port or [`NO_PORT`] and the protected grants path when sharing databases.
-/// The prefix ends with `--` and Bubblewrap's own words follow.
+/// The launcher's entry words, each followed by the protected grants path; the
+/// closed network's port or [`NO_PORT`] comes before it. The prefix ends with
+/// `--` and Bubblewrap's own words follow.
 pub const SHARED_SQLITE_ARG: &str = "--hold-shared-sqlite";
 pub const CLOSED_NETWORK_ARG: &str = "--closed-network";
+/// The launcher mode with no closed network or shared database to hold.
+pub const PIN_MOUNTS_ARG: &str = "--pin-mounts";
 const NO_PORT: &str = "none";
+
+/// The descriptor a view reports its mounted files on. Descriptor 3 carries
+/// the wrapper's options file of a tmux line and 4 the closed network's
+/// resolver.
+const REPORT_FD: i32 = 5;
+
+/// How often a start builds its view while a mounted file changes under it:
+/// a harness saves its settings and sign-in by a rename.
+const VIEW_ATTEMPTS: usize = 3;
+
+/// The worker runtime that runs a start, whose last step checks every mount
+/// ([`run_with_shared_sqlite`]), and the records its sources follow links by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Launcher {
+    pub program: PathBuf,
+    pub links: LinkRecords,
+}
+
+/// The links standing at the top of each folder a start gave a worker to
+/// write, recorded before that worker ran and out of every worker's reach.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRecords {
+    /// The records' folder. Without one no folder counts as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
+    /// Folders the settings let every start read, which a link below the top
+    /// of a written folder may lead into.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readable: Vec<PathBuf>,
+}
+
+/// Where a name leads, with each link passed on the way.
+pub struct Followed {
+    pub place: PathBuf,
+    links: Vec<(PathBuf, PathBuf)>,
+}
+
+/// The refusal of a link no record holds, with the command that accepts it.
+pub const LINK_CHANGED: &str = "grant-link-changed";
+
+type Links = std::collections::BTreeMap<String, PathBuf>;
+/// A link below the top of a recorded folder, with the folder and its record.
+type Deep = (PathBuf, PathBuf, (PathBuf, Links));
+
+impl LinkRecords {
+    /// The records below the account state, where no start writes.
+    pub fn of(account_state: &Path) -> LinkRecords {
+        LinkRecords {
+            dir: Some(account_state.join("seat-links")),
+            readable: Vec::new(),
+        }
+    }
+
+    fn file(&self, folder: &Path) -> Option<PathBuf> {
+        let root = self.dir.as_ref()?;
+        Some(pi_sign_in_backing(root, folder).with_extension("json"))
+    }
+
+    fn read(&self, folder: &Path) -> Result<Option<(PathBuf, Links)>> {
+        let Some(file) = self.file(folder) else {
+            return Ok(None);
+        };
+        match std::fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(|links| Some((file.clone(), links)))
+                .map_err(|source| Error::Json { path: file, source }),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::io("read link record", &file, error)),
+        }
+    }
+
+    /// Record `folder` before a worker first writes it, and answer the links
+    /// this record trusts. A standing record stays as it is.
+    pub fn record(&self, folder: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+        let failed = |error| Error::io("record links", folder, error);
+        let Some(file) = self.file(folder).filter(|file| !file.exists()) else {
+            return Ok(Vec::new());
+        };
+        let mut links = Links::new();
+        let entries = match std::fs::read_dir(folder) {
+            Ok(entries) => Some(entries),
+            // The launch makes it, empty.
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(failed(error)),
+        };
+        for entry in entries.into_iter().flatten() {
+            let entry = entry.map_err(failed)?;
+            if let Ok(text) = std::fs::read_link(entry.path()) {
+                links.insert(entry.file_name().to_string_lossy().into_owned(), text);
+            }
+        }
+        let root = file.parent().expect("a record has a folder");
+        std::fs::create_dir_all(root).map_err(failed)?;
+        let staged = file.with_extension(std::process::id().to_string());
+        let text = serde_json::to_vec(&links).expect("links serialize");
+        std::fs::write(&staged, text).map_err(failed)?;
+        // A link never replaces a file: of two starts at once, one writes it.
+        let written = std::fs::hard_link(&staged, &file);
+        std::fs::remove_file(&staged).map_err(failed)?;
+        match written {
+            Ok(()) => Ok(links
+                .into_iter()
+                .map(|(name, text)| (folder.join(name), text))
+                .collect()),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(Vec::new()),
+            Err(error) => Err(failed(error)),
+        }
+    }
+
+    /// Where `path` leads: the one way from a name to a place a worker's view
+    /// mounts or copies. The `--version` run of a harness has no records: it
+    /// reads the user's tools alone and shows nothing. Each link is read once,
+    /// and then its folder's record, since another start can write that record
+    /// meanwhile.
+    pub fn follow(&self, path: &Path) -> Result<Followed> {
+        physical_name(path)?;
+        self.resolve(path)
+    }
+
+    /// [`LinkRecords::follow`] for an absolute path that can hold a `..`, as
+    /// an account's can.
+    pub fn resolve(&self, path: &Path) -> Result<Followed> {
+        let (mut links, mut deep) = (Vec::new(), Vec::new());
+        let place = walk(path, |at| match std::fs::read_link(at) {
+            Ok(text) if links.len() < WALK_LINKS => {
+                deep.extend(self.judge(at, &text)?);
+                links.push((at.to_owned(), text.clone()));
+                Ok(Some(text))
+            }
+            Ok(text) => Err(Error::refused(
+                LINK_CHANGED,
+                &[
+                    ("path", &at.display().to_string()),
+                    ("target", &text.display().to_string()),
+                    ("fix", "remove the link"),
+                ],
+            )),
+            // Not a link, or not there yet.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::InvalidInput | ErrorKind::NotFound | ErrorKind::NotADirectory
+                ) =>
+            {
+                self.judge_replaced(at)?;
+                Ok(None)
+            }
+            Err(error) => Err(Error::io("read launch input", at, error)),
+        })?;
+        let held = |folder: &Path| {
+            place.starts_with(folder) || self.readable.iter().any(|dir| place.starts_with(dir))
+        };
+        match deep.iter().find(|(_, folder, _)| !held(folder)) {
+            Some((link, folder, record)) => Err(changed(link, folder, record)),
+            None => Ok(Followed { place, links }),
+        }
+    }
+
+    /// Refuse the name `at`, no link now, where a start holds it and its
+    /// folder's record has it as one. A harness makes other entries real
+    /// itself, its sessions among them, so those go on.
+    fn judge_replaced(&self, at: &Path) -> Result<()> {
+        if let (Some(folder), Some(name)) = (at.parent(), at.file_name().and_then(OsStr::to_str))
+            && (held_entry(name) || GIT_HELD.contains(&name))
+            && let Some((file, links)) = self.read(folder)?
+            && links.contains_key(name)
+        {
+            return Err(changed(at, folder, &(file, links)));
+        }
+        Ok(())
+    }
+
+    /// Judge one link by the innermost written folder that holds it. One below
+    /// the folder's top answers itself with that folder: it is good only where
+    /// the whole path ends there. The launch's own links in a private home lead
+    /// to the account's entries, which the account's record judges.
+    fn judge(&self, link: &Path, text: &Path) -> Result<Option<Deep>> {
+        for folder in link.ancestors().skip(1) {
+            let Some(record) = self.read(folder)? else {
+                continue;
+            };
+            let name = link.file_name().unwrap_or_default();
+            let home = link.parent().map(crate::trust::account_of) == Some(folder);
+            return if link.parent() != Some(folder) {
+                let own = home && text == folder.join(name);
+                Ok((!own).then(|| (link.to_owned(), folder.to_owned(), record)))
+            } else if known(&record.1, link, text) {
+                Ok(None)
+            } else {
+                Err(changed(link, folder, &record))
+            };
+        }
+        Ok(None)
+    }
+}
+
+/// Whether `link`, at the top of the folder that `links` record, may lead to
+/// `text`.
+fn known(links: &Links, link: &Path, text: &Path) -> bool {
+    let name = link.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    let shared = |folder: &Path| links.iter().any(|(name, text)| *text == folder.join(name));
+    // An owner who shares one Codex folder among accounts links each
+    // new entry of it into the others between two starts. A start on
+    // the shared folder holds the known ones, folders among them.
+    let wired = !links.contains_key(name)
+        && name != crate::accounts::renewal::PI_AUTH
+        && text.file_name() == link.file_name()
+        && text.parent().is_some_and(shared)
+        && link
+            .with_file_name(text)
+            .symlink_metadata()
+            .is_ok_and(|meta| {
+                meta.is_file() || meta.is_symlink() || (meta.is_dir() && codex_held_entry(name))
+            });
+    wired || links.get(name).is_some_and(|known| known == text)
+}
+
+/// The kernel follows no more links than this in one lookup.
+pub const WALK_LINKS: usize = 40;
+
+/// The place an absolute `path` ends at, one component at a time. `link` reads
+/// each name on the way and answers the text of one the walk goes through.
+pub fn walk<E>(
+    path: &Path,
+    mut link: impl FnMut(&Path) -> std::result::Result<Option<PathBuf>, E>,
+) -> std::result::Result<PathBuf, E> {
+    use std::path::Component;
+    let mut ahead: Vec<PathBuf> = vec![path.to_owned()];
+    let mut place = PathBuf::from("/");
+    while let Some(next) = ahead.pop() {
+        let mut parts = next.components();
+        let Some(part) = parts.next() else { continue };
+        ahead.push(parts.as_path().to_owned());
+        match part {
+            Component::RootDir => place = PathBuf::from("/"),
+            Component::ParentDir => drop(place.pop()),
+            Component::Normal(name) => {
+                place.push(name);
+                if let Some(text) = link(&place)? {
+                    place.pop();
+                    ahead.push(text);
+                }
+            }
+            Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    Ok(place)
+}
+
+/// Whether a start on a Codex home holds the entry `name`: one it runs code
+/// or reads instructions from, or its skills, which it writes in place.
+pub fn codex_held_entry(name: &str) -> bool {
+    let crate::harness::HomeWrites::Whole(code) = Harness::Codex.home_writes() else {
+        unreachable!("Codex writes its whole home");
+    };
+    name == "config.toml" || name == "skills" || code.contains(&name)
+}
+
+/// What Git reads its programs and settings from in its own folder.
+pub const GIT_HELD: [&str; 5] = ["hooks", "config", "config.worktree", "worktrees", "modules"];
+
+/// Whether a start must read `name` at the top of a Codex or Pi folder: an
+/// entry the harness runs code from. Any other link there can be left out. A
+/// checkout's private settings file counts too.
+pub fn held_entry(name: &str) -> bool {
+    let crate::harness::HomeWrites::Whole(pi) = Harness::Pi.home_writes() else {
+        unreachable!("Pi writes its whole home");
+    };
+    codex_held_entry(name) || pi.contains(&name) || ["settings.json", ".env.local"].contains(&name)
+}
+
+/// The refusal of `entry`, which differs from the record `file` of `folder`.
+/// It names each entry there that differs, since its command accepts whatever
+/// stands at the folder's top. No record holds an entry below that.
+fn changed(entry: &Path, folder: &Path, (file, links): &(PathBuf, Links)) -> Error {
+    let standing = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let mut entries: std::collections::BTreeSet<_> = standing.map(|entry| entry.path()).collect();
+    entries.extend(links.keys().map(|name| folder.join(name)));
+    entries.insert(entry.to_owned());
+    let mut said = Vec::new();
+    for at in entries {
+        let name = at.strip_prefix(folder).ok().and_then(Path::to_str);
+        let was = name.and_then(|name| links.get(name));
+        let now = match std::fs::read_link(&at) {
+            Ok(text) if at != entry && known(links, &at, &text) => continue,
+            Ok(text) => format!("a link to {}", text.display()),
+            Err(_) if at != entry && was.is_none() => continue,
+            Err(_) if at.is_dir() => "a folder".to_owned(),
+            Err(_) if at.exists() => "a file".to_owned(),
+            Err(_) => "gone".to_owned(),
+        };
+        let was = was.map_or_else(String::new, |was| {
+            format!("was a link to {} and ", was.display())
+        });
+        said.push(format!("{} {was}is {now}", at.display()));
+    }
+    let file = crate::launch::shell_quote(&file.display().to_string());
+    let fix = if entry.parent() == Some(folder) {
+        format!("if you made each change, run: rm {file}")
+    } else {
+        "name the real path, or remove the link".to_owned()
+    };
+    Error::refused(
+        LINK_CHANGED,
+        &[
+            ("path", &entry.display().to_string()),
+            ("changed", &said.join("; ")),
+            ("fix", &fix),
+        ],
+    )
+}
 
 /// The key a launcher refuses with before Bubblewrap starts.
 const NETWORK_UNAVAILABLE: &str = "closed-network-unavailable";
@@ -1529,54 +1847,86 @@ pub fn sqlite_files(database: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     })
 }
 
+/// Which launcher step the start runs before it becomes the wrapper. Every
+/// mode carries the protected grants path, from which the step reads the
+/// shared databases. The prefix ends with `--` and the wrapper's words follow.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LauncherMode {
+    /// Make the lane's closed network; inputs are the port and the grants path.
+    ClosedNetwork,
+    /// Hold the shared databases; the input is the grants path.
+    SharedSqlite,
+    /// Neither; the input is the grants path.
+    PinMounts,
+}
+
 /// The step a launcher runs outside Bubblewrap when its arguments open with
-/// [`SHARED_SQLITE_ARG`] or [`CLOSED_NETWORK_ARG`], `None` for any other:
-/// it makes the closed network, then runs Bubblewrap with the shared
-/// databases held. It answers the exit status where it holds any; without
-/// them the process becomes Bubblewrap.
+/// a launcher sentinel, `None` for any other: it makes the closed network and
+/// holds the shared databases where named, then runs Bubblewrap under
+/// [`run_pinned`] and answers its exit status.
 #[cfg(target_os = "linux")]
 pub fn run_with_shared_sqlite(args: &[OsString]) -> Option<Result<i32>> {
     let (entry, words) = args.split_first()?;
-    let closed = entry == CLOSED_NETWORK_ARG;
-    (closed || entry == SHARED_SQLITE_ARG).then(|| run_wrapper(closed, words))
+    let mode = if entry == CLOSED_NETWORK_ARG {
+        LauncherMode::ClosedNetwork
+    } else if entry == SHARED_SQLITE_ARG {
+        LauncherMode::SharedSqlite
+    } else if entry == PIN_MOUNTS_ARG {
+        LauncherMode::PinMounts
+    } else {
+        return None;
+    };
+    Some(run_wrapper(mode, words))
 }
 
-/// Take the database locks before creating or binding the WAL and SHM files.
-/// The launcher waits for Bubblewrap so the file handles outlive its mounts.
+/// Make the network and hold the databases the grants name, then run
+/// Bubblewrap and wait for it, so the database handles outlive its mounts.
 #[cfg(target_os = "linux")]
 #[allow(
     clippy::disallowed_methods,
     reason = "the confined launch makes the lane's network and owns the database locks until Bubblewrap exits"
 )]
-fn run_wrapper(closed: bool, words: &[OsString]) -> Result<i32> {
-    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-
+fn run_wrapper(mode: LauncherMode, words: &[OsString]) -> Result<i32> {
     let invalid = || Error::refused("wrapper-step-arguments", &[]);
     let end = words
         .iter()
         .position(|word| word == "--")
         .ok_or_else(invalid)?;
     let (inputs, wrapper) = (&words[..end], &words[end + 1..]);
-    let (port, databases) = if closed {
-        let (word, inputs) = inputs.split_first().ok_or_else(invalid)?;
-        let port = if word == NO_PORT {
-            None
+    let closed = mode == LauncherMode::ClosedNetwork;
+    let port = |word: &OsString| -> Result<Option<u16>> {
+        if word == NO_PORT {
+            Ok(None)
         } else {
-            let read = word.to_str().and_then(|word| word.parse::<u16>().ok());
-            Some(read.ok_or_else(invalid)?)
-        };
-        let databases = match inputs {
-            [] => Vec::new(),
-            [path] if Path::new(path).is_absolute() => launch_databases(Path::new(path))?,
-            _ => return Err(invalid()),
-        };
-        (port, databases)
-    } else {
-        (None, inputs.iter().map(PathBuf::from).collect())
+            Ok(Some(
+                word.to_str()
+                    .and_then(|word| word.parse::<u16>().ok())
+                    .ok_or_else(invalid)?,
+            ))
+        }
     };
+    // The closed-network trial carries only its port; a real start carries
+    // the grants path too, from which the step reads the databases. The
+    // other modes always carry the grants path.
+    let (port, grants_path) = match (mode, inputs) {
+        (LauncherMode::ClosedNetwork, [word]) => (port(word)?, None),
+        (LauncherMode::ClosedNetwork, [word, path]) => (port(word)?, Some(Path::new(path))),
+        (LauncherMode::SharedSqlite | LauncherMode::PinMounts, [path]) => {
+            (None, Some(Path::new(path)))
+        }
+        _ => return Err(invalid()),
+    };
+    if grants_path.is_some_and(|path| !path.is_absolute()) || wrapper.is_empty() {
+        return Err(invalid());
+    }
+    let grants = grants_path.map(read_launch_grants).transpose()?;
+    let databases = grants
+        .as_ref()
+        .and_then(|grants| grants.shared_sqlite.as_ref())
+        .map(|shared| shared.databases.clone())
+        .unwrap_or_default();
     if databases.iter().any(|path| !path.is_absolute())
-        || wrapper.is_empty()
-        || (databases.is_empty() && !closed)
+        || (mode == LauncherMode::SharedSqlite && databases.is_empty())
     {
         return Err(invalid());
     }
@@ -1593,30 +1943,271 @@ fn run_wrapper(closed: bool, words: &[OsString]) -> Result<i32> {
     if let Some(resolver) = &resolver {
         closed_network::hand_over(resolver)?;
     }
-    let mut command = std::process::Command::new(&bwrap);
-    command.args(wrapper).env_remove(NETWORK_HOST_PATH);
-    let failed = |error| Error::io("run confinement", &bwrap, error);
-    if databases.is_empty() {
-        return Err(failed(command.exec()));
-    }
     let locks = databases
         .iter()
         .map(|database| lock_shared_sqlite(database))
         .collect::<Result<Vec<_>>>()?;
-    let status = command.status().map_err(failed)?;
+    let status = if grants_path.is_some() {
+        run_pinned(&bwrap, wrapper)
+    } else {
+        // The trial of the network mounts fixed system folders alone.
+        wrapper_command(&bwrap, wrapper)
+            .status()
+            .map_err(|e| Error::io("run confinement", &bwrap, e))
+    };
     drop(locks);
-    Ok(status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+    status.map(exit_code)
 }
 
-/// Get the shared database paths from the same protected grants the
-/// prepared start mounts into the worker's view.
 #[cfg(target_os = "linux")]
-fn launch_databases(path: &Path) -> Result<Vec<PathBuf>> {
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt as _;
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
+
+#[cfg(target_os = "linux")]
+fn wrapper_command(bwrap: &Path, words: &[OsString]) -> std::process::Command {
+    let mut command = std::process::Command::new(bwrap);
+    command.args(words).env_remove(NETWORK_HOST_PATH);
+    command
+}
+
+/// The mounts among Bubblewrap's option `words`, each with its source, except
+/// one a later mount covers. The fixed device and display mounts are `-try`
+/// ones. An option this table lacks refuses: its arguments could be read as a
+/// mount.
+#[cfg(target_os = "linux")]
+fn mounts(words: &[OsString]) -> Result<Vec<(&Path, &Path)>> {
+    let mut mounts: Vec<(&Path, &Path)> = Vec::new();
+    let mut words = words.iter();
+    while let Some(option) = words.next() {
+        let count = match option.to_str().unwrap_or_default() {
+            "--unshare-user" | "--die-with-parent" | "--unshare-pid" | "--unshare-net"
+            | "--unshare-ipc" | "--new-session" => 0,
+            "--dev" | "--proc" | "--tmpfs" | "--dir" | "--remount-ro" | "--unsetenv"
+            | "--chdir" | "--args" => 1,
+            "--bind" | "--ro-bind" | "--bind-try" | "--dev-bind-try" | "--ro-bind-data"
+            | "--symlink" | "--setenv" => 2,
+            _ => return Err(grant_error("grant-wrapper-option", Path::new(option))),
+        };
+        let values: Vec<_> = words.by_ref().take(count).map(Path::new).collect();
+        if let [source, point] = values[..]
+            && (option == "--bind" || option == "--ro-bind")
+        {
+            mounts.retain(|(_, covered)| !covered.starts_with(point));
+            mounts.push((source, point));
+        }
+    }
+    Ok(mounts)
+}
+
+/// The view's own check, run with [`REPORT_FD`] open: each group of mount
+/// points must report the files of its expected lines before the harness runs.
+#[cfg(target_os = "linux")]
+const CHECK: &str = r#"groups=$1; shift
+while [ "$groups" -gt 0 ]; do
+  seen=$(eval "command -p stat -c '%d:%i %n' -- $1")
+  printf '%s\n' "$seen" >&5
+  [ "$seen" = "$2" ] || { exec 5>&-; exit 1; }
+  shift 2; groups=$((groups - 1))
+done
+exec 5>&-; exec "$@""#;
+
+/// One argument of a program holds 128 KiB at most, and a user's tools can be
+/// a thousand mounts.
+#[cfg(target_os = "linux")]
+const CHECK_GROUP: usize = 200;
+
+/// The limit of open files raised to what the system allows, since each mount
+/// keeps one open, and set back when this drops.
+#[cfg(target_os = "linux")]
+struct OpenFiles(libc::rlimit);
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code, reason = "read and set this process's own limit")]
+impl OpenFiles {
+    fn raise() -> std::io::Result<Self> {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is owned here and outlives the call.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Self::set(libc::rlimit {
+            rlim_cur: limit.rlim_max,
+            ..limit
+        })?;
+        Ok(Self(limit))
+    }
+
+    fn set(limit: libc::rlimit) -> std::io::Result<()> {
+        // SAFETY: the call reads one owned value and is async-signal-safe.
+        match unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OpenFiles {
+    fn drop(&mut self) {
+        let _ = Self::set(self.0);
+    }
+}
+
+/// Each mount point, quoted, with the line the view must report for it.
+#[cfg(target_os = "linux")]
+type ViewLines = Vec<(String, String)>;
+
+/// Each mount point with the line the view must report for it, by the file
+/// its source is now. A deleted file's number can go to the next one, so the
+/// lines hold while the files stay open.
+#[cfg(target_os = "linux")]
+fn open_sources(options: &[OsString]) -> Result<(ViewLines, Vec<std::fs::File>)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (mut lines, mut open) = (Vec::new(), Vec::new());
+    for (source, point) in mounts(options)? {
+        let file = open_no_follow(source)?;
+        let meta = file
+            .metadata()
+            .map_err(|error| Error::io("inspect mount source", source, error))?;
+        let point = point.display().to_string();
+        let line = format!("{}:{} {point}", meta.dev(), meta.ino());
+        lines.push((crate::launch::shell_quote(&point), line));
+        open.push(file);
+    }
+    Ok((lines, open))
+}
+
+/// The words that run `command` in a view only once each mounted file is the
+/// one [`open_sources`] opened, following no link on the way. Bubblewrap
+/// mounts by name, so the view itself is compared, by the system's own
+/// programs alone.
+#[cfg(target_os = "linux")]
+fn pinned(lines: &[(String, String)], command: &[OsString]) -> Vec<OsString> {
+    let groups = lines.chunks(CHECK_GROUP);
+    let mut words: Vec<OsString> = ["/bin/sh", "-c", CHECK, "sh"].map(OsString::from).into();
+    words.push(groups.len().to_string().into());
+    for group in groups {
+        let (points, lines): (Vec<_>, Vec<_>) = group.iter().cloned().unzip();
+        words.extend([points.join(" ").into(), lines.join("\n").into()]);
+    }
+    words.extend_from_slice(command);
+    words
+}
+
+/// Run Bubblewrap under `words`, and the harness in it only in a view whose
+/// mounts are the files this step opened. A view that differs is built again,
+/// [`VIEW_ATTEMPTS`] times in all, and then refused.
+#[cfg(target_os = "linux")]
+#[allow(
+    unsafe_code,
+    clippy::disallowed_methods,
+    reason = "read and rewind the inherited option files and hand the view its report pipe"
+)]
+fn run_pinned(bwrap: &Path, words: &[OsString]) -> Result<std::process::ExitStatus> {
+    use std::io::{Read as _, Seek as _};
+    use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
+    use std::os::unix::ffi::OsStringExt as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let failed = |error| Error::io("run confinement", bwrap, error);
+    let end = words
+        .iter()
+        .position(|word| word == "--")
+        .ok_or_else(|| Error::refused("wrapper-step-arguments", &[]))?;
+    let (own, command) = (&words[..end], &words[end + 1..]);
+    // SAFETY: the start line opened these descriptors for this process, and
+    // each is cloned before use; an absent one fails the clone.
+    let inherited = |fd| unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned();
+    let mut options = Vec::new();
+    let mut rewound = Vec::new();
+    if let [name, fd, ..] = own
+        && name == "--args"
+        && fd == "3"
+    {
+        let mut file = std::fs::File::from(inherited(3).map_err(failed)?);
+        let mut text = Vec::new();
+        file.read_to_end(&mut text).map_err(failed)?;
+        let text = text.strip_suffix(b"\0").unwrap_or(&text);
+        options.extend(
+            text.split(|byte| *byte == 0)
+                .map(|word| OsString::from_vec(word.into())),
+        );
+        rewound.push(file);
+    }
+    if options.iter().any(|word| word == "--ro-bind-data") {
+        rewound.push(inherited(RESOLVER_FD).map_err(failed)?.into());
+    }
+    options.extend_from_slice(own);
+    let limit = OpenFiles::raise().map_err(failed)?;
+    let usual = limit.0;
+    let mut differs = String::new();
+    for _ in 0..VIEW_ATTEMPTS {
+        for file in &mut rewound {
+            file.rewind().map_err(failed)?;
+        }
+        let (lines, _open) = open_sources(&options)?;
+        let expected: String = lines.iter().map(|(_, line)| format!("{line}\n")).collect();
+        let command = pinned(&lines, command);
+        let (mut report, sent) = std::io::pipe().map_err(failed)?;
+        let sent: OwnedFd = sent.into();
+        let raw = sent.as_raw_fd();
+        let mut start = wrapper_command(bwrap, &words[..=end]);
+        start.args(command);
+        // SAFETY: each call is async-signal-safe and touches no memory; `sent`
+        // outlives the spawn.
+        unsafe {
+            start.pre_exec(move || {
+                OpenFiles::set(usual)?;
+                if raw == REPORT_FD {
+                    return match libc::fcntl(raw, libc::F_SETFD, 0) {
+                        0.. => Ok(()),
+                        _ => Err(std::io::Error::last_os_error()),
+                    };
+                }
+                match libc::dup2(raw, REPORT_FD) {
+                    0.. => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            })
+        };
+        let mut child = start.spawn().map_err(failed)?;
+        drop(sent);
+        let mut seen = String::new();
+        report.read_to_string(&mut seen).map_err(failed)?;
+        let status = child.wait().map_err(failed)?;
+        // No report: Bubblewrap itself ended and said why, which can be a
+        // source that changed under it.
+        if seen == expected || (seen.is_empty() && lines == open_sources(&options)?.0) {
+            return Ok(status);
+        }
+        differs = expected
+            .lines()
+            .zip(seen.lines().chain(std::iter::repeat("")))
+            .find(|(one, other)| one != other)
+            .and_then(|(one, _)| one.split_once(' '))
+            .map_or_else(String::new, |(_, path)| path.to_owned());
+    }
+    Err(Error::refused(
+        "grant-mount-changed",
+        &[("path", &differs), ("fix", "start again")],
+    ))
+}
+
+/// The protected grants the prepared start mounts into the worker's view,
+/// read from the same backing: the shared databases come from here, never
+/// from the launcher's argv.
+#[cfg(target_os = "linux")]
+fn read_launch_grants(path: &Path) -> Result<Grants> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let invalid = || Error::refused(crate::launch::BWRAP_OPTIONS_INVALID, &[]);
     let failed = |e| Error::io("read launch grants", path, e);
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -1624,16 +2215,80 @@ fn launch_databases(path: &Path) -> Result<Vec<PathBuf>> {
         .open(path)
         .map_err(failed)?;
     if !file.metadata().map_err(failed)?.is_file() {
-        return Err(invalid());
+        return Err(Error::refused(crate::launch::BWRAP_OPTIONS_INVALID, &[]));
     }
-    let grants: Grants = serde_json::from_reader(file).map_err(|source| Error::Json {
+    serde_json::from_reader(file).map_err(|source| Error::Json {
         path: path.to_owned(),
         source,
-    })?;
-    match grants.shared_sqlite {
-        Some(shared) if !shared.databases.is_empty() => Ok(shared.databases),
-        _ => Err(invalid()),
+    })
+}
+
+/// Open `entry` without following a link at any component: walk it from the
+/// root with `openat(O_PATH|O_NOFOLLOW)` and answer which file it is. A link,
+/// a missing component or any other error refuses the start.
+#[cfg(target_os = "linux")]
+#[allow(
+    unsafe_code,
+    reason = "walk an absolute path component by component with openat, following no link"
+)]
+fn open_no_follow(entry: &Path) -> Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let refuse = |cause: &str, fix: &str| {
+        Error::refused(
+            "grant-mount-unheld",
+            &[
+                ("path", &entry.display().to_string()),
+                ("cause", cause),
+                ("fix", fix),
+            ],
+        )
+    };
+    let unread = |error: std::io::Error| refuse(&error.to_string(), "restore the path");
+    physical_name(entry)?;
+    let mut dir: OwnedFd = std::fs::File::open("/").map_err(unread)?.into();
+    for name in entry.iter().skip(1) {
+        let name = CString::new(name.as_bytes()).map_err(|error| unread(error.into()))?;
+        let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `dir` owns a live directory descriptor, `name` is a
+        // NUL-terminated C string and the flags are scalar.
+        let opened = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if opened < 0 {
+            return Err(unread(std::io::Error::last_os_error()));
+        }
+        // SAFETY: openat returned a fresh descriptor owned only here.
+        dir = unsafe { OwnedFd::from_raw_fd(opened) };
     }
+    // This open answers a link at the end with the link itself. One on the
+    // way is no folder, so the next part already failed.
+    let file = std::fs::File::from(dir);
+    if file.metadata().map_err(unread)?.is_symlink() {
+        return Err(refuse("link", "put the real file or folder there"));
+    }
+    Ok(file)
+}
+
+/// The bytes of the regular file at a place [`LinkRecords::follow`] answered,
+/// which a start copies. The place is opened once, and that entry is checked
+/// and read: a link there by now is refused.
+pub fn read_no_follow(place: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        let entry = open_no_follow(place).or_else(|error| {
+            // An absent file keeps its own error.
+            place.symlink_metadata()?;
+            Err(std::io::Error::other(error.to_string()))
+        })?;
+        if !entry.metadata()?.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        std::fs::read(format!("/proc/self/fd/{}", entry.as_raw_fd()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::fs::read(place)
 }
 
 /// How long a port may stay in use before it reads as taken. The `pasta` of
@@ -2351,38 +3006,31 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
             check_pi_sign_in_mounts(grants, harness)?;
             let home = std::env::home_dir().ok_or_else(|| Error::refused("grant-home", &[]))?;
             let words = linux_words(grants, &home)?;
-            let entry = match (&grants.network, &grants.shared_sqlite) {
-                (Some(network), _) => {
+            // Each launcher mode carries the protected grants path.
+            let path = launch_grants_path(&grants.file)
+                .ok_or_else(|| Error::refused("grant-home", &[]))?;
+            let path = plain(&path.display().to_string());
+            let launcher = match (&grants.network, &grants.shared_sqlite, &grants.launcher) {
+                (Some(network), _, _) => {
                     let port = network
                         .port
                         .map_or_else(|| NO_PORT.to_owned(), |port| port.to_string());
-                    Some((
-                        &network.launcher,
-                        vec![plain(CLOSED_NETWORK_ARG), plain(&port)],
-                    ))
+                    let entry = vec![plain(CLOSED_NETWORK_ARG), plain(&port), path];
+                    Some((&network.launcher, entry))
                 }
-                (None, Some(shared)) => Some((&shared.launcher, vec![plain(SHARED_SQLITE_ARG)])),
-                (None, None) => None,
+                (None, Some(shared), _) => {
+                    Some((&shared.launcher, vec![plain(SHARED_SQLITE_ARG), path]))
+                }
+                (None, None, Some(launcher)) => {
+                    Some((&launcher.program, vec![plain(PIN_MOUNTS_ARG), path]))
+                }
+                (None, None, None) => None,
             };
-            let (program, words) = match entry {
-                Some((launcher, mut guarded)) => {
-                    if let Some(shared) = &grants.shared_sqlite {
-                        if grants.network.is_some() {
-                            let path = launch_grants_path(&grants.file)
-                                .ok_or_else(|| Error::refused("grant-home", &[]))?;
-                            guarded.push(plain(&path.display().to_string()));
-                        } else {
-                            guarded.extend(
-                                shared
-                                    .databases
-                                    .iter()
-                                    .map(|path| plain(&path.display().to_string())),
-                            );
-                        }
-                    }
-                    guarded.push(plain("--"));
-                    guarded.extend(words);
-                    (launcher.display().to_string(), guarded)
+            let (program, words) = match launcher {
+                Some((launcher, mut entry)) => {
+                    entry.push(plain("--"));
+                    entry.extend(words);
+                    (launcher.display().to_string(), entry)
                 }
                 None => (WRAPPER.to_owned(), words),
             };
@@ -2486,8 +3134,9 @@ pub(crate) fn program_version(
 
     // Draining both streams through tail bounds the launcher's memory even
     // when a broken candidate never stops writing before its deadline.
-    const RUN: &str = r#"set -o pipefail
-{ "$@" 2>&1 >&3 | command -p tail -c 4096 >&2; } 3>&1 | command -p tail -c 4096"#;
+    const RUN: &str = r#"set -o pipefail; ulimit -Sn "$1"; shift
+{ "$@" 2>&1 >&3 5>/dev/null | command -p tail -c 4096 >&2; } 3>&1 | command -p tail -c 4096"#;
+    let limit = OpenFiles::raise().map_err(|error| Error::io("open mounts", program, error))?;
     let utf8 = |entry: &Path| {
         entry
             .to_str()
@@ -2498,19 +3147,23 @@ pub(crate) fn program_version(
         "-c".to_owned(),
         RUN.to_owned(),
         "agent-runtime-version".to_owned(),
+        limit.0.rlim_cur.to_string(),
         utf8(&bwrap)?,
     ];
-    args.extend(
-        local_words(home, runtime, readable, None)?
-            .into_iter()
-            .map(|word| {
-                let Word::Plain(word) = word else {
-                    unreachable!("a probe has no dynamic mount words");
-                };
-                word
-            }),
-    );
-    args.extend(["--".to_owned(), utf8(program)?, "--version".to_owned()]);
+    let options: Vec<OsString> = local_words(home, runtime, readable, None)?
+        .into_iter()
+        .map(|word| {
+            let Word::Plain(word) = word else {
+                unreachable!("a probe has no dynamic mount words");
+            };
+            word.into()
+        })
+        .collect();
+    let (lines, _open) = open_sources(&options)?;
+    let command = pinned(&lines, &[program.into(), "--version".into()]);
+    for word in options.iter().chain([&"--".into()]).chain(&command) {
+        args.push(utf8(Path::new(word))?);
+    }
     let home = OsStr::new(PROBE_HOME);
     crate::host::run_tagged_alone(
         "launch",
@@ -2627,7 +3280,8 @@ fn local_words(
     readable: &[PathBuf],
     worker: Option<&Grants>,
 ) -> Result<Vec<Word>> {
-    let mut view = LocalView::new(home, runtime)?;
+    let records = worker.and_then(|grants| Some(grants.launcher.as_ref()?.links.clone()));
+    let mut view = LocalView::new(home, runtime, records.unwrap_or_default())?;
     if worker.is_none() {
         view.words.extend(
             [
@@ -2644,11 +3298,13 @@ fn local_words(
     // Mounting home and marking that exact mount read-only are separate
     // operations. Recursively remounting it would close the writable children.
     view.words.extend([plain("--tmpfs"), path_word(&home)?]);
-    view.links(home.as_path(), &view.home_name.clone())?;
+    let passed = view.records.follow(&view.home_name)?;
+    view.links(&passed)?;
     if let Some((name, runtime)) = runtime.zip(view.runtime.clone()) {
         view.check_destination(&runtime)?;
         view.words.extend([plain("--tmpfs"), path_word(&runtime)?]);
-        view.links(&runtime, name)?;
+        let passed = view.records.follow(name)?;
+        view.links(&passed)?;
     }
     let words = &mut view.words;
     if worker.is_some_and(|grants| grants.kvm) {
@@ -2690,8 +3346,20 @@ fn local_words(
             view.direct("--bind", &path, false)?;
         }
     }
+    // The private homes of a Codex account close around the start's own one,
+    // which stands writable on top of them.
+    let homes = |path: &Path| {
+        grants
+            .seats
+            .iter()
+            .any(|seat| path == seat.join(LANE_HOMES))
+    };
     for path in &grants.read_only {
-        view.direct("--ro-bind", path, false)?;
+        if homes(path) {
+            view.words.extend([plain("--remount-ro"), path_word(path)?]);
+        } else {
+            view.direct("--ro-bind", path, false)?;
+        }
     }
     for mount in &grants.seat_mounts {
         let verb = if mount.writable {
@@ -2702,7 +3370,7 @@ fn local_words(
         if mount.source == mount.destination {
             view.direct(verb, &mount.source, false)?;
         } else {
-            let source = view.source(&mount.source, false, false)?;
+            let source = view.source(&mount.source, false, false)?.place;
             view.check_destination(&mount.destination)?;
             bind(&mut view.words, verb, &source, &mount.destination);
         }
@@ -2747,6 +3415,7 @@ struct LocalView {
     runtime: Option<PathBuf>,
     mounts: Vec<HostMount>,
     links: std::collections::BTreeSet<PathBuf>,
+    records: LinkRecords,
 }
 
 /// A mount's pathname and its root on the underlying filesystem. An
@@ -2758,7 +3427,7 @@ struct HostMount {
 }
 
 impl LocalView {
-    fn new(home: &Path, runtime: Option<&Path>) -> Result<Self> {
+    fn new(home: &Path, runtime: Option<&Path>, records: LinkRecords) -> Result<Self> {
         let real = physical_grant(home, true)?;
         if real == Path::new("/") || !real.is_dir() {
             return Err(grant_error("grant-home", home));
@@ -2772,6 +3441,7 @@ impl LocalView {
                 .transpose()?,
             mounts: host_mounts()?,
             links: Default::default(),
+            records,
         })
     }
 
@@ -2789,14 +3459,14 @@ impl LocalView {
                 .map_err(|e| Error::io("inspect system input", path, e))?
             {
                 let source = self.source(path, true, true)?;
-                if own.as_ref() != Some(&source) {
-                    pair(&mut self.words, "--ro-bind", &source);
+                if own.as_ref() != Some(&source.place) {
+                    pair(&mut self.words, "--ro-bind", &source.place);
                 } else if path == resolver {
                     let fd = plain(&RESOLVER_FD.to_string());
                     self.words
-                        .extend([plain("--ro-bind-data"), fd, path_word(&source)?]);
+                        .extend([plain("--ro-bind-data"), fd, path_word(&source.place)?]);
                 }
-                self.links(&source, path)?;
+                self.links(&source)?;
             }
         }
         Ok(())
@@ -2815,15 +3485,23 @@ impl LocalView {
         Ok(())
     }
 
-    fn source(&self, path: &Path, required: bool, system: bool) -> Result<PathBuf> {
-        let source = physical_grant(path, required)?;
-        if self.home.starts_with(&source)
+    /// The launch can make an input after composing its command, so one that
+    /// is not required may be absent.
+    fn source(&self, path: &Path, required: bool, system: bool) -> Result<Followed> {
+        let followed = self.records.follow(path)?;
+        let source = &followed.place;
+        if required || path.is_symlink() {
+            source
+                .metadata()
+                .map_err(|error| Error::io("resolve launch input", path, error))?;
+        }
+        if self.home.starts_with(source)
             || (system && source.starts_with(&self.home))
-            || Path::new("/run").starts_with(&source)
+            || Path::new("/run").starts_with(source)
             || self
                 .runtime
                 .as_ref()
-                .is_some_and(|runtime| runtime.starts_with(&source))
+                .is_some_and(|runtime| runtime.starts_with(source))
             || (!system
                 && ["/proc", "/sys", "/dev"]
                     .iter()
@@ -2831,7 +3509,7 @@ impl LocalView {
         {
             return Err(grant_error("grant-source-overlap", path));
         }
-        self.check_aliases(&source, system)?;
+        self.check_aliases(source, system)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileTypeExt as _;
@@ -2842,7 +3520,7 @@ impl LocalView {
                 return Err(grant_error("grant-source-socket", path));
             }
         }
-        Ok(source)
+        Ok(followed)
     }
 
     fn check_aliases(&self, source: &Path, system: bool) -> Result<()> {
@@ -2922,52 +3600,19 @@ impl LocalView {
 
     fn direct(&mut self, verb: &str, path: &Path, required: bool) -> Result<()> {
         let source = self.source(path, required, false)?;
-        self.check_destination(&source)?;
+        self.check_destination(&source.place)?;
         // Host work, scratch and temporary folders bind at their physical paths.
-        pair(&mut self.words, verb, &source);
-        self.links(&source, path)
+        pair(&mut self.words, verb, &source.place);
+        self.links(&source)
     }
 
-    fn links(&mut self, physical: &Path, name: &Path) -> Result<()> {
-        let mut spelled = std::borrow::Cow::Borrowed(name);
-        let mut followed = std::collections::BTreeSet::new();
-        // Normalizing a link target can revisit a spelling the host resolved.
-        while physical != spelled.as_ref() && followed.insert(spelled.to_path_buf()) {
-            // The same folder link can lead to a different executable alias
-            // for each name, even if the folder link was already emitted.
-            let Some((prefix, target)) = spelled
-                .ancestors()
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .find_map(|prefix| {
-                    std::fs::read_link(prefix)
-                        .ok()
-                        .map(|target| (prefix, target))
-                })
-            else {
-                break;
-            };
-            if self.links.insert(prefix.to_path_buf()) {
+    /// Repeat the links a name passed, so the view knows the name too.
+    fn links(&mut self, passed: &Followed) -> Result<()> {
+        for (link, text) in &passed.links {
+            if self.links.insert(link.clone()) {
                 self.words
-                    .extend([plain("--symlink"), path_word(&target)?, path_word(prefix)?]);
+                    .extend([plain("--symlink"), path_word(text)?, path_word(link)?]);
             }
-            let expanded = prefix
-                .parent()
-                .unwrap()
-                .join(target)
-                .join(spelled.strip_prefix(prefix).unwrap());
-            let mut next = PathBuf::from("/");
-            for part in expanded.components() {
-                match part {
-                    std::path::Component::ParentDir => {
-                        next.pop();
-                    }
-                    std::path::Component::Normal(name) => next.push(name),
-                    _ => {}
-                }
-            }
-            spelled = std::borrow::Cow::Owned(next);
         }
         Ok(())
     }
@@ -3237,7 +3882,7 @@ pub fn probe(
         return Err(unavailable("bwrap-missing", None));
     };
     let home = std::env::home_dir().ok_or_else(|| Error::refused("grant-home", &[]))?;
-    let mut view = LocalView::new(&home, None)?;
+    let mut view = LocalView::new(&home, None, LinkRecords::default())?;
     view.system(network.is_some())?;
     let (program, launcher, mut args) = match network {
         Some(network) => {
@@ -3341,6 +3986,7 @@ mod tests {
                 mount("8:2", "/named", "/opt/shared"),
             ],
             links: Default::default(),
+            records: LinkRecords::default(),
         };
         assert!(
             view.check_aliases(Path::new("/home/fixture/disk/named"), false)
@@ -3372,6 +4018,7 @@ mod tests {
             gh_token: None,
             copilot_token: None,
             unconfined: None,
+            launcher: None,
             file: PathBuf::from("/x/grants.json"),
         }
     }

@@ -3987,6 +3987,7 @@ impl HandOverSettings {
                 copilot_home: self.copilot_home.as_deref(),
                 pi_root: self.pi_root.as_deref(),
                 setups: &[],
+                account_state: &self.accounts.state,
             },
             opener: |_, _| agent_runtime::effects::prepare::OpenerEnv::default(),
             opener_session: |_| Ok(None),
@@ -4039,12 +4040,17 @@ fn prepare_home(intent: &mut LaunchIntent) -> Result<()> {
     let (Some(account), None) = (intent.account.as_deref(), intent.home.as_ref()) else {
         return Ok(());
     };
+    // Codex's preparation alone reads it: a value that does not read refuses
+    // no other launch.
+    let codex = intent.harness == Harness::Codex;
+    let loaded = codex.then(AccountSettings::load).transpose()?;
     let home = agent_runtime::effects::prepare::opener_home(
         intent.harness,
         account,
         intent.model.as_deref(),
         &intent.cwd,
         launch::full_bypass(intent.harness, intent.permission, &intent.extra_args),
+        loaded.as_ref().map(|loaded| &loaded.state),
     )?;
     if let Some(home) = home {
         intent.home = Some(home);

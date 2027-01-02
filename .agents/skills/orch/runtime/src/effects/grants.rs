@@ -19,7 +19,7 @@ use std::time::Duration;
 use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
 use agent_runtime::confine::{
     self, Answer, COPILOT_CAPABILITY_UNREAD as COPILOT_UNREAD, Cause, CopilotToken, Grants, Host,
-    SeatMount, SharedSqlite,
+    LINK_CHANGED, Launcher, LinkRecords, SeatMount, SharedSqlite, WALK_LINKS,
 };
 use agent_runtime::context::COPILOT_STATUS_DIR;
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
@@ -261,7 +261,13 @@ pub(super) struct Granted {
     /// there lets the lane write settings, hooks or git configuration that
     /// run in the operator's next session.
     missing: Vec<(PathBuf, &'static str)>,
+    /// The line of each link this start left out.
+    left_out: Vec<String>,
+    /// The line that names the links the first records of this start trust.
+    trusted: std::cell::OnceCell<String>,
     git_commondir: Option<PathBuf>,
+    /// The common Git folder, recorded for a start that only reads it too.
+    git_store: Option<PathBuf>,
     usage: Option<PathBuf>,
     /// The item's own folder of the state directory, made before the window
     /// so its bind stands.
@@ -661,7 +667,7 @@ impl UserSettings {
             return Err(settings_unread(directory, "settings-link-changed"));
         }
         let file_changed = if view.linked {
-            private_file_target(&view.selected)? != view.target
+            private_file_target(&LinkRecords::default(), &view.selected)? != view.target
         } else {
             settings_entry(&view.selected)?.is_some_and(|meta| meta.is_symlink())
         };
@@ -851,23 +857,30 @@ fn lane_settings(
     checkout: &Path,
     secret_reader: Option<&Path>,
 ) -> Result<Option<LaneSettings>> {
+    let rule = link_records(settings)?;
     let common = &settings.roots.common;
     let common_name = settings.private_env_name(common)?;
     let path = common_name.at(common)?;
     let shown = path.display().to_string();
-    let common_target = private_file_target(&path)?;
+    let common_target = private_file_target(&rule, &path)?;
     let lane_name = settings.private_env_name(checkout)?;
     let lane_file = lane_name.at(checkout)?;
+    // The worktree package links the main checkout's file into a checkout,
+    // between two starts too. That file is read by its own name.
+    let target = |file: &Path| match std::fs::read_link(file) {
+        Ok(text) if text == path && common_target.is_some() => Ok(common_target.clone()),
+        _ => private_file_target(&rule, file),
+    };
     let lane_target = if lane_file == path {
         common_target.clone()
     } else {
-        private_file_target(&lane_file)?
+        target(&lane_file)?
     };
     let common_in_lane = common_name.at(checkout)?;
     let common_lane_target = if common_in_lane == lane_file {
         None
     } else {
-        private_file_target(&common_in_lane)?
+        target(&common_in_lane)?
     };
     let checked_name = lane_target
         .as_ref()
@@ -951,11 +964,11 @@ fn lane_settings(
 
 /// Resolve an existing bind target without opening its contents. A dangling
 /// link and a non-regular file cannot take a private file's stand-in.
-fn private_file_target(path: &Path) -> Result<Option<SettingsBind>> {
+fn private_file_target(rule: &LinkRecords, path: &Path) -> Result<Option<SettingsBind>> {
     use std::io::ErrorKind::NotFound;
 
     let target = match std::fs::canonicalize(path) {
-        Ok(target) => target,
+        Ok(_) => rule.follow(path)?.place,
         Err(e) if e.kind() == NotFound => match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == NotFound => return Ok(None),
             Err(e) => return Err(settings_unread(path, &e.to_string())),
@@ -975,7 +988,8 @@ fn private_file_target(path: &Path) -> Result<Option<SettingsBind>> {
 /// `lane-settings-invalid`. Both lane routes read their private file through
 /// it, the confined launch and [`hosted_worker_token`].
 fn private_file_bytes(path: &Path, target: &Path) -> Result<Vec<u8>> {
-    let data = std::fs::read(target).map_err(|e| settings_unread(path, &e.to_string()))?;
+    let data =
+        confine::read_no_follow(target).map_err(|e| settings_unread(path, &e.to_string()))?;
     check_private_file_bytes(path, &data)?;
     Ok(data)
 }
@@ -1034,7 +1048,7 @@ pub fn hosted_worker_token(
     home: Option<&str>,
 ) -> Result<String> {
     let path = agent_runtime::settings::local_private_env_name(project, named)?.at(project)?;
-    let Some((target, _)) = private_file_target(&path)? else {
+    let Some((target, _)) = private_file_target(&LinkRecords::default(), &path)? else {
         return Err(worker_refusal(
             &path.display().to_string(),
             "linear-worker-credential-missing",
@@ -1251,15 +1265,31 @@ enum AbsentForm {
 const EMPTY_HOOKS: &str = "{\n  \"hooks\": {}\n}\n";
 
 /// The empty form of an absent code entry of a `harness` seat: Codex's and
-/// the pi-hooks carrier's hook registrations holding no hook, Codex's
-/// command rules folder holding no rule and the carrier's hook scripts
-/// folder holding no script. `None` for an entry left absent.
+/// the pi-hooks carrier's hook registrations holding no hook, their hook
+/// script folders holding no script, Codex's command rules folder holding no
+/// rule and its instructions holding no text, which Codex reads as none.
+/// `None` for an entry left absent: Pi stops at start over an empty `hooks/`,
+/// and a Pi root on the host takes no new folder.
 fn absent_form(harness: Harness, entry: &str) -> Option<AbsentForm> {
     match (harness, entry) {
         (Harness::Codex, "hooks.json") | (Harness::Pi, "kendex/hooks.json") => {
             Some(AbsentForm::File(EMPTY_HOOKS))
         }
-        (Harness::Codex, "rules") | (Harness::Pi, "kendex/hooks") => Some(AbsentForm::Folder),
+        (Harness::Codex, "AGENTS.md") => Some(AbsentForm::File("")),
+        (Harness::Codex, "hooks" | "rules") | (Harness::Pi, "kendex/hooks") => {
+            Some(AbsentForm::Folder)
+        }
+        _ => None,
+    }
+}
+
+/// The empty form a Pi lane's view holds for a top-level code entry its root
+/// lacks. The view is the lane's own, so its folders never reach the root.
+fn pi_view_form(entry: &str) -> Option<AbsentForm> {
+    let (settings, empty) = settings_file(Harness::Pi);
+    match entry {
+        "extensions" | "packages" => Some(AbsentForm::Folder),
+        name if name == settings => Some(AbsentForm::File(empty)),
         _ => None,
     }
 }
@@ -1280,51 +1310,106 @@ pub(super) fn launch_input(path: &Path) -> Result<Option<std::fs::Metadata>> {
     }
 }
 
-/// Where a read-only grant binds. A path that stands as a link binds the
-/// file it leads to, read-only at that file's own path: bwrap mounts on no
-/// link, and the harness reads through the link to the bound file. A
-/// read-only bind grants no write wherever its file lies, and the
-/// carve-outs follow every writable bind, so a target inside a writable
-/// grant stays read-only too. The target binds wherever it lies, outside
-/// the seat included: an operator's seat links its settings to the
-/// operator's own, which the seat already reads. A link whose target cannot
-/// be read, absent or refused, refuses `grant-link-unreadable` naming the
-/// link: the harness could not read through it, and the lane could make an
-/// absent target. Any other path binds where it stands, or where
-/// [`Granted::write`] makes it.
-fn read_only_bind(path: PathBuf) -> Result<PathBuf> {
-    Ok(read_only_entry(&path, false)?.expect("a required link cannot be skipped"))
+/// What a start may follow a link by ([`LinkRecords::follow`]): the records in
+/// the account state. Every name a view mounts or copies goes through it. A
+/// Claude folder's sign-in is read by its own name: no start writes there.
+fn link_records(settings: &Settings) -> Result<LinkRecords> {
+    let state = crate::archive::resolve(&settings.account_state.get()?);
+    Ok(LinkRecords::of(&state))
 }
 
-fn unreadable_account_link(path: &Path, error: std::io::Error) -> crate::error::Error {
-    refused(
-        "grant-link-unreadable",
-        &[
-            ("path", &path.display().to_string()),
-            ("cause", &error.to_string()),
-        ],
-    )
+/// What each confined start runs under, which checks its mounts.
+fn launcher(links: LinkRecords) -> Result<Option<Launcher>> {
+    let program = std::env::current_exe()
+        .map_err(|error| refused("grant-launcher", &[("cause", &error.to_string())]))?;
+    Ok(Some(Launcher { program, links }))
 }
 
-fn account_link_target(path: &Path, optional: bool) -> Result<Option<PathBuf>> {
-    match path.canonicalize() {
-        Ok(target) => Ok(Some(target)),
-        Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(unreadable_account_link(path, error)),
+/// The place `path` leads to. A link whose place cannot be read, absent or
+/// refused, refuses `grant-link-unreadable`: the harness could not read
+/// through it, and the lane could make an absent place.
+fn place(rule: &LinkRecords, path: &Path) -> Result<PathBuf> {
+    let place = rule.follow(path)?.place;
+    if place != path
+        && let Err(error) = std::fs::File::open(&place)
+        && path.is_symlink()
+    {
+        return Err(refused(
+            "grant-link-unreadable",
+            &[
+                ("path", &path.display().to_string()),
+                ("cause", &error.to_string()),
+                ("fix", "restore the link's target or remove the link"),
+            ],
+        ));
     }
+    Ok(place)
 }
 
-fn read_only_entry(path: &Path, optional: bool) -> Result<Option<PathBuf>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            let Some(target) = account_link_target(path, optional)? else {
-                return Ok(None);
-            };
-            std::fs::File::open(&target).map_err(|error| unreadable_account_link(path, error))?;
-            Ok(Some(target))
+/// The place of an entry the harness starts without: `None` for a link that
+/// is left out, one with no place as it stands and one no record holds by a
+/// line that names it with the command that accepts it.
+fn optional_place(
+    rule: &LinkRecords,
+    path: &Path,
+    left_out: &mut Vec<String>,
+) -> Result<Option<PathBuf>> {
+    match rule.follow(path) {
+        Ok(followed) if path.is_symlink() && launch_input(&followed.place)?.is_none() => Ok(None),
+        Ok(_) => place(rule, path).map(Some),
+        Err(error) if error.key() == LINK_CHANGED => {
+            left_out.push(crate::protocol::diagnostic_line(&error.into()));
+            Ok(None)
         }
-        Ok(_) | Err(_) => Ok(Some(path.to_path_buf())),
+        Err(error) => Err(error.into()),
     }
+}
+
+/// Hold the link records read-only where a grant covers them, and refuse a
+/// start that could write them otherwise. A folder between the grant and the
+/// records is bound in place, so no worker puts another there.
+fn hold_records(
+    records: &Path,
+    mounts: &[SeatMount],
+    writable: &mut Vec<PathBuf>,
+    read_only: &mut Vec<PathBuf>,
+    made: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let holdable = |path: &Path| records != path && records.starts_with(path);
+    let covered = writable.iter().any(|path| holdable(path));
+    // A seat's own mounts follow the read-only binds, and would undo one.
+    let sources = mounts.iter().filter(|m| m.writable).map(|m| &m.source);
+    for path in writable
+        .iter()
+        .filter(|path| !holdable(path))
+        .chain(sources)
+    {
+        if paths_overlap(&crate::archive::resolve(path), records) {
+            return Err(refused(
+                "grant-link-records-writable",
+                &[
+                    ("path", &path.display().to_string()),
+                    ("records", &records.display().to_string()),
+                    ("fix", "grant a folder that does not hold the records"),
+                ],
+            ));
+        }
+    }
+    if covered {
+        let holds = |dir: &&Path| writable.iter().any(|grant| dir.starts_with(grant));
+        for dir in records
+            .ancestors()
+            .skip(1)
+            .take_while(holds)
+            .map(Path::to_owned)
+            .collect::<Vec<_>>()
+        {
+            hold_folder(dir, writable, made)?;
+        }
+        made.push(records.to_owned());
+        read_only.push(records.to_owned());
+    }
+    Ok(())
 }
 
 /// Bind `folder`, which holds a read-only entry below a writable seat's top
@@ -1383,8 +1468,8 @@ fn whole_home(
     read_only.push(file);
     // A code entry binds read-only only where it stands, or where the
     // launch writes its empty form: every bwrap mount over an absent one
-    // makes its mount point in the home on the host, and Pi stops at start
-    // over an empty `hooks/`. The lane can make any other that is absent.
+    // makes its mount point in the home on the host. The lane can make one
+    // that has no empty form ([`absent_form`]).
     for entry in code {
         if let Some(folder) = Path::new(entry)
             .parent()
@@ -1403,13 +1488,50 @@ fn whole_home(
             read_only.push(path);
         }
     }
+    // Codex writes its skills as it runs, so the folder binds writable in
+    // place. A link there is the seat's own, which [`CodexSeatLinks`] binds.
+    let skills = seat.join("skills");
+    if kind == Harness::Codex && !skills.is_symlink() {
+        hold_folder(skills, writable, kept)?;
+    }
+    // Another start's home is not this one's to change, nor is the way to it.
+    let homes = seat.join(trust::LANE_HOMES);
+    if kind == Harness::Codex && trust::account_of(seat) == seat && !homes.is_symlink() {
+        hold_folder(homes.clone(), writable, kept)?;
+        read_only.push(homes);
+    }
+    Ok(())
+}
+
+/// Judge each entry a start holds before it makes an absent one: those of each
+/// seat it writes whole, and those of each Git folder of `stores`.
+fn check_held(
+    rule: &LinkRecords,
+    seats: &[(PathBuf, Harness)],
+    stores: impl IntoIterator<Item = PathBuf>,
+) -> Result<()> {
+    for (seat, kind) in seats {
+        if let HomeWrites::Whole(code) = kind.home_writes() {
+            for name in [settings_file(*kind).0, "skills"].iter().chain(code) {
+                rule.follow(&seat.join(name))?;
+            }
+        }
+    }
+    // A Git folder that is a link itself has a refusal of its own.
+    for store in stores.into_iter().filter(|store| !store.is_symlink()) {
+        for name in confine::GIT_HELD {
+            rule.follow(&store.join(name))?;
+        }
+    }
     Ok(())
 }
 
 /// Keep what Git reads its programs from read-only: the settings and hooks
-/// of the store `git`, or the file a linked checkout has in its place.
+/// of the store `git`, or the file a linked checkout has in its place. A
+/// start that writes the store gives it an absent hooks folder in `made`.
 fn hold_git(
     git: &Path,
+    mut made: Option<&mut Vec<PathBuf>>,
     read_only: &mut Vec<PathBuf>,
     missing: &mut Vec<(PathBuf, &'static str)>,
 ) -> Result<()> {
@@ -1417,9 +1539,13 @@ fn hold_git(
         read_only.push(git.to_path_buf());
         return Ok(());
     }
-    for name in ["hooks", "config"] {
-        if std::fs::symlink_metadata(git.join(name)).is_ok() {
-            read_only.push(git.join(name));
+    let hooks = git.join("hooks");
+    for path in [&hooks, &git.join("config")] {
+        if std::fs::symlink_metadata(path).is_ok() {
+            read_only.push(path.clone());
+        } else if let (true, Some(made)) = (path == &hooks, made.as_deref_mut()) {
+            made.push(hooks.clone());
+            read_only.push(hooks.clone());
         }
     }
     // Git reads this one under `extensions.worktreeConfig`, which the
@@ -1434,29 +1560,15 @@ fn hold_git(
 
 /// Where a session folder binds: a link binds the folder it leads to at
 /// that folder's own path, since bwrap mounts on no link. One absent is
-/// made before the window. A link whose target does not stand refuses
-/// `grant-link-unreadable` naming the link, and one that cannot be read
-/// `grant-seats-unread`.
-fn seat_folder(path: PathBuf, made: &mut Vec<PathBuf>) -> Result<PathBuf> {
-    let failed = |key: &'static str, e: std::io::Error| {
-        refused(
-            key,
-            &[
-                ("path", &path.display().to_string()),
-                ("cause", &e.to_string()),
-            ],
-        )
-    };
+/// made before the window.
+fn seat_folder(rule: &LinkRecords, path: PathBuf, made: &mut Vec<PathBuf>) -> Result<PathBuf> {
     match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            std::fs::canonicalize(&path).map_err(|e| failed("grant-link-unreadable", e))
-        }
-        Ok(_) => Ok(path),
+        Ok(_) => place(rule, &path),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             made.push(path.clone());
             Ok(path)
         }
-        Err(e) => Err(failed("grant-seats-unread", e)),
+        Err(e) => Err(seat_read_failed(&path, e)),
     }
 }
 
@@ -1509,6 +1621,8 @@ struct SeatViews {
     copies: Vec<(PathBuf, PathBuf)>,
     credential_views: Vec<(PathBuf, PathBuf)>,
     skipped_links: Vec<PathBuf>,
+    left_out: Vec<String>,
+    rule: LinkRecords,
 }
 
 /// What a seat's view keeps of the launch's own: a Claude home's
@@ -1821,6 +1935,10 @@ impl PiView {
                 }
             }
         }
+        let mut start = DefaultHasher::new();
+        operation.intent_id().hash(&mut start);
+        let held = view_root.join(format!("pi-held-{:016x}", start.finish()));
+        views.hold_absent_pi_entries(held, home, &local_home, missing);
         let kendex = home.join("kendex");
         let usual = home.join("sessions");
         if home.starts_with(session_dir)
@@ -1925,13 +2043,13 @@ enum PiClaudeTranscript {
 }
 
 impl PiClaudeTranscript {
-    fn plan(dir: &Path, cwd: &Path, kept: &mut Vec<PathBuf>) -> Result<Self> {
+    fn plan(rule: &LinkRecords, dir: &Path, cwd: &Path, kept: &mut Vec<PathBuf>) -> Result<Self> {
         // The bridge's cc-session-io normalizes the physical path to NFC.
         // On ASCII paths its slug agrees with Claude's.
         let transcript = dir.join(claude_slug(cwd));
         check_pi_directory(dir)?;
         match Operation::check_claude_project(&transcript, cwd) {
-            Ok(()) => Ok(Self::Writable(seat_folder(transcript, kept)?)),
+            Ok(()) => Ok(Self::Writable(seat_folder(rule, transcript, kept)?)),
             Err(error) => {
                 if let agent_runtime::Error::Refused {
                     key: "claude-project-owner",
@@ -2025,12 +2143,51 @@ impl SeatViews {
     }
 
     fn bind_account_entry(&mut self, path: PathBuf, optional: bool) -> Result<()> {
-        if let Some(source) = read_only_entry(&path, optional)? {
-            self.bind(source, path, false);
+        let name = path.file_name().and_then(std::ffi::OsStr::to_str);
+        let free = optional && !name.is_some_and(confine::held_entry);
+        let source = if free || (optional && launch_input(&path)?.is_none()) {
+            optional_place(&self.rule, &path, &mut self.left_out)?
         } else {
-            self.skipped_links.push(path);
+            Some(place(&self.rule, &path)?)
+        };
+        match source {
+            Some(source) => self.bind(source, path, false),
+            None => self.skipped_links.push(path),
         }
         Ok(())
+    }
+
+    /// Hold each top-level code entry the Pi root lacks in its empty form,
+    /// read-only in the view: the lane writes its own copy of the root, and a
+    /// later start of the lane reads it. The form's source is a folder of this
+    /// start alone, `held`, and its mount point stands in the lane's copy.
+    fn hold_absent_pi_entries(
+        &mut self,
+        held: PathBuf,
+        home: &Path,
+        local_home: &Path,
+        missing: &mut Vec<(PathBuf, &'static str)>,
+    ) {
+        let HomeWrites::Whole(code) = Harness::Pi.home_writes() else {
+            unreachable!("Pi writes its whole home");
+        };
+        self.directories.push(held.clone());
+        for name in std::iter::once(&settings_file(Harness::Pi).0).chain(code) {
+            let entry = home.join(name);
+            let Some(form) = pi_view_form(name)
+                .filter(|_| !self.mounts.iter().any(|mount| mount.destination == entry))
+            else {
+                continue;
+            };
+            let (source, point) = (held.join(name), local_home.join(name));
+            match form {
+                AbsentForm::File(empty) => {
+                    missing.extend([(source.clone(), empty), (point, "")]);
+                }
+                AbsentForm::Folder => self.directories.extend([source.clone(), point]),
+            }
+            self.bind(source, entry, false);
+        }
     }
 
     fn bind_claude_credentials(&mut self, backing: &Path, home: &Path, seat: &Path) {
@@ -2164,7 +2321,7 @@ impl SeatViews {
             SeatOwn::ClaudeState(path) => {
                 if path.try_exists().map_err(|e| seat_read_failed(path, e))? {
                     self.bind(
-                        read_only_bind(path.to_path_buf())?,
+                        place(&self.rule, path)?,
                         seat.join(CLAUDE_STATE_FILE),
                         false,
                     );
@@ -2190,7 +2347,7 @@ impl SeatViews {
             .push((seat.join(COPILOT_SETTINGS), home.join(COPILOT_SETTINGS)));
         self.directories.push(home.join(COPILOT_LOGS));
         let store_at = seat.join(COPILOT_SESSION_STATE);
-        let store = seat_folder(store_at.clone(), &mut self.shared_dirs)?;
+        let store = seat_folder(&self.rule, store_at.clone(), &mut self.shared_dirs)?;
         let session = store.join(id);
         let status = session.join(COPILOT_STATUS_DIR);
         let stores = home
@@ -2238,7 +2395,7 @@ impl SeatViews {
         // The writer and observer use the owned key. The Git-root memory
         // path remains private for review processes using Claude defaults.
         let projects = seat.join(CLAUDE_PROJECTS);
-        let source = seat_folder(projects.clone(), &mut self.shared_dirs)?;
+        let source = seat_folder(&self.rule, projects.clone(), &mut self.shared_dirs)?;
         let view_projects = backing.join(CLAUDE_PROJECTS);
         self.directories
             .extend([view_projects.clone(), view_projects.join(key)]);
@@ -2246,7 +2403,7 @@ impl SeatViews {
         let destination = projects.join(key);
         let project_path = source.join(key);
         Operation::check_claude_project(&project_path, cwd)?;
-        let project = seat_folder(project_path, &mut self.shared_dirs)?;
+        let project = seat_folder(&self.rule, project_path, &mut self.shared_dirs)?;
         self.bind(project.clone(), destination.clone(), true);
         let local = backing.join("memory");
         self.directories.push(local.clone());
@@ -2256,7 +2413,7 @@ impl SeatViews {
         self.claude_memory(seat, cwd, &project, destination, &local, true)?;
         let memory_slug = claude_slug(repository);
         if memory_slug != key {
-            let memory = seat_folder(source.join(&memory_slug), &mut self.shared_dirs)?;
+            let memory = seat_folder(&self.rule, source.join(&memory_slug), &mut self.shared_dirs)?;
             self.directories.extend([
                 view_projects.join(&memory_slug),
                 view_projects.join(&memory_slug).join("memory"),
@@ -2298,7 +2455,7 @@ impl SeatViews {
                     ));
                 }
                 if link.is_absolute() {
-                    let target = read_only_bind(memory)?;
+                    let target = place(&self.rule, &memory)?;
                     if seat.starts_with(&target) || cwd.starts_with(&target) {
                         return Err(refused(
                             "grant-memory-link",
@@ -2348,7 +2505,7 @@ fn check_copilot_store(
     view_root: &Path,
 ) -> Result<()> {
     let store = seat.join(COPILOT_SESSION_STATE);
-    let store_source = read_only_bind(store.clone())?;
+    let store_source = place(&views.rule, &store)?;
     let status = seat.join(COPILOT_STATUS_DIR);
     let mounts = views.mounts[..own_mounts.start]
         .iter()
@@ -2361,7 +2518,7 @@ fn check_copilot_store(
     // The view's private home changes what the lane sees at the seat.
     // Every other writable mount must be disjoint from the host store
     // and its entry so the lane can neither write it nor move it aside.
-    let status_source = read_only_bind(status.clone())?;
+    let status_source = place(&views.rule, &status)?;
     for (protected, source) in [(&store, store_source), (&status, status_source)] {
         let target = crate::archive::resolve(&source);
         for grant in writable
@@ -2506,11 +2663,17 @@ pub(super) fn of(
     let mut readable = Vec::new();
     let mut kept = Vec::new();
     let mut missing = Vec::new();
-    if let Some(common) = resolved(&checkout.common) {
+    let mut rule = match answer {
+        Answer::Confined => link_records(settings)?,
+        Answer::Unconfined { .. } => LinkRecords::default(),
+    };
+    if launch_input(&checkout.common)?.is_some() {
+        let common = place(&rule, &checkout.common)?;
         if !lane.read_only && !common.starts_with(&root) {
             writable.push(common.clone());
         }
-        hold_git(&common, &mut read_only, &mut missing)?;
+        let made = (!lane.read_only).then_some(&mut kept);
+        hold_git(&common, made, &mut read_only, &mut missing)?;
         // The launcher alone writes these: a marker names the root another
         // lane's hook resolves.
         for name in ["lane-mail", "lane-launch"] {
@@ -2518,7 +2681,7 @@ pub(super) fn of(
             kept.push(common.join(name));
         }
     }
-    let state = resolved(&settings.state_dir).unwrap_or_else(|| settings.state_dir.clone());
+    let state = rule.follow(&settings.state_dir)?.place;
     let item_dir = crate::state::item_dir(&state, item);
     writable.push(item_dir.clone());
     let usage = settings.account_state.get()?.join("usage");
@@ -2538,7 +2701,11 @@ pub(super) fn of(
         (account, billed),
         (homes.account.as_deref(), billed),
     ] {
-        if let Some(home) = home.and_then(resolved) {
+        if let Some(home) = home
+            .map(|home| trust::place_of(home, &rule))
+            .transpose()?
+            .flatten()
+        {
             seats.push((home, kind));
         }
     }
@@ -2566,14 +2733,15 @@ pub(super) fn of(
     let codex_account = trusted_account.and_then(resolved);
     if answer == Answer::Confined
         && harness == Harness::Codex
-        && let Some(seat) = homes.named.as_deref().and_then(resolved)
+        && let Some(home) = homes.named.as_deref()
+        && let Some(seat) = trust::place_of(home, &rule)?
     {
         let mut known = configured.clone();
         known.extend(seats.iter().cloned());
         if let Some(account) = &codex_account {
             known.push((account.clone(), Harness::Codex));
         }
-        codex_links = CodexSeatLinks::read(&seat, &known, codex_account.as_deref())?;
+        codex_links = CodexSeatLinks::read(&rule, &seat, &known, codex_account.as_deref())?;
     }
     let view_root = private.join(SEAT_VIEWS);
     let mut seat_paths = Vec::new();
@@ -2620,7 +2788,7 @@ pub(super) fn of(
                     read_only.push(file);
                 }
                 for folder in folders {
-                    let dir = seat_folder(seat.join(folder), &mut kept)?;
+                    let dir = seat_folder(&rule, seat.join(folder), &mut kept)?;
                     if seat_views
                         && harness == Harness::Pi
                         && kind == Harness::Claude
@@ -2628,7 +2796,7 @@ pub(super) fn of(
                     {
                         if matches!(pi_claude_transcript, Some(PiClaudeTranscript::NoProject)) {
                             pi_claude_transcript =
-                                Some(PiClaudeTranscript::plan(&dir, &root, &mut kept)?);
+                                Some(PiClaudeTranscript::plan(&rule, &dir, &root, &mut kept)?);
                         }
                         pi_claude_projects.push(dir);
                     } else {
@@ -2658,6 +2826,7 @@ pub(super) fn of(
         .cloned()
         .collect::<Vec<_>>();
     let lane_writable = lane_writable(
+        &rule,
         settings.lane_writable.as_deref(),
         home.as_deref(),
         &protected_seats,
@@ -2698,6 +2867,7 @@ pub(super) fn of(
     {
         return Err(link.refusal(codex_account.as_deref()));
     }
+    codex_links.settle()?;
     let network = settings.lane_network.get()?;
     if let (Some(network), Answer::Unconfined { cause }) = (network, answer) {
         let cause = serde_json::to_value(cause)?;
@@ -2774,6 +2944,15 @@ pub(super) fn of(
             home.as_deref(),
             &accounts,
         )?;
+        // Followed while the list is empty, so no link admits itself.
+        let sources = app_cache.iter().map(|cache| cache.join("sources"));
+        rule.readable = lane_readable
+            .iter()
+            .cloned()
+            .chain(sources)
+            .map(|path| Ok(rule.follow(&path)?.place))
+            .collect::<Result<_>>()?;
+        check_held(&rule, &seats, [checkout.common.clone()])?;
         accounts.extend(account_names);
         accounts.extend(
             home.iter().flat_map(|home| {
@@ -2802,7 +2981,10 @@ pub(super) fn of(
             &mut read_only,
         )?;
     }
-    let mut views = SeatViews::default();
+    let mut views = SeatViews {
+        rule: rule.clone(),
+        ..SeatViews::default()
+    };
     if let Some(cache) = cache_parent {
         let sources = cache.join("sources");
         if launch_input(&sources)?.is_some_and(|meta| meta.is_dir())
@@ -2997,6 +3179,15 @@ pub(super) fn of(
         }
         _ => None,
     };
+    if let Some(records) = &rule.dir {
+        hold_records(
+            records,
+            &views.mounts,
+            &mut writable,
+            &mut read_only,
+            &mut kept,
+        )?;
+    }
     // A seat's link may point into a writable checkout. Protect the same
     // contents at their original path as well as at the view's entry name.
     read_only.extend(views.read_only_sources(&writable));
@@ -3034,7 +3225,7 @@ pub(super) fn of(
                 ],
             ));
         }
-        codex_links.mount_read_only(&mut read_only, &mut views.mounts);
+        codex_links.mount_read_only(&mut views.mounts);
         codex_links.mount_shared_files(&writable, &mut views.mounts)
     } else {
         Vec::new()
@@ -3180,30 +3371,24 @@ pub(super) fn of(
             writable: true,
         });
     }
+    // The controller runs its own checkout's skills and reads its settings,
+    // which no linked worktree holds.
+    let own =
+        answer == Answer::Confined && resolved(&settings.roots.project).as_ref() == Some(&root);
+    let held = own.then(|| starters(&root)).into_iter().flatten();
+    hold_programs(
+        &rule,
+        held.chain(npm_package.map(|path| (path, None))),
+        (&mut writable, &mut read_only),
+        (&mut missing, &mut kept),
+    )?;
     let mut read_only = match answer {
         Answer::Confined => read_only
             .into_iter()
-            .map(read_only_bind)
+            .map(|path| place(&rule, &path).map(|_| path))
             .collect::<Result<Vec<_>>>()?,
         Answer::Unconfined { .. } => read_only,
     };
-    // The controller runs its own checkout's skills, which no linked worktree
-    // holds.
-    let skills = root.join(INSTALLED_SKILLS);
-    let skills = (answer == Answer::Confined
-        && resolved(&settings.roots.project).as_ref() == Some(&root)
-        && std::fs::symlink_metadata(&skills).is_ok())
-    .then_some(skills);
-    if skills.is_some() || npm_package.is_some() {
-        hold_programs(
-            skills
-                .into_iter()
-                .chain(npm_package)
-                .map(|path| (path, None)),
-            (&mut writable, &mut read_only),
-            (&mut missing, &mut kept),
-        )?;
-    }
     let mut codex_project_hooks_skipped = None;
     let git_commondir = if answer == Answer::Confined && checkout.common != checkout.git_dir {
         crate::marker::verify_linked_registration(checkout)?;
@@ -3229,9 +3414,15 @@ pub(super) fn of(
     };
     let mut account_links_skipped = codex_links.skipped;
     account_links_skipped.extend(views.skipped_links);
+    let mut left_out = codex_links.left_out;
+    left_out.extend(views.left_out);
     account_links_skipped.sort_unstable();
     account_links_skipped.dedup();
     kept.extend(views.shared_dirs);
+    let launcher = match answer {
+        Answer::Confined => launcher(rule)?,
+        Answer::Unconfined { .. } => None,
+    };
     let grants = Grants {
         readable,
         writable,
@@ -3247,13 +3438,17 @@ pub(super) fn of(
         gh_token,
         copilot_token,
         unconfined: None,
+        launcher,
         file: private.join(GRANTS_FILE),
     };
     Ok(Granted {
         grants,
         answer,
         missing,
+        left_out,
+        trusted: std::cell::OnceCell::new(),
         git_commondir,
+        git_store: Some(checkout.common.clone()),
         usage: Some(usage),
         item_dir,
         view_dirs: views.directories,
@@ -3371,6 +3566,8 @@ pub struct TaskLaunch {
     /// refuses the launch.
     added: Vec<PathBuf>,
     readable: Vec<PathBuf>,
+    /// Each path as the caller named it, with the place above it leads to.
+    named: Vec<(PathBuf, PathBuf)>,
     /// The terminal server's socket.
     terminal: Option<PathBuf>,
     desktop: bool,
@@ -3454,31 +3651,14 @@ fn of_computer(error: crate::error::Error, doubt: Option<&Doubt>) -> Result<crat
 /// Each place that decides where `path` leads: every link on the way, those
 /// of its folders included, and the file or folder it ends at.
 fn lookup(path: &Path) -> Vec<PathBuf> {
-    /// The kernel follows no more links than this in one lookup.
-    const LINKS: usize = 40;
-    let words = |path: &Path| {
-        path.components()
-            .map(|part| part.as_os_str().to_owned())
-            .rev()
-            .collect::<Vec<_>>()
-    };
-    let mut rest = words(&std::env::current_dir().unwrap_or_default().join(path));
-    let (mut places, mut at) = (Vec::new(), PathBuf::new());
-    while let Some(part) = rest.pop() {
-        if part == ".." {
-            at.pop();
-        } else if part != "." {
-            at.push(part);
-            if let Ok(target) = at.read_link()
-                && places.len() < LINKS
-            {
-                places.push(at.clone());
-                at.pop();
-                rest.extend(words(&target));
-            }
-        }
-    }
-    places.push(at);
+    let mut places = Vec::new();
+    let path = std::env::current_dir().unwrap_or_default().join(path);
+    let Ok(end) = confine::walk(&path, |at| {
+        let text = at.read_link().ok().filter(|_| places.len() < WALK_LINKS);
+        places.extend(text.is_some().then(|| at.to_owned()));
+        Ok::<_, std::convert::Infallible>(text)
+    });
+    places.push(end);
     places
 }
 
@@ -3543,6 +3723,7 @@ fn no_namespaces(said: &str, limits: &Path) -> bool {
 
 /// The folders no task may reach by naming one.
 struct TaskReserved<'a> {
+    rule: LinkRecords,
     home: &'a Path,
     records: PathBuf,
     seats: Vec<PathBuf>,
@@ -3571,7 +3752,7 @@ impl TaskReserved<'_> {
 
     fn writable(&self, path: &Path) -> Result<PathBuf> {
         let entry = path.display().to_string();
-        let real = writable_folder(&entry, Some(self.home), &self.seats)?;
+        let real = writable_folder(&self.rule, &entry, Some(self.home), &self.seats)?;
         self.hidden(&real)?;
         if let Some(seat) = self.seats.iter().find(|seat| seat.starts_with(&real)) {
             let seat = seat.display().to_string();
@@ -3609,8 +3790,18 @@ pub fn task_launch(settings: &Settings, task: &TaskLaunch) -> Value {
     match plan.unwrap_or_else(|error| TaskPlan::Refused(project_input(error))) {
         TaskPlan::Confined(granted, session_home, hidden) => {
             let program = granted.selected_program.as_ref().map(|s| &s.program);
+            let mut confinement = json!(granted.answer);
+            let lines: Vec<_> = granted
+                .trusted
+                .get()
+                .into_iter()
+                .chain(&granted.left_out)
+                .collect();
+            if !lines.is_empty() {
+                confinement["detail"] = json!(lines);
+            }
             json!({
-                "confinement": granted.answer,
+                "confinement": confinement,
                 "home": session_home,
                 "program": program,
                 "env": granted.env().into_iter().collect::<BTreeMap<_, _>>(),
@@ -3667,6 +3858,7 @@ fn task_grants(
     let mut stores = controller_sign_ins(kendex_cache(Some(home)).as_deref());
     stores.extend(shared_runtime_cache(Some(home)));
     let reserved = TaskReserved {
+        rule: link_records(settings)?,
         home,
         records: crate::archive::resolve(&task.records),
         seats: configured
@@ -3686,6 +3878,13 @@ fn task_grants(
         Ok(added) => added,
         Err(error) => return Ok(TaskPlan::Refused(error)),
     };
+    for (name, place) in &task.named {
+        if reserved.rule.follow(name)?.place != *place {
+            let path = name.display().to_string();
+            let fields = [("path", path.as_str()), ("fix", "start again")];
+            return Err(refused("grant-mount-changed", &fields));
+        }
+    }
     let writable = task.writable.iter().chain([&task.scratch]);
     for path in task.added.iter().chain(writable) {
         if paths_overlap(&reserved.records, &crate::archive::resolve(path)) {
@@ -3721,20 +3920,29 @@ fn task_plan(
 ) -> Result<TaskPlan> {
     let harness = task.harness;
     let model = task.model.as_deref();
-    let account = crate::archive::resolve(&task.account);
+    // The preparation of a home writes in the account, so this comes first.
+    let account = trust::place_of(&task.account, &reserved.rule)?
+        .unwrap_or_else(|| crate::archive::resolve(&task.account));
+    let stores = added.iter().chain(&task.writable);
+    check_held(
+        &reserved.rule,
+        &[(account.clone(), harness)],
+        stores.map(|folder| folder.join(".git")),
+    )?;
     let Some(named) = agent_runtime::effects::prepare::opener_home(
         harness,
         &task.account,
         model,
         &task.cwd,
         true,
+        Some(&settings.account_state),
     )?
     else {
         // A Pi model that bills another harness's seat names no home.
         let error = refused("grant-home", &[("harness", harness.name())]);
         return Ok(TaskPlan::Computer(error));
     };
-    let seat = crate::archive::resolve(&named);
+    let seat = trust::place_of(&named, &reserved.rule)?.unwrap_or_else(|| named.clone());
     let mut writable = added;
     for path in task.writable.iter().chain([&task.scratch]) {
         writable.push(reserved.writable(path)?);
@@ -3784,27 +3992,41 @@ fn task_plan(
 
     let runtime_dir = env_dir(RUNTIME_DIR_VAR);
     let view_root = task.private.join(SEAT_VIEWS);
-    let mut views = SeatViews::default();
+    let rule = reserved.rule.clone();
+    let mut views = SeatViews {
+        rule: rule.clone(),
+        ..SeatViews::default()
+    };
     let mut read_only = Vec::new();
     let (mut missing, mut kept) = (Vec::new(), Vec::new());
     for folder in writable.clone() {
         let git = folder.join(".git");
-        let Some(meta) = launch_input(&git)?.filter(|_| !git.is_symlink()) else {
+        let meta = launch_input(&git)?;
+        // The task could put its own folder in the place of a link, and the
+        // person's next Git command would run from there.
+        if git.is_symlink() {
+            return Err(refused(
+                "grant-git-link",
+                &[
+                    ("path", &git.display().to_string()),
+                    ("fix", "put the real Git folder there"),
+                ],
+            ));
+        }
+        let Some(meta) = meta else {
             continue;
         };
-        hold_git(&git, &mut read_only, &mut missing)?;
+        hold_git(&git, Some(&mut kept), &mut read_only, &mut missing)?;
         if meta.is_dir() {
-            kept.push(git.join("hooks"));
-            read_only.push(git.join("hooks"));
             // Git reads its settings in the folder this file names. An absent
             // one is written to name its own folder, so it binds.
             let commondir = git.join("commondir");
-            if !commondir.is_symlink() && !same_common_file(&commondir)? {
+            if !same_common_file(&commondir)? {
                 missing.push((commondir.clone(), ".\n"));
             }
             read_only.push(commondir);
             for store in [git.join("worktrees"), git.join("modules")] {
-                if !store.is_symlink() && launch_input(&store)?.is_some() {
+                if launch_input(&store)?.is_some() {
                     read_only.push(store);
                 }
             }
@@ -3812,10 +4034,6 @@ fn task_plan(
             writable.push(git);
         }
     }
-    // An entry binds only where it stands as itself: a link is left out, as a
-    // linked `.git` is.
-    read_only.retain(|path| !path.is_symlink());
-    kept.retain(|path| !path.is_symlink());
     let mut databases = Vec::new();
     let mut claude_key = None;
     let mut copilot_token = None;
@@ -3895,7 +4113,7 @@ fn task_plan(
     if harness == Harness::Codex {
         let mut known = configured.clone();
         known.extend(seats.iter().map(|seat| (seat.clone(), harness)));
-        let links = CodexSeatLinks::read(&seat, &known, Some(&account))?;
+        let mut links = CodexSeatLinks::read(&rule, &seat, &known, Some(&account))?;
         links.grant_shared_folders(&mut writable);
         if let Some(link) = links
             .blocked(&writable, &read_only, &seats, runtime_dir.as_deref())
@@ -3903,12 +4121,22 @@ fn task_plan(
         {
             return Err(link.refusal(Some(&account)));
         }
+        links.settle()?;
+        views.left_out.append(&mut links.left_out);
         if let Some((_, error)) = links.sqlite_refusals(&writable).next() {
             return Err(error.into());
         }
-        links.mount_read_only(&mut read_only, &mut views.mounts);
+        links.mount_read_only(&mut views.mounts);
         databases = links.mount_shared_files(&writable, &mut views.mounts);
     }
+    let records = rule.dir.as_deref().expect("a task has its records");
+    hold_records(
+        records,
+        &views.mounts,
+        &mut writable,
+        &mut read_only,
+        &mut kept,
+    )?;
     read_only.extend(views.read_only_sources(&writable));
     // As in a worker's view, the cover holds each configured account that
     // stands below a folder in the view, except the task's own.
@@ -3924,9 +4152,22 @@ fn task_plan(
     if !views.directories.is_empty() {
         read_only.push(view_root.clone());
     }
-    let mut read_only = read_only
+    // What starts the next task: the installation that starts this one, and
+    // the settings its home reads, which name programs.
+    let project = &settings.roots.project;
+    let private = project.join(settings.private_env_name(project)?.relative());
+    hold_programs(
+        &rule,
+        std::iter::once((task.skills.clone(), None))
+            .chain(starters(project))
+            .chain([(private, Some(AbsentForm::File("")))])
+            .chain(npm_package.map(|path| (path, None))),
+        (&mut writable, &mut read_only),
+        (&mut missing, &mut kept),
+    )?;
+    let read_only = read_only
         .into_iter()
-        .map(read_only_bind)
+        .map(|path| place(&rule, &path).map(|_| path))
         .collect::<Result<Vec<_>>>()?;
     // The caller's screen by its sockets, not the grants' `desktop`: that
     // binds the display the terminal server started with, which can be an
@@ -3957,7 +4198,7 @@ fn task_plan(
     if let Some(file) = settings.user_settings_file() {
         private_settings
             .destinations
-            .extend(private_file_target(&file)?);
+            .extend(private_file_target(&LinkRecords::default(), &file)?);
     }
     // A login profile can export these to the terminal the task starts in.
     hidden.extend(
@@ -3979,24 +4220,7 @@ fn task_plan(
         views.bind(cover, broker, false);
     }
     kept.extend(views.shared_dirs);
-    // What starts the next task: the installation that starts this one, and
-    // the settings its home reads, which name programs.
-    let project = &settings.roots.project;
-    let private = settings.private_env_name(project)?;
-    let home = [
-        (Path::new(INSTALLED_SKILLS), AbsentForm::Folder),
-        (Path::new("kendex.settings.toml"), AbsentForm::File("")),
-        (Path::new(".kendex"), AbsentForm::Folder),
-        (private.relative(), AbsentForm::File("")),
-    ]
-    .map(|(name, form)| (project.join(name), Some(form)));
-    hold_programs(
-        std::iter::once((task.skills.clone(), None))
-            .chain(home)
-            .chain(npm_package.map(|path| (path, None))),
-        (&mut writable, &mut read_only),
-        (&mut missing, &mut kept),
-    )?;
+    let launcher = launcher(rule)?;
     let granted = Granted {
         grants: Grants {
             readable,
@@ -4013,11 +4237,15 @@ fn task_plan(
             copilot_token,
             network,
             unconfined: None,
+            launcher,
             file: task.private.join(GRANTS_FILE),
         },
         answer: Answer::Confined,
         missing,
+        left_out: views.left_out,
+        trusted: std::cell::OnceCell::new(),
         git_commondir: None,
+        git_store: None,
         usage: None,
         item_dir: task.own.clone(),
         kept,
@@ -4057,13 +4285,25 @@ fn task_plan(
 /// Where a checkout keeps its installed skills.
 const INSTALLED_SKILLS: &str = ".agents/skills";
 
+/// What a start from `project` reads its programs and its grants from.
+fn starters(project: &Path) -> [(PathBuf, Option<AbsentForm>); 3] {
+    [
+        (INSTALLED_SKILLS, AbsentForm::Folder),
+        ("kendex.settings.toml", AbsentForm::File("")),
+        (".kendex", AbsentForm::Folder),
+    ]
+    .map(|(name, form)| (project.join(name), Some(form)))
+}
+
 /// Keep what a later start runs from read-only below the folders a start can
 /// write. Each folder on the way down gets a mount of its own, which the
 /// kernel does not move. A link there, and one inside that leads into such a
 /// folder or around it, refuses: the start could change what it leads to. So
-/// does one in a package that is a link itself. An absent entry takes the form
-/// `held` gives it, and refuses without one.
+/// does one in a package that is a link itself. A link elsewhere on the way is
+/// followed by its record. An absent entry takes the form `held` gives it, and
+/// refuses without one.
 fn hold_programs(
+    rule: &LinkRecords,
     held: impl IntoIterator<Item = (PathBuf, Option<AbsentForm>)>,
     (writable, read_only): (&mut Vec<PathBuf>, &mut Vec<PathBuf>),
     (missing, kept): (&mut Vec<(PathBuf, &'static str)>, &mut Vec<PathBuf>),
@@ -4082,6 +4322,7 @@ fn hold_programs(
         if let Some(place) = places.iter().find(|link| within(link)).or(inside) {
             return Err(refuse(place));
         }
+        let real = rule.follow(&path)?.place;
         let stands = launch_input(&real)?.is_some();
         let meets = |place: &PathBuf| roots.iter().any(|root| paths_overlap(root, place));
         let out = |place: &PathBuf| meets(place) && !place.starts_with(&real);
@@ -4125,7 +4366,8 @@ fn hold_programs(
 
 /// The private settings files a task could read in `folders`, or in the
 /// project it is started from, each covered by one empty file, and the
-/// names they assign: the task's terminal can hold the same values.
+/// names they assign: the task's terminal can hold the same values. A link is
+/// followed without a record, since an empty file covers the place it leads to.
 fn hide_private_settings(
     settings: &Settings,
     folders: &[&PathBuf],
@@ -4144,7 +4386,7 @@ fn hide_private_settings(
             selected.relative(),
         ] {
             let path = folder.join(name);
-            let Some(target) = private_file_target(&path)? else {
+            let Some(target) = private_file_target(&LinkRecords::default(), &path)? else {
                 continue;
             };
             if destinations.iter().any(|(known, _)| *known == target.0) {
@@ -4297,7 +4539,12 @@ fn configured_writable(settings: &Settings) -> Result<Vec<PathBuf>> {
         .as_deref()
         .map(Path::new)
         .filter(|p| p.is_absolute());
-    lane_writable(settings.lane_writable.as_deref(), home, &[])
+    lane_writable(
+        &LinkRecords::default(),
+        settings.lane_writable.as_deref(),
+        home,
+        &[],
+    )
 }
 
 /// Configured Codex seats and the links that keep them from confinement, or
@@ -4334,6 +4581,8 @@ pub(crate) fn linked_seats(
         .filter(|(_, kind)| *kind == Harness::Codex)
         .map(|(seat, _)| seat.clone())
         .collect();
+    // A launch is judged by what its build follows; the report names no record.
+    let rule = launch.map_or_else(|| Ok(LinkRecords::default()), |_| link_records(settings))?;
     if let Some(launch) = launch {
         configured_writable.extend(checkout_writes(launch));
         seats = launch
@@ -4341,7 +4590,9 @@ pub(crate) fn linked_seats(
             .as_deref()
             .map(PathBuf::from)
             .or_else(|| agent_runtime::effects::default_home(Harness::Codex))
-            .and_then(|seat| resolved(&seat))
+            .map(|seat| trust::place_of(&seat, &rule))
+            .transpose()?
+            .flatten()
             .into_iter()
             .collect();
         known.extend(seats.iter().map(|seat| (seat.clone(), Harness::Codex)));
@@ -4349,7 +4600,7 @@ pub(crate) fn linked_seats(
     let runtime_dir = env_dir(RUNTIME_DIR_VAR);
     let mut linked = Vec::new();
     for seat in &seats {
-        let links = CodexSeatLinks::read(seat, &known, None)?;
+        let mut links = CodexSeatLinks::read(&rule, seat, &known, None)?;
         let blocked: Vec<_> = links
             .blocked(
                 &configured_writable,
@@ -4361,6 +4612,8 @@ pub(crate) fn linked_seats(
             .collect();
         let mut sqlite_refusals = Vec::new();
         if blocked.is_empty() {
+            check_held(&rule, &[(seat.clone(), Harness::Codex)], None)?;
+            links.settle()?;
             let mut seat_writable = configured_writable.clone();
             seat_writable.push(seat.clone());
             links.grant_shared_folders(&mut seat_writable);
@@ -4415,7 +4668,11 @@ enum CodexLinkAccess {
 #[derive(Debug, Default)]
 struct CodexSeatLinks {
     links: Vec<CodexSeatLink>,
+    /// Each link no record holds, where it leads now and its refusal. Nothing
+    /// is granted by one.
+    unrecorded: Vec<(CodexSeatLink, crate::error::Error)>,
     skipped: Vec<PathBuf>,
+    left_out: Vec<String>,
 }
 
 impl CodexSeatLinks {
@@ -4426,7 +4683,12 @@ impl CodexSeatLinks {
         clippy::disallowed_methods,
         reason = "inspect the Codex home and link targets before the window opens"
     )]
-    fn read(seat: &Path, known: &[(PathBuf, Harness)], account: Option<&Path>) -> Result<Self> {
+    fn read(
+        rule: &LinkRecords,
+        seat: &Path,
+        known: &[(PathBuf, Harness)],
+        account: Option<&Path>,
+    ) -> Result<Self> {
         let failed = |key: &'static str, path: &Path, e: std::io::Error| {
             refused(
                 key,
@@ -4438,6 +4700,7 @@ impl CodexSeatLinks {
         };
         let entries = std::fs::read_dir(seat).map_err(|e| failed("grant-seats-unread", seat, e))?;
         let mut found = Self::default();
+        let standing = LinkRecords::default();
         for entry in entries {
             let entry = entry.map_err(|e| failed("grant-seats-unread", seat, e))?;
             let path = entry.path();
@@ -4448,24 +4711,22 @@ impl CodexSeatLinks {
                 continue;
             }
             let name = entry.file_name();
-            let required = codex_read_only_name(&name)
-                || [
-                    "skills",
-                    "auth.json",
-                    agent_runtime::session::CODEX_SESSIONS,
-                ]
-                .iter()
-                .any(|entry| name == *entry);
-            let Some(target) = account_link_target(&path, !required)? else {
+            let (rule, changed) = match rule.follow(&path) {
+                Err(error) if error.key() == LINK_CHANGED => (&standing, Some(error)),
+                _ => (rule, None),
+            };
+            let target = if codex_required_name(&name) {
+                Some(place(rule, &path)?)
+            } else {
+                optional_place(rule, &path, &mut found.left_out)?
+            };
+            let Some(target) = target else {
+                let line = changed.map(|error| crate::protocol::diagnostic_line(&error.into()));
+                found.left_out.extend(line);
                 found.skipped.push(path);
                 continue;
             };
-            let metadata = target
-                .metadata()
-                .map_err(|e| unreadable_account_link(&path, e))?;
-            if metadata.is_file() || metadata.is_dir() {
-                std::fs::File::open(&target).map_err(|e| unreadable_account_link(&path, e))?;
-            }
+            let metadata = target.metadata().map_err(|e| seat_read_failed(&path, e))?;
             // A private launch home mirrors the billed account's entries.
             // Its alias of an ordinary skills directory preserves its writes.
             let linked_skills = name == "skills"
@@ -4478,14 +4739,31 @@ impl CodexSeatLinks {
             } else {
                 codex_write_access(&target, &metadata, known, seat, account)
             };
-            found.links.push(CodexSeatLink {
+            let link = CodexSeatLink {
                 path,
                 target,
                 access,
-            });
+            };
+            match changed {
+                Some(error) => found.unrecorded.push((link, error.into())),
+                None => found.links.push(link),
+            }
         }
         found.links.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         Ok(found)
+    }
+
+    /// Settle the links no record holds, once none of them leads outside the
+    /// grants: one the harness needs refuses, and any other is left out.
+    fn settle(&mut self) -> Result<()> {
+        for (link, error) in self.unrecorded.drain(..) {
+            if link.path.file_name().is_some_and(codex_required_name) {
+                return Err(error);
+            }
+            self.left_out.push(crate::protocol::diagnostic_line(&error));
+            self.skipped.push(link.path);
+        }
+        Ok(())
     }
 
     fn shared_folders(&self) -> impl Iterator<Item = &Path> {
@@ -4574,7 +4852,9 @@ impl CodexSeatLinks {
         preserve: &'a [PathBuf],
         runtime_dir: Option<&'a Path>,
     ) -> impl Iterator<Item = &'a CodexSeatLink> {
-        self.links.iter().filter(move |link| match &link.access {
+        let unrecorded = self.unrecorded.iter().map(|(link, _)| link);
+        let links = self.links.iter().chain(unrecorded);
+        links.filter(move |link| match &link.access {
             CodexLinkAccess::ReadOnly => {
                 writable
                     .iter()
@@ -4611,20 +4891,17 @@ impl CodexSeatLinks {
         })
     }
 
-    fn mount_read_only(&self, read_only: &mut Vec<PathBuf>, mounts: &mut Vec<SeatMount>) {
+    fn mount_read_only(&self, mounts: &mut Vec<SeatMount>) {
         for link in &self.links {
             if !matches!(link.access, CodexLinkAccess::ReadOnly) {
                 continue;
             }
-            read_only.retain(|path| path != &link.path);
-            let mount = SeatMount {
-                source: link.target.clone(),
-                destination: link.target.clone(),
+            // By its name: the view repeats each link on the way to the place.
+            mounts.push(SeatMount {
+                source: link.path.clone(),
+                destination: link.path.clone(),
                 writable: false,
-            };
-            if !mounts.contains(&mount) {
-                mounts.push(mount);
-            }
+            });
         }
     }
 }
@@ -4657,6 +4934,16 @@ fn codex_read_only_name(name: &std::ffi::OsStr) -> bool {
         unreachable!("Codex uses its whole home");
     };
     name == settings || code.iter().any(|entry| name == *entry)
+}
+
+/// Whether a start on a Codex home must read the entry `name`.
+fn codex_required_name(name: &std::ffi::OsStr) -> bool {
+    let others = [
+        "skills",
+        "auth.json",
+        agent_runtime::session::CODEX_SESSIONS,
+    ];
+    codex_read_only_name(name) || others.iter().any(|entry| name == *entry)
 }
 
 fn codex_write_access(
@@ -4759,13 +5046,14 @@ fn kendex_cache(home: Option<&Path>) -> Option<PathBuf> {
     reason = "the launch reads which of the setting's folders stand before the window; it writes nothing"
 )]
 fn lane_writable(
+    rule: &LinkRecords,
     setting: Option<&str>,
     home: Option<&Path>,
     seats: &[PathBuf],
 ) -> Result<Vec<PathBuf>> {
     let mut granted = Vec::new();
     for entry in setting.unwrap_or("").split(':').filter(|e| !e.is_empty()) {
-        let path = writable_folder(entry, home, seats)?;
+        let path = writable_folder(rule, entry, home, seats)?;
         if std::fs::symlink_metadata(&path).is_ok() && !granted.contains(&path) {
             granted.push(path);
         }
@@ -4776,7 +5064,12 @@ fn lane_writable(
 /// One further folder a launch may write, where it stands: an absolute or
 /// `~/` path that is neither the home, a folder holding it, nor inside a
 /// seat.
-fn writable_folder(entry: &str, home: Option<&Path>, seats: &[PathBuf]) -> Result<PathBuf> {
+fn writable_folder(
+    rule: &LinkRecords,
+    entry: &str,
+    home: Option<&Path>,
+    seats: &[PathBuf],
+) -> Result<PathBuf> {
     let home = home.map(|h| resolved(h).unwrap_or_else(|| h.to_path_buf()));
     let fix = "name another folder in the launch or in ORCH_LANE_WRITABLE";
     let refuse = |key: &'static str| refused(key, &[("entry", entry), ("fix", fix)]);
@@ -4785,7 +5078,7 @@ fn writable_folder(entry: &str, home: Option<&Path>, seats: &[PathBuf]) -> Resul
         (None, _) if Path::new(entry).is_absolute() => PathBuf::from(entry),
         (Some(_), None) | (None, _) => return Err(refuse("lane-writable-relative")),
     };
-    let path = resolved(&path).unwrap_or(path);
+    let path = rule.follow(&path)?.place;
     if home.as_deref().is_some_and(|home| home.starts_with(&path)) {
         return Err(refuse("lane-writable-home"));
     }
@@ -5062,8 +5355,10 @@ impl ProgramSearch<'_> {
         )
         .inspect_err(|said| {
             // The program, or what starts it, is missing in the view.
-            let hidden = said.ends_with(": No such file or directory")
-                && (said.starts_with("bwrap: execvp ") || !said.starts_with("bwrap"));
+            let named = said.starts_with("sh: ") && said.contains(&*program.to_string_lossy());
+            let hidden = (named && said.ends_with("not found"))
+                || said.ends_with(": No such file or directory")
+                    && (said.starts_with("bwrap: execvp ") || !said.starts_with("bwrap"));
             if !hidden && !no_namespaces(said, Path::new(NAMESPACE_LIMITS)) {
                 *unproved = Some(entry.to_path_buf());
             }
@@ -5856,6 +6151,56 @@ impl Granted {
         Ok(record)
     }
 
+    /// Record the links of each folder a worker of this start can write,
+    /// before it runs, and name the ones a first record trusts that lead out
+    /// of their folder. The launch writes the links of its own folder and of
+    /// a private Codex home.
+    #[allow(
+        clippy::print_stderr,
+        reason = "the launch names the links it trusts and the ones it leaves out"
+    )]
+    fn record_links(&self) -> Result<()> {
+        let own = self.grants.file.parent().expect("grants stand in a folder");
+        let launcher = self.grants.launcher.as_ref().expect("a confined start");
+        let mounts = self
+            .grants
+            .seat_mounts
+            .iter()
+            .filter(|mount| mount.writable);
+        // A Codex account's private homes close around the start's own one.
+        let closed = |folder: &&PathBuf| self.grants.read_only.contains(folder);
+        let folders = self
+            .grants
+            .writable
+            .iter()
+            .filter(|folder| !closed(folder))
+            .chain(mounts.map(|mount| &mount.source));
+        let mut trusted = Vec::new();
+        for folder in folders.chain(&self.git_store) {
+            if launch_input(folder)?.is_some_and(|meta| !meta.is_dir())
+                || folder.starts_with(own)
+                || agent_runtime::trust::account_of(folder) != folder
+            {
+                continue;
+            }
+            let links = launcher.links.record(folder)?;
+            trusted.extend(
+                links.into_iter().filter(|(link, _)| {
+                    resolved(link).is_none_or(|place| !place.starts_with(folder))
+                }),
+            );
+        }
+        if !trusted.is_empty() {
+            let _ = self
+                .trusted
+                .set(format!("seat-links-trusted links={trusted:?}"));
+        }
+        for line in self.trusted.get().into_iter().chain(&self.left_out) {
+            eprintln!("orch-runtime: {line}");
+        }
+        Ok(())
+    }
+
     /// Write what the grants stand on before the window: the usage folder,
     /// the item's own folder, the read-only folders, each absent settings
     /// file, hook registration and per-worktree git configuration in its
@@ -5879,6 +6224,8 @@ impl Granted {
         if self.answer != Answer::Confined {
             return Ok(Vec::new());
         }
+        let launcher = self.grants.launcher.as_ref().expect("a confined start");
+        self.record_links()?;
         if let Some(usage) = &self.usage {
             std::fs::create_dir_all(usage).map_err(|e| failed(usage, e))?;
         }
@@ -5896,7 +6243,7 @@ impl Granted {
             lock.write()?;
         }
         for (source, copy) in &self.view_copies {
-            copy_into_view(source, copy)?;
+            copy_into_view(&launcher.links, source, copy)?;
         }
         for (seat, backing) in &self.credential_views {
             let (view, dir) = ClaudeCredentialView::open(seat, backing)?;
@@ -5918,6 +6265,7 @@ impl Granted {
                 .open(file)
             {
                 Ok(mut f) => f.write_all(empty.as_bytes()).map_err(|e| failed(file, e))?,
+                // A link that stands there is followed by its record alone.
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(failed(file, e)),
             }
@@ -5963,7 +6311,7 @@ fn settings_binds(lane: &[LaneSettings], user: &[SettingsBind]) -> Value {
     clippy::disallowed_methods,
     reason = "the launcher copies a seat's settings into the lane's own view before the window"
 )]
-fn copy_into_view(source: &Path, copy: &Path) -> Result<()> {
+fn copy_into_view(rule: &LinkRecords, source: &Path, copy: &Path) -> Result<()> {
     use std::io::Write as _;
     let failed = |path: &Path, e: std::io::Error| {
         refused(
@@ -5974,7 +6322,7 @@ fn copy_into_view(source: &Path, copy: &Path) -> Result<()> {
             ],
         )
     };
-    let bytes = match std::fs::read(source) {
+    let bytes = match confine::read_no_follow(&rule.follow(source)?.place) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(failed(source, e)),
@@ -6271,12 +6619,17 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let seat = codex_stow_seat(&root);
-        let dotfiles = root.join("dotfiles/codex/.codex");
         let outside = root.join("elsewhere");
         std::fs::create_dir(&outside).unwrap();
         let link = seat.join("sessions");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
-        let links = CodexSeatLinks::read(&seat, &[(seat.clone(), Harness::Codex)], None).unwrap();
+        let links = CodexSeatLinks::read(
+            &LinkRecords::default(),
+            &seat,
+            &[(seat.clone(), Harness::Codex)],
+            None,
+        )
+        .unwrap();
         let [bad]: [_; 1] = links
             .blocked(&[], &[], &[], None)
             .collect::<Vec<_>>()
@@ -6294,16 +6647,14 @@ mod tests {
         );
         links.grant_shared_folders(&mut writable);
         assert_eq!(writable.as_slice(), std::slice::from_ref(&outside));
-        let mut read_only = vec![seat.join("rules")];
         let mut mounts = Vec::new();
         assert!(links.mount_shared_files(&writable, &mut mounts).is_empty());
-        links.mount_read_only(&mut read_only, &mut mounts);
-        assert!(read_only.is_empty());
+        links.mount_read_only(&mut mounts);
         for name in ["AGENTS.md", "config.toml", "rules", "skills"] {
-            let target = dotfiles.join(name);
+            let link = seat.join(name);
             assert!(mounts.contains(&SeatMount {
-                source: target.clone(),
-                destination: target,
+                source: link.clone(),
+                destination: link,
                 writable: false,
             }));
         }
@@ -6338,7 +6689,7 @@ mod tests {
             (primary.clone(), Harness::Codex),
             (seat.clone(), Harness::Codex),
         ];
-        let links = CodexSeatLinks::read(&seat, &known, None).unwrap();
+        let links = CodexSeatLinks::read(&LinkRecords::default(), &seat, &known, None).unwrap();
 
         let mut writable = vec![seat.clone(), external.clone()];
         links.grant_shared_folders(&mut writable);
@@ -6352,7 +6703,7 @@ mod tests {
         std::fs::File::create(&credentials).unwrap();
         let credentials_link = seat.join("readme");
         symlink(&credentials, &credentials_link).unwrap();
-        let links = CodexSeatLinks::read(&seat, &known, None).unwrap();
+        let links = CodexSeatLinks::read(&LinkRecords::default(), &seat, &known, None).unwrap();
         writable.push(primary);
         assert_eq!(
             links
@@ -8487,13 +8838,13 @@ exec bash {} auth-check 2>&1
                 std::fs::create_dir(&seat_home).unwrap();
                 seat_mounts.bind(seat_home, seat.clone(), true);
                 seat_mounts.bind(
-                    read_only_bind(seat_dotfiles.clone()).unwrap(),
+                    place(&LinkRecords::default(), &seat_dotfiles).unwrap(),
                     seat_dotfiles.clone(),
                     false,
                 );
                 if row == "linked-user-file" {
                     seat_mounts.bind(
-                        read_only_bind(seat_file.clone()).unwrap(),
+                        place(&LinkRecords::default(), &seat_file).unwrap(),
                         seat_file.clone(),
                         false,
                     );
@@ -8761,6 +9112,7 @@ exec bash {} auth-check 2>&1
                     gh_token: None,
                     copilot_token: None,
                     unconfined: None,
+                    launcher: None,
                     file: root.join("grants.json"),
                 };
                 let confinement = confinement(Host::Linux, Harness::Claude, &grants).unwrap();

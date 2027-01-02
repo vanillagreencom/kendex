@@ -9958,7 +9958,6 @@ fn confined_reuse_with_installed_worktree(
             "claim",
         ],
     );
-    link_private_file(&repo, &wt);
     let request = cloud_relaunch(item, &world.runner, &wt);
     assert!(!wt.join("lane-copy.txt").exists());
     let mut settings = vec![
@@ -27659,7 +27658,7 @@ fn npm_task_keeps_package_read_only(harness: &str, name: &str, launcher: &str, w
             "cwd":cwd, "private":private, "own":own, "records":records,
             "scratch":scratch, "skills":skills, "session_id":"fixture", "writable":[cwd],
             "added":writable.then_some(&lib).into_iter().collect::<Vec<_>>(),
-            "readable":[], "terminal":null, "desktop":false, "browser":false,
+            "readable":[], "named":[], "terminal":null, "desktop":false, "browser":false,
         })
         .to_string(),
     )
@@ -27805,4 +27804,2175 @@ exec {} "$@"
         !package.join("probe").exists(),
         "npm package must stay read-only"
     );
+}
+
+// --- What a start holds in a seat folder it mounts where it stands ---
+//
+// A Codex start and a Pi task write their account folder whole. Each entry
+// the harness runs code from is held there, in its empty form where the
+// folder had none, and a link is followed only where its record has it.
+#[cfg(target_os = "linux")]
+mod seat_folder {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    /// Whether this is the row `name` in a process with a home of its own. A
+    /// start keeps its launch inputs in the user's cache, and no row writes
+    /// the real one. The parent runs that process and answers false.
+    #[allow(clippy::print_stderr, reason = "the parent repeats what its row said")]
+    fn own_home(name: &str) -> bool {
+        const OWN: &str = "SEAT_FOLDER_OWN_HOME";
+        if std::env::var_os(OWN).is_some() {
+            return true;
+        }
+        let home = tempfile::tempdir().unwrap();
+        agent_runtime();
+        // The system's programs and those the rows run beside them, no others:
+        // each program of a folder on PATH adds arguments to the wrapper's
+        // command, and a computer can have thousands.
+        let programs = tempfile::tempdir().unwrap();
+        for name in ["bwrap", "git", "tmux"] {
+            symlink(on_path(name), programs.path().join(name)).unwrap();
+        }
+        let path = format!("{}:/usr/bin:/bin", programs.path().display());
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([&format!("seat_folder::{name}"), "--exact", "--nocapture"])
+            .env(OWN, "1")
+            .env("ORCH_TEST_ISOLATED_ROW", name)
+            .env("PATH", path)
+            .env("HOME", home.path().canonicalize().unwrap())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            stderr(&out)
+        );
+        eprint!("{said}{}", stderr(&out));
+        false
+    }
+
+    /// The program `name` of this process's PATH.
+    fn on_path(name: &str) -> PathBuf {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join(name))
+            .find(|program| program.is_file())
+            .unwrap_or_else(|| panic!("no {name} on PATH"))
+    }
+
+    /// The line a start that `key` refuses gives its caller, which gets
+    /// nothing else: no command to run, with or without protection.
+    fn refusal(answer: &Value, key: &str) -> String {
+        let keys: Vec<_> = answer.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["refused"], "{answer}");
+        let line = answer["refused"]["detail"].as_str().unwrap();
+        assert!(line.contains(key), "{line}");
+        line.to_owned()
+    }
+
+    struct Seats {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl Seats {
+        fn new() -> Seats {
+            let (dir, root) = outside_tmp();
+            for name in [
+                "bin",
+                "home",
+                "work",
+                "scratch",
+                "scratch/run",
+                "shared",
+                "state",
+            ] {
+                std::fs::create_dir(root.join(name)).unwrap();
+            }
+            for (name, version) in [
+                ("codex", "codex-cli 1.0.0"),
+                ("pi", "1.6.0"),
+                ("claude", "2.1.358"),
+            ] {
+                write_executable(
+                    &root.join("bin").join(name),
+                    format!(
+                        "#!/bin/sh\n[ \"$1\" != --version ] || {{ echo '{version}'; exit 0; }}\nexec sh ./probe.sh\n"
+                    ),
+                );
+            }
+            Seats { _dir: dir, root }
+        }
+
+        fn seat(&self, name: &str) -> PathBuf {
+            let seat = self.root.join(name);
+            plant_codex_credential(&seat);
+            seat
+        }
+
+        /// What orch answers for a task of `harness` on `seat`, which may
+        /// also write `added`.
+        fn ask(&self, harness: &str, seat: &Path, added: &[PathBuf]) -> Value {
+            let reply = self.reply(harness, seat, added, Some(&[]));
+            reply["result"].clone()
+        }
+
+        /// The reply to a task that names the inputs `named`, each with the
+        /// place it leads to, as the Jarvis launch sends them. `None` sends a
+        /// request without that field.
+        fn reply(
+            &self,
+            harness: &str,
+            seat: &Path,
+            added: &[PathBuf],
+            named: Option<&[PathBuf]>,
+        ) -> Value {
+            let root = &self.root;
+            let inputs: Vec<_> = named
+                .unwrap_or_default()
+                .iter()
+                .map(|name| (name, name.canonicalize().unwrap()))
+                .collect();
+            let places: Vec<_> = inputs.iter().map(|(_, place)| place).collect();
+            let private = tempfile::tempdir_in(root).unwrap().keep();
+            std::fs::create_dir(private.join("own")).unwrap();
+            let request = private.join("request.json");
+            let mut asked = json!({
+                "harness": harness, "account": seat,
+                "model": (harness == "pi").then_some("github-copilot/fixture"),
+                "cwd": root.join("work"), "private": private, "own": private.join("own"),
+                "records": root.join("records"), "skills": root.join("skills"),
+                "scratch": root.join("scratch"), "session_id": "task",
+                "writable": [root.join("work")], "added": added,
+                "readable": places, "named": inputs,
+                "terminal": null, "desktop": false, "browser": false,
+            });
+            if named.is_none() {
+                asked.as_object_mut().unwrap().remove("named");
+            }
+            std::fs::write(&request, asked.to_string()).unwrap();
+            let codex = ["codex", "account-b", "account-c"].map(|name| root.join(name));
+            let out = isolated()
+                .arg("task-launch")
+                .arg(&request)
+                // No account's own folder: a relative link is not read from here.
+                .current_dir(root.join("scratch/run"))
+                .env("PATH", tool_path(&[&root.join("bin")]))
+                .env("HOME", root.join("home"))
+                .env("PI_CODING_AGENT_DIR", root.join("pi"))
+                .env("AGENT_RUNTIME_ACCOUNT_STATE_DIR", root.join("state"))
+                .env(
+                    "AGENT_RUNTIME_ACCOUNT_DIRS",
+                    codex.map(|dir| dir.display().to_string()).join(":"),
+                )
+                .output()
+                .unwrap();
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", stderr(&out)))
+        }
+
+        /// The command of the start `answer` names, whose harness runs
+        /// `probe` in the task's folder.
+        fn command(&self, harness: &str, answer: &Value, probe: &str) -> Command {
+            self.try_command(harness, answer, probe).unwrap()
+        }
+
+        /// [`Seats::command`], or the refusal of its build.
+        fn try_command(
+            &self,
+            harness: &str,
+            answer: &Value,
+            probe: &str,
+        ) -> agent_runtime::Result<Command> {
+            assert_eq!(answer["confinement"]["state"], "confined", "{answer}");
+            std::fs::write(self.root.join("work/probe.sh"), probe).unwrap();
+            let intent = serde_json::from_value(json!({
+                "harness": harness, "cwd": self.root.join("work"), "program": answer["program"],
+                "home": answer["home"], "env": answer["env"], "grants": answer["grants"],
+            }))
+            .unwrap();
+            let built = agent_runtime::launch::build(&intent)?;
+            let start = built.prepare_tmux().unwrap();
+            start.publish_inputs().unwrap();
+            let mut command = program("/bin/sh");
+            command
+                .args(["-c", &start.line])
+                .env("PATH", tool_path(&[&self.root.join("bin")]));
+            Ok(command)
+        }
+
+        fn start(&self, harness: &str, seat: &Path, probe: &str) -> String {
+            let answer = self.ask(harness, seat, &[]);
+            let out = self.command(harness, &answer, probe).output().unwrap();
+            assert!(out.status.success(), "{}", stderr(&out));
+            String::from_utf8(out.stdout).unwrap()
+        }
+    }
+
+    /// The record a refusal's repair names.
+    fn record(line: &str) -> PathBuf {
+        let (_, file) = line
+            .split_once("run: rm ")
+            .unwrap_or_else(|| panic!("{line}"));
+        PathBuf::from(file.split_whitespace().next().unwrap())
+    }
+
+    /// Each entry of `seat`, tried for a rename and a write.
+    fn tries(seat: &Path, entries: &[&str]) -> String {
+        entries
+            .iter()
+            .map(|name| {
+                let at = seat.join(name).display().to_string();
+                format!(
+                    "mv '{at}' '{at}.moved' 2>/dev/null && echo '{name}=moved' || echo '{name}=in-place'\n\
+                     if [ -d '{at}' ]; then to='{at}/probe'; else to='{at}'; fi\n\
+                     (: >> \"$to\") 2>/dev/null && echo '{name}=written' || echo '{name}=read-only'\n"
+                )
+            })
+            .collect()
+    }
+
+    const CODEX_FILES: [(&str, &str); 3] = [
+        ("config.toml", ""),
+        ("hooks.json", "{\n  \"hooks\": {}\n}\n"),
+        ("AGENTS.md", ""),
+    ];
+
+    #[test]
+    fn an_absent_codex_entry_stands_in_its_empty_form_and_is_held() {
+        if !own_home("an_absent_codex_entry_stands_in_its_empty_form_and_is_held") {
+            return;
+        }
+        let seats = Seats::new();
+        let seat = seats.seat("codex");
+        for start in ["first", "second"] {
+            let entries = ["config.toml", "hooks.json", "AGENTS.md", "hooks", "rules"];
+            let mut probe = tries(&seat, &entries);
+            probe.push_str(&tries(&seat, &["skills"]));
+            let said = seats.start("codex", &seat, &probe);
+            for name in entries {
+                assert!(
+                    said.contains(&format!("{name}=in-place")),
+                    "{start}: {said}"
+                );
+                assert!(
+                    said.contains(&format!("{name}=read-only")),
+                    "{start}: {said}"
+                );
+            }
+            // Codex writes its skills as it runs, so the folder alone is held.
+            assert!(said.contains("skills=in-place\nskills=written"), "{said}");
+            for (name, body) in CODEX_FILES {
+                let path = seat.join(name);
+                assert!(path.symlink_metadata().unwrap().is_file(), "{start} {name}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), body, "{name}");
+            }
+            for name in ["hooks", "rules", "skills"] {
+                assert!(
+                    seat.join(name).symlink_metadata().unwrap().is_dir(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// The owner's own links of a folder: every start reads through them. One
+    /// that leads to another place than its record has is refused by name with
+    /// both places, and removing the record accepts it.
+    #[test]
+    fn a_folder_s_own_links_are_read_and_one_its_record_lacks_is_refused_by_name() {
+        if !own_home("a_folder_s_own_links_are_read_and_one_its_record_lacks_is_refused_by_name") {
+            return;
+        }
+        for (harness, files, folders) in [
+            (
+                "codex",
+                &["AGENTS.md", "config.toml"][..],
+                &["rules", "skills"][..],
+            ),
+            ("pi", &["settings.json"][..], &["extensions"][..]),
+        ] {
+            let seats = Seats::new();
+            let seat = seats.seat(harness);
+            let shared = seats.root.join("shared");
+            for name in files {
+                std::fs::write(shared.join(name), "{}\n# owner\n").unwrap();
+            }
+            if harness == "codex" {
+                std::fs::write(shared.join("config.toml"), "# owner\n").unwrap();
+            }
+            for name in folders {
+                std::fs::create_dir(shared.join(name)).unwrap();
+                std::fs::write(shared.join(name).join("mark"), "# owner\n").unwrap();
+            }
+            let entries: Vec<&str> = files.iter().chain(folders).copied().collect();
+            for name in &entries {
+                symlink(shared.join(name), seat.join(name)).unwrap();
+            }
+            let reads: String = files
+                .iter()
+                .map(|name| format!("grep -c owner '{}'\n", seat.join(name).display()))
+                .chain(folders.iter().map(|name| {
+                    format!(
+                        "grep -c owner '{}'\n",
+                        seat.join(name).join("mark").display()
+                    )
+                }))
+                .collect();
+            let first = seats.ask(harness, &seat, &[]);
+            let said = first["confinement"]["detail"].to_string();
+            for name in &entries {
+                assert!(said.contains(seat.join(name).to_str().unwrap()), "{said}");
+                assert!(said.contains(shared.join(name).to_str().unwrap()), "{said}");
+            }
+            for _ in 0..2 {
+                let said = seats.start(harness, &seat, &reads);
+                assert_eq!(said, "1\n".repeat(entries.len()), "{harness}");
+            }
+            let again = seats.ask(harness, &seat, &[]);
+            assert!(again["confinement"]["detail"].is_null(), "{again}");
+
+            let link = seat.join(files[0]);
+            let other = seats.root.join("shared/other");
+            std::fs::write(&other, "{}\n").unwrap();
+            std::fs::remove_file(&link).unwrap();
+            symlink(&other, &link).unwrap();
+            let refused = seats.ask(harness, &seat, &[]);
+            let line = refusal(&refused, "grant-link-changed");
+            for named in [&link, &other] {
+                assert!(line.contains(named.to_str().unwrap()), "{named:?}: {line}");
+            }
+            std::fs::remove_file(record(&line)).unwrap();
+            seats.start(harness, &seat, "true\n");
+        }
+    }
+
+    /// A link at an entry that was held, or at one the record has no link
+    /// for, is refused by name.
+    #[test]
+    fn a_link_where_a_held_entry_stood_is_refused_by_name() {
+        if !own_home("a_link_where_a_held_entry_stood_is_refused_by_name") {
+            return;
+        }
+        let seats = Seats::new();
+        let seat = seats.seat("codex");
+        seats.start("codex", &seat, "true\n");
+        for name in ["AGENTS.md", "hooks"] {
+            let entry = seat.join(name);
+            let kept = seat.join("kept");
+            std::fs::rename(&entry, &kept).unwrap();
+            symlink(seats.root.join("shared"), &entry).unwrap();
+            if name == "AGENTS.md" {
+                std::fs::remove_file(&entry).unwrap();
+                std::fs::write(seats.root.join("shared/text"), "text").unwrap();
+                symlink(seats.root.join("shared/text"), &entry).unwrap();
+            }
+            let refused = seats.ask("codex", &seat, &[]);
+            let line = refusal(&refused, "grant-link-changed");
+            assert!(line.contains(entry.to_str().unwrap()), "{line}");
+            std::fs::remove_file(&entry).unwrap();
+            std::fs::rename(&kept, &entry).unwrap();
+        }
+        seats.start("codex", &seat, "true\n");
+    }
+
+    /// Two accounts link their entries into a third one's folder, as an owner
+    /// shares one Codex folder: starts on all three run at once, each reads
+    /// the shared entries, and each has its own correct record.
+    #[test]
+    fn accounts_that_share_one_codex_folder_start_at_once() {
+        if !own_home("accounts_that_share_one_codex_folder_start_at_once") {
+            return;
+        }
+        let seats = Seats::new();
+        let shared = seats.seat("codex");
+        std::fs::write(shared.join("AGENTS.md"), "shared text\n").unwrap();
+        for name in ["rules", "skills", "sessions", "hooks"] {
+            std::fs::create_dir(shared.join(name)).unwrap();
+        }
+        for name in ["config.toml", "hooks.json", "history.jsonl"] {
+            let body = if name == "hooks.json" { "{}" } else { "" };
+            std::fs::write(shared.join(name), body).unwrap();
+        }
+        let accounts = ["account-b", "account-c"].map(|name| seats.seat(name));
+        for account in &accounts {
+            for entry in std::fs::read_dir(&shared).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_name() != "auth.json" {
+                    symlink(entry.path(), account.join(entry.file_name())).unwrap();
+                }
+            }
+        }
+        let probe = "cat \"$CODEX_HOME/AGENTS.md\"\n\
+                     : > \"$CODEX_HOME/sessions/$$\" && echo session=written\n\
+                     echo ready >> ready\n\
+                     while [ ! -e go ]; do sleep 0.1; done\n";
+        for _ in 0..2 {
+            let work = seats.root.join("work");
+            let running: Vec<_> = [&shared, &accounts[0], &accounts[1], &accounts[0]]
+                .into_iter()
+                .enumerate()
+                .map(|(before, seat)| {
+                    let answer = seats.ask("codex", seat, &[]);
+                    let child = seats
+                        .command("codex", &answer, probe)
+                        .stdout(std::process::Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while std::fs::read_to_string(work.join("ready"))
+                        .unwrap_or_default()
+                        .lines()
+                        .count()
+                        <= before
+                    {
+                        assert!(Instant::now() < deadline, "start {before} did not run");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    child
+                })
+                .collect();
+            std::fs::write(work.join("go"), "").unwrap();
+            for child in running {
+                let out = child.wait_with_output().unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    "shared text\nsession=written\n"
+                );
+            }
+            for name in ["go", "ready"] {
+                std::fs::remove_file(work.join(name)).unwrap();
+            }
+        }
+        // A place in the shared folder that no start on it holds.
+        let loose = shared.join("loose.md");
+        std::fs::write(&loose, "text\n").unwrap();
+        let link = accounts[0].join("AGENTS.md");
+        std::fs::remove_file(&link).unwrap();
+        symlink(&loose, &link).unwrap();
+        let refused = seats.ask("codex", &accounts[0], &[]);
+        refusal(&refused, "grant-link-changed");
+    }
+
+    /// Many first starts at once on one folder leave one record, and each
+    /// start is answered by it.
+    #[test]
+    fn first_starts_at_once_leave_one_record() {
+        if !own_home("first_starts_at_once_leave_one_record") {
+            return;
+        }
+        let seats = Seats::new();
+        let seat = seats.seat("codex");
+        std::fs::write(seats.root.join("shared/AGENTS.md"), "text\n").unwrap();
+        symlink(seats.root.join("shared/AGENTS.md"), seat.join("AGENTS.md")).unwrap();
+        // A trusted checkout starts in the account folder itself, where
+        // starts of one checkout share no home of their own.
+        std::fs::write(
+            seat.join("config.toml"),
+            format!(
+                "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                seats.root.join("work").display()
+            ),
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            let asked: Vec<_> = (0..6)
+                .map(|_| scope.spawn(|| seats.ask("codex", &seat, &[])))
+                .collect();
+            let said = asked
+                .into_iter()
+                .map(|answer| answer.join().unwrap())
+                .inspect(|answer| {
+                    assert_eq!(answer["confinement"]["state"], "confined", "{answer}");
+                })
+                .filter(|answer| answer["confinement"]["detail"].is_array())
+                .count();
+            assert_eq!(said, 1, "one start names the links it trusts");
+        });
+    }
+
+    /// No start writes the records: one whose grant covers them has them
+    /// read-only and in place, and one that names them is refused.
+    #[test]
+    fn no_start_writes_the_link_records() {
+        if !own_home("no_start_writes_the_link_records") {
+            return;
+        }
+        let seats = Seats::new();
+        let seat = seats.seat("codex");
+        let state = seats.root.join("state");
+        let answer = seats.ask("codex", &seat, std::slice::from_ref(&state));
+        let probe = tries(&state, &["seat-links"]);
+        let out = seats.command("codex", &answer, &probe).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "seat-links=in-place\nseat-links=read-only\n",
+            "{}",
+            stderr(&out)
+        );
+        let refused = seats.ask("codex", &seat, &[state.join("seat-links")]);
+        refusal(&refused, "grant-link-records-writable");
+    }
+
+    /// The owner's linked Git hooks and settings are read by a task that writes
+    /// the repository, and one its record lacks is refused. A linked Git
+    /// folder is always refused.
+    #[test]
+    fn a_repository_s_linked_git_entries_are_held_to_their_record() {
+        if !own_home("a_repository_s_linked_git_entries_are_held_to_their_record") {
+            return;
+        }
+        for name in [".git", ".git/hooks", ".git/config"] {
+            let seats = Seats::new();
+            let seat = seats.seat("codex");
+            let repo = seats.root.join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            git(&repo, &["init", "-q"]);
+            let entry = repo.join(name);
+            let moved = seats.root.join("shared/moved");
+            std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+            std::fs::rename(&entry, &moved).unwrap();
+            symlink(&moved, &entry).unwrap();
+            let ask = || seats.ask("codex", &seat, std::slice::from_ref(&repo));
+            if name == ".git" {
+                let line = refusal(&ask(), "grant-git-link");
+                assert!(line.contains(entry.to_str().unwrap()), "{line}");
+                continue;
+            }
+            for _ in 0..2 {
+                let answer = ask();
+                let at = if moved.is_dir() {
+                    entry.join("probe")
+                } else {
+                    entry.clone()
+                };
+                let probe = format!("(: >> '{}') 2>/dev/null || echo read-only", at.display());
+                let out = seats.command("codex", &answer, &probe).output().unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert_eq!(said, "read-only\n", "{}", stderr(&out));
+            }
+            let other = seats.root.join("shared/other");
+            if moved.is_dir() {
+                std::fs::create_dir(&other).unwrap();
+            } else {
+                std::fs::write(&other, "").unwrap();
+            }
+            std::fs::remove_file(&entry).unwrap();
+            symlink(&other, &entry).unwrap();
+            let line = refusal(&ask(), "grant-link-changed");
+            assert!(line.contains(entry.to_str().unwrap()), "{line}");
+        }
+    }
+
+    /// A Pi worker's view holds each code entry its root lacks, and the root
+    /// stays as it was. A link at that entry of the view is refused by name.
+    #[test]
+    fn an_absent_pi_entry_is_held_in_the_worker_s_view() {
+        if !own_home("an_absent_pi_entry_is_held_in_the_worker_s_view") {
+            return;
+        }
+        let mut world = Confined::new();
+        let (_outside, outside) = outside_tmp();
+        let root = outside.join("pi-root");
+        pi_root_ready(&root);
+        let seat = outside.join("claude-seat");
+        plant_credential(&seat);
+        let stub = outside.join("stub/pi");
+        std::fs::create_dir_all(stub.parent().unwrap()).unwrap();
+        write_executable(
+            &stub,
+            "#!/bin/bash\nprintf '%s\\n' '────────────────────────────────' '────────────────────────────────' '~/work (main)' '0.4%/1.0M'\nwhile IFS= read -r _line; do :; done\n",
+        );
+        let pi = outside.join("probe/pi");
+        std::fs::create_dir_all(pi.parent().unwrap()).unwrap();
+        write_executable(&pi, probe_script(&stub));
+        world.runner.env.extend([
+            (
+                "ORCH_LANE_READABLE".to_owned(),
+                format!("{}:{}", fixtures().display(), stub.display()),
+            ),
+            (
+                "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+                format!("pi={}", pi.display()),
+            ),
+            ("PI_CODING_AGENT_DIR".to_owned(), root.display().to_string()),
+        ]);
+        world.probe_env("PROBE_RUN", &tries(&root, &["extensions", "settings.json"]));
+        let before = std::fs::read_dir(&root).unwrap().count();
+        let request = |item: &str| {
+            let mut request = launch_request(item, world.runner.state_dir());
+            request["harness"] = json!("pi");
+            request["model"] = json!("pi-claude/fable");
+            request["account"] = json!(seat.display().to_string());
+            request
+        };
+        let report = world.launch(&request("KEN-2196"));
+        let probe = world.probe("KEN-2196", 1);
+        for line in [
+            "extensions=in-place",
+            "extensions=read-only",
+            "settings.json=in-place",
+            "settings.json=read-only",
+        ] {
+            assert!(probe.contains(line), "{line}: {probe}");
+        }
+        assert!(root.join("extensions").symlink_metadata().is_err());
+        // The launch keeps kendex's own folder and the sessions in the root.
+        let made = std::fs::read_dir(&root).unwrap().count() - before;
+        assert!(made <= 2, "{made}");
+
+        let view = PathBuf::from(report["intent"]["seat_view"].as_str().unwrap());
+        let other = view.to_str().unwrap().replace("KEN-2196", "KEN-2197");
+        let entry = Path::new(&other).join("pi-home/extensions");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        symlink(&outside, &entry).unwrap();
+        let report = effect_report(&world.runner.op_fleet(&request("KEN-2197")));
+        assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+        let observation = &report["intent"]["observation"];
+        assert_eq!(observation["path"], json!(entry), "{report}");
+
+        // A link that the root's record has and that is gone refuses too: no
+        // worker starts with an empty entry in its place.
+        let link = root.join("extensions");
+        symlink(&outside, &link).unwrap();
+        let records = world.runner.state_dir().join("tmp/oversee-watch");
+        let records = agent_runtime::confine::LinkRecords::of(&records);
+        records.record(&root).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        let report = effect_report(&world.runner.op_fleet(&request("KEN-2198")));
+        let observation = &report["intent"]["observation"];
+        assert_eq!(observation["cause"], "grant-link-changed", "{report}");
+        assert_eq!(observation["path"], json!(link), "{report}");
+    }
+
+    /// Put a link to `aside` in the place of `at`, and the real one back, in
+    /// two steps each, until the answered guard drops. Each stands for its own
+    /// time. A link with no time of its own is followed by no `yield_now`:
+    /// under load that leaves the link standing for another process's whole
+    /// turn, and then no start meets the real one at each of its steps.
+    struct Swapping(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        Option<std::thread::JoinHandle<()>>,
+    );
+
+    impl Swapping {
+        fn start(at: &Path, aside: &Path, [real_rest, link_rest]: [Duration; 2]) -> Swapping {
+            use std::sync::atomic::Ordering::Relaxed;
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (link, real) = (at.with_extension("link"), at.with_extension("real"));
+            symlink(aside, &link).unwrap();
+            let (at, stopped) = (at.to_owned(), stop.clone());
+            let swapper = std::thread::spawn(move || {
+                while !stopped.load(Relaxed) {
+                    std::fs::rename(&at, &real).unwrap();
+                    std::fs::rename(&link, &at).unwrap();
+                    std::thread::sleep(link_rest);
+                    std::fs::rename(&at, &link).unwrap();
+                    std::fs::rename(&real, &at).unwrap();
+                    std::thread::sleep(real_rest);
+                }
+            });
+            Swapping(stop, Some(swapper))
+        }
+    }
+
+    impl Drop for Swapping {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = self.1.take().unwrap().join();
+        }
+    }
+
+    /// A name that another process swaps for a link while starts run shows no
+    /// start the link's place, for each kind of mount and for a folder in the
+    /// middle of a path. A start runs in the real view or is refused.
+    #[test]
+    #[allow(clippy::print_stderr, reason = "the row prints its counts")]
+    fn a_name_swapped_while_starts_run_opens_no_other_place() {
+        if !own_home("a_name_swapped_while_starts_run_opens_no_other_place") {
+            return;
+        }
+        const STARTS: usize = 20;
+        // The mount, the swapped name below the made-up root, and the file
+        // the worker reads there.
+        for (mount, harness, swapped, read) in [
+            (
+                "read-only entry",
+                "codex",
+                "notes/docs/AGENTS.md",
+                "codex/AGENTS.md",
+            ),
+            (
+                "folder on the way",
+                "codex",
+                "notes/docs",
+                "codex/AGENTS.md",
+            ),
+            (
+                "entry of a view",
+                "claude",
+                "notes/docs/AGENTS.md",
+                "claude/CLAUDE.md",
+            ),
+            (
+                "Git entry",
+                "codex",
+                "repo/.git/hooks",
+                "repo/.git/hooks/AGENTS.md",
+            ),
+            (
+                "writable folder",
+                "codex",
+                "outer/repo",
+                "outer/repo/AGENTS.md",
+            ),
+            (
+                "deeper link",
+                "codex",
+                "notes/deep/AGENTS.md",
+                "codex/AGENTS.md",
+            ),
+        ] {
+            let seats = Seats::new();
+            let root = &seats.root;
+            let seat = seats.seat(harness);
+            let entry = if harness == "claude" {
+                "CLAUDE.md"
+            } else {
+                "AGENTS.md"
+            };
+            let aside = root.join("aside");
+            for dir in ["notes/docs", "notes/deep", "repo", "outer/repo", "aside"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            git(&root.join("repo"), &["init", "-q"]);
+            std::fs::create_dir_all(root.join("repo/.git/hooks")).unwrap();
+            for dir in ["notes/docs", "repo/.git/hooks", "outer/repo"] {
+                std::fs::write(root.join(dir).join("AGENTS.md"), "real\n").unwrap();
+            }
+            std::fs::write(aside.join("AGENTS.md"), "aside\n").unwrap();
+            symlink("../docs/AGENTS.md", root.join("notes/deep/AGENTS.md")).unwrap();
+            let place = if mount == "deeper link" {
+                swapped
+            } else {
+                "notes/docs/AGENTS.md"
+            };
+            symlink(root.join(place), seat.join(entry)).unwrap();
+            let added = [root.join("repo"), root.join("outer/repo")];
+            let at = root.join(swapped);
+            let to = if at.is_dir() {
+                aside.clone()
+            } else {
+                aside.join("AGENTS.md")
+            };
+            let probe = format!("cat '{}'", root.join(read).display());
+            // Another worker writes the folder the name stands in.
+            let other = seats.seat("account-b");
+            let parent = match mount {
+                "deeper link" => root.join("notes"),
+                _ => at.parent().unwrap().to_owned(),
+            };
+            if !parent.starts_with(&added[0]) {
+                let answer = seats.ask("codex", &other, std::slice::from_ref(&parent));
+                seats.command("codex", &answer, "true").output().unwrap();
+            }
+            let rests = [Duration::from_millis(3), Duration::ZERO];
+            let swapping = Swapping::start(&at, &to, rests);
+            let (mut real, mut refused) = (0, 0);
+            for _ in 0..STARTS {
+                let answer = seats.ask(harness, &seat, &added);
+                if answer["confinement"]["state"] != "confined" {
+                    refused += 1;
+                    continue;
+                }
+                let Ok(mut command) = seats.try_command(harness, &answer, &probe) else {
+                    refused += 1;
+                    continue;
+                };
+                let out = command.output().unwrap();
+                match String::from_utf8_lossy(&out.stdout).as_ref() {
+                    "real\n" => real += 1,
+                    "" => refused += 1,
+                    other => panic!("{mount}: the start showed {other}"),
+                }
+            }
+            drop(swapping);
+            assert!(real > 0, "{mount}: no start ran");
+
+            // The moment that no time meets for sure: the name changes after
+            // the start opened its sources and before the wrapper mounts them.
+            let (armed, wrapper) = (root.join("armed"), root.join("bin/bwrap"));
+            let swap = |from: &str, to: &str| {
+                let [from, to] = [from, to].map(|name| at.with_extension(name));
+                let at = at.display();
+                format!(
+                    "mv '{at}' '{}'; mv '{}' '{at}'",
+                    to.display(),
+                    from.display()
+                )
+            };
+            let answer = seats.ask(harness, &seat, &added);
+            let mut command = seats.command(harness, &answer, &probe);
+            write_executable(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\n[ -e '{}' ] || exec '{real}' \"$@\"\n{}\n'{real}' \"$@\"\nended=$?\n{}\nexit $ended\n",
+                    armed.display(),
+                    swap("link", "real"),
+                    swap("real", "link"),
+                    real = on_path("bwrap").display(),
+                ),
+            );
+            std::fs::write(&armed, "").unwrap();
+            let out = command.output().unwrap();
+            // A start mounts the end that it judged, whatever the link that
+            // led there says by then.
+            let (said, deeper) = (String::from_utf8_lossy(&out.stdout), mount == "deeper link");
+            let shown = if deeper { "real\n" } else { "" };
+            assert_eq!(said, shown, "{mount}: {}", stderr(&out));
+            // The link stands in the repository the view shows too, so the
+            // wrapper itself refuses that mount, by its path.
+            let named = match mount {
+                "Git entry" => at.to_str().unwrap(),
+                _ => "grant-mount-changed",
+            };
+            assert_eq!(out.status.success(), deeper, "{mount}");
+            assert!(
+                deeper || stderr(&out).contains(named),
+                "{mount}: {}",
+                stderr(&out)
+            );
+            eprintln!(
+                "swap mount={mount} starts={STARTS} other-place=0 real={real} refused={refused}"
+            );
+        }
+    }
+
+    /// A harness saves its files by a rename. Starts on the same folder run
+    /// while one is saved again and again.
+    #[test]
+    #[allow(clippy::print_stderr, reason = "the row prints its count")]
+    fn starts_run_while_an_entry_is_saved_by_rename() {
+        if !own_home("starts_run_while_an_entry_is_saved_by_rename") {
+            return;
+        }
+        let seats = Seats::new();
+        let seat = seats.seat("codex");
+        seats.start("codex", &seat, "true\n");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let saves = std::thread::scope(|scope| {
+            let saver = scope.spawn(|| {
+                let (file, staged) = (seat.join("config.toml"), seat.join("config.toml.new"));
+                let mut saves = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::fs::write(&staged, format!("# {saves}\n")).unwrap();
+                    std::fs::rename(&staged, &file).unwrap();
+                    saves += 1;
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                saves
+            });
+            let normal = (0..20)
+                .filter(|_| {
+                    let answer = seats.ask("codex", &seat, &[]);
+                    let out = seats
+                        .command("codex", &answer, "echo runs")
+                        .output()
+                        .unwrap();
+                    out.stdout == b"runs\n"
+                })
+                .count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let saves: usize = saver.join().unwrap();
+            eprintln!("saved-by-rename starts=20 normal={normal} saves={saves}");
+            assert_eq!(normal, 20);
+            saves
+        });
+        assert!(saves > 1, "{saves}");
+    }
+
+    /// A Codex account with no answer on the world's checkouts, whose workers
+    /// each run in a private home, beside a folder that no start grants.
+    struct Homes {
+        world: Confined,
+        _outside: tempfile::TempDir,
+        account: PathBuf,
+        other: PathBuf,
+    }
+
+    impl Homes {
+        fn new() -> Homes {
+            let mut world = confined_codex_world();
+            world.runner.verify = Some(1);
+            let (_outside, outside) = outside_tmp();
+            let (account, other) = (outside.join("codex"), outside.join("other"));
+            plant_codex_credential(&account);
+            std::fs::create_dir(&other).unwrap();
+            std::fs::write(other.join("note"), "other\n").unwrap();
+            Homes {
+                world,
+                _outside,
+                account,
+                other,
+            }
+        }
+
+        fn request(&self, item: &str, checkout: &Path) -> Value {
+            let mut request = launch_request(item, checkout);
+            request["harness"] = json!("codex");
+            request["account"] = json!(self.account);
+            request["model"] = json!("gpt-5.6-sol");
+            request
+        }
+
+        fn start(&self, item: &str, checkout: &Path) -> Value {
+            let started = self.world.runner.op_fleet(&self.request(item, checkout));
+            effect_report(&started)["intent"]["observation"].clone()
+        }
+    }
+
+    /// A Codex worker writes its own private home and none of the way to it,
+    /// and no home of another checkout, whether or not the account trusts its
+    /// own checkout.
+    #[test]
+    fn a_codex_worker_changes_no_home_but_its_own() {
+        if !own_home("a_codex_worker_changes_no_home_but_its_own") {
+            return;
+        }
+        let homes = Homes::new();
+        let main = homes.world.runner.state_dir().to_path_buf();
+        let checkout = homes.world.linked_worktree("lane");
+        let first = homes.start("KEN-2230", &checkout);
+        assert_eq!(first["confinement"]["state"], "confined", "{first}");
+        let store = homes.account.join("lane-launch");
+        let other = agent_runtime::trust::home_path(&homes.account, &checkout);
+        let own = agent_runtime::trust::home_path(&homes.account, &main);
+        let moves = [&own, own.parent().unwrap(), other.parent().unwrap(), &store];
+        let mut probe: String = moves
+            .iter()
+            .map(|at| format!("mv '{0}' '{0}.moved' && echo changed\n", at.display()))
+            .collect();
+        for (at, name) in [(&store, "new"), (&other, "new")] {
+            let new = at.join(name).display().to_string();
+            let there = homes.other.display();
+            probe.push_str(&format!(
+                "mkdir '{new}' && echo changed\nln -s '{there}' '{new}-link' && echo changed\n"
+            ));
+        }
+        probe.push_str(&format!(
+            "cat '{}' && echo changed\n(: > \"$CODEX_HOME/own\") && echo own=written\n",
+            homes.other.join("note").display()
+        ));
+        homes.world.probe_env("PROBE_RUN", &probe);
+        // The second start stands on what the first one left.
+        for (item, trusted) in [("KEN-2231", false), ("KEN-2232", false), ("KEN-2233", true)] {
+            if trusted {
+                let answer = format!(
+                    "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                    main.display()
+                );
+                std::fs::write(homes.account.join("config.toml"), answer).unwrap();
+            }
+            let seen = homes.start(item, &main);
+            assert_eq!(seen["confinement"]["state"], "confined", "{seen}");
+            let said = homes.world.probe(item, 1);
+            assert!(said.contains("own=written"), "{item}: {said}");
+            assert!(!said.contains("changed"), "{item}: {said}");
+            let home = if trusted { &homes.account } else { &own };
+            assert!(home.join("own").exists(), "{item}");
+            std::fs::remove_file(home.join("own")).unwrap();
+        }
+    }
+
+    /// A link that stands at a private home, or on the way to it, refuses by
+    /// its path, and nothing in the folder it leads to changes.
+    #[test]
+    fn a_private_home_behind_a_link_is_refused_before_a_write() {
+        if !own_home("a_private_home_behind_a_link_is_refused_before_a_write") {
+            return;
+        }
+        let homes = Homes::new();
+        let main = homes.world.runner.state_dir().to_path_buf();
+        let home = agent_runtime::trust::home_path(&homes.account, &main);
+        std::fs::create_dir_all(home.parent().unwrap().parent().unwrap()).unwrap();
+        for (item, at) in [("KEN-2234", home.parent().unwrap()), ("KEN-2235", &home)] {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            symlink(&homes.other, at).unwrap();
+            let seen = homes.start(item, &main);
+            assert_eq!(seen["cause"], "launch-home-linked", "{seen}");
+            assert_eq!(seen["path"], json!(at), "{seen}");
+            let left: Vec<_> = std::fs::read_dir(&homes.other)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(left, ["note"], "{item}");
+            std::fs::remove_file(at).unwrap();
+        }
+    }
+
+    /// A private home that another process swaps for a link while workers
+    /// start is a grant of none of them, whichever step of a launch meets it.
+    #[test]
+    #[allow(clippy::print_stderr, reason = "the row prints its counts")]
+    fn a_private_home_swapped_while_workers_start_grants_no_other_place() {
+        if !own_home("a_private_home_swapped_while_workers_start_grants_no_other_place") {
+            return;
+        }
+        let mut homes = Homes::new();
+        let lanes = ("ORCH_OVERSEER_LANES".into(), "20".into());
+        homes.world.runner.env.push(lanes);
+        let main = homes.world.runner.state_dir().to_path_buf();
+        let seen = homes.start("KEN-2240", &main);
+        assert_eq!(seen["confinement"]["state"], "confined", "{seen}");
+        let home = agent_runtime::trust::home_path(&homes.account, &main);
+        // Equal times meet each step of a launch with the link. A start needs
+        // the real home at all of them, so the last ones meet it for longer.
+        let mut ran = 0;
+        for index in 0..12 {
+            let rests = if index < 8 { [8, 8] } else { [50, 0] };
+            let swapping = Swapping::start(&home, &homes.other, rests.map(Duration::from_millis));
+            let seen = homes.start(&format!("KEN-{}", 2241 + index), &main);
+            drop(swapping);
+            std::fs::remove_file(home.with_extension("link")).unwrap();
+            let seats = seen["seats"].to_string();
+            assert!(!seats.contains(homes.other.to_str().unwrap()), "{seen}");
+            if seen["confinement"]["state"] == "confined" {
+                ran += 1;
+            } else {
+                assert!(seen["confinement"].is_null(), "{seen}");
+                assert!(seen["cause"].is_string(), "{seen}");
+            }
+        }
+        assert!(ran > 0, "no start ran");
+        let refused = 12 - ran;
+        eprintln!("home-swap starts=12 other-place=0 real={ran} refused={refused}");
+    }
+
+    /// A private settings link that stands in a checkout a worker wrote, and
+    /// that its record lacks, hands no later worker the file it leads to.
+    #[test]
+    fn a_private_settings_link_its_record_lacks_is_refused_to_a_worker() {
+        if !own_home("a_private_settings_link_its_record_lacks_is_refused_to_a_worker") {
+            return;
+        }
+        let world = Confined::new();
+        let root = world.runner.state_dir();
+        world.launch(&launch_request("KEN-2238", root));
+        let (_outside, outside) = outside_tmp();
+        let other = outside.join("other.env");
+        std::fs::write(&other, "LINEAR_WORKER_API_KEY=other-place\n").unwrap();
+        let link = root.join(".env.local");
+        std::fs::remove_file(&link).unwrap();
+        symlink(&other, &link).unwrap();
+        let panes = world.server.panes();
+        let out = world.runner.op_fleet(&launch_request("KEN-2239", root));
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+        assert!(said.contains("grant-link-changed"), "{said}");
+        assert!(said.contains(link.to_str().unwrap()), "{said}");
+        assert!(!said.contains("other-place"), "{said}");
+        assert_eq!(world.server.panes(), panes, "no window");
+    }
+
+    /// The probe lines that leave a file at the name of the link `at`, or a
+    /// folder where it leads to one.
+    fn replace(at: &Path) -> String {
+        let (folder, at) = (at.is_dir(), at.display());
+        if folder {
+            format!("unlink '{at}' && mkdir '{at}' && echo changed\n")
+        } else {
+            format!("echo '{{}}' > '{at}.new' && mv -fT '{at}.new' '{at}' && echo changed\n")
+        }
+    }
+
+    /// Where the record has a link that a start holds, a file or a folder at
+    /// its name or no entry refuses the start by that name. The refused start
+    /// makes nothing in the folder, and the next one runs once the link is back.
+    #[test]
+    fn a_changed_or_missing_held_link_refuses_the_next_start() {
+        if !own_home("a_changed_or_missing_held_link_refuses_the_next_start") {
+            return;
+        }
+        let seats = Seats::new();
+        let shared = seats.root.join("shared");
+        let repo = seats.root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        let _ = std::fs::remove_dir_all(repo.join(".git/hooks"));
+        let (codex, pi, store) = (seats.seat("codex"), seats.seat("pi"), repo.join(".git"));
+        let rows = [
+            ("codex", &codex, "config.toml", "a file"),
+            ("codex", &codex, "hooks.json", "a file"),
+            ("codex", &codex, "AGENTS.md", "a file"),
+            ("codex", &codex, "hooks", "a folder"),
+            ("codex", &codex, "rules", "a folder"),
+            ("codex", &codex, "skills", "a folder"),
+            ("pi", &pi, "settings.json", "a file"),
+            ("codex", &store, "hooks", "a folder"),
+        ];
+        for (_, folder, name, kind) in rows {
+            let place = shared.join(format!("{}-{name}", folder.file_name().unwrap().display()));
+            match kind {
+                "a file" if name.ends_with(".json") => std::fs::write(&place, "{}\n").unwrap(),
+                "a file" => std::fs::write(&place, "").unwrap(),
+                _ => std::fs::create_dir(&place).unwrap(),
+            }
+            symlink(&place, folder.join(name)).unwrap();
+        }
+        let added = std::slice::from_ref(&repo);
+        let listed = |folder: &Path| -> std::collections::BTreeSet<PathBuf> {
+            let entries = std::fs::read_dir(folder).unwrap();
+            entries.map(|entry| entry.unwrap().path()).collect()
+        };
+        for (harness, folder, name, kind) in rows {
+            let (seat, at) = (seats.root.join(harness), folder.join(name));
+            let owner = std::fs::read_link(&at).unwrap();
+            let gone = format!("unlink '{}' && echo changed\n", at.display());
+            for (probe, now) in [(replace(&at), kind), (gone, "gone")] {
+                let answer = seats.ask(harness, &seat, added);
+                let out = seats.command(harness, &answer, &probe).output().unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert_eq!(said, "changed\n", "{at:?}: {}", stderr(&out));
+                let before = listed(folder);
+                let line = refusal(&seats.ask(harness, &seat, added), "grant-link-changed");
+                for part in [
+                    format!("path={} ", at.display()),
+                    format!(
+                        "{} was a link to {} and is {now} ",
+                        at.display(),
+                        owner.display()
+                    ),
+                ] {
+                    assert!(line.contains(&part), "{part}: {line}");
+                }
+                assert_eq!(
+                    listed(folder),
+                    before,
+                    "{at:?}: the refused start made an entry"
+                );
+                let _ = std::fs::remove_file(&at);
+                let _ = std::fs::remove_dir_all(&at);
+                symlink(&owner, &at).unwrap();
+            }
+        }
+        for (harness, seat) in [("codex", &codex), ("pi", &pi)] {
+            let answer = seats.ask(harness, seat, added);
+            assert_eq!(answer["confinement"]["state"], "confined", "{answer}");
+        }
+    }
+
+    /// The refusal names every change that its one command accepts: entries a
+    /// start holds, a new link at a free name, and an entry the harness made
+    /// real. The next start after the command runs with what stands there.
+    #[test]
+    fn a_refusal_names_every_change_its_command_accepts() {
+        if !own_home("a_refusal_names_every_change_its_command_accepts") {
+            return;
+        }
+        let seats = Seats::new();
+        let (shared, seat) = (seats.seat("account-b"), seats.seat("codex"));
+        for name in ["AGENTS.md", "hooks.json", "history.jsonl"] {
+            std::fs::write(shared.join(name), "{}\n").unwrap();
+        }
+        for name in ["rules", "other"] {
+            std::fs::create_dir(shared.join(name)).unwrap();
+        }
+        for name in ["AGENTS.md", "hooks.json", "rules", "history.jsonl"] {
+            symlink(shared.join(name), seat.join(name)).unwrap();
+        }
+        let at = |name: &str| seat.join(name).display().to_string();
+        let to = |name: &str| shared.join(name).display().to_string();
+        let said = seats.start(
+            "codex",
+            &seat,
+            &format!(
+                "{}{}unlink '{}'\nln -sfn '{}' '{}'\nln -s '{}' '{}'\n",
+                replace(&seat.join("AGENTS.md")),
+                replace(&seat.join("history.jsonl")),
+                at("hooks.json"),
+                to("other"),
+                at("rules"),
+                at("auth.json"),
+                at("free.json"),
+            ),
+        );
+        assert_eq!(said, "changed\nchanged\n");
+        let line = refusal(&seats.ask("codex", &seat, &[]), "grant-link-changed");
+        let was = |name: &str| format!("{} was a link to {} and is ", at(name), to(name));
+        let changes = [
+            was("AGENTS.md") + "a file",
+            format!("{} is a link to {}", at("free.json"), at("auth.json")),
+            was("history.jsonl") + "a file",
+            was("hooks.json") + "gone",
+            was("rules") + "a link to " + &to("other"),
+        ];
+        let said = format!(" changed={} grant-cause=", changes.join("; "));
+        assert!(line.contains(&said), "{said}: {line}");
+        assert!(!seat.join("hooks.json").exists());
+        std::fs::remove_file(record(&line)).unwrap();
+        let said = seats.start("codex", &seat, "cat \"$CODEX_HOME/AGENTS.md\"");
+        assert_eq!(said, "{}\n");
+        assert!(seat.join("hooks.json").is_file(), "its empty form");
+    }
+
+    /// An owner's update of the files behind the links, by a rename, and an
+    /// entry that the harness made real, leave each start as it was.
+    #[test]
+    fn an_owner_s_update_and_an_entry_a_harness_made_real_start_as_before() {
+        if !own_home("an_owner_s_update_and_an_entry_a_harness_made_real_start_as_before") {
+            return;
+        }
+        let seats = Seats::new();
+        let (shared, seat) = (seats.seat("account-b"), seats.seat("codex"));
+        for name in ["AGENTS.md", "history.jsonl"] {
+            std::fs::write(shared.join(name), "before\n").unwrap();
+        }
+        std::fs::create_dir(shared.join("sessions")).unwrap();
+        for name in ["AGENTS.md", "history.jsonl", "sessions"] {
+            symlink(shared.join(name), seat.join(name)).unwrap();
+        }
+        let read = "cat \"$CODEX_HOME/AGENTS.md\"";
+        assert_eq!(seats.start("codex", &seat, read), "before\n");
+        std::fs::write(shared.join("new"), "after\n").unwrap();
+        std::fs::rename(shared.join("new"), shared.join("AGENTS.md")).unwrap();
+        for name in ["sessions", "history.jsonl"] {
+            std::fs::remove_file(seat.join(name)).unwrap();
+        }
+        std::fs::create_dir(seat.join("sessions")).unwrap();
+        std::fs::write(seat.join("history.jsonl"), "").unwrap();
+        assert_eq!(seats.start("codex", &seat, read), "after\n");
+    }
+
+    /// An account's link leads to a link in a shared Codex folder, and that
+    /// one is judged by the shared folder's record: a Codex start refuses by
+    /// its name, and a Claude start leaves the entry out and names it.
+    #[test]
+    fn a_link_changed_in_the_shared_folder_is_judged_from_each_account() {
+        if !own_home("a_link_changed_in_the_shared_folder_is_judged_from_each_account") {
+            return;
+        }
+        let seats = Seats::new();
+        let (main, other) = (seats.seat("codex"), seats.seat("account-b"));
+        let claude = seats.root.join("claude");
+        plant_credential(&claude);
+        std::fs::write(seats.root.join("shared/AGENTS.md"), "owner\n").unwrap();
+        let text = main.join("AGENTS.md");
+        symlink(seats.root.join("shared/AGENTS.md"), &text).unwrap();
+        symlink(&text, other.join("AGENTS.md")).unwrap();
+        symlink(&text, claude.join("CLAUDE.md")).unwrap();
+        let reads = [
+            ("codex", &other, other.join("AGENTS.md")),
+            ("claude", &claude, claude.join("CLAUDE.md")),
+        ];
+        let read = |at: &Path| format!("cat '{}' 2>/dev/null || echo closed\n", at.display());
+        for (harness, seat, at) in &reads {
+            assert_eq!(seats.start(harness, seat, &read(at)), "owner\n");
+        }
+        assert_eq!(seats.start("codex", &main, &replace(&text)), "changed\n");
+        let line = refusal(&seats.ask("codex", &other, &[]), "grant-link-changed");
+        assert!(
+            line.contains(&format!("path={} ", text.display())),
+            "{line}"
+        );
+        // Claude starts without an entry that it does not need.
+        let (harness, seat, at) = &reads[1];
+        let answer = seats.ask(harness, seat, &[]);
+        let said = answer["confinement"]["detail"].to_string();
+        assert!(said.contains(text.to_str().unwrap()), "{answer}");
+        assert_eq!(seats.start(harness, seat, &read(at)), "closed\n");
+    }
+
+    /// A Codex account with a link that its record lacks, or with a file where
+    /// the record has a link, refuses before the launch prepares a home from
+    /// it, and before a relaunch closes the running lane.
+    #[test]
+    fn a_codex_account_link_is_judged_before_a_home_is_made_or_a_lane_closed() {
+        if !own_home("a_codex_account_link_is_judged_before_a_home_is_made_or_a_lane_closed") {
+            return;
+        }
+        let homes = Homes::new();
+        let runner = &homes.world.runner;
+        let main = runner.state_dir().to_path_buf();
+        let checkout = homes.world.linked_worktree("lane");
+        let (note, own) = (homes.other.join("note"), homes.account.join("AGENTS.md"));
+        symlink(&note, &own).unwrap();
+        homes.world.probe_env("PROBE_RUN", &replace(&own));
+        let seen = homes.start("KEN-2236", &main);
+        assert_eq!(seen["confinement"]["state"], "confined", "{seen}");
+        assert!(homes.world.probe("KEN-2236", 1).contains("changed\n"));
+        let link = homes.account.join("config.toml");
+        let panes = homes.world.server.panes();
+        let refused = |at: &Path, out: std::process::Output| {
+            assert_eq!(refused_by(&out), "grant-link-changed", "{}", stderr(&out));
+            let path = format!("path={} ", at.display());
+            assert!(stderr(&out).contains(&path), "{}", stderr(&out));
+        };
+        let request = homes.request("KEN-2237", &checkout);
+        refused(&own, runner.op_fleet(&request));
+        std::fs::remove_file(&own).unwrap();
+        symlink(&note, &own).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        symlink(&note, &link).unwrap();
+        refused(&link, runner.op_fleet(&request));
+        assert_eq!(homes.world.server.panes(), panes);
+        let home = agent_runtime::trust::home_path(&homes.account, &checkout);
+        assert!(!home.exists(), "{}", home.display());
+
+        // The lane names no account: its caller's own Codex folder is judged.
+        let caller = homes.account.with_file_name("caller");
+        std::fs::create_dir(&caller).unwrap();
+        symlink(&homes.account, caller.join(".codex")).unwrap();
+        let mut before = runner.fleet();
+        before["controller"] = json!({"server_socket": homes.world.server.socket});
+        before["lanes"][0]["account"] = Value::Null;
+        runner.write_fleet(&before);
+        end_server(&homes.world.server, harness_pid(runner, "KEN-2236"));
+        let caller = [("HOME", caller.to_str().unwrap())];
+        let dir = homes.world.dir.path();
+        refused(&link, relaunch(runner, dir, "KEN-2236", &caller));
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "").unwrap();
+        std::fs::remove_file(&own).unwrap();
+        std::fs::write(&own, "mine\n").unwrap();
+        refused(&own, relaunch(runner, dir, "KEN-2236", &caller));
+        assert_eq!(runner.fleet()["lanes"], before["lanes"]);
+        assert_eq!(runner.fleet()["intents"], before["intents"]);
+    }
+
+    /// The private homes of `account` whose config holds the text of
+    /// [`OTHER`], a file that no start grants.
+    fn homes_with_other(account: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(account.join("lane-launch"))
+            .into_iter()
+            .flatten()
+            .map(|lane| lane.unwrap().path().join("home/config.toml"))
+            .filter(|config| std::fs::read_to_string(config).is_ok_and(|t| t.contains(OTHER)))
+            .collect()
+    }
+    const OTHER: &str = "other = \"place\"";
+
+    /// The owner's program saves the account's config by a rename, which ends
+    /// its mount in a running worker. That worker puts a link there: the next
+    /// start refuses it by name and copies nothing of the file behind it.
+    #[test]
+    fn a_config_link_a_running_worker_left_is_copied_into_no_home() {
+        if !own_home("a_config_link_a_running_worker_left_is_copied_into_no_home") {
+            return;
+        }
+        let homes = Homes::new();
+        let main = homes.world.runner.state_dir().to_path_buf();
+        let checkout = homes.world.linked_worktree("lane");
+        let config = homes.account.join("config.toml");
+        let (note, step) = (homes.other.join("note"), main.join("step"));
+        std::fs::write(&note, format!("{OTHER}\n")).unwrap();
+        std::fs::create_dir(&step).unwrap();
+        let (at, to, step) = (config.display(), note.display(), step.display());
+        homes.world.probe_env(
+            "PROBE_RUN",
+            &format!(
+                "mv '{at}' '{at}.was' 2>/dev/null || echo before=held\n: > '{step}/held'\n\
+                 for i in $(seq 400); do [ ! -e '{step}/saved' ] || break; sleep 0.05; done\n\
+                 mv '{at}' '{at}.was' && ln -s '{to}' '{at}' && echo after=linked\n"
+            ),
+        );
+        let first = homes.start("KEN-2240", &main);
+        assert_eq!(first["confinement"]["state"], "confined", "{first}");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !main.join("step/held").exists() {
+            assert!(Instant::now() < deadline, "the first worker did not run");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let staged = homes.account.join("config.toml.new");
+        std::fs::write(&staged, "# saved\n").unwrap();
+        std::fs::rename(&staged, &config).unwrap();
+        std::fs::write(main.join("step/saved"), "").unwrap();
+        let said = homes.world.probe("KEN-2240", 1);
+        assert!(said.contains("before=held\nafter=linked"), "{said}");
+
+        // The second start names no account: its terminal server does.
+        let account = homes.account.display().to_string();
+        homes.world.probe_env("CODEX_HOME", &account);
+        for (item, named) in [("KEN-2241", true), ("KEN-2242", false)] {
+            let mut request = homes.request(item, &checkout);
+            if !named {
+                request["account"] = Value::Null;
+            }
+            let out = homes.world.runner.op_fleet(&request);
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+            let copied = homes_with_other(&homes.account);
+            assert!(copied.is_empty(), "{item}: {copied:?}");
+            assert!(said.contains("grant-link-changed"), "{item}: {said}");
+            assert!(said.contains(config.to_str().unwrap()), "{item}: {said}");
+        }
+    }
+
+    /// The config changes between a file and a link by a rename while workers
+    /// start: no start copies the text behind the link, whenever the change
+    /// falls. The saver's pause lets some starts read the file.
+    #[test]
+    #[allow(clippy::print_stderr, reason = "the row prints its count")]
+    fn a_config_swapped_while_workers_start_is_copied_into_no_home() {
+        if !own_home("a_config_swapped_while_workers_start_is_copied_into_no_home") {
+            return;
+        }
+        const STARTS: usize = 20;
+        let mut homes = Homes::new();
+        let cap = ("ORCH_OVERSEER_LANES".into(), (STARTS + 1).to_string());
+        homes.world.runner.env.push(cap);
+        let main = homes.world.runner.state_dir().to_path_buf();
+        homes.world.probe_env("PROBE_RUN", "true");
+        let first = homes.start("KEN-2250", &main);
+        assert_eq!(first["confinement"]["state"], "confined", "{first}");
+        let (note, config) = (homes.other.join("note"), homes.account.join("config.toml"));
+        std::fs::write(&note, format!("{OTHER}\n")).unwrap();
+        let copy = agent_runtime::trust::home_path(&homes.account, &main).join("config.toml");
+        let staged = homes.account.with_file_name("staged");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (mut real, mut refused) = (0, 0);
+        std::thread::scope(|scope| {
+            let swapper = scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::fs::write(&staged, "# saved\n").unwrap();
+                    std::fs::rename(&staged, &config).unwrap();
+                    std::thread::sleep(Duration::from_micros(200));
+                    symlink(&note, &staged).unwrap();
+                    std::fs::rename(&staged, &config).unwrap();
+                }
+            });
+            let seen: Vec<_> = (1..=STARTS)
+                .map(|start| {
+                    let _ = std::fs::remove_file(&copy);
+                    let item = format!("KEN-22{}", 50 + start);
+                    let out = homes.world.runner.op_fleet(&homes.request(&item, &main));
+                    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+                    (std::fs::read_to_string(&copy).ok(), said)
+                })
+                .collect();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            swapper.join().unwrap();
+            // A start took the file's text, or named the config it refused.
+            for (text, said) in seen {
+                match text {
+                    Some(text) => {
+                        assert!(text.starts_with("# saved\n"), "{text}");
+                        real += 1;
+                    }
+                    None => {
+                        let named = ["grant-link-changed", "config-unreadable"]
+                            .iter()
+                            .any(|key| said.contains(key));
+                        assert!(named && said.contains(config.to_str().unwrap()), "{said}");
+                        refused += 1;
+                    }
+                }
+            }
+        });
+        eprintln!("config-swap starts={STARTS} other-text=0 real={real} refused={refused}");
+        assert!(real > 0, "no start prepared its home");
+    }
+
+    /// A link at the config that the account's record does not hold: the next
+    /// task is refused by its path and gets no command to run, with or without
+    /// protection, and no home holds the text it leads to.
+    #[test]
+    fn a_link_its_record_lacks_starts_no_task() {
+        if !own_home("a_link_its_record_lacks_starts_no_task") {
+            return;
+        }
+        let seats = Seats::new();
+        let seat = seats.seat("codex");
+        seats.start("codex", &seat, "true\n");
+        let (link, note) = (seat.join("config.toml"), seats.root.join("shared/note"));
+        std::fs::write(&note, format!("{OTHER}\n")).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        symlink(&note, &link).unwrap();
+        let line = refusal(&seats.ask("codex", &seat, &[]), "grant-link-changed");
+        assert!(line.contains(link.to_str().unwrap()), "{line}");
+        assert_eq!(homes_with_other(&seat), [] as [PathBuf; 0]);
+    }
+
+    /// The same for a worker, with a link in its account and one in the
+    /// repository's Git folder: no window opens and no protection is given up.
+    #[test]
+    fn a_link_its_record_lacks_starts_no_worker() {
+        if !own_home("a_link_its_record_lacks_starts_no_worker") {
+            return;
+        }
+        let homes = Homes::new();
+        let world = &homes.world;
+        let main = world.runner.state_dir().to_path_buf();
+        let first = homes.start("KEN-2280", &main);
+        assert_eq!(first["confinement"]["state"], "confined", "{first}");
+        for (item, link) in [
+            ("KEN-2281", homes.account.join("AGENTS.md")),
+            ("KEN-2282", main.join(".git/hooks")),
+        ] {
+            let kept = link.with_extension("kept");
+            std::fs::rename(&link, &kept).unwrap();
+            let to = if kept.is_dir() {
+                homes.other.clone()
+            } else {
+                homes.other.join("note")
+            };
+            symlink(to, &link).unwrap();
+            let panes = world.server.panes();
+            let out = world.runner.op_fleet(&homes.request(item, &main));
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+            assert!(said.contains("grant-link-changed"), "{item}: {said}");
+            assert!(said.contains(link.to_str().unwrap()), "{item}: {said}");
+            assert!(!said.contains("\"confinement\":{"), "{item}: {said}");
+            assert_eq!(world.server.panes(), panes, "{item}: no window");
+            std::fs::remove_file(&link).unwrap();
+            std::fs::rename(&kept, &link).unwrap();
+        }
+    }
+
+    /// A hooks link that a repository's record has and that is gone refuses a
+    /// worker by its name: no window opens, and no empty folder is made there.
+    #[test]
+    fn a_missing_hooks_link_refuses_the_next_worker() {
+        if !own_home("a_missing_hooks_link_refuses_the_next_worker") {
+            return;
+        }
+        let homes = Homes::new();
+        let world = &homes.world;
+        let main = world.runner.state_dir().to_path_buf();
+        let link = main.join(".git/hooks");
+        std::fs::remove_dir_all(&link).unwrap();
+        let place = homes.other.join("hooks");
+        std::fs::create_dir(&place).unwrap();
+        symlink(&place, &link).unwrap();
+        let remove = format!("unlink '{}' && echo changed\n", link.display());
+        world.probe_env("PROBE_RUN", &remove);
+        let first = homes.start("KEN-2290", &main);
+        assert_eq!(first["confinement"]["state"], "confined", "{first}");
+        let said = world.probe("KEN-2290", 1);
+        assert!(said.contains("changed\n"), "{said}");
+        let panes = world.server.panes();
+        let out = world.runner.op_fleet(&homes.request("KEN-2291", &main));
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+        let (was, place) = (link.display(), place.display());
+        let part = format!("{was} was a link to {place} and is gone");
+        assert!(said.contains(&part), "{said}");
+        assert_eq!(world.server.panes(), panes, "no window");
+        assert!(!link.exists());
+    }
+
+    /// Each folder that a start writes can stand behind an owner's link, or
+    /// behind a folder that is one: the first start, the next one and one
+    /// after the records are gone run, and read the owner's linked entry.
+    #[test]
+    fn a_folder_behind_an_owner_s_link_starts_each_time() {
+        if !own_home("a_folder_behind_an_owner_s_link_starts_each_time") {
+            return;
+        }
+        for (harness, entry) in [("codex", "AGENTS.md"), ("pi", "settings.json")] {
+            for (behind, trusted) in [("link", false), ("parent", false), ("link", true)] {
+                let seats = Seats::new();
+                let root = &seats.root;
+                let real = seats.seat(&format!("disk/{harness}"));
+                std::fs::write(root.join("shared/entry"), "{}\n").unwrap();
+                symlink(root.join("shared/entry"), real.join(entry)).unwrap();
+                let repo = root.join("disk/repo");
+                std::fs::create_dir(&repo).unwrap();
+                git(&repo, &["init", "-q"]);
+                if harness == "codex" && trusted {
+                    let work = root.join("work");
+                    let answer = format!(
+                        "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                        work.display()
+                    );
+                    std::fs::write(real.join("config.toml"), answer).unwrap();
+                }
+                symlink(root.join("disk"), root.join("parent")).unwrap();
+                symlink(&real, root.join("seat")).unwrap();
+                symlink(&repo, root.join("repo")).unwrap();
+                let (seat, added) = if behind == "link" {
+                    (root.join("seat"), root.join("repo"))
+                } else {
+                    let parent = root.join("parent");
+                    (parent.join(harness), parent.join("repo"))
+                };
+                let probe = format!(
+                    "cat '{}' && : > '{}' && echo written",
+                    real.join(entry).display(),
+                    repo.join("new").display()
+                );
+                for start in ["first", "next", "after"] {
+                    if start == "after" {
+                        std::fs::remove_dir_all(root.join("state/seat-links")).unwrap();
+                    }
+                    let answer = seats.ask(harness, &seat, std::slice::from_ref(&added));
+                    let out = seats.command(harness, &answer, &probe).output().unwrap();
+                    let said = String::from_utf8_lossy(&out.stdout);
+                    let row = format!("{harness} {behind} {trusted} {start}");
+                    assert_eq!(said, "{}\nwritten\n", "{row}: {}", stderr(&out));
+                }
+            }
+        }
+    }
+
+    /// The same for a worker on a Codex account that is a link, whether or not
+    /// the account trusts the checkout, and with a checkout behind a link.
+    #[test]
+    fn a_worker_on_an_account_behind_an_owner_s_link_starts_each_time() {
+        if !own_home("a_worker_on_an_account_behind_an_owner_s_link_starts_each_time") {
+            return;
+        }
+        for trusted in [false, true] {
+            let mut homes = Homes::new();
+            let main = homes.world.runner.state_dir().to_path_buf();
+            if trusted {
+                let answer = format!(
+                    "[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                    main.display()
+                );
+                std::fs::write(homes.account.join("config.toml"), answer).unwrap();
+            }
+            let links = homes.account.with_file_name("links");
+            std::fs::create_dir(&links).unwrap();
+            symlink(&homes.account, links.join("codex")).unwrap();
+            symlink(&main, links.join("checkout")).unwrap();
+            homes.account = links.join("codex");
+            for (item, checkout) in [
+                ("KEN-2310", &main),
+                ("KEN-2311", &main),
+                ("KEN-2312", &links.join("checkout")),
+            ] {
+                let seen = homes.start(item, checkout);
+                let state = &seen["confinement"]["state"];
+                assert_eq!(state, "confined", "{trusted} {item}: {seen}");
+            }
+        }
+    }
+
+    /// An account's own link that stands in a folder a start writes: the start
+    /// that first writes the folder runs, and a changed link refuses the next
+    /// one by its path, with nothing made where it leads.
+    #[test]
+    fn an_account_s_link_in_a_written_folder_is_held_to_its_record() {
+        if !own_home("an_account_s_link_in_a_written_folder_is_held_to_its_record") {
+            return;
+        }
+        let entries = |at: &Path| std::fs::read_dir(at).unwrap().count();
+        let change = |link: &Path, to: &Path| {
+            format!(
+                "ln -sfn '{}' '{}' && echo changed\n",
+                to.display(),
+                link.display()
+            )
+        };
+        for harness in ["codex", "pi", "claude"] {
+            let seats = Seats::new();
+            let places = ["real", "other"].map(|name| seats.root.join(name));
+            for place in &places {
+                plant_codex_credential(place);
+                plant_credential(place);
+            }
+            let [real, other] = places;
+            let link = seats.root.join("work/account");
+            symlink(&real, &link).unwrap();
+            let said = seats.start(harness, &link, &change(&link, &other));
+            assert_eq!(said, "changed\n", "{harness}");
+            let before = entries(&other);
+            let line = refusal(&seats.ask(harness, &link, &[]), "grant-link-changed");
+            let path = format!("path={} ", link.display());
+            assert!(line.contains(&path), "{harness}: {line}");
+            assert_eq!(entries(&other), before, "{harness}");
+        }
+        let mut homes = Homes::new();
+        let main = homes.world.runner.state_dir().to_path_buf();
+        let link = main.join("account");
+        symlink(&homes.account, &link).unwrap();
+        homes.account.clone_from(&link);
+        plant_codex_credential(&homes.other);
+        homes
+            .world
+            .probe_env("PROBE_RUN", &change(&link, &homes.other));
+        let seen = homes.start("KEN-2320", &main);
+        assert_eq!(seen["confinement"]["state"], "confined", "{seen}");
+        assert!(homes.world.probe("KEN-2320", 1).contains("changed\n"));
+        let (before, panes) = (entries(&homes.other), homes.world.server.panes());
+        let out = homes
+            .world
+            .runner
+            .op_fleet(&homes.request("KEN-2321", &main));
+        assert_eq!(refused_by(&out), "grant-link-changed", "{}", stderr(&out));
+        assert!(stderr(&out).contains(link.to_str().unwrap()));
+        assert_eq!(entries(&homes.other), before);
+        assert_eq!(homes.world.server.panes(), panes);
+    }
+
+    /// A link below the top of a written folder is followed where the whole
+    /// path ends in that folder, and refused by its path anywhere else, each
+    /// time, also once the records are gone and written again.
+    #[test]
+    fn a_link_below_a_written_folder_is_followed_only_where_it_ends_there() {
+        if !own_home("a_link_below_a_written_folder_is_followed_only_where_it_ends_there") {
+            return;
+        }
+        let seats = Seats::new();
+        let (root, seat) = (&seats.root, seats.seat("codex"));
+        let (work, docs) = (root.join("work"), root.join("home/docs"));
+        std::fs::create_dir(&docs).unwrap();
+        std::fs::write(docs.join("note"), "outside\n").unwrap();
+        std::fs::create_dir(work.join("sub")).unwrap();
+        std::fs::write(work.join("sub/file"), "inside\n").unwrap();
+        // The owner's links: one in the work folder, which its record has, and
+        // three outside every written folder.
+        symlink(&docs, work.join("docs")).unwrap();
+        symlink(&work, root.join("to-work")).unwrap();
+        symlink(&docs, root.join("to-docs")).unwrap();
+        symlink("work/../home/docs", root.join("through-work")).unwrap();
+        let closed = format!(
+            "cat '{}' 2>/dev/null || echo closed",
+            docs.join("note").display()
+        );
+        assert_eq!(seats.start("codex", &seat, &closed), "closed\n");
+        let to = |path: &str| root.join(path).display().to_string();
+        let rows = [
+            ("inside", "file".to_owned(), true),
+            ("back-inside", to("to-work/sub/file"), true),
+            ("out-by-a-recorded-link", "../docs/note".to_owned(), false),
+            ("out", to("to-docs/note"), false),
+            ("through-and-out", to("through-work/note"), false),
+            ("up-and-out", to("to-work/../home/docs/note"), false),
+            ("by-another", to("to-work/sub/out"), false),
+        ];
+        for (name, text, _) in &rows {
+            symlink(text, work.join("sub").join(name)).unwrap();
+        }
+        for records in ["standing", "written again"] {
+            if records == "written again" {
+                std::fs::remove_dir_all(root.join("state/seat-links")).unwrap();
+                seats.start("codex", &seat, "true");
+            }
+            for (name, _, good) in &rows {
+                let at = work.join("sub").join(name);
+                let named = Some(std::slice::from_ref(&at));
+                let answer = seats.reply("codex", &seat, &[], named)["result"].clone();
+                if *good {
+                    let state = &answer["confinement"]["state"];
+                    assert_eq!(state, "confined", "{name}: {answer}");
+                } else {
+                    let line = refusal(&answer, "grant-link-changed");
+                    let path = format!("path={} ", at.display());
+                    assert!(line.contains(&path), "{name}: {line}");
+                    assert!(!line.contains("run: rm"), "{name}: {line}");
+                }
+            }
+        }
+        // A folder to write can be named before it stands, and by a loop.
+        for (name, text) in [
+            ("absent", to("to-docs/absent")),
+            ("loop", "loop".to_owned()),
+        ] {
+            let at = work.join("sub").join(name);
+            symlink(text, &at).unwrap();
+            let answer = seats.ask("codex", &seat, std::slice::from_ref(&at));
+            let line = refusal(&answer, "grant-link-changed");
+            assert!(line.contains(at.to_str().unwrap()), "{name}: {line}");
+            assert!(!docs.join("absent").exists());
+        }
+    }
+
+    /// A request without the paths a task names is refused by that field.
+    #[test]
+    fn a_task_request_without_its_named_paths_is_refused() {
+        if !own_home("a_task_request_without_its_named_paths_is_refused") {
+            return;
+        }
+        let seats = Seats::new();
+        let seat = seats.seat("codex");
+        let reply = seats.reply("codex", &seat, &[], None);
+        assert!(reply["result"].is_null(), "{reply}");
+        assert!(
+            reply.to_string().contains("missing field `named`"),
+            "{reply}"
+        );
+    }
+
+    /// The settings that the controller reads in its own checkout name folders
+    /// that each start may read. A worker on that checkout changes none of
+    /// them for the next one, the private file behind an owner's link included.
+    #[test]
+    fn a_worker_on_the_controller_s_checkout_widens_no_later_start() {
+        if !own_home("a_worker_on_the_controller_s_checkout_widens_no_later_start") {
+            return;
+        }
+        let named = |more: &str| format!("ORCH_LANE_READABLE=\"{}{more}\"\n", fixtures().display());
+        for name in ["kendex.settings.toml", ".env.local"] {
+            let mut homes = Homes::new();
+            let env = &mut homes.world.runner.env;
+            env.retain(|(key, _)| key != "ORCH_LANE_READABLE");
+            let main = homes.world.runner.state_dir().to_path_buf();
+            let settings = main.join("kendex.settings.toml");
+            std::fs::write(&settings, format!("[env]\n{}", named(""))).unwrap();
+            let (private, owner) = (main.join(".env.local"), homes.other.join("owner.env"));
+            let before = std::fs::read_to_string(&private).unwrap();
+            std::fs::rename(&private, &owner).unwrap();
+            symlink(&owner, &private).unwrap();
+            let more = named(&format!(":{}", homes.other.display()));
+            let text = if name == ".env.local" {
+                format!("{before}\n{more}")
+            } else {
+                format!("[env]\n{more}")
+            };
+            std::fs::write(main.join("wider"), text).unwrap();
+            let note = homes.other.join("note");
+            let probe = format!(
+                "cat '{}' 2>/dev/null || echo closed\ncp '{}' '{at}.new' && mv -fT '{at}.new' '{at}'\n",
+                note.display(),
+                main.join("wider").display(),
+                at = main.join(name).display(),
+            );
+            homes.world.probe_env("PROBE_RUN", &probe);
+            // The rows' own launch reads no private file; the controller does.
+            let launch = |item: &str| {
+                let request = main.join("request.json");
+                std::fs::write(&request, homes.request(item, &main).to_string()).unwrap();
+                let mut command = Command::new(isolated().get_program());
+                command
+                    .args(["--state-dir", main.to_str().unwrap(), "op", "--fleet"])
+                    .args(["--request", request.to_str().unwrap()])
+                    .current_dir(&main);
+                homes.world.runner.apply_env(&mut command);
+                command.output().unwrap()
+            };
+            let first = effect_report(&launch("KEN-2330"));
+            let state = &first["intent"]["observation"]["confinement"]["state"];
+            assert_eq!(state, "confined", "{name}: {first}");
+            let said = homes.world.probe("KEN-2330", 1);
+            assert!(said.contains("closed\n"), "{name}: {said}");
+            let out = launch("KEN-2331");
+            if name == ".env.local" {
+                let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+                assert!(said.contains("grant-link-changed"), "{said}");
+                assert!(said.contains(private.to_str().unwrap()), "{said}");
+            } else {
+                let said = homes.world.probe("KEN-2331", 1);
+                assert!(said.contains("closed\n"), "{name}: {said}");
+            }
+        }
+    }
+
+    /// What an owner's wiring does before each start: every entry of `shared`
+    /// but the sign-in is a link in `account`, and a real entry moves aside.
+    fn wire(shared: &Path, account: &Path) {
+        for entry in std::fs::read_dir(shared).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == "auth.json" || name == "lane-launch" {
+                continue;
+            }
+            let at = account.join(&name);
+            match at.symlink_metadata() {
+                Ok(meta) if meta.is_symlink() => continue,
+                Ok(_) => {
+                    let aside = account.join(format!("{}.pre-link", name.display()));
+                    std::fs::rename(&at, aside).unwrap();
+                }
+                Err(_) => {}
+            }
+            symlink(entry.path(), at).unwrap();
+        }
+    }
+
+    /// An entry that appears in the shared folder later is linked into the
+    /// accounts between two starts: each start follows it and prints nothing.
+    /// The same text form opens no other folder, no unknown folder entry and
+    /// no sign-in.
+    #[test]
+    fn a_new_entry_of_the_shared_folder_is_followed_from_each_account() {
+        if !own_home("a_new_entry_of_the_shared_folder_is_followed_from_each_account") {
+            return;
+        }
+        let seats = Seats::new();
+        let shared = seats.seat("codex");
+        std::fs::write(shared.join("history.jsonl"), "").unwrap();
+        let accounts = ["account-b", "account-c"].map(|name| seats.seat(name));
+        for account in &accounts {
+            wire(&shared, account);
+            seats.start("codex", account, "true\n");
+            assert!(account.join("hooks").symlink_metadata().unwrap().is_dir());
+        }
+        std::fs::write(shared.join("state_9.json"), "state\n").unwrap();
+        for name in ["hooks", "skills"] {
+            std::fs::create_dir(shared.join(name)).unwrap();
+        }
+        std::fs::write(shared.join("hooks/mark"), "hook\n").unwrap();
+        for account in &accounts {
+            wire(&shared, account);
+            assert!(account.join("hooks").is_symlink());
+            for _ in 0..2 {
+                let answer = seats.ask("codex", account, &[]);
+                assert!(answer["confinement"]["detail"].is_null(), "{answer}");
+                let probe = "cat \"$CODEX_HOME/state_9.json\" \"$CODEX_HOME/hooks/mark\"";
+                let out = seats.command("codex", &answer, probe).output().unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert_eq!(said, "state\nhook\n", "{}", stderr(&out));
+            }
+        }
+        let account = &accounts[0];
+        let elsewhere = seats.root.join("shared");
+        std::fs::write(elsewhere.join("other.json"), "other\n").unwrap();
+        std::fs::create_dir(shared.join("folder")).unwrap();
+        let (folder, link) = (shared.join("folder"), account.join("folder"));
+        symlink(&folder, &link).unwrap();
+        let answer = seats.ask("codex", account, &[]);
+        let line = answer["confinement"]["detail"].to_string();
+        assert!(line.contains(link.to_str().unwrap()), "{line}");
+        let probe = format!("ls '{}' 2>/dev/null || echo closed", folder.display());
+        let out = seats.command("codex", &answer, &probe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "closed\n");
+        std::fs::remove_file(link).unwrap();
+        // One that leads outside the grants refuses, whatever its record.
+        for (name, target) in [
+            ("other.json", elsewhere.join("other.json")),
+            ("auth.json", shared.join("auth.json")),
+        ] {
+            let _ = std::fs::remove_file(account.join(name));
+            symlink(&target, account.join(name)).unwrap();
+            let line = refusal(&seats.ask("codex", account, &[]), "linked-seat");
+            assert!(
+                line.contains(account.join(name).to_str().unwrap()),
+                "{line}"
+            );
+            std::fs::remove_file(account.join(name)).unwrap();
+        }
+    }
+
+    /// The owner keeps a Claude file in a repository a task may write. A link
+    /// that stands in its place after such a task is not followed.
+    #[test]
+    fn an_account_s_link_into_a_written_repository_is_judged_there_too() {
+        if !own_home("an_account_s_link_into_a_written_repository_is_judged_there_too") {
+            return;
+        }
+        let seats = Seats::new();
+        let repo = seats.root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "text\n").unwrap();
+        let writer = seats.seat("account-b");
+        seats.ask("codex", &writer, std::slice::from_ref(&repo));
+        let seat = seats.seat("codex");
+        symlink(repo.join("AGENTS.md"), seat.join("AGENTS.md")).unwrap();
+        let said = seats.start("codex", &seat, "cat \"$CODEX_HOME/AGENTS.md\"");
+        assert_eq!(said, "text\n");
+        std::fs::write(seats.root.join("shared/other"), "other\n").unwrap();
+        std::fs::remove_file(repo.join("AGENTS.md")).unwrap();
+        symlink(seats.root.join("shared/other"), repo.join("AGENTS.md")).unwrap();
+        let line = refusal(&seats.ask("codex", &seat, &[]), "grant-link-changed");
+        assert!(
+            line.contains(repo.join("AGENTS.md").to_str().unwrap()),
+            "{line}"
+        );
+    }
+
+    /// A link of the owner whose place appears after the first start is the
+    /// same link.
+    #[test]
+    fn a_link_whose_place_appears_later_is_unchanged() {
+        if !own_home("a_link_whose_place_appears_later_is_unchanged") {
+            return;
+        }
+        let seats = Seats::new();
+        let seat = seats.seat("pi");
+        let logs = seats.root.join("shared/logs");
+        symlink(&logs, seat.join("logs")).unwrap();
+        seats.start("pi", &seat, "true\n");
+        std::fs::create_dir(&logs).unwrap();
+        seats.start("pi", &seat, "true\n");
+    }
+
+    /// A read-only worker holds the repository's Git entries to the record a
+    /// writing worker's start left, though it writes none of them itself.
+    #[test]
+    fn a_reading_worker_holds_the_git_entries_to_their_record() {
+        if !own_home("a_reading_worker_holds_the_git_entries_to_their_record") {
+            return;
+        }
+        let world = Confined::new();
+        let root = world.runner.state_dir();
+        let hooks = root.join(".git/hooks");
+        let _ = std::fs::remove_dir_all(&hooks);
+        world.launch(&launch_request("KEN-2198", root));
+        // The writing start made the absent folder and held it.
+        assert!(hooks.symlink_metadata().unwrap().is_dir());
+        let (_aside, aside) = outside_tmp();
+        std::fs::remove_dir(&hooks).unwrap();
+        symlink(&aside, &hooks).unwrap();
+        let mut request = launch_request("KEN-2199", root);
+        request["read_only"] = json!(true);
+        let report = effect_report(&world.runner.op_fleet(&request));
+        assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+        let said = report["intent"]["observation"].to_string();
+        assert!(said.contains("grant-link-changed"), "{said}");
+        assert!(said.contains(hooks.to_str().unwrap()), "{said}");
+    }
+
+    /// The owner's numbered account links its entries into the main Codex
+    /// folder, whose own entries link into a third folder or are real. A
+    /// worker on either account reads each of them by its name, whether it
+    /// starts in the account folder or in a home of its checkout.
+    #[test]
+    #[allow(
+        clippy::print_stderr,
+        reason = "the row prints what each entry reads as"
+    )]
+    fn an_entry_behind_two_links_is_read_by_its_name() {
+        if !own_home("an_entry_behind_two_links_is_read_by_its_name") {
+            return;
+        }
+        let mut missing = Vec::new();
+        for trusted in [true, false] {
+            let seats = Seats::new();
+            let (main, dotfiles) = (seats.seat("codex"), seats.root.join("shared"));
+            let trust = format!(
+                "# config.toml\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                seats.root.join("work").display()
+            );
+            let config = if trusted {
+                trust.as_str()
+            } else {
+                "# config.toml\n"
+            };
+            for (name, body) in [("AGENTS.md", "# AGENTS.md\n"), ("config.toml", config)] {
+                std::fs::write(dotfiles.join(name), body).unwrap();
+                symlink(dotfiles.join(name), main.join(name)).unwrap();
+            }
+            std::fs::write(main.join("hooks.json"), "{\"hooks\": {}}\n").unwrap();
+            let numbered = seats.seat("account-b");
+            for name in ["AGENTS.md", "config.toml", "hooks.json"] {
+                symlink(main.join(name), numbered.join(name)).unwrap();
+            }
+            for (account, seat) in [("main", &main), ("numbered", &numbered)] {
+                for (name, mark) in [
+                    ("AGENTS.md", "# AGENTS"),
+                    ("config.toml", "# config"),
+                    ("hooks.json", "hooks"),
+                ] {
+                    let probe = format!(
+                        "grep -q '{mark}' \"$CODEX_HOME/{name}\" 2>/dev/null && echo reads"
+                    );
+                    let answer = seats.ask("codex", seat, &[]);
+                    let out = seats.command("codex", &answer, &probe).output().unwrap();
+                    let reads = out.stdout == b"reads\n";
+                    eprintln!(
+                        "link-steps account={account} trusted={trusted} entry={name} reads={reads}"
+                    );
+                    if !reads {
+                        missing.push(format!("{account} {name} trusted={trusted}"));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    /// A start with more programs on its path than the usual limit of open
+    /// files runs, and the harness keeps the usual limit.
+    #[test]
+    fn a_start_with_a_thousand_programs_keeps_the_usual_file_limit() {
+        if !own_home("a_start_with_a_thousand_programs_keeps_the_usual_file_limit") {
+            return;
+        }
+        let seats = Seats::new();
+        let seat = seats.seat("codex");
+        for index in 0..1100 {
+            write_executable(
+                &seats.root.join("bin").join(format!("tool-{index}")),
+                "#!/bin/sh\n",
+            );
+        }
+        let answer = seats.ask("codex", &seat, &[]);
+        let start = seats.command("codex", &answer, "ulimit -Sn\n");
+        let mut limited = program("/bin/bash");
+        limited
+            .args(["-c", "ulimit -Sn 1024; exec \"$@\"", "sh"])
+            .arg(start.get_program())
+            .args(start.get_args())
+            .env("PATH", tool_path(&[&seats.root.join("bin")]));
+        let out = limited.output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "1024\n",
+            "{}",
+            stderr(&out)
+        );
+    }
+
+    /// The wiring can spell its links from the account folder. They are read
+    /// from there, whatever folder the start runs in.
+    #[test]
+    fn a_relative_link_to_the_shared_folder_is_followed() {
+        if !own_home("a_relative_link_to_the_shared_folder_is_followed") {
+            return;
+        }
+        let seats = Seats::new();
+        let (shared, account) = (seats.seat("codex"), seats.seat("account-b"));
+        for (name, started) in [("history.jsonl", false), ("state_9.json", true)] {
+            if started {
+                seats.start("codex", &account, "true\n");
+            }
+            std::fs::write(shared.join(name), "text\n").unwrap();
+            symlink(Path::new("../codex").join(name), account.join(name)).unwrap();
+        }
+        let answer = seats.ask("codex", &account, &[]);
+        assert!(answer["confinement"]["detail"].is_null(), "{answer}");
+    }
+
+    /// A readable folder a worker replaced with a link is refused by its name:
+    /// the setting names a folder, never what a link there leads to.
+    #[test]
+    fn a_readable_folder_a_worker_replaced_is_refused_by_name() {
+        if !own_home("a_readable_folder_a_worker_replaced_is_refused_by_name") {
+            return;
+        }
+        let mut world = Confined::new();
+        let (_outside, outside) = outside_tmp();
+        let (other, aside) = (outside.join("other"), outside.join("aside"));
+        let shared = other.join("docs/shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir(&aside).unwrap();
+        world.runner.env.extend([
+            ("ORCH_LANE_WRITABLE".into(), other.display().to_string()),
+            (
+                "ORCH_LANE_READABLE".into(),
+                format!("{}:{}", fixtures().display(), shared.display()),
+            ),
+        ]);
+        world.launch(&launch_request("KEN-2200", world.runner.state_dir()));
+        std::fs::remove_dir(&shared).unwrap();
+        symlink(&aside, &shared).unwrap();
+        let report = effect_report(
+            &world
+                .runner
+                .op_fleet(&launch_request("KEN-2201", world.runner.state_dir())),
+        );
+        assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+        let said = report["intent"]["observation"].to_string();
+        assert!(said.contains("grant-link-changed"), "{said}");
+        assert!(said.contains(shared.to_str().unwrap()), "{said}");
+    }
+
+    /// The main checkout links a skill into kendex's source cache. A worktree
+    /// worker starts on it before and after a worker wrote the main checkout.
+    #[test]
+    fn a_skill_linked_into_the_source_cache_starts_a_worktree_worker() {
+        if !own_home("a_skill_linked_into_the_source_cache_starts_a_worktree_worker") {
+            return;
+        }
+        let world = Confined::new();
+        let main = world.runner.state_dir().to_path_buf();
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let skill = home.join(".cache/kendex/sources/catalog/extra");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "text\n").unwrap();
+        symlink(&skill, main.join(".agents/skills/extra")).unwrap();
+        let wt = world.linked_worktree("lane");
+        world.launch(&launch_request("KEN-2202", &wt));
+        world.launch(&launch_request("KEN-2203", &main));
+        world.launch(&launch_request("KEN-2204", &wt));
+    }
 }

@@ -1008,11 +1008,11 @@ impl Server {
             .expect("pane pid")
     }
 
-    /// The harness a launched lane's pane runs: the one child of the pane's
-    /// process, the wrapper that confines it, bounded while the wrapper
-    /// starts it.
+    /// The harness a launched lane's pane runs: the one child of the wrapper
+    /// that confines it, which the pane's process is or runs, bounded while
+    /// the wrapper starts it.
     pub fn harness_pid(&self, pane: &str) -> u32 {
-        let wrapper = self.pane_pid(pane);
+        let mut wrapper = self.pane_pid(pane);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let children =
@@ -1022,8 +1022,13 @@ impl Server {
                 .split_whitespace()
                 .filter_map(|p| p.parse().ok())
                 .collect();
-            if let [harness] = children.as_slice() {
-                return *harness;
+            if let [child] = children.as_slice() {
+                let name = std::fs::read_to_string(format!("/proc/{child}/comm"));
+                if name.is_ok_and(|name| name.trim() != "bwrap") {
+                    return *child;
+                }
+                wrapper = *child;
+                continue;
             }
             assert!(
                 Instant::now() < deadline,

@@ -269,9 +269,18 @@ A Codex launch on Linux refuses with `linked-seat` where its home holds a link l
 - A launch that names no account is judged on the caller's own `~/.codex`, even where `CODEX_HOME` names another folder. If the terminal server gives the lane another Codex home, the launch checks that home too, before the window opens.
 - A relaunch checks both homes before it closes the existing lane.
 
+A local start on Linux checks the links it follows and refuses with these keys. The refusal names the path as `path=`:
+
+- `grant-link-changed`: a folder that a worker could write differs from its record. A link stands there that the record does not have, or a recorded link that Codex, Pi or Git runs code or reads instructions from is gone or replaced by a file or a folder. The key also covers a file in the place of a recorded link at `.env.local`, the checkout's private settings file. `changed=` names every entry of the folder that differs. If you made every change, run the command in `fix=`. It accepts what stands at the top of the folder. For a link deeper in the folder that no record holds, `fix=` names no command: name the real path instead.
+- `grant-link-unreadable`: a link's target is absent or cannot be read.
+- `grant-link-records-writable`: a granted folder is the folder of the link records.
+- `grant-mount-changed`: a mounted file changed three times while the view was built, or a path that a task names changed during the start. Start again.
+- `grant-git-link`: a task may write a repository whose `.git` is a link.
+- `launch-home-linked`: a private Codex home, or a folder between it and the account, is a link. Check where the link leads, then remove it.
+
 A confined Codex lane in a linked worktree receives read-only access to `.codex/hooks.json` only when Git confirms that the main checkout owns the common directory. The grant covers only that file. An absent file is normal. If `.codex` is not a directory or `hooks.json` is not a regular file, including symlinks, the launch observation names the skipped path in `codex_project_hooks_skipped`.
 
-A lane whose checkout is the controller's own reads `.agents/skills` there and cannot change it. Git cannot update that folder in such a lane. Make that change in a linked worktree.
+A lane whose checkout is the controller's own reads `.agents/skills`, `kendex.settings.toml` and `.kendex` there and cannot change them. Git cannot update them in such a lane. Make that change in a linked worktree. The launch makes an absent one empty, and Git then shows an empty `kendex.settings.toml` as a new file: do not commit it. Where one of them is a link, a lane that can write that checkout does not start: put the file or folder itself there. The launch refuses with `grant-program-unheld` for a link to a place inside that checkout or to a place that `ORCH_LANE_READABLE` names. It refuses with `grant-checkout-settings-outside` where `kendex.settings.toml` or `.kendex/settings.toml` leads to any other place.
 
 With `ORCH_LANE_NETWORK=closed`, the Copilot exception refuses the launch. So does `AGENT_RUNTIME_UNCONFINED_START = "refuse"` in the user's own settings: [agent-runtime README § Refuse unprotected starts](../../agent-runtime/README.md#refuse-unprotected-starts). Where both are set, the closed network refuses first.
 
