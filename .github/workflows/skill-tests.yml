@@ -2126,8 +2126,8 @@ jobs:
         if: steps.runtime-selection.outputs.packages != ''
         env: *pane-hc-env
         run: *pane-hc
-      - name: Require Bubblewrap for the Herdr confinement fixture
-        if: contains(fromJSON(steps.runtime-selection.outputs.targets || '[]'), 'agent-runtime/integration') || contains(fromJSON(steps.runtime-selection.outputs.targets || '[]'), 'agent-runtime/*')
+      - name: Require a nested Bubblewrap namespace for the runtime tests
+        if: contains(fromJSON(steps.runtime-selection.outputs.targets || '[]'), 'agent-runtime/integration') || contains(fromJSON(steps.runtime-selection.outputs.targets || '[]'), 'agent-runtime/*') || contains(fromJSON(steps.runtime-selection.outputs.targets || '[]'), 'orch/integration') || contains(fromJSON(steps.runtime-selection.outputs.targets || '[]'), 'orch/*')
         run: |
           if ! command -v bwrap >/dev/null; then
             APT_IMAGE_FIRST=1 tools/apt-install bubblewrap
