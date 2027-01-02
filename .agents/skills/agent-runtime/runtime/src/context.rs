@@ -2160,14 +2160,15 @@ mod tests {
         registry_stand_ins(&bin, &agent, "echo 1000000");
         std::fs::remove_file(bin.join("node")).unwrap();
         assert_eq!(window(model, bound), None, "no node");
-        // A registry that would answer only after the bound is stopped there.
+        // A registry that would answer only long after the bound is stopped
+        // there.
         // The path the read is handed holds the stand-ins alone, so the pause
         // names its program by its own path.
         let sleep = ["/bin/sleep", "/usr/bin/sleep"]
             .into_iter()
             .find(|p| Path::new(p).is_file())
             .expect("a sleep program");
-        registry_stand_ins(&bin, &agent, &format!("{sleep} 2 && echo 1000000"));
+        registry_stand_ins(&bin, &agent, &format!("{sleep} 60 && echo 1000000"));
         assert_eq!(
             window(model, Duration::from_millis(300)),
             None,

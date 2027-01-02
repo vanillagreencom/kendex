@@ -18,8 +18,11 @@
 # format naming `pane_pid`, never the mode read that precedes a paste)
 # answers only once /proc/<pane pid>/comm reads that word, so the launch's
 # first pane-field read after it typed its line sees the harness the line
-# exec'd, never the shell still running it. A pane the
-# test opened itself is not in the file and is never gated.
+# exec'd, never the shell still running it. $TMUX_HOLD_READY_TEXT holds the
+# same read until the pane has drawn that text, for a row that reads what the
+# harness does after its exec; the pane is noted in the file as drawn, since
+# the text may scroll away under a later read. A pane the test opened itself
+# is not in the file and is never gated.
 verb=""
 target=""
 prev=""
@@ -48,13 +51,20 @@ if [ -n "${TMUX_HOLD_OPENED:-}" ] && [ -n "$verb" ]; then
       exit "$status"
       ;;
     display-message)
-      if [ -n "${TMUX_HOLD_READY_COMM:-}" ] && [ -n "$target" ] && [ "$fields" -eq 1 ] \
+      if [ -n "$target" ] && [ "$fields" -eq 1 ] \
         && grep -qxF -- "$target" "$TMUX_HOLD_OPENED" 2>/dev/null; then
-        pid="$("${TMUX_REAL:-tmux}" ${before[@]+"${before[@]}"} display-message -p -t "$target" '#{pane_pid}' 2>/dev/null)"
         # A pane whose process is gone is left to the real tmux to answer.
-        while [ -n "$pid" ] && [ -d "/proc/$pid" ] \
+        pid="$("${TMUX_REAL:-tmux}" ${before[@]+"${before[@]}"} display-message -p -t "$target" '#{pane_pid}' 2>/dev/null)"
+        while [ -n "${TMUX_HOLD_READY_COMM:-}" ] && [ -n "$pid" ] && [ -d "/proc/$pid" ] \
           && [ "$(cat "/proc/$pid/comm" 2>/dev/null)" != "$TMUX_HOLD_READY_COMM" ]; do
           sleep 0.01
+        done
+        while [ -n "${TMUX_HOLD_READY_TEXT:-}" ] && [ -n "$pid" ] && [ -d "/proc/$pid" ] \
+          && ! grep -qxF -- "drawn $target" "$TMUX_HOLD_OPENED"; do
+          case "$("${TMUX_REAL:-tmux}" ${before[@]+"${before[@]}"} capture-pane -p -t "$target" 2>/dev/null)" in
+            *"$TMUX_HOLD_READY_TEXT"*) printf 'drawn %s\n' "$target" >> "$TMUX_HOLD_OPENED" ;;
+            *) sleep 0.02 ;;
+          esac
         done
       fi
       ;;

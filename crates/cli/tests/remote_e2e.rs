@@ -42,17 +42,22 @@ fn launch(home: &Path, cwd: &Path, args: &[&str]) -> Command {
 /// never returns would otherwise hang the suite instead of failing it.
 const RUN_LIMIT: Duration = Duration::from_secs(120);
 
-/// The run to its end, or a failure at [`RUN_LIMIT`]. Its output goes to
-/// files rather than pipes, so a child that fills a pipe cannot stall
-/// while nothing reads it.
+/// The run to its end, or a failure at [`RUN_LIMIT`].
+fn run(command: Command) -> Output {
+    run_seeing(command, |_| {})
+}
+
+/// [`run`], with `seen` handed the run's stderr so far while it goes on. Its
+/// output goes to files rather than pipes, so a child that fills a pipe
+/// cannot stall while nothing reads it.
 #[allow(clippy::expect_used)]
-fn run(mut command: Command) -> Output {
+fn run_seeing(mut command: Command, mut seen: impl FnMut(&str)) -> Output {
     let mut stdout = tempfile::tempfile().expect("stdout file");
-    let mut stderr = tempfile::tempfile().expect("stderr file");
+    let mut stderr = tempfile::NamedTempFile::new().expect("stderr file");
     let mut child = command
         .stdin(Stdio::null())
         .stdout(stdout.try_clone().expect("stdout handle"))
-        .stderr(stderr.try_clone().expect("stderr handle"))
+        .stderr(stderr.reopen().expect("stderr handle"))
         .spawn()
         .expect("kendex binary runs");
     let deadline = Instant::now() + RUN_LIMIT;
@@ -65,6 +70,8 @@ fn run(mut command: Command) -> Output {
             let _ = child.wait();
             panic!("kendex {:?} ran past {RUN_LIMIT:?}", command.get_args());
         }
+        let said = fs::read(stderr.path()).expect("stderr reads");
+        seen(&String::from_utf8_lossy(&said));
         std::thread::sleep(Duration::from_millis(20));
     };
     let drain = |file: &mut fs::File| {
@@ -76,7 +83,7 @@ fn run(mut command: Command) -> Output {
     Output {
         status,
         stdout: drain(&mut stdout),
-        stderr: drain(&mut stderr),
+        stderr: drain(stderr.as_file_mut()),
     }
 }
 
@@ -247,7 +254,8 @@ fn refresh_uses_the_catalog_tag_without_changing_the_declared_revision() {
 
 /// A check can start the download that a foreground refresh meets. The
 /// refresh waits for that same kendex work, then installs from its result.
-/// Holding the lock past the old short wait is the control for the change.
+/// Holding the lock past the old short wait, counted from the run's own word
+/// that it waits, is the control for the change.
 #[test]
 #[allow(clippy::unwrap_used)]
 fn refresh_waits_for_the_download_another_process_is_finishing() {
@@ -262,21 +270,22 @@ fn refresh_waits_for_the_download_another_process_is_finishing() {
     let env = kendex_core::env::Env::host_rooted(&home)
         .with_var("KENDEX_GIT_BASE", &format!("file://{}/git", home.display()));
     let key = kendex_core::remote::cache_key(&env, "vanillagreencom/kendex");
-    let guard =
-        kendex_core::remote::store::lock_repo(&env, &key, "vanillagreencom/kendex").unwrap();
-    let child_home = home.clone();
-    let child_project = project.clone();
-    let refreshing = std::thread::spawn(move || {
-        kendex(
-            &child_home,
-            &child_project,
-            &["refresh", "--scope", "project", "--yes", "--leave"],
-        )
+    let mut guard =
+        Some(kendex_core::remote::store::lock_repo(&env, &key, "vanillagreencom/kendex").unwrap());
+    let refresh = launch(
+        &home,
+        &project,
+        &["refresh", "--scope", "project", "--yes", "--leave"],
+    );
+    let mut waits_since = None;
+    let output = run_seeing(refresh, |said| {
+        if waits_since.is_none() && said.contains("another kendex process") {
+            waits_since = Some(Instant::now());
+        }
+        if waits_since.is_some_and(|since: Instant| since.elapsed() >= Duration::from_secs(1)) {
+            guard.take();
+        }
     });
-
-    std::thread::sleep(Duration::from_secs(1));
-    drop(guard);
-    let output = refreshing.join().unwrap();
     let printed = said(&output);
 
     assert!(output.status.success(), "{printed}");

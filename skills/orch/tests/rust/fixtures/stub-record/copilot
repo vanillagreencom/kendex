@@ -11,6 +11,11 @@
 # (`--headless`): it answers at once with no list, so a launch's read
 # never waits out its bound.
 [ "$1" = --headless ] && exit 1
+# The help a launch reads before it opens the session is no launch: a record
+# of it would stand in for the session's own until the session wrote it.
+case "$1 ${2:-}" in
+  '--no-auto-update --help' | '--no-auto-update help') exit 0 ;;
+esac
 opened() {
   local name out="" sep=""
   for name in SECOND_OPINION_CURRENT_MODEL ORCH_COMPACTION_OVERRIDES; do

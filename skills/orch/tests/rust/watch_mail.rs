@@ -826,9 +826,12 @@ fn a_refused_read_stops_the_turn_with_its_cause_and_reads_no_box_as_empty() {
         ),
     ];
     for (name, cli, check) in rows {
-        let batch = Mailbox::new(cli)
-            .bounded(secs(1))
-            .drain_many(&request, &lanes);
+        // Only the program that never answers waits a bound out.
+        let mailbox = match name {
+            "silent" => Mailbox::new(cli).bounded(secs(1)),
+            _ => Mailbox::new(cli),
+        };
+        let batch = mailbox.drain_many(&request, &lanes);
         assert!(batch.read.is_empty(), "{name}: read as {:?}", batch.read);
         match batch.refused {
             Some(refusal) => assert!(check(&refusal), "{name}: {refusal:?}"),
@@ -841,9 +844,7 @@ fn a_refused_read_stops_the_turn_with_its_cause_and_reads_no_box_as_empty() {
         "lm-partial",
         "#!/bin/bash\necho item=KEN-1\necho 'count=1 first=a'\necho '{\"id\":\"a\",\"kind\":\"notice\"}'\necho 'receipts cursor=0 count=0 first='\necho 'lane-mail: cursor-invalid=/x/to-lane.cursor' >&2\nexit 2\n",
     );
-    let batch = Mailbox::new(partial)
-        .bounded(secs(1))
-        .drain_many(&request, &[drain(ITEM), drain("KEN-2")]);
+    let batch = Mailbox::new(partial).drain_many(&request, &[drain(ITEM), drain("KEN-2")]);
     assert_eq!(batch.read.len(), 1, "{batch:?}");
     assert_eq!(batch.read[0].envelopes[0].id(), "a");
     assert!(
