@@ -27747,3 +27747,62 @@ fn a_codex_task_keeps_its_npm_package_read_only() {
 fn a_copilot_task_requires_its_npm_package_to_stay_read_only() {
     npm_task_keeps_package_read_only("copilot", "@github/copilot", "npm-loader.js", true);
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_worker_keeps_its_path_npm_package_read_only() {
+    use agent_runtime::launch::shell_quote;
+
+    let mut world = Confined::new();
+    let home = world.dir.path().join("home");
+    world.plant_private_inputs(&home);
+    let lib = home.join(".local/lib");
+    let package = lib.join("node_modules/@openai/codex");
+    let sibling = package.with_file_name("fixture-sibling");
+    let launcher = package.join("bin/codex.js");
+    let bin = home.join(".local/bin");
+    for dir in [&bin, &sibling, launcher.parent().unwrap()] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(package.join("package.json"), r#"{"name":"@openai/codex"}"#).unwrap();
+    let stub = fixtures().join("stub-codex-first-turn/codex");
+    write_executable(
+        &launcher,
+        format!(
+            r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = --version ]; then echo 'codex-cli 0.140.0'; exit 0; fi
+test "$AGENT_RUNTIME_CONFINED" = 1
+test -r "$FIXTURE_NPM_PACKAGE/package.json"
+touch "$FIXTURE_NPM_PACKAGE/probe" 2>/dev/null || :
+touch "$FIXTURE_NPM_SIBLING/probe"
+exec {} "$@"
+"#,
+            shell_quote(stub.to_str().unwrap()),
+        ),
+    );
+    let codex = bin.join("codex");
+    std::os::unix::fs::symlink(launcher, &codex).unwrap();
+    let path = tool_path(&[world.runner.tools.as_deref().unwrap(), &bin]);
+    world.probe_env("PATH", &path);
+    world.probe_env("FIXTURE_NPM_PACKAGE", package.to_str().unwrap());
+    world.probe_env("FIXTURE_NPM_SIBLING", sibling.to_str().unwrap());
+    world.runner.env.extend([
+        ("PATH".into(), path),
+        ("ORCH_LANE_WRITABLE".into(), lib.display().to_string()),
+    ]);
+    let checkout = world.linked_worktree("ken-6800-npm");
+    let report = world.launch(&preapproved_codex_request(
+        "KEN-6800",
+        &checkout,
+        &home.join(".codex"),
+    ));
+    let observation = &report["intent"]["observation"];
+    assert_eq!(observation["program"], json!(codex), "{report}");
+    assert_eq!(observation["confinement"]["state"], "confined", "{report}");
+    assert!(sibling.join("probe").is_file(), "sibling probe missing");
+    assert!(
+        !package.join("probe").exists(),
+        "npm package must stay read-only"
+    );
+}
