@@ -27602,15 +27602,31 @@ fn a_worker_refuses_a_wrapper_lookup_in_its_named_account() {
 #[test]
 #[cfg(target_os = "linux")]
 fn an_npm_pi_task_reads_its_package_without_write_access() {
+    npm_task_keeps_package_read_only(
+        "pi",
+        "@earendil-works/pi-coding-agent",
+        "dist/bundle/cli.js",
+        false,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn npm_task_keeps_package_read_only(harness: &str, name: &str, launcher: &str, writable: bool) {
     use agent_runtime::confine::{Grants, Word, launch_grants_path, linux_words};
 
     let (_dir, root) = outside_tmp();
     let home = root.join("home");
     let bin = home.join(".local/bin");
-    let package = home.join(".local/lib/node_modules/@earendil-works/pi-coding-agent");
-    let entry = package.join("dist/bundle/cli.js");
+    let lib = home.join(".local/lib");
+    let package = lib.join("node_modules").join(name);
+    let entry = package.join(launcher);
     let manifest = package.join("package.json");
-    let account = home.join(".pi/agent");
+    let account = home.join(match harness {
+        "pi" => ".pi/agent",
+        "codex" => ".codex",
+        "copilot" => ".copilot",
+        _ => unreachable!("{harness}"),
+    });
     let cwd = root.join("work");
     let records = root.join("records");
     let private = records.join("task");
@@ -27628,20 +27644,21 @@ fn an_npm_pi_task_reads_its_package_without_write_access() {
     ] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    std::fs::write(&manifest, r#"{"name":"@earendil-works/pi-coding-agent"}"#).unwrap();
+    std::fs::write(&manifest, json!({"name":name}).to_string()).unwrap();
     write_executable(
         &entry,
         "#!/bin/sh\ncase \"$1\" in --version) echo 1.12.0;; *) exit 1;; esac\n",
     );
-    let pi = bin.join("pi");
-    std::os::unix::fs::symlink(&entry, &pi).unwrap();
+    let program = bin.join(harness);
+    std::os::unix::fs::symlink(&entry, &program).unwrap();
     let request = root.join("request.json");
     std::fs::write(
         &request,
         json!({
-            "harness":"pi", "account":account, "model":"openrouter/fixture",
+            "harness":harness, "account":account, "model":(harness == "pi").then_some("openrouter/fixture"),
             "cwd":cwd, "private":private, "own":own, "records":records,
-            "scratch":scratch, "skills":skills, "session_id":"fixture", "writable":[cwd], "added":[],
+            "scratch":scratch, "skills":skills, "session_id":"fixture", "writable":[cwd],
+            "added":writable.then_some(&lib).into_iter().collect::<Vec<_>>(),
             "readable":[], "terminal":null, "desktop":false, "browser":false,
         })
         .to_string(),
@@ -27658,9 +27675,24 @@ fn an_npm_pi_task_reads_its_package_without_write_access() {
         .unwrap();
     let answer = reply(&out);
     let result = &answer["result"];
+    if harness == "copilot" {
+        assert_eq!(result["refused"]["key"], "grant-project-input", "{answer}");
+        assert!(
+            result["refused"]["detail"]
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .any(|field| field == "grant-cause=copilot-capability-unread"),
+            "{answer}"
+        );
+        return;
+    }
     assert_eq!(result["confinement"]["state"], "confined", "{answer}");
-    assert_eq!(result["program"], json!(pi), "{answer}");
+    assert_eq!(result["program"], json!(program), "{answer}");
     let grants: Grants = serde_json::from_value(result["grants"].clone()).unwrap();
+    if writable {
+        assert!(grants.read_only.contains(&package), "{answer}");
+    }
     // The probe does not open a pane. Keep its copy of the launch inputs
     // in the fixture instead of publishing them in the test runner's home.
     std::fs::write(&grants.file, serde_json::to_vec(&grants).unwrap()).unwrap();
@@ -27681,12 +27713,37 @@ fn an_npm_pi_task_reads_its_package_without_write_access() {
         .args([
             "/bin/sh",
             "-c",
-            "test -r \"$1/package.json\" && ! touch \"$1/probe\"",
+            "test -r \"$1/package.json\" && ! touch \"$1/probe\" && { [ -z \"$2\" ] || touch \"$2\"; }",
             "_",
         ])
         .arg(&package)
+        .arg(if writable { lib.join("probe") } else { PathBuf::new() })
         .output()
         .unwrap();
     assert!(attempted.status.success(), "{}", stderr(&attempted));
     assert!(!package.join("probe").exists());
+    assert_eq!(lib.join("probe").is_file(), writable);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_pi_task_keeps_its_npm_package_read_only() {
+    npm_task_keeps_package_read_only(
+        "pi",
+        "@earendil-works/pi-coding-agent",
+        "dist/bundle/cli.js",
+        true,
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_codex_task_keeps_its_npm_package_read_only() {
+    npm_task_keeps_package_read_only("codex", "@openai/codex", "bin/codex.js", true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_copilot_task_requires_its_npm_package_to_stay_read_only() {
+    npm_task_keeps_package_read_only("copilot", "@github/copilot", "npm-loader.js", true);
 }
