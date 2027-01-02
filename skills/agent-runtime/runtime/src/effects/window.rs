@@ -398,18 +398,10 @@ impl Operation<'_> {
     /// reconcile that delivers it later; a repeat of the intent writes the
     /// same file again.
     pub fn hold_brief(&self, text: &str) -> std::result::Result<std::path::PathBuf, crate::Error> {
-        let path = self
-            .run
-            .state_dir
-            .join("intents")
-            .join(format!("{}.brief", self.intent_id));
-        let write = |path: &Path| {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            std::fs::write(path, format!("{text}\n"))
-        };
-        write(&path).map_err(|e| crate::Error::io("write-brief", &path, e))?;
+        let dir = self.run.state_dir.join("intents");
+        crate::record::real_folder(&dir)?;
+        let path = dir.join(format!("{}.brief", self.intent_id));
+        crate::record::replace_bytes(&path, format!("{text}\n").as_bytes())?;
         Ok(path)
     }
 
@@ -2514,5 +2506,62 @@ mod tests {
             answer,
             TurnConfirm::Unconfirmed { observation } if observation["cause"] == "answer-unrecorded"
         ));
+    }
+
+    /// A worker that writes the main checkout can leave a link at the brief or
+    /// in place of its folder: the start changes and makes nothing behind it.
+    #[test]
+    fn a_link_at_the_brief_or_its_folder_changes_and_makes_nothing_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let settings = crate::effects::testing::settings(&root);
+        let env = crate::journal::Env::system().unwrap();
+        let path = root.join(crate::record::FLEET_FILE_NAME);
+        let run = crate::effects::testing::run(
+            &path,
+            &settings,
+            &env,
+            &root,
+            root.join("lane-mail"),
+            &crate::clock::SystemClock,
+        );
+        let intent = json!({
+            "id": "launch-session:KEN-T:1-1", "op": "launch-session", "target": "KEN-T",
+            "revision": 0, "created_at": "2026-01-29T15:20:00Z", "outcome": "unconfirmed"
+        });
+        let mut fleet: Value = serde_json::from_str(crate::effects::testing::FLEET).unwrap();
+        fleet["intents"] = json!([intent]);
+        std::fs::write(&path, fleet.to_string()).unwrap();
+        let operation = Operation::open(
+            &run,
+            &serde_json::from_value(intent).unwrap(),
+            crate::effects::Bootstrap::Launch {
+                launch: None,
+                harness: Some(Harness::Claude),
+                auxiliary: None,
+            },
+        )
+        .unwrap();
+        let (person, behind) = (root.join("person"), root.join("behind"));
+        std::fs::write(&person, "person\n").unwrap();
+        std::fs::create_dir(&behind).unwrap();
+
+        let intents = root.join("intents");
+        std::fs::create_dir(&intents).unwrap();
+        let brief = intents.join("launch-session:KEN-T:1-1.brief");
+        std::os::unix::fs::symlink(&person, &brief).unwrap();
+        assert_eq!(operation.hold_brief("brief").unwrap(), brief);
+        assert!(brief.symlink_metadata().unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&brief).unwrap(), "brief\n");
+        assert_eq!(std::fs::read_to_string(&person).unwrap(), "person\n");
+
+        std::fs::remove_dir_all(&intents).unwrap();
+        std::os::unix::fs::symlink(&behind, &intents).unwrap();
+        let refused = operation.hold_brief("brief").unwrap_err();
+        assert!(
+            refused.to_string().contains(intents.to_str().unwrap()),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read_dir(&behind).unwrap().count(), 0);
     }
 }

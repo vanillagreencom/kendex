@@ -39,11 +39,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, UNIX_EPOCH};
 
+use crate::confine::LinkRecords;
 use crate::harness::Harness;
 use crate::host::{self, Hold, Place};
 use crate::record;
@@ -145,6 +146,7 @@ impl Refused {
 struct Step {
     harness: Harness,
     dir: String,
+    links: LinkRecords,
     now: u64,
     client_id: Option<String>,
     token_url: String,
@@ -494,6 +496,7 @@ fn pi_host_probe(
 )]
 pub fn renew(
     accounts: &AccountSettings,
+    account_state: &Path,
     harness: Harness,
     dir: &str,
     now: u64,
@@ -501,6 +504,7 @@ pub fn renew(
     let step = Step {
         harness,
         dir: dir.to_owned(),
+        links: LinkRecords::of(account_state),
         now,
         client_id: accounts.claude_client_id.clone(),
         token_url: accounts.claude_token_url.clone(),
@@ -640,7 +644,9 @@ fn renew_here(
                     Ok(()) => grant(step, now),
                     Err(refused) => Err(refused),
                 },
-                Harness::Codex | Harness::Copilot | Harness::Pi => codex(&step.dir, step.now),
+                Harness::Codex | Harness::Copilot | Harness::Pi => {
+                    codex(&step.dir, &step.links, step.now)
+                }
             },
         })
     });
@@ -944,18 +950,59 @@ fn write_whole(path: &Path, value: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// The home of one Codex renewal, removed when the value drops.
+struct CodexHome(PathBuf);
+
+impl CodexHome {
+    fn new(links: &LinkRecords, auth: &Path, now: u64) -> std::io::Result<CodexHome> {
+        let records = links.dir.as_deref().expect("a renewal has link records");
+        std::fs::create_dir_all(records)?;
+        let home = records.join(format!("codex-renewal-{now}-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&home)?;
+        let home = CodexHome(home);
+        symlink(auth, home.0.join("auth.json"))?;
+        Ok(home)
+    }
+}
+
+impl Drop for CodexHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// The Codex renewal is the CLI's own: a second refresher of one
 /// `auth.json` races every Codex session on the account, and the loser
-/// holds a revoked login. `codex app-server` in the config dir is asked
-/// `account/read` with `refreshToken` and writes `auth.json` as any Codex
-/// run does; its answer does not say whether the refresh worked, so the
-/// file read back is the verdict.
+/// holds a revoked login. `codex app-server` is asked `account/read` with
+/// `refreshToken` and writes `auth.json` as any Codex run does; its answer
+/// does not say whether the refresh worked, so the file read back is the
+/// verdict.
+///
+/// A worker writes the account folder, and Codex runs programs and replaces
+/// files by what its home holds. So the home of this run is a fresh folder
+/// beside the link records, where no worker writes, with one link to the
+/// sign-in. Codex follows that link, takes its lock beside the file and
+/// renames the new sign-in over it (rust-v0.180.0,
+/// `login/src/auth/storage.rs`, `storage_commit.rs`).
 #[allow(
     clippy::disallowed_methods,
-    reason = "the one run of the Codex CLI's own renewal, `codex app-server` in the account's config dir through the one runner under its tag, the requests on its stdin held open for the answer; the CLI writes auth.json and this reads it back"
+    reason = "the one run of the Codex CLI's own renewal, `codex app-server` in a home of its own through the one runner under its tag, the requests on its stdin held open for the answer; the CLI writes auth.json and this reads it back"
 )]
-fn codex(dir: &str, now: u64) -> Result<Live, Refused> {
+fn codex(dir: &str, links: &LinkRecords, now: u64) -> Result<Live, Refused> {
     let path = usage::credential_path(Harness::Codex, dir);
+    let unstarted = |cause: String| {
+        Refused::own(
+            "error",
+            format!("codex was not started to renew it: {cause}"),
+        )
+    };
+    let auth = links.resolve(Path::new(&path));
+    let auth = auth.map_err(|e| unstarted(e.to_string()))?.place;
+    let lock = auth.with_extension("json.lock");
+    if lock.is_symlink() {
+        let lock = lock.display();
+        return Err(unstarted(format!("{lock} is a link; remove it")));
+    }
     let refresh = read_json(&path)
         .pointer("/tokens/refresh_token")
         .and_then(Value::as_str)
@@ -977,7 +1024,8 @@ fn codex(dir: &str, now: u64) -> Result<Live, Refused> {
             ),
         ));
     }
-    let home = [("CODEX_HOME", OsStr::new(dir))];
+    let home = CodexHome::new(links, &auth, now)
+        .map_err(|e| unstarted(format!("its folder could not be made: {e}")))?;
     let out = host::run_tagged_fed_own_group(
         TAG,
         Harness::Codex.binary(),
@@ -985,8 +1033,8 @@ fn codex(dir: &str, now: u64) -> Result<Live, Refused> {
         "renew",
         &["app-server"],
         Place {
-            cwd: Some(Path::new(dir)),
-            env: &home,
+            cwd: Some(&home.0),
+            env: &[("CODEX_HOME", home.0.as_os_str())],
         },
         CODEX_RENEW_REQUESTS.as_bytes(),
         Some(Hold {
@@ -995,6 +1043,7 @@ fn codex(dir: &str, now: u64) -> Result<Live, Refused> {
         }),
         CODEX_BOUND,
     );
+    drop(home);
     let (said, answer) = match &out {
         Ok(out) => (
             last_failure(&String::from_utf8_lossy(&out.stderr)),
@@ -1456,6 +1505,7 @@ mod fenced_tests {
         Step {
             harness: Harness::Claude,
             dir: dir.to_str().unwrap().to_owned(),
+            links: LinkRecords::default(),
             now: NOW,
             client_id: None,
             token_url: String::new(),
@@ -2090,6 +2140,7 @@ BEFORE=$(cat "$ROOT/before") DURING=$(cat "$ROOT/during") exec node --no-warning
         let step = Step {
             harness: Harness::Claude,
             dir: root.to_str().unwrap().to_owned(),
+            links: LinkRecords::default(),
             now: 1_800_000_000,
             // Refuse before curl if the locked read tries to renew.
             client_id: None,
@@ -2435,7 +2486,7 @@ BEFORE=$(cat "$ROOT/before") DURING=$(cat "$ROOT/during") exec node --no-warning
                 Vec::new()
             };
             let calls = std::sync::atomic::AtomicUsize::new(0);
-            let renew = |_: &AccountSettings, harness, dir: &str, now| {
+            let renew = |_: &AccountSettings, _: &Path, harness, dir: &str, now| {
                 let call = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 assert_eq!(
                     (harness, dir, now),
@@ -2504,11 +2555,12 @@ BEFORE=$(cat "$ROOT/before") DURING=$(cat "$ROOT/during") exec node --no-warning
             })
         };
         // The step's own run under the credentials lock, its process left out.
-        let renew = |accounts: &AccountSettings, harness, dir: &str, now| {
+        let renew = |accounts: &AccountSettings, state: &Path, harness, dir: &str, now| {
             both_due.wait();
             let step = Step {
                 harness,
                 dir: dir.to_owned(),
+                links: LinkRecords::of(state),
                 now,
                 client_id: accounts.claude_client_id.clone(),
                 token_url: accounts.claude_token_url.clone(),
@@ -2677,7 +2729,7 @@ BEFORE=$(cat "$ROOT/before") DURING=$(cat "$ROOT/during") exec node --no-warning
         );
 
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let renew = |_: &AccountSettings, _, dir: &str, _| {
+        let renew = |_: &AccountSettings, _: &Path, _, dir: &str, _| {
             calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             assert_eq!(dir, host.home);
             renewed()

@@ -5668,6 +5668,19 @@ fn codex_log(world: &World) -> Vec<String> {
         .collect()
 }
 
+/// The fake CLI ran once, in a home beside the link records that is gone.
+fn assert_codex_ran_in_its_own_home(world: &World, last: &str) {
+    let log = codex_log(world);
+    let [line] = log.as_slice() else {
+        panic!("one run of the CLI: {log:?}");
+    };
+    let home = line.split(' ').next().unwrap();
+    assert_eq!(*line, format!("{home} {home} {last}"));
+    let records = world.path().join("seat-links");
+    assert_eq!(Path::new(home).parent(), Some(records.as_path()));
+    assert!(!Path::new(home).exists(), "{home}");
+}
+
 /// The record of `alias` in the listing `accounts roster` prints.
 fn listed_row(world: &World, alias: &str) -> Value {
     let roster = world.roster();
@@ -6161,7 +6174,6 @@ fn a_codex_renewal_is_the_cli_s_own_run_and_its_auth_json_read_back_is_the_verdi
         if exits {
             plant_fixture(&world, "codex.exits", "");
         }
-        let dir = world.dir("acodex");
         let row = listed_row(&world, "acodex");
         assert_eq!(row["status"], json!(expected), "{says:?} {answer:?}: {row}");
         assert_eq!(row["refreshable"], json!(renewed), "{row}");
@@ -6175,7 +6187,7 @@ fn a_codex_renewal_is_the_cli_s_own_run_and_its_auth_json_read_back_is_the_verdi
         } else {
             assert_eq!(row["headroom_pct"], Value::Null, "{row}");
         }
-        assert_eq!(codex_log(&world), vec![format!("{dir} {dir} {last}")]);
+        assert_codex_ran_in_its_own_home(&world, last);
     }
 
     let mut world = World::new(&[]);
@@ -6214,6 +6226,94 @@ fn a_codex_renewal_is_the_cli_s_own_run_and_its_auth_json_read_back_is_the_verdi
     let row = roster["rows"][0]["record"].clone();
     assert_eq!(row["status"], json!("expired"), "{roster}");
     assert_eq!(codex_log(&world), Vec::<String>::new());
+}
+
+/// A worker writes its Codex account folder, and the renewal runs Codex
+/// outside the wall. Codex finds the sign-in alone in its home, so what a
+/// worker left in the account folder runs nothing and leads to no file.
+#[test]
+fn a_codex_renewal_follows_nothing_a_worker_left_in_the_account_folder() {
+    use agent_runtime::confine::LinkRecords;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    enum Left {
+        Entries,
+        OwnerLink,
+        ChangedLink,
+        LinkedLock,
+    }
+    let renewed_auth = json!({"tokens": {
+        "access_token": jwt(now() + 36_000), "refresh_token": "rotated-refresh",
+        "account_id": "acct-acodex", "login_owner_id": "fixture-login"}})
+    .to_string();
+    for (left, refused) in [
+        (Left::Entries, None),
+        (Left::OwnerLink, None),
+        (Left::ChangedLink, Some("auth.json")),
+        (Left::LinkedLock, Some("auth.json.lock")),
+    ] {
+        let mut world = World::new(&[]);
+        world.write_fleet(Vec::new(), None);
+        let mut row = measured("acodex", 30, 0);
+        row["harness"] = json!("codex");
+        row["login_owner_id"] = json!("fixture-login");
+        world.plant_listing(&[row]);
+        write_codex_login(&world, &jwt(now() - 60), Some("refresh-codex"));
+        plant_fixture(&world, "codex.renewed.json", &renewed_auth);
+        // What Codex does with its home, before the renewal itself.
+        let codex = world.path().join("bin/codex");
+        let script = format!(
+            "#!/usr/bin/env bash\nls -A \"$CODEX_HOME\" > '{}'\n\
+             printf id > \"$CODEX_HOME/installation_id\"\nexec '{}' \"$@\"\n",
+            world.path().join("home-entries").display(),
+            account_fixtures().join("codex-renew/codex").display(),
+        );
+        std::fs::write(&codex, script).unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let account = PathBuf::from(world.dir("acodex"));
+        let auth = account.join("auth.json");
+        let person = world.path().join("person");
+        std::fs::write(&person, "person\n").unwrap();
+        let moved = world.path().join("owner-auth.json");
+        let absent = world.path().join("absent");
+        let record = || {
+            let place = account.canonicalize().unwrap();
+            LinkRecords::of(world.path()).record(&place).unwrap();
+        };
+        match left {
+            Left::Entries => {
+                std::fs::write(account.join(".env"), "PATH=/planted\n").unwrap();
+                symlink(&person, account.join("installation_id")).unwrap();
+            }
+            Left::OwnerLink => {
+                std::fs::rename(&auth, &moved).unwrap();
+                symlink(&moved, &auth).unwrap();
+                record();
+            }
+            Left::ChangedLink => {
+                record();
+                std::fs::rename(&auth, &moved).unwrap();
+                symlink(&moved, &auth).unwrap();
+            }
+            Left::LinkedLock => symlink(&absent, account.join("auth.json.lock")).unwrap(),
+        }
+        let row = listed_row(&world, "acodex");
+        if let Some(name) = refused {
+            assert_eq!(row["status"], json!("error"), "{row}");
+            let path = account.join(name).display().to_string();
+            assert!(row["detail"].as_str().unwrap().contains(&path), "{row}");
+            assert_eq!(codex_log(&world), Vec::<String>::new(), "{name}");
+        } else {
+            assert_eq!(row["status"], json!("ok"), "{row}");
+            let entries = std::fs::read_to_string(world.path().join("home-entries")).unwrap();
+            assert_eq!(entries, "auth.json\n");
+            assert_codex_ran_in_its_own_home(&world, "initialize,initialized,account/read");
+            assert_eq!(std::fs::read_to_string(&auth).unwrap(), renewed_auth);
+        }
+        assert_eq!(auth.is_symlink(), moved.exists());
+        assert_eq!(std::fs::read_to_string(&person).unwrap(), "person\n");
+        assert!(!absent.exists());
+    }
 }
 
 #[test]
@@ -6891,11 +6991,7 @@ fn a_codex_cli_ending_at_the_end_of_its_input_still_renews_while_stdin_is_held_f
     let row = listed_row(&world, "acodex");
     assert_eq!(row["status"], json!("ok"), "{row}");
     assert_eq!(row["refreshable"], json!(true), "{row}");
-    let dir = world.dir("acodex");
-    assert_eq!(
-        codex_log(&world),
-        vec![format!("{dir} {dir} initialize,initialized,account/read")]
-    );
+    assert_codex_ran_in_its_own_home(&world, "initialize,initialized,account/read");
 }
 
 /// A verb's name, its argv and the refusal's fields it must print.

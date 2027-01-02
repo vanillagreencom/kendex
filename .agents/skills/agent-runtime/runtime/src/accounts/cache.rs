@@ -9,6 +9,7 @@
 //! refresh lock turns N callers times M accounts into one request per
 //! account per window.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -328,6 +329,7 @@ impl<'a> LocalPlan<'a> {
     /// can time out and allow overlapping requests, so an older response
     /// must not replace a newer observation.
     pub(super) fn observe(&self, observed_at: u64, ended: Option<&str>) -> Result<(), String> {
+        make_folder(&self.path)?;
         let mut guard = crate::record::lock(&self.path).map_err(|e| e.to_string())?;
         guard
             .with_wait(&crate::record::Wait::DEFAULT.start(), || {
@@ -757,16 +759,26 @@ pub(super) fn write_refusal_keeping(
     reason = "the usage record under the claim store's directory, the listing's own file, written whole and renamed into place as every reader of it expects"
 )]
 fn replace(path: &Path, record: &Record) -> Result<(), String> {
-    let dir = path.parent().unwrap_or(path);
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    let text = serde_json::to_string(record).map_err(|e| e.to_string())?;
-    std::fs::write(&temp, text).map_err(|e| format!("{}: {e}", temp.display()))?;
-    if let Err(e) = std::fs::rename(&temp, path) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("{}: {e}", path.display()));
+    make_folder(path)?;
+    let text = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+    crate::record::replace_bytes(path, &text).map_err(|e| e.to_string())
+}
+
+/// Make the folder of the record `path`. Every worker writes the usage
+/// folder, so no link below it is followed. The usage folder itself can be
+/// the owner's link.
+fn make_folder(path: &Path) -> Result<(), String> {
+    let slots = ["declared", "grants", "plans", "token"].map(Some);
+    let (mut usage, mut below) = (path.parent().unwrap_or(path), Vec::new());
+    while slots.contains(&usage.file_name().and_then(OsStr::to_str)) {
+        below.push(usage);
+        usage = usage.parent().unwrap_or(usage);
     }
-    Ok(())
+    std::fs::create_dir_all(usage).map_err(|e| format!("{}: {e}", usage.display()))?;
+    let mut below = below.into_iter().rev();
+    below
+        .try_for_each(crate::record::real_folder)
+        .map_err(|e| e.to_string())
 }
 
 /// The host-wide refresh lock, `.usage-refresh.lock` under the usage
@@ -991,5 +1003,62 @@ mod tests {
             FigureRead::Reset(_)
         ));
         assert!(read(&path, "claude", "/h/.b").is_none());
+    }
+
+    /// A worker writes the usage folder, so it can leave a link under the name
+    /// of a temporary file or in place of a folder below. The owner's own link
+    /// at the usage folder stays good.
+    #[test]
+    fn a_link_below_the_usage_folder_changes_and_makes_nothing_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (usage, real, person) = (root.join("usage"), root.join("real"), root.join("person"));
+        let behind = root.join("behind");
+        for folder in [&real, &behind] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        std::os::unix::fs::symlink(&real, &usage).unwrap();
+        std::fs::write(&person, "person\n").unwrap();
+        let (stored, declared) = (
+            Key::stored("claude", "/h/.a"),
+            Key::declared("claude", "/h/.a", [1; 32]),
+        );
+        let paths = [
+            stored.path(&usage),
+            declared.path(&usage),
+            stored.grant_path(&usage),
+            stored.path(&usage.join("token")),
+        ];
+        let pid = std::process::id();
+        for path in &paths {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            for temp in [format!("{name}.{pid}.tmp"), format!(".{name}.{pid}.0.tmp")] {
+                std::os::unix::fs::symlink(&person, path.with_file_name(temp)).unwrap();
+            }
+            write_grants(path, stored, json!({"fixture": 1}), 1000).unwrap();
+            assert!(path.symlink_metadata().unwrap().is_file(), "{path:?}");
+            assert_eq!(std::fs::read_to_string(&person).unwrap(), "person\n");
+        }
+        for (slot, write) in [
+            ("declared", &paths[1]),
+            ("grants", &paths[2]),
+            ("token", &paths[3]),
+        ] {
+            let folder = usage.join(slot);
+            std::fs::remove_dir_all(&folder).unwrap();
+            std::os::unix::fs::symlink(&behind, &folder).unwrap();
+            let cause = write_grants(write, stored, json!({}), 1000).unwrap_err();
+            assert!(cause.contains(folder.to_str().unwrap()), "{cause}");
+        }
+        std::os::unix::fs::symlink(&behind, usage.join("plans")).unwrap();
+        let cause = LocalPlan::new(&usage, "/h/.a")
+            .observe(1, None)
+            .unwrap_err();
+        assert!(
+            cause.contains(usage.join("plans").to_str().unwrap()),
+            "{cause}"
+        );
+        assert_eq!(std::fs::read_dir(&behind).unwrap().count(), 0);
     }
 }

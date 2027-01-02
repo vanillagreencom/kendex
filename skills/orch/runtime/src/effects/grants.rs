@@ -1267,7 +1267,8 @@ const EMPTY_HOOKS: &str = "{\n  \"hooks\": {}\n}\n";
 /// The empty form of an absent code entry of a `harness` seat: Codex's and
 /// the pi-hooks carrier's hook registrations holding no hook, their hook
 /// script folders holding no script, Codex's command rules folder holding no
-/// rule and its instructions holding no text, which Codex reads as none.
+/// rule and its instructions and `.env` holding no text, which Codex reads
+/// as none.
 /// `None` for an entry left absent: Pi stops at start over an empty `hooks/`,
 /// and a Pi root on the host takes no new folder.
 fn absent_form(harness: Harness, entry: &str) -> Option<AbsentForm> {
@@ -1275,7 +1276,7 @@ fn absent_form(harness: Harness, entry: &str) -> Option<AbsentForm> {
         (Harness::Codex, "hooks.json") | (Harness::Pi, "kendex/hooks.json") => {
             Some(AbsentForm::File(EMPTY_HOOKS))
         }
-        (Harness::Codex, "AGENTS.md") => Some(AbsentForm::File("")),
+        (Harness::Codex, "AGENTS.md" | ".env") => Some(AbsentForm::File("")),
         (Harness::Codex, "hooks" | "rules") | (Harness::Pi, "kendex/hooks") => {
             Some(AbsentForm::Folder)
         }

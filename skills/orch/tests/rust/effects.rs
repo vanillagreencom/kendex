@@ -28033,10 +28033,11 @@ mod seat_folder {
             .collect()
     }
 
-    const CODEX_FILES: [(&str, &str); 3] = [
+    const CODEX_FILES: [(&str, &str); 4] = [
         ("config.toml", ""),
         ("hooks.json", "{\n  \"hooks\": {}\n}\n"),
         ("AGENTS.md", ""),
+        (".env", ""),
     ];
 
     #[test]
@@ -28047,7 +28048,14 @@ mod seat_folder {
         let seats = Seats::new();
         let seat = seats.seat("codex");
         for start in ["first", "second"] {
-            let entries = ["config.toml", "hooks.json", "AGENTS.md", "hooks", "rules"];
+            let entries = [
+                "config.toml",
+                "hooks.json",
+                "AGENTS.md",
+                ".env",
+                "hooks",
+                "rules",
+            ];
             let mut probe = tries(&seat, &entries);
             probe.push_str(&tries(&seat, &["skills"]));
             let said = seats.start("codex", &seat, &probe);

@@ -18,6 +18,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -206,7 +207,8 @@ pub fn mutex_lock(path: &Path, deadline: &Deadline) -> Result<MutexDir> {
 }
 
 /// Take the exclusive lock beside `path`, creating the lock file, and its
-/// folder where it is missing, as the store's writes make theirs. The
+/// folder where it is missing, as the store's writes make theirs. A worker
+/// writes some of these folders, so a link at the lock file is refused. The
 /// guard is released when the returned value is dropped.
 pub fn lock(path: &Path) -> Result<Guard> {
     let lock_file = lock_path(path);
@@ -217,6 +219,7 @@ pub fn lock(path: &Path) -> Result<Guard> {
         .truncate(false)
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_file)
         .map_err(|e| Error::io("open-lock", &lock_file, e))?;
     let rw = fd_lock::RwLock::new(file);
@@ -494,6 +497,34 @@ pub fn replace_atomically(path: &Path, value: &Value) -> Result<()> {
 }
 
 fn replace_serialized_atomically(path: &Path, value: &impl Serialize) -> Result<()> {
+    replace_with(path, |writer| {
+        serde_json::to_writer_pretty(&mut *writer, value)?;
+        writer.write_all(b"\n")
+    })
+}
+
+/// [`replace_atomically`] for a file that holds `bytes`.
+pub fn replace_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    replace_with(path, |writer| writer.write_all(bytes))
+}
+
+/// Make `dir` in its standing parent, or take the folder there. A worker
+/// writes the parent, so a link in its place is refused.
+pub(crate) fn real_folder(dir: &Path) -> Result<()> {
+    match fs::create_dir(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(Error::io("create-dir", dir, e)),
+        _ if fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) => Ok(()),
+        _ => Err(Error::refused(
+            "record-folder-linked",
+            &[("path", &dir.display().to_string())],
+        )),
+    }
+}
+
+fn replace_with(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<&File>) -> io::Result<()>,
+) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| Error::io("create-dir", parent, e))?;
     let base = path
@@ -501,7 +532,7 @@ fn replace_serialized_atomically(path: &Path, value: &impl Serialize) -> Result<
         .and_then(|n| n.to_str())
         .unwrap_or("record");
     let mut attempt = 0u32;
-    let (temp_path, mut file) = loop {
+    let (temp_path, file) = loop {
         let candidate = parent.join(format!(".{base}.{}.{attempt}.tmp", std::process::id()));
         match OpenOptions::new()
             .write(true)
@@ -513,32 +544,16 @@ fn replace_serialized_atomically(path: &Path, value: &impl Serialize) -> Result<
             Err(e) => return Err(Error::io("create-temp", &candidate, e)),
         }
     };
-    let written = (|| {
-        let mut writer = BufWriter::new(&mut file);
-        serde_json::to_writer_pretty(&mut writer, value).map_err(|source| {
-            if source.is_io() {
-                Error::io("write-temp", &temp_path, source.into())
-            } else {
-                Error::Json {
-                    path: path.to_path_buf(),
-                    source,
-                }
-            }
-        })?;
-        writer
-            .write_all(b"\n")
-            .and_then(|_| writer.flush())
-            .map_err(|e| Error::io("write-temp", &temp_path, e))
-    })()
-    .and_then(|_| {
-        file.sync_all()
-            .map_err(|e| Error::io("write-temp", &temp_path, e))
-    });
+    let mut writer = BufWriter::new(&file);
+    let written = write(&mut writer)
+        .and_then(|()| writer.flush())
+        .and_then(|()| file.sync_all());
+    drop(writer);
+    drop(file);
     if let Err(e) = written {
         let _ = fs::remove_file(&temp_path);
-        return Err(e);
+        return Err(Error::io("write-temp", &temp_path, e));
     }
-    drop(file);
     if let Err(e) = fs::rename(&temp_path, path) {
         let _ = fs::remove_file(&temp_path);
         return Err(Error::io("rename", path, e));
@@ -1617,5 +1632,25 @@ mod tests {
             mutex.is_dir(),
             "the planted mutex stands; the store removed nothing"
         );
+    }
+
+    /// A worker leaves a link at the lock file: the lock is refused with its
+    /// path, and nothing is made or changed behind the link.
+    #[test]
+    fn a_link_at_the_lock_file_is_refused_with_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("record.json");
+        let (absent, standing) = (dir.path().join("absent"), dir.path().join("standing"));
+        fs::write(&standing, "person\n").unwrap();
+        for target in [&absent, &standing] {
+            std::os::unix::fs::symlink(target, lock_path(&record)).unwrap();
+            let Err(Error::Io { path, .. }) = lock(&record) else {
+                panic!("the linked lock file was opened");
+            };
+            assert_eq!(path, lock_path(&record));
+            fs::remove_file(lock_path(&record)).unwrap();
+        }
+        assert!(!absent.exists());
+        assert_eq!(fs::read_to_string(&standing).unwrap(), "person\n");
     }
 }
