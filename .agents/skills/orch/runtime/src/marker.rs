@@ -587,7 +587,7 @@ fn context_kept(
     reason = "the launch record's atomic write, beside the record it replaces"
 )]
 pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
-    let failed = |e: std::io::Error| {
+    agent_runtime::record::replace_bytes(path, bytes).map_err(|e| {
         refused(
             "marker-write-failed",
             &[
@@ -595,16 +595,6 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
                 ("cause", &e.to_string()),
             ],
         )
-    };
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("record");
-    let staged = path.with_file_name(format!(".{name}.{}", std::process::id()));
-    std::fs::write(&staged, bytes).map_err(failed)?;
-    std::fs::rename(&staged, path).map_err(|e| {
-        let _ = std::fs::remove_file(&staged);
-        failed(e)
     })
 }
 
@@ -984,5 +974,37 @@ mod tests {
         );
         assert_eq!(git_dirs_of("gitdir: ../relative"), None);
         assert_eq!(git_dirs_of("gitdir: /srv/clone/.git"), None);
+    }
+
+    /// A worker can write beside each note of a launch. A link that it leaves
+    /// under the name of a temporary file changes no file behind it.
+    #[test]
+    fn a_link_under_a_temporary_name_changes_no_file_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = checkout_in(dir.path());
+        let git_dir = root.join(".git");
+        let person = dir.path().join("person");
+        fs::write(&person, "person\n").unwrap();
+        let notes = [
+            marker_path(&git_dir, "KEN-7"),
+            refresh_path(&git_dir),
+            private_path(&git_dir),
+        ];
+        for note in &notes {
+            fs::create_dir_all(note.parent().unwrap()).unwrap();
+            let name = note.file_name().unwrap().to_str().unwrap();
+            let pid = std::process::id();
+            for temp in [format!(".{name}.{pid}"), format!(".{name}.{pid}.0.tmp")] {
+                symlink(&person, note.with_file_name(temp)).unwrap();
+            }
+        }
+        write(&root, "KEN-7", true, None).unwrap();
+        replace(&notes[2], b"private\n").unwrap();
+        assert_eq!(fs::read_to_string(&person).unwrap(), "person\n");
+        let line = format!("{}\n", fs::canonicalize(&root).unwrap().display());
+        for (note, text) in notes.iter().zip([line.as_str(), &line, "private\n"]) {
+            assert!(note.symlink_metadata().unwrap().is_file(), "{note:?}");
+            assert_eq!(fs::read_to_string(note).unwrap(), text, "{note:?}");
+        }
     }
 }

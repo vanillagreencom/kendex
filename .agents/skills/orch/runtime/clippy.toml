@@ -113,6 +113,7 @@ disallowed-methods = [
     { path = "agent_runtime::record::write", reason = "a record is written only by the state module's store" },
     { path = "agent_runtime::record::edit", reason = "a record is written only by the state module's store" },
     { path = "agent_runtime::record::replace_atomically", reason = "a record is written only by the state module's store" },
+    { path = "agent_runtime::record::replace_bytes", reason = "a plain file is replaced only by the launch record's writer" },
     { path = "agent_runtime::record::lock", reason = "a record's lock is taken only by the state module's store" },
     { path = "agent_runtime::record::mutex_lock", reason = "the `mkdir` mutex is taken only by the state module's store" },
     { path = "agent_runtime::record::Guard::with", reason = "a record's lock is held only by the state module's store" },

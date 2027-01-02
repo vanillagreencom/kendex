@@ -141,7 +141,12 @@ impl Harness {
             // install staging and stages `skills/.system` while it runs. A
             // skill planted there instructs the next session; a planted
             // plugin runs only where the read-only `config.toml` enables it.
-            Harness::Codex => HomeWrites::Whole(&["hooks.json", "hooks", "AGENTS.md", "rules"]),
+            // Codex sets the variables in `.env` as it starts, `PATH` among
+            // them (rust-v0.180.0), so one a worker wrote runs its programs in
+            // the operator's next session.
+            Harness::Codex => {
+                HomeWrites::Whole(&["hooks.json", "hooks", "AGENTS.md", "rules", ".env"])
+            }
             // Pi takes a lock folder beside its top-level files as it starts
             // (`trust.json.lock`), and stops where it cannot. The pi-hooks
             // carrier runs the global hooks `kendex/hooks.json` registers,

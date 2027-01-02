@@ -91,8 +91,8 @@ pub struct Ctx<'a> {
 }
 
 #[cfg(test)]
-pub(super) type TestRenewal<'a> =
-    dyn Fn(&AccountSettings, Harness, &str, u64) -> Result<renewal::Live, renewal::Refused> + 'a;
+pub(super) type TestRenewal<'a> = dyn Fn(&AccountSettings, &Path, Harness, &str, u64) -> Result<renewal::Live, renewal::Refused>
+    + 'a;
 
 impl<'a> Ctx<'a> {
     /// The state of one listing at `now`, or the cause the account records'
@@ -1142,7 +1142,7 @@ fn renewed_token(
     let renew = renewal::renew;
     #[cfg(test)]
     let renew = ctx.renew;
-    let answer = renew(ctx.accounts, harness, dir, now);
+    let answer = renew(ctx.accounts, &ctx.account_state, harness, dir, now);
     log_attempt(ctx, dir, by, renewal::Attempt::of(&answer), now);
     let refused = match answer {
         Ok(live) => return Ok(live.token),
@@ -2491,7 +2491,7 @@ mod tests {
         let now = 1_800_000_000;
         let timer = TestClock(clock::Clock::now(&clock::SystemClock), now.into());
         let set_wall = |offset| *timer.1.lock().unwrap() = now + offset;
-        let refuse = |_: &AccountSettings, harness, _: &str, requested_at| {
+        let refuse = |_: &AccountSettings, _: &Path, harness, _: &str, requested_at| {
             assert_eq!(harness, Harness::Claude);
             match requested_at - now {
                 20 => set_wall(40),
@@ -2554,7 +2554,7 @@ mod tests {
 
         set_wall(20);
         ctx.confined = true;
-        ctx.renew = &|_, _, _, _| panic!("confined tool tried an early renewal");
+        ctx.renew = &|_, _, _, _, _| panic!("confined tool tried an early renewal");
         assert_eq!(measure(&mut ctx, &account, None)["status"], "ok");
 
         ctx.confined = false;
@@ -2580,7 +2580,8 @@ mod tests {
         ctx.now = now + 580;
         cache::write_figure_as(&path, key, figure, ctx.now, None);
         set_wall(589);
-        ctx.renew = &|_, _, _, _| panic!("token backoff ended before the reply's window elapsed");
+        ctx.renew =
+            &|_, _, _, _, _| panic!("token backoff ended before the reply's window elapsed");
         assert_eq!(measure(&mut ctx, &account, None)["status"], "ok");
 
         set_wall(590);
