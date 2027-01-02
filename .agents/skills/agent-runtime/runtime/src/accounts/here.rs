@@ -29,9 +29,8 @@ use crate::settings::LaunchSettings;
 pub const ORCH_ENTRY: &str = ".agents/skills/orch/scripts/orch-runtime";
 /// The count's own bound, its start included.
 const COUNT_BOUND: Duration = Duration::from_secs(60);
-/// Pi's credential check's bound, its start included: a key stored in the
-/// root answers in under a second (pi 1.6.0), and an OAuth refresh or a
-/// `!command` key reaches past this machine.
+/// Pi's credential check's bound, its start included: the check reads the
+/// root alone and answers in under a second (pi 1.6.0) on an idle machine.
 const KEY_BOUND: Duration = Duration::from_secs(30);
 
 /// The lanes' charges orch counted for one fleet record, as `orch-runtime
@@ -238,12 +237,10 @@ pub fn pick(
 /// ambient credentials Pi finds, read in the environment the caller names
 /// as its launch window's. Pi also counts a provider's environment
 /// variables (the package's `models.md` § Authenticate), so a key the
-/// caller's own shell exports is no key that window holds. Like every Pi
-/// start on the root, the launch's own included, it refreshes an expired
-/// OAuth credential and writes it back to the root's `auth.json`, and a
-/// `!command` key runs its command. Exit 0 answers `ready`, 1 `not_ready`
-/// and 2 `invalid`, each with its JSON line; any other ending is no
-/// answer.
+/// caller's own shell exports is no key that window holds. The check takes
+/// `--no-refresh`, so it runs no `!command` key and renews no expired OAuth
+/// credential, and either reads ready. Exit 0 answers `ready`, 1 `not_ready`
+/// and 2 `invalid`, each with its JSON line; any other ending is no answer.
 #[allow(
     clippy::disallowed_methods,
     reason = "the one run of Pi's own credential check, `pi auth check` under the named root through the one runner under the accounts tag; it writes nothing of the pick's"
@@ -268,7 +265,7 @@ fn provider_key(dir: &str, model: &str, window: &Path) -> std::result::Result<Pr
         Harness::Pi.binary(),
         Path::new(Harness::Pi.binary()),
         "auth-check",
-        &["auth", "check", "--model", model, "--json"],
+        &["auth", "check", "--model", model, "--json", "--no-refresh"],
         Place {
             cwd: Some(Path::new(dir)),
             env: &env,
@@ -337,4 +334,33 @@ pub fn walk(
         req,
         now,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// The check takes `--no-refresh`, so it runs no `!command` key and
+    /// renews nothing; either reads ready.
+    #[test]
+    fn the_pi_key_check_asks_pi_to_resolve_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let pi = temp.path().join("pi");
+        let script = r#"#!/bin/sh
+case " $* " in *" --no-refresh "*) ;; *) exit 9 ;; esac
+[ "$1 $2 $PI_CODING_AGENT_DIR" = "auth check $PWD" ] || exit 8
+echo '{"status":"ready"}'
+"#;
+        std::fs::write(&pi, script).unwrap();
+        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let window = temp.path().join("window.json");
+        let path = format!("{}:/usr/bin:/bin", temp.path().display());
+        std::fs::write(&window, serde_json::json!({ "PATH": path }).to_string()).unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        assert_eq!(
+            provider_key(root.to_str().unwrap(), "openai/fixture", &window),
+            Ok(ProviderKey::Ready)
+        );
+    }
 }

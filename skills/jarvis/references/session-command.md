@@ -147,10 +147,13 @@ On a satellite take the key and question from `status --main --agent`. On the ma
   - The lane selector chooses the account. Add `--account DIR` to ask that selector about a named account.
   - A Pi model naming a provider no reader measures, such as an `openai/` model paid by its API key, takes `--account` naming the Pi root that holds the key.
     - The key counts only where the root holds it: a key exported in the caller's environment never reaches the task window.
-    - The launch starts where `pi auth check` reads the key ready, and the task record's `reading` is `unmeasured`; on a measured account it is `measured`.
-    - Launch from the managed Jarvis session when a Pi `!command` key depends on a variable that `environment()` keeps and the task window inherits from tmux, such as `SSH_AUTH_SOCK`. From elsewhere, that inherited value can differ from the caller's value used for the check. A task terminal on Herdr inherits the Herdr core's environment instead, so a `!command` key that needs such a variable takes it from the core.
-    - On Linux, Pi runs a `!command` key again inside the task, where the command fails if it needs a path or a socket that the task cannot reach. The key check before the start does not find this.
+    - The launch starts where `pi auth check --no-refresh` reads the key ready, and the task record's `reading` is `unmeasured`; on a measured account it is `measured`.
+    - The check runs no `!command` key and renews no expired sign-in, and either one reads ready. The command stays in the person's file and runs only inside the task.
+    - A `!command` key can therefore fail after the start. On Linux it fails if it needs a path or a socket that the task cannot reach.
+    - A `!command` key that needs a variable such as `SSH_AUTH_SOCK` takes it from the task window, which inherits it from tmux. On Herdr it takes it from the Herdr core.
     - Without the key it refuses `account-unmeasured`, and the printed record's `refusal` carries `cause` `provider-key` with Pi's `status` and `reason`.
+- Give a task that reads mail, web pages or other text from outside to Claude or Copilot, not to Pi.
+- A Pi session that you open by hand is not protected from what a task on Pi wrote in the account's folder.
 - Add `--short` for a task of a few minutes when every account of the harness is past the launch limit.
   - The selector then accepts an account with room left up to its wall (`agent-runtime accounts pick --max-pct 100`).
   - The projected wall still applies.
@@ -204,6 +207,12 @@ On a satellite take the key and question from `status --main --agent`. On the ma
   - Once the controller has ended, Stop or Start ends a session that holds only task windows.
   - A session of that name that holds any other window stays, and Start then answers `name-conflict`.
   - An unfinished task whose window is gone reads `failed` with reason `controller-ended` and follows the same scratch retention.
+
+The limits below cover only a protected Pi worker that orch starts on this computer. A Jarvis task on Pi uses the account's own files.
+
+- A worker gets no model that `models.json` adds for OpenAI Codex or GitHub Copilot. A launch that names one refuses `pi-host-model-unavailable`. Name a model that Pi has without that file.
+- A worker ignores an endpoint that `models.json` sets for OpenAI Codex or GitHub Copilot and goes to the provider directly. It still uses the headers and the model overrides in that file.
+- The step that reads and renews a worker's sign-in counts a linked `settings.json` as absent, so it does not use the `httpProxy` in that file.
 
 ### What a task can reach
 

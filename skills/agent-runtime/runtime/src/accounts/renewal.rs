@@ -76,6 +76,8 @@ pub const PI_AUTH: &str = "auth.json";
 pub const PI_PROJECTION: &str = "provider.json";
 pub const PI_ACCESS: &str = "access";
 pub const PI_WORKER_EXTENSION_FILE: &str = "pi-worker-sign-in.ts";
+const PI_MODEL_FIX: &str = "check models.json: name a model that it adds as provider/model; for OpenAI Codex or GitHub Copilot, a worker gets only the models that Pi has without it";
+const PI_PROGRAM_FIX: &str = "possible causes: Pi cannot resolve the model without models.json, so name it as provider/id; or the httpProxy in settings.json is not a valid address";
 const PI_OAUTH_PROVIDERS: [&str; 2] = ["openai-codex", "github-copilot"];
 /// A peer's renewal under the lock is one renewal under its own bound.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
@@ -170,7 +172,6 @@ struct PiProviderConfig {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum PiRefusal {
-    ProjectTrusted,
     ModelUnavailable,
     CredentialUnavailable,
     EndpointUnusable,
@@ -179,7 +180,6 @@ enum PiRefusal {
 impl PiRefusal {
     fn key(self) -> &'static str {
         match self {
-            Self::ProjectTrusted => "pi-host-project-trusted",
             Self::ModelUnavailable => "pi-host-model-unavailable",
             Self::CredentialUnavailable => "pi-host-credential-unavailable",
             Self::EndpointUnusable => "pi-host-endpoint-unusable",
@@ -205,6 +205,21 @@ enum PiHostReply {
     },
 }
 
+/// The text of `path` itself. The opened entry is the one judged, so a
+/// link, a pipe or a second name for the file is not read.
+fn pi_plain_file(path: &Path) -> std::io::Result<String> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+    }
+    let text = std::io::read_to_string(file)?;
+    Ok(text.trim_start_matches('\u{feff}').to_owned())
+}
+
 fn pi_auth(home: &Path) -> crate::Result<Map<String, Value>> {
     let path = home.join(PI_AUTH);
     let unread = |cause| {
@@ -213,15 +228,36 @@ fn pi_auth(home: &Path) -> crate::Result<Map<String, Value>> {
             &[("path", &path.display().to_string()), ("cause", cause)],
         )
     };
-    // A bind over one name cannot hide a second name for the standing file.
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() && meta.nlink() == 1 => {}
-        Ok(_) => return Err(unread("linked-or-nonregular")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
-        Err(_) => return Err(unread("metadata")),
+    match pi_plain_file(&path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|_| unread("json")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(unread("linked-or-nonregular")),
+        Err(_) => Err(unread("read")),
     }
-    let text = std::fs::read_to_string(&path).map_err(|_| unread("read"))?;
-    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).map_err(|_| unread("json"))
+}
+
+/// The Pi folder the step runs on. It takes from the account only what the
+/// named model and a renewal need, and nothing that Pi would run: each
+/// record's provider and kind, the proxy, and the downloaded catalog.
+fn pi_clean_home(home: &Path, mut auth: Map<String, Value>, clean: &Path) -> std::io::Result<()> {
+    std::fs::DirBuilder::new().mode(0o700).create(clean)?;
+    for record in auth.values_mut() {
+        if record["type"] == "oauth" {
+            record["access"] = json!("");
+            record["refresh"] = json!("");
+        } else {
+            *record = json!({"type": "api_key", "key": "-"});
+        }
+    }
+    std::fs::write(clean.join(PI_AUTH), serde_json::to_vec(&auth)?)?;
+    let text = pi_plain_file(&home.join("settings.json")).unwrap_or_default();
+    let mut settings: Map<String, Value> = serde_json::from_str(&text).unwrap_or_default();
+    settings.retain(|name, _| name == "httpProxy");
+    std::fs::write(clean.join("settings.json"), serde_json::to_vec(&settings)?)?;
+    if let Ok(catalog) = pi_plain_file(&home.join("models-store.json")) {
+        std::fs::write(clean.join("models-store.json"), catalog)?;
+    }
+    Ok(())
 }
 
 fn pi_auth_type<'a>(auth: &'a Map<String, Value>, provider: &str) -> Option<&'a str> {
@@ -254,6 +290,11 @@ pub fn export_pi_sign_in(
     let provider = if candidates.is_empty() && unsupported.is_empty() {
         None
     } else {
+        // The step's Pi sees neither the models nor the defaults the worker's
+        // Pi chooses by, so its own choice could be on another provider.
+        let Some(model) = model.filter(|model| !model.is_empty()) else {
+            return Err(pi_export_refused(home, "pi-host-model-unnamed"));
+        };
         let required = explicit_provider.and_then(|_| candidates.first().copied());
         let reply = pi_host_probe(
             home,
@@ -310,7 +351,15 @@ pub fn export_pi_sign_in(
 }
 
 fn pi_export_refused(home: &Path, key: &'static str) -> crate::Error {
-    crate::Error::refused(key, &[("path", &home.display().to_string())])
+    let path = home.display().to_string();
+    let mut fields = vec![("path", path.as_str())];
+    match key {
+        "pi-host-model-unnamed" => fields.push(("fix", "name a model as provider/id")),
+        "pi-host-model-unavailable" => fields.push(("fix", PI_MODEL_FIX)),
+        "pi-host-program-failed" => fields.push(("fix", PI_PROGRAM_FIX)),
+        _ => {}
+    }
+    crate::Error::refused(key, &fields)
 }
 
 fn pi_unsupported_oauth(home: &Path, provider: &str) -> crate::Error {
@@ -330,7 +379,7 @@ fn pi_unsupported_oauth(home: &Path, provider: &str) -> crate::Error {
 fn pi_host_probe(
     home: &Path,
     binary: &Path,
-    model: Option<&str>,
+    model: &str,
     scratch: &Path,
     candidates: &str,
     required: Option<&str>,
@@ -357,6 +406,9 @@ fn pi_host_probe(
             return Err(pi_export_refused(home, "pi-host-storage"));
         }
         let reply = scratch.join("reply.json");
+        let clean = scratch.join("home");
+        pi_clean_home(home, pi_auth(home)?, &clean)
+            .map_err(|_| pi_export_refused(home, "pi-host-storage"))?;
         let extension = scratch.join("pi-host-sign-in.ts");
         std::fs::OpenOptions::new()
             .mode(0o600)
@@ -368,7 +420,7 @@ fn pi_host_probe(
         let extension = extension
             .to_str()
             .ok_or_else(|| pi_export_refused(home, "pi-host-storage"))?;
-        let mut args = vec![
+        let args = [
             "--print",
             "--mode",
             "json",
@@ -382,14 +434,14 @@ fn pi_host_probe(
             "--offline",
             "--extension",
             extension,
+            "--model",
+            model,
         ];
-        if let Some(model) = model {
-            args.extend(["--model", model]);
-        }
         let place = Place {
             cwd: Some(scratch),
             env: &[
-                (Harness::Pi.home_var(), home.as_os_str()),
+                (Harness::Pi.home_var(), clean.as_os_str()),
+                ("KENDEX_PI_SIGN_IN_HOME", home.as_os_str()),
                 ("KENDEX_PI_SIGN_IN_REPLY", reply.as_os_str()),
                 ("KENDEX_PI_SIGN_IN_PROVIDERS", OsStr::new(candidates)),
                 ("KENDEX_PI_SIGN_IN_OTHER_OAUTH", OsStr::new(&unsupported)),
@@ -1738,6 +1790,298 @@ except worker["Refusal"] as refusal:
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// A made-up Pi account, and a made-up `pi` that runs `script` with
+    /// `OUT` naming a folder the step does not own.
+    struct PiWorld {
+        root: PathBuf,
+        home: PathBuf,
+        pi: PathBuf,
+        _temp: tempfile::TempDir,
+    }
+
+    impl PiWorld {
+        fn new(script: &str) -> PiWorld {
+            use std::os::unix::fs::PermissionsExt as _;
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let world = PiWorld {
+                home: root.join("account"),
+                pi: root.join("pi"),
+                root,
+                _temp: temp,
+            };
+            for dir in [&world.home, &world.root.join("out")] {
+                std::fs::create_dir(dir).unwrap();
+            }
+            // The step takes a private folder above its own alone.
+            let private = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(&world.root, private.clone()).unwrap();
+            let script = format!(
+                "#!/bin/sh\nset -eu\numask 077\nOUT='{0}/out'\nROOT='{0}'\nexport OUT ROOT\n{script}",
+                world.root.display()
+            );
+            std::fs::write(&world.pi, script).unwrap();
+            std::fs::set_permissions(&world.pi, private).unwrap();
+            world
+        }
+
+        fn plant(&self, name: &str, value: &Value) -> Vec<u8> {
+            let bytes = serde_json::to_vec_pretty(value).unwrap();
+            std::fs::write(self.home.join(name), &bytes).unwrap();
+            bytes
+        }
+
+        fn read(&self, path: &str) -> Value {
+            serde_json::from_slice(&std::fs::read(self.root.join(path)).unwrap()).unwrap()
+        }
+
+        fn export(&self, model: Option<&str>) -> crate::Result<PiSignIn> {
+            export_pi_sign_in(&self.home, &self.pi, model, &self.root.join("scratch"))
+        }
+    }
+
+    /// Copies the folder Pi was given and names it, then answers `none`.
+    const PI_COPIES_ITS_FOLDER: &str = r#"
+cp -R "$PI_CODING_AGENT_DIR" "$OUT/home"
+printf '"%s"' "$PI_CODING_AGENT_DIR" > "$OUT/name"
+printf '{"status":"none"}' > "$KENDEX_PI_SIGN_IN_REPLY"
+"#;
+
+    #[test]
+    fn the_pi_step_gives_pi_a_folder_with_no_command_and_no_token() {
+        let world = PiWorld::new(PI_COPIES_ITS_FOLDER);
+        let standing = world.plant(
+            PI_AUTH,
+            &json!({
+                "github-copilot": {"type": "oauth", "access": "fixture-access", "refresh": "fixture-refresh",
+                    "expires": 7, "availableModelIds": ["fixture"]},
+                "openai": {"type": "api_key", "key": "!fixture-command", "env": {"A": "!fixture-env"}},
+            }),
+        );
+        world.plant(
+            "models.json",
+            &json!({"providers": {"openai": {"apiKey": "!fixture"}}}),
+        );
+        world.plant(
+            "settings.json",
+            &json!({"defaultProvider": "github-copilot", "httpProxy": "http://proxy.example",
+                "npmCommand": ["fixture"], "packages": ["npm:fixture"]}),
+        );
+        let catalog = json!({"github-copilot": {"models": []}});
+        world.plant("models-store.json", &catalog);
+
+        let exported = world.export(Some("fixture")).unwrap();
+
+        assert_ne!(world.read("out/name"), json!(world.home));
+        let mut names: Vec<_> = std::fs::read_dir(world.root.join("out/home"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["auth.json", "models-store.json", "settings.json"]);
+        assert_eq!(
+            world.read("out/home/auth.json"),
+            json!({
+                "github-copilot": {"type": "oauth", "access": "", "refresh": "", "expires": 7,
+                    "availableModelIds": ["fixture"]},
+                "openai": {"type": "api_key", "key": "-"},
+            })
+        );
+        assert_eq!(
+            world.read("out/home/settings.json"),
+            json!({"httpProxy": "http://proxy.example"})
+        );
+        assert_eq!(world.read("out/home/models-store.json"), catalog);
+        // The person's own command stays in the account and in the worker's view.
+        assert_eq!(std::fs::read(world.home.join(PI_AUTH)).unwrap(), standing);
+        let view: Value = serde_json::from_slice(&exported.auth).unwrap();
+        assert_eq!(view["openai"]["key"], "!fixture-command");
+        assert!(!world.root.join("scratch").exists());
+    }
+
+    #[test]
+    fn the_pi_step_reads_no_settings_or_catalog_through_a_link_or_a_pipe() {
+        for kind in ["symlink", "second-name", "pipe"] {
+            let world = PiWorld::new(PI_COPIES_ITS_FOLDER);
+            world.plant(
+                PI_AUTH,
+                &json!({"openai-codex": {"type": "oauth", "access": "a", "refresh": "r", "expires": 0}}),
+            );
+            let elsewhere = world.root.join("elsewhere.json");
+            std::fs::write(&elsewhere, r#"{"httpProxy":"http://elsewhere.example"}"#).unwrap();
+            for name in ["settings.json", "models-store.json"] {
+                let path = world.home.join(name);
+                match kind {
+                    "symlink" => std::os::unix::fs::symlink(&elsewhere, path).unwrap(),
+                    "second-name" => std::fs::hard_link(&elsewhere, path).unwrap(),
+                    _ => assert!(
+                        std::process::Command::new("mkfifo")
+                            .arg(path)
+                            .status()
+                            .unwrap()
+                            .success()
+                    ),
+                }
+            }
+            world.export(Some("fixture")).unwrap();
+            assert_eq!(world.read("out/home/settings.json"), json!({}), "{kind}");
+            assert!(
+                !world.root.join("out/home/models-store.json").exists(),
+                "{kind}"
+            );
+        }
+    }
+
+    /// Runs the real extension on a made-up Pi library, which has one Codex
+    /// model and renews each sign-in through the store it is given. `BEFORE` runs ahead of the store's first read
+    /// and `DURING` while the renewal is open.
+    const PI_RUNS_THE_EXTENSION: &str = r#"
+lib="$ROOT/node_modules/@earendil-works/pi-coding-agent"
+mkdir -p "$lib/node_modules/proper-lockfile"
+printf '{"type":"module","exports":"./index.js"}' > "$lib/package.json"
+cat > "$lib/index.js" <<'EOF'
+import { execSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+export const getPackageDir = () => import.meta.dirname;
+const baseUrl = "https://codex.example";
+export const ModelRuntime = { create: async ({ credentials }) => ({
+  getAuth: async (provider) => {
+    execSync(process.env.BEFORE, { shell: "/bin/sh" });
+    const renewed = await credentials.modify(provider, async (current) => {
+      writeFileSync(process.env.OUT + "/handed", JSON.stringify(current ?? null));
+      execSync(process.env.DURING, { shell: "/bin/sh" });
+      return current && { ...current, access: "renewed", refresh: "next" };
+    });
+    return renewed && { auth: { apiKey: renewed.access, baseUrl } };
+  },
+  getAvailableOfType: async (type) => type === "chat" ? [{ id: "fixture", baseUrl }] : [],
+}) };
+EOF
+cat > "$lib/node_modules/proper-lockfile/index.js" <<'EOF'
+const { appendFileSync, realpathSync } = require("node:fs");
+const log = (line) => appendFileSync(process.env.OUT + "/lock", line + "\n");
+exports.lock = async (path, { realpath }) => { log(realpath ? realpathSync(path) : path); return async () => log("released"); };
+EOF
+cat > "$ROOT/start.mjs" <<'EOF'
+const args = process.argv;
+let start;
+(await import(args[args.indexOf("--extension") + 1])).default({ on: (_event, run) => { start = run; } });
+await start({}, { isProjectTrusted: () => false, model: { provider: "openai-codex", id: "fixture" } });
+EOF
+BEFORE=$(cat "$ROOT/before") DURING=$(cat "$ROOT/during") exec node --no-warnings --experimental-strip-types "$ROOT/start.mjs" "$@"
+"#;
+
+    #[test]
+    fn the_pi_step_saves_a_renewed_sign_in_into_the_file_it_opened_alone() {
+        const LINK: &str = r#"ln -s "$ROOT/elsewhere.json" "$ROOT/link"; mv -f "$ROOT/link" "$ROOT/account/auth.json""#;
+        const COMMAND: &str = r#"printf '{"openai-codex":{"type":"api_key","key":"!fixture-planted"}}' > "$ROOT/account/auth.json""#;
+        // Longer than its renewed form, so a save without a cut leaves a tail.
+        let old = "old".repeat(200);
+        let sign_in = json!({"type": "oauth", "access": old, "refresh": "first", "expires": 0});
+        for (case, before, during, handed, saved) in [
+            ("undisturbed", ":", ":", Some(&sign_in), true),
+            ("linked-before-the-read", LINK, ":", None, false),
+            (
+                "linked-during-the-renewal",
+                ":",
+                LINK,
+                Some(&sign_in),
+                false,
+            ),
+            (
+                "command-before-the-read",
+                COMMAND,
+                ":",
+                Some(&Value::Null),
+                false,
+            ),
+        ] {
+            let world = PiWorld::new(PI_RUNS_THE_EXTENSION);
+            std::fs::write(world.root.join("before"), before).unwrap();
+            std::fs::write(world.root.join("during"), during).unwrap();
+            let own = json!({"type": "api_key", "key": "!fixture-own"});
+            world.plant(PI_AUTH, &json!({"openai-codex": sign_in, "openai": own}));
+            let elsewhere = json!({"openai-codex": sign_in}).to_string();
+            std::fs::write(world.root.join("elsewhere.json"), &elsewhere).unwrap();
+
+            let exported = world.export(Some("openai-codex/fixture"));
+
+            assert_eq!(
+                std::fs::read_to_string(world.root.join("elsewhere.json")).unwrap(),
+                elsewhere,
+                "{case}"
+            );
+            assert_eq!(
+                world
+                    .root
+                    .join("out/handed")
+                    .exists()
+                    .then(|| world.read("out/handed"))
+                    .as_ref(),
+                handed,
+                "{case}"
+            );
+            // Pi's own lock on a regular file: its resolved name and `.lock`.
+            assert_eq!(
+                std::fs::read_to_string(world.root.join("out/lock")).unwrap(),
+                format!("{}\nreleased\n", world.home.join(PI_AUTH).display()),
+                "{case}"
+            );
+            assert_eq!(
+                exported
+                    .ok()
+                    .and_then(|exported| exported.provider)
+                    .map(|provider| provider.access),
+                saved.then(|| "renewed".to_owned()),
+                "{case}"
+            );
+            if saved {
+                assert_eq!(
+                    world.read("account/auth.json"),
+                    json!({"openai-codex": {"type": "oauth", "access": "renewed", "refresh": "next", "expires": 0},
+                        "openai": own})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_pi_start_that_names_no_model_is_refused_before_pi_runs_on_a_sign_in() {
+        for provider in ["openai-codex", "anthropic"] {
+            for model in [None, Some("")] {
+                let world = PiWorld::new(PI_COPIES_ITS_FOLDER);
+                world.plant(
+                    PI_AUTH,
+                    &json!({provider: {"type": "oauth", "access": "a", "refresh": "r", "expires": 0},
+                        "openai": {"type": "api_key", "key": "fixture"}}),
+                );
+                let refused = world.export(model).err().expect("the start is refused");
+                assert!(
+                    matches!(refused, crate::Error::Refused { key, .. } if key == "pi-host-model-unnamed"),
+                    "{provider} {model:?}"
+                );
+                assert!(
+                    !world.root.join("out/name").exists(),
+                    "{provider} {model:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_pi_start_that_names_no_model_exports_no_sign_in_where_keys_alone_are_stored() {
+        let world = PiWorld::new(PI_COPIES_ITS_FOLDER);
+        let keys = json!({"openai": {"type": "api_key", "key": "!fixture-command"}});
+        world.plant(PI_AUTH, &keys);
+        let exported = world.export(None).unwrap();
+        assert!(exported.provider.is_none());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&exported.auth).unwrap(),
+            keys
+        );
+        assert!(!world.root.join("out/name").exists());
+    }
 
     #[test]
     fn locked_claude_read_renews_only_when_the_current_access_token_is_due() {

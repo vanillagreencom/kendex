@@ -158,6 +158,8 @@ With `network` in the grants:
 
 - A local confined Pi worker uses a read-only sign-in view with API keys and the selected subscription provider's short-lived bearer.
 - The host renews subscription sign-ins for OpenAI Codex and GitHub Copilot only. For any other selected subscription provider, the launch refuses with `pi-host-oauth-provider-unsupported` and names the provider. Configure an API key for that provider in Pi.
+- To read that sign-in, the host starts Pi on a private folder, so this step runs no command from the account's Pi folder. A launch that names a model that `models.json` adds for OpenAI Codex or GitHub Copilot refuses with `pi-host-model-unavailable`. Name a model that Pi has without that file. The worker also ignores an endpoint that `models.json` sets for these two providers. It still uses the headers and the model overrides in that file.
+- A launch that names no model while a subscription sign-in is stored refuses with `pi-host-model-unnamed`. Name a model as `provider/id`.
 - The host and worker share the launch's recorded native session directory.
 
 ## Build and run
