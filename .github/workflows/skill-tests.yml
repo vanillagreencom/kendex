@@ -1120,22 +1120,14 @@ jobs:
       - name: Require worker namespace fixtures
         if: >-
           runner.os == 'Linux' &&
-          ((github.event_name == 'merge_group' && (matrix.shard == 'orch-state' || matrix.shard == 'jarvis' || matrix.shard == 'rest')) ||
+          ((github.event_name == 'merge_group' && (matrix.shard == 'orch-state' || matrix.shard == 'rest')) ||
            (github.event_name == 'workflow_dispatch' && matrix.shard == 'orch-state'))
         run: |
-          case "$RUN_ALL_SHARD" in
-            orch-state) suite=skills/orch/tests/lane-host-ssh.sh ;;
-            jarvis) suite=skills/jarvis/tests/task.test.sh ;;
-            rest) suite=skills/github/tests/git-https-auth.test.sh ;;
-          esac
-          renewal_suite=skills/github/tests/git-https-auth.test.sh
-          renewal=""
-          [ "$RUN_ALL_SHARD" != orch-state ] || renewal="$(tools/ci-job-set --suite-list "$renewal_suite")"
-          kept="$(tools/ci-job-set --suite-list "$suite")"
-          [ "$kept" = "$suite" ] || [ "$renewal" = "$renewal_suite" ] || exit 0
-          printf 'WORKER_NAMESPACE_EVIDENCE_SUITE=%s\n' "$suite" >>"$GITHUB_ENV"
+          wire_suite=skills/github/tests/git-https-auth.test.sh
+          [ "$(tools/ci-job-set --suite-list "$wire_suite")" = "$wire_suite" ] || exit 0
+          [ "$RUN_ALL_SHARD" != rest ] || printf 'WORKER_NAMESPACE_EVIDENCE_SUITE=%s\n' "$wire_suite" >>"$GITHUB_ENV"
           printf 'worker-namespace-context: run=%s attempt=%s head=%s shard=%s suite=%s\n' \
-            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$RUN_ALL_SHARD" "$suite"
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$RUN_ALL_SHARD" "$wire_suite"
           # Namespace setup is owned by this disposable GitHub-hosted job.
           [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || exit 0
           packages=()
@@ -1153,8 +1145,6 @@ jobs:
             tools/apt-install "${packages[@]}"
           fi
 
-          [ "$RUN_ALL_SHARD" != jarvis ] || exit 0
-          wire_suite=skills/github/tests/git-https-auth.test.sh
           if ! bash "$wire_suite" --wire-probe single; then
             # A working Bubblewrap trial says nothing about the policy attached
             # to unshare. Scope the permission to a root-owned fixture executable.
@@ -1220,21 +1210,19 @@ jobs:
           echo "worker-namespace-ready: publisher and worker fixture"
           printf 'WORKER_NAMESPACE_SUBUID=%s\nWORKER_NAMESPACE_SUBGID=%s\n' \
             "$WORKER_NAMESPACE_SUBUID" "$WORKER_NAMESPACE_SUBGID" >>"$GITHUB_ENV"
-          if [ "$renewal" = "$renewal_suite" ]; then
-            # Ordinary cargo runs ignore this row: it launches Bubblewrap
-            # inside the fixture's namespaces, then renews the lane's token.
-            # Cargo exits 0 when --exact matches nothing, so the step also
-            # requires the row's passed line.
-            renewal_test=confine::tests::a_running_lane_pushes_and_opens_a_pr_with_the_replaced_fleet_token
-            status=0
-            output="$(cargo test --locked --manifest-path skills/agent-runtime/runtime/Cargo.toml --lib -- \
-              --ignored --exact --format pretty --color never "$renewal_test")" || status=$?
-            printf '%s\n' "$output"
-            [ "$status" -eq 0 ] || exit "$status"
-            if ! grep -Fxq -- "test $renewal_test ... ok" <<<"$output"; then
-              printf 'Focused Cargo test did not pass: %s\n' "$renewal_test" >&2
-              exit 1
-            fi
+          # Ordinary cargo runs ignore this row: it launches Bubblewrap
+          # inside the fixture's namespaces, then renews the lane's token.
+          # Cargo exits 0 when --exact matches nothing, so the step also
+          # requires the row's passed line.
+          renewal_test=confine::tests::a_running_lane_pushes_and_opens_a_pr_with_the_replaced_fleet_token
+          status=0
+          output="$(cargo test --locked --manifest-path skills/agent-runtime/runtime/Cargo.toml --lib -- \
+            --ignored --exact --format pretty --color never "$renewal_test")" || status=$?
+          printf '%s\n' "$output"
+          [ "$status" -eq 0 ] || exit "$status"
+          if ! grep -Fxq -- "test $renewal_test ... ok" <<<"$output"; then
+            printf 'Focused Cargo test did not pass: %s\n' "$renewal_test" >&2
+            exit 1
           fi
 
       # ---- shards: orch-state, orch-rest ---------------------------------
