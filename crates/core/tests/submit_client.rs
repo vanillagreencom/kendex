@@ -584,6 +584,14 @@ fn spawn_refresh(
     std::thread::spawn(move || submit(fetch.as_ref(), store.as_ref(), "jane/skills"))
 }
 
+/// Wait until `waiter` has asked for the refresh guard, however late it
+/// starts; one that ends first never asked.
+fn await_guard_attempt<T>(attempted: &mpsc::Receiver<()>, waiter: &std::thread::JoinHandle<T>) {
+    while attempted.recv_timeout(Duration::from_millis(20)).is_err() {
+        assert!(!waiter.is_finished(), "ended without asking for the guard");
+    }
+}
+
 fn replacement_login() -> Credential {
     Credential {
         endpoint: "https://kendex.ai".to_owned(),
@@ -607,7 +615,7 @@ fn a_login_waiting_for_refresh_commits_the_new_family_last() {
     let login = std::thread::spawn(move || {
         client::commit_login(login_store.as_ref(), &replacement_login())
     });
-    observed_guard.recv_timeout(Duration::from_secs(1)).unwrap();
+    await_guard_attempt(&observed_guard, &login);
     allow_refresh.send(()).unwrap();
 
     assert_eq!(refresh.join().unwrap().unwrap().status, "listed");
@@ -635,7 +643,7 @@ fn a_logout_waiting_for_refresh_revokes_the_rotated_family_last() {
     let logout_fetch = Arc::clone(&fetch);
     let logout =
         std::thread::spawn(move || client::logout(logout_fetch.as_ref(), logout_store.as_ref()));
-    observed_guard.recv_timeout(Duration::from_secs(1)).unwrap();
+    await_guard_attempt(&observed_guard, &logout);
     allow_refresh.send(()).unwrap();
 
     assert_eq!(refresh.join().unwrap().unwrap().status, "listed");

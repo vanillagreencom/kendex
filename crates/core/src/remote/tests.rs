@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use super::*;
 use crate::env::FakeOs;
@@ -606,26 +606,39 @@ fn a_checkout_published_under_older_rules_is_rebuilt() {
 }
 
 /// A foreground resolver waits because the lock holder can be the detached
-/// download that kendex itself started during the preceding check. The hold
-/// is longer than the background path waits, so using that path here makes
-/// both calls fail this test.
+/// download that kendex itself started during the preceding check. Each call
+/// reports the wait it starts, and the lock is released only then. The
+/// background path reports none, so using that path here makes both calls
+/// fail this test.
 #[test]
 fn foreground_sync_and_cached_wait_for_the_active_download() {
     let f = fixture();
     let key = key_for(&f.env);
     let guard = store::lock_repo(&f.env, &key, REPO).unwrap();
-    let env = f.env.clone();
-    let syncing = std::thread::spawn(move || sync(&env, REPO, None));
-    std::thread::sleep(Duration::from_millis(700));
+    // The fixture's short foreground wait is for a lock that stays held.
+    let foreground = f
+        .env
+        .clone()
+        .with_source_cache_wait(crate::env::SourceCacheWait::Foreground);
+    let env = foreground.clone();
+    let (waiting, waits) = std::sync::mpsc::channel();
+    let syncing = std::thread::spawn(move || {
+        store::acknowledge_next_wait(waiting);
+        sync(&env, REPO, None)
+    });
+    waits.recv().unwrap();
     drop(guard);
     let synced = syncing.join().unwrap().unwrap();
 
     fs::remove_dir_all(&synced.root).unwrap();
     fs::remove_file(store::receipt_path(&f.env, &key, &synced.commit)).unwrap();
     let guard = store::lock_repo(&f.env, &key, REPO).unwrap();
-    let env = f.env.clone();
-    let reading = std::thread::spawn(move || cached(&env, REPO, None));
-    std::thread::sleep(Duration::from_millis(700));
+    let (waiting, waits) = std::sync::mpsc::channel();
+    let reading = std::thread::spawn(move || {
+        store::acknowledge_next_wait(waiting);
+        cached(&foreground, REPO, None)
+    });
+    waits.recv().unwrap();
     drop(guard);
     reading.join().unwrap().unwrap().unwrap();
 }
