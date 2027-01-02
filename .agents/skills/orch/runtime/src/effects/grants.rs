@@ -5175,6 +5175,13 @@ pub(super) fn worker_writes(
 ) -> Result<Vec<PathBuf>> {
     let mut writes = writable_beside_checkout(settings, true)?;
     writes.extend(checkout_writes(request));
+    writes.extend(
+        request
+            .account
+            .as_deref()
+            .map(Path::new)
+            .map(crate::archive::resolve),
+    );
     writes.push(crate::archive::resolve(&settings.roots.project));
     Ok(writes)
 }
@@ -5513,7 +5520,12 @@ fn tool_reads(
     let npm = match path_harness {
         Some(Harness::Codex) => Some(("codex", "@openai/codex", "bin/codex.js")),
         Some(Harness::Copilot) => Some(("copilot", "@github/copilot", "npm-loader.js")),
-        Some(Harness::Claude | Harness::Pi) | None => None,
+        Some(Harness::Pi) => Some((
+            "pi",
+            "@earendil-works/pi-coding-agent",
+            "dist/bundle/cli.js",
+        )),
+        Some(Harness::Claude) | None => None,
     }
     .map(|(binary, package, entry)| {
         (
@@ -5526,8 +5538,8 @@ fn tool_reads(
         let Some(real) = resolved(&name).filter(|real| permitted(&name) && permitted(real)) else {
             continue;
         };
-        // Native Claude and global npm Codex install their launcher outside
-        // the directory that holds its payload.
+        // Native Claude and global npm packages install their launcher
+        // outside the directory that holds its payload.
         if path_harness == Some(Harness::Claude)
             && name.ends_with("claude")
             && real.parent() == Some(claude_versions.as_path())

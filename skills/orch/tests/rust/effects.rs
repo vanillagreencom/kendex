@@ -27562,3 +27562,131 @@ done
     let done = effect_report(&world.runner.op_fleet(&terminal_close(item)));
     assert_eq!(done["intent"]["outcome"], "confirmed", "{done}");
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_worker_refuses_a_wrapper_lookup_in_its_named_account() {
+    let mut world = Confined::new();
+    let account = world.dir.path().join("named-seat");
+    let bin = account.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let wrapper = bin.join("bwrap");
+    std::os::unix::fs::symlink(orch_runtime::ready::on_path("bwrap").unwrap(), &wrapper).unwrap();
+    let tools = world.runner.tools.clone().unwrap();
+    for tool in ["git", "setsid", "tmux"] {
+        let program = orch_runtime::ready::on_path(tool).unwrap();
+        std::os::unix::fs::symlink(program, tools.join(tool)).unwrap();
+    }
+    world.runner.env.extend([
+        (
+            "PATH".to_owned(),
+            format!("{}:{}", bin.display(), tools.display()),
+        ),
+        ("ORCH_LANE_NETWORK".to_owned(), "closed".to_owned()),
+    ]);
+    let original = world.runner.fleet();
+    let mut request = launch_request("KEN-6800", world.runner.state_dir());
+    request["account"] = json!(account);
+    let out = world.runner.op_fleet(&request);
+    assert_eq!(
+        refusal_field(&reply(&out), "path").as_deref(),
+        wrapper.to_str(),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(refused_by(&out), "confinement-unavailable");
+    assert_eq!(world.runner.fleet(), original);
+    assert_eq!(world.server.panes().len(), 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn an_npm_pi_task_reads_its_package_without_write_access() {
+    use agent_runtime::confine::{Grants, Word, launch_grants_path, linux_words};
+
+    let (_dir, root) = outside_tmp();
+    let home = root.join("home");
+    let bin = home.join(".local/bin");
+    let package = home.join(".local/lib/node_modules/@earendil-works/pi-coding-agent");
+    let entry = package.join("dist/bundle/cli.js");
+    let manifest = package.join("package.json");
+    let account = home.join(".pi/agent");
+    let cwd = root.join("work");
+    let records = root.join("records");
+    let private = records.join("task");
+    let own = private.join("own");
+    let scratch = root.join("scratch");
+    let skills = root.join("skills");
+    for dir in [
+        &bin,
+        entry.parent().unwrap(),
+        &account,
+        &cwd,
+        &own,
+        &scratch,
+        &skills,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(&manifest, r#"{"name":"@earendil-works/pi-coding-agent"}"#).unwrap();
+    write_executable(
+        &entry,
+        "#!/bin/sh\ncase \"$1\" in --version) echo 1.12.0;; *) exit 1;; esac\n",
+    );
+    let pi = bin.join("pi");
+    std::os::unix::fs::symlink(&entry, &pi).unwrap();
+    let request = root.join("request.json");
+    std::fs::write(
+        &request,
+        json!({
+            "harness":"pi", "account":account, "model":"openrouter/fixture",
+            "cwd":cwd, "private":private, "own":own, "records":records,
+            "scratch":scratch, "skills":skills, "session_id":"fixture", "writable":[cwd], "added":[],
+            "readable":[], "terminal":null, "desktop":false, "browser":false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = Command::new(binary())
+        .args(["--no-private-env", "task-launch"])
+        .arg(request)
+        .current_dir(&home)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    let answer = reply(&out);
+    let result = &answer["result"];
+    assert_eq!(result["confinement"]["state"], "confined", "{answer}");
+    assert_eq!(result["program"], json!(pi), "{answer}");
+    let grants: Grants = serde_json::from_value(result["grants"].clone()).unwrap();
+    // The probe does not open a pane. Keep its copy of the launch inputs
+    // in the fixture instead of publishing them in the test runner's home.
+    std::fs::write(&grants.file, serde_json::to_vec(&grants).unwrap()).unwrap();
+    let input = launch_grants_path(&grants.file).unwrap();
+    let mut wrapped = Command::new("bwrap");
+    wrapped
+        .current_dir(&cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin");
+    for word in linux_words(&grants, &home).unwrap() {
+        let Word::Plain(word) = word else {
+            panic!("unexpected dynamic word: {word:?}");
+        };
+        let path = Path::new(&word);
+        wrapped.arg(if path == input { &grants.file } else { path });
+    }
+    let attempted = wrapped
+        .args([
+            "/bin/sh",
+            "-c",
+            "test -r \"$1/package.json\" && ! touch \"$1/probe\"",
+            "_",
+        ])
+        .arg(&package)
+        .output()
+        .unwrap();
+    assert!(attempted.status.success(), "{}", stderr(&attempted));
+    assert!(!package.join("probe").exists());
+}

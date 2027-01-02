@@ -2902,6 +2902,43 @@ for _name in {*dir(ProtectedTaskContract), *dir(HerdrTaskContract)}:
         setattr(HerdrProtectedTaskContract, _name, None)
 
 
+@unittest.skipUnless(sys.platform == "linux", "only Linux asks orch for task grants")
+class UnbuiltOrchTaskProtection(unittest.TestCase):
+    def test_task_refuses_when_an_unbuilt_orch_needs_a_tool_in_a_writable_folder(self):
+        from unittest.mock import patch
+
+        lib = SKILLS / "jarvis/scripts/lib"
+        with patch.object(sys, "path", [str(lib), *sys.path]), \
+                patch.dict(os.environ, JARVIS_BASH=os.environ["JARVIS_TEST_BASH"]):
+            task = runpy.run_path(str(lib / "task.py"))
+        unavailable = SimpleNamespace(stdout="",
+                                      stderr="orch-runtime: setup-required fixture\n"
+                                             "orch-runtime-fetch: fetch-unavailable cause=tool-missing tool=fixture-tool\n")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            home, account = root / "home", root / "account"
+            for name, harness, entry, folder, added in (
+                    ("relative", "pi", "tools", home / "tools", True),
+                    ("empty", "pi", "", home, True),
+                    ("claude", "claude", str(account / "plans"), account / "plans", False),
+                    ("copilot", "copilot", str(account / "session-state"), account / "session-state", False)):
+                with self.subTest(name=name), patch.dict(os.environ, PATH=entry):
+                    private = root / name
+                    fixture = SimpleNamespace(home=str(home), private=private, own=private / "own",
+                                              path=root / "records/tasks/task.json", deadline=time.monotonic() + 10,
+                                              run=lambda *args, **kwargs: unavailable, write=lambda record: None)
+                    record = {"id": name, "cwd": str(home), "account": str(account), "inputs": [],
+                              "result_path": str(root / "results/output"), "task_file": str(root / "brief"),
+                              "scratch": str(root / "scratch")}
+                    with self.assertRaises(task["Refusal"]) as caught:
+                        task["Task"].protection(fixture, record, {"harness": harness, "model": None},
+                                                SimpleNamespace(cwd=None, browser=True, desktop=False),
+                                                [str(folder)] if added else [], {"host": "herdr"})
+                    self.assertEqual(caught.exception.reason, "grant-project-input")
+                    self.assertEqual(dict(word.split("=", 1) for word in caught.exception.detail.split()[:2]),
+                                     {"path": str(folder / "fixture-tool"), "grant-cause": "grants-unread"})
+
+
 if __name__ == "__main__":
     if os.environ.get("WORKER_NAMESPACE_EVIDENCE_SUITE") == "skills/jarvis/tests/task.test.sh":
         hosts = runpy.run_path(str(ROOT / "skills/orch/tests/lib/lane-host-ssh-tests.py"))
